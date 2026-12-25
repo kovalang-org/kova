@@ -43,7 +43,7 @@ class DifferentialTest(unittest.TestCase):
                 argv = ['difftest.py', sys.executable, '--seeds=8..8', f'--target={target}', f'--output={tmp}']
                 with patch.object(sys, 'argv', argv), patch.object(difftest, 'run', launch), \
                         patch.object(difftest, 'no_core_dumps'), patch('builtins.print'), patch.dict(os.environ), \
-                        patch.object(difftest.target_cases, 'runner', return_value='the runner'):
+                        patch.object(difftest.target_cases, 'run_env', return_value={'KOVA_INTERNAL_RUNNER': 'the runner'}):
                     os.environ.pop('KOVA_INTERNAL_RUNNER', None)
                     self.assertEqual(difftest.main(), 0)
                 self.assertEqual(calls, [((f'--target={target}', *flags), 'the runner',

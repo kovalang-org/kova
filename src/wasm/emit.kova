@@ -1,0 +1,748 @@
+// One verified graph to its function: the blocks in the order that
+// `control.kova` gives them, and in each the instructions that write, call or
+// make a local. All others are written where their value is read.
+
+import std
+import std::math
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link::wasm
+import kova_compiler::mir
+
+// What browsers allow in one function.
+const MOST_BYTES: usize = 7_654_321
+const MOST_LOCALS: usize = 50_000
+// And in one `br_table`.
+const MOST_DEPTHS: u64 = 65_520
+
+pub enum Limit implements std::Error, std::Equality {
+    // More code or more locals than a browser takes.
+    Function,
+    // A frame larger than the stack.
+    Frame,
+}
+
+// The workspace is used again from one function to the next.
+pub struct Emitter {
+    code: Code,
+    structure: Structure,
+    homes: Homes,
+    // By value: its local, or the symbol whose address it is.
+    places: List<u32> = List<u32>.new(),
+    // The place of the instruction that is written, as `Homes` numbers them,
+    // and the locals that end with it.
+    place: u32 = 0,
+    ending: List<core::ValueId> = List<core::ValueId>.new(),
+    frame: u32 = 0,
+    caller: u32 = 0,
+    site_local: u32 = 0,
+    params: List<wasm::ValueType> = List<wasm::ValueType>.new(),
+    results: List<wasm::ValueType> = List<wasm::ValueType>.new(),
+}
+
+pub fn Emitter.new() Emitter {
+    return Emitter{ code: Code.new(), structure: Structure.new(), homes: Homes.new(), .. }
+}
+
+// Appends the function's fragment to `out`. `proto` is its row of
+// `inputs.shapes`, and `scope` and `spelling` its name.
+pub fn (e: mut Emitter)->fragment(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    inputs: core::VerifyInputs,
+    names: core::Bindings,
+    proto: core::Shape,
+    scope: []u8,
+    spelling: []u8,
+    exported: bool,
+    pool: mut mir::Constants,
+    out: mut image::Packet<image::Image>,
+) !Limit {
+    e->shape_type(inputs.shapes, proto)
+    e.code->start(e.params, e.results)
+    if !e.structure->build(g, p, ix) {
+        panic("`${String.over(spelling)}` has a loop that is entered other than by its first block")
+    }
+    e.homes->build(g, p, ix)
+    if e.homes.frame >= u64(wasm::STACK_SIZE) {
+        return Limit.Frame
+    }
+    refill(mut e.places, g.lane_rows().len(), NONE)
+    for i in 0..<proto.inputs() {
+        e.places[i] = u32(i)
+    }
+    // C gives no place in the source.
+    e.site_local = NONE
+    if !proto.foreign {
+        e.site_local = proto.params.count
+        e.homes->keep(core::ValueId{ index: e.site_local })
+    }
+    e->enter()
+    let steps: usize = e.structure.steps.len()
+    for i in 0..<steps {
+        let step: Step = e.structure.steps[i]
+        match step {
+            Step.Loop => e.code->open(LOOP, null)
+            Step.Block => e.code->open(BLOCK, null)
+            Step.If => e.code->open(IF, null)
+            Step.End => e.code->op(END)
+            Step.Body => e->body(g, p, ix, inputs, names, mut pool, mut out, step.block)
+            Step.Condition => e->condition(g, p, ix, step.block, step.negate)
+            Step.Arguments => e->arguments(g, p, ix, step.block)
+            Step.Branch => {
+                e.code->op(BR)
+                e.code->number(step.depth)
+            }
+            Step.BranchIf => {
+                e.code->op(BR_IF)
+                e.code->number(step.depth)
+            }
+            Step.Table => e->table(g, p, ix, step.block, step.depths)
+            Step.Leave => e->ends(g, p, ix, mut out, step.block, i + 1 == steps)
+            Step.Done => e->give_back_all(g, step.block)
+        }
+    }
+    if e.structure.steps[steps - 1] == Step.End {
+        // Control never gets here, but only an instruction says so.
+        e.code->op(UNREACHABLE)
+    }
+    e.code->op(END)
+    if e.code.size() > MOST_BYTES || e.code.local_count() > MOST_LOCALS {
+        return Limit.Function
+    }
+    e.code->finish(mut out, mir::named(mut out, scope, spelling), exported)
+}
+
+fn (e: mut Emitter)->body(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    inputs: core::VerifyInputs,
+    names: core::Bindings,
+    pool: mut mir::Constants,
+    out: mut image::Packet<image::Image>,
+    block: core::BlockId,
+) {
+    let row: core::Basic = g.basic(block)
+    e->parameters(g, row)
+    for at in row.insts.start..<(row.insts.start + row.insts.count) {
+        let inst: core::Inst = g.inst(core::InstId{ index: at })
+        let op: core::Op = inst.op
+        e.place = at
+        match op {
+            core::Op.Call, core::Op.CallIndirect, core::Op.RuntimeCall, core::Op.ForeignCall => {
+                e->call(g, p, ix, inputs, names, mut pool, mut out, inst)
+                e->release(g)
+            }
+            core::Op.Store => {
+                let offset: u32 = e->address(g, p, ix, op.pointer, op.disp)
+                e->value(g, p, ix, op.value)
+                e.code->store(g.lane(op.value), offset)
+                e->release(g)
+            }
+            core::Op.MemCopy => {
+                let copy = Copy{ dest: op.dest, source: op.source, bytes: op.bytes }
+                e->copies(g, p, ix, copy, op.disp, op.from_disp)
+                e->release(g)
+            }
+            core::Op.MemFill => {
+                e->fill(g, p, ix, op.dest, op.disp, op.byte, op.bytes)
+                e->release(g)
+            }
+            core::Op.Lifetime, core::Op.CallLane => {}
+            _ => {
+                let v: ?core::ValueId = inst.result
+                if v == null {
+                    panic("a value without a name")
+                }
+                match e.homes.of(v) {
+                    Home.Unused, Home.Stack => {}
+                    Home.Again => {
+                        let symbol: ?u32 = e->symbol(p, names, mut pool, mut out, op)
+                        if symbol != null {
+                            e.places[usize(v.index)] = symbol
+                        }
+                    }
+                    Home.Local => {
+                        e->make(g, p, ix, v)
+                        e->release(g)
+                        e->keep(g, v)
+                    }
+                }
+            }
+        }
+    }
+    e.place = u32(row.insts.end())
+}
+
+// The symbol of an address that is made again at each use: names are the
+// image's, which only `body` has at hand.
+fn (e: mut Emitter)->symbol(
+    p: core::Payloads,
+    names: core::Bindings,
+    pool: mut mir::Constants,
+    out: mut image::Packet<image::Image>,
+    op: core::Op,
+) ?u32 {
+    let space: core::BindingSpace
+    let ordinal: u32
+    match op {
+        core::Op.EntryAddr => {
+            space = core::BindingSpace.Private
+            ordinal = op.ordinal
+        }
+        core::Op.ClosureAddr => {
+            space = core::BindingSpace.Closures
+            ordinal = op.ordinal
+        }
+        core::Op.OutlineAddr => {
+            space = core::BindingSpace.Outlines
+            ordinal = op.ordinal
+        }
+        core::Op.WitnessAddr => {
+            space = core::BindingSpace.Witnesses
+            ordinal = op.ordinal
+        }
+        core::Op.SymAddr => {
+            space = core::BindingSpace.Callbacks
+            ordinal = op.ordinal
+        }
+        core::Op.ImportAddr => {
+            space = core::BindingSpace.Imports
+            ordinal = op.ordinal
+        }
+        core::Op.DataAddr => return e.code->text(p.data(op.bytes))
+        core::Op.StaticAddr => return e.code->imported(pool->name(p, op.data, mut out))
+        _ => return null
+    }
+    return e.code->imported(mir::binding_name(mut out, names, mut pool, space, ordinal))
+}
+
+// Gives the parameters of a block their locals, unless a jump to it did.
+fn (e: mut Emitter)->parameters(g: core::Graph, row: core::Basic) {
+    for i in 0..<row.params.count {
+        let v = core::ValueId{ index: row.params.start + i }
+        if e.homes.of(v) == Home.Local && e.places[usize(v.index)] == NONE {
+            e.places[usize(v.index)] = e.code->local(value_type(g.lane(v)))
+        }
+    }
+}
+
+// The value on the stack to a local of its own.
+fn (e: mut Emitter)->keep(g: core::Graph, v: core::ValueId) {
+    let local: u32 = e.code->local(value_type(g.lane(v)))
+    e.places[usize(v.index)] = local
+    e.code->set(local)
+}
+
+// Gives back the locals that the instruction at `e.place` read last.
+fn (e: mut Emitter)->release(g: core::Graph) {
+    for v in e.ending {
+        e.code->give_back(value_type(g.lane(v)), e.places[usize(v.index)])
+    }
+    e.ending->clear()
+}
+
+// Gives back the locals of what `block` defined, when all that may read them is written.
+fn (e: mut Emitter)->give_back_all(g: core::Graph, block: core::BlockId) {
+    let row: core::Basic = g.basic(block)
+    for i in 0..<row.params.count {
+        e->give_back(g, core::ValueId{ index: row.params.start + i })
+    }
+    for i in row.insts.start..<(row.insts.start + row.insts.count) {
+        e->give_back(g, g.inst(core::InstId{ index: i }).result)
+    }
+}
+
+fn (e: mut Emitter)->give_back(g: core::Graph, v: ?core::ValueId) {
+    if v != null && e.homes.lasts(v) {
+        e.code->give_back(value_type(g.lane(v)), e.places[usize(v.index)])
+    }
+}
+
+// Pushes `v`.
+fn (e: mut Emitter)->value(g: core::Graph, p: core::Payloads, ix: core::Index, v: core::ValueId) {
+    match e.homes.of(v) {
+        Home.Local => e.code->get(e->local_of(v))
+        Home.Again, Home.Stack => e->make(g, p, ix, v)
+        Home.Unused => panic("a value is read that nothing reads")
+    }
+}
+
+fn (e: mut Emitter)->local_of(v: core::ValueId) u32 {
+    if e.homes.ends(v, e.place) {
+        e.homes->keep(v)
+        e.ending->push(v)
+    }
+    if e.places[usize(v.index)] == NONE {
+        panic("value ${v.index} is read at ${e.place} before it has a local")
+    }
+    return e.places[usize(v.index)]
+}
+
+// `v` for an operation that reads it more than once.
+fn (e: mut Emitter)->operand(g: core::Graph, ix: core::Index, v: core::ValueId) Operand {
+    let bits: ?u64 = literal(g, ix, v)
+    if bits != null {
+        return Operand.Constant{ lane: g.lane(v), bits: bits }
+    }
+    return Operand.Local{ index: e->local_of(v) }
+}
+
+// The code of the instruction that gives `v`, which leaves it on the stack.
+fn (e: mut Emitter)->make(g: core::Graph, p: core::Payloads, ix: core::Index, v: core::ValueId) {
+    let made: ?core::Op = op_of(g, ix, v)
+    if made == null {
+        panic("a value on the stack that no instruction gives")
+    }
+    let op: core::Op = made
+    let lane: core::Lane = g.lane(v)
+    match op {
+        core::Op.Iconst => e.code->constant(lane, op.bits)
+        core::Op.Fconst => e.code->constant(lane, op.bits)
+        core::Op.Pnull => e.code->constant(lane, 0)
+        core::Op.SlotAddr => {
+            e.code->get(e.frame)
+            e->add_constant(e.homes.slot(op.slot))
+        }
+        core::Op.PtrAdd => {
+            let step: ?u32 = constant_step(g, ix, op.pair[1])
+            if step != null {
+                e->pointer(g, p, ix, op.pair[0], step)
+            } else {
+                e->value(g, p, ix, op.pair[0])
+                e->value(g, p, ix, op.pair[1])
+                e.code->op(I32_ADD)
+            }
+        }
+        core::Op.SymAddr,
+        core::Op.ImportAddr,
+        core::Op.OutlineAddr,
+        core::Op.ClosureAddr,
+        core::Op.EntryAddr => e.code->address(e.places[usize(v.index)], true)
+        core::Op.WitnessAddr, core::Op.DataAddr, core::Op.StaticAddr => {
+            e.code->address(e.places[usize(v.index)], false)
+        }
+        core::Op.Load => {
+            let offset: u32 = e->address(g, p, ix, op.pointer, op.disp)
+            e.code->load(lane, offset)
+        }
+        core::Op.Select => {
+            e->value(g, p, ix, op.yes)
+            e->value(g, p, ix, op.no)
+            e->value(g, p, ix, op.cond)
+            e.code->op(SELECT)
+        }
+        core::Op.Convert => {
+            e->value(g, p, ix, op.value)
+            e.code->convert(g.lane(op.value), lane)
+        }
+        core::Op.NumericConvert => {
+            e->value(g, p, ix, op.value)
+            e.code->convert(g.lane(op.value), lane)
+        }
+        core::Op.Bitcast => {
+            e->value(g, p, ix, op.value)
+            e.code->bitcast(g.lane(op.value), lane)
+        }
+        core::Op.FloatSqrt => {
+            e->value(g, p, ix, op.value)
+            e.code->float_sqrt(lane)
+        }
+        core::Op.BitCount => {
+            e->value(g, p, ix, op.value)
+            e.code->bit_count(op.kind, g.lane(op.value))
+        }
+        core::Op.ByteSwap => {
+            e->value(g, p, ix, op.value)
+            e.code->byte_swap(lane)
+        }
+        core::Op.Arithmetic => {
+            e->value(g, p, ix, op.pair[0])
+            e->value(g, p, ix, op.pair[1])
+            e.code->arithmetic(op.kind, lane, op.overflow_at != null)
+        }
+        core::Op.Compare => e->compare(g, p, ix, op.kind, op.pair)
+        core::Op.Vector => {
+            for x in op.kind.operands(op.pair) {
+                e->value(g, p, ix, x)
+            }
+            e.code->vector(op.kind, op.lane)
+        }
+        _ => panic("a value that isn't made in place")
+    }
+}
+
+fn (e: mut Emitter)->add_constant(n: u32) {
+    if n != 0 {
+        e.code->constant(core::Lane.Ptr, u64(n))
+        e.code->op(I32_ADD)
+    }
+}
+
+fn (e: mut Emitter)->compare(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    kind: core::Comparison,
+    pair: [2]core::ValueId,
+) {
+    let lane: core::Lane = g.lane(pair[0])
+    e->value(g, p, ix, pair[0])
+    if kind == core::Comparison.Eq && is_zero(g, ix, pair[1]) {
+        e.code->is_zero(lane)
+        return
+    }
+    e->value(g, p, ix, pair[1])
+    e.code->compare(kind, lane)
+}
+
+fn (c: mut Code)->is_zero(lane: core::Lane) {
+    if value_type(lane) == wasm::ValueType.I64 {
+        c->op(I64_EQZ)
+    } else {
+        c->op(I32_EQZ)
+    }
+}
+
+// The integer 0 or the null address.
+fn is_zero(g: core::Graph, ix: core::Index, v: core::ValueId) bool {
+    let op: ?core::Op = op_of(g, ix, v)
+    if op == null {
+        return false
+    }
+    match op {
+        core::Op.Iconst => return op.bits == 0
+        core::Op.Pnull => return true
+        _ => return false
+    }
+}
+
+fn opposite(kind: core::Comparison) core::Comparison {
+    match kind {
+        core::Comparison.Eq => return core::Comparison.Ne
+        core::Comparison.Ne => return core::Comparison.Eq
+        core::Comparison.Lt => return core::Comparison.Ge
+        core::Comparison.Le => return core::Comparison.Gt
+        core::Comparison.Gt => return core::Comparison.Le
+        core::Comparison.Ge => return core::Comparison.Lt
+    }
+}
+
+// Pushes the condition of the block's `Branch` or `Check`, for a `br_if` or
+// `if`: any number that isn't 0 holds.
+fn (e: mut Emitter)->condition(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    block: core::BlockId,
+    negate: bool,
+) {
+    let term: core::Term = term_of(g, block)
+    match term {
+        core::Term.Branch => e->branch(g, p, ix, term.cond, negate)
+        core::Term.Check => e->check(g, p, ix, p.check(term.pred), negate)
+        _ => panic("a condition of a block that has none")
+    }
+    e->release(g)
+}
+
+fn (e: mut Emitter)->branch(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    cond: core::ValueId,
+    negate: bool,
+) {
+    if e.homes.of(cond) == Home.Stack {
+        let op: core::Op = op_of(g, ix, cond) ?? core::Op.Pnull
+        match op {
+            core::Op.Compare => {
+                let float: bool = g.lane(op.pair[0]).is_float()
+                let equality: bool = (
+                    op.kind == core::Comparison.Eq || op.kind == core::Comparison.Ne
+                )
+                // Of a NaN neither an order nor its opposite holds.
+                if !float || equality {
+                    var kind: core::Comparison = op.kind
+                    if negate {
+                        kind = opposite(kind)
+                    }
+                    e->tests(g, p, ix, kind, op.pair)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    e->value(g, p, ix, cond)
+    if negate {
+        e.code->op(I32_EQZ)
+    }
+}
+
+// A comparison that only a branch reads: a 32-bit number is its own test for 0.
+fn (e: mut Emitter)->tests(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    kind: core::Comparison,
+    pair: [2]core::ValueId,
+) {
+    if (
+        kind == core::Comparison.Ne
+        && value_type(g.lane(pair[0])) == wasm::ValueType.I32
+        && is_zero(g, ix, pair[1])
+    ) {
+        e->value(g, p, ix, pair[0])
+    } else {
+        e->compare(g, p, ix, kind, pair)
+    }
+}
+
+fn (e: mut Emitter)->check(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    pred: core::Predicate,
+    negate: bool,
+) {
+    let word: core::Lane = g.word()
+    match pred {
+        core::Predicate.Fits => {
+            let x: Operand = e->operand(g, ix, pred.pair[0])
+            let y: Operand = e->operand(g, ix, pred.pair[1])
+            e.code->fits(pred.kind, g.lane(pred.pair[0]), x, y)
+        }
+        core::Predicate.Conversion => {
+            let x: Operand = e->operand(g, ix, pred.value)
+            e.code->conversion_fits(g.lane(pred.value), pred.to, x)
+        }
+        core::Predicate.Nonzero => {
+            let lane: core::Lane = g.lane(pred.value)
+            e->value(g, p, ix, pred.value)
+            if negate {
+                e.code->is_zero(lane)
+            } else if value_type(lane) == wasm::ValueType.I64 {
+                e.code->constant(lane, 0)
+                e.code->compare(core::Comparison.Ne, lane)
+            }
+            return
+        }
+        core::Predicate.UnsignedLimit => {
+            // Of a signed number a negative one is past any limit, as it is unsigned.
+            let lane: core::Lane
+            if value_type(g.lane(pred.value)) == wasm::ValueType.I64 {
+                lane = core::WIDE
+            } else {
+                lane = core::Lane.Int{ bits: 32, signed: false }
+            }
+            e->value(g, p, ix, pred.value)
+            e.code->constant(lane, math::min(pred.bound, lane.mask()))
+            e.code->compare(choose(negate, core::Comparison.Le), lane)
+            return
+        }
+        core::Predicate.Index => {
+            e->value(g, p, ix, pred.pair[0])
+            e->value(g, p, ix, pred.pair[1])
+            e.code->compare(choose(negate, core::Comparison.Lt), word)
+            return
+        }
+        core::Predicate.ByteOrder => {
+            e->value(g, p, ix, pred.count)
+            e.code->constant(word, u64(pred.width))
+            e.code->compare(choose(negate, core::Comparison.Eq), word)
+            return
+        }
+        core::Predicate.Slice => e->slice(g, p, ix, pred.bounds)
+    }
+    if negate {
+        e.code->op(I32_EQZ)
+    }
+}
+
+fn choose(negate: bool, kind: core::Comparison) core::Comparison {
+    if negate {
+        return opposite(kind)
+    }
+    return kind
+}
+
+// Whether a slice from `start` to `end` lies in `count` items. `stop` is the
+// index after its last, which `end` is unless the slice includes its end.
+fn (e: mut Emitter)->slice(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    s: core::SliceCheck,
+) {
+    let word: core::Lane = g.word()
+    let start: ?core::ValueId = s.start
+    let end: ?core::ValueId = s.end
+    if end != null {
+        e->value(g, p, ix, end)
+        e->value(g, p, ix, s.count)
+        if s.inclusive {
+            e.code->compare(core::Comparison.Lt, word)
+        } else {
+            e.code->compare(core::Comparison.Le, word)
+        }
+    }
+    if start != null {
+        e->value(g, p, ix, start)
+        e->value(g, p, ix, s.stop)
+        e.code->compare(core::Comparison.Le, word)
+        if end != null {
+            e.code->op(I32_AND)
+        }
+    }
+}
+
+// The jump's arguments to the target's parameters: all are read before any is
+// written. One that a loop hands on unchanged stays where it is.
+fn (e: mut Emitter)->arguments(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    block: core::BlockId,
+) {
+    let term: core::Term = term_of(g, block)
+    match term {
+        core::Term.Jump => {
+            let to: core::Basic = g.basic(term.to)
+            e->parameters(g, to)
+            let args: []core::ValueId = p.values(term.args)
+            for i, v in args {
+                let param = core::ValueId{ index: to.params.start + u32(i) }
+                if param != v && e.homes.of(param) == Home.Local {
+                    e->value(g, p, ix, v)
+                }
+            }
+            for k in 0..<args.len() {
+                let i: usize = args.len() - 1 - k
+                let param = core::ValueId{ index: to.params.start + u32(i) }
+                if param != args[i] && e.homes.of(param) == Home.Local {
+                    e.code->set(e.places[usize(param.index)])
+                }
+            }
+        }
+        _ => panic("arguments without a jump")
+    }
+    e->release(g)
+}
+
+fn (e: mut Emitter)->table(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    block: core::BlockId,
+    run: core::Run<u32>,
+) {
+    let term: core::Term = term_of(g, block)
+    match term {
+        core::Term.Switch => {
+            let lane: core::Lane = g.lane(term.value)
+            e->value(g, p, ix, term.value)
+            e.code->switch(lane, p.switch_keys(term.keys), e.structure.depths_of(run))
+        }
+        _ => panic("a table without a switch")
+    }
+    e->release(g)
+}
+
+// Goes to a depth by the number on the stack: `depths[i]` for `keys[i]`, which
+// rise in the lane's order, and the last for any other.
+fn (c: mut Code)->switch(lane: core::Lane, keys: []u64, depths: []u32) {
+    let t: wasm::ValueType = value_type(lane)
+    let other: u32 = depths[keys.len()]
+    let low: u64 = lane.extend(keys[0])
+    let span: u64 = lane.extend(keys[keys.len() - 1]) -% low
+    if span < 4 * u64(keys.len()) + 8 && span < MOST_DEPTHS {
+        if low != 0 {
+            c->constant(lane, low)
+            c->op(subtract(t))
+        }
+        if t == wasm::ValueType.I64 {
+            // A table takes 32 bits, so what is past it goes first.
+            let number: u32 = c->local(t)
+            c->set(number)
+            c->get(number)
+            c->constant(lane, span)
+            c->op(I64_GT_U)
+            c->op(BR_IF)
+            c->number(other)
+            c->get(number)
+            c->op(I32_WRAP_I64)
+            c->give_back(t, number)
+        }
+        c->op(BR_TABLE)
+        c->number(u32(span) + 1)
+        var next: usize = 0
+        for k in 0..<(span + 1) {
+            if lane.extend(keys[next]) -% low == k {
+                c->number(depths[next])
+                next += 1
+            } else {
+                c->number(other)
+            }
+        }
+        c->number(other)
+    } else {
+        let number: u32 = c->local(t)
+        c->set(number)
+        for i, key in keys {
+            c->get(number)
+            c->constant(lane, key)
+            c->compare(core::Comparison.Eq, lane)
+            c->op(BR_IF)
+            c->number(depths[i])
+        }
+        c->op(BR)
+        c->number(other)
+        c->give_back(t, number)
+    }
+}
+
+fn subtract(t: wasm::ValueType) u8 {
+    if t == wasm::ValueType.I64 {
+        return I64_SUB
+    }
+    return I32_SUB
+}
+
+// The end of a block that goes nowhere else in the function.
+fn (e: mut Emitter)->ends(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    out: mut image::Packet<image::Image>,
+    block: core::BlockId,
+    last: bool,
+) {
+    let term: core::Term = term_of(g, block)
+    match term {
+        core::Term.Ret => {
+            let value: ?core::ValueId = term.value
+            if value != null {
+                e->value(g, p, ix, value)
+            }
+        }
+        core::Term.RetLanes => {
+            for v in p.values(term.values) {
+                e->value(g, p, ix, v)
+            }
+        }
+        core::Term.Panic => {
+            e->fails(g, p, ix, mut out, p.panic_payload(term.payload))
+            e->release(g)
+            return
+        }
+        _ => panic("a block that goes on has no end")
+    }
+    e->leave()
+    if !last {
+        e.code->op(RETURN)
+    }
+    e->release(g)
+}

@@ -1,0 +1,1119 @@
+// A module with a function for each operation and lane, and rows of operands for it. `run.mjs`
+// calls the function on each row; what it leaves is compared with what Kova's own operators,
+// compiled natively, give here.
+
+import std
+import std::fs
+import std::hex
+import std::math
+import std::process
+import std::testing
+import kova_compiler::core
+import kova_compiler::link::wasm
+
+const ARITHMETIC: [_]core::Arithmetic = [
+    core::Arithmetic.Add,
+    core::Arithmetic.Sub,
+    core::Arithmetic.Mul,
+    core::Arithmetic.Div,
+    core::Arithmetic.BitAnd,
+    core::Arithmetic.BitOr,
+    core::Arithmetic.BitXor,
+    core::Arithmetic.Rem,
+    core::Arithmetic.Shl,
+    core::Arithmetic.Shr,
+    core::Arithmetic.Rotl,
+    core::Arithmetic.Rotr,
+    core::Arithmetic.MulHigh,
+]
+
+const COMPARISONS: [_]core::Comparison = [
+    core::Comparison.Eq,
+    core::Comparison.Ne,
+    core::Comparison.Lt,
+    core::Comparison.Le,
+    core::Comparison.Gt,
+    core::Comparison.Ge,
+]
+
+const I32_LANE: core::Lane = core::Lane.Int{ bits: 32, signed: false }
+
+// Where a row has its operands and its result.
+const X_AT: u32 = 16
+const Y_AT: u32 = 32
+const RESULT_AT: u32 = 48
+const ROW: usize = 64
+
+// A value as it is held: an `i32` with the bits above a small lane.
+type Held = [16]u8
+
+struct Made {
+    name: String,
+    // Of a result that may be any NaN where a NaN is wanted, the lanes.
+    floats: ?core::Lane,
+}
+
+struct Random {
+    state: u64 = 0x9e37_79b9_7f4a_7c15,
+}
+
+fn (r: mut Random)->next() u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    return r.state *% 0x2545_f491_4f6c_dd1d
+}
+
+// Of any size: as many small numbers as large ones.
+fn (r: mut Random)->sized() u64 {
+    let shift: u64 = r->next() >> 58
+    return r->next() >> shift
+}
+
+struct Probe {
+    code: Code,
+    random: Random = Random{ .. },
+    // Each function's size and bytes.
+    bodies: List<u8> = List<u8>.new(),
+    made: List<Made> = List<Made>.new(),
+    rows: List<u8> = List<u8>.new(),
+    wanted: List<Held> = List<Held>.new(),
+}
+
+fn Probe.new() Probe {
+    return Probe{ code: Code.new(), .. }
+}
+
+// Starts a function, which will store what is left on the stack in its row.
+fn (p: mut Probe)->start(name: own String, floats: ?core::Lane) {
+    p.made->push(Made{ name: own name, floats: floats })
+    p.code->start([wasm::ValueType.I32], [])
+    p.code->get(0)
+}
+
+fn (p: mut Probe)->load(lane: core::Lane, offset: u32) {
+    p.code->get(0)
+    match value_type(lane) {
+        wasm::ValueType.I32 => p.code->memory(0x28, offset)
+        wasm::ValueType.I64 => p.code->memory(0x29, offset)
+        wasm::ValueType.F32 => p.code->memory(0x2a, offset)
+        wasm::ValueType.F64 => p.code->memory(0x2b, offset)
+        wasm::ValueType.V128 => p.code->memory_vector(0, offset)
+    }
+}
+
+fn (p: mut Probe)->operand(lane: core::Lane, offset: u32) Operand {
+    p->load(lane, offset)
+    let local: u32 = p.code->local(value_type(lane))
+    p.code->set(local)
+    return Operand.Local{ index: local }
+}
+
+fn (p: mut Probe)->finish(result: core::Lane) {
+    match value_type(result) {
+        wasm::ValueType.I32 => p.code->memory(0x36, RESULT_AT)
+        wasm::ValueType.I64 => p.code->memory(0x37, RESULT_AT)
+        wasm::ValueType.F32 => p.code->memory(0x38, RESULT_AT)
+        wasm::ValueType.F64 => p.code->memory(0x39, RESULT_AT)
+        wasm::ValueType.V128 => p.code->memory_vector(11, RESULT_AT)
+    }
+    p.code->op(END)
+    var body = List<u8>.new()
+    wasm::put_locals(mut body, p.code.locals)
+    body->append(p.code.bytes[0..])
+    wasm::put_unsigned(mut p.bodies, u64(body.len()))
+    p.bodies->append(own body)
+}
+
+// A row for the function made last.
+fn (p: mut Probe)->row(x: Held, y: Held, want: Held) {
+    p.rows->append(u32.to_little_endian(u32(p.made.len()) - 1))
+    p.rows->append([12]u8.filled(0))
+    p.rows->append(x)
+    p.rows->append(y)
+    p.rows->append([16]u8.filled(0))
+    p.wanted->push(want)
+}
+
+fn section(out: mut List<u8>, id: u8, items: usize, bytes: []u8) {
+    var count = List<u8>.new()
+    wasm::put_unsigned(mut count, u64(items))
+    out->push(id)
+    wasm::put_unsigned(mut out, u64(count.len() + bytes.len()))
+    out->append(own count)
+    out->append(bytes)
+}
+
+fn (p: Probe).module() List<u8> {
+    let count: usize = p.made.len()
+    var out = List<u8>.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
+    section(mut out, 1, 1, [0x60, 1, 0x7f, 0])
+    section(mut out, 3, count, List<u8>.filled(count, 0))
+    section(mut out, 5, 1, [0, 0])
+    var exports = List<u8>.from([6])
+    exports->append("memory".bytes())
+    exports->append([2, 0])
+    for i in 0..<count {
+        let name = "f${i}"
+        exports->push(u8(name.len()))
+        exports->append(name.bytes())
+        exports->push(0)
+        wasm::put_unsigned(mut exports, u64(i))
+    }
+    section(mut out, 7, count + 1, exports)
+    section(mut out, 10, count, p.bodies)
+    return out
+}
+
+fn write_bytes(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try file->write(bytes, io)
+}
+
+fn is_nan(lane: core::Lane, bytes: []u8) bool {
+    if lane == core::Lane.F32 {
+        return math::is_nan(f32.from_little_endian(bytes))
+    }
+    return math::is_nan(f64.from_little_endian(bytes))
+}
+
+// Whether each float is the one wanted, or both are a NaN.
+fn same_floats(lane: core::Lane, got: []u8, want: []u8) bool {
+    let size = usize(lane.fixed_bytes())
+    for i in 0..<(16 / size) {
+        let run: []u8 = got[(i * size)..<((i + 1) * size)]
+        let right: []u8 = want[(i * size)..<((i + 1) * size)]
+        if run != right && !(is_nan(lane, run) && is_nan(lane, right)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: Probe).check(io: std::Io) !std::IoError {
+    try p.compare(p.module(), io)
+}
+
+// Runs `module`, whose functions are those of `p.made`, on the rows.
+fn (p: Probe).compare(module_bytes: []u8, io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    let module = "${dir}/module.wasm"
+    let rows = "${dir}/rows"
+    try write_bytes(module, module_bytes, io)
+    try write_bytes(rows, p.rows, io)
+    let node = process::Command.new("node", ["testdata/run.mjs", module, rows])
+    let run: process::Output = try node.run(process::Stdin.Empty, io)
+    if run.exit != process::Exit.Exited{ code: 0 } {
+        panic("node: ${run.stderr}")
+    }
+    var file = try fs::FileReader.open(rows, io)
+    let left: String = try file->read_all(1 << 30, io)
+    try fs::remove_tree(dir, io)
+    let got: []u8 = left.bytes()
+    testing::expect(got.len() == p.rows.len())
+    var wrong: usize = 0
+    for i, want in p.wanted {
+        let row: []u8 = got[(i * ROW)..<((i + 1) * ROW)]
+        let result: []u8 = row[usize(RESULT_AT)..]
+        let made: Made = p.made[usize(u32.from_little_endian(row[..<4]))]
+        let floats: ?core::Lane = made.floats
+        if result == want || (floats != null && same_floats(floats, result, want)) {
+            continue
+        }
+        wrong += 1
+        if wrong <= 20 {
+            debug_print("${made.name}: ${hex::encode(row[16..<32])}, ${hex::encode(row[32..<48])}")
+            debug_print("    gives ${hex::encode(result)}, not ${hex::encode(want)}")
+        }
+    }
+    debug_print("${p.made.len()} functions, ${p.wanted.len()} rows, ${wrong} wrong")
+    testing::expect(wrong == 0)
+}
+
+fn bits_of<T: std::Integer>() usize {
+    return math::leading_zeros(T(0))
+}
+
+fn lane_of<T: std::Integer>() core::Lane {
+    return core::Lane.Int{ bits: u8(bits_of<T>()), signed: T.MIN != 0 }
+}
+
+fn held<T: std::Integer>(x: T) Held {
+    var out = [16]u8.filled(0)
+    if bits_of<T>() == 64 {
+        out[..<8] = u64.to_little_endian(u64.wrap(x))
+    } else {
+        out[..<4] = u32.to_little_endian(u32.wrap(x))
+    }
+    return out
+}
+
+fn held_bool(x: bool) Held {
+    return held(u32(x))
+}
+
+fn held_f32(x: f32) Held {
+    return held(f32.to_bits(x))
+}
+
+fn held_f64(x: f64) Held {
+    return held(f64.to_bits(x))
+}
+
+struct Pairs<T> {
+    x: List<T>,
+    y: List<T>,
+}
+
+fn (p: mut Pairs<T>)->add(x: own T, y: own T) {
+    p.x->push(own x)
+    p.y->push(own y)
+}
+
+fn integers<T: std::Integer>() List<T> {
+    let half: T = T(1) << T.wrap(bits_of<T>() / 2)
+    let minus: T = T(0) -% T(1)
+    return List<T>.from([
+        T(0),
+        T(1),
+        T(2),
+        T(3),
+        half -% T(1),
+        half,
+        T.MAX / T(2) + T(1),
+        T.MAX -% T(1),
+        T.MAX,
+        T.MIN,
+        T.MIN +% T(1),
+        minus,
+        minus -% T(1),
+        T(0) -% half,
+    ])
+}
+
+fn integer_pairs<T: std::Integer>(r: mut Random) Pairs<T> {
+    var out = Pairs<T>{ x: List<T>.new(), y: List<T>.new() }
+    let edges: List<T> = integers<T>()
+    for x in edges {
+        for y in edges {
+            out->add(x, y)
+        }
+    }
+    // Every count of a shift or a rotation, and past the width.
+    for n in 0..<(bits_of<T>() + 3) {
+        out->add(T.wrap(r->next()), T.wrap(n))
+    }
+    for _ in 0..<40 {
+        let x: T = T.wrap(r->sized())
+        out->add(x, T.wrap(r->sized()))
+        out->add(x, T.wrap(r->next()))
+        if x == T(0) || x == T(0) -% T(1) {
+            continue
+        }
+        // Products on both sides of the bounds.
+        for bound in [T.MAX, T.MIN] {
+            let y: T = bound / x
+            out->add(x, y -% T(1))
+            out->add(x, y)
+            out->add(x, y +% T(1))
+        }
+    }
+    return out
+}
+
+// What the operation gives, or null where a check fails before it.
+fn native<T: std::Integer>(kind: core::Arithmetic, x: T, y: T) ?T {
+    let is_count: bool = y >= T(0) && u64.wrap(y) < u64(bits_of<T>())
+    match kind {
+        core::Arithmetic.Add => return x +% y
+        core::Arithmetic.Sub => return x -% y
+        core::Arithmetic.Mul => return x *% y
+        core::Arithmetic.BitAnd => return x & y
+        core::Arithmetic.BitOr => return x | y
+        core::Arithmetic.BitXor => return x ^ y
+        core::Arithmetic.Div => {
+            if y == T(0) {
+                return null
+            }
+            // The least number by -1 is itself where nothing checks it.
+            return math::checked_div(x, y) ?? x
+        }
+        core::Arithmetic.Rem => {
+            if y == T(0) {
+                return null
+            }
+            return x % y
+        }
+        core::Arithmetic.Shl => {
+            if !is_count {
+                return null
+            }
+            return x << y
+        }
+        core::Arithmetic.Shr => {
+            if !is_count {
+                return null
+            }
+            return x >> y
+        }
+        core::Arithmetic.Rotl => return math::rotate_left(x, y)
+        core::Arithmetic.Rotr => return math::rotate_right(x, y)
+        core::Arithmetic.MulHigh => return T.wrap(math::widening_mul(u64.wrap(x), u64.wrap(y)).high)
+    }
+}
+
+fn native_fits<T: std::Integer>(kind: core::Arithmetic, x: T, y: T) ?bool {
+    match kind {
+        core::Arithmetic.Add => return math::checked_add(x, y) != null
+        core::Arithmetic.Sub => return math::checked_sub(x, y) != null
+        core::Arithmetic.Mul => return math::checked_mul(x, y) != null
+        _ => {
+            if y == T(0) {
+                return null
+            }
+            return math::checked_div(x, y) != null
+        }
+    }
+}
+
+fn holds<T: std::Number>(kind: core::Comparison, x: T, y: T) bool {
+    match kind {
+        core::Comparison.Eq => return x == y
+        core::Comparison.Ne => return x != y
+        core::Comparison.Lt => return x < y
+        core::Comparison.Le => return x <= y
+        core::Comparison.Gt => return x > y
+        core::Comparison.Ge => return x >= y
+    }
+}
+
+fn (p: mut Probe)->integer_operations<T: std::Integer>(_: T) {
+    let lane: core::Lane = lane_of<T>()
+    let pairs: Pairs<T> = integer_pairs<T>(mut p.random)
+    for kind in ARITHMETIC {
+        if kind == core::Arithmetic.MulHigh && lane != core::WIDE {
+            continue
+        }
+        for checked in [false, true] {
+            if checked && (kind != core::Arithmetic.Div || !lane.is_signed_int()) {
+                continue
+            }
+            p->start("${kind} of ${lane}, overflow checked ${checked}", null)
+            p->load(lane, X_AT)
+            p->load(lane, Y_AT)
+            p.code->arithmetic(kind, lane, checked)
+            p->finish(lane)
+            for i, x in pairs.x {
+                let y: T = pairs.y[i]
+                let want: ?T = native(kind, x, y)
+                if want != null && !(checked && math::checked_div(x, y) == null) {
+                    p->row(held(x), held(y), held(want))
+                }
+            }
+        }
+    }
+    let checked: [_]core::Arithmetic = [
+        core::Arithmetic.Add,
+        core::Arithmetic.Sub,
+        core::Arithmetic.Mul,
+        core::Arithmetic.Div,
+    ]
+    for kind in checked {
+        if kind == core::Arithmetic.Div && !lane.is_signed_int() {
+            continue
+        }
+        p->start("whether ${kind} of ${lane} fits", null)
+        let a: Operand = p->operand(lane, X_AT)
+        let b: Operand = p->operand(lane, Y_AT)
+        p.code->fits(kind, lane, a, b)
+        p->finish(core::Lane.Bool)
+        for i, x in pairs.x {
+            let y: T = pairs.y[i]
+            let want: ?bool = native_fits(kind, x, y)
+            if want != null {
+                p->row(held(x), held(y), held_bool(want))
+            }
+        }
+    }
+    for kind in COMPARISONS {
+        p->start("${kind} of ${lane}", null)
+        p->load(lane, X_AT)
+        p->load(lane, Y_AT)
+        p.code->compare(kind, lane)
+        p->finish(core::Lane.Bool)
+        for i, x in pairs.x {
+            let y: T = pairs.y[i]
+            p->row(held(x), held(y), held_bool(holds(kind, x, y)))
+        }
+    }
+    for kind in core::BIT_COUNTS {
+        p->start("${kind} of ${lane}", null)
+        p->load(lane, X_AT)
+        p.code->bit_count(kind, lane)
+        p->finish(I32_LANE)
+        for x in pairs.x {
+            let want: usize
+            match kind {
+                core::BitCount.Trailing => want = math::trailing_zeros(x)
+                core::BitCount.Leading => want = math::leading_zeros(x)
+                core::BitCount.Ones => want = math::count_ones(x)
+            }
+            p->row(held(x), held(x), held(u32(want)))
+        }
+    }
+    let bits = u64(bits_of<T>())
+    if !lane.is_signed_int() && bits > 8 {
+        p->start("byte swap of ${lane}", null)
+        p->load(lane, X_AT)
+        p.code->byte_swap(lane)
+        p->finish(lane)
+        for x in pairs.x {
+            let swapped: u64 = u64.from_big_endian(u64.to_little_endian(u64.wrap(x)))
+            p->row(held(x), held(x), held(T.wrap(swapped >> (64 - bits))))
+        }
+    }
+    p->conversion(pairs.x, u8(0))
+    p->conversion(pairs.x, i8(0))
+    p->conversion(pairs.x, u16(0))
+    p->conversion(pairs.x, i16(0))
+    p->conversion(pairs.x, u32(0))
+    p->conversion(pairs.x, i32(0))
+    p->conversion(pairs.x, u64(0))
+    p->conversion(pairs.x, i64(0))
+    p->start("${lane} to f32", null)
+    p->load(lane, X_AT)
+    p.code->convert(lane, core::Lane.F32)
+    p->finish(core::Lane.F32)
+    for x in pairs.x {
+        p->row(held(x), held(x), held_f32(f32(x)))
+    }
+    p->start("${lane} to f64", null)
+    p->load(lane, X_AT)
+    p.code->convert(lane, core::Lane.F64)
+    p->finish(core::Lane.F64)
+    for x in pairs.x {
+        p->row(held(x), held(x), held_f64(f64(x)))
+    }
+}
+
+fn (p: mut Probe)->conversion<T: std::Integer, U: std::Integer>(from: []T, _: U) {
+    let lane: core::Lane = lane_of<T>()
+    let to: core::Lane = lane_of<U>()
+    p->start("${lane} to ${to}", null)
+    p->load(lane, X_AT)
+    p.code->convert(lane, to)
+    p->finish(to)
+    for x in from {
+        p->row(held(x), held(x), held(U.wrap(x)))
+    }
+    if !to.needs_conversion_check(lane) {
+        return
+    }
+    p->start("whether ${lane} fits ${to}", null)
+    let x: Operand = p->operand(lane, X_AT)
+    p.code->conversion_fits(lane, to, x)
+    p->finish(core::Lane.Bool)
+    for n in from {
+        p->row(held(n), held(n), held_bool(U.checked(n) != null))
+    }
+}
+
+fn next_double(x: f64, by: u64) f64 {
+    return f64.from_bits(f64.to_bits(x) +% by)
+}
+
+// The bounds of the integers and of `f32`, with their neighbours, and special
+// ones: zeros, infinities, NaNs with a sign and a payload, quiet and signalling.
+fn (r: mut Random)->doubles() List<f64> {
+    var out = List<f64>.new()
+    let exponents: [_]u64 = [0, 7, 8, 15, 16, 31, 32, 63, 64]
+    var magnitudes = List<f64>.new()
+    for e in exponents {
+        magnitudes->push(f64.from_bits((1023 + e) << 52))
+    }
+    magnitudes->push(f64.from_bits(0x47ef_ffff_f000_0000))
+    for m in magnitudes {
+        for x in [
+            m - 1.0,
+            m - 0.5,
+            next_double(m, u64.MAX),
+            m,
+            next_double(m, 1),
+            m + 0.5,
+            m + 1.0,
+        ] {
+            out->push(x)
+            out->push(-x)
+        }
+    }
+    let special: [_]u64 = [
+        0,
+        1,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0x7ff8_0000_0000_0000,
+        0x7ff8_0000_1234_5678,
+        0x7ff0_0000_0000_0001,
+        0x36a0_0000_0000_0000,
+        0x3690_0000_0000_0000,
+    ]
+    for bits in special {
+        out->push(f64.from_bits(bits))
+        out->push(f64.from_bits(bits | (1 << 63)))
+    }
+    for _ in 0..<60 {
+        out->push(f64.from_bits(r->next()))
+        out->push(f64(r->sized()) / 8.0)
+    }
+    return out
+}
+
+fn (r: mut Random)->singles() List<f32> {
+    var out = List<f32>.new()
+    for x in r->doubles() {
+        let near: ?f32 = f32.checked(x)
+        if near != null {
+            out->push(near)
+        }
+    }
+    for bits in [_]u32([1, 0x8000_0001, 0x7f7f_ffff, 0x7fc1_2345, 0xffc1_2345, 0x7f80_0001]) {
+        out->push(f32.from_bits(bits))
+    }
+    for _ in 0..<60 {
+        out->push(f32.from_bits(u32.wrap(r->next())))
+    }
+    return out
+}
+
+fn native_float<T: std::Float>(kind: core::Arithmetic, x: T, y: T) T {
+    match kind {
+        core::Arithmetic.Add => return x + y
+        core::Arithmetic.Sub => return x - y
+        core::Arithmetic.Mul => return x * y
+        _ => return x / y
+    }
+}
+
+fn (p: mut Probe)->float_operations<T: std::Float>(lane: core::Lane, xs: []T, bits: fn(T) Held) {
+    for kind in [
+        core::Arithmetic.Add,
+        core::Arithmetic.Sub,
+        core::Arithmetic.Mul,
+        core::Arithmetic.Div,
+    ] {
+        p->start("${kind} of ${lane}", lane)
+        p->load(lane, X_AT)
+        p->load(lane, Y_AT)
+        p.code->arithmetic(kind, lane, false)
+        p->finish(lane)
+        for i, x in xs {
+            for j in 0..<8 {
+                let y: T = xs[(i * 5 + j * 31) % xs.len()]
+                p->row(bits(x), bits(y), bits(native_float(kind, x, y)))
+            }
+        }
+    }
+    for kind in COMPARISONS {
+        p->start("${kind} of ${lane}", null)
+        p->load(lane, X_AT)
+        p->load(lane, Y_AT)
+        p.code->compare(kind, lane)
+        p->finish(core::Lane.Bool)
+        for i, x in xs {
+            p->row(bits(x), bits(x), held_bool(holds(kind, x, x)))
+            for j in 0..<8 {
+                let y: T = xs[(i * 5 + j * 31) % xs.len()]
+                p->row(bits(x), bits(y), held_bool(holds(kind, x, y)))
+            }
+        }
+    }
+    p->start("square root of ${lane}", lane)
+    p->load(lane, X_AT)
+    p.code->float_sqrt(lane)
+    p->finish(lane)
+    for x in xs {
+        p->row(bits(x), bits(x), bits(math::sqrt(x)))
+    }
+    p->truncation(lane, xs, bits, u8(0))
+    p->truncation(lane, xs, bits, i8(0))
+    p->truncation(lane, xs, bits, u16(0))
+    p->truncation(lane, xs, bits, i16(0))
+    p->truncation(lane, xs, bits, u32(0))
+    p->truncation(lane, xs, bits, i32(0))
+    p->truncation(lane, xs, bits, u64(0))
+    p->truncation(lane, xs, bits, i64(0))
+}
+
+fn (p: mut Probe)->truncation<T: std::Float, U: std::Integer>(
+    lane: core::Lane,
+    xs: []T,
+    bits: fn(T) Held,
+    _: U,
+) {
+    let to: core::Lane = lane_of<U>()
+    p->start("${lane} to ${to}", null)
+    p->load(lane, X_AT)
+    p.code->convert(lane, to)
+    p->finish(to)
+    for x in xs {
+        let want: ?U = U.checked(x)
+        if want != null {
+            p->row(bits(x), bits(x), held(want))
+        }
+    }
+    p->start("whether ${lane} fits ${to}", null)
+    let a: Operand = p->operand(lane, X_AT)
+    p.code->conversion_fits(lane, to, a)
+    p->finish(core::Lane.Bool)
+    for x in xs {
+        p->row(bits(x), bits(x), held_bool(U.checked(x) != null))
+    }
+}
+
+fn (p: mut Probe)->cast(from: core::Lane, to: core::Lane, values: []Held) {
+    p->start("bits of ${from} as ${to}", null)
+    p->load(from, X_AT)
+    p.code->bitcast(from, to)
+    p->finish(to)
+    for x in values {
+        p->row(x, x, x)
+    }
+}
+
+test "integers" (io: std::Io) {
+    var p = Probe.new()
+    p->integer_operations(u8(0))
+    p->integer_operations(i8(0))
+    p->integer_operations(u16(0))
+    p->integer_operations(i16(0))
+    p->integer_operations(u32(0))
+    p->integer_operations(i32(0))
+    p->integer_operations(u64(0))
+    p->integer_operations(i64(0))
+    try p.check(io)
+}
+
+test "floats" (io: std::Io) {
+    var p = Probe.new()
+    let wide: List<f64> = p.random->doubles()
+    let narrow: List<f32> = p.random->singles()
+    p->float_operations(core::Lane.F64, wide, held_f64)
+    p->float_operations(core::Lane.F32, narrow, held_f32)
+    let single: core::Lane = core::Lane.F32
+    let double: core::Lane = core::Lane.F64
+    p->start("f32 to f64", double)
+    p->load(single, X_AT)
+    p.code->convert(single, double)
+    p->finish(double)
+    for x in narrow {
+        p->row(held_f32(x), held_f32(x), held_f64(f64(x)))
+    }
+    p->start("f64 to f32", single)
+    p->load(double, X_AT)
+    p.code->convert(double, single)
+    p->finish(single)
+    for x in wide {
+        let want: ?f32 = f32.checked(x)
+        if want != null {
+            p->row(held_f64(x), held_f64(x), held_f32(want))
+        }
+    }
+    p->start("whether f64 fits f32", null)
+    let x: Operand = p->operand(double, X_AT)
+    p.code->conversion_fits(double, single, x)
+    p->finish(core::Lane.Bool)
+    for n in wide {
+        p->row(held_f64(n), held_f64(n), held_bool(f32.checked(n) != null))
+    }
+    try p.check(io)
+}
+
+test "bits, bools and addresses" (io: std::Io) {
+    var p = Probe.new()
+    var narrow = List<Held>.new()
+    for x in p.random->singles() {
+        narrow->push(held_f32(x))
+    }
+    var wide = List<Held>.new()
+    for x in p.random->doubles() {
+        wide->push(held_f64(x))
+    }
+    p->cast(core::Lane.F32, I32_LANE, narrow)
+    p->cast(I32_LANE, core::Lane.F32, narrow)
+    p->cast(core::Lane.Ptr, I32_LANE, narrow)
+    p->cast(I32_LANE, core::Lane.Ptr, narrow)
+    p->cast(core::Lane.F64, core::WIDE, wide)
+    p->cast(core::WIDE, core::Lane.F64, wide)
+    let addresses: Pairs<u32> = integer_pairs<u32>(mut p.random)
+    for kind in COMPARISONS {
+        p->start("${kind} of addresses", null)
+        p->load(core::Lane.Ptr, X_AT)
+        p->load(core::Lane.Ptr, Y_AT)
+        p.code->compare(kind, core::Lane.Ptr)
+        p->finish(core::Lane.Bool)
+        for i, x in addresses.x {
+            let y: u32 = addresses.y[i]
+            p->row(held(x), held(y), held_bool(holds(kind, x, y)))
+        }
+        p->start("${kind} of bools", null)
+        p->load(core::Lane.Bool, X_AT)
+        p->load(core::Lane.Bool, Y_AT)
+        p.code->compare(kind, core::Lane.Bool)
+        p->finish(core::Lane.Bool)
+        for n in [_]u32([0, 1, 2, 3]) {
+            p->row(held(n & 1), held(n >> 1), held_bool(holds(kind, n & 1, n >> 1)))
+        }
+    }
+    for to in [core::STATUS, SIGNED_32, core::WIDE] {
+        p->start("bool to ${to}", null)
+        p->load(core::Lane.Bool, X_AT)
+        p.code->convert(core::Lane.Bool, to)
+        p->finish(to)
+        p->row(held_bool(false), held_bool(false), held_bool(false))
+        p->row(held_bool(true), held_bool(true), held_bool(true))
+    }
+    try p.check(io)
+}
+
+// Vectors of lanes of type T: the numbers `xs`, in order.
+fn vectors<T: std::Integer>(xs: []T) List<Held> {
+    var out = List<Held>.new()
+    let size: usize = bits_of<T>() / 8
+    var filled = [16]u8.filled(0)
+    for i, x in xs {
+        let at: usize = i * size % 16
+        filled[at..<(at + size)] = u64.to_little_endian(u64.wrap(x))[..<size]
+        if at + size == 16 {
+            out->push(filled)
+        }
+    }
+    return out
+}
+
+fn lane_at<T: std::Integer>(v: Held, i: usize) T {
+    let size: usize = bits_of<T>() / 8
+    var bytes = [8]u8.filled(0)
+    bytes[..<size] = v[(i * size)..<((i + 1) * size)]
+    return T.wrap(u64.from_little_endian(bytes))
+}
+
+// All bits of a lane, or none.
+fn mask_of<T: std::Integer>(on: bool) T {
+    if on {
+        return T(0) -% T(1)
+    }
+    return T(0)
+}
+
+// A sum or difference out of range is the bound on its side.
+fn saturated<T: std::Integer>(exact: ?T, low: bool) T {
+    if exact != null {
+        return exact
+    }
+    if low {
+        return T.MIN
+    }
+    return T.MAX
+}
+
+fn native_lane<T: std::Integer>(kind: core::VectorKind, x: T, y: T) ?T {
+    match kind {
+        core::VectorKind.BitAnd => return x & y
+        core::VectorKind.BitOr => return x | y
+        core::VectorKind.BitXor => return x ^ y
+        core::VectorKind.Not => return ~x
+        core::VectorKind.Except => return x & ~y
+        core::VectorKind.Eq => return mask_of<T>(x == y)
+        core::VectorKind.Lt => return mask_of<T>(x < y)
+        core::VectorKind.Le => return mask_of<T>(x <= y)
+        core::VectorKind.Add => return x +% y
+        core::VectorKind.Sub => return x -% y
+        core::VectorKind.Mul => return x *% y
+        core::VectorKind.AddSaturating => return saturated(math::checked_add(x, y), y < T(0))
+        core::VectorKind.SubSaturating => return saturated(math::checked_sub(x, y), y > T(0))
+        core::VectorKind.Min => return math::min(x, y)
+        core::VectorKind.Max => return math::max(x, y)
+        core::VectorKind.Shl, core::VectorKind.ShlAll => return native(core::Arithmetic.Shl, x, y)
+        core::VectorKind.Shr, core::VectorKind.ShrAll => return native(core::Arithmetic.Shr, x, y)
+        _ => return null
+    }
+}
+
+fn (p: mut Probe)->start_vector(kind: core::VectorKind, lane: core::Lane, floats: ?core::Lane) {
+    p->start("vector ${kind} of ${lane}", floats)
+    let inputs: [2]core::Lane = kind.inputs(lane, I32_LANE)
+    p->load(inputs[0], X_AT)
+    if !kind.unary() {
+        p->load(inputs[1], Y_AT)
+    }
+    p.code->vector(kind, lane)
+    p->finish(kind.result(lane, I32_LANE))
+}
+
+fn (p: mut Probe)->vector_operations<T: std::Integer>(_: T) {
+    let lane: core::Lane = lane_of<T>()
+    let size: usize = bits_of<T>() / 8
+    let pairs: Pairs<T> = integer_pairs<T>(mut p.random)
+    let xs: List<Held> = vectors(pairs.x)
+    let ys: List<Held> = vectors(pairs.y)
+    // Counts below the width, another in each lane.
+    var counts = List<Held>.new()
+    for v in ys {
+        var limited: Held = v
+        for i in 0..<16 {
+            if i % size == 0 {
+                limited[i] &= u8(size * 8 - 1)
+            } else {
+                limited[i] = 0
+            }
+        }
+        counts->push(limited)
+    }
+    for kind in core::VECTOR_KINDS {
+        if !kind.supports(lane) {
+            continue
+        }
+        p->start_vector(kind, lane, null)
+        let is_shift: bool = kind == core::VectorKind.Shl || kind == core::VectorKind.Shr
+        let by_one: bool = kind == core::VectorKind.ShlAll || kind == core::VectorKind.ShrAll
+        for i, x in xs {
+            var y: Held = ys[i]
+            if is_shift || by_one {
+                y = counts[i]
+            }
+            let first: T = lane_at<T>(x, 0)
+            let count: T = lane_at<T>(y, 0)
+            var lanes = List<T>.new()
+            var union_bits: T = T(0)
+            var signs: u32 = 0
+            for j in 0..<(16 / size) {
+                let a: T = lane_at<T>(x, j)
+                var b: T = lane_at<T>(y, j)
+                if by_one {
+                    b = count
+                }
+                lanes->push(native_lane(kind, a, b) ?? first)
+                union_bits = union_bits | a
+                signs |= u32((a >> T.wrap(size * 8 - 1)) != T(0)) << u32(j)
+            }
+            var bytes: u32 = 0
+            for j, byte in x {
+                bytes |= u32(byte >> 7) << u32(j)
+            }
+            match kind {
+                core::VectorKind.Splat => p->row(held(first), y, vectors(lanes)[0])
+                core::VectorKind.ShlAll, core::VectorKind.ShrAll => {
+                    p->row(x, held(count), vectors(lanes)[0])
+                }
+                core::VectorKind.Union => p->row(x, y, held(union_bits))
+                core::VectorKind.Bits => p->row(x, y, held(signs))
+                core::VectorKind.Some => p->row(x, y, held(bytes))
+                core::VectorKind.Count => p->row(x, y, held(u32(math::count_ones(bytes))))
+                core::VectorKind.First => {
+                    if bytes != 0 {
+                        p->row(held(bytes), y, held(u32(math::trailing_zeros(bytes))))
+                    }
+                }
+                _ => p->row(x, y, vectors(lanes)[0])
+            }
+        }
+    }
+}
+
+// The vector whose lanes are the values held.
+fn vector_of(lanes: []Held) Held {
+    var out = [16]u8.filled(0)
+    let size: usize = 16 / lanes.len()
+    for i, x in lanes {
+        out[(i * size)..<((i + 1) * size)] = x[..<size]
+    }
+    return out
+}
+
+fn (p: mut Probe)->float_vectors<T: std::Float>(lane: core::Lane, xs: []T, bits: fn(T) Held) {
+    let count = usize(16 / lane.fixed_bytes())
+    let ones: Held = [16]u8.filled(0xff)
+    for kind in core::VECTOR_KINDS {
+        let floats: ?core::Lane
+        match kind {
+            core::VectorKind.Splat,
+            core::VectorKind.Eq,
+            core::VectorKind.Lt,
+            core::VectorKind.Le,
+            core::VectorKind.Bits => floats = null
+            core::VectorKind.Add,
+            core::VectorKind.Sub,
+            core::VectorKind.Mul,
+            core::VectorKind.Div,
+            core::VectorKind.Sqrt => floats = lane
+            // The same whatever the lanes are.
+            _ => continue
+        }
+        p->start_vector(kind, lane, floats)
+        for i in 0..<(4 * xs.len()) {
+            var left = List<Held>.new()
+            var right = List<Held>.new()
+            var lanes = List<Held>.new()
+            var signs: u32 = 0
+            for j in 0..<count {
+                let x: T = xs[(i + j * 7) % xs.len()]
+                let y: T = xs[(i * 5 + j * 6 + 1) % xs.len()]
+                left->push(bits(x))
+                right->push(bits(y))
+                var on = false
+                match kind {
+                    core::VectorKind.Splat => lanes->push(left[0])
+                    core::VectorKind.Add => lanes->push(bits(x + y))
+                    core::VectorKind.Sub => lanes->push(bits(x - y))
+                    core::VectorKind.Mul => lanes->push(bits(x * y))
+                    core::VectorKind.Div => lanes->push(bits(x / y))
+                    core::VectorKind.Sqrt => lanes->push(bits(math::sqrt(x)))
+                    core::VectorKind.Eq => on = x == y
+                    core::VectorKind.Lt => on = x < y
+                    _ => on = x <= y
+                }
+                if lanes.len() == j {
+                    if on {
+                        lanes->push(ones)
+                    } else {
+                        lanes->push([16]u8.filled(0))
+                    }
+                }
+                signs |= u32(left[j][16 / count - 1] >> 7) << u32(j)
+            }
+            match kind {
+                core::VectorKind.Splat => p->row(left[0], left[0], vector_of(lanes))
+                core::VectorKind.Bits => p->row(vector_of(left), vector_of(left), held(signs))
+                _ => p->row(vector_of(left), vector_of(right), vector_of(lanes))
+            }
+        }
+    }
+}
+
+test "vectors of floats" (io: std::Io) {
+    var p = Probe.new()
+    p->float_vectors(core::Lane.F32, p.random->singles(), held_f32)
+    p->float_vectors(core::Lane.F64, p.random->doubles(), held_f64)
+    try p.check(io)
+}
+
+test "vectors of integers" (io: std::Io) {
+    var p = Probe.new()
+    p->vector_operations(u8(0))
+    p->vector_operations(i8(0))
+    p->vector_operations(u16(0))
+    p->vector_operations(i16(0))
+    p->vector_operations(u32(0))
+    p->vector_operations(i32(0))
+    p->vector_operations(u64(0))
+    p->vector_operations(i64(0))
+    try p.check(io)
+}
+
+fn constant<T: std::Integer>(x: T) Operand {
+    let lane: core::Lane = lane_of<T>()
+    return Operand.Constant{ lane: lane, bits: u64.wrap(x) & lane.mask() }
+}
+
+// Checks of which an operand or both are constants: a function for each row.
+fn (p: mut Probe)->constant_checks<T: std::Integer>(_: T) {
+    let lane: core::Lane = lane_of<T>()
+    let pairs: Pairs<T> = integer_pairs<T>(mut p.random)
+    for kind in [
+        core::Arithmetic.Add,
+        core::Arithmetic.Sub,
+        core::Arithmetic.Mul,
+        core::Arithmetic.Div,
+    ] {
+        if kind == core::Arithmetic.Div && !lane.is_signed_int() {
+            continue
+        }
+        for i, x in pairs.x {
+            let y: T = pairs.y[i]
+            let want: ?bool = native_fits(kind, x, y)
+            if want == null {
+                continue
+            }
+            p->start("whether ${kind} of ${lane} fits, constants ${i % 3}", null)
+            var a: Operand = constant(x)
+            var b: Operand = constant(y)
+            if i % 3 == 1 {
+                a = p->operand(lane, X_AT)
+            } else if i % 3 == 2 {
+                b = p->operand(lane, Y_AT)
+            }
+            p.code->fits(kind, lane, a, b)
+            p->finish(core::Lane.Bool)
+            p->row(held(x), held(y), held_bool(want))
+        }
+    }
+    let edges: List<T> = integers<T>()
+    p->constant_conversions(edges, u8(0))
+    p->constant_conversions(edges, i8(0))
+    p->constant_conversions(edges, u16(0))
+    p->constant_conversions(edges, i16(0))
+    p->constant_conversions(edges, u32(0))
+    p->constant_conversions(edges, i32(0))
+    p->constant_conversions(edges, u64(0))
+    p->constant_conversions(edges, i64(0))
+}
+
+fn (p: mut Probe)->constant_conversions<T: std::Integer, U: std::Integer>(from: []T, _: U) {
+    let lane: core::Lane = lane_of<T>()
+    let to: core::Lane = lane_of<U>()
+    if !to.needs_conversion_check(lane) {
+        return
+    }
+    for x in from {
+        p->start("whether a constant ${lane} fits ${to}", null)
+        p.code->conversion_fits(lane, to, constant(x))
+        p->finish(core::Lane.Bool)
+        p->row(held(x), held(x), held_bool(U.checked(x) != null))
+    }
+}
+
+fn (p: mut Probe)->constant_truncations<T: std::Integer>(_: T) {
+    let to: core::Lane = lane_of<T>()
+    for x in p.random->doubles() {
+        p->start("whether a constant f64 fits ${to}", null)
+        let wide = Operand.Constant{ lane: core::Lane.F64, bits: f64.to_bits(x) }
+        p.code->conversion_fits(core::Lane.F64, to, wide)
+        p->finish(core::Lane.Bool)
+        p->row(held_f64(x), held_f64(x), held_bool(T.checked(x) != null))
+    }
+    for x in p.random->singles() {
+        p->start("whether a constant f32 fits ${to}", null)
+        let narrow = Operand.Constant{ lane: core::Lane.F32, bits: u64(f32.to_bits(x)) }
+        p.code->conversion_fits(core::Lane.F32, to, narrow)
+        p->finish(core::Lane.Bool)
+        p->row(held_f32(x), held_f32(x), held_bool(T.checked(x) != null))
+    }
+}
+
+test "checks of constants" (io: std::Io) {
+    var p = Probe.new()
+    p->constant_checks(u8(0))
+    p->constant_checks(i8(0))
+    p->constant_checks(u16(0))
+    p->constant_checks(i16(0))
+    p->constant_checks(u32(0))
+    p->constant_checks(i32(0))
+    p->constant_checks(u64(0))
+    p->constant_checks(i64(0))
+    p->constant_truncations(u8(0))
+    p->constant_truncations(i8(0))
+    p->constant_truncations(u16(0))
+    p->constant_truncations(i16(0))
+    p->constant_truncations(u32(0))
+    p->constant_truncations(i32(0))
+    p->constant_truncations(u64(0))
+    p->constant_truncations(i64(0))
+    for x in p.random->doubles() {
+        p->start("whether a constant f64 fits f32", null)
+        let wide = Operand.Constant{ lane: core::Lane.F64, bits: f64.to_bits(x) }
+        p.code->conversion_fits(core::Lane.F64, core::Lane.F32, wide)
+        p->finish(core::Lane.Bool)
+        p->row(held_f64(x), held_f64(x), held_bool(f32.checked(x) != null))
+    }
+    try p.check(io)
+}

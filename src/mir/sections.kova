@@ -10,7 +10,7 @@ import kova_compiler::image
 
 const IMPORT_SLOTS: usize = 256
 
-struct Sections {
+pub struct Sections {
     data: List<u8>,
     data_alignment: u32,
     symbols: List<image::Symbol>,
@@ -27,7 +27,7 @@ struct Sections {
     doubles: Map<u64, u32>,
 }
 
-fn Sections.new() Sections {
+pub fn Sections.new() Sections {
     return Sections{
         data: List<u8>.new(),
         data_alignment: 1,
@@ -64,7 +64,7 @@ fn local_symbol(section: u32, offset: usize, size: usize) image::Symbol {
 }
 
 // Start a body: symbol 0 waits for the body's own name.
-fn (s: mut Sections)->start(trace: bool) {
+pub fn (s: mut Sections)->start(trace: bool) {
     s.data->clear()
     s.data_alignment = 1
     s.symbols->clear()
@@ -78,7 +78,7 @@ fn (s: mut Sections)->start(trace: bool) {
 }
 
 // A name of the image's, made where its bytes are the image's.
-fn named(out: mut image::Packet<image::Image>, scope: []u8, spelling: []u8) image::Name {
+pub fn named(out: mut image::Packet<image::Image>, scope: []u8, spelling: []u8) image::Name {
     let n: image::Name!image::WireError = out->name(scope, spelling)
     if n.error != null {
         panic("an image name holds a NUL byte or is past the image's size")
@@ -88,7 +88,7 @@ fn named(out: mut image::Packet<image::Image>, scope: []u8, spelling: []u8) imag
 
 // The symbol of a name of the image's. A name the image holds once is mostly one symbol: two
 // that share a slot and alternate are made again, which costs a row and means the same.
-fn (s: mut Sections)->import_name(name: image::Name) u32 {
+pub fn (s: mut Sections)->import_name(name: image::Name) u32 {
     let slot = usize(name.hash % u64(IMPORT_SLOTS))
     let last = usize(s.imported[slot])
     if last < s.symbols.len() {
@@ -110,10 +110,21 @@ fn (s: mut Sections)->import_name(name: image::Name) u32 {
     return n
 }
 
-fn (s: mut Sections)->fixup(offset: usize, symbol: u32, kind: u16, addend: i64) {
+pub fn (s: mut Sections)->fixup(offset: usize, symbol: u32, kind: u16, addend: i64) {
     s.fixups->push(
         image::Fixup{ section: 0, offset: u64(offset), symbol: symbol, kind: kind, addend: addend },
     )
+}
+
+pub fn (s: Sections).fixup_count() usize {
+    return s.fixups.len()
+}
+
+// Moves every fixup by `by`: bytes that go before the code are known last.
+pub fn (s: mut Sections)->move_fixups(by: usize) {
+    for i in 0..<s.fixups.len() {
+        s.fixups[i].offset += u64(by)
+    }
 }
 
 // A local symbol for `size` bytes of the data at `offset`.
@@ -124,7 +135,7 @@ fn (s: mut Sections)->data_symbol(offset: usize, size: usize) u32 {
 }
 
 // `text` and a NUL, as a data symbol.
-fn (s: mut Sections)->text(text: []u8) u32 {
+pub fn (s: mut Sections)->text(text: []u8) u32 {
     let n: u32 = s->data_symbol(s.data.len(), text.len() + 1)
     s.data->append(text)
     s.data->push(0)
@@ -242,6 +253,22 @@ fn (s: mut Sections)->part(
 
 const COLD_SECTION: u32 = 2
 
+// Symbol 0: the body's own, over `size` bytes of the code from `start` on.
+fn (s: mut Sections)->own_symbol(name: image::Name, start: u64, size: usize, exported: bool) {
+    let definition = image::Definition{
+        name: name,
+        range: image::Range{ section: 0, offset: start, size: u64(size) },
+    }
+    if exported {
+        s.symbols[0] = image::Symbol{
+            linkage: image::Linkage.Exported{ definition: definition },
+            ..
+        }
+    } else {
+        s.symbols[0] = image::Symbol{ linkage: image::Linkage.Global{ definition: definition }, .. }
+    }
+}
+
 // The body's fragment in `out`: code, data, and the PC table when the
 // body has one, with its own symbol `name` (exported if `exported`) over
 // the first `body_size` bytes of the code, before what follows it there. The
@@ -257,18 +284,7 @@ fn (s: mut Sections)->finish(
     cold: usize,
     cold_alignment: u8,
 ) u32 {
-    let definition = image::Definition{
-        name: name,
-        range: image::Range{ section: 0, offset: 0, size: u64(math::min(body_size, cold)) },
-    }
-    if exported {
-        s.symbols[0] = image::Symbol{
-            linkage: image::Linkage.Exported{ definition: definition },
-            ..
-        }
-    } else {
-        s.symbols[0] = image::Symbol{ linkage: image::Linkage.Global{ definition: definition }, .. }
-    }
+    s->own_symbol(name, 0, math::min(body_size, cold), exported)
     var sections = List<image::Section>.new()
     sections->push(
         image::Section{
@@ -319,6 +335,32 @@ fn (s: mut Sections)->finish(
         )
     }
     return add_fragment(mut out, sections, s.symbols, s.fixups)
+}
+
+// The fragment of a body whose code has one part and no tables: its own symbol starts at `start`,
+// after what else the target keeps with the code.
+pub fn (s: mut Sections)->finish_function(
+    out: mut image::Packet<image::Image>,
+    code: []u8,
+    start: usize,
+    name: image::Name,
+    exported: bool,
+) {
+    s->own_symbol(name, u64(start), code.len() - start, exported)
+    let sections: [2]image::Section = [
+        image::Section{
+            permissions: image::Permissions.Code,
+            bytes: image_bytes(mut out, code),
+            ..
+        },
+        image::Section{
+            permissions: image::Permissions.ReadOnly,
+            alignment_log: log2(u64(s.data_alignment)),
+            bytes: image_bytes(mut out, s.data),
+            ..
+        },
+    ]
+    add_fragment(mut out, sections[0..], s.symbols, s.fixups)
 }
 
 // `bytes` appended to the image's.

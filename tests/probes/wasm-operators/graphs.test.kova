@@ -1,0 +1,1035 @@
+// Random functions, run by node and by `Machine` below, which follows their graphs a step at a
+// time: how blocks nest, where a value is written, which value has which local, copies, frames and
+// calls. What each operation gives is for `operators.test.kova`.
+
+import std
+import std::math
+import std::testing
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link::wasm
+import kova_compiler::mir
+import kova_compiler::target
+
+const FUNCTIONS: u32 = 3000
+const ROWS_EACH: usize = 6
+// A run of more steps is given up, and node doesn't get its row: many loops have no end.
+const MOST_STEPS: usize = 5000
+
+const SIGNED: core::Lane = core::Lane.Int{ bits: 32, signed: true }
+const SMALL: core::Lane = core::Lane.Int{ bits: 8, signed: true }
+const HALF: core::Lane = core::Lane.Int{ bits: 16, signed: false }
+// Mostly of one lane, whose values then take each other's locals.
+const LANES: [_]core::Lane = [
+    I32_LANE,
+    I32_LANE,
+    I32_LANE,
+    I32_LANE,
+    I32_LANE,
+    core::WIDE,
+    core::WIDE,
+    SIGNED,
+    SMALL,
+    HALF,
+]
+// What a function may read and write at its first parameter, and at an address that a block takes.
+const GIVEN: u32 = 32
+const PASSED: u32 = 8
+
+fn (r: mut Random)->below(n: usize) usize {
+    return usize((r->next() >> 8) % u64(n))
+}
+
+fn (r: mut Random)->one_in(n: usize) bool {
+    return r->below(n) == 0
+}
+
+// An address, and the bytes that lie there before it and from it on.
+struct Room {
+    at: core::ValueId,
+    before: u32,
+    bytes: u32,
+    writable: bool,
+}
+
+// What a block defines, for itself and those it dominates.
+struct Defined {
+    values: List<core::ValueId> = List<core::ValueId>.new(),
+    rooms: List<Room> = List<Room>.new(),
+    // Calls whose later result nothing names yet.
+    calls: List<core::ValueId> = List<core::ValueId>.new(),
+}
+
+struct Function {
+    graph: core::Graph,
+    payloads: core::Payloads,
+}
+
+// Makes a function of an address, a `u32` and a `u64` that gives a `u32` and a `u64`.
+struct Builder {
+    f: Function,
+    // Those it may call, which come to an end.
+    others: List<u32>,
+    defined: List<Defined>,
+    block: core::BlockId = core::ENTRY,
+    outline: core::Index,
+    // The address of a number that rises each time it is read: `count` turns it into one that goes
+    // from 0 to 7 again and again, so that most loops end after a few rounds.
+    counter: core::ValueId = core::ValueId{ index: 0 },
+}
+
+// Where each block goes next, for blocks that are all reached and loops that are entered by their
+// first block.
+fn (r: mut Random)->edges() List<List<u32>> {
+    for {
+        let count: usize = 1 + r->below(14)
+        var all = List<List<u32>>.new()
+        for i in 0..<count {
+            let some: [12]usize = [0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 6]
+            var ways: usize = some[r->below(12)]
+            if count == 1 || (i + 1 == count && !r->one_in(4)) {
+                ways = 0
+            } else if i == 0 {
+                ways = math::max(ways, 1)
+            }
+            var to = List<u32>.new()
+            for _ in 0..<ways {
+                if i + 1 == count || r->one_in(4) {
+                    to->push(u32(1 + r->below(count - 1)))
+                } else {
+                    to->push(u32(i + 1 + r->below(math::min(count - i - 1, 4))))
+                }
+            }
+            all->push(own to)
+        }
+        // By block, its number among those that are reached.
+        var numbers: List<u32> = List<u32>.filled(count, NONE)
+        var work = List<u32>.new()
+        work->push(0)
+        for let at = work->pop() {
+            if numbers[usize(at)] == NONE {
+                numbers[usize(at)] = 0
+                work->append(all[usize(at)][0..])
+            }
+        }
+        var next: u32 = 0
+        for i in 0..<count {
+            if numbers[i] != NONE {
+                numbers[i] = next
+                next += 1
+            }
+        }
+        var edges = List<List<u32>>.new()
+        for i in 0..<count {
+            if numbers[i] != NONE {
+                var to = List<u32>.new()
+                for t in all[i] {
+                    to->push(numbers[usize(t)])
+                }
+                edges->push(own to)
+            }
+        }
+        // Only a jump gives arguments: many ways of a branch get a block that jumps.
+        if !r->one_in(4) {
+            for i in 0..<edges.len() {
+                for k in 0..<edges[i].len() {
+                    if edges[i].len() > 1 && !r->one_in(6) {
+                        let to: u32 = edges[i][k]
+                        edges[i][k] = u32(edges.len())
+                        edges->push([to][0..].clone())
+                    }
+                }
+            }
+        }
+        var structure = Structure.new()
+        let m: Builder = Builder.with_blocks(edges)
+        if structure->build(m.f.graph, m.f.payloads, m.outline) {
+            return edges
+        }
+    }
+}
+
+// The blocks alone, for the order and the dominators of the function that will have them.
+fn Builder.with_blocks(edges: []List<u32>) Builder {
+    var g = core::Graph.new(target::Width.Bits32)
+    var p = core::Payloads.new()
+    g->start([I32_LANE, core::Lane.Bool])
+    for _ in 1..<edges.len() {
+        g->block([])
+    }
+    for i, to in edges {
+        if i != 0 {
+            g->begin(core::BlockId{ index: u32(i) })
+        }
+        let value = core::ValueId{ index: 0 }
+        let cond = core::ValueId{ index: 1 }
+        match to.len() {
+            0 => g->end(core::Term.Ret{ value: null })
+            1 => {
+                let args = core::Run<core::ValueId>{ .. }
+                g->end(core::Term.Jump{ to: core::BlockId{ index: to[0] }, args: args })
+            }
+            2 => {
+                let yes = core::BlockId{ index: to[0] }
+                g->end(core::Term.Branch{ cond: cond, yes: yes, no: core::BlockId{ index: to[1] } })
+            }
+            _ => {
+                var keys = List<u64>.new()
+                var targets = List<core::BlockId>.new()
+                for k, t in to {
+                    targets->push(core::BlockId{ index: t })
+                    if k != 0 {
+                        keys->push(u64(k))
+                    }
+                }
+                g->end(
+                    core::Term.Switch{
+                        value: value,
+                        keys: p->add_keys(keys),
+                        targets: p->add_targets(targets),
+                    },
+                )
+            }
+        }
+    }
+    var ix = core::Index.new()
+    testing::expect(ix->index(g, p, 2) == null)
+    return Builder{
+        f: Function{ graph: own g, payloads: own p },
+        others: List<u32>.new(),
+        defined: List<Defined>.new(),
+        outline: own ix,
+        ..
+    }
+}
+
+fn (r: mut Random)->function(others: []u32) Function {
+    let edges: List<List<u32>> = r->edges()
+    var m: Builder = Builder.with_blocks(edges)
+    m.others->append(others)
+    m.f.graph->start([core::Lane.Ptr, I32_LANE, core::WIDE, core::Lane.Ptr])
+    for i in 0..<edges.len() {
+        m.defined->push(Defined{ .. })
+        if i != 0 {
+            m->open_block(mut r, u32(i), edges)
+        }
+    }
+    let order: List<core::BlockId> = m.outline.rpo().clone()
+    for block in order {
+        m.block = block
+        if block == core::ENTRY {
+            m->start(mut r)
+        } else {
+            m.f.graph->begin(block)
+        }
+        for _ in 0..<r->below(9) {
+            m->instruction(mut r)
+        }
+        m->end(mut r, edges[usize(block.index)])
+    }
+    return m.f
+}
+
+// Only a jump gives arguments.
+fn (m: mut Builder)->open_block(r: mut Random, block: u32, edges: []List<u32>) {
+    var lanes = List<core::Lane>.new()
+    var jumps = true
+    for to in edges {
+        if to.contains(block) && to.len() != 1 {
+            jumps = false
+        }
+    }
+    if jumps {
+        for _ in 0..<r->below(5) {
+            if r->one_in(5) {
+                lanes->push(core::Lane.Ptr)
+            } else {
+                lanes->push(LANES[r->below(LANES.len())])
+            }
+        }
+    }
+    let id: core::BlockId = m.f.graph->block(lanes)
+    for i, lane in lanes {
+        let v = core::ValueId{ index: m.f.graph.basic(id).params.start + u32(i) }
+        if lane == core::Lane.Ptr {
+            m.defined[usize(block)].rooms->push(
+                Room{ at: v, before: 0, bytes: PASSED, writable: true },
+            )
+        } else {
+            m.defined[usize(block)].values->push(v)
+        }
+    }
+}
+
+// The parameters and the slots, which hold anything until they are filled.
+fn (m: mut Builder)->start(r: mut Random) {
+    let here: mut Defined = mut m.defined[0]
+    here.rooms->push(Room{ at: core::ValueId{ index: 0 }, before: 0, bytes: GIVEN, writable: true })
+    here.values->append([core::ValueId{ index: 1 }, core::ValueId{ index: 2 }])
+    let number: core::SlotId = m.f.graph->add_slot(
+        core::SlotRow{ size: 4, alignment: 4, stored: 0, .. },
+    )
+    m.counter = m.f.graph->emit(core::Lane.Ptr, core::Op.SlotAddr{ slot: number })
+    let none: core::ValueId = m->constant(I32_LANE, 0)
+    m.f.graph->write_at(m.counter, 0, none)
+    for _ in 0..<r->below(4) {
+        let sizes: [5]u32 = [4, 24, 64, 200, 1000]
+        let size: u32 = sizes[r->below(5)]
+        let alignment: u32 = u32(1) << u32(r->below(7))
+        let slot: core::SlotId = m.f.graph->add_slot(
+            core::SlotRow{ size: size, alignment: alignment, stored: 0, .. },
+        )
+        let at: core::ValueId = m.f.graph->emit(core::Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+        m->room(Room{ at: at, before: 0, bytes: size, writable: true })
+        let byte: core::ValueId = m->constant(core::STATUS, u64(r->below(3)))
+        m.f.graph->fill_at(at, 0, byte, size)
+        // An address says nothing here but how it is aligned.
+        let bits: core::ValueId = m.f.graph->emit(I32_LANE, core::Op.Bitcast{ value: at })
+        let mask: core::ValueId = m->constant(I32_LANE, u64(alignment - 1))
+        m->arithmetic(core::Arithmetic.BitAnd, I32_LANE, [bits, mask])
+    }
+}
+
+fn (m: mut Builder)->count() core::ValueId {
+    let now: core::ValueId = m->define(I32_LANE, core::Op.Load{ disp: 0, pointer: m.counter })
+    let one: core::ValueId = m->constant(I32_LANE, 1)
+    let next: core::ValueId = m->arithmetic(core::Arithmetic.Add, I32_LANE, [now, one])
+    m.f.graph->write_at(m.counter, 0, next)
+    let mask: core::ValueId = m->constant(I32_LANE, 7)
+    return m->arithmetic(core::Arithmetic.BitAnd, I32_LANE, [now, mask])
+}
+
+fn (m: mut Builder)->room(room: Room) {
+    m.defined[usize(m.block.index)].rooms->push(room)
+}
+
+fn (m: mut Builder)->define(lane: core::Lane, op: core::Op) core::ValueId {
+    let v: core::ValueId = m.f.graph->emit(lane, op)
+    m.defined[usize(m.block.index)].values->push(v)
+    return v
+}
+
+fn (m: mut Builder)->constant(lane: core::Lane, bits: u64) core::ValueId {
+    return m.f.graph->emit(lane, core::Op.Iconst{ bits: bits })
+}
+
+fn (m: mut Builder)->arithmetic(
+    kind: core::Arithmetic,
+    lane: core::Lane,
+    pair: [2]core::ValueId,
+) core::ValueId {
+    return m->define(
+        lane,
+        core::Op.Arithmetic{ kind: kind, pair: pair, checked_at: null, overflow_at: null },
+    )
+}
+
+// One of the values in reach, of the block itself as often as of all others, or a constant.
+fn (m: mut Builder)->pick(r: mut Random, lane: core::Lane) core::ValueId {
+    var found = List<core::ValueId>.new()
+    let near: bool = r->one_in(2)
+    for i, d in m.defined {
+        let block = core::BlockId{ index: u32(i) }
+        if block != m.block && (near || !m.outline.dominates(block, m.block)) {
+            continue
+        }
+        for v in d.values {
+            if m.f.graph.lane(v) == lane {
+                found->push(v)
+            }
+        }
+    }
+    if found.len() == 0 || r->one_in(8) {
+        if lane == core::Lane.Bool {
+            return m->constant(lane, r->next() >> 63)
+        }
+        return m->constant(lane, r->sized() & lane.mask())
+    }
+    return found[r->below(found.len())]
+}
+
+// For a loop's first block, one of its own parameters: two may change places.
+fn (m: mut Builder)->handed_on(r: mut Random, to: core::BlockId, lane: core::Lane) core::ValueId {
+    let params: core::Run<core::ValueId> = m.f.graph.basic(to).params
+    let v = core::ValueId{ index: params.start + u32(r->below(usize(params.count))) }
+    if m.outline.dominates(to, m.block) && m.f.graph.lane(v) == lane {
+        return v
+    }
+    return m->pick(mut r, lane)
+}
+
+// A number that a wrong value of any in reach would change.
+fn (m: mut Builder)->sum() core::ValueId {
+    var found = List<core::ValueId>.new()
+    for i, d in m.defined {
+        if m.outline.dominates(core::BlockId{ index: u32(i) }, m.block) {
+            found->append(d.values[0..])
+        }
+    }
+    var sum: core::ValueId = m->constant(core::WIDE, 1)
+    let factor: core::ValueId = m->constant(core::WIDE, FACTOR)
+    for v in found {
+        if m.f.graph.lane(v) == core::Lane.Bool {
+            continue
+        }
+        let wide: core::ValueId = m->define(core::WIDE, core::Op.Convert{ value: v })
+        let mixed: core::ValueId = m->arithmetic(core::Arithmetic.Mul, core::WIDE, [sum, factor])
+        sum = m->arithmetic(core::Arithmetic.Add, core::WIDE, [mixed, wide])
+    }
+    return sum
+}
+
+fn (m: Builder).pick_room(r: mut Random, bytes: u32, writable: bool) ?Room {
+    var found = List<Room>.new()
+    for i, d in m.defined {
+        if !m.outline.dominates(core::BlockId{ index: u32(i) }, m.block) {
+            continue
+        }
+        for room in d.rooms {
+            if room.bytes >= bytes && (room.writable || !writable) {
+                found->push(room)
+            }
+        }
+    }
+    if found.len() == 0 {
+        return null
+    }
+    return found[r->below(found.len())]
+}
+
+fn (m: mut Builder)->condition(r: mut Random) core::ValueId {
+    let kinds: [6]core::Comparison = COMPARISONS
+    let lane: core::Lane = LANES[r->below(LANES.len())]
+    var pair: [2]core::ValueId = [m->pick(mut r, lane), m->pick(mut r, lane)]
+    if !r->one_in(4) {
+        let now: core::ValueId = m->count()
+        pair = [now, m->constant(I32_LANE, u64(r->below(8)))]
+    }
+    return m->define(core::Lane.Bool, core::Op.Compare{ kind: kinds[r->below(6)], pair: pair })
+}
+
+fn (m: mut Builder)->instruction(r: mut Random) {
+    let lane: core::Lane = LANES[r->below(LANES.len())]
+    let size: u32 = lane.fixed_bytes()
+    match r->below(16) {
+        0, 1, 2 => {
+            let kinds: [6]core::Arithmetic = [
+                core::Arithmetic.Add,
+                core::Arithmetic.Sub,
+                core::Arithmetic.Mul,
+                core::Arithmetic.BitAnd,
+                core::Arithmetic.BitOr,
+                core::Arithmetic.BitXor,
+            ]
+            let pair: [2]core::ValueId = [m->pick(mut r, lane), m->pick(mut r, lane)]
+            m->arithmetic(kinds[r->below(6)], lane, pair)
+        }
+        3 => m->condition(mut r)
+        4 => {
+            let from: core::Lane = LANES[r->below(LANES.len())]
+            let value: core::ValueId = m->pick(mut r, from)
+            m->define(lane, core::Op.Convert{ value: value })
+        }
+        5 => {
+            let cond: core::ValueId = m->pick(mut r, core::Lane.Bool)
+            let yes: core::ValueId = m->pick(mut r, lane)
+            let no: core::ValueId = m->pick(mut r, lane)
+            m->define(lane, core::Op.Select{ cond: cond, yes: yes, no: no })
+        }
+        6, 7, 8 => {
+            let from: ?Room = m.pick_room(mut r, size, false)
+            if from == null {
+                return
+            }
+            let disp = u32(r->below(usize(from.bytes - size + 1)))
+            m->define(lane, core::Op.Load{ disp: disp, pointer: from.at })
+        }
+        9, 10 => {
+            let to: ?Room = m.pick_room(mut r, size, true)
+            if to == null {
+                return
+            }
+            let disp = u32(r->below(usize(to.bytes - size + 1)))
+            let value: core::ValueId = m->pick(mut r, lane)
+            m.f.graph->effect(core::Op.Store{ disp: disp, pointer: to.at, value: value })
+        }
+        11 => m->move_bytes(mut r)
+        12, 13 => m->step(mut r)
+        14 => m->call(mut r)
+        _ => {
+            var text = List<u8>.new()
+            for _ in 0..<8 {
+                text->push(u8.wrap(r->next()) | 1)
+            }
+            let bytes: core::Run<u8> = m.f.payloads->add_data(text)
+            let at: core::ValueId = m.f.graph->emit(
+                core::Lane.Ptr,
+                core::Op.DataAddr{ bytes: bytes },
+            )
+            m->room(Room{ at: at, before: 0, bytes: 8, writable: false })
+        }
+    }
+}
+
+fn (m: mut Builder)->move_bytes(r: mut Random) {
+    let to: ?Room = m.pick_room(mut r, 1, true)
+    if to == null {
+        return
+    }
+    let bytes = u32(1 + r->below(usize(to.bytes)))
+    let disp = u32(r->below(usize(to.bytes - bytes + 1)))
+    if r->one_in(3) {
+        let byte: core::ValueId = m->constant(core::STATUS, u64(r->below(2) * 7))
+        m.f.graph->fill_at(to.at, disp, byte, bytes)
+        return
+    }
+    let from: ?Room = m.pick_room(mut r, bytes, false)
+    if from == null {
+        return
+    }
+    let from_disp = u32(r->below(usize(from.bytes - bytes + 1)))
+    m.f.graph->copy_at(to.at, disp, from.at, from_disp, bytes)
+}
+
+// An address forward or back from another, by a constant or not.
+fn (m: mut Builder)->step(r: mut Random) {
+    let from: ?Room = m.pick_room(mut r, 1, r->one_in(2))
+    if from == null {
+        return
+    }
+    var to: Room = from
+    let by: core::ValueId
+    if from.bytes > 16 && r->one_in(3) {
+        let some: core::ValueId = m->pick(mut r, I32_LANE)
+        let mask: core::ValueId = m->constant(I32_LANE, 7)
+        by = m->arithmetic(core::Arithmetic.BitAnd, I32_LANE, [some, mask])
+        to.bytes -= 7
+    } else if from.before != 0 && r->one_in(2) {
+        let back = u32(1 + r->below(usize(from.before)))
+        by = m->constant(I32_LANE, u64(0 -% back))
+        to.before -= back
+        to.bytes += back
+    } else {
+        let on = u32(r->below(usize(from.bytes)))
+        by = m->constant(I32_LANE, u64(on))
+        to.before += on
+        to.bytes -= on
+    }
+    to.at = m.f.graph->emit(core::Lane.Ptr, core::Op.PtrAdd{ pair: [from.at, by] })
+    m->room(to)
+}
+
+// Calls a function by its name or its address, or names the later result of a call.
+fn (m: mut Builder)->call(r: mut Random) {
+    var calls = List<core::ValueId>.new()
+    for i, d in m.defined {
+        if m.outline.dominates(core::BlockId{ index: u32(i) }, m.block) {
+            calls->append(d.calls[0..])
+        }
+    }
+    if calls.len() != 0 && r->one_in(2) {
+        let call: core::ValueId = calls[r->below(calls.len())]
+        m->define(core::WIDE, core::Op.CallLane{ call: call, lane: 1 })
+        return
+    }
+    if m.others.len() == 0 {
+        return
+    }
+    let room: ?Room = m.pick_room(mut r, GIVEN, true)
+    if room == null {
+        return
+    }
+    let args: [3]core::ValueId = [room.at, m->pick(mut r, I32_LANE), m->pick(mut r, core::WIDE)]
+    let callee: u32 = m.others[r->below(m.others.len())]
+    var row = core::CallRow{ callee: callee, args: m.f.payloads->add_values(args), .. }
+    if r->one_in(3) {
+        row.prototype = 0
+        let code: core::ValueId = m.f.graph->emit(
+            core::Lane.Ptr,
+            core::Op.EntryAddr{ ordinal: callee },
+        )
+        let call: core::CallId = m.f.payloads->add_call(row)
+        m->define(I32_LANE, core::Op.CallIndirect{ code: code, call: call })
+    } else {
+        let call: core::CallId = m.f.payloads->add_call(row)
+        let result: core::ValueId = m->define(I32_LANE, core::Op.Call{ call: call })
+        m.defined[usize(m.block.index)].calls->push(result)
+    }
+}
+
+fn (m: mut Builder)->end(r: mut Random, to: []u32) {
+    let term: core::Term
+    match to.len() {
+        0 => {
+            let values: [2]core::ValueId = [m->pick(mut r, I32_LANE), m->sum()]
+            term = core::Term.RetLanes{ values: m.f.payloads->add_values(values) }
+        }
+        1 => {
+            let next = core::BlockId{ index: to[0] }
+            let params: core::Run<core::ValueId> = m.f.graph.basic(next).params
+            var args = List<core::ValueId>.new()
+            for i in 0..<params.count {
+                let lane: core::Lane = m.f.graph.lane(core::ValueId{ index: params.start + i })
+                if lane == core::Lane.Ptr {
+                    let room: ?Room = m.pick_room(mut r, PASSED, true)
+                    if room == null {
+                        panic("the function's own address is in reach")
+                    }
+                    args->push(room.at)
+                } else if !r->one_in(3) {
+                    args->push(m->handed_on(mut r, next, lane))
+                } else {
+                    args->push(m->pick(mut r, lane))
+                }
+            }
+            term = core::Term.Jump{ to: next, args: m.f.payloads->add_values(args) }
+        }
+        2 => {
+            let yes = core::BlockId{ index: to[0] }
+            let no = core::BlockId{ index: to[1] }
+            // Nothing else leads to where a check goes.
+            let alone: bool = m.outline.preds(yes).len() == 1 && m.outline.preds(no).len() == 1
+            if alone && r->one_in(2) {
+                let pred: core::Predicate
+                match r->below(3) {
+                    0 => pred = core::Predicate.Nonzero{ value: m->pick(mut r, core::WIDE) }
+                    1 => {
+                        let value: core::ValueId = m->pick(mut r, I32_LANE)
+                        pred = core::Predicate.UnsignedLimit{ value: value, bound: 1000 }
+                    }
+                    _ => {
+                        let first: core::ValueId = m->pick(mut r, I32_LANE)
+                        pred = core::Predicate.Index{ pair: [first, m->pick(mut r, I32_LANE)] }
+                    }
+                }
+                term = core::Term.Check{
+                    pred: m.f.payloads->add_check(pred),
+                    success: yes,
+                    failure: no,
+                    fatal: false,
+                }
+            } else if r->one_in(8) {
+                term = core::Term.Branch{ cond: m->pick(mut r, core::Lane.Bool), yes: yes, no: no }
+            } else {
+                term = core::Term.Branch{ cond: m->condition(mut r), yes: yes, no: no }
+            }
+        }
+        _ => {
+            var lane: core::Lane = LANES[r->below(LANES.len())]
+            var value: core::ValueId = m->pick(mut r, lane)
+            if r->one_in(2) {
+                lane = I32_LANE
+                value = m->count()
+            }
+            // Near each other or far apart, and on both sides of 0 if signed.
+            var gap: u64 = 1 + u64(r->below(3))
+            if r->one_in(3) {
+                gap = lane.mask() / 7
+            } else if r->one_in(2) {
+                let mask: core::ValueId = m->constant(lane, 7)
+                value = m->arithmetic(core::Arithmetic.BitAnd, lane, [value, mask])
+            }
+            var low: u64 = 0
+            if !lane.unsigned() {
+                low = gap
+            }
+            var keys = List<u64>.new()
+            var targets = List<core::BlockId>.new()
+            for k, t in to {
+                targets->push(core::BlockId{ index: t })
+                if k + 1 != to.len() {
+                    keys->push((u64(k) *% gap -% low) & lane.mask())
+                }
+            }
+            term = core::Term.Switch{
+                value: value,
+                keys: m.f.payloads->add_keys(keys),
+                targets: m.f.payloads->add_targets(targets),
+            }
+        }
+    }
+    m.f.graph->end(term)
+}
+
+// Runs graphs a step at a time. Address 0 is the start of a function's row; slots and data are
+// added after it, each time a function is called or data is named.
+struct Machine {
+    memory: List<u8> = List<u8>.new(),
+    steps: usize = 0,
+}
+
+fn (m: Machine).load(at: u64, bytes: u32) u64 {
+    var word: [8]u8 = [8]u8.filled(0)
+    for i in 0..<usize(bytes) {
+        word[i] = m.memory[usize(at) + i]
+    }
+    return u64.from_little_endian(word)
+}
+
+fn (m: mut Machine)->store(at: u64, bytes: u32, bits: u64) {
+    let word: [8]u8 = u64.to_little_endian(bits)
+    for i in 0..<usize(bytes) {
+        m.memory[usize(at) + i] = word[i]
+    }
+}
+
+fn compared(kind: core::Comparison, lane: core::Lane, x: u64, y: u64) bool {
+    if lane.unsigned() {
+        return holds(kind, x, y)
+    }
+    return holds(kind, i64.wrap(lane.extend(x)), i64.wrap(lane.extend(y)))
+}
+
+// The function's two results, or null if it takes too long.
+fn (m: mut Machine)->call(functions: []Function, callee: u32, args: [3]u64) ?[2]u64 {
+    let g: core::Graph = functions[usize(callee)].graph
+    let p: core::Payloads = functions[usize(callee)].payloads
+    let start: usize = m.memory.len()
+    var slots = List<u64>.new()
+    for s in g.slot_rows() {
+        for m.memory.len() % usize(s.alignment) != 0 {
+            m.memory->push(0)
+        }
+        slots->push(u64(m.memory.len()))
+        m.memory->append(List<u8>.filled(usize(s.size), 0)[0..])
+    }
+    var values: List<u64> = List<u64>.filled(g.lane_rows().len(), 0)
+    // Of a call's first result, the later one.
+    var later: List<u64> = List<u64>.filled(g.lane_rows().len(), 0)
+    for i, x in args {
+        values[i] = x
+    }
+    var block: core::BlockId = core::ENTRY
+    for {
+        for i in g.basic(block).insts.start..<u32(g.basic(block).insts.end()) {
+            m.steps += 1
+            let inst: core::Inst = g.inst(core::InstId{ index: i })
+            var out: u64 = 0
+            match inst.op {
+                core::Op.Iconst => out = inst.op.bits
+                core::Op.SlotAddr => out = slots[usize(inst.op.slot.index)]
+                core::Op.DataAddr => {
+                    out = u64(m.memory.len())
+                    m.memory->append(p.data(inst.op.bytes))
+                }
+                core::Op.EntryAddr => {}
+                core::Op.PtrAdd => {
+                    let by: u64 = values[usize(inst.op.pair[1].index)]
+                    out = values[usize(inst.op.pair[0].index)] +% g.signed_word(by)
+                }
+                core::Op.Bitcast => out = values[usize(inst.op.value.index)]
+                core::Op.Load => {
+                    let at: u64 = values[usize(inst.op.pointer.index)] + u64(inst.op.disp)
+                    out = m.load(at, g.lane_bytes(known_value(inst.result)))
+                }
+                core::Op.Store => {
+                    let at: u64 = values[usize(inst.op.pointer.index)] + u64(inst.op.disp)
+                    let value: core::ValueId = inst.op.value
+                    m->store(at, g.lane_bytes(value), values[usize(value.index)])
+                }
+                core::Op.MemFill => {
+                    let at: u64 = values[usize(inst.op.dest.index)] + u64(inst.op.disp)
+                    for k in 0..<u64(inst.op.bytes) {
+                        m->store(at + k, 1, values[usize(inst.op.byte.index)])
+                    }
+                }
+                core::Op.MemCopy => {
+                    let to: u64 = values[usize(inst.op.dest.index)] + u64(inst.op.disp)
+                    let from: u64 = values[usize(inst.op.source.index)] + u64(inst.op.from_disp)
+                    let size = u64(inst.op.bytes)
+                    let bytes: List<u8> = m.memory[usize(from)..<usize(from + size)].clone()
+                    for k, byte in bytes {
+                        m.memory[usize(to) + k] = byte
+                    }
+                }
+                core::Op.Select => {
+                    if values[usize(inst.op.cond.index)] != 0 {
+                        out = values[usize(inst.op.yes.index)]
+                    } else {
+                        out = values[usize(inst.op.no.index)]
+                    }
+                }
+                core::Op.Convert => {
+                    let value: core::ValueId = inst.op.value
+                    out = g.lane(value).extend(values[usize(value.index)])
+                }
+                core::Op.Compare => {
+                    let x: core::ValueId = inst.op.pair[0]
+                    let y: u64 = values[usize(inst.op.pair[1].index)]
+                    let lane: core::Lane = g.lane(x)
+                    out = u64(compared(inst.op.kind, lane, values[usize(x.index)], y))
+                }
+                core::Op.Arithmetic => {
+                    let x: u64 = values[usize(inst.op.pair[0].index)]
+                    let y: u64 = values[usize(inst.op.pair[1].index)]
+                    match inst.op.kind {
+                        core::Arithmetic.Add => out = x +% y
+                        core::Arithmetic.Sub => out = x -% y
+                        core::Arithmetic.Mul => out = x *% y
+                        core::Arithmetic.BitAnd => out = x & y
+                        core::Arithmetic.BitOr => out = x | y
+                        core::Arithmetic.BitXor => out = x ^ y
+                        _ => panic("arithmetic that no graph here has")
+                    }
+                }
+                core::Op.CallLane => out = later[usize(inst.op.call.index)]
+                core::Op.Call, core::Op.CallIndirect => {
+                    let row: core::CallRow = p.call(called(inst.op))
+                    var given: [3]u64 = [0, 0, 0]
+                    for k, v in p.values(row.args) {
+                        given[k] = values[usize(v.index)]
+                    }
+                    let results: ?[2]u64 = m->call(functions, row.callee, given)
+                    if results == null {
+                        return null
+                    }
+                    out = results[0]
+                    later[usize(known_value(inst.result).index)] = results[1]
+                }
+                _ => panic("an operation that no graph here has")
+            }
+            let result: ?core::ValueId = inst.result
+            if result != null {
+                if g.lane(result) != core::Lane.Ptr {
+                    out &= g.lane(result).mask()
+                }
+                values[usize(result.index)] = out
+            }
+        }
+        m.steps += 1
+        if m.steps > MOST_STEPS {
+            return null
+        }
+        let term: core::Term = term_of(g, block)
+        match term {
+            core::Term.Jump => {
+                var given = List<u64>.new()
+                for v in p.values(term.args) {
+                    given->push(values[usize(v.index)])
+                }
+                block = term.to
+                for i, x in given {
+                    values[usize(g.basic(block).params.start) + i] = x
+                }
+            }
+            core::Term.Branch => {
+                if values[usize(term.cond.index)] != 0 {
+                    block = term.yes
+                } else {
+                    block = term.no
+                }
+            }
+            core::Term.Check => {
+                let pred: core::Predicate = p.check(term.pred)
+                let ok: bool
+                match pred {
+                    core::Predicate.Nonzero => ok = values[usize(pred.value.index)] != 0
+                    core::Predicate.UnsignedLimit => {
+                        ok = values[usize(pred.value.index)] <= pred.bound
+                    }
+                    core::Predicate.Index => {
+                        let item: u64 = values[usize(pred.pair[0].index)]
+                        ok = item < values[usize(pred.pair[1].index)]
+                    }
+                    _ => panic("a check that no graph here has")
+                }
+                if ok {
+                    block = term.success
+                } else {
+                    block = term.failure
+                }
+            }
+            core::Term.Switch => {
+                let targets: []core::BlockId = p.edges(term.targets)
+                let value: u64 = values[usize(term.value.index)]
+                block = targets[targets.len() - 1]
+                for k, key in p.switch_keys(term.keys) {
+                    if key == value {
+                        block = targets[k]
+                    }
+                }
+            }
+            core::Term.RetLanes => {
+                let results: []core::ValueId = p.values(term.values)
+                m.memory->keep_first(start)
+                return [values[usize(results[0].index)], values[usize(results[1].index)]]
+            }
+            _ => panic("an end that no graph here has")
+        }
+    }
+}
+
+fn called(op: core::Op) core::CallId {
+    match op {
+        core::Op.Call => return op.call
+        core::Op.CallIndirect => return op.call
+        _ => panic("not a call")
+    }
+}
+
+fn known_value(v: ?core::ValueId) core::ValueId {
+    if v == null {
+        panic("an operation without its result")
+    }
+    return v
+}
+
+const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15
+
+// A function for `run.mjs`: calls `callee` on a row, and leaves its results there, with a sum of
+// what it did to the row.
+fn row_function(callee: u32) Function {
+    var g = core::Graph.new(target::Width.Bits32)
+    var p = core::Payloads.new()
+    g->start([core::Lane.Ptr])
+    let row = core::ValueId{ index: 0 }
+    let x: core::ValueId = g->read_at(I32_LANE, row, X_AT)
+    let y: core::ValueId = g->read_at(core::WIDE, row, Y_AT)
+    let by: core::ValueId = g->emit(I32_LANE, core::Op.Iconst{ bits: u64(X_AT) })
+    let given: core::ValueId = g->emit(core::Lane.Ptr, core::Op.PtrAdd{ pair: [row, by] })
+    let site: core::SiteId = p->add_site(
+        core::Site{
+            file: p->add_data("graphs".bytes()),
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let args: core::Run<core::ValueId> = p->add_values([given, x, y])
+    let call: core::CallId = p->add_call(
+        core::CallRow{ callee: callee, args: args, site: site, .. },
+    )
+    let first: core::ValueId = g->emit(I32_LANE, core::Op.Call{ call: call })
+    var sum: core::ValueId = g->emit(core::WIDE, core::Op.CallLane{ call: first, lane: 1 })
+    let factor: core::ValueId = g->emit(core::WIDE, core::Op.Iconst{ bits: FACTOR })
+    for i in 0..<(GIVEN / 8) {
+        let word: core::ValueId = g->read_at(core::WIDE, row, X_AT + 8 * i)
+        for step in [[sum, factor], [core::ValueId{ index: word.index + 1 }, word]] {
+            var kind: core::Arithmetic = core::Arithmetic.Mul
+            if step[1] == word {
+                kind = core::Arithmetic.Add
+            }
+            sum = g->emit(
+                core::WIDE,
+                core::Op.Arithmetic{ kind: kind, pair: step, checked_at: null, overflow_at: null },
+            )
+        }
+    }
+    g->write_at(row, RESULT_AT, first)
+    g->write_at(row, RESULT_AT + 8, sum)
+    g->end(core::Term.Ret{ value: null })
+    return Function{ graph: own g, payloads: own p }
+}
+
+fn (e: mut Emitter)->write(
+    f: Function,
+    row: u32,
+    inputs: core::VerifyInputs,
+    names: core::Bindings,
+    name: String,
+    pool: mut mir::Constants,
+    out: mut image::Packet<image::Image>,
+) {
+    let proto: core::Shape = inputs.shapes.shape(row)
+    let sig = core::Signature{ inputs: u32(proto.inputs()), result: proto.result }
+    var ix = core::Index.new()
+    let results: []core::Lane = inputs.shapes.result_lanes(proto)
+    let fault: ?core::Fault = (
+        f.graph.verify(f.payloads, sig, results, inputs, core::NoLayouts{}, mut ix).error
+    )
+    if fault != null {
+        panic("${name}: ${fault.describe(f.graph, f.payloads, inputs.rules)}")
+    }
+    let limit: ?Limit = (
+        e->fragment(
+            f.graph,
+            f.payloads,
+            ix,
+            inputs,
+            names,
+            proto,
+            "graphs".bytes(),
+            name.bytes(),
+            proto.foreign,
+            mut pool,
+            mut out,
+        ).error
+    )
+    testing::expect(limit == null)
+}
+
+test "random graphs" (io: std::Io) {
+    var probe = Probe.new()
+    var functions = List<Function>.new()
+    var inputs = core::VerifyInputs.new(target::Width.Bits32)
+    inputs.shapes.lanes->append([core::Lane.Ptr, I32_LANE, core::WIDE])
+    inputs.shapes.rows->push(
+        core::Shape{
+            params: core::Run<core::Lane>{ start: 0, count: 3 },
+            result: I32_LANE,
+            results: core::Run<core::Lane>{ start: 2, count: 1 },
+            ..
+        },
+    )
+    inputs.shapes.rows->push(
+        core::Shape{ params: core::Run<core::Lane>{ start: 0, count: 1 }, foreign: true, .. },
+    )
+    inputs.prototypes->push(0)
+    inputs.entry_count = FUNCTIONS
+    var names = core::Bindings.new()
+    names->open(core::BindingSpace.Private)
+    for i in 0..<FUNCTIONS {
+        inputs.entries->put(i, 0)
+        names->add(core::BindingSpace.Private, "graphs".bytes(), "g${i}".bytes())
+    }
+    var e = Emitter.new()
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    var pool = mir::Constants.new(FixupKind.Pointer.tag())
+    var others = List<u32>.new()
+    for i in 0..<FUNCTIONS {
+        functions->push(
+            probe.random->function(others[(others.len() - math::min(others.len(), 20))..]),
+        )
+        e->write(functions[usize(i)], 0, inputs, names, "g${i}", mut pool, mut out)
+        e->write(row_function(i), 1, inputs, names, "f${i}", mut pool, mut out)
+        probe.made->push(Made{ name: "graph ${i}", floats: null })
+        var ends = true
+        for _ in 0..<ROWS_EACH {
+            var x: Held = [16]u8.filled(0)
+            var y: Held = [16]u8.filled(0)
+            for k in 0..<16 {
+                x[k] = u8.wrap(probe.random->next())
+                y[k] = u8.wrap(probe.random->sized())
+            }
+            var m = Machine{ .. }
+            m.memory->append([16]u8.filled(0))
+            m.memory->append(x)
+            m.memory->append(y)
+            m.memory->append([16]u8.filled(0))
+            let args: [3]u64 = [u64(X_AT), m.load(u64(X_AT), 4), m.load(u64(Y_AT), 8)]
+            let results: ?[2]u64 = m->call(functions, i, args)
+            if results == null {
+                ends = false
+                continue
+            }
+            var sum: u64 = results[1]
+            for k in 0..<(GIVEN / 8) {
+                sum = sum *% FACTOR +% m.load(u64(X_AT + 8 * k), 8)
+            }
+            m->store(u64(RESULT_AT), 8, results[0])
+            m->store(u64(RESULT_AT) + 8, 8, sum)
+            var want: Held = [16]u8.filled(0)
+            for k in 0..<16 {
+                want[k] = m.memory[usize(RESULT_AT) + k]
+            }
+            probe->row(x, y, want)
+        }
+        if ends {
+            others->push(i)
+        }
+    }
+    let object: wasm::Object = image_object("graphs", out, [])
+    try probe.compare(try wasm::link_objects([object], wasm::Options{ .. }), io)
+}

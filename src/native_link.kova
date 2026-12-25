@@ -13,8 +13,10 @@ import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::lexer
 import kova_compiler::link
+import kova_compiler::link::wasm as link_wasm
 import kova_compiler::store
 import kova_compiler::target
+import kova_compiler::wasm
 
 pub enum NativeLinkFault implements std::Error {
     Incomplete {
@@ -407,6 +409,9 @@ fn (p: own NativeProbe).link_native(
     if fault != null {
         return fault
     }
+    if machine.target.is_browser() {
+        return try link_page(p.emitted, name, bin, p.release, io)
+    }
     let mode: host::Runtime
     if p.release {
         mode = host::Runtime.Release
@@ -521,6 +526,67 @@ fn (p: own NativeProbe).link_native(
         mut rows,
         symbols,
     )
+}
+
+// The module of a program for a page. What `kova` ships are objects, not
+// archives: the linker takes only what the program reaches.
+fn link_page(
+    fragments: image::Packet<image::Image>,
+    name: String,
+    bin: String,
+    release: bool,
+    io: std::Io,
+) List<u8>!NativeLinkFault {
+    var objects = List<link_wasm::Object>.new()
+    for path in [host::browser_runtime(release), host::BROWSER_STD] {
+        let file: List<u8> = try bundle_bytes(bin, path, io)
+        let shipped: link_wasm::Object!link_wasm::Refusal = link_wasm::Object.read(path, own file)
+        if shipped.error != null {
+            return page_fault(shipped.error)
+        }
+        objects->push(own shipped)
+    }
+    let program: link_wasm::Object = wasm::image_object(name, fragments, objects)
+    objects->push(own program)
+    let options = link_wasm::Options{ names: !release, .. }
+    let linked: List<u8>!link_wasm::Refusal = link_wasm::link_objects(objects, options)
+    if linked.error != null {
+        return page_fault(linked.error)
+    }
+    return linked
+}
+
+fn page_fault(refusal: link_wasm::Refusal) NativeLinkFault {
+    return NativeLinkFault.Diagnostic{ text: "error[native-link]: ${refusal}\n" }
+}
+
+// Tests for a page don't run yet. The compiler's own tests take their module:
+// `KOVA_INTERNAL_OBJECT=FILE` writes it there.
+fn (p: NativeProbe).write_page_tests(started: Started, io: std::Io) u8 {
+    let path: ?String = env::get("KOVA_INTERNAL_OBJECT", io)
+    if path == null {
+        return 0
+    }
+    let binding: ?RuntimeBinding = started.runtime_binding(false, io)
+    if binding == null {
+        return print_refusal("bootstrap runtime", path, io)
+    }
+    let linked: List<u8>!NativeLinkFault = link_page(
+        p.emitted,
+        "the tests",
+        binding.bin,
+        p.release,
+        io,
+    )
+    if linked.error != null {
+        return report_native_link("test", linked.error, io)
+    }
+    let wrote: !std::IoError = write_object(path, linked, io)
+    if wrote.error != null {
+        stderr::print("error: KOVA_INTERNAL_OBJECT: ${wrote.error}\n", io)
+        return 1
+    }
+    return 0
 }
 
 fn load_bundle(

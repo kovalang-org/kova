@@ -16,6 +16,7 @@ import kova_compiler::mir
 import kova_compiler::opt
 import kova_compiler::std_assets
 import kova_compiler::target
+import kova_compiler::wasm
 
 pub struct NativeSettings {
     pub llvm: bool = false,
@@ -66,7 +67,9 @@ pub enum NativeFault implements std::Error {
         row: u32,
         fault: core::Fault,
     },
-    FrameLimit {
+    // A function that needs more than the target has.
+    Limit {
+        reason: core::GapReason,
         scope: String,
         spelling: String,
     },
@@ -130,6 +133,7 @@ struct NativeBackend {
     allocator: mir::Allocator,
     emitter: mir::Emitter,
     arm: mir::ArmEmitter,
+    wasm: wasm::Emitter,
     // For the compiler's own release build.
     layout: mir::LayoutProfile,
     // Each release body and its blocks, if they are asked for.
@@ -193,6 +197,7 @@ pub fn NativePipeline.new(width: target::Width) NativePipeline {
             allocator: mir::Allocator.new(),
             emitter: mir::Emitter.new(),
             arm: mir::ArmEmitter.new(),
+            wasm: wasm::Emitter.new(),
             layout: mir::LayoutProfile.new(),
             ..
         },
@@ -807,8 +812,8 @@ fn (settings: NativeSettings).image_build() ImageBuild {
     return out
 }
 
-// The processor's selection rules, with the C convention of the target. Null where no code is
-// selected: an image's bodies then end as the graphs that were verified.
+// The processor's selection rules, with the C convention of the target. Null for WebAssembly, whose
+// code is written from the verified graph itself.
 fn (settings: NativeSettings).rules() ?mir::Rules {
     let t: target::Target = settings.build_for
     match t.arch {
@@ -828,22 +833,20 @@ fn (settings: NativeSettings).rules() ?mir::Rules {
                 target::Os.Windows, target::Os.Browser => panic("no code is made for ${t}")
             }
         }
-        // It has no registers to select for.
         target::Arch.Wasm => return null
     }
 }
 
 fn (settings: NativeSettings).new_image() ImageBuild {
     let plan: core::PlanSettings = settings.plan
-    let rules: ?mir::Rules = settings.rules()
     let pointer: u16
-    if rules == null {
-        pointer = 0  // nothing links the data of an image without code
+    if settings.build_for.is_browser() {
+        pointer = wasm::FixupKind.Pointer.tag()
     } else {
         pointer = link::pointer_fixup(settings.build_for.arch)
     }
     return ImageBuild{
-        rules: rules,
+        rules: settings.rules(),
         out: image::Packet<image::Image>.new(image::Image.new()),
         pool: mir::Constants.new(pointer),
         release: plan.release,
@@ -1353,27 +1356,15 @@ fn (b: mut NativeBackend)->emit_verified_core(
     try b->emit_selected(work.graph, work.payloads, id, space, row, key, effort, mut out)
 }
 
-// The image counts and orders its bodies, so one without code is in it as a name.
-fn name_without_code(
-    packet: mut image::Packet<image::Image>,
-    scope: []u8,
-    name: []u8,
-) !image::WireError {
-    let global: image::Name = try packet->name(scope, name)
-    let section = image::Section{ permissions: image::Permissions.Code, .. }
-    let symbol = image::Symbol{
-        linkage: image::Linkage.Global{
-            definition: image::Definition{
-                name: global,
-                range: image::Range{ section: 0, size: 0, .. },
-            },
-        },
-        ..
+fn limit_reason(limit: wasm::Limit) core::GapReason {
+    match limit {
+        wasm::Limit.Function => return core::GapReason.CodeLimit
+        wasm::Limit.Frame => return core::GapReason.FrameLimit
     }
-    try packet.rows->append_fragment([section], [symbol], [], [], false)
 }
 
-// Selects, allocates and encodes a verified graph, if the target has code to select.
+// Makes the code of a verified graph: selects, allocates and encodes it, or for WebAssembly
+// writes it as it is.
 fn (b: mut NativeBackend)->emit_selected(
     g: core::Graph,
     payloads: core::Payloads,
@@ -1396,9 +1387,26 @@ fn (b: mut NativeBackend)->emit_selected(
     }
     let rules: ?mir::Rules = out.rules
     if rules == null {
-        let named: !image::WireError = name_without_code(mut out.out, scope, name)
-        if named.error != null {
-            return NativeFault.PackWire{ fault: named.error }
+        note_product(mut b.products, scope, name)
+        let written: !wasm::Limit = b.wasm->fragment(
+            g,
+            payloads,
+            b.index,
+            b.inputs,
+            b.bindings,
+            b.inputs.shapes.shape(id),
+            scope,
+            name,
+            space == core::BindingSpace.Callbacks && row >= b.inputs.callbacks,
+            mut out.pool,
+            mut out.out,
+        )
+        if written.error != null {
+            return NativeFault.Limit{
+                reason: limit_reason(written.error),
+                scope: String.over(scope).clone(),
+                spelling: String.over(name).clone(),
+            }
         }
         return
     }
@@ -1523,7 +1531,8 @@ fn (b: mut NativeBackend)->emit_selected(
     b.allocator->end_body()
     if emitted.error != null {
         if emitted.error == mir::EmitError.FrameLimit {
-            return NativeFault.FrameLimit{
+            return NativeFault.Limit{
+                reason: core::GapReason.FrameLimit,
                 scope: String.over(scope).clone(),
                 spelling: String.over(name).clone(),
             }

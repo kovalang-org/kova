@@ -394,7 +394,7 @@ import seed_build  # noqa: E402
 import batch  # noqa: E402
 import dev_compiler  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
-                          RUNNER as target_runner, runner as target_command, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
+                          run_env, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
                           TARGET_SAMPLE_PER_SUBJECT, REUSE, REUSE_QUICK, reuse_lanes, ORDERS, ORDERS_QUICK, RECORD_COST, TEST_PASSES)
 from process_group import signal_group  # noqa: E402
@@ -954,8 +954,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     for target, names in targets.items():
         why = (extra.get(f'{target} corpus') or extra.get(target) or extra.get(f'{target} cases') or f'--only={target}') + (
             ': every case' if names is None else ': ' + (', '.join(names) or 'no case'))
-        emulator = target_command(target)
-        if emulator is None:
+        target_env = run_env(target)
+        if target_env is None:
             # Never a pass: the line says the lane didn't run.
             def not_run(emulator=TARGETS[target].split()[0]):
                 return True, f'not run: no {emulator} on the PATH'
@@ -979,7 +979,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                           *(arg for name, notice in native_only.items() for arg in ('--native-only', name, notice)),
                           dev, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
-            passing=(0, 1), prepare=stage, env={target_runner: emulator},
+            passing=(0, 1), prepare=stage, env=target_env,
             validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),
                              python_runner=True, native_only=native_only))
     if selected('reuse'):

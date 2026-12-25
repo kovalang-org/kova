@@ -1,0 +1,195 @@
+// Operations on vectors, 16 bytes of lanes, as `core::VectorKind` has them. The
+// operands are on the stack, and the result is left there.
+
+import std::math
+import kova_compiler::core
+import kova_compiler::link::wasm
+
+// All behind SIMD. Most instructions on integers come in one order for lanes of
+// 8, 16, 32 and 64 bits, each BLOCK_STEP after the last. Here are those of 8;
+// where the sign matters it is the signed one, and the unsigned one is next.
+const BLOCK_STEP: u32 = 0x20
+const I8X16_BITMASK: u32 = 0x64
+const I8X16_SHL: u32 = 0x6b
+const I8X16_SHR: u32 = 0x6c
+const I8X16_ADD: u32 = 0x6e
+const I8X16_ADD_SATURATING: u32 = 0x6f
+const I8X16_SUB: u32 = 0x71
+const I8X16_SUB_SATURATING: u32 = 0x72
+const I8X16_MUL: u32 = 0x75
+const I8X16_MIN: u32 = 0x76
+const I8X16_MAX: u32 = 0x78
+
+// Of `f32` lanes, and what leads from there to `f64`.
+const F32X4_SQRT: u32 = 0xe3
+const F32X4_ADD: u32 = 0xe4
+const F32X4_SUB: u32 = 0xe5
+const F32X4_MUL: u32 = 0xe6
+const F32X4_DIV: u32 = 0xe7
+const F64X2_STEP: u32 = 0x0c
+
+// Of the whole vector.
+const V128_NOT: u32 = 0x4d
+const V128_AND: u32 = 0x4e
+const V128_AND_NOT: u32 = 0x4f
+const V128_OR: u32 = 0x50
+const V128_XOR: u32 = 0x51
+
+// One lane, of an integer, by the lane's size; of 8 or 16 bits, the unsigned
+// one is next.
+const EXTRACT: [4]u32 = [0x15, 0x18, 0x1b, I64X2_EXTRACT]
+const REPLACE: [4]u32 = [0x17, 0x1a, 0x1c, 0x1e]
+
+// The instructions that have an order of their own.
+struct Shape {
+    splat: u32,
+    equal: u32,
+    // The signed one or a float's; of integers, the unsigned one is next.
+    less: u32,
+    less_equal: u32,
+}
+
+// Integers of 8, 16, 32 and 64 bits, then `f32` and `f64`. Core compares no
+// 64-bit lanes by order.
+const SHAPES: [6]Shape = [
+    Shape{ splat: 0x0f, equal: 0x23, less: 0x25, less_equal: 0x29 },
+    Shape{ splat: 0x10, equal: 0x2d, less: 0x2f, less_equal: 0x33 },
+    Shape{ splat: 0x11, equal: 0x37, less: 0x39, less_equal: 0x3d },
+    Shape{ splat: I64X2_SPLAT, equal: 0xd6, less: 0, less_equal: 0 },
+    Shape{ splat: 0x13, equal: 0x41, less: 0x43, less_equal: 0x45 },
+    Shape{ splat: 0x14, equal: 0x47, less: 0x49, less_equal: 0x4b },
+]
+
+// 0 for lanes of 8 bits, 3 for those of 64.
+fn size_rank(lane: core::Lane) usize {
+    return math::trailing_zeros(lane.fixed_bytes())
+}
+
+fn shape(lane: core::Lane) Shape {
+    if lane.is_float() {
+        return SHAPES[size_rank(lane) + 2]
+    }
+    return SHAPES[size_rank(lane)]
+}
+
+// An instruction on integers, by its code for lanes of 8 bits.
+fn (c: mut Code)->integers(code: u32, lane: core::Lane) {
+    c->wide_op(SIMD, code + u32(size_rank(lane)) * BLOCK_STEP)
+}
+
+// An instruction on floats, by its code for `f32`.
+fn (c: mut Code)->floats(code: u32, lane: core::Lane) {
+    if lane == core::Lane.F64 {
+        c->wide_op(SIMD, code + F64X2_STEP)
+    } else {
+        c->wide_op(SIMD, code)
+    }
+}
+
+fn (c: mut Code)->lanes(of_integers: u32, of_floats: u32, lane: core::Lane) {
+    if lane.is_float() {
+        c->floats(of_floats, lane)
+    } else {
+        c->integers(of_integers, lane)
+    }
+}
+
+// On lanes that `kind.supports`. The count of a shift is below the lane's width.
+pub fn (c: mut Code)->vector(kind: core::VectorKind, lane: core::Lane) {
+    let sign: u32 = u32(sign_step(lane))
+    match kind {
+        core::VectorKind.Splat => c->wide_op(SIMD, shape(lane).splat)
+        core::VectorKind.BitAnd => c->wide_op(SIMD, V128_AND)
+        core::VectorKind.BitOr => c->wide_op(SIMD, V128_OR)
+        core::VectorKind.BitXor => c->wide_op(SIMD, V128_XOR)
+        core::VectorKind.Not => c->wide_op(SIMD, V128_NOT)
+        core::VectorKind.Except => c->wide_op(SIMD, V128_AND_NOT)
+        core::VectorKind.Eq => c->wide_op(SIMD, shape(lane).equal)
+        core::VectorKind.Lt => c->wide_op(SIMD, shape(lane).less + sign)
+        core::VectorKind.Le => c->wide_op(SIMD, shape(lane).less_equal + sign)
+        core::VectorKind.Add => c->lanes(I8X16_ADD, F32X4_ADD, lane)
+        core::VectorKind.Sub => c->lanes(I8X16_SUB, F32X4_SUB, lane)
+        core::VectorKind.Mul => c->lanes(I8X16_MUL, F32X4_MUL, lane)
+        core::VectorKind.Div => c->floats(F32X4_DIV, lane)
+        core::VectorKind.Sqrt => c->floats(F32X4_SQRT, lane)
+        core::VectorKind.AddSaturating => c->integers(I8X16_ADD_SATURATING + sign, lane)
+        core::VectorKind.SubSaturating => c->integers(I8X16_SUB_SATURATING + sign, lane)
+        core::VectorKind.Min => c->integers(I8X16_MIN + sign, lane)
+        core::VectorKind.Max => c->integers(I8X16_MAX + sign, lane)
+        // A mask's word has a bit for each byte.
+        core::VectorKind.Some => c->wide_op(SIMD, I8X16_BITMASK)
+        core::VectorKind.First => c->op(I32_CTZ)
+        core::VectorKind.Count => {
+            c->wide_op(SIMD, I8X16_BITMASK)
+            c->op(I32_POPCNT)
+        }
+        core::VectorKind.Bits => c->integers(I8X16_BITMASK, lane)
+        core::VectorKind.Shl => c->shift_each(I32_SHL, lane)
+        core::VectorKind.Shr => c->shift_each(I32_SHR + sign_step(lane), lane)
+        core::VectorKind.ShlAll, core::VectorKind.ShrAll => {
+            if is_long(lane) {
+                c->op(I32_WRAP_I64)
+            }
+            if kind == core::VectorKind.ShlAll {
+                c->integers(I8X16_SHL, lane)
+            } else {
+                c->integers(I8X16_SHR + sign, lane)
+            }
+        }
+        core::VectorKind.Union => c->union_of(lane)
+    }
+}
+
+// No instruction has a count for each lane, so this goes lane by lane. The
+// vector stays on the stack while its lanes are replaced.
+fn (c: mut Code)->shift_each(code: u8, lane: core::Lane) {
+    var extract: u32 = EXTRACT[size_rank(lane)]
+    if lane.fixed_bytes() < 4 {
+        extract += u32(sign_step(lane))
+    }
+    let vector: wasm::ValueType = wasm::ValueType.V128
+    let counts: u32 = c->local(vector)
+    let x: u32 = c->local(vector)
+    c->set(counts)
+    c->set(x)
+    c->get(x)
+    for i in 0..<(16 / lane.fixed_bytes()) {
+        c->get(x)
+        c->wide_op(SIMD, extract)
+        c->number(i)
+        c->get(counts)
+        c->wide_op(SIMD, extract)
+        c->number(i)
+        c->integer(code, lane)
+        c->wide_op(SIMD, REPLACE[size_rank(lane)])
+        c->number(i)
+    }
+    c->give_back(vector, x)
+    c->give_back(vector, counts)
+}
+
+// Puts one half over the other until a lane is left.
+fn (c: mut Code)->union_of(lane: core::Lane) {
+    let x: u32 = c->local(wasm::ValueType.V128)
+    c->set(x)
+    c->get(x)
+    c->wide_op(SIMD, I64X2_EXTRACT)
+    c->number(0)
+    c->get(x)
+    c->wide_op(SIMD, I64X2_EXTRACT)
+    c->number(1)
+    c->op(I64_OR)
+    c->give_back(wasm::ValueType.V128, x)
+    let half: u32 = c->local(wasm::ValueType.I64)
+    var bits: u64 = 32
+    for bits >= u64(lane.fixed_bytes()) * 8 {
+        c->set(half)
+        c->get(half)
+        c->get(half)
+        c->integer_by(I32_SHR_U, core::WIDE, bits)
+        c->op(I64_OR)
+        bits /= 2
+    }
+    c->give_back(wasm::ValueType.I64, half)
+    c->convert(core::WIDE, lane)
+}

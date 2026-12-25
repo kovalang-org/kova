@@ -218,7 +218,8 @@ pub fn Object.new(name: String) Object {
 // The bytes of a function or of data, with the fields a linker fills. One can
 // be cleared and used again for the next.
 pub struct Body {
-    // A function's: its instructions and its last `end`.
+    // A function's: its locals (`put_locals`), its instructions and its last
+    // `end`.
     pub bytes: List<u8> = List<u8>.new(),
     relocations: List<Relocation> = List<Relocation>.new(),
 }
@@ -274,7 +275,8 @@ fn (o: mut Object)->append(bytes: []u8) image::Span {
     return image::Span{ start: start, len: u32(bytes.len()) }
 }
 
-fn put_value_types(out: mut List<u8>, types: []ValueType) {
+// `types` as a function's type has them, for its parameters and for its results.
+pub fn put_value_types(out: mut List<u8>, types: []ValueType) {
     put_unsigned(mut out, u64(types.len()))
     for t in types {
         out->push(t.code())
@@ -286,6 +288,11 @@ pub fn (o: mut Object)->function_type(params: []ValueType, results: []ValueType)
     var encoded = List<u8>.new()
     put_value_types(mut encoded, params)
     put_value_types(mut encoded, results)
+    return o->encoded_type(encoded)
+}
+
+// The type that `put_value_types` wrote as `encoded`, its parameters first.
+pub fn (o: mut Object)->encoded_type(encoded: []u8) u32 {
     let known: ?u32 = o.known_types.get(String.over(encoded))
     if known != null {
         return known
@@ -293,7 +300,7 @@ pub fn (o: mut Object)->function_type(params: []ValueType, results: []ValueType)
     let index = u32(o.types.len())
     let at: image::Span = o->append(encoded)
     o.types->push(at)
-    o.known_types->put(String.from(own encoded), index)
+    o.known_types->put(String.over(encoded).clone(), index)
     return index
 }
 
@@ -333,10 +340,9 @@ pub fn (o: mut Object)->data(name: String, binding: Binding) u32 {
     return o->add_symbol(Symbol{ kind: SymbolKind.Data, binding: binding, name: at, .. })
 }
 
-// Copies `body` into the object, after `before`.
-fn (o: mut Object)->add_chunk(before: []u8, body: Body, name: image::Span) Chunk {
+// Copies `body` into the object.
+fn (o: mut Object)->add_chunk(body: Body, name: image::Span) Chunk {
     let first = u32(o.relocations.len())
-    let start: u32 = o->append(before).start
     let bytes: image::Span = o->append(body.bytes)
     for r in body.relocations {
         if !o.suits(r.field, r.index) || (r.addend != 0 && !r.field.is_address()) {
@@ -347,7 +353,7 @@ fn (o: mut Object)->add_chunk(before: []u8, body: Body, name: image::Span) Chunk
         o.relocations->push(moved)
     }
     return Chunk{
-        bytes: image::Span{ start: start, len: bytes.start - start + bytes.len },
+        bytes: bytes,
         relocations: image::Span{ start: first, len: u32(body.relocations.len()) },
         name: name,
     }
@@ -364,27 +370,31 @@ fn (o: mut Object)->define(symbol: u32, kind: SymbolKind, index: usize) Symbol {
     return s
 }
 
-// `locals` are those after the parameters, which the code generator knows once
-// it has made the code. Browsers refuse a function of more than 50,000, or of
-// more than 7,654,321 bytes.
-pub fn (o: mut Object)->define_function(symbol: u32, locals: []ValueType, body: Body) {
-    let s: Symbol = o->define(symbol, SymbolKind.Function, o.functions.len())
+// The types of a function's locals after its parameters, as its body starts
+// with. Browsers refuse a function of more than 50,000, or of more than
+// 7,654,321 bytes.
+pub fn put_locals(out: mut List<u8>, locals: []ValueType) {
     // Neighbours of one type are written once, with their number.
     var runs: u64 = 0
-    var declared = List<u8>.new()
+    for i, t in locals {
+        if i == 0 || locals[i - 1] != t {
+            runs += 1
+        }
+    }
+    put_unsigned(mut out, runs)
     var first: usize = 0
     for i, t in locals {
         if i + 1 == locals.len() || locals[i + 1] != t {
-            put_unsigned(mut declared, u64(i + 1 - first))
-            declared->push(t.code())
-            runs += 1
+            put_unsigned(mut out, u64(i + 1 - first))
+            out->push(t.code())
             first = i + 1
         }
     }
-    var before = List<u8>.new()
-    put_unsigned(mut before, runs)
-    before->append(own declared)
-    let chunk: Chunk = o->add_chunk(before, body, s.name)
+}
+
+pub fn (o: mut Object)->define_function(symbol: u32, body: Body) {
+    let s: Symbol = o->define(symbol, SymbolKind.Function, o.functions.len())
+    let chunk: Chunk = o->add_chunk(body, s.name)
     o.functions->push(Function{ type_index: s.type_index, chunk: chunk })
 }
 
@@ -392,7 +402,7 @@ pub fn (o: mut Object)->define_function(symbol: u32, locals: []ValueType, body: 
 pub fn (o: mut Object)->define_data(symbol: u32, alignment_log: u8, body: Body) {
     let s: Symbol = o->define(symbol, SymbolKind.Data, o.segments.len())
     o.symbols[usize(symbol)].size = u32(body.bytes.len())
-    let chunk: Chunk = o->add_chunk([], body, s.name)
+    let chunk: Chunk = o->add_chunk(body, s.name)
     o.segments->push(
         Segment{ alignment_log: alignment_log, size: chunk.bytes.len, chunk: chunk, .. },
     )
@@ -404,6 +414,20 @@ pub fn (o: mut Object)->define_zeros(symbol: u32, alignment_log: u8, size: u32) 
     o.symbols[usize(symbol)].size = size
     let chunk = Chunk{ bytes: image::Span{ .. }, name: s.name, .. }
     o.segments->push(Segment{ alignment_log: alignment_log, size: size, chunk: chunk, .. })
+}
+
+pub fn (o: Object).is_function(symbol: u32) bool {
+    return o.symbols[usize(symbol)].kind == SymbolKind.Function
+}
+
+// The type, as `put_value_types` writes it, of the function named `name`.
+pub fn (o: Object).type_of_function(name: String) ?[]u8 in o {
+    for s in o.symbols {
+        if s.kind == SymbolKind.Function && o.view(s.name) == name.bytes() {
+            return o.view(o.types[usize(s.type_index)])
+        }
+    }
+    return null
 }
 
 // Exports a function of this object that isn't local, as `name`. What no

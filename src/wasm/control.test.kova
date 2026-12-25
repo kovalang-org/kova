@@ -1,0 +1,136 @@
+import std::testing
+import kova_compiler::core
+import kova_compiler::target
+
+// The steps for blocks that go where `text` says for each: one that goes nowhere returns, one with
+// two edges branches, and one with more is a switch.
+fn steps(text: String) String {
+    var edges = List<List<u32>>.new()
+    for row in text.split(" | ") {
+        var to = List<u32>.new()
+        for word in row.split(" ") {
+            let block: ?u32 = u32.parse(word)
+            if block != null {
+                to->push(block)
+            }
+        }
+        edges->push(own to)
+    }
+    var g = core::Graph.new(target::Width.Bits32)
+    var p = core::Payloads.new()
+    g->start([core::Lane.Int{ bits: 32, signed: false }, core::Lane.Bool])
+    let value = core::ValueId{ index: 0 }
+    let cond = core::ValueId{ index: 1 }
+    for i in 1..<edges.len() {
+        testing::expect(g->block([]).index == u32(i))
+    }
+    for i, to in edges {
+        if i != 0 {
+            g->begin(core::BlockId{ index: u32(i) })
+        }
+        var targets = List<core::BlockId>.new()
+        for t in to {
+            targets->push(core::BlockId{ index: t })
+        }
+        match to.len() {
+            0 => g->end(core::Term.Ret{ value: null })
+            1 => g->end(core::Term.Jump{ to: targets[0], args: core::Run<core::ValueId>{ .. } })
+            2 => g->end(core::Term.Branch{ cond: cond, yes: targets[0], no: targets[1] })
+            _ => {
+                var keys = List<u64>.new()
+                for k in 1..<to.len() {
+                    keys->push(u64(k))
+                }
+                g->end(
+                    core::Term.Switch{
+                        value: value,
+                        keys: p->add_keys(keys),
+                        targets: p->add_targets(targets),
+                    },
+                )
+            }
+        }
+    }
+    var ix = core::Index.new()
+    testing::expect(ix->index(g, p, 2) == null)
+    var s = Structure.new()
+    // Twice: nothing is left of the graph before.
+    if !s->build(g, p, ix) || !s->build(g, p, ix) {
+        return "irreducible"
+    }
+    var out = ""
+    for step in s.step_rows() {
+        match step {
+            Step.Loop => out->append("loop ")
+            Step.Block => out->append("block ")
+            Step.If => out->append("if ")
+            Step.End => out->append("end ")
+            Step.Body => out->append("${step.block.index} ")
+            Step.Condition => {
+                if step.negate {
+                    out->append("not ")
+                }
+            }
+            Step.Arguments => out->append("arguments ")
+            Step.Branch => out->append("br${step.depth} ")
+            Step.BranchIf => out->append("br_if${step.depth} ")
+            Step.Table => {
+                out->append("table")
+                for depth in s.depths_of(step.depths) {
+                    out->append(":${depth}")
+                }
+                out->append(" ")
+            }
+            Step.Leave => out->append("leave ")
+            Step.Done => {}
+        }
+    }
+    return out
+}
+
+test "blocks of one path are written in a row" {
+    testing::expect(steps("1 | 2 | -") == "0 1 2 leave ")
+}
+
+test "both ways of a branch, and where they meet" {
+    testing::expect(steps("1 2 | - | -") == "0 if 1 leave end 2 leave ")
+    testing::expect(steps("1 2 | 3 | 3 | -") == "block 0 if 1 br1 end 2 end 3 leave ")
+    // An `if` without `else`: one edge goes to the meeting place itself.
+    testing::expect(steps("1 2 | 2 | -") == "block 0 not br_if0 1 end 2 leave ")
+    testing::expect(steps("1 1 | -") == "block 0 br_if0 end 1 leave ")
+}
+
+test "loops, one in another and with two ways out" {
+    testing::expect(steps("1 | 2 3 | 1 | -") == "0 loop 1 if 2 br1 end 3 leave end ")
+    // A block that jumps to itself.
+    testing::expect(steps("1 | 1 2 | -") == "0 loop 1 br_if0 2 leave end ")
+    testing::expect(
+        steps("1 | 2 5 | 3 4 | 2 | 1 | -")
+        == "0 loop 1 if loop 2 if 3 br1 end 4 br2 end end 5 leave end ",
+    )
+    // `break` from the middle meets the loop's own end.
+    testing::expect(
+        steps("1 | 2 4 | 4 3 | 1 | -")
+        == "0 loop block 1 not br_if0 2 br_if0 3 br1 end 4 leave end ",
+    )
+}
+
+test "a switch, whose targets are written in order after it" {
+    testing::expect(
+        steps("1 2 1 3 | 3 | - | -")
+        == "block block block 0 table:1:0:1:2 end 2 leave end 1 end 3 leave ",
+    )
+}
+
+test "a loop that is entered in two places is refused" {
+    testing::expect(steps("1 2 | 2 | 1") == "irreducible")
+}
+
+test "a chain as long as a function has no recursion" {
+    var text = ""
+    for i in 0..<20_000 {
+        text->append("${i * 2 + 1} ${i * 2 + 2} | - | ")
+    }
+    text->append("-")
+    testing::expect(steps(text).len() > 20_000)
+}

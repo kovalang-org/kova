@@ -1,0 +1,331 @@
+// An image's fragments to the one object that is linked with the runtime's.
+// A fragment's section of code is one function, and any other section is one
+// piece of data, which symbols name at an offset.
+
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::link::wasm
+
+// What a symbol of a fragment is in the object: a symbol there, and how far
+// after it.
+struct Target {
+    symbol: u32 = NONE,
+    offset: u64 = 0,
+}
+
+struct Maker {
+    object: wasm::Object,
+    names: link::Names,
+    // By name, what it is.
+    named: List<Target> = List<Target>.new(),
+    // Of all fragments in turn, the symbol of each section.
+    sections: List<u32> = List<u32>.new(),
+}
+
+// `others` are the objects it is linked with: they tell what a name is that
+// only data mentions. `name` is for errors.
+pub fn image_object(
+    name: String,
+    packet: image::Packet<image::Image>,
+    others: []wasm::Object,
+) wasm::Object {
+    var m = Maker{ object: wasm::Object.new(name), names: link::Names.new(), .. }
+    for f in packet.rows.fragments() {
+        m->declare(packet, f)
+    }
+    var body = wasm::Body.new()
+    var first: usize = 0
+    for f in packet.rows.fragments() {
+        m->define(packet, f, first, others, mut body)
+        first += packet.rows.sections(f).len()
+    }
+    return m.object
+}
+
+// Gives each section a symbol, and each name what it is.
+fn (m: mut Maker)->declare(packet: image::Packet<image::Image>, f: image::Fragment) {
+    let first: usize = m.sections.len()
+    for i, section in packet.rows.sections(f) {
+        // Only a definition at the section's start can name it.
+        var name = ""
+        var outside = false
+        for symbol in packet.rows.symbols(f) {
+            let named: ?image::Name = symbol.name()
+            let range: ?image::Range = symbol.range()
+            if named != null && range != null && usize(range.section) == i {
+                name = object_name(packet, named)
+                outside = (
+                    is_outside(String.over(packet.bytes(named.scope))) || is_export(packet, symbol)
+                )
+                break
+            }
+        }
+        var binding: wasm::Binding = wasm::Binding.Local
+        if outside {
+            binding = wasm::Binding.Global
+        }
+        if section.permissions == image::Permissions.Code {
+            let bytes: []u8 = packet.bytes(section.bytes)
+            let own_type: u32 = m.object->encoded_type(type_at(bytes, 0))
+            m.sections->push(m.object->function(name, own_type, binding))
+        } else {
+            m.sections->push(m.object->data(name, binding))
+        }
+    }
+    for symbol in packet.rows.symbols(f) {
+        let name: ?image::Name = symbol.name()
+        let range: ?image::Range = symbol.range()
+        if name == null || range == null {
+            continue
+        }
+        let id: usize = m->id(packet, name)
+        if m.named[id].symbol != NONE {
+            panic("`${String.over(packet.elf_name(name))}` is defined twice in the image")
+        }
+        m.named[id] = m.at(packet, f, first, range)
+        if is_export(packet, symbol) {
+            m.object->export_function(m.named[id].symbol, String.over(packet.bytes(name.spelling)))
+        }
+    }
+}
+
+// Whether the page can call it: what the program exports, its `main`, and in
+// an image of tests each test.
+fn is_export(packet: image::Packet<image::Image>, symbol: image::Symbol) bool {
+    match symbol.linkage {
+        image::Linkage.Exported => return true
+        image::Linkage.Global => {
+            let name: image::Name = symbol.linkage.definition.name
+            let scope = String.over(packet.bytes(name.scope))
+            let spelling = String.over(packet.bytes(name.spelling))
+            return (
+                (scope == core::WRITTEN_MAIN_SCOPE && spelling == core::WRITTEN_MAIN_NAME)
+                || (scope == "runtime" && spelling.starts_with("kova_native_test_"))
+            )
+        }
+        _ => return false
+    }
+}
+
+// Whether names of `scope` are those of C, which every object has in common.
+fn is_outside(scope: String) bool {
+    return (
+        scope == "C"
+        || scope == "runtime"
+        || scope == image::FOREIGN_SCOPE
+        || scope.starts_with("std-c:")
+    )
+}
+
+// Kova's own names are for people to read: the linker goes by the symbol.
+fn object_name(packet: image::Packet<image::Image>, name: image::Name) String {
+    if is_outside(String.over(packet.bytes(name.scope))) {
+        return String.over(packet.bytes(name.spelling)).clone()
+    }
+    return String.over(packet.elf_name(name)).clone()
+}
+
+fn (m: mut Maker)->id(packet: image::Packet<image::Image>, name: image::Name) usize {
+    let scope: []u8
+    if is_outside(String.over(packet.bytes(name.scope))) {
+        scope = "C"
+    } else {
+        scope = packet.bytes(name.scope)
+    }
+    let id = usize(m.names->intern_hashed(scope, packet.bytes(name.spelling), name.hash))
+    if id == m.named.len() {
+        m.named->push(Target{ .. })
+    }
+    return id
+}
+
+// What stands at `range` of a fragment whose first section is `first`.
+fn (m: Maker).at(
+    packet: image::Packet<image::Image>,
+    f: image::Fragment,
+    first: usize,
+    range: image::Range,
+) Target {
+    let symbol: u32 = m.sections[first + usize(range.section)]
+    if packet.rows.sections(f)[usize(range.section)].permissions == image::Permissions.Code {
+        return Target{ symbol: symbol, .. }
+    }
+    return Target{ symbol: symbol, offset: range.offset }
+}
+
+fn (m: mut Maker)->define(
+    packet: image::Packet<image::Image>,
+    f: image::Fragment,
+    first: usize,
+    others: []wasm::Object,
+    body: mut wasm::Body,
+) {
+    let fixups: []image::Fixup = packet.rows.fixups(f)
+    for i, section in packet.rows.sections(f) {
+        let bytes: []u8 = packet.bytes(section.bytes)
+        let symbol: u32 = m.sections[first + i]
+        body->clear()
+        var done: usize = 0
+        if section.permissions == image::Permissions.Code {
+            done = usize(own_start(packet, f))
+        }
+        for x in fixups {
+            if usize(x.section) != i {
+                continue
+            }
+            let kind: ?FixupKind = FixupKind.from_tag(x.kind)
+            if kind == null {
+                panic("a fixup of another target's code")
+            }
+            let at = usize(x.offset)
+            body.bytes->append(bytes[done..<at])
+            done = at
+            if kind == FixupKind.Pointer {
+                // Its four bytes hold nothing.
+                done += 4
+            }
+            m->field(packet, f, first, others, bytes, kind, x, mut body)
+        }
+        body.bytes->append(bytes[done..])
+        if section.permissions == image::Permissions.Code {
+            m.object->define_function(symbol, body)
+        } else if bytes.len() == 0 {
+            m.object->define_zeros(symbol, section.alignment_log, u32(section.zero_fill))
+        } else {
+            for _ in 0..<section.zero_fill {
+                body.bytes->push(0)
+            }
+            m.object->define_data(symbol, section.alignment_log, body)
+        }
+    }
+}
+
+// Where the function starts in its section, after the types.
+fn own_start(packet: image::Packet<image::Image>, f: image::Fragment) u64 {
+    let range: ?image::Range = packet.rows.symbols(f)[0].range()
+    if range == null {
+        panic("a function without a name")
+    }
+    return range.offset
+}
+
+fn (m: mut Maker)->field(
+    packet: image::Packet<image::Image>,
+    f: image::Fragment,
+    first: usize,
+    others: []wasm::Object,
+    bytes: []u8,
+    kind: FixupKind,
+    x: image::Fixup,
+    body: mut wasm::Body,
+) {
+    match kind {
+        FixupKind.StackPointer => {
+            body->put_field(wasm::Field.GlobalIndexLeb, wasm::STACK_POINTER, 0)
+            return
+        }
+        FixupKind.IndirectCall => {
+            let t: u32 = m.object->encoded_type(type_at(bytes, usize(x.addend)))
+            body->put_field(wasm::Field.TypeIndexLeb, t, 0)
+            body->put_field(wasm::Field.TableNumberLeb, wasm::FUNCTION_TABLE, 0)
+            return
+        }
+        _ => {}
+    }
+    let symbol: image::Symbol = packet.rows.symbols(f)[usize(x.symbol)]
+    let to: Target
+    let range: ?image::Range = symbol.range()
+    let name: ?image::Name = symbol.name()
+    if range != null {
+        to = m.at(packet, f, first, range)
+    } else if name != null {
+        to = m->outside(packet, name, others, bytes, kind, x)
+    } else {
+        panic("a symbol without a place or a name")
+    }
+    if kind == FixupKind.Call {
+        body->put_field(wasm::Field.FunctionIndexLeb, to.symbol, 0)
+        return
+    }
+    let function: bool = m.object.is_function(to.symbol)
+    var addend: i64 = i64(to.offset)
+    if kind == FixupKind.Pointer {
+        addend += x.addend
+    }
+    let field: wasm::Field
+    if kind == FixupKind.Pointer {
+        if function {
+            field = wasm::Field.TableIndexI32
+        } else {
+            field = wasm::Field.MemoryAddrI32
+        }
+    } else if function {
+        field = wasm::Field.TableIndexSleb
+    } else {
+        field = wasm::Field.MemoryAddrSleb
+    }
+    body->put_field(field, to.symbol, i32(addend))
+}
+
+// What `name` is, which is of another object if no fragment defines it.
+fn (m: mut Maker)->outside(
+    packet: image::Packet<image::Image>,
+    name: image::Name,
+    others: []wasm::Object,
+    bytes: []u8,
+    kind: FixupKind,
+    x: image::Fixup,
+) Target {
+    let id: usize = m->id(packet, name)
+    if m.named[id].symbol != NONE {
+        return m.named[id]
+    }
+    let spelling = String.over(packet.bytes(name.spelling))
+    if !is_outside(String.over(packet.bytes(name.scope))) {
+        panic("the image uses `${String.over(packet.elf_name(name))}`, which it doesn't define")
+    }
+    let encoded: ?[]u8
+    if kind == FixupKind.Call {
+        encoded = type_at(bytes, usize(x.addend))
+    } else {
+        encoded = type_in(others, spelling)
+    }
+    let symbol: u32
+    if encoded == null {
+        symbol = m.object->data(spelling, wasm::Binding.Global)
+    } else {
+        let t: u32 = m.object->encoded_type(encoded)
+        symbol = m.object->function(spelling, t, wasm::Binding.Global)
+    }
+    m.named[id] = Target{ symbol: symbol, .. }
+    return m.named[id]
+}
+
+fn type_in(objects: []wasm::Object, function: String) ?[]u8 in objects {
+    for o in objects {
+        let found: ?[]u8 = o.type_of_function(function)
+        if found != null {
+            return found
+        }
+    }
+    return null
+}
+
+// The type of functions that is written at `at`: the number of its parameters
+// and a byte for each, then so for its results.
+fn type_at(bytes: []u8, at: usize) []u8 in bytes {
+    var end: usize = at
+    for _ in 0..<2 {
+        var count: usize = 0
+        var shift: usize = 0
+        for bytes[end] >= 128 {
+            count |= usize(bytes[end] & 127) << shift
+            shift += 7
+            end += 1
+        }
+        count |= usize(bytes[end]) << shift
+        end += 1 + count
+    }
+    return bytes[at..<end]
+}

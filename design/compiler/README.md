@@ -2,7 +2,7 @@
 
 The compiler is the Kova package at the repository root ([kova.toml](../../kova.toml)), whose command is [cmd/kova](../../cmd/kova/main.kova). Paths below are under `src/`; a path without a directory is a file of the package itself. The [standard library](../../lib/std/) has its own [public name index](../../lib/std/API.txt); [runtime support](../../lib/runtime/) is C built separately from Kova code.
 
-Design notes: [Builds](build.md), [Later checks](later-checks.md), [Checked facts](facts.md), [Core SSA](core.md), [Core lowering](core-lowering.md), [Optimiser](optimiser.md), [Machine form](machine.md). What users see is in the [language design](../README.md).
+Design notes: [Builds](build.md), [Later checks](later-checks.md), [Checked facts](facts.md), [Core SSA](core.md), [Core lowering](core-lowering.md), [Optimiser](optimiser.md), [Machine form](machine.md), [WebAssembly](wasm.md). What users see is in the [language design](../README.md).
 
 ## Pipeline
 
@@ -18,8 +18,8 @@ Design notes: [Builds](build.md), [Later checks](later-checks.md), [Checked fact
 | Plan the image | `core/plan.kova` reads the image's closure from the entry points and reports a construct it can't build. |
 | Translate and verify | `core/translate.kova` translates checked computations into the typed graph of `core/graph.kova`, and `core/verify.kova` checks it. |
 | Optimise | `opt/` holds the passes and their order. |
-| Select and encode | `mir/` selects instructions, allocates registers, lays out frames and emits, with the encoders in `abi/x86_encode.kova` and `abi/arm_encode.kova`; `image/` represents fragments and relocations. `native_pipeline.kova` runs these stages over the plan, reusing `std`'s [packs](build.md#precompiled-kova-in-std). |
-| Bind or link | `link/load.kova` and `hosted/` bind and run code in memory. For a static executable, `link/static_link.kova` names the bundled inputs, `link/bind.kova` resolves symbols, `link/layout.kova` lays the image out, and `link/elf.kova` or `link/macho.kova` writes the file. `c_build/system_link.kova` links a program with C. `link/wasm/` writes, reads and links [WebAssembly objects](build.md#wasm-objects), which no command uses yet. |
+| Select and encode | `mir/` selects instructions, allocates registers, lays out frames and emits, with the encoders in `abi/x86_encode.kova` and `abi/arm_encode.kova`; `image/` represents fragments and relocations. `native_pipeline.kova` runs these stages over the plan, reusing `std`'s [packs](build.md#precompiled-kova-in-std). For a page, `wasm/` writes a graph's code instead of `mir/` ([WebAssembly](wasm.md)). |
+| Bind or link | `link/load.kova` and `hosted/` bind and run code in memory. For a static executable, `link/static_link.kova` names the bundled inputs, `link/bind.kova` resolves symbols, `link/layout.kova` lays the image out, and `link/elf.kova` or `link/macho.kova` writes the file. `c_build/system_link.kova` links a program with C. `link/wasm/` writes, reads and links [WebAssembly objects](build.md#wasm-objects). |
 
 `kova check` formats after parsing: `parser/format.kova` prints syntax trees with `doc/`. For system-linked builds, `c_build/side.kova` generates checks of the C compiler's view of `c.h`, `c_build/compile.kova` compiles and caches package C and side files, and `c_build/exports.kova` writes the public header for a Kova library. `llvm/` writes LLVM IR from core instead, for comparing results (`--internal-llvm`).
 
@@ -31,7 +31,7 @@ Design notes: [Builds](build.md), [Later checks](later-checks.md), [Checked fact
 | New error or fix | The parser or checker file that enforces the rule; `diag/` holds the diagnostic and edit data, `fixes.kova` and `apply.kova` apply edits. |
 | A `std` intrinsic | The declaration in [lib/std](../../lib/std/), its recognition in `checker/`, and its body in `core/recipes.kova` or its `std::os` binding in `core/os.kova`. |
 | Graph operation | `core/graph.kova` for the form, `core/translate.kova` for producers, `core/verify.kova` for invariants, then selection in `mir/`. |
-| Instruction selection | `mir/`, with `abi/` for instruction bytes and calling conventions. |
+| Instruction selection | `mir/`, with `abi/` for instruction bytes and calling conventions; `wasm/` for a page. |
 | Another target or host | `target/target.kova` holds the `Target` a build is for and what follows from it; `host/` holds what asks which machine `kova` runs on ([Target and host](build.md#target-and-host)). |
 | Runtime C | [runtime/object.c](../../lib/runtime/object.c) and the subject headers its `prelude.h` lists: `core/` on every system, `os/` per OS behind [os/sys.h](../../lib/runtime/os/sys.h), `arch/` per processor. [tools/build_runtime.py](../../tools/build_runtime.py) and [tools/build_darwin.py](../../tools/build_darwin.py) build the static bundles. C supplied by `std` has its own [manifest](../../lib/std/kova.toml). |
 | Case | [Case format](../../tests/cases/README.md): one directory per case, with output checked against `expected.txt`. |

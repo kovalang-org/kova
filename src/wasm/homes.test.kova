@@ -1,0 +1,107 @@
+import std::testing
+import kova_compiler::core
+import kova_compiler::target
+
+const WORD: core::Lane = core::Lane.Int{ bits: 32, signed: false }
+
+// A graph with an address and a number as its inputs.
+fn graph_with_inputs() core::Graph {
+    var g = core::Graph.new(target::Width.Bits32)
+    g->start([core::Lane.Ptr, WORD])
+    return g
+}
+
+fn homes(g: core::Graph, p: core::Payloads) Homes {
+    var ix = core::Index.new()
+    testing::expect(ix->index(g, p, 2) == null)
+    var h = Homes.new()
+    h->build(g, p, ix)
+    return h
+}
+
+fn input(i: u32) core::ValueId {
+    return core::ValueId{ index: i }
+}
+
+test "a read isn't made after a write that came after it" {
+    for writes in [false, true] {
+        let p = core::Payloads.new()
+        var g: core::Graph = graph_with_inputs()
+        let read: core::ValueId = g->read_at(WORD, input(0), 0)
+        if writes {
+            g->write_at(input(0), 0, input(1))
+        }
+        g->end(core::Term.Ret{ value: read })
+        let h: Homes = homes(g, p)
+        testing::expect((h.of(read) == Home.Local) == writes)
+        testing::expect((h.of(read) == Home.Stack) != writes)
+    }
+}
+
+test "what stands inside a value is read where that value is" {
+    let p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    let read: core::ValueId = g->read_at(WORD, input(0), 0)
+    // Only this one's user stands after the write; the read goes there with it.
+    let count: core::ValueId = g->emit(
+        WORD,
+        core::Op.BitCount{ kind: core::BitCount.Ones, value: read },
+    )
+    g->write_at(input(0), 0, input(1))
+    g->end(core::Term.Ret{ value: count })
+    let h: Homes = homes(g, p)
+    testing::expect(h.of(count) == Home.Stack && h.of(read) == Home.Local)
+}
+
+test "a local lasts as long as a loop that reads it" {
+    var p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    let call: core::CallId = p->add_call(core::CallRow{ callee: 0, .. })
+    let made: core::ValueId = g->emit(WORD, core::Op.Call{ call: call })
+    let head: core::BlockId = g->block([])
+    let last: core::BlockId = g->block([])
+    let on = core::Run<core::ValueId>{ .. }
+    g->end(core::Term.Jump{ to: head, args: on })
+    g->begin(head)
+    let equal: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Eq, pair: [made, input(1)] },
+    )
+    g->end(core::Term.Branch{ cond: equal, yes: head, no: last })
+    g->begin(last)
+    g->end(core::Term.Ret{ value: null })
+    let h: Homes = homes(g, p)
+    testing::expect(h.of(made) == Home.Local && h.of(equal) == Home.Stack)
+    let place = u32(g.basic(head).insts.end())
+    testing::expect(!h.ends(made, place) && !h.ends(input(1), place))
+}
+
+test "a slot that nothing uses takes no room" {
+    let p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    g->add_slot(core::SlotRow{ size: 64, alignment: 8, stored: 0, .. })
+    let used: core::SlotId = g->add_slot(core::SlotRow{ size: 4, alignment: 4, stored: 0, .. })
+    let at: core::ValueId = g->emit(core::Lane.Ptr, core::Op.SlotAddr{ slot: used })
+    g->write_at(at, 0, input(1))
+    g->end(core::Term.Ret{ value: null })
+    let h: Homes = homes(g, p)
+    testing::expect(h.of(at) == Home.Again && h.slot(used) == 0 && h.frame == 4)
+}
+
+test "a later result of a call, named inside a loop, keeps its local" {
+    var p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    let call: core::CallId = p->add_call(core::CallRow{ callee: 0, .. })
+    let made: core::ValueId = g->emit(WORD, core::Op.Call{ call: call })
+    let head: core::BlockId = g->block([])
+    let on = core::Run<core::ValueId>{ .. }
+    g->end(core::Term.Jump{ to: head, args: on })
+    g->begin(head)
+    let later: core::ValueId = g->emit(WORD, core::Op.CallLane{ call: made, lane: 1 })
+    g->write_at(input(0), 0, later)
+    g->end(core::Term.Jump{ to: head, args: on })
+    let h: Homes = homes(g, p)
+    // The call sets it once: neither its last reader nor the end of its block gives it back.
+    testing::expect(h.of(later) == Home.Local && !h.lasts(later))
+    testing::expect(!h.ends(later, u32(g.basic(head).insts.end()) - 1))
+}

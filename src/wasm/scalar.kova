@@ -1,0 +1,590 @@
+// Operations on numbers. The operands are on the stack, in order, or are given
+// as what may be pushed more than once; the result is left on the stack. A
+// small integer comes and goes extended by its own sign, as `value_type` says.
+
+import kova_compiler::core
+import kova_compiler::link::wasm
+
+const SIGNED_32: core::Lane = core::Lane.Int{ bits: 32, signed: true }
+const UNSIGNED_32: core::Lane = core::Lane.Int{ bits: 32, signed: false }
+const SIGNED_64: core::Lane = core::Lane.Int{ bits: 64, signed: true }
+
+// Of 32-bit integers, and the first of each group for 64 bits: from there on
+// the two groups have one order. `code.kova` has the rest.
+const I32_EQ: u8 = 0x46
+const I32_NE: u8 = 0x47
+const I32_LT_S: u8 = 0x48
+const I32_GT_S: u8 = 0x4a
+const I32_LE_U: u8 = 0x4d
+const I32_GE_S: u8 = 0x4e
+const I32_GE_U: u8 = 0x4f
+const I32_CLZ: u8 = 0x67
+const I32_CTZ: u8 = 0x68
+const I32_POPCNT: u8 = 0x69
+const I32_MUL: u8 = 0x6c
+// The unsigned one is next, as it is for the remainder, the shift to the right
+// and the comparisons by order.
+const I32_DIV: u8 = 0x6d
+const I32_REM: u8 = 0x6f
+const I32_OR: u8 = 0x72
+const I32_XOR: u8 = 0x73
+const I32_SHL: u8 = 0x74
+const I32_SHR: u8 = 0x75
+const I32_SHR_U: u8 = 0x76
+const I32_ROTL: u8 = 0x77
+const I32_ROTR: u8 = 0x78
+const I64_CLZ: u8 = 0x79
+const I64_ADD: u8 = 0x7c
+const I64_MUL: u8 = 0x7e
+const I64_OR: u8 = 0x84
+
+// Of floats: the two groups have one order too.
+const F32_EQ: u8 = 0x5b
+const F64_EQ: u8 = 0x61
+const F64_LT: u8 = 0x63
+const F64_GT: u8 = 0x64
+const F64_GE: u8 = 0x66
+const F32_SQRT: u8 = 0x91
+const F32_ADD: u8 = 0x92
+const F32_SUB: u8 = 0x93
+const F32_MUL: u8 = 0x94
+const F32_DIV: u8 = 0x95
+const F64_ABS: u8 = 0x99
+const F64_SQRT: u8 = 0x9f
+const F64_SUB: u8 = 0xa1
+const F64_MUL: u8 = 0xa2
+
+// From one type to another. What reads an `i32` has the unsigned form next,
+// then the two that read an `i64`.
+const I32_WRAP_I64: u8 = 0xa7
+const I64_EXTEND_I32: u8 = 0xac
+const F32_CONVERT_I32: u8 = 0xb2
+const F32_DEMOTE_F64: u8 = 0xb6
+const F64_CONVERT_I32: u8 = 0xb7
+const F64_PROMOTE_F32: u8 = 0xbb
+const I32_REINTERPRET_F32: u8 = 0xbc
+const I64_REINTERPRET_F64: u8 = 0xbd
+const F32_REINTERPRET_I32: u8 = 0xbe
+const F64_REINTERPRET_I64: u8 = 0xbf
+// The low 8 bits by their sign; then of 16 and, in an `i64`, of 32.
+const I32_EXTEND8: u8 = 0xc0
+const I64_EXTEND8: u8 = 0xc2
+
+// Behind NUMERIC, a float's integer part. It never traps. Unsigned is 1 on,
+// from an `f64` 2, to an `i64` 4.
+const I32_TRUNC_F32: u32 = 0
+// Behind SIMD.
+const SHUFFLE: u32 = 0x0d
+const I64X2_SPLAT: u32 = 0x12
+const I64X2_EXTRACT: u32 = 0x1d
+
+// Floats by their bits: 2^63, the least `f64` that rounds to infinity as an
+// `f32`, and infinity.
+const TWO_TO_63: u64 = 0x43e0_0000_0000_0000
+const ROUNDS_UP: u64 = 0x47ef_ffff_f000_0000
+const INFINITY: u64 = 0x7ff0_0000_0000_0000
+
+fn is_long(lane: core::Lane) bool {
+    return value_type(lane) == wasm::ValueType.I64
+}
+
+// What leads from a signed instruction, or a float's, to that of `lane`.
+fn sign_step(lane: core::Lane) u8 {
+    if lane.is_signed_int() || lane.is_float() {
+        return 0
+    }
+    return 1
+}
+
+// An instruction on integers of `lane`, by its code for 32 bits.
+fn (c: mut Code)->integer(code: u8, lane: core::Lane) {
+    if !is_long(lane) {
+        c->op(code)
+    } else if code < I32_CLZ {
+        c->op(code + (I64_EQZ - I32_EQZ))
+    } else {
+        c->op(code + (I64_CLZ - I32_CLZ))
+    }
+}
+
+// The same with the constant `bits` as its second operand.
+fn (c: mut Code)->integer_by(code: u8, lane: core::Lane, bits: u64) {
+    c->constant(lane, bits)
+    c->integer(code, lane)
+}
+
+// Clears what is above a small lane, which its sign may have put there.
+fn (c: mut Code)->clear_above(lane: core::Lane) {
+    if lane.fixed_bytes() < 4 {
+        c->integer_by(I32_AND, UNSIGNED_32, lane.mask())
+    }
+}
+
+// Extends the low bits of an `i32` as a small lane is held.
+fn (c: mut Code)->extend(lane: core::Lane) {
+    if !lane.is_signed_int() {
+        c->clear_above(lane)
+    } else if lane.fixed_bytes() < 4 {
+        c->op(I32_EXTEND8 + u8(lane.fixed_bytes() / 2))
+    }
+}
+
+// `overflow_checked`: a signed division is never of the least number by -1.
+// The count of a shift is below the lane's width, and no divisor is 0.
+pub fn (c: mut Code)->arithmetic(kind: core::Arithmetic, lane: core::Lane, overflow_checked: bool) {
+    if lane.is_float() {
+        c->float_arithmetic(kind, lane)
+        return
+    }
+    let code: u8
+    match kind {
+        core::Arithmetic.Add => code = I32_ADD
+        core::Arithmetic.Sub => code = I32_SUB
+        core::Arithmetic.Mul => code = I32_MUL
+        core::Arithmetic.BitAnd => code = I32_AND
+        core::Arithmetic.BitOr => code = I32_OR
+        core::Arithmetic.BitXor => code = I32_XOR
+        core::Arithmetic.Div => {
+            if !overflow_checked && lane.is_signed_int() {
+                c->divide_wrapping(lane)
+                return
+            }
+            code = I32_DIV + sign_step(lane)
+        }
+        core::Arithmetic.Rem => code = I32_REM + sign_step(lane)
+        core::Arithmetic.Shl => code = I32_SHL
+        core::Arithmetic.Shr => code = I32_SHR + sign_step(lane)
+        core::Arithmetic.Rotl => {
+            c->rotate(I32_ROTL, lane)
+            return
+        }
+        core::Arithmetic.Rotr => {
+            c->rotate(I32_ROTR, lane)
+            return
+        }
+        core::Arithmetic.MulHigh => {
+            c->multiply_high()
+            return
+        }
+    }
+    c->integer(code, lane)
+    match kind {
+        core::Arithmetic.Add, core::Arithmetic.Sub, core::Arithmetic.Mul, core::Arithmetic.Shl => {
+            c->extend(lane)
+        }
+        // The rest leave a small integer extended.
+        _ => {}
+    }
+}
+
+fn (c: mut Code)->float_arithmetic(kind: core::Arithmetic, lane: core::Lane) {
+    let code: u8
+    match kind {
+        core::Arithmetic.Add => code = F32_ADD
+        core::Arithmetic.Sub => code = F32_SUB
+        core::Arithmetic.Mul => code = F32_MUL
+        core::Arithmetic.Div => code = F32_DIV
+        _ => panic("invalid floating-point operation")
+    }
+    c->float(code, lane)
+}
+
+// An instruction that computes with floats of `lane`, by its code for `f32`.
+fn (c: mut Code)->float(code: u8, lane: core::Lane) {
+    if lane == core::Lane.F64 {
+        c->op(code + (F64_SQRT - F32_SQRT))
+    } else {
+        c->op(code)
+    }
+}
+
+pub fn (c: mut Code)->float_sqrt(lane: core::Lane) {
+    c->float(F32_SQRT, lane)
+}
+
+// The least number by -1 is itself. `div_s` traps there, but not for a small
+// lane, whose quotient has room in 32 bits.
+fn (c: mut Code)->divide_wrapping(lane: core::Lane) {
+    if lane.fixed_bytes() < 4 {
+        c->op(I32_DIV)
+        c->extend(lane)
+        return
+    }
+    let t: wasm::ValueType = value_type(lane)
+    let y: u32 = c->local(t)
+    let x: u32 = c->local(t)
+    c->set(y)
+    c->set(x)
+    c->get(y)
+    c->integer_by(I32_EQ, lane, u64.MAX)
+    c->open(IF, t)
+    c->constant(lane, 0)
+    c->get(x)
+    c->integer(I32_SUB, lane)
+    c->op(ELSE)
+    c->get(x)
+    c->get(y)
+    c->integer(I32_DIV, lane)
+    c->op(END)
+    c->give_back(t, x)
+    c->give_back(t, y)
+}
+
+// A small lane is repeated over the 32 bits, whose rotation then has its own
+// in the low bits, by any count.
+fn (c: mut Code)->rotate(code: u8, lane: core::Lane) {
+    if lane.fixed_bytes() < 4 {
+        let count: u32 = c->local(wasm::ValueType.I32)
+        c->set(count)
+        if lane.is_signed_int() {
+            c->clear_above(lane)
+        }
+        c->integer_by(I32_MUL, UNSIGNED_32, UNSIGNED_32.mask() / lane.mask())
+        c->get(count)
+        c->give_back(wasm::ValueType.I32, count)
+    }
+    c->integer(code, lane)
+    c->extend(lane)
+}
+
+// The upper half of an unsigned product of 64 bits by 64, from four products
+// of halves. No sum here passes 64 bits.
+fn (c: mut Code)->multiply_high() {
+    let long: wasm::ValueType = wasm::ValueType.I64
+    let y: u32 = c->local(long)
+    let x: u32 = c->local(long)
+    let middle: u32 = c->local(long)
+    c->set(y)
+    c->set(x)
+    c->upper_half(x)
+    c->upper_half(y)
+    c->op(I64_MUL)
+    c->upper_half(x)
+    c->lower_half(y)
+    c->op(I64_MUL)
+    c->lower_half(x)
+    c->lower_half(y)
+    c->op(I64_MUL)
+    c->integer_by(I32_SHR_U, core::WIDE, 32)
+    c->op(I64_ADD)
+    c->set(middle)
+    c->upper_half(middle)
+    c->op(I64_ADD)
+    c->lower_half(x)
+    c->upper_half(y)
+    c->op(I64_MUL)
+    c->lower_half(middle)
+    c->op(I64_ADD)
+    c->integer_by(I32_SHR_U, core::WIDE, 32)
+    c->op(I64_ADD)
+    c->give_back(long, middle)
+    c->give_back(long, x)
+    c->give_back(long, y)
+}
+
+fn (c: mut Code)->upper_half(local: u32) {
+    c->get(local)
+    c->integer_by(I32_SHR_U, core::WIDE, 32)
+}
+
+fn (c: mut Code)->lower_half(local: u32) {
+    c->get(local)
+    c->op(I32_WRAP_I64)
+    c->op(I64_EXTEND_I32 + 1)
+}
+
+pub fn (c: mut Code)->compare(kind: core::Comparison, lane: core::Lane) {
+    // In the order of the instructions of floats; those of integers have two
+    // for each but the first two.
+    let place: u8
+    match kind {
+        core::Comparison.Eq => place = 0
+        core::Comparison.Ne => place = 1
+        core::Comparison.Lt => place = 2
+        core::Comparison.Gt => place = 3
+        core::Comparison.Le => place = 4
+        core::Comparison.Ge => place = 5
+    }
+    if lane == core::Lane.F32 {
+        c->op(F32_EQ + place)
+    } else if lane == core::Lane.F64 {
+        c->op(F64_EQ + place)
+    } else if place < 2 {
+        c->integer(I32_EQ + place, lane)
+    } else {
+        c->integer(I32_LT_S + 2 * (place - 2) + sign_step(lane), lane)
+    }
+}
+
+// Between numbers. A float to an integer is in its range.
+pub fn (c: mut Code)->convert(from: core::Lane, to: core::Lane) {
+    if to.is_float() {
+        if from == core::Lane.F64 {
+            c->op(F32_DEMOTE_F64)
+        } else if from == core::Lane.F32 {
+            c->op(F64_PROMOTE_F32)
+        } else {
+            var code: u8 = F32_CONVERT_I32
+            if to == core::Lane.F64 {
+                code = F64_CONVERT_I32
+            }
+            if is_long(from) {
+                code += 2
+            }
+            c->op(code + sign_step(from))
+        }
+    } else if from.is_float() {
+        var code = u32(sign_step(to))
+        if from == core::Lane.F64 {
+            code += 2
+        }
+        if is_long(to) {
+            code += 4
+        }
+        c->wide_op(NUMERIC, I32_TRUNC_F32 + code)
+    } else if is_long(to) {
+        if !is_long(from) {
+            c->op(I64_EXTEND_I32 + sign_step(from))
+        }
+    } else {
+        if is_long(from) {
+            c->op(I32_WRAP_I64)
+        }
+        if to.needs_conversion_check(from) {
+            c->extend(to)
+        }
+    }
+}
+
+// A word and an address are the same.
+pub fn (c: mut Code)->bitcast(from: core::Lane, to: core::Lane) {
+    if from == core::Lane.F32 {
+        c->op(I32_REINTERPRET_F32)
+    } else if from == core::Lane.F64 {
+        c->op(I64_REINTERPRET_F64)
+    } else if to == core::Lane.F32 {
+        c->op(F32_REINTERPRET_I32)
+    } else if to == core::Lane.F64 {
+        c->op(F64_REINTERPRET_I64)
+    }
+}
+
+// The count is a word.
+pub fn (c: mut Code)->bit_count(kind: core::BitCount, lane: core::Lane) {
+    let bits: u64 = u64(lane.fixed_bytes()) * 8
+    if kind == core::BitCount.Trailing {
+        if bits < 32 {
+            // The bit above the lane, where the count of a zero ends.
+            c->integer_by(I32_OR, UNSIGNED_32, u64(1) << bits)
+        }
+        c->integer(I32_CTZ, lane)
+    } else {
+        if lane.is_signed_int() {
+            c->clear_above(lane)
+        }
+        if kind == core::BitCount.Ones {
+            c->integer(I32_POPCNT, lane)
+        } else {
+            c->integer(I32_CLZ, lane)
+            if bits < 32 {
+                c->integer_by(I32_SUB, UNSIGNED_32, 32 - bits)
+            }
+        }
+    }
+    if is_long(lane) {
+        c->op(I32_WRAP_I64)
+    }
+}
+
+// Of an unsigned lane.
+pub fn (c: mut Code)->byte_swap(lane: core::Lane) {
+    match lane.fixed_bytes() {
+        2 => {
+            // Twice over, the two bytes in the middle are the swapped ones.
+            c->integer_by(I32_MUL, UNSIGNED_32, 0x1_0001)
+            c->integer_by(I32_SHR_U, UNSIGNED_32, 8)
+            c->clear_above(lane)
+        }
+        4 => {
+            let x: u32 = c->local(wasm::ValueType.I32)
+            c->set(x)
+            c->get(x)
+            c->integer_by(I32_AND, UNSIGNED_32, 0xff00_ff00)
+            c->integer_by(I32_ROTL, UNSIGNED_32, 8)
+            c->get(x)
+            c->integer_by(I32_AND, UNSIGNED_32, 0x00ff_00ff)
+            c->integer_by(I32_ROTR, UNSIGNED_32, 8)
+            c->op(I32_OR)
+            c->give_back(wasm::ValueType.I32, x)
+        }
+        _ => {
+            let both: u32 = c->local(wasm::ValueType.V128)
+            c->wide_op(SIMD, I64X2_SPLAT)
+            c->set(both)
+            c->get(both)
+            c->get(both)
+            c->wide_op(SIMD, SHUFFLE)
+            c->raw([7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0])
+            c->wide_op(SIMD, I64X2_EXTRACT)
+            c->op(0)
+            c->give_back(wasm::ValueType.V128, both)
+        }
+    }
+}
+
+// Whether the operation's exact result is in the lane.
+pub fn (c: mut Code)->fits(kind: core::Arithmetic, lane: core::Lane, x: Operand, y: Operand) {
+    let bytes: u32 = lane.fixed_bytes()
+    let signed: bool = lane.is_signed_int()
+    if kind == core::Arithmetic.Div {
+        // Only the least number by -1 isn't. That y isn't 0 is checked apart.
+        c->push(x)
+        c->integer_by(I32_NE, lane, u64.wrap(lane.signed_min()))
+        c->push(y)
+        c->integer_by(I32_NE, lane, u64.MAX)
+        c->op(I32_OR)
+    } else if bytes < 4 {
+        c->fits_from(kind, lane, x, y, SIGNED_32)
+    } else if kind == core::Arithmetic.Mul {
+        if bytes == 4 {
+            c->fits_from(kind, lane, x, y, SIGNED_64)
+        } else {
+            c->product_fits(lane, x, y)
+        }
+    } else if !signed && kind == core::Arithmetic.Sub {
+        c->push(x)
+        c->push(y)
+        c->integer(I32_GE_U, lane)
+    } else {
+        // Whether the wrapped result lies on the side of x that y's sign says.
+        c->push(x)
+        c->push(y)
+        c->arithmetic(kind, lane, false)
+        c->push(x)
+        if !signed {
+            c->integer(I32_GE_U, lane)
+            return
+        }
+        c->integer(I32_LT_S, lane)
+        c->push(y)
+        c->constant(lane, 0)
+        if kind == core::Arithmetic.Add {
+            c->integer(I32_LT_S, lane)
+        } else {
+            c->integer(I32_GT_S, lane)
+        }
+        c->op(I32_EQ)
+    }
+}
+
+// Computes in `wide`, of twice the lane's bits or more, and sees whether that
+// fits. An unsigned product may pass the greatest number of `wide`; its bits
+// are all there, and the test of an unsigned lane reads them as unsigned.
+fn (c: mut Code)->fits_from(
+    kind: core::Arithmetic,
+    lane: core::Lane,
+    x: Operand,
+    y: Operand,
+    wide: core::Lane,
+) {
+    c->push(x)
+    c->convert(lane, wide)
+    c->push(y)
+    c->convert(lane, wide)
+    c->arithmetic(kind, wide, false)
+    let t: wasm::ValueType = value_type(wide)
+    let result: u32 = c->local(t)
+    c->set(result)
+    c->conversion_fits(wide, lane, Operand.Local{ index: result })
+    c->give_back(t, result)
+}
+
+// Of 64 bits. The wrapped product is right, or off by a multiple of 2^64. As
+// floats, both products are off by less than 2^-50 of themselves. Where the
+// wrapped one is right, neither passes 2^64, and they are less than 2^15 apart.
+// Where it is wrong, they are 2^64 apart or more, less an error that is as tiny
+// beside that: a product far past 2^64 is as far from the wrapped one.
+fn (c: mut Code)->product_fits(lane: core::Lane, x: Operand, y: Operand) {
+    c->push(x)
+    c->convert(lane, core::Lane.F64)
+    c->push(y)
+    c->convert(lane, core::Lane.F64)
+    c->op(F64_MUL)
+    c->push(x)
+    c->push(y)
+    c->op(I64_MUL)
+    c->convert(lane, core::Lane.F64)
+    c->op(F64_SUB)
+    c->op(F64_ABS)
+    c->constant(core::Lane.F64, TWO_TO_63)
+    c->op(F64_LT)
+}
+
+// Whether `x` is in the range of `to`: of a float to an integer, its integer
+// part; of an `f64` to an `f32`, once rounded, where infinities and NaNs are in.
+pub fn (c: mut Code)->conversion_fits(from: core::Lane, to: core::Lane, x: Operand) {
+    if to == core::Lane.F32 {
+        // Only finite numbers that round to infinity don't: from ROUNDS_UP to
+        // infinity, by their bits without the sign.
+        c->push(x)
+        c->op(F64_ABS)
+        c->op(I64_REINTERPRET_F64)
+        c->integer_by(I32_SUB, core::WIDE, ROUNDS_UP)
+        c->integer_by(I32_GE_U, core::WIDE, INFINITY - ROUNDS_UP)
+    } else if from.is_float() {
+        c->truncation_fits(from, to, x)
+    } else if from.is_signed_int() && to.fixed_bytes() >= from.fixed_bytes() {
+        // Only a negative number doesn't.
+        c->push(x)
+        c->integer_by(I32_GE_S, from, 0)
+    } else if from.is_signed_int() && to.is_signed_int() {
+        let size: u32 = to.fixed_bytes()
+        c->push(x)
+        c->push(x)
+        if is_long(from) {
+            c->op(I64_EXTEND8 + u8(size / 2))
+        } else {
+            c->op(I32_EXTEND8 + u8(size / 2))
+        }
+        c->integer(I32_EQ, from)
+    } else {
+        var greatest: u64 = to.mask()
+        if to.is_signed_int() {
+            greatest = u64(to.signed_max())
+        }
+        c->push(x)
+        c->integer_by(I32_LE_U, from, greatest)
+    }
+}
+
+// In `f64`, which has both bounds exactly: the lower one is open, so that what
+// is cut off to the least number is in. Below `i64.MIN` there is no such float,
+// and it is a bound itself. A NaN is on no side of either.
+fn (c: mut Code)->truncation_fits(from: core::Lane, to: core::Lane, x: Operand) {
+    var exponent: u64 = u64(to.fixed_bytes()) * 8
+    var lower: f64 = -1.0
+    var above: u8 = F64_GT
+    if to.is_signed_int() {
+        exponent -= 1
+        lower = f64(to.signed_min())
+        if exponent == 63 {
+            above = F64_GE
+        } else {
+            lower -= 1.0
+        }
+    }
+    c->push_double(from, x)
+    c->constant(core::Lane.F64, f64.to_bits(lower))
+    c->op(above)
+    c->push_double(from, x)
+    c->constant(core::Lane.F64, (1023 + exponent) << 52)
+    c->op(F64_LT)
+    c->op(I32_AND)
+}
+
+fn (c: mut Code)->push_double(from: core::Lane, x: Operand) {
+    c->push(x)
+    if from == core::Lane.F32 {
+        c->op(F64_PROMOTE_F32)
+    }
+}

@@ -1,0 +1,522 @@
+// Where each value of a graph is, and where its slots lie in the frame. One
+// walk from the graph's end to its start decides it: a value's uses are all
+// seen before the value.
+//
+// The code of a value read once can stand where it is read, so that the value
+// is only ever on WebAssembly's stack. A place in a block is the number of an
+// instruction, or for its terminator that of the instruction after the last.
+
+import std
+import std::math
+import kova_compiler::core
+
+pub enum Home implements std::Equality {
+    // Nothing reads it.
+    Unused,
+    // Made again at each use: a constant, an address, and such an address or
+    // a local one a constant number of bytes further on.
+    Again,
+    // Made inside its one user.
+    Stack,
+    Local,
+}
+
+// Of `Uses.last`: read outside its block, but only in those that it dominates.
+const ELSEWHERE: u32 = u32.MAX - 1
+// No reader ends its local: one did already, or none may.
+const KEPT: u32 = u32.MAX - 2
+// The most values made inside one another: `emit.kova` calls itself for each.
+const DEEPEST: u8 = 32
+
+// A value that names a later result of a call.
+struct CallResult {
+    value: core::ValueId,
+    lane: u8,
+    // The next of the same call.
+    next: u32,
+}
+
+struct Uses {
+    home: Home = Home.Unused,
+    many: bool = false,
+    // How deep in its user's code it would stand.
+    depth: u8 = 0,
+    // The block that reads it, and the place there of the last instruction
+    // whose code reads it, or `ELSEWHERE` or `KEPT`.
+    block: u32 = NONE,
+    last: u32 = NONE,
+    // Of a call's first result, in `Homes.lanes` the first that names a later.
+    lanes: u32 = NONE,
+}
+
+pub struct Homes {
+    rows: List<Uses> = List<Uses>.new(),
+    lanes: List<CallResult> = List<CallResult>.new(),
+    // By slot, where it is in the frame; `NONE` for one without a use.
+    slots: List<u32> = List<u32>.new(),
+    frame: u64 = 0,
+    alignment: u32 = 0,
+}
+
+pub fn Homes.new() Homes {
+    return Homes{ .. }
+}
+
+pub fn (h: Homes).of(v: core::ValueId) Home {
+    return h.rows[usize(v.index)].home
+}
+
+fn (h: Homes).lanes_of(call: core::ValueId) u32 {
+    return h.rows[usize(call.index)].lanes
+}
+
+// Whether nothing reads the local `v` after the instruction at `place` of its
+// block.
+fn (h: Homes).ends(v: core::ValueId, place: u32) bool {
+    return h.rows[usize(v.index)].last == place
+}
+
+// Whether the local of `v` is given back with the last of the blocks that its own dominates. In a
+// loop its block comes first each time round, so no later value of the local is lost.
+fn (h: Homes).lasts(v: core::ValueId) bool {
+    let u: Uses = h.rows[usize(v.index)]
+    return u.home == Home.Local && u.last == ELSEWHERE
+}
+
+fn (h: mut Homes)->keep(v: core::ValueId) {
+    h.rows[usize(v.index)].last = KEPT
+}
+
+pub fn (h: Homes).slot(s: core::SlotId) u32 {
+    return h.slots[usize(s.index)]
+}
+
+fn op_of(g: core::Graph, ix: core::Index, v: core::ValueId) ?core::Op {
+    let at: ?core::InstId = ix.defining_inst(g, v)
+    if at == null {
+        return null
+    }
+    return g.inst(at).op
+}
+
+// The bits of a number that is known.
+fn literal(g: core::Graph, ix: core::Index, v: core::ValueId) ?u64 {
+    let op: ?core::Op = op_of(g, ix, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Iconst => return op.bits
+        core::Op.Fconst => return op.bits
+        _ => return null
+    }
+}
+
+// The bytes that `step` adds to an address, if that is a constant that isn't
+// a step back: a load's own offset can't wrap, as a sum does.
+fn constant_step(g: core::Graph, ix: core::Index, step: core::ValueId) ?u32 {
+    let bits: ?u64 = literal(g, ix, step)
+    if bits == null || bits > u64(i32.MAX) {
+        return null
+    }
+    return u32(bits)
+}
+
+struct Reader {
+    block: u32,
+    place: u32,
+    depth: u8,
+}
+
+pub fn (h: mut Homes)->build(g: core::Graph, p: core::Payloads, ix: core::Index) {
+    refill(mut h.rows, g.lane_rows().len(), Uses{ .. })
+    refill(mut h.slots, g.slot_rows().len(), NONE)
+    h.lanes->clear()
+    let order: []core::BlockId = ix.rpo()
+    for k in 0..<order.len() {
+        let block: core::BlockId = order[order.len() - 1 - k]
+        h->term(g, p, ix, block)
+        h->block(g, p, ix, block)
+    }
+    h->place_slots(g)
+}
+
+fn (h: mut Homes)->reads(v: core::ValueId, by: Reader) {
+    let u: mut Uses = mut h.rows[usize(v.index)]
+    if u.last == NONE {
+        u.block = by.block
+        u.last = by.place
+        u.depth = by.depth
+        return
+    }
+    u.many = true
+    if u.block != by.block {
+        u.last = ELSEWHERE
+    } else if u.last < by.place {
+        u.last = by.place
+    }
+}
+
+// Reads that must find the value in a local, or make it again.
+fn (h: mut Homes)->reads_often(v: core::ValueId, by: Reader) {
+    h->reads(v, by)
+    h.rows[usize(v.index)].many = true
+}
+
+fn (h: mut Homes)->term(g: core::Graph, p: core::Payloads, ix: core::Index, block: core::BlockId) {
+    let place = u32(g.basic(block).insts.end())
+    let by = Reader{ block: block.index, place: place, depth: 1 }
+    let term: core::Term = term_of(g, block)
+    match term {
+        core::Term.Jump => {
+            let to: core::Run<core::ValueId> = g.basic(term.to).params
+            for i, v in p.values(term.args) {
+                let param: Uses = h.rows[usize(to.start) + i]
+                // Those of a loop's first block are read by blocks still to come.
+                if param.last != NONE || rank(ix, term.to) <= rank(ix, block) {
+                    h->reads(v, by)
+                }
+            }
+        }
+        core::Term.Branch => h->reads(term.cond, by)
+        core::Term.Switch => h->reads(term.value, by)
+        core::Term.Check => h->check(p.check(term.pred), by)
+        core::Term.Ret => {
+            let value: ?core::ValueId = term.value
+            if value != null {
+                h->reads(value, by)
+            }
+        }
+        core::Term.RetLanes => {
+            for v in p.values(term.values) {
+                h->reads(v, by)
+            }
+        }
+        core::Term.Panic => {
+            let reason: core::PanicReason = p.panic_payload(term.payload).reason
+            match reason {
+                core::PanicReason.Message, core::PanicReason.InlineMessage => {}
+                core::PanicReason.Dynamic => h->reads(reason.address, by)
+                core::PanicReason.Index => {
+                    h->reads(reason.pair[0], by)
+                    h->reads(reason.pair[1], by)
+                }
+                core::PanicReason.Slice => {
+                    h->reads(reason.bounds.count, by)
+                    h->reads_some(reason.bounds.start, by)
+                    h->reads_some(reason.bounds.end, by)
+                }
+                core::PanicReason.ByteOrder => h->reads(reason.count, by)
+            }
+        }
+    }
+}
+
+fn (h: mut Homes)->reads_some(v: ?core::ValueId, by: Reader) {
+    if v != null {
+        h->reads(v, by)
+    }
+}
+
+fn (h: mut Homes)->check(pred: core::Predicate, by: Reader) {
+    match pred {
+        core::Predicate.Fits => {
+            h->reads_often(pred.pair[0], by)
+            h->reads_often(pred.pair[1], by)
+        }
+        core::Predicate.Conversion => h->reads_often(pred.value, by)
+        core::Predicate.Nonzero => h->reads(pred.value, by)
+        core::Predicate.UnsignedLimit => h->reads(pred.value, by)
+        core::Predicate.Index => {
+            h->reads(pred.pair[0], by)
+            h->reads(pred.pair[1], by)
+        }
+        core::Predicate.Slice => {
+            // As `slice` in `emit.kova` reads them.
+            if pred.bounds.end != null {
+                h->reads(pred.bounds.count, by)
+                h->reads_some(pred.bounds.end, by)
+            }
+            if pred.bounds.start != null {
+                h->reads_some(pred.bounds.start, by)
+                h->reads(pred.bounds.stop, by)
+            }
+        }
+        core::Predicate.ByteOrder => h->reads(pred.count, by)
+    }
+}
+
+fn (h: mut Homes)->block(g: core::Graph, p: core::Payloads, ix: core::Index, block: core::BlockId) {
+    let row: core::Basic = g.basic(block)
+    // The nearest write or call after the instruction.
+    var write: u32 = NONE
+    for k in 0..<usize(row.insts.count) {
+        let place = u32(row.insts.end() - 1 - k)
+        let inst: core::Inst = g.inst(core::InstId{ index: place })
+        var by = Reader{ block: block.index, place: place, depth: 1 }
+        let effect: core::Effect = p.effect_of(inst.op)
+        let result: ?core::ValueId = inst.result
+        if effect == core::Effect.Marker {
+            continue
+        }
+        if result != null && h->names_result(ix, inst.op, result, block) {
+            continue
+        }
+        if effect == core::Effect.Write || is_call(inst.op) {
+            write = place
+            if result != null {
+                h->in_local(result, block)
+            }
+        } else if result != null {
+            let uses: Uses = h.rows[usize(result.index)]
+            if uses.last == NONE {
+                continue
+            }
+            let local_to_block: bool = uses.block == block.index && uses.last != ELSEWHERE
+            let once: bool = local_to_block && !uses.many && uses.depth < DEEPEST
+            let home: Home = Homes.home_of(g, ix, inst.op, once, effect, uses.last <= write)
+            h.rows[usize(result.index)].home = home
+            if !local_to_block {
+                h.rows[usize(result.index)].last = ELSEWHERE
+            }
+            match home {
+                Home.Stack => {
+                    by.place = uses.last
+                    by.depth = uses.depth + 1
+                }
+                Home.Again => {
+                    h->reads_again(inst.op, uses, local_to_block)
+                    continue
+                }
+                _ => {}
+            }
+        }
+        h->operands(g, p, ix, inst.op, by)
+    }
+    for i in 0..<row.params.count {
+        h->in_local(core::ValueId{ index: row.params.start + i }, block)
+    }
+    if block == core::ENTRY {
+        for i in 0..<g.lane_rows().len() {
+            let v = core::ValueId{ index: u32(i) }
+            let def: ?core::Def = ix.definition(v)
+            // An input: they come first.
+            if def == null || def.block != core::ENTRY || def.order != 0 {
+                break
+            }
+            h->in_local(v, block)
+        }
+    }
+}
+
+// Whether `op` gives `v` as a later result of a call. The call sets its local.
+fn (h: mut Homes)->names_result(
+    ix: core::Index,
+    op: core::Op,
+    v: core::ValueId,
+    block: core::BlockId,
+) bool {
+    match op {
+        core::Op.CallLane => {
+            h->in_local(v, block)
+            let def: ?core::Def = ix.definition(op.call)
+            if def == null || def.block != block {
+                // The call sets it, which a loop around this block may leave out.
+                h->keep(v)
+            }
+            let call: mut Uses = mut h.rows[usize(op.call.index)]
+            h.lanes->push(CallResult{ value: v, lane: op.lane, next: call.lanes })
+            call.lanes = u32(h.lanes.len() - 1)
+            return true
+        }
+        _ => return false
+    }
+}
+
+// A value that has a local whoever reads it.
+fn (h: mut Homes)->in_local(v: core::ValueId, block: core::BlockId) {
+    let u: mut Uses = mut h.rows[usize(v.index)]
+    if u.last != NONE {
+        u.home = Home.Local
+        if u.block != block.index {
+            u.last = ELSEWHERE
+        }
+    }
+}
+
+fn is_call(op: core::Op) bool {
+    match op {
+        core::Op.Call, core::Op.CallIndirect, core::Op.RuntimeCall, core::Op.ForeignCall => {
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn Homes.home_of(
+    g: core::Graph,
+    ix: core::Index,
+    op: core::Op,
+    once: bool,
+    effect: core::Effect,
+    unwritten: bool,
+) Home {
+    match op {
+        core::Op.Iconst,
+        core::Op.Fconst,
+        core::Op.Pnull,
+        core::Op.SlotAddr,
+        core::Op.SymAddr,
+        core::Op.ImportAddr,
+        core::Op.WitnessAddr,
+        core::Op.OutlineAddr,
+        core::Op.ClosureAddr,
+        core::Op.EntryAddr,
+        core::Op.DataAddr,
+        core::Op.StaticAddr => return Home.Again
+        core::Op.PtrAdd => {
+            if !once && constant_step(g, ix, op.pair[1]) != null {
+                return Home.Again
+            }
+        }
+        _ => {}
+    }
+    if once && (effect == core::Effect.Pure || unwritten) {
+        return Home.Stack
+    }
+    return Home.Local
+}
+
+// What code made again at each use of a value reads there.
+fn (h: mut Homes)->reads_again(op: core::Op, uses: Uses, local_to_block: bool) {
+    match op {
+        core::Op.SlotAddr => h.slots[usize(op.slot.index)] = 0
+        core::Op.PtrAdd => {
+            var place: u32 = uses.last
+            if !local_to_block {
+                place = ELSEWHERE
+            }
+            h->reads_often(op.pair[0], Reader{ block: uses.block, place: place, depth: 1 })
+        }
+        _ => {}
+    }
+}
+
+fn (h: mut Homes)->operands(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    op: core::Op,
+    by: Reader,
+) {
+    match op {
+        core::Op.PtrAdd => {
+            h->reads(op.pair[0], by)
+            if constant_step(g, ix, op.pair[1]) == null {
+                h->reads(op.pair[1], by)
+            }
+        }
+        core::Op.Load => h->reads(op.pointer, by)
+        core::Op.Store => {
+            h->reads(op.pointer, by)
+            h->reads(op.value, by)
+        }
+        core::Op.MemCopy => h->copies(op.dest, op.source, op.bytes, by)
+        core::Op.MemFill => {
+            if literal(g, ix, op.byte) == 0 && in_parts(op.bytes) {
+                h->reads_often(op.dest, by)
+            } else {
+                h->reads(op.dest, by)
+                h->reads(op.byte, by)
+            }
+        }
+        core::Op.Call => h->reads_all(p, op.call, by)
+        core::Op.RuntimeCall => {
+            let copy: ?Copy = constant_copy(g, p, ix, op.call)
+            if copy != null {
+                h->copies(copy.dest, copy.source, copy.bytes, by)
+            } else {
+                h->reads_all(p, op.call, by)
+            }
+        }
+        core::Op.ForeignCall => h->reads_all(p, op.call, by)
+        core::Op.CallIndirect => {
+            h->reads_all(p, op.call, by)
+            h->reads(op.code, by)
+        }
+        core::Op.Select => {
+            h->reads(op.cond, by)
+            h->reads(op.yes, by)
+            h->reads(op.no, by)
+        }
+        core::Op.Convert => h->reads(op.value, by)
+        core::Op.NumericConvert => h->reads(op.value, by)
+        core::Op.Bitcast => h->reads(op.value, by)
+        core::Op.FloatSqrt => h->reads(op.value, by)
+        core::Op.BitCount => h->reads(op.value, by)
+        core::Op.ByteSwap => h->reads(op.value, by)
+        core::Op.Arithmetic => {
+            h->reads(op.pair[0], by)
+            h->reads(op.pair[1], by)
+        }
+        core::Op.Compare => {
+            h->reads(op.pair[0], by)
+            h->reads(op.pair[1], by)
+        }
+        core::Op.Vector => {
+            for v in op.kind.operands(op.pair) {
+                h->reads(v, by)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (h: mut Homes)->copies(dest: core::ValueId, source: core::ValueId, bytes: u32, by: Reader) {
+    if in_parts(bytes) {
+        h->reads_often(dest, by)
+        h->reads_often(source, by)
+    } else {
+        h->reads(dest, by)
+        h->reads(source, by)
+    }
+}
+
+fn (h: mut Homes)->reads_all(p: core::Payloads, call: core::CallId, by: Reader) {
+    for v in p.values(p.call(call).args) {
+        h->reads(v, by)
+    }
+}
+
+// The slots that something reads, by falling alignment, so that only the
+// first may need more of the frame than its size.
+fn (h: mut Homes)->place_slots(g: core::Graph) {
+    h.frame = 0
+    h.alignment = 1
+    var largest: u32 = 1
+    for i, s in g.slot_rows() {
+        if h.slots[i] != NONE && s.alignment > largest {
+            largest = s.alignment
+        }
+    }
+    h.alignment = largest
+    var alignment: u32 = largest
+    for alignment != 0 {
+        for i, s in g.slot_rows() {
+            let fits: bool = s.alignment == alignment || (alignment == 1 && s.alignment == 0)
+            if h.slots[i] != NONE && fits {
+                // Sizes are multiples of alignments in all but C's packed types.
+                h.frame = align_up(h.frame, alignment)
+                h.slots[i] = u32.wrap(h.frame)
+                // An empty value has an address too.
+                h.frame += u64(math::max(s.size, 1))
+            }
+        }
+        alignment /= 2
+    }
+}
+
+fn align_up(n: u64, alignment: u32) u64 {
+    let mask = u64(alignment) - 1
+    return (n + mask) & ~mask
+}

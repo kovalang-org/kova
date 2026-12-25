@@ -144,12 +144,16 @@ FAILING = '''
 '''
 
 
-def runner(target):
-    """TARGETS's command for `target`, or None where its program isn't on the PATH."""
+def run_env(target):
+    """The variables under which `kova` builds for `target` and runs what it made by TARGETS's command, or None where
+    that command's program isn't on the PATH."""
     program, *words = TARGETS[target].split()
     if shutil.which(program) is None:
         return None
-    return ' '.join([node() if program == 'node' else program, *words])
+    env = {RUNNER: ' '.join([node() if program == 'node' else program, *words])}
+    if target == 'browser-wasm':
+        env['KOVA_INTERNAL_WASM'] = '1'  # `kova` admits this target to nobody else yet.
+    return env
 
 
 def node():

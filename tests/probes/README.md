@@ -57,7 +57,9 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | The file of an earlier build's work: many processes that write, use, damage and replace one | `reuse-file` |
 | Where kova keeps what later runs of a large program rest on, when it keeps nothing, and an unchanged build beside kept code | `kept-programs` |
 | The object for Windows, linked by `lld-link` and read back; nothing runs | `windows-object` |
-| The graphs of `std` and `bench/` for a target with 32-bit words, verified after every pass; no code is made | `graphs-32-bit` |
+| `std`, and what a page can run of `bench/`, as modules: every graph, of 32-bit words, verified after every pass, and every module taken by node; nothing runs | `page-modules` |
+| Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
+| WebAssembly for each operation on numbers and vectors, run in node on every lane and compared with native results; and for random graphs, compared with a walk over each graph | `wasm-operators` |
 | The executables kova's own linker writes for Windows, read beside `lld-link`'s of the same inputs; nothing runs | `windows-image` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
 | The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |

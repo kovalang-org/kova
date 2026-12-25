@@ -1,0 +1,80 @@
+import std::hex
+import std::testing
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link::wasm
+
+fn started() Code {
+    var c = Code.new()
+    c->start([wasm::ValueType.I32], [])
+    return c
+}
+
+test "a value set and read at once stays on the stack" {
+    var c: Code = started()
+    for _ in 0..<300 {
+        c->local(wasm::ValueType.I32)
+    }
+    c->set(300)
+    c->get(300)
+    testing::expect(hex::encode(c.bytes) == "22ac02")
+    // Not the local that was set, or not right after.
+    c->set(2)
+    c->get(1)
+    c->get(2)
+    testing::expect(hex::encode(c.bytes) == "22ac02210220012002")
+    // One `set` can't become two.
+    c.bytes->clear()
+    c->set(1)
+    c->get(1)
+    c->get(1)
+    testing::expect(hex::encode(c.bytes) == "22012001")
+}
+
+test "constants of small integers are extended by their own sign" {
+    var c: Code = started()
+    c->constant(core::Lane.Int{ bits: 8, signed: false }, 0xff)
+    c->constant(core::Lane.Int{ bits: 8, signed: true }, 0xff)
+    c->constant(core::Lane.Int{ bits: 32, signed: false }, 0xffff_ffff)
+    c->constant(core::Lane.Int{ bits: 64, signed: false }, u64.MAX)
+    c->constant(core::Lane.Ptr, 0xffff_fff8)
+    c->constant(core::Lane.Bool, 1)
+    testing::expect(hex::encode(c.bytes) == "41ff01417f417f427f41784101")
+}
+
+test "a local is used again once it is given back, by its type" {
+    var c: Code = started()
+    let first: u32 = c->local(wasm::ValueType.I32)
+    let wide: u32 = c->local(wasm::ValueType.I64)
+    testing::expect(first == 1 && wide == 2)
+    c->give_back(wasm::ValueType.I32, first)
+    testing::expect(c->local(wasm::ValueType.I64) == 3)
+    testing::expect(c->local(wasm::ValueType.I32) == first)
+    testing::expect(c->local(wasm::ValueType.I32) == 4)
+    testing::expect(c.local_count() == 5)
+}
+
+test "a fragment has its types, its locals and its instructions" {
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    var c: Code = started()
+    c->local(wasm::ValueType.F64)
+    let callee: image::Name = try out->name("kova", "app::callee")
+    c->call(callee, [], [wasm::ValueType.I32])
+    // The function's own type isn't written twice.
+    c->call_indirect([wasm::ValueType.I32], [])
+    c->address(c->text("hi"), false)
+    c->op(DROP)
+    c->op(END)
+    c->finish(mut out, try out->name("kova", "app::f"), false)
+    let f: image::Fragment = out.rows.fragments()[0]
+    let code: image::Section = out.rows.sections(f)[0]
+    testing::expect(hex::encode(out.bytes(code.bytes)) == "017f0000017f01017c1011411a0b")
+    testing::expect(out.bytes(out.rows.sections(f)[1].bytes) == "hi\0".bytes())
+    let own_range: ?image::Range = out.rows.symbols(f)[0].range()
+    testing::expect(own_range != null && own_range.offset == 6 && own_range.size == 8)
+    var said = ""
+    for x in out.rows.fixups(f) {
+        said->append(" ${x.kind}@${x.offset}+${x.addend}")
+    }
+    testing::expect(said == " 2@10+3 3@11+0 6@12+0")
+}

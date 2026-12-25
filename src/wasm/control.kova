@@ -1,0 +1,313 @@
+// A graph's blocks as WebAssembly nests them. Its branches leave enclosing
+// blocks and loops and can go nowhere else, so the order follows the dominator
+// tree (N. Ramsey, "Beyond Relooper", 2022): a block that several edges enter
+// stands after a `block` around all that leads there, a loop's first block
+// opens a `loop`, and any other block stands where its one edge is. No block is
+// written twice. A check that always passes is a jump, and its failure is written
+// nowhere. This writes no code.
+
+import std
+import kova_compiler::core
+
+pub enum Step implements std::Equality {
+    Loop,
+    Block,
+    If,
+    End,
+    // The instructions of a block.
+    Body {
+        block: core::BlockId,
+    },
+    // The condition of its `Branch` or `Check`, or the opposite.
+    Condition {
+        block: core::BlockId,
+        negate: bool,
+    },
+    // The arguments of its `Jump`, to the parameters.
+    Arguments {
+        block: core::BlockId,
+    },
+    Branch {
+        depth: u32,
+    },
+    BranchIf {
+        depth: u32,
+    },
+    // Its `Switch`, with a depth for each target.
+    Table {
+        block: core::BlockId,
+        depths: core::Run<u32>,
+    },
+    // Its `Ret`, `RetLanes` or `Panic`.
+    Leave {
+        block: core::BlockId,
+    },
+    // All that it dominates is written. No code.
+    Done {
+        block: core::BlockId,
+    },
+}
+
+enum Work {
+    // The block and all it dominates.
+    Tree {
+        block: core::BlockId,
+    },
+    Close,
+    Done {
+        block: core::BlockId,
+    },
+}
+
+const NONE: u32 = u32.MAX
+
+pub struct Structure {
+    steps: List<Step> = List<Step>.new(),
+    depths: List<u32> = List<u32>.new(),
+    // By block: whether several edges, or a switch's, enter it from before.
+    merges: List<bool> = List<bool>.new(),
+    headers: List<bool> = List<bool>.new(),
+    // By block: the last in order of the merges it dominates at once, and of
+    // a merge the one before it.
+    last_merge: List<u32> = List<u32>.new(),
+    merge_before: List<u32> = List<u32>.new(),
+    // How many of `block`, `loop` and `if` are open, and by block which of
+    // them a branch to it leaves: its `loop` from inside, else its `block`.
+    labels: u32 = 0,
+    loops: List<u32> = List<u32>.new(),
+    blocks: List<u32> = List<u32>.new(),
+    work: List<Work> = List<Work>.new(),
+}
+
+pub fn Structure.new() Structure {
+    return Structure{ .. }
+}
+
+pub fn (s: Structure).step_rows() []Step in s {
+    return s.steps
+}
+
+pub fn (s: Structure).depths_of(run: core::Run<u32>) []u32 in s {
+    return s.depths[usize(run.start)..<run.end()]
+}
+
+fn refill<T: std::Clone>(rows: mut List<T>, count: usize, fill: T) {
+    rows->clear()
+    rows->reserve(count)
+    for _ in 0..<count {
+        rows->push(fill.clone())
+    }
+}
+
+fn rank(ix: core::Index, block: core::BlockId) u32 {
+    return ix.rank(block) ?? NONE
+}
+
+fn term_of(g: core::Graph, block: core::BlockId) core::Term {
+    let term: ?core::Term = g.basic(block).term
+    if term == null {
+        panic("a verified graph has an open block")
+    }
+    return term
+}
+
+// Orders the blocks. False if a loop is entered other than by its first block:
+// no nesting of blocks has such a loop, and lowering makes none.
+pub fn (s: mut Structure)->build(g: core::Graph, p: core::Payloads, ix: core::Index) bool {
+    s.steps->clear()
+    s.depths->clear()
+    if !s->classify(g, ix) {
+        return false
+    }
+    s.labels = 0
+    // How many steps at the end are `Done`.
+    var done: usize = 0
+    s.work->push(Work.Tree{ block: core::ENTRY })
+    for let next = s.work->pop() {
+        match next {
+            Work.Tree => s->tree(g, p, ix, next.block)
+            Work.Close => {
+                s.steps->push(Step.End)
+                s.labels -= 1
+            }
+            Work.Done => {
+                s.steps->push(Step.Done{ block: next.block })
+                done += 1
+                continue
+            }
+        }
+        done = 0
+    }
+    // Nothing comes after the last ones that they could tell something.
+    s.steps->keep_first(s.steps.len() - done)
+    return true
+}
+
+fn (s: mut Structure)->classify(g: core::Graph, ix: core::Index) bool {
+    let count: usize = g.block_rows().len()
+    refill(mut s.merges, count, false)
+    refill(mut s.headers, count, false)
+    refill(mut s.last_merge, count, NONE)
+    refill(mut s.merge_before, count, NONE)
+    refill(mut s.loops, count, NONE)
+    refill(mut s.blocks, count, NONE)
+    for at, block in ix.rpo() {
+        var forward: u32 = 0
+        var switched = false
+        for from in ix.preds(block) {
+            if rank(ix, from) < u32(at) {
+                forward += 1
+                match term_of(g, from) {
+                    core::Term.Switch => switched = true
+                    _ => {}
+                }
+            } else if ix.dominates(block, from) {
+                s.headers[usize(block.index)] = true
+            } else {
+                return false
+            }
+        }
+        if forward > 1 || switched {
+            let above = usize((ix.idom(block) ?? core::ENTRY).index)
+            s.merges[usize(block.index)] = true
+            s.merge_before[usize(block.index)] = s.last_merge[above]
+            s.last_merge[above] = block.index
+        }
+    }
+    return true
+}
+
+fn (s: mut Structure)->open(step: Step) {
+    s.steps->push(step)
+    s.labels += 1
+}
+
+fn (s: mut Structure)->tree(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    block: core::BlockId,
+) {
+    let at = usize(block.index)
+    s.work->push(Work.Done{ block: block })
+    if s.headers[at] {
+        s.loops[at] = s.labels
+        s->open(Step.Loop)
+        s.work->push(Work.Close)
+    }
+    // The last stands outermost, and so after all the others.
+    var merge: u32 = s.last_merge[at]
+    for merge != NONE {
+        s.blocks[usize(merge)] = s.labels
+        s->open(Step.Block)
+        s.work->push(Work.Tree{ block: core::BlockId{ index: merge } })
+        s.work->push(Work.Close)
+        merge = s.merge_before[usize(merge)]
+    }
+    s.steps->push(Step.Body{ block: block })
+    let term: core::Term = term_of(g, block)
+    match term {
+        core::Term.Jump => {
+            if term.args.count != 0 {
+                s.steps->push(Step.Arguments{ block: block })
+            }
+            s->go(ix, block, term.to)
+        }
+        core::Term.Branch => s->two_ways(ix, block, term.yes, term.no, panics(g, term.no))
+        core::Term.Check => {
+            if always_passes(g, p, ix, p.check(term.pred)) {
+                s->go(ix, block, term.success)
+            } else {
+                s->two_ways(ix, block, term.success, term.failure, true)
+            }
+        }
+        core::Term.Switch => {
+            let first = u32(s.depths.len())
+            for to in p.edges(term.targets) {
+                // Each of a switch's targets is a merge or a loop.
+                s.depths->push(s.depth(ix, block, to) ?? NONE)
+            }
+            let depths = core::Run<u32>{ start: first, count: term.targets.count }
+            s.steps->push(Step.Table{ block: block, depths: depths })
+        }
+        core::Term.Ret, core::Term.RetLanes, core::Term.Panic => {
+            s.steps->push(Step.Leave{ block: block })
+        }
+    }
+}
+
+// Whether a check always passes, as one of a constant does.
+fn always_passes(g: core::Graph, p: core::Payloads, ix: core::Index, pred: core::Predicate) bool {
+    match pred {
+        core::Predicate.Nonzero => return (literal(g, ix, pred.value) ?? 0) != 0
+        core::Predicate.UnsignedLimit, core::Predicate.Conversion => {
+            return core::Facts.new().holds(g, p, ix, pred)
+        }
+        _ => return false
+    }
+}
+
+fn panics(g: core::Graph, block: core::BlockId) bool {
+    match term_of(g, block) {
+        core::Term.Panic => return true
+        _ => return false
+    }
+}
+
+// How many open blocks lie inside the one that a branch leaves, or null if
+// `to` is written in the branch's place.
+fn (s: Structure).depth(ix: core::Index, from: core::BlockId, to: core::BlockId) ?u32 {
+    let at = usize(to.index)
+    if rank(ix, to) <= rank(ix, from) {
+        return s.labels - 1 - s.loops[at]
+    }
+    if s.merges[at] {
+        return s.labels - 1 - s.blocks[at]
+    }
+    return null
+}
+
+// Control goes from the end of `from` to `to`.
+fn (s: mut Structure)->go(ix: core::Index, from: core::BlockId, to: core::BlockId) {
+    let depth: ?u32 = s.depth(ix, from, to)
+    if depth == null {
+        s.work->push(Work.Tree{ block: to })
+    } else if depth != 0 || rank(ix, to) <= rank(ix, from) {
+        s.steps->push(Step.Branch{ depth: depth })
+    }
+    // Else `to` stands right after the innermost block, which ends here.
+}
+
+// `no_inside` says which of two blocks written here stands in the `if`: the
+// other follows it, without nesting.
+fn (s: mut Structure)->two_ways(
+    ix: core::Index,
+    from: core::BlockId,
+    yes: core::BlockId,
+    no: core::BlockId,
+    no_inside: bool,
+) {
+    let far_yes: ?u32 = s.depth(ix, from, yes)
+    let far_no: ?u32 = s.depth(ix, from, no)
+    if far_yes != null {
+        s.steps->push(Step.Condition{ block: from, negate: false })
+        s.steps->push(Step.BranchIf{ depth: far_yes })
+        s->go(ix, from, no)
+    } else if far_no != null {
+        s.steps->push(Step.Condition{ block: from, negate: true })
+        s.steps->push(Step.BranchIf{ depth: far_no })
+        s->go(ix, from, yes)
+    } else {
+        s.steps->push(Step.Condition{ block: from, negate: no_inside })
+        s->open(Step.If)
+        var inside: core::BlockId = yes
+        var after: core::BlockId = no
+        if no_inside {
+            inside = no
+            after = yes
+        }
+        s.work->push(Work.Tree{ block: after })
+        s.work->push(Work.Close)
+        s.work->push(Work.Tree{ block: inside })
+    }
+}

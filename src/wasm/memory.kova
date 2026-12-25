@@ -1,0 +1,284 @@
+// Loads, stores, copies, fills, and the function's frame, which is a part of
+// the stack in memory: wasm's own stack and locals have no address.
+
+import std::math
+import kova_compiler::core
+import kova_compiler::link::wasm
+
+// The most bytes that a copy or fill of a constant size does by loads and
+// stores.
+const IN_PLACE: u32 = 128
+const MEMORY_COPY: u32 = 10
+const MEMORY_FILL: u32 = 11
+const V128_LOAD: u32 = 0
+const V128_STORE: u32 = 11
+
+fn (c: mut Code)->load(lane: core::Lane, offset: u32) {
+    match lane {
+        core::Lane.Bool => c->memory(0x2d, offset)
+        core::Lane.Ptr => c->memory(0x28, offset)
+        core::Lane.F32 => c->memory(0x2a, offset)
+        core::Lane.F64 => c->memory(0x2b, offset)
+        core::Lane.Vec => c->memory_vector(V128_LOAD, offset)
+        core::Lane.Int => {
+            let code: u8
+            if lane.bits == 64 {
+                code = 0x29
+            } else if lane.bits == 32 {
+                code = 0x28
+            } else if lane.bits == 16 {
+                code = 0x2f - u8(lane.signed)
+            } else {
+                code = 0x2d - u8(lane.signed)
+            }
+            c->memory(code, offset)
+        }
+    }
+}
+
+fn (c: mut Code)->store(lane: core::Lane, offset: u32) {
+    match lane {
+        core::Lane.Bool => c->memory(0x3a, offset)
+        core::Lane.Ptr => c->memory(0x36, offset)
+        core::Lane.F32 => c->memory(0x38, offset)
+        core::Lane.F64 => c->memory(0x39, offset)
+        core::Lane.Vec => c->memory_vector(V128_STORE, offset)
+        core::Lane.Int => {
+            let code: u8
+            if lane.bits == 64 {
+                code = 0x37
+            } else if lane.bits == 32 {
+                code = 0x36
+            } else if lane.bits == 16 {
+                code = 0x3b
+            } else {
+                code = 0x3a
+            }
+            c->memory(code, offset)
+        }
+    }
+}
+
+// Whether a copy or fill of so many bytes reads its addresses more than once.
+fn in_parts(bytes: u32) bool {
+    return bytes <= IN_PLACE && bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8
+}
+
+// A part of `bytes` in place, from `at` on; the last ones may overlap.
+struct Part {
+    at: u32,
+    lane: core::Lane,
+}
+
+fn part_at(done: u32, bytes: u32, widest: u32) Part {
+    let left: u32 = bytes - done
+    var size: u32 = widest
+    for size > left {
+        size = size / 2
+    }
+    var at: u32 = done
+    if left < 8 && size != left {
+        // One wider part that ends with the last byte.
+        if bytes >= 8 && left > 4 {
+            size = 8
+            at = bytes - 8
+        } else if bytes >= 4 && left < 4 {
+            size = 4
+            at = bytes - 4
+        }
+    }
+    if size == 16 {
+        return Part{ at: at, lane: core::Lane.Vec }
+    }
+    return Part{ at: at, lane: core::Lane.Int{ bits: u8(size * 8), signed: false } }
+}
+
+struct Copy {
+    dest: core::ValueId,
+    source: core::ValueId,
+    bytes: u32,
+}
+
+// The copy that a call of the runtime makes, if its size is a constant small
+// enough to do in place. A run's copy whose two counts are the same constant
+// passes its test, and then only moves bytes.
+fn constant_copy(g: core::Graph, p: core::Payloads, ix: core::Index, call: core::CallId) ?Copy {
+    let row: core::CallRow = p.call(call)
+    let args: []core::ValueId = p.values(row.args)
+    let bytes: ?u64
+    let source: core::ValueId
+    if row.callee == core::RUNTIME_MEMMOVE {
+        source = args[1]
+        bytes = literal(g, ix, args[2])
+    } else if row.callee == core::RUNTIME_COPY_RUN {
+        let count: ?u64 = literal(g, ix, args[1])
+        let size: ?u64 = literal(g, ix, args[4])
+        if count == null || size == null || count != literal(g, ix, args[3]) {
+            return null
+        }
+        source = args[2]
+        bytes = math::checked_mul(count, size)
+    } else {
+        return null
+    }
+    if bytes == null || bytes > u64(IN_PLACE) {
+        return null
+    }
+    return Copy{ dest: args[0], source: source, bytes: u32(bytes) }
+}
+
+// Pushes an address for a load or store, which adds the offset it returns.
+// That sum can't wrap, so only steps forward go into it.
+fn (e: mut Emitter)->address(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    v: core::ValueId,
+    offset: u32,
+) u32 {
+    var at: core::ValueId = v
+    var sum: u32 = offset
+    for e.homes.of(at) != Home.Local {
+        let op: core::Op = op_of(g, ix, at) ?? core::Op.Pnull
+        match op {
+            core::Op.SlotAddr => {
+                let slot: u32 = e.homes.slot(op.slot)
+                if slot <= u32(i32.MAX) - math::min(sum, u32(i32.MAX)) {
+                    e.code->get(e.frame)
+                    return sum + slot
+                }
+                break
+            }
+            core::Op.PtrAdd => {
+                let step: ?u32 = constant_step(g, ix, op.pair[1])
+                if step == null || step > u32(i32.MAX) - math::min(sum, u32(i32.MAX)) {
+                    break
+                }
+                sum += step
+                at = op.pair[0]
+            }
+            _ => break
+        }
+    }
+    e->value(g, p, ix, at)
+    return sum
+}
+
+// Pushes an address that is used as it is.
+fn (e: mut Emitter)->pointer(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    v: core::ValueId,
+    offset: u32,
+) {
+    let sum: u32 = e->address(g, p, ix, v, offset)
+    if sum != 0 {
+        e.code->constant(core::Lane.Ptr, u64(sum))
+        e.code->op(I32_ADD)
+    }
+}
+
+// All is loaded before anything is stored: the two may overlap.
+fn (e: mut Emitter)->copies(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    copy: Copy,
+    disp: u32,
+    from_disp: u32,
+) {
+    if copy.bytes > IN_PLACE {
+        e->pointer(g, p, ix, copy.dest, disp)
+        e->pointer(g, p, ix, copy.source, from_disp)
+        e.code->constant(core::Lane.Ptr, u64(copy.bytes))
+        e.code->wide_op(NUMERIC, MEMORY_COPY)
+        e.code->raw([0, 0])
+        return
+    }
+    var parts: [18]Part = [18]Part.filled(Part{ at: 0, lane: core::Lane.Vec })
+    var offsets: [18]u32 = [18]u32.filled(0)
+    var count: usize = 0
+    var done: u32 = 0
+    for done < copy.bytes {
+        let part: Part = part_at(done, copy.bytes, 8)
+        parts[count] = part
+        offsets[count] = e->address(g, p, ix, copy.dest, disp + part.at)
+        let from: u32 = e->address(g, p, ix, copy.source, from_disp + part.at)
+        e.code->load(part.lane, from)
+        count += 1
+        done = part.at + part.lane.fixed_bytes()
+    }
+    for count != 0 {
+        count -= 1
+        e.code->store(parts[count].lane, offsets[count])
+    }
+}
+
+fn (e: mut Emitter)->fill(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    dest: core::ValueId,
+    disp: u32,
+    byte: core::ValueId,
+    bytes: u32,
+) {
+    if bytes > IN_PLACE || literal(g, ix, byte) != 0 {
+        e->pointer(g, p, ix, dest, disp)
+        e->value(g, p, ix, byte)
+        e.code->constant(core::Lane.Ptr, u64(bytes))
+        e.code->wide_op(NUMERIC, MEMORY_FILL)
+        e.code->raw([0])
+        return
+    }
+    var done: u32 = 0
+    for done < bytes {
+        let part: Part = part_at(done, bytes, 16)
+        let offset: u32 = e->address(g, p, ix, dest, disp + part.at)
+        e.code->constant(part.lane, 0)
+        e.code->store(part.lane, offset)
+        done = part.at + part.lane.fixed_bytes()
+    }
+}
+
+// Takes the frame from the stack, and keeps its address in a local.
+fn (e: mut Emitter)->enter() {
+    if e.homes.frame == 0 {
+        return
+    }
+    let c: mut Code = mut e.code
+    let size: u64 = align_up(e.homes.frame, 16)
+    e.frame = c->local(wasm::ValueType.I32)
+    c->stack_pointer(GLOBAL_GET)
+    if e.homes.alignment > 16 {
+        // The stack is aligned to 16: the caller's end is kept.
+        e.caller = c->local(wasm::ValueType.I32)
+        c->set(e.caller)
+        c->get(e.caller)
+    }
+    c->constant(core::Lane.Ptr, size)
+    c->op(I32_SUB)
+    if e.homes.alignment > 16 {
+        c->constant(core::Lane.Ptr, u64.wrap(-i64(e.homes.alignment)))
+        c->op(I32_AND)
+    }
+    c->set(e.frame)
+    c->get(e.frame)
+    c->stack_pointer(GLOBAL_SET)
+}
+
+fn (e: mut Emitter)->leave() {
+    if e.homes.frame == 0 {
+        return
+    }
+    let c: mut Code = mut e.code
+    if e.homes.alignment > 16 {
+        c->get(e.caller)
+    } else {
+        c->get(e.frame)
+        c->constant(core::Lane.Ptr, align_up(e.homes.frame, 16))
+        c->op(I32_ADD)
+    }
+    c->stack_pointer(GLOBAL_SET)
+}

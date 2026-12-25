@@ -1,0 +1,394 @@
+//! The code generator for WebAssembly: a verified core graph to a function's
+//! fragment, and an image's fragments to the object that is linked.
+//!
+//! WebAssembly is a stack machine with locals and nested blocks, so nothing
+//! of the machine form (`mir`) is used: `control.kova` orders and nests the
+//! blocks, `homes.kova` says where each value is, `emit.kova` writes the
+//! instructions, and `object.kova` makes the object.
+// The bytes of one function while they are written, and its places to fill. A
+// fragment's code section holds, in this order: the types of functions that
+// the code names, its own first; its locals' types; its instructions. A field
+// that the linker fills has no bytes there, only a fixup at its place.
+
+import std
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link::wasm
+import kova_compiler::mir
+
+pub enum FixupKind implements std::Equality {
+    // An address in data, of data or of a function, over four bytes.
+    Pointer,
+    // The function of a `call`. The addend is its type's place in the section.
+    Call,
+    // The type of a `call_indirect`, at the addend, and its table.
+    IndirectCall,
+    // The stack pointer of a `global.get` or `global.set`.
+    StackPointer,
+    // A function's or data's address, of an `i32.const`.
+    FunctionAddress,
+    DataAddress,
+}
+
+const FIXUP_KINDS: [_]FixupKind = [
+    FixupKind.Pointer,
+    FixupKind.Call,
+    FixupKind.IndirectCall,
+    FixupKind.StackPointer,
+    FixupKind.FunctionAddress,
+    FixupKind.DataAddress,
+]
+
+pub fn (k: FixupKind).tag() u16 {
+    match k {
+        FixupKind.Pointer => return 1
+        FixupKind.Call => return 2
+        FixupKind.IndirectCall => return 3
+        FixupKind.StackPointer => return 4
+        FixupKind.FunctionAddress => return 5
+        FixupKind.DataAddress => return 6
+    }
+}
+
+fn FixupKind.from_tag(tag: u16) ?FixupKind {
+    for kind in FIXUP_KINDS {
+        if kind.tag() == tag {
+            return kind
+        }
+    }
+    return null
+}
+
+// What may be pushed more than once.
+pub enum Operand {
+    Local {
+        index: u32,
+    },
+    Constant {
+        lane: core::Lane,
+        bits: u64,
+    },
+}
+
+const UNREACHABLE: u8 = 0x00
+const BLOCK: u8 = 0x02
+const LOOP: u8 = 0x03
+const IF: u8 = 0x04
+const ELSE: u8 = 0x05
+const END: u8 = 0x0b
+const BR: u8 = 0x0c
+const BR_IF: u8 = 0x0d
+const BR_TABLE: u8 = 0x0e
+const RETURN: u8 = 0x0f
+const CALL: u8 = 0x10
+const CALL_INDIRECT: u8 = 0x11
+const DROP: u8 = 0x1a
+const SELECT: u8 = 0x1b
+const LOCAL_GET: u8 = 0x20
+const LOCAL_SET: u8 = 0x21
+const LOCAL_TEE: u8 = 0x22
+const GLOBAL_GET: u8 = 0x23
+const GLOBAL_SET: u8 = 0x24
+const I32_CONST: u8 = 0x41
+const I64_CONST: u8 = 0x42
+const F32_CONST: u8 = 0x43
+const F64_CONST: u8 = 0x44
+const I32_EQZ: u8 = 0x45
+const I64_EQZ: u8 = 0x50
+const I32_ADD: u8 = 0x6a
+const I32_SUB: u8 = 0x6b
+const I32_AND: u8 = 0x71
+const I64_GT_U: u8 = 0x56
+const I64_SUB: u8 = 0x7d
+// The first byte of an instruction that has a second number: of numbers and
+// of memory, and of vectors.
+const NUMERIC: u8 = 0xfc
+const SIMD: u8 = 0xfd
+const V128_CONST: u32 = 12
+// A block without a result.
+const NOTHING: u8 = 0x40
+
+// How a value of `lane` is held. An integer of fewer than 32 bits is extended
+// by its own sign, as C's functions take and give it.
+pub fn value_type(lane: core::Lane) wasm::ValueType {
+    match lane {
+        core::Lane.Bool, core::Lane.Ptr => return wasm::ValueType.I32
+        core::Lane.Int => {
+            if lane.bits == 64 {
+                return wasm::ValueType.I64
+            }
+            return wasm::ValueType.I32
+        }
+        core::Lane.F32 => return wasm::ValueType.F32
+        core::Lane.F64 => return wasm::ValueType.F64
+        core::Lane.Vec => return wasm::ValueType.V128
+    }
+}
+
+fn type_row(t: wasm::ValueType) usize {
+    match t {
+        wasm::ValueType.I32 => return 0
+        wasm::ValueType.I64 => return 1
+        wasm::ValueType.F32 => return 2
+        wasm::ValueType.F64 => return 3
+        wasm::ValueType.V128 => return 4
+    }
+}
+
+pub struct Code {
+    bytes: List<u8> = List<u8>.new(),
+    // Each function type once, and where the next would start.
+    types: List<u8> = List<u8>.new(),
+    type_starts: List<u32> = List<u32>.new(),
+    params: u32 = 0,
+    // Those after the parameters.
+    locals: List<wasm::ValueType> = List<wasm::ValueType>.new(),
+    // By type, the locals given back.
+    free: [5]List<u32>,
+    // The local that the instruction before `set_end` sets.
+    set_end: usize = 0,
+    set_local: u32 = 0,
+    rows: mir::Sections,
+}
+
+pub fn Code.new() Code {
+    return Code{
+        free: [List<u32>.new(), List<u32>.new(), List<u32>.new(), List<u32>.new(), List<u32>.new()],
+        rows: mir::Sections.new(),
+        ..
+    }
+}
+
+// Starts a function of this type.
+pub fn (c: mut Code)->start(params: []wasm::ValueType, results: []wasm::ValueType) {
+    c.bytes->clear()
+    c.types->clear()
+    c.type_starts->clear()
+    c.type_starts->push(0)
+    c.locals->clear()
+    for i in 0..<c.free.len() {
+        c.free[i]->clear()
+    }
+    c.params = u32(params.len())
+    c.set_end = 0
+    c.rows->start(false)
+    c->type_of(params, results)
+}
+
+pub fn (c: mut Code)->op(code: u8) {
+    c.bytes->push(code)
+}
+
+// An instruction behind the byte `prefix`: 0xfc or 0xfd.
+pub fn (c: mut Code)->wide_op(prefix: u8, code: u32) {
+    c.bytes->push(prefix)
+    c->number(code)
+}
+
+// An immediate: an unsigned number, or plain bytes such as a lane's index.
+pub fn (c: mut Code)->number(n: u32) {
+    wasm::put_unsigned(mut c.bytes, u64(n))
+}
+
+pub fn (c: mut Code)->raw(bytes: []u8) {
+    c.bytes->append(bytes)
+}
+
+// Opens a `block`, `loop` or `if`, which leaves `result` or nothing.
+pub fn (c: mut Code)->open(code: u8, result: ?wasm::ValueType) {
+    c.bytes->push(code)
+    if result == null {
+        c.bytes->push(NOTHING)
+    } else {
+        c.bytes->push(result.code())
+    }
+}
+
+// `bits` as a value of `lane`; of a vector, whose one constant is all zeros.
+pub fn (c: mut Code)->constant(lane: core::Lane, bits: u64) {
+    match lane {
+        core::Lane.Bool => {
+            c->op(I32_CONST)
+            c.bytes->push(u8(bits & 1))
+        }
+        core::Lane.Ptr => {
+            c->op(I32_CONST)
+            wasm::put_signed(mut c.bytes, i64(i32.wrap(bits)))
+        }
+        core::Lane.Int => {
+            if lane.bits == 64 {
+                c->op(I64_CONST)
+                wasm::put_signed(mut c.bytes, i64.wrap(bits))
+            } else {
+                c->op(I32_CONST)
+                wasm::put_signed(mut c.bytes, i64(i32.wrap(lane.extend(bits))))
+            }
+        }
+        core::Lane.F32 => {
+            c->op(F32_CONST)
+            c.bytes->append(u32.to_little_endian(u32.wrap(bits)))
+        }
+        core::Lane.F64 => {
+            c->op(F64_CONST)
+            c.bytes->append(u64.to_little_endian(bits))
+        }
+        core::Lane.Vec => {
+            c->wide_op(SIMD, V128_CONST)
+            c.bytes->append([16]u8.filled(0))
+        }
+    }
+}
+
+pub fn (c: mut Code)->push(x: Operand) {
+    match x {
+        Operand.Local => c->get(x.index)
+        Operand.Constant => c->constant(x.lane, x.bits)
+    }
+}
+
+// The local's value; right after its `set`, that keeps it on the stack.
+pub fn (c: mut Code)->get(local: u32) {
+    let end: usize = c.bytes.len()
+    if c.set_end == end && end != 0 && c.set_local == local {
+        var at: usize = end - 2
+        for c.bytes[at] >= 128 {
+            at -= 1
+        }
+        c.bytes[at] = LOCAL_TEE
+        c.set_end = 0
+        return
+    }
+    c->op(LOCAL_GET)
+    c->local_number(local)
+}
+
+// A value that was given no local must not get into a module.
+fn (c: mut Code)->local_number(local: u32) {
+    if usize(local) >= c.local_count() {
+        panic("local ${local} of ${c.local_count()} is read or set")
+    }
+    c->number(local)
+}
+
+pub fn (c: mut Code)->set(local: u32) {
+    c->op(LOCAL_SET)
+    c->local_number(local)
+    c.set_end = c.bytes.len()
+    c.set_local = local
+}
+
+// A local for a value of type `t`: one given back, or a new one. It holds
+// anything at first.
+pub fn (c: mut Code)->local(t: wasm::ValueType) u32 {
+    let given: ?u32 = c.free[type_row(t)]->pop()
+    if given != null {
+        return given
+    }
+    c.locals->push(t)
+    return c.params + u32(c.locals.len()) - 1
+}
+
+// Nothing reads `local`, of type `t`, any more.
+pub fn (c: mut Code)->give_back(t: wasm::ValueType, local: u32) {
+    c.free[type_row(t)]->push(local)
+}
+
+// A load or store at a constant offset from the address on the stack, which
+// need not be aligned; `memory_vector` is for those behind 0xfd.
+pub fn (c: mut Code)->memory(code: u8, offset: u32) {
+    c->op(code)
+    c.bytes->push(0)
+    c->number(offset)
+}
+
+pub fn (c: mut Code)->memory_vector(code: u32, offset: u32) {
+    c->wide_op(SIMD, code)
+    c.bytes->push(0)
+    c->number(offset)
+}
+
+// Where the type is in `types`.
+fn (c: mut Code)->type_of(params: []wasm::ValueType, results: []wasm::ValueType) u32 {
+    let at: usize = c.types.len()
+    wasm::put_value_types(mut c.types, params)
+    wasm::put_value_types(mut c.types, results)
+    let size: usize = c.types.len() - at
+    for i in 0..<(c.type_starts.len() - 1) {
+        let start = usize(c.type_starts[i])
+        let end = usize(c.type_starts[i + 1])
+        if end - start == size && c.types[start..<end] == c.types[at..] {
+            c.types->keep_first(at)
+            return u32(start)
+        }
+    }
+    c.type_starts->push(u32(c.types.len()))
+    return u32(at)
+}
+
+fn (c: mut Code)->fixup(kind: FixupKind, symbol: u32, addend: u32) {
+    c.rows->fixup(c.bytes.len(), symbol, kind.tag(), i64(addend))
+}
+
+// Calls `name`, whose arguments are on the stack.
+pub fn (c: mut Code)->call(
+    name: image::Name,
+    params: []wasm::ValueType,
+    results: []wasm::ValueType,
+) {
+    let t: u32 = c->type_of(params, results)
+    c->op(CALL)
+    c->fixup(FixupKind.Call, c.rows->import_name(name), t)
+}
+
+// Calls the function whose address is on the stack, over its arguments.
+pub fn (c: mut Code)->call_indirect(params: []wasm::ValueType, results: []wasm::ValueType) {
+    let t: u32 = c->type_of(params, results)
+    c->op(CALL_INDIRECT)
+    c->fixup(FixupKind.IndirectCall, 0, t)
+}
+
+// A name of another fragment, or `text` and a NUL in the function's own data,
+// as a symbol whose address code can push.
+pub fn (c: mut Code)->imported(name: image::Name) u32 {
+    return c.rows->import_name(name)
+}
+
+pub fn (c: mut Code)->text(text: []u8) u32 {
+    return c.rows->text(text)
+}
+
+// Pushes the address of a function or of data.
+pub fn (c: mut Code)->address(symbol: u32, function: bool) {
+    c->op(I32_CONST)
+    if function {
+        c->fixup(FixupKind.FunctionAddress, symbol, 0)
+    } else {
+        c->fixup(FixupKind.DataAddress, symbol, 0)
+    }
+}
+
+pub fn (c: mut Code)->stack_pointer(code: u8) {
+    c->op(code)
+    c->fixup(FixupKind.StackPointer, 0, 0)
+}
+
+// The bytes of the function in a module, at most: a field has five or fewer.
+fn (c: Code).size() usize {
+    return c.bytes.len() + 5 * (2 * c.rows.fixup_count() + c.locals.len())
+}
+
+fn (c: Code).local_count() usize {
+    return usize(c.params) + c.locals.len()
+}
+
+// The function's fragment, once its last `end` is written.
+fn (c: mut Code)->finish(out: mut image::Packet<image::Image>, name: image::Name, exported: bool) {
+    let body: usize = c.types.len()
+    var whole = List<u8>.new()
+    whole->reserve(c.types.len() + c.bytes.len() + 16)
+    whole->append(c.types[0..])
+    wasm::put_locals(mut whole, c.locals)
+    c.rows->move_fixups(whole.len())
+    whole->append(c.bytes[0..])
+    c.rows->finish_function(mut out, whole, body, name, exported)
+}

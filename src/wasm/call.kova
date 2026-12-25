@@ -1,0 +1,301 @@
+// Calls, the types of functions, and panics. The caller's place in the source
+// goes last to a function of Kova: its panics may name it.
+
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link::wasm
+import kova_compiler::mir
+
+const F32_CEIL: u8 = 0x8d
+const F32_FLOOR: u8 = 0x8e
+const F32_TRUNC: u8 = 0x8f
+const F32_NEAREST: u8 = 0x90
+const F64_CEIL: u8 = 0x9b
+const F64_FLOOR: u8 = 0x9c
+const F64_TRUNC: u8 = 0x9d
+const F64_NEAREST: u8 = 0x9e
+
+// The type of functions of this shape, in `params` and `results`.
+fn (e: mut Emitter)->shape_type(x: core::Prototypes, proto: core::Shape) {
+    if proto.records != null || proto.record_result != null || proto.variadic {
+        panic("a C function that takes or gives a record by value, or is variadic, passed the plan")
+    }
+    e.params->clear()
+    e.results->clear()
+    for lane in x.param_lanes(proto) {
+        e.params->push(value_type(lane))
+    }
+    if !proto.foreign {
+        e.params->push(wasm::ValueType.I32)
+    }
+    let first: ?core::Lane = proto.result
+    if first != null {
+        e.results->push(value_type(first))
+    }
+    for lane in x.result_lanes(proto) {
+        e.results->push(value_type(lane))
+    }
+}
+
+fn known(id: ?u32) u32 {
+    if id == null {
+        panic("a verified graph calls what has no type")
+    }
+    return id
+}
+
+// Pushes the source place of a call or panic: the graph's, or the one that
+// this function was given.
+fn (e: mut Emitter)->site(p: core::Payloads, at: ?core::SiteId, relayed: bool) {
+    if at != null {
+        let site: core::Site = p.site(at)
+        if !site.inherited && !(relayed && site.relayed) {
+            var text = String.over(p.data(site.file)).clone()
+            if site.line != 0 {
+                text->append(":${site.line}:${site.col}")
+            }
+            e.code->address(e.code->text(text), false)
+            return
+        }
+    }
+    e.code->get(e.site_local)
+}
+
+fn (e: mut Emitter)->call(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    inputs: core::VerifyInputs,
+    names: core::Bindings,
+    pool: mut mir::Constants,
+    out: mut image::Packet<image::Image>,
+    inst: core::Inst,
+) {
+    let op: core::Op = inst.op
+    let row: core::CallRow
+    let proto: core::Shape
+    var callee: ?image::Name = null
+    match op {
+        core::Op.Call => {
+            row = p.call(op.call)
+            proto = inputs.shapes.shape(known(inputs.entries.get(row.callee)))
+            callee = mir::binding_name(
+                mut out,
+                names,
+                mut pool,
+                core::BindingSpace.Private,
+                row.callee,
+            )
+        }
+        core::Op.ForeignCall => {
+            row = p.call(op.call)
+            proto = inputs.shapes.shape(known(inputs.imports.get(row.callee)))
+            callee = mir::binding_name(
+                mut out,
+                names,
+                mut pool,
+                core::BindingSpace.Imports,
+                row.callee,
+            )
+        }
+        core::Op.CallIndirect => {
+            row = p.call(op.call)
+            proto = inputs.shapes.shape(inputs.prototypes[usize(known(row.prototype))])
+        }
+        core::Op.RuntimeCall => {
+            if e->runtime_in_place(g, p, ix, inst, op.call) {
+                return
+            }
+            row = p.call(op.call)
+            proto = inputs.shapes.shape(known(inputs.runtime.get(row.callee)))
+            let entry: core::RuntimeEntry = core::runtime_entry(row.callee, false)
+            var scope = "runtime"
+            if entry.c {
+                scope = "C"
+            }
+            callee = mir::named(mut out, scope, entry.spelling)
+        }
+        _ => panic("not a call")
+    }
+    for v in p.values(row.args) {
+        e->value(g, p, ix, v)
+    }
+    if !proto.foreign {
+        e->site(p, row.site, true)
+    }
+    e->shape_type(inputs.shapes, proto)
+    match op {
+        core::Op.CallIndirect => {
+            e->value(g, p, ix, op.code)
+            e.code->call_indirect(e.params, e.results)
+        }
+        core::Op.RuntimeCall => {
+            // In C they give their first argument, which core has no use for.
+            let gives: bool = (
+                row.callee == core::RUNTIME_MEMMOVE || row.callee == core::RUNTIME_MEMSET
+            )
+            if gives {
+                e.results->push(wasm::ValueType.I32)
+            }
+            if callee != null {
+                e.code->call(callee, e.params, e.results)
+            }
+            if gives {
+                e.code->op(DROP)
+                return
+            }
+        }
+        _ => {
+            if callee != null {
+                e.code->call(callee, e.params, e.results)
+            }
+        }
+    }
+    e->take_results(g, inst)
+}
+
+// The results on the stack, the last on top, to the locals of the values that
+// name them: the call's own is the first, and a `CallLane` names a later one.
+fn (e: mut Emitter)->take_results(g: core::Graph, inst: core::Inst) {
+    let first: ?core::ValueId = inst.result
+    if first == null {
+        return
+    }
+    e->release(g)
+    var k: usize = e.results.len()
+    for k > 1 {
+        k -= 1
+        var kept: ?u32 = null
+        var at: u32 = e.homes.lanes_of(first)
+        for at != NONE {
+            let row: CallResult = e.homes.lanes[usize(at)]
+            at = row.next
+            if usize(row.lane) != k || e.homes.of(row.value) == Home.Unused {
+                continue
+            }
+            if kept != null {
+                e.code->get(kept)
+            }
+            e->keep(g, row.value)
+            kept = e.places[usize(row.value.index)]
+        }
+        if kept == null {
+            e.code->op(DROP)
+        }
+    }
+    if e.homes.of(first) == Home.Unused {
+        e.code->op(DROP)
+    } else {
+        e->keep(g, first)
+    }
+}
+
+// The runtime's entries that are one instruction, and small copies.
+fn (e: mut Emitter)->runtime_in_place(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    inst: core::Inst,
+    call: core::CallId,
+) bool {
+    let copy: ?Copy = constant_copy(g, p, ix, call)
+    if copy != null {
+        e->copies(g, p, ix, copy, 0, 0)
+        return true
+    }
+    let row: core::CallRow = p.call(call)
+    let code: u8
+    // Rounding is to the nearest even number, as nothing sets another way.
+    match core::runtime_entry(row.callee, false).spelling {
+        "ceilf" => code = F32_CEIL
+        "floorf" => code = F32_FLOOR
+        "truncf" => code = F32_TRUNC
+        "rintf" => code = F32_NEAREST
+        "ceil" => code = F64_CEIL
+        "floor" => code = F64_FLOOR
+        "trunc" => code = F64_TRUNC
+        "rint" => code = F64_NEAREST
+        _ => return false
+    }
+    let result: ?core::ValueId = inst.result
+    if result == null || e.homes.of(result) == Home.Unused {
+        return true
+    }
+    e->value(g, p, ix, p.values(row.args)[0])
+    e.code->op(code)
+    e->release(g)
+    e->keep(g, result)
+    return true
+}
+
+fn (e: mut Emitter)->fails(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    out: mut image::Packet<image::Image>,
+    row: core::PanicRow,
+) {
+    let reason: core::PanicReason = row.reason
+    let word: core::Lane = g.word()
+    let name: String
+    match reason {
+        core::PanicReason.Message => {
+            name = "kova_panic"
+            e.code->address(e.code->text(p.data(reason.text)), false)
+        }
+        core::PanicReason.Dynamic => {
+            name = "kova_panic"
+            e->value(g, p, ix, reason.address)
+        }
+        core::PanicReason.InlineMessage => {
+            name = "kova_inline_panic"
+            e.code->address(e.code->text(p.data(reason.text)), false)
+        }
+        core::PanicReason.Index => {
+            name = "kova_index_fail"
+            e->value(g, p, ix, reason.pair[0])
+            e->value(g, p, ix, reason.pair[1])
+        }
+        core::PanicReason.ByteOrder => {
+            name = "kova_endian_length"
+            e.code->constant(word, u64(reason.width))
+            e->value(g, p, ix, reason.count)
+        }
+        core::PanicReason.Slice => {
+            name = "kova_native_slice_fail"
+            let s: core::SliceCheck = reason.bounds
+            e->value(g, p, ix, s.count)
+            for side in [s.start, s.end] {
+                if side == null {
+                    e.code->constant(word, 0)
+                } else {
+                    e->value(g, p, ix, side)
+                }
+            }
+            let flags = u8(s.start != null) | (u8(s.end != null) << 1) | (u8(s.inclusive) << 2)
+            e.code->constant(word, u64(flags))
+        }
+    }
+    e->site(p, row.site, false)
+    match reason {
+        core::PanicReason.InlineMessage => {
+            e.code->address(e.code->text(p.data(reason.name)), false)
+            e->site(p, reason.caller, false)
+        }
+        _ => {}
+    }
+    // Addresses and words, whichever it takes, are of one type.
+    e.params->clear()
+    let count: usize
+    match reason {
+        core::PanicReason.Message, core::PanicReason.Dynamic => count = 2
+        core::PanicReason.Index, core::PanicReason.ByteOrder => count = 3
+        core::PanicReason.InlineMessage => count = 4
+        core::PanicReason.Slice => count = 5
+    }
+    for _ in 0..<count {
+        e.params->push(wasm::ValueType.I32)
+    }
+    e.code->call(mir::named(mut out, "runtime", name), e.params, [])
+    e.code->op(UNREACHABLE)
+}

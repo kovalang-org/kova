@@ -498,8 +498,7 @@ def main():
         pkg.mkdir()
         env = dict(os.environ, TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'))
         if args.target:
-            if target_cases.RUNNER not in env and (command := target_cases.runner(args.target)):
-                env[target_cases.RUNNER] = command
+            env = {**(target_cases.run_env(args.target) or {}), **env}
         for seed in seeds:
             source, reason = program(seed)
             record = expected.get(seed)
