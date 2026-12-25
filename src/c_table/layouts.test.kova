@@ -1,0 +1,102 @@
+// The C reader against Clang, row by row. `testdata/windows_x86_64.txt`, which tools/c_layout_tables.py
+// writes and documents, holds headers, and how Clang lays out each record and enum they declare.
+
+import std
+import std::fs
+import std::stderr
+import std::testing
+
+fn (t: Table).integer_row(id: TypeId) String {
+    let type_: Ctype = t.type_at(id)
+    match type_ {
+        Ctype.Int => {
+            let value: IntType = type_.value
+            if value.signed {
+                return "${value.bits / 8} signed"
+            }
+            return "${value.bits / 8} unsigned"
+        }
+        _ => return "no integer"
+    }
+}
+
+// The reader's rows, spelled as the file spells Clang's.
+fn (t: Table).layout_rows() Set<String> {
+    var out = Set<String>.new()
+    for row in t.records() {
+        var line = "${String.over(t.bytes(row.name))} ${row.value.size} ${row.value.alignment}:"
+        for f in row.value.fields {
+            line->append(" ${f.offset_bits}")
+        }
+        out->add(own line)
+    }
+    for row in t.enums() {
+        out->add("${String.over(t.bytes(row.name))} ${t.integer_row(row.value.type_)}")
+    }
+    for row in t.constants() {
+        let value: Value = row.value.value
+        match value {
+            Value.Int => {
+                // Every enumerator here fits an `i64` or a `u64`.
+                let name = String.over(t.bytes(row.name))
+                if value.high < 0 {
+                    out->add("${name} ${i64.wrap(value.low)}")
+                } else {
+                    out->add("${name} ${value.low}")
+                }
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+test "records and enums are laid out for Windows as Clang does" (io: std::Io) {
+    var file = try fs::FileReader.open("testdata/windows_x86_64.txt", io)
+    let table: String = try file->read_all(1 << 20, io)
+    var shared = ""
+    var compared: usize = 0
+    var wrong: usize = 0
+    var preamble = true
+    for block in table.split("\nheader ") {
+        if preamble {
+            preamble = false
+            continue
+        }
+        let titled: ?std::Cut = block.cut("\n")
+        if titled == null {
+            panic("a header with no lines")
+        }
+        // The first header's types are for the ones after it.
+        var header: String = shared.clone()
+        for line in titled.after.split("\n") {
+            if line.starts_with("  ") {
+                header->append("${line[2..]}\n")
+            }
+        }
+        let t: Table = try Request{
+            target: Target{ arch: Arch.X8664, os: Os.Windows },
+            path: "c.h",
+            text: List<u8>.from(header),
+            ..
+        }.read()
+        for e in t.errors() {
+            panic("${titled.before}: ${String.over(t.bytes(e.message))}")
+        }
+        let read: Set<String> = t.layout_rows()
+        for line in titled.after.split("\n") {
+            if line == "" || line.starts_with("  ") {
+                continue
+            }
+            compared += 1
+            if !read.contains(line) {
+                wrong += 1
+                stderr::print("${titled.before}: Clang has `${line}`, and the reader doesn't\n", io)
+            }
+        }
+        if titled.before == "shared" {
+            shared = own header
+        }
+    }
+    testing::expect(compared > 500 && wrong == 0)
+}

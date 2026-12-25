@@ -95,7 +95,7 @@ fn parserHandler(pragma: *Pragma, p: *Parser, start_idx: TokenIndex) Compilation
                         }
                     }
                     if (new_val) |some| {
-                        p.pragma_pack = some;
+                        p.pragma_pack = if (some == 0) null else some;
                     }
                 },
             }
@@ -111,7 +111,7 @@ fn parserHandler(pragma: *Pragma, p: *Parser, start_idx: TokenIndex) Compilation
             if (apple_or_xl) {
                 try pack.stack.append(p.gpa, .{ .label = "", .val = p.pragma_pack });
             }
-            p.pragma_pack = new_val;
+            p.pragma_pack = if (new_val == 0) null else new_val;
         },
         else => {},
     }
@@ -131,7 +131,8 @@ fn packInt(p: *Parser, tok_i: TokenIndex) Compilation.Error!?u8 {
     };
     const int = res.val.toInt(u64, p.comp) orelse 99;
     switch (int) {
-        1, 2, 4, 8, 16 => return @intCast(int),
+        // kova: 0 is the default, as in GCC and Clang. Aro warned and kept the packing before it.
+        0, 1, 2, 4, 8, 16 => return @intCast(int),
         else => {
             try Pragma.err(p.pp, tok_i, .pragma_pack_int, .{});
             return null;
@@ -154,7 +155,7 @@ fn pop(pack: *Pack, p: *Parser, maybe_label: ?[]const u8) bool {
         return false;
     } else {
         const prev = pack.stack.pop() orelse {
-            p.pragma_pack = 2;
+            // kova: it changes nothing, as in GCC and Clang. Aro set a packing of 2.
             return false;
         };
         p.pragma_pack = prev.val;

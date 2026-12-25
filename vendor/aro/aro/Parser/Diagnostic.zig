@@ -1168,6 +1168,12 @@ pub const ptr_arg_discards_quals: Diagnostic = .{
     .opt = .@"incompatible-pointer-types-discards-qualifiers",
 };
 
+// kova: see `attribute`.
+pub const gcc_struct_unsupported: Diagnostic = .{
+    .fmt = "'gcc_struct' asks for bit-fields laid out as on Linux, which isn't supported on Windows",
+    .kind = .@"error",
+};
+
 pub const unknown_attribute: Diagnostic = .{
     .fmt = "unknown attribute '{s}' ignored",
     .kind = .warning,

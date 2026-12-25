@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Attribute = @import("Attribute.zig");
 const Compilation = @import("Compilation.zig");
+const LangOpts = @import("LangOpts.zig");
 const Node = @import("Tree.zig").Node;
 const Parser = @import("Parser.zig");
 const Target = @import("Target.zig");
@@ -43,172 +44,94 @@ const SysVContext = struct {
     size_bits: u64,
     /// non-null if the previous field was a non-zero-sized bit-field. Only used by MinGW.
     ongoing_bitfield: ?OngoingBitfield,
+    /// kova: the most `size_bits` was, which `:0` on MinGW can take back.
+    most_bits: u64 = 0,
+
+    /// kova: whose rules for bit-fields hold: `comp.langopts.emulate`, or the other's for `twin`.
+    emulate: LangOpts.Compiler,
 
     comp: *const Compilation,
     am: *const Attribute.Map,
 
-    fn layoutFields(self: *SysVContext, fields: []Type.Record.Field) !void {
+    /// kova: the other compiler's layout of the same record, for `Layout.disputed`.
+    fn twin(self: SysVContext) SysVContext {
+        var other = self;
+        other.emulate = if (self.emulate == .gcc) .clang else .gcc;
+        return other;
+    }
+
+    /// kova: whether `other` puts a bit-field at another place, `field.layout` being `self`'s.
+    fn layoutFields(self: *SysVContext, other: ?*SysVContext, fields: []Type.Record.Field) !bool {
+        var disputed = false;
         for (fields) |*field| {
             if (field.qt.isInvalid()) continue;
             const type_layout = computeLayout(field.qt, self.comp);
 
-            if (self.comp.target.isMinGW()) {
-                field.layout = try self.layoutMinGWField(field, type_layout);
+            if (field.bit_width.unpack()) |bit_width| {
+                field.layout = if (self.comp.target.isMinGW())
+                    try self.layoutBitFieldMs(type_layout.size_bits, field, bit_width)
+                else
+                    try self.layoutBitField(type_layout, field, bit_width);
             } else {
+                field.layout = try self.layoutRegularField(type_layout, field);
+            }
+            if (other) |o| {
                 if (field.bit_width.unpack()) |bit_width| {
-                    field.layout = try self.layoutBitField(type_layout, field, bit_width);
-                } else {
-                    field.layout = try self.layoutRegularField(type_layout, field);
-                }
+                    const there = try o.layoutBitField(type_layout, field, bit_width);
+                    disputed = disputed or (bit_width != 0 and there.offset_bits != field.layout.offset_bits);
+                } else _ = try o.layoutRegularField(type_layout, field);
             }
         }
+        return disputed;
     }
 
-    /// On MinGW the alignment of the field is calculated in the usual way except that the alignment of
-    /// the underlying type is ignored in three cases
-    /// - the field is packed
-    /// - the field is a bit-field and the previous field was a non-zero-sized bit-field with the same type size
-    /// - the field is a zero-sized bit-field and the previous field was not a non-zero-sized bit-field
-    /// See test case 0068.
-    fn ignoreTypeAlignment(is_attr_packed: bool, bit_width: ?u32, ongoing_bitfield: ?OngoingBitfield, fld_layout: RecordLayout) bool {
-        if (is_attr_packed) return true;
-        if (bit_width) |width| {
-            if (ongoing_bitfield) |ongoing| {
-                if (ongoing.size_bits == fld_layout.size_bits) return true;
-            } else {
-                if (width == 0) return true;
-            }
-        }
-        return false;
-    }
-
-    fn layoutMinGWField(
+    /// kova: a bit-field on MinGW, as Clang 23 lays one out with `-mms-bitfields`, its default there: a
+    /// whole unit of the declared type, parcelled out to the fields after it whose types have its size.
+    fn layoutBitFieldMs(
         self: *SysVContext,
+        unit_bits: u64,
         field: *const Field,
-        field_layout: RecordLayout,
-    ) !FieldLayout {
-        const annotation_alignment_bits = BITS_PER_BYTE * (self.am.requestedAlignment(field.field_decl, self.comp) orelse 1);
-        const is_attr_packed = self.attr_packed or self.am.hasAttribute(field.field_decl, .@"packed");
-        const ignore_type_alignment = ignoreTypeAlignment(is_attr_packed, field.bit_width.unpack(), self.ongoing_bitfield, field_layout);
-
-        var field_alignment_bits: u64 = field_layout.field_alignment_bits;
-        if (ignore_type_alignment) {
-            field_alignment_bits = BITS_PER_BYTE;
-        }
-        field_alignment_bits = @max(field_alignment_bits, annotation_alignment_bits);
-        if (self.max_field_align_bits) |bits| {
-            field_alignment_bits = @min(field_alignment_bits, bits);
-        }
-
-        // The field affects the record alignment in one of three cases
-        // - the field is a regular field
-        // - the field is a zero-width bit-field following a non-zero-width bit-field
-        // - the field is a non-zero-width bit-field and not packed.
-        // See test case 0069.
-        const update_record_alignment =
-            field.bit_width == .null or
-            (field.bit_width.unpack().? == 0 and self.ongoing_bitfield != null) or
-            (field.bit_width.unpack().? != 0 and !is_attr_packed);
-
-        // If a field affects the alignment of a record, the alignment is calculated in the
-        // usual way except that __attribute__((packed)) is ignored on a zero-width bit-field.
-        // See test case 0068.
-        if (update_record_alignment) {
-            var ty_alignment_bits = field_layout.field_alignment_bits;
-            if (is_attr_packed and (field.bit_width == .null or field.bit_width.unpack().? != 0)) {
-                ty_alignment_bits = BITS_PER_BYTE;
-            }
-            ty_alignment_bits = @max(ty_alignment_bits, annotation_alignment_bits);
-            if (self.max_field_align_bits) |bits| {
-                ty_alignment_bits = @intCast(@min(ty_alignment_bits, bits));
-            }
-            self.aligned_bits = @max(self.aligned_bits, ty_alignment_bits);
-        }
-
-        // NOTE: ty_alignment_bits and field_alignment_bits are different in the following case:
-        // Y = { size: 64, alignment: 64 }struct {
-        //     { offset: 0, size: 1 }c { size: 8, alignment: 8 }char:1,
-        //     @attr_packed _ { size: 64, alignment: 64 }long long:0,
-        //     { offset: 8, size: 8 }d { size: 8, alignment: 8 }char,
-        // }
-        if (field.bit_width.unpack()) |bit_width| {
-            return self.layoutBitFieldMinGW(field_layout.size_bits, field_alignment_bits, field.name_tok != 0, bit_width);
-        } else {
-            return self.layoutRegularFieldMinGW(field_layout.size_bits, field_alignment_bits);
-        }
-    }
-
-    fn layoutBitFieldMinGW(
-        self: *SysVContext,
-        ty_size_bits: u64,
-        field_alignment_bits: u64,
-        is_named: bool,
         width: u64,
     ) !FieldLayout {
-        std.debug.assert(width <= ty_size_bits); // validated in parser
-
-        // In a union, the size of the underlying type does not affect the size of the union.
-        // See test case 0070.
+        // Only the width counts in a union, not even an alignment of the field.
         if (self.is_union) {
-            self.size_bits = @max(self.size_bits, width);
-            if (!is_named) return .{};
-            return .{
-                .offset_bits = 0,
-                .size_bits = width,
-            };
+            self.size_bits = @max(self.size_bits, if (width == 0) BITS_PER_BYTE else unit_bits);
+            return .{ .offset_bits = 0, .size_bits = width };
         }
-        if (width == 0) {
-            self.ongoing_bitfield = null;
-        } else {
-            // If there is an ongoing bit-field in a struct whose underlying type has the same size and
-            // if there is enough space left to place this bit-field, then this bit-field is placed in
-            // the ongoing bit-field and the size of the struct is not affected by this
-            // bit-field. See test case 0037.
-            if (self.ongoing_bitfield) |*ongoing| {
-                if (ongoing.size_bits == ty_size_bits and ongoing.unused_size_bits >= width) {
-                    const offset_bits = self.size_bits - ongoing.unused_size_bits;
-                    ongoing.unused_size_bits -= width;
-                    if (!is_named) return .{};
-                    return .{
-                        .offset_bits = offset_bits,
-                        .size_bits = width,
-                    };
+        // One of no width does nothing but after another bit-field. `packed` has no say over one, nor
+        // under a `#pragma pack`.
+        const is_packed = self.attr_packed or self.am.hasAttribute(field.field_decl, .@"packed");
+        var align_bits: u64 = if (width == 0)
+            (if (self.ongoing_bitfield == null) 1 else unit_bits)
+        else
+            (if (is_packed and self.max_field_align_bits == null) 1 else unit_bits);
+        if (self.am.requestedAlignment(field.field_decl, self.comp)) |anno| {
+            align_bits = @max(align_bits, @as(u64, anno) * BITS_PER_BYTE);
+        }
+        if (width != 0) if (self.max_field_align_bits) |max_bits| {
+            align_bits = @min(align_bits, max_bits);
+        };
+        self.aligned_bits = @max(self.aligned_bits, @as(u32, @intCast(align_bits)));
+        if (self.ongoing_bitfield) |*unit| {
+            if (unit.size_bits == unit_bits and width <= unit.unused_size_bits) {
+                const offset_bits = self.size_bits - unit.unused_size_bits;
+                if (width != 0) {
+                    unit.unused_size_bits -= width;
+                    return .{ .offset_bits = offset_bits, .size_bits = width };
                 }
+                // `:0` ends the unit at its next boundary, which `#pragma pack` can put inside it.
+                self.most_bits = @max(self.most_bits, self.size_bits);
+                self.size_bits = offset_bits;
             }
-            // Otherwise this field is part of a new ongoing bit-field.
-            self.ongoing_bitfield = .{
-                .size_bits = ty_size_bits,
-                .unused_size_bits = ty_size_bits - width,
-            };
         }
-        const offset_bits = try alignForward(self.size_bits, field_alignment_bits);
-        self.size_bits = if (width == 0) offset_bits else try std.math.add(u64, offset_bits, ty_size_bits);
-        if (!is_named) return .{};
-        return .{
-            .offset_bits = offset_bits,
-            .size_bits = width,
-        };
-    }
-
-    fn layoutRegularFieldMinGW(
-        self: *SysVContext,
-        ty_size_bits: u64,
-        field_alignment_bits: u64,
-    ) !FieldLayout {
+        const offset_bits = try alignForward(self.size_bits, align_bits);
+        self.size_bits = offset_bits;
         self.ongoing_bitfield = null;
-        // A struct field starts at the next offset in the struct that is properly
-        // aligned with respect to the start of the struct. See test case 0033.
-        // A union field always starts at offset 0.
-        const offset_bits = if (self.is_union) 0 else try alignForward(self.size_bits, field_alignment_bits);
-
-        // Set the size of the record to the maximum of the current size and the end of
-        // the field. See test case 0034.
-        self.size_bits = @max(self.size_bits, try std.math.add(u64, offset_bits, ty_size_bits));
-
-        return .{
-            .offset_bits = offset_bits,
-            .size_bits = ty_size_bits,
-        };
+        if (width != 0) {
+            self.size_bits = try std.math.add(u64, offset_bits, unit_bits);
+            self.ongoing_bitfield = .{ .size_bits = unit_bits, .unused_size_bits = unit_bits - width };
+        }
+        return .{ .offset_bits = offset_bits, .size_bits = width };
     }
 
     fn layoutRegularField(
@@ -217,6 +140,12 @@ const SysVContext = struct {
         field: *const Record.Field,
     ) !FieldLayout {
         var fld_align_bits = fld_layout.field_alignment_bits;
+
+        // kova: on MinGW a number is aligned to its size at least, whatever its typedef asks.
+        if (self.comp.target.isMinGW()) {
+            self.ongoing_bitfield = null;
+            fld_align_bits = @max(fld_align_bits, scalarBits(field.qt, self.comp));
+        }
 
         // If the struct or the field is packed, then the alignment of the underlying type is
         // ignored. See test case 0084.
@@ -293,7 +222,7 @@ const SysVContext = struct {
 
         const first_unused_bit: u64 = if (self.is_union) 0 else self.size_bits;
         var field_align_bits: u64 = 1;
-        const emulate = self.comp.langopts.emulate;
+        const emulate = self.emulate;
 
         if (bit_width == 0) {
             field_align_bits = @max(ty_fld_algn_bits, annotation_alignment);
@@ -374,6 +303,15 @@ const SysVContext = struct {
         };
     }
 };
+
+/// The size of `qt`'s number, itself or an array's item: 0 for any other type.
+fn scalarBits(qt: QualType, comp: *const Compilation) u32 {
+    return switch (qt.base(comp).type) {
+        .array => |array| scalarBits(array.elem, comp),
+        .bool, .int, .float => @intCast(BITS_PER_BYTE * (qt.sizeofOrNull(comp) orelse 0)),
+        else => 0,
+    };
+}
 
 const MsvcContext = struct {
     req_align_bits: u32,
@@ -590,13 +528,17 @@ pub fn compute(
             .comp = comp,
             .am = am,
             .ongoing_bitfield = null,
+            .emulate = comp.langopts.emulate,
         };
 
-        try context.layoutFields(fields);
+        // kova: where a call depends on which eight bytes hold a bit-field, and C may be GCC's or Clang's.
+        var other = context.twin();
+        const both = comp.target.cpu.arch == .x86_64 and comp.target.os.tag == .linux;
+        const disputed = try context.layoutFields(if (both) &other else null, fields);
         const natural_bits = context.aligned_bits;
         context.aligned_bits = @max(natural_bits, (requested_align orelse 1) * BITS_PER_BYTE);
 
-        context.size_bits = try alignForward(context.size_bits, context.aligned_bits);
+        context.size_bits = try alignForward(@max(context.size_bits, context.most_bits), context.aligned_bits);
 
         return .{
             .size_bits = context.size_bits,
@@ -604,6 +546,7 @@ pub fn compute(
             .pointer_alignment_bits = context.aligned_bits,
             .required_alignment_bits = BITS_PER_BYTE,
             .natural_alignment_bits = natural_bits,
+            .disputed = @intFromBool(disputed and context.size_bits <= 128),
         };
     } else {
         var context = MsvcContext.init(packed_attr, requested_align, is_union, comp, am, pragma_pack);

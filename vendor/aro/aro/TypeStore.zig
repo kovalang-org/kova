@@ -392,7 +392,7 @@ pub const QualType = packed struct(u32) {
                 .kind = .neon_poly,
             } },
             .@"struct", .@"union" => {
-                const layout_size = 6; // kova: 5 before `natural_alignment_bits`
+                const layout_size = 7; // kova: 5 before `natural_alignment_bits` and `disputed`
                 comptime std.debug.assert(@sizeOf(Type.Record.Layout) == @sizeOf(u32) * layout_size);
                 const field_size = 9;
                 comptime std.debug.assert(@sizeOf(Type.Record.Field) == @sizeOf(u32) * field_size);
@@ -2023,6 +2023,9 @@ pub const Type = union(enum) {
             /// fields' greatest, as they are placed (Clang's unadjusted alignment, AAPCS64's
             /// natural one). `field_alignment_bits` on MSVC targets.
             natural_alignment_bits: u32,
+            /// kova: 1 where a call may pass the record otherwise to GCC's code than to Clang's, as they
+            /// place its bit-fields differently: on x86-64 Linux, in at most 16 bytes.
+            disputed: u32 = 0,
         };
 
         pub fn isAnonymous(record: Record, comp: *const Compilation) bool {
@@ -2323,7 +2326,7 @@ pub fn set(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type, index: usize) !void
             const extra_index: u32 = @intCast(ts.extra.items.len);
             repr.data[1] = extra_index;
 
-            const layout_size = 6; // kova: 5 before `natural_alignment_bits`
+            const layout_size = 7; // kova: 5 before `natural_alignment_bits` and `disputed`
             comptime std.debug.assert(@sizeOf(Type.Record.Layout) == @sizeOf(u32) * layout_size);
             const field_size = 9;
             comptime std.debug.assert(@sizeOf(Type.Record.Field) == @sizeOf(u32) * field_size);

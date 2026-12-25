@@ -73,7 +73,7 @@ SCALARS = {
     'i64': ('long long', 8, 'i'), 'u64': ('unsigned long long', 8, 'u'),
     'ptr': ('void *', 8, 'u'),
     'f32': ('float', 4, 'f'), 'f64': ('double', 8, 'f'),
-    'f80': ('long double', 16, 'f'),  # x86-64 SysV only: x87, sixteen bytes
+    'f80': ('long double', 16, 'f'),  # x86-64 only: x87, sixteen bytes; on Win64 only in records
     'f128': ('long double', 16, 'f'),  # AAPCS64 (Linux) only: IEEE quad precision
     'f64l': ('long double', 8, 'f'),  # Apple arm64 only: `double`
     'v2f32': ('vf2', 8, 'v'), 'v4f32': ('vf4', 16, 'v'), 'v2f64': ('vd2', 16, 'v'),
@@ -332,8 +332,8 @@ CASES = [
     Case('memory_ret_win_slots', ['f64', 'i64', 'f64', 'i64'], S('i32', 'i32', 'i32')),
     # x87.
     Case('x87_arg', ['f80', 'i32'], 'f80', only={'sysv'}),
-    Case('x87_rec', [S('f80')], S('f80'), only={'sysv'}),
-    Case('x87_union', [U('f80', 'i32'), U('f80', 'f64')], U('f80', 'i32'), only={'sysv'}),
+    Case('x87_rec', [S('f80')], S('f80'), only={'sysv', 'win64'}),
+    Case('x87_union', [U('f80', 'i32'), U('f80', 'f64')], U('f80', 'i32'), only={'sysv', 'win64'}),
     # Quad precision: an HFA member in one q register.
     Case('quad_arg', ['f128', 'i32'], 'f128', only={'aapcs64'}),
     Case('quad_rec', [S('f128')], S('f128'), only={'aapcs64'}),

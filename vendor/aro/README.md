@@ -68,6 +68,21 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
     counted from the first continuation, so an error on the third line of a macro had the second's text.
 17. `aro/Compilation.zig`, `generateBuiltinMacros`: `INTMAX_C` and `UINTMAX_C` take the suffix of `intmax_t`. Aro gave
     `intptr_t`'s, so for a target of 32 bits `INTMAX_C(1) << 40` was a `long`.
+18. `aro/record_layout.zig`, `layoutBitFieldMs`, `layoutRegularField` and `compute`, and `aro/Parser.zig`, `recordSpec`:
+    MinGW's records are laid out as by Clang 23, whose rules for bit-fields replace Aro's: `aligned` on one that shares a
+    unit, `:0` under `#pragma pack`, a union's size and the least alignment of a number were wrong. An unnamed one has its
+    place there too, not an invalid one, as calls need it. `tools/c_layout_tables.py` holds the reader to Clang.
+19. `aro/Attribute/Wip.zig`, `applyCallingConvention`: on 64-bit Windows `__cdecl`, `__stdcall`, `__fastcall`, `__thiscall` and
+    `ms_abi` name the one convention, which leaves a function's type as it is. Aro refused some, and wrote the others into
+    the type's spelling, which C can't parse there.
+20. `aro/Parser.zig`, `attribute`, and `aro/Preprocessor.zig`, `evalPragma`: for MinGW, `gcc_struct` and `#pragma ms_struct
+    off` are errors. A warning would have left the record with Microsoft's bit-fields.
+21. `aro/pragmas/pack.zig`: `#pragma pack(0)` is the default packing, and a `pop` too many changes nothing, as in GCC and
+    Clang. Aro kept the packing before the first, and packed to 2 after the second.
+22. `aro/record_layout.zig`, `twin`, `layoutFields` and `compute`, and `aro/TypeStore.zig`, `Type.Record.Layout`: on x86-64
+    Linux a record of at most 16 bytes is laid out twice, by GCC's rules and by Clang's, and `disputed` says that they
+    place a bit-field differently. A call passes such a record by what each eight bytes hold, so the two compilers' code
+    may take it from different registers, and nothing in the header says whose the library is.
 
 Added: `build_options.zig` and `system_defaults.zig` (what Zig's build gives Aro: no Tracy, linker defaults
 reading never uses), `builtin_headers.zig` (the builtin headers embedded in `kova`).

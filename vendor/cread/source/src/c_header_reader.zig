@@ -481,7 +481,8 @@ const Reader = struct {
             };
             f.* = .{
                 .name = name,
-                .type = try r.ctype(g.qt),
+                // On Linux a call passes a small record by which eight bytes hold what, and C may be either's.
+                .type = if (layout.disputed != 0 and g.bit_width != .null) .{ .unsupported = "a type that GCC and Clang place differently" } else try r.ctype(g.qt),
                 .offset_bits = g.layout.offset_bits,
                 .bits = g.bit_width.unpack(),
                 .size = g.qt.sizeofOrNull(comp) orelse 0,

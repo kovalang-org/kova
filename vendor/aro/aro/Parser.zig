@@ -2187,7 +2187,10 @@ fn attribute(p: *Parser, syntax: Attribute.Syntax) Error!void {
         }
 
         if (Attribute.Namespaced.fromString(syntax, opt_namespace, name)) |some| break :blk some;
-        if (syntax == .declspec) {
+        // kova: a warning would leave the record with the layout it says it doesn't have.
+        if (p.comp.target.isMinGW() and std.mem.eql(u8, Attribute.normalize(name), "gcc_struct")) {
+            try p.err(first_tok, .gcc_struct_unsupported, .{});
+        } else if (syntax == .declspec) {
             try p.err(first_tok, .declspec_attr_not_supported, .{name});
         } else if (opt_namespace) |namespace| {
             try p.err(first_tok, .unknown_namespaced_attribute, .{ namespace, name });
@@ -2939,7 +2942,8 @@ fn recordSpec(p: *Parser) Error!QualType {
     // Calculate record layout.
     const pragma_pack_value = switch (p.comp.langopts.emulate) {
         .clang, .no => starting_pragma_pack,
-        .gcc => p.pragma_pack,
+        // kova: MinGW's records are laid out as Clang does.
+        .gcc => if (p.comp.target.isMinGW()) starting_pragma_pack else p.pragma_pack,
         // TODO: msvc considers `#pragma pack` on a per-field basis
         .msvc => p.pragma_pack,
     };

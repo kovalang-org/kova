@@ -1,4 +1,3 @@
-import std::math
 import kova_compiler::c_table
 import kova_compiler::cells
 import kova_compiler::checked
@@ -237,9 +236,6 @@ pub fn (d: ForeignLayout).why(h: ForeignHeader, name: String) ?String {
     if r.fields.len() == 0 {
         return "`${name}` has no fields, and a C ${kind} with none is"
     }
-    if !representable_record(r) {
-        return "C lays `${name}` out as ${r.size} bytes aligned to ${r.alignment}, which its fields' types and C's attributes don't restate; such a C ${kind} is"
-    }
     return null
 }
 
@@ -275,10 +271,11 @@ pub enum MemberForm {
 
 fn (h: ForeignHeader).member_form(f: c_table::Field) MemberForm {
     if f.bits != null {
-        if h.type_of(f.type_) == null {
-            return MemberForm.Unsupported{ what: "a bit-field of a type with no form here" }
+        let ct: c_table::Ctype = h.table.type_at(f.type_)
+        match ct {
+            c_table::Ctype.Unsupported => return MemberForm.Unsupported{ what: h.text(ct.spelling) }
+            _ => return MemberForm.Bits
         }
-        return MemberForm.Bits
     }
     var ct: c_table::Ctype = h.table.type_at(f.type_)
     var array = false
@@ -421,7 +418,7 @@ pub fn (types: mut TypeStore)->make_c_record(
                     kind = "struct"
                 }
                 if f.bits != null {
-                    pending.data.unbuilt = "`${name}` has a bit-field of a type with no form here, and a C ${kind} with one is"
+                    pending.data.unbuilt = "`${name}` has a bit-field of ${form.what}, which has no form here, and a C ${kind} with one is"
                 } else {
                     pending.data.unbuilt = "`${name}` has a field `${h.text(f.name)}` of ${form.what}, which has no form here, and a C ${kind} with one is"
                 }
@@ -763,77 +760,4 @@ fn (s: TypeStore).promoted_offset(
         }
         t = enclosing
     }
-}
-
-// Can the native layout be restated in C as packed or unpacked, possibly
-// with explicit alignment on members or the record? Match offsets before
-// tail padding, including the offsets of named bit-fields.
-fn representable_record(r: c_table::Record) bool {
-    // This simulation counts bits. Leave room for scaling, adding and
-    // rounding the table's byte counts; the language's size limit is a
-    // separate check on the resulting layout.
-    let bound: u64 = u64.MAX / 32
-    if r.alignment == 0 || r.alignment > bound || r.size > bound {
-        return false
-    }
-    for pack in [false, true] {
-        var end: u64 = 0
-        var most: u64 = 1
-        var fits = true
-        for f in r.fields {
-            if f.alignment > bound || f.size > bound || f.offset_bits > bound * 8 {
-                return false
-            }
-            let width: ?u32 = f.bits
-            if width != null {
-                let unit: u64 = math::max(f.alignment, u64(1)) * 8
-                let offset: u64
-                if r.union_ {
-                    offset = 0
-                } else if width == 0 || (!pack && end / unit != (end + u64(width) - 1) / unit) {
-                    offset = align_forward(end, unit)
-                } else {
-                    offset = end
-                }
-                if f.name.len != 0 && offset != f.offset_bits {
-                    fits = false
-                    break
-                }
-                end = math::max(end, offset + u64(width))
-                if !pack && width > 0 && f.name.len != 0 {
-                    most = math::max(most, f.alignment)
-                }
-                continue
-            }
-            let off: u64 = f.offset_bits / 8
-            var align: u64 = 1
-            if !pack {
-                align = math::max(f.alignment, u64(1))
-            }
-            let after: u64 = (end + 7) / 8
-            let expected: u64
-            if !r.union_ {
-                expected = align_forward(after, align)
-            } else {
-                expected = 0
-            }
-            if off != expected {
-                if off < expected || r.union_ {
-                    fits = false
-                    break
-                }
-                align = off & (0 -% off)
-                if align_forward(after, align) != off {
-                    fits = false
-                    break
-                }
-            }
-            most = math::max(most, align)
-            end = math::max(end, (off + f.size) * 8)
-        }
-        if fits && r.alignment >= most && align_forward((end + 7) / 8, r.alignment) == r.size {
-            return true
-        }
-    }
-    return false
 }

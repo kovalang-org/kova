@@ -57,6 +57,12 @@ pub const endif_without_if: Diagnostic = .{
     .kind = .@"error",
 };
 
+// kova: see `evalPragma`.
+pub const ms_struct_off: Diagnostic = .{
+    .fmt = "'#pragma ms_struct' other than 'on' asks for bit-fields laid out as on Linux, which isn't supported on Windows",
+    .kind = .@"error",
+};
+
 pub const unknown_pragma: Diagnostic = .{
     .fmt = "unknown pragma ignored",
     .opt = .@"unknown-pragmas",

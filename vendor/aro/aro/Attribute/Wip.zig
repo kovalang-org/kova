@@ -1353,6 +1353,12 @@ fn applyCallingConvention(wip: *Wip) !void {
     };
 
     const ms_abi = comp.target.os.tag == .windows or comp.target.os.tag == .uefi;
+    // kova: 64-bit Windows has one convention for all these names, and Clang ignores them there. Kept,
+    // they would make the type another, and one that C can't spell where the side file writes it.
+    if (comp.target.os.tag == .windows and comp.target.cpu.arch != .x86) switch (cc) {
+        .cdecl, .stdcall, .fastcall, .thiscall, .ms_abi => return,
+        else => {},
+    };
     const supported = check: switch (cc) {
         .default => unreachable,
         .cdecl => !(comp.target.cpu.arch.isArm() and comp.target.os.tag != .windows) and

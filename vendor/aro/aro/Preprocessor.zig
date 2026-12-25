@@ -1019,6 +1019,12 @@ fn evalPragma(pp: *Preprocessor, name_tok: TokenWithExpansionLocs, pragma_start:
             else => |e| return e,
         };
     }
+    // kova: ignored, it would leave the records after it with another layout than the C compiler's.
+    if (std.mem.eql(u8, name, "ms_struct") and pp.comp.target.isMinGW()) {
+        const word = pp.tokens.get(pragma_start + 2);
+        if (std.mem.eql(u8, pp.expandedSlice(word), "on")) return;
+        return pp.err(name_tok, .ms_struct_off, .{});
+    }
     try pp.err(name_tok, .unknown_pragma, .{});
 }
 

@@ -6,9 +6,9 @@
 
 `gh workflow run tests.yml -f only=windows-x86_64` runs the three steps (tools/gate/README.md "Windows").
 
-Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Three are
-Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/) and one of tasks and waits
-(windows_tasks/), built in both modes and linked with the runtime, the heap and `std`'s C that build_windows.py makes.
+Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Four are
+Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/), one of tasks and waits
+(windows_tasks/) and one of C's records (windows_records/), built in both modes and linked with the runtime, the heap and `std`'s C that build_windows.py makes.
 Each is linked twice: by lld-link, from the object `kova` writes, and by Kova's own linker, from its rows. The same two
 link the program that calls everything in the archives of the heap and `std`'s C (windows_check.c), which has the
 thread-local storage. Clang and lld-link build everything with no Windows SDK. `$KOVA` names the compiler; without it the
@@ -30,8 +30,10 @@ import sys
 import tempfile
 
 import build_windows
+import cread
 import dev_compiler
 import target_cases  # also puts tools/gate on the path
+from bootstrap import seed
 import case_snapshot
 from case_program import streams
 import seed_build
@@ -89,6 +91,15 @@ two tokens differ: true
 # On a thread of its own, where the task's function is the first of Kova's.
 TASKS_PANIC = b'panic: division by zero at src/main.kova:143:18\n'
 TASKS_TRACE = b'  in share src/main.kova:143:18\n'
+# The first line has sizes and offsets of Windows' own, by Clang.
+RECORDS = b'''layouts 32 28 12 1 8 14 6 8 4 64 32 8 4
+bits -8589932577, -8589931591, -8589931565
+zeros 2 9 6, tight 1 2199023255552
+shared 2.5, far 42, exact 0.5
+back 1.75, 934.125
+enum 4294967295, pairs -3.0
+sizes 0 0
+'''
 # Windows' text is UTF-16 that nobody checks, so an argument may hold half of a surrogate pair.
 ARGUMENTS = ['', 'two words', 'a "quote" and \\"', 'back\\slash\\', '\u00e4\u65e5\U0001f600', '\ud800', 'x' * 20000]
 
@@ -108,6 +119,7 @@ KOVA = {
     'hello': [('', [], 0, b'hello, 42\n', b'', b''), ('_panic', ['nobody'], FAILED, b'', HELLO_PANIC, HELLO_TRACE)],
     'tasks': [('', [], 0, TASKS, b'', b''), ('_panic', ['panic'], FAILED, b'', TASKS_PANIC, TASKS_TRACE),
               ('_arguments', ARGUMENTS, 0, b''.join(said(a) for a in ARGUMENTS), b'', b'')],
+    'records': [('', [], 0, RECORDS, b'', b'')],
 }
 # Each run: its executable, that one's arguments and what it must show. A fixture's executable has the name of its entry
 # point in windows_fixtures.c.
@@ -140,14 +152,25 @@ def compiler(scratch):
         return Path(named).absolute(), dict(os.environ)
     # Built once and by the seed, it has no runtime or std of its own: an object needs none, and std's source is here.
     dev_compiler.provision()
-    pin = seed_build.PUBLIC[workflow.host_target()].manifest
-    subprocess.run([sys.executable, '-I', '-S', TOOLS / 'bootstrap/seed.py', 'run', seed_build.location(pin), pin, 'build',
-                    '--no-cache', f'--out-dir={scratch}/compiler', 'cmd/kova'], cwd=TOOLS.parent, check=True)
+    host = workflow.host_target()
+    pin = seed_build.PUBLIC[host].manifest
+    work = scratch / 'seed'
+    work.mkdir()
+    env = seed.environment(seed_build.location(pin), pin, work)
+    # The C reader of this checkout, not the seed's.
+    env.pop('LIBRARY_PATH')
+    env.update(cread.release_env(TOOLS.parent, host))
+    subprocess.run([env['KOVA'], 'build', '--no-cache', f'--out-dir={scratch}/compiler', 'cmd/kova'], cwd=TOOLS.parent,
+                   env=env, check=True)
     return scratch / 'compiler/kova', dict(os.environ, KOVA_SELFHOST_STD_SOURCE=str(TOOLS.parent / 'lib/std'))
 
 
 PACKAGES = {'route': ('windows_program', '.', 'route.c'), 'hello': ('windows_hello', 'hello.kova', None),
-            'tasks': ('windows_tasks', '.', 'nap.c')}
+            'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c')}
+# `kova` reads a header for Windows as Clang does for MinGW, whose `long double` and packed records the archives' triple
+# lacks. With a section for each function that Clang makes unwind tables in COMDATs that name no symbol: Kova's linker
+# refuses them, and lld-link drops them.
+RECORDS_ABI = ['--target=x86_64-w64-mingw32', '-mms-bitfields', '-fno-function-sections', '-fno-data-sections']
 
 
 class Kova:
@@ -201,7 +224,7 @@ def plan(archives, imports=None):
 def link_kova(out, scratch, link):
     """The Kova programs and the archives' check, each by lld-link and by Kova's linker."""
     kova = Kova(scratch)
-    c = {program: kova.compile(TOOLS / folder / file) for program, (folder, _, file) in PACKAGES.items() if file}
+    c = {program: kova.compile(TOOLS / folder / file, *(RECORDS_ABI if program == 'records' else [])) for program, (folder, _, file) in PACKAGES.items() if file}
     for mode in MODES:
         archives = kova.archives('dev' if mode == 'development' else 'release')
         for program in KOVA:
