@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 import io
 from pathlib import Path
 import json
+import platform
 import shlex
 import sqlite3
 import subprocess
@@ -607,12 +608,16 @@ class Receipts(unittest.TestCase):
 
         (conformance,) = [call for call in checks.call_args_list if call.args[0] == 'runtime-conformance']
         self.assertEqual(conformance.args[1][:4], [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py', 'host'])
+        if sys.platform == 'linux':
+            self.assertEqual(conformance.args[1][4:], [f'{platform.machine()}-linux-musl', 'host-tsan', 'host-asan'])
         judge = conformance.kwargs['validate']
         passed = [f'runtime passed: {target} {suite}_test.c {mode}' for target in conformance.args[1][3:]
                   for suite in ('conformance', 'stress') for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
         summary = f'runtime conformance: {len(passed)} passed, 0 built only, 0 failed, 0 not run'
         self.assertEqual(judge(passed + [summary]), [None])
-        for rows in (passed[1:], passed[1:] + [passed[1]], [], passed + [summary]):
+        for gone in passed:
+            self.assertTrue(any(judge([row for row in passed if row != gone] + [summary])), gone)
+        for rows in (passed[1:] + [passed[1]], [], passed + [summary]):
             self.assertTrue(any(judge(rows + [summary])))
         for red in ('8 passed, 0 built only, 0 failed, 8 not run', '8 passed, 8 built only, 0 failed, 0 not run',
                     '0 passed, 0 built only, 0 failed, 0 not run'):

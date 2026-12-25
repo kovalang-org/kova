@@ -946,8 +946,8 @@ def plan(cfg):
 
 def conformance_targets():
     """runtime-conformance's targets here: the host's C library, and on Linux the processor's musl, which the static
-    bundle links."""
-    return ['host', *([f'{platform.machine()}-linux-musl'] if sys.platform == 'linux' else [])]
+    bundle links, and the host's under ThreadSanitizer, and under AddressSanitizer with UndefinedBehaviorSanitizer."""
+    return ['host', *([f'{platform.machine()}-linux-musl', 'host-tsan', 'host-asan'] if sys.platform == 'linux' else [])]
 
 
 # The lanes that run `kova-threads`: the threaded probes. Cases build with `kova` alone, on the backend

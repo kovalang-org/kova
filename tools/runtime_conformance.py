@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and run the runtime's conformance suite, `lib/runtime/os/conformance_test.c`, for each target.
 
-  tools/runtime_conformance.py [--stress [SECONDS]] [--tsan] [--remote] [TARGET...]
+  tools/runtime_conformance.py [--stress [SECONDS]] [--remote] [TARGET...]
 
 The suite is the whole runtime, one translation unit as a program's, and a `main` that checks
 what the OS layer promises (`lib/runtime/os/sys.h`), what its thick interface gives `std`, and
@@ -9,7 +9,9 @@ the processor's fiber switch. It is built four times, as the development runtime
 pointers, traces) and as the release runtime is (`-O2`), each with automatic I/O selection (the
 epoll backend where it runs) and with the thread backend, warnings as errors, and each build runs.
 
-A TARGET is `host` (the default), built with `$CC` (default `cc`), `x86_64-linux-musl` or
+A TARGET is `host` (the default), built with `$CC` (default `cc`), `host-tsan` (the host's Clang
+with ThreadSanitizer, which reports a hand-off whose atomics order nothing), `host-asan` (with
+AddressSanitizer and UndefinedBehaviorSanitizer), `x86_64-linux-musl` or
 `aarch64-linux-musl` (Clang and LLD with the static bundle's pinned libc), or `aarch64-macos`
 (Clang and the macOS SDK; off Mac set SDKROOT and install ld64.lld). macOS builds target
 `target::MACOS_MIN` unless the triple names a version. Linux builds run on Linux, under
@@ -26,8 +28,7 @@ Each build also runs one round of the stress suite, `lib/runtime/os/stress_test.
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
 the data visible and wakes its waiter. --stress runs only the stress suite, each build for SECONDS
 (default 10). Its verdict on weak memory comes from an arm64 processor: qemu runs a guest on its
-host's memory order, so under qemu it checks only the logic. --tsan builds with
-`clang -fsanitize=thread` (host only), which reports a hand-off whose atomics order nothing.
+host's memory order, so under qemu it checks only the logic.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +62,11 @@ BUILDS = {
     'release': ['-O2', AUTO],
     'release-threads': ['-O2'],
 }
+SANITIZERS = {
+    'host-tsan': ['clang', '-g', '-fsanitize=thread'],
+    'host-asan': ['clang', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
+}
+TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, 'aarch64-macos']
 TIMEOUT = 120
 NOT_RUN = 75
 
@@ -74,9 +80,8 @@ class Toolchain:
     heap: Path | None = None
 
     def compile(self, *args):
-        command = [*self.cc, *args]
-        print('$', shlex.join(map(str, command)), flush=True)
-        return subprocess.run(command, env=self.env, capture_output=True, text=True)
+        # Its caller prints the command: output from the pool's threads could split a verdict's line.
+        return subprocess.run([*map(str, (*self.cc, *args))], env=self.env, capture_output=True, text=True)
 
 
 def musl(scratch, target, prefix):
@@ -97,7 +102,7 @@ def musl(scratch, target, prefix):
     return Toolchain(cc, prefix, inputs, env=build_runtime.C_ENV)
 
 
-def runner(target, scratch, tsan):
+def runner(target, scratch):
     """The toolchain or a reason a cross run is unavailable."""
     machine = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(platform.machine(), platform.machine())
     if target in build_runtime.PINS:
@@ -109,8 +114,8 @@ def runner(target, scratch, tsan):
                 return f'no qemu-{arch}-static or qemu-{arch}'
             prefix = [qemu]
         return musl(scratch / target, target, prefix)
-    if target == 'host':
-        cc = ['clang', '-fsanitize=thread', '-g'] if tsan else shlex.split(os.environ.get('CC') or 'cc')
+    if target == 'host' or target in SANITIZERS:
+        cc = [*SANITIZERS[target]] if target in SANITIZERS else shlex.split(os.environ.get('CC') or 'cc')
         if sys.platform != 'darwin':
             return Toolchain(cc, [], ['-lm'])
         cc.append(f'-mmacosx-version-min={MACOS_MIN}')
@@ -118,7 +123,7 @@ def runner(target, scratch, tsan):
     else:
         match = re.fullmatch(r'(aarch64|x86_64)-macos(?:\.([0-9]+(?:\.[0-9]+)*))?', target)
         if not match:
-            raise SystemExit(f'unsupported runtime target: {target}')
+            raise SystemExit(f'unsupported runtime target: {target} (one of: {", ".join(TARGETS)})')
         arch, version = match.groups()
         cc = ['clang', f'--target={arch}-apple-macos{version or MACOS_MIN}']
         prefix = [] if sys.platform == 'darwin' and arch == machine else None
@@ -147,8 +152,6 @@ def main(args):
     seconds = None
     if '--remote' in args:
         return remote([a for a in args if a != '--remote'])
-    tsan = '--tsan' in args
-    args = [a for a in args if a != '--tsan']
     if args[:1] == ['--stress']:
         args = args[1:]
         seconds = 10.0
@@ -158,9 +161,6 @@ def main(args):
     if len(set(targets)) < len(targets):  # its builds would share their paths and race
         print('a target named twice: ' + ' '.join(targets))
         return 1
-    if tsan and targets != ['host']:
-        print('--tsan builds for the host only')
-        return 1
     # Without --stress, one round of the stress suite runs too, so that it keeps building.
     suites = [(SUITE, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
@@ -169,7 +169,7 @@ def main(args):
           ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool):
         jobs = []
         for target in targets:
-            how = runner(target, Path(scratch), tsan)
+            how = runner(target, Path(scratch))
             label = '' if target == 'host' else target + ' '
             if isinstance(how, str):
                 print(f'{label}not run ({how})')
@@ -179,6 +179,7 @@ def main(args):
                 # The private heap is not held to the suite's warnings.
                 built = how.compile('-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', '-include', HEAP / 'kova_names.h',
                                     '-I', HEAP / 'include', '-o', how.heap, HEAP / 'src/static.c')
+                print('$', shlex.join(built.args), flush=True)
                 if built.returncode != 0:
                     print(f'{label}heap does not build\n{built.stdout}{built.stderr}', end='')
                     failed += len(suites) * len(BUILDS)
@@ -191,6 +192,7 @@ def main(args):
         for target, mode, prefix, exe, suite, argv, built in jobs:
             name = f'{target} {mode}'
             built = built.result()
+            print('$', shlex.join(built.args), flush=True)
             if built.returncode != 0:
                 print(f'{name}: {suite.name} does not build\n{built.stdout}{built.stderr}', end='')
                 failed += 1
@@ -203,8 +205,9 @@ def main(args):
             command = [*prefix, exe, *argv]
             print('$', shlex.join(command), flush=True)
             try:
-                ran = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                                     text=True, cwd=scratch, timeout=timeout)
+                # The first race ends the run: a broken lock has so many that reporting them all outlasts the timeout.
+                ran = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=scratch,
+                                     timeout=timeout, env={'TSAN_OPTIONS': 'halt_on_error=1', **os.environ})
             except subprocess.TimeoutExpired as late:
                 # What it wrote before it was stopped (its stdout as far as it flushed), which says where.
                 wrote = ''.join(out if isinstance(out, str) else out.decode(errors='replace')
