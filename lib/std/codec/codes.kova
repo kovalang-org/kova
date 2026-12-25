@@ -1,6 +1,8 @@
 // The Huffman codes of a deflate block being written: how long each symbol's code is, how the
 // block says so, and the bits of every symbol.
 import std
+import std::math
+import std::simd
 
 // How many times a block has each symbol.
 struct Counts {
@@ -405,114 +407,407 @@ fn Header.new() Header {
     }
 }
 
-// Gives the symbols counted by `counts` the shortest codes there are, none longer than
-// `most` bits: writes each one's length, 0 for one that never comes. A code always has two symbols,
-// as some decoders take no smaller one.
+// Gives the symbols counted by `counts` codes of at most `most` bits, near the shortest there are: writes
+// each one's length, 0 for one that never comes. A code always has two symbols, as some decoders take no
+// smaller one. All together come less than `1 << 24` times, and there are at most `1 << most` symbols.
+//
+// The best length is near the logarithm of how rarely a symbol comes. All of these are rounded at one
+// place between two whole numbers, the lowest where the codes fit, and of those that just got longer some
+// get shorter again as far as there is room. So nothing is sorted and no tree is made, for a few
+// hundredths of a percent more bits than the best code takes.
 pub fn choose_lengths(counts: []u32, most: usize, lengths: mut []u8) {
-    // The symbols that come, `count << 9 | symbol`, rarest first.
-    var leaves = [SYMBOLS]u32.filled(0)
+    // The symbols that come. Which ones do can't be foreseen, so there is no branch on it: the next one
+    // takes the place of one that doesn't.
+    var symbols = [SYMBOLS]u16.filled(0)
     var n: usize = 0
-    for symbol, count in counts {
-        lengths[symbol] = 0
-        if count != 0 {
-            leaves[n] = (count << 9) | u32(symbol)
-            n += 1
-        }
-    }
-    for symbol in 0..<2 {
-        if n < 2 && counts[symbol] == 0 {
-            leaves[n] = (1 << 9) | u32(symbol)
-            n += 1
-        }
-    }
-    sort(mut leaves[..<n])
-
-    // The tree, made from the two rarest nodes each time. Joined nodes come out in the order of
-    // their counts too, so the rarest is always first of the leaves or of them.
-    var joined = [SYMBOLS]u32.filled(0)
-    var leaf_parents = [SYMBOLS]u16.filled(0)
-    var joined_parents = [SYMBOLS]u16.filled(0)
-    var leaf: usize = 0
-    var next: usize = 0
-    for made in 0..<(n - 1) {
-        var sum: u32 = 0
-        for _ in 0..<2 {
-            if leaf < n && (next == made || (leaves[leaf] >> 9) <= joined[next]) {
-                sum += leaves[leaf] >> 9
-                leaf_parents[leaf] = u16.wrap(made)
-                leaf += 1
-            } else {
-                sum += joined[next]
-                joined_parents[next] = u16.wrap(made)
-                next += 1
+    var total: u32 = 0
+    var most_often: u32 = 0
+    lengths[..<counts.len()] = [SYMBOLS]u8.filled(0)[..<counts.len()]
+    var at: usize = 0
+    for at < counts.len() {
+        // Eight that never come are passed over at once: most text has many in a row.
+        let some: []u32 = counts[at..<math::min(at + 8, counts.len())]
+        if some.len() < 8 || !(u32x8.load(some) == u32x8.filled(0)).all() {
+            for i, count in some {
+                symbols[n] = u16.wrap(at +% i)
+                n +%= usize(u8(count != 0))
+                total +%= count
+                most_often = math::max(most_often, count)
             }
         }
-        joined[made] = sum
+        at += 8
     }
-
-    // How many codes there are of each length; one too long counts as the longest.
-    var depths = [SYMBOLS]u16.filled(0)
-    for i in (0..<(n - 2)).reversed() {
-        depths[i] = depths[usize(joined_parents[i])] + 1
+    if n < 2 {
+        // The one there is, or 0, and another.
+        let one: usize = usize(symbols[0]) *% n
+        lengths[one] = 1
+        lengths[usize(u8(one == 0))] = 1
+        return
     }
-    var sizes = [16]usize.filled(0)
-    var used: usize = 0
-    for parent in leaf_parents[..<n] {
-        var bits: usize = usize(depths[usize(parent)]) + 1
-        if bits > most {
-            bits = most
+    // One that comes more often than about 0.36 of all has a code of one bit, and the others share the
+    // other half; the same again among those. The rounding below would give it two where many rare ones
+    // fill the code.
+    var taken: usize = 0
+    for n > 2 && most_often * 25 > total * 9 {
+        var place: usize = 0
+        var often: u32 = 0
+        for i, symbol in symbols[..<n] {
+            if counts[usize(symbol)] > often {
+                often = counts[usize(symbol)]
+                place = i
+            }
         }
-        sizes[bits] += 1
-        used += usize(1) << (most - bits)
-    }
-    // Those made shorter take more than all codes. Each turn gives back one of the longest: a
-    // shorter code becomes two of one bit more, for its symbol and for that of a longest one.
-    for used > (usize(1) << most) {
-        var bits: usize = most - 1
-        for sizes[bits] == 0 {
-            bits -= 1
+        // The others have to fit in their half. Where they would fill it so far that few choices are left,
+        // only more than half of all is worth it.
+        let half: usize = usize(1) << (most - taken - 1)
+        if often * 25 <= total * 9 || n > half || (n * 2 > half && often <= total / 2) {
+            break
         }
-        sizes[bits] -= 1
-        sizes[bits + 1] += 2
-        sizes[most] -= 1
-        used -= 1
+        taken += 1
+        lengths[usize(symbols[place])] = u8.wrap(taken)
+        n -= 1
+        symbols[place] = symbols[n]
+        total -= often
     }
-    var at: usize = 0
-    for bits in (1..=most).reversed() {
-        for leaf_word in leaves[at..<(at + sizes[bits])] {
-            lengths[usize(leaf_word & 511)] = u8(bits)
+    let whole: u32 = u32(1) << u32(most - taken)
+    let cap: u32 = u32(most - taken) * 16
+    var rare = [SYMBOLS]u16.filled(0)
+    // 16 times the logarithm of how rarely each comes, and what all take in a code with these rounded
+    // down, by what is lost in that. The rare ones can't be longer than `most`, so they may get so much
+    // of the code that all don't fit even rounded up. Then every one counts as a bit rarer, until they do:
+    // at the latest when all are as long as they may be, as there are at most `whole` of them.
+    var all: u32 = log_16(total)
+    var turn: usize = 16
+    var used: u32 = 0
+    for {
+        var parts = [16]u32.filled(0)
+        used = 0
+        for i, symbol in symbols[..<n] {
+            let count: u32 = counts[usize(symbol)]
+            let x: u32 = math::min(math::max(all -% math::min(all, log_16(count)), 16), cap)
+            rare[i] = u16.wrap(x)
+            let part: u32 = whole >> ((x >> 4) & 31)
+            // A longest one doesn't get longer.
+            parts[usize(x & 15)] +%= part & (0 -% u32(u8(x < cap)))
+            used +%= part
         }
-        at += sizes[bits]
+        turn = 16
+        for used > whole && turn > 0 {
+            turn -= 1
+            used -%= parts[turn] / 2
+        }
+        if used <= whole {
+            break
+        }
+        all += 16
+    }
+    // Those that lose `turn` or more get one bit more.
+    let add: u16 = u16.wrap(16 - turn)
+    for i, symbol in symbols[..<n] {
+        lengths[usize(symbol)] = u8.wrap(math::min((rare[i] +% add) >> 4, u16.wrap(cap / 16)))
+    }
+    // Some get shorter again, first those that lost the least, until the code is whole:
+    // - A code takes `whole >> length`, a power of two and a multiple of what a longest one takes, and
+    //   so is `whole`. So the room left is a multiple of that too.
+    // - So while room is left, a longest code can be a bit shorter, which takes as much again.
+    // - A code of one bit never gets shorter: it takes half, and another takes some, so less than half is left.
+    // - A pass for all makes every longest code shorter or fills the room, so there are fewer than 16.
+    // Each pass is for those that lost from `turn` up to `width` sixteenths more, and the last ones for all.
+    var left: u32 = whole - used
+    var width: usize = 1
+    for left > 0 {
+        for i, symbol in symbols[..<n] {
+            let length: u8 = lengths[usize(symbol)]
+            let part: u32 = whole >> (u32(length) & 31)
+            // Which ones these are can't be foreseen either.
+            let gives: u32 = (
+                u32(u8(part <= left)) & u32(u8(((usize(rare[i]) -% turn) & 15) < width))
+            )
+            lengths[usize(symbol)] = length -% u8.wrap(gives)
+            left -%= part *% gives
+            if left == 0 {
+                break
+            }
+        }
+        turn += width
+        width = math::min(width * 2, 16)
+    }
+    if taken > 0 {
+        for symbol in symbols[..<n] {
+            lengths[usize(symbol)] += u8.wrap(taken)
+        }
     }
 }
 
-// Sorts `count << 9 | symbol`, given in the order of their symbols, by the counts: four bits of
-// them at a time, the lowest first, which keeps the order of the symbols.
-fn sort(xs: mut []u32) {
-    var most: u32 = 0
-    for x in xs {
-        most |= x
+// 16 times the logarithm of each number.
+const LOGS: [256]u8 = [
+    0,
+    0,
+    16,
+    25,
+    32,
+    37,
+    41,
+    45,
+    48,
+    51,
+    53,
+    55,
+    57,
+    59,
+    61,
+    63,
+    64,
+    65,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    79,
+    80,
+    81,
+    81,
+    82,
+    83,
+    83,
+    84,
+    85,
+    85,
+    86,
+    86,
+    87,
+    87,
+    88,
+    88,
+    89,
+    89,
+    90,
+    90,
+    91,
+    91,
+    92,
+    92,
+    93,
+    93,
+    93,
+    94,
+    94,
+    95,
+    95,
+    95,
+    96,
+    96,
+    96,
+    97,
+    97,
+    97,
+    98,
+    98,
+    98,
+    99,
+    99,
+    99,
+    100,
+    100,
+    100,
+    101,
+    101,
+    101,
+    101,
+    102,
+    102,
+    102,
+    103,
+    103,
+    103,
+    103,
+    104,
+    104,
+    104,
+    104,
+    105,
+    105,
+    105,
+    105,
+    106,
+    106,
+    106,
+    106,
+    107,
+    107,
+    107,
+    107,
+    107,
+    108,
+    108,
+    108,
+    108,
+    109,
+    109,
+    109,
+    109,
+    109,
+    110,
+    110,
+    110,
+    110,
+    110,
+    111,
+    111,
+    111,
+    111,
+    111,
+    111,
+    112,
+    112,
+    112,
+    112,
+    112,
+    113,
+    113,
+    113,
+    113,
+    113,
+    113,
+    114,
+    114,
+    114,
+    114,
+    114,
+    114,
+    115,
+    115,
+    115,
+    115,
+    115,
+    115,
+    116,
+    116,
+    116,
+    116,
+    116,
+    116,
+    116,
+    117,
+    117,
+    117,
+    117,
+    117,
+    117,
+    117,
+    118,
+    118,
+    118,
+    118,
+    118,
+    118,
+    118,
+    119,
+    119,
+    119,
+    119,
+    119,
+    119,
+    119,
+    119,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    121,
+    121,
+    121,
+    121,
+    121,
+    121,
+    121,
+    121,
+    121,
+    122,
+    122,
+    122,
+    122,
+    122,
+    122,
+    122,
+    122,
+    123,
+    123,
+    123,
+    123,
+    123,
+    123,
+    123,
+    123,
+    123,
+    124,
+    124,
+    124,
+    124,
+    124,
+    124,
+    124,
+    124,
+    124,
+    125,
+    125,
+    125,
+    125,
+    125,
+    125,
+    125,
+    125,
+    125,
+    125,
+    126,
+    126,
+    126,
+    126,
+    126,
+    126,
+    126,
+    126,
+    126,
+    126,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    128,
+    128,
+    128,
+    128,
+    128,
+]
+
+fn log_16(x: u32) u32 {
+    if x < 256 {
+        return u32(LOGS[usize(u8.wrap(x))])
     }
-    var spare = [SYMBOLS]u32.filled(0)
-    var shift: u32 = 9
-    for shift < 32 && (most >> shift) != 0 {
-        var starts = [17]u32.filled(0)
-        for x in xs {
-            starts[usize((x >> shift) & 15) + 1] += 1
-        }
-        for i in 1..<16 {
-            starts[i] += starts[i - 1]
-        }
-        for i, x in xs {
-            spare[i] = x
-        }
-        for x in spare[..<xs.len()] {
-            let digit = usize((x >> shift) & 15)
-            xs[usize(starts[digit])] = x
-            starts[digit] += 1
-        }
-        shift += 4
-    }
+    // The exponent of a float and what is after its first one are near the logarithm, and a parabola
+    // brings them nearer.
+    let word: u32 = f32.to_bits(f32(i32.wrap(x))) -% (127 << 23)
+    let rest: u32 = (word >> 11) & 4095
+    return ((word >> 11) +% ((((rest *% (4096 -% rest)) >> 12) *% 1420) >> 12) +% 128) >> 8
 }
 
 // Writes the code of each symbol by the codes' lengths: its bits, the first lowest, and how many

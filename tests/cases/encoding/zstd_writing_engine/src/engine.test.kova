@@ -835,3 +835,132 @@ test "sequences of any number of bits are written as one bit after another would
         }
     }
 }
+
+// Checks that `lengths` are a whole code of at most `most` bits for the symbols that `counts` has and no
+// other, and gives how many bits all of them take in it.
+fn bits_in(counts: []u32, lengths: []u8, most: usize) u64 {
+    var used: u64 = 0
+    var bits: u64 = 0
+    for symbol, length in lengths {
+        testing::expect((length == 0) == (counts[symbol] == 0) && usize(length) <= most)
+        if length != 0 {
+            used += u64(1) << u64(most - usize(length))
+        }
+        bits += u64(length) * u64(counts[symbol])
+    }
+    testing::expect(used == (u64(1) << u64(most)))
+    return bits
+}
+
+// How many bits the best code of at most `most` bits takes. Of `n` symbols it is the cheapest `2 * n - 2`
+// items, where an item is a symbol, or two items of the round before, and there are `most` rounds.
+fn best_bits(counts: []u32, most: usize) u64 {
+    var symbols = List<u64>.new()
+    for count in counts {
+        if count != 0 {
+            symbols->push(u64(count))
+        }
+    }
+    var items = List<u64>.new()
+    for _ in 0..<most {
+        var next: List<u64> = symbols.clone()
+        for i in 0..<(items.len() / 2) {
+            next->push(items[2 * i] + items[2 * i + 1])
+        }
+        next->sort()
+        items = own next
+    }
+    var bits: u64 = 0
+    for item in items[..<(2 * symbols.len() - 2)] {
+        bits += item
+    }
+    return bits
+}
+
+test "every table of up to four symbols has a whole code near the best one" {
+    let kinds: [8]u32 = [0, 1, 2, 3, 5, 8, 40, 1000]
+    var lengths = [4]u8.filled(0)
+    for table in 0..<4096 {
+        var counts = [4]u32.filled(0)
+        var there: usize = 0
+        var last: usize = 0
+        for i in 0..<4 {
+            counts[i] = kinds[(table >> (3 * i)) & 7]
+            if counts[i] != 0 {
+                there += 1
+                last = i
+            }
+        }
+        if there < 2 {
+            continue
+        }
+        // How many literals are said to come decides how long a code may be.
+        for most in 3..<6 {
+            zstd::choose_literal_lengths(
+                counts[..=last],
+                (1 << (most + 1)) + 1,
+                mut lengths[..=last],
+            )
+            let bits: u64 = bits_in(counts[..=last], lengths[..=last], most)
+            testing::expect(bits * 18 <= best_bits(counts[..=last], most) * 19)
+        }
+    }
+}
+
+test "uneven tables of any number of symbols have a whole code" {
+    var lengths = [256]u8.filled(0)
+    for there in 2..=256 {
+        for tenths in 10..<24 {
+            // Each comes some tenths more often than the one before, up to where it begins again.
+            var counts = [256]u32.filled(0)
+            var last: usize = 0
+            var count: usize = 10
+            for i in 0..<there {
+                let symbol: usize = (i * 7) % 256
+                counts[symbol] = u32(count / 10)
+                if symbol > last {
+                    last = symbol
+                }
+                count = count * tenths / 10 + 1
+                if count > 200_000 {
+                    count = 10
+                }
+            }
+            zstd::choose_literal_lengths(counts[..=last], 128 * 1024, mut lengths[..=last])
+            bits_in(counts[..=last], lengths[..=last], 11)
+        }
+    }
+}
+
+test "tables whose counts are the same or powers of two have a whole code" {
+    // The rounding goes to its end only where many logarithms are cut at the same place. Here even that
+    // isn't enough: four of these take a quarter of the code each with it.
+    var few = [6]u8.filled(0)
+    zstd::choose_literal_lengths([429, 149, 149, 149, 149, 1], 1026, mut few)
+    bits_in([429, 149, 149, 149, 149, 1], few, 9)
+
+    var r = Random{ state: 3 }
+    var bits: u64 = 0
+    var best: u64 = 0
+    for round in 0..<5000 {
+        let there: usize = 2 + r->below(255)
+        var counts = [256]u32.filled(0)
+        var lengths = [256]u8.filled(0)
+        var total: usize = 0
+        for symbol in 0..<there {
+            // The last one always comes.
+            if r->below(3) == 0 || symbol + 2 >= there {
+                counts[symbol] = (1 << u32(r->below(12))) + u32(r->below(2))
+                total += usize(counts[symbol])
+            }
+        }
+        zstd::choose_literal_lengths(counts[..<there], total, mut lengths[..<there])
+        let taken: u64 = bits_in(counts[..<there], lengths[..<there], 11)
+        if round % 20 == 0 && total > 8192 {
+            bits += taken
+            best += best_bits(counts[..<there], 11)
+        }
+    }
+    // Near the best codes too, where the longest ones may be.
+    testing::expect(bits * 1000 <= best * 1002)
+}
