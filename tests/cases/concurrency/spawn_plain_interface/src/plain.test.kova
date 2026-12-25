@@ -1,0 +1,264 @@
+// A task given plain data for a parameter of an interface type has a copy made at the `spawn`,
+// where the value itself may be changed or gone before the task runs. With `mut` it has the value.
+import std
+import std::testing
+
+interface Shape extends std::AnyThread {
+    fn (s: Self).area() u64
+}
+
+interface Grows extends Shape {
+    fn (s: mut Self)->grow(by: u64)
+}
+
+struct Square implements Grows {
+    side: u64,
+}
+
+// Read by address, with an array.
+struct Wide implements Grows {
+    at: [9]u64,
+}
+
+struct Tiny implements Shape {
+    b: u8,
+}
+
+struct Empty implements Shape {}
+
+enum Kind implements Shape {
+    None,
+    Of {
+        n: [3]u64,
+    },
+}
+
+// Owned, so lent.
+struct Named implements Shape {
+    name: String,
+}
+
+struct Locked implements Shape {
+    m: std::Mutex<u64>,
+}
+
+struct Holder {
+    wide: Wide,
+    maybe: ?Wide,
+    name: String,
+}
+
+enum Fail implements std::Error, std::Equality {
+    Bad,
+}
+
+const FIXED: Wide = Wide{ at: [4, 0, 0, 0, 0, 0, 0, 0, 5] }
+
+fn (s: Square).area() u64 {
+    return s.side * s.side
+}
+
+fn (s: mut Square)->grow(by: u64) {
+    s.side += by
+}
+
+fn (s: Wide).area() u64 {
+    return s.at[0] + s.at[8]
+}
+
+fn (s: mut Wide)->grow(by: u64) {
+    s.at[8] += by
+}
+
+fn (s: Tiny).area() u64 {
+    return u64(s.b)
+}
+
+fn (_: Empty).area() u64 {
+    return 6
+}
+
+fn (k: Kind).area() u64 {
+    match k {
+        Kind.None => return 0
+        Kind.Of => return k.n[2]
+    }
+}
+
+fn (s: Named).area() u64 {
+    return u64(s.name.len())
+}
+
+fn (s: Locked).area() u64 {
+    lock mut s.m {
+        s.m.* += 1
+        return s.m
+    }
+}
+
+fn wide(n: u64) Wide {
+    return Wide{ at: [n, 0, 0, 0, 0, 0, 0, 0, n] }
+}
+
+fn next(n: u64) ?Wide {
+    return wide(n)
+}
+
+// Long enough for the spawning task to pass on.
+fn wait() {
+    var n: u64 = 1
+    for i in 0..<u64(100000) {
+        n = (n ^ i) *% 31
+    }
+    if n == 7 {
+        panic("not reached")
+    }
+}
+
+fn twice(s: Shape) u64 {
+    wait()
+    return s.area() * 2
+}
+
+fn both(a: Shape, n: u64, b: Shape) u64 {
+    wait()
+    return a.area() * 1000 + n * 100 + b.area()
+}
+
+fn sour(s: Shape, bad: bool) u64!Fail {
+    wait()
+    if bad {
+        return Fail.Bad
+    }
+    return s.area()
+}
+
+fn grow(s: mut Grows, by: u64) {
+    wait()
+    s->grow(by)
+}
+
+// Writes over the stack that a call before it used.
+fn clobber(n: u64) u64 {
+    var xs: [64]u64 = [64]u64.filled(n)
+    xs[usize(n % 64)] = 3
+    return xs[5]
+}
+
+fn each<T: Shape>(xs: []T, cpu: std::Cpu) List<u64> {
+    var out = List<u64>.new()
+    taskgroup (cpu, limit: 1) {
+        for x in xs {
+            out->push(spawn twice(x))
+            out->push(spawn twice(xs[0]))
+        }
+    }
+    return out
+}
+
+fn stops(cpu: std::Cpu) u64!Fail {
+    var sum: u64 = 0
+    taskgroup (cpu, limit: 1) {
+        for i in 0..<u64(5) {
+            sum += try spawn sour(wide(i), i == 1)
+        }
+    }
+    return sum
+}
+
+test "changed after the spawn" (io: std::Io) {
+    let cpu = io.cpu()
+    var w: Wide = wide(3)
+    var q = Square{ side: 2 }
+    let n: u64
+    let m: u64
+    let k: u64
+    taskgroup (cpu, limit: 1) {
+        n = spawn twice(w)
+        w = wide(50)
+        w.at[8] = 9
+        m = spawn twice(q)
+        q.side = 100
+        k = spawn both(w, 1, q)
+        w.at[0] = 0
+        q.side = 0
+    }
+    testing::expect([n, m, k] == [12, 8, 59 * 1000 + 100 + 10000])
+}
+
+test "loops and values made on the line" (io: std::Io) {
+    let cpu = io.cpu()
+    var xs = List<Wide>.from([wide(1), wide(2), wide(3)])
+    let hs = List<Holder>.from([Holder{ wide: wide(7), maybe: wide(8), name: "x".repeat(40) }])
+    var out = List<u64>.new()
+    taskgroup (cpu, limit: 1) {
+        for i in 0..<u64(3) {
+            var t: Wide = wide(i + 10)
+            out->push(spawn twice(t))
+            t.at[0] = clobber(i)
+            out->push(spawn twice(wide(i + 20)))
+            out->push(spawn both(Tiny{ b: u8(i) }, i, Kind.Of{ n: [0, 0, i] }))
+            out->push(spawn twice(xs[usize(i)]))
+            let w: ?Wide = next(i)
+            if w != null {
+                out->push(spawn twice(w))
+            }
+        }
+        for h in hs {
+            out->push(spawn twice(h.wide))
+            if h.maybe != null {
+                out->push(spawn twice(h.maybe))
+            }
+            out->push(spawn twice(h.maybe ?? FIXED))
+        }
+        out->push(spawn twice(FIXED))
+        out->push(spawn twice(Empty{}))
+        xs->clear()
+    }
+    testing::expect(out[..<5] == [40, 80, 0, 4, 0])
+    testing::expect(out[5..<10] == [44, 84, 1101, 8, 4])
+    testing::expect(out[10..<15] == [48, 88, 2202, 12, 8])
+    testing::expect(out[15..] == [28, 32, 32, 18, 12])
+}
+
+test "under a lock, and with an error" (io: std::Io) {
+    let cpu = io.cpu()
+    let m = std::Mutex<Wide>.new(wide(5))
+    let n: u64
+    lock mut m {
+        taskgroup (cpu) {
+            n = spawn twice(m)
+            m.at[0] = 7
+        }
+    }
+    testing::expect(n == 20)
+    testing::expect(stops(cpu).error == Fail.Bad)
+}
+
+test "in a generic function" (io: std::Io) {
+    let cpu = io.cpu()
+    testing::expect(each([wide(5), wide(6)], cpu) == [20, 20, 24, 20])
+    testing::expect(each([Tiny{ b: 1 }, Tiny{ b: 2 }], cpu) == [2, 2, 4, 2])
+    let names = List<Named>.from([Named{ name: "abc" }, Named{ name: "a" }])
+    testing::expect(each(names, cpu) == [6, 6, 2, 6])
+    // Lent, never copied: every task locks the one value.
+    let locks = List<Locked>.from([Locked{ m: std::Mutex<u64>.new(0) }])
+    testing::expect(each(locks, cpu) == [2, 4])
+    testing::expect(locks[0].area() == 3)
+}
+
+test "changed by a task" (io: std::Io) {
+    let cpu = io.cpu()
+    var w: Wide = wide(3)
+    var q = Square{ side: 2 }
+    var xs = List<Wide>.from([wide(1), wide(2), wide(3)])
+    taskgroup (cpu, limit: 1) {
+        spawn grow(mut w, 4)
+        spawn grow(mut q, 5)
+        for x in mut xs {
+            spawn grow(mut x, 10)
+        }
+    }
+    testing::expect(w.area() == 10 && q.side == 7)
+    testing::expect(xs[0].area() == 12 && xs[1].area() == 14 && xs[2].area() == 16)
+}
