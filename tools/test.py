@@ -305,7 +305,7 @@ LINTS = {
     'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
     'checker-size': Lint('tools/checker_size.py'),  # the checker is at most 5% longer than after its last clean-up
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
-    'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
+    'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # std's C is in modules, their names headers current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the private heap's names header is current
     'windows-c': Lint('tools/build_windows.py', ('--check',)),  # the heap and std's C, built for Windows, are whole
 }

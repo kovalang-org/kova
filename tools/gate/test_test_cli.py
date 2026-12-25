@@ -1128,6 +1128,8 @@ class Lints(unittest.TestCase):
         for path, lints in (('src/core/plan.kova', ['doc-links']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout']),
                             ('lib/std/kova.toml', ['doc-links', 'std-c-names', 'windows-c']),
+                            # Added, moved or deleted: a C file or header of std must be in a module.
+                            ('lib/std/once.h', ['doc-links', 'std-c-names', 'windows-c']),
                             ('vendor/mimalloc/src/static.c', ['doc-links', 'heap-names', 'windows-c']),
                             ('tools/test_runtime_layout.py', ['doc-links', 'runtime-layout']),
                             ('tools/unwrap_md.py', ['doc-links'])):

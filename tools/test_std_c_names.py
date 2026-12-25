@@ -1,6 +1,16 @@
 import unittest
 
-from std_c_names import closures
+from std_c_names import closures, strays
+
+
+class Modules(unittest.TestCase):
+    def test_every_c_file_and_header_is_in_a_module(self):
+        files = ['once.h', 'a.S', 'x/c.h', 'x/deep/table.inc', 'x/y/c.h', 'x/y/z.c', 'xy/z.c', 'list.kova', 'kova.toml']
+        self.assertEqual(strays(['x', 'x/y'], files, ['x/y/z.c']), ['a.S', 'once.h', 'xy/z.c'])
+        # Without its `c.h` a directory is no module, and what it held is in none.
+        self.assertEqual(strays(['x/y'], ['x/deep/table.inc', 'x/y/z.c'], []), ['x/deep/table.inc'])
+        # A source the manifest names is in a module, whatever its ending and whether or not it is there.
+        self.assertEqual(strays(['x'], [], ['x/a.c', 'gone/b.c', 'c.s']), ['c.s', 'gone/b.c'])
 
 
 class SourceClosures(unittest.TestCase):

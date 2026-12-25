@@ -1,5 +1,5 @@
-// `pthread_once`, for the C of `std` that asks this CPU once a process what it has. Windows has no pthreads:
-// there it is `InitOnceExecuteOnce`, in kernel32, declared here because <windows.h> would bring in its many macros.
+// `pthread_once`, for the C of `std` that asks this CPU once a process what it has, `std::crypto`'s too. Windows has no
+// pthreads: there it is `InitOnceExecuteOnce`, in kernel32, declared here as <windows.h> would bring in its many macros.
 #ifndef KOVA_STD_ONCE_H
 #define KOVA_STD_ONCE_H
 #if defined(_WIN32)

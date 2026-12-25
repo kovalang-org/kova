@@ -21,12 +21,15 @@ Linux, whose sources differ by processor (the Vale assembly is x86-64's). The C 
 those of the pinned musl kits (vendor/runtime), so the host needs no cross headers and doesn't
 change the result.
 The same objects give the source closure of each entry point, written to kova.toml.
+A C file or header under `lib/std`, or a source of its `kova.toml`, that is in no such directory fails the
+run: `kova` builds `std`'s C by module. A header two modules share is in one of them.
 Run it after changing `std`'s C or its `kova.toml`; `test.py fast` runs `--check`, which fails
 on a header or closure that is not what this would write.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -52,6 +55,16 @@ def owner(mods, source):
         if source.startswith(m + '/') and (best is None or len(m) > len(best)):
             best = m
     return best
+
+
+def strays(mods, files, sources):
+    """The C of `std` that no module of MODS holds: of FILES, paths under `lib/std`, and of the manifest's SOURCES."""
+    c = {f for f in files if f != 'kova.toml' and re.match(READS, f'lib/std/{f}')}
+    return sorted(f for f in c.union(sources) if owner(mods, f) is None)
+
+
+def c_sources():
+    return tomllib.loads((STD / 'kova.toml').read_text())['c']['sources']
 
 
 def header_name(module):
@@ -147,7 +160,7 @@ def compile_names(cc, source, includes, out):
 def headers():
     """Names headers and source closures, by path under `lib/std`."""
     mods = modules()
-    sources = tomllib.loads((STD / 'kova.toml').read_text())['c']['sources']
+    sources = c_sources()
     by_module = {m: [s for s in sources if owner(mods, s) == m] for m in mods}
     jobs = []
     with tempfile.TemporaryDirectory(prefix='std-c-names-') as tmp, ThreadPoolExecutor() as pool:
@@ -195,6 +208,10 @@ def main(argv):
     check = argv[1:] == ['--check']
     if argv[1:] and not check:
         sys.exit('usage: std_c_names.py [--check]')
+    if stray := strays(modules(), (p.relative_to(STD).as_posix() for p in STD.rglob('*') if p.is_file()), c_sources()):
+        print("C of std in no module (move it into a module's directory, one with a `c.h`; another module's C can "
+              'include it from there):', *(f'lib/std/{p}' for p in stray), sep='\n  ', file=sys.stderr)
+        return 1
     stale = []
     for path, text in headers().items():
         file = STD / path
