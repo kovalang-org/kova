@@ -3,13 +3,9 @@
 //!
 //! The header is read as the C compiler reads it, by its search path: `CPATH` as `-I`,
 //! `C_INCLUDE_PATH` as `-isystem`, then Aro's builtin headers, which `kova` carries
-//! (`vendor/aro/builtin_headers.zig`), then the system's (`host.cIncludes`): on Linux
-//! `/usr/local/include`, the host's multiarch directory when it has one, and `/usr/include`;
-//! on macOS the SDK's `usr/include`. For another target than the host, never `CPATH` or
-//! `C_INCLUDE_PATH`, which name the host compiler's directories, nor the host's own: for
-//! Linux, the musl and Linux headers installed beside the static bundle its executables link
-//! (`c_header_profile.linuxIncludes`), read as musl's triple; for another OS, Aro's builtin headers
-//! alone, as the machine has no system headers of it. Aro's view of the compiler is
+//! (`vendor/aro/builtin_headers.zig`), then the system's, which the caller gives
+//! (`src/c_build/includes.kova`). For another target than the host, never `CPATH` or
+//! `C_INCLUDE_PATH`, which name the host compiler's directories. Aro's view of the compiler is
 //! its own (its `__GNUC__`, no `__clang__`), neither GCC's nor Clang's: where a header says
 //! something else to each, the side file's assertions find it (see `c_side.zig`).
 //!
@@ -315,14 +311,13 @@ const Reader = struct {
                     else => break :int false,
                 };
                 const fixed = if (sign == .signed) signed else signed.makeIntUnsigned(comp) catch break :int false;
-                if (!qt.eql(fixed, comp)) break :int false;
-                // Pointer-sized integers must match both the ABI's fixed-width rank
-                // and the size/ptrdiff typedefs.
-                if (bits == @import("target.zig").pointer_bits) {
-                    const sized = if (sign == .signed) comp.type_store.ptrdiff else comp.type_store.size;
-                    if (!qt.eql(sized, comp)) break :int false;
-                }
-                break :int true;
+                const is_fixed = qt.eql(fixed, comp);
+                if (bits != comp.target.ptrBitWidth()) break :int is_fixed;
+                // At a pointer's width an integer is that of `u64` or of `usize`. At 64 bits it
+                // must be both. At 32, `int` and `long` are two types, and none is both.
+                const sized = if (sign == .signed) comp.type_store.ptrdiff else comp.type_store.size;
+                const is_sized = qt.eql(sized, comp);
+                break :int if (bits == 64) is_fixed and is_sized else is_fixed or is_sized;
             },
             else => false,
         };

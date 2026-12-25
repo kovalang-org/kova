@@ -92,21 +92,6 @@ pub const CType = union(enum) {
                 .long_long => if (i.signed) "long long" else "unsigned long long",
             };
         }
-
-        /// The rank of the C type of our integer of `bits` on a target of C data model
-        /// `model`: the stdint type's, or with `size`, `size_t`'s and `ptrdiff_t`'s.
-        pub fn abiRank(bits: u16, size: bool, model: Target.DataModel) ?Rank {
-            return switch (bits) {
-                8 => .byte,
-                16 => .short,
-                32 => .int,
-                64 => switch (if (size) model.size else model.int64) {
-                    .long => .long,
-                    .long_long => .long_long,
-                },
-                else => null,
-            };
-        }
     };
     /// `to_c` is what it points to, as C writes it: `char`.
     pub const Pointer = struct { to: *const CType, @"const": bool, to_c: []const u8 };

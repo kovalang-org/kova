@@ -238,6 +238,16 @@ def main(kova, top):
             result, stale = check(one, *args)
             assert result[0] == len(args) and len(stale) == (not args), (order, args, result, stale)
             assert ("`5_000_000_000` doesn't fit in `usize`" in result[1]) == bool(args), (order, args, result)
+    # So with what is kept of a `c.h`, whose types differ: a `long` is an `i64` here and an `i32` there.
+    sized = package(top / 'sized', 'import c\nimport std::testing\n\n#c(never_blocks)\nfn wide() i64 {\n'
+                    '    return c::widen(3)\n}\n\ntest "wide" {\n    testing::expect(wide() == 3)\n}\n')
+    for n, order in enumerate((((), (browser,)), ((browser,), ()))):
+        # A new header each time, which no earlier read is kept of.
+        (sized / 'c.h').write_text(f'#include <stddef.h>\nstatic inline long widen(int x) {{ return x + {n} - {n}; }}\n')
+        for args in order + order:
+            result, _ = check(sized, *args)
+            assert result[0] == len(args), (order, args, result)
+            assert ('`c::widen(3)` is an `i32`, and an `i64` is wanted here' in result[1]) == bool(args), (order, args, result)
     # The `targets` line alone changes what this machine's check says of the same source.
     manifest = one / 'kova.toml'
     plain = manifest.read_text()

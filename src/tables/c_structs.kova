@@ -16,6 +16,9 @@ pub struct ForeignLayout {
     pub signature: ?u32 = null,
     pub callback: ?Callback = null,
     pub unbuilt: ?String = null,
+    // A value of it never crosses to C or back on this target, only its address does
+    // (`CdataModel.long_double_crosses`).
+    pub held_only: bool = false,
     // Its fields under macros' names, which are numbered after its own.
     pub macros: List<RulesMacroField> = List<RulesMacroField>.new(),
 }
@@ -166,12 +169,57 @@ pub fn (s: mut TypeStore)->start_record(
                 spelling: spelling.clone(),
                 record: h.records.get(spelling),
                 pointer_shown: h.pointer_name(spelling),
+                held_only: s.held_only_here(h, spelling),
                 ..
             },
             ..
         },
     )
     return i
+}
+
+// Whether only the address of the C struct or union `spelling` crosses on this target.
+pub fn (s: TypeStore).held_only_here(h: ForeignHeader, spelling: String) bool {
+    return !s.build_for.c_data_model().long_double_crosses && h.holds_long_double(spelling)
+}
+
+fn (h: ForeignHeader).holds_long_double(spelling: String) bool {
+    let k: ?u32 = h.records.get(spelling)
+    if k == null {
+        return false
+    }
+    for f in h.table.records()[usize(k)].value.fields {
+        // Of the field, or of an array's items, `_Complex` or not.
+        if f.plain != null && h.text(f.plain).ends_with("long double") {
+            return true
+        }
+        var inner: c_table::Ctype = h.table.type_at(f.type_)
+        for {
+            match inner {
+                c_table::Ctype.Array => inner = h.table.type_at(inner.item)
+                _ => break
+            }
+        }
+        match inner {
+            c_table::Ctype.Record => {
+                if h.holds_long_double(h.text(inner.name)) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+pub fn (s: TypeStore).held_only(t: checked::Type) bool {
+    let layout: ?ForeignLayout = s.record_layout(t)
+    return layout != null && layout.held_only
+}
+
+// Why `what`, as "`c::f` takes `struct wide`", can't be.
+pub fn (s: TypeStore).held_only_message(what: String) String {
+    return "${what} by value, and on `${s.build_for.name()}` a C struct or union that holds a `long double` crosses only by its address"
 }
 
 pub fn (d: ForeignLayout).why(h: ForeignHeader, name: String) ?String {

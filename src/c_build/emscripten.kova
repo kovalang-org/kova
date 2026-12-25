@@ -1,0 +1,118 @@
+//! The Emscripten SDK whose headers a `c.h` includes on `browser-wasm`: the user's, which the
+//! `emcc` on the `PATH` knows. Kova never ships or fetches one. `emcc` is asked once per reader,
+//! the first time a header is read for the browser, in about 0.15 s.
+
+import std
+import std::path
+import kova_compiler::host
+
+// The SDK, looked for the first time a read needs it and kept for every read after.
+pub struct Emscripten {
+    found: std::Mutex<EmscriptenLookup>,
+}
+
+struct EmscriptenLookup {
+    sdk: ?EmscriptenSdk = null,
+}
+
+// What asking the user's `emcc` gave.
+pub enum EmscriptenSdk {
+    // There is no `emcc` on the `PATH`.
+    Missing,
+    // The `emcc` at `path` doesn't say where it looks for headers.
+    Broken {
+        path: String,
+        why: String,
+    },
+    // The directories it searches, in its order, but for its Clang's own headers: the reader has
+    // its own.
+    Found {
+        includes: List<String>,
+    },
+}
+
+pub fn Emscripten.new() Emscripten {
+    return Emscripten{ found: std::Mutex<EmscriptenLookup>.new(EmscriptenLookup{ .. }) }
+}
+
+pub fn (s: Emscripten).sdk(io: std::Io) EmscriptenSdk {
+    let found: std::Mutex<EmscriptenLookup> = s.found
+    let out: EmscriptenSdk
+    lock mut found {
+        let kept: ?EmscriptenSdk = found.sdk.clone()
+        if kept != null {
+            out = own kept
+        } else {
+            out = asked_sdk(host::environment(), io)
+            found.sdk = out.clone()
+        }
+    }
+    return out
+}
+
+// A header for the browser that isn't found: what the user does.
+pub fn (s: Emscripten).header_fix(shown: String, io: std::Io) String {
+    let sdk: EmscriptenSdk = s.sdk(io)
+    match sdk {
+        EmscriptenSdk.Missing => {
+            return "install the Emscripten SDK, whose headers C in a browser uses, and put its `emcc` on the `PATH`: https://emscripten.org/docs/getting_started/downloads.html (`./emsdk install latest`, `./emsdk activate latest`, `source ./emsdk_env.sh`)"
+        }
+        EmscriptenSdk.Broken => {
+            return "repair the Emscripten SDK, whose headers C in a browser uses: `${sdk.path} -E -v -x c /dev/null` ${sdk.why}"
+        }
+        EmscriptenSdk.Found => {
+            return "correct the name in `${shown}`, or put the header in the package: C in a browser uses the headers of the Emscripten SDK, which has none of this name"
+        }
+    }
+}
+
+// The longest time `emcc` gets: its first run may install its headers.
+const EMCC_SECONDS: u32 = 120
+
+fn asked_sdk(env: []String, io: std::Io) EmscriptenSdk {
+    let emcc: ?String = host::find_program(env, "emcc", io)
+    if emcc == null {
+        return EmscriptenSdk.Missing
+    }
+    // Clang adds these, which name the host compiler's directories, to its own.
+    var entries = List<String>.new()
+    for entry in env {
+        if !entry.starts_with("CPATH=") && !entry.starts_with("C_INCLUDE_PATH=") {
+            entries->push(entry.clone())
+        }
+    }
+    let ran: host::RunResult!host::RunError = host::run(
+        [emcc, "-E", "-v", "-x", "c", "/dev/null"],
+        host::RunOptions{ env: entries, program: true, test_timeout: EMCC_SECONDS, .. },
+    )
+    if ran.error != null {
+        return EmscriptenSdk.Broken{ path: own emcc, why: "doesn't start" }
+    }
+    if ran.term != host::Term.Exited{ code: 0 } {
+        return EmscriptenSdk.Broken{ path: own emcc, why: "fails" }
+    }
+    let includes: List<String> = search_list(String.over(ran.stderr))
+    if includes.len() == 0 {
+        return EmscriptenSdk.Broken{ path: own emcc, why: "names no directory of headers" }
+    }
+    return EmscriptenSdk.Found{ includes: own includes }
+}
+
+// The directories Clang's `-v` says it searches for `#include <…>`, but its own.
+fn search_list(said: String) List<String> {
+    var out = List<String>.new()
+    var listed = false
+    for line in said.split("\n") {
+        if line.starts_with("#include <...>") {
+            listed = true
+        } else if line.starts_with("End of search list") {
+            break
+        } else if listed {
+            let dir: String = line.trim()
+            if path::is_absolute(dir) && !dir.contains("/lib/clang/") {
+                out->push(dir.clone())
+            }
+        }
+    }
+    return out
+}

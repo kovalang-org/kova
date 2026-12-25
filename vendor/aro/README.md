@@ -66,6 +66,8 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
     buffer's end; `#embed "x` crashed. So did `#embed M` where `M` is `<x>>`, whose `>` isn't a token of its own.
 16. `aro/Source.zig`, `lineCol`: on a line continued by a `\`, a place has the column and the text of its own line. Aro
     counted from the first continuation, so an error on the third line of a macro had the second's text.
+17. `aro/Compilation.zig`, `generateBuiltinMacros`: `INTMAX_C` and `UINTMAX_C` take the suffix of `intmax_t`. Aro gave
+    `intptr_t`'s, so for a target of 32 bits `INTMAX_C(1) << 40` was a `long`.
 
 Added: `build_options.zig` and `system_defaults.zig` (what Zig's build gives Aro: no Tracy, linker defaults
 reading never uses), `builtin_headers.zig` (the builtin headers embedded in `kova`).
