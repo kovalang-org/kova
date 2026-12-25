@@ -5,6 +5,7 @@ Keep these groups separate: strict native tests compile and run individual entri
 | Case | Coverage |
 | --- | --- |
 | `http` | Simulated wire exchanges, framing, and limits |
+| `http_content_encoding` | Compressed bodies: every read refuses them on both sides, unless `keep_compressed` was called; the client's `accept-encoding`; reads after a failed one |
 | `http_server_cookies` | Cookie parsing, validation, and wire spelling |
 | `http_server_early` | Early replies, real connections, and peer disconnect |
 | `http_server_headers` | Request lines, headers, and chunk-size parsing |

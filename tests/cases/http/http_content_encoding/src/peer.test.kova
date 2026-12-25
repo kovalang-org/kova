@@ -1,0 +1,219 @@
+// What a client can do with a coded body on the wire: the connection stays in step or closes, and
+// no handler panics for what a client sent.
+import std
+import std::gzip
+import std::http
+import std::net
+import std::testing
+import std::time
+
+fn peer_routes() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Post, "/json", read_item)
+    table->add(http::Method.Post, "/fallback", fall_back)
+    table->add(http::Method.Post, "/slow", retry_slow)
+    table->add(http::Method.Post, "/caught", catch_refusal)
+    table->add(http::Method.Post, "/unread", ignore_body)
+    table->add(http::Method.Post, "/kept", keep_body)
+    table->add(http::Method.Post, "/decoded", decode)
+    table->add(http::Method.Post, "/undecoded", decode_unasked)
+    table->add(http::Method.Post, "/stream", stream_unread)
+    return table
+}
+
+fn read_item(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let item: Item = try req->read_json<Item>(64, io)
+    return http::Response.text(200, own item.name)
+}
+
+// Tries every way to read, one after another failed.
+fn fall_back(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let item: Item!std::IoError = req->read_json<Item>(64, io)
+    if item.error == null {
+        return http::Response.text(200, own item.name)
+    }
+    req.body->keep_compressed()
+    let again: Item!std::IoError = req->read_json<Item>(64, io)
+    testing::expect(again.error != null)
+    let form: http::Params!std::IoError = req->read_form(64, io)
+    testing::expect(form.error != null)
+    let raw: String = try req.body->read_all(64, io)
+    return http::Response.text(200, own raw)
+}
+
+// The handler's own time limit ends the first read; the next goes on.
+fn retry_slow(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let first: String!std::IoError = req.body->read_all(64, io.within(100ms))
+    if first.error == null {
+        return http::Response.text(200, own first)
+    }
+    testing::expect(first.error == std::IoError.TimedOut)
+    let form: http::Params!std::IoError = req->read_form(64, io)
+    testing::expect(form.error == std::IoError.TimedOut)
+    req.body->keep_compressed()
+    return http::Response.text(200, try req.body->read_all(64, io))
+}
+
+fn catch_refusal(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let body: String!std::IoError = req.body->read_all(64, io)
+    testing::expect(body.error == std::IoError.Unsupported)
+    return http::Response.text(200, "caught")
+}
+
+fn ignore_body(_: mut http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, "unread")
+}
+
+fn keep_body(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    req.body->keep_compressed()
+    return http::Response.text(200, try req.body->read_all(64, io))
+}
+
+fn decode(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var body: http::Body = own req.body
+    body->keep_compressed()
+    var from = std::BufferedReader<gzip::Reader<http::Body>>.new(
+        gzip::Reader<http::Body>.new(own body, 64),
+    )
+    return http::Response.text(200, try from->read_all(64, io))
+}
+
+fn decode_unasked(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var from = std::BufferedReader<gzip::Reader<http::Body>>.new(
+        gzip::Reader<http::Body>.new(own req.body, 64),
+    )
+    return http::Response.text(200, try from->read_all(64, io))
+}
+
+fn stream_unread(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var out = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    try out->write("streamed", io)
+    return try (own out).finish(io)
+}
+
+// Sends `first`, and `rest` 1 s later, and gives all that comes until the server closes.
+fn talk(address: String, first: String, rest: String, io: std::Io) String!std::IoError {
+    var conn = try net::Connection.open(address, io)
+    try conn->write(first, io)
+    if rest.len() != 0 {
+        try time::sleep(1s, io)
+        try conn->write(rest, io)
+    }
+    var input = std::BufferedReader<net::Connection>.new(own conn)
+    return try input->read_all(8192, io)
+}
+
+fn talk_and_stop(
+    address: String,
+    first: String,
+    rest: String,
+    stop: std::Stop,
+    io: std::Io,
+) String!std::IoError {
+    let got: String!std::IoError = talk(address, first, rest, io.within(20s))
+    stop.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+// What the server answers to `first` and then `rest` on one connection. A server fault fails.
+fn wire(first: String, rest: String, io: std::Io) String!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own peer_routes(),
+            false,
+            http::Limits{ .. },
+            stop,
+            no_fault,
+            io,
+        )
+        got = try spawn talk_and_stop(address, first, rest, stop, io)
+    }
+    return got
+}
+
+fn no_fault(e: http::Exchange, _: bool, _: std::Io) {
+    if e.server_fault != null {
+        panic("a server fault: ${e.server_fault}")
+    }
+}
+
+const HOST: String = "HTTP/1.1\r\nhost: shop\r\n"
+const GZIP: String = "content-encoding: gzip\r\n"
+const JSON: String = "content-type: application/json\r\n"
+// A request behind another, which ends the connection.
+const NEXT: String = "POST /unread HTTP/1.1\r\nhost: shop\r\nconnection: close\r\n\r\n"
+const REFUSED: String = "HTTP/1.1 415 Unsupported Media Type\r\naccept-encoding: identity\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+
+fn answers(got: String) usize {
+    var n: usize = 0
+    for line in got.split("\r\n") {
+        // `unread` ends one answer's body, with the next answer behind it.
+        if line.starts_with("HTTP/1.1 ") || line.contains("HTTP/1.1 200 ") {
+            n += 1
+        }
+    }
+    return n
+}
+
+test "after a refusal nothing of the body is read as a request, in any framing" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let smuggled = "POST /unread HTTP/1.1\r\nhost: shop\r\n\r\n"
+    let sized = "content-length: ${smuggled.len()}\r\n\r\n${smuggled}${NEXT}"
+    let chunked = "transfer-encoding: chunked\r\n\r\n${smuggled.len():x}\r\n${smuggled}\r\n0\r\n\r\n${NEXT}"
+    for framed in [sized, chunked] {
+        testing::expect(try wire("POST /json ${HOST}${JSON}${GZIP}${framed}", "", io) == REFUSED)
+        let named = "Content-Encoding: identity\r\nCONTENT-ENCODING:GZip\r\n"
+        testing::expect(try wire("POST /json ${HOST}${JSON}${named}${framed}", "", io) == REFUSED)
+        let handled: String = try wire("POST /caught ${HOST}${GZIP}${framed}", "", io)
+        testing::expect(
+            answers(handled) == 1 && handled.ends_with("connection: close\r\n\r\ncaught"),
+        )
+        // A body that is whole and unread is skipped by its framing, coded or not.
+        for path in ["/unread", "/stream"] {
+            let skipped: String = try wire("POST ${path} ${HOST}${GZIP}${framed}", "", io)
+            testing::expect(answers(skipped) == 2 && skipped.ends_with("\r\n\r\nunread"))
+        }
+        let kept: String = try wire("POST /kept ${HOST}${GZIP}${framed}", "", io)
+        testing::expect(answers(kept) == 2 && kept.contains(smuggled))
+        testing::expect(kept.ends_with("\r\n\r\nunread"))
+    }
+    let old = "POST /json HTTP/1.0\r\n${JSON}${GZIP}content-length: 2\r\n\r\n{}"
+    testing::expect(try wire(old, "", io) == REFUSED)
+    let folded = "POST /json ${HOST}${JSON}content-encoding: identity\r\n gzip\r\ncontent-length: 2\r\n\r\n{}"
+    testing::expect((try wire(folded, "", io)).starts_with("HTTP/1.1 400 "))
+}
+
+test "a handler that reads again after a failed read never panics" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let start = "POST /fallback ${HOST}${JSON}"
+    let coded: String = try wire("${start}${GZIP}content-length: 2\r\n\r\n{}", "", io)
+    testing::expect(coded == REFUSED)
+    let bad: String = try wire("${start}content-length: 2\r\n\r\n{]", "", io)
+    testing::expect(bad.starts_with("HTTP/1.1 400 ") && bad.contains("(byte 1)"))
+    let large: String = try wire("${start}content-length: 65\r\n\r\n", "", io)
+    testing::expect(large.starts_with("HTTP/1.1 413 "))
+    let framing: String = try wire("${start}transfer-encoding: chunked\r\n\r\nzz\r\n", "", io)
+    testing::expect(framing.starts_with("HTTP/1.1 400 "))
+    let slow = "POST /slow ${HOST}connection: close\r\ncontent-length: 8\r\n\r\nname"
+    let resumed: String = try wire(slow, "=ann", io)
+    testing::expect(resumed.starts_with("HTTP/1.1 200 ") && resumed.ends_with("\r\n\r\nname=ann"))
+}
+
+test "a gzip::Reader over a body needs keep_compressed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = gzip::compress("name=ann", std::CompressionLevel.Balanced)
+    let framed = "connection: close\r\n${GZIP}content-length: ${body.len()}\r\n\r\n${String.over(body)}"
+    let decoded: String = try wire("POST /decoded ${HOST}${framed}", "", io)
+    testing::expect(decoded.starts_with("HTTP/1.1 200 ") && decoded.ends_with("\r\n\r\nname=ann"))
+    testing::expect(try wire("POST /undecoded ${HOST}${framed}", "", io) == REFUSED)
+}

@@ -186,10 +186,11 @@ struct Borrowed {
     write_time: std::Duration,
     // The status a failed read gives a handler that fails with nothing sent: 413 over the
     // limit, 400 bad framing, form escapes or a JSON body's fault, 408 `std`'s idle limit,
-    // 415 wrong form or JSON media type; 0 for none.
+    // 415 wrong form or JSON media type, or a body in a content coding; 0 for none.
     refused: u16,
-    // The body of that answer: a JSON body's fault, as `read_json` refused it; else empty.
-    refusal: String,
+    // That answer whole, where `read_json` or `read_form` refused the body: it may have a JSON
+    // body's fault as its body, or a header. Null where the status says all.
+    refusal: ?Response,
     // A failure of the stream: every later read returns it.
     failed: ?std::IoError,
     // The bytes of chunks' lines and of the trailer past what their chunks' sizes allow, as
@@ -208,11 +209,20 @@ struct Borrowed {
 }
 
 // A message's body: a `std::Reader`, read whole by `read_all(limit, io)`, or in pieces by
-// `read(mut buf, io)`, or as a prefix by `read_up_to(n, io)`. A request's: `std` answers `100 Continue` at its first read, to a
-// client that asks. A response's: each read is a client wait, whose `io` needs a time limit.
+// `read(mut buf, io)`, or as a prefix by `read_up_to(n, io)`. A request's: `std` answers
+// `100 Continue` at its first read, to a client that asks. A response's: each read is a client
+// wait, whose `io` needs a time limit.
+//
+// A body with a `content-encoding` other than `identity`, as `gzip`, isn't decoded, so every
+// read of it fails with `std::IoError.Unsupported`, and a handler that returns that is answered
+// 415, before `100 Continue`. `body->keep_compressed()` before the first read has it read as it
+// was sent.
 pub struct Body implements std::Reader, std::Cleanup {
     // Even a read of an empty body counts; `read_form` needs the whole body.
     read_started: bool = false,
+    // Why the last read that failed did, but for one `refuse_coded` refused. A call that needs an
+    // untouched body then gives this in place of its panic, which a peer could otherwise cause.
+    read_failed: ?std::IoError = null,
     // What it reads through; a response's is null once read to its end.
     borrowed: ?Borrowed,
     // A request's: where it gives what it holds back when it is dropped, then requests
@@ -221,6 +231,11 @@ pub struct Body implements std::Reader, std::Cleanup {
     released: Ptr<u8>,
     // A response's: the client it gives the connection back to.
     home: ?Home,
+    // Its head names a `content-encoding` it must be decoded from, and the framing allows it bytes.
+    // Every read then fails (`refuse_coded`), unless a line of the program said how to take it: `as_sent`.
+    coded: bool,
+    // `keep_compressed` was called.
+    as_sent: bool = false,
 }
 
 // Where a response's connection goes once its body is read to the end: back to `client`, for
@@ -235,7 +250,8 @@ struct Home {
 // Puts the next bytes of the body in `buf` and gives the filled prefix, at least one byte, or null at its
 // end. A wait for the next bytes longer than the limits' `body_idle` fails with
 // `std::IoError.TimedOut`; a body that breaks its framing fails with `std::IoError.Other`. A
-// `buf` of no bytes panics.
+// `buf` of no bytes panics. A compressed body fails with `std::IoError.Unsupported`, unless
+// `body->keep_compressed()` came before.
 //
 // A response's: a wait longer than its `io` allows fails with `std::IoError.TimedOut`, and
 // the next read goes on; a body that breaks its framing or ends early fails with
@@ -246,7 +262,7 @@ pub fn (body: mut Body)->read(buf: mut []u8, io_timed: std::Io) ?[]u8!std::IoErr
     if buf.len() == 0 {
         panic("body->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
     }
-    body.check_read_time("response.body->read", io_timed)
+    try body->begin_read("response.body->read", io_timed)
     return try body->read_piece(mut buf, io_timed)
 }
 
@@ -258,16 +274,18 @@ fn (body: mut Body)->read_piece(buf: mut []u8, io: std::Io) ?[]u8!std::IoError i
         }
         panic("an http::Body read while it is dropped")
     }
-    body.read_started = true
     let got: ?[]u8!std::IoError = body.borrowed->read(mut buf, io)
     body->give_back()
     if got.error != null {
+        body.read_failed = got.error
         return got.error
     }
     return got
 }
 
 // The remaining body, including saved bytes, at most `limit` bytes in all.
+// A compressed body fails with `std::IoError.Unsupported`, unless `body->keep_compressed()`
+// came before.
 // More bytes fail with `std::IoError.TooLarge`, and nothing is given: a request's body is
 // refused, and a handler that returns the failure is answered 413, and one whose
 // `content-length` says so already is refused before `std` sends `100 Continue`, so its
@@ -275,17 +293,17 @@ fn (body: mut Body)->read_piece(buf: mut []u8, io: std::Io) ?[]u8!std::IoError i
 // `read_all` first; `TooLarge` and a broken stream stick. The body holds any bytes: one that
 // isn't text is read through `text.bytes()`.
 pub fn (body: mut Body)->read_all(limit: usize, io_timed: std::Io) String!std::IoError {
-    body.check_read_time("response.body->read_all", io_timed)
+    try body->begin_read("response.body->read_all", io_timed)
     if body.borrowed == null {
         if body.home != null {
             return ""
         }
         panic("an http::Body read while it is dropped")
     }
-    body.read_started = true
     let got: String!std::IoError = body.borrowed->read_all(limit, io_timed)
     body->give_back()
     if got.error != null {
+        body.read_failed = got.error
         return got.error
     }
     return got
@@ -293,10 +311,9 @@ pub fn (body: mut Body)->read_all(limit: usize, io_timed: std::Io) String!std::I
 
 // Consumes up to `n` body bytes, leaving the rest for the next read. Reaching `n` isn't
 // an error; a timeout or broken body still is. Zero reads no bytes. As with `read`, a
-// response's `io` needs a time limit.
+// response's `io` needs a time limit, and a compressed body fails.
 pub fn (body: mut Body)->read_up_to(n: usize, io_timed: std::Io) String!std::IoError {
-    body.check_read_time("response.body->read_up_to", io_timed)
-    body.read_started = true
+    try body->begin_read("response.body->read_up_to", io_timed)
     if n == 0 {
         return ""
     }
@@ -312,6 +329,57 @@ pub fn (body: mut Body)->read_up_to(n: usize, io_timed: std::Io) String!std::IoE
         out->append_copies(piece)
     }
     return String.from(own out)
+}
+
+// Has the body read as it was sent, compressed or not: for a proxy, a webhook's signature over the
+// raw body, a file kept as the server has it, or a `gzip::Reader` of the program's own. Without
+// this, reading a body whose `content-encoding` nobody undoes fails. Keep the header beside the
+// bytes. Call it before the first read, whatever the body's `content-encoding`: after a read it
+// panics. After a read that failed it neither panics nor undoes the failure.
+pub fn (body: mut Body)->keep_compressed() {
+    if body.read_started && body.read_failed == null {
+        panic("body->keep_compressed() after a read of the body: call it before the first read, whatever the body's `content-encoding`")
+    }
+    body.as_sent = true
+}
+
+// What every read of a program's begins with: a response's `io` needs a time limit, and a
+// compressed body nobody asked for as it was sent is refused. A read of a refused body doesn't
+// count as one: whether `keep_compressed` or `read_json` panics after it would depend on what a
+// client sent.
+fn (body: mut Body)->begin_read(call: String, io: std::Io) !std::IoError {
+    body.check_read_time(call, io)
+    if body.borrowed != null {
+        let failed: ?std::IoError = body.borrowed.failed
+        if failed != null {
+            return failed
+        }
+    }
+    if body.coded && !body.as_sent {
+        return body->refuse_coded()
+    }
+    body.read_started = true
+}
+
+// Refuses a body for its content coding: every later read fails with `std::IoError.Unsupported`
+// too, and a handler that fails with it is answered 415, whose `accept-encoding` says that the
+// coding is what was refused, not the media type (RFC 9110 12.5.3). An earlier failure stands.
+fn (body: mut Body)->refuse_coded() std::IoError {
+    if body.borrowed == null {
+        panic("an http::Body read while it is dropped")
+    }
+    let failed: ?std::IoError = body.borrowed.failed
+    if failed != null {
+        return failed
+    }
+    if !body.borrowed.client {
+        var refusal = Response.empty(415)
+        refusal.headers->put("accept-encoding", "identity")
+        body.borrowed.refused = refusal.status
+        body.borrowed.refusal = own refusal
+    }
+    body.borrowed.failed = std::IoError.Unsupported
+    return std::IoError.Unsupported
 }
 
 // Only response bodies are client waits; handlers' request bodies are under `http::Limits`.

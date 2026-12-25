@@ -9,27 +9,36 @@ import std::os
 import std::serde
 
 // Reads the request's whole body as JSON, at most `limit` bytes, one `T` through its
-// `deserialize` (`json::deserialize<T>`: unknown keys skipped). A previous body read panics.
+// `deserialize` (`json::deserialize<T>`: unknown keys skipped). A previous body read panics,
+// or where it failed, its error is given again.
 // A `content-type` other than `application/json` or a `+json` type, as
 // `application/merge-patch+json`, is refused before `100 Continue` (415), and a document
 // `T` can't read after the read (400, the fault as the body: `lines[2].qty: expected an
-// integer (byte 41)`, control characters escaped), both with `std::IoError.Other`. A body
-// past the limit fails with `std::IoError.TooLarge` (413).
+// integer (byte 41)`, control characters escaped), both with `std::IoError.Other`. So is a
+// body with a `content-encoding` other than `identity`, as `gzip`, before `100 Continue` (415),
+// with `std::IoError.Unsupported`, after `keep_compressed` too. A body past the limit fails with
+// `std::IoError.TooLarge` (413).
 pub fn (req: mut Request)->read_json<T: serde::Deserialize>(
     limit: usize,
     io: std::Io,
 ) T!std::IoError {
     if req.body.read_started {
+        if req.body.read_failed != null {
+            return req.body.read_failed
+        }
         panic("req->read_json<T>(limit, io) needs an untouched body: call it once, instead of reading `req.body` first")
     }
     let content_type: ?String = req.headers.first("content-type")
     if content_type == null || !json_media(content_type) {
-        return req.body->refuse_read(415, "")
+        return req.body->refuse_read(Response.empty(415))
+    }
+    if req.body.coded {
+        return req.body->refuse_coded()
     }
     let text: String = try req.body->read_all(limit, io)
     let value: T!serde::DocumentError = json::deserialize<T>(own text)
     if value.error != null {
-        return req.body->refuse_read(400, fault_text(value.error))
+        return req.body->refuse_read(Response.text(400, fault_text(value.error)))
     }
     return value
 }
@@ -37,7 +46,9 @@ pub fn (req: mut Request)->read_json<T: serde::Deserialize>(
 // Reads the response's whole body as JSON, at most `limit` bytes, one `T` through its
 // `deserialize` (`json::deserialize<T>`: unknown keys skipped), as a request's `read_json`
 // does; its `content-type` isn't looked at. A previous body read panics. A body past the
-// limit fails with `std::IoError.TooLarge`, a document `T` can't read with `BadResponse`.
+// limit fails with `std::IoError.TooLarge`, a document `T` can't read with `BadResponse`. An
+// answer with a `content-encoding` other than `identity`, as `gzip`, fails with `Unsupported`,
+// before it is read.
 // A client wait: `io_timed` needs a time limit somewhere on its chain.
 pub fn (response: mut ClientResponse)->read_json<T: serde::Deserialize>(
     limit: usize,
@@ -45,11 +56,18 @@ pub fn (response: mut ClientResponse)->read_json<T: serde::Deserialize>(
 ) T!std::IoError {
     timed("response->read_json", io_timed)
     if response.body.read_started {
+        if response.body.read_failed != null {
+            return response.body.read_failed
+        }
         panic("response->read_json<T>(limit, io) needs an untouched body: call it once, instead of reading `response.body` first")
+    }
+    if response.body.coded {
+        return response.body->refuse_coded()
     }
     let text: String = try response.body->read_all(limit, io_timed)
     let value: T!serde::DocumentError = json::deserialize<T>(own text)
     if value.error != null {
+        response.body.read_failed = std::IoError.BadResponse
         return std::IoError.BadResponse
     }
     return value

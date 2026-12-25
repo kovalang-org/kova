@@ -517,10 +517,11 @@ SOURCE_CHANGES = {
     'text-walks': ({'main.kova': '2c0b682e703a67dacb7fbcd4d15faccb4e9a29b9d8ff79e36d1e23e84b735f26'},
                    'fixture comment and growable String text builder'),
     'llm_server': ({'src/main.kova': 'fe03a27d3bc8d026a4a931a8305b209e9534a296f30a5e84542d33001aaa7e9c',
-                    'src/proxy.test.kova': '70a16266366060de475ee1c09b13e77da88cb48b3a397a54587f2e8c52872b77',
-                    'src/server.kova': 'aac2ce809eaa090ccf0fcbc1efa8bc07d94f83f9b4692b761e88e94f84c48a97',
+                    'src/proxy.test.kova': '3e07e26d400f46b66f049295565f978abc88290e72d959b64532c7e888a7e524',
+                    'src/server.kova': '6965e5e4c1a83ce726eeee4fdb02c9d5a26bf4a9ed1e44a5ed9e13d9b03a1fa1',
                     'src/server.test.kova': '57e1eef230524c3f8325536152fadc563352d6e5c429b424ee3fe516e40ff8ae'},
-                   'HTTP header accessor, JSON error type, match syntax, test I/O, test result spelling and the test comparison testing::expect(a == b) differ from the capture; text uses growable String builders'),
+                   'HTTP header accessor, JSON error type, match syntax, test I/O, test result spelling and the test comparison testing::expect(a == b) differ from the capture; text uses growable String builders; '
+                   'the proxy keeps compressed bodies as sent'),
 }
 
 

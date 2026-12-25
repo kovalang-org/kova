@@ -1,0 +1,369 @@
+// A request's body that comes coded: every read answers 415 with `accept-encoding: identity`,
+// before it reads, unless `keep_compressed` was called, which has the bytes read as they were sent.
+import std
+import std::gzip
+import std::http
+import std::httptest
+import std::net
+import std::serde
+import std::testing
+
+// What the uploads stored.
+struct Uploads {
+    stored: List<String>,
+}
+
+struct Item implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+fn coded_routes() http::Routes<std::Mutex<Uploads>> {
+    var table = http::Routes<std::Mutex<Uploads>>.new()
+    table->add(http::Method.Post, "/form", take_form)
+    table->add(http::Method.Post, "/json", take_json)
+    table->add(http::Method.Post, "/raw", take_raw)
+    table->add(http::Method.Post, "/raw_json", take_raw_json)
+    table->add(http::Method.Post, "/raw_form", take_raw_form)
+    table->add(http::Method.Post, "/upload", store_upload)
+    table->add(http::Method.Post, "/excerpt", take_excerpt)
+    table->add(http::Method.Post, "/lines", take_line)
+    table->add(http::Method.Post, "/caught", caught)
+    table->add(http::Method.Post, "/unread", leave_unread)
+    table->add(http::Method.Post, "/late", keep_late)
+    return table
+}
+
+fn take_form(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    let form: http::Params = try req->read_form(1024, io)
+    return http::Response.text(200, "name: ${form.first("name")}")
+}
+
+fn take_json(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    let item: Item = try req->read_json<Item>(1024, io)
+    return http::Response.text(200, "name: ${item.name}")
+}
+
+fn take_raw(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    req.body->keep_compressed()
+    req.body->keep_compressed()
+    let body: String = try req.body->read_all(1024, io)
+    let coding: String = req.headers.first("content-encoding") ?? "none"
+    var answer = http::Response.bytes(200, "application/octet-stream", body)
+    answer.headers->put("x-coding", coding)
+    return answer
+}
+
+fn take_raw_json(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    req.body->keep_compressed()
+    let item: Item = try req->read_json<Item>(1024, io)
+    return http::Response.text(200, "name: ${item.name}")
+}
+
+fn take_raw_form(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    req.body->keep_compressed()
+    let form: http::Params = try req->read_form(1024, io)
+    return http::Response.text(200, "name: ${form.first("name")}")
+}
+
+// An upload written by one who thought of plain bodies alone.
+fn store_upload(
+    req: mut http::Request,
+    app: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    var got = List<u8>.new()
+    var buf = List<u8>.filled(8, 0)
+    for let piece = try req.body->read(mut buf, io) {
+        got->append(piece)
+    }
+    lock mut app {
+        app.stored->push(String.from(own got))
+    }
+    return http::Response.empty(204)
+}
+
+fn take_excerpt(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    return http::Response.text(200, try req.body->read_up_to(4, io))
+}
+
+fn take_line(
+    req: own http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    var input = std::BufferedReader<http::Body>.new(own req.body)
+    let line: ?String = try input->read_line(1024, io)
+    return http::Response.text(200, "line: ${line}")
+}
+
+// The refusal sticks: what comes after it neither reads the body nor panics.
+fn caught(req: mut http::Request, _: std::Mutex<Uploads>, io: std::Io) http::Response!std::IoError {
+    let first: String!std::IoError = req.body->read_all(1024, io)
+    if first.error == null {
+        return http::Response.text(200, "read")
+    }
+    req.body->keep_compressed()
+    let again: String!std::IoError = req.body->read_all(1024, io)
+    let form: http::Params!std::IoError = req->read_form(1024, io)
+    return http::Response.text(422, "${first.error:?} ${again.error:?} ${form.error:?}")
+}
+
+fn keep_late(
+    req: mut http::Request,
+    _: std::Mutex<Uploads>,
+    io: std::Io,
+) http::Response!std::IoError {
+    let body: String = try req.body->read_all(1024, io)
+    req.body->keep_compressed()
+    return http::Response.text(200, own body)
+}
+
+fn leave_unread(_: http::Request, _: std::Mutex<Uploads>, _: std::Io) http::Response!std::IoError {
+    return http::Response.empty(204)
+}
+
+const FORM: String = "application/x-www-form-urlencoded"
+
+// Posts `body` to `path`, with a line of `content-encoding` for each of `codings`.
+fn post(
+    path: String,
+    content_type: String,
+    codings: []String,
+    body: []u8,
+    io: std::Io,
+) httptest::Recorded!std::IoError {
+    let url = "http://shop.test${path}"
+    var request = http::ClientRequest.bytes(http::Method.Post, own url, content_type, body)
+    for coding in codings {
+        request.headers->add("content-encoding", coding)
+    }
+    let app = std::Mutex<Uploads>.new(Uploads{ stored: List<String>.new() })
+    let got: httptest::Recorded = try httptest::call(coded_routes(), app, request, io)
+    lock app {
+        // An upload is stored only if it was taken.
+        testing::expect(app.stored.len() == 0 || got.status == 204)
+    }
+    return got
+}
+
+fn expect_refused(got: httptest::Recorded) {
+    testing::expect(got.status == 415)
+    testing::expect(got.headers.first("accept-encoding") == "identity")
+    testing::expect(got.body == "")
+    testing::expect(got.exchange.server_fault == null)
+    testing::expect(got.exchange.received == 0)
+}
+
+test "read_form refuses a gzipped form, which would pass as one with nonsense names" (
+    sim: testing::World,
+) {
+    let body: List<u8> = gzip::compress("name=ann&city=oslo", std::CompressionLevel.Balanced)
+    expect_refused(try post("/form", FORM, ["gzip"], body, sim.io()))
+}
+
+test "read_json refuses a gzipped document with 415, not as bad JSON" (sim: testing::World) {
+    let body: List<u8> = gzip::compress("{\"name\": \"ann\"}", std::CompressionLevel.Balanced)
+    expect_refused(try post("/json", "application/json", ["gzip"], body, sim.io()))
+}
+
+test "every coding but identity is refused, in any line and at any place of its list" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for coding in [
+        "GZIP",
+        "x-gzip",
+        "br",
+        "utf-8",
+        "gzip, zstd",
+        "identity, gzip",
+        ", gzip",
+        "gzip, identity",
+        "gzip,",
+        "\tgzip\t",
+        "identity gzip",
+        "identity;q=1",
+        "\"identity\"",
+        "\xff",
+    ] {
+        expect_refused(try post("/form", FORM, [coding], "name=ann", io))
+        expect_refused(try post("/json", "application/json", [coding], "{\"name\": \"ann\"}", io))
+    }
+    expect_refused(try post("/form", FORM, ["identity", "gzip"], "name=ann", io))
+    expect_refused(try post("/json", "application/json", ["", "gzip"], "{\"name\": \"ann\"}", io))
+}
+
+test "identity and an empty value name no coding: the body is read" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: [_]String = ["identity", "Identity", "", " , ", "identity , IDENTITY"]
+    for coding in plain {
+        let form: httptest::Recorded = try post("/form", FORM, [coding], "name=ann", io)
+        testing::expect(form.status == 200 && form.body == "name: ann")
+        let document = "{\"name\": \"ann\"}"
+        let json: httptest::Recorded = try post("/json", "application/json", [coding], document, io)
+        testing::expect(json.status == 200 && json.body == "name: ann")
+    }
+    let twice: httptest::Recorded = try post("/form", FORM, ["identity", ""], "name=ann", io)
+    testing::expect(twice.status == 200 && twice.body == "name: ann")
+}
+
+test "another media type's 415 names no coding" (sim: testing::World) {
+    let got: httptest::Recorded = try post("/json", "text/plain", ["gzip"], "{}", sim.io())
+    testing::expect(got.status == 415)
+    testing::expect(got.headers.first("accept-encoding") == null)
+}
+
+test "each raw read refuses a coded body with 415, and an upload stores nothing" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = gzip::compress("name=ann", std::CompressionLevel.Balanced)
+    for path in ["/upload", "/excerpt", "/lines"] {
+        expect_refused(try post(path, FORM, ["gzip"], body, io))
+        let plain: httptest::Recorded = try post(path, FORM, ["identity"], "name=ann", io)
+        testing::expect(plain.status == 200 || plain.status == 204)
+    }
+}
+
+test "after keep_compressed a body is read as it was sent, its header kept" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = gzip::compress("name=ann", std::CompressionLevel.Balanced)
+    let got: httptest::Recorded = try post("/raw", FORM, ["gzip"], body, io)
+    testing::expect(got.status == 200 && got.body == String.over(body))
+    testing::expect(got.headers.first("x-coding") == "gzip")
+    let mislabelled: httptest::Recorded = try post("/raw", FORM, ["utf-8"], "name=ann", io)
+    testing::expect(mislabelled.status == 200 && mislabelled.body == "name=ann")
+    let plain: httptest::Recorded = try post("/raw", FORM, [], "name=ann", io)
+    testing::expect(plain.status == 200 && plain.body == "name=ann")
+}
+
+test "read_json and read_form refuse a coded body after keep_compressed too" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let document = "{\"name\": \"ann\"}"
+    let body: List<u8> = gzip::compress(document, std::CompressionLevel.Balanced)
+    expect_refused(try post("/raw_json", "application/json", ["gzip"], body, io))
+    expect_refused(try post("/raw_form", FORM, ["gzip"], "name=ann", io))
+    let form: httptest::Recorded = try post("/raw_form", FORM, [], "name=ann", io)
+    testing::expect(form.status == 200 && form.body == "name: ann")
+    let plain: httptest::Recorded = try post("/raw_json", "application/json", [], document, io)
+    testing::expect(plain.status == 200 && plain.body == "name: ann")
+}
+
+test "a handler that catches the refusal answers itself, and the refusal sticks" (
+    sim: testing::World,
+) {
+    let got: httptest::Recorded = try post("/caught", FORM, ["gzip"], "name=ann", sim.io())
+    testing::expect(got.status == 422)
+    testing::expect(
+        got.body == "std::IoError.Unsupported std::IoError.Unsupported std::IoError.Unsupported",
+    )
+}
+
+test "a coded body of no bytes, or one nobody reads, is no error" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let empty: httptest::Recorded = try post("/form", FORM, ["gzip"], "", io)
+    testing::expect(empty.status == 200 && empty.body == "name: null")
+    let unread: httptest::Recorded = try post("/unread", FORM, ["gzip"], "name=ann", io)
+    testing::expect(unread.status == 204)
+}
+
+test "keep_compressed after a read panics, though the body is plain" (
+    sim: testing::World,
+) panics "body->keep_compressed() after a read of the body" {
+    try post("/late", FORM, [], "name=ann", sim.io())
+}
+
+// Sends `request` and gives all that comes until the server closes.
+fn ask(address: String, request: String, io: std::Io) String!std::IoError {
+    var conn = try net::Connection.open(address, io)
+    try conn->write(request, io)
+    var input = std::BufferedReader<net::Connection>.new(own conn)
+    return try input->read_all(4096, io)
+}
+
+fn ask_all(
+    address: String,
+    requests: []String,
+    stop: std::Stop,
+    io: std::Io,
+) List<String>!std::IoError {
+    var got = List<String>.new()
+    for request in requests {
+        let answer: String!std::IoError = ask(address, request, io.within(5s))
+        if answer.error != null {
+            stop.request()
+            return answer.error
+        }
+        got->push(own answer)
+    }
+    stop.request()
+    return got
+}
+
+// The clients but the last send no byte of the body their head says is to come, most of them as they
+// wait for `100 Continue`: each is answered at once. The last sends its body and another
+// request behind it, which has no answer, as after every refusal of a body.
+test "a coded body is refused before `100 Continue`, and the connection closes" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let app = std::Mutex<Uploads>.new(Uploads{ stored: List<String>.new() })
+    let head = "HTTP/1.1\r\nhost: shop\r\ncontent-encoding: gzip\r\n"
+    let form = "POST /form ${head}content-type: ${FORM}\r\n"
+    let json = "POST /json ${head}content-type: application/json\r\n"
+    let expect = "expect: 100-continue\r\n"
+    let requests: [_]String = [
+        "${form}${expect}content-length: 40\r\n\r\n",
+        "${json}${expect}transfer-encoding: chunked\r\n\r\n",
+        "${form}content-length: 40\r\n\r\n",
+        "POST /upload ${head}content-type: text/csv\r\n${expect}content-length: 40\r\n\r\n",
+        "${json}content-length: 2\r\n\r\n{}GET /raw HTTP/1.1\r\nhost: shop\r\n\r\n",
+    ]
+    let got: List<String>
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own coded_routes(),
+            app,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn ask_all(address, requests, stop, io)
+    }
+    for answer in got {
+        testing::expect(
+            answer
+            == "HTTP/1.1 415 Unsupported Media Type\r\naccept-encoding: identity\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+    }
+    testing::expect(sim.stderr() == "")
+}

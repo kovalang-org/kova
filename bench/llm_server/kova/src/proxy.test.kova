@@ -89,3 +89,64 @@ fn first_events(io: std::Io) !std::IoError {
     let first: ?String = try reader->read_line(2048, io)
     testing::expect(first != null && first.contains("\"content\":\" cloud\""))
 }
+
+// Answers with the coded bytes it was sent.
+fn echo_coded(
+    req: mut http::Request,
+    _: std::Mutex<bool>,
+    io: std::Io,
+) http::Response!std::IoError {
+    req.body->keep_compressed()
+    let body: String = try req.body->read_all(1024, io)
+    var answer = http::Response.bytes(200, "application/octet-stream", body)
+    answer.headers->put("content-encoding", req.headers.first("content-encoding") ?? "none")
+    return answer
+}
+
+fn ask_coded(done: std::Stop, io: std::Io) String!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    var request = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://proxy.test/x",
+        "a/b",
+        "\x1f\x8b",
+    )
+    request.headers->put("content-encoding", "gzip")
+    var response: http::ClientResponse = try client.send(request, io)
+    testing::expect(response.status == 200)
+    testing::expect(response.headers.first("content-encoding") == "gzip")
+    response.body->keep_compressed()
+    let body: String = try response.body->read_all(1024, io)
+    done.request()
+    return body
+}
+
+test "proxy passes compressed bodies on as they were sent" (sim: testing::World) {
+    let done = std::Stop.new()
+    let relay = App{
+        config: Config{ upstream: "http://upstream.test", .. },
+        client: http::Client.new(http::ClientConfig.standard()),
+    }
+    let io: std::Io = sim.io()
+    var upstream = try net::Listener.open("upstream.test:80", io)
+    var downstream = try net::Listener.open("proxy.test:80", io)
+    var table = http::Routes<std::Mutex<bool>>.new()
+    table->add(http::Method.Post, "/x", echo_coded)
+    let unused = std::Mutex<bool>.new(false)
+    let io_client: std::Io = io.within(5s)
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut upstream,
+            own table,
+            unused,
+            http::Limits{ .. },
+            done,
+            http::report_faults_to_stderr,
+            io,
+        )
+        spawn serve(mut downstream, relay, done, io)
+        got = try spawn ask_coded(done, io_client)
+    }
+    testing::expect(got == "\x1f\x8b")
+}

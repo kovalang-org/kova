@@ -129,7 +129,9 @@ import std::gzip
 import std::http
 
 pub fn save(body: own http::Body, path: String, io: std::Io) !std::IoError {
-    var from = gzip::Reader<http::Body>.new(own body, 100 * 1024 * 1024)
+    var sent: http::Body = own body
+    sent->keep_compressed()  // else a read of a body with a `content-encoding` fails
+    var from = gzip::Reader<http::Body>.new(own sent, 100 * 1024 * 1024)
     var draft = try fs::Draft.open_private(path, io)
     var buf = [8192]u8.filled(0)
     for let part = try from->read(mut buf, io) {
@@ -158,7 +160,7 @@ pub fn save_rows(rows: []String, path: String, io: std::Io) !std::IoError {
 }
 ```
 
-A small compressed request that is answered from memory: read `req.body` with its own `read_all`, call `decompress`, and answer 413 for `TooLarge` and 400 for the rest.
+A small compressed request that is answered from memory: call `req.body->keep_compressed()`, read it with `req.body->read_all`, call `decompress`, and answer 413 for `TooLarge` and 400 for the rest.
 
 ## Writing Files
 

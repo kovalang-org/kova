@@ -91,21 +91,30 @@ pub iterator (p: Params).entries() Param in p {
 }
 
 // Reads the request's whole URL-encoded form, at most `limit` bytes, separate from its query.
-// A previous body read panics. Another media type is refused before `100 Continue` (415),
+// A previous body read panics, or where it failed, its error is given again. Another media type
+// is refused before `100 Continue` (415),
 // and a bad percent escape is refused after the read (400), both with `std::IoError.Other`.
+// So is a body with a `content-encoding` other than `identity`, as `gzip`, before
+// `100 Continue` (415), with `std::IoError.Unsupported`, after `keep_compressed` too.
 // A body past the limit fails with `std::IoError.TooLarge` (413).
 pub fn (req: mut Request)->read_form(limit: usize, io: std::Io) Params!std::IoError {
     if req.body.read_started {
+        if req.body.read_failed != null {
+            return req.body.read_failed
+        }
         panic("req->read_form(limit, io) needs an untouched body: call it once, instead of reading `req.body` first")
     }
     let content_type: ?String = req.headers.first("content-type")
     if content_type == null || !urlencoded(content_type) {
-        return req.body->refuse_read(415, "")
+        return req.body->refuse_read(Response.empty(415))
+    }
+    if req.body.coded {
+        return req.body->refuse_coded()
     }
     let text: String = try req.body->read_all(limit, io)
     let decoded: ?Params = decode_pairs(text)
     if decoded == null {
-        return req.body->refuse_read(400, "")
+        return req.body->refuse_read(Response.empty(400))
     }
     return decoded
 }
@@ -118,14 +127,21 @@ fn urlencoded(content_type: String) bool {
     )
 }
 
-// A whole read of the request's body (`read_form`, `read_json`) refused with `status`: a
-// handler that fails with the error is answered it, with `refusal` as a text body.
-fn (body: mut Body)->refuse_read(status: u16, refusal: own String) std::IoError {
+// A whole read of the request's body (`read_form`, `read_json`) refused: a handler that fails
+// with the error is answered `refusal`. An earlier failure stands, with its answer.
+fn (body: mut Body)->refuse_read(refusal: own Response) std::IoError {
     if body.borrowed == null {
         panic("an http::Request's body was dropped before it was read")
     }
+    let failed: ?std::IoError = body.borrowed.failed
+    if failed != null {
+        return failed
+    }
+    let status: u16 = refusal.status
     body.borrowed.refusal = own refusal
-    return body.borrowed->refuse(status)
+    let e: std::IoError = body.borrowed->refuse(status)
+    body.read_failed = e
+    return e
 }
 
 // `text` with every byte but RFC 3986's unreserved bytes written `%XX`, for one URL path

@@ -1,0 +1,218 @@
+// A response's body that comes coded: every read fails with `std::IoError.Unsupported`, unless
+// `keep_compressed` was called. And what a client asks for: `accept-encoding: identity`, where the
+// program put no line of its own.
+import std
+import std::gzip
+import std::http
+import std::net
+import std::serde
+import std::testing
+
+struct Reply implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+// Answers with a gzipped document under the coding the path names.
+fn give_coded(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let body: List<u8> = gzip::compress("{\"name\": \"ann\"}", std::CompressionLevel.Balanced)
+    var answer = http::Response.bytes(200, "application/json", body)
+    answer.headers->put("content-encoding", req.parameter("coding"))
+    return answer
+}
+
+fn give_plain(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.bytes(200, "application/json", "{\"name\": \"ann\"}")
+    answer.headers->put("content-encoding", "Identity")
+    return answer
+}
+
+fn not_modified(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    var answer = http::Response.empty(304)
+    answer.headers->put("content-encoding", "gzip")
+    return answer
+}
+
+fn give_bad_json(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.bytes(200, "application/json", "{]")
+}
+
+// Every line of `accept-encoding` the request came with.
+fn give_accepted(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    var out = ""
+    for line in req.headers.values("accept-encoding") {
+        out->append("[${line}]")
+    }
+    return http::Response.text(200, own out)
+}
+
+fn get(client: http::Client, path: String, io_timed: std::Io) http::ClientResponse!std::IoError {
+    let request = http::ClientRequest.new(http::Method.Get, "http://shop${path}")
+    return try client.send(request, io_timed)
+}
+
+fn coded_reads(client: http::Client, io_timed: std::Io) !std::IoError {
+    let unsupported = std::IoError.Unsupported
+    for coding in ["gzip", "BR", "identity,gzip"] {
+        let path = "/coded/${http::percent_encode(coding)}"
+        var json: http::ClientResponse = try get(client, path, io_timed)
+        testing::expect(json->read_json<Reply>(1024, io_timed).error == unsupported)
+        var kept_json: http::ClientResponse = try get(client, path, io_timed)
+        kept_json.body->keep_compressed()
+        testing::expect(kept_json->read_json<Reply>(1024, io_timed).error == unsupported)
+        var whole: http::ClientResponse = try get(client, path, io_timed)
+        testing::expect(whole.body->read_all(1024, io_timed).error == unsupported)
+        // It sticks, and asking for the bytes after it neither gives them nor panics.
+        whole.body->keep_compressed()
+        testing::expect(whole.body->read_all(1024, io_timed).error == unsupported)
+        var excerpt: http::ClientResponse = try get(client, path, io_timed)
+        testing::expect(excerpt.body->read_up_to(4, io_timed).error == unsupported)
+        var pieces: http::ClientResponse = try get(client, path, io_timed)
+        var buf = List<u8>.filled(8, 0)
+        testing::expect(pieces.body->read(mut buf, io_timed).error == unsupported)
+
+        var kept: http::ClientResponse = try get(client, path, io_timed)
+        kept.body->keep_compressed()
+        testing::expect(kept.headers.first("content-encoding") == coding)
+        let sent: String = try kept.body->read_all(1024, io_timed)
+        let text: List<u8>!std::DecompressError = gzip::decompress(sent, 1024)
+        if text.error != null {
+            panic("not the bytes as they were sent: ${text.error}")
+        }
+        testing::expect(String.from(own text) == "{\"name\": \"ann\"}")
+    }
+}
+
+fn plain_reads(client: http::Client, io_timed: std::Io) !std::IoError {
+    var plain: http::ClientResponse = try get(client, "/plain", io_timed)
+    let reply: Reply = try plain->read_json<Reply>(1024, io_timed)
+    testing::expect(reply.name == "ann")
+    // An answer with no body has nothing to decode, whatever its head says.
+    var unchanged: http::ClientResponse = try get(client, "/unchanged", io_timed)
+    testing::expect(unchanged.headers.first("content-encoding") == "gzip")
+    testing::expect(try unchanged.body->read_all(1024, io_timed) == "")
+    let request = http::ClientRequest.new(http::Method.Head, "http://shop/coded/gzip")
+    var head: http::ClientResponse = try client.send(request, io_timed)
+    testing::expect(try head.body->read_all(1024, io_timed) == "")
+    // Calls after a failed read don't panic: the server chose what to answer.
+    var bad: http::ClientResponse = try get(client, "/bad", io_timed)
+    testing::expect(bad->read_json<Reply>(1024, io_timed).error == std::IoError.BadResponse)
+    bad.body->keep_compressed()
+    testing::expect(bad->read_json<Reply>(1024, io_timed).error == std::IoError.BadResponse)
+}
+
+// Coded answers framed as chunks, and by the connection's end.
+fn framed_reads(client: http::Client, io_timed: std::Io) !std::IoError {
+    for host in ["chunks", "close"] {
+        for keep in [false, true] {
+            let request = http::ClientRequest.new(http::Method.Get, "http://${host}/")
+            var answer: http::ClientResponse = try client.send(request, io_timed)
+            if keep {
+                answer.body->keep_compressed()
+            }
+            let body: String!std::IoError = answer.body->read_all(1024, io_timed)
+            if keep {
+                testing::expect(body.error == null && body == "coded")
+            } else {
+                testing::expect(body.error == std::IoError.Unsupported)
+            }
+        }
+    }
+}
+
+fn answer_twice(listener: mut net::Listener, framed: String, io: std::Io) !std::IoError {
+    for _ in 0..<2 {
+        var conn: net::Connection = try listener->accept(io)
+        var buf = List<u8>.filled(4096, 0)
+        let asked: ?[]u8 = try conn->read(mut buf, io)
+        testing::expect(asked != null)
+        try conn->write(
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\nconnection: close\r\n${framed}",
+            io,
+        )
+    }
+}
+
+fn accepted(client: http::Client, io_timed: std::Io) !std::IoError {
+    var asked: http::ClientResponse = try get(client, "/accepted", io_timed)
+    testing::expect(try asked.body->read_all(1024, io_timed) == "[identity]")
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop/accepted")
+    request.headers->put("Accept-Encoding", "gzip, br")
+    var own_line: http::ClientResponse = try client.send(request, io_timed)
+    testing::expect(try own_line.body->read_all(1024, io_timed) == "[gzip, br]")
+    let upload = http::ClientRequest.new(http::Method.Post, "http://shop/accepted")
+    let out: http::ClientStream = try http::ClientStream.open(client, upload, io_timed)
+    var streamed: http::ClientResponse = try (own out).finish(io_timed)
+    testing::expect(try streamed.body->read_all(1024, io_timed) == "[identity]")
+}
+
+enum Part {
+    CodedReads,
+    PlainReads,
+    Accepted,
+}
+
+fn (part: Part).ask(stop: std::Stop, io_timed: std::Io) !std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    match part {
+        Part.CodedReads => try coded_reads(client, io_timed)
+        Part.PlainReads => try plain_reads(client, io_timed)
+        Part.Accepted => try accepted(client, io_timed)
+    }
+    stop.request()
+}
+
+fn (part: Part).with_shop(io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("shop:80", io)
+    let stop = std::Stop.new()
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/coded/{coding}", give_coded)
+    table->add(http::Method.Get, "/plain", give_plain)
+    table->add(http::Method.Get, "/unchanged", not_modified)
+    table->add(http::Method.Get, "/bad", give_bad_json)
+    table->add(http::Method.Get, "/accepted", give_accepted)
+    table->add(http::Method.Post, "/accepted", give_accepted)
+    let io_timed: std::Io = io.within(5s)
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            table,
+            false,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn part.ask(stop, io_timed)
+    }
+}
+
+test "every read of a coded answer is Unsupported, but after keep_compressed" (
+    sim: testing::World,
+) {
+    try Part.CodedReads.with_shop(sim.io())
+}
+
+test "an answer in identity, or with no body, is read as ever" (sim: testing::World) {
+    try Part.PlainReads.with_shop(sim.io())
+}
+
+test "a client asks for identity unless the program put a line of its own" (sim: testing::World) {
+    try Part.Accepted.with_shop(sim.io())
+}
+
+test "a coded answer is refused however it is framed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var chunks = try net::Listener.open("chunks:80", io)
+    var close = try net::Listener.open("close:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let io_timed: std::Io = io.within(5s)
+    taskgroup (io) {
+        try spawn answer_twice(
+            mut chunks,
+            "transfer-encoding: chunked\r\n\r\n5\r\ncoded\r\n0\r\n\r\n",
+            io,
+        )
+        try spawn answer_twice(mut close, "\r\ncoded", io)
+        try spawn framed_reads(client, io_timed)
+    }
+}
