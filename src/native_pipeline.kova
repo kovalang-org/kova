@@ -4,6 +4,7 @@
 import std
 import std::hex
 import std::mem
+import kova_compiler::abi
 import kova_compiler::c_table
 import kova_compiler::cells
 import kova_compiler::checked
@@ -136,7 +137,7 @@ struct NativeBackend {
 }
 
 struct ImageBuild {
-    isa: mir::Isa,
+    rules: mir::Rules,
     out: image::Packet<image::Image>,
     pool: mir::Constants,
     release: bool,
@@ -806,13 +807,23 @@ fn (settings: NativeSettings).image_build() ImageBuild {
     return out
 }
 
-fn (settings: NativeSettings).isa() mir::Isa {
-    match settings.build_for.arch {
-        target::Arch.X8664 => return mir::Isa.X8664
+// The processor's selection rules, with the C convention of the target.
+fn (settings: NativeSettings).rules() mir::Rules {
+    let t: target::Target = settings.build_for
+    match t.arch {
+        target::Arch.X8664 => {
+            match t.os {
+                target::Os.Linux, target::Os.Macos => {
+                    return mir::Isa.X8664.rules_of(abi::Convention.Sysv)
+                }
+                target::Os.Windows => return mir::Isa.X8664.rules_of(abi::Convention.Win64)
+            }
+        }
         target::Arch.Arm64 => {
-            match settings.build_for.os {
-                target::Os.Linux, target::Os.Windows => return mir::Isa.Arm64
-                target::Os.Macos => return mir::Isa.AppleArm64
+            match t.os {
+                target::Os.Linux => return mir::Isa.Arm64.rules_of(abi::Convention.Aapcs64)
+                target::Os.Macos => return mir::Isa.Arm64.rules_of(abi::Convention.AppleArm64)
+                target::Os.Windows => panic("no code is made for ${t}")
             }
         }
     }
@@ -821,7 +832,7 @@ fn (settings: NativeSettings).isa() mir::Isa {
 fn (settings: NativeSettings).new_image() ImageBuild {
     let plan: core::PlanSettings = settings.plan
     return ImageBuild{
-        isa: settings.isa(),
+        rules: settings.rules(),
         out: image::Packet<image::Image>.new(image::Image.new()),
         pool: mir::Constants.new(link::pointer_fixup(settings.build_for.arch)),
         release: plan.release,
@@ -857,7 +868,7 @@ fn (b: mut NativeBackend)->begin_image(record_graphs: bool, settings: NativeSett
     b.events->clear()
     b.ir = null
     if settings.llvm {
-        b.ir = llvm::Module.new(settings.isa().rules_of().convention)
+        b.ir = llvm::Module.new(settings.rules().convention)
     }
     b.record_graphs = record_graphs
     b.inputs->reset()
@@ -1420,7 +1431,7 @@ fn (b: mut NativeBackend)->emit_selected(
         selection,
         entry,
         emitted_shapes,
-        out.isa,
+        out.rules,
         options,
         hot,
         mut b.selected,
@@ -1432,7 +1443,7 @@ fn (b: mut NativeBackend)->emit_selected(
         mode = mir::Mode.Fast
     }
     let emitted: u32!mir::EmitError
-    if out.isa == mir::Isa.X8664 {
+    if out.rules.isa == mir::Isa.X8664 {
         emitted = b.emitter->x86_fragment(
             g,
             payloads,

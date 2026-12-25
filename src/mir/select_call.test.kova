@@ -1,0 +1,141 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::core
+
+fn x86_names(uses: []Operand) String {
+    let word_names: [16]String = [
+        "rax",
+        "rcx",
+        "rdx",
+        "rbx",
+        "rsp",
+        "rbp",
+        "rsi",
+        "rdi",
+        "r8",
+        "r9",
+        "r10",
+        "r11",
+        "r12",
+        "r13",
+        "r14",
+        "r15",
+    ]
+    var out = List<String>.new()
+    for u in uses {
+        let r: ?Preg = u.fixed
+        if r == null {
+            out->push("any")
+            continue
+        }
+        for k in 0..<32 {
+            if r == Preg.of(u8(k)) {
+                if k < 16 {
+                    out->push(word_names[k].clone())
+                } else {
+                    out->push("xmm${k - 16}")
+                }
+            }
+        }
+    }
+    return out.join(" ")
+}
+
+// What the calls of `m` and the words written for them are.
+fn (m: Func).calls_text() String {
+    var out = ""
+    for i in m.insts {
+        let uses: String = x86_names(m.uses(i))
+        match i.op {
+            Op.Load => out->append("load +${i.op.mem.offset}\n")
+            Op.StackArg => out->append("stack ${i.op.offset}\n")
+            Op.ForeignCall => out->append("C ${uses}\n")
+            Op.Call => out->append("Kova ${uses}\n")
+            _ => {}
+        }
+    }
+    return out
+}
+
+// A C call of `(i64, double, struct { i64, i64 }, i64, i64)`, then a Kova call of `(i64, f64)`.
+fn select_calls(convention: abi::Convention) Func {
+    var x = core::Prototypes.new()
+    // The sixth is the site that every Kova entry has.
+    x.lanes->append([core::WORD, Lane.F64, Lane.Ptr, core::WORD, core::WORD, Lane.Ptr])
+    for at in [u32(0), 8] {
+        x.leaves->push(abi::Leaf{ offset: at, size: 8, kind: abi::LeafKind.Signed })
+    }
+    let pair = abi::Value{
+        leaves: abi::Span{ start: 0, count: 2 },
+        size: 16,
+        alignment: 8,
+        record: true,
+        ..
+    }
+    for k in 0..<5 {
+        if k == 2 {
+            x.records->push(pair)
+        } else {
+            x.records->push(null)
+        }
+    }
+    let inputs = core::Run<Lane>{ start: 0, count: 5 }
+    x.rows->push(core::Shape{ params: inputs, result: core::WORD, .. })
+    x.rows->push(
+        core::Shape{
+            params: inputs,
+            result: core::WORD,
+            foreign: true,
+            records: core::Run<?abi::Value>{ start: 0, count: 5 },
+            ..
+        },
+    )
+    x.rows->push(
+        core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, result: core::WORD, .. },
+    )
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start(x.lanes[0..])
+    var all = List<ValueId>.new()
+    for k in 0..<5 {
+        all->push(value_at(u32(k)))
+    }
+    let foreign: core::CallId = p->add_call(
+        core::CallRow{ callee: 0, args: p->add_values(all[0..]), prototype: 1, .. },
+    )
+    let a: ValueId = g->emit(core::WORD, core::Op.ForeignCall{ call: foreign })
+    let private: core::CallId = p->add_call(
+        core::CallRow{ callee: 0, args: p->add_values([a, value_at(1)]), .. },
+    )
+    let b: ValueId = g->emit(core::WORD, core::Op.Call{ call: private })
+    g->end(core::Term.Ret{ value: b })
+    var s = Selector.new()
+    var m = Func.new()
+    s->select(
+        g,
+        p,
+        indexed(g, p, 6),
+        x,
+        0,
+        [2],
+        Isa.X8664.rules_of(convention),
+        Options{ .. },
+        [],
+        mut m,
+    )
+    m.expect_allocates()
+    return m
+}
+
+test "a C call follows the target's convention, and a Kova call the one x86-64 has" {
+    let sysv: Func = select_calls(abi::Convention.Sysv)
+    testing::expect(
+        sysv.calls_text() == "load +0\nload +8\nC rdi xmm0 rsi rdx rcx r8\nKova rdi xmm0 rsi\n",
+    )
+    testing::expect(sysv.outgoing == 0)
+    // One slot an argument whatever its bank, the record by its address, and the fifth argument
+    // above the 32 bytes that are the callee's.
+    let win: Func = select_calls(abi::Convention.Win64)
+    testing::expect(win.calls_text() == "stack 32\nC rcx xmm1 r8 r9\nKova rdi xmm0 rsi\n")
+    testing::expect(win.outgoing == 40)
+}

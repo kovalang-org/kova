@@ -1,0 +1,98 @@
+import std
+import std::testing
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::core
+import kova_compiler::mir
+import kova_compiler::target
+
+const RECORDS_HEADER: String = """
+    struct odd { char b[3]; };
+    struct pair { long long a, b; };
+    long long take(struct odd o, struct pair p, struct pair q, struct odd r);
+    """
+
+const RECORDS: String = """
+    import c
+
+    #c(never_blocks)
+    fn total(p: c::struct_pair) i64 {
+        let odd = c::struct_odd.zero()
+        return c::take(odd, p, p, odd)
+    }
+
+    fn main() {
+        if total(c::struct_pair.zero()) == 0 {
+            panic("no total")
+        }
+    }
+    """
+
+// Leaves the machine form of `total` in `w.native.selected`, as a development build makes it.
+fn (w: mut NativePipeline)->select_total(fixture: CheckedFixture, t: target::Target) !NativeFault {
+    let settings = NativeSettings{
+        build_for: t,
+        plan: core::PlanSettings{ trace: true, dev_operators: true, system_link: true, .. },
+        checked_heap: false,
+        literal_switches: true,
+        ..
+    }
+    let m: checked::Module = fixture.module
+    let probe: NativeProbe = try w->probe_image(
+        m,
+        settings,
+        null,
+        null,
+        false,
+        null,
+        fixture.tables[0..],
+        false,
+    )
+    testing::expect(w.plan.gap_rows().len() == 0 && probe.holes.len() == 0)
+    let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
+    for row in 0..<w.plan.entry_count() {
+        let job: core::PlanEntry = w.plan.entry(row)
+        let f: checked::Function = planned_function(w.plan, m, job.function)
+        if !f.in_std && String.over(m.text(f.name)) == "total" {
+            var out: ImageBuild = settings.image_build()
+            let reader = cells::Reader.begin()
+            try w->compile_private(m, settings, targets, row, job, f, null, reader, mut out)
+            return
+        }
+    }
+    panic("`total` isn't planned")
+}
+
+test "C on Windows gets a copy of its own of each record passed by reference" (io: std::Io) {
+    let t: target::Target = target::WINDOWS_X86_64
+    let fixture: CheckedFixture = try checked_fixture(RECORDS, RECORDS_HEADER, t, io)
+    var w = NativePipeline.new()
+    try w->select_total(fixture, t)
+    let m: mir::Func = w.native.selected
+    var calls: usize = 0
+    for i in m.insts {
+        match i.op {
+            mir::Op.ForeignCall => {}
+            _ => continue
+        }
+        calls += 1
+        testing::expect(m.uses(i).len() == 4)
+        var copies = Set<u32>.new()
+        for u in m.uses(i) {
+            // The register holds the address of a slot of this body.
+            for made in m.insts {
+                match made.op {
+                    mir::Op.Address => {
+                        if made.dst != null && made.dst.value == u.value {
+                            copies->add(made.op.slot.index)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `p` and `odd` each go twice, so four slots are four copies.
+        testing::expect(copies.len() == 4)
+    }
+    testing::expect(calls == 1)
+}

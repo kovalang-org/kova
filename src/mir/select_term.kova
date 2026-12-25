@@ -408,32 +408,39 @@ fn (s: mut Selector)->runtime_call(
     // `foreign_call` and `private_call`).
     var uses: List<Operand> = mem::replace(mut s.call_uses, List<Operand>.new())
     uses->clear()
-    if s.rules.convention == abi::Convention.AppleArm64 {
-        s.sig->clear()
-        for arg in args {
-            let v: abi::Value = scalar_value(mut s.sig, g.lane(arg))
-            s.sig.params->push(v)
-        }
-        let placed: ?abi::PlaceError = (
-            abi::Convention.AppleArm64.place_call(s.sig, mut s.plan).error
-        )
-        if placed != null {
-            panic("a runtime entry's scalars are placed")
-        }
-        for k in 0..<args.len() {
-            let placed_arg: abi::Arg = s.plan.args[k]
-            match placed_arg {
-                abi::Arg.Direct => {
-                    let part: abi::Part = s.plan.parts[usize(placed_arg.parts.start)]
-                    s.place_scalar(mut m, mut uses, part.loc, args[k])
+    match s.rules.convention {
+        abi::Convention.AppleArm64 => {
+            s.sig->clear()
+            for arg in args {
+                let v: abi::Value = scalar_value(mut s.sig, g.lane(arg))
+                s.sig.params->push(v)
+            }
+            let placed: ?abi::PlaceError = (
+                abi::Convention.AppleArm64.place_call(s.sig, mut s.plan).error
+            )
+            if placed != null {
+                panic("a runtime entry's scalars are placed")
+            }
+            for k in 0..<args.len() {
+                let placed_arg: abi::Arg = s.plan.args[k]
+                match placed_arg {
+                    abi::Arg.Direct => {
+                        let part: abi::Part = s.plan.parts[usize(placed_arg.parts.start)]
+                        s.place_scalar(mut m, mut uses, part.loc, args[k])
+                    }
+                    abi::Arg.Indirect => panic("a runtime scalar travels in place")
                 }
-                abi::Arg.Indirect => panic("a runtime scalar travels in place")
             }
         }
-    } else {
-        var cursor = ArgCursor{ private: false, .. }
-        for arg in args {
-            s.call_arg(mut m, mut uses, cursor->next(s.env, g.lane(arg)), arg)
+        // The runtime's entries keep System V's registers on Windows too.
+        abi::Convention.Sysv,
+        abi::Convention.Aapcs64,
+        abi::Convention.Win64,
+        abi::Convention.Private => {
+            var cursor = ArgCursor{ private: false, .. }
+            for arg in args {
+                s.call_arg(mut m, mut uses, cursor->next(s.env, g.lane(arg)), arg)
+            }
         }
     }
     let dst: ?Operand
@@ -537,6 +544,8 @@ fn (s: Selector).place_arg(
         abi::Arg.Direct => parts = arg.parts
     }
     if !record {
+        // Win64 also wants a variadic call's float in its slot's general register, the plan's
+        // second part, which isn't written yet: no Windows program is linked.
         s.place_scalar(mut m, mut uses, s.plan.parts[usize(parts.start)].loc, value)
         return
     }
@@ -685,7 +694,10 @@ fn (s: mut Selector)->foreign_call(
         Op.CallIndirect => call = Op.CallIndirect{ record: call.record, quads: count }
         _ => panic("a C call")
     }
-    s.add(mut m, call, uses[0..<uses.len()], dst, s.env.abi_clobbers(s.plan.clobbers))
+    // Kova's own convention is System V's on x86-64, whatever the target's C, and the encoder holds
+    // every call to what that one writes. Win64 writes less, so a value it would keep is saved here.
+    let clobbers: u64 = s.env.abi_clobbers(s.plan.clobbers) | s.env.call_clobbers
+    s.add(mut m, call, uses[0..<uses.len()], dst, clobbers)
     s.call_uses = own uses
     // A convention that doesn't give the destination back: the result is
     // the address passed.
