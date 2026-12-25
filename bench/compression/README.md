@@ -105,7 +105,7 @@ There is no `perf`, so the counts are the kernel's own for the process: they inc
 
 ## Results
 
-These are of x86-64; [arm64's](#on-arm64) are at the end. An AMD Ryzen 5 8600G (Zen 4), Fedora 43, GCC 15.3.1, Rust 1.98, on 25 December 2026, with other work on the machine: the load average was 1.3 to 17.5 on 12 threads. Kova's rows are of the compiler and `std` at commit efa943092, measured last, under a load of 2.4 to 18.8, half of them under 10 or more. [RESULTS.md](RESULTS.md) has the output of `bench.py table --mode 'fresh|stream|lines'`. Of 125 decoding rows of the C and Rust codecs measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 2.1%. Only `noise`, whole, moved much, by up to 39%: it is a copy of 16 MiB, as fast as the memory that other programs are using too. The gzip rows of the C and Rust codecs and all of libzstd's are from drivers built before those could decode raw deflate, with the same libraries; 11 of them measured again with the present drivers came within 1.5%, and `noise` within 5%.
+These are of x86-64; [arm64's](#on-arm64) are at the end. An AMD Ryzen 5 8600G (Zen 4), Fedora 43, GCC 15.3.1, Rust 1.98, on 25 December 2026, with other work on the machine: the load average was 1.3 to 17.5 on 12 threads. Kova's rows are of the compiler and `std` at commit efa943092, measured last, under a load of 2.4 to 18.8, half of them under 10 or more. Those of `Small`, which came later that day, are of commit 2a9a6ad5c. [RESULTS.md](RESULTS.md) has the output of `bench.py table --mode 'fresh|stream|lines'` with all of Kova's rows from there, measured under more load: what hadn't changed since took up to 2% more cycles than here. Of 125 decoding rows of the C and Rust codecs measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 2.1%. Only `noise`, whole, moved much, by up to 39%: it is a copy of 16 MiB, as fast as the memory that other programs are using too. The gzip rows of the C and Rust codecs and all of libzstd's are from drivers built before those could decode raw deflate, with the same libraries; 11 of them measured again with the present drivers came within 1.5%, and `noise` within 5%.
 
 **What changed on that day**, in cycles per byte: Kova in the morning, before a round of work on `std` and on the compiler's optimiser, and at efa943092, beside libdeflate as shipped. Take differences of a few percent as noise.
 
@@ -196,6 +196,11 @@ In the tables below the first of each pair is at the baseline CPU and the second
 | Kova `Balanced` | 32.9: 31.9% | 16.0: 10.1% | 14.2: 99.7% | 65.6: 39.0% | 22.7: 21.3% | 19.5: 15.4% |
 | libdeflate 5 | 28.4: 32.2% | 13.1: 10.3% | 38.6: 99.7% | 50.8: 39.1% | 20.6: 21.5% | 17.1: 15.7% |
 | libdeflate 6 | 31.7: 31.9% | 15.7: 10.0% | 38.6: 99.7% | 51.3: 39.1% | 21.8: 21.3% | 18.9: 15.4% |
+| Kova `Small` | 141: 31.0% | 45.7: 9.6% | 16.8: 99.7% | 197: 38.7% | 164: 21.1% | 46.3: 15.2% |
+| libdeflate 9 | 59.6: 31.5% | 37.8: 9.5% | 39.1: 99.7% | 53.0: 39.0% | 26.7: 21.1% | 31.1: 15.1% |
+| libdeflate 10 | 190: 30.6% | 168: 9.4% | 70.5: 99.7% | 155: 38.6% | 151: 20.8% | 189: 14.8% |
+
+**`Small` lies between libdeflate's levels 9 and 10 on Silesia**, in time and in size. It takes 4.3 times `Balanced`'s cycles there for 3% fewer bytes, and 2.9 times on logs for 4% fewer; every input comes out smaller. On logs and bodies of 10 and 100 KiB level 9 is better, in less time. Where data is dense `Small` plans, and a plan takes as long on a small body as on a large file.
 
 Only data that doesn't compress is much faster in Kova: it soon stops looking for matches there. `gzip::Writer` takes the same cycles as `gzip::compress` on large inputs, about 5% more on bodies of 10 KiB and 13 to 20% more on those of 1 KiB.
 
@@ -229,10 +234,11 @@ Only data that doesn't compress is much faster in Kova: it soon stops looking fo
 | libzstd 1 | 7.74: 34.6% | 4.06: 9.8% | 1.57: 100.0% | 19.1: 40.8% | 8.26: 22.9% | 5.25: 16.3% |
 | Kova `Balanced` | 14.9: 31.4% | 5.90: 9.4% | 2.95: 100.0% | 28.2: 40.5% | 13.9: 22.6% | 9.16: 15.6% |
 | libzstd 3 | 13.4: 31.2% | 5.18: 9.4% | 2.27: 99.9% | 21.8: 40.4% | 10.0: 22.4% | 6.31: 15.6% |
+| Kova `Small` | 75.7: 28.0% | 30.7: 7.8% | 6.61: 99.9% | 48.8: 39.6% | 33.8: 21.3% | 29.7: 14.3% |
 | libzstd 9 | 54.0: 27.9% | 24.9: 7.5% | 3.52: 100.0% | 62.4: 39.6% | 66.3: 21.1% | 32.1: 14.2% |
 | libzstd 19 | 1,076: 25.0% | 1,131: 6.0% | 548: 99.7% | 568: 39.4% | 876: 20.7% | 1,177: 13.5% |
 
-- **libzstd leads here too**: at about the same sizes, Kova takes 1.11 times level 3's cycles at `Balanced` on Silesia and 1.29 times level 1's at `Fast`, and 1.29 and 1.13 times on bodies of 1 KiB. On logs level 1 is both smaller and faster than `Fast`.
+- **libzstd leads here too**: at about the same sizes, Kova takes 1.11 times level 3's cycles at `Balanced` on Silesia and 1.29 times level 1's at `Fast`, and 1.29 and 1.13 times on bodies of 1 KiB. On logs level 1 is both smaller and faster than `Fast`. `Small` takes 5 times `Balanced`'s cycles for 11% fewer bytes on Silesia and 17% fewer on logs. Level 9 as shipped takes 53.4 on Silesia, for the same size, and 24.8 on logs for 3% fewer bytes; on bodies of 1, 10 and 100 KiB it takes 62.4, 66.2 and 31.8, all more than `Small`.
 - `zstd::Writer` takes 1 to 9% more cycles than `zstd::compress`, and 13 to 17% more on bodies of 1 KiB, but on incompressible data at `Fast` 12% fewer.
 - Beside [gzip](#results), `zstd::compress` takes 0.64 and 0.45 times `gzip::compress`'s cycles on Silesia, at `Fast` and `Balanced`, for 2% fewer bytes. On bodies of 1 to 100 KiB it takes 0.57 to 0.81 and 0.43 to 0.61 times as many, but `Balanced` leaves 1 to 6% more bytes than gzip's.
 - Kova runs 1.5 to 1.9 times libzstd's instructions on Silesia, logs and bodies of 1 KiB.
@@ -241,7 +247,7 @@ Figures [published](https://github.com/zlib-ng/zlib-ng/discussions/2351) for dec
 
 ### On arm64
 
-An Apple M4 Pro, macOS 27.2, Apple Clang 21.0.0, Rust 1.99.1, on 25 December 2026, each codec as shipped. [RESULTS.md](RESULTS.md#arm64-apple-m4-pro) has the output of `bench.py table --mode 'fresh|stream'`. The load average on 14 cores was 2.3 to 19.3 for the C and Rust codecs and 3.7 to 4.7 for Kova, measured last, at commit efa943092. Of 120 decoding rows of libdeflate, zlib-ng and libzstd measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 1.8%.
+An Apple M4 Pro, macOS 27.2, Apple Clang 21.0.0, Rust 1.99.1, on 25 December 2026, each codec as shipped. [RESULTS.md](RESULTS.md#arm64-apple-m4-pro) has the output of `bench.py table --mode 'fresh|stream'`. The load average on 14 cores was 2.3 to 19.3 for the C and Rust codecs and 3.7 to 4.7 for Kova, measured last, at commit efa943092; those of `Small` are of 2a9a6ad5c, under 2.7 to 9.2. Of 120 decoding rows of libdeflate, zlib-ng and libzstd measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 1.8%.
 
 The counts have the kernel's work in them, unlike those above. As a stream, opening and reading a file is then most of a 1 KiB body's row. Compare the codecs of one machine, not one codec's cycles on two.
 
@@ -290,10 +296,16 @@ As a stream:
 | libdeflate 1 | 12.1: 34.7% | 4.68: 11.8% | 37.2: 39.4% | 9.10: 22.5% | 6.71: 17.5% |
 | Kova `Balanced` | 22.8: 31.9% | 9.98: 10.1% | 37.0: 39.0% | 14.1: 21.3% | 12.4: 15.4% |
 | libdeflate 6 | 25.4: 31.9% | 10.8: 10.0% | 51.5: 39.1% | 15.8: 21.3% | 13.6: 15.4% |
+| Kova `Small` | 106: 31.0% | 23.4: 9.6% | 142: 38.7% | 119: 21.1% | 28.6: 15.2% |
+| libdeflate 9 | 51.9: 31.5% | 28.8: 9.5% | 51.9: 39.0% | 19.4: 21.1% | 24.5: 15.1% |
+| libdeflate 10 | 162: 30.6% | 135: 9.4% | 137: 38.6% | 126: 20.8% | 164: 14.8% |
 | zstd: Kova `Fast` | 6.60: 34.1% | 3.46: 10.2% | 14.5: 40.9% | 6.44: 23.0% | 4.19: 16.2% |
 | libzstd 1 | 5.30: 34.6% | 2.89: 9.8% | 13.8: 40.8% | 6.03: 22.9% | 3.23: 16.3% |
 | Kova `Balanced` | 10.1: 31.4% | 3.85: 9.4% | 18.4: 40.5% | 8.36: 22.6% | 5.10: 15.6% |
 | libzstd 3 | 9.21: 31.2% | 3.37: 9.4% | 15.2: 40.4% | 7.24: 22.4% | 4.02: 15.6% |
+| Kova `Small` | 41.6: 28.0% | 16.4: 7.8% | 30.3: 39.6% | 21.3: 21.3% | 18.8: 14.3% |
+| libzstd 9 | 34.9: 27.9% | 15.7: 7.5% | 44.3: 39.6% | 54.9: 21.1% | 22.6: 14.2% |
 
 - **gzip: Kova is ahead of libdeflate** but on logs at `Fast`, where it takes 9% more cycles for 2% fewer bytes. On Silesia `Fast` takes 3% fewer cycles than level 1 for 0.6% more bytes, and `Balanced` 10% fewer than level 6 for the same. On bodies of 1 KiB they take 34% and 28% fewer.
+- **At `Small`** gzip lies between levels 9 and 10 on Silesia, as on x86-64, and zstd takes 1.19 times level 9's cycles there for as many bytes, and 0.39 to 0.83 times on bodies.
 - **zstd: libzstd leads**, by 1.24 at `Fast` against its level 1 and 1.10 at `Balanced` against level 3 on Silesia, and by 1.05 and 1.22 on bodies of 1 KiB.
