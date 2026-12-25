@@ -1666,6 +1666,66 @@ fn (p: Plan).walk_leaves(
     return true
 }
 
+// What a value that `walk_leaves` admits holds, as `ForeignHeader.record_content` says it of C's.
+fn (p: Plan).content_of(m: checked::Module, t: checked::Type) abi::Content!PlanFault {
+    let ty = checked::ValueType{ source: t, .. }
+    var lane: ?Lane = scalar_lane(t, p.width)
+    if lane == null && (try p.c_pointer(m, ty) != null || try p.entry_lane(m, ty) == Lane.Ptr) {
+        lane = Lane.Ptr
+    }
+    if lane != null {
+        let kind: abi::SoleKind
+        if lane == Lane.Bool {
+            kind = abi::SoleKind.Bool
+        } else if lane.is_float() {
+            kind = abi::SoleKind.Float
+        } else {
+            kind = abi::SoleKind.Int
+        }
+        return abi::Content.One{ kind: kind, bytes: u8(lane.bytes(p.width)) }
+    }
+    let named: ?u32 = t.named_index()
+    if named == null {
+        return abi::Content.More
+    }
+    let d: checked::TypeDecl = try p.type_row(m, named)
+    if d.c_record != null {
+        return m.record(d.c_record).content
+    }
+    let fields: []checked::Field = m.field_run(d.fields)
+    if d.array != null {
+        if d.array == 0 {
+            return abi::Content.Nothing
+        }
+        let item: abi::Content = try p.content_of(m, fields[0].type)
+        if d.array == 1 || item == abi::Content.Nothing {
+            return item
+        }
+        return abi::Content.More
+    }
+    var out: abi::Content = abi::Content.Nothing
+    for field in fields {
+        let held: abi::Content = try p.content_of(m, field.type)
+        if held == abi::Content.Nothing {
+            continue
+        }
+        if out != abi::Content.Nothing {
+            return abi::Content.More
+        }
+        out = held
+    }
+    match out {
+        abi::Content.One => {
+            let layout: ?ValueLayout = try p.value_layout(m, ty)
+            if layout == null || layout.extent(p.width).size != u64(out.bytes) {
+                return abi::Content.More
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
 fn (p: Plan).leaves_of(
     m: checked::Module,
     source: checked::Type,
@@ -1693,13 +1753,15 @@ fn (p: Plan).leaves_of(
         alignment: u32(extent.align),
         record: true,
         natural_alignment: natural,
+        content: try p.content_of(m, source),
     }
 }
 
 fn (p: Plan).classify_record(sig: mut abi::Signature, v: abi::Value) ?abi::PlaceError {
     let convention: ?abi::Convention = p.convention
     if convention == null {
-        return abi::PlaceError.Unsupported
+        // WebAssembly has a way for every record, and its compilers agree.
+        return null
     }
     sig.params->push(v)
     sig.result = v

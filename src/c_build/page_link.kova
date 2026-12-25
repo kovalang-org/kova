@@ -1,0 +1,75 @@
+//! The objects of a program for a page, which Emscripten's compiler makes and its linker links.
+
+import std
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::link::wasm as link_wasm
+import kova_compiler::wasm
+
+// The external names of a C compiler's object, of any format.
+fn external_symbols(file: []u8) List<link::ExternalSymbol>!link::LinkError {
+    if !link_wasm::is_module(file) {
+        return try link::object_symbols(file)
+    }
+    let object: ?link_wasm::Object = link_wasm::Object.outline("", List<u8>.from(file))
+    if object == null {
+        return link::LinkError.InvalidObject
+    }
+    var out = List<link::ExternalSymbol>.new()
+    for s in object.shared() {
+        let kind: link::ExternalSymbolKind
+        match s.kind {
+            link_wasm::SharedKind.Undefined => kind = link::ExternalSymbolKind.Undefined
+            link_wasm::SharedKind.Weak => kind = link::ExternalSymbolKind.Weak
+            link_wasm::SharedKind.Strong => kind = link::ExternalSymbolKind.Strong
+        }
+        out->push(
+            link::ExternalSymbol{
+                kind: kind,
+                name_start: usize(s.name.start),
+                name_len: usize(s.name.len),
+            },
+        )
+    }
+    return out
+}
+
+// What `EM_ASYNC_JS` names the text of a function by.
+const ASYNC_JS: String = "__em_js____asyncjs__"
+
+// Kova's code for Emscripten's linker. A name that only data mentions, a function in a table, has its
+// type from the object that defines it.
+fn (inputs: LinkObjects).page_object(
+    fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
+    io: std::Io,
+) List<u8>!SystemLinkError {
+    var paths: List<String> = inputs.package_objects.clone()
+    for standard in inputs.std_objects {
+        paths->push(standard.path.clone())
+    }
+    paths->push(inputs.runtime.clone())
+    var others = List<link_wasm::Object>.new()
+    for path in paths {
+        let file: String = try link_read(path, io)
+        let bytes = List<u8>.from(file)
+        let object: ?link_wasm::Object = link_wasm::Object.outline(path, own bytes)
+        if object != null {
+            for symbol in object.shared() {
+                let name = String.over(symbol.name.view(file))
+                if name.starts_with(ASYNC_JS) {
+                    return SystemLinkError.Diagnostic{
+                        text: "error[c-link]: the program's C has the `EM_ASYNC_JS` function `${name[ASYNC_JS.len()..]}`, which suspends C, and a Kova program doesn't support that: write it with `EM_JS`, and let it finish before it returns\n",
+                    }
+                }
+            }
+            others->push(own object)
+        }
+    }
+    let object: link_wasm::Object = wasm::image_object("kova-code.o", fragments, names, others)
+    let bytes: List<u8>!link_wasm::Refusal = object.write()
+    if bytes.error != null {
+        return SystemLinkError.Diagnostic{ text: "error[native-link]: ${bytes.error}\n" }
+    }
+    return bytes
+}

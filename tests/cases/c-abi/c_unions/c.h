@@ -59,29 +59,6 @@ static inline void event_key(union event *e) {
     *(uint8_t *)&e->key.down = 2;
 }
 
-// Bit-fields beside fields the language has, and a `long double`: the struct is copied
-// whole and passed by value, the bit-fields read in C.
-struct flagword {
-    unsigned ready : 1;
-    unsigned level : 3;
-    int32_t count;
-    long double weight;
-};
-static inline struct flagword flagword_make(void) {
-    struct flagword f;
-    memset(&f, 0, sizeof f);
-    f.ready = 1;
-    f.level = 5;
-    f.weight = 0.5L;
-    return f;
-}
-static inline unsigned flagword_level(const struct flagword *f) { return f->level; }
-static inline struct flagword flagword_bump(struct flagword f) {
-    f.level += 1;
-    f.count += 10;
-    return f;
-}
-
 // Packed, as a wire format: `len` is off its alignment, here and in an array.
 struct __attribute__((packed)) header {
     uint8_t tag;

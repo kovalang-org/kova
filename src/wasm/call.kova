@@ -1,6 +1,7 @@
 // Calls, the types of functions, and panics. The caller's place in the source
 // goes last to a function of Kova: its panics may name it.
 
+import kova_compiler::abi
 import kova_compiler::core
 import kova_compiler::image
 import kova_compiler::link::wasm
@@ -17,19 +18,30 @@ const F64_NEAREST: u8 = 0x9e
 
 // The type of functions of this shape, in `params` and `results`.
 fn (e: mut Emitter)->shape_type(x: core::Prototypes, proto: core::Shape) {
-    if proto.records != null || proto.record_result != null || proto.variadic {
-        panic("a C function that takes or gives a record by value, or is variadic, passed the plan")
-    }
     e.params->clear()
     e.results->clear()
-    for lane in x.param_lanes(proto) {
-        e.params->push(value_type(lane))
+    let given: ?abi::Value = proto.record_result
+    if given != null && given.content == abi::Content.More {
+        e.params->push(wasm::ValueType.I32)
     }
-    if !proto.foreign {
+    for i, lane in x.param_lanes(proto) {
+        let record: ?abi::Value = x.record_at(proto, i)
+        if record != null {
+            put_content(mut e.params, record)
+        } else {
+            e.params->push(value_type(lane))
+        }
+    }
+    // The caller's place in the source, or a variadic call's extras.
+    if !proto.foreign || proto.variadic {
         e.params->push(wasm::ValueType.I32)
     }
     let first: ?core::Lane = proto.result
-    if first != null {
+    if given != null {
+        if given.content != abi::Content.More {
+            put_content(mut e.results, given)
+        }
+    } else if first != null {
         e.results->push(value_type(first))
     }
     for lane in x.result_lanes(proto) {
@@ -133,10 +145,13 @@ fn (e: mut Emitter)->call(
         }
         _ => panic("not a call")
     }
-    for v in p.values(row.args) {
-        e->value(g, p, ix, v)
-    }
-    if !proto.foreign {
+    var record: ?ResultStore = null
+    if proto.foreign {
+        record = e->c_arguments(g, p, ix, inputs.shapes, proto, p.values(row.args))
+    } else {
+        for v in p.values(row.args) {
+            e->value(g, p, ix, v)
+        }
         e->site(p, row.site, true)
     }
     e->shape_type(inputs.shapes, proto)
@@ -168,7 +183,12 @@ fn (e: mut Emitter)->call(
             }
         }
     }
-    e->take_results(g, inst)
+    if record != null {
+        e.code->store_scalar(record.lane, record.offset)
+    }
+    if proto.record_result == null {
+        e->take_results(g, inst)
+    }
 }
 
 // The results on the stack, the last on top, to the locals of the values that

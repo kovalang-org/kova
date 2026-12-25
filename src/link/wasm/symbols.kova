@@ -1,0 +1,184 @@
+// The names an object shares with others, of any object that Emscripten makes: the build looks
+// for clashes and for functions' types in C that only Emscripten's linker links, and which
+// `Object.read` may refuse.
+
+import std
+import kova_compiler::image
+
+pub enum SharedKind implements std::Equality {
+    Undefined,
+    Weak,
+    Strong,
+}
+
+pub struct Shared {
+    pub name: image::Span,
+    pub kind: SharedKind,
+}
+
+pub fn is_module(file: []u8) bool {
+    return file.len() >= HEADER.len() && file[..<HEADER.len()] == HEADER[0..]
+}
+
+// The object with its types and shared symbols alone, which can't be linked. Null for bytes that are
+// no object, which a linker reports.
+pub fn Object.outline(name: String, file: own List<u8>) ?Object {
+    if !is_module(file) || file.len() > usize(u32.MAX) {
+        return null
+    }
+    var o = Object{ name: name.clone(), bytes: own file, .. }
+    if o->read_outline().error != null {
+        return null
+    }
+    return o
+}
+
+pub fn (o: Object).shared() List<Shared> {
+    var out = List<Shared>.new()
+    for s in o.symbols {
+        let kind: SharedKind
+        if !s.defined {
+            kind = SharedKind.Undefined
+        } else if s.binding == Binding.Weak {
+            kind = SharedKind.Weak
+        } else {
+            kind = SharedKind.Strong
+        }
+        out->push(Shared{ name: s.name, kind: kind })
+    }
+    return out
+}
+
+struct ImportedName {
+    type_index: u32,
+    name: image::Span,
+}
+
+fn (o: mut Object)->read_outline() !Fault {
+    let b: []u8 = o.bytes
+    var functions = List<ImportedName>.new()
+    var declared = List<u32>.new()
+    var c = Cursor{ at: HEADER.len(), end: b.len() }
+    for c.at < c.end {
+        let id: u8 = try c->byte(b)
+        let size: u32 = try c->unsigned(b)
+        var s: Cursor = try c->part(size)
+        match id {
+            0 => {
+                if String.over((try s->name(b)).view(b)) == "linking" {
+                    try s->unsigned(b)
+                    for s.at < s.end {
+                        let kind: u8 = try s->byte(b)
+                        let length: u32 = try s->unsigned(b)
+                        var part: Cursor = try s->part(length)
+                        if kind == LINKING_SYMBOLS {
+                            try part->shared(b, o.types, functions, declared, mut o.symbols)
+                        }
+                    }
+                }
+            }
+            1 => try read_function_types(b, mut o.types, mut s)
+            2 => {
+                for _ in 0..<try s->count(b, 4) {
+                    try s->name(b)
+                    let field: image::Span = try s->name(b)
+                    match try s->byte(b) {
+                        0 => {
+                            let t: u32 = try s->unsigned(b)
+                            functions->push(ImportedName{ type_index: t, name: field })
+                        }
+                        1 => {
+                            try s->byte(b)
+                            try read_limits(b, mut s)
+                        }
+                        2 => try read_limits(b, mut s)
+                        3 => {
+                            try s->byte(b)
+                            try s->byte(b)
+                        }
+                        4 => {
+                            try s->byte(b)
+                            try s->unsigned(b)
+                        }
+                        _ => return unsupported(s.at, "an import of an unknown kind")
+                    }
+                }
+            }
+            3 => {
+                for _ in 0..<try s->count(b, 1) {
+                    declared->push(try s->unsigned(b))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (c: mut Cursor)->shared(
+    b: []u8,
+    types: []image::Span,
+    functions: []ImportedName,
+    declared: []u32,
+    out: mut List<Symbol>,
+) !Fault {
+    for _ in 0..<try c->count(b, 3) {
+        let kind: u8 = try c->byte(b)
+        let flags: u32 = try c->unsigned(b)
+        let defined: bool = !has(flags, SYMBOL_UNDEFINED)
+        var name: ?image::Span = null
+        var t: u32 = 0
+        match kind {
+            1 => {
+                name = try c->name(b)
+                if defined {
+                    for _ in 0..<3 {
+                        try c->unsigned(b)
+                    }
+                }
+            }
+            3 => {
+                try c->unsigned(b)
+                continue
+            }
+            0, 2, 4, 5 => {
+                let index = usize(try c->unsigned(b))
+                if kind == 0 {
+                    if index < functions.len() {
+                        t = functions[index].type_index
+                        name = functions[index].name
+                    } else if index - functions.len() < declared.len() {
+                        t = declared[index - functions.len()]
+                    } else {
+                        return malformed(c.at, "a symbol's function isn't there")
+                    }
+                    if usize(t) >= types.len() {
+                        return malformed(c.at, "a function's type isn't there")
+                    }
+                }
+                if defined || has(flags, SYMBOL_EXPLICIT_NAME) {
+                    name = try c->name(b)
+                }
+            }
+            _ => return unsupported(c.at, "a symbol of an unknown kind")
+        }
+        // The stack's global and the table are the linker's.
+        if name != null && !has(flags, SYMBOL_LOCAL) && (kind == 0 || kind == 1) {
+            let what: SymbolKind
+            if kind == 0 {
+                what = SymbolKind.Function
+            } else {
+                what = SymbolKind.Data
+            }
+            out->push(
+                Symbol{
+                    kind: what,
+                    binding: binding_of(flags),
+                    defined: defined,
+                    name: name,
+                    type_index: t,
+                    ..
+                },
+            )
+        }
+    }
+}

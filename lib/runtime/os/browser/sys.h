@@ -174,6 +174,10 @@ KOVA_SYS void kova_sys_note(const char *path, const char *text) {
 }
 
 KOVA_SYS void kova_sys_abort(void) {
+#ifdef __EMSCRIPTEN__
+    extern void kova_js_end(void);
+    kova_js_end();
+#endif
     __builtin_trap();
 }
 

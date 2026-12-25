@@ -1,0 +1,257 @@
+// Records by value and variadic calls, as C has them on WebAssembly (`abi::Content`). The graph names
+// a record by its address, on either side of a call: the caller's copy, or a home of the function's.
+
+import std::math
+import kova_compiler::abi
+import kova_compiler::core
+import kova_compiler::link::wasm
+
+fn scalar_of(kind: abi::SoleKind, bytes: u8) core::Lane {
+    match kind {
+        abi::SoleKind.Bool => return core::Lane.Bool
+        abi::SoleKind.Int => return core::Lane.Int{ bits: bytes * 8, signed: false }
+        abi::SoleKind.Float => {
+            if bytes == 4 {
+                return core::Lane.F32
+            }
+            if bytes == 8 {
+                return core::Lane.F64
+            }
+            panic("a C record of a `long double` passed the plan")
+        }
+    }
+}
+
+// Stores a record's scalar, on the stack above the address. A small number is cut to its size by the
+// store alone, but C may pass a `bool` with other bits than the lowest set.
+fn (c: mut Code)->store_scalar(lane: core::Lane, offset: u32) {
+    if lane == core::Lane.Bool {
+        c->constant(core::Lane.Bool, 1)
+        c->op(I32_AND)
+    }
+    c->store(lane, offset)
+}
+
+// Adds what a record travels as to the parameters or results `to`.
+fn put_content(to: mut List<wasm::ValueType>, record: abi::Value) {
+    let content: abi::Content = record.content
+    match content {
+        abi::Content.Nothing => {}
+        abi::Content.One => to->push(value_type(scalar_of(content.kind, content.bytes)))
+        abi::Content.More => to->push(wasm::ValueType.I32)
+    }
+}
+
+// The result's scalar goes to `offset` past the address under it.
+struct ResultStore {
+    lane: core::Lane,
+    offset: u32,
+}
+
+// Pushes the arguments of a call of C, and under them the address where its result's scalar goes.
+fn (e: mut Emitter)->c_arguments(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    x: core::Prototypes,
+    proto: core::Shape,
+    args: []core::ValueId,
+) ?ResultStore {
+    var result: ?ResultStore = null
+    let record: ?abi::Value = proto.record_result
+    if record != null {
+        let content: abi::Content = record.content
+        match content {
+            abi::Content.Nothing => {}
+            abi::Content.One => {
+                let offset: u32 = e->address(g, p, ix, args[0], 0)
+                result = ResultStore{ lane: scalar_of(content.kind, content.bytes), offset: offset }
+            }
+            abi::Content.More => e->value(g, p, ix, args[0])
+        }
+    }
+    let fixed: usize = proto.hidden() + usize(proto.params.count)
+    for i, v in args[proto.hidden()..<fixed] {
+        let passed: ?abi::Value = x.record_at(proto, i)
+        if passed == null {
+            e->value(g, p, ix, v)
+            continue
+        }
+        let content: abi::Content = passed.content
+        match content {
+            abi::Content.Nothing => {}
+            abi::Content.One => {
+                let offset: u32 = e->address(g, p, ix, v, 0)
+                e.code->load(scalar_of(content.kind, content.bytes), offset)
+            }
+            abi::Content.More => e->value(g, p, ix, v)
+        }
+    }
+    if proto.variadic {
+        e->extras(g, p, ix, args[fixed..])
+    }
+    return result
+}
+
+// A variadic call's extras stand in one block of the frame, each at its own alignment, and the
+// block's address is the last argument.
+fn (e: mut Emitter)->extras(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    extras: []core::ValueId,
+) {
+    if extras.len() == 0 {
+        e.code->constant(core::Lane.Ptr, 0)
+        return
+    }
+    var block = abi::Stack{ .. }
+    for v in extras {
+        let lane: core::Lane = g.lane(v)
+        let size: u32 = lane.bytes(g.width)
+        e.code->get(e.frame)
+        e->value(g, p, ix, v)
+        e.code->store(lane, e.block + block->take(size, size))
+    }
+    e.code->get(e.frame)
+    e->add_constant(e.block)
+}
+
+// Makes room in the frame for the extras of the function's largest variadic call.
+fn (e: mut Emitter)->reserve_extras(g: core::Graph, p: core::Payloads, inputs: core::VerifyInputs) {
+    var most: u32 = 0
+    for inst in g.inst_rows() {
+        let op: core::Op = inst.op
+        let row: core::CallRow
+        let proto: core::Shape
+        match op {
+            core::Op.ForeignCall => {
+                row = p.call(op.call)
+                proto = inputs.shapes.shape(known(inputs.imports.get(row.callee)))
+            }
+            core::Op.CallIndirect => {
+                row = p.call(op.call)
+                proto = inputs.shapes.shape(inputs.prototypes[usize(known(row.prototype))])
+            }
+            _ => continue
+        }
+        if proto.variadic {
+            var block = abi::Stack{ .. }
+            for v in p.values(row.args)[(proto.hidden() + usize(proto.params.count))..] {
+                let size: u32 = g.lane(v).bytes(g.width)
+                block->take(size, size)
+            }
+            most = math::max(most, block.next)
+        }
+    }
+    if most != 0 {
+        e.block = e.homes->reserve(most, 8)
+    }
+}
+
+// Gives each input its place: the parameter of its number, but for records. `homes` gets, for a
+// record that comes as its scalar or as nothing, where in the frame it goes.
+fn (e: mut Emitter)->inputs(x: core::Prototypes, proto: core::Shape) {
+    e.homes_in->clear()
+    e.given = proto.record_result
+    var next: u32 = 0
+    if e.given != null && e.given.content == abi::Content.More {
+        next = 1
+    }
+    for i in 0..<proto.inputs() {
+        let record: ?abi::Value = x.record_at(proto, i)
+        if record != null && record.content != abi::Content.More {
+            let v = core::ValueId{ index: u32(i) }
+            var home: u32 = NONE
+            if e.homes.of(v) != Home.Unused {
+                home = e.homes->reserve(record.size, record.alignment)
+            }
+            e.homes_in->push(HomeIn{ input: u32(i), param: next, home: home, record: record })
+            if record.content == abi::Content.Nothing {
+                continue
+            }
+        } else {
+            e.places[i] = next
+        }
+        next += 1
+    }
+}
+
+// A record that this function was given in another form than its address.
+struct HomeIn {
+    input: u32,
+    param: u32,
+    home: u32,
+    record: abi::Value,
+}
+
+// Once the frame stands: such records go to their homes.
+fn (e: mut Emitter)->store_inputs() {
+    for i in 0..<e.homes_in.len() {
+        let row: HomeIn = e.homes_in[i]
+        if row.home == NONE {
+            continue
+        }
+        let content: abi::Content = row.record.content
+        match content {
+            abi::Content.One => {
+                e.code->get(e.frame)
+                e.code->get(row.param)
+                e.code->store_scalar(scalar_of(content.kind, content.bytes), row.home)
+            }
+            _ => {}
+        }
+        let address: u32 = e.code->local(wasm::ValueType.I32)
+        e.code->get(e.frame)
+        e->add_constant(row.home)
+        e.code->set(address)
+        e.places[usize(row.input)] = address
+    }
+}
+
+// Gives back the record at `v`, as C takes `record`.
+fn (e: mut Emitter)->give_record(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    record: abi::Value,
+    v: core::ValueId,
+) {
+    let content: abi::Content = record.content
+    match content {
+        abi::Content.Nothing => {}
+        abi::Content.One => {
+            let offset: u32 = e->address(g, p, ix, v, 0)
+            e.code->load(scalar_of(content.kind, content.bytes), offset)
+        }
+        abi::Content.More => {
+            // The first parameter says where; the two never overlap.
+            let from: u32 = e.code->local(wasm::ValueType.I32)
+            e->value(g, p, ix, v)
+            e.code->set(from)
+            e.code->move_bytes(0, from, record.size)
+            e.code->give_back(wasm::ValueType.I32, from)
+        }
+    }
+}
+
+// Copies bytes between the addresses in two locals, which don't overlap.
+fn (c: mut Code)->move_bytes(to: u32, from: u32, bytes: u32) {
+    if bytes > IN_PLACE {
+        c->get(to)
+        c->get(from)
+        c->constant(core::Lane.Ptr, u64(bytes))
+        c->wide_op(NUMERIC, MEMORY_COPY)
+        c->raw([0, 0])
+        return
+    }
+    var done: u32 = 0
+    for done < bytes {
+        let part: Part = part_at(done, bytes, 8)
+        c->get(to)
+        c->get(from)
+        c->load(part.lane, part.at)
+        c->store(part.lane, part.at)
+        done = part.at + part.lane.fixed_bytes()
+    }
+}

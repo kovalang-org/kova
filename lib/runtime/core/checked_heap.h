@@ -303,7 +303,8 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
     }
     if (p == NULL) {
         const size_t front = alignment > sizeof(struct kova_heap_header) ? alignment : sizeof(struct kova_heap_header);
-        uint8_t *base = alignment <= 16 ? malloc(front + n) : kova_sys_alloc_aligned(front + n, alignment);
+        // What a C heap gives a block of any size: 16 is for one of a multiple of 16 where a pointer has 4 bytes.
+        uint8_t *base = alignment <= 2 * sizeof(void *) ? malloc(front + n) : kova_sys_alloc_aligned(front + n, alignment);
         if (base != NULL) {
             p = base + front;
             ((struct kova_heap_header *)p)[-1] = (struct kova_heap_header){

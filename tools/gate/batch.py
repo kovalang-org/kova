@@ -260,7 +260,7 @@ class Gate:
         self.compiler_roles = {self.candidate: 'candidate',
                                self.candidate.with_name('kova-threads'): 'candidate-threaded'}
         self.reused = set()
-        self.left_out = []  # `unlinked`'s line for the report
+        self.left_out = []  # `unlinked`'s lines for the report
         self.interrupted = None
         self.stopping = None
         self.halted = set()
@@ -972,13 +972,14 @@ def probe_names(flags):
     return [probe.name for probe in probes]
 
 
-def probe_skips(names):
-    """Those of the probes `names` that need macOS archives this run lacks."""
-    if not target_cases().no_macos_archives():
-        return set()
+def probe_skips(names, kinds=('links-macos', 'emscripten')):
+    """Those of the probes `names` that need what this run lacks: the macOS archives, or an Emscripten SDK."""
     runner = target_cases().load_probe_runner()
+    lacking = {kind for kind in kinds if not runner.ONLY[kind][1]()}
+    if not lacking:
+        return set()
     return {p.name for p in runner.discover(ROOT / 'tests/probes', None)
-            if any(kind == 'links-macos' for kind, _ in p.only)}.intersection(names)
+            if any(kind in lacking for kind, _ in p.only)}.intersection(names)
 
 
 def unlinked_cases(paths):
@@ -989,15 +990,18 @@ def unlinked_cases(paths):
 
 
 def unlinked(cfg, lanes):
-    """What the `lanes` that run leave out for want of the macOS archives, one line for the report; [] if nothing."""
+    """What the `lanes` that run leave out for want of the macOS archives or Emscripten, a line for each; [] if nothing."""
     parts = []
     if {'cases', 'std-pack'} & lanes and (names := unlinked_cases(case_paths(ROOT))):
         parts.append('cases ' + ', '.join(sorted(names)))
     names = (probe_names(probe_plan(cfg)[0]) if 'native-probes' in lanes else
              probe_names([]) if {'facts-probes', 'linux-arm64'} & lanes else [])
-    if names := probe_skips(names):
-        parts.append('probes ' + ', '.join(sorted(names)))
-    return [f'not run, as no hosted Mac built the macOS archives: {"; ".join(parts)}'] if parts else []
+    if macos := probe_skips(names, ('links-macos',)):
+        parts.append('probes ' + ', '.join(sorted(macos)))
+    lines = [f'not run, as no hosted Mac built the macOS archives: {"; ".join(parts)}'] if parts else []
+    if emscripten := probe_skips(names, ('emscripten',)):
+        lines.append(f'not run, as this machine has no Emscripten: probes {", ".join(sorted(emscripten))}')
+    return lines
 
 
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',

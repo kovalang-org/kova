@@ -108,7 +108,11 @@ fn build_package_c(
         return SanitizedProduct.Stopped{ status: 1 }
     }
     let scratch = try host::Temp.make(entries, "kova-objects", io)
-    let path = "${scratch.path}/program"
+    var path = "${scratch.path}/program"
+    if machine.target.is_browser() {
+        // What `emcc` makes goes by the ending.
+        path->append(".js")
+    }
     let result: !c_build::SystemLinkError = compile_with(
         selected,
         machine,
@@ -150,6 +154,14 @@ fn build_package_c(
             status: print_refusal("driver/native_build:compileWith", "${failure}", io),
         }
     }
+    if machine.target.is_browser() {
+        let beside: ?String = try other_file(path, io)
+        if beside != null {
+            (own scratch).finish(io)
+            stderr::print(beside, io)
+            return SanitizedProduct.Stopped{ status: 1 }
+        }
+    }
     let root: ?package::Package = selected.packages.root
     let product: ?SanitizedProduct!std::IoError = linked_product(
         path,
@@ -163,6 +175,19 @@ fn build_package_c(
         return product.error
     }
     return product
+}
+
+// `emcc`'s arguments from the user (`EMCC_CFLAGS`) can have it write files beside the script `path`,
+// which would be gone with the build's own directory.
+fn other_file(path: String, io: std::Io) ?String!std::IoError {
+    let script: String = path::basename(path)
+    for entry in try fs::readdir(path::dirname(path), io) ?? List<fs::DirEntry>.new() {
+        if entry.name != script && entry.name.starts_with(script.trim_suffix("js")) {
+            let ending: String = path::extension(entry.name) ?? ""
+            return "error[not-supported]: `emcc` wrote a `.${ending}` file beside the program, and kova builds a page's program as one file: in `EMCC_CFLAGS`, write `--embed-file` for `--preload-file`, and leave out `-sSINGLE_FILE=0` and what asks for maps\n"
+        }
+    }
+    return null
 }
 
 fn read_product(path: String, io: std::Io) String!std::IoError {
@@ -208,6 +233,10 @@ fn compile_std_c(
     return try batch->std_c(root, called, flags, io)
 }
 
+fn runtime_dir(std_root: String) String {
+    return "${path::dirname(std_root)}/runtime"
+}
+
 fn compile_with(
     selected: c_build::LinkOrigins,
     machine: link::Machine,
@@ -243,14 +272,14 @@ fn compile_with(
     let std_root: String = std_assets::source_dir(io) ?? ""
     let runtime_object: String
     if flags.cross != null || compiles_runtime(machine.target, env::get(RUNTIME_SOURCE, io)) {
-        let root = "${path::dirname(std_root)}/runtime"
+        let root: String = runtime_dir(std_root)
         let source: String!std::IoError = runtime_source(root, flags.sanitizer, io)
         if source.error != null {
             return c_build::SystemLinkError.File{ why: source.error }
         }
         let mode = RuntimeFlags{
             checked_heap: runtime.checked_heap,
-            bundled_heap: flags.cross != null && !runtime.checked_heap,
+            bundled_heap: flags.cross != null && !flags.cross.page && !runtime.checked_heap,
             traced: traces(runtime.release, flags.library),
             io_auto: runtime.backend == host::IoBackend.Auto,
         }
@@ -442,7 +471,8 @@ fn cross_compiler(
                 text: "error[not-supported]: a program with C for ${t} links with Apple's linker, on a Mac: build it there; kova here builds programs of pure Kova for ${t}\n",
             }
         }
-        target::Os.Windows, target::Os.Browser => return c_build::SystemLinkError.Unsupported
+        target::Os.Browser => return try emscripten_compiler(entries, runtime.release, io)
+        target::Os.Windows => return c_build::SystemLinkError.Unsupported
     }
     let words: List<String>!std::IoError = host::c_command(
         entries,
@@ -473,6 +503,33 @@ fn cross_compiler(
             machine: own machine,
             cross: own other,
             release: runtime.release,
+            ..
+        },
+    }
+}
+
+// The user's `emcc`, whatever `$CC` names: that is the compiler for programs of this machine.
+fn emscripten_compiler(
+    entries: []String,
+    release: bool,
+    io: std::Io,
+) PackageCompiler!c_build::SystemLinkError {
+    let emcc: ?String = host::find_program(entries, "emcc", io)
+    if emcc == null {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error[not-supported]: a program with C for a browser builds with Emscripten, and there is no `emcc` on the PATH: ${c_build::INSTALL_EMSCRIPTEN}\n",
+        }
+    }
+    let std_root: String = std_assets::source_dir(io) ?? ""
+    let other: c_build::Cross = c_build::Cross.emscripten(runtime_dir(std_root))
+    return PackageCompiler{
+        driver: emcc.clone(),
+        from_env: false,
+        flags: c_build::Flags{
+            cc: List<String>.from([own emcc]),
+            machine: other.flags.clone(),
+            cross: own other,
+            release: release,
             ..
         },
     }

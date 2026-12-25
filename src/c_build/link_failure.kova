@@ -8,6 +8,7 @@ import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::link
 import kova_compiler::package
+import kova_compiler::target
 
 const GNU_DUPLICATE: String = "multiple definition of `"
 const LLD_DUPLICATE: String = "duplicate symbol: "
@@ -427,6 +428,7 @@ fn (program: LinkObjects).link_failure(
     m: checked::Module,
     tables: []c_table::Table,
     env: []String,
+    machine: target::Target,
     ran: host::RunResult,
     object: []u8,
     definitions: mut Map<String, Definitions>,
@@ -450,7 +452,7 @@ fn (program: LinkObjects).link_failure(
     for name in reported.items() {
         find_link_note(mut lines, raw, phrases, name)
     }
-    o.missing_libraries(mut diags, mut lines, raw, env)
+    o.missing_libraries(mut diags, mut lines, raw, env, machine)
     undefined_functions(mut diags, mut lines, raw, m, tables)
     for entry in headers.entries() {
         if reported.contains(entry.key) {
@@ -479,7 +481,13 @@ fn (program: LinkObjects).link_failure(
     }
     var text = ""
     if diags.items.len() == 0 {
-        text->append("error[c-link]: cannot link the native program\n")
+        if machine.is_browser() {
+            text->append(
+                "error[c-link]: `emcc` cannot link the program (kova is tested with Emscripten ${EMSCRIPTEN_TESTED}, and `emcc --version` says which this is)\n",
+            )
+        } else {
+            text->append("error[c-link]: cannot link the native program\n")
+        }
     } else {
         diags->render_captured(mut text)
         if ran.stdout.len() == 0 && !has_unreported(lines, raw) {
@@ -505,12 +513,16 @@ fn (o: LinkOrigins).missing_libraries(
     lines: mut []LinkLine,
     raw: String,
     env: []String,
+    machine: target::Target,
 ) {
     // Only native links search the system directories for [c] libs.
     let extension: String = host::shared_suffix(host::running_target().os)
     let paths: ?String = host::env_value(host::tool_env(env), "LIBRARY_PATH")
     let search: String
-    if paths == null || paths == "" {
+    if machine.is_browser() {
+        // `LIBRARY_PATH` names directories of this machine's libraries, and `emcc` doesn't read it.
+        search = "Emscripten's directories and those of `-L` in `EMCC_CFLAGS`"
+    } else if paths == null || paths == "" {
         search = "its own directories, and `LIBRARY_PATH` is not set"
     } else {
         search = "its own directories and `LIBRARY_PATH`'s, `${paths}`"
@@ -534,7 +546,9 @@ fn (o: LinkOrigins).missing_libraries(
         for asked in lib.asked {
             let p: package::Package = o.owner(asked.owner)
             let fix: String
-            if p.dep {
+            if machine.is_browser() {
+                fix = "build the library with `emcc`, and give the directory that holds `lib${lib.name}.a`, as in `EMCC_CFLAGS=-L/path/to/it`; or correct the name"
+            } else if p.dep {
                 fix = "install the library `${lib.name}`, which the dependency `${p.name}` ${p.version} links, as its documentation says; where the linker doesn't look, add its directory to `LIBRARY_PATH`"
             } else {
                 fix = "install the library with its development files; where the linker doesn't look, add the directory that holds `lib${lib.name}.${extension}` or `lib${lib.name}.a` to `LIBRARY_PATH`; or correct the name"

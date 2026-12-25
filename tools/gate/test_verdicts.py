@@ -15,7 +15,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
-                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, mixed_fuzz, ownership_fuzz, pack_cases, routing,
+                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, mixed_fuzz, ownership_fuzz, pack_cases,
+                   probe_skips, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
@@ -646,9 +647,12 @@ class Receipts(unittest.TestCase):
         self.assertTrue(any(validate([PROBE_PASS, *EPOLL_PASSES])))  # no timings
         names = [p.name for p in target_cases().load_probe_runner().discover(ROOT / 'tests/probes', None)]
         timings.parent.mkdir(exist_ok=True)
-        timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\tpassed\t1.000\t0.300\n' for n in names))
-        self.assertFalse(any(validate([f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
-                                       f'native-probes: {len(names)} passed, 0 failed, 0 skipped', *EPOLL_PASSES])))
+        left_out = probe_skips(names)  # Without Emscripten, those that need it.
+        timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(
+            f'{n}\t{"skipped" if n in left_out else "passed"}\t1.000\t0.300\n' for n in names))
+        self.assertFalse(any(validate([
+            f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
+            f'native-probes: {len(names) - len(left_out)} passed, 0 failed, {len(left_out)} skipped', *EPOLL_PASSES])))
         self.assertTrue(any(validate([PROBE_PASS])))
 
     def test_runtime_trigger_runs_the_fast_runtime_probes(self):

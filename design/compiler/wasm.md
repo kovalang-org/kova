@@ -35,6 +35,23 @@ The alternative was one local for each value, which is simpler. A browser's opti
 
 A slot, a local whose address is taken, lies in the function's frame on a stack in linear memory, of 4 MiB. The stack comes first and grows down: one that overflows traps. It is as large as it is because slots don't share bytes, so that deep recursion ends at the browser's own limit in most programs, where the error says what happened; what no call reaches takes no memory.
 
+## Calls of C
+
+- **How a struct travels follows from what it holds alone** (`abi/wasm32.kova`), as Clang has it. One that is exactly one number, through any nesting, arrays of one item and unions, travels as that number. One that holds nothing is no parameter. Every other travels by the address of a copy that the callee may change, and as a result into memory whose address the caller passes first. There is no register to choose, so the plan of a call has no placement for this target.
+- **The graph names a struct by its address on either side.** So a struct that comes as a number gets a place in the function's frame, where it is stored first.
+- **Variable arguments** stand in one block of the caller's frame, each at a multiple of its own size, and the block's address is the last argument, 0 without any.
+- `tools/c_record_fuzz.py` compares random structs and variable arguments, both ways and through pointers, with what `emcc` compiles.
+
+## A program with C
+
+- **Emscripten links it.** `kova` writes its one object and gives it to the user's `emcc`, with the package's C, `std`'s C and the runtime, all compiled by that `emcc` from source, as for another Linux. `kova` ships and fetches nothing of Emscripten's. The result is one script with the module in it, since a program is one file here too; a file that a user's `EMCC_CFLAGS` makes `emcc` write beside it is an error.
+- **`--fatal-warnings` always:** without it, a C function used with other types than its definition's is a warning, and the call traps when it is reached.
+- **`mimalloc` for the heap.** Kova takes a block whose size is a multiple of 16 to start at one, as in every 64-bit C library. Emscripten's default heap gives multiples of 8.
+- **The runtime prints, reads clocks and takes entropy through Emscripten's C library** (`os/browser/system.h`), not through JavaScript of its own, so that what C and Kova print stands in one order.
+- **A panic, and `exit` in C, end the whole program,** also in a call by the page while the program waits, where Emscripten's own `exit` and a trap end that call alone: `main` doesn't go on. After a panic, listeners that C gave the page are still called. The panic's message is printed, with its place, but no [trace](build.md#wasm-trace): the module is Emscripten's, and has no map of Kova's calls.
+- **C libraries** (`[c] libs`) are the user's, built by `emcc`, and `EMCC_CFLAGS=-L…` says where they are. `LIBRARY_PATH` names this machine's, and `emcc` doesn't read it.
+- **C waits as on a desktop** (`os/browser/emscripten.h`, `emscripten.js`). `emscripten_sleep` and `nanosleep` are the runtime's, and suspend the program through the browser's JavaScript Promise Integration. raylib's ordinary loop ends each frame in one or both, so a game needs no other loop for a page. Only `main` waits so far: C that the page calls meanwhile, as for sound, runs below `main`'s frames on the same stack and may not wait itself. Emscripten's own functions that suspend C, and `EM_ASYNC_JS`, are errors at the link. A sleep of up to 16 ms ends at the next frame, because by a timer a loop of 60 frames a second would miss every other one.
+
 ## Limits
 
-What browsers refuse in one function (7,654,321 bytes of code, 50,000 locals) and a frame that can't fit the stack are `target-limit` errors that name the function. Structs by value and variable arguments in calls of C aren't built yet, and say so.
+What browsers refuse in one function (7,654,321 bytes of code, 50,000 locals) and a frame that can't fit the stack are `target-limit` errors that name the function.

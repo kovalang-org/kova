@@ -1,3 +1,4 @@
+import kova_compiler::abi
 import kova_compiler::c_table
 import kova_compiler::cells
 import kova_compiler::checked
@@ -560,6 +561,65 @@ fn (types: TypeStore).anonymous_fields(slot: usize, t: checked::Type, fields: mu
     }
 }
 
+// What a struct or union holds. `pointer` is a pointer's size.
+fn (h: ForeignHeader).record_content(r: c_table::Record, pointer: u8) abi::Content {
+    var one: ?abi::Content = null
+    for j, f in r.fields {
+        if h.is_flexible(f, j + 1 == r.fields.len()) {
+            return abi::Content.More
+        }
+        if f.bits != null && f.name.len == 0 {
+            continue
+        }
+        let held: abi::Content = h.content_of(f.type_, pointer)
+        match held {
+            abi::Content.Nothing => {}
+            abi::Content.One => {
+                if one != null || u64(held.bytes) != r.size {
+                    return abi::Content.More
+                }
+                one = held
+            }
+            abi::Content.More => return held
+        }
+    }
+    return one ?? abi::Content.Nothing
+}
+
+fn (h: ForeignHeader).content_of(type_: c_table::TypeId, pointer: u8) abi::Content {
+    let ct: c_table::Ctype = h.table.type_at(type_)
+    match ct {
+        c_table::Ctype.Bool => return abi::Content.One{ kind: abi::SoleKind.Bool, bytes: 1 }
+        c_table::Ctype.Int => {
+            return abi::Content.One{ kind: abi::SoleKind.Int, bytes: u8(ct.value.bits / 8) }
+        }
+        c_table::Ctype.Float => {
+            return abi::Content.One{ kind: abi::SoleKind.Float, bytes: u8(ct.bits / 8) }
+        }
+        c_table::Ctype.Pointer => return abi::Content.One{ kind: abi::SoleKind.Int, bytes: pointer }
+        c_table::Ctype.Array => {
+            if ct.len == 0 {
+                return abi::Content.Nothing
+            }
+            let item: abi::Content = h.content_of(ct.item, pointer)
+            if ct.len == 1 || item == abi::Content.Nothing {
+                return item
+            }
+            return abi::Content.More
+        }
+        c_table::Ctype.Record => {
+            let k: ?u32 = h.records.get(h.text(ct.name))
+            if k == null {
+                return abi::Content.More
+            }
+            return h.record_content(h.table.records()[usize(k)].value, pointer)
+        }
+        c_table::Ctype.Void, c_table::Ctype.Function, c_table::Ctype.Unsupported => {
+            return abi::Content.More
+        }
+    }
+}
+
 // Project a record to the checked layout columns. Reachability and C ABI
 // entry selection are separate from this projection.
 pub fn (s: TypeStore).c_layout_row(
@@ -706,6 +766,7 @@ pub fn (s: TypeStore).c_layout_row(
         members: m->add_members(members[0..]),
         pointer_shown: pointer_shown,
         union_: r.union_,
+        content: h.record_content(r, u8(s.build_for.width().bytes())),
         ..
     }
     return checked::TypeDecl{

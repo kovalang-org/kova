@@ -641,9 +641,13 @@ def unpaired_snapshots(changed):
                   and (ROOT / path).is_file() and (ROOT / mac).is_file())
 
 
+def declares(probe, kind):
+    script = ROOT / 'tests/probes' / probe / 'probe.sh'
+    return script.is_file() and f'\n# {kind}:' in script.read_text()
+
+
 def darwin_probe(name):
-    script = ROOT / 'tests/probes' / name / 'probe.sh'
-    return script.is_file() and '\n# links-macos:' in script.read_text()
+    return declares(name, 'links-macos')
 
 
 def darwin_case(path):
@@ -837,6 +841,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if no_darwin and cross_probes:
         notes.append(f'not run: probes {", ".join(sorted(cross_probes))}: {no_darwin}')
         probes = sorted(set(probes) - cross_probes)
+    emscripten = {name for name in probes if declares(name, 'emscripten')}
+    if emscripten and shutil.which('emcc') is None:
+        notes.append(f'not run: probes {", ".join(sorted(emscripten))}: no Emscripten on the PATH')
+        probes = sorted(set(probes) - emscripten)
     if 'c-library-linkers' in probes:
         notes.append('not run: external Zig interoperability requires a separate zig_interop dispatch')
     probe_tools = set()

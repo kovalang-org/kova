@@ -17,6 +17,8 @@ struct Target {
 struct Maker {
     object: wasm::Object,
     names: link::Names,
+    // What C takes of Kova's own names.
+    aliases: link::ObjectNames,
     // By name, what it is.
     named: List<Target> = List<Target>.new(),
     // Of all fragments in turn, the symbol of each section.
@@ -28,9 +30,15 @@ struct Maker {
 pub fn image_object(
     name: String,
     packet: image::Packet<image::Image>,
+    aliases: link::ObjectNames,
     others: []wasm::Object,
 ) wasm::Object {
-    var m = Maker{ object: wasm::Object.new(name), names: link::Names.new(), .. }
+    var m = Maker{
+        object: wasm::Object.new(name),
+        names: link::Names.new(),
+        aliases: aliases.clone(),
+        ..
+    }
     for f in packet.rows.fragments() {
         m->declare(packet, f)
     }
@@ -54,10 +62,9 @@ fn (m: mut Maker)->declare(packet: image::Packet<image::Image>, f: image::Fragme
             let named: ?image::Name = symbol.name()
             let range: ?image::Range = symbol.range()
             if named != null && range != null && usize(range.section) == i {
-                name = object_name(packet, named)
-                outside = (
-                    is_outside(String.over(packet.bytes(named.scope))) || is_export(packet, symbol)
-                )
+                let shared: ?String = m.shared(packet, named)
+                outside = shared != null || is_export(packet, symbol)
+                name = own shared ?? String.over(packet.elf_name(named)).clone()
                 break
             }
         }
@@ -88,7 +95,10 @@ fn (m: mut Maker)->declare(packet: image::Packet<image::Image>, f: image::Fragme
         }
         m.named[id] = m.at(packet, f, first, range)
         if is_export(packet, symbol) {
-            m.object->export_function(m.named[id].symbol, String.over(packet.bytes(name.spelling)))
+            let shown: String = (
+                m.shared(packet, name) ?? String.over(packet.bytes(name.spelling)).clone()
+            )
+            m.object->export_function(m.named[id].symbol, shown)
         }
     }
 }
@@ -111,32 +121,21 @@ fn is_export(packet: image::Packet<image::Image>, symbol: image::Symbol) bool {
     }
 }
 
-// Whether names of `scope` are those of C, which every object has in common.
-fn is_outside(scope: String) bool {
-    return (
-        scope == "C"
-        || scope == "runtime"
-        || scope == image::FOREIGN_SCOPE
-        || scope.starts_with("std-c:")
-    )
-}
-
-// Kova's own names are for people to read: the linker goes by the symbol.
-fn object_name(packet: image::Packet<image::Image>, name: image::Name) String {
-    if is_outside(String.over(packet.bytes(name.scope))) {
-        return String.over(packet.bytes(name.spelling)).clone()
-    }
-    return String.over(packet.elf_name(name)).clone()
+// The name in C, which every object has in common, or null for one of Kova's own.
+fn (m: Maker).shared(packet: image::Packet<image::Image>, name: image::Name) ?String {
+    return m.aliases.external(packet.bytes(name.scope), packet.bytes(name.spelling))
 }
 
 fn (m: mut Maker)->id(packet: image::Packet<image::Image>, name: image::Name) usize {
-    let scope: []u8
-    if is_outside(String.over(packet.bytes(name.scope))) {
-        scope = "C"
+    let shared: ?String = m.shared(packet, name)
+    let id: usize
+    if shared != null {
+        id = usize(m.names->intern("C", shared))
     } else {
-        scope = packet.bytes(name.scope)
+        id = usize(
+            m.names->intern_hashed(packet.bytes(name.scope), packet.bytes(name.spelling), name.hash)
+        )
     }
-    let id = usize(m.names->intern_hashed(scope, packet.bytes(name.spelling), name.hash))
     if id == m.named.len() {
         m.named->push(Target{ .. })
     }
@@ -292,8 +291,8 @@ fn (m: mut Maker)->outside(
     if m.named[id].symbol != NONE {
         return m.named[id]
     }
-    let spelling = String.over(packet.bytes(name.spelling))
-    if !is_outside(String.over(packet.bytes(name.scope))) {
+    let spelling: ?String = m.shared(packet, name)
+    if spelling == null {
         panic("the image uses `${String.over(packet.elf_name(name))}`, which it doesn't define")
     }
     let encoded: ?[]u8

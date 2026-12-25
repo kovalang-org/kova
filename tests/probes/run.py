@@ -109,15 +109,16 @@ class Probe:
 # `# KIND (variant…): why` (those). Each kind: how a skip elsewhere starts, and whether this machine has it.
 ONLY = {'linux-only': ('Linux only', lambda: sys.platform == 'linux'),
         'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64')),
-        'links-macos': ('no macOS archives', lambda: not no_macos_archives())}
+        'links-macos': ('no macOS archives', lambda: not no_macos_archives()),
+        'emscripten': ('no Emscripten', lambda: shutil.which('emcc') is not None)}
 SCOPED = (*ONLY, 'requires')
 SCOPED_LINE = re.compile(rf'# (?P<kind>{"|".join(SCOPED)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
 
 
 def platform_skips(probes):
     """The probes that can't run on this system or machine, each with why: those a `# linux-only` line covers on any
-    system but Linux, those an `# x86-64-only` line covers on any machine but x86-64, and those a `# links-macos`
-    line covers in a hosted job without the macOS archives."""
+    system but Linux, those an `# x86-64-only` line covers on any machine but x86-64, those a `# links-macos` line
+    covers in a hosted job without the macOS archives, and those an `# emscripten` line covers without its SDK."""
     skips = {p: '; '.join(f'{ONLY[kind][0]}: {why}' for kind, why in p.only if not ONLY[kind][1]()) for p in probes}
     return {p: why for p, why in skips.items() if why}
 

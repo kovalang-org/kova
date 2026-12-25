@@ -34,14 +34,51 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { KOVA_JS_OUTPUT = 1, KOVA_JS_ERROR = 2, KOVA_JS_PANIC = 3 };
+
+#ifdef __EMSCRIPTEN__
+// Beside C the four come from Emscripten's C library, so that what Kova and C print stands in one order, and
+// a page gives both at one place (`Module.print`, `Module.printErr`).
+#include <emscripten.h>
+#include <errno.h>
+#include <time.h>
+#include <unistd.h>
+
+static void kova_js_write(int32_t stream, const void *at, size_t count) {
+    const char *p = at;
+    while (count != 0) {
+        const ssize_t n = write(stream == KOVA_JS_OUTPUT ? 1 : 2, p, count);
+        if (n <= 0) return;
+        p += n;
+        count -= (size_t)n;
+    }
+}
+
+// The most one call gives is 256 bytes.
+static void kova_js_random(void *at, size_t count) {
+    char *p = at;
+    for (; count > 256; p += 256, count -= 256)
+        if (getentropy(p, 256) != 0) __builtin_trap();
+    if (getentropy(p, count) != 0) __builtin_trap();
+}
+
+static double kova_js_monotonic(void) {
+    return emscripten_get_now();
+}
+
+static double kova_js_wall(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (double)now.tv_sec * 1e3 + (double)(now.tv_nsec / 1000000);
+}
+#else
 #define KOVA_JS(name) __attribute__((import_module("kova"), import_name(#name))) extern
 KOVA_JS(write) void kova_js_write(int32_t stream, const void *at, size_t count);
 KOVA_JS(random) void kova_js_random(void *at, size_t count);
 KOVA_JS(monotonic) double kova_js_monotonic(void);
 KOVA_JS(wall) double kova_js_wall(void);
 #undef KOVA_JS
-
-enum { KOVA_JS_OUTPUT = 1, KOVA_JS_ERROR = 2, KOVA_JS_PANIC = 3 };
+#endif
 
 // The calls' stack is the engine's, out of a program's reach, so the runtime finds no frame: JavaScript makes the
 // trace (`trace.mjs`).

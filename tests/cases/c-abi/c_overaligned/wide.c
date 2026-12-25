@@ -35,6 +35,10 @@ wide_fn wide_get(void) { return wide_step; }
 
 static _Thread_local uintptr_t inbound_frame;
 
+#ifdef __wasm__
+// Its frames hold no address of the caller's.
+bool wide_backtrace(void) { return true; }
+#else
 __attribute__((noinline)) bool wide_backtrace(void) {
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
     while (frame < inbound_frame && inbound_frame - frame < 1024 * 1024) {
@@ -45,6 +49,7 @@ __attribute__((noinline)) bool wide_backtrace(void) {
     }
     return frame == inbound_frame;
 }
+#endif
 
 uint64_t wide_inbound(wide_fn big, small_wide_fn small) {
     struct wide32 x = small((struct wide32){10});

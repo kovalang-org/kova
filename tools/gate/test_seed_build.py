@@ -808,13 +808,16 @@ class NativeBuild(unittest.TestCase):
         consumer, _ = self.transfer()
         with patch.dict(os.environ, DARWIN_MANIFEST=''), redirect_stdout(io.StringIO()) as out:
             binary, _ = verify_switch.import_install(self.root, consumer, 'commit')
-            line, = batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'})
+            with patch.object(shutil, 'which', return_value=None):
+                line, other = batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'})
             self.assertEqual(batch.unlinked({'lanes': {}}, {'check-docs', 'kova-check'}), [])
         self.assertIn('not run: macOS cross install: no hosted Mac', out.getvalue())
         self.check_driver(binary)
         self.assertFalse((binary.parent / 'kova-runtime' / seed.RUNTIMES['arm64']).exists())
         self.assertIn('cases other_target; probes cli-build-outputs, static-macho-zero-fill', line)
-        self.assertEqual(batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'}), [])
+        self.assertEqual(other, 'not run, as this machine has no Emscripten: probes page-c-dev, page-c-release')
+        with patch.object(shutil, 'which', return_value='emcc'):
+            self.assertEqual(batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'}), [])
 
     def test_transfer_uses_bootstrap_assets_and_native_darwin_archives(self):
         consumer, original = self.transfer()

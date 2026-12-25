@@ -209,7 +209,9 @@
 #include "os/absent/net.h"
 #include "os/absent/process.h"
 #include "os/absent/signal.h"
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+#include "os/browser/emscripten.h"
+#else
 #include "os/browser/libc.h"
 #endif
 #elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)

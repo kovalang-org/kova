@@ -5,6 +5,9 @@
 // `main`'s result is the exit status, streams 2 and 3 are standard error, and a call that throws, as a panic does,
 // ends the process by SIGABRT. `KOVA_INTERNAL_RUNNER` takes this command for `kova run` and `kova test`.
 //
+// Of a program with C the module is in a script, which Emscripten wrote: it does all this by itself, but for a
+// panic's trace, as the module that Emscripten links has no source map of Kova's calls.
+//
 // `Instance` is also what a test's page has of it: nothing outside `main` here needs node.
 
 // An instance as the runtime expects one (`lib/runtime/os/browser/system.h`): its four functions, and no call into
@@ -55,7 +58,6 @@ function put_arguments(instance, args) {
 async function main([path, ...args]) {
     const { readFileSync, writeSync } = await import("node:fs");
     const { basename } = await import("node:path");
-    const { trace } = await import("../lib/runtime/os/browser/trace.mjs");
     if (path === undefined) {
         console.error("usage: node tools/wasm_run.mjs MODULE [ARG...]");
         process.exit(2);
@@ -73,6 +75,21 @@ async function main([path, ...args]) {
             }
         }
     };
+    if (/^[ -~]/.test(readFileSync(path).subarray(0, 1).toString("latin1"))) {
+        const { createRequire } = await import("node:module");
+        const { resolve } = await import("node:path");
+        // As if node had been given the script, whose arguments it reads there.
+        process.argv.splice(1, 1);
+        process.argv[1] = resolve(path);
+        // It throws what C and Kova trap by, and node would end with 1 for that.
+        process.on("uncaughtException", (error) => {
+            if (!(error instanceof WebAssembly.RuntimeError)) console.error(error);
+            process.kill(process.pid, "SIGABRT");
+        });
+        createRequire(import.meta.url)(process.argv[1]);
+        return;
+    }
+    const { trace } = await import("../lib/runtime/os/browser/trace.mjs");
     let said = "";
     const panic_text = new TextDecoder();
     let file, instance, argv;

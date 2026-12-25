@@ -4,6 +4,7 @@
 
 import std
 import std::math
+import kova_compiler::abi
 import kova_compiler::core
 import kova_compiler::image
 import kova_compiler::link::wasm
@@ -36,6 +37,11 @@ pub struct Emitter {
     frame: u32 = 0,
     caller: u32 = 0,
     site_local: u32 = 0,
+    // Of the function: the C record it gives, those it is given other than by address, and where in
+    // the frame its variadic calls' extras stand.
+    given: ?abi::Value = null,
+    homes_in: List<HomeIn> = List<HomeIn>.new(),
+    block: u32 = 0,
     params: List<wasm::ValueType> = List<wasm::ValueType>.new(),
     results: List<wasm::ValueType> = List<wasm::ValueType>.new(),
 }
@@ -83,12 +89,11 @@ pub fn (e: mut Emitter)->fragment(
         panic("`${String.over(spelling)}` has a loop that is entered other than by its first block")
     }
     e.homes->build(g, p, ix)
+    refill(mut e.places, g.lane_rows().len(), NONE)
+    e->inputs(inputs.shapes, proto)
+    e->reserve_extras(g, p, inputs)
     if e.homes.frame >= u64(wasm::STACK_SIZE) {
         return Limit.Frame
-    }
-    refill(mut e.places, g.lane_rows().len(), NONE)
-    for i in 0..<proto.inputs() {
-        e.places[i] = u32(i)
     }
     // C gives no place in the source.
     e.site_local = NONE
@@ -97,6 +102,7 @@ pub fn (e: mut Emitter)->fragment(
         e.homes->keep(core::ValueId{ index: e.site_local })
     }
     e->enter()
+    e->store_inputs()
     let steps: usize = e.structure.steps.len()
     for i in 0..<steps {
         let step: Step = e.structure.steps[i]
@@ -742,7 +748,10 @@ fn (e: mut Emitter)->ends(
     match term {
         core::Term.Ret => {
             let value: ?core::ValueId = term.value
-            if value != null {
+            let record: ?abi::Value = e.given
+            if value != null && record != null {
+                e->give_record(g, p, ix, record, value)
+            } else if value != null {
                 e->value(g, p, ix, value)
             }
         }
