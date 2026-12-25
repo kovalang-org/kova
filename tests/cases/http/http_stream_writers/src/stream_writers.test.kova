@@ -1,0 +1,52 @@
+// A handler that gives up through a writer around its stream: the client gets a cut answer.
+import std
+import std::gzip
+import std::http
+import std::httptest
+import std::testing
+
+struct App {}
+
+fn rows(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let stream = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    var out = std::BufferedWriter<http::Stream>.new(own stream)
+    try out->write("sent\n", io)
+    try out->flush(io)
+    try out->write("held\n", io)
+    return (own out).discard().discard()
+}
+
+// The buffer given up, its stream gone on with, and the answer complete.
+fn goes_on(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    let stream = try http::Stream.open(own req, 200, http::Headers.new(), io)
+    var out = gzip::Writer<std::BufferedWriter<http::Stream>>.new(
+        std::BufferedWriter<http::Stream>.new(own stream),
+        std::CompressionLevel.Balanced,
+    )
+    try out->write("held\n", io)
+    var back: http::Stream = (own out).discard().discard()
+    try back->write("plain\n", io)
+    return try (own back).finish(io)
+}
+
+fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/rows", rows)
+    table->add(http::Method.Get, "/goes_on", goes_on)
+    return table
+}
+
+fn asked(path: String, io: std::Io) httptest::Recorded!std::IoError {
+    let request = http::ClientRequest.new(http::Method.Get, "http://shop${path}")
+    return try httptest::call(routes(), App{}, request, io)
+}
+
+test "given up through a buffer: the client gets a cut answer" (sim: testing::World) {
+    testing::expect(asked("/rows", sim.io()).error == std::IoError.BadResponse)
+}
+
+test "the stream goes on after both writers are given up" (sim: testing::World) {
+    let got: httptest::Recorded = try asked("/goes_on", sim.io())
+    testing::expect(got.body == "plain\n")
+    testing::expect(got.exchange.complete)
+}

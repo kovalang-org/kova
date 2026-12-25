@@ -135,7 +135,7 @@ pub fn create_item(req: mut http::Request, _: u8, io: std::Io) http::Response!st
 ## Streaming
 
 - Take `req: own http::Request` and call `http::Stream.open(own req, status, headers, io)`. It sends the status and headers at once (chunked) and consumes the request: read and clone what you need from `req` first. `out->write(bytes, io)` sends a piece.
-- Every path must end in `return try (own out).finish(io)`, `return (own out).discard()` (the client sees a truncated answer), or an error. Anything else, such as returning a new `http::Response`, is `unfinished-writer`.
+- Every path must end in `return try (own out).finish(io)`, `return (own out).discard()` (the client sees a truncated answer), or an error. Through a `std::BufferedWriter` or a compressing `Writer` over the stream, give up with `return (own out).discard().discard()`: the first gives the stream back. Anything else, such as returning a new `http::Response`, is `unfinished-writer`.
 - The handler's `io` stops when the client leaves and when the shutdown's grace period ends. A handler that waits for events should keep the shutdown `std::Stop` in the app and wait through `io.until(stop)`.
 
 ```kova
