@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <winternl.h>
 
 // Kova's code keeps System V's convention on x86-64, where C for Windows has one of its own. On
 // arm64 the two are the same.

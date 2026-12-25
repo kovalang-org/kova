@@ -322,7 +322,8 @@ CHECKED = ('std', 'heap', 'support')
 # each: its flags. Each is the runtime in a unit with the test, in both modes; a library's is a DLL, which
 # `windows_library.c` loads.
 SUITE_MODES = {'development': ['-DKOVA_TRACE=1'], 'release': []}
-SUITE = ['-DKOVA_TEST_THREADS="os/windows/test_threads.h"', '-DKOVA_TEST_SYSTEM="os/windows/test.h"', '-DKOVA_TEST_NO_PIPES']
+SUITE = ['-DKOVA_TEST_THREADS="os/windows/test_threads.h"', '-DKOVA_TEST_SYSTEM="os/windows/test.h"',
+         '-DKOVA_TEST_FILES="os/windows/test_files.h"', '-DKOVA_TEST_NO_PIPES']
 SUITES = ('conformance', 'stress', 'absent', 'library')
 LIBRARY_HOST = Path('tools/windows_library.c')
 SUITE_IMPORTS = {
@@ -330,11 +331,12 @@ SUITE_IMPORTS = {
         __C_specific_handler _beginthreadex atof feclearexcept fegetround fesetround fflush frexp ldexp nextafter
         remove setlocale strncmp''',
     'kernel32.dll': '''
-        AssignProcessToJobObject CreateDirectoryA CreateFileA CreateJobObjectW CreateNamedPipeA CreatePipe CreateProcessW ExitProcess
-        FlsAlloc FlsSetValue GetActiveProcessorCount GetCurrentProcessId GetExitCodeProcess GetHandleInformation
-        GetModuleFileNameA GetModuleHandleW GetProcAddress GetProcessHandleCount GetTempPathA K32GetPerformanceInfo
-        K32GetProcessMemoryInfo LoadLibraryW RaiseException ReadFile RemoveDirectoryA ResetEvent RtlCaptureStackBackTrace
-        RtlVirtualUnwind SetHandleInformation SetInformationJobObject SetNamedPipeHandleState SetStdHandle''',
+        AssignProcessToJobObject CopyFileW CreateDirectoryA CreateFileA CreateJobObjectW CreateNamedPipeA CreatePipe CreateProcessW
+        DeviceIoControl ExitProcess FlsAlloc FlsSetValue GetActiveProcessorCount GetCurrentProcessId GetExitCodeProcess
+        GetFileAttributesA GetHandleInformation GetModuleFileNameA GetModuleFileNameW GetModuleHandleW GetProcAddress
+        GetProcessHandleCount GetTempPathA GetTickCount64 K32GetPerformanceInfo K32GetProcessMemoryInfo LoadLibraryW PeekNamedPipe
+        RaiseException ReadFile RemoveDirectoryA ResetEvent RtlCaptureStackBackTrace RtlVirtualUnwind SetCurrentDirectoryW
+        SetEnvironmentVariableW SetHandleInformation SetInformationJobObject SetNamedPipeHandleState SetStdHandle''',
 }
 
 

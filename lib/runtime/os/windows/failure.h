@@ -34,6 +34,8 @@ KOVA_SYS uint8_t kova_os_failure(kova_sys_error e) {
     case ERROR_DELETE_PENDING:
     case ERROR_USER_MAPPED_FILE:
     case ERROR_PRIVILEGE_NOT_HELD:
+    case ERROR_WRITE_PROTECT:
+    case ERROR_UNTRUSTED_MOUNT_POINT:
         return 6;
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
@@ -44,6 +46,47 @@ KOVA_SYS uint8_t kova_os_failure(kova_sys_error e) {
         return 9;
     default:
         return 4;
+    }
+}
+
+// The same for what the calls under Windows' own answer, which tell apart what `GetLastError()` folds into 5.
+#define KOVA_STATUS_ACCESS_DENIED ((NTSTATUS)0xc0000022)
+#define KOVA_STATUS_NAME_NOT_FOUND ((NTSTATUS)0xc0000034)
+#define KOVA_STATUS_NAME_COLLISION ((NTSTATUS)0xc0000035)
+#define KOVA_STATUS_PATH_NOT_FOUND ((NTSTATUS)0xc000003a)
+#define KOVA_STATUS_FILE_IS_A_DIRECTORY ((NTSTATUS)0xc00000ba)
+#define KOVA_STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xc0000101)
+#define KOVA_STATUS_NOT_A_DIRECTORY ((NTSTATUS)0xc0000103)
+#define KOVA_STATUS_NOT_SAME_DEVICE ((NTSTATUS)0xc00000d4)
+#define KOVA_STATUS_LINK_MET ((NTSTATUS)0xc000050b) // `STATUS_REPARSE_POINT_ENCOUNTERED`, by `OBJ_DONT_REPARSE`
+// `STATUS_UNTRUSTED_MOUNT_POINT`: Windows lets a process that asked for it, and those it starts, as OpenSSH's server does,
+// follow no junction that a user without an administrator's rights made.
+#define KOVA_STATUS_LINK_DENIED ((NTSTATUS)0xc00004bc)
+static uint8_t kova_status_failure(NTSTATUS s) {
+    switch (s) {
+    case KOVA_STATUS_FILE_IS_A_DIRECTORY:
+        return 8;
+    case KOVA_STATUS_NOT_A_DIRECTORY:
+        return 9;
+    case KOVA_STATUS_LINK_MET:
+        return 4;
+    default:
+        return kova_os_failure((kova_sys_error)RtlNtStatusToDosError(s));
+    }
+}
+
+// Whether a file system, or the server of a share, doesn't know the call, or this form of it: FAT and exFAT know
+// neither a removal nor a rename as POSIX has them.
+static bool kova_status_unknown(NTSTATUS s) {
+    switch ((uint32_t)s) {
+    case 0xc0000002: // `STATUS_NOT_IMPLEMENTED`
+    case 0xc0000003: // `STATUS_INVALID_INFO_CLASS`
+    case 0xc000000d: // `STATUS_INVALID_PARAMETER`
+    case 0xc0000010: // `STATUS_INVALID_DEVICE_REQUEST`
+    case 0xc00000bb: // `STATUS_NOT_SUPPORTED`
+        return true;
+    default:
+        return false;
     }
 }
 

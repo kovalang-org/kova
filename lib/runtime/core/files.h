@@ -28,6 +28,26 @@ KOVA_RT bool kova_os_windows_paths(void) {
     return KOVA_SYS_WINDOWS_PATHS;
 }
 
+// The most of a small file: its open says so, and the first read then has room for all of it, the NUL and
+// the read that finds the end.
+#define KOVA_READ_ALL_INITIAL_CAP 4096
+// What an open to read found, `read_kind` in `std::os`: a regular file with bytes in it, or anything else.
+enum { KOVA_READ_UNCLASSIFIED, KOVA_READ_REGULAR, KOVA_READ_SMALL_REGULAR };
+// What an open is for, past `Io.file_open`'s modes, 0 to 5: a lock's file by its path, then an entry of an open directory.
+#define KOVA_OPEN_LOCK 6
+enum { KOVA_OPEN_DIR = 7, KOVA_OPEN_ENTRY_READER, KOVA_OPEN_ENTRY_WRITER, KOVA_OPEN_ENTRY_LOCK, KOVA_OPEN_CREATE_LOCK };
+
+// First member of a heap job that can outlive its caller. Unlike a borrow,
+// neither its inputs nor its result may point into the caller's storage.
+struct kova_disk_owned {
+    void (*run)(void *);
+    void (*discard)(void *);
+    struct kova_word_lock *lock;
+    struct kova_waiter *waiter;
+    const struct kova_stop *stop;
+    bool done, abandoned;
+};
+
 // A name in a directory being listed, and its kind.
 struct kova_dir_name {
     kova_string name;

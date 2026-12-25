@@ -1,5 +1,5 @@
 // Windows' part of the runtime's conformance suite (`KOVA_TEST_SYSTEM` in `os/conformance_test.c`): what that asks of
-// a system, and tests of what only Windows does. A handle is an `int` here, as a descriptor is there.
+// a system, and tests of what only Windows does, those of files in `test_files.h`. A handle is an `int` here, as a descriptor is there.
 #include <psapi.h>
 
 static HANDLE as_handle(int h) {
@@ -127,6 +127,33 @@ static void descriptor_close(int h) {
 static bool wakeup_kept(int h) {
     DWORD flags;
     return GetHandleInformation(as_handle(h), &flags) && !(flags & HANDLE_FLAG_INHERIT);
+}
+
+static bool cloexec(int h) {
+    return wakeup_kept(h);
+}
+
+// A mode shows only whether a file may be written, and no umask is there.
+static uint32_t file_mode(void) {
+    return 0666;
+}
+
+// Not even an administrator writes a read-only file.
+static bool superuser(void) {
+    return false;
+}
+
+#define LINKS_TOO_MANY 4
+static int link_to(const char *target, const char *path) {
+    return kova_native_os_symlink(REF(text(target)), REF(text(path)), here);
+}
+
+// Only a user with the right to may make a link, or anyone where the machine is set up for developers.
+static bool links_made(kova_string path) {
+    const uint8_t failure = kova_native_os_symlink(REF(text("file")), &path, here);
+    CHECK(failure == 0 || failure == 6);
+    CHECK(kova_native_os_remove(&path, here) == 0);
+    return failure == 0;
 }
 
 struct source {
@@ -668,7 +695,7 @@ static void test_print_overlapped(void) {
     CHECK(whole == PRINTERS * PRINTED);
 }
 
-#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped),
+#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS
 
 // ── What a parked task costs ────────────────────────────────────────────────────────────────
 // `parked N` prints the memory that N tasks asleep commit, each: in this process, and in the system, which counts what

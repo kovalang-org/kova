@@ -163,7 +163,8 @@ def suite_lines():
     table, = re.findall(r'^\} tests\[\] = \{$(.*?)^\};$', (runtime / 'conformance_test.c').read_text(), re.M | re.S)
     # Those of a backend that Windows doesn't have.
     table = re.sub(r'(?s)#if[^\n]*KOVA_INTERNAL_IO_EPOLL.*?#endif', '', table)
-    own = ' '.join(re.findall(r'(?m)^#define (?:WALK|SYSTEM)_TESTS (.*)$', (runtime / 'windows/test.h').read_text()))
+    tests = ''.join((runtime / f'windows/{name}.h').read_text() for name in ('test', 'test_files'))
+    own = ' '.join(re.findall(r'(?m)^#define (?:WALK|SYSTEM|FILE)_TESTS (.*)$', tests))
     found = [*re.findall(test, table), *re.findall(test, own)]
     lines = [f'{name}: left out, {why}' if posix else f'{name}: N checks' for posix, name, why in found]
     return [*lines, 'os conformance: N tests left out', 'os conformance: N checks passed']

@@ -72,10 +72,6 @@ KOVA_FN char *kova_c_path(kova_string path, const char *at) {
 // `*read_kind` classifies nonempty regular files from the same `fstat` that rejects directories.
 // Zero leaves later reads to classify the fd when needed: a kernel file that makes its bytes
 // as it is read may show none (Linux's `/proc/kmsg`, a tracing `trace_pipe`).
-#define KOVA_OPEN_LOCK 6
-#define KOVA_READ_ALL_INITIAL_CAP 4096
-enum { KOVA_OPEN_DIR = 7, KOVA_OPEN_ENTRY_READER, KOVA_OPEN_ENTRY_WRITER, KOVA_OPEN_ENTRY_LOCK, KOVA_OPEN_CREATE_LOCK };
-enum { KOVA_READ_UNCLASSIFIED, KOVA_READ_REGULAR, KOVA_READ_SMALL_REGULAR };
 struct kova_open_result {
     int32_t fd;
     uint8_t read_kind;

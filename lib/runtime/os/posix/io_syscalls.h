@@ -5,17 +5,6 @@
 KOVA_FN bool kova_io_native_active(void); // io_native.h
 struct kova_stop;
 
-// First member of a heap job that can outlive its caller. Unlike a borrow,
-// neither its inputs nor its result may point into the caller's storage.
-struct kova_disk_owned {
-    void (*run)(void *);
-    void (*discard)(void *);
-    struct kova_word_lock *lock;
-    struct kova_waiter *waiter;
-    const struct kova_stop *stop;
-    bool done, abandoned;
-};
-
 // Zero transfers the completed job back to the caller. Otherwise the job
 // cleans up even if it never ran. Defined after the wait and helper code.
 static uint8_t kova_disk_until(struct kova_disk_owned *job, const struct kova_stop *stop, const char *at);

@@ -19,7 +19,12 @@ static LONG CALLBACK kova_fault_caught(EXCEPTION_POINTERS *caught) {
     const bool overflow = e->ExceptionCode == (DWORD)EXCEPTION_STACK_OVERFLOW;
     // An access violation without an address is a program's own (`RaiseException`).
     if (!overflow && (e->ExceptionCode != (DWORD)EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2)) return EXCEPTION_CONTINUE_SEARCH;
-    if (!kova_thread_locals()) return EXCEPTION_CONTINUE_SEARCH; // the handler reads them
+    if (!kova_thread_locals()) { // the handler reads them
+        // Windows ends the process for a thread that finds no memory as it starts, with a code of its own. While another thread
+        // panics, most of all for want of memory, that is this process's end: the panic's own watch is such a thread.
+        if (__atomic_load_n(&kova_panicking, __ATOMIC_RELAXED) != 0) Sleep(INFINITE);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // Not `errno`, which nothing here sets: the C library may allocate to find a thread's.
     const DWORD saved = GetLastError();
     const CONTEXT *at = caught->ContextRecord;
