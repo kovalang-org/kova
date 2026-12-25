@@ -173,6 +173,9 @@ struct Borrowed {
     client: bool,
     // The bytes left: of the body for a length, of the chunk being read for chunks.
     left: u64,
+    // How many more of the body's bytes may come, by `decompress_body` or `accept_compressed`,
+    // else without a limit: the body is refused at the first past it.
+    most: u64,
     boundary: ChunkBoundary,
     // The body has been read to its end.
     ended: bool,
@@ -199,13 +202,54 @@ struct Borrowed {
     // The part read of a line of the chunks' framing, where a stop of the reader's `io`
     // ended the read midway.
     line: String,
-    // Body bytes saved by a stopped `read_all`; only those from `partial_start` are unread.
-    partial: List<u8>,
-    partial_start: usize,
+    // Body bytes saved by a stopped `read_all`.
+    saved: Saved,
     // Whether the handler opened a stream on the connection, and how it ended.
     stream: StreamState,
     progress: AnswerProgress,
     received: u64,
+}
+
+// Bytes read off a body that a stop kept from their reader, which the next read gives first; only
+// those from `start` are unread.
+struct Saved {
+    bytes: List<u8>,
+    start: usize,
+}
+
+fn Saved.new() Saved {
+    return Saved{ bytes: List<u8>.new(), start: 0 }
+}
+
+fn (saved: Saved).count() usize {
+    return saved.bytes.len() - saved.start
+}
+
+// Puts the next of them in `buf` and says how many, 0 where none are left.
+fn (saved: mut Saved)->give(buf: mut []u8) usize {
+    let count: usize = saved.count()
+    let start: usize = saved.start
+    let n: usize = math::min(count, buf.len())
+    buf[..<n] = saved.bytes[start..<(start + n)]
+    saved.start += n
+    // Move the unread suffix only when it costs no more than what we've already given.
+    if saved.start >= count - n {
+        saved->compact()
+    }
+    return n
+}
+
+fn (saved: mut Saved)->compact() {
+    if saved.start != 0 {
+        saved.bytes->drop_first(saved.start)
+        saved.start = 0
+    }
+}
+
+// All of them, whole.
+fn (saved: mut Saved)->take() String {
+    saved->compact()
+    return String.from(mem::replace(mut saved.bytes, List<u8>.new()))
 }
 
 // A message's body: a `std::Reader`, read whole by `read_all(limit, io)`, or in pieces by
@@ -213,14 +257,15 @@ struct Borrowed {
 // `100 Continue` at its first read, to a client that asks. A response's: each read is a client
 // wait, whose `io` needs a time limit.
 //
-// A body with a `content-encoding` other than `identity`, as `gzip`, isn't decoded, so every
-// read of it fails with `std::IoError.Unsupported`, and a handler that returns that is answered
-// 415, before `100 Continue`. `body->keep_compressed()` before the first read has it read as it
-// was sent.
+// A body with a `content-encoding` other than `identity`, as `gzip`, isn't decoded unasked:
+// every read of it fails with `std::IoError.Unsupported`, and a handler that returns that is
+// answered 415, before `100 Continue`. `req->decompress_body(limit)` in a handler, or
+// `request->accept_compressed(limit)` on a client's request, has it read as what it decodes to;
+// `body->keep_compressed()` before the first read has it read as it was sent.
 pub struct Body implements std::Reader, std::Cleanup {
     // Even a read of an empty body counts; `read_form` needs the whole body.
     read_started: bool = false,
-    // Why the last read that failed did, but for one `refuse_coded` refused. A call that needs an
+    // Why the last read that failed did, or why the body was refused unread. A call that needs an
     // untouched body then gives this in place of its panic, which a peer could otherwise cause.
     read_failed: ?std::IoError = null,
     // What it reads through; a response's is null once read to its end.
@@ -236,6 +281,10 @@ pub struct Body implements std::Reader, std::Cleanup {
     coded: bool,
     // `keep_compressed` was called.
     as_sent: bool = false,
+    // `decompress_body` was called, or `accept_compressed` on the request it answers.
+    limited: bool = false,
+    // What decodes it; null where it is read as it was sent.
+    decoding: ?Decoding = null,
 }
 
 // Where a response's connection goes once its body is read to the end: back to `client`, for
@@ -250,8 +299,10 @@ struct Home {
 // Puts the next bytes of the body in `buf` and gives the filled prefix, at least one byte, or null at its
 // end. A wait for the next bytes longer than the limits' `body_idle` fails with
 // `std::IoError.TimedOut`; a body that breaks its framing fails with `std::IoError.Other`. A
-// `buf` of no bytes panics. A compressed body fails with `std::IoError.Unsupported`, unless
-// `body->keep_compressed()` came before.
+// `buf` of no bytes panics. A compressed body fails with `std::IoError.Unsupported`, unless a
+// line before said how to take it (`decompress_body`, `accept_compressed`, `keep_compressed`).
+// One that is decoded gives bytes before their checksum is read, so only null says that all
+// were right.
 //
 // A response's: a wait longer than its `io` allows fails with `std::IoError.TimedOut`, and
 // the next read goes on; a body that breaks its framing or ends early fails with
@@ -268,6 +319,25 @@ pub fn (body: mut Body)->read(buf: mut []u8, io_timed: std::Io) ?[]u8!std::IoErr
 
 #must_use
 fn (body: mut Body)->read_piece(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if body.decoding != null {
+        // The connection goes back with the last byte sent, though the decoder may hold more.
+        let read: fn(
+            mut DecodingWork,
+            mut ?Borrowed,
+            mut []u8,
+            std::Io,
+        ) ?usize!std::IoError = body.decoding.read
+        let n: ?usize!std::IoError = read(mut body.decoding.work, mut body.borrowed, mut buf, io)
+        body->give_back()
+        if n.error != null {
+            body.read_failed = n.error
+            return n.error
+        }
+        if n == null {
+            return null
+        }
+        return buf[..<n]
+    }
     if body.borrowed == null {
         if body.home != null {
             return null
@@ -284,8 +354,8 @@ fn (body: mut Body)->read_piece(buf: mut []u8, io: std::Io) ?[]u8!std::IoError i
 }
 
 // The remaining body, including saved bytes, at most `limit` bytes in all.
-// A compressed body fails with `std::IoError.Unsupported`, unless `body->keep_compressed()`
-// came before.
+// A compressed body fails with `std::IoError.Unsupported`, unless a line before said how to take
+// it, as for `read`.
 // More bytes fail with `std::IoError.TooLarge`, and nothing is given: a request's body is
 // refused, and a handler that returns the failure is answered 413, and one whose
 // `content-length` says so already is refused before `std` sends `100 Continue`, so its
@@ -294,13 +364,32 @@ fn (body: mut Body)->read_piece(buf: mut []u8, io: std::Io) ?[]u8!std::IoError i
 // isn't text is read through `text.bytes()`.
 pub fn (body: mut Body)->read_all(limit: usize, io_timed: std::Io) String!std::IoError {
     try body->begin_read("response.body->read_all", io_timed)
+    return try body->read_rest(limit, io_timed)
+}
+
+fn (body: mut Body)->read_rest(limit: usize, io: std::Io) String!std::IoError {
+    if body.decoding != null {
+        let whole: fn(
+            mut DecodingWork,
+            mut ?Borrowed,
+            usize,
+            std::Io,
+        ) String!std::IoError = body.decoding.read_all
+        let text: String!std::IoError = whole(mut body.decoding.work, mut body.borrowed, limit, io)
+        body->give_back()
+        if text.error != null {
+            body.read_failed = text.error
+            return text.error
+        }
+        return text
+    }
     if body.borrowed == null {
         if body.home != null {
             return ""
         }
         panic("an http::Body read while it is dropped")
     }
-    let got: String!std::IoError = body.borrowed->read_all(limit, io_timed)
+    let got: String!std::IoError = body.borrowed->read_all(limit, io)
     body->give_back()
     if got.error != null {
         body.read_failed = got.error
@@ -335,10 +424,14 @@ pub fn (body: mut Body)->read_up_to(n: usize, io_timed: std::Io) String!std::IoE
 // raw body, a file kept as the server has it, or a `gzip::Reader` of the program's own. Without
 // this, reading a body whose `content-encoding` nobody undoes fails. Keep the header beside the
 // bytes. Call it before the first read, whatever the body's `content-encoding`: after a read it
-// panics. After a read that failed it neither panics nor undoes the failure.
+// panics, and so it does beside `decompress_body` or `accept_compressed`. After a read that failed,
+// or one of those that refused the body, it neither panics nor undoes the failure.
 pub fn (body: mut Body)->keep_compressed() {
     if body.read_started && body.read_failed == null {
         panic("body->keep_compressed() after a read of the body: call it before the first read, whatever the body's `content-encoding`")
+    }
+    if body.limited && body.read_failed == null {
+        panic("body->keep_compressed() on a body that `req->decompress_body(limit)` or `request->accept_compressed(limit)` has read as what it decodes to: keep one of the two lines")
     }
     body.as_sent = true
 }
@@ -349,6 +442,12 @@ pub fn (body: mut Body)->keep_compressed() {
 // client sent.
 fn (body: mut Body)->begin_read(call: String, io: std::Io) !std::IoError {
     body.check_read_time(call, io)
+    try body->admit()
+    body.read_started = true
+}
+
+// Fails as the body did before, or because it is compressed and no line said how to take it.
+fn (body: mut Body)->admit() !std::IoError {
     if body.borrowed != null {
         let failed: ?std::IoError = body.borrowed.failed
         if failed != null {
@@ -356,15 +455,15 @@ fn (body: mut Body)->begin_read(call: String, io: std::Io) !std::IoError {
         }
     }
     if body.coded && !body.as_sent {
-        return body->refuse_coded()
+        return body->refuse_coded("identity")
     }
-    body.read_started = true
 }
 
 // Refuses a body for its content coding: every later read fails with `std::IoError.Unsupported`
-// too, and a handler that fails with it is answered 415, whose `accept-encoding` says that the
-// coding is what was refused, not the media type (RFC 9110 12.5.3). An earlier failure stands.
-fn (body: mut Body)->refuse_coded() std::IoError {
+// too, and a handler that fails with it is answered 415, whose `accept-encoding`, `accepted`, says
+// that the coding is what was refused, not the media type (RFC 9110 12.5.3). An earlier failure
+// stands.
+fn (body: mut Body)->refuse_coded(accepted: String) std::IoError {
     if body.borrowed == null {
         panic("an http::Body read while it is dropped")
     }
@@ -374,11 +473,12 @@ fn (body: mut Body)->refuse_coded() std::IoError {
     }
     if !body.borrowed.client {
         var refusal = Response.empty(415)
-        refusal.headers->put("accept-encoding", "identity")
+        refusal.headers->put("accept-encoding", accepted)
         body.borrowed.refused = refusal.status
         body.borrowed.refusal = own refusal
     }
     body.borrowed.failed = std::IoError.Unsupported
+    body.read_failed = std::IoError.Unsupported
     return std::IoError.Unsupported
 }
 
@@ -433,29 +533,11 @@ fn (borrowed: Borrowed).ready(io: std::Io) !std::IoError {
 #must_use
 fn (borrowed: mut Borrowed)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
     try borrowed.ready(io)
-    let start: usize = borrowed.partial_start
-    let saved: usize = borrowed.partial.len() - start
-    if saved == 0 {
+    if borrowed.saved.count() == 0 {
         return try borrowed->read_fresh(mut buf, io)
     }
-    var n: usize = saved
-    if n > buf.len() {
-        n = buf.len()
-    }
-    buf[..<n] = borrowed.partial[start..<(start + n)]
-    borrowed.partial_start += n
-    // Move the unread suffix only when it costs no more than what we've already given.
-    if borrowed.partial_start >= saved - n {
-        borrowed->compact_partial()
-    }
+    let n: usize = borrowed.saved->give(mut buf)
     return buf[..<n]
-}
-
-fn (borrowed: mut Borrowed)->compact_partial() {
-    if borrowed.partial_start != 0 {
-        borrowed.partial->drop_first(borrowed.partial_start)
-        borrowed.partial_start = 0
-    }
 }
 
 // Reads past the saved bytes, which have already been counted against the wire framing.
@@ -475,6 +557,10 @@ fn (borrowed: mut Borrowed)->read_fresh(buf: mut []u8, io: std::Io) ?[]u8!std::I
     if !borrowed.until_close && u64(n) > borrowed.left {
         n = usize(borrowed.left)
     }
+    if u64(n) > borrowed.most {
+        // Past the limit, one byte says whether there are more.
+        n = usize(math::max(borrowed.most, 1))
+    }
     let got: ?[]u8!std::IoError = borrowed->wire_read(mut buf[0..<n], io)
     if got.error != null {
         return borrowed->fail(got.error, io)
@@ -490,6 +576,10 @@ fn (borrowed: mut Borrowed)->read_fresh(buf: mut []u8, io: std::Io) ?[]u8!std::I
     if !borrowed.client {
         borrowed.received += u64(got.len())
     }
+    if borrowed.most == 0 {
+        return borrowed->refuse(413)
+    }
+    borrowed.most -= u64(got.len())
     if borrowed.until_close {
         return got
     }
@@ -507,9 +597,8 @@ fn (borrowed: mut Borrowed)->read_fresh(buf: mut []u8, io: std::Io) ?[]u8!std::I
 
 fn (borrowed: mut Borrowed)->read_all(limit: usize, io: std::Io) String!std::IoError {
     try borrowed.ready(io)
-    var remaining: usize = borrowed.partial.len() - borrowed.partial_start
-    let has_length: bool = !borrowed.chunked && !borrowed.until_close && !borrowed.ended
-    if remaining > limit || (has_length && borrowed.left > u64(limit - remaining)) {
+    var remaining: usize = borrowed.saved.count()
+    if remaining > limit || borrowed.length_left() > u64(limit - remaining) {
         return borrowed->refuse(413)
     }
     var buf = List<u8>.filled(4096, 0)
@@ -518,11 +607,18 @@ fn (borrowed: mut Borrowed)->read_all(limit: usize, io: std::Io) String!std::IoE
         if piece.len() > limit - remaining {
             return borrowed->refuse(413)
         }
-        borrowed.partial->append_copies(piece)
+        borrowed.saved.bytes->append_copies(piece)
         remaining += piece.len()
     }
-    borrowed->compact_partial()
-    return String.from(mem::replace(mut borrowed.partial, List<u8>.new()))
+    return borrowed.saved->take()
+}
+
+// How many more bytes a `content-length` says will come, 0 where the body has none.
+fn (borrowed: Borrowed).length_left() u64 {
+    if borrowed.chunked || borrowed.until_close || borrowed.ended {
+        return 0
+    }
+    return borrowed.left
 }
 
 // The next bytes of the connection into `buf`: a client's through `io`, a request's held to
@@ -701,8 +797,7 @@ fn (borrowed: mut Borrowed)->refuse(status: u16) std::IoError {
     borrowed.refused = status
     let e: std::IoError
     if status == 413 {
-        borrowed.partial = List<u8>.new()
-        borrowed.partial_start = 0
+        borrowed.saved = Saved.new()
         e = std::IoError.TooLarge
     } else if borrowed.client {
         e = std::IoError.BadResponse

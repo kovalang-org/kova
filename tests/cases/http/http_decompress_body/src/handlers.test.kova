@@ -1,0 +1,247 @@
+// The handlers, and the two ways to reach them: `post`, a request through `httptest`, and `talk`,
+// the bytes of a connection as they go.
+import std
+import std::gzip
+import std::http
+import std::httptest
+import std::math
+import std::net
+import std::serde
+import std::testing
+import std::time
+import std::zstd
+
+struct Item implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+fn routes() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Post, "/whole/{limit}/{read}", take_whole)
+    table->add(http::Method.Post, "/pieces/{limit}/{size}", take_pieces)
+    table->add(http::Method.Post, "/excerpt/{size}", take_excerpt)
+    table->add(http::Method.Post, "/json", take_json)
+    table->add(http::Method.Post, "/form", take_form)
+    table->add(http::Method.Post, "/stopped/{size}", take_stopped)
+    table->add(http::Method.Post, "/caught", catch_failure)
+    table->add(http::Method.Post, "/unread", leave_unread)
+    table->add(http::Method.Post, "/order/{steps}", take_in_order)
+    return table
+}
+
+fn number(req: http::Request, name: String) usize {
+    return usize.parse(req.parameter(name)) ?? 0
+}
+
+// The text, and what the head says of it once it is decoded.
+fn told(req: http::Request, text: []u8) http::Response {
+    var answer = http::Response.bytes(200, "text/plain", text)
+    answer.headers->put("x-coding", req.headers.first("content-encoding") ?? "none")
+    answer.headers->put("x-length", req.headers.first("content-length") ?? "none")
+    return answer
+}
+
+fn take_whole(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    try req->decompress_body(number(req, "limit"))
+    let text: String = try req.body->read_all(number(req, "read"), io)
+    // Read to its end, it has no more to give.
+    testing::expect(try req.body->read_all(0, io) == "")
+    return told(req, text)
+}
+
+fn take_pieces(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    try req->decompress_body(number(req, "limit"))
+    var got = List<u8>.new()
+    var buf = List<u8>.filled(number(req, "size"), 0)
+    for {
+        let piece: ?[]u8!std::IoError = req.body->read(mut buf, io)
+        if piece.error != null {
+            // How far a loop comes before it fails, for an answer of its own.
+            if req.headers.first("x-count") != null {
+                return http::Response.text(422, "${piece.error:?} after ${got.len()}")
+            }
+            return piece.error
+        }
+        if piece == null {
+            return told(req, got)
+        }
+        got->append(piece)
+    }
+}
+
+fn take_excerpt(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    try req->decompress_body(1 << 20)
+    let text: String = try req.body->read_up_to(number(req, "size"), io)
+    return told(req, text)
+}
+
+fn take_json(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    try req->decompress_body(1024)
+    let item: Item = try req->read_json<Item>(1024, io)
+    return http::Response.text(200, "name: ${item.name}")
+}
+
+fn take_form(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    try req->decompress_body(1024)
+    let form: http::Params = try req->read_form(1024, io)
+    return http::Response.text(200, "name: ${form.first("name")}")
+}
+
+// Whole reads that a time limit of 1 second stops, one after another; after each a piece of `size`
+// bytes, where there is any.
+fn take_stopped(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    try req->decompress_body(1 << 20)
+    let size: usize = number(req, "size")
+    var got = List<u8>.new()
+    var buf = List<u8>.filled(math::max(size, 1), 0)
+    var stops: usize = 0
+    for {
+        let rest: String!std::IoError = req.body->read_all(1 << 20, io.within(1s))
+        if rest.error == null {
+            got->append(rest.bytes())
+            var answer: http::Response = told(req, got)
+            answer.headers->put("x-stops", "${stops}")
+            return answer
+        }
+        if rest.error != std::IoError.TimedOut {
+            return rest.error
+        }
+        stops += 1
+        if size != 0 {
+            // Long enough for more to come: what was decoded before goes first.
+            let piece: ?[]u8!std::IoError = req.body->read(mut buf, io.within(3s))
+            if piece.error == null && piece != null {
+                got->append(piece)
+            }
+        }
+    }
+}
+
+// A handler that answers for itself: the failure sticks, whatever it does next.
+fn catch_failure(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let asked: !std::IoError = req->decompress_body(1024)
+    let first: String!std::IoError = req.body->read_all(1024, io)
+    let again: String!std::IoError = req.body->read_all(1024, io)
+    return http::Response.text(422, "${asked.error:?} ${first.error:?} ${again.error:?}")
+}
+
+fn leave_unread(req: mut http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    try req->decompress_body(1024)
+    return http::Response.empty(204)
+}
+
+fn take(req: mut http::Request, step: String, io: std::Io) !std::IoError {
+    if step == "decompress" {
+        try req->decompress_body(1024)
+    } else if step == "keep" {
+        req.body->keep_compressed()
+    } else if step == "read" {
+        try req.body->read_all(1024, io)
+    } else if step == "json" {
+        try req->read_json<Item>(1024, io)
+    } else if step == "form" {
+        try req->read_form(1024, io)
+    }
+}
+
+fn take_in_order(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let steps: String = req.parameter("steps").clone()
+    for step in steps.split("-") {
+        // A failure is no reason to stop: what comes next must not panic for what a client sent.
+        if take(mut req, step, io).error != null {}
+    }
+    return http::Response.text(200, try req.body->read_all(1024, io))
+}
+
+const BALANCED: std::CompressionLevel = std::CompressionLevel.Balanced
+
+// `text` in the format `coding` names.
+fn compress(coding: String, text: String) List<u8> {
+    if coding == "gzip" {
+        return gzip::compress(text, BALANCED)
+    }
+    return zstd::compress(text, BALANCED)
+}
+
+fn upload(path: String, codings: []String, body: []u8) http::ClientRequest {
+    var sent = http::ClientRequest.bytes(
+        http::Method.Post,
+        "http://shop.test${path}",
+        "text/plain",
+        body,
+    )
+    for coding in codings {
+        sent.headers->add("content-encoding", coding)
+    }
+    return sent
+}
+
+fn post(path: String, codings: []String, body: []u8, io: std::Io) httptest::Recorded!std::IoError {
+    let got: httptest::Recorded = try httptest::call(
+        routes(),
+        true,
+        upload(path, codings, body),
+        io,
+    )
+    testing::expect(got.exchange.server_fault == null)
+    return got
+}
+
+// `status`, and the text or the header that tells more, as one line.
+fn line(got: httptest::Recorded) String {
+    let accepted: ?String = got.headers.first("accept-encoding")
+    if accepted != null {
+        return "${got.status} accept-encoding: ${accepted}"
+    }
+    return "${got.status} ${got.body}"
+}
+
+// `bytes` as one chunk.
+fn chunk(bytes: []u8) String {
+    return "${bytes.len():x}\r\n${String.over(bytes)}\r\n"
+}
+
+// Sends `steps` on one connection, 2 seconds apart, and gives all that comes until it closes.
+fn talk(steps: []String, limits: http::Limits, io: std::Io) String!std::IoError {
+    var listener = try net::Listener.open("shop:80", io)
+    let stop = std::Stop.new()
+    let got: String
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            true,
+            limits,
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = try spawn say(steps, stop, io)
+    }
+    return got
+}
+
+fn say(steps: []String, stop: std::Stop, io: std::Io) String!std::IoError {
+    let conn = try net::Connection.open("shop:80", io)
+    let halves: net::Halves = (own conn).split()
+    var output: net::WriteHalf = own halves.writer
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    for i in 0..<steps.len() {
+        if i != 0 {
+            try time::sleep(2s, io)
+        }
+        if output->write(steps[i], io).error != null {
+            break
+        }
+    }
+    let got: String!std::IoError = input->read_all(1 << 20, io.within(120s))
+    stop.request()
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+fn head(path: String, coding: String, more: String) String {
+    return "POST ${path} HTTP/1.1\r\nhost: shop\r\ncontent-encoding: ${coding}\r\n${more}\r\n"
+}

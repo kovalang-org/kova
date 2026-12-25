@@ -1,0 +1,85 @@
+// Both ends are `std`'s: what a handler sends by `compressed` and `open_compressed`, a client with
+// `accept_compressed` reads back.
+import std
+import std::http
+import std::httptest
+import std::net
+import std::testing
+
+fn page(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    var given: http::Response = http::Response.text(200, long_text()).compressed(req)
+    given.headers->put("x-asked", req.headers.first("accept-encoding") ?? "nothing")
+    return given
+}
+
+// A server that writes gzip alone, as many do: it sees a request that asks for no other.
+fn gzip_page(req: mut http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    req.headers->put("accept-encoding", "gzip")
+    return http::Response.text(200, long_text()).compressed(req)
+}
+
+fn rows(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try http::Stream.open_compressed(own req, 200, http::Headers.new(), io)
+    let text: String = long_text()
+    for at in 0..<9 {
+        try out->write(text[(at * 10000)..<(at * 10000 + 10000)], io)
+    }
+    return try (own out).finish(io)
+}
+
+fn table() http::Routes<bool> {
+    var routes = http::Routes<bool>.new()
+    routes->add(http::Method.Get, "/page", page)
+    routes->add(http::Method.Get, "/gzip", gzip_page)
+    routes->add(http::Method.Get, "/rows", rows)
+    return routes
+}
+
+fn fetch_all(client: http::Client, stop: std::Stop, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    let text: String = long_text()
+    for path in ["/page", "/gzip", "/rows", "/page"] {
+        var got: http::ClientResponse = try client.send(asking(path, text.len()), io_timed)
+        testing::expect(got.headers.first("content-encoding") == null)
+        testing::expect(got.headers.first("vary") == "accept-encoding")
+        testing::expect(try got.body->read_all(1 << 20, io_timed) == text)
+        // One byte less is too little for it, and the connection still goes on.
+        var short: http::ClientResponse = try client.send(asking(path, text.len() - 1), io_timed)
+        testing::expect(short.body->read_all(1 << 20, io_timed).error == std::IoError.TooLarge)
+    }
+    stop.request()
+}
+
+test "a client reads back what a server compressed, in both formats and as a stream" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("peer:80", io)
+    let stop = std::Stop.new()
+    let client = http::Client.new(http::ClientConfig.standard())
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own table(),
+            true,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn fetch_all(client, stop, io)
+    }
+}
+
+test "httptest reads it back too, and shows that it went compressed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let text: String = long_text()
+    for path in ["/page", "/gzip", "/rows"] {
+        let got: httptest::Recorded = try httptest::call(table(), true, asking(path, 1 << 20), io)
+        testing::expect(got.status == 200 && got.body == text)
+        testing::expect(got.exchange.sent < u64(text.len() / 4))
+        if path == "/page" {
+            testing::expect(got.headers.first("x-asked") == "zstd, gzip")
+        }
+    }
+}

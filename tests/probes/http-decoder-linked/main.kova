@@ -1,0 +1,61 @@
+// A server and a client in one program, over both the reads and the sends of `std::http`.
+import std
+import std::http
+import std::net
+import std::serde
+import std::stdout
+
+struct Item implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+fn post_item(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    // decompress_body
+    let item: Item = try req->read_json<Item>(1024, io)
+    return http::Response.text(200, own item.name)
+}
+
+fn post_raw(req: mut http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    req.body->keep_compressed()
+    return http::Response.text(200, try req.body->read_all(1024, io))
+}
+
+fn ask(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(30s)
+    let client = http::Client.new(http::ClientConfig.standard())
+    for path in ["/items", "/raw"] {
+        var request = http::ClientRequest.bytes(
+            http::Method.Post,
+            "http://127.0.0.1:${port}${path}",
+            "application/json",
+            "{\"name\": \"ann\"}",
+        )
+        request.headers->put("accept", "text/plain")
+        // accept_compressed
+        var got: http::ClientResponse = try client.send_following_redirects(request, io_timed)
+        let text: String = try got.body->read_all(1024, io_timed)
+        try stdout::print("${got.status} ${text}\n", io)
+    }
+    stop.request()
+}
+
+fn main(io: std::Io) !std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    let stop = std::Stop.new()
+    var routes = http::Routes<bool>.new()
+    routes->add(http::Method.Post, "/items", post_item)
+    routes->add(http::Method.Post, "/raw", post_raw)
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            routes,
+            true,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        try spawn ask(port, stop, io)
+    }
+}

@@ -1,0 +1,118 @@
+// What `accept_compressed` has the request say, on every way a request goes.
+import std
+import std::gzip
+import std::http
+import std::httptest
+import std::testing
+
+fn send_each_way(client: http::Client, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    var before = http::ClientRequest.new(http::Method.Get, "http://peer/1")
+    before.headers->put("accept-encoding", "br")
+    before.headers->add("accept-encoding", "deflate")
+    before->accept_compressed(9)
+    testing::expect((try client.send(before, io_timed)).status == 204)
+    var after: http::ClientRequest = asking("/2", 9)
+    after.headers->put("accept-encoding", "br")
+    testing::expect((try client.send(after, io_timed)).status == 204)
+    var part: http::ClientRequest = asking("/3", 9)
+    part.headers->put("range", "bytes=0-3")
+    part.headers->put("accept-encoding", "gzip")
+    testing::expect((try client.send(part, io_timed)).status == 204)
+    let out = try http::ClientStream.open(client, asking("/4", 9), io_timed)
+    var streamed: http::ClientResponse = try (own out).finish(io_timed)
+    testing::expect(try streamed.body->read_all(9, io_timed) == "ok")
+}
+
+test "the request asks for what is decoded, in place of a line of the program's" (
+    sim: testing::World,
+) {
+    let empty = "HTTP/1.1 204 No Content\r\n\r\n"
+    let coded: String = answer("gzip", compress("gzip", "ok"))
+    let seen: Seen = try with_peer([empty, empty, empty, coded], send_each_way, sim.io())
+    let asked: [_]String = ["zstd, gzip", "zstd, gzip", "identity", "zstd, gzip"]
+    for i in 0..<asked.len() {
+        testing::expect(seen.heads[i].contains("\naccept-encoding: ${asked[i]}\n"))
+        testing::expect(seen.heads[i].count("accept-encoding") == 1)
+    }
+}
+
+fn follow(client: http::Client, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    var got: http::ClientResponse = try client.send_following_redirects(asking("/", 9), io_timed)
+    testing::expect(got.url == "http://PEER:80/there")
+    testing::expect(try got.body->read_all(99, io_timed) == "ok")
+}
+
+test "a redirect's answer is decoded as well, whatever its own body is" (sim: testing::World) {
+    let moved = "HTTP/1.1 302 Found\r\nlocation: http://PEER:80/there\r\ncontent-encoding: gzip\r\ncontent-length: 3\r\n\r\nbad"
+    let plan: [_]String = [own moved, answer("gzip", compress("gzip", "ok"))]
+    let seen: Seen = try with_peer(plan, follow, sim.io())
+    testing::expect(seen.heads.len() == 2)
+    testing::expect(seen.heads[1].contains("\naccept-encoding: zstd, gzip\n"))
+}
+
+fn ask_twice(client: http::Client, io: std::Io) !std::IoError {
+    for first in [_]usize([1, 1000]) {
+        var request: http::ClientRequest = asking("/", first)
+        request->accept_compressed(2)
+        var got: http::ClientResponse = try client.send(request, io.within(5s))
+        testing::expect(try got.body->read_all(99, io.within(5s)) == "ok")
+        var long: http::ClientResponse = try client.send(request, io.within(5s))
+        testing::expect(long.body->read_all(99, io.within(5s)).error == std::IoError.TooLarge)
+    }
+}
+
+test "of two limits the last holds" (sim: testing::World) {
+    let ok: String = answer("gzip", compress("gzip", "ok"))
+    let long: String = answer("gzip", compress("gzip", "long"))
+    try with_peer([ok, long, ok, long], ask_twice, sim.io())
+}
+
+fn keep_after(client: http::Client, io: std::Io) !std::IoError {
+    var got: http::ClientResponse = try client.send(asking("/", 9), io.within(5s))
+    got.body->keep_compressed()
+}
+
+test "keep_compressed on an answer to accept_compressed panics, though it is plain" (
+    sim: testing::World,
+) panics "body->keep_compressed() on a body that `req->decompress_body(limit)`" {
+    try with_peer([answer("identity", "ok".bytes())], keep_after, sim.io())
+}
+
+// Answers in the format the path names.
+fn give(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let body: List<u8> = gzip::compress(TEXT, BALANCED)
+    var given = http::Response.bytes(200, "text/plain", body)
+    given.headers->put("content-encoding", req.parameter("coding"))
+    given.headers->put("x-asked", req.headers.first("accept-encoding") ?? "nothing")
+    return given
+}
+
+test "httptest decodes the answer to a request with accept_compressed, and no other" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var routes = http::Routes<bool>.new()
+    routes->add(http::Method.Get, "/{coding}", give)
+    let decoded: httptest::Recorded = try httptest::call(routes, true, asking("/gzip", 99), io)
+    testing::expect(decoded.body == TEXT)
+    testing::expect(decoded.headers.first("content-encoding") == null)
+    testing::expect(decoded.headers.first("x-asked") == "zstd, gzip")
+    let start: String = try httptest::call_and_leave(routes, true, asking("/gzip", 99), 7, io)
+    testing::expect(start == "one two")
+    let small: httptest::Recorded!std::IoError = httptest::call(
+        routes,
+        true,
+        asking("/gzip", 42),
+        io,
+    )
+    testing::expect(small.error == std::IoError.TooLarge)
+    let other: httptest::Recorded!std::IoError = httptest::call(routes, true, asking("/br", 99), io)
+    testing::expect(other.error == std::IoError.Unsupported)
+    var by_hand = http::ClientRequest.new(http::Method.Get, "http://shop.test/gzip")
+    by_hand.headers->put("accept-encoding", "gzip")
+    let sent: httptest::Recorded = try httptest::call(routes, true, by_hand, io)
+    testing::expect(sent.headers.first("content-encoding") == "gzip")
+    testing::expect(sent.body == String.over(gzip::compress(TEXT, BALANCED)))
+}

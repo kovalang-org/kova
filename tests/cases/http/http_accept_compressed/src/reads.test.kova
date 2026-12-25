@@ -1,0 +1,171 @@
+import std
+import std::ascii
+import std::http
+import std::serde
+import std::testing
+
+const TEXT: String = "one two three, one two three, one two three"
+
+struct Reply implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+fn read_each_way(client: http::Client, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    for _ in 0..<2 {
+        var whole: http::ClientResponse = try client.send(asking("/", 43), io_timed)
+        testing::expect(whole.headers.first("content-encoding") == null)
+        testing::expect(whole.headers.first("content-length") == null)
+        testing::expect(whole.headers.first("etag") == "\"7\"")
+        testing::expect(try whole.body->read_all(1024, io_timed) == TEXT)
+        testing::expect(try whole.body->read_all(1024, io_timed) == "")
+
+        var pieces: http::ClientResponse = try client.send(asking("/", 43), io_timed)
+        var got = List<u8>.new()
+        var buf = [5]u8.filled(0)
+        for let piece = try pieces.body->read(mut buf, io_timed) {
+            got->append(piece)
+        }
+        testing::expect(String.from(own got) == TEXT)
+
+        var start: http::ClientResponse = try client.send(asking("/", 43), io_timed)
+        testing::expect(try start.body->read_up_to(7, io_timed) == "one two")
+        testing::expect(try start.body->read_all(1024, io_timed) == TEXT[7..])
+
+        var json: http::ClientResponse = try client.send(asking("/", 43), io_timed)
+        let reply: Reply = try json->read_json<Reply>(1024, io_timed)
+        testing::expect(reply.name == "ann")
+    }
+}
+
+test "an answer in either format is decoded by every read, on one connection" (
+    sim: testing::World,
+) {
+    var plan = List<String>.new()
+    for coding in ["GZip", "zstd"] {
+        let format: String = ascii::lower(coding)
+        for _ in 0..<3 {
+            plan->push(answer(coding, compress(format, TEXT)))
+        }
+        plan->push(answer(coding, compress(format, "{\"name\": \"ann\"}")))
+    }
+    let seen: Seen = try with_peer(plan, read_each_way, sim.io())
+    testing::expect(seen.connections == 1)
+    testing::expect(seen.heads[0].contains("\naccept-encoding: zstd, gzip\n"))
+}
+
+fn read_plain(client: http::Client, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    var plain: http::ClientResponse = try client.send(asking("/", 5), io_timed)
+    testing::expect(plain.headers.first("content-length") == "5")
+    testing::expect(try plain.body->read_all(1024, io_timed) == "hello")
+    var long: http::ClientResponse = try client.send(asking("/", 4), io_timed)
+    testing::expect(long.status == 200 && long.headers.first("content-length") == "5")
+    testing::expect(long.body->read_all(1024, io_timed).error == std::IoError.TooLarge)
+}
+
+test "a plain answer is read as ever, held to the limit" (sim: testing::World) {
+    let plain: String = answer("identity", "hello".bytes())
+    let seen: Seen = try with_peer([plain, plain], read_plain, sim.io())
+    testing::expect(seen.connections == 1)
+}
+
+fn read_no_bytes(client: http::Client, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    var head = http::ClientRequest.new(http::Method.Head, "http://peer/")
+    head->accept_compressed(9)
+    var first: http::ClientResponse = try client.send(head, io_timed)
+    testing::expect(first.headers.first("content-length") == "4000")
+    testing::expect(first.headers.first("content-encoding") == "gzip")
+    testing::expect(try first.body->read_all(9, io_timed) == "")
+    for _ in 0..<4 {
+        var next: http::ClientResponse = try client.send(asking("/", 9), io_timed)
+        testing::expect(try next.body->read_all(9, io_timed) == "")
+    }
+}
+
+test "an answer with no bytes gives none, whatever its head names" (sim: testing::World) {
+    let coded = "content-encoding: gzip\r\n"
+    let plan: [_]String = [
+        "HTTP/1.1 200 OK\r\n${coded}content-length: 4000\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n${coded}\r\n",
+        "HTTP/1.1 304 Not Modified\r\n${coded}content-length: 4000\r\n\r\n",
+        answer("br", "".bytes()),
+        "${chunked("zstd")}0\r\n\r\n",
+    ]
+    let seen: Seen = try with_peer(plan, read_no_bytes, sim.io())
+    testing::expect(seen.connections == 1)
+}
+
+// The error of a read of the next answer, twice, as it sticks; and its status.
+fn refusal(client: http::Client, limit: usize, io: std::Io) String!std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    var got: http::ClientResponse = try client.send(asking("/", limit), io_timed)
+    let first: String!std::IoError = got.body->read_all(1 << 20, io_timed)
+    let again: String!std::IoError = got.body->read_all(1 << 20, io_timed)
+    testing::expect(first.error == again.error)
+    if first.error != null {
+        // Too late after a good read, but a server must not be able to stop its client.
+        got.body->keep_compressed()
+        testing::expect(got.body->read_all(1 << 20, io_timed).error == first.error)
+    }
+    let coding: String = got.headers.first("content-encoding") ?? "none"
+    return "${got.status} ${coding} ${first.error:?}"
+}
+
+fn read_unread_formats(client: http::Client, io: std::Io) !std::IoError {
+    let unsupported = "std::IoError.Unsupported"
+    testing::expect(try refusal(client, 99, io) == "200 br ${unsupported}")
+    testing::expect(try refusal(client, 99, io) == "200 gzip, zstd ${unsupported}")
+    testing::expect(try refusal(client, 99, io) == "206 gzip ${unsupported}")
+    // A plain part is what was asked for.
+    testing::expect(try refusal(client, 99, io) == "206 identity null")
+    testing::expect(try refusal(client, 100, io) == "200 none ${unsupported}")
+}
+
+test "an answer in another format, or a part of one, gives its head and fails at the read" (
+    sim: testing::World,
+) {
+    let body: List<u8> = compress("gzip", TEXT)
+    // A window past 8 MiB.
+    let wide: [_]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0, 0x69, 0x23, 0x03, 0x00, 'a']
+    let plan: [_]String = [
+        answer("br", body),
+        answer("gzip, zstd", body),
+        answer_as("206 Partial Content", "gzip", body),
+        answer_as("206 Partial Content", "identity", TEXT.bytes()),
+        answer("zstd", wide),
+    ]
+    try with_peer(plan, read_unread_formats, sim.io())
+}
+
+fn read_bad(client: http::Client, io: std::Io) !std::IoError {
+    for _ in 0..<2 {
+        testing::expect(try refusal(client, 43, io) == "200 none null")
+        testing::expect(try refusal(client, 42, io) == "200 none std::IoError.TooLarge")
+        testing::expect(try refusal(client, 99, io) == "200 none std::IoError.Corrupt")
+        testing::expect(try refusal(client, 99, io) == "200 none std::IoError.UnexpectedEof")
+        // The peer closes midway: its fault, not the data's.
+        testing::expect(try refusal(client, 99, io) == "200 none std::IoError.BadResponse")
+    }
+    // A length past what `limit` allows is refused before a byte is read.
+    testing::expect(try refusal(client, 256, io) == "200 gzip std::IoError.TooLarge")
+}
+
+test "the limit, damage and an early end each have their error, which sticks" (
+    sim: testing::World,
+) {
+    var plan = List<String>.new()
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = compress(coding, TEXT)
+        plan->push(answer(coding, body))
+        plan->push(answer(coding, body))
+        plan->push(answer(coding, TEXT.bytes()))
+        plan->push(answer(coding, body[..<(body.len() - 1)]))
+        plan->push("${chunked(coding)}${chunk(body[..<9])}!")
+    }
+    plan->push("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 1282\r\n\r\n")
+    let seen: Seen = try with_peer(plan, read_bad, sim.io())
+    // Only an answer cut short by its peer, or left unread, costs its connection.
+    testing::expect(seen.connections == 3)
+}

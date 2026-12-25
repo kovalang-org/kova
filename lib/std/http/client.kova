@@ -179,9 +179,12 @@ pub struct ClientRequest {
     with_body: bool,
     // `json` couldn't write its value: `send` refuses the request with `std::IoError.BadBody`.
     unwritable: bool,
+    // `accept_compressed` was called.
+    accepting: ?Accepting = null,
 }
 
 // A request with no body, as `http::ClientRequest.new(http::Method.Get, url.clone())`.
+// For a large text or JSON answer, `request->accept_compressed(limit)` asks for it compressed.
 pub fn ClientRequest.new(method: Method, url: own String) ClientRequest {
     return ClientRequest{
         method: method,
@@ -190,6 +193,7 @@ pub fn ClientRequest.new(method: Method, url: own String) ClientRequest {
         content: "",
         with_body: false,
         unwritable: false,
+        ..
     }
 }
 
@@ -202,6 +206,7 @@ pub fn ClientRequest.text(method: Method, url: own String, text: own String) Cli
         content: own text,
         with_body: true,
         unwritable: false,
+        ..
     }
 }
 
@@ -220,6 +225,7 @@ pub fn ClientRequest.json(method: Method, url: own String, value: serde::Seriali
             content: "",
             with_body: true,
             unwritable: true,
+            ..
         }
     }
     return ClientRequest{
@@ -229,6 +235,7 @@ pub fn ClientRequest.json(method: Method, url: own String, value: serde::Seriali
         content: own text,
         with_body: true,
         unwritable: false,
+        ..
     }
 }
 
@@ -246,6 +253,7 @@ pub fn ClientRequest.bytes(
         content: String.over(bytes).clone(),
         with_body: true,
         unwritable: false,
+        ..
     }
 }
 
@@ -258,6 +266,7 @@ pub fn ClientRequest.form(method: Method, url: own String, params: Params) Clien
         content: params.encode_pairs(true),
         with_body: true,
         unwritable: false,
+        ..
     }
 }
 
@@ -307,7 +316,8 @@ pub struct ClientResponse {
 // connection, where its method is safe to repeat.
 //
 // It asks for plain data, `accept-encoding: identity`, unless the request has a line of its
-// own. A compressed answer that comes all the same is read after `body->keep_compressed()`.
+// own; `request->accept_compressed(limit)` asks for it compressed and has its body read decoded. A
+// compressed answer that comes all the same is read after `body->keep_compressed()`.
 // Also: Python "requests.get", Go "http.Get".
 #must_use
 pub fn (client: Client).send(
@@ -555,7 +565,15 @@ fn (client: Client).exchange(
         return sent.error
     }
     let head_only: bool = request.method == Method.Head
-    return try (own going).response(client, head_only, request.url, target.key, mut silent, io)
+    return try (own going).response(
+        client,
+        head_only,
+        request.url,
+        target.key,
+        request.accepting,
+        mut silent,
+        io,
+    )
 }
 
 // A request going out on `wire`, its head and its body, watched for the peer's answer:
@@ -731,6 +749,7 @@ fn (going: own Outgoing).response(
     head_only: bool,
     url: String,
     key: String,
+    accepting: ?Accepting,
     silent: mut bool,
     io: std::Io,
 ) ClientResponse!std::IoError {
@@ -743,7 +762,7 @@ fn (going: own Outgoing).response(
     let early: ?AnswerHead = mem::replace(mut o.answer, null)
     if early != null {
         let keep: bool = !o.refused && !early.close
-        return client.response(own o.wire, own early, head_only, url, key, keep, io)
+        return client.response(own o.wire, own early, head_only, url, key, keep, accepting, io)
     }
     if o.refused {
         return o.closed
@@ -756,7 +775,7 @@ fn (going: own Outgoing).response(
         io,
     )
     let keep: bool = !head.close
-    return client.response(own o.wire, own head, head_only, url, key, keep, io)
+    return client.response(own o.wire, own head, head_only, url, key, keep, accepting, io)
 }
 
 // The response of `head` on `wire`, its body framed as the head says, which gives the
@@ -768,6 +787,7 @@ fn (client: Client).response(
     url: String,
     key: String,
     keep: bool,
+    accepting: ?Accepting,
     io: std::Io,
 ) ClientResponse {
     let borrowed: Borrowed = (own wire).answer_borrowed(head, head_only)
@@ -787,9 +807,14 @@ fn (client: Client).response(
         ..
     }
     body->give_back()
+    var headers: Headers = own head.headers
+    if accepting != null {
+        let decompress: fn(mut Body, mut Headers, bool, usize) = accepting.decompress
+        decompress(mut body, mut headers, head.status == 206, accepting.limit)
+    }
     return ClientResponse{
         status: head.status,
-        headers: own head.headers,
+        headers: own headers,
         url: url.clone(),
         body: own body,
     }
@@ -814,6 +839,7 @@ fn (wire: own Wire).answer_borrowed(head: AnswerHead, head_only: bool) Borrowed 
         until_close: until_close,
         client: true,
         left: left,
+        most: u64.MAX,
         boundary: ChunkBoundary.Size,
         ended: empty || (!chunked && !until_close && left == 0),
         continue_owed: false,
@@ -825,8 +851,7 @@ fn (wire: own Wire).answer_borrowed(head: AnswerHead, head_only: bool) Borrowed 
         failed: null,
         excess: 0,
         line: "",
-        partial: List<u8>.new(),
-        partial_start: 0,
+        saved: Saved.new(),
         stream: StreamState.Unopened,
         progress: AnswerProgress.new(),
         received: 0,
@@ -860,9 +885,21 @@ fn (request: ClientRequest).encode(target: Target) List<u8> {
 // The lines of `request`'s head to `target` but its framing and the empty line that ends
 // it: its request line, `host`, its headers, and where they have no `accept-encoding`,
 // `identity`: sending none means that any coding is fine (RFC 9110 12.5.3), and none is undone.
+// `accept_compressed` puts what is decoded in their place, but beside a `range`, as a part of
+// compressed data can't be.
 fn (request: ClientRequest).head_lines(target: Target) String {
     var out = ""
     out->append("${request.method.wire()} ${target.path} HTTP/1.1\r\nhost: ${target.host}\r\n")
+    if request.accepting != null {
+        var headers: Headers = request.headers.clone()
+        if headers.first("range") == null {
+            headers->put("accept-encoding", DECODED)
+        } else {
+            headers->put("accept-encoding", "identity")
+        }
+        headers.write_lines(mut out)
+        return out
+    }
     if request.headers.first("accept-encoding") == null {
         out->append("accept-encoding: identity\r\n")
     }

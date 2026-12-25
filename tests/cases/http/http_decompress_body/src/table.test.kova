@@ -1,0 +1,238 @@
+import std
+import std::gzip
+import std::httptest
+import std::testing
+import std::zstd
+import std::http
+
+const TEXT: String = "one two three, one two three, one two three"
+
+test "gzip and zstd are decoded by every read, and leave the head" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = compress(coding, TEXT)
+        for path in ["/whole/1024/1024", "/pieces/1024/5", "/pieces/1024/4096", "/excerpt/1000"] {
+            let got: httptest::Recorded = try post(path, [coding], body, io)
+            testing::expect(got.status == 200 && got.body == TEXT)
+            testing::expect(got.headers.first("x-coding") == "none")
+            testing::expect(got.headers.first("x-length") == "none")
+            testing::expect(got.exchange.received == u64(body.len()))
+        }
+        let start: httptest::Recorded = try post("/excerpt/7", [coding], body, io)
+        testing::expect(start.status == 200 && start.body == "one two")
+    }
+}
+
+test "a format's name counts in any case, and `x-gzip` is gzip" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["GZIP", "x-gzip", "X-Gzip"] {
+        let got: httptest::Recorded = try post("/whole/99/99", [coding], compress("gzip", TEXT), io)
+        testing::expect(got.status == 200 && got.body == TEXT)
+    }
+    let got: httptest::Recorded = try post("/whole/99/99", ["Zstd"], compress("zstd", TEXT), io)
+    testing::expect(got.status == 200 && got.body == TEXT)
+}
+
+test "read_json and read_form read what the body decodes to" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        var json: http::ClientRequest = upload(
+            "/json",
+            [coding],
+            compress(coding, "{\"name\": \"ann\"}"),
+        )
+        json.headers->put("content-type", "application/json")
+        testing::expect(line(try httptest::call(routes(), true, json, io)) == "200 name: ann")
+        var form: http::ClientRequest = upload("/form", [coding], compress(coding, "name=ann"))
+        form.headers->put("content-type", "application/x-www-form-urlencoded")
+        testing::expect(line(try httptest::call(routes(), true, form, io)) == "200 name: ann")
+        var fault: http::ClientRequest = upload(
+            "/json",
+            [coding],
+            compress(coding, "{\"name\": 7}"),
+        )
+        fault.headers->put("content-type", "application/json")
+        testing::expect(
+            line(try httptest::call(routes(), true, fault, io))
+            == "400 name: expected text (byte 9)",
+        )
+    }
+}
+
+test "a body in no format is read as it was sent, its header kept" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let none: [0]String = []
+    let plain: httptest::Recorded = try post("/whole/43/43", none, TEXT, io)
+    testing::expect(plain.status == 200 && plain.body == TEXT)
+    testing::expect(plain.headers.first("x-length") == "43")
+    for coding in ["", "identity", "Identity"] {
+        let got: httptest::Recorded = try post("/pieces/43/9", [coding], TEXT, io)
+        testing::expect(got.status == 200 && got.body == TEXT)
+        testing::expect(got.headers.first("x-coding") == coding)
+    }
+}
+
+test "any other format, two, or two lines are answered 415 with what is read" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = compress("gzip", TEXT)
+    for coding in ["br", "deflate", "utf-8", "gzip, gzip", "gzip, zstd", "identity, gzip"] {
+        let got: httptest::Recorded = try post("/whole/99/99", [coding], body, io)
+        testing::expect(line(got) == "415 accept-encoding: zstd, gzip")
+        testing::expect(got.exchange.received == 0)
+    }
+    let lines: httptest::Recorded = try post("/whole/99/99", ["gzip", "gzip"], body, io)
+    testing::expect(line(lines) == "415 accept-encoding: zstd, gzip")
+    let caught: httptest::Recorded = try post("/caught", ["br"], body, io)
+    let unsupported = "std::IoError.Unsupported"
+    testing::expect(caught.body == "${unsupported} ${unsupported} ${unsupported}")
+}
+
+test "damaged data is 400, and says which format was damaged" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        let whole: List<u8> = compress(coding, TEXT)
+        var damaged: List<u8> = whole.clone()
+        let last: usize = damaged.len() - 1
+        damaged[last] = damaged[last] ^ 1
+        let damage = "400 the ${coding} data of the body is damaged"
+        let early = "400 the ${coding} data of the body ends early"
+        for path in ["/whole/1024/1024", "/pieces/1024/5"] {
+            testing::expect(line(try post(path, [coding], damaged, io)) == damage)
+            testing::expect(line(try post(path, [coding], TEXT, io)) == damage)
+            // Something after the data's end is damage too.
+            var more: List<u8> = whole.clone()
+            more->append("x")
+            testing::expect(line(try post(path, [coding], more, io)) == damage)
+            for size in [_]usize([1, 9, last]) {
+                testing::expect(line(try post(path, [coding], whole[..<size], io)) == early)
+            }
+        }
+        let caught: httptest::Recorded = try post("/caught", [coding], damaged, io)
+        testing::expect(caught.status == 422)
+        testing::expect(caught.body == "null std::IoError.Corrupt std::IoError.Corrupt")
+    }
+}
+
+// A frame of zstd's: its number, no size and no checksum, a window of 2^`log` bytes and an eighth
+// of that for each of `eighths`, then one block of 100 repeated bytes.
+fn windowed(log: u8, eighths: u8) List<u8> {
+    var out = List<u8>.new()
+    out->append([_]u8([0x28, 0xB5, 0x2F, 0xFD, 0, ((log - 10) << 3) | eighths]))
+    out->append([_]u8([0x23, 0x03, 0x00, 'a']))
+    return out
+}
+
+test "a zstd window of 8 MiB is read, and a wider one or a dictionary is 400" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let widest: httptest::Recorded = try post("/whole/100/100", ["zstd"], windowed(23, 0), io)
+    testing::expect(widest.status == 200 && widest.body.len() == 100)
+    let refused = "400 the zstd data of the body needs a dictionary, or a window over 8 MiB"
+    testing::expect(line(try post("/whole/100/100", ["zstd"], windowed(23, 1), io)) == refused)
+    let dictionary: [_]u8 = [0x28, 0xB5, 0x2F, 0xFD, 1, 0x58, 7, 0x23, 0x03, 0x00, 'a']
+    testing::expect(line(try post("/whole/100/100", ["zstd"], dictionary, io)) == refused)
+    // A file may have it: the narrower window is HTTP's.
+    testing::expect((try unpacked(windowed(23, 1))).len() == 100)
+}
+
+fn unpacked(bytes: []u8) List<u8>!std::DecompressError {
+    return try zstd::decompress(bytes, 100)
+}
+
+test "the limit is met exactly, and passed by one byte" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd", "identity"] {
+        var body: List<u8> = compress(coding, TEXT)
+        if coding == "identity" {
+            body = TEXT.bytes().clone()
+        }
+        let paths: [_]String = ["/whole/43/1024", "/whole/1024/43", "/pieces/43/7", "/pieces/43/99"]
+        for path in paths {
+            let got: httptest::Recorded = try post(path, [coding], body, io)
+            testing::expect(got.status == 200 && got.body == TEXT)
+        }
+        let past: [_]String = ["/whole/42/1024", "/whole/1024/42", "/pieces/42/7", "/pieces/42/99"]
+        for path in past {
+            testing::expect(line(try post(path, [coding], body, io)) == "413 ")
+        }
+    }
+}
+
+// Bytes that no format makes smaller.
+fn noise(count: usize) List<u8> {
+    var out = List<u8>.new()
+    var x: u64 = 88172645463325252
+    for _ in 0..<count {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        out->push(u8.wrap(x >> 32))
+    }
+    return out
+}
+
+test "data that doesn't compress may be a little larger than the limit as sent" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for size in [_]usize([1, 1000, 65536]) {
+        let plain: List<u8> = noise(size)
+        for coding in ["gzip", "zstd"] {
+            let body: List<u8> = compress(coding, String.over(plain))
+            testing::expect(body.len() > size)
+            let got: httptest::Recorded = try post("/whole/${size}/${size}", [coding], body, io)
+            testing::expect(got.status == 200 && got.body == String.over(plain))
+        }
+    }
+}
+
+test "the margin of the bytes sent is `limit / 256 + 1 KiB`, by the head and by the chunks" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    // A gzip file's comment is as long as its sender likes, and decodes to nothing.
+    let limit: usize = 512
+    for over in [_]usize([0, 1]) {
+        let body: List<u8> = commented(limit + limit / 256 + 1024 + over)
+        let whole: httptest::Recorded = try post("/whole/${limit}/${limit}", ["gzip"], body, io)
+        let ways: [_]String = [
+            "content-length: ${body.len()}\r\n",
+            "transfer-encoding: chunked\r\n",
+        ]
+        for framing in ways {
+            var sent: String = String.over(body).clone()
+            if framing.starts_with("transfer") {
+                // The last chunk is one byte past what may still come, or ends with it.
+                let last: usize = body.len() - 2
+                sent = "${chunk(body[..<last])}${chunk(body[last..])}0\r\n\r\n"
+            }
+            let start: String = head(
+                "/whole/${limit}/${limit}",
+                "gzip",
+                "connection: close\r\n${framing}",
+            )
+            let got: String = try talk(["${start}${sent}"], std_limits(), io)
+            if over == 0 {
+                testing::expect(whole.status == 200 && whole.body == "ok")
+                testing::expect(got.starts_with("HTTP/1.1 200 ") && got.ends_with("\r\n\r\nok"))
+            } else {
+                testing::expect(whole.status == 413 && whole.exchange.received == 0)
+                testing::expect(got.starts_with("HTTP/1.1 413 "))
+            }
+        }
+    }
+}
+
+// A gzip file of `size` bytes that decodes to `ok`, the rest of it a comment.
+fn commented(size: usize) List<u8> {
+    let plain: List<u8> = gzip::compress("ok", BALANCED)
+    var out: List<u8> = plain[..<10].clone()
+    out[3] = 16
+    out->append(List<u8>.filled(size - plain.len() - 1, 'c'))
+    out->push(0)
+    out->append(plain[10..])
+    return out
+}

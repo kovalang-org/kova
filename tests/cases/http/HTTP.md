@@ -8,6 +8,7 @@ Keep these groups separate: strict native tests compile and run individual entri
 | `http_compressed` | `Response.compressed`: the format that goes out, and the headers beside it |
 | `http_compressed_ends` | How a compressed stream ends on the wire: for an HTTP/1.0 client, before a next request, cut short by a client, a stopped `io` or the shutdown |
 | `http_content_encoding` | Compressed bodies: every read refuses them on both sides, unless `keep_compressed` was called; the client's `accept-encoding`; reads after a failed one |
+| `http_decompress_body` | A compressed request read decoded: limits, refusals, bombs, stopped reads, keep-alive |
 | `http_server_cookies` | Cookie parsing, validation, and wire spelling |
 | `http_server_early` | Early replies, real connections, and peer disconnect |
 | `http_server_headers` | Request lines, headers, and chunk-size parsing |
@@ -24,6 +25,7 @@ The client cases each run their default tests and repeat them under TSan. Keep s
 
 | Case | Coverage |
 | --- | --- |
+| `http_accept_compressed` | A compressed answer asked for and read decoded, also from `std`'s own server, and the connection it came on |
 | `http_client`, `http_client_simulated` | Requests to a simulated shop and gateway |
 | `http_client_peer`, `http_client_response` | Connection reuse, raw replies, and reply parsing |
 | `http_client_reuse` | Connection boundaries and simulated world teardown |

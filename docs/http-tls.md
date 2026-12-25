@@ -11,7 +11,7 @@ aliases: [http, https, tls, ssl, server, client, router, routes, handler, reques
 - [Routes](#routes): Register handlers on `http::Routes<A>`; each borrows the app.
 - [Cookies](#cookies): Read request cookies and add response cookies.
 - [JSON Bodies](#json-bodies): Decode bounded JSON bodies and return JSON responses.
-- [Compressed Answers](#compressed-answers): Send an answer as gzip or zstd to a client that takes it.
+- [Compressed Bodies](#compressed-bodies): Send answers as gzip or zstd, take compressed requests, and ask for compressed answers.
 - [Streaming](#streaming): Own a request to open a streaming response.
 - [Serving](#serving): Use `http::serve` with a listener and a shutdown stop.
 - [Testing Handlers](#testing-handlers): Call a handler through its routes with `httptest::call`.
@@ -81,7 +81,7 @@ Read a cookie with `req.cookie(name)`; send one with `answer.headers->add_cookie
 - `try req->read_json<T>(limit, io)` reads the whole body as a `T` (unknown keys skipped). Propagating its failure with `try` lets `std` answer: 415 unless the content type is `application/json` or `application/...+json`, 413 over `limit`, 400 with the decode error as the body. If you test the error yourself, your response is sent instead, but you see only the `std::IoError` kind.
 - `http::Response.json(status, value)` takes any `serde::Serialize`. A `String` becomes a quoted JSON string. Send JSON text you already have with `http::Response.bytes(status, "application/json", text)`. Marks: `kova doc json-and-serde`.
 - Other bodies: `req->read_form(limit, io)` gives the `http::Params` of a urlencoded form; `req.body->read_all(limit, io)` gives the raw text; `req.body->read(mut buf, io)` reads in pieces.
-- A compressed body (a Content-Encoding header other than `identity`) isn't decoded: every read of it fails with `Unsupported`, and `try` answers 415. Call `req.body->keep_compressed()` before the first read to get the bytes as they were sent: in a proxy, on the request's body and on the answer's (pass the header on), to check a webhook signature over the raw body, or to decompress them yourself (`kova doc files-and-os#compressed-files`). It panics after a read that succeeded. `read_json` and `read_form` refuse a compressed body even then.
+- `read_json` and `read_form` refuse a compressed body, and `try` answers 415, unless the handler calls `try req->decompress_body(limit)` first: [Compressed Bodies](#compressed-bodies).
 
 ```kova
 import std
@@ -133,7 +133,9 @@ pub fn create_item(req: mut http::Request, _: u8, io: std::Io) http::Response!st
 }
 ```
 
-## Compressed Answers
+## Compressed Bodies
+
+Nothing is compressed or decompressed unless a line asks for it: there is no switch for a whole server or client.
 
 ```kova
 import std
@@ -142,14 +144,36 @@ import std::http
 pub fn catalogue(req: http::Request, items: List<String>, _: std::Io) http::Response!std::IoError {
     return http::Response.json(200, items).compressed(req)
 }
+
+pub fn add_items(req: mut http::Request, io: std::Io) List<String>!std::IoError {
+    try req->decompress_body(1 << 20)
+    return try req->read_json<List<String>>(1 << 20, io)
+}
+
+pub fn fetch_items(client: http::Client, url: String, io: std::Io) List<String>!std::IoError {
+    let io_request: std::Io = io.within(10s)
+    var request = http::ClientRequest.new(http::Method.Get, url.clone())
+    request->accept_compressed(1 << 20)
+    var response: http::ClientResponse = try client.send(request, io_request)
+    return try response->read_json<List<String>>(1 << 20, io_request)
+}
 ```
 
-- `.compressed(req)` sends the answer as gzip or zstd if the request's Accept-Encoding takes it and it gets smaller. Nothing is compressed without the call: there is no switch for a whole server. Headers can be set before the call or after it.
+Sending an answer:
+
+- `.compressed(req)` sends the answer as gzip or zstd if the request's Accept-Encoding takes it and it gets smaller. Headers can be set before the call or after it.
 - `std` sets Content-Encoding and adds `vary: accept-encoding`. It leaves a body under 1 KiB plain, and one that is coded already, partial (206), beside a digest header, or of a type with its own compression, as `image/png`.
 - **Not for a secret beside text a request can choose**, as a CSRF token in a page that repeats the search term: the size of the answer tells of the secret.
 - A strong `etag` goes out weak, `W/"7"`, when the answer is compressed. If the handler answers 304, use a weak tag throughout and call `.compressed(req)` on the 304 too, for its `vary`.
 - Compressing is computation in the server's own thread: 1 MiB of JSON takes 2 to 3 ms, while other connections on that thread wait. Send an answer of several MB as a stream.
 - `http::Stream.open_compressed(own req, status, headers, io)` in place of `open` compresses a stream, as gzip. Each `write` still goes out at once, so put a `std::BufferedWriter` in front of small ones: line by line, a file can come out larger than plain. An open one holds about 340 KB.
+
+Reading a body that came compressed, that is with a Content-Encoding header other than `identity`. Every read of one fails with `Unsupported`, and in a handler `try` then answers 415, unless one of these lines came before the first read:
+
+- `try req->decompress_body(limit)` in a handler has every read give what the body decodes to, from gzip or zstd; a plain body reads as ever. `limit` is the most it gives in all, plain or not. `try` answers 415 for another format, 413 past the limit and 400 for damaged data. A few hundred bytes can decode to `limit`, so keep it small, and put `io.within(d)` around the read of a client you don't trust.
+- `request->accept_compressed(limit)` before a client's send asks for zstd or gzip and has the answer's body read decoded, at most `limit` bytes in all (`TooLarge`; damaged data is `Corrupt`). Don't write an Accept-Encoding header yourself: it asks for compressed data and doesn't decode it. In a test, `httptest::call` decodes the answer to such a request too.
+- `req.body->keep_compressed()`, or `response.body->keep_compressed()`, gives the bytes as they were sent: in a proxy, on both bodies (pass the header on), to check a webhook signature over the raw body, or to keep a download as the server has it. `read_json` and `read_form` refuse a compressed body even then.
+- Only one of them: two panic, and so does one after a read that succeeded.
 
 ## Streaming
 
@@ -272,9 +296,9 @@ test "client reads from a simulated origin" (sim: testing::World) {
 - Use `http::Url.parse(text)` to validate an absolute HTTP or HTTPS URL and inspect its parts without making a request. It does no DNS lookup or percent decoding. See `kova doc http::Url.parse` for what it rejects.
 - Requests: `http::ClientRequest.new(method, url)`, `.text(...)`, `.json(method, url, value)`, `.bytes(...)`, `.form(method, url, params)`; then `request.headers->put(...)` and `request->set_query(params)`. Put outside text in a path segment with `http::percent_encode(text)`.
 - Failures are `std::IoError` (`kova doc io#ioerror`); `BadUrl`, `BadHeader` and `BadBody` are refused before anything is sent.
-- `ClientRequest.json` defers encoding errors to `send` (`BadBody`). `response->read_json<T>(limit, io)` reports `BadResponse` if the document cannot be decoded, `TooLarge` past the limit, or `Unsupported` for a compressed answer. It does not check the Content-Type header.
+- `ClientRequest.json` defers encoding errors to `send` (`BadBody`). `response->read_json<T>(limit, io)` reports `BadResponse` if the document cannot be decoded, `TooLarge` past the limit, or `Unsupported` for a compressed answer without `accept_compressed`. It does not check the Content-Type header.
 - `send` returns a 3xx as is; `client.send_following_redirects(request, io)` follows up to 10 hops. A 303, or a 301 or 302 after POST, becomes a GET with no body. Across origins, only a bodyless GET or HEAD is followed, never from HTTPS to HTTP; of the caller's headers only `accept`, Accept-Encoding, Accept-Language, User-Agent and `range` carry over. A chain that cannot continue gives `RedirectFailed`.
-- `std` sends only `host`, framing headers and `accept-encoding: identity`: no user agent, cookie jar or proxy. To fetch compressed, put your own Accept-Encoding header, call `response.body->keep_compressed()` before the first read, and decode by the answer's Content-Encoding (`gzip`, `zstd`, or `deflate`, which is `std::zlib`): `kova doc files-and-os#compressed-files`. Without that call, every read of a compressed answer fails with `Unsupported`.
+- `std` sends only `host`, framing headers and `accept-encoding: identity`: no user agent, cookie jar or proxy. To fetch compressed, call `request->accept_compressed(limit)` before the send: [Compressed Bodies](#compressed-bodies).
 - Stream a request body with `http::ClientStream.open(client, request, io)`. If `out->write(piece, io)` returns `http::Upload.Refused`, stop producing pieces and call `out->finish(io)` for the response. For a known length use `http::ClientStream.open_with_length(client, request, length, io)`: an overlong write gives `TooLarge`; finishing short gives `UnexpectedEof`.
 - `https://` uses `std::tls` (TLS 1.3 and 1.2, client only). A null `ClientConfig.roots` means the system's roots. To trust only a private CA: `config.roots = try tls::Roots.parse_pem(pem)`; to add it to the system's, start from `try tls::Roots.system(io)` and call `roots->add_pem(pem)`.
 

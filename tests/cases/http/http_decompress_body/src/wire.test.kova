@@ -1,0 +1,166 @@
+import std
+import std::http
+import std::testing
+
+fn std_limits() http::Limits {
+    return http::Limits{ .. }
+}
+
+const CHUNKED: String = "transfer-encoding: chunked\r\n"
+const CLOSE: String = "connection: close\r\n"
+
+test "a refusal comes before `100 Continue`, and a body that is read after it" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let expect = "expect: 100-continue\r\n"
+    let coded: String = try talk(
+        [head("/whole/9/9", "br", "${expect}content-length: 9\r\n")],
+        std_limits(),
+        io,
+    )
+    testing::expect(
+        coded
+        == "HTTP/1.1 415 Unsupported Media Type\r\naccept-encoding: zstd, gzip\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    let large: String = try talk(
+        [head("/whole/256/256", "gzip", "${expect}content-length: 1282\r\n")],
+        std_limits(),
+        io,
+    )
+    testing::expect(
+        large == "HTTP/1.1 413 Content Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    let body: List<u8> = compress("gzip", "hello")
+    let start: String = head("/whole/256/256", "gzip", "${expect}content-length: ${body.len()}\r\n")
+    let next = "POST /unread HTTP/1.1\r\nhost: shop\r\nconnection: close\r\n\r\n"
+    let read: String = try talk([start, "${String.over(body)}${next}"], std_limits(), io)
+    testing::expect(read.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"))
+    testing::expect(read.contains("\r\n\r\nhelloHTTP/1.1 204 No Content\r\n"))
+}
+
+test "no bytes decode to none, whatever the head names" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let last: String = head("/whole/9/9", "zstd", "${CLOSE}${CHUNKED}")
+    let got: String = try talk(
+        [
+            "${head("/whole/9/9", "br", "content-length: 0\r\n")}${head("/pieces/9/9", "gzip", CHUNKED)}0\r\n\r\n${last}0\r\n\r\n",
+        ],
+        std_limits(),
+        io,
+    )
+    var count: usize = 0
+    for answer in got.split("HTTP/1.1 ") {
+        if answer.starts_with("200 OK") {
+            testing::expect(answer.contains("content-length: 0\r\n"))
+            count += 1
+        }
+    }
+    testing::expect(count == 3)
+    // With no bytes nothing is decoded, so the head is as it came.
+    testing::expect(got.contains("x-coding: br\r\nx-length: 0\r\n"))
+}
+
+// The data's end in a chunk, and the body's end 2 seconds later: the data is whole only then, and
+// the connection serves the next request.
+test "the connection goes on after a body whose data ends before the body does" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = compress(coding, "hello")
+        for path in ["/whole/99/99", "/pieces/99/2"] {
+            let start: String = head(path, coding, CHUNKED)
+            let next: String = head(path, coding, "${CLOSE}content-length: ${body.len()}\r\n")
+            let got: String = try talk(
+                ["${start}${chunk(body)}", "0\r\n\r\n${next}${String.over(body)}"],
+                std_limits(),
+                io,
+            )
+            testing::expect(got.contains("\r\n\r\nhelloHTTP/1.1 200 OK\r\n"))
+            testing::expect(got.ends_with("\r\n\r\nhello"))
+        }
+    }
+}
+
+// Both are whole on the wire, so nothing of them is taken for the next request; each refusal ends
+// the connection, but one the handler answers itself doesn't have to.
+test "a body that ends before its data does is refused, and nothing after it is read as data" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = compress("gzip", "hello")
+    let short: usize = body.len() - 3
+    let next: String = head("/unread", "gzip", "${CLOSE}content-length: 0\r\n")
+    let cut: String = String.over(body[..<short]).clone()
+    let framing = "content-length: ${short}\r\n"
+    let refused: String = try talk(
+        ["${head("/whole/99/99", "gzip", framing)}${cut}${next}"],
+        std_limits(),
+        io,
+    )
+    testing::expect(refused.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    testing::expect(refused.ends_with("\r\n\r\nthe gzip data of the body ends early"))
+    let caught: String = try talk(
+        ["${head("/caught", "gzip", framing)}${cut}${next}"],
+        std_limits(),
+        io,
+    )
+    testing::expect(
+        caught.contains("null std::IoError.UnexpectedEof std::IoError.UnexpectedEofHTTP/1.1 204 "),
+    )
+}
+
+test "a body whose framing breaks, or stalls, is answered as a plain one is" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = compress("zstd", "hello")
+    let start: String = head("/whole/99/99", "zstd", CHUNKED)
+    let broken: String = try talk(["${start}${chunk(body)}nine\r\n"], std_limits(), io)
+    testing::expect(broken.starts_with("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n"))
+    let stalled: String = try talk(
+        ["${start}${chunk(body[..<7])}"],
+        http::Limits{ body_idle: 5s, .. },
+        io,
+    )
+    testing::expect(stalled.starts_with("HTTP/1.1 408 Request Timeout\r\n"))
+}
+
+// Each byte sent comes in a chunk of its own, 2 seconds after the one before, so every read is
+// stopped at each of them.
+test "a decoded read stopped at every byte goes on where it was" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let text = "one two three, one two three, one two three"
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = compress(coding, text)
+        // Whole reads alone, and with pieces between them, of what those saved.
+        for size in [_]usize([0, 1, 5]) {
+            var steps = List<String>.new()
+            steps->push(head("/stopped/${size}", coding, "${CLOSE}${CHUNKED}"))
+            for i in 0..<body.len() {
+                // The chunk's own lines are cut too.
+                steps->push("1\r\n${String.over(body[i..<(i + 1)])}")
+                steps->push("\r\n")
+            }
+            steps->push("0\r\n\r\n")
+            let got: String = try talk(steps, std_limits(), io)
+            testing::expect(got.starts_with("HTTP/1.1 200 OK\r\n"))
+            testing::expect(got.ends_with("\r\n\r\n${text}"))
+            testing::expect(!got.contains("x-stops: 0\r\n"))
+        }
+    }
+}
+
+test "a body can be left unread, and the connection goes on" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let body: List<u8> = compress("gzip", "hello")
+    let framing = "content-length: ${body.len()}\r\n"
+    let got: String = try talk(
+        [
+            "${head("/unread", "gzip", framing)}${String.over(body)}${head("/whole/9/9", "gzip", "${CLOSE}${framing}")}${String.over(body)}",
+        ],
+        std_limits(),
+        io,
+    )
+    testing::expect(got.starts_with("HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\n"))
+    testing::expect(got.ends_with("\r\n\r\nhello"))
+}

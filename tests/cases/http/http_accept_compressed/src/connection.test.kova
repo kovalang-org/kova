@@ -1,0 +1,136 @@
+// The connection an answer came on goes back to the client with the last byte sent, though the
+// decoder may hold more; and a stopped read goes on where it was.
+import std
+import std::http
+import std::testing
+
+// 90 KB that compress to a few hundred bytes, so they come in one read.
+fn long_text() String {
+    var out = ""
+    for i in 0..<9000 {
+        out->append("line ${i % 1000 + 1000}\n")
+    }
+    return out
+}
+
+fn read_beside_another(client: http::Client, io: std::Io) !std::IoError {
+    let io_timed: std::Io = io.within(5s)
+    let text: String = long_text()
+    for _ in 0..<2 {
+        var first: http::ClientResponse = try client.send(asking("/first", 1 << 20), io_timed)
+        var got = List<u8>.new()
+        var buf = List<u8>.filled(1000, 0)
+        var asked = false
+        for let piece = try first.body->read(mut buf, io_timed) {
+            got->append(piece)
+            if got.len() >= 80000 && !asked {
+                asked = true
+                // All that was sent is read: another request goes on the same connection.
+                var second: http::ClientResponse = try client.send(asking("/second", 9), io_timed)
+                testing::expect(try second.body->read_all(9, io_timed) == "second")
+            }
+        }
+        testing::expect(String.from(own got) == text)
+    }
+}
+
+test "the last decoded bytes come after the connection went back" (sim: testing::World) {
+    var plan = List<String>.new()
+    for coding in ["gzip", "zstd"] {
+        plan->push(answer(coding, compress(coding, long_text())))
+        plan->push(answer(coding, compress(coding, "second")))
+    }
+    let seen: Seen = try with_peer(plan, read_beside_another, sim.io())
+    testing::expect(seen.connections == 1)
+    testing::expect(seen.heads[1].starts_with("GET /second "))
+}
+
+// Reads that stop after 7 seconds, of a peer that is silent for 10 at a time.
+fn read_stopped(client: http::Client, io: std::Io) !std::IoError {
+    for size in [_]usize([0, 1, 3, 0, 1, 3]) {
+        var got: http::ClientResponse = try client.send(asking("/", 99), io.within(5s))
+        var text = List<u8>.new()
+        var buf = List<u8>.filled(4, 0)
+        var stops: usize = 0
+        for {
+            let rest: String!std::IoError = got.body->read_all(99, io.within(7s))
+            if rest.error == null {
+                text->append(rest.bytes())
+                break
+            }
+            testing::expect(rest.error == std::IoError.TimedOut)
+            stops += 1
+            if size != 0 {
+                // What the stopped read had decoded, if anything.
+                let piece: ?[]u8!std::IoError = got.body->read(mut buf[..<size], io.within(12s))
+                if piece.error == null && piece != null {
+                    text->append(piece)
+                }
+            }
+        }
+        testing::expect(String.from(own text) == TEXT && stops > 1)
+        var next: http::ClientResponse = try client.send(asking("/", 99), io.within(5s))
+        testing::expect(try next.body->read_all(99, io.within(5s)) == "next")
+    }
+}
+
+test "a decoded read that was stopped goes on, and its connection serves the next request" (
+    sim: testing::World,
+) {
+    var plan = List<String>.new()
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = compress(coding, TEXT)
+        for _ in 0..<3 {
+            plan->push(chunked(coding))
+            // Cut in the format's head, in its data, in its checksum, and before the body's end.
+            var at: usize = 0
+            for to in [3, 20, body.len() - 2, body.len()] {
+                plan->push("~${chunk(body[at..<to])}")
+                at = to
+            }
+            plan->push("~0\r\n\r\n")
+            plan->push(answer(coding, compress(coding, "next")))
+        }
+    }
+    let seen: Seen = try with_peer(plan, read_stopped, sim.io())
+    testing::expect(seen.connections == 1)
+}
+
+fn read_stopped_then_failed(client: http::Client, io: std::Io) !std::IoError {
+    for most in [_]usize([99, 1]) {
+        var got: http::ClientResponse = try client.send(asking("/", 99), io.within(5s))
+        testing::expect(got.body->read_all(99, io.within(12s)).error == std::IoError.TimedOut)
+        var failure: std::IoError = std::IoError.Corrupt
+        if most == 1 {
+            failure = std::IoError.TooLarge
+        }
+        testing::expect(got.body->read_all(most, io.within(12s)).error == failure)
+        var buf = [4]u8.filled(0)
+        testing::expect(got.body->read(mut buf, io.within(12s)).error == failure)
+    }
+}
+
+test "what a stopped read had decoded isn't given once the body failed" (sim: testing::World) {
+    var plan = List<String>.new()
+    let body: List<u8> = compress("gzip", TEXT)
+    for _ in 0..<2 {
+        plan->push(chunked("gzip"))
+        plan->push("~${chunk(body[..<20])}")
+        plan->push("~${chunk("not gzip".bytes())}")
+    }
+    try with_peer(plan, read_stopped_then_failed, sim.io())
+}
+
+fn read_until_close(client: http::Client, io: std::Io) !std::IoError {
+    testing::expect(try refusal(client, 43, io) == "200 none null")
+    testing::expect(try refusal(client, 42, io) == "200 none std::IoError.TooLarge")
+    // Nothing says that the peer sent all it had, so no bytes at all are data cut short.
+    testing::expect(try refusal(client, 99, io) == "200 none std::IoError.UnexpectedEof")
+}
+
+test "an answer that its peer's close ends is decoded to there" (sim: testing::World) {
+    let head = "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\n\r\n"
+    let whole = "${head}${String.over(compress("gzip", TEXT))}!"
+    let seen: Seen = try with_peer([whole, whole, "${head}!"], read_until_close, sim.io())
+    testing::expect(seen.connections == 3)
+}

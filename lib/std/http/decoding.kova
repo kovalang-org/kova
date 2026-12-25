@@ -1,0 +1,322 @@
+// A compressed body read as what it decodes to: a request's by `req->decompress_body(limit)`, a
+// response's by `request->accept_compressed(limit)`. The decoder stands between the body's reads
+// and `Borrowed`, which alone knows where the body ends on the connection. A body holds it through
+// function values that only those two calls set, so a program with neither links no decoder.
+import std
+import std::ascii
+import std::gzip
+import std::math
+import std::mem
+import std::os
+import std::zstd
+
+// The formats a body is decoded from, as `accept-encoding` lists them: some servers take the first
+// they know, whatever RFC 9110 says of the order, and zstd costs both sides less.
+const DECODED: String = "zstd, gzip"
+
+// The widest window of zstd's that is read here, as RFC 9659 has it for HTTP: what a sender can
+// make each body hold.
+const ZSTD_WINDOW: u64 = 8 * 1024 * 1024
+
+// The one coding the head names, or null for any other, or several: chains are legal, almost
+// unused, and work without end for whoever undoes them.
+fn (headers: Headers).coding() ?Coding {
+    var found: ?Coding = null
+    var lines: usize = 0
+    for line in headers.values("content-encoding") {
+        lines += 1
+        if ascii::equal_ignore_case(line, "gzip") || ascii::equal_ignore_case(line, "x-gzip") {
+            found = Coding.Gzip
+        } else if ascii::equal_ignore_case(line, "zstd") {
+            found = Coding.Zstd
+        }
+    }
+    if lines != 1 {
+        return null
+    }
+    return found
+}
+
+// Has a gzip or zstd request body, by its `content-encoding`, read as what it decodes to; one
+// without, as sent. It gives at most `limit` bytes in all, whatever the reads after it allow. Keep
+// `limit` small: a few hundred bytes sent can make the server hold that much, and 8 MiB more while
+// a zstd body is read. `io.within(d)` around the read bounds how long.
+//
+// It waits for nothing. Another format fails with `std::IoError.Unsupported` (415), and a
+// `content-length` too large already with `std::IoError.TooLarge` (413), both before
+// `100 Continue`. Then a read fails with `TooLarge` past the limit (413), and for damaged data
+// with `Corrupt`, for data cut short with `UnexpectedEof`, and for a zstd window over 8 MiB or a
+// dictionary with `Unsupported` (400). Once a body is decoded, its `content-encoding` and
+// `content-length` are gone from `req.headers`. Call it once, before the first read: after a read,
+// a second time or beside `keep_compressed` it panics, but where the body already failed, it gives
+// that failure again.
+// Also: Rust "tower_http::decompression::RequestDecompressionLayer", Node "body-parser inflate".
+pub fn (req: mut Request)->decompress_body(limit: usize) !std::IoError {
+    if req.body.read_failed != null {
+        return req.body.read_failed
+    }
+    if req.body.read_started {
+        panic("req->decompress_body(limit) after a read of the body: call it before the first read, whatever the body's `content-encoding`")
+    }
+    if req.body.as_sent {
+        panic("req->decompress_body(limit) after `req.body->keep_compressed()`, which has the body read as it was sent: keep one of the two lines")
+    }
+    if req.body.limited {
+        panic("req->decompress_body(limit) a second time, which would leave unclear which limit holds: call it once")
+    }
+    req.body->decompress(mut req.headers, false, limit)
+    try req.body->admit()
+}
+
+// What `accept_compressed` asks of the answer: its limit, and the function that has its body
+// decoded.
+struct Accepting {
+    limit: usize,
+    decompress: fn(mut Body, mut Headers, bool, usize),
+}
+
+// Asks for a compressed answer, whose body then reads as what it decodes to, at most `limit`
+// bytes in all, whatever the reads after it allow. Keep `limit` small for a server you don't
+// trust: a few hundred bytes sent can decode to that much. Not for a download to keep as the
+// server has it, as a `.tar.gz`: that is `keep_compressed` on the answer's body.
+//
+// It sends `accept-encoding: zstd, gzip` in place of a line of yours; beside a `range` header,
+// `identity`, as a part of compressed data can't be decoded. A plain answer reads as ever, held to
+// `limit`. A compressed one has no `content-encoding` and no `content-length` in its `headers`,
+// and its reads fail as a request's do after `req->decompress_body(limit)`. An answer in another
+// format still gives its status and headers, and reading its body fails with
+// `std::IoError.Unsupported`. Called twice, the last limit holds.
+// Also: Rust "reqwest::ClientBuilder::gzip", curl "--compressed".
+pub fn (request: mut ClientRequest)->accept_compressed(limit: usize) {
+    request.accepting = Accepting{ limit: limit, decompress: Body.decompress }
+}
+
+// Has the body, of the head `headers`, read as what it decodes to, or refuses it, and then every
+// read fails. `partial`: it is a part of a whole, as a 206's.
+fn (body: mut Body)->decompress(headers: mut Headers, partial: bool, limit: usize) {
+    body.limited = true
+    if body.borrowed == null || body.borrowed.ended {
+        // No bytes: nothing to decode, whatever the head says.
+        return
+    }
+    if body.borrowed.failed != null {
+        return
+    }
+    var most = u64(limit)
+    var coding: ?Coding = null
+    if body.coded {
+        if !partial {
+            coding = headers.coding()
+        }
+        if coding == null {
+            body->refuse_coded(DECODED)
+            return
+        }
+        // Data that doesn't compress grows a little, so that what fits plain fits compressed.
+        most += math::min(most / 256 + 1024, u64.MAX - most)
+    }
+    body.borrowed.most = most
+    if body.borrowed.length_left() > most {
+        body.read_failed = body.borrowed->refuse(413)
+        return
+    }
+    if coding != null {
+        body.decoding = Decoding.new(coding, body.borrowed.chunked, u64(limit))
+        body.coded = false
+        headers->remove("content-encoding")
+        headers->remove("content-length")
+    }
+}
+
+// What a body is decoded with. Its functions are values, so that a program in which nothing makes
+// one links no decoder.
+struct Decoding {
+    work: indirect DecodingWork,
+    read: fn(mut DecodingWork, mut ?Borrowed, mut []u8, std::Io) ?usize!std::IoError,
+    read_all: fn(mut DecodingWork, mut ?Borrowed, usize, std::Io) String!std::IoError,
+}
+
+// The decoder of a body, and what it gave that no read has taken.
+struct DecodingWork {
+    // Null once the data has ended or failed, so that what it held, a window of up to 8 MiB, is
+    // free while the handler goes on.
+    decoder: ?Decoder,
+    // The format's name, for the line of a 400.
+    format: String,
+    // Framed as chunks, of which none came yet: ended so, the body has no bytes, as one of
+    // `content-length: 0`, and is no damaged data.
+    empty: bool,
+    saved: Saved,
+    failed: ?std::IoError,
+}
+
+enum Decoder {
+    Gzip {
+        from: gzip::Reader<Sent>,
+    },
+    Zstd {
+        from: zstd::Reader<Sent>,
+    },
+}
+
+fn Decoding.new(coding: Coding, chunked: bool, limit: u64) Decoding {
+    // Each read lends it the body as sent.
+    let none = Sent{ borrowed: null, some: false }
+    let decoder: Decoder
+    let format: String
+    if coding == Coding.Gzip {
+        decoder = Decoder.Gzip{ from: gzip::Reader<Sent>.new(own none, limit) }
+        format = "gzip"
+    } else {
+        decoder = Decoder.Zstd{ from: zstd::Reader<Sent>.new_within(own none, limit, ZSTD_WINDOW) }
+        format = "zstd"
+    }
+    return Decoding{
+        work: DecodingWork{
+            decoder: own decoder,
+            format: own format,
+            empty: chunked,
+            saved: Saved.new(),
+            failed: null,
+        },
+        read: DecodingWork.piece,
+        read_all: DecodingWork.whole,
+    }
+}
+
+fn (decoder: mut Decoder)->read(
+    sent: mut Sent,
+    buf: mut []u8,
+    io: std::Io,
+) ?[]u8!std::IoError in buf {
+    match decoder {
+        Decoder.Gzip => return try decoder.from->read_from(mut sent, mut buf, io)
+        Decoder.Zstd => return try decoder.from->read_from(mut sent, mut buf, io)
+    }
+}
+
+// The body as it was sent, which its decoder reads: null once the connection went back to the
+// client, as it does with the body's last byte.
+struct Sent implements std::Reader {
+    borrowed: ?Borrowed,
+    // A byte came.
+    some: bool,
+}
+
+#must_use
+fn (sent: mut Sent)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if sent.borrowed == null {
+        return null
+    }
+    let got: ?[]u8 = try sent.borrowed->read_fresh(mut buf, io)
+    if got != null {
+        sent.some = true
+    }
+    return got
+}
+
+// The next decoded bytes of the body `from` holds, those a stopped `read_all` saved first.
+fn (work: mut DecodingWork)->piece(
+    from: mut ?Borrowed,
+    buf: mut []u8,
+    io: std::Io,
+) ?usize!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    if work.saved.count() != 0 {
+        return work.saved->give(mut buf)
+    }
+    return try work->decode(mut from, mut buf, io)
+}
+
+fn (work: mut DecodingWork)->whole(
+    from: mut ?Borrowed,
+    limit: usize,
+    io: std::Io,
+) String!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    var count: usize = work.saved.count()
+    if count > limit {
+        return work->spoil(mut from, std::IoError.TooLarge)
+    }
+    var buf = List<u8>.filled(16 * 1024, 0)
+    for let n = try work->decode(mut from, mut buf, io) {
+        if n > limit - count {
+            return work->spoil(mut from, std::IoError.TooLarge)
+        }
+        work.saved.bytes->append_copies(buf[..<n])
+        count += n
+    }
+    return work.saved->take()
+}
+
+// Decodes the next bytes, past those saved.
+fn (work: mut DecodingWork)->decode(
+    from: mut ?Borrowed,
+    buf: mut []u8,
+    io: std::Io,
+) ?usize!std::IoError {
+    if work.failed != null {
+        return work.failed
+    }
+    if work.decoder == null {
+        return null
+    }
+    var sent = Sent{ borrowed: mem::replace(mut from, null), some: false }
+    let got: ?[]u8!std::IoError = work.decoder->read(mut sent, mut buf, io)
+    from.* = own sent.borrowed
+    if sent.some {
+        work.empty = false
+    }
+    if got.error == null {
+        if got == null {
+            work.decoder = null
+            return null
+        }
+        return got.len()
+    }
+    let e: std::IoError = got.error
+    if from != null && from.failed != null {
+        // The body as sent broke, not what it decodes to: `Borrowed` has said why.
+        return work->fail(e)
+    }
+    if e == std::IoError.Cancelled || e == std::IoError.TimedOut {
+        return e
+    }
+    if e == std::IoError.UnexpectedEof && work.empty {
+        work.decoder = null
+        return null
+    }
+    return work->spoil(mut from, e)
+}
+
+// Has every later read fail with `e`, and frees what they would have read.
+fn (work: mut DecodingWork)->fail(e: std::IoError) std::IoError {
+    work.decoder = null
+    work.saved = Saved.new()
+    work.failed = e
+    return e
+}
+
+// Fails with `e`, the decoder's failure or a limit's, and a handler that fails with it is answered
+// 413, or 400 with a line that says what is wrong.
+fn (work: mut DecodingWork)->spoil(from: mut ?Borrowed, e: std::IoError) std::IoError {
+    work->fail(e)
+    if from == null || from.client {
+        return e
+    }
+    if e == std::IoError.TooLarge {
+        return from->refuse(413)
+    }
+    let why: String
+    if e == std::IoError.UnexpectedEof {
+        why = "the ${work.format} data of the body ends early"
+    } else if e == std::IoError.Unsupported {
+        why = "the ${work.format} data of the body needs a dictionary, or a window over 8 MiB"
+    } else {
+        why = "the ${work.format} data of the body is damaged"
+    }
+    from.refused = 400
+    from.refusal = Response.text(400, own why)
+    from.failed = e
+    return e
+}

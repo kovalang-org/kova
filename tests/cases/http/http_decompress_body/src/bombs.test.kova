@@ -1,0 +1,98 @@
+// A few bytes that decode to many: the read ends at the limit, whatever is still to come.
+import std
+import std::httptest
+import std::testing
+import std::http
+
+const LIMIT: usize = 128 * 1024
+
+// A frame of zstd's in 4 bytes for each 128 KiB: `blocks` blocks of one repeated byte, in a window
+// of 1 MiB, and with `last` the frame's end.
+fn repeated(blocks: usize, last: bool) List<u8> {
+    var out = List<u8>.new()
+    out->append([_]u8([0x28, 0xB5, 0x2F, 0xFD, 0, 0x50]))
+    for i in 0..<blocks {
+        var kind: u8 = 2
+        if last && i == blocks - 1 {
+            kind = 3
+        }
+        out->append([kind, 0, 0x10, 'a'])
+    }
+    return out
+}
+
+// Decodes to `blocks` times 128 KiB.
+fn bomb(coding: String, blocks: usize) List<u8> {
+    if coding == "gzip" {
+        return compress(coding, "a".repeat(blocks * 128 * 1024))
+    }
+    return repeated(blocks, true)
+}
+
+test "a bomb is refused at the limit, before the rest is read" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = bomb(coding, 64)
+        testing::expect(body.len() < 10000)
+        for path in [
+            "/whole/${LIMIT}/99999999",
+            "/whole/99999999/${LIMIT}",
+            "/pieces/${LIMIT}/4096",
+        ] {
+            let got: httptest::Recorded = try post(path, [coding], body, io)
+            testing::expect(line(got) == "413 ")
+            testing::expect(got.exchange.received < 5000)
+        }
+    }
+    // Exactly the limit is no bomb.
+    let whole: httptest::Recorded = try post(
+        "/whole/${LIMIT}/${LIMIT}",
+        ["zstd"],
+        repeated(1, true),
+        io,
+    )
+    testing::expect(whole.status == 200 && whole.body == "a".repeat(LIMIT))
+}
+
+test "a loop over a bomb gets the limit's bytes and no more" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        var sent: http::ClientRequest = upload("/pieces/${LIMIT}/1000", [coding], bomb(coding, 8))
+        sent.headers->put("x-count", "yes")
+        let got: httptest::Recorded = try httptest::call(routes(), true, sent, io)
+        testing::expect(line(got) == "422 std::IoError.TooLarge after ${LIMIT}")
+    }
+}
+
+test "a frame that says it is larger than the limit is refused before it is decoded" (
+    sim: testing::World,
+) {
+    // It names 2^40 bytes, in a window of 1 KiB.
+    let claim: [_]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x0A, 0, 0, 'a']
+    testing::expect(line(try post("/pieces/99/9", ["zstd"], claim, sim.io())) == "413 ")
+}
+
+// The peer sends no more than passes the limit: were the rest waited for, the answer would be 408.
+test "a bomb whose sender holds back the rest is refused as soon as it passes the limit" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for coding in ["gzip", "zstd"] {
+        let body: List<u8> = bomb(coding, 8)
+        var sent: usize = 400
+        if coding == "zstd" {
+            // 2 blocks, one more than the limit holds.
+            sent = 6 + 2 * 4
+        }
+        let start: String = head("/whole/${LIMIT}/${LIMIT}", coding, CHUNKED)
+        // The last bytes come one at a time, 2 seconds apart.
+        var steps = List<String>.new()
+        steps->push("${start}${chunk(body[..<(sent - 5)])}")
+        for i in (sent - 5)..<sent {
+            steps->push(chunk(body[i..<(i + 1)]))
+        }
+        let got: String = try talk(steps, std_limits(), io)
+        testing::expect(got.starts_with("HTTP/1.1 413 Content Too Large\r\n"))
+        testing::expect(got.count("HTTP/1.1 ") == 1)
+    }
+}

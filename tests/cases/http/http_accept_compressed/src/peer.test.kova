@@ -1,0 +1,118 @@
+// A peer that answers by a script, and what a client asks of it.
+import std
+import std::gzip
+import std::http
+import std::net
+import std::time
+import std::zstd
+
+// What the peer saw: the head of each request, and how many connections they came on.
+struct Seen {
+    heads: List<String>,
+    connections: usize,
+}
+
+// Answers each request with the next of `plan`; one that starts with `~` goes 10 seconds after
+// what came before it, with no request read. One that ends in `!` ends its connection.
+fn peer(listener: mut net::Listener, plan: []String, io: std::Io) Seen!std::IoError {
+    var seen = Seen{ heads: List<String>.new(), connections: 0 }
+    var i: usize = 0
+    for i < plan.len() {
+        let conn: net::Connection = try listener->accept(io)
+        seen.connections += 1
+        let halves: net::Halves = (own conn).split()
+        var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+        var output: net::WriteHalf = own halves.writer
+        for i < plan.len() {
+            var step: String = plan[i].clone()
+            if step.starts_with("~") {
+                step = step[1..].clone()
+                try time::sleep(10s, io)
+            } else {
+                let head: String = try read_head(mut input, io)
+                if head.len() == 0 {
+                    break
+                }
+                seen.heads->push(own head)
+            }
+            i += 1
+            if step.ends_with("!") {
+                try output->write(step[..<(step.len() - 1)], io)
+                break
+            }
+            if output->write(step, io).error != null {
+                break
+            }
+        }
+    }
+    return seen
+}
+
+// A request's head, or nothing where the client closed the connection first.
+fn read_head(input: mut std::BufferedReader<net::ReadHalf>, io: std::Io) String!std::IoError {
+    var head = ""
+    for {
+        let line: ?String = try input->read_line(65536, io)
+        if line == null || line.len() == 0 {
+            return head
+        }
+        head->append("${line}\n")
+    }
+}
+
+const BALANCED: std::CompressionLevel = std::CompressionLevel.Balanced
+
+// `text` in the format `coding` names.
+fn compress(coding: String, text: String) List<u8> {
+    if coding == "gzip" {
+        return gzip::compress(text, BALANCED)
+    }
+    return zstd::compress(text, BALANCED)
+}
+
+// An answer of `body`, with its length.
+fn answer(coding: String, body: []u8) String {
+    return answer_as("200 OK", coding, body)
+}
+
+fn answer_as(status: String, coding: String, body: []u8) String {
+    return "HTTP/1.1 ${status}\r\ncontent-encoding: ${coding}\r\netag: \"7\"\r\ncontent-length: ${body.len()}\r\n\r\n${String.over(body)}"
+}
+
+fn chunked(coding: String) String {
+    return "HTTP/1.1 200 OK\r\ncontent-encoding: ${coding}\r\ntransfer-encoding: chunked\r\n\r\n"
+}
+
+fn chunk(bytes: []u8) String {
+    return "${bytes.len():x}\r\n${String.over(bytes)}\r\n"
+}
+
+fn asking(path: String, limit: usize) http::ClientRequest {
+    var request = http::ClientRequest.new(http::Method.Get, "http://peer${path}")
+    request->accept_compressed(limit)
+    return request
+}
+
+// Runs `fetch` beside a peer that answers by `plan`.
+fn with_peer(
+    plan: []String,
+    fetch: own fn(http::Client, std::Io) !std::IoError,
+    io: std::Io,
+) Seen!std::IoError {
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let seen: Seen
+    taskgroup (io) {
+        seen = try spawn peer(mut listener, plan, io)
+        try spawn run(fetch, client, io)
+    }
+    return seen
+}
+
+fn run(
+    fetch: fn(http::Client, std::Io) !std::IoError,
+    client: http::Client,
+    io: std::Io,
+) !std::IoError {
+    try fetch(client, io)
+}

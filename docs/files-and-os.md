@@ -120,7 +120,7 @@ pub fn count_errors(path: String, io: std::Io) u64!std::IoError {
 }
 ```
 
-Save a compressed upload to disk. The file appears only if all of it was right:
+Save what an uploaded `.gz` file holds to disk. The file appears only if all of it was right:
 
 ```kova
 import std
@@ -160,7 +160,7 @@ pub fn save_rows(rows: []String, path: String, io: std::Io) !std::IoError {
 }
 ```
 
-A small compressed request that is answered from memory: call `req.body->keep_compressed()`, read it with `req.body->read_all`, call `decompress`, and answer 413 for `TooLarge` and 400 for the rest.
+A compressed request or answer of HTTP needs none of this: `try req->decompress_body(limit)` in a handler and `request->accept_compressed(limit)` on a client's request have the body read decoded (`kova doc http-tls`).
 
 ## Writing Files
 
