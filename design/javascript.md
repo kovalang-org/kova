@@ -2,7 +2,7 @@
 
 Part of the [design brief](README.md). Related: [C ABI](c-abi.md) (`export c fn`, the same idea for C), [Modules and packages](modules.md) (`targets`, visibility), [Concurrency](concurrency.md) (tasks, `lock`), [Errors](errors.md).
 
-A library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. `kova check` checks the marks; the module and its types aren't written yet, and a build for `browser-wasm` of a package that has them says so rather than leave them out.
+A library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. A build for `browser-wasm` writes three files: the module, the script that loads it, and that script's types. An export with `io` and a library with C of its own aren't built yet, and are errors.
 
 ```kova
 export js fn search(index: Index, query: String, limit: usize) List<u32> { … }
@@ -53,6 +53,16 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 - **`usize` is a `number`, `u64` a `bigint`,** by type and never by value, so that a count doesn't change its type as it grows. A page's `usize` has 32 bits.
 - **An enum doesn't cross yet.** C gets one as a handle, but JavaScript has a better form for it, a string or a tagged object, and a handle now would be in the way of that. The error says to return a `String` or a number, or a struct that holds it. An error's enum is no value here: it is thrown.
 - **A list of structs, a `Map` and a type of `std` don't cross.** A struct that holds one does, with a function for each thing a page reads from it.
+
+## The module
+
+- **`instantiate()` is all a page must know.** It loads `app.wasm` from beside `app.js`, by `new URL("./app.wasm", import.meta.url)`, the one form that browsers, bundlers, workers and Node all understand. Each call gives a program of its own, with its own memory; the compiled code is shared.
+- **All arguments are checked before any is taken,** so a call that throws a `TypeError` has changed nothing. JavaScript would turn `-1` into 4294967295 and `"5"` into 5 in silence.
+- **Use after `free()` is an error that names the parameter,** as is an object given up by `own`, one that is two arguments where either is changed or kept, and one of another `instantiate()`. Each would be a write to memory that is something else by then.
+- **A second `free()` does nothing,** as with `close()` elsewhere in JavaScript, so that cleaning up needs no condition.
+- **Nothing is freed by JavaScript's garbage collector.** It may run late or never, and would hide a leak until the page is large. A development build warns of an object that it finds forgotten.
+- **A panic ends the instance.** Its message goes to the console and into the `Error` that is thrown. A page that wants to go on calls `instantiate()` again, and only a page can know what to do with the state that is lost.
+- **A thrown error is an `Error` with the type's name and the value's text.** A class for each error type would be one more thing to import, for a test that `error.name` does.
 
 ## Waiting
 

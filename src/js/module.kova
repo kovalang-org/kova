@@ -1,0 +1,325 @@
+//! `app.js` and `app.d.ts`. A function there checks its arguments and calls its wrapper; all else is the same for
+//! every library (`lib/runtime/os/browser/library.mjs`).
+//!
+//! A name of its own in `app.js` starts with `$`, which no name of Kova's has, so a parameter or a struct may be
+//! called anything.
+
+import kova_compiler::tables
+
+pub const FILES: [3]String = ["app.wasm", "app.js", "app.d.ts"]
+
+// The parts of `app.js` that are no library's own, as the install has them.
+pub struct Shared {
+    pub library: String,
+    // Turns the browser's stack into Kova's, in a development build.
+    pub trace: ?String,
+}
+
+pub fn (library: Library).module(name: String, shared: Shared) String {
+    var text = """
+        // The library `${name}`, written by `kova build`. Its types are in app.d.ts.
+        //
+        //     import { instantiate } from "./app.js";
+        //     const library = await instantiate();
+
+        // Each call gives a program of its own, with its own memory.
+        export async function instantiate() {
+            const $ = await $instance.start();
+            return {
+
+        """
+    for f in library.functions {
+        library.method(f, mut text)
+    }
+    text->append("    };\n}\n\n")
+    text->append(chosen(shared.library, shared.trace == null))
+    for i, c in library.classes {
+        text->append(
+            "\nclass $${c.type.name} extends $object {\n    static name = \"${c.type.name}\";\n    static drop = \"kovaDrop_${i}\";\n}\n",
+        )
+    }
+    if library.classes.len() != 0 {
+        var names = List<String>.new()
+        for c in library.classes {
+            names->push("$${c.type.name} as ${c.type.name}")
+        }
+        text->append("export { ${names.join(", ")} };\n")
+    }
+    if shared.trace != null {
+        text->append("\n${shared.trace.replace_all("export function", "function")}")
+    }
+    return text
+}
+
+// The lines for one kind of build: those from `// if release` or `// if development` on are for that one, those from
+// `// else` on for the other, up to `// end`.
+fn chosen(text: String, release: bool) String {
+    var out = ""
+    var on = true
+    for line in text.split("\n") {
+        match line.trim() {
+            "// if release" => on = release
+            "// if development" => on = !release
+            "// else" => on = !on
+            "// end" => on = true
+            _ => {
+                if on {
+                    out->append("${line}\n")
+                }
+            }
+        }
+    }
+    return out.trim_suffix("\n").clone()
+}
+
+fn (library: Library).method(f: Function, out: mut String) {
+    let names: List<String> = f.js_names()
+    var arguments = List<String>.new()
+    // Reading an array of text may run code of the page's, which could free an object that was checked before.
+    var first = ""
+    var checks = ""
+    for i, p in f.params {
+        var check: String = library.check(p, names[i])
+        if p.form.js.nullable {
+            check = "if (${names[i]} != null) ${check}"
+        }
+        if p.form.js.kind == tables::JsKind.Texts {
+            first->append("            ${check};\n")
+        } else {
+            checks->append("            ${check};\n")
+        }
+        arguments->push(p.lowered(names[i]))
+    }
+    // What one parameter changes or keeps, no other may be.
+    for i, p in f.params {
+        for j, q in f.params {
+            if (
+                p.form.js.kind == tables::JsKind.Handle
+                && q.form.js.kind == tables::JsKind.Handle
+                && p.form.class == q.form.class
+                && i < j
+                && (p.mode != tables::ParamMode.Borrow || q.mode != tables::ParamMode.Borrow)
+            ) {
+                checks->append(
+                    "            $check_apart(${names[i]}, \"${names[i]}\", ${names[j]}, \"${names[j]}\");\n",
+                )
+            }
+        }
+    }
+    if f.throws != null {
+        arguments->push("$.thrown")
+    }
+    var call = "$.wasm.${PREFIX}${f.name}(${arguments.join(", ")})"
+    let result: ?Form = f.result
+    var give = ""
+    if result != null {
+        call = library.raised(result, call)
+        give = "return "
+    }
+    if f.throws != null {
+        // It may throw, with a result or without.
+        call = "${give}$.attempt(\"${f.throws.name}\", () => ${call})"
+    } else {
+        call = "${give}$.run(() => ${call})"
+    }
+    out->append(
+        "        ${f.name}(${names.join(", ")}) {\n${first}${checks}            ${call};\n        },\n",
+    )
+}
+
+// Words that name no parameter in JavaScript.
+const RESERVED: String = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield "
+
+// The names of its parameters in JavaScript, no two of them the same.
+fn (f: Function).js_names() List<String> {
+    var names = List<String>.new()
+    for i, p in f.params {
+        var name: String = p.name.clone()
+        if name == "" || name == "_" {
+            name = "argument_${i + 1}"
+        } else if RESERVED.contains(" ${name} ") {
+            name->append("_")
+        }
+        // One that is changed gives way to those that aren't.
+        for names.contains(name) || (name != p.name && f.has_param(name)) {
+            name->append("_")
+        }
+        names->push(own name)
+    }
+    return names
+}
+
+fn (f: Function).has_param(name: String) bool {
+    for p in f.params {
+        if p.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn (library: Library).check(p: Param, name: String) String {
+    match p.form.js.kind {
+        tables::JsKind.Handle => {
+            return "$object.check(${name}, $${library.classes[p.form.class].type.name}, \"${name}\", $)"
+        }
+        tables::JsKind.Boolean => return "$check_type(${name}, \"${name}\", \"boolean\")"
+        tables::JsKind.Text => return "$check_type(${name}, \"${name}\", \"string\")"
+        tables::JsKind.Texts => return "${name} = $check_texts(${name}, \"${name}\")"
+        tables::JsKind.Array => return "$check_array(${name}, \"${name}\", ${p.form.js.name})"
+        tables::JsKind.BigInt => {
+            if p.form.item() == "u64" {
+                return "$check_bigint(${name}, \"${name}\", 0n, ${u64.MAX}n)"
+            }
+            return "$check_bigint(${name}, \"${name}\", ${i64.MIN}n, ${i64.MAX}n)"
+        }
+        tables::JsKind.Number => {
+            let range: String
+            match p.form.item() {
+                "u8" => range = "0, ${u8.MAX}"
+                "u16" => range = "0, ${u16.MAX}"
+                "u32", "usize" => range = "0, ${u32.MAX}"
+                "i8" => range = "${i8.MIN}, ${i8.MAX}"
+                "i16" => range = "${i16.MIN}, ${i16.MAX}"
+                "i32", "isize" => range = "${i32.MIN}, ${i32.MAX}"
+                _ => return "$check_type(${name}, \"${name}\", \"number\")"
+            }
+            return "$check_integer(${name}, \"${name}\", ${range})"
+        }
+    }
+}
+
+// The arguments of the wrapper for it.
+fn (p: Param).lowered(name: String) String {
+    match p.form.js.kind {
+        tables::JsKind.Handle => {
+            if p.mode == tables::ParamMode.Own {
+                return "$object.take(${name})"
+            }
+            return "$object.at(${name})"
+        }
+        tables::JsKind.Text => return "$.text(${name})"
+        tables::JsKind.Texts => return "$.texts(${name})"
+        tables::JsKind.Array => return "$.array(${p.form.js.name}, ${name})"
+        tables::JsKind.BigInt => {
+            if p.form.js.nullable {
+                return "${name} ?? 0n, ${name} != null"
+            }
+            return name.clone()
+        }
+        tables::JsKind.Number, tables::JsKind.Boolean => {
+            if p.form.js.nullable {
+                return "${name} ?? 0, ${name} != null"
+            }
+            return name.clone()
+        }
+    }
+}
+
+// The result of `call`, as JavaScript has it. WebAssembly knows no unsigned numbers.
+fn (library: Library).raised(f: Form, call: String) String {
+    match f.js.kind {
+        tables::JsKind.Handle => return "$.object($${library.classes[f.class].type.name}, ${call})"
+        tables::JsKind.Text => return "$.read_text(${call})"
+        tables::JsKind.Texts => return "$.read_texts(${call})"
+        tables::JsKind.Array => return "$.read_array(${f.js.name}, ${call})"
+        tables::JsKind.Boolean => {
+            if f.js.nullable {
+                return "[false, true, null][${call}]"
+            }
+            return "${call} !== 0"
+        }
+        _ => {}
+    }
+    if f.js.nullable {
+        let array: ?tables::JsForm = tables::js_array(f.js.item)
+        if array == null {
+            panic("a number that no array holds")
+        }
+        return "$.read_array(${array.name}, ${call})?.[0] ?? null"
+    }
+    match f.item() {
+        "u32", "usize" => return "${call} >>> 0"
+        "u64" => return "BigInt.asUintN(64, ${call})"
+        _ => return call.clone()
+    }
+}
+
+pub fn (library: Library).types(name: String) String {
+    var text = """
+        // The types of app.js, the library `${name}`, written by `kova build`.
+        /// <reference lib="esnext.disposable" />
+
+        /**
+         * Loads the library, whose module is app.wasm, beside app.js. Each call gives a program of its own, with its
+         * own memory. A panic ends one: every later call of it throws, and another `instantiate()` gives a new one.
+         */
+        export function instantiate(): Promise<Library>;
+
+        /** What the library offers. */
+        export interface Library {
+
+        """
+    for i, f in library.functions {
+        if i != 0 {
+            text->append("\n")
+        }
+        var doc: List<String> = f.doc.clone()
+        var params = List<String>.new()
+        let names: List<String> = f.js_names()
+        for j, p in f.params {
+            let param: String = names[j]
+            if p.form.js.kind == tables::JsKind.Handle && p.mode == tables::ParamMode.Own {
+                doc->push("@param ${param} is given up: it can't be used after the call.")
+            }
+            params->push("${param}: ${p.form.js.written()}")
+        }
+        if f.throws != null {
+            doc->push("@throws an `Error` with the name \"${f.throws.name}\".")
+        }
+        text->append(comment(doc, "    "))
+        let result: ?Form = f.result
+        var given = "void"
+        if result != null {
+            given = result.js.written()
+            if result.js.kind == tables::JsKind.Array {
+                given = given.replace_all("Array", "Array<ArrayBuffer>")
+            }
+        }
+        text->append("    ${f.name}(${params.join(", ")}): ${given};\n")
+    }
+    text->append("}\n")
+    for c in library.classes {
+        text->append("\n${comment(c.doc, "")}")
+        text->append("""
+            export class ${c.type.name} {
+                #private;
+                private constructor();
+                /**
+                 * Drops the object. JavaScript doesn't do that by itself, so one that isn't freed takes its memory for
+                 * good. Does nothing if it is freed already, or was given up.
+                 */
+                free(): void;
+                [Symbol.dispose](): void;
+            }
+
+            """)
+    }
+    return text
+}
+
+fn comment(lines: []String, indent: String) String {
+    if lines.len() == 0 {
+        return ""
+    }
+    if lines.len() == 1 {
+        return "${indent}/** ${lines[0].replace_all("*/", "*\\/")} */\n"
+    }
+    var text = "${indent}/**\n"
+    for line in lines {
+        text->append("${indent} * ${line.replace_all("*/", "*\\/")}".trim_end())
+        text->append("\n")
+    }
+    text->append("${indent} */\n")
+    return text
+}

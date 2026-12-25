@@ -1,0 +1,297 @@
+//! The wrappers in Kova. Each is an `export c fn`, whose parameters and result are numbers and addresses; the
+//! private functions of `std` that they call make text and arrays of those (`lib/std/javascript.kova`).
+
+import kova_compiler::tables
+
+// A source file beside those of `module`, whose private names it sees.
+pub struct WrapperFile {
+    pub module: String,
+    pub text: String,
+}
+
+// The own names of a wrapper have a capital, which no function, parameter or local of the package's has: a name means
+// one thing throughout a module.
+const PREFIX: String = "kovaCall_"
+
+struct Writer {
+    module: String,
+    imports: List<String> = List<String>.new(),
+    text: String = "",
+}
+
+// One file for each module that has an export or a class, and one for `root`, the package's root module, with what
+// no export needs alone.
+pub fn (library: Library).wrappers(root: String, package: []String) List<WrapperFile> {
+    var modules = List<String>.new()
+    modules->push(root.clone())
+    for f in library.functions {
+        if !modules.contains(f.module) {
+            modules->push(f.module.clone())
+        }
+    }
+    for c in library.classes {
+        if package.contains(c.type.module) && !modules.contains(c.type.module) {
+            modules->push(c.type.module.clone())
+        }
+    }
+    var files = List<WrapperFile>.new()
+    for module in modules {
+        var w = Writer{ module: module.clone(), .. }
+        if module == root {
+            w.text->append(ROOT)
+        }
+        for i, c in library.classes {
+            if c.type.module == module || (module == root && !package.contains(c.type.module)) {
+                let type: String = w->named(c.type)
+                w.text->append("\nexport c fn kovaDrop_${i}(_: own ${type}) {}\n")
+            }
+        }
+        for f in library.functions {
+            if f.module == module {
+                w->function(library, f)
+            }
+        }
+        files->push(WrapperFile{ module: module.clone(), text: "${w.imported()}${w.text}" })
+    }
+    return files
+}
+
+// `main` does nothing, but its call starts the runtime.
+const ROOT: String = """
+    fn main() {}
+
+    export c fn kovaRoom(kovaCount: u32, kovaBytes: usize) usize {
+        return std::Js.address(std::Js.room(kovaCount, kovaBytes))
+    }
+
+    export c fn kovaFree(kovaBlock: Ptr<u8>) {
+        std::Js.free(kovaBlock)
+    }
+
+    """
+
+fn (w: Writer).imported() String {
+    var text = "import std\n"
+    for i, path in w.imports {
+        let name: String = w.import_name(i)
+        if path.ends_with("::${name}") || path == name {
+            text->append("import ${path}\n")
+        } else {
+            text->append("import ${path} as ${name}\n")
+        }
+    }
+    return text
+}
+
+// Its last word, unless an import before it has that name.
+fn (w: Writer).import_name(i: usize) String {
+    let last: String = tables::last_name(w.imports[i])
+    for path in w.imports[..<i] {
+        if tables::last_name(path) == last {
+            return "module_${i}"
+        }
+    }
+    return last.clone()
+}
+
+// The type as this file writes it.
+fn (w: mut Writer)->named(type: Declared) String {
+    if type.module == w.module {
+        return type.name.clone()
+    }
+    if type.module == "std" {
+        return "std::${type.name}"
+    }
+    var i: usize = 0
+    for i < w.imports.len() && w.imports[i] != type.module {
+        i += 1
+    }
+    if i == w.imports.len() {
+        w.imports->push(type.module.clone())
+    }
+    return "${w.import_name(i)}::${type.name}"
+}
+
+fn (w: mut Writer)->function(library: Library, f: Function) {
+    var params = List<String>.new()
+    var arguments = List<String>.new()
+    var body = ""
+    for i, p in f.params {
+        let mode: String
+        match p.mode {
+            tables::ParamMode.Borrow => mode = ""
+            tables::ParamMode.Mut => mode = "mut "
+            tables::ParamMode.Own => mode = "own "
+        }
+        match p.form.js.kind {
+            tables::JsKind.Handle => {
+                let type: String = w->named(library.classes[p.form.class].type)
+                params->push("kovaP${i}: ${mode}${p.form.optional()}${type}")
+                arguments->push("${mode}kovaP${i}")
+            }
+            tables::JsKind.Number, tables::JsKind.BigInt, tables::JsKind.Boolean => {
+                let type: String = p.form.item()
+                if p.form.js.nullable {
+                    params->append(["kovaP${i}: ${type}", "has_kovaP${i}: bool"])
+                    body->append("    var kovaA${i}: ?${type} = null\n")
+                    body->append("    if has_kovaP${i} {\n        kovaA${i} = kovaP${i}\n    }\n")
+                    arguments->push("kovaA${i}")
+                } else {
+                    params->push("kovaP${i}: ${type}")
+                    arguments->push("kovaP${i}")
+                }
+            }
+            tables::JsKind.Text, tables::JsKind.Array, tables::JsKind.Texts => {
+                let made: String = p.form.taken("kovaP${i}")
+                if p.form.js.nullable {
+                    params->push("kovaP${i}: ?Ptr<${p.form.item_of_block()}>")
+                    if p.mode == tables::ParamMode.Own || p.form.js.kind == tables::JsKind.Text {
+                        body->append("    var kovaA${i}: ?${p.form.kova_type()} = null\n")
+                        body->append(
+                            "    if kovaP${i} != null {\n        kovaA${i} = ${made}\n    }\n",
+                        )
+                    } else {
+                        // It is passed as a view.
+                        let item: String = p.form.item()
+                        body->append("    var kovaL${i} = List<${item}>.new()\n")
+                        body->append("    let kovaA${i}: ?[]${item}\n")
+                        body->append(
+                            "    if kovaP${i} == null {\n        kovaA${i} = null\n    } else {\n        kovaL${i} = ${made}\n        kovaA${i} = kovaL${i}\n    }\n",
+                        )
+                    }
+                } else {
+                    params->push("kovaP${i}: Ptr<${p.form.item_of_block()}>")
+                    body->append("    let kovaA${i}: ${p.form.kova_type()} = ${made}\n")
+                }
+                arguments->push("${mode}kovaA${i}")
+            }
+        }
+    }
+    let call = "${f.name}(${arguments.join(", ")})"
+    var given = ""
+    var none = ""
+    var value = "void"
+    let form: ?Form = f.result
+    if form != null {
+        value = form.optional()
+        if form.js.kind == tables::JsKind.Handle {
+            let type: String = w->named(library.classes[form.class].type)
+            value->append(type)
+            given = "${value}"
+            if f.throws != null {
+                given = "?${type}"
+            }
+            none = "null"
+        } else {
+            value->append(form.kova_type())
+            none = "0"
+            if form.js.nullable && form.js.kind == tables::JsKind.Boolean {
+                given = "u8"
+            } else if form.goes_as_is() {
+                given = form.item()
+                if form.js.kind == tables::JsKind.Boolean {
+                    none = "false"
+                }
+            } else {
+                given = "usize"
+            }
+        }
+    }
+    if f.throws != null {
+        params->push("kovaThrown: Ptr<usize>")
+        let error: String = w->named(f.throws)
+        if form == null {
+            body->append("    let kovaR: !${error} = ${call}\n")
+        } else {
+            body->append("    let kovaR: ${value}!${error} = ${call}\n")
+        }
+        body->append(
+            "    if kovaR.error != null {\n        std::Js.throw(kovaThrown, \"\${kovaR.error}\")\n",
+        )
+        if form != null {
+            body->append("        return ${none}\n")
+        }
+        body->append("    }\n")
+    } else if form != null && !form.goes_as_is() {
+        body->append("    let kovaR: ${value} = ${call}\n")
+    }
+    if form == null {
+        if f.throws == null {
+            body->append("    ${call}\n")
+        }
+    } else if form.goes_as_is() {
+        if f.throws == null {
+            body->append("    return ${call}\n")
+        } else {
+            body->append("    return kovaR\n")
+        }
+    } else {
+        if form.js.nullable {
+            var null_ = "0"
+            if form.js.kind == tables::JsKind.Boolean {
+                null_ = "2"
+            }
+            body->append("    if kovaR == null {\n        return ${null_}\n    }\n")
+        }
+        body->append("    return ${form.given("kovaR")}\n")
+    }
+    if given != "" {
+        given = " ${given}"
+    }
+    w.text->append("\nexport c fn ${PREFIX}${f.name}(${params.join(", ")})${given} {\n${body}}\n")
+}
+
+fn (f: Form).optional() String {
+    if f.js.nullable {
+        return "?"
+    }
+    return ""
+}
+
+// What the wrapper holds, which owns it.
+fn (f: Form).kova_type() String {
+    match f.js.kind {
+        tables::JsKind.Array, tables::JsKind.Texts => return "List<${f.item()}>"
+        _ => return f.item()
+    }
+}
+
+// What a block of it points to.
+fn (f: Form).item_of_block() String {
+    match f.js.kind {
+        tables::JsKind.Text, tables::JsKind.Texts => return "u8"
+        _ => return f.item()
+    }
+}
+
+// The value from the block at `p`.
+fn (f: Form).taken(p: String) String {
+    match f.js.kind {
+        tables::JsKind.Text => return "std::Js.text(${p})"
+        tables::JsKind.Texts => return "std::Js.texts(${p})"
+        _ => return "std::Js.list(${p}, ${f.gap()})"
+    }
+}
+
+// Whether the wrapper's result is the function's.
+fn (f: Form).goes_as_is() bool {
+    match f.js.kind {
+        tables::JsKind.Handle => return true
+        tables::JsKind.Number, tables::JsKind.BigInt, tables::JsKind.Boolean => {
+            return !f.js.nullable
+        }
+        _ => return false
+    }
+}
+
+// Of a `?bool`, 0 or 1, as 2 is null. Of anything else, the address of a block of the value `r`: a number that may
+// be null is an array of one.
+fn (f: Form).given(r: String) String {
+    match f.js.kind {
+        tables::JsKind.Boolean => return "u8(${r})"
+        tables::JsKind.Text => return "std::Js.give_text(${r})"
+        tables::JsKind.Texts => return "std::Js.give_texts(${r})"
+        tables::JsKind.Array => return "std::Js.give_list(${f.gap()}, own ${r})"
+        _ => return "std::Js.give_list(${f.gap()}, List<${f.item()}>.from([${r}]))"
+    }
+}

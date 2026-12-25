@@ -1,0 +1,133 @@
+//! What a package's `export js fn`s say, for the build to write the JavaScript of.
+
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::js
+import kova_compiler::tables
+
+// Null if one can't be built yet, or there was an error.
+fn js_library(
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    types: tables::TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?js::Library {
+    var library = js::Library{ .. }
+    for job in jobs {
+        let callee: ?tables::Callee = job.callee
+        if !job.for_js || callee == null {
+            continue
+        }
+        let src: diag::Source = units[job.unit].src
+        let f: ast::Fn
+        let d: ast::Decl = units[job.unit].file.decls[job.decl]
+        match d {
+            ast::Decl.Func => f = d.value
+            _ => continue
+        }
+        if callee.types.takes_io(types) {
+            diags->add(
+                src,
+                f.params[f.params.len() - 1].name.start,
+                "not-built",
+                "`io` makes the function a promise in JavaScript, which a build doesn't write yet",
+                "leave out `io` and return what the function would print or save, for JavaScript to do that; `kova check` accepts the function as it is",
+            )
+            return null
+        }
+        let made: ?js::Function = js_function(units, types, src, f, callee.types, mut library)
+        if made == null {
+            return null
+        }
+        library.functions->push(own made)
+    }
+    return library
+}
+
+fn js_function(
+    units: []tables::Unit,
+    types: tables::TypeStore,
+    src: diag::Source,
+    f: ast::Fn,
+    sig: tables::SignatureTypes,
+    library: mut js::Library,
+) ?js::Function {
+    var params = List<js::Param>.new()
+    for i, p in sig.params {
+        let mode: tables::ParamMode = tables::export_mode(f.params[i], p)
+        let form: ?tables::JsForm = types.js_parameter(p.type, mode)
+        if form == null {
+            return null
+        }
+        params->push(
+            js::Param{
+                name: p.name.clone(),
+                form: js_form(units, types, own form, mut library),
+                mode: mode,
+            },
+        )
+    }
+    let result: ?tables::JsResult = types.js_result(sig.ret)
+    if result == null {
+        return null
+    }
+    var throws: ?js::Declared = null
+    if result.throws != null {
+        let i: ?u32 = result.throws.named_index()
+        if i == null {
+            return null
+        }
+        throws = js_declared(types, i)
+    }
+    var value: ?js::Form = null
+    if result.value != null {
+        value = js_form(units, types, result.value.clone(), mut library)
+    }
+    return js::Function{
+        module: src.module.clone(),
+        name: f.name.text(src).clone(),
+        doc: written_doc(src, src.line_col(f.start).line),
+        params: own params,
+        result: own value,
+        throws: own throws,
+    }
+}
+
+fn js_form(
+    units: []tables::Unit,
+    types: tables::TypeStore,
+    form: own tables::JsForm,
+    library: mut js::Library,
+) js::Form {
+    let i: ?u32 = form.type_index
+    if i == null {
+        return js::Form{ js: own form, .. }
+    }
+    let row: tables::TypeRow = types.row(i)
+    var doc = List<String>.new()
+    let file: ?u32 = row.src.declaration_unit()
+    if file != null {
+        doc = written_doc(units[usize(file)].src, row.line.at())
+    }
+    let class: usize = library->class_of(js_declared(types, i), own doc)
+    return js::Form{ js: own form, class: class }
+}
+
+fn js_declared(types: tables::TypeStore, i: u32) js::Declared {
+    let row: tables::TypeRow = types.row(i)
+    let module: String = types.module_of(row.src) ?? ""
+    return js::Declared{ module: module.clone(), name: tables::last_name(row.name).clone() }
+}
+
+// The comment above a line, without its slashes.
+fn written_doc(src: diag::Source, line: u32) List<String> {
+    var lines = List<String>.new()
+    for written in tables::comment_above(src, line) {
+        var text: String = written["//".len()..].clone()
+        if text.starts_with(" ") {
+            text = text[1..].clone()
+        }
+        lines->push(own text)
+    }
+    return lines
+}

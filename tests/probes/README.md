@@ -59,6 +59,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | The object for Windows, linked by `lld-link` and read back; nothing runs | `windows-object` |
 | `std`, and what a page can run of `bench/`, as modules: every graph, of 32-bit words, verified after every pass, and every module taken by node; nothing runs | `page-modules` |
 | Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
+| A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
 | A page's program with C: structs by value and variable arguments against what Emscripten compiles, C that waits while the page calls into it, and C that a page's program can't have | `page-c` |
 | WebAssembly for each operation on numbers and vectors, run in node on every lane and compared with native results; and for random graphs, compared with a walk over each graph | `wasm-operators` |
 | The executables kova's own linker writes for Windows, read beside `lld-link`'s of the same inputs; nothing runs | `windows-image` |

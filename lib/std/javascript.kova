@@ -1,0 +1,98 @@
+// What `kova build` wraps an `export js fn` with. Only the wrappers that it writes call these.
+//
+// Text, an array and an error cross as one block of the heap, each way: a `u32` with the number of its bytes or
+// items, four bytes that say nothing, and then those. Whoever gets a block frees it, and a list takes over the one
+// it comes in: the first eight bytes are its gap. Several texts are the length of each, a `u32`, and then all their
+// bytes. Null is no block. A result is the block's address, 0 for none.
+import std
+import std::ptr
+
+// It only holds the functions: one of a type can be called from outside `std`, by a file that sees private names.
+struct Js {}
+
+const JS_HEAD: usize = 8
+
+// A block for `count` items of `bytes` bytes in all. One more is for the NUL after a `String`.
+fn Js.room(count: u32, bytes: usize) Ptr<u8> {
+    let none: Ptr<u8> = ptr::nowhere()
+    let block: Ptr<u8> = ptr::resize(none, JS_HEAD + bytes + 1)
+    let head: Ptr<u32> = ptr::cast(block)
+    ptr::write(head, count)
+    return block
+}
+
+fn Js.free(block: Ptr<u8>) {
+    ptr::free(block)
+}
+
+fn Js.address(block: Ptr<u8>) usize {
+    var address: usize = 0
+    let place: Ptr<Ptr<u8>> = ptr::cast(ptr::of(mut address))
+    ptr::write(place, block)
+    return address
+}
+
+// `T` is a number, and `gap` how many of it take the block's first eight bytes.
+fn Js.list<T>(first: Ptr<T>, gap: usize) List<T> {
+    let head: Ptr<u32> = ptr::cast(first)
+    let count = usize(ptr::read(head))
+    return List<T>{ items: ptr::add(first, gap), count: count, capacity: gap + count, gap: gap }
+}
+
+fn Js.text(block: Ptr<u8>) String {
+    var bytes: List<u8> = Js.list(block, JS_HEAD)
+    bytes.capacity += 1
+    return String.from(own bytes)
+}
+
+fn Js.texts(block: Ptr<u8>) List<String> {
+    let head: Ptr<u32> = ptr::cast(block)
+    let lengths: List<u32> = Js.list(head, 2)
+    var at: Ptr<u8> = ptr::add(block, JS_HEAD + 4 * lengths.len())
+    var texts = List<String>.new()
+    texts->reserve(lengths.len())
+    for length in lengths {
+        texts->push(String.from(ptr::read_bytes(at, usize(length))))
+        at = ptr::add(at, usize(length))
+    }
+    return texts
+}
+
+fn Js.give_list<T>(gap: usize, items: own List<T>) usize {
+    var from: List<T> = own items
+    let none: Ptr<T> = ptr::nowhere()
+    let first: Ptr<T> = ptr::resize(none, gap + from.count)
+    let head: Ptr<u32> = ptr::cast(first)
+    ptr::write(head, u32(from.count))
+    ptr::move_items(ptr::add(first, gap), from.items, from.count)
+    from.count = 0
+    let block: Ptr<u8> = ptr::cast(first)
+    return Js.address(block)
+}
+
+fn Js.give_text(text: String) usize {
+    let block: Ptr<u8> = Js.room(u32(text.len()), text.len())
+    ptr::copy(ptr::add(block, JS_HEAD), text.bytes())
+    return Js.address(block)
+}
+
+fn Js.give_texts(texts: []String) usize {
+    var bytes: usize = 4 * texts.len()
+    for text in texts {
+        bytes += text.len()
+    }
+    let block: Ptr<u8> = Js.room(u32(texts.len()), bytes)
+    let head: Ptr<u32> = ptr::cast(block)
+    var at: Ptr<u8> = ptr::add(block, JS_HEAD + 4 * texts.len())
+    for i, text in texts {
+        ptr::write(ptr::add(head, 2 + i), u32(text.len()))
+        ptr::copy(at, text.bytes())
+        at = ptr::add(at, text.len())
+    }
+    return Js.address(block)
+}
+
+// Puts the text of an error where the wrapper's caller looks for one.
+fn Js.throw(to: Ptr<usize>, text: String) {
+    ptr::write(to, Js.give_text(text))
+}

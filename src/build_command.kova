@@ -16,6 +16,7 @@ import kova_compiler::core
 import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::image
+import kova_compiler::js
 import kova_compiler::link
 import kova_compiler::mir
 import kova_compiler::package
@@ -224,6 +225,8 @@ fn (k: KeptTrial).left_of(program: usize) ?String {
 
 struct ProgramProduct {
     library: bool,
+    // What a library for JavaScript exports.
+    javascript: ?js::Library,
     warnings: String,
     name: String,
     module: checked::Module,
@@ -407,6 +410,8 @@ fn run_programs(
     if primary != null && primary.library {
         let suffix: String = host::shared_suffix(opts.build_target().os)
         names->append(["lib${primary.name}.a", "lib${primary.name}.${suffix}", "${primary.name}.h"])
+    } else if primary != null && primary.javascript != null {
+        names->append(js::FILES)
     } else if primary != null {
         names->push(primary.name.clone())
     }
@@ -782,6 +787,10 @@ fn (out: mut ProgramCheck)->check_program(
                     out.candidate = own candidate
                 }
             }
+            var wrapped: ?CheckInput = null
+            if attempt.javascript != null && command == "build" {
+                wrapped = trial.clone()
+            }
             let shown: TestCheck = (own trial).test_check(
                 mut assets,
                 own attempt.snapshot,
@@ -806,6 +815,27 @@ fn (out: mut ProgramCheck)->check_program(
                 }
                 _ => {}
             }
+            if attempt.javascript != null && wrapped != null {
+                if attempt.origins.foreign {
+                    stderr::print(
+                        "error[not-built]: `${chosen.name}` has C and `export js fn`s, and a build for a page puts C only into a program with a `main` so far: write that part in Kova, or leave it out for `browser-wasm`\n",
+                        io,
+                    )
+                    return 1
+                }
+                var made: ?ProgramProduct = wrapped.with_wrappers(
+                    own attempt.javascript,
+                    chosen.name,
+                    mut assets,
+                    io,
+                )
+                if made == null {
+                    return print_refusal("the wrappers of `export js fn`s", chosen.name, io)
+                }
+                made.warnings = own warnings
+                out.product = own made
+                return 0
+            }
             let m: ?checked::Module = own attempt.module
             if m == null {
                 if attempt.has_main {
@@ -823,6 +853,7 @@ fn (out: mut ProgramCheck)->check_program(
             }
             out.product = ProgramProduct{
                 library: library,
+                javascript: null,
                 warnings: own warnings,
                 name: own chosen.name,
                 module: own m,
@@ -1020,6 +1051,7 @@ fn (p: mut ProgramProduct)->build_image(
     settings.verify_lowered = opts.test_run.verify_lowered
     settings.note_facts = dump.wanted()
     settings.plan.library = p.library
+    settings.plan.exports = p.javascript != null
     settings.plan.trace = traces(release, p.library)
     if settings->configure_image(io).error != null {
         return invalid_optimiser(io)
@@ -1384,6 +1416,9 @@ fn (p: mut ProgramProduct)->build_image(
         mut receipt,
         io,
     )
+    if status == 0 && p.javascript != null && outputs != null {
+        return write_script(p.javascript, name, outputs, started, opts, io)
+    }
     if status == 0 && opts.spills != null {
         if !try write_spill_report(opts.spills, mut pipeline.native.emitter.spills, io) {
             return 1
@@ -1496,7 +1531,13 @@ fn finish_executable(
         }
         return ran
     }
-    let written: !host::FileFailure = outputs.write_product(index, product, 0o777, io)
+    let mode: u32
+    if opts.build_target().is_browser() {
+        mode = 0o666
+    } else {
+        mode = 0o777
+    }
+    let written: !host::FileFailure = outputs.write_product(index, product, mode, io)
     if written.error != null {
         if receipt.pending.report != null {
             receipt.pending.report.built = false

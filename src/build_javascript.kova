@@ -1,0 +1,132 @@
+//! `kova build` of a library for JavaScript: `app.wasm`, and the `app.js` and `app.d.ts` that go with it.
+
+import std
+import std::stderr
+import kova_compiler::checked
+import kova_compiler::checker
+import kova_compiler::host
+import kova_compiler::js
+import kova_compiler::package
+import kova_compiler::target
+
+// The program again, with the files that wrap its `export js fn`s. Null if that can't be checked, which is a mistake
+// of the compiler's: whatever a wrapper calls was checked before.
+fn (input: CheckInput).with_wrappers(
+    library: own js::Library,
+    name: String,
+    assets: mut CommandStd,
+    io: std::Io,
+) ?ProgramProduct {
+    var trial: CheckInput = input.clone()
+    trial.skip_format = true
+    trial.report_format = false
+    let written: List<package::File> = own_files(trial.local)
+    var root: String = name.clone()
+    var modules = List<String>.new()
+    for f in written {
+        if f.root {
+            root = f.module.clone()
+        }
+        modules->push(f.module.clone())
+    }
+    for w in library.wrappers(root, modules) {
+        // A module's files stand side by side.
+        var at: usize = trial.local.files.len()
+        for i, f in trial.local.files {
+            if f.module == w.module {
+                at = i
+                break
+            }
+        }
+        trial.local.files->insert_at(
+            at,
+            package::File{
+                path: "the wrappers of `${w.module}`",
+                read: "",
+                module: w.module.clone(),
+                root: w.module == root,
+                package: written[0].package,
+                text: w.text.clone(),
+                wraps_js: true,
+                ..
+            },
+        )
+    }
+    var inv = checker::CheckInventory{ .. }
+    let made: CheckAttempt = trial.run_with_library(mut assets, null, mut inv, io)
+    match made {
+        CheckAttempt.Checked => {
+            let module: ?checked::Module = own made.module
+            if module != null {
+                return ProgramProduct{
+                    library: false,
+                    javascript: own library,
+                    warnings: "",
+                    name: name.clone(),
+                    module: own module,
+                    tables: own made.tables,
+                    origins: own made.origins,
+                    checks: input.checks,
+                    use_packs: made.use_packs,
+                    code: CodeReuse{ .. },
+                }
+            }
+            for d in made.snapshot.diags {
+                if !d.warning {
+                    stderr::print("${d.file}:${d.line}: ${d.message}\n", io)
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// The files of the package that is built, without its tests.
+fn own_files(local: package::Local) List<package::File> {
+    var files = List<package::File>.new()
+    for f in local.files {
+        if (f.package ?? 0) == 0 && !target::is_test(f.path) {
+            files->push(f.clone())
+        }
+    }
+    return files
+}
+
+// Writes the files beside `app.wasm`, which is the output 0.
+fn write_script(
+    library: js::Library,
+    name: String,
+    outputs: BuildOutputs,
+    started: Started,
+    opts: BuildOptions,
+    io: std::Io,
+) u8 {
+    let binding: ?RuntimeBinding = started.runtime_binding(opts.fresh, io)
+    if binding == null {
+        return print_refusal("bootstrap runtime", name, io)
+    }
+    let shared: js::Shared!NativeLinkFault = shipped_script(binding.bin, opts.release, io)
+    if shared.error != null {
+        return report_native_link("build", shared.error, io)
+    }
+    for i, text in [library.module(name, shared), library.types(name)] {
+        let written: !host::FileFailure = outputs.write_product(i + 1, text.bytes(), 0o666, io)
+        if written.error != null {
+            stderr::print(written.error.message("build"), io)
+            return 1
+        }
+    }
+    return 0
+}
+
+fn shipped_script(bin: String, release: bool, io: std::Io) js::Shared!NativeLinkFault {
+    var trace: ?String = null
+    if !release {
+        trace = String.from(try bundle_bytes(bin, host::BROWSER_TRACE, io))
+    }
+    return js::Shared{
+        library: String.from(try bundle_bytes(bin, host::BROWSER_LIBRARY, io)),
+        trace: own trace,
+    }
+}

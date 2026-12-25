@@ -9,11 +9,14 @@ aliases: [js, browser, page, web, wasm, typescript, promise, es module, export j
 # Functions for JavaScript
 
 - [Exports](#exports): Declare what a page calls.
+- [The Module](#the-module): What `kova build` writes, and how a page loads it.
 - [What Crosses](#what-crosses): Which Kova type is what in JavaScript.
+- [Objects](#objects): `free()`, and which uses are refused.
+- [Errors and Panics](#errors-and-panics): What a call throws.
 - [Waiting](#waiting): `io` makes a call a `Promise`; a `lock` needs it.
 - [Names](#names): Which names are taken.
 
-A web page calls Kova through `export js fn`. `kova check` reads and checks these functions today, on every target the package lists; `kova build` doesn't write the JavaScript module yet, and says so (`not-built`). A package for a page has `targets = ["browser-wasm"]` in `kova.toml`.
+A web page calls Kova through `export js fn`. `kova check` reads and checks these functions today, on every target the package lists. `kova build --target=browser-wasm` isn't open yet, and says so: what it writes is described here as it will be. A package for a page has `targets = ["browser-wasm"]` in `kova.toml`.
 
 ## Exports
 
@@ -54,7 +57,7 @@ export js fn load(text: String, io: std::Io) Index!LoadError {
 }
 ```
 
-The page will write:
+JavaScript calls them:
 
 ```js
 import { instantiate } from "./notes/app.js";
@@ -64,6 +67,7 @@ const index = notes.new_index();
 notes.add(index, "raylib");
 const hits = notes.search(index, "ray", 20);     // a Uint32Array
 const loaded = await notes.load("text", signal); // it takes io: a Promise, and an AbortSignal if you like
+loaded.free();
 index.free();
 ```
 
@@ -73,6 +77,24 @@ index.free();
 - One declaration serves one side. For C and JavaScript both, write a plain `fn` and have an `export c fn` and an `export js fn` call it.
 - One that calls C takes a `#c(…)` mark as any function does ([c-abi.md](c-abi.md)).
 - A package has a `main` or `export js fn`s, not both (`export-place`); a program in `cmd/` is separate. A `.test.kova` file exports nothing, and a dependency's `export js fn`s aren't part of your module.
+
+## The Module
+
+`kova build --release` writes three files into `kova-out/browser-wasm/release/`, or into `--out-dir=DIR`:
+
+| File | What it is |
+|---|---|
+| `app.js` | the ES module that the page imports |
+| `app.d.ts` | its types for TypeScript (5.7 or later), with your comments above the functions and structs |
+| `app.wasm` | the compiled code, which `app.js` loads from beside itself |
+
+- **`instantiate()` is all there is to load:** it returns a promise of an object with your functions. The code is loaded once. Each further call gives a program of its own, with its own memory.
+- Keep the three files together. Vite and other bundlers find `app.wasm` by themselves, with no plugin. A page without a bundler needs a server that sends `app.wasm`, as every page with modules needs one; the type `application/wasm` lets the browser compile while it loads.
+- A page with a `Content-Security-Policy` allows any WebAssembly, and so this module, by `script-src 'self' 'wasm-unsafe-eval'`.
+- It works the same in a page, in a worker (`new Worker(url, { type: "module" })`) and in Node.
+- A development build is larger and slower to load: a panic then shows its calls, and an object that is never freed gives a warning.
+- `debug_print` writes to the console.
+- A function that takes `io` is `not-built`, and so is a library with C of its own.
 
 ## What Crosses
 
@@ -92,7 +114,7 @@ index.free();
 
 Everything else is `export-type`, with what to write: enums, interfaces, `Map`, lists of structs, types of `std`, generic types, C's types, functions and `[N]T`. Hold such a value in a field of a struct, and give JavaScript that struct.
 
-- **A struct is a handle.** JavaScript can't see its fields, and calls `free()` on it when done. `x: T` borrows it, `x: mut T` borrows it to change, and with `x: own T` JavaScript gives it up and can't use it again. A returned struct is a new object.
+- **A struct is a handle:** an object whose fields JavaScript can't see ([Objects](#objects)). `x: T` borrows it, `x: mut T` borrows it to change, and with `x: own T` JavaScript gives it up and can't use it again. A returned struct is a new object.
 - **A copy is changed by returning it.** `mut` on anything but a struct is an error: take `pixels: own List<u8>`, change it and return it. `own String` and `own List<T>` keep the copy without making a second.
 - **No view is returned**, so nothing `in` a parameter: return a copy.
 
@@ -101,6 +123,33 @@ export js fn darken(pixels: mut []u8) {
     for p in mut pixels {
         p.* /= 2
     }
+}
+```
+
+- **Arguments are checked before anything else happens.** One of the wrong type, or a number that doesn't fit, throws a `TypeError` that names the parameter, and no other argument is taken. For `?T`, `undefined` is `null`.
+- A string with half of a surrogate pair gets U+FFFD in its place, as everywhere in the browser.
+
+## Objects
+
+JavaScript doesn't free your struct: whoever holds the object calls `free()`, or declares it with `using` where the browser has that. An object that is dropped without it keeps its memory for as long as the page lives.
+
+- `free()` twice does nothing.
+- Any other use after `free()`, or after a function took the object with `own`, throws a `TypeError`.
+- One object can't be two arguments of a call that changes or keeps either.
+- An object of one `instantiate()` can't go to a function of another.
+- A proxy of an object isn't the object, and is refused. Keep objects out of state that a framework wraps: in Vue, `markRaw(index)`.
+
+## Errors and Panics
+
+- **An error is thrown:** an `Error` whose `name` is the error type's and whose `message` is its text.
+- **A panic ends the program that `instantiate()` gave.** It is printed to the console and thrown as an `Error` with the name `Panic`. Its data may be half changed, so every later call throws too. Call `instantiate()` again for a new one.
+
+```js
+try {
+    show(notes.load_all(text));
+} catch (error) {
+    if (error.name !== "LoadError") throw error;
+    show_message(error.message);
 }
 ```
 
@@ -127,4 +176,4 @@ export js fn best(game: Game) u32 {
 - JavaScript calls a function by its name as written: `new_index`, not `newIndex`.
 - An export is a method of what `instantiate()` gives, so a word JavaScript reserves is fine: `notes.delete(id)`.
 - `main`, `then`, `constructor`, `__proto__`, `instantiate`, `free` and `memory` are taken (`export-name`).
-- Two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets objects of. So is a struct called `Promise`, `Error`, `AbortSignal` or as one of the number arrays.
+- Two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets objects of. So is a struct called `Promise`, `Error`, `AbortSignal`, `ArrayBuffer`, `Symbol`, `Library` or as one of the number arrays.

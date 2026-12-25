@@ -52,6 +52,19 @@ A slot, a local whose address is taken, lies in the function's frame on a stack 
 - **C libraries** (`[c] libs`) are the user's, built by `emcc`, and `EMCC_CFLAGS=-L…` says where they are. `LIBRARY_PATH` names this machine's, and `emcc` doesn't read it.
 - **C waits as on a desktop** (`os/browser/emscripten.h`, `emscripten.js`). `emscripten_sleep` and `nanosleep` are the runtime's, and suspend the program through the browser's JavaScript Promise Integration. raylib's ordinary loop ends each frame in one or both, so a game needs no other loop for a page. Only `main` waits so far: C that the page calls meanwhile, as for sound, runs below `main`'s frames on the same stack and may not wait itself. Emscripten's own functions that suspend C, and `EM_ASYNC_JS`, are errors at the link. A sleep of up to 16 ms ends at the next frame, because by a timer a loop of 60 frames a second would miss every other one.
 
+## A library for JavaScript
+
+A package with `export js fn`s builds to `app.wasm`, `app.js` and `app.d.ts` (`src/js`, `src/build_javascript.kova`). What crosses is in [JavaScript](../javascript.md).
+
+- **The wrappers are Kova.** The check notes what the exports say (`js::Library`). A build then checks the program again with one more file in each module that has an export or a handle: for each export an `export c fn` that takes numbers and addresses, makes text and lists of them, calls the function and gives its result back. So the C entries and their lowering serve JavaScript too, the optimiser sees through the wrapper, and a type can be named wherever it is visible. The files see `std`'s private names. The second check costs what the first did, in a build alone.
+- **Text and arrays cross as one block of the heap** (`lib/std/javascript.kova`): the count, a gap to byte 8, the items. A list takes over the block it came in, with those eight bytes as its gap, so an `own` parameter is copied once, by JavaScript. The side that gets a block frees it.
+- **Everything that is the same for all libraries is text that `kova` ships** (`os/browser/library.mjs`): loading, copying, checks, handles, panics. For an export the build writes its checks and its call, and nothing else. A user reads this file while debugging, so it is written to be read, and a bundler makes it small.
+- **An empty `main` starts the runtime,** and `instantiate()` calls it first. The module's own start function would run before JavaScript has the memory that `random` fills, which leaves the hash seed 0.
+- **Nothing is called after a throw.** A trap leaves the module half done, and it can't tell, so `app.js` refuses every later call, `free()` included.
+- **An own name in `app.js` starts with `$`,** and one in a wrapper has a capital, as `kovaRoom`, which the checker allows there alone. So no parameter, function or struct of the package's can have it.
+- **A page's code runs in few places, and before anything is taken.** Reading an array of strings can call a getter or a proxy, so its check gives a copy and comes first. Handles and arrays of numbers are known by what the browser keeps in them, not by `instanceof`, which a proxy or a changed prototype passes. A call from inside a call, by a changed `console.log`, is refused.
+- A development build keeps the bytes of the module, which the [trace](build.md#wasm-trace) reads, and watches for objects that were never freed.
+
 ## Limits
 
 What browsers refuse in one function (7,654,321 bytes of code, 50,000 locals) and a frame that can't fit the stack are `target-limit` errors that name the function.
