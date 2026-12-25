@@ -873,7 +873,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=lambda s: Path(s).resolve(), help='new output directory in scratch')
-    parser.add_argument('--kova', required=True, type=lambda s: str(Path(s).resolve()))
+    parser.add_argument('--kova', required=True, type=lambda s: str(run.measured(s).resolve()))
     parser.add_argument('--gate', type=Path, default=run.ROOT / 'tools/heavy.sh', help='heavy.sh to observe')
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
     parser.add_argument('--headline', action='store_true',

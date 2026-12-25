@@ -10,6 +10,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+import kova_at  # noqa: E402
 
 
 def executable(name):
@@ -18,6 +19,17 @@ def executable(name):
         raise ValueError(f'executable not found: {name}')
     # Preserve argv[0]'s basename (e.g. clang vs clang++).
     return Path(path).absolute()
+
+
+def measured(name):
+    """A kova whose own speed or memory is to be measured: not a commit's first compiler, which another commit's code
+    generator made (tools/kova_at.py)."""
+    path = Path(name).absolute()
+    stamp = path.resolve().parent.parent / 'REVISION'
+    if stamp.is_file() and stamp.read_text().split('\n')[1:2] == [kova_at.FIRST]:
+        raise SystemExit(f"{name} was compiled by another commit's code generator; to measure the compiler, get "
+                         f'tools/kova_at.py --release-exact {stamp.read_text()[:9]}')
+    return path
 
 
 def capture(*args):

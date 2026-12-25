@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import ROOT, capture  # noqa: E402
+from common import ROOT, capture, measured  # noqa: E402
 from build_vs_run import builds  # noqa: E402
 from build_vs_run.builds import CACHE, CONFIGURE, LANES, SOURCES, SUITES, TOOLS, WARM, digest  # noqa: E402
 from build_vs_run.checks import check_regressions, jq_checks, markdown_checks, one_cpu, terminal_checks  # noqa: E402
@@ -95,7 +95,7 @@ def publish(out, work, checked, repeats):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='directory for the results; must not exist')
-    parser.add_argument('--kova', type=Path, help='the kova to measure, built as released (tools/kova_at.py)')
+    parser.add_argument('--kova', type=measured, help='the kova to measure, built as released (tools/kova_at.py --release-exact)')
     parser.add_argument('--apps', type=Path, help='directory with Git checkouts of kmark, kjq and kvt to build instead '
                         'of fetching them; the revisions stay those of sources.json')
     mode = parser.add_mutually_exclusive_group()

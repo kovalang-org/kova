@@ -108,6 +108,17 @@ class PlumbingTest(unittest.TestCase):
         install.assert_called_once_with('ab' * 20)
         self.assertEqual(found, dict(kova=str(Path(folder, 'bin/kova')), name='main (ababababa)'))
 
+    def test_a_commits_first_compiler_is_not_measured(self):
+        with TemporaryDirectory() as folder:
+            kova = Path(folder, 'bin/kova')
+            kova.parent.mkdir()
+            kova.write_text('')
+            Path(folder, 'REVISION').write_text(f'{"ab" * 20}\nrelease\nseed {"5e" * 32}\n')
+            self.assertEqual(rc.compiler(str(kova))['kova'], str(kova.resolve()))
+            Path(folder, 'REVISION').write_text(f'{"ab" * 20}\nfirst\nseed {"5e" * 32}\n')
+            with self.assertRaisesRegex(SystemExit, 'kova_at.py --release-exact ababababa'):
+                rc.compiler(str(kova))
+
     def test_the_mac_needs_installs_that_link_for_it(self):
         with TemporaryDirectory() as folder:
             kova = Path(folder, 'bin/kova')

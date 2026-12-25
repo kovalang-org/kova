@@ -124,7 +124,7 @@ def install(prefix, rev):
                 problem = f'{stamp}: expected a hex Git revision, release and seed MANIFEST on separate LF lines'
     rev = rev or capture('git', '-C', ROOT, 'rev-parse', 'HEAD')
     raise ValueError(f'{problem}; get a shared install of {rev} (prints its prefix; builds it once if missing):\n'
-                     f'    tools/kova_at.py {rev}')
+                     f'    tools/kova_at.py --release-exact {rev}')
 
 
 def revision(name):

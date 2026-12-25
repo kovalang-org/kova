@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 from build_job import job
+from common import measured
 
 WIDTHS = (1, 16)
 TIERS = ('dev', 'release')
@@ -309,7 +310,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=lambda s: Path(s).resolve(), help='new output directory in scratch')
-    parser.add_argument('--kova', required=True, type=lambda s: Path(s).resolve())
+    parser.add_argument('--kova', required=True, type=lambda s: measured(s).resolve())
     parser.add_argument('--gate', type=Path, default=ROOT / 'tools/heavy.sh', help='heavy.sh to observe in timing mode')
     parser.add_argument('--smoke', action='store_true', help='one round, checksum validation only; use the gate test class')
     args = parser.parse_args()

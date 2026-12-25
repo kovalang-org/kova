@@ -44,7 +44,7 @@ import threading
 import time
 
 import build_cost
-from common import ROOT, spread, table, values
+from common import ROOT, measured, spread, table, values
 import frontend_row
 import kova_at
 from kova_output import build_output_flags, executable_path
@@ -385,7 +385,7 @@ def measure(args):
     work = Path(tempfile.mkdtemp(prefix='kova-targets-'))
     try:
         build_launcher(work)
-        kova = Path(args.kova).resolve() if args.kova else kova_at.install(kova_at.resolve('HEAD')) / 'bin/kova'
+        kova = measured(args.kova).resolve() if args.kova else kova_at.install(kova_at.resolve('HEAD')) / 'bin/kova'
         receipt = dict(schema=2, tier='full' if args.full else 'smoke',
                        date=datetime.now().astimezone().isoformat(timespec='seconds'),
                        git=sp.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()

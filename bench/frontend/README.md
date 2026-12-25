@@ -24,7 +24,7 @@ Run the row from the repository root:
 
 ```sh
 scratch=$(mktemp -d)
-kova="$(tools/kova_at.py HEAD)/bin/kova"
+kova="$(tools/kova_at.py --release-exact HEAD)/bin/kova"
 python3 bench/bench.py "$scratch/check" --kova "$kova" --smoke --only frontend
 python3 bench/bench.py "$scratch/full-check" --kova "$kova" --smoke --full --only frontend
 python3 bench/core_llvm.py "$scratch/llvm" --kova "$kova" --reps 1 --only frontend

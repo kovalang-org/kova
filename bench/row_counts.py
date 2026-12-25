@@ -38,7 +38,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-from common import ROOT, counts, pair, perf, table, values
+from common import ROOT, counts, measured, pair, perf, table, values
 import paired_runs
 import scoreboard_inputs as inputs
 
@@ -139,7 +139,7 @@ def render(receipt):
 def compiler(spec):
     """A kova binary: SPEC itself if it is a file, else the optimised install of the commit SPEC names."""
     if Path(spec).is_file():
-        return dict(kova=str(Path(spec).resolve()), name=spec)
+        return dict(kova=str(measured(spec).resolve()), name=spec)
     import kova_at
     sha = kova_at.resolve(spec)
     return dict(kova=str(kova_at.install(sha) / 'bin/kova'), name=f'{spec} ({sha[:9]})')

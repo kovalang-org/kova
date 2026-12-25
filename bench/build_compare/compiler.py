@@ -175,7 +175,7 @@ class Side:
             tool, stamp = prefix / 'bin/kova', prefix / 'REVISION'
             self.commit = stamp.read_text().partition('\n')[0] if stamp.is_file() else ''
             if not kova_at.complete(prefix, self.commit):
-                raise SystemExit(f'{tool} is not a commit\'s released form: tools/kova_at.py makes it')
+                raise SystemExit(f'{tool} is not a commit\'s released form: tools/kova_at.py --release-exact makes it')
             found = sp.check_output([tool, 'version'], cwd=self.out, text=True).partition(' (commit')[0]
             if found != VERSION['kova']:
                 raise SystemExit(f'{tool} is {found}, not {VERSION["kova"]}')

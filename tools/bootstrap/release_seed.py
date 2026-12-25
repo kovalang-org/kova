@@ -80,6 +80,13 @@ def local(source, proof, ancestor):
     return proof / 'B/kova'
 
 
+def first(source, proof, ancestor):
+    """Like local(), but the first compiler, which ANCESTOR's code generator made: it runs SOURCE's compiler and
+    builds what local()'s builds, at another speed and size. For what a commit does, never for how fast it is."""
+    generate(source, proof, ancestor=ancestor, only_first=True)
+    return proof / 'ancestor/kova'
+
+
 def install(proof, expected, cross, dest, target=TARGET):
     """Publish only the final compiler and its freshly bound cross install."""
     seed.require(not dest.exists() and not dest.is_symlink(), f'expected a new directory: {dest}')
@@ -126,7 +133,7 @@ def install(proof, expected, cross, dest, target=TARGET):
     return final['sha256']
 
 
-def generate(source, proof, *, target=TARGET, ancestor=None):
+def generate(source, proof, *, target=TARGET, ancestor=None, only_first=False):
     host = seed.host()
     seed.require(target == TARGET, f'wrong release host for {target}')
     seed.require(target in seed_build.PUBLIC, 'unsupported release host')
@@ -277,7 +284,11 @@ def generate(source, proof, *, target=TARGET, ancestor=None):
     seed.require(binding[:32].hex() == stamp, 'runtime does not match release inputs')
     inventory = seed.inventory(assets)
     recorder = None if mac else record
-    c = chain(build, bridge, recorder)[1] if ancestor else qualify(build, bridge, old_fmt, recorder)
+    if not only_first:
+        if ancestor:
+            chain(build, bridge, recorder)
+        else:
+            qualify(build, bridge, old_fmt, recorder)
     with chdir(root):
         current = native_assets.darwin_stamp(build_darwin.sdk_inputs()) if mac else native_assets.asset_stamp(root, metadata)
     seed.require(current == stamp, 'release asset inputs changed')

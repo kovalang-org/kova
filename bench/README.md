@@ -16,12 +16,12 @@ Install Python 3.11+, git, Zig 0.17.1 (for the Zig ports alone), Clang with libs
 A headline run, from the repository root: build Kova as released, check that every program builds and prints the expected output (about two minutes), then time them (about five):
 
 ```sh
-kova="$(tools/kova_at.py HEAD)/bin/kova"
+kova="$(tools/kova_at.py --release-exact HEAD)/bin/kova"
 python3 bench/bench.py bench/out/check --kova "$kova" --headline --smoke
 python3 bench/bench.py bench/out/headline --kova "$kova" --headline
 ```
 
-`tools/kova_at.py HEAD` builds Kova as released, from its [bootstrap seed](../tools/gate/README.md#relocatable-development-seed-linux-x86-64), once per commit (about four minutes, later about one from an earlier commit's install; kept for later runs) and stamps its revision, which `HEADLINE.md` names; it refuses a checkout with uncommitted changes to tracked files. Each run writes `HEADLINE.md`, `REPORT.md` and `receipt.json` to its directory. The figures to compare with the published ones are the ratios that lead `HEADLINE.md`: every language runs on the same CPU in the same session, while absolute times depend on the CPU.
+`tools/kova_at.py --release-exact HEAD` builds Kova as released, from its [bootstrap seed](../tools/gate/README.md#relocatable-development-seed-linux-x86-64), once per commit (about four minutes, later about one from an earlier commit's install; kept for later runs) and stamps its revision, which `HEADLINE.md` names; it refuses a checkout with uncommitted changes to tracked files. Each run writes `HEADLINE.md`, `REPORT.md` and `receipt.json` to its directory. The figures to compare with the published ones are the ratios that lead `HEADLINE.md`: every language runs on the same CPU in the same session, while absolute times depend on the CPU.
 
 A development check of the selected rows, untimed (beyond the headline rows it needs what the install list above names):
 
@@ -38,7 +38,7 @@ python3 bench/bench.py "$scratch/results" --kova "$kova" --smoke
 ```sh
 podman build -t kova-bench -f bench/Containerfile bench
 podman run --rm --userns=keep-id --security-opt label=disable -v "$PWD:/kova" -w /kova kova-bench \
-  sh -c 'python3 bench/bench.py bench/out/headline --kova "$(tools/kova_at.py HEAD)/bin/kova" --headline'
+  sh -c 'python3 bench/bench.py bench/out/headline --kova "$(tools/kova_at.py --release-exact HEAD)/bin/kova" --headline'
 ```
 
 The container is a plain machine; its results land in the checkout, in the directory the command names. Kova's build stays in the container, so each `podman run` builds it again. A unit test checks the file's versions against the published receipt's, so republishing with other toolchains means updating both.
@@ -61,7 +61,7 @@ Where the [frozen C reference](#frozen-c-reference) supplies a measurement, `REP
 On a shared host (a plain machine runs the command in [Run](#run)); the published run, of 2026-12-24, left out `--hold-tests`:
 
 ```sh
-KOVA_BENCH_MODE=1 python3 bench/bench.py "$scratch/headline" --kova "$(tools/kova_at.py HEAD)/bin/kova" --headline --hold-tests
+KOVA_BENCH_MODE=1 python3 bench/bench.py "$scratch/headline" --kova "$(tools/kova_at.py --release-exact HEAD)/bin/kova" --headline --hold-tests
 ```
 
 - Rows: the nine single-input workloads with a hand-written C port: `sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`, `raytrace-main`, `nbody-main`, `spectralnorm-main` and `mandelbrot-main`. Every table uses this one set, fixed by which ports exist rather than by any result; a single `*-main` input that gains a qualified C port joins it. RESULTS.md also compares Kova with Rust and Go on rows without a C port. Lanes: Kova, hand-written C compiled by Clang `-O2`, C++ compiled by Clang `-O2` with libstdc++, Rust, Zig built `ReleaseSafe` and Go, all built from the checkout and timed live in this session; no samples are read from earlier receipts, and the Kova via C and matched C lanes are left out. Runtime only.
@@ -76,7 +76,7 @@ KOVA_BENCH_MODE=1 python3 bench/bench.py "$scratch/headline" --kova "$(tools/kov
 [build_vs_run/](build_vs_run/README.md) builds three programs written in Kova, [kmark](https://github.com/kovalang-org/kmark), [kjq](https://github.com/kovalang-org/kjq) and [kvt](https://github.com/kovalang-org/kvt), and 19 implementations of the same jobs in C, Rust, Go, Zig and Blood, from fresh copies with each project's release settings, and runs them all on public test suites. It pins its own toolchains, apart from [the published headline's](#the-published-toolchains): Go and Rust are newer there. On an idle machine, from the repository root:
 
 ```sh
-python3 bench/build_vs_run/run.py bench/out/build-vs-run --kova "$(tools/kova_at.py HEAD)/bin/kova"
+python3 bench/build_vs_run/run.py bench/out/build-vs-run --kova "$(tools/kova_at.py --release-exact HEAD)/bin/kova"
 ```
 
 `--check` builds everything and compares the answers without timing.
@@ -165,10 +165,12 @@ The [development runtime results](dev-parity.md) pair the core route with the co
 
 ## Optimised compilers of a commit
 
-`tools/kova_at.py REF` prints the install prefix of the release-built kova of REF's commit. The commit's own release recipe builds it. If an ancestor of the commit has an install, the newest one builds the first compiler, which builds the second, which builds the one installed, in about a minute. That is the compiler a release has, byte for byte, since from the second on only the commit's own code generator is at work; what a local install leaves out is the proof: the third generation, the formatters and the comparisons with development builds. Without such an install, or if it can't build the commit, the whole checked build runs, in about four minutes: from the public bootstrap seed, the compiler builds itself until two generations agree. Both need the seed, which is fetched on first use, git, Python 3.12 and, in `/usr/bin`, `cc`, `as`, `ar` and `clang`, but no Zig. Commits before `a4e19c5de` have no such recipe or can't seal an install as a release's and are refused, as are commits before `f0e6752ce` on macOS; arm64 Linux needs a commit that has `tools/dev_compiler.py`. There is one release mode, and it keeps the compiler's own checks. On Linux the install links for macOS too only if the macOS archives are cached or `KOVA_REMOTE_HOST` names a Mac to build them, which `row_counts.py --mac` needs. Installs live in `/var/tmp`, as `kova-base/<sha>-release/`, shared by every checkout on the host, so each commit is built once (on a shared host through `tools/heavy.sh build`), from a detached worktree that is removed afterwards. Concurrent callers for the same commit wait for one build. A prefix holds `bin/kova` and the `REVISION` stamp that `baseline_pair.py` reads, written last; a prefix without a matching stamp is rebuilt. Commit first: REF naming the checkout's `HEAD` with uncommitted changes is refused. `--prune DAYS` removes installs that no call has returned for that many days.
+`tools/kova_at.py REF` prints the install prefix of an optimised kova of REF's commit, for checking what that commit accepts, reports and generates. The newest install of an ancestor builds it once, as `kova-base/<sha>-first/`: the commit's own source, but compiled by the ancestor's code generator, so its own speed, memory and size are not the commit's. The tools that measure the compiler refuse it. If there is an exact install already, or the first can't be built, the exact one is given.
+
+`tools/kova_at.py --release-exact REF` gives the one to measure: the commit's own release recipe builds it. If an ancestor of the commit has an install, the newest one builds the first compiler, which builds the second, which builds the one installed, in about a minute. That is the compiler a release has, byte for byte, since from the second on only the commit's own code generator is at work; what a local install leaves out is the proof: the third generation, the formatters and the comparisons with development builds. Without such an install, or if it can't build the commit, the whole checked build runs, in about four minutes: from the public bootstrap seed, the compiler builds itself until two generations agree. Both need the seed, which is fetched on first use, git, Python 3.12 and, in `/usr/bin`, `cc`, `as`, `ar` and `clang`, but no Zig. Commits before `a4e19c5de` have no such recipe or can't seal an install as a release's and are refused, as are commits before `f0e6752ce` on macOS; arm64 Linux needs a commit that has `tools/dev_compiler.py`. There is one release mode, and it keeps the compiler's own checks. On Linux the install links for macOS too only if the macOS archives are cached or `KOVA_REMOTE_HOST` names a Mac to build them, which `row_counts.py --mac` needs. Installs live in `/var/tmp`, as `kova-base/<sha>-release/`, shared by every checkout on the host, so each commit is built once (on a shared host through `tools/heavy.sh build`), from a detached worktree that is removed afterwards. Concurrent callers for the same install wait for one build. A prefix holds `bin/kova` and the `REVISION` stamp that `baseline_pair.py` reads, written last; a prefix without a matching stamp is rebuilt. Commit first: REF naming the checkout's `HEAD` with uncommitted changes is refused. `--prune DAYS` removes installs that no call has returned for that many days.
 
 ```sh
-base=$(tools/kova_at.py main) new=$(tools/kova_at.py HEAD)
+base=$(tools/kova_at.py --release-exact main) new=$(tools/kova_at.py --release-exact HEAD)
 ```
 
 ## Baseline pair

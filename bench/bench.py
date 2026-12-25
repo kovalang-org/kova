@@ -16,8 +16,8 @@ import time
 
 import build_cost
 import build_job
-from common import (ROOT, capture, cell, chosen, counts, executable, memory, memory_report, pair, perf, ratio, refusal,
-                    spread, table, uptime, values)
+from common import (ROOT, capture, cell, chosen, counts, executable, measured, memory, memory_report, pair, perf, ratio,
+                    refusal, spread, table, uptime, values)
 import frontend_row
 import headline_summary
 from kova_output import build_output_flags, executable_path, without_package_banner
@@ -788,7 +788,7 @@ def main():
         return run_timing(out, conf, read(previous) if previous.exists() else None)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('output', nargs='?', type=Path, help='new results directory')
-    p.add_argument('--kova', type=executable, help='installed candidate compiler')
+    p.add_argument('--kova', type=lambda s: measured(executable(s)), help='installed candidate compiler')
     p.add_argument('--render-results', action='store_true',
                    help='rewrite bench/RESULTS.md from bench/results/latest.json.gz and the other targets\' timed '
                    'receipts under bench/results/ without running benchmarks')
@@ -803,7 +803,7 @@ def main():
     mode_ = p.add_mutually_exclusive_group()
     mode_.add_argument('--quiet', action='store_true', help='time in one exclusive measure-quiet session')
     mode_.add_argument('--smoke', action='store_true', help='check selected oracles and build paths without timing')
-    mode_.add_argument('--pair', type=executable, metavar='BASE_KOVA', help='compare two installed compilers')
+    mode_.add_argument('--pair', type=lambda s: measured(executable(s)), metavar='BASE_KOVA', help='compare two installed compilers')
     p.add_argument('--hold-tests', action='store_true',
                    help='with --full or --quiet, also hold test jobs during timing (10 min cap)')
     columns = p.add_mutually_exclusive_group()

@@ -89,6 +89,46 @@ class Install(unittest.TestCase):
         self.assertEqual(len(builder.calls), 1)
 
 
+class First(unittest.TestCase):
+    """What the command gives without --release-exact."""
+
+    def setUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory()))
+        self.first, self.exact = (self.base / f'{SHA[:9]}-{mode}' for mode in ('first', 'release'))
+
+    def get(self, builder, supported=True):
+        with mock.patch('kova_at.stops_at_first', return_value=supported), mock.patch('sys.stderr'):
+            return kova_at.install_any(SHA, base=self.base, builder=builder)
+
+    def test_the_first_compiler_is_built_once_under_its_own_name(self):
+        builder = FakeBuilder()
+        self.assertEqual([self.get(builder), self.get(builder)], [self.first] * 2)
+        self.assertEqual(builder.calls, [SHA])
+        self.assertEqual((self.first / 'REVISION').read_text(), f'{SHA}\nfirst\nseed {SEED}\n')
+        self.assertFalse(kova_at.complete(self.first, SHA))  # no measurement takes it for the exact one
+        self.assertEqual(install(self.base, builder), self.exact)
+        self.assertEqual(builder.calls, [SHA, SHA])
+
+    def test_an_exact_install_serves(self):
+        install(self.base, FakeBuilder())
+        self.assertEqual(self.get(FakeBuilder(fail=True)), self.exact)
+
+    def test_the_exact_one_is_built_where_the_first_cannot_be(self):
+        for error in (None, kova_at.NoAncestor(), subprocess.CalledProcessError(1, ['kova'])):
+            with self.subTest(error=error), TemporaryDirectory() as folder:
+                self.base, builder, tried = Path(folder), FakeBuilder(), []
+
+                def build(sha, prefix):
+                    tried.append(prefix.name.rpartition('-')[2])
+                    if tried[-1] == 'first':
+                        raise error
+                    return builder(sha, prefix)
+
+                self.assertEqual(self.get(build, supported=error is not None).name, self.exact.name)
+                self.assertEqual(tried, [*(['first'] if error else []), 'release'])
+                self.assertFalse((self.base / self.first.name / 'REVISION').exists())
+
+
 class Resolve(unittest.TestCase):
     def test_head_with_uncommitted_tracked_changes_is_refused(self):
         with TemporaryDirectory() as folder:
@@ -149,7 +189,13 @@ class Ancestor(unittest.TestCase):
                 self.assertIsNone(near)
             for sha in shas:  # HEAD's own and the side branch's never count
                 install(base, FakeBuilder(), sha)
+            kova_at.install(shas[2], mode='first', base=base, builder=FakeBuilder())
+            with kova_at.ancestor(head, base, repo) as near:  # an exact install goes before a first of the same commit
+                self.assertEqual(near, base / f'{shas[2][:9]}-release')
             (base / f'{shas[2][:9]}-release/REVISION').unlink()
+            with kova_at.ancestor(head, base, repo) as near:
+                self.assertEqual(near, base / f'{shas[2][:9]}-first')
+            (base / f'{shas[2][:9]}-first/REVISION').unlink()
             os.utime(base / f'{shas[1][:9]}-release/REVISION', (0, 0))
             with kova_at.ancestor(head, base, repo) as near:
                 self.assertEqual(near, base / f'{shas[1][:9]}-release')

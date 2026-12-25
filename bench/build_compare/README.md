@@ -60,7 +60,7 @@ Worktree-swarm runs come in two tiers, as the [runtime benchmarks](../README.md#
 
 ```sh
 s=$(mktemp -d -p "$SCRATCH")
-kova="$(tools/kova_at.py HEAD)/bin/kova"
+kova="$(tools/kova_at.py --release-exact HEAD)/bin/kova"
 python3 -B bench/build_compare/swarm.py "$s/headline" --kova "$kova" --headline --lanes kova go rust
 python3 -B bench/build_compare/swarm.py "$s/zig-cpp" --kova "$kova" --headline --lanes zig cpp
 python3 -B bench/build_compare/swarm.py "$s/kova" --kova "$kova" --headline --lanes kova  # later, for a newer compiler
@@ -92,7 +92,7 @@ rm -r -- "$s"
 
 ```sh
 python3 -B bench/build_compare/compiler.py "$SCRATCH/compiler" --zig /path/to/zig-x86_64-linux-0.17.1/zig \
-  --kova "$(tools/kova_at.py v0.2.0)/bin/kova"
+  --kova "$(tools/kova_at.py --release-exact v0.2.0)/bin/kova"
 ```
 
 It measures the Zig side once and the Kova side three times, and writes `zig.json`, `kova.json` and `REPORT.md`. `--side zig` or `--side kova` measures one side alone. A receipt already in the directory is kept, never measured again, so v0.1.0, which won't change, is measured once. The report says which figures are single readings and which are medians with their range, and refuses receipts from machines with different processors or memory. `tools/kova_at.py` makes the Kova compiler; without `--kova` the script has it make the tag v0.2.0's, before the clock starts. If a side fails before its end, its directory keeps the logs and, in `built.json`, what its finished builds measured.

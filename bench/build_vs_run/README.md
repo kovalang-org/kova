@@ -41,7 +41,7 @@ Kova 0.2.0 on 24 December 2026: an AMD Ryzen 5 8600G with Fedora 43, the median 
 From the root of a clone, on x86-64 Linux:
 
 ```sh
-kova="$(tools/kova_at.py HEAD)/bin/kova"
+kova="$(tools/kova_at.py --release-exact HEAD)/bin/kova"
 python3 bench/build_vs_run/run.py bench/out/build-vs-run --kova "$kova"
 ```
 
@@ -52,7 +52,7 @@ The [Containerfile](Containerfile) has those packages. It is separate from the [
 ```sh
 podman build -t kova-build-vs-run -f bench/build_vs_run/Containerfile bench/build_vs_run
 podman run --rm --userns=keep-id --pids-limit=-1 --security-opt label=disable -v "$PWD:/kova" -w /kova kova-build-vs-run \
-  sh -c 'python3 bench/build_vs_run/run.py bench/out/build-vs-run --kova "$(tools/kova_at.py HEAD)/bin/kova"'
+  sh -c 'python3 bench/build_vs_run/run.py bench/out/build-vs-run --kova "$(tools/kova_at.py --release-exact HEAD)/bin/kova"'
 ```
 
 | Option | Effect |
