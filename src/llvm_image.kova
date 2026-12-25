@@ -15,14 +15,23 @@ import kova_compiler::llvm
 import kova_compiler::target
 
 fn llvm_triple(machine: link::Machine) String {
-    if machine.target == target::MACOS_ARM64 {
-        return "arm64-apple-macosx${target::MACOS_MIN}"
-    }
     let arch: String = machine.target.arch.triple()
-    if machine.libc == target::Libc.Musl {
-        return "${arch}-unknown-linux-musl"
+    match machine.target.os {
+        target::Os.Linux => {
+            match machine.libc {
+                target::Libc.Gnu => return "${arch}-unknown-linux-gnu"
+                target::Libc.Musl => return "${arch}-unknown-linux-musl"
+                target::Libc.System => panic("a Linux link names its C library")
+            }
+        }
+        target::Os.Macos => {
+            match machine.target.arch {
+                target::Arch.X8664 => return "x86_64-apple-macosx${target::MACOS_MIN}"
+                target::Arch.Arm64 => return "arm64-apple-macosx${target::MACOS_MIN}"
+            }
+        }
+        target::Os.Windows => panic("no code is made for Windows")
     }
-    return "${arch}-unknown-linux-gnu"
 }
 
 fn write_ir(module: mut llvm::Module, path: String, triple: String, io: std::Io) !std::IoError {
@@ -36,19 +45,13 @@ fn write_ir(module: mut llvm::Module, path: String, triple: String, io: std::Io)
     module.chunks->clear()
 }
 
-fn write_link_map(module: llvm::Module, path: String, darwin: bool, io: std::Io) !std::IoError {
-    let symbol_prefix: String
-    if darwin {
-        symbol_prefix = "_"
-    } else {
-        symbol_prefix = ""
-    }
+fn write_link_map(module: llvm::Module, path: String, c_prefix: String, io: std::Io) !std::IoError {
     let names = link::ObjectNames.new()
     var rows = List<String>.new()
     for item in module.names.entries() {
         let spelling: ?String = names.external(item.value.scope, item.value.spelling)
         if spelling != null && spelling != item.key {
-            rows->push("${symbol_prefix}${item.key} ${symbol_prefix}${spelling}\n")
+            rows->push("${c_prefix}${item.key} ${c_prefix}${spelling}\n")
         }
     }
     rows[0..]->sort()
@@ -68,7 +71,6 @@ fn (b: mut NativeBackend)->llvm_object(
     let ir: String = env::get("KOVA_INTERNAL_LLVM_IR", io) ?? ""
     let clang: String = env::get("KOVA_INTERNAL_LLVM_CLANG", io) ?? "clang"
     let triple: String = llvm_triple(machine)
-    let darwin: bool = machine.target == target::MACOS_ARM64
     var module: ?llvm::Module = mem::replace(mut b.ir, null)
     if module == null {
         panic("missing LLVM module")
@@ -76,7 +78,7 @@ fn (b: mut NativeBackend)->llvm_object(
     try write_ir(mut module, ir, triple, io)
     let map: ?String = env::get("KOVA_INTERNAL_LLVM_LINK_MAP", io)
     if system && map != null {
-        try write_link_map(module, map, darwin, io)
+        try write_link_map(module, map, machine.target.symbol_prefix(), io)
     }
     let temp = try host::Temp.make(started.program_env, "kova-llvm", io)
     let obj = "${temp.path}/core.o"
@@ -101,13 +103,17 @@ fn (b: mut NativeBackend)->llvm_object(
         "-fno-asynchronous-unwind-tables",
         "-fno-stack-protector",
     ])
-    if !darwin {
-        if system || b.bindings.hosted {
-            args->push("-fPIC")
-        } else {
-            args->push("-fno-pic")
+    match machine.target.object_format() {
+        target::ObjectFormat.Elf => {
+            if system || b.bindings.hosted {
+                args->push("-fPIC")
+            } else {
+                args->push("-fno-pic")
+            }
+            args->append(["-ffunction-sections", "-fdata-sections"])
         }
-        args->append(["-ffunction-sections", "-fdata-sections"])
+        target::ObjectFormat.Macho => {}
+        target::ObjectFormat.Coff => panic("no code is made for Windows")
     }
     let ran: host::RunResult!host::RunError = host::run_tool(args, host::RunOptions{ .. }, io)
     if ran.error != null {

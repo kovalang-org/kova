@@ -343,10 +343,10 @@ fn system_object(
     names: link::ObjectNames,
 ) List<u8>!SystemLinkError {
     let object: List<u8>!link::ObjectError
-    if machine == target::MACOS_ARM64 {
-        object = link::write_macho_object(fragments, names)
-    } else {
-        object = link::write_elf_object(fragments, machine.arch, names)
+    match machine.object_format() {
+        target::ObjectFormat.Elf => object = link::write_elf_object(fragments, machine.arch, names)
+        target::ObjectFormat.Macho => object = link::write_macho_object(fragments, names)
+        target::ObjectFormat.Coff => return SystemLinkError.Unsupported
     }
     if object.error == link::ObjectError.InvalidImage {
         return SystemLinkError.Diagnostic{
@@ -394,22 +394,31 @@ fn (program: SystemProgram).system_words(
 ) List<String> {
     var argv: List<String> = flags.link_words()
     let other: ?Cross = flags.cross
-    if machine == target::MACOS_ARM64 {
-        // The Mach-O writer marks exports N_NO_DEAD_STRIP.
-        argv->push("-Wl,-dead_strip")
-        append_repeatable(mut argv, path::dirname(program.output))
-        // Dead stripping can hide duplicate definitions even in members ld took.
-        if program.libraries.len() != 0 {
-            argv->push("-Wl,-why_load")
+    match machine.object_format() {
+        target::ObjectFormat.Elf => {
+            append_export_roots(mut argv, fragments, names, false, other == null)
+            argv->append([
+                "-Wl,--gc-sections",
+                "-Wl,-z,nostart-stop-gc",
+                "-Wl,-z,text",
+                "-Wl,-z,relro",
+            ])
+            if other != null {
+                target::append_c_flags(mut argv, other.link)
+            } else {
+                argv->push("-pie")
+            }
         }
-    } else {
-        append_export_roots(mut argv, fragments, names, false, other == null)
-        argv->append(["-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,text", "-Wl,-z,relro"])
-        if other != null {
-            target::append_c_flags(mut argv, other.link)
-        } else {
-            argv->push("-pie")
+        target::ObjectFormat.Macho => {
+            // The Mach-O writer marks exports N_NO_DEAD_STRIP.
+            argv->push("-Wl,-dead_strip")
+            append_repeatable(mut argv, path::dirname(program.output))
+            // Dead stripping can hide duplicate definitions even in members ld took.
+            if program.libraries.len() != 0 {
+                argv->push("-Wl,-why_load")
+            }
         }
+        target::ObjectFormat.Coff => panic("a system link has no COFF object")
     }
     argv->append(["-o", program.output.clone()])
     if other != null {

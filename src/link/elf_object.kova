@@ -7,6 +7,7 @@
 import std::math
 import kova_compiler::abi
 import kova_compiler::image
+import kova_compiler::target
 
 struct Shdr {
     name: u32,
@@ -269,51 +270,49 @@ fn priority_of(name: []u8) ?u16!LinkError {
 
 // The image fixup kind of a relocation, null for `NONE`; an error for one
 // the writer doesn't encode.
-fn relocation(machine: u16, kind: u32, system: bool) ?u16!abi::RelocationError {
-    if machine == MACHINE_AARCH64 {
-        let k: ?abi::ArmFixup = try abi::ArmFixup.from_elf(kind)
-        if k == null {
-            return null
+fn relocation(arch: target::Arch, kind: u32, system: bool) ?u16!abi::RelocationError {
+    match arch {
+        target::Arch.X8664 => {
+            // Preserve dynamic indirection only on the way to a system linker.
+            // GOTPCRELX and REX_GOTPCRELX also permit the unrelaxed encoding.
+            if system {
+                match kind {
+                    4 => return abi::X86Fixup.Plt32.tag()
+                    9, 41, 42 => return abi::X86Fixup.GotPc32.tag()
+                    _ => {}
+                }
+            }
+            match kind {
+                0 => return null  // NONE
+                1 => return abi::X86Fixup.Abs64.tag()
+                // PC32, PLT32: resolved to a direct address in a static link
+                2, 4 => return abi::X86Fixup.Rel32.tag()
+                10 => return abi::X86Fixup.Abs32.tag()
+                11 => return abi::X86Fixup.Abs32Signed.tag()
+                // TPOFF32; GOTTPOFF, only the checked MOV relaxation below
+                22, 23 => return abi::X86Fixup.ThreadPointer32.tag()
+                _ => return abi::RelocationError.Unsupported
+            }
         }
-        return k.tag()
-    }
-    // Preserve dynamic indirection only on the way to a system linker.
-    // GOTPCRELX and REX_GOTPCRELX also permit the unrelaxed encoding.
-    if system {
-        match kind {
-            4 => return abi::X86Fixup.Plt32.tag()
-            9, 41, 42 => return abi::X86Fixup.GotPc32.tag()
-            _ => {}
+        target::Arch.Arm64 => {
+            let k: ?abi::ArmFixup = try abi::ArmFixup.from_elf(kind)
+            if k == null {
+                return null
+            }
+            return k.tag()
         }
-    }
-    match kind {
-        0 => return null  // NONE
-        1 => return abi::X86Fixup.Abs64.tag()
-        // PC32, PLT32: resolved to a direct address in a static link
-        2, 4 => return abi::X86Fixup.Rel32.tag()
-        10 => return abi::X86Fixup.Abs32.tag()
-        11 => return abi::X86Fixup.Abs32Signed.tag()
-        // TPOFF32; GOTTPOFF, only the checked MOV relaxation below
-        22, 23 => return abi::X86Fixup.ThreadPointer32.tag()
-        _ => return abi::RelocationError.Unsupported
     }
 }
 
 // `R_X86_64_GOTPCREL`, or `x86_64 relocation <n>` for a number neither
 // machine names.
-fn relocation_name(machine: u16, kind: u32) String {
-    if machine == MACHINE_X86_64 {
-        let name: ?String = x86_64_relocation_name(kind)
-        if name != null {
-            return name
-        }
-        return "x86_64 relocation ${kind}"
+fn relocation_name(arch: target::Arch, kind: u32) String {
+    let name: ?String
+    match arch {
+        target::Arch.X8664 => name = x86_64_relocation_name(kind)
+        target::Arch.Arm64 => name = aarch64_relocation_name(kind)
     }
-    let name: ?String = aarch64_relocation_name(kind)
-    if name != null {
-        return name
-    }
-    return "aarch64 relocation ${kind}"
+    return own name ?? "${arch.triple()} relocation ${kind}"
 }
 
 // Resolve an initial-exec TLS offset without a GOT: rewrite RIP-relative
@@ -393,9 +392,11 @@ pub fn (l: mut Link)->read_elf(
 
 fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows!LinkError {
     let parsed: Parsed = try parse(file)
-    let machine: u16 = parsed.machine
-    if machine != MACHINE_X86_64 && machine != MACHINE_AARCH64 {
-        return LinkError.InvalidObject
+    let arch: target::Arch
+    match parsed.machine {
+        MACHINE_X86_64 => arch = target::Arch.X8664
+        MACHINE_AARCH64 => arch = target::Arch.Arm64
+        _ => return LinkError.InvalidObject
     }
     let headers: []Shdr = parsed.headers
     let count: usize = headers.len()
@@ -419,7 +420,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows
             1, 8, 14, 15 => {}  // PROGBITS, NOBITS, arrays
             0x70000001 => {
                 // X86_64_UNWIND
-                if machine != MACHINE_X86_64 {
+                if arch != target::Arch.X8664 {
                     return LinkError.UnsupportedObject
                 }
             }
@@ -503,7 +504,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows
     }
     let sym_index: usize = parsed.symtab
     try out->symbols_of(file, base, c_scope, parsed, by_index)
-    try out->relocations(file, base, machine, parsed, by_index, sym_index, system)
+    try out->relocations(file, base, arch, parsed, by_index, sym_index, system)
     return out
 }
 
@@ -607,7 +608,7 @@ fn (out: mut ElfRows)->symbols_of(
 fn (out: mut ElfRows)->relocations(
     file: []u8,
     base: usize,
-    machine: u16,
+    arch: target::Arch,
     parsed: Parsed,
     by_index: []u32,
     sym_index: usize,
@@ -640,11 +641,11 @@ fn (out: mut ElfRows)->relocations(
                     let r: usize = entries + off
                     off += 24
                     let typ: u32 = le32(file, r + 8)
-                    let tagged: ?u16!abi::RelocationError = relocation(machine, typ, system)
+                    let tagged: ?u16!abi::RelocationError = relocation(arch, typ, system)
                     if tagged.error != null {
                         // Refused when the object is linked, by name.
                         if out.refused == null {
-                            out.refused = relocation_name(machine, typ)
+                            out.refused = relocation_name(arch, typ)
                         }
                         continue
                     }
@@ -660,7 +661,7 @@ fn (out: mut ElfRows)->relocations(
                     let dst: image::Section = out.sections[usize(dest)]
                     // The only accepted fixups without a static file width
                     // are the system linker's x86 PLT and GOT displacements.
-                    let width: u64 = kind_width(machine == MACHINE_AARCH64, kind) ?? 4
+                    let width: u64 = kind_width(arch, kind) ?? 4
                     let extent: ?u64 = math::checked_add(u64(dst.bytes.len), dst.zero_fill)
                     if extent == null || offset > extent || width > extent - offset {
                         return LinkError.InvalidObject
@@ -670,10 +671,10 @@ fn (out: mut ElfRows)->relocations(
                     // address instead: no GOT.
                     var rewrite_start: u64 = 0
                     let rewrite_len: u64
-                    if machine == MACHINE_X86_64 && typ == 22 {
+                    if arch == target::Arch.X8664 && typ == 22 {
                         rewrite_start = 3  // GOTTPOFF
                         rewrite_len = 3
-                    } else if machine == MACHINE_AARCH64 && typ == 312 {
+                    } else if arch == target::Arch.Arm64 && typ == 312 {
                         rewrite_len = 4  // LD64_GOT_LO12_NC
                     } else {
                         rewrite_len = 0
@@ -700,20 +701,23 @@ fn (out: mut ElfRows)->relocations(
                         }
                         let rw: mut List<u8> = mut out.rewrites[usize(rewritten[usize(dest)])].bytes
                         let at = usize(offset - rewrite_start)
-                        if machine == MACHINE_X86_64 {
-                            if addend != -4 {
-                                return LinkError.UnsupportedObject
+                        match arch {
+                            target::Arch.X8664 => {
+                                if addend != -4 {
+                                    return LinkError.UnsupportedObject
+                                }
+                                try relax_tls_mov(mut rw[at..<(at + 3)])
+                                addend = 0
                             }
-                            try relax_tls_mov(mut rw[at..<(at + 3)])
-                            addend = 0
-                        } else {
-                            let relaxed: ?u32 = abi::arm_relax_got_load(
-                                u32.from_little_endian(rw[at..<(at + 4)]),
-                            )
-                            if relaxed == null {
-                                return LinkError.UnsupportedObject
+                            target::Arch.Arm64 => {
+                                let relaxed: ?u32 = abi::arm_relax_got_load(
+                                    u32.from_little_endian(rw[at..<(at + 4)]),
+                                )
+                                if relaxed == null {
+                                    return LinkError.UnsupportedObject
+                                }
+                                rw[at..<(at + 4)] = u32.to_little_endian(relaxed)
                             }
-                            rw[at..<(at + 4)] = u32.to_little_endian(relaxed)
                         }
                     }
                     out.fixups->push(
