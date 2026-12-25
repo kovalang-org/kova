@@ -33,7 +33,7 @@ Plain blocking code: no `async`/`await`, no detached tasks, no group object. Eve
 - The body runs in place; only `spawn` lines run as tasks, in the innermost block. Anonymous functions can't spawn.
 - `limit: n` (`usize`, evaluated once) caps this block's started, unfinished tasks; further spawns queue in order, and `spawn` never waits. A literal `0` is `taskgroup-limit`.
 - An explicit limit can deadlock on any machine: with `limit: 1`, the first task must not wait for a later task in the same group to start.
-- The `spawn` line says where the result goes: `spawn f(x)` (returns nothing), `try spawn f(x)` (`!E`), `p = spawn f(x)` or `p += spawn f(x)` with `p` declared before the block (`let p: T` with no value works), in a loop `out[i] = spawn f(x)` indexed by the loop counter, or `xs->push(spawn f(x))`.
+- The `spawn` line says where the result goes: `spawn f(x)` (returns nothing), `try spawn f(x)` (`!E`), `p = spawn f(x)` or `p += spawn f(x)` with `p` declared before the block (`let p: T` with no value works), in a loop `out[i] = spawn f(x)` indexed by the loop counter, or `xs->push(spawn f(x))`, as any `->` method that gives nothing and takes only that argument.
 - Results are written at the `}`, in spawn order, only if no `try spawn` failed: all or nothing. Until then the place can't be touched (`borrowed-by-task`).
 - The first failed `try spawn` cancels the block's other tasks, the `}` waits for them, and the function returns that error. Leaving the block early (`return`, `try`, `break`, `continue`) also cancels, waits and drops the results. Without `try`, the place takes the whole `T!E` and a failure cancels nothing.
 

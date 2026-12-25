@@ -1,0 +1,122 @@
+// Each result is dropped once: kept until its owner ends, or with the write that borrows it,
+// and none is written if a task fails or the block is left early.
+import std
+import std::ptr
+import std::testing
+
+// Counts its drops.
+struct Tok implements std::Cleanup, std::AnyThread {
+    text: String,
+    gone: Ptr<u64>,
+}
+
+fn (t: mut Tok)->cleanup() {
+    testing::expect(t.text.len() > 10)
+    ptr::write(t.gone, ptr::read(t.gone) + 1)
+}
+
+struct Sink {
+    toks: List<Tok>,
+    n: u64 = 0,
+    last: ?Tok = null,
+}
+
+fn (s: mut Sink)->keep(t: own Tok) {
+    s.toks->push(own t)
+}
+
+fn (s: mut Sink)->look(t: Tok) {
+    s.n += u64(t.text.len())
+}
+
+fn (s: mut Sink)->maybe(t: ?Tok) {
+    if t != null {
+        s.n += 1
+    }
+}
+
+fn (s: mut Sink)->pair(t: [2]Tok) {
+    s.n += u64(t[1].text.len())
+}
+
+fn (s: mut Sink)->fuse(t: own Tok) {
+    if s.n < 1000 {
+        s.last = own t
+    }
+    s.n += 1
+}
+
+enum Bad implements std::Error {
+    No,
+}
+
+fn tok(g: mut u64) Tok {
+    return Tok{ text: "0123456789 and more".clone(), gone: ptr::of(mut g) }
+}
+
+fn (t: own Tok).same() Tok {
+    return t
+}
+
+fn (a: own Tok).with(b: own Tok) [2]Tok {
+    return [own a, own b]
+}
+
+fn (t: own Tok).maybe() ?Tok {
+    return t
+}
+
+fn (t: own Tok).tried(bad: bool) Tok!Bad {
+    if bad {
+        return Bad.No
+    }
+    return t
+}
+
+fn (s: mut Sink)->all(g: mut []u64, k: u64, cpu: std::Cpu) !Bad {
+    taskgroup (cpu, limit: 2) {
+        s->keep(spawn tok(mut g[0]).same())
+        s->look(spawn tok(mut g[1]).same())
+        s->maybe(spawn tok(mut g[2]).maybe())
+        s->maybe(spawn tok(mut g[3]).same())
+        s->pair(spawn tok(mut g[4]).with(tok(mut g[5])))
+        s->look(try spawn tok(mut g[6]).tried(k == 1))
+        s->fuse(spawn tok(mut g[7]).same())
+        s->fuse(spawn tok(mut g[8]).same())
+        if k == 2 {
+            return
+        }
+    }
+}
+
+fn gone(g: []u64) String {
+    var s = ""
+    for x in g {
+        s->push(u8(48 + x))
+    }
+    return s
+}
+
+test "kept or dropped with its write" (io: std::Io) {
+    let cpu = io.cpu()
+    var g: List<u64> = List<u64>.filled(9, 0)
+    if true {
+        var s = Sink{ toks: List<Tok>.new(), .. }
+        testing::expect(s->all(mut g, 0, cpu).error == null)
+        testing::expect(s.toks.len() == 1 && s.last != null)
+        testing::expect(gone(g) == "011111110")
+        testing::expect(s.toks[0].text == "0123456789 and more")
+    }
+    testing::expect(gone(g) == "111111111")
+}
+
+test "none is written" (io: std::Io) {
+    let cpu = io.cpu()
+    for k in 1..<u64(3) {
+        var g: List<u64> = List<u64>.filled(9, 0)
+        var s = Sink{ toks: List<Tok>.new(), .. }
+        testing::expect((s->all(mut g, k, cpu).error == null) == (k == 2))
+        testing::expect(s.toks.len() == 0 && s.last == null && s.n == 0)
+        testing::expect(gone(g) == "111111111")
+    }
+}

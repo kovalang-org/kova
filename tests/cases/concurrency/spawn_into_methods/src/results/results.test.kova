@@ -1,0 +1,156 @@
+// A task's result given to a `->` method at the `}`: kept, borrowed or read as plain data.
+import std
+import std::testing
+
+struct Stats {
+    n: u64,
+    texts: List<String>,
+    wides: List<[9]u64>,
+}
+
+fn Stats.new() Stats {
+    return Stats{ n: 0, texts: List<String>.new(), wides: List<[9]u64>.new() }
+}
+
+fn (s: mut Stats)->add(x: u64) {
+    s.n = s.n * 10 + x
+}
+
+fn (s: mut Stats)->keep(t: own String) {
+    s.texts->push(own t)
+}
+
+fn (s: mut Stats)->look(t: String) {
+    s.n += u64(t.len())
+    s.texts->push(t.clone())
+}
+
+fn (s: mut Stats)->wide(w: [9]u64) {
+    s.wides->push(w)
+}
+
+fn (s: mut Stats)->merge(o: own Stats) {
+    s.n += o.n
+    s.texts->append(own o.texts)
+}
+
+fn (s: mut Stats)->maybe(r: ?[9]u64) {
+    if r != null {
+        s.n += r[8]
+    }
+}
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+interface Sink extends std::AnyThread {
+    fn (s: mut Self)->look(t: String)
+    fn (s: mut Self)->keep(t: own String)
+}
+
+struct Log implements Sink {
+    texts: List<String>,
+}
+
+fn (s: mut Log)->look(t: String) {
+    s.texts->push("look ${t}")
+}
+
+fn (s: mut Log)->keep(t: own String) {
+    s.texts->push(own t)
+}
+
+fn num(x: u64) u64 {
+    return x
+}
+
+fn text(x: u64) String {
+    return "a long text number ${x} to own".repeat(2)
+}
+
+fn many(x: u64) List<String> {
+    return List<String>.from([text(x), text(x + 1)])
+}
+
+fn nine(x: u64) [9]u64 {
+    return [x, 0, 0, 0, 0, 0, 0, 0, x]
+}
+
+fn opt(x: u64) ?[9]u64 {
+    if x == 0 {
+        return null
+    }
+    return nine(x)
+}
+
+fn stat(x: u64) Stats {
+    return Stats{ n: x, texts: List<String>.from([text(x)]), wides: List<[9]u64>.new() }
+}
+
+fn fail(x: u64) String!Fail {
+    if x == 1 {
+        return Fail.Bad
+    }
+    return text(x)
+}
+
+fn into(s: mut Sink, cpu: std::Cpu) {
+    taskgroup (cpu) {
+        for i in 0..<u64(3) {
+            s->look(spawn text(i))
+            s->keep(spawn text(i))
+        }
+    }
+}
+
+fn (s: mut Stats)->tried(x: u64, cpu: std::Cpu) !Fail {
+    taskgroup (cpu) {
+        s->keep(spawn text(0))
+        s->keep(try spawn fail(x))
+        s->look(try spawn fail(2))
+    }
+}
+
+test "own, borrowed and plain" (io: std::Io) {
+    let cpu = io.cpu()
+    var s = Stats.new()
+    var out = List<String>.new()
+    taskgroup (cpu) {
+        for i in 0..<u64(3) {
+            s->add(spawn num(i))
+            out->append(spawn many(i))
+        }
+    }
+    testing::expect(s.n == 12)
+    testing::expect(out.len() == 6 && out[5] == text(3))
+    s.n = 0
+    taskgroup (cpu) {
+        for i in 0..<u64(3) {
+            s->keep(spawn text(i))
+            s->look(spawn text(i))
+            s->wide(spawn nine(i))
+            s->merge(spawn stat(i))
+            s->maybe(spawn opt(i))
+        }
+    }
+    testing::expect(s.texts.len() == 9 && s.wides[2] == nine(2))
+    testing::expect(s.texts[0] == text(0) && s.texts[1] == text(0) && s.texts[8] == text(2))
+    testing::expect(s.n == 6 + 3 * u64(text(0).len()))
+}
+
+test "through an interface" (io: std::Io) {
+    let cpu = io.cpu()
+    var l = Log{ texts: List<String>.new() }
+    into(mut l, cpu)
+    testing::expect(l.texts.len() == 6 && l.texts[4] == "look ${text(2)}")
+}
+
+test "all or nothing" (io: std::Io) {
+    let cpu = io.cpu()
+    var s = Stats.new()
+    let r: !Fail = s->tried(1, cpu)
+    testing::expect(r.error != null && s.texts.len() == 0)
+    let q: !Fail = s->tried(3, cpu)
+    testing::expect(q.error == null && s.texts.len() == 3)
+}

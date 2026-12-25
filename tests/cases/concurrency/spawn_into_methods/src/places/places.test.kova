@@ -1,0 +1,208 @@
+// How the method takes the result, and the places it is called on.
+import std
+import std::testing
+
+interface Shape extends std::AnyThread {
+    fn (s: Self).area() u64
+}
+
+struct Square implements Shape {
+    at: [5]u64,
+}
+
+fn (s: Square).area() u64 {
+    return s.at[0] * s.at[4]
+}
+
+struct Named implements Shape {
+    name: String,
+}
+
+fn (s: Named).area() u64 {
+    return u64(s.name.len())
+}
+
+struct Log {
+    lines: List<String>,
+    sum: u64 = 0,
+}
+
+fn Log.new() Log {
+    return Log{ lines: List<String>.new(), .. }
+}
+
+fn (l: mut Log)->line(s: String) {
+    l.lines->push(s.clone())
+}
+
+fn (l: mut Log)->maybe(s: ?String) {
+    if s != null {
+        l.lines->push(s.clone())
+    }
+}
+
+fn (l: mut Log)->maybe_own(s: own ?String) {
+    if s != null {
+        l.lines->push(own s)
+    }
+}
+
+fn (l: mut Log)->all(xs: []u64) {
+    for x in xs {
+        l.sum = l.sum * 10 + x
+    }
+}
+
+fn (l: mut Log)->texts(xs: []String) {
+    for x in xs {
+        l.lines->push(x.clone())
+    }
+}
+
+fn (l: mut Log)->taken(xs: own []String) {
+    l.lines->append(own xs)
+}
+
+fn (l: mut Log)->shape(s: Shape) {
+    l.sum = l.sum * 100 + s.area()
+}
+
+struct Crate<T> {
+    items: List<T>,
+}
+
+fn (b: mut Crate<T>)->put(x: own T) {
+    b.items->push(own x)
+}
+
+struct Outer {
+    log: ?Log,
+    logs: List<Log>,
+    boxed: Crate<String>,
+}
+
+fn text(n: u64) String {
+    return "text of some length ${n}".repeat(2)
+}
+
+fn list(n: u64) List<u64> {
+    return List<u64>.from([n, n + 1])
+}
+
+fn texts(n: u64) List<String> {
+    return List<String>.from([text(n), text(n + 1)])
+}
+
+fn pair(n: u64) [2]String {
+    return [text(n), text(n + 1)]
+}
+
+fn square(n: u64) Square {
+    return Square{ at: [n, 0, 0, 0, n] }
+}
+
+fn area(n: u64) u64 {
+    return n * n
+}
+
+fn named(n: u64) Named {
+    return Named{ name: "x".repeat(usize(n)) }
+}
+
+fn long(s: String) String {
+    return "${s}!"
+}
+
+fn same<T: std::AnyThread>(x: own T) T {
+    return x
+}
+
+fn gather<T: std::AnyThread & std::Clone>(xs: []T, box: mut Crate<T>, cpu: std::Cpu) {
+    taskgroup (cpu) {
+        for x in xs {
+            box->put(spawn same(x.clone()))
+        }
+    }
+}
+
+test "how the method takes it" (io: std::Io) {
+    let cpu = io.cpu()
+    var l = Log.new()
+    taskgroup (cpu, limit: 1) {
+        for i in 1..<u64(3) {
+            l->line(spawn text(i))
+            l->maybe(spawn text(i))
+            l->maybe_own(spawn text(i))
+            l->all(spawn list(i))
+            l->texts(spawn texts(i))
+            l->texts(spawn pair(i))
+            l->taken(spawn texts(i))
+            l->taken(spawn pair(i))
+            l->line(spawn long(own "made ${i}".repeat(4)))
+        }
+    }
+    testing::expect(l.sum == 1223 && l.lines.len() == 24)
+    testing::expect(l.lines[2] == text(1) && l.lines[11] == "${"made 1".repeat(4)}!")
+    testing::expect(l.lines[22] == text(3))
+    l.sum = 0
+    taskgroup (cpu) {
+        l->shape(spawn square(3))
+        l->shape(spawn named(4))
+    }
+    testing::expect(l.sum == 904)
+}
+
+test "places" (io: std::Io) {
+    let cpu = io.cpu()
+    var o = Outer{
+        log: Log.new(),
+        logs: List<Log>.new(),
+        boxed: Crate<String>{ items: List<String>.new() },
+    }
+    o.logs->push(Log.new())
+    o.logs->push(Log.new())
+    taskgroup (cpu) {
+        for i in 0..<usize(2) {
+            o.logs[i]->line(spawn text(u64(i)))
+            o.logs[1 - i]->line(spawn text(u64(i) + 5))
+        }
+        o.boxed->put(spawn text(9))
+    }
+    testing::expect(o.logs[0].lines[0] == text(0) && o.logs[0].lines[1] == text(6))
+    testing::expect(o.boxed.items[0] == text(9))
+    if o.log != null {
+        taskgroup (cpu) {
+            o.log->line(spawn text(1))
+        }
+        testing::expect(o.log.lines.len() == 1)
+    }
+}
+
+test "lock and generic" (io: std::Io) {
+    let cpu = io.cpu()
+    let m = std::Mutex<Log>.new(Log.new())
+    lock mut m {
+        taskgroup (cpu) {
+            m->line(spawn text(1))
+        }
+    }
+    lock m {
+        testing::expect(m.lines.len() == 1)
+    }
+    // Methods of std's own types.
+    var seen = Set<String>.new()
+    var all = List<String>.new()
+    var top = std::MinHeap<u64>.new()
+    taskgroup (cpu) {
+        for i in 0..<u64(3) {
+            seen->add(spawn text(i % 2))
+            all->append(spawn texts(i))
+            top->push(spawn area(9 - i))
+        }
+    }
+    testing::expect(seen.len() == 2 && all.len() == 6 && all[5] == text(3))
+    testing::expect(top->pop() == 49)
+    var b = Crate<String>{ items: List<String>.new() }
+    gather(["a", "b"], mut b, cpu)
+    testing::expect(b.items == ["a", "b"])
+}
