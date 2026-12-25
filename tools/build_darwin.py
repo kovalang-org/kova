@@ -136,15 +136,19 @@ def build(work, dest, *, native_sdk=None):
         for module in dict.fromkeys(s.parts[0] for s in sources):
             shared(f'std/{module}.dylib', [o for s, o in zip(sources, objects) if s.parts[0] == module])
     heap_flags = ['-O2', '-DNDEBUG', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h']
-    heap = compile_one('vendor/mimalloc/src/static.c', 'heap.o', heap_flags)
+    # A program's heap goes with its process; a library can be unloaded, and gives its memory back then.
+    program_flags = [*heap_flags, '-DMI_SKIP_COLLECT_ON_EXIT=1']
+    heap = compile_one('vendor/mimalloc/src/static.c', 'heap.o', program_flags)
     runtime = ['-std=gnu11', '-Wno-psabi']
     # The frames a development trace walks, as in build_runtime.py, which isn't sent to the Mac with this file.
     debug = [*release, '-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer', '-mllvm', '-enable-shrink-wrap=false']
     dev = [*debug, '-DKOVA_TRACE=1']
 
-    def runtime_objects(options):
+    def runtime_objects(options, heap=heap):
         return [compile_one('lib/runtime/object.c', 'object.o', runtime + options), heap]
 
+    if native_sdk:
+        library_heap = compile_one('vendor/mimalloc/src/static.c', 'library-heap.o', heap_flags)
     for name, flags, library in zip(ARCHIVES[1:], (dev, release), (debug, release), strict=True):
         program = runtime_objects(flags)
         archive(name, program)
@@ -153,10 +157,10 @@ def build(work, dest, *, native_sdk=None):
             shared(stem + '.dylib', program)
             archive(stem + '-checked.a', runtime_objects([*flags, '-DKOVA_LINK_CHECKED_HEAP=1']))
             # A library has no start-up and never traces frames, even in development.
-            archive(stem + '-library.a', runtime_objects([*library, '-DKOVA_LIBRARY=1']))
+            archive(stem + '-library.a', runtime_objects([*library, '-DKOVA_LIBRARY=1'], library_heap))
     if native_sdk:
         return
-    record['flags'] = dict(common=common, archive=archive_flags, std=std_flags, heap=heap_flags,
+    record['flags'] = dict(common=common, archive=archive_flags, std=std_flags, heap=program_flags,
                            runtime=runtime, dev=dev, release=release)
     record['archives'] = {name: digest(dest / name) for name in ARCHIVES}
     manifest = dest / 'manifest.json'

@@ -404,6 +404,8 @@ class NativeBuild(unittest.TestCase):
                 for command in commands:
                     if '-fPIC' in command or f'--target={arch}-linux-musl' in command:
                         self.assertLessEqual(flags, set(command))
+                    if 'vendor/mimalloc/src/static.c' in command:  # a library links the private one
+                        self.assertEqual('-DMI_SKIP_COLLECT_ON_EXIT=1' in command, '-fPIC' not in command)
                 outputs = {cmd[-1] for cmd in commands if '-o' in cmd}
                 gnu = dest / f'{arch}-linux-gnu'
                 self.assertIn(dest / 'std/math.so', outputs)
@@ -563,6 +565,8 @@ class NativeBuild(unittest.TestCase):
             build_darwin.build(self.root / 'work', dest, native_sdk=sdk)
         variants = {}
         shared = {}
+        heaps = {}
+        purges = {}
         for call in run.call_args_list:
             args = call.args[0]
             self.assertEqual(call.kwargs['env'], build_darwin.ENV)
@@ -572,11 +576,14 @@ class NativeBuild(unittest.TestCase):
                     shared[args[args.index('-install_name') + 1]] = args[args.index('-o') + 2:]
                 elif 'lib/runtime/object.c' in args:
                     runtime = args
+                elif 'vendor/mimalloc/src/static.c' in args:
+                    heaps[args[-1]] = '-DMI_SKIP_COLLECT_ON_EXIT=1' not in args
             else:
                 self.assertIn('-D', args)
                 name = args[args.index('-o') + 1].name
                 if name != 'libkova-std.a':
                     variants[name] = runtime
+                    purges[name] = heaps[args[-1]]
         self.assertEqual(len(variants), 6)
         self.assertEqual(shared.pop('@rpath/std/math.dylib'), ['std0.o', 'std1.o'])
         self.assertEqual(shared.pop('@rpath/std/crypto.dylib'), ['std2.o'])
@@ -590,6 +597,8 @@ class NativeBuild(unittest.TestCase):
                 self.assertLessEqual(set(native_assets.runtime.MODES[mode]), set(flags))
                 self.assertEqual('-DKOVA_LIBRARY=1' in flags, suffix == '-library')
                 self.assertEqual('-DKOVA_LINK_CHECKED_HEAP=1' in flags, suffix == '-checked')
+                # A library can be unloaded, so its heap gives its memory back at exit.
+                self.assertEqual(purges[stem + suffix + '.a'], suffix == '-library')
         self.assertFalse(shared)
 
     def test_darwin_install_rechecks_pack_roots_before_publishing(self):

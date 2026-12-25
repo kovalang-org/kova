@@ -761,7 +761,7 @@ static int mi_os_numa_node_get(void) {
 }
 
 int _mi_os_numa_node(void) {
-  if mi_likely(mi_atomic_load_relaxed(&mi_numa_node_count) == 1) {
+  if mi_likely(mi_atomic_load_relaxed(&mi_numa_node_count) <= 1) {  // Kova: or 0, not counted: then no arena is on a node
     return 0;
   }
   else {

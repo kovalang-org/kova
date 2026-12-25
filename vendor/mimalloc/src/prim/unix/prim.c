@@ -878,6 +878,15 @@ static char** mi_get_environ(void) {
   return environ;
 }
 #endif
+bool _mi_prim_env_has_options(void) {  // Kova
+  char** env = mi_get_environ();
+  for (; env != NULL && *env != NULL; env++) {
+    const char* s = *env;
+    if ((s[0] | 0x20) == 'm' && (s[1] | 0x20) == 'i' && (s[2] | 0x20) == 'm') return true;
+  }
+  return false;
+}
+
 bool _mi_prim_getenv(const char* name, char* result, size_t result_size) {
   if (name==NULL) return false;
   const size_t len = _mi_strlen(name);

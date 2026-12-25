@@ -30,6 +30,7 @@ for probe in heap_kept heap_start; do
 done
 # The installed heap's defines, with mimalloc's own checks on.
 "${cc[@]}" -O1 -ftls-model=local-exec -w -I "$vendor/include" -DMI_MALLOC_OVERRIDE -DMI_KOVA_LAZY_INIT \
+    -DMI_SKIP_COLLECT_ON_EXIT \
     -DMI_DEBUG=3 -c "$vendor/src/static.c" -o "$scratch/heap-debug.o"
 link() {
     ld.lld -static -nostdlib --gc-sections -o "$scratch/$1" "$bundle/crt1.o" "$scratch/$2.o" "$3" \
@@ -51,6 +52,8 @@ for exe in startup startup-debug; do
         MIMALLOC_VERBOSE=1 "$scratch/$exe" "$mode" 2> "$err"
         [[ $(grep -c 'mimalloc: process init:' "$err") == 1 ]]
     done
+    "$scratch/$exe" environ 2> "$err"
+    [[ $(grep -c 'mimalloc: process init:' "$err") == 1 ]]
     MIMALLOC_SHOW_ERRORS=1 MIMALLOC_PURGE_DELAY=invalid timeout 5 "$scratch/$exe" stderr 2> "$err"
     grep -q "mimalloc_purge_delay has an invalid value" "$err"
 done

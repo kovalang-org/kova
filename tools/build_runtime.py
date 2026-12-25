@@ -164,7 +164,7 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
     # The largest first: the rest fill the other CPUs meanwhile.
     objects = [('heap', 'vendor/mimalloc/src/static.c', 'kova-heap.o', [
         '-O2', '-Ivendor/mimalloc/include', '-DMI_KOVA_LAZY_INIT=1', '-ftls-model=local-exec',
-        '-DMI_MALLOC_OVERRIDE', '-DNDEBUG'])]
+        '-DMI_MALLOC_OVERRIDE', '-DMI_SKIP_COLLECT_ON_EXIT=1', '-DNDEBUG'])]
     objects += [(name, 'lib/runtime/object.c', f'{name}/object.o', [*base, *variant, '-DKOVA_BUNDLED_HEAP=1'])
                 for name, variant in variants(full)]
     objects += [('std', std / s, Path('std') / s.with_suffix('.o'),

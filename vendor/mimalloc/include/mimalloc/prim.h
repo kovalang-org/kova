@@ -113,6 +113,9 @@ void _mi_prim_out_stderr( const char* msg );
 // name != NULL, result != NULL, result_size >= 64
 bool _mi_prim_getenv(const char* name, char* result, size_t result_size);
 
+// Kova: false if no variable of the environment can be an option: none starts with `mim`, in any case.
+bool _mi_prim_env_has_options(void);
+
 
 // Fill a buffer with strong randomness; return `false` on error or if
 // there is no strong randomization available.

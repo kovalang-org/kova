@@ -599,12 +599,22 @@ void _mi_error_message(int err, const char* fmt, ...) {
 
 
 static void mi_option_init(mi_option_desc_t* desc) {
+  // Kova: one look settles every option if none can be in the environment. While preloading only the option
+  // asked for is settled, below: the program may still change its environment before the heap is set up.
+  const bool in_env = _mi_prim_env_has_options();
+  if (!in_env && !_mi_preloading()) {
+    for (int i = 0; i < _mi_option_last; i++) {
+      if (options[i].init == UNINIT) { options[i].init = DEFAULTED; }
+    }
+    return;
+  }
+
   // Read option value from the environment
   char s[64 + 1];
   char buf[64+1];
   _mi_strlcpy(buf, "mimalloc_", sizeof(buf));
   _mi_strlcat(buf, desc->name, sizeof(buf));
-  bool found = _mi_getenv(buf, s, sizeof(s));
+  bool found = in_env && _mi_getenv(buf, s, sizeof(s));
   if (!found && desc->legacy_name != NULL) {
     _mi_strlcpy(buf, "mimalloc_", sizeof(buf));
     _mi_strlcat(buf, desc->legacy_name, sizeof(buf));

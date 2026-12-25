@@ -1,0 +1,91 @@
+diff --git a/vendor/mimalloc/include/mimalloc/prim.h b/vendor/mimalloc/include/mimalloc/prim.h
+index 80d7ce940..f46cd7901 100644
+--- a/vendor/mimalloc/include/mimalloc/prim.h
++++ b/vendor/mimalloc/include/mimalloc/prim.h
+@@ -113,6 +113,9 @@ void _mi_prim_out_stderr( const char* msg );
+ // name != NULL, result != NULL, result_size >= 64
+ bool _mi_prim_getenv(const char* name, char* result, size_t result_size);
+ 
++// Kova: false if no variable of the environment can be an option: none starts with `mim`, in any case.
++bool _mi_prim_env_has_options(void);
++
+ 
+ // Fill a buffer with strong randomness; return `false` on error or if
+ // there is no strong randomization available.
+diff --git a/vendor/mimalloc/src/init.c b/vendor/mimalloc/src/init.c
+index f2aade4e1..8c86ff5a7 100644
+--- a/vendor/mimalloc/src/init.c
++++ b/vendor/mimalloc/src/init.c
+@@ -703,7 +703,10 @@ void mi_process_init(void) mi_attr_noexcept {
+   _mi_prim_thread_associate_default_heap(NULL);
+   #endif
+ 
+-  mi_stats_reset();  // only call stat reset *after* thread init (or the heap tld == NULL)
++  // Kova: the counts start at zero; this starts the clock, which only a report reads
++  if (mi_option_is_enabled(mi_option_show_stats) || mi_option_is_enabled(mi_option_verbose)) {
++    mi_stats_reset();  // only call stat reset *after* thread init (or the heap tld == NULL)
++  }
+   mi_track_init();
+ 
+   if (mi_option_is_enabled(mi_option_reserve_huge_os_pages)) {
+diff --git a/vendor/mimalloc/src/options.c b/vendor/mimalloc/src/options.c
+index 821ef50ce..4d2a16d8a 100644
+--- a/vendor/mimalloc/src/options.c
++++ b/vendor/mimalloc/src/options.c
+@@ -599,12 +599,22 @@ void _mi_error_message(int err, const char* fmt, ...) {
+ 
+ 
+ static void mi_option_init(mi_option_desc_t* desc) {
++  // Kova: one look settles every option if none can be in the environment. While preloading only the option
++  // asked for is settled, below: the program may still change its environment before the heap is set up.
++  const bool in_env = _mi_prim_env_has_options();
++  if (!in_env && !_mi_preloading()) {
++    for (int i = 0; i < _mi_option_last; i++) {
++      if (options[i].init == UNINIT) { options[i].init = DEFAULTED; }
++    }
++    return;
++  }
++
+   // Read option value from the environment
+   char s[64 + 1];
+   char buf[64+1];
+   _mi_strlcpy(buf, "mimalloc_", sizeof(buf));
+   _mi_strlcat(buf, desc->name, sizeof(buf));
+-  bool found = _mi_getenv(buf, s, sizeof(s));
++  bool found = in_env && _mi_getenv(buf, s, sizeof(s));
+   if (!found && desc->legacy_name != NULL) {
+     _mi_strlcpy(buf, "mimalloc_", sizeof(buf));
+     _mi_strlcat(buf, desc->legacy_name, sizeof(buf));
+diff --git a/vendor/mimalloc/src/os.c b/vendor/mimalloc/src/os.c
+index 241d6a2be..9b64a2e92 100644
+--- a/vendor/mimalloc/src/os.c
++++ b/vendor/mimalloc/src/os.c
+@@ -761,7 +761,7 @@ static int mi_os_numa_node_get(void) {
+ }
+ 
+ int _mi_os_numa_node(void) {
+-  if mi_likely(mi_atomic_load_relaxed(&mi_numa_node_count) == 1) {
++  if mi_likely(mi_atomic_load_relaxed(&mi_numa_node_count) <= 1) {  // Kova: or 0, not counted: then no arena is on a node
+     return 0;
+   }
+   else {
+diff --git a/vendor/mimalloc/src/prim/unix/prim.c b/vendor/mimalloc/src/prim/unix/prim.c
+index 8d065873c..62c35ef7e 100644
+--- a/vendor/mimalloc/src/prim/unix/prim.c
++++ b/vendor/mimalloc/src/prim/unix/prim.c
+@@ -878,6 +878,15 @@ static char** mi_get_environ(void) {
+   return environ;
+ }
+ #endif
++bool _mi_prim_env_has_options(void) {  // Kova
++  char** env = mi_get_environ();
++  for (; env != NULL && *env != NULL; env++) {
++    const char* s = *env;
++    if ((s[0] | 0x20) == 'm' && (s[1] | 0x20) == 'i' && (s[2] | 0x20) == 'm') return true;
++  }
++  return false;
++}
++
+ bool _mi_prim_getenv(const char* name, char* result, size_t result_size) {
+   if (name==NULL) return false;
+   const size_t len = _mi_strlen(name);

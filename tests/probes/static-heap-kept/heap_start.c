@@ -10,6 +10,7 @@ enum { WORKERS = 16 };
 static pthread_barrier_t together;
 static void *held[WORKERS];
 
+extern char **environ;
 extern size_t _mi_current_thread_count(void);
 
 static void *allocate(void *slot) {
@@ -118,6 +119,11 @@ int main(int argc, char **argv) {
         pthread_key_t key;
         while (pthread_key_create(&key, NULL) == 0) {}
         run_foreign(argv);
+    } else if (!strcmp(argv[1], "environ")) {
+        // An option set after the constructors, before the first allocation, in any case.
+        static char *environment[] = {"Mimalloc_verbose=1", NULL};
+        environ = environment;
+        use_heap();
     } else if (!strcmp(argv[1], "stderr")) {
         flockfile(stderr);
         run_foreign(argv);

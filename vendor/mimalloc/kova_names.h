@@ -131,6 +131,7 @@
 #define _mi_prim_clock_now kova___mi_prim_clock_now
 #define _mi_prim_commit kova___mi_prim_commit
 #define _mi_prim_decommit kova___mi_prim_decommit
+#define _mi_prim_env_has_options kova___mi_prim_env_has_options
 #define _mi_prim_free kova___mi_prim_free
 #define _mi_prim_getenv kova___mi_prim_getenv
 #define _mi_prim_mem_init kova___mi_prim_mem_init
