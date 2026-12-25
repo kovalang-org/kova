@@ -30,7 +30,15 @@ static DWORD WINAPI kova_thread_run(void *p) {
 // What the system keeps of a stack's lowest end that a program can't use: the room for the fault's
 // handler (`kova_sys_faults_thread`), two pages where none was asked for, the guard page above it, and the last
 // page, never touched.
+//
+// Windows commits the handler's room as a thread asks for it, so for each task that waits too: 64 KiB are half of what
+// one costs, 16 KiB add 8 to what a thread has without. A trace takes that much; without one the handler writes a
+// line, for which 8 KiB were enough.
+#ifdef KOVA_TRACE
 #define KOVA_WINDOWS_HANDLER_ROOM ((ULONG)64 << 10)
+#else
+#define KOVA_WINDOWS_HANDLER_ROOM ((ULONG)16 << 10)
+#endif
 static size_t kova_stack_kept(ULONG room) {
     return (room != 0 ? room : 2 * 4096) + 2 * 4096;
 }

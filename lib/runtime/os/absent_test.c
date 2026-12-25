@@ -19,7 +19,7 @@ static void check(bool ok, const char *what, int line) {
 }
 
 // Arguments as native code gives them, by address.
-#define TEXT(s) (&(const kova_string){(const uint8_t *)(s), sizeof(s) - 1, 0})
+#define STR(s) (&(const kova_string){(const uint8_t *)(s), sizeof(s) - 1, 0})
 #define BYTES(s) (&(const struct kova_native_bytes){(const uint8_t *)(s), sizeof(s) - 1})
 #define INTO(buf) (&(const struct kova_native_mut_bytes){(buf), sizeof(buf)})
 #define NONE (&(const struct kova_native_strings){NULL, 0})
@@ -42,30 +42,30 @@ static int32_t file = 3;
 static void test_no_disk(void) {
     void *walk = NULL;
     bool one = true;
-    CHECK(kova_native_os_open(NULL, TEXT("a"), 0, 0, &kind, here) == -4 && kind == 0);
-    CHECK(kova_native_os_open(NULL, TEXT("a"), 1, 0666, &kind, here) == -4);
-    CHECK(kova_native_os_realpath(TEXT("a"), &kept, here) == 4);
-    CHECK(kova_native_os_stat(TEXT("a"), true, &kind, &size, &mode, &seconds[0], &nanos[0], here) == 4);
-    CHECK(kova_native_os_readdir(TEXT("."), &kept, here) == 4);
-    CHECK(kova_native_os_walk_open(NULL, NULL, TEXT("."), &walk, here) == 4 && walk == NULL);
-    CHECK(kova_native_os_mkdir(TEXT("a"), 0777, here) == 4);
-    CHECK(kova_native_os_remove(TEXT("a"), here) == 4);
-    CHECK(kova_native_os_remove_tree(TEXT("a"), here) == 4);
-    CHECK(kova_native_os_rename(TEXT("a"), TEXT("b"), here) == 4);
-    CHECK(kova_native_os_symlink(TEXT("a"), TEXT("b"), here) == 4);
-    CHECK(kova_native_os_readlink(TEXT("a"), &kept, here) == 4);
-    CHECK(kova_native_os_same_file(TEXT("a"), TEXT("a"), &one, here) == 4 && !one);
-    CHECK(kova_native_os_chmod(TEXT("a"), 0600, here) == 4);
-    CHECK(kova_native_os_set_mtime(TEXT("a"), 0, 0, here) == 4);
+    CHECK(kova_native_os_open(NULL, STR("a"), 0, 0, &kind, here) == -4 && kind == 0);
+    CHECK(kova_native_os_open(NULL, STR("a"), 1, 0666, &kind, here) == -4);
+    CHECK(kova_native_os_realpath(STR("a"), &kept, here) == 4);
+    CHECK(kova_native_os_stat(STR("a"), true, &kind, &size, &mode, &seconds[0], &nanos[0], here) == 4);
+    CHECK(kova_native_os_readdir(STR("."), &kept, here) == 4);
+    CHECK(kova_native_os_walk_open(NULL, NULL, STR("."), &walk, here) == 4 && walk == NULL);
+    CHECK(kova_native_os_mkdir(STR("a"), 0777, here) == 4);
+    CHECK(kova_native_os_remove(STR("a"), here) == 4);
+    CHECK(kova_native_os_remove_tree(STR("a"), here) == 4);
+    CHECK(kova_native_os_rename(STR("a"), STR("b"), here) == 4);
+    CHECK(kova_native_os_symlink(STR("a"), STR("b"), here) == 4);
+    CHECK(kova_native_os_readlink(STR("a"), &kept, here) == 4);
+    CHECK(kova_native_os_same_file(STR("a"), STR("a"), &one, here) == 4 && !one);
+    CHECK(kova_native_os_chmod(STR("a"), 0600, here) == 4);
+    CHECK(kova_native_os_set_mtime(STR("a"), 0, 0, here) == 4);
     CHECK(kova_os_mkdtemp(&kept, here) == 4);
     CHECK(kova_os_sync(file, here) == 4);
-    CHECK(kova_native_os_sync_dir(TEXT("."), here) == 4);
+    CHECK(kova_native_os_sync_dir(STR("."), here) == 4);
     int32_t dir = -1;
-    CHECK(kova_native_os_draft_open(TEXT("a"), false, 0666, &dir, &kept, &kept, here) == -4 && dir == -1);
-    CHECK(kova_native_os_draft_finish(file, file, TEXT("a"), false, 0666, &kept, here) == 4);
-    kova_native_os_draft_drop(NULL, file, file, TEXT("a"), here);
+    CHECK(kova_native_os_draft_open(STR("a"), false, 0666, &dir, &kept, &kept, here) == -4 && dir == -1);
+    CHECK(kova_native_os_draft_finish(file, file, STR("a"), false, 0666, &kept, here) == 4);
+    kova_native_os_draft_drop(NULL, file, file, STR("a"), here);
     int32_t lock = -1;
-    CHECK(kova_native_os_file_lock(NULL, NULL, TEXT("a"), 0666, &lock, here) == 4 && lock == -1);
+    CHECK(kova_native_os_file_lock(NULL, NULL, STR("a"), 0666, &lock, here) == 4 && lock == -1);
     kova_os_file_unlock(NULL, file, here);
     // Under an open directory, in either world.
 #ifdef KOVA_SYS_NO_WORLD
@@ -75,15 +75,15 @@ static void test_no_disk(void) {
 #endif
     for (size_t i = 0; i < sizeof worlds / sizeof *worlds; i++) {
         void *in = worlds[i];
-        CHECK(kova_native_os_open_entry(in, NULL, -1, TEXT("a"), 0, here) == -4);
-        CHECK(kova_native_os_lock_entry(in, NULL, file, TEXT("a"), false, true, &lock, here) == 4 && lock == -1);
+        CHECK(kova_native_os_open_entry(in, NULL, -1, STR("a"), 0, here) == -4);
+        CHECK(kova_native_os_lock_entry(in, NULL, file, STR("a"), false, true, &lock, here) == 4 && lock == -1);
         CHECK(kova_os_file_snapshot(in, file, &ids[0], &ids[1], &size, &seconds[0], &nanos[0], &seconds[1], &nanos[1], &seconds[2], &nanos[2], here) == 4);
         CHECK(kova_os_file_touch_atime(in, file, here) == 4);
     }
     CHECK(kova_native_os_readdir_entry(file, &kept, here) == 4);
-    CHECK(kova_native_os_edit_entry(file, TEXT("a"), 0, here) == 4);
-    CHECK(kova_native_os_link_entry(file, TEXT("a"), file, TEXT("b"), here) == 4);
-    CHECK(kova_native_os_move_entry(file, TEXT("a"), file, TEXT("b"), true, here) == 4);
+    CHECK(kova_native_os_edit_entry(file, STR("a"), 0, here) == 4);
+    CHECK(kova_native_os_link_entry(file, STR("a"), file, STR("b"), here) == 4);
+    CHECK(kova_native_os_move_entry(file, STR("a"), file, STR("b"), true, here) == 4);
 #ifndef KOVA_SYS_NO_WORLD
     // A test that was given files has them or fails; one given none runs.
     CHECK(kova_testdata_load(worlds[1], "testdata", here) == 4);
@@ -94,8 +94,8 @@ static void test_no_disk(void) {
 
 static void test_no_environment(void) {
     kova_string value;
-    CHECK(!kova_native_os_has_env(TEXT("PATH"), here));
-    kova_native_os_env_into(&value, TEXT("PATH"), here);
+    CHECK(!kova_native_os_has_env(STR("PATH"), here));
+    kova_native_os_env_into(&value, STR("PATH"), here);
     CHECK(value.len == 0);
     kova_drop_string(&value);
     CHECK(kova_os_env_at(NULL, 0, &kept, &kept, here) == 2);
@@ -137,8 +137,8 @@ static void test_no_terminal(void) {
 
 static void test_no_network(void) {
     void *made = NULL;
-    CHECK(kova_native_os_net_listen(NULL, NULL, TEXT("127.0.0.1:0"), &made, here) == KOVA_NET_OTHER && made == NULL);
-    CHECK(kova_native_os_net_connect(NULL, NULL, TEXT("127.0.0.1:80"), &made, here) == KOVA_NET_OTHER && made == NULL);
+    CHECK(kova_native_os_net_listen(NULL, NULL, STR("127.0.0.1:0"), &made, here) == KOVA_NET_OTHER && made == NULL);
+    CHECK(kova_native_os_net_connect(NULL, NULL, STR("127.0.0.1:80"), &made, here) == KOVA_NET_OTHER && made == NULL);
     // One that such a system never makes.
     struct kova_sock *s = kova_sock_new(NULL, -1, false, here);
     void *listener = s;
@@ -158,9 +158,9 @@ static void test_no_processes(void) {
     int32_t ends[2] = {-1, -1};
     CHECK(kova_os_process_pid(NULL, here) == 0);
     CHECK(kova_os_process_executable(NULL, &kept, here) == 4);
-    CHECK(kova_native_os_process_start_ref(NULL, TEXT("sh"), NONE, NONE, NONE, false, TEXT(""), false, 0, -1, BYTES(""), -1, -1, &failure, here) == NULL && failure == 4);
+    CHECK(kova_native_os_process_start_ref(NULL, STR("sh"), NONE, NONE, NONE, false, STR(""), false, 0, -1, BYTES(""), -1, -1, &failure, here) == NULL && failure == 4);
     CHECK(kova_os_process_pipe(NULL, &ends[0], &ends[1], here) == 4 && ends[0] == -1 && ends[1] == -1);
-    CHECK(kova_native_os_process_find_ref(NULL, TEXT("sh"), NONE, NONE, &kept, here) == KOVA_UNKNOWN_PROGRAM);
+    CHECK(kova_native_os_process_find_ref(NULL, STR("sh"), NONE, NONE, &kept, here) == KOVA_UNKNOWN_PROGRAM);
     // One that such a system never makes.
     void *child = NULL;
     CHECK(kova_os_child_wait(NULL, NULL, &child, &code, &signal, here) == 4);
@@ -184,24 +184,24 @@ static void test_no_signals(void) {
 // ── A simulated world, which has everything ─────────────────────────────────────────────────
 static void test_simulated_files(void *w) {
     kova_string text = {0}, value;
-    CHECK(kova_native_os_sim_mkdir(w, TEXT("d"), 0777, here) == 0);
-    const int32_t out = kova_native_os_sim_open(w, TEXT("d/a"), 1, 0666, here);
+    CHECK(kova_native_os_sim_mkdir(w, STR("d"), 0777, here) == 0);
+    const int32_t out = kova_native_os_sim_open(w, STR("d/a"), 1, 0666, here);
     CHECK(out >= 3 && kova_os_sim_write(w, out, (const uint8_t *)"hello", 5, here) == 0);
     kova_os_close(w, out, here);
-    CHECK(kova_native_os_sim_stat(w, TEXT("d/a"), true, &kind, &size, &mode, &seconds[0], &nanos[0], here) == 0 && kind == 1 && size == 5);
-    int32_t in = kova_native_os_sim_open(w, TEXT("d/a"), 0, 0, here);
+    CHECK(kova_native_os_sim_stat(w, STR("d/a"), true, &kind, &size, &mode, &seconds[0], &nanos[0], here) == 0 && kind == 1 && size == 5);
+    int32_t in = kova_native_os_sim_open(w, STR("d/a"), 0, 0, here);
     CHECK(kova_native_os_read(w, NULL, &in, true, INTO(buf), here) == 5 && memcmp(buf, "hello", 5) == 0);
     kova_os_close(w, in, here);
     int32_t lock = -1;
-    CHECK(kova_native_os_file_lock(w, NULL, TEXT("d/lock"), 0666, &lock, here) == 0);
+    CHECK(kova_native_os_file_lock(w, NULL, STR("d/lock"), 0666, &lock, here) == 0);
     kova_os_file_unlock(w, lock, here);
     void *walk = NULL;
     size_t depth = 0, count = 0;
-    CHECK(kova_native_os_walk_open(w, NULL, TEXT("d"), &walk, here) == 0);
+    CHECK(kova_native_os_walk_open(w, NULL, STR("d"), &walk, here) == 0);
     while (walk != NULL && kova_os_walk_next(&walk, w, NULL, &text, &kind, &depth, here) == 0) count += walk != NULL;
     CHECK(count == 2);
-    kova_native_os_sim_set_env(w, TEXT("NAME"), TEXT("value"), here);
-    kova_native_os_sim_env_into(&value, w, TEXT("NAME"), here);
+    kova_native_os_sim_set_env(w, STR("NAME"), STR("value"), here);
+    kova_native_os_sim_env_into(&value, w, STR("NAME"), here);
     CHECK(same(value, "value"));
     kova_drop_string(&value);
     kova_drop_string(&text);
@@ -222,8 +222,8 @@ static void test_simulated_terminal(void *w) {
 
 static void test_simulated_network(void *w) {
     void *listener = NULL, *client = NULL, *server = NULL;
-    CHECK(kova_native_os_net_listen(w, NULL, TEXT("127.0.0.1:80"), &listener, here) == 0);
-    CHECK(kova_native_os_net_connect(w, NULL, TEXT("127.0.0.1:80"), &client, here) == 0);
+    CHECK(kova_native_os_net_listen(w, NULL, STR("127.0.0.1:80"), &listener, here) == 0);
+    CHECK(kova_native_os_net_connect(w, NULL, STR("127.0.0.1:80"), &client, here) == 0);
     CHECK(kova_os_net_accept(w, NULL, &listener, &server, here) == 0);
     CHECK(kova_native_os_net_write_ref(w, NULL, client, BYTES("ping"), here) == 0);
     CHECK(kova_native_os_net_read(w, NULL, server, INTO(buf), here) == 4 && memcmp(buf, "ping", 4) == 0);
@@ -232,7 +232,7 @@ static void test_simulated_network(void *w) {
     kova_os_net_drop(listener, 0, here);
 }
 
-static uint8_t program(struct SimProgram *cell, const struct kova_sim_child_io *io, uint8_t *proc) {
+static KOVA_ABI uint8_t program(struct SimProgram *cell, const struct kova_sim_child_io *io, uint8_t *proc) {
     (void)cell;
     kova_string arg = {0};
     CHECK(kova_os_sim_process_arg(proc, 1, &arg, here));
@@ -244,9 +244,9 @@ static uint8_t program(struct SimProgram *cell, const struct kova_sim_child_io *
 static void test_simulated_processes(void *w) {
     uint8_t failure = 0, signal = 1;
     kova_string out = {0}, err = {0};
-    CHECK(kova_native_os_sim_set_program(w, TEXT("/bin/echo"), kova_alloc(1, here), program, here) == 0);
-    const struct kova_native_strings args = {TEXT("said"), 1};
-    void *child = kova_native_os_process_start_ref(w, TEXT("/bin/echo"), &args, NONE, NONE, false, TEXT(""), false, 0, -1, BYTES(""), -3, -3, &failure, here);
+    CHECK(kova_native_os_sim_set_program(w, STR("/bin/echo"), kova_alloc(1, here), program, here) == 0);
+    const struct kova_native_strings args = {STR("said"), 1};
+    void *child = kova_native_os_process_start_ref(w, STR("/bin/echo"), &args, NONE, NONE, false, STR(""), false, 0, -1, BYTES(""), -3, -3, &failure, here);
     CHECK(child != NULL && failure == 0);
     if (child == NULL) return;
     CHECK(kova_os_process_output(w, NULL, child, &code, &signal, &out, &err, here) == 0);
@@ -289,7 +289,8 @@ static void test_heap(void) {
     CHECK(kova_heap_guards == NULL && kova_heap_held_guarded == 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc, (void)argv;
     CHECK(kova_heap_check_start());
     kova_start();
     // Over a system that has them, the calls below would change its files.

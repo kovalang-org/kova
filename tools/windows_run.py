@@ -3,8 +3,8 @@
 
   python windows_run.py PROGRAMS RESULTS
 
-PROGRAMS holds the executables and `runs.json`, which names each run and gives its command: an executable there and its
-arguments. RESULTS gets a line of JSON for each as it ends: `name`, `exit` (all 32 bits,
+PROGRAMS holds the executables and `runs.json`, which names each run and gives the seconds it has and its command: an
+executable there and its arguments. RESULTS gets a line of JSON for each as it ends: `name`, `exit` (all 32 bits,
 unsigned; null if Windows refused to start it), `stdout` and `stderr` (their exact bytes, in base64) and `notes`, what
 else a judge must know: Windows' error for a refusal, a stop at the time or output limit, or processes left running. It
 judges nothing, and needs only Python.
@@ -26,7 +26,6 @@ import sys
 import threading
 import time
 
-SECONDS = 10
 OUTPUT_BYTES = 1 << 20  # of each stream
 KILLED = 1  # the exit code of a program this script stops
 
@@ -80,7 +79,7 @@ class Job:
         check(function('kernel32', 'CloseHandle', wintypes.BOOL, wintypes.HANDLE)(self.handle))
 
 
-def run(command):
+def run(command, seconds):
     with closing(Job()) as job:  # an error here ends the program too, and with it the readers
         streams, over = (bytearray(), bytearray()), threading.Event()
 
@@ -111,7 +110,7 @@ def run(command):
             raise OSError(f'NtResumeProcess: 0x{failed & 0xffffffff:08x}')
         notes = []
         try:
-            child.wait(SECONDS)
+            child.wait(seconds)
             if left := job.others(child.pid):
                 notes = [f'left running: {left}']
         except subprocess.TimeoutExpired:
@@ -132,9 +131,9 @@ def main(programs, results):
     function('kernel32', 'SetErrorMode', wintypes.UINT, wintypes.UINT)(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
     with open(results, 'w', encoding='utf-8', newline='\n') as out:
         folder = Path(programs).resolve()
-        for name, (program, *arguments) in json.loads((folder / 'runs.json').read_text()).items():
+        for name, (seconds, program, *arguments) in json.loads((folder / 'runs.json').read_text()).items():
             started = time.monotonic()
-            code, stdout, stderr, notes = run([folder / program, *arguments])
+            code, stdout, stderr, notes = run([folder / program, *arguments], seconds)
             ended = 'no exit' if code is None else f'exit 0x{code:08x}'
             print(f'{name}: {ended}, {len(stdout)} + {len(stderr)} bytes, '
                   f'{time.monotonic() - started:.2f} s {"; ".join(notes)}', flush=True)

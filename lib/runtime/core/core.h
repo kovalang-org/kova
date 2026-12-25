@@ -263,6 +263,15 @@ KOVA_RT void *kova_resize(void *p, size_t n, size_t size, const char *at) {
     if (q == NULL) kova_panic("out of memory", at);
     return q;
 }
+#ifdef KOVA_ABI_APART
+// The runtime's own calls go to a private one, as `kova_panic`'s do: adding a few bytes to a text took twice as long.
+static void *kova_resize_here(void *p, size_t n, size_t size, const char *at) {
+    void *q = kova_try_resize_items(p, n, size, at);
+    if (q == NULL) kova_panic("out of memory", at);
+    return q;
+}
+#define kova_resize(p, n, size, at) kova_resize_here(p, n, size, at)
+#endif
 
 #ifdef KOVA_TRACE
 // Read at startup, before any user code, never on the walk path.

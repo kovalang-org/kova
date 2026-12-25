@@ -18,6 +18,14 @@ int fprintf(FILE *file, const char *format, ...) {
     return n;
 }
 
+int printf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    const int n = __stdio_common_vfprintf(32, stdout, format, NULL, args);
+    va_end(args);
+    return n;
+}
+
 // Clang calls it to divide numbers of 128 bits, as the runtime does to print a large one with fixed places.
 unsigned __int128 __udivti3(unsigned __int128 n, unsigned __int128 by) {
     unsigned __int128 quotient = 0, rest = 0;

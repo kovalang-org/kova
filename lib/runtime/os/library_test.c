@@ -7,7 +7,11 @@ static void hash_seeded(void);
 #include "object.c"
 
 #include <stdio.h>
+#ifdef KOVA_TEST_THREADS // the file of a system that has no pthreads: their names, and no fork
+#include KOVA_TEST_THREADS
+#else
 #include <sys/wait.h>
+#endif
 
 static const char *const here = "the library suite";
 // Relaxed, as `conformance_test.c`'s are, to order nothing the runtime should.
@@ -76,6 +80,7 @@ static void test_hash_once(void) {
     CHECK(same == 0);
 }
 
+#ifndef KOVA_TEST_THREADS
 static void *hash_stopped_main(void *p) {
     hash_stops = true;
     return hash_main(p);
@@ -106,6 +111,7 @@ static void test_hash_fork(void) {
     CHECK(pthread_join(id, NULL) == 0);
     CHECK(got.seed == chosen && got.hash == hash);
 }
+#endif
 
 // ── A call's threads, joined as it ends ─────────────────────────────────────────────────────
 struct call {
@@ -185,7 +191,9 @@ static void test_late_calls(void) {
 
 int main(void) {
     test_hash_once();
+#ifndef KOVA_TEST_THREADS
     test_hash_fork();
+#endif
     test_scope();
     test_late_calls();
     if (failures != 0) {

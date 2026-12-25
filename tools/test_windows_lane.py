@@ -22,6 +22,8 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'bad_image': (None, b'', b'', ['not started: Windows error 193']),
            'missing_dll': (0xc0000135, b'', b'', []),
            'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
+           **{f'{suite}_{mode}': (0, printed.replace(b'N', b'12'), b'', [])
+              for suite, printed in windows_lane.SUITES.items() for mode in windows_lane.MODES},
            **{f'archives_{linker}': (0, windows_lane.checks(), b'', []) for linker in windows_lane.LINKERS}}
 # The Kova programs' runs, whose results are written out here once: that a stream or a code can't pass for another.
 for mode in windows_lane.MODES:
@@ -32,6 +34,9 @@ for mode in windows_lane.MODES:
                 ('tasks', windows_lane.TASKS, windows_lane.TASKS_PANIC, windows_lane.TASKS_TRACE)):
             RESULTS[f'{program}_{mode}_{linker}'] = 0, printed, b'', []
             RESULTS[f'{program}_{mode}_{linker}_panic'] = 0xc0000409, b'', panic + trace * (mode == 'development'), []
+        for suffix, where, lines in (('deep', 'main', windows_lane.DEEP), ('deep_task', 'a task', windows_lane.DEEP_TASK)):
+            RESULTS[f'tasks_{mode}_{linker}_{suffix}'] = (
+                0xc0000409, b'', lines.replace(b' N\n', b' 1309\n') if mode == 'development' else windows_lane.deep(where), [])
         RESULTS[f'records_{mode}_{linker}'] = 0, windows_lane.RECORDS, b'', []
         RESULTS[f'tasks_{mode}_{linker}_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
 
@@ -49,7 +54,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('43 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('59 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)
@@ -70,6 +75,12 @@ class Judge(unittest.TestCase):
                 status, text = self.judge(RESULTS | {name: result})
                 self.assertEqual(status, 1)
                 self.assertIn(f'FAIL {name}: ', text)
+        # A test of a suite that fails, or isn't there.
+        for text_now in (b'faults: 12 checks\r\n', b''):
+            status, text = self.judge(RESULTS | {'conformance_release': (0, RESULTS['conformance_release'][1].replace(
+                b'baton: 12 checks\r\n', text_now), b'', [])})
+            self.assertEqual(status, 1)
+            self.assertIn('FAIL conformance_release: ', text)
         for name in RESULTS:
             with self.subTest(missing=name):
                 status, text = self.judge({n: r for n, r in RESULTS.items() if n != name})
@@ -86,7 +97,7 @@ class Run(unittest.TestCase):
 
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), mock.patch.multiple(
                 windows_run, platform=mock.DEFAULT, function=mock.DEFAULT, Job=mock.DEFAULT), mock.patch('subprocess.Popen', start):
-            (Path(tmp) / 'runs.json').write_text(json.dumps({'first': ['a.exe'], 'second': ['b.exe', 'one']}))
+            (Path(tmp) / 'runs.json').write_text(json.dumps({'first': [10, 'a.exe'], 'second': [10, 'b.exe', 'one']}))
             windows_run.main(tmp, Path(tmp) / 'results.jsonl')
             rows = [json.loads(line) for line in (Path(tmp) / 'results.jsonl').read_text().splitlines()]
         self.assertEqual([(row['name'], row['exit'], row['notes']) for row in rows],

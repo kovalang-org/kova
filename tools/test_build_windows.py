@@ -87,6 +87,13 @@ class WrongObjects(Objects):
         self.assertIn('__security_cookie', found)
         self.assertIn('kova_f', found)
 
+    def test_an_entry_that_saves_sse_registers(self):
+        source = '__attribute__((sysv_abi)) void kova_other(void); {} void kova_entry(void) {{ kova_other(); kova_other(); }}'
+        for convention, found in (('', True), ('__attribute__((sysv_abi))', False)):
+            runtime = self.object(source.format(convention), name='runtime-dev.o')
+            wrong = '\n'.join(w.check_archives({'libkova-heap.a': [self.object(FINE)], 'libkova-runtime-dev.a': [runtime]}))
+            self.assertEqual('kova_entry is an entry and saves SSE registers' in wrong, found, wrong)
+
     def test_a_library_asked_for_and_the_time(self):
         self.assertIn('asks for a library', self.wrong(FINE + '\n#pragma comment(lib, "libcmt")\n'))
         self.assertIn('holds the time', self.wrong(FINE, '-mincremental-linker-compatible'))

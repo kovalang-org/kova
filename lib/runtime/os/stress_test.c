@@ -65,7 +65,7 @@ struct job {
     void **cap;
 };
 
-static bool job_run(void *payload, void *result, const char *at) {
+static KOVA_ABI bool job_run(void *payload, void *result, const char *at) {
     (void)result;
     (void)at;
     struct job *j = payload;
@@ -373,6 +373,7 @@ static void test_cancel(bool io) {
     drop_end(halt.chan, true);
 }
 
+#ifndef KOVA_TEST_NO_PIPES // of a system without `pipe` and `poll`
 // ── A wait for the OS that bytes, a stop and a time end at once ──────────────────────────────
 enum { RACERS = 9, RACES = 25 };
 
@@ -438,6 +439,7 @@ static void test_race(bool io) {
         kova_os_stop_drop(race.stop, here);
     }
 }
+#endif
 
 // ── Mutexes ──────────────────────────────────────────────────────────────────────────────────
 enum { LOCKERS = 8, LOCKS = 3000 };
@@ -519,7 +521,9 @@ static const struct {
     {"stop parked", test_halt_parked},
     {"stop polled", test_halt_polled},
     {"cancel", test_cancel},
+#ifndef KOVA_TEST_NO_PIPES
     {"bytes, stop and time", test_race},
+#endif
     {"mutex", test_mutex},
     {"rwmutex", test_rwmutex},
 };

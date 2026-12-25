@@ -34,9 +34,11 @@ struct kova_stop;
 // the two in what it sees. `KOVA_RT` has it. What it can't see is a pointer that generated code
 // brings, so the type of each has this in it, wherever it comes from: an entry's parameter, a
 // field, a cast. What C calls or is called by has none: the program's C, `std`'s, the system's,
-// and the functions of the C library that generated code calls.
+// and the functions of the C library that generated code calls. `KOVA_ABI_APART` says that it isn't C's.
 #ifndef KOVA_ABI
 #define KOVA_ABI
+#else
+#define KOVA_ABI_APART 1
 #endif
 
 // `KOVA_RT` marks a function that generated code or the in-memory helper binds; `KOVA_EXPORT` alone,
@@ -312,7 +314,7 @@ KOVA_SYS struct kova_stack kova_sys_stack(void);
 
 // ── Faults and stack overflow ───────────────────────────────────────────────────────────────
 // Linux and macOS: SIGSEGV and SIGBUS, on an alternate stack each thread has. Windows: a vectored
-// handler, on the last 64 KiB of the stack, which each thread sets aside
+// handler, on the last part of the stack, which each thread sets aside
 // (`SetThreadStackGuarantee`). A browser: none; a bad access or an overflow is a trap that only
 // JavaScript sees, and address 0 can be read.
 //

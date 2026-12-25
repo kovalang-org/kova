@@ -89,8 +89,8 @@ one task fails: no such file or directory
 two tokens differ: true
 '''
 # On a thread of its own, where the task's function is the first of Kova's.
-TASKS_PANIC = b'panic: division by zero at src/main.kova:143:18\n'
-TASKS_TRACE = b'  in share src/main.kova:143:18\n'
+TASKS_PANIC = b'panic: division by zero at src/main.kova:176:18\n'
+TASKS_TRACE = b'  in share src/main.kova:176:18\n'
 # The first line has sizes and offsets of Windows' own, by Clang.
 RECORDS = b'''layouts 32 28 12 1 8 14 6 8 4 64 32 8 4
 bits -8589932577, -8589931591, -8589931565
@@ -109,18 +109,72 @@ def said(argument):
     return (f'{len(argument)} bytes\n' if len(argument) > 100 else f'[{argument}]\n').encode(errors='surrogatepass')
 
 
+# One that recurses until its stack ends, on the main thread and, with large frames, in a task. A development build names the
+# line in the panic too.
+DEEP = '''panic: stack overflow at src/main.kova:153:12
+  in dig  src/main.kova:153:12 \u00d7 N
+  in main src/main.kova:13:37
+'''.encode()
+DEEP_TASK = '''panic: stack overflow at src/main.kova:163:12
+  in dig_wide src/main.kova:163:12 \u00d7 N
+'''.encode()
+
+
+def deep(where):
+    return f'panic: stack overflow in {where} (a development build names the line)\n'.encode()
+
+
 # How each Kova program is linked, which is also in its executable's name.
 LINKERS = ('lld', 'own')
 MODES = ('development', 'release')
 # The runs of each Kova program: the last of the run's name, its arguments, its exit code, what it writes to stdout and
-# stderr, and the trace that a development build adds there.
+# stderr, and what a development build does: the trace that it adds, or another panic with its own.
 KOVA = {
     'route': [('', [], 0, ROUTE, b'', b''), ('_panic', ['alone'], FAILED, b'', PANIC, TRACE)],
     'hello': [('', [], 0, b'hello, 42\n', b'', b''), ('_panic', ['nobody'], FAILED, b'', HELLO_PANIC, HELLO_TRACE)],
     'tasks': [('', [], 0, TASKS, b'', b''), ('_panic', ['panic'], FAILED, b'', TASKS_PANIC, TASKS_TRACE),
+              ('_deep', ['deep'], FAILED, b'', deep('main'), DEEP), ('_deep_task', ['deep-task'], FAILED, b'', deep('a task'), DEEP_TASK),
               ('_arguments', ARGUMENTS, 0, b''.join(said(a) for a in ARGUMENTS), b'', b'')],
     'records': [('', [], 0, RECORDS, b'', b'')],
 }
+
+
+def suite_lines():
+    """What the runtime's conformance suite prints when all is well, with N for each number: a line for each test, those that
+    Windows has no use for by name with the reason, in the order they are written."""
+    runtime = TOOLS.parent / 'lib/runtime/os'
+    test = r'(POSIX_)?TEST\((\w+)(?:, "([^"]*)")?\)'
+    table, = re.findall(r'^\} tests\[\] = \{$(.*?)^\};$', (runtime / 'conformance_test.c').read_text(), re.M | re.S)
+    # Those of a backend that Windows doesn't have.
+    table = re.sub(r'(?s)#if[^\n]*KOVA_INTERNAL_IO_EPOLL.*?#endif', '', table)
+    own = ' '.join(re.findall(r'(?m)^#define (?:WALK|SYSTEM)_TESTS (.*)$', (runtime / 'windows/test.h').read_text()))
+    found = [*re.findall(test, table), *re.findall(test, own)]
+    lines = [f'{name}: left out, {why}' if posix else f'{name}: N checks' for posix, name, why in found]
+    return [*lines, 'os conformance: N tests left out', 'os conformance: N checks passed']
+
+
+def text(*lines):
+    """The lines as the C library prints them on Windows."""
+    return ''.join(f'{line}\r\n' for line in lines).encode()
+
+
+# The runtime's own tests, by the name build_windows.py gives them, and what each prints. The host of the library, a
+# DLL, loads it three times and runs it twice each time, the C library's count going on in each.
+SUITES = {
+    'conformance': text(*suite_lines()),
+    'stress': text('runtime stress: N rounds of N patterns on io and cpu groups in N s passed'),
+    'absent': text('absent conformance: N checks passed'),
+    'library': text(*['library conformance: N checks passed'] * 6),
+}
+
+
+def in_mode(mode, stderr, developed):
+    """What a run writes to stderr: `stderr`, and in a development build the trace `developed` after it, or a panic in its place."""
+    if mode == 'release':
+        return stderr
+    return developed if developed.startswith(b'panic: ') else stderr + developed
+
+
 # Each run: its executable, that one's arguments and what it must show. A fixture's executable has the name of its entry
 # point in windows_fixtures.c.
 RUNS = {
@@ -134,13 +188,23 @@ RUNS = {
     'bad_image': ('bad_image', [], shown(None, notes=['not started: Windows error 193'])),  # ERROR_BAD_EXE_FORMAT
     'missing_dll': ('missing_dll', [], shown(0xc0000135)),  # STATUS_DLL_NOT_FOUND
     **{f'{program}_{mode}_{linker}{suffix}': (f'{program}_{mode}_{linker}', arguments,
-                                                   shown(code, stdout, stderr + trace * (mode == 'development')))
+                                                   shown(code, stdout, in_mode(mode, stderr, trace)))
        for program, runs in KOVA.items() for mode in MODES for linker in LINKERS
        for suffix, arguments, code, stdout, stderr, trace in runs},
     **{f'archives_{linker}': (f'archives_{linker}', [], shown(0, checks())) for linker in LINKERS},
+    **{f'{suite}_{mode}': (f'{suite}_{mode}', [], shown(0, printed)) for suite, printed in SUITES.items() for mode in MODES},
     'wrong_expectation': ('ordinary', [], shown(3, b'to stdout', b'to stderr\n')),
 }
 FAILING = {'wrong_expectation': 'expects one line feed less than the program writes, to show that a difference fails'}
+
+# The seconds a run has, but for the suites' (`windows_run.py`).
+SECONDS, SUITE_SECONDS = 10, 120
+
+
+def counted(name):
+    """Whether the counts in the run's output are its own affair: those of a suite's checks, and of a stack's frames."""
+    return RUNS[name][0].rpartition('_')[0] in SUITES or '_deep' in name
+
 
 # What the fixtures import.
 KERNEL32 = '''CreateProcessA ExitProcess GetCommandLineA GetModuleFileNameA GetStdHandle Sleep WriteFile'''
@@ -176,7 +240,7 @@ RECORDS_ABI = ['--target=x86_64-w64-mingw32', '-mms-bitfields', '-fno-function-s
 class Kova:
     """The compiler, and the archives that its programs are linked with."""
 
-    def __init__(self, scratch):
+    def __init__(self, scratch, out):
         self.scratch = scratch
         self.kova, self.env = compiler(scratch)
         headers = build_windows.unpack(scratch)
@@ -185,6 +249,7 @@ class Kova:
         self.built.mkdir()
         build_windows.build(self.built, headers)
         self.archives_image, _ = build_windows.link_check(self.built, headers)
+        build_windows.link_suites(self.built, headers, out)
         self.imports = sorted((self.built / 'obj').glob('*.lib'))  # as link_check leaves them
         self.tls = self.built / 'obj' / f'{build_windows.TLS.stem}.o'
 
@@ -223,7 +288,7 @@ def plan(archives, imports=None):
 
 def link_kova(out, scratch, link):
     """The Kova programs and the archives' check, each by lld-link and by Kova's linker."""
-    kova = Kova(scratch)
+    kova = Kova(scratch, out)
     c = {program: kova.compile(TOOLS / folder / file, *(RECORDS_ABI if program == 'records' else [])) for program, (folder, _, file) in PACKAGES.items() if file}
     for mode in MODES:
         archives = kova.archives('dev' if mode == 'development' else 'release')
@@ -266,7 +331,8 @@ def build(out):
                 link(entry, out / f'{program}.exe', scratch / 'fixtures.obj',
                      scratch / ('absent.lib' if program == 'missing_dll' else 'kernel32.lib'))
     os.truncate(out / 'bad_image.exe', (out / 'bad_image.exe').stat().st_size // 2)
-    (out / 'runs.json').write_text(json.dumps({name: [f'{program}.exe', *arguments]
+    (out / 'runs.json').write_text(json.dumps({name: [SECONDS if RUNS[name][0].rpartition('_')[0] not in SUITES else SUITE_SECONDS,
+                                                      f'{program}.exe', *arguments]
                                                for name, (program, arguments, _) in RUNS.items()}, indent=1))
     shutil.copy(TOOLS / 'windows_run.py', out)
     return 0
@@ -278,8 +344,12 @@ def judge(results):
         result = json.loads(line)
         name = result['name']
         wanted = RUNS[name][2]
-        actual = shown(result['exit'], *(base64.b64decode(result[s], validate=True) for s in ('stdout', 'stderr')),
-                       result['notes'])
+        stdout, stderr = (base64.b64decode(result[s], validate=True) for s in ('stdout', 'stderr'))
+        if counted(name):
+            print(f'{name}:\n' + (stdout + stderr[:4000]).decode(errors='replace'))
+            stdout = re.sub(rb'\b(?!0 checks)\d+(\.\d+)?\b', b'N', stdout)  # a test that checks nothing fails
+            stderr = re.sub(rb'(?<= \xc3\x97 )\d+', b'N', stderr)
+        actual = shown(result['exit'], stdout, stderr, result['notes'])
         rows[name] = {'case': name, 'status': 'pass'}
         if not case_snapshot.matches(wanted, actual):
             rows[name]['status'] = 'fail'

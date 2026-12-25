@@ -6,6 +6,10 @@
 // switch (`arch/`). Each check is of the contract, never of one OS's way to keep it, so the same
 // suite runs on every OS and processor the runtime supports, built as the development and the
 // release runtime are, with each I/O backend.
+//
+// What the tests need of a system beside the runtime, as threads the runtime didn't start and a process of
+// their own, is POSIX's here. `KOVA_TEST_SYSTEM` names the file of a system that has another way (what a file must
+// define: the section "The system"). A test of a subject such a system lacks is left out there, by name, and counted.
 #include "object.c"
 
 #include <inttypes.h>
@@ -13,10 +17,11 @@
 #include <locale.h>
 #include <math.h>
 #include <stdio.h>
+#ifdef KOVA_TEST_THREADS // the file of a system that has no pthreads: their names
+#include KOVA_TEST_THREADS
+#endif
 
 static const char *const here = "the conformance suite";
-// The last `kova_native_os_open` classification.
-static uint8_t read_kind;
 // Counted by the suite's threads too, by relaxed atomics: a stronger order would be one between
 // those threads that the code under test lacks, and hide its races from ThreadSanitizer.
 static int checks, failures;
@@ -32,6 +37,31 @@ static void check(bool ok, const char *what, int line) {
 // 64 bits: 5000 of them don't fit 32.
 #define MS UINT64_C(1000000)
 
+static kova_string text(const char *s) {
+    return KOVA_STRING(s, strlen(s));
+}
+
+// An argument as the runtime's `std::os` entries take it from native code, by address: a
+// string, a slice of bytes, a slice of strings.
+#define REF(s) ((const kova_string[1]){s})
+#define BYTES(p, n) (&(const struct kova_native_bytes){(const uint8_t *)(p), (n)})
+#define STRINGS(p, n) (&(const struct kova_native_strings){(p), (n)})
+
+static bool same(kova_string s, const char *t) {
+    return s.len == strlen(t) && memcmp(s.ptr, t, s.len) == 0;
+}
+
+// Runs `run` with `arg` in a process of its own, whose standard error `got` is given, up to `size`, with a 0 after. It
+// ends as a test's crash does, with no report, and within 10 s. Returns its exit code, or `CHILD_ABORTED` where a panic
+// ended it.
+enum { CHILD_ABORTED = 1000, CHILD_OTHER };
+typedef void child_main(const char *arg);
+static int in_child(child_main *run, const char *arg, char *got, size_t size);
+
+// ── The system ──────────────────────────────────────────────────────────────────────────────
+#ifdef KOVA_TEST_SYSTEM
+#include KOVA_TEST_SYSTEM
+#else
 // Whether `fd` is readable within `ms` milliseconds.
 static bool readable(int fd, int ms) {
     struct pollfd p = {fd, POLLIN, 0};
@@ -65,19 +95,145 @@ static void pause_ms(unsigned ms) {
     }
 }
 
-static kova_string text(const char *s) {
-    return KOVA_STRING(s, strlen(s));
+static int in_child(child_main *run, const char *arg, char *got, size_t size) {
+    int ends[2], status = 0;
+    CHECK(kova_sys_pipe(ends) == 0);
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(10); // Ends one that sleeps for good, by another signal than a panic's.
+        dup2(ends[1], 2);
+        (void)kova_sys_start_os(true);
+        run(arg);
+        _exit(99);
+    }
+    close(ends[1]);
+    read_whole(ends[0], got, size);
+    close(ends[0]);
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    if (WIFSIGNALED(status)) return WTERMSIG(status) == SIGABRT ? CHILD_ABORTED : CHILD_OTHER;
+    return WEXITSTATUS(status);
 }
 
-// An argument as the runtime's `std::os` entries take it from native code, by address: a
-// string, a slice of bytes, a slice of strings.
-#define REF(s) ((const kova_string[1]){s})
-#define BYTES(p, n) (&(const struct kova_native_bytes){(const uint8_t *)(p), (n)})
-#define STRINGS(p, n) (&(const struct kova_native_strings){(p), (n)})
+#define WAKEUP_GONE "panic: a file descriptor that the runtime waits on is gone"
 
-static bool same(kova_string s, const char *t) {
-    return s.len == strlen(t) && memcmp(s.ptr, t, s.len) == 0;
+// What the process has open.
+static int descriptors(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) >= 0;
+    return n;
 }
+
+static bool descriptor_open(int fd) {
+    return fcntl(fd, F_GETFD) >= 0;
+}
+
+static void descriptor_close(int fd) {
+    close(fd);
+}
+
+// A wakeup's own: not a child's too, nor one a caller could wait in for good, nor a standard stream's.
+static bool wakeup_kept(int fd) {
+    return fd > 2 && cloexec(fd) && nonblocking(fd);
+}
+
+// Something a wait can wait for, which is ready while `source_set` says.
+struct source {
+    int ends[2];
+};
+
+static struct kova_sys_ready source_open(struct source *s) {
+    CHECK(pipe(s->ends) == 0);
+    return (struct kova_sys_ready){s->ends[0], POLLIN};
+}
+
+static void source_set(struct source *s, bool ready) {
+    char byte = 'x';
+    CHECK(ready ? write(s->ends[1], &byte, 1) == 1 : read(s->ends[0], &byte, 1) == 1);
+}
+
+static bool source_ready(struct source *s) {
+    return readable(s->ends[0], 0);
+}
+
+static void source_close(struct source *s) {
+    close(s->ends[0]);
+    close(s->ends[1]);
+}
+
+// The CPUs the system has, whichever this process may use; 0 where it won't say.
+static size_t system_cpus(void) {
+    const long n = sysconf(_SC_NPROCESSORS_CONF);
+    return n > 0 ? (size_t)n : 0;
+}
+
+// An address in the room set aside for a fault's handler on this thread, which goes with the thread.
+static void *fault_room(void) {
+    stack_t s;
+    CHECK(sigaltstack(NULL, &s) == 0 && (s.ss_flags & SS_DISABLE) == 0);
+    CHECK(kova_sys_readable((uintptr_t)s.ss_sp));
+    return s.ss_sp;
+}
+
+// Standard error is `fd`, or closed for -1, until `stderr_back(saved)`; no check may report between.
+static int stderr_to(int fd) {
+    fflush(stderr);
+    const int saved = fcntl(2, F_DUPFD_CLOEXEC, 3);
+    if (fd >= 0) dup2(fd, 2);
+    else close(2);
+    return saved;
+}
+
+static void stderr_back(int saved) {
+    dup2(saved, 2);
+    close(saved);
+}
+
+// A pipe, whose writer can't wait in a write, as a host's may be.
+static void pipe_new(int ends[2]) {
+    CHECK(kova_sys_pipe(ends) == 0 && fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
+}
+
+// What it has, once it has some; 0 at its end.
+static size_t pipe_read(int fd, void *buf, size_t size) {
+    ssize_t n;
+    do n = read(fd, buf, size);
+    while (n < 0 && errno == EINTR);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static void pipe_close(int fd) {
+    close(fd);
+}
+
+// What the file `path` holds, up to `size`, with a 0 after; false where there is none.
+static bool file_holds(const char *path, char *buf, size_t size) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    read_whole(fd, buf, size);
+    close(fd);
+    return true;
+}
+
+// A new directory.
+static void folder_new(char *path, size_t size) {
+    snprintf(path, size, "/tmp/kova-conformance-XXXXXX");
+    CHECK(mkdtemp(path) != NULL);
+}
+
+static void folder_drop(const char *path) {
+    CHECK(rmdir(path) == 0);
+}
+
+// The errors of the system's own, by the code each is to give.
+static const struct {
+    kova_sys_error error;
+    uint8_t code;
+} system_failures[] = {
+    {ENOSPC, 1}, {EDQUOT, 1}, {EFBIG, 1}, {EBADF, 2}, {EIO, 3}, {EINVAL, 4}, {ENOENT, 5}, {EACCES, 6},
+    {EPERM, 6}, {EEXIST, 7}, {EISDIR, 8}, {ENOTDIR, 9}, {ENOTEMPTY, 16},
+};
+#endif
 
 // ── Wait on an address ──────────────────────────────────────────────────────────────────────
 struct address_waiter {
@@ -291,12 +447,6 @@ static void job_main(void *in) {
     if (__atomic_sub_fetch(&jobs.left, 1, __ATOMIC_ACQ_REL) == 0) kova_baton_give(&jobs.all);
 }
 
-static int descriptors(void) {
-    int n = 0;
-    for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) >= 0;
-    return n;
-}
-
 static void test_idle_threads(void) {
     const int before = descriptors();
     for (uint64_t n = 0; n < BATCHES; n++) {
@@ -418,9 +568,7 @@ static void test_wakeup(void) {
     CHECK(kova_sys_wakeup_open(&w) == 0);
     CHECK(memcmp(&made, &w, sizeof w) == 0);
     const int fd = w.os[0];
-    CHECK(fd > 2);
-    CHECK(cloexec(fd));
-    CHECK(nonblocking(fd));
+    CHECK(wakeup_kept(fd));
     CHECK(wait_lasts(&w, NULL, 0));
     // A post before the wait is kept until one takes it; two before it end one wait.
     kova_sys_wakeup_post(&w);
@@ -439,7 +587,12 @@ static void test_wakeup(void) {
     kova_sys_wakeup_close(&w);
     CHECK(errno == ERANGE);
     CHECK(w.os[0] == 0 && w.os[1] == 0);
-    CHECK(fcntl(fd, F_GETFD) < 0);
+    CHECK(!descriptor_open(fd));
+}
+
+#ifndef KOVA_TEST_SYSTEM
+static void test_wakeup_descriptors(void) {
+    struct kova_sys_wakeup w = {0};
     // One made while a standard stream is closed doesn't take its number.
     const int in = fcntl(0, F_DUPFD_CLOEXEC, 3);
     close(0);
@@ -463,34 +616,32 @@ static void test_wakeup(void) {
     CHECK(wait_lasts(&w, NULL, 0));
     kova_sys_wakeup_close(&w);
 }
+#endif
 
 // C that closes every descriptor it doesn't know closes a wakeup's too. The next post or wait panics:
 // a post lost would leave its sleeper asleep, and `poll` returns at once for a closed descriptor.
+static void wakeup_gone_main(const char *how) {
+    struct kova_sys_wakeup w = {0};
+    if (kova_sys_wakeup_open(&w) != 0) return;
+    descriptor_close(w.os[0]);
+    if (how[0] == 'p') kova_sys_wakeup_post(&w);
+    else if (how[0] == 'w') kova_sys_wait(&w, NULL, 0, UINT64_MAX);
+#ifndef KOVA_TEST_SYSTEM
+    else kova_sys_wakeup_take(&w);
+#endif
+}
+
 static void test_wakeup_gone(void) {
-    for (int i = 0; i < 3; i++) {
-        int ends[2], status = 0;
-        CHECK(kova_sys_pipe(ends) == 0);
-        fflush(stderr);
-        const pid_t pid = fork();
-        if (pid == 0) {
-            alarm(10);
-            dup2(ends[1], 2);
-            (void)kova_sys_start_os(true);
-            struct kova_sys_wakeup w = {0};
-            if (kova_sys_wakeup_open(&w) != 0) _exit(1);
-            close(w.os[0]);
-            if (i == 0) kova_sys_wakeup_post(&w);
-            else if (i == 1) kova_sys_wait(&w, NULL, 0, UINT64_MAX);
-            else kova_sys_wakeup_take(&w);
-            _exit(2);
-        }
-        CHECK(pid > 0);
-        close(ends[1]);
+    static const char *const hows[] = {
+        "post", "wait",
+#ifndef KOVA_TEST_SYSTEM
+        "take",
+#endif
+    };
+    for (size_t i = 0; i < sizeof hows / sizeof *hows; i++) {
         char got[4096];
-        read_whole(ends[0], got, sizeof got);
-        CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-        CHECK(strncmp(got, "panic: a file descriptor that the runtime waits on is gone", 58) == 0);
-        close(ends[0]);
+        CHECK(in_child(wakeup_gone_main, hows[i], got, sizeof got) == CHILD_ABORTED);
+        CHECK(strncmp(got, WAKEUP_GONE, strlen(WAKEUP_GONE)) == 0);
     }
 }
 
@@ -499,49 +650,41 @@ static void test_wakeup_gone(void) {
 static void test_wait_ready(void) {
     struct kova_sys_wakeup w = {0};
     CHECK(kova_sys_wakeup_open(&w) == 0);
-    int ends[KOVA_SYS_READY_MAX][2];
+    struct source sources[KOVA_SYS_READY_MAX];
     struct kova_sys_ready on[KOVA_SYS_READY_MAX];
-    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) {
-        CHECK(pipe(ends[i]) == 0);
-        on[i] = (struct kova_sys_ready){ends[i][0], POLLIN};
-    }
+    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) on[i] = source_open(&sources[i]);
     errno = ERANGE;
     CHECK(wait_lasts(&w, on, KOVA_SYS_READY_MAX));
     for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) {
-        CHECK(write(ends[i][1], "x", 1) == 1);
+        source_set(&sources[i], true);
         CHECK(wait_ends(&w, on, KOVA_SYS_READY_MAX));
         CHECK(wait_ends(&w, on, KOVA_SYS_READY_MAX));
         CHECK(wait_lasts(&w, on, i)); // Those before it alone.
-        char byte;
-        CHECK(read(ends[i][0], &byte, 1) == 1);
+        source_set(&sources[i], false);
     }
     // Both at once: the post is taken, the other left as it was.
-    CHECK(write(ends[0][1], "x", 1) == 1);
+    source_set(&sources[0], true);
     kova_sys_wakeup_post(&w);
     CHECK(wait_ends(&w, on, 1));
     CHECK(wait_lasts(&w, NULL, 0));
-    CHECK(readable(ends[0][0], 0));
+    CHECK(source_ready(&sources[0]));
     // A post ends a wait none of the others does.
     kova_sys_wakeup_post(&w);
     CHECK(wait_ends(&w, on + 1, KOVA_SYS_READY_MAX - 1));
+    CHECK(errno == ERANGE);
+#ifndef KOVA_TEST_SYSTEM
     // The end of what is waited for counts too.
-    close(ends[1][1]);
+    close(sources[1].ends[1]);
     CHECK(wait_ends(&w, on + 1, 1));
     CHECK(errno == ERANGE);
-    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) {
-        close(ends[i][0]);
-        if (i != 1) close(ends[i][1]);
-    }
+    sources[1].ends[1] = -1;
+#endif
+    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) source_close(&sources[i]);
     kova_sys_wakeup_close(&w);
 }
 
-static void on_alarm(int sig) {
-    (void)sig;
-}
-
 // A wait's time: never early, whatever part of a millisecond is left; one that has passed only
-// looks. A sleep is made of such waits: with a stop or without, through signals, with no
-// descriptor left where nothing but its time can end it, and `errno` stays the program's.
+// looks. A sleep is made of such waits, with a stop or without, and `errno` stays the program's.
 static void test_wait_until(void) {
     struct kova_sys_wakeup w = {0};
     CHECK(kova_sys_wakeup_open(&w) == 0);
@@ -574,7 +717,24 @@ static void test_wait_until(void) {
     CHECK(wait_lasts(&w, NULL, 0));
     kova_sys_wakeup_close(&w);
 
-    // Signals that arrive while it sleeps end no sleep.
+    struct kova_stop stop = {.until = UINT64_MAX, .due = KOVA_TIMED_OUT};
+    errno = ERANGE;
+    start = kova_sys_monotonic();
+    CHECK(kova_os_sleep(NULL, &stop, 20 * MS, here) == 0);
+    CHECK(kova_sys_monotonic() - start >= 20 * MS);
+    stop.until = kova_sys_monotonic() + 20 * MS;
+    CHECK(kova_os_sleep(NULL, &stop, 5000 * MS, here) == KOVA_TIMED_OUT);
+    CHECK(kova_sys_monotonic() >= stop.until && kova_sys_monotonic() - stop.until < 4000 * MS);
+    CHECK(errno == ERANGE);
+    kova_waiter_close();
+}
+
+#ifndef KOVA_TEST_SYSTEM
+static void on_alarm(int sig) {
+    (void)sig;
+}
+
+static void test_sleep_signals(void) {
     struct sigaction act = {.sa_handler = on_alarm}, before;
     CHECK(sigaction(SIGUSR2, &act, &before) == 0);
     const pid_t parent = getpid(), pid = fork();
@@ -586,29 +746,24 @@ static void test_wait_until(void) {
         _exit(0);
     }
     CHECK(pid > 0);
-    start = kova_sys_monotonic();
+    const uint64_t start = kova_sys_monotonic();
     CHECK(kova_os_sleep(NULL, NULL, 60 * MS, here) == 0);
     CHECK(kova_sys_monotonic() - start >= 60 * MS);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
     }
     CHECK(sigaction(SIGUSR2, &before, NULL) == 0);
+}
 
-    struct kova_stop stop = {.until = UINT64_MAX, .due = KOVA_TIMED_OUT};
+// A sleep needs no descriptor where nothing but its time can end it.
+static void test_sleep_no_descriptors(void) {
+    struct kova_sys_wakeup w = {0};
     errno = ERANGE;
-    start = kova_sys_monotonic();
-    CHECK(kova_os_sleep(NULL, &stop, 20 * MS, here) == 0);
-    CHECK(kova_sys_monotonic() - start >= 20 * MS);
-    stop.until = kova_sys_monotonic() + 20 * MS;
-    CHECK(kova_os_sleep(NULL, &stop, 5000 * MS, here) == KOVA_TIMED_OUT);
-    CHECK(kova_sys_monotonic() >= stop.until && kova_sys_monotonic() - stop.until < 4000 * MS);
-    kova_waiter_close();
-
     struct rlimit files, none;
     CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0);
     none = files;
     none.rlim_cur = 0;
     CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
-    start = kova_sys_monotonic();
+    const uint64_t start = kova_sys_monotonic();
     CHECK(kova_os_sleep(NULL, NULL, 20 * MS, here) == 0);
     CHECK(kova_sys_monotonic() - start >= 20 * MS && kova_sys_monotonic() - start < 5000 * MS);
     CHECK(errno == ERANGE);
@@ -616,6 +771,7 @@ static void test_wait_until(void) {
     CHECK(errno == ERANGE);
     CHECK(setrlimit(RLIMIT_NOFILE, &files) == 0);
 }
+#endif
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
 // ── A wake links its waiter, then posts ─────────────────────────────────────────────────────
@@ -686,6 +842,7 @@ static void test_wake_order(void) {
 #endif
 
 // ── Process exit as a waitable event ────────────────────────────────────────────────────────
+#ifndef KOVA_TEST_SYSTEM
 static void test_process_event(void) {
     pid_t pid = fork();
     if (pid == 0) _exit(3);
@@ -730,10 +887,11 @@ static void test_process_event(void) {
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == terminate);
     if (event >= 0) close(event);
 }
+#endif
 
 // ── Threads ─────────────────────────────────────────────────────────────────────────────────
 struct thread_arg {
-    int pipe[2];
+    struct kova_baton go;
     uintptr_t frame, top;
 };
 
@@ -767,9 +925,7 @@ static void *thread_main(void *p) {
     const struct kova_stack s = kova_sys_stack();
     CHECK(s.size > KOVA_STACK_SIZE - ((size_t)1 << 20) && !kova_sys_readable(s.lo - 1));
     CHECK(descend(s.lo) > 1);
-    char c;
-    while (read(a->pipe[0], &c, 1) < 0 && errno == EINTR) {
-    }
+    kova_baton_take(&a->go);
     return NULL;
 }
 
@@ -777,13 +933,12 @@ static void test_threads(void) {
     const uintptr_t frame = (uintptr_t)__builtin_frame_address(0), top = stack_top_checked();
     CHECK(top > frame);
     if (kova_sys_stack().size <= (size_t)64 << 20) CHECK(descend(kova_sys_stack().lo) > 1);
-    struct thread_arg a = {{-1, -1}, 0, 0};
-    CHECK(kova_sys_pipe(a.pipe) == 0);
+    struct thread_arg a = {0};
     struct kova_sys_thread id;
     CHECK(kova_sys_thread_start(&id, KOVA_STACK_SIZE, thread_main, &a) == 0);
     // A thread that runs isn't joined.
     CHECK(!kova_sys_thread_try_join(id));
-    CHECK(write(a.pipe[1], "x", 1) == 1);
+    kova_baton_give(&a.go);
     // One that has ended is.
     bool joined = false;
     for (int tries = 0; !joined && tries < 500; tries++) {
@@ -792,13 +947,11 @@ static void test_threads(void) {
     }
     CHECK(joined);
     CHECK(a.top > a.frame && a.top != top);
-    close(a.pipe[0]);
-    close(a.pipe[1]);
     errno = ERANGE;
     const size_t cpus = kova_sys_cpus();
     CHECK(errno == ERANGE);
-    const long configured = sysconf(_SC_NPROCESSORS_CONF);
-    CHECK(cpus > 0 && (configured <= 0 || cpus <= (size_t)configured));
+    const size_t all = system_cpus();
+    CHECK(cpus > 0 && (all == 0 || cpus <= all));
 }
 
 // Threads that end as another joins them: by a wait, and by asking until they have. What each wrote
@@ -814,7 +967,7 @@ struct ender {
     uint64_t in, out, last;
     bool self;
     struct kova_baton asked;
-    void *alternate;
+    void *room;
 };
 
 static void ender_last(void *p) {
@@ -870,10 +1023,7 @@ static void *left_main(void *p) {
     e->self = kova_sys_thread_try_join(e->id);
     kova_baton_give(&e->asked);
     CHECK(kova_sys_faults_thread());
-    stack_t s;
-    CHECK(sigaltstack(NULL, &s) == 0 && (s.ss_flags & SS_DISABLE) == 0);
-    CHECK(kova_sys_readable((uintptr_t)s.ss_sp));
-    e->alternate = s.ss_sp;
+    e->room = fault_room();
     return NULL;
 }
 
@@ -890,11 +1040,20 @@ static void test_thread_leaves(void) {
         kova_baton_take(&e.asked);
         CHECK(kova_sys_thread_join(e.id) == 0);
         CHECK(!e.self);
-        CHECK(e.alternate != NULL && !kova_sys_readable((uintptr_t)e.alternate));
+        CHECK(e.room != NULL && !kova_sys_readable((uintptr_t)e.room));
     }
 }
 
-// The system refuses a thread: a value, with nothing left of it, and a panic that says so where a
+// A stack larger than the address space's half: a value, with nothing left of the thread.
+static void test_thread_refused(void) {
+    struct ender e = {.in = 1};
+    struct kova_sys_thread none = {77};
+    CHECK(kova_sys_thread_start(&none, SIZE_MAX / 4 * 3 & ~(size_t)0xffff, ender_main, &e) != 0);
+    CHECK(none.os == 77 && e.out == 0);
+}
+
+#ifndef KOVA_TEST_SYSTEM
+// The system refuses a thread by its count: a value too, and a panic that says so where a
 // task needs one. macOS has no limit a process can lower: it is met there.
 enum { THREADS_MOST = 40000 };
 static struct kova_sys_thread *limited;
@@ -915,36 +1074,24 @@ static void thread_limit(rlim_t n, struct rlimit *before) {
     CHECK(setrlimit(RLIMIT_NPROC, &few) == 0);
 }
 
+static void thread_limit_main(const char *unused) {
+    (void)unused;
+    struct rlimit before;
+    thread_limit(1, &before);
+    for (size_t i = 0; i < THREADS_MOST; i++) kova_thread_go(limited_job, NULL, here);
+}
+
 static void test_thread_limit(void) {
     struct ender e = {.in = 1};
-    struct kova_sys_thread none = {77};
     CHECK(pthread_key_create(&ender_key, ender_last) == 0);
-    // A stack larger than the address space's half.
-    CHECK(kova_sys_thread_start(&none, SIZE_MAX / 4 * 3 & ~(size_t)0xffff, ender_main, &e) != 0);
-    CHECK(none.os == 77 && e.out == 0);
     // The limit doesn't bind root.
     if (geteuid() == 0) CHECK(setuid(65534) == 0);
-    struct rlimit before;
-    int ends[2];
-    CHECK(kova_sys_pipe(ends) == 0);
-    fflush(stderr);
-    const pid_t pid = fork();
-    if (pid == 0) {
-        dup2(ends[1], 2);
-        (void)kova_sys_start_os(true);
-        thread_limit(1, &before);
-        for (size_t i = 0; i < THREADS_MOST; i++) kova_thread_go(limited_job, NULL, here);
-        _exit(9);
-    }
-    CHECK(pid > 0);
-    close(ends[1]);
     char got[256];
-    int status = 0;
     const char *want = "panic: the system can't start another thread at the conformance suite\n";
-    CHECK(read_whole(ends[0], got, sizeof got) >= strlen(want) && strncmp(got, want, strlen(want)) == 0);
-    CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-    close(ends[0]);
+    CHECK(in_child(thread_limit_main, "", got, sizeof got) == CHILD_ABORTED);
+    CHECK(strncmp(got, want, strlen(want)) == 0);
 
+    struct rlimit before;
     limited = calloc(THREADS_MOST, sizeof *limited);
     thread_limit(1, &before);
     size_t n = 0;
@@ -960,14 +1107,14 @@ static void test_thread_limit(void) {
     CHECK(e.out == 2 && e.last == 3);
     free(limited);
 }
+#endif
 
 // ── The checking heap ───────────────────────────────────────────────────────────────────────
 // Its counts say whether two threads were ever in it at once: every block goes back, some from
 // another thread and some as a thread ends.
-enum { HEAP_THREADS = 8, HEAP_BLOCKS = 4000, HEAP_FORKS = 60 };
+enum { HEAP_THREADS = 8, HEAP_BLOCKS = 4000 };
 static uint8_t *heap_shared[HEAP_THREADS];
 static pthread_key_t heap_key;
-static uint32_t heap_stop;
 
 static void heap_last(void *p) {
     free(kova_alloc(24, here));
@@ -986,11 +1133,6 @@ static void *heap_main(void *p) {
         free(__atomic_exchange_n(&mine[i % 2 == 0 ? 0 : 1], b, __ATOMIC_ACQ_REL));
     }
     return NULL;
-}
-
-static void *heap_churn_main(void *unused) {
-    while (__atomic_load_n(&heap_stop, __ATOMIC_RELAXED) == 0) free(kova_alloc(64, here));
-    return unused;
 }
 
 // Still at work once its job is known to have ended.
@@ -1014,7 +1156,29 @@ static void test_checking_heap(void) {
     for (size_t i = 0; i < HEAP_THREADS; i++) free(heap_shared[i]);
     CHECK(kova_heap_check_end());
 
-    // A child of a fork finds the heap whole and unlocked, whatever other threads did with it.
+    // The end's check waits for what goes on past a job's end.
+    struct kova_baton started = {0};
+    CHECK(kova_sys_thread_start(&id[0], KOVA_STACK_SIZE, heap_finish_main, &started) == 0);
+    kova_baton_take(&started);
+    CHECK(kova_heap_check_end());
+    CHECK(kova_sys_thread_join(id[0]) == 0);
+}
+
+#ifndef KOVA_TEST_SYSTEM
+// A child of a fork finds the heap whole and unlocked, whatever other threads did with it.
+enum { HEAP_FORKS = 60 };
+static uint32_t heap_stop;
+
+static void *heap_churn_main(void *unused) {
+    while (__atomic_load_n(&heap_stop, __ATOMIC_RELAXED) == 0) free(kova_alloc(64, here));
+    return unused;
+}
+
+static void test_checking_heap_forks(void) {
+    CHECK(kova_heap_check_start());
+    // The heap's first block has forks take its lock: a program has one before its second thread.
+    free(kova_alloc(64, here));
+    struct kova_sys_thread id[HEAP_THREADS];
     for (size_t i = 0; i < HEAP_THREADS; i++)
         CHECK(kova_sys_thread_start(&id[i], KOVA_STACK_SIZE, heap_churn_main, NULL) == 0);
     int bad = 0;
@@ -1031,15 +1195,10 @@ static void test_checking_heap(void) {
     CHECK(bad == 0);
     __atomic_store_n(&heap_stop, 1, __ATOMIC_RELAXED);
     for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(id[i]) == 0);
-
-    // The end's check waits for what goes on past a job's end.
-    struct kova_baton started = {0};
-    CHECK(kova_sys_thread_start(&id[0], KOVA_STACK_SIZE, heap_finish_main, &started) == 0);
-    kova_baton_take(&started);
-    CHECK(kova_heap_check_end());
-    CHECK(kova_sys_thread_join(id[0]) == 0);
 }
+#endif
 
+#ifndef KOVA_TEST_SYSTEM
 // ── Faults ──────────────────────────────────────────────────────────────────────────────────
 // Each in a child, whose exit status 0 is the pass: a fault ends it otherwise. What handled faults
 // before the runtime did: an `SA_SIGINFO` handler, a plain one that mends the fault and returns, and
@@ -1140,6 +1299,7 @@ static void test_faults(void) {
         }
     }
 }
+#endif
 
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
 static void test_clocks(void) {
@@ -1229,7 +1389,9 @@ static void test_mappings(void) {
 #endif
 }
 
-static void test_memory(void) {
+#ifndef KOVA_TEST_SYSTEM
+// The system's own mapping, with the flag of a stack's.
+static void test_stack_mapping(void) {
     const size_t len = 64 * 1024;
     uint8_t *stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | KOVA_SYS_MAP_STACK, -1, 0);
     CHECK(stack != MAP_FAILED);
@@ -1248,6 +1410,10 @@ static void test_memory(void) {
         CHECK(munmap(stack, len) == 0);
         if (says) CHECK(!kova_sys_readable((uintptr_t)stack + page));
     }
+}
+#endif
+
+static void test_memory(void) {
     for (size_t n = 1; n <= 1 << 20; n *= 7) {
         void *p = malloc(n);
         CHECK(p != NULL && kova_sys_usable_size(p) >= n);
@@ -1288,8 +1454,11 @@ static void test_entropy(void) {
     CHECK(strlen(kova_sys_entropy_call()) > 0);
 }
 
+#ifndef KOVA_TEST_SYSTEM
 // ── Files ───────────────────────────────────────────────────────────────────────────────────
 static char dir[512];
+// The last `kova_native_os_open` classification.
+static uint8_t read_kind;
 
 static kova_string in_dir(char *buf, size_t size, const char *name) {
     snprintf(buf, size, "%s/%s", dir, name);
@@ -1504,32 +1673,26 @@ static void test_files(void) {
     }
     CHECK(kova_native_os_remove_tree(REF(text(dir)), here) == 0);
 }
+#endif
 
 // ── Failures ────────────────────────────────────────────────────────────────────────────────
 static void test_failures(void) {
-    static const struct {
-        kova_sys_error error;
-        uint8_t code;
-        const char *words;
-    } cases[] = {
-        {ENOSPC, 1, "no space left on the device"},
-        {EDQUOT, 1, "no space left on the device"},
-        {EFBIG, 1, "no space left on the device"},
-        {EBADF, 2, "the stream is not open"},
-        {EIO, 3, "the device failed"},
-        {EINVAL, 4, "the system call failed"},
-        {ENOENT, 5, "no such file or directory"},
-        {EACCES, 6, "permission denied"},
-        {EPERM, 6, "permission denied"},
-        {EEXIST, 7, "the file already exists"},
-        {EISDIR, 8, "it is a directory"},
-        {ENOTDIR, 9, "a part of the path is not a directory"},
-        {ENOTEMPTY, 16, "the directory is not empty"},
+    static const char *const words[] = {
+        [1] = "no space left on the device",
+        [2] = "the stream is not open",
+        [3] = "the device failed",
+        [4] = "the system call failed",
+        [5] = "no such file or directory",
+        [6] = "permission denied",
+        [7] = "the file already exists",
+        [8] = "it is a directory",
+        [9] = "a part of the path is not a directory",
+        [16] = "the directory is not empty",
     };
-    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        const uint8_t code = kova_os_failure(cases[i].error);
-        CHECK(code == cases[i].code);
-        CHECK(strcmp(kova_failure_text(code), cases[i].words) == 0);
+    for (size_t i = 0; i < sizeof system_failures / sizeof *system_failures; i++) {
+        const uint8_t code = kova_os_failure(system_failures[i].error);
+        CHECK(code == system_failures[i].code);
+        CHECK(strcmp(kova_failure_text(code), words[code]) == 0);
     }
     errno = ENOENT;
     const struct kova_sys_c_error kept = kova_sys_c_error();
@@ -1539,28 +1702,14 @@ static void test_failures(void) {
 }
 
 // ── Last words ──────────────────────────────────────────────────────────────────────────────
-// Standard error is `fd`, or closed for -1, until `stderr_back(saved)`; no check may report between.
-static int stderr_to(int fd) {
-    fflush(stderr);
-    const int saved = fcntl(2, F_DUPFD_CLOEXEC, 3);
-    if (fd >= 0) dup2(fd, 2);
-    else close(2);
-    return saved;
-}
-
-static void stderr_back(int saved) {
-    dup2(saved, 2);
-    close(saved);
-}
-
 static bool say(const char *a, const char *b, const char *c, uint64_t *until) {
     struct kova_sys_part parts[] = {kova_diag_text(a), kova_diag_text(b), kova_diag_text(c)};
     return kova_sys_stderr(parts, 3, until);
 }
 
 // A megabyte, which no pipe holds, in two parts with an empty one between.
-enum { LONG = 1 << 20 };
-static char long_text[LONG + 1];
+enum { LONG_TEXT = 1 << 20 };
+static char long_text[LONG_TEXT + 1];
 
 struct slow_reader {
     int fd;
@@ -1572,12 +1721,9 @@ static void *slow_reader_main(void *p) {
     struct slow_reader *r = p;
     static char buf[1 << 16];
     pause_ms(50);
-    for (;;) {
-        const ssize_t n = read(r->fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return NULL;
-        for (ssize_t i = 0; i < n; i++) r->same = r->same && r->got < LONG && buf[i] == long_text[r->got++];
-    }
+    for (size_t n; (n = pipe_read(r->fd, buf, sizeof buf)) != 0;)
+        for (size_t i = 0; i < n; i++) r->same = r->same && r->got < LONG_TEXT && buf[i] == long_text[r->got++];
+    return NULL;
 }
 
 static void *panic_main(void *reason) {
@@ -1596,21 +1742,59 @@ static void test_last_words(void) {
     int ends[2];
     char got[4096];
     uint64_t until = 0;
-    CHECK(kova_sys_pipe(ends) == 0);
+    pipe_new(ends);
     int saved = stderr_to(ends[1]);
     bool said = say("one ", "", "two\n", &until) && say("", "", "", &until) && say("", "three\n", "", &until);
     stderr_back(saved);
+    pipe_close(ends[1]);
     CHECK(said && until == 0);
-    CHECK(read(ends[0], got, sizeof got) == 14 && memcmp(got, "one two\nthree\n", 14) == 0);
+    size_t n = 0;
+    for (size_t k; (k = pipe_read(ends[0], got + n, sizeof got - n)) != 0;) n += k;
+    CHECK(n == 14 && memcmp(got, "one two\nthree\n", 14) == 0);
+    pipe_close(ends[0]);
 
-    // Full, and nobody reads: given up after a second, which the message's next call has spent.
-    CHECK(fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
+    // No reader, and closed: no more to wait for.
+    pipe_new(ends);
+    pipe_close(ends[0]);
+    saved = stderr_to(ends[1]);
+    said = say("lost", "", "", &until);
+    stderr_back(saved);
+    CHECK(!said && until == 0);
+    pipe_close(ends[1]);
+    saved = stderr_to(-1);
+    said = say("lost", "", "", &until);
+    stderr_back(saved);
+    CHECK(!said && until == 0);
+
+    // Full until a slow reader takes it: written on from the middle of a part, whole, in order.
+    for (size_t i = 0; i < LONG_TEXT; i++) long_text[i] = (char)('a' + (i ^ i >> 8) % 26);
+    pipe_new(ends);
+    struct slow_reader reader = {.fd = ends[0], .same = true};
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, slow_reader_main, &reader) == 0);
+    struct kova_sys_part parts[] = {{long_text, LONG_TEXT / 3}, {NULL, 0}, {long_text + LONG_TEXT / 3, LONG_TEXT - LONG_TEXT / 3}};
+    saved = stderr_to(ends[1]);
+    said = kova_sys_stderr(parts, 3, &until);
+    stderr_back(saved);
+    pipe_close(ends[1]);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(said && reader.same && reader.got == LONG_TEXT);
+    pipe_close(ends[0]);
+}
+
+#ifndef KOVA_TEST_SYSTEM
+// Full, and nobody reads: given up after a second, which the message's next call has spent.
+static void test_last_words_unread(void) {
+    int ends[2];
+    char got[4096];
+    uint64_t until = 0;
+    pipe_new(ends);
     memset(got, '~', sizeof got);
     while (write(ends[1], got, sizeof got) > 0 || write(ends[1], got, 1) > 0) {
     }
     const uint64_t start = kova_sys_monotonic();
-    saved = stderr_to(ends[1]);
-    said = say("lost", "", "", &until);
+    int saved = stderr_to(ends[1]);
+    bool said = say("lost", "", "", &until);
     const uint64_t middle = kova_sys_monotonic();
     said = say("lost", "", "", &until) || said;
     stderr_back(saved);
@@ -1619,99 +1803,54 @@ static void test_last_words(void) {
     CHECK(middle - start >= 900 * (uint64_t)MS && middle - start < 10000 * (uint64_t)MS);
     CHECK(stop - middle < 900 * (uint64_t)MS);
     CHECK((fcntl(ends[1], F_GETFL) & O_NONBLOCK) != 0);
+    pipe_close(ends[0]);
+    pipe_close(ends[1]);
+}
+#endif
 
-    // No reader, and closed: no more to wait for.
-    close(ends[0]);
-    until = 0;
-    saved = stderr_to(ends[1]);
-    said = say("lost", "", "", &until);
-    stderr_back(saved);
-    CHECK(!said && until == 0);
-    close(ends[1]);
-    saved = stderr_to(-1);
-    said = say("lost", "", "", &until);
-    stderr_back(saved);
-    CHECK(!said && until == 0);
+static void panic_twice_main(const char *note) {
+    kova_panic_path = note;
+    pthread_t other;
+    if (pthread_create(&other, NULL, panic_main, "other") == 0) panic_main("this one");
+}
 
-    // Full until a slow reader takes it: written on from the middle of a part, whole, in order.
-    for (size_t i = 0; i < LONG; i++) long_text[i] = (char)('a' + (i ^ i >> 8) % 26);
-    CHECK(kova_sys_pipe(ends) == 0 && fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
-    struct slow_reader reader = {.fd = ends[0], .same = true};
-    pthread_t id;
-    CHECK(pthread_create(&id, NULL, slow_reader_main, &reader) == 0);
-    struct kova_sys_part parts[] = {{long_text, LONG / 3}, {NULL, 0}, {long_text + LONG / 3, LONG - LONG / 3}};
-    saved = stderr_to(ends[1]);
-    said = kova_sys_stderr(parts, 3, &until);
-    stderr_back(saved);
-    close(ends[1]);
-    CHECK(pthread_join(id, NULL) == 0);
-    CHECK(said && reader.same && reader.got == LONG);
-    close(ends[0]);
+static void panic_nested_main(const char *how) {
+    again = how[0] == 'a';
+    kova_panic_first = panic_nested;
+    kova_panic("outer", "there");
+}
 
-    // The note takes the place of what the file held; one that can't be made is no failure.
-    char root[] = "/tmp/kova-conformance-XXXXXX", note[64], none[64];
-    CHECK(mkdtemp(root) != NULL);
+static void test_panics(void) {
+    char root[512], note[600], none[600], got[4096];
+    folder_new(root, sizeof root);
     snprintf(note, sizeof note, "%s/note", root);
     snprintf(none, sizeof none, "%s/none/note", root);
+    // The note takes the place of what the file held; one that can't be made is no failure.
     kova_sys_note(note, "a longer note");
     kova_sys_note(note, "a note");
     kova_sys_note(none, "a note");
-    int fd = open(note, O_RDONLY | O_CLOEXEC);
-    CHECK(fd >= 0 && read_whole(fd, got, sizeof got) == 6 && strcmp(got, "a note") == 0);
-    close(fd);
-    CHECK(access(none, F_OK) != 0);
+    CHECK(file_holds(note, got, sizeof got) && strcmp(got, "a note") == 0);
+    CHECK(!file_holds(none, got, sizeof got));
 
     // Two threads panic at once: one speaks, its note the same, and the process ends as an abort.
-    CHECK(kova_sys_pipe(ends) == 0);
-    fflush(stderr);
-    const pid_t pid = fork();
-    if (pid == 0) {
-        dup2(ends[1], 2);
-        (void)kova_sys_start_os(true);
-        kova_panic_path = note;
-        pthread_t other;
-        if (pthread_create(&other, NULL, panic_main, "other") == 0) panic_main("this one");
-        _exit(9);
-    }
-    CHECK(pid > 0);
-    close(ends[1]);
-    int status = 0;
-    const size_t n = read_whole(ends[0], got, sizeof got);
-    CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-    close(ends[0]);
+    CHECK(in_child(panic_twice_main, note, got, sizeof got) == CHILD_ABORTED);
     const char *reason = strncmp(got, "panic: other at there\n", 22) == 0 ? "other" : "this one";
     char line[64];
     const size_t size = (size_t)snprintf(line, sizeof line, "panic: %s at there\n", reason);
-    CHECK(n >= size && memcmp(got, line, size) == 0 && strstr(got + size, "panic: ") == NULL);
-    fd = open(note, O_RDONLY | O_CLOEXEC);
-    CHECK(fd >= 0 && read_whole(fd, got, sizeof got) == strlen(reason) && strcmp(got, reason) == 0);
-    close(fd);
-    CHECK(unlink(note) == 0 && rmdir(root) == 0);
+    CHECK(strncmp(got, line, size) == 0 && strstr(got + size, "panic: ") == NULL);
+    CHECK(file_holds(note, got, sizeof got) && strcmp(got, reason) == 0);
+    CHECK(remove(note) == 0);
+    folder_drop(root);
 
     // A thread that panics as it prints its panic waits for no other: the second is printed, and
     // a third ends the process.
-    for (int i = 0; i < 2; i++) {
-        CHECK(kova_sys_pipe(ends) == 0);
-        fflush(stderr);
-        const pid_t child = fork();
-        if (child == 0) {
-            alarm(10); // Ends one that sleeps for good, by another signal.
-            dup2(ends[1], 2);
-            (void)kova_sys_start_os(true);
-            again = i == 1;
-            kova_panic_first = panic_nested;
-            kova_panic("outer", "there");
-        }
-        CHECK(child > 0);
-        close(ends[1]);
-        const size_t size = read_whole(ends[0], got, sizeof got);
-        CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-        close(ends[0]);
-        if (i == 0) CHECK(strncmp(got, "panic: nested at there\n", 23) == 0 && strstr(got + 23, "panic: ") == NULL);
-        else CHECK(size == 0);
-    }
+    CHECK(in_child(panic_nested_main, "once", got, sizeof got) == CHILD_ABORTED);
+    CHECK(strncmp(got, "panic: nested at there\n", 23) == 0 && strstr(got + 23, "panic: ") == NULL);
+    CHECK(in_child(panic_nested_main, "again", got, sizeof got) == CHILD_ABORTED);
+    CHECK(got[0] == 0);
 }
 
+#ifndef KOVA_TEST_SYSTEM
 // ── Pipes and anonymous files ───────────────────────────────────────────────────────────────
 static void test_pipes(void) {
     int ends[2];
@@ -2071,6 +2210,7 @@ static void test_signals(void) {
     kova_os_stop_drop(stop, here);
     CHECK(kova_signals.first == NULL && kova_signal_holds.count[kept - 1] == 0);
 }
+#endif
 
 // ── The fiber switch (the epoll backend's) ──────────────────────────────────────────────────
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -2243,54 +2383,109 @@ static void test_fixed(void) {
     kova_drop_string(&out);
 }
 
+#ifndef KOVA_TEST_SYSTEM
+// The name of the program's file, as it was started.
 static const char *program;
 
 static void test_this_executable(void) {
     test_executable(program);
 }
 
-#define TEST(name) {#name, test_##name}
-static const struct {
-    const char *name;
-    void (*run)(void);
-} tests[] = {
-    TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
-    TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
-#ifdef KOVA_INTERNAL_IO_EPOLL
-    TEST(wake_order),
-#endif
-    TEST(process_event), TEST(threads), TEST(thread_joins), TEST(thread_leaves), TEST(thread_limit),
-    TEST(checking_heap), TEST(clocks), TEST(memory), TEST(mappings),
-    TEST(entropy), TEST(failures), TEST(last_words), TEST(files), TEST(pipes), TEST(pipe_stops), TEST(processes),
-    TEST(this_executable), TEST(terminal), TEST(hangup), TEST(addresses), TEST(signals), TEST(fibers),
-};
-
 // Each test runs in a child of its own, forked while this process has one thread, so none meets the
 // threads another left: a child that a test forks beside some may start no thread under
 // ThreadSanitizer, and finds none of the idle ones it lists.
+static bool in_process(size_t i, void (*run)(size_t i)) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        // One that hangs ends, by SIGALRM, before the suite's own time is up.
+        alarm(100);
+        run(i);
+        // Through `exit`, where LeakSanitizer looks.
+        exit(failures != 0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    if (status != 0) fprintf(stderr, "wait status %#x\n", (unsigned)status);
+    return status == 0;
+}
+
+static bool system_main(int argc, char **argv, int *status) {
+    if (argc != 3 || strcmp(argv[1], "relinked") != 0) return false;
+    *status = relinked(argv[0], argv[2]);
+    return true;
+}
+#endif
+
+// A test of what every system has to do; one of POSIX, with why another system leaves it out; and one that a build has
+// no use for.
+#define TEST(name) {#name, test_##name, NULL}
+#ifdef KOVA_TEST_SYSTEM
+#define POSIX_TEST(name, why) {#name, NULL, why}
+#else
+#define POSIX_TEST(name, why) TEST(name)
+#endif
+static const struct {
+    const char *name;
+    void (*run)(void);
+    const char *left_out;
+} tests[] = {
+    TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
+    TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
+    POSIX_TEST(wakeup_descriptors, "no standard stream's number to take, and no fork"),
+    POSIX_TEST(sleep_signals, "no signals"),
+    POSIX_TEST(sleep_no_descriptors, "no limit on handles"),
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    TEST(wake_order),
+#endif
+    TEST(threads), TEST(thread_joins), TEST(thread_leaves), TEST(thread_refused),
+    POSIX_TEST(thread_limit, "no limit on threads: threads_refused is by memory"),
+    TEST(checking_heap), POSIX_TEST(checking_heap_forks, "no fork"),
+    TEST(clocks), TEST(memory), TEST(mappings), POSIX_TEST(stack_mapping, "no mapping of a stack's own kind"),
+    TEST(entropy), TEST(failures), TEST(last_words),
+    POSIX_TEST(last_words_unread, "a write can't be given up: the test of the system's own"),
+    TEST(panics),
+    POSIX_TEST(files, "no files yet"), POSIX_TEST(pipes, "no streams yet"), POSIX_TEST(pipe_stops, "no streams yet"),
+    POSIX_TEST(process_event, "no processes yet"), POSIX_TEST(processes, "no processes yet"),
+    POSIX_TEST(this_executable, "no processes yet"), POSIX_TEST(terminal, "no terminal yet"),
+    POSIX_TEST(hangup, "no network yet"), POSIX_TEST(addresses, "no network yet"), POSIX_TEST(signals, "no signals yet"),
+#if defined(KOVA_INTERNAL_IO_EPOLL) || !defined(KOVA_TEST_SYSTEM)
+    TEST(fibers),
+#endif
+#ifdef KOVA_TEST_SYSTEM
+    SYSTEM_TESTS
+#endif
+};
+
+static void run_test(size_t i) {
+    failures = checks = 0;
+    tests[i].run();
+    printf("%s: %d checks\n", tests[i].name, checks);
+}
+
 int main(int argc, char **argv) {
     kova_start();
-    if (argc == 3 && strcmp(argv[1], "relinked") == 0) return relinked(argv[0], argv[2]);
+#ifndef KOVA_TEST_SYSTEM
     program = argv[0];
+#endif
+    int status;
+    if (system_main(argc, argv, &status)) return status;
+    size_t left_out = 0;
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
-        const pid_t pid = fork();
-        if (pid == 0) {
-            failures = 0;
-            // One that hangs ends, by SIGALRM, before the suite's own time is up.
-            alarm(100);
-            tests[i].run();
-            // Through `exit`, where LeakSanitizer looks.
-            exit(failures != 0);
+        fflush(stdout);
+        if (tests[i].left_out != NULL) {
+            printf("%s: left out, %s\n", tests[i].name, tests[i].left_out);
+            left_out++;
+            continue;
         }
-        int status = 0;
-        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
-        if (status != 0) fprintf(stderr, "test_%s failed (wait status %#x)\n", tests[i].name, (unsigned)status);
-        CHECK(status == 0);
+        const bool passed = in_process(i, run_test);
+        if (!passed) fprintf(stderr, "test_%s failed\n", tests[i].name);
+        CHECK(passed);
     }
     if (failures != 0) {
         fprintf(stderr, "os conformance: %d of %d checks failed\n", failures, checks);
         return 1;
     }
+    if (left_out != 0) printf("os conformance: %zu tests left out\n", left_out);
     printf("os conformance: %d checks passed\n", checks);
     return 0;
 }

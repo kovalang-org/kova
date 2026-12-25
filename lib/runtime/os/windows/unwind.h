@@ -2,13 +2,15 @@
 // unwinder reads: every function that has a frame has a row there, the compiler's, C's and a DLL's.
 //
 // It reads the tables and the stack, takes no lock of the runtime's and allocates nothing, so a fault's
-// handler walks too, and a copy of a walk is a walk from the same place. Windows reads a frame where
-// the registers and the row say it is, and checks nothing. So each frame's whole extent is checked here
-// first: a register that a wild write has spoiled ends the walk.
+// handler walks too, and a copy of a walk is a walk from the same place. It leaves a frame itself, not by
+// `RtlVirtualUnwind`, which reads wherever the registers and the row send it, and takes the instructions at
+// the address for the end of a function where they look like one: a register that a wild write has spoiled
+// would fault there. Here each read is of the stack, between the walk's frame and the stack's top, or the walk ends.
 
 #ifdef KOVA_SYS_UNWINDS
 
-// The head of a function's unwind information, and the operations of its codes.
+// The head of a function's unwind information, and its codes, each what an instruction of the prologue did, the last
+// first: where the instruction ends, an operation, and a number that the operation gives a meaning.
 struct kova_unwind_info {
     uint8_t version_flags, prologue, codes, frame;
     struct {
@@ -19,122 +21,118 @@ enum { KOVA_UNWIND_PUSH, KOVA_UNWIND_ALLOC_LARGE, KOVA_UNWIND_ALLOC_SMALL, KOVA_
        KOVA_UNWIND_SAVE_FAR, KOVA_UNWIND_EPILOGUE, KOVA_UNWIND_SPARE, KOVA_UNWIND_SAVE_XMM, KOVA_UNWIND_SAVE_XMM_FAR,
        KOVA_UNWIND_MACHINE_FRAME };
 
-static uint32_t kova_unwind_slots(const struct kova_unwind_info *u, size_t i, int n) {
+// How many codes the one at `i` takes: a large number is in the next one or two.
+static size_t kova_unwind_size(const struct kova_unwind_info *u, size_t i) {
+    static const uint8_t sizes[16] = {1, 2, 1, 1, 2, 3, 1, 3, 2, 3, 1, 1, 1, 1, 1, 1};
+    return sizes[u->code[i].op_info & 15] + (u->code[i].op_info == (1 << 4 | KOVA_UNWIND_ALLOC_LARGE));
+}
+
+static uint32_t kova_unwind_number(const struct kova_unwind_info *u, size_t i, size_t codes) {
     uint32_t value = 0;
-    memcpy(&value, &u->code[i + 1], (size_t)n * sizeof u->code[0]);
+    memcpy(&value, &u->code[i + 1], codes * sizeof u->code[0]);
     return value;
 }
 
-// Whether all that Windows reads to leave the function of `row`, stopped at `rip`, is on the stack, from
-// `rsp` up: its registers' saved values and its return address.
-static bool kova_walk_frame_fits(const struct kova_sys_walk *w, uint64_t image, const RUNTIME_FUNCTION *row) {
-    size_t reads = 8, saved = 0; // the return address, and up to where registers are saved
-    uint64_t base = w->rsp;
-    // How far into the prologue it is; a part chained to another has none of its own, nor has the other then.
+// The word at `at`, a part of the frame that `w` leaves; `ok` is false from one that can't be.
+static uint64_t kova_walk_read(const struct kova_sys_walk *w, uint64_t at, bool *ok) {
+    if (at % 8 == 0 && at >= w->rsp && at < w->hi && w->hi - at >= 8) return *(const uint64_t *)(uintptr_t)at;
+    *ok = false;
+    return 0;
+}
+
+// Leaves the function of `row`, stopped at `w->rip`, for its caller. No call returns into the end of a function, where
+// its frame is half gone, and nothing faults there.
+static bool kova_walk_unwind(struct kova_sys_walk *w, uint64_t image, const RUNTIME_FUNCTION *row) {
+    uint64_t r[16] = {[3] = w->rbx, [4] = w->rsp, [5] = w->rbp, [6] = w->rsi, [7] = w->rdi,
+                      [12] = w->r12, [13] = w->r13, [14] = w->r14, [15] = w->r15};
+    uint64_t *const rsp = &r[4], rip = 0;
+    bool ok = true, machine = false, chained = true;
+    // How far into the prologue it is. A part chained to another runs once the other's prologue has.
     uint64_t in = w->rip - (image + row->BeginAddress);
-    for (int parts = 0; parts < 32; parts++) {
+    for (int parts = 0; chained && ok; parts++) {
+        if (parts == 32) return false;
         // A row may also name another in place of its own information.
         if (row->UnwindData & 1) {
             row = (const RUNTIME_FUNCTION *)(uintptr_t)(image + (row->UnwindData & ~(DWORD)1));
             continue;
         }
         const struct kova_unwind_info *u = (const void *)(uintptr_t)(image + row->UnwindData);
-        const bool chained = (u->version_flags >> 3 & UNW_FLAG_CHAININFO) != 0;
-        if (chained) in = UINT64_MAX;
-        bool framed = false;
-        for (size_t i = 0; i < u->codes;) {
+        const int version = u->version_flags & 7, of = u->frame & 15;
+        if (version != 1 && version != 2) return false;
+        chained = (u->version_flags >> 3 & UNW_FLAG_CHAININFO) != 0;
+        // Where its registers are saved from: the stack pointer, or the frame register once that is set.
+        bool framed = of != 0 && (chained || in >= u->prologue);
+        for (size_t i = 0; i < u->codes; i += kova_unwind_size(u, i))
+            framed |= of != 0 && in >= u->code[i].at && (u->code[i].op_info & 15) == KOVA_UNWIND_SET_FRAME;
+        const uint64_t base = framed ? r[of] - (uint64_t)(u->frame >> 4) * 16 : *rsp;
+        for (size_t i = 0; i < u->codes; i += kova_unwind_size(u, i)) {
             const int op = u->code[i].op_info & 15, info = u->code[i].op_info >> 4;
-            const bool ran = in >= u->code[i].at;
-            size_t slots = 1, needs = 0;
+            if (in < u->code[i].at) continue;
             switch (op) {
             case KOVA_UNWIND_PUSH:
-                reads += ran ? 8 : 0;
+                r[info] = kova_walk_read(w, *rsp, &ok);
+                *rsp += 8;
                 break;
             case KOVA_UNWIND_ALLOC_SMALL:
-                reads += ran ? (size_t)info * 8 + 8 : 0;
+                *rsp += (uint64_t)info * 8 + 8;
                 break;
             case KOVA_UNWIND_ALLOC_LARGE:
-                slots = info == 0 ? 2 : 3;
-                reads += ran ? (info == 0 ? (size_t)kova_unwind_slots(u, i, 1) * 8 : kova_unwind_slots(u, i, 2)) : 0;
+                *rsp += info == 0 ? (uint64_t)kova_unwind_number(u, i, 1) * 8 : kova_unwind_number(u, i, 2);
                 break;
             case KOVA_UNWIND_SET_FRAME:
-                framed = ran;
-                if (ran) reads = 8; // the stack is taken from the register: what was made after it doesn't count
+                *rsp = base;
                 break;
             case KOVA_UNWIND_SAVE:
-                slots = 2;
-                needs = (size_t)kova_unwind_slots(u, i, 1) * 8 + 8;
+                r[info] = kova_walk_read(w, base + (uint64_t)kova_unwind_number(u, i, 1) * 8, &ok);
                 break;
             case KOVA_UNWIND_SAVE_FAR:
-                slots = 3;
-                needs = (size_t)kova_unwind_slots(u, i, 2) + 8;
-                break;
-            case KOVA_UNWIND_SAVE_XMM:
-                slots = 2;
-                needs = (size_t)kova_unwind_slots(u, i, 1) * 16 + 16;
-                break;
-            case KOVA_UNWIND_SAVE_XMM_FAR:
-                slots = 3;
-                needs = (size_t)kova_unwind_slots(u, i, 2) + 16;
+                r[info] = kova_walk_read(w, base + kova_unwind_number(u, i, 2), &ok);
                 break;
             case KOVA_UNWIND_EPILOGUE:
+            case KOVA_UNWIND_SAVE_XMM:
+            case KOVA_UNWIND_SAVE_XMM_FAR:
                 break;
-            case KOVA_UNWIND_MACHINE_FRAME:
-                reads += ran ? 40 + 8 * (size_t)info : 0;
+            case KOVA_UNWIND_MACHINE_FRAME: // the processor's or a system call's: it holds both, after an error code
+                rip = kova_walk_read(w, *rsp + 8 * (uint64_t)info, &ok);
+                *rsp = kova_walk_read(w, *rsp + 8 * (uint64_t)info + 24, &ok);
+                machine = true;
                 break;
             default:
                 return false;
             }
-            if (ran && needs > saved) saved = needs;
-            i += slots;
-        }
-        // Its registers were saved below a frame register, which only its prologue's end can be trusted to have set.
-        if ((u->frame & 15) != 0 && (framed || in >= u->prologue)) {
-            const uint64_t of[16] = {[3] = w->rbx, [5] = w->rbp, [6] = w->rsi, [7] = w->rdi,
-                                     [12] = w->r12, [13] = w->r13, [14] = w->r14, [15] = w->r15};
-            base = of[u->frame & 15] - (uint64_t)(u->frame >> 4) * 16;
-        }
-        if (!chained) {
-            if (reads < saved) reads = saved;
-            return base >= w->rsp && base % 8 == 0 && base <= w->hi && reads <= w->hi - base;
         }
         row = (const void *)&u->code[(u->codes + 1u) & ~1u];
+        in = UINT64_MAX;
     }
-    return false;
+    if (!machine) {
+        rip = kova_walk_read(w, *rsp, &ok);
+        *rsp += 8;
+    }
+    if (!ok || rip == 0 || *rsp <= w->rsp || *rsp > w->hi) return false;
+    w->rip = rip, w->rsp = *rsp, w->rbx = r[3], w->rbp = r[5], w->rsi = r[6], w->rdi = r[7];
+    w->r12 = r[12], w->r13 = r[13], w->r14 = r[14], w->r15 = r[15];
+    w->leaf = machine; // what it interrupted may have no frame either
+    return true;
 }
 
 // Goes on to the caller's frame. False at the end: the thread's first frame, or one whose caller can't
 // be right.
 static bool kova_walk_leave(struct kova_sys_walk *w) {
-    if (w->rsp % 8 != 0 || w->rsp >= w->hi) return false;
-    DWORD64 image, frame;
-    void *data;
+    DWORD64 image;
     // The address looked up is the one a call returns to, not one less, as Windows' unwinder does it:
     // Clang puts an instruction after a call that ends a function, and Kova's object writer refuses
     // a call that returns past its row.
-    RUNTIME_FUNCTION *row = RtlLookupFunctionEntry(w->rip, &image, NULL);
+    const RUNTIME_FUNCTION *row = RtlLookupFunctionEntry(w->rip, &image, NULL);
     const bool leaf = w->leaf;
     w->leaf = false;
-    if (row == NULL) {
-        // A function that made a call has a frame, so one without a row is code nobody described. Where a fault stopped
-        // the thread it has made none, and its return address is on top of the stack: or it is no function, but
-        // what a call went astray to.
-        if (!leaf) return false;
-        w->rip = *(const uint64_t *)(uintptr_t)w->rsp;
-        w->rsp += 8;
-        return w->rip != 0;
-    }
-    if (!kova_walk_frame_fits(w, image, row)) return false;
-    CONTEXT at;
-    at.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-    at.Rip = w->rip, at.Rsp = w->rsp, at.Rbx = w->rbx, at.Rbp = w->rbp, at.Rsi = w->rsi, at.Rdi = w->rdi;
-    at.R12 = w->r12, at.R13 = w->r13, at.R14 = w->r14, at.R15 = w->r15;
-    // Follows a row chained to another itself, as that of a body's cold part is to the body's.
-    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, w->rip, row, &at, &data, &frame, NULL);
-    if (at.Rip == 0 || at.Rsp <= w->rsp || at.Rsp > w->hi) return false;
-    w->rip = at.Rip, w->rsp = at.Rsp, w->rbx = at.Rbx, w->rbp = at.Rbp, w->rsi = at.Rsi, w->rdi = at.Rdi;
-    w->r12 = at.R12, w->r13 = at.R13, w->r14 = at.R14, w->r15 = at.R15;
-    return true;
+    if (row != NULL) return kova_walk_unwind(w, image, row);
+    // A function that made a call has a frame, so one without a row is code nobody described. Where a fault stopped
+    // the thread it has made none, and its return address is on top of the stack: or it is no function, but
+    // what a call went astray to.
+    bool ok = leaf;
+    if (leaf) w->rip = kova_walk_read(w, w->rsp, &ok);
+    w->rsp += 8;
+    return ok && w->rip != 0;
 }
 
 static void kova_walk_from(struct kova_sys_walk *w, const CONTEXT *at) {
@@ -142,6 +140,8 @@ static void kova_walk_from(struct kova_sys_walk *w, const CONTEXT *at) {
     GetCurrentThreadStackLimits(&lo, &hi);
     *w = (struct kova_sys_walk){.rip = at->Rip, .rsp = at->Rsp, .rbx = at->Rbx, .rbp = at->Rbp, .rsi = at->Rsi, .rdi = at->Rdi,
                                 .r12 = at->R12, .r13 = at->R13, .r14 = at->R14, .r15 = at->R15, .hi = hi};
+    // Above this frame every page of the stack is there; a walk only goes up.
+    if (at->Rsp < kova_stack_pointer()) w->hi = 0;
 }
 
 __attribute__((noinline)) KOVA_SYS void kova_sys_walk_start(struct kova_sys_walk *w, const struct kova_sys_fault *fault) {

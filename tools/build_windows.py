@@ -32,18 +32,19 @@ import tomllib
 
 import build_runtime
 from build_runtime import C_ENV, ROOT
+import runtime_conformance
 import runtime_entries
 
 X64, ARM64 = TRIPLES = ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
 KIT = Path('vendor/runtime/windows-headers.tar.xz')
-KIT_SHA256 = '36d18768a036104cb12f365a123289198a56725a06d2f6baf3f2c92e2e8a1038'
+KIT_SHA256 = 'aa752fca6c4a89923027ee7cfc12dfcca737f676c1a17d816460f762ccf72bc4'
 CHECK, TLS = Path('tools/windows_check.c'), Path('tools/windows_tls.c')
 # The runtime's shared part and its flag, which `runtime_layout.py` has Clang read for Windows.
 RUNTIME_READ = (Path('tools/runtime_portable.c'), ['-Ilib/runtime'])
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
 READS = (r'(?:lib/runtime/|lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
          r'src/(?:link/dlls|core/runtime(?:_names)?|mir/emit\w*)\.kova$|'
-         r'tools/(?:(?:build_runtime|runtime_entries)\.py|windows_(?:check|tls)\.c)$)')
+         r'tools/(?:(?:build_runtime|runtime_conformance|runtime_entries)\.py|windows_(?:check|library|tls)\.c)$)')
 
 # The table Kova's linker imports from.
 DLLS = Path('src/link/dlls.kova')
@@ -65,14 +66,14 @@ IMPORTS = read_dlls((ROOT / DLLS).read_text())
 CHECK_IMPORTS = {
     'ucrtbase.dll': '_crt_atexit wcscmp',
     'kernel32.dll': '''
-        AddVectoredExceptionHandler CreateProcessW GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
+        CreateProcessW GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
         RtlCaptureStackBackTrace''',
 }
 # Another's to define: the linker's, for lld-link `windows_tls.c`'s; the object writer's, the bounds of Kova's table of
 # calls; and the program's.
 GIVEN = {'_tls_index', '_tls_used', '__start_kova_pc', '__stop_kova_pc', 'main'}
 # What `support.c` gives under the names C and Clang have for it, in an archive: a toolchain's own come before it.
-SUPPORT = {'__chkstk', '__udivti3', '_fltused', 'fprintf'}
+SUPPORT = {'__chkstk', '__udivti3', '_fltused', 'fprintf', 'printf'}
 # Vale's assembly, which carries no unwind tables. It calls nothing, so no exception or trace passes through it. Seven
 # of its functions move the stack (`gcm*_opt`, `gctr*_bytes`, `compute_iv_stdcall`): at a fault inside one, Windows takes
 # it for a function that doesn't, and a saved register for its return address, so a trace from there is wrong.
@@ -230,6 +231,24 @@ class Coff:
                         _, value, section, _, _ = self.symbols[symbol]
                         yield section, value + struct.unpack_from('<I', body, at)[0]
 
+    def saves_xmm(self):
+        """The functions with an unwind table by which they save an SSE register, as section and offset."""
+        for name, body, targets in self.sections[1:] if self.machine == 0x8664 else ():
+            if name.split('$')[0] != '.pdata':
+                continue
+            for (at, function, _), (info_at, info, _) in zip(targets[::3], targets[2::3]):
+                _, value, section, _, _ = self.symbols[info]
+                start = value + struct.unpack_from('<I', body, info_at)[0]
+                count, = struct.unpack_from('B', self.sections[section][1], start + 2)
+                codes = self.sections[section][1][start + 5:start + 5 + 2 * count:2]
+                k = 0
+                while k < count:
+                    if codes[k] & 15 in (8, 9):
+                        _, value, section, _, _ = self.symbols[function]
+                        yield section, value + struct.unpack_from('<I', body, at)[0]
+                        break
+                    k += (1, 3 if codes[k] >> 4 else 2, 1, 1, 2, 3, 1, 3, 2, 3, 1)[codes[k] & 15]
+
     def needs_table(self, section, start):
         """Whether the function at `start` moves its stack: it starts by doing so, or its section holds a call."""
         _, body, targets = self.sections[section]
@@ -265,6 +284,12 @@ def check_archives(archives):
         for name, section, start in o.functions():
             if not exempt and (section, start) not in tables and o.needs_table(section, start):
                 yield f'{o.path}: {name} has no unwind table'
+        # The runtime's entries keep System V's convention, by which those registers are the caller's to save. C that
+        # Windows' covers has to, for what it calls of the other.
+        saves = set(o.saves_xmm()) if Path(o.path).stem.startswith('runtime-') else set()
+        for name, section, start in o.functions():
+            if (section, start) in saves and name in o.external(True):
+                yield f'{o.path}: {name} is an entry and saves SSE registers: is it `KOVA_RT`?'
         for k, (name, _, targets) in enumerate(o.sections[1:], 1):
             if name.split('$')[0] == '.pdata' and targets:
                 code = o.symbols[targets[0][1]][2]
@@ -291,18 +316,90 @@ KEPT = {'_tls_used', 'kova___mi_tls_callback_pre', 'kova___mi_tls_callback_post'
 CHECKED = ('std', 'heap', 'support')
 
 
+# The runtime's own tests, `lib/runtime/os/*_test.c` (tools/runtime_conformance.py), by the name of what is linked of
+# each: its flags. Each is the runtime in a unit with the test, in both modes; a library's is a DLL, which
+# `windows_library.c` loads.
+SUITE_MODES = {'development': ['-DKOVA_TRACE=1'], 'release': []}
+SUITE = ['-DKOVA_TEST_THREADS="os/windows/test_threads.h"', '-DKOVA_TEST_SYSTEM="os/windows/test.h"', '-DKOVA_TEST_NO_PIPES']
+SUITES = ('conformance', 'stress', 'absent', 'library')
+LIBRARY_HOST = Path('tools/windows_library.c')
+SUITE_IMPORTS = {
+    'ucrtbase.dll': '''
+        __C_specific_handler _beginthreadex atof feclearexcept fegetround fesetround fflush frexp ldexp nextafter
+        remove setlocale strncmp''',
+    'kernel32.dll': '''
+        AssignProcessToJobObject CreateDirectoryA CreateFileA CreateJobObjectW CreateNamedPipeA CreatePipe CreateProcessW ExitProcess
+        FlsAlloc FlsSetValue GetActiveProcessorCount GetCurrentProcessId GetExitCodeProcess GetHandleInformation
+        GetModuleFileNameA GetModuleHandleW GetProcAddress GetProcessHandleCount GetTempPathA K32GetPerformanceInfo
+        K32GetProcessMemoryInfo LoadLibraryW RaiseException ReadFile RemoveDirectoryA ResetEvent RtlCaptureStackBackTrace
+        RtlVirtualUnwind SetHandleInformation SetInformationJobObject SetNamedPipeHandleState SetStdHandle''',
+}
+
+
+def suite_flags(name, mode):
+    """The flags of `lib/runtime/os/<name>_test.c`, less the entries' (`runtime_entries.py`)."""
+    # Its names are its own, as a whole program's; what a system lacks leaves functions unused.
+    return ['-O2', '-ffp-contract=off', '-fno-math-errno', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+            '-Ilib/runtime', *SUITE, *SUITE_MODES[mode]]
+
+
+def read_suites(built, headers):
+    """Has Clang read the suites for both processors: only the Windows lane builds them whole, and nothing yet for arm64."""
+    entries = runtime_entries.flag(built / 'obj')
+    build_runtime.parallel([
+        partial(run, [*cc(headers, triple), *suite_flags(name, 'development'), entries, '-fsyntax-only', f'lib/runtime/os/{name}_test.c'],
+                cwd=ROOT) for triple in TRIPLES for name in SUITES])
+
+
+def link_suites(built, headers, out):
+    """The suites as OUT/<suite>_<mode>.exe, x86-64, from the archives and the start-up file that `link_check` left in BUILT."""
+    scratch = built / 'obj/suites'
+    scratch.mkdir()
+    entries = runtime_entries.flag(built / 'obj')
+    absent = scratch / 'absent'
+    absent.mkdir()
+    (absent / 'prelude.h').write_text(runtime_conformance.absent_prelude(), encoding='utf-8')
+    shutil.copy(ROOT / 'lib/runtime/object.c', absent)
+    jobs = []
+    for mode in SUITE_MODES:
+        for name in SUITES:
+            first = [f'-I{absent}'] if name == 'absent' else []
+            jobs.append(partial(run, [*cc(headers, X64), *first, *suite_flags(name, mode), entries, '-c',
+                                      f'lib/runtime/os/{name}_test.c', '-o', scratch / f'{name}_{mode}.o'], cwd=ROOT))
+        jobs.append(partial(run, [*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', f'-DLIBRARY=L"library_{mode}.dll"',
+                                  '-c', LIBRARY_HOST, '-o', scratch / f'host_{mode}.o'], cwd=ROOT))
+    build_runtime.parallel(jobs)
+    libraries = import_libraries(built, scratch, SUITE_IMPORTS)
+    archives = [built / X64 / f'libkova-{a}.a' for a in CHECKED]
+    common = ['/nologo', '/nodefaultlib', '/opt:ref', '/opt:noicf', '/stack:8388608']
+    tls = built / 'obj' / f'{TLS.stem}.o'
+    for mode in SUITE_MODES:
+        for name in SUITES:
+            made = ['/dll', '/noentry', '/export:main'] if name == 'library' else ['/entry:kova_entry', '/subsystem:console']
+            lld_link(*common, *made, f'/out:{out}/{name}_{mode}.{"dll" if name == "library" else "exe"}',
+                     scratch / f'{name}_{mode}.o', tls, *archives, *libraries, cwd=scratch)
+        lld_link(*common, '/entry:host_entry', '/subsystem:console', f'/out:{out}/library_{mode}.exe', scratch / f'host_{mode}.o',
+                 *libraries, cwd=scratch)
+
+
+def import_libraries(out, folder, more):
+    """An import library in FOLDER for each DLL, of the functions in IMPORTS and in `more`."""
+    libraries = []
+    for dll, names in IMPORTS.items():
+        definition = (folder / dll).with_suffix('.def')
+        exports = '\n'.join(dict.fromkeys([*names, *more.get(dll, '').split()]))
+        definition.write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
+        libraries.append(definition.with_suffix('.lib'))
+        lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out)
+    return libraries
+
+
 def link_check(out, headers):
     """OUT/check.exe and its map, by lld-link, from the x86-64 archives and import libraries made of IMPORTS."""
     scratch = out / 'obj'
     for source in (CHECK, TLS):
         run([*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', '-c', source, '-o', scratch / f'{source.stem}.o'], cwd=ROOT)
-    libraries = []
-    for dll, names in IMPORTS.items():
-        definition = Path('obj', dll).with_suffix('.def')
-        exports = '\n'.join([*names, *CHECK_IMPORTS.get(dll, '').split()])
-        (out / definition).write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
-        libraries.append(definition.with_suffix('.lib'))
-        lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out)
+    libraries = import_libraries(out, scratch, CHECK_IMPORTS)
     lld_link('/nologo', '/nodefaultlib', '/entry:kova_entry', '/subsystem:console', '/opt:ref', '/opt:noicf',
              '/out:check.exe', '/map:obj/check.map', *(f'obj/{source.stem}.o' for source in (CHECK, TLS)),
              *(f'{X64}/libkova-{a}.a' for a in CHECKED), *libraries, cwd=out)
@@ -372,7 +469,10 @@ def collect_headers(lib, out):
     found = set()
     for triple in TRIPLES:
         # What holds the runtime to the compiler's table includes no header.
-        for source, flags in [*((s, f) for _, s, f in sources(triple, '-DKOVA_NO_ENTRIES')), (CHECK, []), RUNTIME_READ]:
+        for source, flags in [*((s, f) for _, s, f in sources(triple, '-DKOVA_NO_ENTRIES')), (CHECK, []),
+                              (LIBRARY_HOST, ['-DLIBRARY=L""']), RUNTIME_READ,
+                              *((Path(f'lib/runtime/os/{name}_test.c'), [*suite_flags(name, mode), '-DKOVA_NO_ENTRIES'])
+                                for name in SUITES for mode in SUITE_MODES)]:
             command = [str(a) for a in (*cc(tree, triple), *flags, '-M', source)]
             rule = subprocess.check_output(command, cwd=ROOT, env=C_ENV, text=True)
             found |= {Path(p).relative_to(tree) for p in rule.replace('\\\n', ' ').split() if p.startswith(f'{tree}/')}
@@ -410,6 +510,7 @@ def main():
         if not wrong:
             image, map_text = link_check(out, headers)
             wrong = list(check_image(Image(image), map_text, built[X64]))
+            read_suites(out, headers)
         shutil.rmtree(out / 'obj')
     if wrong:
         print('the C built for Windows is wrong:', *wrong, sep='\n  ', file=sys.stderr)
