@@ -166,7 +166,7 @@ def scale_receipts():
 # main programs and bench/set check their own answers and exit silently.
 # Cross-checked with the same LLVM probe as scale. Pin the ordered groups
 # (including which tests get a second LLVM pass) and every fixture file.
-ITERATION_DIGEST = '7011ac8220d2d89be893efd8d04c66d84e2586bd78b529872af27da6f2735a0d'
+ITERATION_DIGEST = 'edc636fdc34b4a299605273aabfac516ac01be7f2b829b7cbe9b4d70a1b1292e'
 ITERATION_RECEIPT = f'core casebook: iteration source={ITERATION_DIGEST} commands=238 native+LLVM'
 
 

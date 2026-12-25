@@ -17,7 +17,7 @@ from routing import command_ratchet
 
 
 DATA = Path(__file__).with_suffix('')
-INDEX = '4fd6b3da8209f63d8c1a488dc3b2d5fbf84f129caaa474657be513c79230fcec'
+INDEX = '705f5fa956cd4a7e0baca5b1a128af03da095f546c4d52e4f2d008a625b0943d'
 SOURCE = {
     'compiler': 'e4e18aa4ceab7c8965857f347d4d39dd93968df1d316c9dc782e8038a97e0cc8',
     'runner': '2c5be1248b62e57bceb6edc9a06988005efb4966f671f50fb8583b9c606ac85d',

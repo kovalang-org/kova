@@ -16,7 +16,7 @@ from verdicts import unit_selection  # noqa: E402
 # What every module is built with.
 SHARED = ('kova.toml', 'c.h', 'tools/std_demand.txt')
 # The rows of cases-ratchet.tsv: retiring one lowers this number with it.
-CHECK_KEYS = 524
+CHECK_KEYS = 512
 # The parts of a module's C, folders with no Kova and no tests (src/host/host.c): the module's tests are theirs.
 C_PARTS = re.compile(r'(src/host(?:ed)?/)(?:core|os)/.*')
 
