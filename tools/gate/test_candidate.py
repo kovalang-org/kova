@@ -213,7 +213,7 @@ class Candidate(unittest.TestCase):
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
-        full = (*batch.CASE_LANES, 'difftest', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix',
+        full = (*batch.CASE_LANES, 'difftest', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix', 'mixed-fuzz',
                 'native-accept', 'core', 'core-acceptance', 'core-lox', *batch.STD_CASES, 'build-pairs')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
             cfg = dict(batch.development_roles(only), tier=tier, full=tier == 'full', only=only, builder={'archive': 'seed'},

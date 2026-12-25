@@ -704,7 +704,7 @@ STD_CASES = ('std-pack', 'std-pack-diff')
 STAGES = (
     ('Stage 0 (a red stops the run)', ('python-tests', 'kova-check', 'compiler-package')),
     ('Before the case lanes', ('case-containment', 'case-classes')),
-    ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
+    ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'mixed-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'hand-probes', 'tls-suites', 'native-accept',
@@ -790,6 +790,10 @@ OWNERSHIP_FUZZ_STRIDE = 1_000_000
 
 def value_fuzz_start(day):
     return day.toordinal() % 10_000 * VALUE_FUZZ_DAY
+
+
+def mixed_seed(day):
+    return int(day.strftime('%Y%m%d'))
 
 
 def probe_plan(cfg):
@@ -879,6 +883,8 @@ def plan(cfg):
         f'{VALUE_FUZZ_CHUNKS} chunks of five minutes side by side, from seeds '
         + ', '.join(str(start + i * VALUE_FUZZ_STRIDE) for i in range(VALUE_FUZZ_CHUNKS)) if full
         else f'seeds {VALUE_FUZZ_SEEDS}'))
+    rows['mixed-fuzz'] = triggered('mixed-fuzz', 'random functions in which features meet, against a model, seed '
+                                   f'{cfg.get("mixed_seed", 0)}')
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
     rows['runtime-conformance'] = triggered('runtime-conformance', "the runtime's C suite built and run on this "
                                             'machine, for ' + ', '.join(conformance_targets()))
@@ -999,7 +1005,7 @@ CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap'
 CANDIDATE_LANES = {
     'kova-check', 'difftest', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
     'native-accept', 'bench', 'tls-suites', 'build-pairs', 'hand-probes', 'ownership-fuzz',
-    'value-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
+    'value-fuzz', 'mixed-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
 COMPILER_LANES = CANDIDATE_LANES | {'compiler-package'}
@@ -1223,7 +1229,8 @@ def configure(tier, only, changed, previous, *, branch=False):
                   sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler',
                                     *routed.get('sanitized-runtime', ())],
                   tls_suites=tls_suites,
-                  ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
+                  ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()),
+                  mixed_seed=mixed_seed(datetime.date.today()))
     if previous.is_file():
         config['previous'] = class_counts(json.loads(line) for line in previous.read_text().splitlines())
     return config
@@ -2022,6 +2029,8 @@ def soundness_checks(g, kova, checks, runs):
     if 'value-fuzz' in runs:
         checks['value-fuzz'] = partial(value_fuzz, g, kova, tools, VALUE_FUZZ_CHUNKS if g.config.get('full') else 0,
                                        g.config.get('value_fuzz_start', 0))
+    if 'mixed-fuzz' in runs:
+        checks['mixed-fuzz'] = partial(mixed_fuzz, g, kova, tools, g.config.get('mixed_seed', 0))
     for lane in ('matrix', 'facts-matrix'):
         if lane in runs:
             checks[lane] = partial(matrix, g, kova, tools, lane)
@@ -2129,6 +2138,15 @@ def value_fuzz(g, kova, tools, chunks, start=0):
     failures += sum(side_by_side(chunk, range(max(chunks, 1))), [])
     g.finish(lane, failures)
     return not failures
+
+
+def mixed_fuzz(g, kova, tools, seed):
+    """Random functions in which features meet, a night's volume from `seed`. A find that the generator doesn't know fails the lane."""
+    # Four workers on every slot: the lane then ends within a quarter of an hour on a hosted runner.
+    return g.check('mixed-fuzz', [sys.executable, '-B', tools / 'mixed.py', 'run', '--kova', kova, '--seed', str(seed), '-j', '4',
+                                  '--out', g.artifacts / 'mixed-fuzz'], kind='cases', suite_cap=True, cpus=CASE_JOBS,
+                   validate=lambda lines: [error] if (error := verdicts.require(
+                       lines, verdicts.MIXED, lambda m: int(m[1]) == seed)) else [])
 
 
 def matrix_window(receipts, step, previous, facts=False):

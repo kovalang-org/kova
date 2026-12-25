@@ -107,3 +107,19 @@ python3 state_fuzz.py sanitize --kova "$KOVA" --out "$OUT"    # after run --keep
 Every name a generated function declares is read, and every `var` and `mut` changed, after the shape under test (`state_gen.used`): a checker may stop at an unused name, and behind the place where it stops a wrong accept can't show. Both scripts print how many bodies were fully decided. Only those prove anything.
 
 A cause worth keeping becomes a hand probe (`probes/fz_*.kova`).
+
+## Programs of many features
+
+The tools above mostly look at one feature at a time, and bugs hide where two meet: a view of an item that the function's own iterator yields, given to a task, or an operand that a later operand's call changes. `mixed.py` writes valid functions in which they meet, runs each in development, with `--release` and with `--sanitize`, and compares it with what a model of it gives. Its areas: `sync` (locks, `hold`, tasks; also with `--sanitize=thread`), `calls` (anonymous functions, iterators, functions of its own), `lets` (every `let` from every kind of source), `operands` (an operand kept while a later one changes its place) and `drops` (parts of a loop's item moved on some paths). `mixed.py --help` says what each compares and what counts as a find.
+
+```sh
+"$H" cases -- python3 mixed.py run --kova "$KOVA" --out "$OUT" --seed 20261225 -j 4    # a night's volume; --area calls --count 300 for less
+"$H" cases -- python3 mixed.py reduce calls 288 --kova "$KOVA" --seed 20261225 --mode 'test --release'
+python3 mixed.py show calls 288 --seed 20261225
+```
+
+- **A find** is a `FAIL` line with the command that replays it alone and leaves out the statements it doesn't need; `finds.txt` has each whole. The same files, seed and number always give the same function. Ask first whether the model is right: the order of evaluation and what a view shows after a write are easy to get wrong.
+- **Nightly**, `full`'s `mixed-fuzz` lane takes the date as its seed (`20261225`). 9,500 functions take 25 CPU-min and 5 minutes of wall time with 4 workers on an x86-64 laptop, up to twice that on a busy one.
+- **`fast`** runs 24 functions of each area with a fixed seed, in development only, after a change to the front end, the checker or the generator (2 CPU-s). If the language outgrows a kit, the run stops with the kit's error, or `check` accepts under half of an area's functions and the run fails. It also fails when a mode ran under nine tenths of the functions that `check` accepts, as when a warning stops them in `--release`.
+- **A known bug** gets a name in `KNOWN` and, in the generator, a line that writes its shape seldom and tags it: its finds are counted and don't fail the run. Both go when it is fixed.
+- **Not in it**: C, `HandleMap`, raw pointers, an iterator over another iterator, several files or packages.

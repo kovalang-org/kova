@@ -202,7 +202,7 @@ class Chunks(unittest.TestCase):
             self.assertIn('check-docs', [c.args[0] for c in gate.start.call_args_list])
             skipped = {c.args[0] for c in gate.skip.call_args_list}
             self.assertEqual(skipped, {'sanitized-runtime', 'written-static', 'native-probes', 'native-accept', 'bench',
-                                       'tls-suites', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'matrix',
+                                       'tls-suites', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'mixed-fuzz', 'matrix',
                                        'release-compile', 'facts', 'facts-probes', 'facts-matrix', 'facts-value',
                                        'core-acceptance', 'core-lox', 'linux-arm64-16k', 'runtime-conformance',
                                        'build-pairs', 'std-pack', 'std-pack-diff'})

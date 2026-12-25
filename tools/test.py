@@ -65,6 +65,8 @@ import uuid
 #   fast    `fast`: extra checks: 'api' (std/API.txt),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
+#           'mixed-fuzz' (soundness/mixed.py, a few functions of each area with a fixed seed: a change of the language
+#           that its programs or kits don't follow, or of the generator),
 #           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of the changed and routed
 #           cases; main's kova-check checks every case),
 #           'error cases' (every err_ case: what a refused program prints is all the checker's and diag's),
@@ -204,6 +206,7 @@ ROUTES = (
           python=('tools/soundness',), gate=frozenset({'value-fuzz'})),
     Route('self-checking programs', r'tools/soundness/(?:value_fuzz\.py$|declines/)', fast=frozenset({'value-fuzz'}),
           gate=frozenset({'value-fuzz'})),
+    Route('programs of many features', r'tools/soundness/mixed\w*\.py$', fast=frozenset({'mixed-fuzz'})),
     # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
     # The independent check baseline binds the entire case, including its snapshot.
     Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), python=('tools/selfhost',),
@@ -260,9 +263,9 @@ ROUTES = (
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
-          fast=frozenset({'check', 'error cases'}), hand=frozenset({'check sample'})),
+          fast=frozenset({'check', 'error cases', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
     Route('checker', r'src/(?:cells|checker|checked|seam|tables)/',
-          fast=frozenset({'check', 'error cases'}), hand=frozenset({'check sample'})),
+          fast=frozenset({'check', 'error cases', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
     Route('move, view or spawn rules', r'src/(?:cells|checker|tables)/',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
@@ -311,13 +314,13 @@ GATE_ALWAYS = ('python-tests', 'kova-check',
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
                   'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
-FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'release-compile',
+FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'mixed-fuzz', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k',
              'std-pack', 'std-pack-diff')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
-FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
+FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'mixed-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
              'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
@@ -351,6 +354,7 @@ LANE_PATHS = {
     'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
     'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',
     'value-fuzz': r'tools/soundness/(?:(?:value_fuzz|known_answers|state_fuzz|state_gen)\.py$|declines/|state_kit/)',
+    'mixed-fuzz': r'tools/soundness/mixed\w*\.py$',
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
     'core': r'tools/core_(?:(?:check|casebook|computed|programs)\.py$|cases/)',
@@ -373,7 +377,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import DIFFTEST, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
+from verdicts import DIFFTEST, MIXED, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
 import compiler_package  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
@@ -421,6 +425,7 @@ HOST_PASSES = lane_passes(NATIVE[host_target()]) if host_target() in NATIVE else
 # `fast`'s fixed self-checking programs: a regression set, the same seeds each run. Known declines pass.
 FAST_VALUE_SEEDS = '0..199'
 FAST_VALUE_JOBS = 6
+FAST_MIXED = ('--seed', '1', '--count', '24', '--modes', 'test')  # functions of each area
 # The routes' `hand` checks, each sampling or sweeping cases the change didn't touch: what it covers, where the
 # scheduled main run covers it, the --only step that runs it in `fast`, and what that runs. fast notes the ones the
 # change routes.
@@ -1006,6 +1011,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/value_fuzz.py'), 'run',
              '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', dev,
              '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
+    if selected('mixed-fuzz'):
+        add('mixed-fuzz', extra.get('mixed-fuzz', '--only=mixed-fuzz'),
+            [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/mixed.py'), 'run', *FAST_MIXED, '-j', '4',
+             '--kova', dev, '--out', str(scratch / 'mixed-fuzz')],
+            validate=lambda lines: [error] if (error := require(lines, MIXED)) else [])
     if probes and X86_LINUX:
         timings = scratch / 'probes.tsv'
         add('probes', 'probes: ' + ', '.join(probes),
@@ -1205,6 +1215,7 @@ def tally(lines):
             (r'difftest: (\d+) seeds', lambda m: f'{m[1]} seeds'),
             (r'value-fuzz: generator \S+, seeds \S+: (\d+) programs, (\d+) passed, (\d+) declined',
              lambda m: f'{m[2]} passed, {m[3]} known declines of {m[1]}'),
+            (r'mixed: seed \d+: (\d+) functions run', lambda m: f'{m[1]} functions'),
             # The docs step also runs Python fixtures; keep its corpus block count.
             (r'check_docs: \d+ files, (\d+) blocks checked, 0 failed', lambda m: f'{m[1]} blocks'),
             (r'checker-size: (.*?);', lambda m: m[1]),
@@ -1548,7 +1559,7 @@ def fast_base(ref, tree):
 
 
 NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
-                'core', 'probes', 'std-check', 'value-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
+                'core', 'probes', 'std-check', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
 def fast(args):

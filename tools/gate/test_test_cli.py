@@ -745,7 +745,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'mixed-fuzz', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -959,6 +959,13 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('value-fuzz', steps(Diff((path,)))[0])
                 self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
         self.assertNotIn('value-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
+
+    def test_a_few_functions_of_many_features_run_in_fast_for_generator_and_checker_changes(self):
+        for path in ('tools/soundness/mixed.py', 'tools/soundness/mixed_lets.py', 'src/parser/a.kova', 'src/checker/a.kova'):
+            with self.subTest(path):
+                self.assertIn('mixed-fuzz', steps(Diff((path,)))[0])
+                self.assertNotIn('mixed-fuzz', t.gate_lanes(Diff((path,))))
+        self.assertNotIn('mixed-fuzz', steps(Diff(('src/opt/a.kova',)))[0])
 
     def test_the_tables_the_tools_tests_check_run_them(self):
         for path in ('src/abi/arm_encode.test.kova', 'src/abi/testdata/sysv.txt', 'THIRD_PARTY_NOTICES.md',
@@ -1605,6 +1612,8 @@ for mode in ('dev', 'release'):
             stdout.write('record-cost: passed\n')
         if name == 'test-passes':
             stdout.write('test-passes: passed\n')
+        if name == 'mixed-fuzz':
+            stdout.write('mixed: seed 1: 110 functions run, 0 finds, 0 known; 9 CPU-s, 3 s wall\n')
         if name == 'compiler-tests' or argv[0] == str(getattr(self, 'dev', None)):
             return subprocess.call(argv, cwd=self.root, env=env, stdout=stdout), 0
         return 0, 0
@@ -1747,11 +1756,11 @@ class FastSelection(FastCheckout):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
         package = {'compiler-build', 'compiler-tests', 'orders', 'record-cost', 'test-passes', 'facts-witnesses'}
         for path, extra, dev in (
-            ('checker/rules_moves.kova', ['cases'], ['cases']),
-            ('parser/new.kova', ['cases', 'selfhost'], ['cases']),
+            ('checker/rules_moves.kova', ['cases', 'mixed-fuzz'], ['cases', 'mixed-fuzz']),
+            ('parser/new.kova', ['cases', 'mixed-fuzz', 'selfhost'], ['cases', 'mixed-fuzz']),
             ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', [], []),
             ('native_link.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
-            ('check_report.kova', ['cases', 'core', 'cli-smoke'], ['cases', 'core', 'cli-smoke']),
+            ('check_report.kova', ['cases', 'core', 'cli-smoke', 'mixed-fuzz'], ['cases', 'core', 'cli-smoke', 'mixed-fuzz']),
         ):
             with self.subTest(path=path):
                 file = self.write('src/' + path)
@@ -1767,8 +1776,8 @@ class FastSelection(FastCheckout):
         (self.root / 'src/parser/expr.kova').unlink()
         (self.root / 'src/add.kova').rename(self.root / 'src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
-        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost', 'selfhost-units'},
-                             ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
+        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'mixed-fuzz', 'selfhost', 'selfhost-units'},
+                             ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64', 'mixed-fuzz'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
         self.assertIn('Git dependencies', dry)
@@ -1997,7 +2006,7 @@ class GatePlan(unittest.TestCase):
                           'native-probes', 'cases', 'cases-diagnostics', 'checking-heap', 'linux-arm64', 'macos-arm64',
                           'difftest', 'check-docs', 'c-table-parity'])
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
-        self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, facts, '
+        self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, mixed-fuzz, facts-matrix, release-compile, facts-probes, facts, '
                                     'sanitized-runtime, written-static, core-acceptance, core-lox, hand-probes, '
                                     'tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
                                     'runtime-conformance, build-pairs, std-pack, std-pack-diff')

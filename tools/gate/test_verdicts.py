@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
-                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, ownership_fuzz, pack_cases, routing,
+                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, mixed_fuzz, ownership_fuzz, pack_cases, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
@@ -1099,6 +1099,27 @@ raise SystemExit({rc})
                 report = (self.root / 'REPORT.md').read_text()
                 self.assertIn(f'### value-fuzz: {"pass" if ok else "FAIL"}', report)
                 self.assertIn(set_line, report)
+
+    def test_mixed_fuzz_takes_its_seed_from_the_day_and_reports_how_to_replay_a_find(self):
+        import datetime
+        from batch import mixed_seed, plan
+        seed = mixed_seed(datetime.date(2026, 12, 3))
+        self.assertEqual(seed, 20261203)
+        self.assertIn(f'seed {seed};', plan({'base': 'base', 'lanes': {'mixed-fuzz': ['full']}, 'full': True, 'mixed_seed': seed})['mixed-fuzz'][1])
+        find = f'FAIL WRONG test: calls 7: python3 tools/soundness/mixed.py reduce calls 7 --mode test --kova KOVA --seed {seed} -- got 3 want 4'
+        for finds, said, rc, ok in ((0, seed, 0, True), (1, seed, 1, False), (0, seed, 1, False), (1, seed, 0, False), (0, seed + 1, 0, False)):
+            with self.subTest(finds=finds, said=said, rc=rc):
+                tools = self.root / f'tools-mixed-{finds}-{said}-{rc}'
+                tools.mkdir()
+                lines = [*[find] * finds, f'mixed: seed {said}: 90 functions run, {finds} finds, 2 known; 9 CPU-s, 3 s wall']
+                (tools / 'mixed.py').write_text(f'print(*{lines!r}, sep="\\n")\nraise SystemExit({rc})\n')
+                g = self.driver()
+                g.config.update(base='main', slowest=1)
+                self.assertEqual(bool(mixed_fuzz(g, Path('/kova'), tools, seed)), ok)
+                g.report()
+                report = (self.root / 'REPORT.md').read_text()
+                self.assertIn(f'### mixed-fuzz: {"pass" if ok else "FAIL"}', report)
+                self.assertIn(lines[0], report)
 
     def test_full_value_fuzz_starts_at_a_seed_that_moves_each_day(self):
         import datetime
