@@ -9,9 +9,9 @@ Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The 
 | [Aro](https://github.com/Vexu/arocc), the C front end that reads `c.h` | `vendor/aro/` | MIT | [vendor/aro/LICENSE](vendor/aro/LICENSE) (Zig's, under which Zig 0.17.1 ships this copy) | [vendor/aro/README.md](vendor/aro/README.md), with Kova's patches |
 | C reader archives (Aro, Zig standard library and compiler support) | `vendor/cread/` | MIT; LLVM and musl ports retain additional terms | [Zig licence](vendor/aro/LICENSE), [compiler-rt and musl notices in the runtime bundle](vendor/runtime/VENDOR.md) | [vendor/cread/VENDOR.md](vendor/cread/VENDOR.md) |
 | [mimalloc](https://github.com/microsoft/mimalloc), the bundled heap | `vendor/mimalloc/` | MIT | [vendor/mimalloc/LICENSE](vendor/mimalloc/LICENSE) | 2.2.7, [vendor/mimalloc/README.kova.md](vendor/mimalloc/README.kova.md), with Kova's patches |
-| [HACL\*](https://github.com/hacl-star/hacl-star), with karamel's headers and Vale's assembly, for `std::crypto` | `lib/std/crypto/hacl/` | MIT (generated code); Apache-2.0 (the rest); also [OpenSSL and SSLeay](#vale-sha-256) for SHA-256 assembly | [LICENSE.txt](lib/std/crypto/hacl/LICENSE.txt) (MIT), [LICENSE](lib/std/crypto/hacl/LICENSE) (Apache-2.0) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
+| [HACL\*](https://github.com/hacl-star/hacl-star), with karamel's headers and Vale's assembly, for `std::crypto` | `lib/std/crypto/hacl/` | MIT (generated code); Apache-2.0 (the rest); also [OpenSSL and SSLeay](#vale-aes-gcm) for the AES-GCM assembly | [LICENSE.txt](lib/std/crypto/hacl/LICENSE.txt) (MIT), [LICENSE](lib/std/crypto/hacl/LICENSE) (Apache-2.0) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [fiat-crypto](https://github.com/mit-plv/fiat-crypto), P-384 arithmetic | `lib/std/crypto/fiat/` | MIT OR Apache-2.0 OR BSD-1-Clause | [LICENSE-MIT](lib/std/crypto/fiat/LICENSE-MIT), [LICENSE-APACHE](lib/std/crypto/fiat/LICENSE-APACHE), [LICENSE-BSD-1](lib/std/crypto/fiat/LICENSE-BSD-1) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
-| [SHA-Intrinsics](https://github.com/noloader/SHA-Intrinsics), SHA-256 in ARMv8's instructions, by Jeffrey Walton, based on code from ARM and by Johannes Schneiders, Skip Hovsmith and Barry O'Rourke for the mbedTLS project | `lib/std/crypto/sha-intrinsics/` | Public domain | the file's header | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
+| [SHA-Intrinsics](https://github.com/noloader/SHA-Intrinsics), SHA-256 in x86-64's and ARMv8's instructions, by Jeffrey Walton. Each file says it is "based on" others' code and follows it almost statement for statement: for x86-64 Intel's sample, by Sean Gulley; for ARMv8 the mbed TLS file of Johannes Schneiders, Skip Hovsmith and Barry O'Rourke, copyright ARM Limited | `lib/std/crypto/sha-intrinsics/` | Public domain, says each file's header; what they follow: BSD-3-Clause (Intel), Apache-2.0 (mbed TLS) | [LICENSE-INTEL](lib/std/crypto/sha-intrinsics/LICENSE-INTEL), [LICENSE-MBEDTLS](lib/std/crypto/sha-intrinsics/LICENSE-MBEDTLS) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [BearSSL](https://bearssl.org), constant-time AES and GHASH | `lib/std/crypto/bearssl/` | MIT | [LICENSE.txt](lib/std/crypto/bearssl/LICENSE.txt) | 0.6, [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [mlkem-native](https://github.com/pq-code-package/mlkem-native), ML-KEM-768 | `lib/std/crypto/mlkem/` | Apache-2.0 OR ISC OR MIT | [LICENSE](lib/std/crypto/mlkem/LICENSE) | 2.0.0, [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [musl](https://musl.libc.org)'s `libm`, for `std::math` | `lib/std/math/musl/` | MIT; Sun Microsystems' and Arm Limited's notices are kept in the files that carry them | [COPYRIGHT](lib/std/math/musl/COPYRIGHT) | 1.2.5, [lib/std/math/VENDOR.md](lib/std/math/VENDOR.md) |
@@ -32,7 +32,7 @@ A release build runs no Zig, but the prebuilt [C reader](vendor/cread/VENDOR.md)
 
 ## In a release
 
-A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kova-runtime/`, Kova's `LICENSE`, this file and `licenses/`. The [OpenSSL and SSLeay terms for Vale SHA-256](#vale-sha-256) are in this file. The other third-party licence texts are in `licenses/`:
+A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kova-runtime/`, Kova's `LICENSE`, this file and `licenses/`. The [OpenSSL and SSLeay terms for Vale's AES-GCM](#vale-aes-gcm) are in this file. The other third-party licence texts are in `licenses/`:
 
 | Part | Where in the archive | Licence texts in `licenses/` |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kov
 | musl's C library, start file and headers | `kova-runtime/<arch>-linux-musl/libc.a` and `crt1.o`; `kova-runtime/include/` | `musl/COPYRIGHT`, `musl-NOTICES` |
 | Linux's user-space API headers | `kova-runtime/include/` | `linux/`: `COPYING`, `GPL-2.0`, `Linux-syscall-note`, `LGPL-2.1`, `MIT`, `BSD-3-Clause` |
 | mimalloc | `kova`; the runtime libraries, objects and archives of `kova-runtime/` | `mimalloc/LICENSE` |
-| HACL\*, fiat-crypto, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a`, `kova-runtime/std/` and, on Linux, `kova-runtime/std-pie/`; as source in `kova-runtime/snapshot/lib/std/`, which `kova` compiles for a program with C; HACL\*'s SHA-256 also in `kova`. On arm64, SHA-Intrinsics too, which is in the public domain and needs no text | `hacl/`, `fiat-crypto/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `musl-NOTICES`, `monocypher/` |
+| HACL\*, fiat-crypto, SHA-Intrinsics, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a`, `kova-runtime/std/` and, on Linux, `kova-runtime/std-pie/`; as source in `kova-runtime/snapshot/lib/std/`, which `kova` compiles for a program with C; SHA-256, HACL\*'s and SHA-Intrinsics', also in `kova` | `hacl/`, `fiat-crypto/`, `sha-intrinsics/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `musl-NOTICES`, `monocypher/`; for Vale's AES-GCM, which every archive has in its libraries for x86-64 Linux and as source, the [terms below](#vale-aes-gcm) |
 | Chromium's and Mark Adler's CRC code, in `std::checksum` | compiled into `std`'s C, and as source, as the row above | `chromium/LICENSE`, `adler/LICENSE` |
 | Go's `regexp/syntax` and `regexp`, translated, in `std::regex`, and the Unicode Character Database's tables, in `std::regex`, `std::unicode` and the runtime's text widths | as source in `kova-runtime/snapshot/`, which `kova` compiles into a program that uses `std::regex` or `std::unicode`; compiled in `kova-runtime/std-*.pack` and the runtime libraries, objects and archives | `go/LICENSE`, `unicode/LICENSE` |
 
@@ -58,7 +58,8 @@ When you ship a program or C library built by `kova`, include the texts of every
 | Any program or C library (it contains mimalloc) | `mimalloc/LICENSE` |
 | A static Linux program: any in pure Kova, and one with C built for another Linux target (it contains musl, Zig's C library routines and compiler-rt) | `musl/COPYRIGHT`, `musl-NOTICES`, `zig/LICENSE`, `compiler-rt/LICENSE.TXT`, `compiler-rt/CREDITS.TXT` |
 | Uses `std::math` | `musl/COPYRIGHT`, `musl-NOTICES` |
-| Uses `std::crypto`, `std::x509`, `std::tls` or `std::http`'s client | all of `hacl/`, `fiat-crypto/`, `bearssl/` and `mlkem-native/`; for x86-64 Linux, also the [OpenSSL and SSLeay terms](#vale-sha-256) below, whose conditions cover advertising too |
+| Uses `std::crypto`, `std::x509`, `std::tls` or `std::http`'s client | all of `hacl/`, `fiat-crypto/`, `bearssl/` and `mlkem-native/`; `sha-intrinsics/LICENSE-INTEL` for x86-64 Linux, `sha-intrinsics/LICENSE-MBEDTLS` for arm64 |
+| For x86-64 Linux, uses `std::tls`, `std::http`'s client or `std::crypto`'s `AeadKey`, with any algorithm | also the [OpenSSL and SSLeay terms](#vale-aes-gcm) below, whose conditions cover advertising too. A program that only hashes, makes HMACs, derives keys or checks signatures contains none of that code |
 | Hashes passwords with `std::crypto` | also `monocypher/LICENCE.md` |
 | Uses `std::checksum` or `std::gzip`, or gzip in `std::http` | `chromium/LICENSE` (x86-64 only); `adler/LICENSE` asks for no notice in a program |
 | Uses `std::regex` | `go/LICENSE`, `unicode/LICENSE` |
@@ -80,9 +81,9 @@ Not part of `kova` or of the programs it builds:
 - `tests/cases/unicode/unicode_properties/`, `tests/cases/unicode/unicode_case/`, `tests/cases/unicode/unicode_text/` and `tests/cases/regex/regex_class_table/src/data.kova`: data read from the Unicode Character Database 18.0.0 (Unicode-3.0, [lib/std/unicode/LICENSE-UNICODE](lib/std/unicode/LICENSE-UNICODE)), `GraphemeBreakTest.txt` among it, and Python's `unicodedata`, written there by [tools/unicode_testdata.py](tools/unicode_testdata.py).
 - Test vectors from [Project Wycheproof](https://github.com/C2SP/wycheproof) (Apache-2.0) and public root certificates (such as ISRG Root X2) appear in tests. The TLS conformance suites the tools fetch (BoringSSL's, x509-limbo, Wycheproof) are downloaded when run, not kept here.
 
-## Vale SHA-256
+## Vale AES-GCM
 
-The SHA-256 assembly in HACL\* comes from Vale’s port of OpenSSL 1.1.1-dev. The following acknowledgements and terms apply to that code in source and binary distributions (including the Linux x86-64 compiler and standard library).
+The AES-GCM assembly in HACL\* (`lib/std/crypto/hacl/aesgcm-x86_64-linux.S`) contains Vale’s port of OpenSSL 1.1.1-dev’s. The following acknowledgements and terms apply to that code in source and binary distributions: every release archive, whatever its platform (in the source of `std` and in the libraries for x86-64 Linux programs), and the programs named [above](#in-the-programs-kova-builds). The compiler `kova` itself doesn't contain it.
 
 This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (http://www.openssl.org/).
 

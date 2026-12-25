@@ -1,16 +1,25 @@
 #include "c.h"
 #include "hacl/internal/Hacl_Hash_SHA2.h"
-#include "hacl/internal/Vale.h"
 
 #include "cpu.h"
 #include "hash.h"
 
-#if KOVA_CRYPTO_SHA256_ARM
+// The baseline of x86-64, and of Linux's ARMv8, lacks the instructions, so only the vendored function
+// is compiled for them. Its headers, included first, are not. GCC 12's `arm_neon.h` puts the intrinsics
+// under `crypto`, AES's and SHA-2's together, and inlines them only into a function that has both.
+#if KOVA_CRYPTO_SHA256_X86
+#include <x86intrin.h>
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sha,ssse3,sse4.1"))), apply_to = function)
+#else
+#pragma GCC push_options
+#pragma GCC target("sha,ssse3,sse4.1")
+#endif
+#include "sha-intrinsics/sha256-x86.c"
+#define sha256_process sha256_process_x86
+#elif KOVA_CRYPTO_SHA256_ARM
 #include <arm_acle.h>
 #include <arm_neon.h>
-// Linux's baseline ARMv8 lacks the instructions, so only the vendored function is compiled for
-// them. Its headers, included above, are not. GCC 12's `arm_neon.h` puts the intrinsics under
-// `crypto`, AES's and SHA-2's together, and inlines them only into a function that has both.
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("sha2"))), apply_to = function)
 #else
@@ -18,6 +27,9 @@
 #pragma GCC target("+crypto")
 #endif
 #include "sha-intrinsics/sha256-arm.c"
+#define sha256_process sha256_process_arm
+#endif
+#if KOVA_CRYPTO_SHA256_CPU
 #if defined(__clang__)
 #pragma clang attribute pop
 #else
@@ -30,14 +42,9 @@
 
 // The `n` bytes at `in`, whole blocks, in the CPU's SHA-256 instructions where it has them.
 static void sha256_blocks(uint32_t n, uint8_t *in, uint32_t *st) {
-#if HACL_CAN_COMPILE_VALE
+#if KOVA_CRYPTO_SHA256_CPU
     if (kova__crypto_sha256_cpu()) {
-        sha256_update(st, in, n / 64, (uint32_t *)Hacl_Hash_SHA2_k224_256);
-        return;
-    }
-#elif KOVA_CRYPTO_SHA256_ARM
-    if (kova__crypto_sha256_cpu()) {
-        sha256_process_arm(st, in, n);
+        sha256_process(st, in, n);
         return;
     }
 #endif
@@ -59,7 +66,7 @@ HASH(sha256, uint32_t, 8, 64)
 HMAC(sha256, uint32_t, 8, 64, 32)
 
 static Hacl_Streaming_Types_error_code sha256_stream_update(Hacl_Streaming_MD_state_32 *h, uint8_t *in, uint32_t n) {
-#if HACL_CAN_COMPILE_VALE || KOVA_CRYPTO_SHA256_ARM
+#if KOVA_CRYPTO_SHA256_CPU
     if (kova__crypto_sha256_cpu()) {
         // Like HACL*, keep the last block even when full. STREAM has checked
         // the total and supplies a nonempty chunk.

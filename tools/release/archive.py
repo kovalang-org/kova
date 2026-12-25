@@ -56,6 +56,8 @@ LICENSES = {
     'fiat-crypto/LICENSE-MIT': 'lib/std/crypto/fiat/LICENSE-MIT',
     'fiat-crypto/LICENSE-APACHE': 'lib/std/crypto/fiat/LICENSE-APACHE',
     'fiat-crypto/LICENSE-BSD-1': 'lib/std/crypto/fiat/LICENSE-BSD-1',
+    'sha-intrinsics/LICENSE-INTEL': 'lib/std/crypto/sha-intrinsics/LICENSE-INTEL',
+    'sha-intrinsics/LICENSE-MBEDTLS': 'lib/std/crypto/sha-intrinsics/LICENSE-MBEDTLS',
     'bearssl/LICENSE.txt': 'lib/std/crypto/bearssl/LICENSE.txt',
     'mlkem-native/LICENSE': 'lib/std/crypto/mlkem/LICENSE',
     'monocypher/LICENCE.md': 'lib/std/password_kdf/monocypher/LICENCE.md',

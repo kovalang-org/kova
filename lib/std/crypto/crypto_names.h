@@ -339,7 +339,7 @@
 #define gctr128_bytes kova__crypto_gctr128_bytes
 #define gctr256_bytes kova__crypto_gctr256_bytes
 #define sha256_process_arm kova__crypto_sha256_process_arm
-#define sha256_update kova__crypto_sha256_update
+#define sha256_process_x86 kova__crypto_sha256_process_x86
 #ifndef __ASSEMBLER__
 #pragma GCC visibility push(default)
 #include "c.h"
