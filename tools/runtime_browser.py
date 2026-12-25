@@ -28,7 +28,7 @@ MODES = {**build_runtime.BROWSER_MODES,
 WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-function']
 # As the linker lays a page out: the stack first, so that one that overflows traps.
 LINK = ['wasm-ld', '--fatal-warnings', '--no-entry', '--stack-first', '-z', 'stack-size=1048576', '--gc-sections',
-        '--export-if-defined=main', '--export-if-defined=__main_void']
+        '--export-if-defined=main', '--export-if-defined=__main_void', '--export-if-defined=__main_argc_argv']
 # The runtime's own search, compare, copy and fill, by tests that ask for memory with no access beside it. Here that
 # is ordinary memory, so they check the answers alone.
 CORE = ('compare', 'fill', 'find', 'move', 'teddy')

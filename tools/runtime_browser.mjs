@@ -33,7 +33,8 @@ export function run(name, bytes) {
     if (!WebAssembly.Module.exports(module).some((e) => e.name === "test_run")) {
         const it = new Written(module);
         try {
-            if (it.call("main") !== 0) fail("main gave a failure");
+            // Clang's name for a `main` that takes arguments; there are none.
+            if (it.call(it.exports.__main_argc_argv ? "__main_argc_argv" : "main", 0, 0) !== 0) fail("main gave a failure");
         } catch (error) {
             fail(error.message);
         }
