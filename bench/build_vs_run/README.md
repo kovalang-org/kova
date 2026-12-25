@@ -14,25 +14,25 @@ Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: 
 
 Kova 0.2.0 on 24 December 2026: an AMD Ryzen 5 8600G with Fedora 43, the median of three repeats. C is 1×, higher is faster. ≤ marks a program that was stopped at the CPU limit in at least one test: its real run speed is that or lower.
 
-| Program | Language | Implementation | Build CPU | Build speed | Run CPU | Run speed |
-| --- | --- | --- | --- | --- | --- | --- |
-| Markdown to HTML | Kova | kmark | 0.104 s | 18.9× | 0.333 s | 1.97× |
-| Markdown to HTML | C | md4c | 1.96 s | 1× | 0.657 s | 1× |
-| Markdown to HTML | Go | goldmark | 1.19 s | 1.65× | 1.5 s | 0.439× |
-| Markdown to HTML | Rust | pulldown-cmark+simd | 5.46 s | 0.36× | 0.717 s | 0.916× |
-| Markdown to HTML | Blood | bmd | 10.6 s | 0.185× | 0.427 s | 1.54× |
-| Markdown to HTML | Zig | md4x | 8.59 s | 0.229× | 0.828 s | 0.793× |
-| JSON filtering | Kova | kjq | 0.308 s | 39.5× | 0.0503 s | 7.25× |
-| JSON filtering | Go | gojq | 3.33 s | 3.66× | 0.368 s | ≤ 0.992× |
-| JSON filtering | C | jq | 12.2 s | 1× | 0.365 s | 1× |
-| JSON filtering | Blood | bjq | 34.4 s | 0.354× | 0.176 s | ≤ 2.07× |
-| JSON filtering | Rust | jaq | 53 s | 0.23× | 0.172 s | 2.12× |
-| Terminal core | Kova | kvt | 0.0755 s | 35.4× | 0.0805 s | 2.98× |
-| Terminal core | C | foot | 2.68 s | 1× | 0.24 s | 1× |
-| Terminal core | Blood | blood-vt | 9.54 s | 0.281× | 0.104 s | 2.32× |
-| Terminal core | Go | cvt | 3.35 s | 0.798× | 0.991 s | 0.242× |
-| Terminal core | Rust | alacritty_terminal | 23 s | 0.117× | 0.284 s | 0.847× |
-| Terminal core | Zig | libghostty-vt | 53.5 s | 0.05× | 0.134 s | 1.8× |
+| Program | Language | Implementation | Build CPU | Build speed | Run CPU | Run speed | Correct |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Markdown to HTML | Kova | kmark | 0.104 s | 18.9× | 0.333 s | 1.97× | 1 / 1 |
+| Markdown to HTML | C | md4c | 1.96 s | 1× | 0.657 s | 1× | 1 / 1 |
+| Markdown to HTML | Go | goldmark | 1.19 s | 1.65× | 1.5 s | 0.439× | 1 / 1 |
+| Markdown to HTML | Rust | pulldown-cmark+simd | 5.46 s | 0.36× | 0.717 s | 0.916× | 1 / 1 |
+| Markdown to HTML | Blood | bmd | 10.6 s | 0.185× | 0.427 s | 1.54× | 1 / 1 |
+| Markdown to HTML | Zig | md4x | 8.59 s | 0.229× | 0.828 s | 0.793× | 1 / 1 |
+| JSON filtering | Kova | kjq | 0.308 s | 39.5× | 0.0503 s | 7.25× | 38 / 38 |
+| JSON filtering | Go | gojq | 3.33 s | 3.66× | 0.368 s | ≤ 0.992× | 37 / 38 |
+| JSON filtering | C | jq | 12.2 s | 1× | 0.365 s | 1× | 37 / 38 |
+| JSON filtering | Blood | bjq | 34.4 s | 0.354× | 0.176 s | ≤ 2.07× | 32 / 38 |
+| JSON filtering | Rust | jaq | 53 s | 0.23× | 0.172 s | 2.12× | 38 / 38 |
+| Terminal core | Kova | kvt | 0.0755 s | 35.4× | 0.0805 s | 2.98× | 12 / 12 |
+| Terminal core | C | foot | 2.68 s | 1× | 0.24 s | 1× | 12 / 12 |
+| Terminal core | Blood | blood-vt | 9.54 s | 0.281× | 0.104 s | 2.32× | 12 / 12 |
+| Terminal core | Go | cvt | 3.35 s | 0.798× | 0.991 s | 0.242× | 11 / 12 |
+| Terminal core | Rust | alacritty_terminal | 23 s | 0.117× | 0.284 s | 0.847× | 12 / 12 |
+| Terminal core | Zig | libghostty-vt | 53.5 s | 0.05× | 0.134 s | 1.8× | 12 / 12 |
 
 [bench/results/build-vs-run/](../results/build-vs-run/) holds the whole run: the figures, the machine and commands, and every check and sample. It ran before kmark, kjq and kvt were published, so `machine.json` names commits that aren't in their repositories; the programs' source is the same at the commits in [sources.json](sources.json). It names commits of kmark, kjq and kvt from before they were published; [sources.json](sources.json) has the public ones, with the same code.
 
