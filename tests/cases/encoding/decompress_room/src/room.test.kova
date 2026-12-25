@@ -1,6 +1,9 @@
 import std
+import std::gzip
 import std::raw_deflate
 import std::testing
+import std::zlib
+import std::zstd
 
 // Deflated data: a fixed block of one zero and `matches` matches of 258 more, then `stored` as
 // it is.
@@ -49,5 +52,88 @@ test "a result of just the limit is whole, and one of a byte more is refused" {
             testing::expect(data.len() == size)
         }
         testing::expect(raw_deflate::decompress(z, size - 1).error == std::DecompressError.TooLarge)
+    }
+}
+
+enum Format {
+    Gzip,
+    Zlib,
+    RawDeflate,
+    Zstd,
+}
+
+const FORMATS: [4]Format = [Format.Gzip, Format.Zlib, Format.RawDeflate, Format.Zstd]
+
+fn (format: Format).compress(bytes: []u8) List<u8> {
+    let level = std::CompressionLevel.Balanced
+    match format {
+        Format.Gzip => return gzip::compress(bytes, level)
+        Format.Zlib => return zlib::compress(bytes, level)
+        Format.RawDeflate => return raw_deflate::compress(bytes, level)
+        Format.Zstd => return zstd::compress(bytes, level)
+    }
+}
+
+fn (format: Format).decompress(bytes: []u8, limit: usize) List<u8>!std::DecompressError {
+    match format {
+        Format.Gzip => return try gzip::decompress(bytes, limit)
+        Format.Zlib => return try zlib::decompress(bytes, limit)
+        Format.RawDeflate => return try raw_deflate::decompress(bytes, limit)
+        Format.Zstd => return try zstd::decompress(bytes, limit)
+    }
+}
+
+// Words in no order, so that there are literals and matches to the end.
+fn words(size: usize) List<u8> {
+    let list: [8]String = ["room ", "for ", "a ", "longer ", "match, ", "or ", "none; ", "9 "]
+    var out = List<u8>.new()
+    var x: u64 = 1
+    for out.len() < size {
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        out->append(list[usize(x >> 61)].bytes())
+        out->push(u8.wrap(97 + (x >> 40) % 26))
+    }
+    out->keep_first(size)
+    return out
+}
+
+test "results that end anywhere in their room, with the limit there or after it" {
+    let text: List<u8> = words(6000)
+    for format in FORMATS {
+        for i in 0..<120 {
+            let size: usize = i * 49
+            let z: List<u8> = format.compress(text[..<size])
+            for more in [_]usize([0, 1, 303, 304, 305, 608, 609, 100_000]) {
+                testing::expect(try format.decompress(z, size + more) == text[..<size])
+            }
+            if size > 0 {
+                testing::expect(
+                    format.decompress(z, size - 1).error == std::DecompressError.TooLarge,
+                )
+                testing::expect(format.decompress(z, 0).error == std::DecompressError.TooLarge)
+            }
+        }
+    }
+}
+
+test "data cut short or with a byte too many is refused as such at any limit it fits" {
+    let text: List<u8> = words(1700)
+    for format in FORMATS {
+        var z: List<u8> = format.compress(text)
+        for limit in [_]usize([1700, 1701, 2003, 2004, 2005, 100_000]) {
+            for cut in 1..<20 {
+                testing::expect(
+                    format.decompress(z[..<(z.len() - cut)], limit).error
+                    == std::DecompressError.Truncated,
+                )
+            }
+        }
+        z->push(0)
+        for limit in [_]usize([1700, 1701, 2003, 2004, 2005, 100_000]) {
+            let why: ?std::DecompressError = format.decompress(z, limit).error
+            testing::expect(
+                why == std::DecompressError.Corrupt || why == std::DecompressError.Truncated,
+            )
+        }
     }
 }

@@ -161,7 +161,8 @@ fn (z: mut Inflater)->read_block(input: []u8, pos: mut usize) ?Halt {
         0 => z.phase = Phase.StoredSize
         1 => {
             if !z.fixed {
-                z->build_fixed()
+                z.root = build_fixed(mut z.literal, mut z.away)
+                z.fixed = true
             }
             z.phase = Phase.Symbols
         }
@@ -329,31 +330,6 @@ fn (z: mut Inflater)->read_lengths(input: []u8, pos: mut usize) ?Halt {
     return null
 }
 
-fn (z: mut Inflater)->build_fixed() {
-    for i in 0..<144 {
-        z.lengths[i] = 8
-    }
-    for i in 144..<256 {
-        z.lengths[i] = 9
-    }
-    for i in 256..<280 {
-        z.lengths[i] = 7
-    }
-    for i in 280..<288 {
-        z.lengths[i] = 8
-    }
-    for i in 288..<320 {
-        z.lengths[i] = 5
-    }
-    // No two of these codes fit in the root, so there are no pairs.
-    let root: ?usize = build_literals(mut z.literal, z.lengths[..<288], 0)
-    if root == null || build_distances(mut z.away, z.lengths[288..<320]) == null {
-        panic("the fixed codes of deflate are whole")
-    }
-    z.root = root
-    z.fixed = true
-}
-
 // One literal, match or end of block, found in bits not yet dropped.
 enum Symbol {
     // It needs more bits than there are.
@@ -392,7 +368,11 @@ fn (z: Inflater).find(bits: Bits) Symbol {
         byte = u8.wrap(entry >> 19)
     }
     if byte != null {
-        let code = u64(z.lengths[usize(byte)])
+        // Only an entry that holds one more code doesn't say how long this one is.
+        var code: u64 = used + u64(entry & 63)
+        if entry < LITERAL || literals_of(entry) == 2 {
+            code = u64(z.lengths[usize(byte)])
+        }
         if code > bits.held {
             return Symbol.Short
         }
@@ -671,7 +651,12 @@ fn (z: mut Inflater)->read_symbols(
             pos.* = place.pos
             end.* = place.to
             match place.stop {
-                Stop.Room => {}
+                Stop.Room => {
+                    // Rather than read the last bytes of the room one by one, it asks for more.
+                    if out.len() - end < FAST_ROOM {
+                        return Halt.Output
+                    }
+                }
                 Stop.End => {
                     z->end_block()
                     return null
