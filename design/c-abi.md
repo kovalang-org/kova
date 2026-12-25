@@ -349,6 +349,60 @@ sources = ["vendor/stb_image.c"]   # or compile these with the system C compiler
 - **A library build keeps only its public exports global.** It bundles the package's C objects, its native code and runtime support into `lib<name>.a` and `lib<name>.so` (`.dylib` on macOS), and makes every other symbol local, its C sources' and `std`'s included. The header's first lines name the link line.
 - **The [shipped `std` C](compiler/build.md#shipped-c-support) is separate from a package's `[c]`.** Its names are private to `std` and not in the package's `c::` namespace.
 
+## Decided, not built: `c` names C's side, `export` publishes
+
+The rest of this file uses today's spelling, in which `export` does several jobs: it publishes a function or a constant in the library's header, lets C call a function by pointer, names a C function pointer's type and gives a struct C's layout. Two words take its place, each with one meaning. **`c` names the other side of the boundary. `export` publishes to it.** Without `export`, `c` marks the two things C can meet privately: a function it calls through a pointer, and a struct with its layout.
+
+| | Inside the package | In its C API |
+|---|---|---|
+| A function | `c fn on_row(…)`, which C calls through a pointer | `export c fn cache_new(…)`, which C calls by name |
+| A struct | `c struct Vertex { … }`, with C's layout | `export c struct Point { … }`, its fields in the header |
+| A constant | | `export c const RING_FULL: i32 = -1` |
+
+The type of a C function pointer is `c fn(?AnyPtr, []u8)`, the declaration with its names removed, as now.
+
+```rust
+struct Ring {
+    data: List<u8>,
+    on_full: ?c fn(?AnyPtr, []u8),
+    ctx: ?AnyPtr,
+}
+
+export c fn ring_set_callback(r: mut Ring, on_full: ?c fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
+    r.on_full = on_full
+    r.ctx = ctx
+}
+
+c fn count_row(count: mut u64, _: i32, _: ?Ptr<?Ptr<u8>>, _: ?Ptr<?Ptr<u8>>) i32 {
+    count.* += 1
+    return 0
+}
+```
+
+- **`export` alone puts a declaration in the header.** `public` in the manifest says only what other Kova packages may import. Today an `export fn` in a module `public` doesn't list is left out in silence, and a library lists its C module there though it has nothing for Kova to import. A dependency's exports stay its own library's, and `pub` stays independent: `pub export c fn` is both.
+- **`io` goes on an `export c fn`, last, and never on a `c fn`:** C's call by name gives it. An `export c fn` without `io` may also be passed as a pointer.
+- **A type C holds only as a handle has no mark.** The header declares it from the signatures that name it.
+- **A program that exports has a header too, and the package's own C includes it,** so the C compiler checks a call of a Kova function by name. Twelve fresh writers of twelve copied such a prototype into their `.c` file by hand, where nothing compares it with the function.
+- **`c fn` and `export c fn` are free functions**, outside the rule that attaches a function to its first parameter's type, as an `export fn` is now.
+- **`c` isn't reserved.** `fn`, `struct` or `const` after it, where a declaration or a type begins, decides; `let c = …` stays legal.
+- **Errors, each with its fix:** `export` with no side named, which asks whether C calls the function by name or by pointer; `c const` without `export`; `export` in a test file; an exported signature, or a field of an exported struct, that names a `c struct` without `export`; a `c fn` with no body, whose declaration belongs in `c.h`.
+- **A `c fn` that its module never passes to C is an error:** "nothing passes `ring_peek` to C: write `export c fn` to publish it, or remove `c`". It catches an `export` left out. A direct call is no such use, nor is any use in a test: a library's tests call its exports, so the warning for an unused function would stay quiet. A `pub c fn` isn't checked, since another module may pass it.
+
+Why: a reviewer reads one line of a diff. In a trial with two models, readers who knew nothing of Kova saw single hunks and said who can call each function. Those who read `c fn` saw in 8 answers of 8 that C reaches a callback only through a pointer, those who read today's `export fn` in 1 of 8, and those who read a plain `fn` in 4 of 8, the other four sure that no C was involved. All four readers of today's `export struct` took an internal struct for part of the API. Twelve writers, given one page, spelled 251 exports and 48 callbacks with no mistake.
+
+Costs: every `export` is rewritten, by its role and not by replacing a word. `c fn` can be read at first as "written in C", as all four of its readers said, though none answered so.
+
+| Not chosen | Why |
+|---|---|
+| `export(c) fn` | The same for an API, but wrong on a callback and on a pointer's type, which export nothing |
+| A mark above the function, `#export(c)` | It can't stand inside a type, so a pointer's type needs a second spelling; `#c(…)` already says the body calls C |
+| `extern` | "Defined elsewhere" in C, Zig and C# |
+| `export` for other Kova packages too, in place of `pub` | A `c` left out would be silent, and `pub` also shares a name inside the package and marks fields |
+| A callback as a plain `fn`, checked where it is passed | Writers did as well, readers didn't: nothing on its line says C calls it |
+| `callback c fn` | One more word for what the error above catches, and the type would no longer be the declaration without its names |
+| A file or a block for each audience, in which every name is exported | Moving a function changes the ABI, and a hunk doesn't show the audience |
+| A form of its own for a function only the package's C calls by name | Rare: `export c fn` serves, and in a library the function also shows in the header. `fn c::name(…)`, checked against `c.h`, if programs ported from C a function at a time need it |
+
 ## Costs accepted
 
 - **A name the program and a shared library `[c] libs` lists both define links, and the library's own calls reach a different copy per OS:** on Linux the program's, which interposes it, on macOS the library's, bound in its two-level namespace. Checking it would mean reading every system library's exports, which differ by version and OS, and refusing the interposition C programs do on purpose.
