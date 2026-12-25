@@ -305,9 +305,9 @@ fn (s: mut Walk)->integer_unary(
         return t
     }
     if invert {
-        return s->integer_result(t, (-n - Exact.of_u64(1)).wrapped_to(t))
+        return s->integer_result(t, (-n - Exact.of_u64(1)).wrapped_to(t, s.width))
     }
-    if !(-n).fits(t) {
+    if !(-n).fits(t, s.width) {
         if s.folds_later {
             return t
         }
@@ -391,7 +391,7 @@ fn (s: mut Walk)->integer_conversion(
         if row.type.is_float() {
             let n: ?f64 = s.float_number(operand)
             if n != null {
-                let bits: ?checked::Int128 = float_to_int(n, t)
+                let bits: ?checked::Int128 = float_to_int(n, t, s.width)
                 if bits == null {
                     if s.folds_later {
                         return t
@@ -405,7 +405,7 @@ fn (s: mut Walk)->integer_conversion(
                         src,
                         a.expr(e).start,
                         "constant-range",
-                        float_int_message(n, t, ty, from),
+                        float_int_message(n, t, ty, from, s.width),
                         float_int_fix(n),
                     )
                     return t
@@ -427,9 +427,9 @@ fn (s: mut Walk)->integer_conversion(
         return t
     }
     if wrap {
-        return s->integer_result(t, n.wrapped_to(t))
+        return s->integer_result(t, n.wrapped_to(t, s.width))
     }
-    if !n.fits(t) {
+    if !n.fits(t, s.width) {
         if s.folds_later {
             return t
         }
@@ -476,11 +476,15 @@ fn (s: mut Walk)->range_failure(
             hi = n
         }
     }
-    let wider: ?checked::Type = wider_type(t, lo, hi)
+    let wider: ?checked::Type = wider_type(t, lo, hi, s.width)
     let name: String = tables::SPELLINGS[usize(t.word())]
     var fix = "correct the value: no integer type holds it and its operands"
     if wider != null {
         fix = "correct the value, or use a type that holds it, such as `${tables::SPELLINGS[usize(wider.word())]}`"
+    }
+    let bound: ?String = size_bound(t, value)
+    if bound != null {
+        fix = "write `${bound}`, which fits on every target, or ${fix}"
     }
     if wrapping != null {
         fix->append("; if wrapping is intended, use `${wrapping.symbol()}`")
@@ -489,7 +493,7 @@ fn (s: mut Walk)->range_failure(
         src,
         at,
         "constant-range",
-        "`${text}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}",
+        "`${text}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min(s.width)).text()} to ${Exact.of_bound(t.max(s.width)).text()}",
         own fix,
     )
 }
@@ -533,7 +537,8 @@ fn (s: mut Walk)->integer_binary(
     let y: Exact = r.value
     let zero: bool = (op == ast::BinOp.Div || op == ast::BinOp.Rem) && y.is_zero()
     let shift: bool = (
-        (op == ast::BinOp.Shl || op == ast::BinOp.Shr) && (y.negative || y.lo >= u64(t.bits()))
+        (op == ast::BinOp.Shl || op == ast::BinOp.Shr)
+        && (y.negative || y.lo >= u64(t.bits(s.width)))
     )
     if zero || shift {
         let literal: bool = !r.named && !named_step(a, at)
@@ -567,7 +572,7 @@ fn (s: mut Walk)->integer_binary(
     let x: Exact = l.value
     let named: bool = l.named || r.named || named_step(a, left) || named_step(a, at)
     var over: ?Over = null
-    let result: ?Exact = literal_binary(mut over, at, op, x, y, Range.of(t))
+    let result: ?Exact = literal_binary(mut over, at, op, x, y, Range.of(t, s.width))
     if result == null {
         if named && s.folds_later {
             return t
@@ -583,6 +588,13 @@ fn (s: mut Walk)->integer_binary(
             }
         }
         return s->stop(330)
+    }
+    if !named && e != null && !result.fits(t, s.fits.width()) && s.reason == 0 && s.pending == 0 {
+        // `~0 - 1` and `0 -% 1` are past 32 bits here alone: each is worked out there anew.
+        var work = FoldWork.new()
+        if work->literal(a, e, Range.of(t, s.fits.width())) == null {
+            return s->step_error(src, a, e, t, result)
+        }
     }
     let id: ?checked::ExprId = s.value
     if id != null {
@@ -633,7 +645,7 @@ fn (s: mut Walk)->amount_error(
         suffix,
         literal,
         tables::SPELLINGS[usize(t.word())],
-        u64(t.bits()),
+        u64(t.bits(s.width)),
         t.is_signed(),
         source_of(src, a, lhs),
         a.expr(right),
@@ -754,7 +766,7 @@ fn (s: mut Walk)->step_error(
             src,
             start,
             "literal-range",
-            "`${text}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}",
+            "`${text}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${s.written_range(t)}",
             "correct the value",
         )
     }
@@ -776,7 +788,7 @@ fn (s: mut Walk)->literal_advice(a: ast::Arena) {
                 ": each step is worked out in `${name}`, as the program would run it",
             )
             let exact: ?Exact = work->literal(a, fix.root, Range.whole())
-            if exact != null && exact.fits(t) {
+            if exact != null && exact.fits(t, s.fits.width()) {
                 s.reports.items[fix.report].fix = "order the steps so that each fits in `${name}`, or write the value it comes to, `${exact.text()}`"
                 continue
             }
@@ -788,9 +800,9 @@ fn (s: mut Walk)->literal_advice(a: ast::Arena) {
             floors = [checked::TYPE_U8, checked::TYPE_U16, checked::TYPE_U32, checked::TYPE_U64]
         }
         for floor in floors {
-            if floor.bits() >= t.bits() {
-                let w: ?checked::Type = wider_type(floor, fix.value, fix.value)
-                if w != null && work->literal(a, fix.root, Range.of(w)) != null {
+            if floor.bits(s.width) >= t.bits(s.width) {
+                let w: ?checked::Type = wider_type(floor, fix.value, fix.value, s.width)
+                if w != null && work->literal(a, fix.root, Range.of(w, s.width)) != null {
                     s.reports.items[fix.report].fix = "use a type that holds it, such as `${tables::number_name(w)}`"
                     break
                 }

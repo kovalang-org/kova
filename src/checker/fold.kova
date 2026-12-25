@@ -8,6 +8,7 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::lexer
 import kova_compiler::tables
+import kova_compiler::target
 import kova_compiler::work
 
 // An integer as a step works it out: a sign and a magnitude below 2^128.
@@ -261,13 +262,13 @@ pub fn (a: Exact).bitwise(op: ast::BinOp, b: Exact) Exact {
 }
 
 // Whether integer type `t` holds `x`.
-pub fn (x: Exact).fits(t: checked::Type) bool {
-    return !(x < Exact.of_bound(t.min())) && !(Exact.of_bound(t.max()) < x)
+pub fn (x: Exact).fits(t: checked::Type, width: target::Width) bool {
+    return !(x < Exact.of_bound(t.min(width))) && !(Exact.of_bound(t.max(width)) < x)
 }
 
 // `x` wrapped into integer type `t`: its low bits, read in `t`.
-pub fn (x: Exact).wrapped_to(t: checked::Type) Exact {
-    let w = u64(t.bits())
+pub fn (x: Exact).wrapped_to(t: checked::Type, width: target::Width) Exact {
+    let w = u64(t.bits(width))
     let mask: u64
     if w < 64 {
         mask = (u64(1) << w) - 1
@@ -308,7 +309,7 @@ pub fn (x: Exact).text() String {
 
 // The narrowest integer type at least as wide as `t` that holds `lo` to
 // `hi`, preferring `t`'s signedness unless `lo` is negative.
-pub fn wider_type(t: checked::Type, lo: Exact, hi: Exact) ?checked::Type {
+pub fn wider_type(t: checked::Type, lo: Exact, hi: Exact, width: target::Width) ?checked::Type {
     let signed_types: [4]checked::Type = [
         checked::TYPE_I8,
         checked::TYPE_I16,
@@ -330,10 +331,26 @@ pub fn wider_type(t: checked::Type, lo: Exact, hi: Exact) ?checked::Type {
             } else {
                 c = unsigned_types[k]
             }
-            if c.bits() >= t.bits() && lo.fits(c) && hi.fits(c) {
+            if c.bits(width) >= t.bits(width) && lo.fits(c, width) && hi.fits(c, width) {
                 return c
             }
         }
+    }
+    return null
+}
+
+// The name of a size's bound that `n` is where sizes are widest: a mark such as
+// `0xffff_ffff_ffff_ffff`, which code written there means as `usize.MAX`.
+fn size_bound(t: checked::Type, n: Exact) ?String {
+    if t != checked::USIZE && t != checked::ISIZE {
+        return null
+    }
+    let name: String = tables::SPELLINGS[usize(t.word())]
+    if n == Exact.of_bound(t.max(target::WIDEST)) {
+        return "${name}.MAX"
+    }
+    if n.negative && n == Exact.of_bound(t.min(target::WIDEST)) {
+        return "${name}.MIN"
     }
     return null
 }
@@ -354,22 +371,30 @@ struct Range {
     lo: Exact,
     hi: Exact,
     one: ?checked::Type = null,
+    // Of `one`, where that is `usize` or `isize`.
+    width: target::Width = target::Width.Bits64,
     exact: bool = false,
 }
 
-fn Range.of(t: checked::Type) Range {
-    return Range{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()), one: t, exact: false }
+fn Range.of(t: checked::Type, width: target::Width) Range {
+    return Range{
+        lo: Exact.of_bound(t.min(width)),
+        hi: Exact.of_bound(t.max(width)),
+        one: t,
+        width: width,
+        exact: false,
+    }
 }
 
 // What 128-bit signed arithmetic holds, which a step worked out exactly is
 // compared in.
 fn Range.whole() Range {
     let edge: Exact = Exact.magnitude(1 << 63, 0)
-    return Range{ lo: -edge, hi: edge - Exact.of_u64(1), one: null, exact: true }
+    return Range{ lo: -edge, hi: edge - Exact.of_u64(1), one: null, exact: true, .. }
 }
 
 // What every integer admitted by the parameter holds, without a width to wrap in.
-fn Range.admitted(bounds: u8) ?Range {
+fn Range.admitted(bounds: u8, width: target::Width) ?Range {
     var r: Range = Range.whole()
     r.exact = false
     var found: bool = false
@@ -378,7 +403,7 @@ fn Range.admitted(bounds: u8) ?Range {
             continue
         }
         found = true
-        let member: Range = Range.of(t)
+        let member: Range = Range.of(t, width)
         if r.lo < member.lo {
             r.lo = member.lo
         }
@@ -409,7 +434,7 @@ fn (r: Range).wrapped(v: Exact) ?Exact {
     if t == null {
         return null
     }
-    return v.wrapped_to(t)
+    return v.wrapped_to(t, r.width)
 }
 
 // A literal step waiting for its operands.
@@ -583,7 +608,7 @@ fn literal_binary(
     let one: ?checked::Type = r.one
     let width: u64
     if one != null {
-        width = u64(one.bits())
+        width = u64(one.bits(r.width))
     } else {
         width = 8
     }
@@ -854,13 +879,13 @@ fn (c: mut Rules)->fold_items(
 }
 
 // The upper *exclusive* bound is exact, even for i64 and u64.
-pub fn float_to_int(f: f64, t: checked::Type) ?checked::Int128 {
+pub fn float_to_int(f: f64, t: checked::Type, width: target::Width) ?checked::Int128 {
     if !t.is_int() {
         return null
     }
     let whole: f64 = math::trunc(f)
-    let min: f64 = -f64(t.min().magnitude)
-    let limit: f64 = f64(t.max().magnitude) + 1.0
+    let min: f64 = -f64(t.min(width).magnitude)
+    let limit: f64 = f64(t.max(width).magnitude) + 1.0
     if !(whole >= min && whole < limit) {
         return null
     }
@@ -877,8 +902,14 @@ fn float_int_fix(n: f64) String {
     return "use a finite value: no integer type holds NaN or infinity"
 }
 
-fn float_int_message(n: f64, t: checked::Type, ty: String, from: String) String {
-    return "`${ty}(${float_text(n)})`, of ${diag::an(from)}, doesn't fit in `${ty}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}"
+fn float_int_message(
+    n: f64,
+    t: checked::Type,
+    ty: String,
+    from: String,
+    width: target::Width,
+) String {
+    return "`${ty}(${float_text(n)})`, of ${diag::an(from)}, doesn't fit in `${ty}`, which holds ${Exact.of_bound(t.min(width)).text()} to ${Exact.of_bound(t.max(width)).text()}"
 }
 
 pub fn (c: mut Rules)->fold_to_int(
@@ -891,7 +922,7 @@ pub fn (c: mut Rules)->fold_to_int(
     match x {
         RulesFolded.Bool => return RulesFolded.Int{ value: Exact.of_u64(u64(x.value)) }
         RulesFolded.Int => {
-            if x.value.fits(t) {
+            if x.value.fits(t, c.width()) {
                 return x
             }
             if reporting {
@@ -900,14 +931,20 @@ pub fn (c: mut Rules)->fold_to_int(
             }
         }
         RulesFolded.Float => {
-            let n: ?checked::Int128 = float_to_int(x.value, t)
+            let n: ?checked::Int128 = float_to_int(x.value, t, c.width())
             if n != null {
                 return RulesFolded.Int{ value: Exact.of_bits(n) }
             }
             if reporting {
                 let at: u32 = try c.loc_offset(site)
                 let ty: String = try c->type_text(t)
-                let message: String = float_int_message(x.value, t, ty, try c->type_text(from))
+                let message: String = float_int_message(
+                    x.value,
+                    t,
+                    ty,
+                    try c->type_text(from),
+                    c.width(),
+                )
                 c->report(at, "constant-range", own message, float_int_fix(x.value))
             }
         }
@@ -987,7 +1024,7 @@ pub fn (c: mut Rules)->int_conversion_fails(
     if (
         !t.is_int()
         || !from.is_number()
-        || (from.is_int() && t.holds_all(from))
+        || (from.is_int() && t.holds_all(from, c.width()))
         || c.input.types.open_constant() != null
     ) {
         return false
@@ -1050,7 +1087,7 @@ pub fn (c: mut Rules)->fold_span_binary(
                 RulesFolded.Span => {
                     match r {
                         RulesFolded.Span => {
-                            if Exact.of_bound(checked::TYPE_I64.max()) < x {
+                            if Exact.of_bound(checked::TYPE_I64.max(c.width())) < x {
                                 c->report(
                                     at,
                                     "constant-range",

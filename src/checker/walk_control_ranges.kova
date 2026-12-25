@@ -2,6 +2,23 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
+import kova_compiler::target
+
+// The bounds of `t` as a pattern writes them: a size's by name, which is right at every width.
+fn greatest(t: checked::Type) String {
+    if t == checked::USIZE || t == checked::ISIZE {
+        return "${tables::SPELLINGS[usize(t.word())]}.MAX"
+    }
+    return Exact.of_bound(t.max(target::WIDEST)).text()
+}
+
+fn least(t: checked::Type) String {
+    if t == checked::ISIZE {
+        return "isize.MIN"
+    }
+    return Exact.of_bound(t.min(target::WIDEST)).text()
+}
 
 // A bad interval contributes no coverage, but its arm and subsequent
 // alternatives must still be checked. Edits replace the whole pattern.
@@ -38,10 +55,10 @@ fn (s: mut Walk)->open_pattern(
     let replacement: String
     if r.start != null {
         let lo: String = parser::range_bound_text(src.text, r.start, a)
-        replacement = "${lo}..=${t.max().magnitude}"
+        replacement = "${lo}..=${greatest(t)}"
     } else if r.end != null {
         let hi: String = parser::range_bound_text(src.text, r.end, a)
-        let lo: String = Exact.of_bound(t.min()).text()
+        let lo: String = least(t)
         if r.bare {
             s.reports->add(
                 src,
@@ -70,6 +87,7 @@ fn misfit_pattern(
     e: ast::ExprRef,
     t: checked::Type,
     name: String,
+    width: target::Width,
 ) ?String {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
@@ -81,7 +99,7 @@ fn misfit_pattern(
         _ => return null
     }
     let value: String = source_of(src, a, e)
-    return "`${value}` doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${t.max().magnitude}"
+    return "`${value}` doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min(width)).text()} to ${t.max(width).magnitude}"
 }
 
 fn (s: mut Walk)->misfit_number(
@@ -95,7 +113,7 @@ fn (s: mut Walk)->misfit_number(
         return false
     }
     let name: String = b.table_type_name(t, src)
-    let message: ?String = misfit_pattern(src, a, e, t, name)
+    let message: ?String = misfit_pattern(src, a, e, t, name, s.width)
     if message == null {
         return false
     }
@@ -129,7 +147,7 @@ fn (s: mut Walk)->range_problem(
     }
     let x: String = parser::range_bound_text(src.text, first, a)
     let y: String = parser::range_bound_text(src.text, last, a)
-    if lo.fits(t) && bound.fits(t) {
+    if lo.fits(t, s.width) && bound.fits(t, s.width) {
         let message = "`${x}${op}${y}` is empty, so this arm matches nothing"
         if lo > bound {
             s->pattern_edit(
@@ -155,19 +173,19 @@ fn (s: mut Walk)->range_problem(
         return true
     }
     let offending: ast::ExprRef
-    if lo.fits(t) {
+    if lo.fits(t, s.width) {
         offending = last.strip_parens(a)
     } else {
         offending = first.strip_parens(a)
     }
     let name: String = b.table_type_name(t, src)
-    let message: ?String = misfit_pattern(src, a, offending, t, name)
+    let message: ?String = misfit_pattern(src, a, offending, t, name, s.width)
     if message == null {
         return false
     }
     let at: u32 = a.expr(offending).start
-    let min: Exact = Exact.of_bound(t.min())
-    let max: Exact = Exact.of_bound(t.max())
+    let min: Exact = Exact.of_bound(t.min(s.width))
+    let max: Exact = Exact.of_bound(t.max(s.width))
     if lo.max_with(min) > hi.min_with(max) {
         s.reports->add(
             src,
@@ -194,7 +212,7 @@ fn (s: mut Walk)->range_problem(
             "literal-range",
             own message,
             "start the range at the smallest `${name}`: ",
-            "${min.text()}${op}${y}",
+            "${least(t)}${op}${y}",
         )
     } else {
         s->pattern_edit(
@@ -204,7 +222,7 @@ fn (s: mut Walk)->range_problem(
             "literal-range",
             own message,
             "end the range at the largest `${name}`: ",
-            "${x}..=${max.text()}",
+            "${x}..=${greatest(t)}",
         )
     }
     return true

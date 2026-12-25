@@ -1,6 +1,9 @@
 import std::testing
 import kova_compiler::checked
 import kova_compiler::tables
+import kova_compiler::target
+
+const MOST: u64 = 1 << 50
 
 fn fields(types: []checked::Type) List<tables::FieldLayout> {
     var out = List<tables::FieldLayout>.new()
@@ -28,7 +31,7 @@ test "GNU C layout of empty structs and arrays of them" {
             ..
         },
     )
-    var l = tables::Layouts.new(own types)
+    var l = tables::Layouts.new(own types, target::Width.Bits64)
     l->lay_out(0)
     testing::expect(l.named(0) == checked::Layout{ size: 0, align: 1 })
     testing::expect(l.named(1) == checked::Layout{ size: 0, align: 1 })
@@ -49,13 +52,56 @@ test "a layout past the size limit stops at it, without overflow" {
     )
     types->push(
         tables::NamedType{
-            shape: tables::Shape.Array{ count: tables::MAX_SIZE - 1, item: checked::TYPE_U8 },
+            shape: tables::Shape.Array{ count: MOST - 1, item: checked::TYPE_U8 },
             ..
         },
     )
-    var l = tables::Layouts.new(own types)
+    var l = tables::Layouts.new(own types, target::Width.Bits64)
     l->lay_out(0)
-    testing::expect(l.named(0).size >= tables::MAX_SIZE)
-    testing::expect(l.named(1).size == tables::MAX_SIZE)
-    testing::expect(l.named(2).size < tables::MAX_SIZE)
+    testing::expect(l.named(0).size >= MOST)
+    testing::expect(l.named(1).size == MOST)
+    testing::expect(l.named(2).size < MOST)
+}
+
+test "pointers and sizes take the target's width, and C's padding follows" {
+    let types: [_]checked::Type = [
+        checked::USIZE,
+        checked::TYPE_U64,
+        checked::ISIZE,
+        checked::STRING,
+        checked::STRING.optional(),
+        checked::USIZE.optional(),
+    ]
+    for width in [target::Width.Bits32, target::Width.Bits64] {
+        var rows = List<tables::NamedType>.new()
+        for t in types {
+            rows->push(tables::NamedType{ shape: tables::Shape.Fields{ fields: fields([t]) }, .. })
+        }
+        rows->push(tables::NamedType{ shape: tables::Shape.Pointer, .. })
+        rows->push(tables::NamedType{ shape: tables::Shape.Interface, .. })
+        rows->push(
+            tables::NamedType{
+                shape: tables::Shape.Fields{
+                    fields: fields([checked::USIZE, checked::TYPE_U64, checked::USIZE]),
+                },
+                ..
+            },
+        )
+        rows->push(
+            tables::NamedType{
+                shape: tables::Shape.Array{ count: 1 << 31, item: checked::TYPE_U8 },
+                ..
+            },
+        )
+        var l = tables::Layouts.new(own rows, width)
+        l->lay_out(0)
+        let word: u64 = width.bytes()
+        let sizes: [_]u64 = [word, 8, word, word * 3, word * 3, word * 2, word, word * 2, 24]
+        let alignments: [_]u64 = [word, 8, word, word, word, word, word, word, 8]
+        for i, size in sizes {
+            let want = checked::Layout{ size: size, align: alignments[i] }
+            testing::expect(l.named(u32(i)) == want)
+        }
+        testing::expect(l.too_big(checked::Type.of_named(9)) == (width == target::Width.Bits32))
+    }
 }

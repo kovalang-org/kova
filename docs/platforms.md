@@ -25,7 +25,7 @@ A target is named `os-arch`. Kova makes code for three:
 | `linux-arm64` | Linux on arm64 (AArch64) |
 | `macos-arm64` | macOS 15 or later on Apple silicon |
 
-Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). `kova` builds for all three, on Linux and on a Mac. `kova build --help` lists the targets this machine builds for and what each needs here. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`, `windows-x86_64` and `windows-arm64`, which have no code generation yet.
+Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). `kova` builds for all three, on Linux and on a Mac. `kova build --help` lists the targets this machine builds for and what each needs here. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`, `windows-x86_64`, `windows-arm64` and `browser-wasm`, which have no code generation yet.
 
 ## What a Package Is For
 
@@ -64,6 +64,8 @@ A program that imports `c`, or has `[c]` sources, compiles that C for its target
 ## Checking
 
 `kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, and none of Windows'. Such modules are left out with a note naming them.
+
+`browser-wasm` is the one target whose sizes have 32 bits: `usize` and `isize` hold what a `u32` and an `i32` do there, so a length times a large number can overflow. `import c` is an error for it (`not-built`). In a package whose `targets` lists it, a size written as a number must fit 32 bits in every check (`literal-range`): write `usize.MAX` for the last value, or use `u64`.
 
 ## Tests and Runs
 

@@ -5,12 +5,15 @@ import std
 pub enum Arch implements std::Equality {
     X8664,
     Arm64,
+    Wasm,
 }
 
 pub enum Os implements std::Equality {
     Linux,
     Macos,
     Windows,
+    // A page or a worker of a browser.
+    Browser,
 }
 
 pub enum Libc implements std::Equality {
@@ -23,6 +26,7 @@ pub enum ObjectFormat implements std::Equality {
     Elf,
     Macho,
     Coff,
+    Wasm,
 }
 
 pub enum ClongDouble implements std::Equality {
@@ -37,10 +41,42 @@ pub enum Cwide implements std::Equality {
 }
 
 pub const MACOS_MIN: String = "15.0"
-pub const POINTER_BITS: u8 = 64
 pub const HEAP_ALIGNMENT: u8 = 16
 pub const LITTLE_ENDIAN: bool = true
-pub const MAX_SIZE: u64 = 1 << 50
+
+// The bits of a pointer, a `usize` and an `isize`.
+pub enum Width implements std::Equality {
+    Bits32,
+    Bits64,
+}
+
+// A size's bound here is one on every target, or on none.
+pub const WIDEST: Width = Width.Bits64
+
+pub fn (w: Width).bits() u8 {
+    match w {
+        Width.Bits32 => return 32
+        Width.Bits64 => return 64
+    }
+}
+
+pub fn (w: Width).bytes() u64 {
+    return u64(w.bits() / 8)
+}
+
+// A type of so many bytes or more is too big to make: past what `isize` counts, or any machine's
+// memory.
+pub fn (w: Width).max_size() u64 {
+    return 1 << u64(w.max_size_log())
+}
+
+// The power of two that `max_size` is.
+pub fn (w: Width).max_size_log() u8 {
+    match w {
+        Width.Bits32 => return 31
+        Width.Bits64 => return 50
+    }
+}
 
 pub struct Target implements std::Equality, std::Format {
     pub arch: Arch,
@@ -51,19 +87,23 @@ pub const LINUX_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Linux }
 pub const LINUX_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Linux }
 pub const MACOS_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Macos }
 pub const WINDOWS_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Windows }
-pub const ALL: [6]Target = [
+// True 32 bits: C there is `wasm32-unknown-emscripten`'s.
+pub const BROWSER_WASM: Target = Target{ arch: Arch.Wasm, os: Os.Browser }
+pub const ALL: [7]Target = [
     LINUX_X86_64,
     LINUX_ARM64,
     Target{ arch: Arch.X8664, os: Os.Macos },
     MACOS_ARM64,
     WINDOWS_X86_64,
     Target{ arch: Arch.Arm64, os: Os.Windows },
+    BROWSER_WASM,
 ]
 
 pub fn (arch: Arch).triple() String {
     match arch {
         Arch.X8664 => return "x86_64"
         Arch.Arm64 => return "aarch64"
+        Arch.Wasm => return "wasm32"
     }
 }
 
@@ -71,6 +111,7 @@ pub fn (arch: Arch).text() String {
     match arch {
         Arch.X8664 => return "x86-64"
         Arch.Arm64 => return "arm64"
+        Arch.Wasm => return "wasm"
     }
 }
 
@@ -79,6 +120,7 @@ fn (os: Os).word() String {
         Os.Linux => return "linux"
         Os.Macos => return "macos"
         Os.Windows => return "windows"
+        Os.Browser => return "browser"
     }
 }
 
@@ -88,18 +130,28 @@ pub fn (t: Target).name() String {
             match t.arch {
                 Arch.X8664 => return "linux-x86_64"
                 Arch.Arm64 => return "linux-arm64"
+                Arch.Wasm => return "linux-wasm"
             }
         }
         Os.Macos => {
             match t.arch {
                 Arch.X8664 => return "macos-x86_64"
                 Arch.Arm64 => return "macos-arm64"
+                Arch.Wasm => return "macos-wasm"
             }
         }
         Os.Windows => {
             match t.arch {
                 Arch.X8664 => return "windows-x86_64"
                 Arch.Arm64 => return "windows-arm64"
+                Arch.Wasm => return "windows-wasm"
+            }
+        }
+        Os.Browser => {
+            match t.arch {
+                Arch.X8664 => return "browser-x86_64"
+                Arch.Arm64 => return "browser-arm64"
+                Arch.Wasm => return "browser-wasm"
             }
         }
     }
@@ -128,7 +180,22 @@ pub fn (t: Target).compiles_only() bool {
     return t == WINDOWS_X86_64
 }
 
+// Whether the C front end reads a package's `c.h` for `t`.
+pub fn (t: Target).reads_c() bool {
+    return t.width() == WIDEST
+}
+
+// What a pointer, `usize` and `isize` take: the processor's own.
+pub fn (t: Target).width() Width {
+    match t.arch {
+        Arch.X8664, Arch.Arm64 => return Width.Bits64
+        Arch.Wasm => return Width.Bits32
+    }
+}
+
 pub struct CdataModel {
+    // Of a pointer and `size_t`.
+    pub width: Width,
     pub long_bits: u8,
     pub char_signed: bool,
     pub long_double: ClongDouble,
@@ -160,6 +227,7 @@ pub fn (t: Target).c_data_model() CdataModel {
                     char_signed = false
                     long_double = ClongDouble.Binary128
                 }
+                Arch.Wasm => long_double = ClongDouble.Binary128
             }
         }
         Os.Macos => {
@@ -168,7 +236,7 @@ pub fn (t: Target).c_data_model() CdataModel {
             size = Cwide.Long
             match t.arch {
                 Arch.X8664 => long_double = ClongDouble.X87
-                Arch.Arm64 => long_double = ClongDouble.Double
+                Arch.Arm64, Arch.Wasm => long_double = ClongDouble.Double
             }
         }
         Os.Windows => {
@@ -178,11 +246,19 @@ pub fn (t: Target).c_data_model() CdataModel {
             match t.arch {
                 // MinGW's X87, not MSVC's Double.
                 Arch.X8664 => long_double = ClongDouble.X87
-                Arch.Arm64 => long_double = ClongDouble.Double
+                Arch.Arm64, Arch.Wasm => long_double = ClongDouble.Double
             }
+        }
+        // Emscripten's: `size_t` is an `unsigned long`.
+        Os.Browser => {
+            long_bits = 32
+            int64 = Cwide.LongLong
+            size = Cwide.Long
+            long_double = ClongDouble.Binary128
         }
     }
     return CdataModel{
+        width: t.width(),
         long_bits: long_bits,
         char_signed: char_signed,
         long_double: long_double,
@@ -196,13 +272,14 @@ pub fn (t: Target).object_format() ObjectFormat {
         Os.Linux => return ObjectFormat.Elf
         Os.Macos => return ObjectFormat.Macho
         Os.Windows => return ObjectFormat.Coff
+        Os.Browser => return ObjectFormat.Wasm
     }
 }
 
 pub fn (t: Target).symbol_prefix() String {
     match t.os {
         Os.Macos => return "_"
-        Os.Linux, Os.Windows => return ""
+        Os.Linux, Os.Windows, Os.Browser => return ""
     }
 }
 
@@ -214,7 +291,10 @@ pub fn (t: Target).max_segment_alignment() u32 {
                 Os.Linux => return 64 << 10
                 Os.Macos => return 16 << 10
                 Os.Windows => return 4 << 10
+                Os.Browser => return 64 << 10
             }
         }
+        // A page of its memory.
+        Arch.Wasm => return 64 << 10
     }
 }

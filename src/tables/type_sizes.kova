@@ -1,6 +1,5 @@
-//! Layouts: each type's size and alignment as C lays it out, with 64-bit
-//! pointers. Sizes stop at 2^50 bytes, past any machine's memory, where a
-//! type is too big to make.
+//! Layouts: each type's size and alignment as C lays it out on the target.
+//! A size is worked out up to 2^50 bytes, past what any target takes.
 //!
 //! A named type's layout is worked out once, after the layouts of the named
 //! types its fields hold in place, on an explicit work list: a chain of structs
@@ -10,19 +9,22 @@
 import std
 import std::math
 import kova_compiler::checked
+import kova_compiler::target
 
-// The size limit: 2^50 bytes.
-pub const MAX_SIZE: u64 = 1 << 50
+// Where a size stops growing: the most that `target::Width.max_size` gives.
+const MOST: u64 = 1 << 50
 
 // An address, a `usize` and an `isize`.
-const POINTER: checked::Layout = checked::Layout{ size: 8, align: 8 }
+fn pointer_layout(width: target::Width) checked::Layout {
+    return checked::Layout{ size: width.bytes(), align: width.bytes() }
+}
 
 pub const EMPTY: checked::Layout = checked::Layout{ size: 0, align: 1 }
 
 pub const BYTE: checked::Layout = checked::Layout{ size: 1, align: 1 }
 
 pub fn capped(size: u64, align: u64) checked::Layout {
-    return checked::Layout{ size: math::min(size, MAX_SIZE), align: math::min(align, MAX_SIZE) }
+    return checked::Layout{ size: math::min(size, MOST), align: math::min(align, MOST) }
 }
 
 pub fn align_forward(n: u64, a: u64) u64 {
@@ -44,13 +46,13 @@ fn array_layout(count: u64, item: checked::Layout) checked::Layout {
     if count == 0 || item.size <= u64.MAX / count {
         size = item.size * count
     } else {
-        size = MAX_SIZE
+        size = MOST
     }
     return padded(capped(size, item.align))
 }
 
-pub fn string_layout() checked::Layout {
-    return padded(then(then(POINTER, POINTER), BYTE))
+fn string_layout(pointer: checked::Layout) checked::Layout {
+    return padded(then(then(pointer, pointer), BYTE))
 }
 
 fn enum_tag_layout(variants: usize) checked::Layout {
@@ -115,6 +117,9 @@ pub enum LayoutTurn implements std::Equality {
 
 // The layout of every named type, by index.
 pub struct Layouts {
+    pub width: target::Width,
+    pointer: checked::Layout,
+    string: checked::Layout,
     pub types: List<NamedType>,
     pub layouts: List<checked::Layout>,
     pub turns: List<LayoutTurn>,
@@ -123,14 +128,18 @@ pub struct Layouts {
     pub cycle: ?u32 = null,
 }
 
-pub fn Layouts.new(types: own List<NamedType>) Layouts {
+pub fn Layouts.new(types: own List<NamedType>, width: target::Width) Layouts {
     var layouts = List<checked::Layout>.new()
     var turns = List<LayoutTurn>.new()
     for _ in 0..<types.len() {
         layouts->push(EMPTY)
         turns->push(LayoutTurn.Unknown)
     }
+    let pointer: checked::Layout = pointer_layout(width)
     return Layouts{
+        width: width,
+        pointer: pointer,
+        string: string_layout(pointer),
         types: own types,
         layouts: own layouts,
         turns: own turns,
@@ -198,7 +207,7 @@ pub fn (s: TypeStore).layouts() Layouts {
         let handle: bool = !r.open && r.src.in_std() && s.row(r.decl(i)).name == "std::Handle"
         named->push(NamedType{ shape: s.layout_shape(i), flagless: raw || handle })
     }
-    var out = Layouts.new(own named)
+    var out = Layouts.new(own named, s.width())
     out->lay_out(0)
     return out
 }
@@ -302,7 +311,7 @@ fn (l: Layouts).fields_layout(fields: []FieldLayout) checked::Layout {
     var s: checked::Layout = EMPTY
     for f in fields {
         if f.held_elsewhere {
-            s = then(s, POINTER)
+            s = then(s, l.pointer)
         } else {
             s = then(s, l.of(f.type))
         }
@@ -314,8 +323,8 @@ pub fn (l: Layouts).compute(i: u32) checked::Layout {
     let shape: Shape = l.types[usize(i)].shape
     match shape {
         Shape.Known => return shape.layout
-        Shape.Pointer => return POINTER
-        Shape.Interface => return padded(then(POINTER, POINTER))
+        Shape.Pointer => return l.pointer
+        Shape.Interface => return padded(then(l.pointer, l.pointer))
         Shape.Array => {
             let item: checked::Layout = l.of(shape.item)
             return array_layout(shape.count, item)
@@ -359,7 +368,7 @@ pub fn (l: Layouts).flagless(t: checked::Type) bool {
 }
 
 // The layout of a number or a `bool`; null for any other type.
-fn scalar_layout(t: checked::Type) ?checked::Layout {
+fn scalar_layout(t: checked::Type, pointer: checked::Layout) ?checked::Layout {
     if t == checked::TYPE_U8 || t == checked::TYPE_I8 || t == checked::BOOL {
         return BYTE
     }
@@ -373,7 +382,7 @@ fn scalar_layout(t: checked::Type) ?checked::Layout {
         return checked::Layout{ size: 8, align: 8 }
     }
     if t == checked::USIZE || t == checked::ISIZE {
-        return POINTER
+        return pointer
     }
     return null
 }
@@ -389,7 +398,8 @@ pub fn (s: TypeStore).borrowed_alignment(t: checked::Type) u64 {
     if record != null && record.layout != null {
         return record.layout.align
     }
-    return (scalar_layout(item) ?? POINTER).align
+    let pointer: checked::Layout = pointer_layout(s.width())
+    return (scalar_layout(item, pointer) ?? pointer).align
 }
 
 // The layout of a value of `t`, once the named types it holds are laid out.
@@ -407,12 +417,12 @@ pub fn (l: Layouts).of(t: checked::Type) checked::Layout {
         }
         return padded(then(err, l.of(t.union_value())))
     }
-    let number: ?checked::Layout = scalar_layout(t)
+    let number: ?checked::Layout = scalar_layout(t, l.pointer)
     if number != null {
         return number
     }
     if t == checked::STRING {
-        return string_layout()
+        return l.string
     }
     if t == checked::ERR || t == checked::VOID {
         return EMPTY
@@ -437,7 +447,7 @@ pub fn (layouts: Layouts).size_of(t: checked::Type) u64 {
 
 pub fn (layouts: Layouts).size_text(t: checked::Type) String {
     if layouts.too_big(t) {
-        return "2^50 bytes or more"
+        return "2^${layouts.width.max_size_log()} bytes or more"
     }
     let size: u64 = layouts.size_of(t)
     if size == 1 {
@@ -467,5 +477,5 @@ pub fn (decls: mut Layouts)->lay_out_all() {
 }
 
 pub fn (decls: Layouts).too_big(t: checked::Type) bool {
-    return decls.of(t).size >= MAX_SIZE
+    return decls.of(t).size >= decls.width.max_size()
 }

@@ -293,7 +293,7 @@ struct Fits {
   + refuses what can't be mapped here  − 5-level paging (2^56) and other targets differ
 - **C: under 2^60 bytes**. This is clang's limit.
   + refuses only what C refuses  − one C compiler's number; gcc's differs
-Why A: one number for every 64-bit target, the same as Go's, and no machine holds a value near it. The limit refuses types no program could make. It is not a memory budget.
+Why A: one number for every 64-bit target, the same as Go's, and no machine holds a value near it. The limit refuses types no program could make. It is not a memory budget. On `browser-wasm`, whose sizes have 32 bits, the limit is 2^31 bytes, more than an `isize` counts there.
 Confidence: high on having a limit, medium on the number (B would be safe).
 Easiest to reverse: any of them.
 

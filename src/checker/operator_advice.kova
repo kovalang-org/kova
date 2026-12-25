@@ -4,6 +4,7 @@ import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::parser
 import kova_compiler::tables
+import kova_compiler::target
 
 fn string_over_alternatives(bytes: String) String {
     return "borrow the bytes with `String.over(${bytes})`, or copy them with `String.over(${bytes}).clone()` if you need an owned string"
@@ -138,6 +139,7 @@ fn bits_edit(
     got: checked::Type,
     given: String,
     actual: String,
+    width: target::Width,
 ) ?tables::RulesEdit {
     let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
     if t.is_int() && got.is_int() {
@@ -146,12 +148,12 @@ fn bits_edit(
         if t == got {
             text = given.clone()
             lead = "it is already ${diag::an(ty)}, with its bits: write "
-        } else if t.holds_all(got) {
+        } else if t.holds_all(got, width) {
             text = "${ty}(${given})"
             lead = "${diag::an(actual)} always fits in ${diag::an(ty)}: write "
         } else {
             text = "${ty}.wrap(${given})"
-            if t.bits() < got.bits() {
+            if t.bits(width) < got.bits(width) {
                 lead = "between integer types, `T.wrap(x)` keeps the low bits: write "
             } else {
                 lead = "between integer types, `T.wrap(x)` keeps the bits: write "
@@ -184,7 +186,7 @@ fn bits_edit(
             if t != got {
                 edit.note = ", or `${ty}(${given})` for its value as ${diag::an(ty)}"
             }
-        } else if t.is_signed() && t.bits() == bits.bits() {
+        } else if t.is_signed() && t.bits(width) == bits.bits(width) {
             edit.text = "${ty}.wrap(${edit.text})"
             edit.lead = "the bits of ${diag::an(actual)} are ${diag::an(pair)}; as ${diag::an(ty)}, write "
         } else {
@@ -196,7 +198,7 @@ fn bits_edit(
         return null
     }
     let unsigned: ?checked::Type
-    match got.bits() {
+    match got.bits(width) {
         64 => unsigned = checked::TYPE_U64
         32 => unsigned = checked::TYPE_U32
         _ => unsigned = t.bits_pair()
@@ -213,7 +215,7 @@ fn bits_edit(
     let inner: String
     if got == unsigned {
         inner = given.clone()
-    } else if unsigned.holds_all(got) {
+    } else if unsigned.holds_all(got, width) {
         inner = "${u}(${given})"
     } else {
         inner = "${u}.wrap(${given})"
@@ -315,7 +317,7 @@ fn (c: Rules).folded_inner(e: ast::ExprRef, r: Range, over: mut ?Over) ?Exact!ta
 
 pub fn (c: Rules).integer_fits(e: ast::ExprRef, t: checked::Type) bool!tables::BodyError {
     var over: ?Over = null
-    return (try c.folded(e, Range.of(t), mut over)) != null
+    return (try c.folded(e, Range.of(t, c.width()), mut over)) != null
 }
 
 pub fn (c: Rules).literals_hold(e: ast::ExprRef, t: checked::Type) bool!tables::BodyError {
@@ -351,7 +353,7 @@ fn (c: Rules).literals_hold_inner(e: ast::ExprRef, t: checked::Type) bool!tables
                 _ => {}
             }
             var over: ?Over = null
-            try c.folded(e, Range.of(t), mut over)
+            try c.folded(e, Range.of(t, c.width()), mut over)
             return over == null
         }
         ast::ExprKind.ArrayLit => items = k.items
@@ -370,8 +372,14 @@ fn (c: Rules).literals_hold_inner(e: ast::ExprRef, t: checked::Type) bool!tables
 
 const CAST_RANGE_MESSAGE: String = "the conversion can fail for values outside the target type's range"
 
-fn cast_range_fix(target: checked::Type, from: checked::Type, ty: String, x: String) ?String {
-    let wraps: bool = target.is_int() && from.is_int() && !target.holds_all(from)
+fn cast_range_fix(
+    target: checked::Type,
+    from: checked::Type,
+    ty: String,
+    x: String,
+    width: target::Width,
+) ?String {
+    let wraps: bool = target.is_int() && from.is_int() && !target.holds_all(from, width)
     let may_fail: bool = (
         wraps
         || (target.is_int() && from.is_float())

@@ -5,6 +5,7 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
 import kova_compiler::tables
+import kova_compiler::target
 
 // A pattern names a value, so nothing in it is called. An arm for another kind
 // of value than a variant reports its arrow itself, in `arrow_field`.
@@ -46,6 +47,7 @@ fn (p: mut WalkPatterns)->admit(
     src: diag::Source,
     t: checked::Type,
     k: ast::ExprKind,
+    width: target::Width,
 ) bool {
     if t == checked::STRING {
         match k {
@@ -57,7 +59,7 @@ fn (p: mut WalkPatterns)->admit(
             _ => return false
         }
     }
-    let key: ?Exact = pattern_literal(t, k)
+    let key: ?Exact = pattern_literal(t, k, width)
     if key == null {
         return false
     }
@@ -65,7 +67,7 @@ fn (p: mut WalkPatterns)->admit(
     return true
 }
 
-fn pattern_literal(t: checked::Type, k: ast::ExprKind) ?Exact {
+fn pattern_literal(t: checked::Type, k: ast::ExprKind, width: target::Width) ?Exact {
     match k {
         ast::ExprKind.Char => {
             if t == checked::TYPE_U8 {
@@ -76,7 +78,7 @@ fn pattern_literal(t: checked::Type, k: ast::ExprKind) ?Exact {
         // origin matters only when diagnosing overlapping alternatives.
         ast::ExprKind.Int => {
             let n: Exact = Exact.literal(k.magnitude, k.negative)
-            if n.fits(t) {
+            if n.fits(t, width) {
                 return n
             }
         }
@@ -136,7 +138,7 @@ fn (p: mut WalkPatterns)->range_key(
         hi = hi - Exact.of_u64(1)
     }
     // Even an excluded endpoint must fit the subject's type.
-    if lo > hi || !lo.fits(t) || !bound.fits(t) {
+    if lo > hi || !lo.fits(t, s.width) || !bound.fits(t, s.width) {
         return s->range_problem(b, src, a, t, pattern, start, end, lo, bound, hi)
     }
     if lo == hi {
@@ -204,15 +206,17 @@ fn (s: mut Walk)->invalid_bound(
     return true
 }
 
-fn (p: WalkPatterns).covers(t: checked::Type) bool {
+// Whether no value of `t` is left. A `_` after such arms is unreachable only if it is so at every
+// width: after `0..=0xffff_ffff` a `usize` of 64 bits needs it.
+fn (p: WalkPatterns).covers(t: checked::Type, width: target::Width) bool {
     if !t.is_int() {
         return false
     }
     if p.extra_values.is_zero() {
-        return t.bits() < 64 && u64(p.values.len()) == (u64(1) << u64(t.bits()))
+        return t.bits(width) < 64 && u64(p.values.len()) == (u64(1) << u64(t.bits(width)))
     }
     let count: Exact = p.extra_values + Exact.of_u64(u64(p.values.len()))
-    return count == Exact.of_bound(t.max()) - Exact.of_bound(t.min()) + Exact.of_u64(1)
+    return count == Exact.of_bound(t.max(width)) - Exact.of_bound(t.min(width)) + Exact.of_u64(1)
 }
 
 fn (p: mut WalkPatterns)->string_key(out: checked::Bodies, key: checked::Text) {
@@ -337,7 +341,7 @@ fn (s: mut Walk)->pattern_bound(
             }
         }
         ast::ExprKind.Int => return Exact.literal(k.magnitude, k.negative)
-        _ => return pattern_literal(t, k)
+        _ => return pattern_literal(t, k, s.width)
     }
     if s->names_expr(mut b, src, a, e, k, t) != t || s.value == null {
         return null
@@ -639,8 +643,8 @@ fn (s: mut Walk)->incomplete_number(
     }
     coverage.pieces->sort_by(RulesCoveragePiece.coverage_add_less_than)
     let all = checked::Values{
-        min: Exact.of_bound(t.min()).bits(),
-        max: Exact.of_bound(t.max()).bits(),
+        min: Exact.of_bound(t.min(s.width)).bits(),
+        max: Exact.of_bound(t.max(s.width)).bits(),
     }
     var names = List<String>.new()
     for gap in coverage.coverage_missing(all) {
@@ -749,12 +753,14 @@ fn (s: mut Walk)->c_overlap(
             match target.arch {
                 c_table::Arch.X8664 => arch = "x86_64"
                 c_table::Arch.Arm64 => arch = "arm64"
+                c_table::Arch.Wasm => arch = "wasm"
             }
             let os: String
             match target.os {
                 c_table::Os.Linux => os = "linux"
                 c_table::Os.Macos => os = "macos"
                 c_table::Os.Windows => os = "windows"
+                c_table::Os.Browser => os = "browser"
             }
             let subject: String = source_of(src, a, choice.subject)
             s.reports->add(
@@ -824,9 +830,13 @@ fn (s: mut Walk)->pattern_overlap(
         }
         return s->bad_match()
     }
+    var width: target::Width = s.width
+    if wildcard {
+        width = target::WIDEST
+    }
     let all = checked::Values{
-        min: Exact.of_bound(t.min()).bits(),
-        max: Exact.of_bound(t.max()).bits(),
+        min: Exact.of_bound(t.min(width)).bits(),
+        max: Exact.of_bound(t.max(width)).bits(),
     }
     if wildcard == (coverage.coverage_missing(all).len() == 0) {
         return s->stop(24)

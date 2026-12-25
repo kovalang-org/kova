@@ -24,7 +24,7 @@ Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T
 
 ## Numbers
 
-- Integers `i8` `i16` `i32` `i64` `isize` `u8` `u16` `u32` `u64` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width.
+- Integers `i8` `i16` `i32` `i64` `isize` `u8` `u16` `u32` `u64` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width: 64 bits, or 32 for `browser-wasm`.
 - No implicit conversion, not even `u8` to `u64`: mixing them is `type-mismatch`, fixed with `u64(a)`.
 - Integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
 - Integer arithmetic that provably overflows is rejected at the failing step, even inside a function: `u64.MAX + 1`, `-i8.MIN`, and `LIMIT + 100` with `const LIMIT: u8 = 200` do not compile. A later step that would bring the result back into range does not make the overflow valid.

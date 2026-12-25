@@ -2,6 +2,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::tables
+import kova_compiler::target
 
 // Only a sole return with no parameter, sibling or enclosing expression can
 // certify that this diagnostic is the entire ordered result of the body.
@@ -74,7 +75,7 @@ fn (s: mut Walk)->literal_return_error(
                 return
             }
             for item in a.operands.get(k.items) {
-                if !scalar_literal_fits(a.expr(item).kind, t) {
+                if !scalar_literal_fits(a.expr(item).kind, t, s.width) {
                     s->stop(37)
                     return
                 }
@@ -149,6 +150,7 @@ fn (b: BodyInput).wider_int_fix(want: checked::Type, n: checked::IntBound) ?Stri
         checked::TYPE_U32,
         checked::TYPE_U64,
     ]
+    let width: target::Width = b.types.width()
     let first: bool = want.is_signed() || n.negative
     for pass in [first, !first] {
         for i, t in signed {
@@ -158,7 +160,11 @@ fn (b: BodyInput).wider_int_fix(want: checked::Type, n: checked::IntBound) ?Stri
             } else {
                 candidate = unsigned[i]
             }
-            if candidate.bits() >= want.bits() && n >= candidate.min() && n <= candidate.max() {
+            if (
+                candidate.bits(width) >= want.bits(width)
+                && n >= candidate.min(width)
+                && n <= candidate.max(width)
+            ) {
                 return "use a type that holds it, such as `${b.types.type_name(candidate)}`"
             }
         }
@@ -166,7 +172,7 @@ fn (b: BodyInput).wider_int_fix(want: checked::Type, n: checked::IntBound) ?Stri
     return null
 }
 
-fn scalar_literal_fits(v: ast::ExprKind, t: checked::Type) bool {
+fn scalar_literal_fits(v: ast::ExprKind, t: checked::Type, width: target::Width) bool {
     match v {
         ast::ExprKind.Bool => return t == checked::BOOL
         ast::ExprKind.String => return t == checked::STRING
@@ -176,8 +182,8 @@ fn scalar_literal_fits(v: ast::ExprKind, t: checked::Type) bool {
                 t.is_int()
                 && v.c == null
                 && !(v.negative && v.magnitude == 0)
-                && n >= t.min()
-                && n <= t.max()
+                && n >= t.min(width)
+                && n <= t.max(width)
             )
         }
         _ => return false
@@ -206,7 +212,7 @@ fn (s: mut Walk)->record_error(
         if (
             i == null
             || texts[i] != null
-            || !scalar_literal_fits(a.expr(f.value).kind, fields[i].type)
+            || !scalar_literal_fits(a.expr(f.value).kind, fields[i].type, s.width)
         ) {
             return
         }
@@ -428,9 +434,13 @@ fn (s: mut Walk)->integer_misfit(
         message = "`c::${c.name}` is ${bound_text(n)} (C: `${c.c_type}`), which doesn't fit in `${name}`"
     } else {
         let text: String = source_of(src, a, e)
-        message = "`${text}` doesn't fit in `${name}`, which holds ${bound_text(t.min())} to ${t.max().magnitude}"
+        message = "`${text}` doesn't fit in `${name}`, which holds ${s.written_range(t)}"
     }
-    let fix: ?String = b.wider_int_fix(t, n)
+    var fix: ?String = b.wider_int_fix(t, n)
+    let named: ?String = size_bound(t, Exact.of_bound(n))
+    if named != null && fix != null {
+        fix = "write `${named}`, which fits on every target, or ${fix}"
+    }
     s.reports->add(src, a.expr(e).start, "literal-range", own message, own fix)
     return s->missing_value(t)
 }
@@ -457,7 +467,17 @@ fn (s: mut Walk)->misfit_argument(
     ) {
         return
     }
-    s.reports.items[last].fix = "pass a value from ${bound_text(t.min())} to ${bound_text(t.max())}, or ${fix}"
+    s.reports.items[last].fix = "pass a value from ${bound_text(t.min(s.fits.width()))} to ${bound_text(t.max(s.fits.width()))}, or ${fix}"
+}
+
+// The values that a number written as a `t` may have.
+fn (s: Walk).written_range(t: checked::Type) String {
+    let width: target::Width = s.fits.width()
+    let range = "${bound_text(t.min(width))} to ${bound_text(t.max(width))}"
+    if t.bits(width) == t.bits(s.width) {
+        return range
+    }
+    return "${range} on `${s.fits.name()}`, which the package's `targets` lists"
 }
 
 fn bound_text(n: checked::IntBound) String {
@@ -491,12 +511,12 @@ fn (s: mut Walk)->parameter_misfit(
     } else {
         let wide: String
         if v.negative {
-            if v.fits(checked::TYPE_I32) {
+            if v.fits(checked::TYPE_I32, s.width) {
                 wide = "i32"
             } else {
                 wide = "i64"
             }
-        } else if v.fits(checked::TYPE_U32) {
+        } else if v.fits(checked::TYPE_U32, s.width) {
             wide = "u32"
         } else {
             wide = "u64"
@@ -507,7 +527,7 @@ fn (s: mut Walk)->parameter_misfit(
         src,
         a.expr(e).start,
         "literal-range",
-        "`${x}` doesn't fit every type `${tables::spelled_in(bounds)}` admits: `${b.types.type_name(short)}`, given for `${p}`, holds ${bound_text(short.min())} to ${bound_text(short.max())}",
+        "`${x}` doesn't fit every type `${tables::spelled_in(bounds)}` admits: `${b.types.type_name(short)}`, given for `${p}`, holds ${bound_text(short.min(s.width))} to ${bound_text(short.max(s.width))}",
         own fix,
     )
     return s->missing_value(t)
@@ -607,7 +627,7 @@ fn (s: mut Walk)->far_shift(
         return false
     }
     let bounds: u8 = b.types.param_numeric_bound(t)
-    if bounds != 0 && !n.fits(checked::TYPE_I8) {
+    if bounds != 0 && !n.fits(checked::TYPE_I8, s.width) {
         let sign: String = op.symbol()
         s.reports->add(
             src,
@@ -618,7 +638,7 @@ fn (s: mut Walk)->far_shift(
         )
         return true
     }
-    if !t.is_int() || n.fits(t) {
+    if !t.is_int() || n.fits(t, s.width) {
         return false
     }
     let amount = RulesShiftAmountKey{ magnitude: n.lo, negative: n.negative }
@@ -630,7 +650,7 @@ fn (s: mut Walk)->far_shift(
         "",
         true,
         tables::SPELLINGS[usize(t.word())],
-        u64(t.bits()),
+        u64(t.bits(s.width)),
         t.is_signed(),
         source_of(src, a, lhs),
         a.expr(rhs),
