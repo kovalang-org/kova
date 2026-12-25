@@ -7,6 +7,8 @@
   in `os/posix/`, and in `prelude.h`, which picks each OS's files; a Linux header, `syscall(` or a path of Linux's own file systems (`"/proc`,
   `"/sys`, in a string) only in `os/linux/`; a macOS header (`<mach-o/dyld.h>`, `<sys/event.h>`) only
   in `os/darwin/`.
+- Only `os/` names a way that tasks wait, as `KOVA_INTERNAL_IO_EPOLL`; the rest asks whether they suspend,
+  `KOVA_TASKS_SUSPEND`, and what does that supplies the names `os/sys.h` lists.
 - Outside `arch/`, no assembly, no processor intrinsics and none of their headers.
 - A `*_test.c`, a host program of its own around a runtime file, may include system headers.
 - Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
@@ -16,10 +18,12 @@
   `core/` asks of a system they do miss (`tools/runtime_conformance.py`). `os/absent/` answers nothing else, and
   each in the file its subject has in the systems, so that any of them can be absent apart.
 - All of `core/` compiles over `os/sys.h` alone, making no code, for Windows on x86-64 and arm64 and for
-  WebAssembly of 32 and 64 bits without threads: as a program's runtime, as a library's and with tasks that
-  share a thread. So it names nothing of a system's but the exceptions `runtime_portable.c` lists, each of which
-  some reading must still use, and makes no 64-bit value a 32-bit size without a cast, but in the files of
-  `WIDE_SIZES`. This needs `clang`; without one the run says that it left it out. `os/absent/` is read there too.
+  WebAssembly of 32 and 64 bits without threads: as a program's runtime, as a library's and each with
+  tasks that share a thread. So it names nothing of a system's but the exceptions `runtime_portable.c` lists, each of which
+  some reading must still use. It leaves a function to the system only by declaring it there, or, for the real
+  half of a subject a system may lack (`kova_real_*`), beside the subject. And it makes no 64-bit value a 32-bit
+  size without a cast, but in the files of `WIDE_SIZES`. This needs `clang`; without one the run says that it
+  left it out. `os/absent/` is read there too.
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
@@ -66,6 +70,7 @@ ARCH_HEADERS = re.compile(r'\w*intrin\.h$|arm_(?:neon|acle|sve)\.h$|cpuid\.h$')
 ASM = re.compile(r'\b__asm__\b|\basm\s*(?:volatile\s*)?\(|\b__builtin_ia32_\w+|\b_mm\d*_\w+|\b__m(?:64|128|256|512)\w*')
 INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 SYSCALL = re.compile(r'\bsyscall\s*\(')
+TRANSPORT = re.compile(r'epoll|\bKOVA_INTERNAL_IO_', re.I)
 LINUX_PATH = re.compile(r'"/(?:proc|sys)(?:/|")')
 ROOT_FILES = {'object.c', 'prelude.h'}
 # The files of a system whose subject has another's name.
@@ -75,10 +80,13 @@ DEFINED = re.compile(r'^KOVA_(RT|SYS|FN) ([^;{}]*?\b(kova_\w+)\([^;{}]*\)) \{', 
 READINGS = (
     ('-DKOVA_TRACE', '-DKOVA_LINK_CHECKED_HEAP'),
     ('-DKOVA_LIBRARY', '-DKOVA_BUNDLED_HEAP'),
-    ('-DKOVA_TRACE', '-DKOVA_INTERNAL_IO_EPOLL', '-DKOVA_BUNDLED_HEAP'),
+    ('-DKOVA_TRACE', '-DKOVA_TASKS_SUSPEND', '-DKOVA_BUNDLED_HEAP'),
+    ('-DKOVA_LIBRARY', '-DKOVA_TASKS_SUSPEND', '-DKOVA_BUNDLED_HEAP'),
 )
 # The `core/` files that still make a 64-bit count a size without a cast, which cuts it where a size has 32 bits.
 WIDE_SIZES = {'sim.h'}
+# The real half of a subject a system may lack, declared in the subject's own file of `core/` (`os/sys.h`).
+REAL = re.compile(r"'kova_(?:walk_)?real_")
 DIAGNOSTIC = re.compile(r'^(.+?):(\d+):\d+: (?:fatal )?(error|warning): (.*)$', re.M)
 
 
@@ -125,6 +133,8 @@ def check(rel, text):
                     found.append((n, f'{macro} names an OS: only os/{os}/ may test it'))
         if SYSCALL.search(line) and os_name != 'linux':
             found.append((n, 'syscall( is Linux\'s: only os/linux/ makes one, behind os/sys.h'))
+        if TRANSPORT.search(line) and not in_os:
+            found.append((n, 'epoll is os/\'s: outside it ask for KOVA_TASKS_SUSPEND, or call what os/sys.h declares'))
         if LINUX_PATH.search(with_strings) and os_name != 'linux':
             found.append((n, '/proc and /sys are Linux\'s: only os/linux/ names them, behind os/sys.h'))
         if ASM.search(line) and not in_arch:
@@ -181,8 +191,7 @@ def portable(scratch, source=PORTABLE):
                                '-ferror-limit=0', '-Wall', '-Wextra', '-Werror',
                                '-Wshorten-64-to-32', '-Wno-error=shorten-64-to-32',
                                '-Wunused-macros', '-Wno-error=unused-macros',
-                               # Each system's own files define the interface's functions.
-                               '-Wno-undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
+                               '-Wundefined-internal', '-Wno-error=undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
                               cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
         said = [(path, int(line), kind, text) for path, line, kind, text in DIAGNOSTIC.findall(done.stderr)]
         if done.returncode != 0 and not any(kind == 'error' for _, _, kind, _ in said):
@@ -199,7 +208,9 @@ def portable(scratch, source=PORTABLE):
             cut = '-Wshorten-64-to-32' in text
             if cut:
                 wide.add(Path(path).name)
-            if kind == 'error' or cut and Path(path).name not in WIDE_SIZES:
+            # Each system's own files define the interface's functions, and no others.
+            missing = '-Wundefined-internal' in text and not path.endswith('os/sys.h') and not REAL.search(text)
+            if kind == 'error' or missing or cut and Path(path).name not in WIDE_SIZES:
                 refused.setdefault(f"{path}:{line}: {text}", {})[triple] = None
     found = [f'{what} ({", ".join(triples)})' for what, triples in refused.items()]
     if found:

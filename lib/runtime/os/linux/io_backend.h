@@ -50,3 +50,8 @@ __attribute__((used, visibility("hidden"))) const char KOVA_IO_REFUSED = 0;
 #define KOVA_INTERNAL_IO_EPOLL 1
 #endif
 #endif
+
+// The epoll backend's tasks suspend: it is the transport `os/sys.h` describes.
+#ifdef KOVA_INTERNAL_IO_EPOLL
+#define KOVA_TASKS_SUSPEND 1
+#endif

@@ -37,7 +37,7 @@ KOVA_RT void kova_os_sim_set_now(void *world, int64_t seconds, uint32_t nanos, c
 // 0 is a switch point.
 KOVA_RT uint8_t kova_os_sleep(void *world, void *stop, uint64_t ns, const char *at) {
     if (kova_stop_reason(stop) != 0) return (uint8_t)kova_stop_reason(stop);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (world == NULL && kova_io_group != NULL) {
         if (ns != 0) {
             const uint64_t now = kova_sys_monotonic();

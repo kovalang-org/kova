@@ -54,6 +54,13 @@ class RuntimeLayoutTest(unittest.TestCase):
             self.assertEqual(messages('os/linux/a.h', line + '\n'), [], line)
         self.assertEqual(messages('os/posix/a.h', '// through /proc\nopen("/processes", 0);\n'), [])
 
+    def test_how_tasks_wait_stays_in_os(self):
+        for rel in ('core/a.h', 'object.c', 'arch/arm64/a.h'):
+            for line in ('#ifdef KOVA_INTERNAL_IO_EPOLL', 'int n = kova_lookup_epoll();'):
+                self.assertEqual(len(messages(rel, line + '\n')), 1, (rel, line))
+            self.assertEqual(messages(rel, '#ifdef KOVA_TASKS_SUSPEND // epoll\n'), [], rel)
+        self.assertEqual(messages('os/posix/a.h', '#ifdef KOVA_INTERNAL_IO_EPOLL\n'), [])
+
     def test_assembly_and_intrinsics_stay_in_arch(self):
         for line in ('__asm__ volatile("pause");', 'asm("nop");', '__builtin_ia32_pause();',
                      '__m128i x = _mm_set1_epi8(1);', '#include <emmintrin.h>', '#include <arm_neon.h>'):
@@ -110,6 +117,10 @@ class RuntimeLayoutTest(unittest.TestCase):
                 for system in ('x86_64-pc-windows', 'aarch64-pc-windows', 'wasm32', 'wasm64'):
                     self.assertIn(system, found[0])
                 self.assertIn('from os/sys.h', found[1])
+            # What `core/` leaves to the system is declared in the interface.
+            found = said(read + 'static void kova_a(void);\nKOVA_FN void kova_b(void) { kova_a(); }\nvoid kova_c(void) { kova_b(); }\n')
+            self.assertEqual(len(found), 2, found)
+            self.assertIn("'kova_a' has internal linkage but is not defined", found[0])
             # An exception taken away is a name `core/` still uses; one that nothing uses is refused.
             found = said(read.replace('#define munmap portable_munmap\n', ''))
             self.assertIn('core/checked_heap.h', found[0])

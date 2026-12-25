@@ -1,4 +1,4 @@
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
 // Clang's fiber hooks need uninstrumented frames during the handoff. GCC
 // only takes the plain switch above, with no supported sanitizer mode.
 #ifdef __clang__

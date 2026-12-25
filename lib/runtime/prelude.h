@@ -39,12 +39,12 @@
 #if defined(__linux__)
 #include "os/posix/system.h"
 #include "os/linux/system.h"
+#include "os/linux/io_backend.h"
 #include "os/sys.h"
 #include "os/posix/sys.h"
 #include "os/posix/failure.h"
 #include "os/posix/last_words.h"
 #include "os/posix/waits.h"
-#include "os/linux/io_backend.h"
 #ifdef KOVA_LINK_PRIVATE_HEAP
 #include "os/linux/heap.h"
 #include "os/posix/heap.h"
@@ -52,12 +52,12 @@
 #elif defined(__APPLE__)
 #include "os/posix/system.h"
 #include "os/darwin/system.h"
+#include "os/darwin/io_backend.h"
 #include "os/sys.h"
 #include "os/posix/sys.h"
 #include "os/posix/failure.h"
 #include "os/posix/last_words.h"
 #include "os/posix/waits.h"
-#include "os/darwin/io_backend.h"
 #if defined(KOVA_LINK_PRIVATE_HEAP) || (!__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer))
 #include "os/posix/heap.h"
 #endif

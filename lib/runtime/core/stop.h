@@ -1,6 +1,6 @@
 // Task runtime: stops, groups, channels and locks.
 // A taskgroup uses the `start` method of its capability: real `Io` tasks run on their
-// own threads by default, or as fibers in an epoll group; `Cpu` tasks run in a pool.
+// own threads by default, or on stacks that suspend (`KOVA_TASKS_SUSPEND`); `Cpu` tasks run in a pool.
 // On a `testing::World`, tasks have their own threads and run in seeded turns.
 // A task's record, `struct kova_task`, is the prelude's.
 

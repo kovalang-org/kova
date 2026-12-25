@@ -55,7 +55,7 @@ static int kova_fiber_low(uintptr_t at) {
     // Small frames can exhaust the sanitizer's call stack before the native one.
     if (kova_call_depth >= KOVA_CALL_DEPTH_MAX / 2) return 1;
 #endif
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     const struct kova_fiber_guard *guard = kova_io_guard;
     if (guard != NULL) {
         const uintptr_t left = at - (guard->lo + guard->size);
@@ -433,17 +433,14 @@ KOVA_RT void kova_native_c_leave(bool reentry) {
 // Generated Kova entries keep their ABI. Their activation is borrowed
 // until completion; only the helper (or the direct entry) runs the body.
 static bool kova_native_blocking_call(void (*run)(void *), void *args, const char *at) {
-#ifdef KOVA_INTERNAL_IO_EPOLL
-    if (kova_io_c_active()) {
-        kova_io_c_call(run, args, at != NULL ? at : kova_caller);
-        return true;
-    }
+#ifdef KOVA_TASKS_SUSPEND
+    return kova_io_c_call(run, args, at != NULL ? at : kova_caller);
 #else
     (void)run;
     (void)args;
     (void)at;
-#endif
     return false;
+#endif
 }
 
 // A core entry takes its caller's site after its inputs. The pool thread
@@ -490,7 +487,7 @@ static struct kova_group *kova_native_group_open(
 ) {
     struct kova_group *g = kova_alloc(sizeof *g, at);
     kova_group_open(g, self, start, world(self), io_capable);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     kova_io_open(g, io_capable && g->world == NULL, at);
 #endif
     kova_group_limit(g, limit, at);
@@ -570,8 +567,8 @@ static void kova_native_task_run(struct kova_task *t) {
     // ends at `run`'s frame, and the records are the task's own.
     struct kova_frame *outer = kova_top;
     kova_top = NULL;
-#ifdef KOVA_INTERNAL_IO_EPOLL
-    _Static_assert(sizeof(struct kova_io_site) == 16 && _Alignof(struct kova_io_site) == 8,
+#ifdef KOVA_TASKS_SUSPEND
+    _Static_assert(sizeof(struct kova_io_site) == 2 * sizeof(char *) && _Alignof(struct kova_io_site) == _Alignof(char *),
                    "native task site ABI");
     kova_io_task_site(r->site);
 #endif

@@ -21,7 +21,7 @@ struct kova_sock {
     uint16_t port;
     // On the real OS, its file descriptor, or the system's number of the socket.
     int fd;
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     // Active parks on any worker, for the final-close invariant. The parts
     // (not this count or an fd number) keep the socket alive.
     unsigned io_waits;

@@ -28,7 +28,7 @@ static uint32_t kova_word_spin(uint32_t *word) {
 }
 
 // The runtime's lock for what tasks contend for on their way through a wait: a channel, a
-// block's group, the stops' wait registry, a waiter's inbox, the epoll workers' queue, the
+// block's group, the stops' wait registry, a waiter's inbox, the queue of tasks to start, the
 // native helpers' queue, the words fibers wait on, the idle threads, a library call's threads,
 // the signals' stops, the checking heap. It is no fairer than a default `pthread_mutex_t`: a
 // thread that asks as it is freed may take it before one it woke. Unlike musl's, this lock skips
@@ -42,10 +42,6 @@ struct kova_word_lock {
 };
 
 #define KOVA_WORD_LOCK_INIT {0}
-
-#if defined(KOVA_INTERNAL_IO_EPOLL) && defined(KOVA_TRACE)
-static void kova_io_hold_word_wait(void);
-#endif
 
 // A wake that a publisher decides under a runtime lock but makes after releasing it
 // (`kova_wake_after_drop`), with one usable CPU. There, a wake made under the lock runs
@@ -86,11 +82,11 @@ __attribute__((noinline)) static void kova_word_lock_wait(struct kova_word_lock 
     if (kova_wakes_due_count != 0) kova_wakes_flush();
     for (;;) {
         if (s != 2 && __atomic_exchange_n(&l->state, 2, __ATOMIC_ACQUIRE) == 0) break;
-#if defined(KOVA_INTERNAL_IO_EPOLL) && defined(KOVA_TRACE)
+#if defined(KOVA_TASKS_SUSPEND) && defined(KOVA_TRACE)
         kova_io_hold_word_wait();
 #endif
         kova_sys_address_wait(&l->state, 2);
-#if defined(KOVA_INTERNAL_IO_EPOLL) && defined(KOVA_TRACE)
+#if defined(KOVA_TASKS_SUSPEND) && defined(KOVA_TRACE)
         kova_io_hold_word_wait();
 #endif
         s = kova_word_spin(&l->state);

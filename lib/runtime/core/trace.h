@@ -127,7 +127,7 @@ static const char *kova_trace_name(const struct kova_frame *f) {
 // the runtime didn't start, as far as a stack reaches.
 static uintptr_t kova_trace_hi(uintptr_t lo) {
     const uintptr_t reach = kova_native_reach() != 0 ? kova_native_reach() : (uintptr_t)9 << 20;
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     const struct kova_fiber_guard *guard = kova_io_guard;
     if (guard != NULL) {
         const uintptr_t top = guard->lo + guard->size + KOVA_STACK_SIZE;

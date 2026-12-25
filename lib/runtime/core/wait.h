@@ -2,15 +2,14 @@
 // what the operation waits for (`kova_sys_wait`), or parks on a word (`kova_sys_address_wait`)
 // for a source-only subscription (e.g. a channel). Each wait links to the stops that
 // can end it or give it an earlier deadline.
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
+// A worker's inbox: the waits a wake has reached, newest first, for the worker to empty.
 struct kova_wait_wake {
     struct kova_sys_wakeup wakeup;
     // The dispatcher never acquires a source or registry lock while holding this.
     struct kova_word_lock lock;
     struct kova_waiter *pending;
 };
-
-static inline bool kova_wake_is_local(const struct kova_wait_wake *wake);
 #endif
 
 struct kova_stop_wait {
@@ -38,7 +37,7 @@ struct kova_waiter {
     _Alignas(4) uint32_t note;
     const struct kova_stop *stop;
     struct kova_wait_links links;
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     struct kova_wait_wake *owner; // NULL for the native thread waiter.
     // Under owner->lock. The source may still hold a subscription after
     // retirement, but a retired wait must never reenter the inbox.
@@ -55,12 +54,13 @@ KOVA_STATE _Thread_local struct kova_waiter kova_me;
 // Order: source lock -> registry lock -> worker inbox lock, never the reverse.
 KOVA_STATE struct kova_word_lock kova_stop_wait_lock = KOVA_WORD_LOCK_INIT;
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
-// The outermost real-I/O group whose workers this thread dispatches on.
-// Non-NULL only on those workers, through the group's structured cleanup.
+#ifdef KOVA_TASKS_SUSPEND
+// The outermost real-I/O group whose workers this thread dispatches on. Non-NULL only on those
+// workers, through the group's structured cleanup: `core/` asks no more of it than whether a wait
+// here suspends its task. A transport whose thread always does sets it once, to any group.
 KOVA_STATE _Thread_local struct kova_group *kova_io_group;
 static inline void kova_no_native_wait(const char *at) {
-    if (kova_io_group != NULL) kova_panic("native wait in the internal epoll slice", at);
+    if (kova_io_group != NULL) kova_panic("a thread's own wait where tasks suspend", at);
 }
 #else
 #define kova_no_native_wait(at) ((void)0)
@@ -79,7 +79,7 @@ __attribute__((unused)) static void kova_waiter_close(void) {
     kova_sys_wakeup_close(&kova_me.wakeup);
 }
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
 static void kova_wake_unlink(struct kova_waiter *w) {
     if (w->pending_link == NULL) return;
     *w->pending_link = w->pending_next;
@@ -121,7 +121,7 @@ static void kova_wake_retire(struct kova_waiter *w) {
 // wait, which unlinks it under this lock: a wake then does nothing, and a post
 // already made costs the worker one pass that finds nothing.
 static void kova_wake(struct kova_waiter *w, bool source) {
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     struct kova_wait_wake *owner = w->owner;
     if (owner != NULL) {
         kova_word_lock_take(&owner->lock);
@@ -239,11 +239,11 @@ __attribute__((unused)) static void kova_wait_end(struct kova_waiter *me) {
     me->links.used = 0;
 }
 
-// Ends a wait for good: no stop links it, and an epoll waiter never reenters its
+// Ends a wait for good: no stop links it, and a suspended task's waiter never reenters its
 // worker's inbox. A second call does nothing.
 static void kova_wait_retire(struct kova_waiter *me) {
     kova_wait_end(me);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (me->owner != NULL) kova_wake_retire(me);
 #endif
 }
@@ -273,7 +273,7 @@ static void kova_park_note(struct kova_waiter *me, uint64_t until) {
 // notify between release and park; the notification is sticky, so `park`
 // returns at once. The source can reach `me` until the subscription is cleared
 // under the lock, and a stop until `me` retires: the threads' park leaves it
-// for after, the dispatcher retires an epoll wait before its park returns
+// for after, the dispatcher retires a suspended task's before its park returns
 // (`park` gives true), and a retired waiter ignores a late notification.
 static void kova_park_source(struct kova_word_lock *lock, struct kova_waiter **subscription, struct kova_waiter *me,
                              const struct kova_stop *stop,
@@ -296,15 +296,10 @@ static bool kova_park_note_source(struct kova_waiter *me, const struct kova_stop
     return false;
 }
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
-static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at);
-static void kova_io_park_until(const struct kova_stop *stop, uint64_t until, const char *at);
-#endif
-
 // `kova_park_source` on this thread's transport. For sources and stops only;
 // waits for the OS go through `kova_wait_on`.
 __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (kova_io_group != NULL) {
         kova_io_park_notified(lock, subscription, stop, at);
         return;

@@ -29,6 +29,9 @@ program's, and one round of the stress suite, `lib/runtime/os/stress_test.c`: ta
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
 the data visible and wakes its waiter.
 
+On Linux without a sanitizer `lib/runtime/os/linux/suspend_test.c` runs too, once: the stress suite's patterns
+where tasks suspend over a transport of its own, with none of the epoll backend built.
+
 `lib/runtime/os/absent_test.c` is built once, for the thread backend, with every subject a system may lack
 absent (`lib/runtime/os/sys.h`): over `prelude.h` with `os/absent/`'s files in place of the system's.
 
@@ -60,6 +63,7 @@ HEAP = ROOT / 'vendor/mimalloc'
 SUITE = RUNTIME / 'os/conformance_test.c'
 LIBRARY = RUNTIME / 'os/library_test.c'
 STRESS = RUNTIME / 'os/stress_test.c'
+SUSPEND = RUNTIME / 'os/linux/suspend_test.c'
 ABSENT_SUITE = RUNTIME / 'os/absent_test.c'
 FLAGS = ['-std=gnu11', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-psabi', '-fno-math-errno',
          '-ffp-contract=off']
@@ -165,6 +169,11 @@ def remote(args):
     return code
 
 
+def suspends(target):
+    """Whether `SUSPEND` runs for TARGET."""
+    return target in build_runtime.PINS or target == 'host' and sys.platform == 'linux'
+
+
 def main(args):
     seconds = None
     if '--remote' in args:
@@ -180,7 +189,6 @@ def main(args):
         return 1
     # Without --stress, one round of the stress suite runs too, so that it keeps building.
     suites = [(SUITE, []), (LIBRARY, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
-    each = len(suites) * len(BUILDS) + (seconds is None)
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
     passed = built_only = failed = not_run = 0
     with (tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
@@ -193,6 +201,7 @@ def main(args):
         shutil.copy(RUNTIME / 'object.c', absent)
         for target in targets:
             how = runner(target, Path(scratch))
+            each = len(suites) * len(BUILDS) + (seconds is None and 1 + suspends(target))
             label = '' if target == 'host' else target + ' '
             if isinstance(how, str):
                 print(f'{label}not run ({how})')
@@ -212,6 +221,10 @@ def main(args):
                     exe = str(Path(scratch) / f'{target}-{suite.stem}-{name}')
                     built = pool.submit(how.compile, *FLAGS, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
                     jobs.append((target, name, how.prefix, exe, suite, argv, built))
+            if seconds is None and suspends(target):
+                exe = str(Path(scratch) / f'{target}-{SUSPEND.stem}')
+                built = pool.submit(how.compile, *FLAGS, *BUILDS['dev-threads'], '-I', RUNTIME, '-o', exe, SUSPEND, *how.inputs)
+                jobs.append((target, 'dev', how.prefix, exe, SUSPEND, [], built))
             if seconds is None:
                 # What the system's shared files keep for a subject that is absent goes unused.
                 exe = str(Path(scratch) / f'{target}-absent')
@@ -249,6 +262,7 @@ def main(args):
                 print(f'{name}: ended by signal {-ran.returncode}')
             verdict = (r'os conformance: [1-9]\d* checks passed' if suite == SUITE else
                        r'library conformance: [1-9]\d* checks passed' if suite == LIBRARY else
+                       r'runtime suspend: every pattern passed' if suite == SUSPEND else
                        r'absent conformance: [1-9]\d* checks passed' if suite == ABSENT_SUITE else
                        r'runtime stress: [1-9]\d* rounds? of [1-9]\d* patterns on io and cpu groups in .* s passed')
             if ran.returncode or not re.search(f'^{verdict}$', ran.stdout, re.M):

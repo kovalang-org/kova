@@ -9,7 +9,7 @@ static void kova_futex_sleep(uint32_t *word, uint32_t expected) {
     kova_cpu_resume(cpu);
 }
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
 // Fiber waiters need no kernel futex sleep. Bucket by word (not by worker),
 // so an unlock on any native thread can find them. The atomics still own the
 // predicates; the bucket interlocks compare/register with wake, which takes
@@ -114,7 +114,7 @@ __attribute__((noreturn, cold, noinline)) static void kova_lock_held(const char 
     kova_panic(reason, at);
 }
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
 // The C call of a task that a helper thread runs for it, with the locks the task holds meanwhile.
 struct kova_io_c_work {
     void (*run)(void *);
@@ -130,6 +130,49 @@ struct kova_io_c_work {
 // The caller cannot leave its lexical locks while borrowed work runs. Keep
 // this separately from the helper's scheduler state and its own holds.
 KOVA_STATE _Thread_local const struct kova_io_c_work *kova_io_c_current;
+
+// What a thread keeps for the task it runs. A transport saves it as it suspends the task's stack
+// and restores it as that stack runs again; a new stack starts from zeros and its task's `caller`.
+// A `_Thread_local` of the runtime's that a task needs after a wait goes here too.
+struct kova_io_locals {
+    const char *caller;
+    void *task;
+#ifdef KOVA_TRACE
+    struct kova_frame *trace;
+#endif
+    struct kova_world *sim_held;
+    struct kova_rw_hold *rw_holds;
+#if __has_feature(thread_sanitizer)
+    unsigned call_depth; // Each fiber has its own TSan call stack.
+#endif
+    struct kova_sys_c_error error;
+};
+
+KOVA_FN struct kova_io_locals kova_io_save(void) {
+    return (struct kova_io_locals){.caller = kova_caller, .task = kova_task_now,
+#ifdef KOVA_TRACE
+                                  .trace = kova_top,
+#endif
+                                  .sim_held = kova_sim_held, .rw_holds = kova_rw_holds,
+#if __has_feature(thread_sanitizer)
+                                  .call_depth = kova_call_depth,
+#endif
+                                  .error = kova_sys_c_error()};
+}
+
+KOVA_FN void kova_io_restore(struct kova_io_locals l) {
+    kova_caller = l.caller;
+    kova_task_now = l.task;
+#ifdef KOVA_TRACE
+    kova_top = l.trace;
+#endif
+    kova_sim_held = l.sim_held;
+    kova_rw_holds = l.rw_holds;
+#if __has_feature(thread_sanitizer)
+    kova_call_depth = l.call_depth;
+#endif
+    kova_sys_c_error_restore(l.error);
+}
 #endif
 
 // The `lock` statement uses a futex for threads waiting on a real-world mutex. In a
@@ -181,7 +224,7 @@ static void kova_mutex_check_world(const struct kova_mutex *m, struct kova_world
 __attribute__((noinline)) static void kova_mutex_wait(struct kova_mutex *m, struct kova_world *w, const char *at) {
     const void *owner = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
     if (owner == kova_lock_id(kova_task_now)) kova_lock_held("std::Mutex", at);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (kova_task_now == NULL && kova_io_c_current != NULL && owner == kova_io_c_current->lock_owner)
         kova_lock_held("std::Mutex", at);
 #endif
@@ -242,7 +285,7 @@ struct kova_rw_hold {
 // the next writer, so neither side starves.
 // - A reader adds one to `readers`. While a writer is pending or writes, `readers` is less
 //   `KOVA_RW_PENDING`, so the reader finds it below zero, is turned away, and waits for a
-//   token of `reader_sem` (or its batch's release in the epoll build).
+//   token of `reader_sem` (or its batch's release where tasks suspend).
 // - A writer takes `writer`, Rust's futex mutex, so writers come one at a time; then it
 //   takes `KOVA_RW_PENDING` off `readers`, and waits for a token of `writer_sem` until the
 //   readers counted there, `departing`, have left: the last of them gives it.
@@ -260,7 +303,7 @@ struct kova_sem {
 
 struct kova_rwmutex {
     // The readers that hold it or wait for a token, less `KOVA_RW_PENDING` while a writer
-    // holds `writer` (encoded with a phase bit in the epoll build). The lock and
+    // holds `writer` (encoded with a phase bit where tasks suspend). The lock and
     // unlock order the data, as every count below.
     uint32_t readers;
     // The readers a pending writer waits to leave: the last gives it a token of `writer_sem`.
@@ -283,7 +326,7 @@ struct kova_rwmutex {
     size_t waiting_count;
     size_t waiting_capacity;
     char writer_apart[64];
-#ifndef KOVA_INTERNAL_IO_EPOLL
+#ifndef KOVA_TASKS_SUSPEND
     struct kova_sem reader_sem;
 #endif
     struct kova_sem writer_sem;
@@ -291,7 +334,7 @@ struct kova_rwmutex {
 
 #define KOVA_RW_PENDING (1 << 30)
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
 // Count and phase must change together: a late reader behind the next
 // writer must not consume a wake meant for the preceding batch. Bias the
 // signed count into the low 31 bits, toggling the high bit only on release.
@@ -338,7 +381,7 @@ static void kova_rwmutex_check_held_by(struct kova_rwmutex *m, const void *owner
 // The task panics if it holds `m` already, shared or exclusive.
 static void kova_rwmutex_check_held(struct kova_rwmutex *m, const char *at) {
     kova_rwmutex_check_held_by(m, kova_lock_id(kova_task_now), kova_rw_holds, at);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (kova_task_now == NULL && kova_io_c_current != NULL)
         kova_rwmutex_check_held_by(m, kova_io_c_current->lock_owner, kova_io_c_current->read_holds, at);
 #endif
@@ -415,7 +458,7 @@ static void kova_sem_give(struct kova_sem *s, uint32_t n) {
     if (__atomic_load_n(&s->sleepers, __ATOMIC_SEQ_CST) > 0) kova_futex_wake(&s->tokens, (int)n);
 }
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
 static void kova_rwmutex_read_wait(struct kova_rwmutex *m, uint32_t phase, struct kova_world *w, const char *at) {
     for (;;) {
         const uint32_t current = __atomic_load_n(&m->readers, __ATOMIC_ACQUIRE);
@@ -459,7 +502,7 @@ static __attribute__((unused, noinline)) void kova_rwmutex_lock_shared(struct ko
     // readers as it counts.
     if (r <= 0 || r >= KOVA_RW_PENDING) {
         if (r >= 0) kova_panic("more tasks read a std::ReadWriteMutex at once than it counts", at);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
         kova_rwmutex_read_wait(m, arrived & KOVA_RW_PHASE, w, at);
 #else
         kova_rwmutex_take(m, &m->reader_sem, false, w, at);
@@ -503,7 +546,7 @@ static __attribute__((unused, noinline)) void kova_rwmutex_unlock(void *state) {
     __atomic_store_n(&m->world, NULL, __ATOMIC_RELAXED);
     const int32_t r = kova_rw_count(__atomic_add_fetch(&m->readers, KOVA_RW_RELEASE, __ATOMIC_SEQ_CST));
     if (r > 0) {
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
         kova_futex_wake(&m->readers, r);
 #else
         kova_sem_give(&m->reader_sem, (uint32_t)r);

@@ -39,18 +39,13 @@ struct kova_group {
     // Its cancel ends the tasks that haven't started: they never start (`kova_task_run`).
     bool skip;
     bool cpu;
-#ifdef KOVA_INTERNAL_IO_EPOLL
-    // The worker on which this group was opened. The outermost group may
-    // dispatch children elsewhere; its body and result writes stay here.
+#ifdef KOVA_TASKS_SUSPEND
+    // The transport's worker on which this group was opened; NULL for one whose tasks have
+    // threads. The outermost group may dispatch children elsewhere; its body and result
+    // writes stay here.
     struct kova_io_worker *io_worker;
 #endif
 };
-
-#ifdef KOVA_INTERNAL_IO_EPOLL
-static void kova_io_enqueue(struct kova_task *t, const char *at);
-static void kova_io_end(struct kova_group *g);
-static bool kova_io_defer_cpu_start(struct kova_task *t);
-#endif
 
 // Tasks on a simulated world, at the end.
 static void kova_sim_start(struct kova_task *t, const char *at);
@@ -101,7 +96,7 @@ KOVA_STATE _Thread_local struct kova_cpu_slots *kova_cpu_slot;
 
 // The group on a capability: its `self`, its table's `start`, and its `world()`.
 KOVA_FN void kova_group_open(struct kova_group *g, void *self, void (*start)(void *, void *), void *world, bool io_capable) {
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     g->io_worker = NULL;
 #endif
     g->self = self;
@@ -552,14 +547,14 @@ static void kova_task_job(void *job) {
     kova_task_run(job);
 }
 
-// Run a simulated task in its world's turns, an epoll group's task on its worker,
+// Run a simulated task in its world's turns, a task that suspends on its group's worker,
 // or a real task on a dedicated thread otherwise.
 KOVA_RT void kova_os_task_thread(void *job, const char *at) {
     if (((struct kova_task *)job)->world != NULL) {
         kova_sim_start(job, at);
         return;
     }
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (((struct kova_task *)job)->group->io_worker != NULL) {
         kova_io_enqueue(job, at);
         return;
@@ -731,7 +726,7 @@ KOVA_RT void kova_os_task_pool(void *job, const char *at) {
     }
     kova_word_lock_drop(&cpu->lock);
     if (!available) return;
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     if (kova_io_defer_cpu_start(t)) return;
 #endif
     kova_thread_go(kova_cpu_worker, t, t->at);
@@ -897,7 +892,7 @@ KOVA_FN void kova_group_wait(struct kova_group *g) {
     kova_cpu_switch();
     struct kova_cpu_slots *cpu = g->cpu ? kova_cpu_current() : NULL;
     bool native = true;
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     // The I/O dispatcher must remain free to run its other fibers.
     native = kova_io_group == NULL;
     if (!native) cpu = NULL;
@@ -907,6 +902,16 @@ KOVA_FN void kova_group_wait(struct kova_group *g) {
     while (g->unfinished > 0) {
         // Check for a job under the same lock as the park decision, so a
         // concurrent promotion cannot go unnoticed.
+#ifdef KOVA_TASKS_SUSPEND
+        // The transport found it room here, and it takes no slot.
+        struct kova_task *mine = g->io_worker != NULL ? kova_io_help(g) : NULL;
+        if (mine != NULL) {
+            kova_word_lock_drop(&g->lock);
+            kova_task_run(mine);
+            kova_word_lock_take(&g->lock);
+            continue;
+        }
+#endif
         struct kova_task *t = kova_cpu_help(cpu, g);
         if (t != NULL) {
             kova_word_lock_drop(&g->lock);
@@ -932,7 +937,7 @@ KOVA_FN void kova_group_end(struct kova_group *g) {
         t = next;
     }
     if (g->sim_started) kova_sim_group_end(g->world);
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     kova_io_end(g);
 #endif
 }

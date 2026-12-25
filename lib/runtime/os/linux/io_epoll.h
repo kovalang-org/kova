@@ -15,13 +15,6 @@ struct kova_io_bucket {
     struct kova_io_fd *by_fd, *by_token;
 };
 
-#ifdef KOVA_TRACE
-// The compiler emits one per spawn site, possibly in read-only data.
-struct kova_io_site {
-    const char *fn, *at;
-};
-#endif
-
 // Each worker owns its dispatcher and started stacks. Only its queue of
 // admitted, unstarted records and its wake inbox are shared. The root drives from its
 // native stack at waits and successful accepts; the other workers run a loop.
@@ -67,20 +60,6 @@ struct kova_io_pool {
     pthread_t hold_watch;
 #endif
     struct kova_io_worker workers[KOVA_IO_MAX_WORKERS];
-};
-
-struct kova_io_locals {
-    const char *caller;
-    void *task;
-#ifdef KOVA_TRACE
-    struct kova_frame *trace;
-#endif
-    struct kova_world *sim_held;
-    struct kova_rw_hold *rw_holds;
-#if __has_feature(thread_sanitizer)
-    unsigned call_depth; // Each fiber has its own TSan call stack.
-#endif
-    int error;
 };
 
 struct kova_io_fiber {
@@ -183,30 +162,10 @@ static void kova_io_enqueue(struct kova_task *t, const char *at) {
     kova_word_lock_drop(&pool->lock);
 }
 
-static struct kova_io_locals kova_io_save(void) {
-    return (struct kova_io_locals){.caller = kova_caller, .task = kova_task_now,
-#ifdef KOVA_TRACE
-                                  .trace = kova_top,
-#endif
-                                  .sim_held = kova_sim_held, .rw_holds = kova_rw_holds,
-#if __has_feature(thread_sanitizer)
-                                  .call_depth = kova_call_depth,
-#endif
-                                  .error = errno};
-}
-
-static void kova_io_restore(struct kova_io_locals l) {
-    kova_caller = l.caller;
-    kova_task_now = l.task;
-#ifdef KOVA_TRACE
-    kova_top = l.trace;
-#endif
-    kova_sim_held = l.sim_held;
-    kova_rw_holds = l.rw_holds;
-#if __has_feature(thread_sanitizer)
-    kova_call_depth = l.call_depth;
-#endif
-    errno = l.error;
+// A `cpu` block's tasks run on threads, where its join helps (`kova_cpu_help`); an `io` task has a fiber.
+static inline struct kova_task *kova_io_help(struct kova_group *g) {
+    (void)g;
+    return NULL;
 }
 
 static void kova_io_unmap_stack(struct kova_io_worker *w, void *mapping) {
@@ -484,7 +443,7 @@ static void kova_io_run(struct kova_io_fiber *f) {
             kova_thread_go(kova_cpu_worker, t, t->at);
             t = next;
         } while (t != NULL);
-        errno = root.error;
+        kova_sys_c_error_restore(root.error);
     }
     if (!f->done) return; // Parked; its stack and stop chain are still live.
 

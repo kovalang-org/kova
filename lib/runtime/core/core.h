@@ -160,7 +160,10 @@ struct kova_group;
 struct kova_world;
 struct kova_turn;
 
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
+// The guard page below the running task's own stack, whose `KOVA_STACK_SIZE` bytes follow it: the
+// transport sets it as it switches (`os/sys.h`). NULL on a thread's stack, and always where a
+// task's stack has no guard page: `kova_sys_stack` then gives the running task's own.
 struct kova_fiber_guard {
     uintptr_t lo;
     size_t size;
@@ -503,7 +506,7 @@ KOVA_RT bool kova_testing;
 // (`kova_sys_faults_thread`).
 
 // Every stack the runtime makes for the program's code is 8 MiB: a thread's that runs tasks,
-// simulated worlds or `#c(blocks)` calls (`kova_sys_thread_start`) and an epoll fiber's. The C
+// simulated worlds or `#c(blocks)` calls (`kova_sys_thread_start`) and a fiber's. The C
 // library's default is 128 KiB with musl, glibc's is the stack limit, or 2 MiB with none, and
 // macOS's 512 KiB, so a recursion that fits in one task would overflow in another build's,
 // host's or shell's. It is address space: a page is backed only once touched. Below it the C
@@ -573,7 +576,7 @@ __attribute__((noreturn, unused)) static void kova_panic_overflow(void) {
 // overwriting TSan's own state with return addresses: TSan's next event then faulted off the
 // stack, and the process died by that fault instead of this panic. Native calls count their
 // depth and panic as a stack overflow past 32Ki, leaving the other half for the runtime's,
-// C's and the sanitizer's own entries. A fiber keeps its own count (`io_epoll.h`).
+// C's and the sanitizer's own entries. A fiber keeps its own count (`kova_io_save`).
 #if __has_feature(thread_sanitizer)
 #define KOVA_CALL_DEPTH_MAX 32768u
 KOVA_STATE _Thread_local unsigned kova_call_depth;
@@ -596,7 +599,7 @@ KOVA_STATE _Thread_local struct kova_stack_room kova_stack_asked;
 // system knows.
 __attribute__((noinline, unused)) static bool kova_stack_find(uintptr_t at) {
     struct kova_stack s;
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     const struct kova_fiber_guard *guard = kova_io_guard;
     if (guard != NULL) s = (struct kova_stack){guard->lo + guard->size, KOVA_STACK_SIZE};
     else
@@ -654,11 +657,11 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
 #ifdef KOVA_CHECKED_HEAP
     kova_heap_fault(addr);
 #endif
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
     const struct kova_fiber_guard *guard = kova_io_guard;
 #endif
     const bool overflow =
-#ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_TASKS_SUSPEND
         guard != NULL ? addr - guard->lo < guard->size :
 #endif
         kova_stack_top != 0 && addr < kova_stack_top && kova_stack_top - addr <= kova_native_reach();

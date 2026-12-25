@@ -216,12 +216,9 @@ static void kova_io_c_run(void *data) {
     kova_caller = outer;
 }
 
-KOVA_FN bool kova_io_c_active(void) {
+KOVA_FN bool kova_io_c_call(void (*run)(void *), void *args, const char *at) {
     // The native root of a real group can drive dispatch while it waits, too.
-    return kova_io_group != NULL && kova_sim_now == NULL;
-}
-
-KOVA_FN void kova_io_c_call(void (*run)(void *), void *args, const char *at) {
+    if (kova_io_group == NULL || kova_sim_now != NULL) return false;
     struct kova_io_c_work work = {.run = run, .args = args, .at = at,
                                   .lock_owner = kova_lock_id(kova_task_now), .read_holds = kova_rw_holds,
 #ifdef KOVA_TRACE
@@ -229,6 +226,7 @@ KOVA_FN void kova_io_c_call(void (*run)(void *), void *args, const char *at) {
 #endif
     };
     kova_io_borrow_call(kova_io_c_run, &work, at);
+    return true;
 }
 #endif
 
