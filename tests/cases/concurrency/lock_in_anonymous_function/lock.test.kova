@@ -1,0 +1,340 @@
+// An anonymous function locks a mutex that lies in a captured value: the `lock` is on the place
+// itself, never on a copy, so what it changes is seen outside and by other tasks.
+import std
+import std::testing
+
+struct Part {
+    m: std::Mutex<u64>,
+    names: std::Mutex<List<String>>,
+}
+
+struct Shared {
+    m: std::Mutex<u64>,
+    rw: std::ReadWriteMutex<u64>,
+    part: Part,
+    pad: [40]u64,
+    n: u64,
+}
+
+enum Way {
+    Counted {
+        m: std::Mutex<u64>,
+    },
+    Idle,
+}
+
+fn part() Part {
+    return Part{
+        m: std::Mutex<u64>.new(0),
+        names: std::Mutex<List<String>>.new(List<String>.new()),
+    }
+}
+
+fn shared() Shared {
+    return Shared{
+        m: std::Mutex<u64>.new(1),
+        rw: std::ReadWriteMutex<u64>.new(0),
+        part: part(),
+        pad: [40]u64.filled(7),
+        n: 5,
+    }
+}
+
+iterator upto(n: u64) u64 {
+    for i in 0..<n {
+        yield i
+    }
+}
+
+fn each(n: u64, f: fn(u64) u64) u64 {
+    var sum: u64 = 0
+    for i in 0..<n {
+        sum += f(i)
+    }
+    return sum
+}
+
+fn now(f: fn()) {
+    f()
+}
+
+fn value(m: std::Mutex<u64>) u64 {
+    lock m {
+        return m
+    }
+}
+
+fn (s: Shared).add(n: u64) u64 {
+    return each(n, fn(k: u64) u64 {
+        lock mut s.m {
+            s.m.* += k
+        }
+        return s.pad[usize(k)] + s.n
+    })
+}
+
+fn (s: Shared).deeper(n: u64) u64 {
+    return each(n, fn(k: u64) u64 {
+        lock mut s.part.names {
+            if k % 2 == 0 {
+                return 0
+            }
+            s.part.names->push("a name long enough for the heap ${k}")
+        }
+        lock mut s.part.m {
+            s.part.m.* += 1
+            return s.part.m
+        }
+    })
+}
+
+fn (s: Shared).both_ways(n: u64) u64 {
+    return each(n, fn(k: u64) u64 {
+        lock mut s.rw {
+            s.rw.* += k
+        }
+        lock s.rw {
+            return s.rw
+        }
+    })
+}
+
+test "a field" {
+    let s: Shared = shared()
+    testing::expect(s.add(5) == 60 && value(s.m) == 11)
+    testing::expect(s.deeper(6) == 6 && value(s.part.m) == 3)
+    lock s.part.names {
+        testing::expect(s.part.names.len() == 3)
+        testing::expect(s.part.names[2] == "a name long enough for the heap 5")
+    }
+    testing::expect(s.both_ways(4) == 10)
+}
+
+test "a loop in it, and it in a loop" {
+    let s: Shared = shared()
+    now(fn() {
+        for i in 0..<4 {
+            lock s.m {
+                if s.m == 0 {
+                    break
+                }
+            }
+            lock mut s.m {
+                s.m.* += u64(i)
+            }
+        }
+        for x in upto(4) {
+            lock mut s.m {
+                if x == 2 {
+                    continue
+                }
+                s.m.* += x
+            }
+        }
+    })
+    testing::expect(value(s.m) == 11)
+    for x in upto(3) {
+        now(fn() {
+            lock mut s.m {
+                s.m.* += x
+            }
+        })
+    }
+    testing::expect(value(s.m) == 14)
+}
+
+test "one in another" {
+    let s: Shared = shared()
+    now(fn() {
+        let sum: u64 = each(3, fn(k: u64) u64 {
+            lock mut s.part.m {
+                s.part.m.* += k
+            }
+            return k
+        })
+        lock mut s.m {
+            s.m.* += sum
+        }
+    })
+    testing::expect(value(s.part.m) == 3 && value(s.m) == 4)
+}
+
+test "an item, and a field of one" {
+    let ms: [2]std::Mutex<u64> = [std::Mutex<u64>.new(1), std::Mutex<u64>.new(2)]
+    var parts = List<Part>.new()
+    for _ in 0..<3 {
+        parts->push(part())
+    }
+    let at: usize = 2
+    now(fn() {
+        lock mut ms[1] {
+            ms[1].* += 5
+        }
+        lock mut parts[at].m {
+            parts[at].m.* += 9
+        }
+        for i in 0..<parts.len() {
+            lock mut parts[i].m {
+                parts[i].m.* += 1
+            }
+        }
+    })
+    testing::expect(value(ms[0]) == 1 && value(ms[1]) == 7)
+    testing::expect(value(parts[0].m) == 1 && value(parts[2].m) == 10)
+}
+
+fn (s: mut Shared)->changed_around() {
+    s.n += 1
+    now(fn() {
+        lock mut s.m {
+            s.m.* += s.n
+        }
+    })
+    s.n += 1
+    s.m = std::Mutex<u64>.new(100)
+    now(fn() {
+        lock mut s.m {
+            s.m.* += s.n
+        }
+    })
+}
+
+test "a value that its owner changes before and after" {
+    var s: Shared = shared()
+    s->changed_around()
+    testing::expect(value(s.m) == 107 && s.n == 7)
+    s.m = std::Mutex<u64>.new(0)
+    now(fn() {
+        lock mut s.m {
+            s.m.* += s.n
+        }
+    })
+    testing::expect(value(s.m) == 7)
+}
+
+fn maybe_part(there: bool) ?Part {
+    if there {
+        return part()
+    }
+    return null
+}
+
+test "a tested optional, and a variant's field" {
+    let maybe: ?Part = maybe_part(true)
+    if maybe != null {
+        now(fn() {
+            lock mut maybe.m {
+                maybe.m.* += 3
+            }
+        })
+        testing::expect(value(maybe.m) == 3)
+    }
+    let way: Way = Way.Counted{ m: std::Mutex<u64>.new(1) }
+    match way {
+        Way.Counted => {
+            now(fn() {
+                lock mut way.m {
+                    way.m.* += 4
+                }
+            })
+            testing::expect(value(way.m) == 5)
+        }
+        Way.Idle => testing::expect(false)
+    }
+}
+
+test "tasks" (io: std::Io) {
+    let s: Shared = shared()
+    var sum: u64 = 0
+    taskgroup (io) {
+        for _ in 0..<4 {
+            sum += spawn s.add(30)
+            sum += spawn s.deeper(30)
+            sum += spawn s.both_ways(30)
+        }
+    }
+    testing::expect(sum > 0 && value(s.m) == 1 + 4 * 435 && value(s.part.m) == 60)
+    lock s.part.names {
+        testing::expect(s.part.names.len() == 60)
+    }
+    lock s.rw {
+        testing::expect(s.rw == 4 * 435)
+    }
+}
+
+struct Inner {
+    m: std::Mutex<u64>,
+    n: u64,
+}
+
+struct Outer {
+    state: std::Mutex<Inner>,
+    rw: std::ReadWriteMutex<Inner>,
+}
+
+fn inner() Inner {
+    return Inner{ m: std::Mutex<u64>.new(0), n: 2 }
+}
+
+fn (o: Outer).nested() {
+    lock mut o.state {
+        o.state.n += 1
+        now(fn() {
+            lock mut o.state.m {
+                o.state.m.* += 5
+            }
+        })
+        o.state.n += 1
+    }
+    lock o.rw {
+        now(fn() {
+            lock mut o.rw.m {
+                o.rw.m.* += o.rw.n
+            }
+        })
+    }
+}
+
+fn (o: Outer).seen() u64 {
+    var sum: u64 = 0
+    lock o.state {
+        lock o.state.m {
+            sum += o.state.m
+        }
+        sum += o.state.n
+    }
+    lock o.rw {
+        lock o.rw.m {
+            sum += o.rw.m * 100
+        }
+    }
+    return sum
+}
+
+test "under another lock" (io: std::Io) {
+    let o = Outer{
+        state: std::Mutex<Inner>.new(inner()),
+        rw: std::ReadWriteMutex<Inner>.new(inner()),
+    }
+    o.nested()
+    testing::expect(o.seen() == 209)
+    taskgroup (io) {
+        for _ in 0..<8 {
+            spawn o.nested()
+        }
+    }
+    testing::expect(o.seen() == 1865)
+}
+
+test "a writable view" {
+    var xs = List<Inner>.from([inner(), inner()])
+    let v: mut Inner = mut xs[1]
+    v.n += 1
+    now(fn() {
+        lock mut v.m {
+            v.m.* += v.n
+        }
+    })
+    v.n += 1
+    testing::expect(value(xs[0].m) == 0 && value(xs[1].m) == 3 && xs[1].n == 4)
+}
