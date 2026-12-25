@@ -77,6 +77,10 @@ def frozen_inputs(root, inputs, candidate):
     for name in ('regex', 'unicode'):
         tables = std / name / 'tables.kova'
         tables.write_bytes(re.sub(rb'\\0(?=[0-7])', rb'\\x00', tables.read_bytes()))
+    # A callback was `export fn` there, and is a `c fn` now. The spaces keep every later span where it was.
+    for name in ('os/os.kova', 'testing/testing.kova'):
+        source = std / name
+        source.write_bytes(source.read_bytes().replace(b'export fn', b'c      fn'))
     image = std_image(candidate, std, root / 'std-image', inputs[runner.BOOTSTRAP_ID])
     return inputs | {'KOVA_SELFHOST_STD_SOURCE': str(std), 'KOVA_SELFHOST_STD_PREFIX': str(image)}
 

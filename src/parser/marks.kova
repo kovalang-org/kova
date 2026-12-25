@@ -4,11 +4,17 @@ import std::mem
 import kova_compiler::ast
 import kova_compiler::diag
 import kova_compiler::lexer
+import kova_compiler::target
 
-// What stands before a declaration for C, and whether `pub` was among it.
+// What stands before a declaration for C.
 pub struct ForeignPrefix {
     pub side: ast::ForeignSide,
+    // Whether `pub` was among it.
     pub public: bool = false,
+    // The words as the file has them.
+    pub written: String,
+    // Whether it is `export` or `extern` without `c`, which `side` then guesses at and nothing has reported.
+    pub sideless: bool = false,
 }
 
 pub enum MemberOf implements std::Equality {
@@ -24,10 +30,10 @@ pub struct MemberMark {
 }
 
 // Reads `export c` or `c` before a declaration, or a foreign spelling of it.
-pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix!Error {
+pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix {
     let kw: Token = p->peek()
     if p.is_word(kw, "extern") {
-        return try p->extern_habit()
+        return p->extern_habit()
     }
     if kw.tag == Tag.Invalid && p.text(kw) == "@" {
         let word: Token = p->peek_next()
@@ -43,7 +49,11 @@ pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix!Error {
                 )
                 p->advance()
                 p->advance()
-                return ForeignPrefix{ side: ast::ForeignSide.exported(kw.start), .. }
+                return ForeignPrefix{
+                    side: ast::ForeignSide.exported(kw.start),
+                    written: "export c",
+                    ..
+                }
             }
             p->report(
                 kw.start,
@@ -64,52 +74,72 @@ pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix!Error {
     var exported = false
     var c = false
     var misplaced = false
+    var extern_ = false
     var last: Token = kw
     for {
         let word: Token = p->peek()
         if p.is_keyword(word, "pub") && !public {
             public = true
             misplaced = true
-        } else if p.is_keyword(word, "export") && !exported {
+        } else if p.is_keyword(word, "export") {
+            misplaced = misplaced || c || exported
             exported = true
-            misplaced = misplaced || c
         } else if p.is_word(word, "c") && !c {
             c = true
+        } else if p.is_word(word, "C") || p.is_word(word, "extern") {
+            c = true
+            misplaced = true
+            extern_ = extern_ || p.is_word(word, "extern")
         } else {
             break
         }
         last = word
         p->advance()
+        if p.is_word(word, "extern") && p->peek().tag == Tag.String {
+            last = p->advance()
+        }
     }
-    let side = ast::ForeignSide.of(kw.start, exported, c)
-    let written: String = side.header.words()
+    let side = ast::ForeignSide.of(kw.start, exported)
+    let words: String = side.header.words()
+    let written: String = p.src.text[usize(kw.start)..<usize(last.end)].clone()
+    let sideless: bool = exported && !c
     p->async_prefix()
     let after: Token = p->peek()
-    if misplaced {
+    // A `var` has an error of its own, whoever it is for.
+    if after.tag == Tag.KwVar {
+        return null
+    }
+    let constant: bool = p.is_keyword(after, "const") || after.tag == Tag.KwLet
+    if extern_ && after.tag == Tag.KwFn && !p.body_follows(p.pos) {
+        p->c_declaration(kw.start)
+        return null
+    }
+    if misplaced && !sideless {
         let what: String
         if after.tag == Tag.KwStruct {
             what = "struct"
-        } else if p.is_keyword(after, "const") {
+        } else if constant {
             what = "constant"
         } else {
             what = "function"
         }
-        let order: String
         let code: String
         let why: String
         if !public {
-            order = "`${written}`"
-            code = written.clone()
-            why = "`export` says that C's header has the ${what}, and `c` that C is whom it is for"
+            code = words.clone()
+            if exported {
+                why = "`export` says that C's header has the ${what}, and `c` that C is whom it is for"
+            } else {
+                why = "`c` says that the ${what} is for C"
+            }
         } else {
-            order = "`pub`, then `${written}`"
-            code = "pub ${written}"
-            why = "`pub` says which modules see the ${what}, and `${written}` that C has it too"
+            code = "pub ${words}"
+            why = "`pub` says which modules see the ${what}, and `${words}` that C has it too"
         }
         p->report_edit(
             kw.start,
             "export-pub",
-            "the words before `${p.text(after)}` go in the order ${order}: ${why}",
+            "what stands before `${p.text(after)}` is spelled `${code}`: ${why}",
             [kw.start, last.end],
             code,
             "",
@@ -124,7 +154,7 @@ pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix!Error {
         )
         return null
     }
-    if p.is_keyword(after, "const") && !exported {
+    if constant && !exported {
         p->report(
             kw.start,
             "export-place",
@@ -133,17 +163,48 @@ pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix!Error {
         )
         return null
     }
+    if constant && target::is_test(p.src.name) {
+        p->report(
+            kw.start,
+            "export-place",
+            "a test file's constants are its tests' own, and no header is built from them",
+            "move the constant to a file that isn't a test file, or remove `${written}`",
+        )
+        return null
+    }
+    if constant && sideless {
+        let public_: String = public_word(public)
+        // The header holds integers of a fixed width.
+        if p.peek_at(2).tag == Tag.Colon && FIXED_INTEGERS.contains(p.text(p.peek_at(3))) {
+            p->report_edit(
+                kw.start,
+                "export-habit",
+                "`export` alone doesn't say whom a constant is for: one in the library's header, for C, is declared `export c const`, and one for other Kova modules `pub const`",
+                [kw.start, last.end],
+                "${public_}export c",
+                "",
+            )
+        } else {
+            p->report(
+                kw.start,
+                "export-habit",
+                "`export` alone doesn't say whom a constant is for: one in the library's header, for C, is declared `export c const`, and is an integer of a fixed width; one for other Kova modules is `pub const`",
+                "write `pub const` if it is for other Kova modules, or `${public_}export c const` if it is for C",
+            )
+            return null
+        }
+    }
     if (
         after.tag == Tag.KwFn
         || after.tag == Tag.KwStruct
-        || p.is_keyword(after, "const")
+        || constant
         || p.is_keyword(after, "iterator")
     ) {
-        return ForeignPrefix{ side: side, public: public }
+        return ForeignPrefix{ side: side, public: public, written: own written, sideless: sideless }
     }
     let goes: String
     if exported {
-        goes = "`${written}` goes on a function C calls by name, or a struct or a constant it reads"
+        goes = "`export c` goes on a function C calls by name, or a struct or a constant it reads"
     } else {
         goes = "`c` goes on a function C calls through a pointer, or a struct with C's layout"
     }
@@ -195,7 +256,12 @@ pub fn publishes_to_c(text: String, tokens: []Token) bool {
 // Whether the token at `i` is the `c` of a declaration. `c` is no reserved word: only the word that
 // begins one, or that goes before it, says so.
 pub fn (p: Parser).begins_for_c(i: usize) bool {
-    if i + 1 >= p.tokens.len() || !p.is_word(p.tokens[i], "c") {
+    if i + 1 >= p.tokens.len() {
+        return false
+    }
+    let first: Token = p.tokens[i]
+    // No valid code has `C` there: it is `c`, miswritten.
+    if !p.is_word(first, "c") && !p.is_word(first, "C") {
         return false
     }
     let next: Token = p.tokens[i + 1]
@@ -209,81 +275,79 @@ pub fn (p: Parser).begins_for_c(i: usize) bool {
             }
             return false
         }
-        _ => return p.is_word(next, "type")
+        _ => return p.is_word(next, "type") || p.is_word(next, "extern")
     }
 }
 
-fn (p: mut Parser)->extern_habit() ?ForeignPrefix!Error {
-    for {
-        let kw: Token = p->peek()
-        if !p.is_word(kw, "extern") {
-            return try p->foreign_prefix()
+// Whether the function whose `fn` is the token at `at` has a body.
+fn (p: Parser).body_follows(at: usize) bool {
+    for t in p.tokens[at..] {
+        match t.tag {
+            Tag.Lbrace => return true
+            Tag.Newline, Tag.Eof, Tag.Semicolon => return false
+            _ => {}
         }
-        var i: usize = p.pos + 1
-        if p.tokens[i].tag == Tag.String {
-            i += 1
-        }
-        if p.tokens[i].tag == Tag.KwStruct {
-            p->report_edit(
-                kw.start,
-                "export-habit",
-                "there is no `extern`: a struct with C's layout is declared `c struct`, and one whose fields the package's header shows `export c struct`",
-                [kw.start, p.tokens[i].end],
-                "c struct",
-                "",
-            )
-            p.pos = i
-            return ForeignPrefix{ side: ast::ForeignSide.of(kw.start, false, true), .. }
-        }
-        let block: bool = p.tokens[i].tag == Tag.Lbrace
-        if !block && p.tokens[i].tag != Tag.KwFn {
-            return null
-        }
-        var body = false
-        if !block {
-            for tok in p.tokens[i..] {
-                if tok.tag == Tag.Lbrace {
-                    body = true
-                    break
-                }
-                if tok.tag == Tag.Newline || tok.tag == Tag.Eof || tok.tag == Tag.Semicolon {
-                    break
-                }
-            }
-        }
-        if !body {
-            p->report(
-                kw.start,
-                "c-habit",
-                "there is no `extern`: a C function is declared in C, in the package's `c.h` beside `kova.toml`, and a file with `import c` calls it as `c::name(…)`",
-                "remove this, and declare the function in `c.h`, or `#include` its library's header there",
-            )
-            p->skip_statement()
-            p->skip_newlines()
-            continue
-        }
+    }
+    return false
+}
+
+// Reports a declaration of a function of C's, and skips it.
+fn (p: mut Parser)->c_declaration(at: u32) {
+    p->report(
+        at,
+        "c-habit",
+        "there is no `extern`: a C function is declared in C, in the package's `c.h` beside `kova.toml`, and a file with `import c` calls it as `c::name(…)`",
+        "remove this, and declare the function in `c.h`, or `#include` its library's header there",
+    )
+    p->skip_statement()
+}
+
+fn (p: mut Parser)->extern_habit() ?ForeignPrefix {
+    let kw: Token = p->peek()
+    var i: usize = p.pos + 1
+    if p.tokens[i].tag == Tag.String {
+        i += 1
+    }
+    let next: Token = p.tokens[i]
+    if next.tag == Tag.KwStruct {
         p->report_edit(
             kw.start,
             "export-habit",
-            "there is no `extern`: a function C calls by its name is declared `export c fn`, and one it calls only through a pointer `c fn`",
-            [kw.start, p.tokens[i].end],
-            "export c fn",
+            "there is no `extern`: a struct with C's layout is declared `c struct`, and one whose fields the package's header shows `export c struct`",
+            [kw.start, next.end],
+            "c struct",
             "",
         )
         p.pos = i
-        return ForeignPrefix{ side: ast::ForeignSide.exported(kw.start), .. }
+        return ForeignPrefix{ side: ast::ForeignSide.of(kw.start, false), written: "c", .. }
+    }
+    if next.tag != Tag.KwFn && next.tag != Tag.Lbrace {
+        return null
+    }
+    if next.tag == Tag.Lbrace || !p.body_follows(i) {
+        p->c_declaration(kw.start)
+        return null
+    }
+    let end: u32 = p.tokens[i - 1].end
+    p.pos = i
+    return ForeignPrefix{
+        side: ast::ForeignSide.exported(kw.start),
+        written: p.src.text[usize(kw.start)..<usize(end)].clone(),
+        sideless: true,
+        ..
     }
 }
 
-// Gives a free, non-generic function its side for C.
-pub fn (p: mut Parser)->mark_foreign(f: mut ast::Fn, side: ast::ForeignSide) {
+// Gives a free, non-generic function its side for C. `at` is its `fn` among the tokens.
+pub fn (p: mut Parser)->mark_foreign(f: mut ast::Fn, prefix: ForeignPrefix, at: usize) {
+    let side: ast::ForeignSide = prefix.side
     let words: String = side.header.words()
     if f.operator != null {
         p->report(
             side.at,
             "export-place",
             "C has no name for an operator, and no pointer to one",
-            "remove `${words}`, and write a named `${words} fn` that applies the operator",
+            "remove `${prefix.written}`, and write a named `${words} fn` that applies the operator",
         )
         return
     }
@@ -306,7 +370,7 @@ pub fn (p: mut Parser)->mark_foreign(f: mut ast::Fn, side: ast::ForeignSide) {
             side.at,
             "export-place",
             "${diag::an("${words} fn")} is a free function${why}, and `${f.name.text(p.src)}` is attached to `${text}`",
-            "remove `${words}`, and write a free function C calls, as `${words} fn ${snake}_${f.name.text(p.src)}(…)`, which calls this one",
+            "remove `${prefix.written}`, and write a free function C calls, as `${words} fn ${snake}_${f.name.text(p.src)}(…)`, which calls this one",
         )
         return
     }
@@ -315,26 +379,132 @@ pub fn (p: mut Parser)->mark_foreign(f: mut ast::Fn, side: ast::ForeignSide) {
             side.at,
             "export-place",
             "${diag::an("${words} fn")} has one C signature, and `${f.name.text(p.src)}` has type parameters",
-            "remove `${words}`, and write ${diag::an("${words} fn")} for each type C calls it with, each calling this one",
+            "remove `${prefix.written}`, and write ${diag::an("${words} fn")} for each type C calls it with, each calling this one",
         )
         return
     }
-    f.foreign = side
+    if prefix.sideless {
+        f.foreign = p->sideless_fn(f, prefix, at)
+    } else {
+        f.foreign = side
+    }
+}
+
+// `pub ` if a fix has to write the word again.
+fn public_word(public: bool) String {
+    if public {
+        return "pub "
+    }
+    return ""
+}
+
+// Reports a function's `export` or `extern` without `c`, and says how C reaches it, as far as that shows.
+fn (p: mut Parser)->sideless_fn(f: ast::Fn, prefix: ForeignPrefix, at: usize) ast::ForeignSide {
+    let start: u32 = prefix.side.at
+    let name: String = f.name.text(p.src).clone()
+    let public: String = public_word(prefix.public)
+    let extern_: bool = prefix.written.starts_with("extern")
+    var message = "`export` alone doesn't say how C reaches `${name}`"
+    if extern_ {
+        message = "there is no `extern`"
+    }
+    message->append(
+        ": a function C calls by its name is an `export c fn`, and one it calls only through a pointer a `c fn`",
+    )
+    let gives_io: bool = (
+        f.params.len() > 0 && f.params[f.params.len() - 1].type_name.text(p.src) == "std::Io"
+    )
+    var pointer = false
+    if gives_io {
+        message->append("; only a call by name gives the `io` this one takes")
+    } else if target::is_test(p.src.name) {
+        pointer = true
+        message->append("; no header shows a test file, so C has a pointer to this one")
+    } else if p.signature_names_c(at) {
+        pointer = true
+        message->append("; no header can show a `c::` type, so C has a pointer to this one")
+    }
+    if pointer {
+        p->report_edit(
+            start,
+            "export-habit",
+            message,
+            [start, start + u32(prefix.written.len())],
+            "${public}c",
+            "",
+        )
+        return ast::ForeignSide.of(start, false)
+    }
+    let by_name = "write `${public}export c fn ${name}` if C calls it by name"
+    let by_pointer = "`${public}c fn ${name}` if C gets a pointer to it"
+    // Another language's `export` is `pub`; its `extern` isn't.
+    let for_kova = "or `pub fn ${name}` if it is for other Kova modules"
+    let fix: String
+    if extern_ && gives_io {
+        fix = own by_name
+    } else if extern_ {
+        fix = "${by_name}, or ${by_pointer}"
+    } else if gives_io {
+        fix = "${by_name}, ${for_kova}"
+    } else {
+        fix = "${by_name}, ${by_pointer}, ${for_kova}"
+    }
+    p->report(start, "export-habit", message, fix)
+    return prefix.side
+}
+
+// Whether the header of the function whose `fn` is the token at `at` names something of `c::`.
+fn (p: Parser).signature_names_c(at: usize) bool {
+    for i in at..<p.tokens.len() {
+        if p.tokens[i].tag == Tag.Lbrace {
+            return false
+        }
+        if p.is_word(p.tokens[i], "c") && p.tokens[i + 1].tag == Tag.ColonColon {
+            return true
+        }
+    }
+    return false
 }
 
 // Gives a non-generic struct its side for C.
-pub fn (p: mut Parser)->mark_foreign_struct(st: mut ast::Struct, side: ast::ForeignSide) {
+pub fn (p: mut Parser)->mark_foreign_struct(st: mut ast::Struct, prefix: ForeignPrefix) {
+    let side: ast::ForeignSide = prefix.side
     if st.params.len() > 0 {
         let word = "${side.header.words()} struct"
         p->report(
             side.at,
             "export-place",
             "${diag::an(word)} has one layout in C, under one name, and `${st.name.text(p.src)}` has type parameters",
-            "remove `${side.header.words()}`, and write ${diag::an(word)} for each type C needs, with the fields of each",
+            "remove `${prefix.written}`, and write ${diag::an(word)} for each type C needs, with the fields of each",
         )
         return
     }
     st.foreign = side
+    if !prefix.sideless {
+        return
+    }
+    let name: String = st.name.text(p.src).clone()
+    let public: String = public_word(prefix.public)
+    var message = "`export` alone doesn't say whether the package's header shows the fields of `${name}`: an `export c struct` is in it, and a `c struct` has C's layout inside the package only"
+    if target::is_test(p.src.name) {
+        st.foreign = ast::ForeignSide.of(side.at, false)
+        message->append("; no header shows a test file")
+        p->report_edit(
+            side.at,
+            "export-habit",
+            message,
+            [side.at, side.at + u32(prefix.written.len())],
+            "${public}c",
+            "",
+        )
+        return
+    }
+    p->report(
+        side.at,
+        "export-habit",
+        message,
+        "write `${public}export c struct ${name}` if a signature or a struct of the header names it, `${public}c struct ${name}` if not, or `pub struct ${name}` if it is for other Kova modules",
+    )
 }
 
 // Reads `#name` with optional names or `name: "text"` arguments.
@@ -1183,3 +1353,5 @@ fn (p: mut Parser)->unknown_member_mark(hash: Token, name: Token, field: bool) {
 }
 
 const RENAMES: [8]String = ["rename", "json", "serde", "name", "alias", "field", "tag", "wire"]
+
+const FIXED_INTEGERS: [8]String = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
