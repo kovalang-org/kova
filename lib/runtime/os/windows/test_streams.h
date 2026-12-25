@@ -601,7 +601,7 @@ static void test_terminal(void) {
     DWORD wrote;
     CHECK(WriteFile(c->keys, "", 1, &wrote, NULL)); // Ctrl-Space
     SHOWN(c, "h\xc3\xa9llo \xf0\x9f\x98\x80");
-    SHOWN(c, "Secret: ");
+    SHOWN(c, "Secret:"); // painted again after the new size, a line goes without the blanks at its end
     WaitForSingleObject(c->process, 9000);
     CHECK(strstr(c->shown, "sswort") == NULL && strstr(c->shown, "**") == NULL);
     console_close(c, 0);

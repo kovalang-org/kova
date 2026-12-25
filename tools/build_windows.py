@@ -37,7 +37,7 @@ import runtime_entries
 
 X64, ARM64 = TRIPLES = ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
 KIT = Path('vendor/runtime/windows-headers.tar.xz')
-KIT_SHA256 = 'aa752fca6c4a89923027ee7cfc12dfcca737f676c1a17d816460f762ccf72bc4'
+KIT_SHA256 = '6bf0460f02d91b89799c4ba71ad9655e7b53128086d4e41bf9368f5c8fac1808'
 CHECK, TLS = Path('tools/windows_check.c'), Path('tools/windows_tls.c')
 # The runtime's shared part and its flag, which `runtime_layout.py` has Clang read for Windows.
 RUNTIME_READ = (Path('tools/runtime_portable.c'), ['-Ilib/runtime'])
@@ -324,13 +324,14 @@ CHECKED = ('std', 'heap', 'support')
 SUITE_MODES = {'development': ['-DKOVA_TRACE=1'], 'release': []}
 SUITE = ['-DKOVA_TEST_THREADS="os/windows/test_threads.h"', '-DKOVA_TEST_SYSTEM="os/windows/test.h"',
          '-DKOVA_TEST_FILES="os/windows/test_files.h"', '-DKOVA_TEST_STREAMS="os/windows/test_streams.h"',
-         '-DKOVA_TEST_LIBRARY="os/windows/test_library.h"', '-DKOVA_TEST_NO_PIPES']
+         '-DKOVA_TEST_NET="os/windows/test_net.h"', '-DKOVA_TEST_LIBRARY="os/windows/test_library.h"', '-DKOVA_TEST_NO_PIPES']
 SUITES = ('conformance', 'stress', 'absent', 'library')
 LIBRARY_HOST = Path('tools/windows_library.c')
 SUITE_IMPORTS = {
     'ucrtbase.dll': '''
         __C_specific_handler _beginthreadex atof feclearexcept fegetround fesetround fflush fputc frexp ldexp nextafter
         remove setlocale strncmp strtoll''',
+    'ws2_32.dll': 'gethostname htonl inet_pton socket',
     'kernel32.dll': '''
         AllocConsole AssignProcessToJobObject ClosePseudoConsole CopyFileW CreateDirectoryA CreateFileA CreateJobObjectW CreateNamedPipeA
         CreatePipe CreateProcessW CreatePseudoConsole DeviceIoControl ExitProcess FlsAlloc FlsSetValue FreeConsole

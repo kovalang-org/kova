@@ -186,7 +186,7 @@ static size_t system_cpus(void) {
 // The room is the lowest part of the thread's stack, which none of it can be read of yet: so an address at the top.
 static void *fault_room(void) {
     ULONG room = 0;
-    CHECK(SetThreadStackGuarantee(&room) && room >= KOVA_WINDOWS_HANDLER_ROOM);
+    CHECK(SetThreadStackGuarantee(&room) && room >= kova_handler_room());
     const struct kova_stack s = kova_sys_stack();
     return (void *)(s.lo + s.size - 8);
 }
@@ -696,7 +696,7 @@ static void test_print_overlapped(void) {
     CHECK(whole == PRINTERS * PRINTED);
 }
 
-#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS STREAM_TESTS
+#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS STREAM_TESTS NET_TESTS
 
 // ── What a parked task costs ────────────────────────────────────────────────────────────────
 // `parked N` prints the memory that N tasks asleep commit, each: in this process, and in the system, which counts what

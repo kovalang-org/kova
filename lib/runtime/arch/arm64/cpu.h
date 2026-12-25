@@ -15,3 +15,8 @@ static inline void kova_spin(void) {
 static inline void kova_clock_after_stores(void) {
     __asm__ volatile("dsb ish" ::: "memory");
 }
+
+// How many bytes the registers take that not every processor has, saved for a handler of faults: not known, so none.
+static inline unsigned kova_registers_size(void) {
+    return 0;
+}

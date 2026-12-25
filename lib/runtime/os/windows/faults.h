@@ -49,8 +49,8 @@ KOVA_SYS bool kova_sys_faults_thread(void) {
     const DWORD saved = GetLastError();
     ULONG room = 0;
     // A thread that has more keeps it.
-    bool kept = SetThreadStackGuarantee(&room) && room >= KOVA_WINDOWS_HANDLER_ROOM;
-    room = KOVA_WINDOWS_HANDLER_ROOM;
+    bool kept = SetThreadStackGuarantee(&room) && room >= kova_handler_room();
+    room = kova_handler_room();
     if (!kept) kept = SetThreadStackGuarantee(&room);
     SetLastError(saved);
     return kept;

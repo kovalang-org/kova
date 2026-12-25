@@ -2159,35 +2159,55 @@ static void test_terminal(void) {
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(master);
 }
+#endif
 
 // ── The HTTP disconnect watcher ─────────────────────────────────────────────────────────────
+// Two ends of a connection of this machine, by the runtime's own calls.
+static void net_pair(void *ends[2]) {
+    void *l;
+    char at[32];
+    CHECK(kova_native_os_net_listen(NULL, NULL, REF(text("127.0.0.1:0")), &l, here) == 0);
+    snprintf(at, sizeof at, "127.0.0.1:%u", (unsigned)kova_os_net_port(l, here));
+    CHECK(kova_native_os_net_connect(NULL, NULL, REF(text(at)), &ends[0], here) == 0);
+    CHECK(kova_os_net_accept(NULL, NULL, &l, &ends[1], here) == 0);
+    kova_os_net_drop(l, 0, here);
+}
+
 static void test_hangup(void) {
-    int pair[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    void *ends[2];
+    net_pair(ends);
     void *gone = kova_os_stop_new(here);
-    kova_sys_hangup_watch(pair[0], gone, here);
+    kova_os_net_watch(NULL, ends[0], gone, here);
     // Bytes the peer sends, left unread, are not its end.
-    CHECK(write(pair[1], "x", 1) == 1);
+    CHECK(kova_native_os_net_write_ref(NULL, NULL, ends[1], BYTES("x", 1), here) == 0);
     pause_ms(50);
     CHECK(!kova_os_stop_requested(gone, here));
     // Its end is, behind the unread bytes.
-    close(pair[1]);
+    kova_os_net_drop(ends[1], 2, here);
     for (int tries = 0; tries < 500 && !kova_os_stop_requested(gone, here); tries++) pause_ms(10);
     CHECK(kova_os_stop_requested(gone, here));
-    kova_sys_hangup_unwatch(pair[0], here);
-    close(pair[0]);
+    kova_os_net_unwatch(ends[0], here);
     kova_os_stop_drop(gone, here);
+    kova_os_net_drop(ends[1], 1, here);
+    kova_os_net_drop(ends[0], 2, here);
+    kova_os_net_drop(ends[0], 1, here);
     // A socket unwatched before anything happens to it.
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    net_pair(ends);
     gone = kova_os_stop_new(here);
-    kova_sys_hangup_watch(pair[0], gone, here);
-    kova_sys_hangup_unwatch(pair[0], here);
-    close(pair[1]);
+    kova_os_net_watch(NULL, ends[0], gone, here);
+    kova_os_net_unwatch(ends[0], here);
+    kova_os_net_drop(ends[1], 2, here);
+    kova_os_net_drop(ends[1], 1, here);
     pause_ms(50);
     CHECK(!kova_os_stop_requested(gone, here));
-    close(pair[0]);
+    kova_os_net_drop(ends[0], 2, here);
+    kova_os_net_drop(ends[0], 1, here);
     kova_os_stop_drop(gone, here);
 }
+
+#ifdef KOVA_TEST_NET
+#include KOVA_TEST_NET
+#endif
 
 // ── Addresses ───────────────────────────────────────────────────────────────────────────────
 // The runtime takes an address written as numbers just where `inet_pton` does on Linux, for a host of a
@@ -2209,6 +2229,7 @@ static void test_addresses(void) {
     CHECK(!kova_net_ipv4("01.2.3.4") && !kova_net_ipv4("1.2.3.00") && !kova_net_ipv6("::01.2.3.4") && !kova_net_ipv6("fe80::1%lo"));
 }
 
+#ifndef KOVA_TEST_SYSTEM
 // ── Signals ─────────────────────────────────────────────────────────────────────────────────
 static void test_signals(void) {
     const uint8_t last = kova_os_signal_last(here);
@@ -2488,7 +2509,7 @@ static const struct {
     TEST(files), TEST(pipes), TEST(pipe_stops),
     POSIX_TEST(process_event, "no processes yet"), POSIX_TEST(processes, "no processes yet"),
     POSIX_TEST(this_executable, "no processes yet"), TEST(terminal),
-    POSIX_TEST(hangup, "no network yet"), POSIX_TEST(addresses, "no network yet"), POSIX_TEST(signals, "no signals yet"),
+    TEST(hangup), TEST(addresses), POSIX_TEST(signals, "no signals yet"),
 #if defined(KOVA_INTERNAL_IO_EPOLL) || !defined(KOVA_TEST_SYSTEM)
     TEST(fibers),
 #endif

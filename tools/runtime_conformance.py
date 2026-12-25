@@ -84,7 +84,7 @@ BUILDS = {
     'release-threads': ['-O2'],
 }
 # The files of a system that `os/absent/`'s take the place of.
-SUBJECTS = ('files', 'fslock', 'testdata', 'streams', 'print', 'tty', 'net', 'process', 'signal')
+SUBJECTS = ('files', 'fslock', 'testdata', 'streams', 'print', 'tty', 'net', 'roots', 'process', 'signal')
 SANITIZERS = {
     'host-tsan': ['clang', '-g', '-fsanitize=thread'],
     'host-asan': ['clang', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],

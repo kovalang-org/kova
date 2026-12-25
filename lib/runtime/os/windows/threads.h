@@ -39,6 +39,18 @@ static DWORD WINAPI kova_thread_run(void *p) {
 #else
 #define KOVA_WINDOWS_HANDLER_ROOM ((ULONG)16 << 10)
 #endif
+
+// The room a thread asks for. Windows first writes the registers of the thread that faulted there, 1 to 3 KB of them on most
+// processors, 11 on one with AMX, whether or not the thread uses it: whole pages of them come on top.
+static ULONG kova_handler_room(void) {
+    static ULONG room; // the same in every thread; under a hypervisor `cpuid` is slow
+    ULONG r = __atomic_load_n(&room, __ATOMIC_RELAXED);
+    if (r != 0) return r;
+    r = KOVA_WINDOWS_HANDLER_ROOM + (kova_registers_size() & ~4095u);
+    __atomic_store_n(&room, r, __ATOMIC_RELAXED);
+    return r;
+}
+
 static size_t kova_stack_kept(ULONG room) {
     return (room != 0 ? room : 2 * 4096) + 2 * 4096;
 }
@@ -49,7 +61,7 @@ KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t
     struct kova_thread_job *job = HeapAlloc(GetProcessHeap(), 0, sizeof *job);
     if (job == NULL) return ERROR_NOT_ENOUGH_MEMORY;
     *job = (struct kova_thread_job){run, arg};
-    const size_t reserve = stack == 0 ? 0 : stack + kova_stack_kept(KOVA_WINDOWS_HANDLER_ROOM);
+    const size_t reserve = stack == 0 ? 0 : stack + kova_stack_kept(kova_handler_room());
     const HANDLE made = CreateThread(NULL, reserve, kova_thread_run, job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (made == NULL) {
         const kova_sys_error e = (kova_sys_error)GetLastError();

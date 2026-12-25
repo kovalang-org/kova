@@ -236,7 +236,8 @@
 #include "os/windows/process.h"
 #include "os/windows/fslock.h"
 #include "os/windows/testdata.h"
-#include "os/absent/net.h"
+#include "os/windows/net.h"
+#include "os/windows/roots.h"
 #include "os/absent/process.h"
 #include "os/absent/signal.h"
 #ifndef KOVA_LIBRARY

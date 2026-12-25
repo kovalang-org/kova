@@ -1,7 +1,9 @@
 // `tls::Roots`: the certificates a client trusts, as roots of the chains servers send: the
 // system's, a program's own, or both.
 import std
+import std::der
 import std::fs
+import std::os
 import std::x509
 
 // The files a system keeps its roots in, one bundle of PEM each, as Go's `crypto/x509` lists
@@ -28,6 +30,13 @@ pub struct Roots {
 // The system's roots: the bundle `SSL_CERT_FILE` names, where it is set, else the first of
 // the files the systems keep theirs in that opens (as Go). A certificate of the bundle that
 // doesn't parse is left out, as Go leaves it. No bundle is `NotFound`.
+//
+// Windows has a store of them: there they are those that Windows itself trusts for servers, a
+// company's own among them, less any whose new certificates it refuses. A new Windows has few, and
+// fetches another when a program that leaves the check to Windows first meets it: until then a
+// site under it is `CertificateUntrusted`. To bring it, open the site once with Windows' own
+// `curl.exe`, which fails too where Windows is set to fetch none; or name a bundle in
+// `SSL_CERT_FILE`, or add the root to these.
 // Also: Go "x509.SystemCertPool".
 #needs(files)
 pub fn Roots.system(io: std::Io) Roots!std::IoError {
@@ -37,6 +46,18 @@ pub fn Roots.system(io: std::Io) Roots!std::IoError {
         let text: String = try read_file(chosen, io)
         roots->add_bundle(text)
         return roots
+    }
+    if os::real(io.world()) {
+        var store = ""
+        let got: u8 = os::root_store(mut store)
+        if got != os::ROOTS_IN_FILES {
+            try std::IoError.of(got)
+            roots->add_store(store)
+            if roots.certificates.len() == 0 {
+                return std::IoError.NotFound
+            }
+            return roots
+        }
     }
     for path in BUNDLES {
         let text: String!std::IoError = read_file(path, io)
@@ -71,6 +92,23 @@ pub fn (roots: mut Roots)->add_pem(text: String) !x509::ParseError {
         return x509::ParseError{ at: 0, kind: x509::ParseErrorKind.BadPem }
     }
     roots.certificates->append(own certificates)
+}
+
+// Adds each certificate of `store`, one's DER after another's, that parses.
+fn (roots: mut Roots)->add_store(store: []u8) {
+    var left = der::Cursor.over(store)
+    for !left.empty() {
+        let next: der::Value!der::ParseError = left->next(store)
+        if next.error != null {
+            return
+        }
+        let parsed: x509::Certificate!x509::ParseError = x509::Certificate.parse(
+            store[next.start..<next.body.end],
+        )
+        if parsed.error == null {
+            roots.certificates->push(own parsed)
+        }
+    }
 }
 
 // Adds each certificate of the bundle `text` that parses, block by block.

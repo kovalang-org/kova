@@ -189,6 +189,75 @@ static void test_late_calls(void) {
     }
 }
 
+// ── The network ─────────────────────────────────────────────────────────────────────────────
+// A listener and a connection with a wait in it, on a thread of the host's; on Windows the watch of a peer too, which on
+// other systems is a program's alone.
+#ifdef KOVA_TEST_THREADS
+// Whether Winsock runs: the count its host has, or has not, is as it was once the library's sockets are closed.
+static bool net_host(void) {
+    char name[256];
+    return gethostname(name, sizeof name) == 0;
+}
+#endif
+
+static void net_exchange(void) {
+    void *l, *c, *s, *none;
+    char at[32];
+    const kova_string any = KOVA_STRING("127.0.0.1:0", 11);
+    kova_library_enter();
+    CHECK(kova_native_os_net_listen(NULL, NULL, &any, &l, here) == 0);
+    const int len = snprintf(at, sizeof at, "127.0.0.1:%u", (unsigned)kova_os_net_port(l, here));
+    const kova_string to = KOVA_STRING(at, (size_t)len);
+    CHECK(kova_native_os_net_connect(NULL, NULL, &to, &c, here) == 0);
+    CHECK(kova_os_net_accept(NULL, NULL, &l, &s, here) == 0);
+    struct kova_stop soon = {.until = kova_sys_monotonic() + 2000000, .due = KOVA_TIMED_OUT};
+    CHECK(kova_os_net_accept(NULL, &soon, &l, &none, here) == KOVA_TIMED_OUT);
+    uint8_t byte = 0;
+    CHECK(kova_native_os_net_write_ref(NULL, NULL, c, &(const struct kova_native_bytes){(const uint8_t *)"x", 1}, here) == 0);
+    CHECK(kova_native_os_net_read(NULL, NULL, s, &(const struct kova_native_mut_bytes){&byte, 1}, here) == 1 && byte == 'x');
+#ifdef KOVA_TEST_THREADS
+    CHECK(net_host());
+    // A name whose lookup is stopped, as a rule: Windows looks it up on a thread of its own.
+    const kova_string name = KOVA_STRING("kova.invalid:80", 15);
+    soon.until = kova_sys_monotonic() + 1000000;
+    CHECK(kova_native_os_net_connect(NULL, &soon, &name, &none, here) != 0);
+    for (int i = 0; i < 3; i++) {
+        void *gone = kova_os_stop_new(here);
+        kova_os_net_watch(NULL, s, gone, here);
+        if (i == 2) kova_os_net_drop(c, 2, here);
+        for (int tries = 0; i == 2 && tries < 5000 && !kova_os_stop_requested(gone, here); tries++) Sleep(1);
+        CHECK(kova_os_stop_requested(gone, here) == (i == 2));
+        kova_os_net_unwatch(s, here);
+        kova_os_stop_drop(gone, here);
+    }
+#else
+    kova_os_net_drop(c, 2, here);
+#endif
+    kova_os_net_drop(c, 1, here);
+    kova_os_net_drop(s, 2, here);
+    kova_os_net_drop(s, 1, here);
+    kova_os_net_drop(l, 0, here);
+    kova_library_leave();
+}
+
+static void *net_main(void *unused) {
+    (void)unused;
+    for (int i = 0; i < 20; i++) net_exchange();
+    return NULL;
+}
+
+static void test_network(void) {
+    pthread_t id[4];
+#ifdef KOVA_TEST_THREADS
+    const bool before = net_host();
+#endif
+    for (int i = 0; i < 4; i++) CHECK(pthread_create(&id[i], NULL, net_main, NULL) == 0);
+    for (int i = 0; i < 4; i++) CHECK(pthread_join(id[i], NULL) == 0);
+#ifdef KOVA_TEST_THREADS
+    CHECK(net_host() == before);
+#endif
+}
+
 #ifdef KOVA_TEST_LIBRARY // the file of a system with tests of its own
 #include KOVA_TEST_LIBRARY
 #endif
@@ -200,6 +269,7 @@ int main(void) {
 #endif
     test_scope();
     test_late_calls();
+    test_network();
 #ifdef KOVA_TEST_LIBRARY
     test_system();
 #endif

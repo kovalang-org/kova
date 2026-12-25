@@ -91,7 +91,7 @@ TRANSPORT = re.compile(r'epoll|\bKOVA_INTERNAL_IO_', re.I)
 LINUX_PATH = re.compile(r'"/(?:proc|sys)(?:/|")')
 ROOT_FILES = {'object.c', 'prelude.h', 'os/windows/support.c'}
 # The files of a system whose subject has another's name.
-SUBJECT = {name: 'files' for name in ('access', 'fslock', 'paths', 'testdata')}
+SUBJECT = {**{name: 'files' for name in ('access', 'fslock', 'paths', 'testdata')}, 'roots': 'net'}
 DEFINED = re.compile(r'^KOVA_(RT|SYS|FN) ([^;{}]*?\b(kova_\w+)\([^;{}]*\)) \{', re.M)
 # How `core/` is read where the system isn't POSIX: what each build of the runtime defines.
 READINGS = (

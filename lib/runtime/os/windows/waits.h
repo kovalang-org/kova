@@ -98,6 +98,16 @@ KOVA_SYS void kova_sys_wait(const struct kova_sys_wakeup *w, const struct kova_s
     SetLastError(saved);
 }
 
+// The event of this thread's overlapped calls, one at a time: each is over before the wait for it returns. Made at the
+// first, and given back with the thread's wakeup. NULL where Windows has none to give. Windows takes back an earlier
+// call's signal as it starts one.
+static _Thread_local HANDLE kova_wait_done;
+
+static HANDLE kova_wait_event(void) {
+    if (kova_wait_done == NULL) kova_wait_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    return kova_wait_done;
+}
+
 KOVA_SYS kova_sys_error kova_sys_wakeup_open(struct kova_sys_wakeup *w) {
     if (w->os[0] != 0) return 0;
     const DWORD saved = GetLastError();
@@ -116,6 +126,8 @@ KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
 }
 
 KOVA_SYS void kova_sys_wakeup_close(struct kova_sys_wakeup *w) {
+    if (kova_wait_done != NULL) CloseHandle(kova_wait_done);
+    kova_wait_done = NULL;
     if (w->os[0] == 0) return;
     const DWORD saved = GetLastError();
     CloseHandle(kova_handle(w->os[0]));

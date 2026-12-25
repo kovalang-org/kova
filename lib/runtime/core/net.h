@@ -9,6 +9,8 @@
 #define KOVA_NET_RESET 13
 #define KOVA_NET_IN_USE 14
 #define KOVA_NET_UNKNOWN_HOST 15
+// What `os::root_store` gives where the system keeps its trusted certificates in files (`std::os`).
+#define KOVA_ROOTS_IN_FILES 255
 
 struct kova_sock {
     // The world it was opened in: NULL for the real OS's.
@@ -39,8 +41,9 @@ struct kova_sock {
     struct kova_bytes in;
     size_t in_pos;
     bool in_ended;
-    // The active HTTP handler's disconnect stop, registered in this world's turn.
-    struct kova_stop *sim_gone;
+    // What tells the active HTTP handler that its peer has gone. In a simulated world its stop, registered
+    // in this world's turn; on the real OS what the system keeps for it.
+    void *watch;
     bool reading;
     // Whether an idle http::Client pool owns this simulated connection.
     bool http_idle;
@@ -433,7 +436,7 @@ static void kova_sim_let_go(struct kova_sock *s, uint8_t part) {
     } else {
         struct kova_sock *p = s->peer;
         p->in_ended = true;
-        if (p->sim_gone != NULL) kova_stop_cancel(p->sim_gone, KOVA_CANCELLED, p->world);
+        if (p->watch != NULL) kova_stop_cancel(p->watch, KOVA_CANCELLED, p->world);
         kova_sock_wake(p);
     }
 }
@@ -521,7 +524,7 @@ KOVA_RT void kova_os_net_watch(void *world, void *socket, void *gone, const char
     kova_sock_same_world(s, world, at);
     if (world != NULL) {
         struct kova_world *w = kova_sim_mine(world, at);
-        s->sim_gone = gone;
+        s->watch = gone;
         if (s->in_ended) kova_stop_cancel(gone, KOVA_CANCELLED, w);
         return;
     }
@@ -532,7 +535,7 @@ KOVA_RT void kova_os_net_unwatch(void *socket, const char *at) {
     struct kova_sock *s = socket;
     if (s->world != NULL) {
         kova_sim_mine(s->world, at);
-        s->sim_gone = NULL;
+        s->watch = NULL;
         return;
     }
     kova_real_net_unwatch(s, at);
