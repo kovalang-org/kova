@@ -66,7 +66,6 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
     ((int)syscall(SYS_renameat2, from_dir, from, to_dir, to, RENAME_NOREPLACE))
 #define KOVA_SYS_ALT_STACK ((size_t)1 << 16)
 #define KOVA_SYS_SIGNALS_IGNORED SIGCHLD, SIGCONT, SIGURG, SIGWINCH
-#define KOVA_SYS_START() ((void)0)
 #ifdef KOVA_LIBRARY
 #define KOVA_SYS_STACK_LABEL __asm("__start_kova_stack")
 #else

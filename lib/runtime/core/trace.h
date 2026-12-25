@@ -212,7 +212,7 @@ static bool kova_cursor_peek(struct kova_cursor *c, struct kova_trace_line *out)
     const struct kova_frame *r = kova_cursor_record(c);
     if (r != NULL) {
         *out = (struct kova_trace_line){kova_trace_name(r), r->at,
-                                        r->fn == &kova_trace_run_marker ? ((const struct kova_trace_run *)r)->count : 1};
+                                        r->fn == &kova_trace_run_marker ? (size_t)((const struct kova_trace_run *)(const void *)r)->count : 1};
         return true;
     }
     if (!c->found || (c->f->flags & KOVA_PC_STOP)) return false;
@@ -253,7 +253,8 @@ static uintptr_t kova_trace_record(const struct kova_pc *t, uintptr_t lo, uintpt
 // Starts at the caller of the runtime function that asks, or where an overflow faulted.
 __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     struct kova_cursor c = {.pc = kova_pc_table(), .rec = kova_top};
-    const struct kova_fault_regs *fault = kova_fault;
+    const struct kova_sys_fault *fault = kova_fault.regs;
+    const uintptr_t floor = kova_fault.floor;
     if (fault == NULL) {
         // From the caller's frame, which outlives this one.
         c.fp = *(const uintptr_t *)__builtin_frame_address(0);
@@ -262,7 +263,7 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
         return c;
     }
     c.fp = fault->fp;
-    c.lo = fault->sp > fault->floor ? fault->sp : fault->floor;
+    c.lo = fault->sp > floor ? fault->sp : floor;
     c.hi = kova_trace_hi(c.lo);
     // C that uses the frame pointer for data, as a sanitizer's allocator does, leaves no frame
     // there: the walk starts at the innermost frame record on the stack instead.
@@ -275,7 +276,7 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     const unsigned char *ip = (const unsigned char *)fault->ip;
     const struct kova_pc_func *f = kova_pc_row(&c.pc, fault->ip);
     uintptr_t ret = 0;
-    KOVA_FAULT_RETURN(ret, ip, f, fault, c.fp, c.hi);
+    KOVA_FAULT_RETURN(ret, ip, f, fault, c.fp, floor, c.hi);
     const struct kova_pc_func *g = ret != 0 ? kova_pc_row(&c.pc, ret) : NULL;
     const struct kova_pc_call *call = g != NULL ? kova_pc_call(g, (uint32_t)(ret - (uintptr_t)kova_pc_field(&g->code))) : NULL;
     if (call != NULL) {
@@ -420,7 +421,7 @@ static const char *kova_trace_latest(const struct kova_pc_call *calls, uint32_t 
 // it; else, as where it interrupted C, that of the innermost call of a Kova function that has
 // one: a copy or a C string's read before a body's first located call has none.
 static const char *kova_trace_line_now(void) {
-    const struct kova_fault_regs *fault = kova_fault;
+    const struct kova_sys_fault *fault = kova_fault.regs;
     if (fault != NULL) {
         const struct kova_pc t = kova_pc_table();
         const struct kova_pc_func *f = kova_pc_row(&t, fault->ip);

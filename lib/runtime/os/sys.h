@@ -11,11 +11,10 @@
 //
 // `core/` still names a few POSIX calls directly, from `os/posix/system.h`: threads
 // (`pthread_*`), memory (`mmap`, `munmap`, `mprotect`, `madvise`, `posix_memalign`, `sysconf`),
-// signals (`sigaction`, `sigaltstack`), and the checking heap's `realpath`. They are the thin
-// interface's threads and memory on every POSIX system; an OS without them gives them names here
-// first. The simulated world still uses a few of POSIX's numbers (`EPIPE`, `SIGKILL`) and the
-// directory calls that remove its files. `core/` also still holds a wakeup and what it waits for
-// as descriptors (`kova_park_fds`, `core/wait.h`).
+// and the checking heap's `realpath`. They are the thin interface's threads and memory on every
+// POSIX system; an OS without them gives them names here first. The simulated world still uses a
+// few of POSIX's numbers (`EPIPE`, `EFBIG`, `SIGPIPE`, `SIGKILL`). `core/` also still holds a wakeup
+// and what it waits for as descriptors (`kova_park_fds`, `core/wait.h`).
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits, `kova_sys_wait` and
 // `kova_sys_sleep` alone, beside `pthread_*`'s. An OS whose only thread may not block has to
@@ -141,10 +140,6 @@ KOVA_SYS void kova_sys_thread_name(const char *name);
 KOVA_SYS void kova_sys_yield(void);
 
 // ── Memory ──────────────────────────────────────────────────────────────────────────────────
-// `KOVA_SYS_MAP_STACK`: the `mmap` flags, beside anonymous and private, of a thread's
-// alternate signal stack. 0 where the system has none.
-// `KOVA_SYS_ALT_STACK`: the bytes of that stack, room for a fault handler's frames (64 KiB on
-// Linux; 128 KiB, its `SIGSTKSZ`, on macOS).
 // The bytes the runtime's heap gave for the block at `p`, at least those asked for: the static
 // bundle's heap, whose `malloc` replaces the C library's, or the private heap (`os/posix/heap.h`).
 KOVA_SYS size_t kova_sys_usable_size(void *p);
@@ -231,15 +226,71 @@ KOVA_SYS void kova_sys_note(const char *path, const char *text);
 __attribute__((noreturn)) KOVA_SYS void kova_sys_abort(void);
 
 // ── Start-up ────────────────────────────────────────────────────────────────────────────────
-// `KOVA_SYS_START()`: what a program's or a test's start-up does first on this OS, a statement
-// (`((void)0)` where nothing). macOS: the open-file limit raised from its default of 256 to
-// `min(rlim_max, OPEN_MAX)`.
+// What a program or a test does first on this OS, once; a library's host never does. Linux and
+// macOS: a write to a closed pipe is an error, not the end of the program, and how a child ended
+// can be read, whoever started this process with those signals ignored; macOS also: the open-file
+// limit raised from its default of 256 to `min(rlim_max, OPEN_MAX)`. Windows: sockets, a UTF-8
+// console and no error dialogs. A browser: nothing.
 //
-// A test process: no core file, even through a piped core handler, and no debugger attaching
-// unprivileged; the signal and the panic's note stay. Best effort.
-KOVA_SYS void kova_sys_test_undumpable(void);
+// `testing`, a test process: no core file, even through a piped core handler, no dialog, and no
+// debugger attaching unprivileged; how it ends and the panic's note stay. Best effort.
+//
+// The most bytes the main thread's stack, the caller's, can grow to; 0 if the system won't say.
+// `kova_sys_stack` gives them too, but on Linux at the price of three more system calls.
+KOVA_SYS size_t kova_sys_start(bool testing);
+
+// ── The running stack ───────────────────────────────────────────────────────────────────────
+// The calling thread's stack: the lowest address it can grow to and its bytes from there up,
+// above every frame of it, all of which are mapped down to its frames; both 0 if the system
+// won't say. After `kova_sys_start`, where there is one. Not for a fault's handler. Linux: the main
+// thread's by its limit, another's by `pthread_getattr_np`. macOS: `pthread_get_stackaddr_np` and
+// `pthread_get_stacksize_np`. Windows: `GetCurrentThreadStackLimits`. A browser: the running task's
+// own, in linear memory.
+struct kova_stack {
+    uintptr_t lo;
+    size_t size;
+};
+KOVA_SYS struct kova_stack kova_sys_stack(void);
+
+// ── Faults and stack overflow ───────────────────────────────────────────────────────────────
+// Linux and macOS: SIGSEGV and SIGBUS, on an alternate stack each thread has. Windows: a vectored
+// handler, on the last 64 KiB of the stack, which each thread sets aside
+// (`SetThreadStackGuarantee`). A browser: none; a bad access or an overflow is a trap that only
+// JavaScript sees, and address 0 can be read.
+//
+// Where a fault interrupted the thread: the address it couldn't reach, and the instruction, stack
+// and frame pointers. `link`: the link register, which holds a function's return address until its
+// frame record does (arm64's `x30`); 0 where the processor has none. `os`: the OS's whole record
+// of the thread, for a trace walker of the OS's own (Windows' `CONTEXT`, which unwinding by its
+// tables takes; Linux and macOS: the `ucontext_t`); `core/` never looks in it. All of it lasts as
+// long as the handler runs.
+struct kova_sys_fault {
+    uintptr_t address, ip, sp, fp, link;
+    const void *os;
+};
+// A program's start-up, on its main thread: from now on each fault of a thread is `handler`'s, which
+// decides by the address. It ends the process, or returns, and the fault then goes to whoever
+// handled it before, as if there were no `handler`. An OS with no faults never calls it. A library
+// never calls this: its host's handlers are its own.
+KOVA_SYS void kova_sys_faults_start(void (*handler)(const struct kova_sys_fault *));
+// As another thread first runs the program's code: room for the handler to run when that thread's
+// stack overflows, until it ends. False where the system has none to give: an overflow there ends
+// the process with no panic.
+KOVA_SYS bool kova_sys_faults_thread(void);
+// Whether the byte at `p` can be read, asked of the system, so a fault's handler may ask of
+// memory that isn't mapped or readable; true where the system won't say.
+KOVA_SYS bool kova_sys_readable(uintptr_t p);
 
 // ── For os/posix/'s subjects ────────────────────────────────────────────────────────────────
+// `KOVA_SYS_MAP_STACK`: the `mmap` flags, beside anonymous and private, of a thread's
+// alternate signal stack. 0 where the system has none.
+// `KOVA_SYS_ALT_STACK`: the bytes of that stack, room for a fault handler's frames (64 KiB on
+// Linux; 128 KiB, its `SIGSTKSZ`, on macOS).
+// The part of `kova_sys_start` that is this OS's alone, and its result.
+KOVA_SYS size_t kova_sys_start_os(bool testing);
+// Sets the registers of `fault` from its `os`, the context a `SA_SIGINFO` handler is given.
+KOVA_SYS void kova_sys_fault_registers(struct kova_sys_fault *fault);
+//
 // `environ`, the C library's environment, is POSIX's on every OS; where a shared library can't
 // name it (macOS: `*_NSGetEnviron()`), the OS defines it as a macro.
 //
@@ -294,34 +345,6 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
 // and `__stop_kova_pc`); `KOVA_SYS_PC_LABEL(start)` and `(end)` follow each in its
 // declaration, an asm label where the linker's name is none C spells (macOS: Apple's linker's
 // `section$start$__TEXT$__kova_pc`), else nothing. Undefined where the runtime uses none.
-// Where a fault interrupted the thread, from a `SA_SIGINFO` handler's `context`: the
-// instruction, stack and frame pointers.
-KOVA_SYS void kova_sys_fault_registers(const void *context, uintptr_t *ip, uintptr_t *sp, uintptr_t *fp);
-// The link register, where the processor has one (arm64's `x30`), from the same `context`.
-#if defined(__aarch64__)
-KOVA_SYS uintptr_t kova_sys_fault_link(const void *context);
-#endif
-// The calling thread's stack: the lowest address it can grow to and its bytes from there up,
-// above every frame of it, all of which are mapped down to its frames; both 0 if the system
-// won't say. Not for a signal handler.
-struct kova_stack {
-    uintptr_t lo;
-    size_t size;
-};
-KOVA_SYS struct kova_stack kova_sys_stack(void);
-// The limit on the main thread's stack; with none, or one past what a system could map, 1 GiB.
-__attribute__((unused)) static size_t kova_stack_limit(void) {
-    struct rlimit limit;
-    const bool bounded = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur < (rlim_t)1 << 40;
-    return bounded ? (size_t)limit.rlim_cur : (size_t)1 << 30;
-}
-// The most of the main thread's stack that is surely its own: the system keeps free what the limit
-// was as the program started, and a limit raised later may reach into other mappings. A library
-// can't know that limit, and counts on the usual one.
-__attribute__((unused)) static size_t kova_stack_most = (size_t)8 << 20;
-// Whether the byte at `p` can be read, asked of the system, so a signal handler may ask of
-// memory that isn't mapped or readable; true where the system won't say.
-KOVA_SYS bool kova_sys_readable(uintptr_t p);
 
 // ── For the epoll backend (`KOVA_INTERNAL_IO_EPOLL`, Linux's alone) ──────────────────────────
 // Defined by `os/linux/` before their one caller: `kova_sys_kernel_tty(fd, dev)`, whether a

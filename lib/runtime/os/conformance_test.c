@@ -256,6 +256,105 @@ static void test_threads(void) {
     CHECK(kova_sys_affinity_count(me) == cpus);
 }
 
+// ── Faults ──────────────────────────────────────────────────────────────────────────────────
+// Each in a child, whose exit status 0 is the pass: a fault ends it otherwise. What handled faults
+// before the runtime did: an `SA_SIGINFO` handler, a plain one that mends the fault and returns, and
+// the default. Ignored isn't tried: Linux takes it as the default, macOS faults again for ever.
+enum { FAULT_INFO, FAULT_MENDED, FAULT_DEFAULT, FAULT_OVERFLOW, FAULT_KINDS };
+static volatile uintptr_t fault_wanted, fault_seen, fault_lo, fault_top;
+
+// Returns, so the fault goes to whoever handled it before (`fault_passed_on`).
+static void fault_elsewhere(const struct kova_sys_fault *fault) {
+    const struct kova_stack s = kova_sys_stack();
+    if (fault->address != fault_wanted || fault->ip == 0 || fault->os == NULL || fault->sp - s.lo >= s.size) _exit(2);
+    fault_seen = fault->address;
+}
+
+static void fault_passed_on(int sig, siginfo_t *info, void *context) {
+    (void)sig;
+    (void)context;
+    _exit(fault_seen == fault_wanted && (uintptr_t)info->si_addr == fault_wanted ? 0 : 3);
+}
+
+// Runs as it was installed: with its own mask, and `errno` as the fault found it. ThreadSanitizer
+// runs every handler with all signals blocked and an `errno` of its own.
+static void fault_mended(int sig) {
+    const int e = errno;
+    if (fault_seen != fault_wanted) _exit(3);
+#if !__has_feature(thread_sanitizer)
+    sigset_t blocked;
+    if (e != ENOTTY || pthread_sigmask(SIG_SETMASK, NULL, &blocked) != 0 || sigismember(&blocked, SIGUSR1) != 1 ||
+        sigismember(&blocked, sig) != 1 || sigismember(&blocked, SIGUSR2) != 0) _exit(4);
+#else
+    (void)sig;
+#endif
+    if (mprotect((void *)(fault_wanted & ~(uintptr_t)(sysconf(_SC_PAGESIZE) - 1)), 1, PROT_READ | PROT_WRITE) != 0) _exit(5);
+    errno = e;
+}
+
+// The overflow's address is in the guard below the stack, and the handler has room to run off it.
+static void fault_overflow(const struct kova_sys_fault *fault) {
+    const uintptr_t guard = (size_t)1 << 20, here_at = (uintptr_t)__builtin_frame_address(0);
+    if (fault->address - (fault_lo - guard) >= fault_top - (fault_lo - guard)) _exit(2);
+    _exit(here_at - fault_lo < fault_top - fault_lo ? 3 : 0);
+}
+
+static void *overflow_main(void *p) {
+    (void)p;
+    const struct kova_stack s = kova_sys_stack();
+    fault_lo = s.lo;
+    fault_top = s.lo + s.size;
+    if (!kova_sys_faults_thread() || !kova_sys_faults_thread()) _exit(4);
+    _exit((int)descend(0) | 5);
+}
+
+__attribute__((no_sanitize("address", "thread"))) static void fault_child(int kind) {
+    if (kind == FAULT_OVERFLOW) {
+        kova_sys_faults_start(fault_overflow);
+        pthread_attr_t attr;
+        pthread_t id;
+        // Frames of a page and more could step over a guard of one page.
+        if (pthread_attr_init(&attr) == 0 && pthread_attr_setguardsize(&attr, (size_t)256 << 10) == 0 &&
+            pthread_create(&id, &attr, overflow_main, NULL) == 0)
+            pthread_join(id, NULL);
+        _exit(6);
+    }
+    (void)kova_sys_start_os(true); // No core file where the fault ends the child.
+    struct sigaction before = {.sa_sigaction = fault_passed_on, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    if (kind != FAULT_INFO) {
+        before.sa_flags = SA_RESTART;
+        before.sa_handler = kind == FAULT_MENDED ? fault_mended : SIG_DFL;
+        sigaddset(&before.sa_mask, SIGUSR1);
+    }
+    sigaction(SIGSEGV, &before, NULL);
+    sigaction(SIGBUS, &before, NULL);
+    kova_sys_faults_start(fault_elsewhere);
+    volatile char *p = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) _exit(7);
+    fault_wanted = (uintptr_t)p + 123;
+    errno = ENOTTY;
+    p[123] = 1;
+    _exit(kind == FAULT_MENDED && errno == ENOTTY && p[123] == 1 ? 0 : 8);
+}
+
+static void test_faults(void) {
+    for (int kind = 0; kind < FAULT_KINDS; kind++) {
+        const pid_t pid = fork();
+        if (pid == 0) fault_child(kind);
+        CHECK(pid > 0);
+        if (pid < 0) return;
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid);
+        if (kind == FAULT_DEFAULT) {
+            CHECK(WIFSIGNALED(status));
+            CHECK(WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS);
+        } else {
+            CHECK(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == 0);
+        }
+    }
+}
+
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
 static void test_clocks(void) {
     const uint64_t a = kova_sys_monotonic();
@@ -726,7 +825,7 @@ static void test_last_words(void) {
     const pid_t pid = fork();
     if (pid == 0) {
         dup2(ends[1], 2);
-        kova_sys_test_undumpable();
+        (void)kova_sys_start_os(true);
         kova_panic_path = note;
         pthread_t other;
         if (pthread_create(&other, NULL, panic_main, "other") == 0) panic_main("this one");
@@ -756,7 +855,7 @@ static void test_last_words(void) {
         if (child == 0) {
             alarm(10); // Ends one that sleeps for good, by another signal.
             dup2(ends[1], 2);
-            kova_sys_test_undumpable();
+            (void)kova_sys_start_os(true);
             again = i == 1;
             kova_panic_first = panic_nested;
             kova_panic("outer", "there");
@@ -1262,6 +1361,8 @@ static void test_fixed(void) {
 int main(int argc, char **argv) {
     kova_start();
     if (argc == 3 && strcmp(argv[1], "relinked") == 0) return relinked(argv[0], argv[2]);
+    // First: a child of a process with one thread may start another under every sanitizer.
+    test_faults();
     test_fixed();
     test_address();
     test_wakeup();

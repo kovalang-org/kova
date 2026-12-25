@@ -73,6 +73,7 @@
 #elif defined(__aarch64__)
 #include "arch/arm64/fault.h"
 #endif
+#include "os/posix/faults.h"
 #include "core/core.h"
 // The shadow stack, which the fiber switch can't keep in step (the epoll backend's, Linux's alone).
 #if defined(__linux__)

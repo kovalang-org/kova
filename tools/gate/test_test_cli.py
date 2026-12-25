@@ -1099,7 +1099,7 @@ finally:
 """
 # Lints whose run compiles C, too slow for a unit test from a cold cache: their READS go unaudited here;
 # main's python-tests lane runs them over the whole tree.
-COMPILES = {'std-c-names', 'heap-names', 'windows-c'}
+COMPILES = {'std-c-names', 'heap-names', 'windows-c', 'runtime-layout'}
 
 
 class Lints(unittest.TestCase):
@@ -1115,7 +1115,7 @@ class Lints(unittest.TestCase):
                 return [Path(line) for line in out.read_text().splitlines()]
 
         audited = [name for name, lint in t.LINTS.items() if not lint.each and name not in COMPILES]
-        self.assertLessEqual({'doc-links', 'runtime-layout'}, set(audited))
+        self.assertLessEqual({'doc-links', 'body-state'}, set(audited))
         with ThreadPoolExecutor() as pool:
             for name, paths in zip(audited, pool.map(opened, audited)):
                 read = [path.relative_to(t.ROOT).as_posix() for path in paths

@@ -62,9 +62,7 @@ static int kova_fiber_low(uintptr_t at) {
 }
 
 static bool kova_register_worker_stack(uintptr_t top, size_t reach) {
-    kova_stack_set();
-    stack_t alt;
-    if (sigaltstack(NULL, &alt) != 0 || (alt.ss_flags & SS_DISABLE)) return false;
+    if (!kova_stack_set()) return false;
     kova_stack_top = top;
     kova_worker_reach = reach;
     return true;

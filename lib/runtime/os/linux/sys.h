@@ -107,11 +107,24 @@ KOVA_SYS void kova_sys_abort(void) {
     abort();
 }
 
+// The limit on the main thread's stack; with none, or one past what a system could map, 1 GiB.
+static size_t kova_linux_stack_limit(void) {
+    struct rlimit limit;
+    const bool bounded = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur < (rlim_t)1 << 40;
+    return bounded ? (size_t)limit.rlim_cur : (size_t)1 << 30;
+}
+
+// The most of the main thread's stack that is surely its own: the kernel keeps free what the limit
+// was as the program started, and a limit raised later may reach into other mappings. A library
+// can't know that limit, and counts on the usual one.
+static size_t kova_linux_stack_most = (size_t)8 << 20;
+
 // Both test entry paths set kova_testing before startup, after exec. Unlike RLIMIT_CORE=0, this
 // skips even a piped core handler, and it blocks new unprivileged debugger attaches. If a
-// sandbox denies prctl, the test runs anyway.
-KOVA_SYS void kova_sys_test_undumpable(void) {
-    (void)prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L);
+// sandbox denies prctl, the test runs anyway. Ordinary programs leave dumpability alone.
+KOVA_SYS size_t kova_sys_start_os(bool testing) {
+    if (testing) (void)prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L);
+    return kova_linux_stack_most = kova_linux_stack_limit();
 }
 
 // Linux gives `/proc/self/exe`'s target absolute, with every link resolved. The kernel answers
@@ -168,17 +181,18 @@ KOVA_SYS int kova_sys_accept(int fd) {
 }
 
 // The context's layout is each processor's: x86-64's `REG_RIP`, `REG_RSP` and `REG_RBP`, which
-// the C library names only under `_GNU_SOURCE`; arm64's `pc`, `sp` and `x29`.
-KOVA_SYS void kova_sys_fault_registers(const void *context, uintptr_t *ip, uintptr_t *sp, uintptr_t *fp) {
-    const ucontext_t *uc = context;
+// the C library names only under `_GNU_SOURCE`; arm64's `pc`, `sp`, `x29` and `x30`.
+KOVA_SYS void kova_sys_fault_registers(struct kova_sys_fault *fault) {
+    const ucontext_t *uc = fault->os;
 #if defined(__x86_64__)
-    *ip = (uintptr_t)uc->uc_mcontext.gregs[16];
-    *sp = (uintptr_t)uc->uc_mcontext.gregs[15];
-    *fp = (uintptr_t)uc->uc_mcontext.gregs[10];
+    fault->ip = (uintptr_t)uc->uc_mcontext.gregs[16];
+    fault->sp = (uintptr_t)uc->uc_mcontext.gregs[15];
+    fault->fp = (uintptr_t)uc->uc_mcontext.gregs[10];
 #elif defined(__aarch64__)
-    *ip = (uintptr_t)uc->uc_mcontext.pc;
-    *sp = (uintptr_t)uc->uc_mcontext.sp;
-    *fp = (uintptr_t)uc->uc_mcontext.regs[29];
+    fault->ip = (uintptr_t)uc->uc_mcontext.pc;
+    fault->sp = (uintptr_t)uc->uc_mcontext.sp;
+    fault->fp = (uintptr_t)uc->uc_mcontext.regs[29];
+    fault->link = (uintptr_t)uc->uc_mcontext.regs[30];
 #else
 #error "kova_sys_fault_registers: no register layout for this processor"
 #endif
@@ -195,8 +209,8 @@ KOVA_SYS struct kova_stack kova_sys_stack(void) {
         if (path == NULL) return unknown;
         const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
         const uintptr_t hi = ((uintptr_t)path + strlen(path) + page) & ~(page - 1);
-        const size_t limit = kova_stack_limit();
-        const size_t size = (limit < kova_stack_most ? limit : kova_stack_most) & ~(page - 1);
+        const size_t limit = kova_linux_stack_limit();
+        const size_t size = (limit < kova_linux_stack_most ? limit : kova_linux_stack_most) & ~(page - 1);
         return size < hi ? (struct kova_stack){hi - size, size} : unknown;
     }
     pthread_attr_t attr;
@@ -224,12 +238,5 @@ KOVA_SYS bool kova_sys_drive_flush(int fd) {
     (void)fd;
     return false;
 }
-
-// The link register: arm64's `x30`.
-#if defined(__aarch64__)
-KOVA_SYS uintptr_t kova_sys_fault_link(const void *context) {
-    return (uintptr_t)((const ucontext_t *)context)->uc_mcontext.regs[30];
-}
-#endif
 
 #endif

@@ -2,6 +2,9 @@
 
 import io
 from contextlib import redirect_stdout
+from pathlib import Path
+import shutil
+import tempfile
 import unittest
 
 import runtime_layout as layout
@@ -65,6 +68,21 @@ class RuntimeLayoutTest(unittest.TestCase):
     def test_comments_and_strings_are_not_code(self):
         text = '// syscall(SYS_futex) on __linux__\n/* __asm__ */\nconst char *s = "syscall(";\n'
         self.assertEqual(messages('core/a.h', text), [])
+
+    @unittest.skipUnless(shutil.which('clang'), 'needs clang')
+    def test_a_posix_name_in_core_does_not_compile_elsewhere(self):
+        read = (layout.ROOT / layout.PORTABLE).read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = Path(tmp) / 'portable.c'
+            for line in ('struct sigaction kova_old;\n', 'KOVA_FN int kova_a(void) { return sigaltstack(NULL, NULL); }\n'):
+                broken.write_text(read + line)
+                found = layout.portable(tmp, broken)
+                self.assertEqual(len(found), 4, found)
+            # Where a size has 32 bits, a 64-bit count is cut only by a cast.
+            broken.write_text(read + 'KOVA_FN size_t kova_a(uint64_t n) { return n; }\n')
+            found = layout.portable(tmp, broken)
+            self.assertEqual(len(found), 1, found)
+            self.assertTrue(found[0].startswith('wasm32'), found)
 
     def test_the_runtime_keeps_its_layout(self):
         with redirect_stdout(io.StringIO()) as out:

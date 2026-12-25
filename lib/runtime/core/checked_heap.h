@@ -19,7 +19,6 @@
 // would cost gigabytes. A small block carries its header in front of it; a guarded one's is in
 // a table, so a freed one needs no access. Under AddressSanitizer this mode stays off: its
 // allocator does the same, for all C.
-#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -156,22 +156,22 @@ KOVA_SYS void kova_sys_abort(void) {
     _exit(128 + SIGABRT);
 }
 
-// No core file. macOS has no piped core handler, nor a flag of a process that keeps a debugger
-// out short of `PT_DENY_ATTACH`, which also refuses the user's own: the core limit alone.
-KOVA_SYS void kova_sys_test_undumpable(void) {
-    const struct rlimit none = {0, 0};
-    (void)setrlimit(RLIMIT_CORE, &none);
-}
-
-// What start-up does on macOS first (`KOVA_SYS_START`): the open-file limit, 256 by default, as
-// high as the system lets a process raise it, `OPEN_MAX`, as Go's runtime does.
-static void kova_sys_start(void) {
+// The open-file limit, 256 by default, as high as the system lets a process raise it, `OPEN_MAX`, as
+// Go's runtime does. A test: no core file. macOS has no piped core handler, nor a flag of a process
+// that keeps a debugger out short of `PT_DENY_ATTACH`, which also refuses the user's own: the core
+// limit alone.
+KOVA_SYS size_t kova_sys_start_os(bool testing) {
     struct rlimit files;
-    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return;
-    const rlim_t most = files.rlim_max < OPEN_MAX ? files.rlim_max : OPEN_MAX;
-    if (files.rlim_cur >= most) return;
-    files.rlim_cur = most;
-    (void)setrlimit(RLIMIT_NOFILE, &files);
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0) {
+        const rlim_t most = files.rlim_max < OPEN_MAX ? files.rlim_max : OPEN_MAX;
+        if (files.rlim_cur < most) {
+            files.rlim_cur = most;
+            (void)setrlimit(RLIMIT_NOFILE, &files);
+        }
+    }
+    const struct rlimit none = {0, 0};
+    if (testing) (void)setrlimit(RLIMIT_CORE, &none);
+    return pthread_get_stacksize_np(pthread_self());
 }
 
 // `/dev/tty` opens first, which fails where the process has no controlling terminal; then the
@@ -273,27 +273,21 @@ KOVA_SYS int kova_sys_accept(int fd) {
 
 // The thread state's accessors, which strip a pointer's signature where the processor signs
 // them (arm64e).
-KOVA_SYS void kova_sys_fault_registers(const void *context, uintptr_t *ip, uintptr_t *sp, uintptr_t *fp) {
-    const ucontext_t *uc = context;
+KOVA_SYS void kova_sys_fault_registers(struct kova_sys_fault *fault) {
+    const ucontext_t *uc = fault->os;
 #if defined(__aarch64__)
-    *ip = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
-    *sp = (uintptr_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
-    *fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+    fault->ip = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+    fault->sp = (uintptr_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
+    fault->fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+    fault->link = (uintptr_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
 #elif defined(__x86_64__)
-    *ip = (uintptr_t)uc->uc_mcontext->__ss.__rip;
-    *sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
-    *fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
+    fault->ip = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+    fault->sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+    fault->fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
 #else
 #error "kova_sys_fault_registers: no register layout for this processor"
 #endif
 }
-
-#if defined(__aarch64__)
-KOVA_SYS uintptr_t kova_sys_fault_link(const void *context) {
-    const ucontext_t *uc = context;
-    return (uintptr_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
-}
-#endif
 
 // Every thread's, the main one's too, whose size is its limit: Apple gives the high end.
 KOVA_SYS struct kova_stack kova_sys_stack(void) {
