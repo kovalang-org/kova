@@ -183,7 +183,9 @@ with tempfile.TemporaryDirectory(prefix='tty-fatal-', dir=os.getenv('TMPDIR', '/
 
         if not linux:
             continue
-        cc = ['cc', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-Wno-psabi', '-pthread',
+        # No I/O worker ever runs in this host's copy of the runtime, so GCC 13 knows that the
+        # current one is NULL and warns of the code that would use it.
+        cc = ['cc', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-Wno-psabi', '-Wno-array-bounds', '-pthread',
               '-O0' if tier == 'dev' else '-O2']
         src = here / 'tty-fatal-host.c'
         runtime = here.parents[2] / "lib"
