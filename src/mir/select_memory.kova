@@ -798,6 +798,55 @@ fn (s: Selector).ptr_add_of(g: core::Graph, v: ValueId) ?[2]ValueId {
     }
 }
 
+// An unchecked sum or difference with a constant, `value + by`.
+struct ConstantTerm {
+    value: ValueId,
+    by: i64,
+    added: bool,
+}
+
+fn (s: Selector).constant_term(g: core::Graph, v: ValueId) ?ConstantTerm {
+    let op: ?core::Op = s.def(g, v)
+    match op {
+        core::Op.Arithmetic => {
+            let k: ?u64 = s.iconst(g, op.pair[1])
+            if k == null || op.checked_at != null {
+                return null
+            }
+            var by = i64.wrap(k)
+            match op.kind {
+                core::Arithmetic.Add => {}
+                core::Arithmetic.Sub => by = 0 -% by
+                core::Arithmetic.BitOr => {
+                    if !s.has_none_of(g, op.pair[0], k) {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            return ConstantTerm{ value: op.pair[0], by: by, added: op.kind != core::Arithmetic.Sub }
+        }
+        null, _ => return null
+    }
+}
+
+// Whether `v` has none of `bits` set, by the mask or the widening that made it: `v | bits` is
+// then `v + bits`, as no bit carries.
+fn (s: Selector).has_none_of(g: core::Graph, v: ValueId, bits: u64) bool {
+    let op: ?core::Op = s.def(g, v)
+    match op {
+        core::Op.Arithmetic => {
+            let mask: ?u64 = s.iconst(g, op.pair[1])
+            return op.kind == core::Arithmetic.BitAnd && mask != null && (mask & bits) == 0
+        }
+        core::Op.Convert => {
+            let from: Lane = g.lane(op.value)
+            return from.unsigned() && (from.mask() & bits) == 0
+        }
+        null, _ => return false
+    }
+}
+
 // The address `ptr + offset` of an access of type `ty`.
 fn (s: Selector).address_of(
     m: Func,
@@ -859,72 +908,35 @@ fn (s: Selector).address_of(
                 idx.shift = stride.shift
             }
             let indexed_disp: bool = s.rules.address.index == IndexRule.Any
-            let fold_sub: bool = (
-                indexed_disp && (!g.checked || (s.index_uses && s.uses[usize(pa[1].index)] == 1))
-            )
-            if stride == null && (fold_sub || idx.shift == 0) {
-                var value: ValueId = idx.value
-                var outer: i32 = addr.offset
-                var subtracted = false
-                let depths: usize
-                if fold_sub {
-                    depths = 4
-                } else {
-                    depths = 1
-                }
-                for depth in 0..<depths {
-                    let sum: ?core::Op = s.def(g, value)
-                    if sum == null {
+            // The index's constants go to the displacement. An address is taken modulo 2^64, as a
+            // sum of words is: `(x + k) << s` and `(x << s) + (k << s)` are the same word even
+            // where `x + k` wraps, so the split needs no range, only a total that a displacement
+            // holds. It ends at a conversion: a narrower sum wraps before it is widened. A bounds
+            // check reads the whole index, and so keeps the sum.
+            //
+            // A sum goes only if the address alone reads it, and it has no overflow check. Else it
+            // is made anyway, and its operand would live on beside it. The one sum of an unscaled
+            // index, as in `bytes[i + 1]`, goes even where something else reads it.
+            if stride == null {
+                let through: bool = indexed_disp && s.index_uses && s.uses[usize(pa[1].index)] == 1
+                for depth in 0..<4 {
+                    let term: ?ConstantTerm = s.constant_term(g, idx.value)
+                    if term == null {
                         break
                     }
-                    let kind: core::Arithmetic
-                    let pair: [2]ValueId
-                    let checked: bool
-                    match sum {
-                        core::Op.Arithmetic => {
-                            kind = sum.kind
-                            pair = sum.pair
-                            checked = sum.checked_at != null
-                        }
-                        _ => break
-                    }
-                    if kind != core::Arithmetic.Add && !(fold_sub && kind == core::Arithmetic.Sub) {
+                    let alone: bool = through && s.uses[usize(idx.value.index)] == 1
+                    let byte_sum: bool = depth == 0 && idx.shift == 0 && term.added
+                    if !alone && !byte_sum {
                         break
                     }
-                    let lit: ?u64 = s.iconst(g, pair[1])
-                    if lit == null {
+                    let by = i64.wrap(u64.wrap(term.by) << u64(idx.shift))
+                    let off: ?i32 = i32.checked(i64(addr.offset) +% by)
+                    if off == null || (!indexed_disp && off != 0) {
                         break
                     }
-                    let k = i64.wrap(lit)
-                    let single_add: bool = (
-                        depth == 0 && kind == core::Arithmetic.Add && idx.shift == 0 && fits_i32(k)
-                    )
-                    let peel: bool = (
-                        fold_sub && !checked && (!g.checked || s.uses[usize(value.index)] == 1)
-                    )
-                    if !peel && !single_add {
-                        break
-                    }
-                    var delta: i64 = k
-                    if kind == core::Arithmetic.Sub {
-                        delta = 0 -% k
-                    }
-                    delta = i64.wrap(u64.wrap(delta) << u64(idx.shift))
-                    let sum_outer: ?i32 = i32.checked(i64(outer) +% delta)
-                    if sum_outer == null {
-                        break
-                    }
-                    outer = sum_outer
-                    if !indexed_disp && outer != 0 {
-                        break
-                    }
-                    value = pair[0]
-                    subtracted = subtracted || kind == core::Arithmetic.Sub
-                    if subtracted || single_add {
-                        idx.value = value
-                        addr.offset = outer
-                    }
-                    if !peel {
+                    addr.offset = off
+                    idx.value = term.value
+                    if !alone {
                         break
                     }
                 }

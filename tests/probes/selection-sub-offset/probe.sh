@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # needs: objdump
-# x86-64-only: checks the negative displacement of a scaled x86-64 load
-# out-of-line: app::previous app::narrow app::narrow_signed app::signed_offset app::disp_min app::disp_below_min app::scaled_wrap
+# x86-64-only: checks the displacement of a scaled x86-64 load
+# out-of-line: app::previous app::narrow app::narrow_signed app::signed_offset app::disp_min app::disp_below_min app::scaled_wrap app::from_tables app::wraps_forward
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")
@@ -10,8 +10,15 @@ mkdir -p src
 cp "$here/main.kova" src/main.kova
 cp "$here/kova.toml" kova.toml
 
-"$kova" build --release --out-dir=. .
+"$kova" build --release --internal-symbols --out-dir=. .
 [[ $(./app) == 23 ]]
+# 768 + 0 and 256 + 0, then 768 + 511 and 256 + 255; 200 + 100 wraps to 44 as a byte.
+[[ $(./app tables) == '10241790 7' ]]
+objdump -d --no-show-raw-insn --disassemble=app::from_tables app >tables.asm
+# Each table's start is in its load.
+for at in 0x1800 0x800; do
+    grep -Eq "[[:space:]]$at\(%r[a-z0-9]+,%r[a-z0-9]+,8\)" tables.asm
+done
 if ./app underflow >panic.log 2>&1; then
     echo 'expected checked index subtraction to panic' >&2
     exit 1

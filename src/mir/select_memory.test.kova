@@ -1,4 +1,5 @@
 import std::testing
+import kova_compiler::core
 
 fn frame_lane(slot: u32, offset: i32, width: u8) FrameAddress {
     return FrameAddress{ slot: SlotId{ index: slot }, offset: offset, width: width }
@@ -46,4 +47,288 @@ test "frame replacement follows ring order across invalidation and clear" {
     frame->remember(last, w)
     testing::expect(frame.lookup(wrapped_lane) == null)
     testing::expect(frame.lookup(last) == w)
+}
+
+// Where the one load of a straight run of selected instructions reads, given its two parameters,
+// and what it says of the address.
+struct LoadedAt {
+    address: u64,
+    mem: Memory,
+    // The registers of the base and the index.
+    regs: [2]ValueId,
+}
+
+fn (m: Func).loaded_at(params: [2]u64) LoadedAt {
+    var regs = List<u64>.filled(m.types.len(), 0)
+    var next: usize = 0
+    for i in m.insts {
+        let dst: ?Operand = i.dst
+        if dst == null {
+            continue
+        }
+        let uses: []Operand = m.uses(i)
+        var a: u64 = 0
+        var b: u64 = 0
+        if uses.len() > 0 {
+            a = regs[usize(uses[0].value.index)]
+        }
+        if uses.len() > 1 {
+            b = regs[usize(uses[1].value.index)]
+        }
+        let value: u64
+        match i.op {
+            Op.Parameter => {
+                if next < 2 {
+                    value = params[next]
+                } else {
+                    value = 0
+                }
+                next += 1
+            }
+            Op.Imm => value = i.op.bits
+            Op.Canonical => value = a
+            Op.MulImm => value = a *% u64.wrap(i.op.value)
+            Op.ShiftImm => value = i.op.kind.moved(a, u64(i.op.count))
+            Op.Alu => value = i.op.kind.combined(a, b)
+            Op.AluImm => value = i.op.kind.combined(a, u64.wrap(i.op.value))
+            Op.Lea => value = a +% (b << u64(i.op.shift))
+            Op.LeaDisp => value = a +% u64.wrap(i.op.disp)
+            Op.Load => {
+                let mem: Memory = i.op.mem
+                var address: u64 = a +% u64.wrap(mem.offset)
+                var index: ValueId = uses[0].value
+                if mem.index_shift != null {
+                    address +%= b << u64(mem.index_shift)
+                    index = uses[1].value
+                }
+                return LoadedAt{ address: address, mem: mem, regs: [uses[0].value, index] }
+            }
+            _ => panic("an operation an address doesn't use")
+        }
+        let at = usize(dst.value.index)
+        regs[at] = lane_extend(m.types[at], value)
+    }
+    panic("no load")
+}
+
+// What a load's address computes that something else reads too.
+enum AlsoRead {
+    Nothing,
+    Sum,
+    Scaled,
+}
+
+// Loads `p[(i ± k) as an index of `lane`]`, `at` bytes into an item of `size`. `masked` puts `mask`
+// on `i` first, and where `widened`, `i` is an index before the sum and not after.
+struct IndexShape {
+    lane: Lane = core::WORD,
+    kind: core::Arithmetic = core::Arithmetic.Add,
+    k: u64,
+    at: u32 = 0,
+    size: u64 = 8,
+    kept: AlsoRead = AlsoRead.Nothing,
+    mask: u64 = u64.MAX,
+    masked: core::Arithmetic = core::Arithmetic.BitAnd,
+    widened: bool = false,
+}
+
+fn (shape: IndexShape).selected(isa: Isa, options: Options) Func {
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    let inputs: [2]Lane = [Lane.Ptr, shape.lane]
+    g->start(inputs)
+    var from: ValueId = value_at(1)
+    var lane: Lane = shape.lane
+    if shape.widened {
+        from = g->emit(core::WORD, core::Op.Convert{ value: from })
+        lane = core::WORD
+    }
+    if shape.mask != u64.MAX {
+        let mask: ValueId = g->emit(lane, core::Op.Iconst{ bits: shape.mask })
+        from = lane_math(mut g, lane, shape.masked, from, mask)
+    }
+    let k: ValueId = g->emit(lane, core::Op.Iconst{ bits: shape.k })
+    let sum: ValueId = lane_math(mut g, lane, shape.kind, from, k)
+    var index: ValueId = sum
+    if lane != core::WORD {
+        index = g->emit(core::WORD, core::Op.Convert{ value: sum })
+    }
+    let size: ValueId = word(mut g, shape.size)
+    let scaled: ValueId = lane_math(mut g, core::WORD, core::Arithmetic.Mul, index, size)
+    let item: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [value_at(0), scaled] })
+    let read: ValueId = g->read_at(core::WORD, item, shape.at)
+    var out: ValueId = read
+    match shape.kept {
+        AlsoRead.Nothing => {}
+        AlsoRead.Sum => out = lane_math(mut g, core::WORD, core::Arithmetic.Sub, read, index)
+        AlsoRead.Scaled => out = lane_math(mut g, core::WORD, core::Arithmetic.Sub, read, scaled)
+    }
+    g->end(core::Term.Ret{ value: out })
+    let m: Func = select_graph(g, p, inputs, core::WORD, isa, options)
+    m.expect_allocates()
+    return m
+}
+
+fn lane_math(g: mut core::Graph, ty: Lane, kind: core::Arithmetic, x: ValueId, y: ValueId) ValueId {
+    return g->emit(
+        ty,
+        core::Op.Arithmetic{ kind: kind, pair: [x, y], checked_at: null, overflow_at: null },
+    )
+}
+
+const RELEASE: Options = Options{ by_constant: true, matcher: true, .. }
+
+test "an index's constant is in the address, which is the same word for every index" {
+    let edges: [_]u64 = [
+        0,
+        1,
+        255,
+        0x0fff_ffff,
+        0x1000_0000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        0xffff_ffff_f000_0000,
+        0xffff_ffff_ffff_ffff,
+    ]
+    for isa in [Isa.X8664, Isa.Arm64] {
+        for kind in [core::Arithmetic.Add, core::Arithmetic.Sub, core::Arithmetic.BitAnd] {
+            for size in [_]u64([1, 4, 8, 24]) {
+                for at in [_]u32([0, 2048, 0x7fff_ffff]) {
+                    for k in edges {
+                        let shape = IndexShape{ kind: kind, k: k, at: at, size: size, .. }
+                        let m: Func = shape.selected(isa, RELEASE)
+                        for i in edges {
+                            let sum: u64
+                            if kind == core::Arithmetic.Add {
+                                sum = i +% k
+                            } else if kind == core::Arithmetic.Sub {
+                                sum = i -% k
+                            } else {
+                                sum = i & k
+                            }
+                            let want: u64 = 0x5000 +% u64(at) +% sum *% size
+                            testing::expect(m.loaded_at([0x5000, i]).address == want)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a table inside an array needs no sum" {
+    let m: Func = IndexShape{ k: 256, at: 4, .. }.selected(Isa.X8664, RELEASE)
+    let at: LoadedAt = m.loaded_at([0, 0])
+    testing::expect(at.regs[0] == value_at(0) && at.regs[1] == value_at(1))
+    testing::expect(at.mem == Memory{ ty: core::WORD, offset: 2052, index_shift: 3, .. })
+}
+
+test "a sum that something else reads stays the index" {
+    for kept in [AlsoRead.Sum, AlsoRead.Scaled] {
+        let shape = IndexShape{ k: 256, kept: kept, .. }
+        let at: LoadedAt = shape.selected(Isa.X8664, RELEASE).loaded_at([0, 0])
+        testing::expect(at.regs[1] != value_at(1) && at.mem.offset == 0)
+    }
+    // One added to an unscaled index goes all the same.
+    let shape = IndexShape{ k: 256, size: 1, kept: AlsoRead.Sum, .. }
+    let byte: LoadedAt = shape.selected(Isa.X8664, RELEASE).loaded_at([0, 0])
+    testing::expect(byte.regs[1] == value_at(1) && byte.mem.offset == 256)
+}
+
+test "a sum with an overflow check stays the index" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    let inputs: [2]Lane = [Lane.Ptr, core::WORD]
+    g->start(inputs)
+    let pair: [2]ValueId = [value_at(1), word(mut g, 256)]
+    let plus: core::Arithmetic = core::Arithmetic.Add
+    let checked: BlockId = guard(
+        mut g,
+        mut p,
+        core::ENTRY,
+        core::Predicate.Fits{ kind: plus, pair: pair },
+    )
+    let sum: ValueId = g->emit(
+        core::WORD,
+        core::Op.Arithmetic{ kind: plus, pair: pair, checked_at: checked, overflow_at: null },
+    )
+    let eight: ValueId = word(mut g, 8)
+    let scaled: ValueId = lane_math(mut g, core::WORD, core::Arithmetic.Mul, sum, eight)
+    let at: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [value_at(0), scaled] })
+    let read: ValueId = g->read_at(core::WORD, at, 0)
+    g->end(core::Term.Ret{ value: read })
+    let m: Func = select_graph(g, p, inputs, core::WORD, Isa.X8664, RELEASE)
+    var loads: usize = 0
+    for i in m.insts {
+        match i.op {
+            Op.Load => {
+                testing::expect(m.uses(i)[1].value != value_at(1) && i.op.mem.offset == 0)
+                loads += 1
+            }
+            _ => {}
+        }
+    }
+    testing::expect(loads == 1)
+}
+
+test "a narrower sum wraps before it is an index" {
+    for bits in [_]u8([8, 16, 32]) {
+        for signed in [false, true] {
+            let lane = Lane.Int{ bits: bits, signed: signed }
+            for kind in [core::Arithmetic.Add, core::Arithmetic.Sub] {
+                let k: u64 = 1
+                let m: Func = IndexShape{ lane: lane, kind: kind, k: k, .. }.selected(
+                    Isa.X8664,
+                    RELEASE,
+                )
+                for i in [_]u64([0, 1, lane.mask() >> 1, (lane.mask() >> 1) + 1, lane.mask()]) {
+                    let held: u64 = lane_extend(lane, i)
+                    let sum: u64
+                    if kind == core::Arithmetic.Add {
+                        sum = lane_extend(lane, held +% k)
+                    } else {
+                        sum = lane_extend(lane, held -% k)
+                    }
+                    testing::expect(m.loaded_at([0x5000, held]).address == 0x5000 +% sum *% 8)
+                }
+            }
+        }
+    }
+}
+
+test "an or of apart bits is a sum, and any other one is not" {
+    let or: core::Arithmetic = core::Arithmetic.BitOr
+    for mask in [_]u64([0, 511, 1023, 1024, 4095, 0xffff_ffff_ffff_f000, u64.MAX]) {
+        let shape = IndexShape{ kind: or, k: 3072, mask: mask, .. }
+        let m: Func = shape.selected(Isa.X8664, RELEASE)
+        let apart: bool = (mask & 3072) == 0
+        for i in [_]u64([0, 1, 511, 1024, 3072, 0x1fff, u64.MAX]) {
+            let at: LoadedAt = m.loaded_at([0x5000, i])
+            testing::expect(at.address == 0x5000 +% ((i & mask) | 3072) *% 8)
+            testing::expect((at.mem.offset == 3072 * 8) == apart)
+        }
+    }
+    // A mask that sets its bits says nothing of the others.
+    let filled = IndexShape{ kind: or, k: 3072, mask: 511, masked: or, .. }
+    let one: LoadedAt = filled.selected(Isa.X8664, RELEASE).loaded_at([0x5000, 1024])
+    testing::expect(one.address == 0x5000 + (1535 | 3072) * 8 && one.mem.offset == 0)
+    for bits in [_]u8([8, 16, 32]) {
+        for signed in [false, true] {
+            let lane = Lane.Int{ bits: bits, signed: signed }
+            for k in [_]u64([128, 256, 0x1_0000, 0x18000]) {
+                let shape = IndexShape{ lane: lane, kind: or, k: k, widened: true, .. }
+                let m: Func = shape.selected(Isa.X8664, RELEASE)
+                let apart: bool = !signed && (lane.mask() & k) == 0
+                for i in [_]u64([0, 1, 127, 128, 255, lane.mask()]) {
+                    let held: u64 = lane_extend(lane, i)
+                    let at: LoadedAt = m.loaded_at([0x5000, held])
+                    testing::expect(at.address == 0x5000 +% (held | k) *% 8)
+                    testing::expect((at.mem.offset != 0) == apart)
+                }
+            }
+        }
+    }
 }

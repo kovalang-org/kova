@@ -305,6 +305,38 @@ test "literals and identities fold, and what nothing uses goes" {
     testing::expect(!(try lone_return->simplified()).changed)
 }
 
+test "a literal goes second where the operands commute, but not from under its check" {
+    for kind in [
+        Arithmetic.Add,
+        Arithmetic.Mul,
+        Arithmetic.BitAnd,
+        Arithmetic.BitOr,
+        Arithmetic.BitXor,
+        Arithmetic.Sub,
+    ] {
+        var b = PassGraph.of([core::WORD], core::WORD)
+        let three: ValueId = b->word(3)
+        b->ret(b->math(kind, three, FIRST))
+        let out: Simplified = try b->simplified()
+        let result: ValueId = out.b.returned(core::ENTRY) ?? FIRST
+        let rows: []Inst = out.b.g.inst_rows()
+        let op: Op = rows[rows.len() - 1].op
+        match op {
+            Op.Arithmetic => {
+                let moved: bool = kind != Arithmetic.Sub
+                testing::expect(rows[rows.len() - 1].result == result && op.kind == kind)
+                testing::expect((op.pair[0] == FIRST) == moved && (op.pair[1] == FIRST) == !moved)
+            }
+            _ => panic("expected the operation")
+        }
+    }
+    // The sum and its check are one instruction while they agree.
+    var kept = PassGraph.of([core::WORD], core::WORD)
+    let one: ValueId = kept->word(1)
+    kept->ret(kept->checked(Arithmetic.Add, one, FIRST))
+    testing::expect(!(try kept->simplified()).changed)
+}
+
 // What `(base + far) - (FIRST + near)` returns as a literal, if it is one.
 fn offset_difference(ty: Lane, base: ValueId, near: u64, far: u64) ?u64!core::Fault {
     var b = PassGraph.of([ty, ty], ty)
@@ -765,7 +797,7 @@ test "a taken counter test discharges only arithmetic within its bound" {
     let counter: ValueId = b.param(head, 0)
     b->branch(b->compare(Comparison.Lt, counter, bound), body, done)
     b->begin(body)
-    let next: ValueId = b->checked(Arithmetic.Add, counter, one)
+    let next: ValueId = b->checked(Arithmetic.Add, one, counter)
     let square: ValueId = b->checked(Arithmetic.Mul, counter, next)
     let narrow = Op.NumericConvert{ value: square, checked_at: null }
     b->jump(head, [next, b.g->emit(Lane.F64, narrow)])
@@ -788,8 +820,19 @@ test "a taken counter test discharges only arithmetic within its bound" {
     // The square fits a signed word, which converts faster. The other may not.
     var signed: u32 = 0
     var unsigned: u32 = 0
+    var literals = List<ValueId>.new()
+    var steps: u32 = 0
     for inst in out.b.g.inst_rows() {
         match inst.op {
+            Op.Iconst => literals->push(inst.result ?? FIRST)
+            Op.Arithmetic => {
+                // Without its check the step's literal goes second.
+                if inst.op.kind == Arithmetic.Add && inst.op.checked_at == null {
+                    if !literals.contains(inst.op.pair[0]) && literals.contains(inst.op.pair[1]) {
+                        steps += 1
+                    }
+                }
+            }
             Op.NumericConvert => {
                 if out.b.g.lane(inst.op.value) == core::WORD {
                     unsigned += 1
@@ -800,6 +843,7 @@ test "a taken counter test discharges only arithmetic within its bound" {
             _ => {}
         }
     }
+    testing::expect(steps == 1)
     testing::expect(signed == 1 && unsigned == 1)
 }
 
