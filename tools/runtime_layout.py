@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Check the runtime's layout: what differs by OS stays in `lib/runtime/os/`, by processor in `arch/`.
+"""Check the layout of the runtime and of the compiler's own C: what differs by OS stays in `os/`, by processor in `arch/`.
+
+The runtime, `lib/runtime/`:
 
 - Outside `os/`, a file includes only the C standard's headers (and the compiler's
   `<sanitizer/...>`), names no OS and makes no system call: the OS reaches it through `os/sys.h`.
@@ -29,6 +31,12 @@
   a calling convention that C there doesn't (`KOVA_ABI` in `os/sys.h`), so an entry without it is refused, and so is a
   pointer to generated code whose type lacks it, as an entry's parameter or in a record it reads.
 
+The compiler's calls to the system, `src/host/` and `src/hosted/`, are laid out so too, each with one file that picks a
+system's, `host.c` and `hosted.c`. The rules on an OS's names, headers, calls and paths are the same. There `core/` may
+include `<errno.h>`, as the C library's numbers are what `host.h` gives, `os/`'s files hold what assembly they need, and a
+`*.test.c` or `*.test.h` may name a system. That file includes each file of `core/` and `os/`.
+Clang reads `core/` and `os/absent/` over `os/sys.h` for Windows on x86-64 and arm64.
+
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
 """
@@ -50,8 +58,11 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'lib/runtime'
 PORTABLE = Path('tools/runtime_portable.c')
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = (r'(?:lib/runtime/|tools/(?:runtime_portable\.c|(?:build_runtime|build_windows|runtime_entries)\.py)$|vendor/runtime/|'
+READS = (r'(?:lib/runtime/|src/host(?:ed)?/.*\.[ch]$|tools/(?:runtime_portable\.c|(?:build_runtime|build_windows|runtime_entries)\.py)$|vendor/runtime/|'
          r'src/(?:core/runtime(?:_names)?|mir/emit\w*)\.kova$)')
+
+# The compiler's C that calls the system: each directory, and its file that picks a system's.
+COMPILER = {'src/host': 'host.c', 'src/hosted': 'hosted.c'}
 
 # The C standard's headers but `errno.h` and `signal.h`, whose numbers are the system's.
 STANDARD = {
@@ -108,8 +119,10 @@ def code(text, strings=False):
     return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', blank, text, flags=re.S)
 
 
-def check(rel, text):
-    """The rules `rel`, a path from the runtime's directory, breaks: (line, message) pairs."""
+def check(rel, text, lists=None):
+    """The rules `rel`, a path from the runtime's directory, breaks: (line, message) pairs. With `lists`, it is from a
+    directory of the compiler's C, and `lists` the file there that picks a system's."""
+    picks, includers = (lists, {lists}) if lists else ('prelude.h', ROOT_FILES)
     parts = rel.split('/')
     in_os = parts[0] == 'os'
     os_name = parts[1] if in_os and len(parts) > 2 else None
@@ -122,8 +135,9 @@ def check(rel, text):
         if m:
             quoted, header = m.group(1) == '"', m.group(2)
             if quoted:
-                if rel not in ROOT_FILES and not test:
-                    found.append((n, f'#include "{header}": only object.c, prelude.h and support.c include runtime files'))
+                if rel not in includers and not test:
+                    only = lists or 'object.c, prelude.h and support.c'
+                    found.append((n, f'#include "{header}": only {only} include{"s" if lists else " runtime"} files'))
                 continue
             if LINUX_HEADERS.match(header) and os_name != 'linux':
                 found.append((n, f'<{header}> is Linux\'s: only os/linux/ includes it'))
@@ -132,12 +146,13 @@ def check(rel, text):
             elif ARCH_HEADERS.match(header):
                 if not in_arch:
                     found.append((n, f'<{header}> is a processor\'s: only arch/ includes it'))
-            elif not in_os and not test and header not in STANDARD and not header.startswith('sanitizer/'):
+            elif (not in_os and not test and header not in STANDARD and not header.startswith('sanitizer/')
+                  and not (lists and header == 'errno.h')):
                 found.append((n, f'<{header}> is the system\'s: include it in os/ and reach it through os/sys.h'))
             continue
         for os, macros in OS_MACROS.items():
             for macro in macros:
-                if re.search(rf'\b{macro}\b', line) and os_name != os and rel != 'prelude.h':
+                if re.search(rf'\b{macro}\b', line) and os_name != os and rel != picks:
                     found.append((n, f'{macro} names an OS: only os/{os}/ may test it'))
         if SYSCALL.search(line) and os_name != 'linux':
             found.append((n, 'syscall( is Linux\'s: only os/linux/ makes one, behind os/sys.h'))
@@ -145,7 +160,7 @@ def check(rel, text):
             found.append((n, 'epoll is os/\'s: outside it ask for KOVA_TASKS_SUSPEND, or call what os/sys.h declares'))
         if LINUX_PATH.search(with_strings) and os_name != 'linux':
             found.append((n, '/proc and /sys are Linux\'s: only os/linux/ names them, behind os/sys.h'))
-        if ASM.search(line) and not in_arch:
+        if ASM.search(line) and not in_arch and not (lists and in_os):
             found.append((n, 'assembly or a processor intrinsic: only arch/ has them'))
     return found
 
@@ -244,6 +259,36 @@ def portable(scratch, source=PORTABLE):
     return found
 
 
+def unlisted(sources, lists):
+    """The files of `core/` and `os/` that `lists` leaves out, by `sources`, each file's text by its path."""
+    included = {m[2] for line in sources[lists].splitlines() if (m := INCLUDE.match(line))}
+    return [rel for rel in sources if rel.startswith(('core/', 'os/')) and rel not in included]
+
+
+def compiler_portable(scratch, directory, lists):
+    """What Clang says against `core/` and `os/absent/` of a directory of the compiler's C, on Windows."""
+    windows = Path(scratch) / 'windows/include'
+    if not windows.exists():
+        windows = build_windows.unpack(scratch)
+    absent = sorted(p.name for p in (ROOT / directory / 'os/absent').glob('*.h'))
+    source = ''.join(f'#include "{file}"\n' for file in (lists, *(f'os/absent/{name}' for name in absent)))
+    refused = {}
+    for triple in build_windows.TRIPLES:
+        done = subprocess.run([*map(str, build_windows.cc(windows, triple)), '-DKOVA_INTERFACE_ONLY', '-std=gnu11', '-fsyntax-only',
+                               '-ferror-limit=0', '-Wall', '-Wextra', '-Werror', '-Wshorten-64-to-32', '-Wundefined-internal',
+                               '-Wno-error=undefined-internal', '-Wno-unused-function', '-Wno-unknown-warning-option',
+                               '-Wno-unterminated-string-initialization', f'-I{directory}', '-x', 'c', '-'],
+                              input=source, cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
+        said = [f'{path}:{line}: {text}' for path, line, _, text in DIAGNOSTIC.findall(done.stderr)
+                if not ('-Wundefined-internal' in text and path.endswith('os/sys.h'))]
+        if done.returncode != 0 and not said:
+            raise RuntimeError(f'{triple}: clang failed\n{done.stderr}')
+        for what in said:
+            refused.setdefault(what, []).append(triple)
+    found = [f'{what} ({", ".join(triples)})' for what, triples in refused.items()]
+    return found + [f'{directory}/{lists} reads `core/` where the system isn\'t POSIX: take what it lacks there from os/sys.h'] * bool(found)
+
+
 def main():
     failures = 0
     files = sorted(p for p in RUNTIME.rglob('*') if p.is_file() and p.suffix in ('.c', '.h'))
@@ -255,14 +300,29 @@ def main():
     for message in absent({p.relative_to(RUNTIME).as_posix(): p.read_text(encoding='utf-8') for p in files if p.suffix == '.h'}):
         print(f'lib/runtime/{message}')
         failures += 1
+    count = len(files)
+    for directory, lists in COMPILER.items():
+        paths = [p for p in (ROOT / directory).rglob('*') if p.suffix in ('.c', '.h') and '.test.' not in p.name]
+        sources = {p.relative_to(ROOT / directory).as_posix(): p.read_text(encoding='utf-8') for p in sorted(paths)}
+        count += len(sources)
+        for rel, text in sources.items():
+            for n, message in check(rel, text, lists):
+                print(f'{directory}/{rel}:{n}: {message}')
+                failures += 1
+        for rel in unlisted(sources, lists):
+            print(f'{directory}/{rel}: {directory}/{lists} doesn\'t include it, so nothing does: list it or delete it')
+            failures += 1
     if shutil.which('clang'):
         with tempfile.TemporaryDirectory(prefix='kova-layout-') as scratch:
-            for message in portable(scratch):
+            read = portable(scratch)
+            for directory, lists in COMPILER.items():
+                read += compiler_portable(scratch, directory, lists)
+            for message in read:
                 print(message)
                 failures += 1
     else:
         print('runtime layout: no `clang` on the PATH, so core/ is not read for Windows and WebAssembly')
-    print(f'runtime layout: {len(files)} files, {failures} violation{"" if failures == 1 else "s"}')
+    print(f'runtime layout: {count} files, {failures} violation{"" if failures == 1 else "s"}')
     return 1 if failures else 0
 
 

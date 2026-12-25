@@ -60,8 +60,8 @@ import uuid
 #   case_globs  `fast`: fixture globs under tests/cases; select the containing cases
 #   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
-#           case source it builds), or to the source a probe reads; a change a probe checks from outside
-#           routes main's native-probes instead
+#           case source it builds), to the source a probe reads, or to the compiler's C, which little else tests;
+#           another change a probe checks from outside routes main's native-probes instead
 #   fast    `fast`: extra checks: 'api' (std/API.txt),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
@@ -233,6 +233,11 @@ ROUTES = (
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
     # They read these files, for what the compiler doesn't refuse: an answer that leaves something out, an open table.
     Route('checker tables', r'src/(?:tables/|cells/|checker/reads\.kova$)', probes=('private-tables', 'whole-answers')),
+    # How the compiler starts, watches and ends processes: what its own tests can't see, as they run inside it. About
+    # 40 CPU-s together; a tool's test runs the include tracer.
+    Route("the compiler's C", r'src/host(?:ed)?/(?:(?:core|os)/.*|hosted|host)\.[ch]$', python=('tools',),
+          probes=('c-object-reuse', 'compiler-crash', 'compiler-huge-pages', 'helper-protocol', 'hosted-cleanup',
+                  'hosted-rest', 'launch-in-memory', 'launch-state', 'test-fork-lifeline')),
     # C that the probes runtime-searches and password-kdf test directly.
     Route('runtime searches', r'lib/runtime/(?:core/(?:find|teddy|compare|move)|arch/[^/]+/(?:find_byte|teddy|compare))',
           gate=frozenset({'native-probes'})),

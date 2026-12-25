@@ -5,6 +5,7 @@ A module is a directory, not a file. Only narrow the run for input layouts we un
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -12,6 +13,8 @@ import subprocess
 SHARED = ('kova.toml', 'c.h', 'tools/std_demand.txt')
 # The rows of cases-ratchet.tsv: retiring one lowers this number with it.
 CHECK_KEYS = 524
+# The parts of a module's C, folders with no Kova and no tests (src/host/host.c): the module's tests are theirs.
+C_PARTS = re.compile(r'(src/host(?:ed)?/)(?:core|os)/.*')
 
 
 def test_modules(paths):
@@ -19,7 +22,7 @@ def test_modules(paths):
     modules = set()
     for path in paths:
         if path.startswith(('src/', 'cmd/')):
-            relative = Path(path)
+            relative = Path(C_PARTS.sub(r'\1c', path))
             if 'testdata' in relative.parts:
                 relative = Path(*relative.parts[:relative.parts.index('testdata') + 1])
             modules.add(relative.parent.as_posix())

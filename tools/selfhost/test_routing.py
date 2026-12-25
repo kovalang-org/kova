@@ -11,8 +11,8 @@ class Selection(unittest.TestCase):
     def test_module_selection_includes_deleted_sources_and_commands_not_other_packages(self):
         paths = ['src/nested/checker/check.linux.kova', 'src/nested/checker/a.test.kova',
                  'src/deleted.kova', 'cmd/tool/main.kova', 'tests/cases/a/main.kova',
-                 'README.md', 'src/host/host.c', 'src/lower/testdata/example.kova']
-        self.assertEqual(routing.test_modules(paths), ['cmd/tool', 'src', 'src/host', 'src/lower', 'src/nested/checker'])
+                 'README.md', 'src/host/host.c', 'src/hosted/os/linux/code.h', 'src/lower/testdata/example.kova']
+        self.assertEqual(routing.test_modules(paths), ['cmd/tool', 'src', 'src/host', 'src/hosted', 'src/lower', 'src/nested/checker'])
         self.assertIsNone(routing.test_modules([*paths, 'kova.toml']))
 
     def test_test_targets_do_not_include_unaffected_descendants(self):

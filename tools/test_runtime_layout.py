@@ -155,6 +155,43 @@ class RuntimeLayoutTest(unittest.TestCase):
             self.assertIn('(wasm32-unknown-unknown)', found[0])
             self.assertIn('or cast one', found[1])
 
+    def test_the_compilers_c_keeps_its_layout(self):
+        def said(rel, text):
+            return [message for _, message in layout.check(rel, text, 'host.c')]
+        self.assertEqual(said('core/a.h', '#include <errno.h>\n#include <string.h>\n'), [])
+        self.assertEqual(len(said('core/a.h', '#include <unistd.h>\n')), 1)
+        for line in ('#ifdef __linux__', '#if defined(__APPLE__)', '#ifdef _WIN32'):
+            for rel in ('core/a.h', 'host.h', 'os/posix/a.h', 'os/sys.h'):
+                self.assertEqual(len(said(rel, line + '\n')), 1, (rel, line))
+            self.assertEqual(said('host.c', line + '\n'), [])
+        self.assertEqual(said('host.c', '#include "host.h"\n'), [])
+        self.assertEqual(len(said('core/a.h', '#include "host.h"\n')), 1)
+        self.assertEqual(said('os/darwin/a.h', '__asm__("nop");\n'), [])
+        self.assertEqual(len(said('core/a.h', '__asm__("nop");\n')), 1)
+
+    def test_a_file_of_the_compilers_c_is_listed(self):
+        sources = {'host.c': '#include "core/a.h"\n', 'core/a.h': '', 'core/b.h': '', 'os/linux/c.h': '', 'host.h': ''}
+        self.assertEqual(layout.unlisted(sources, 'host.c'), ['core/b.h', 'os/linux/c.h'])
+
+    @unittest.skipUnless(shutil.which('clang'), 'needs clang')
+    def test_the_compilers_core_is_read_for_windows(self):
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as copy:
+            shutil.copytree(layout.ROOT / 'src/host', Path(copy) / 'host')
+            directory = Path(copy) / 'host'
+            self.assertEqual(layout.compiler_portable(scratch, directory, 'host.c'), [])
+            for file in ('core/crash.h', 'os/absent/guard.h'):
+                path = Path(copy) / 'host' / file
+                before = path.read_text()
+                path.write_text(before + 'int32_t kova_host_a(void) { return fork(); }\n')
+                found = layout.compiler_portable(scratch, directory, 'host.c')
+                self.assertEqual(len(found), 2, found)
+                self.assertIn('fork', found[0])
+                self.assertIn('(x86_64-pc-windows-msvc, aarch64-pc-windows-msvc)', found[0])
+                path.write_text(before)
+            path = Path(copy) / 'host/core/crash.h'
+            path.write_text(path.read_text() + 'static void a(void);\nvoid b(void);\nvoid b(void) { a(); }\n')
+            self.assertIn("'a' has internal linkage but is not defined", layout.compiler_portable(scratch, directory, 'host.c')[0])
+
     def test_the_runtime_keeps_its_layout(self):
         with redirect_stdout(io.StringIO()) as out:
             status = layout.main()

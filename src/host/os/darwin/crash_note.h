@@ -1,19 +1,6 @@
 // Where a process this one started crashed, on macOS (`run.kova`). A thread takes every
 // crash message of the processes this one starts, so none reaches ReportCrash, which writes a
 // report to `~/Library/Logs/DiagnosticReports` for each and takes its time doing so.
-#include "host.h"
-
-#ifdef __APPLE__
-#include <dlfcn.h>
-#include <libproc.h>
-#include <mach/mach.h>
-#include <mach/ndr.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/proc_info.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *size);
 
@@ -204,27 +191,3 @@ size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
                                  (unsigned long long)(at - (uintptr_t)info.dli_saddr));
     return k > 0 && (size_t)k < out_len ? (size_t)k : 0;
 }
-#else
-bool kova_host_note_crashes(void) {
-    return false;
-}
-
-uint64_t kova_host_crash_mark(void) {
-    return 0;
-}
-
-size_t kova_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
-    (void)from;
-    (void)pid;
-    (void)out;
-    (void)out_len;
-    return 0;
-}
-
-size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
-    (void)at;
-    (void)out;
-    (void)out_len;
-    return 0;
-}
-#endif

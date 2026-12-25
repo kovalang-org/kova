@@ -2,11 +2,14 @@
 // launch state taken before the runtime starts, signal dispositions, descriptors, exec and
 // spawn, and the parent-death tie. Each call is one system step; what to do with it is decided
 // in `host/*.kova`.
+//
+// `host/core/` and the system's own files under `host/os/` define them (`host.c`). What a system may
+// lack, and what the functions below then answer, is in `os/sys.h`.
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-// The launch state, taken by a constructor before the runtime starts (`host/host.c`): -1 where
+// The launch state, taken by a constructor before the runtime starts (`host/os/`): -1 where
 // this process took none (not a command that starts programs), else 0, or an error, 1 for
 // `LaunchState` and 2 for `LaunchFd`.
 int32_t kova_host_launch_status(void);
@@ -29,9 +32,8 @@ void kova_host_restore_open_files(void);
 // The three signals the launch state keeps: 0 SIGPIPE, 1 SIGIO, 2 SIGCHLD.
 void kova_host_set_launch_signal(int32_t which, bool ignored);
 
-// Descriptors: F_GETFD's flags, -1 where `fd` isn't open; whether close-on-exec is set.
-int32_t kova_host_fd_flags(int32_t fd);
-bool kova_host_cloexec(int32_t flags);
+// Whether `fd` is open and no program this process starts inherits it unasked.
+bool kova_host_closes_on_exec(int32_t fd);
 void kova_host_close(int32_t fd);
 // close_range(first, last), `last` -1 for every one after: 0, 1 where the system has none or
 // refuses it, 2 another failure.
@@ -116,7 +118,6 @@ int32_t kova_host_exit_watch(int32_t pid);
 bool kova_host_subreaper(void);
 // Monotonic clock.
 uint64_t kova_host_now_ns(void);
-int64_t kova_host_now_ms(void);
 // User and system time (seconds, microseconds each) for self or waited-for children.
 bool kova_host_usage(bool children, int64_t *times, size_t times_len);
 uint64_t kova_host_cpu_ns(void);
@@ -133,13 +134,11 @@ bool kova_host_interrupted(void);
 void kova_host_forget(void);
 // raise(sig), as its disposition is.
 void kova_host_raise(int32_t sig);
-// Ends this process by `sig`, its default action restored.
-void kova_host_raise_default(int32_t sig);
 // From here on, a crash of this process, a panic, a fault or an `abort()`, first writes `line`,
 // which ends in a newline, to standard error; it still ends as it would have.
 void kova_host_tell_crashes(const uint8_t *line, size_t line_len);
 
-// Where a process this one started crashed (`crash_note.c`), on macOS; nothing elsewhere.
+// Where a process this one started crashed (`os/darwin/crash_note.h`), on macOS; nothing elsewhere.
 // Takes the crash messages of this process and of every one it starts from here on, so that no
 // crash report is written; false where the system refuses.
 bool kova_host_note_crashes(void);
@@ -155,12 +154,8 @@ size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len);
 
 // The hosted helper's files. Linux: sealed memory files, the image's seals all four, the
 // report's all but the write seal and one byte long; macOS: unlinked files, the report 16 bytes.
-#ifdef __linux__
-#define KOVA_HOST_REPORT_SIZE 1
-#else
-// The setup byte, and at 8 the address the image was loaded at.
+// What is mapped of the report: the setup byte, and at 8, on macOS, the address the image was loaded at.
 #define KOVA_HOST_REPORT_SIZE 16
-#endif
 // Whether `fd` is a valid report.
 bool kova_host_report_valid(int32_t fd);
 // Maps the report shared and writable, then closes `fd`; false where it can't be mapped.
@@ -204,34 +199,50 @@ int32_t kova_host_open_read(const uint8_t *path, size_t path_len);
 
 // Directory operations not exposed by the standard directory capability. Descriptors
 // are close-on-exec; opening a child or removing an entry does not follow a symlink.
+// `name` in the open directory `parent`, or the path `name` where that is -1: its descriptor, -errno.
 int32_t kova_host_open_dir(int32_t parent, const char *name);
 int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode);
+// Takes the directory's lock, held until `fd` closes: 0, -1 where another holds it, or errno.
 int32_t kova_host_try_dir_lock(int32_t fd);
+// Whether the open file is the one `path` names, through links.
 bool kova_host_same_file(int32_t fd, const char *path);
 bool kova_host_is_dir_at(int32_t fd, const char *name);
+// Moves the entry over `target`, or gives the file that second name, which must be free: errno.
 int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link);
+// Removes a file or link, or an empty directory (`dir`): errno.
 int32_t kova_host_unlink_at(int32_t fd, const char *name, bool dir);
+// Removes what the directory holds, as far as it can.
 void kova_host_clear_dir(int32_t fd);
 // Create an exclusive staged file with all permission bits of an existing source.
 int32_t kova_host_open_rewrite(int32_t dir, const char *source, const char *staged);
+// Writes the file through to the disk: errno.
 int32_t kova_host_sync_file(int32_t fd);
 // Open only a regular product, without following its last path component.
 int32_t kova_host_open_product(int32_t dir, const char *name, uint32_t *mode);
 // Create an exclusive product stage under an already opened directory.
 int32_t kova_host_create_product(int32_t dir, const char *name, uint32_t mode);
 int32_t kova_host_set_file_mode(int32_t fd, uint32_t mode);
+// The boot this is, in `id`'s 37 bytes: a UUID's 36 characters and a NUL. In `times`, the wall clock and the
+// time since the boot, in nanoseconds. False where the system can't tell.
 bool kova_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count);
-// With fd -2 reject links and require a local filesystem; word eight, if present, is the device.
 // stat(2) of `path` through links, or fstat(2) of `fd` where it is 0 or more, into `out`'s seven
 // fields: the kind (0 block device, 1 character device, 2 directory, 3 pipe, 4 link, 5 file,
 // 6 socket, 7 whiteout, 10 other), the inode, the size, the modification time's seconds and
-// nanoseconds, then the status change time's. errno.
+// nanoseconds, then the status change time's; an eighth, where there is room, is the device. With `fd` -2
+// it refuses a link, and a file system that isn't local (ENOTSUP). errno.
 int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len);
 
+// What a C compiler and the tools it runs looked for and opened. False: none of the rest is called.
 bool kova_host_trace_supported(void);
+// In the tool about to run: stops until its observer has it; errno.
 int32_t kova_host_trace_stop(void *trace);
+// An observer on a thread of its own: of process `pid`, or with 0 of the one `kova_host_spawn` then starts
+// with it. `filter_driver`: the tool is a compiler's driver, seen only at the calls that name a file. Null
+// where it can't start.
 void *kova_host_trace_start(int32_t pid, bool filter_driver);
+// Waits for the tool's end: how many events there are, 0 where some may be missing.
 size_t kova_host_trace_join(void *trace);
+// Event `at`: its path's length, the path in `path`, and its numbers in `words` (`include_trace.kova`).
 size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count);
 void kova_host_trace_free(void *trace);
 

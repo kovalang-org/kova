@@ -128,6 +128,9 @@ class Routing(unittest.TestCase):
             'src/native/static_link.kova': {'code generation or std', 'lowering, optimiser or native',
                                                      'link or std I/O'},
             'src/host/temp.kova': {'lowering, optimiser or native'},
+            'src/host/host.c': {'lowering, optimiser or native', "the compiler's C"},
+            'src/hosted/os/linux/code.h': {'lowering, optimiser or native', "the compiler's C"},
+            'src/hosted/pages.test.h': {'lowering, optimiser or native'},
             'src/checker/numeric.kova': {'checker', 'move, view or spawn rules'},
             'src/checker/reads.kova': {'checker', 'move, view or spawn rules', 'checker tables'},
             'src/checker/reads_more.kova': {'checker', 'move, view or spawn rules'},
@@ -850,7 +853,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(set(planned['cases'].validate.args[1]), {'c_other_target_build'})
         self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['cases'].argv)
 
-    def test_a_probe_runs_in_fast_only_for_its_own_files_main_runs_it_for_the_rest(self):
+    def test_a_probe_runs_in_fast_for_its_own_files_and_the_compilers_c_main_runs_it_for_the_rest(self):
         for path in ('src/c_objects.kova', 'src/abi/sysv.kova', 'cmd/kova/main.kova',
                      'src/build_outputs.kova', 'src/package.kova', 'src/add.kova',
                      'src/native/emit.kova', 'src/image/wire.kova',
@@ -859,12 +862,18 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
         for route in t.ROUTES:
-            if route.probes and route.why != 'checker tables':  # those two only read the source
+            # The first two only read the source; the others are the C's only tests from outside.
+            if route.probes and route.why not in ('checker tables', "the compiler's C"):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
             with self.subTest(path=path):
                 argv = steps(Diff((path,)))[0]['probes'].argv
                 self.assertTrue({'--filter=private-tables,whole-answers'} & set(argv), argv)
+        for path in ('src/host/host.c', 'src/host/os/linux/spawn.h', 'src/hosted/core/enter.h'):
+            with self.subTest(path=path):
+                planned = steps(Diff((path,)))[0]
+                self.assertIn('py-tools', planned)
+                self.assertTrue(any('compiler-crash' in arg and 'launch-state' in arg for arg in planned['probes'].argv))
 
     def test_link_and_std_io_changes_leave_the_runtime_modes_to_main(self):
         for path in ('src/native/static_link.kova', 'lib/std/net/net.kova'):
@@ -1136,6 +1145,7 @@ class Lints(unittest.TestCase):
 
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
         for path, lints in (('src/core/plan.kova', ['doc-links']),
+                            ('src/host/core/crash.h', ['doc-links', 'runtime-layout']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout', 'windows-c']),
                             ('lib/std/kova.toml', ['doc-links', 'std-c-names', 'windows-c']),
                             # Added, moved or deleted: a C file or header of std must be in a module.

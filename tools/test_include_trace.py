@@ -10,7 +10,7 @@ HOST = Path(__file__).resolve().parents[1] / 'src/host'
 # Exercise the real stopped launcher. Check the mode in the observer itself:
 # comparing two full traces after an installation failure proves nothing.
 PROBE = r'''
-#include "include_trace.c"
+#include "host.c"
 #include <assert.h>
 
 // Exercise death while memory is still shared, not just after exec.
@@ -116,7 +116,7 @@ class IncludeTrace(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'TMPDIR': str(root)}
         subprocess.run(['gcc', '-pthread', '-Wl,--wrap=execve', '-ffunction-sections', '-Wl,--gc-sections', '-I', HOST,
-                        '-x', 'c', '-', HOST / 'host.c', '-o', 'probe'],
+                        '-x', 'c', '-', '-o', 'probe'],
                        cwd=root, env=env, input=PROBE, text=True, check=True)
         subprocess.run(['./probe', 'parallel'], cwd=root, env=env, check=True, timeout=30)
         (root / 'unit.c').write_text('#if __has_include("missing.h")\n#error unexpected\n#endif\nint x;\n')

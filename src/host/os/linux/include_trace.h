@@ -1,27 +1,4 @@
 // Linux syscall observation. Cache policy and replay live above this shim.
-#define _GNU_SOURCE
-#include "host.h"
-
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <linux/audit.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
-#include <pthread.h>
-#include <signal.h>
-#include <semaphore.h>
-#include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/prctl.h>
-#include <sys/ptrace.h>
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 // The kernel's stable PTRACE_GET_SYSCALL_INFO layout (also on libc versions
 // without a declaration of the buffer).
@@ -532,14 +509,3 @@ void kova_host_trace_free(void *trace) {
     free(t->events);
     free(t);
 }
-#else
-int32_t kova_host_trace_stop(void *trace) { (void)trace; return -1; }
-bool kova_host_trace_supported(void) { return false; }
-void *kova_host_trace_start(int32_t pid, bool filter_driver) { (void)pid; (void)filter_driver; return 0; }
-size_t kova_host_trace_join(void *trace) { (void)trace; return 0; }
-size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count) {
-    (void)trace; (void)at; (void)path; (void)room; (void)words; (void)count;
-    return 0;
-}
-void kova_host_trace_free(void *trace) { (void)trace; }
-#endif

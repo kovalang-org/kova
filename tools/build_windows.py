@@ -105,6 +105,8 @@ def resource_headers():
 
 def unpack(directory):
     """The kit's headers, unpacked in `directory`."""
+    if not (ROOT / KIT).is_file():
+        sys.exit(f'missing: {KIT}, the headers of Windows: `git checkout -- {KIT}`')
     if build_runtime.digest(ROOT / KIT) != KIT_SHA256:
         sys.exit(f'wrong SHA-256: {KIT}')
     with tarfile.open(ROOT / KIT) as archive:
