@@ -1,0 +1,83 @@
+//! The directories of headers that a Clang-style C driver searches, as it says them itself.
+
+import std
+import std::fs
+import std::path
+import kova_compiler::c_table
+import kova_compiler::host
+
+// Why a driver doesn't say where it looks for headers.
+enum SearchFault implements std::Error {
+    Start,
+    Exit,
+    Silent,
+}
+
+fn (f: SearchFault).text() String {
+    match f {
+        SearchFault.Start => return "doesn't start"
+        SearchFault.Exit => return "fails"
+        SearchFault.Silent => return "names no directory of headers"
+    }
+}
+
+// The directories `driver`, a command and its first arguments, searches for `#include <…>`, in its
+// order, but for its Clang's own headers: the reader has its own. It gets at most `seconds`.
+fn searched(driver: []String, env: []String, seconds: u32, io: std::Io) List<String>!SearchFault {
+    // Clang adds these, which name the host compiler's directories, to its own.
+    var entries = List<String>.new()
+    for entry in env {
+        if !entry.starts_with("CPATH=") && !entry.starts_with("C_INCLUDE_PATH=") {
+            entries->push(entry.clone())
+        }
+    }
+    var argv: List<String> = driver.clone()
+    for word in ["-E", "-v", "-x", "c", "/dev/null"] {
+        argv->push(word.clone())
+    }
+    let ran: host::RunResult!host::RunError = host::run(
+        argv,
+        host::RunOptions{ env: entries, program: true, test_timeout: seconds, .. },
+    )
+    if ran.error != null {
+        return SearchFault.Start
+    }
+    if ran.term != host::Term.Exited{ code: 0 } {
+        return SearchFault.Exit
+    }
+    var includes = List<String>.new()
+    for dir in search_list(String.over(ran.stderr)) {
+        // Each Clang's own have it, whatever their directory is called.
+        if !holds(dir, "__stddef_max_align_t.h", io) {
+            includes->push(dir.clone())
+        }
+    }
+    if includes.len() == 0 {
+        return SearchFault.Silent
+    }
+    return includes
+}
+
+fn holds(dir: String, name: String, io: std::Io) bool {
+    let st: ?fs::Stat!std::IoError = fs::stat("${dir}/${name}", io)
+    return st.error == null && st != null
+}
+
+// The directories Clang's `-v` says it searches for `#include <…>`.
+fn search_list(said: String) List<String> {
+    var out = List<String>.new()
+    var listed = false
+    for line in said.split("\n") {
+        if line.starts_with("#include <...>") {
+            listed = true
+        } else if line.starts_with("End of search list") {
+            break
+        } else if listed {
+            let dir: String = c_table::slashed(line.trim())
+            if path::is_absolute(dir) || c_table::has_drive(dir) {
+                out->push(own dir)
+            }
+        }
+    }
+    return out
+}

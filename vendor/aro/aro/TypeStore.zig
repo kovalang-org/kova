@@ -698,7 +698,8 @@ pub const QualType = packed struct(u32) {
             },
             // Pointer values are signed.
             .pointer, .nullptr_t, .block => .signed,
-            .@"enum" => .signed,
+            // kova: by its integer, so that `(enum e)-1` is what the C compiler makes it.
+            .@"enum" => |enum_ty| if (enum_ty.tag) |tag| continue :loop tag.base(comp).type else .signed,
             else => unreachable,
         };
     }

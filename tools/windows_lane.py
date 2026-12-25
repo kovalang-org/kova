@@ -6,9 +6,11 @@
 
 `gh workflow run tests.yml -f only=windows-x86_64` runs the three steps (tools/gate/README.md "Windows").
 
-Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Four are
+Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Five are
 Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/), one of tasks and waits
-(windows_tasks/) and one of C's records (windows_records/), built in both modes and linked with the runtime, the heap and `std`'s C that build_windows.py makes.
+(windows_tasks/), one of C's records (windows_records/) and one that calls Windows by <windows.h> (windows_headers/),
+which `kova` finds in the pinned llvm-mingw (llvm_mingw.py). They are built in both modes and linked with the runtime, the
+heap and `std`'s C that build_windows.py makes.
 Each is linked twice: by lld-link, from the object `kova` writes, and by Kova's own linker, from its rows. The same two
 link the program that calls everything in the archives of the heap and `std`'s C (windows_check.c), which has the
 thread-local storage. Clang and lld-link build everything with no Windows SDK. `$KOVA` names the compiler; without it the
@@ -32,6 +34,7 @@ import tempfile
 import build_windows
 import cread
 import dev_compiler
+import llvm_mingw
 import target_cases  # also puts tools/gate on the path
 from bootstrap import seed
 import case_snapshot
@@ -100,6 +103,15 @@ back 1.75, 934.125
 enum 4294967295, pairs -3.0
 sizes 0 0
 '''
+# 60 to 100 by 20 to 50 is what the rectangles share; 2024-02-29 is 154,556 days and 7 ms after 1601-01-01, and a Thursday.
+HEADERS = b'''rectangles true true: 60 20 100 50
+point true true true
+time true true: 133536384000070000, week day 4
+pages 4096, blocks 65536, processors true
+memory true true
+page 48 true 4096 true
+error 2, scaled 750
+'''
 # Windows' text is UTF-16 that nobody checks, so an argument may hold half of a surrogate pair.
 ARGUMENTS = ['', 'two words', 'a "quote" and \\"', 'back\\slash\\', '\u00e4\u65e5\U0001f600', '\ud800', 'x' * 20000]
 
@@ -136,6 +148,7 @@ KOVA = {
               ('_deep', ['deep'], FAILED, b'', deep('main'), DEEP), ('_deep_task', ['deep-task'], FAILED, b'', deep('a task'), DEEP_TASK),
               ('_arguments', ARGUMENTS, 0, b''.join(said(a) for a in ARGUMENTS), b'', b'')],
     'records': [('', [], 0, RECORDS, b'', b'')],
+    'headers': [('', [], 0, HEADERS, b'', b'')],
 }
 
 
@@ -230,7 +243,15 @@ def compiler(scratch):
 
 
 PACKAGES = {'route': ('windows_program', '.', 'route.c'), 'hello': ('windows_hello', 'hello.kova', None),
-            'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c')}
+            'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c'),
+            'headers': ('windows_headers', '.', None)}
+# What the program of headers calls, beside what the linker knows of kernel32.dll.
+CALLED = {
+    'kernel32.dll': '''
+        FileTimeToSystemTime GetSystemInfo GlobalMemoryStatusEx MulDiv SetLastError SystemTimeToFileTime VirtualAlloc
+        VirtualFree VirtualQuery''',
+    'user32.dll': 'IntersectRect OffsetRect PtInRect SetRect',
+}
 # `kova` reads a header for Windows as Clang does for MinGW, whose `long double` and packed records the archives' triple
 # lacks. With a section for each function that Clang makes unwind tables in COMDATs that name no symbol: Kova's linker
 # refuses them, and lld-link drops them.
@@ -271,6 +292,8 @@ class Kova:
         """What `kova` writes for `program`: its object, or the executable its linker makes by the lines of `plan`."""
         folder, source, _ = PACKAGES[program]
         env = dict(self.env, KOVA_INTERNAL_OBJECT=str(out))
+        if program == 'headers':
+            env['CC'] = str(llvm_mingw.programs() / 'x86_64-w64-mingw32-clang')
         if plan:
             (self.scratch / 'plan').write_text(plan)
             env['KOVA_INTERNAL_RUNTIME'] = str(self.scratch / 'plan')
@@ -290,6 +313,12 @@ def link_kova(out, scratch, link):
     """The Kova programs and the archives' check, each by lld-link and by Kova's linker."""
     kova = Kova(scratch, out)
     c = {program: kova.compile(TOOLS / folder / file, *(RECORDS_ABI if program == 'records' else [])) for program, (folder, _, file) in PACKAGES.items() if file}
+    called = []
+    for dll, names in CALLED.items():
+        definition = (scratch / f'called-{dll}').with_suffix('.def')
+        definition.write_text(f'LIBRARY {dll}\nEXPORTS\n' + '\n'.join(names.split()) + '\n')
+        called.append(definition.with_suffix('.lib'))
+        build_windows.lld_link('/lib', '/nologo', '/machine:x64', f'/def:{definition}', f'/out:{called[-1]}', cwd=scratch)
     for mode in MODES:
         archives = kova.archives('dev' if mode == 'development' else 'release')
         for program in KOVA:
@@ -297,8 +326,8 @@ def link_kova(out, scratch, link):
             made = kova.build(program, mode, scratch / f'{program}_{mode}.obj')
             # As Kova's linker does: 8 MiB for the first thread's stack, and no two functions made one.
             link('kova_entry', out / f'{program}_{mode}_lld.exe', '/stack:0x800000', '/opt:ref,noicf', made, *own,
-                 kova.tls, *archives, *kova.imports)
-            kova.build(program, mode, out / f'{program}_{mode}_own.exe', plan([*archives, *(kova.archive(o) for o in own)]))
+                 kova.tls, *archives, *kova.imports, *(called if program == 'headers' else []))
+            kova.build(program, mode, out / f'{program}_{mode}_own.exe', plan([*archives, *(kova.archive(o) for o in own)], CALLED if program == 'headers' else None))
     (out / 'archives_lld.exe').write_bytes(kova.archives_image)
     # Nothing of the Kova program is reached from this entry, so none of it is in the executable.
     kova.build('hello', 'release', out / 'archives_own.exe',

@@ -120,7 +120,7 @@ const Trace = struct {
         const local = wire.Path.isWithin(t.root, path);
         if ((absolute and local) or (!absolute and local != wire.Path.isWithin(t.root, base))) t.portable = false;
         if (!absolute and wire.Path.isWithin(t.root, base)) {
-            var parts = std.mem.splitScalar(u8, included, '/');
+            var parts = std.mem.splitAny(u8, included, "/\\");
             while (parts.next()) |p| if (std.mem.eql(u8, p, "..")) {
                 t.portable = false;
                 break;
@@ -137,7 +137,8 @@ const Trace = struct {
 
     fn missing(ctx: *anyopaque, path: []const u8, err: anyerror) void {
         const t = self(ctx);
-        if (err != error.FileNotFound) return uncacheable(ctx);
+        // Windows has no file of a name such as `<kova-builtin>`.
+        if (err != error.FileNotFound and err != error.BadPathName) return uncacheable(ctx);
         t.add(path, null);
     }
 

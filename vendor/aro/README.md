@@ -83,6 +83,14 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
     Linux a record of at most 16 bytes is laid out twice, by GCC's rules and by Clang's, and `disputed` says that they
     place a bit-field differently. A call passes such a record by what each eight bytes hold, so the two compilers' code
     may take it from different registers, and nothing in the header says whose the library is.
+23. `aro/Parser.zig`, `decl` and `usesIntrinsics`: the body of a function that calls an intrinsic,
+    which `include/immintrin.h` has none of, isn't read. The table needs its declaration alone, and the C compiler checks the body.
+24. `aro/Compilation.zig`, `normalizePath`: on a Windows host a file's path is written with `/`, as elsewhere.
+25. `aro/TypeStore.zig`, `signedness`: an enum has the sign of its integer. Aro took each as signed, so a cast to one
+    without negative values, as `(SHSTOCKICONID)-1` of `<shellapi.h>`, was -1, not 4294967295.
+
+Three builtin headers are Kova's: `include/immintrin.h`, under each name a program may include for some of the intrinsics,
+`include/mm_malloc.h` and `include/cpuid.h`. They stand for the C compiler's own: a new Clang's are written with built-ins that Aro doesn't know.
 
 Added: `build_options.zig` and `system_defaults.zig` (what Zig's build gives Aro: no Tracy, linker defaults
 reading never uses), `builtin_headers.zig` (the builtin headers embedded in `kova`).

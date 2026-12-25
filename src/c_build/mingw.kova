@@ -1,0 +1,117 @@
+//! The headers a `c.h` includes for Windows: MinGW-w64's, of the user's Clang-style toolchain, as
+//! llvm-mingw. Kova never ships or fetches one. A toolchain is asked once per reader, the first time
+//! a header is read for that processor, in about 20 ms.
+
+import std
+import kova_compiler::host
+import kova_compiler::target
+
+// The toolchain for each processor, looked for the first time a read needs it and kept for every
+// read after.
+pub struct Mingw {
+    found: std::Mutex<MingwLookup>,
+}
+
+struct MingwLookup {
+    toolchains: List<MingwToolchain>,
+}
+
+// The first C driver that has MinGW-w64's headers for `arch`.
+struct MingwToolchain {
+    arch: target::Arch,
+    // As the user would type it; null where no driver has them.
+    driver: ?String = null,
+    // The directories it searches, in its order, but for its Clang's own headers.
+    includes: List<String> = List<String>.new(),
+}
+
+pub fn Mingw.new() Mingw {
+    return Mingw{
+        found: std::Mutex<MingwLookup>.new(MingwLookup{ toolchains: List<MingwToolchain>.new() }),
+    }
+}
+
+fn (m: Mingw).toolchain(arch: target::Arch, io: std::Io) MingwToolchain {
+    let found: std::Mutex<MingwLookup> = m.found
+    let out: MingwToolchain
+    lock mut found {
+        var kept: ?MingwToolchain = null
+        for toolchain in found.toolchains {
+            if toolchain.arch == arch {
+                kept = toolchain.clone()
+            }
+        }
+        if kept == null {
+            kept = asked_mingw(host::environment(), arch, io)
+            found.toolchains->push(kept.clone())
+        }
+        out = own kept
+    }
+    return out
+}
+
+// A header for Windows that isn't found: what the user does.
+pub fn (m: Mingw).header_fix(arch: target::Arch, shown: String, io: std::Io) String {
+    let toolchain: MingwToolchain = m.toolchain(arch, io)
+    let driver: ?String = toolchain.driver
+    if driver == null {
+        let given: List<String> = given_driver(host::environment())
+        var yours = ""
+        if given.len() > 0 {
+            yours = " (now it is `${given.join(" ")}`, which has none)"
+        }
+        return "install llvm-mingw, whose headers C for Windows uses, and add its `bin` at the end of the `PATH`: https://github.com/mstorsjo/llvm-mingw/releases (the `ucrt` archive for this machine); or set `$CC` to a Clang that has MinGW-w64's headers, as `zig cc`${yours}"
+    }
+    return "correct the name in `${shown}`, or put the header in the package: C for Windows uses the headers of `${driver}`, which has none of this name"
+}
+
+// The longest time a driver gets.
+const CLANG_SECONDS: u32 = 20
+
+// The words of `$CC`.
+fn given_driver(env: []String) List<String> {
+    var out = List<String>.new()
+    for entry in env {
+        if entry.starts_with("CC=") {
+            for word in entry["CC=".len()..].split(" ") {
+                if word != "" {
+                    out->push(word.clone())
+                }
+            }
+        }
+    }
+    return out
+}
+
+// `$CC` first, which may be the host's compiler: one without Windows' headers is passed over. Then
+// the names an installed toolchain has on the `PATH`: a plain `clang` has them in one that is made
+// for Windows, or where the system has them where Clang looks.
+fn asked_mingw(env: []String, arch: target::Arch, io: std::Io) MingwToolchain {
+    var drivers = List<List<String>>.new()
+    let given: List<String> = given_driver(env)
+    if given.len() > 0 {
+        drivers->push(own given)
+    }
+    drivers->push(List<String>.from(["${arch.triple()}-w64-mingw32-clang"]))
+    drivers->push(List<String>.from(["clang"]))
+    for driver in drivers {
+        if host::find_program(env, driver[0], io) == null {
+            continue
+        }
+        var argv: List<String> = driver.clone()
+        // The one spelling both Clang and `zig cc` take.
+        argv->push("--target=${arch.triple()}-windows-gnu")
+        let includes: List<String>!SearchFault = searched(argv, env, CLANG_SECONDS, io)
+        if includes.error != null {
+            continue
+        }
+        var windows = false
+        for dir in includes {
+            windows = windows || holds(dir, "_mingw.h", io)
+        }
+        if windows {
+            return MingwToolchain{ arch: arch, driver: driver.join(" "), includes: own includes }
+        }
+    }
+    return MingwToolchain{ arch: arch, .. }
+}

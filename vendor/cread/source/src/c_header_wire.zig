@@ -56,12 +56,12 @@ pub const Stamp = struct {
     pub fn observed(s: Io.File.Stat) Stamp {
         // Search directories are checked for identity (the compiler deduplicates
         // them), not contents. The negative probes track names within them.
-        if (s.kind == .directory) return .{ .kind = s.kind, .inode = s.inode, .size = 0, .mtime = 0, .ctime = 0 };
+        if (s.kind == .directory) return .{ .kind = s.kind, .inode = @bitCast(s.inode), .size = 0, .mtime = 0, .ctime = 0 };
         return full(s);
     }
 
     pub fn full(s: Io.File.Stat) Stamp {
-        return .{ .kind = s.kind, .inode = s.inode, .size = s.size, .mtime = s.mtime.nanoseconds, .ctime = s.ctime.nanoseconds };
+        return .{ .kind = s.kind, .inode = @bitCast(s.inode), .size = s.size, .mtime = s.mtime.nanoseconds, .ctime = s.ctime.nanoseconds };
     }
 };
 

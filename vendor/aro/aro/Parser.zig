@@ -1364,6 +1364,32 @@ fn skipTo(p: *Parser, id: Token.Id) void {
     }
 }
 
+/// kova: Whether the function's body that starts here calls an intrinsic, where the source includes
+/// `include/immintrin.h`, which has none: a name starting with `_` that nothing declares.
+fn usesIntrinsics(p: *Parser) !bool {
+    if (p.tok_ids[p.tok_i] != .l_brace) return false;
+    if (p.syms.findSymbol(try p.comp.internString("__m128i")) == null) return false;
+    var depth: u32 = 0;
+    for (p.tok_ids[p.tok_i..], p.tok_i..) |id, tok| switch (id) {
+        .l_brace => depth += 1,
+        .r_brace => {
+            depth -= 1;
+            if (depth == 0) return false;
+        },
+        .eof => return false,
+        .identifier => {
+            if (p.tok_ids[tok + 1] != .l_paren) continue;
+            const name = p.tokSlice(@intCast(tok));
+            if (name[0] != '_' or p.syms.findSymbol(try p.comp.internString(name)) != null) continue;
+            const builtin = try p.comp.builtins.getOrCreate(p.comp, name) orelse return true;
+            // One of a header's, as `_mm_pause`, which no header has declared.
+            if (builtin.header != .none) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
 /// Called after a typedef is defined
 fn typedefDefined(p: *Parser, name: StringId, ty: QualType) void {
     if (name == p.string_ids.file) {
@@ -1634,7 +1660,12 @@ fn decl(p: *Parser) Error!bool {
         try p.wip_attrs.applyDeclAttrs(p, decl_node, previous_decl);
 
         p.local_unused_err_count = p.diagnostics.errors;
-        function.body = (try p.compoundStmt(true, null)) orelse {
+        // kova: such a body is the C compiler's to check, whose <immintrin.h> has them all.
+        if (try p.usesIntrinsics()) {
+            const l_brace = try p.expectToken(.l_brace);
+            p.skipTo(.r_brace);
+            function.body = try p.addNode(.{ .compound_stmt = .{ .l_brace_tok = l_brace, .body = &.{} } });
+        } else function.body = (try p.compoundStmt(true, null)) orelse {
             assert(init_d.d.old_style_func != null);
             try p.err(p.tok_i, .expected_fn_body, .{});
             return true;

@@ -2551,7 +2551,8 @@ fn getFileContents(comp: *Compilation, file: std.Io.File, limit: Io.Limit) ![:0]
 }
 
 fn normalizePath(comp: *Compilation, path: []u8) void {
-    if (comp.langopts.ms_extensions and @import("builtin").target.os.tag != .windows) {
+    // kova: on Windows too, so that a file has one path, and the same on every machine.
+    if (comp.langopts.ms_extensions or @import("builtin").target.os.tag == .windows) {
         mem.replaceScalar(u8, path, std.fs.path.sep_windows, std.fs.path.sep_posix);
     }
 }

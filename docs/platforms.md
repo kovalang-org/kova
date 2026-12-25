@@ -63,11 +63,13 @@ A program that imports `c`, or has `[c]` sources, compiles that C for its target
 
 ## Checking
 
-`kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, none of Windows', and a browser's where the Emscripten SDK is installed. Such modules are left out with a note naming them.
+`kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, Windows' where a MinGW-style Clang is installed, and a browser's where the Emscripten SDK is. Without macOS's headers such modules are left out with a note naming them.
 
 `browser-wasm` is the one target whose sizes have 32 bits: `usize` and `isize` hold what a `u32` and an `i32` do there, so a length times a large number can overflow. In a package whose `targets` lists it, a size written as a number must fit 32 bits in every check (`literal-range`): write `usize.MAX` for the last value, or use `u64`.
 
 C for `browser-wasm` is Emscripten's: a pointer, `size_t` and `long` take 4 bytes there. A `c.h` that includes only headers `kova` has, as `<stddef.h>` and `<stdint.h>`, needs nothing else. For the C library's headers `kova` asks the `emcc` on the `PATH` where they are; without one the error (`c-header`) says how to install the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html), and no module is left out. A struct that holds a `long double` crosses only by its address.
+
+C for Windows is MinGW's, as Clang compiles it. For the C library's headers and Windows' own (`<windows.h>`), `kova` asks the first of `$CC`, `x86_64-w64-mingw32-clang` (`aarch64-…` for `windows-arm64`) and `clang` that has them. [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) is the toolchain it is tested with: add its `bin` at the end of the `PATH`. `CC="zig cc"` works too. Without one the error (`c-header`) says so, and no module is left out.
 
 What a page can't have is an error where it is used (`target-lacks`):
 

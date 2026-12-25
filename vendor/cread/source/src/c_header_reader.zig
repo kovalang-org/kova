@@ -181,10 +181,10 @@ fn searchPath(comp: *aro.Compilation, gpa: Allocator, env: ?Environment, native:
     }
 }
 
-/// Adds each directory of `value`, a `:`-separated list, where an empty one is the current
+/// Adds each directory of `value`, a list as `PATH` is one, where an empty one is the current
 /// directory, as GCC reads `CPATH`.
 fn pathList(gpa: Allocator, list: *std.ArrayList(aro.Compilation.Include), value: []const u8, kind: aro.Compilation.Include.Kind) !void {
-    var it = std.mem.splitScalar(u8, value, ':');
+    var it = std.mem.splitScalar(u8, value, std.fs.path.delimiter);
     while (it.next()) |dir| try list.append(gpa, .{ .kind = kind, .path = if (dir.len == 0) "." else dir });
 }
 

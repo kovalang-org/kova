@@ -76,6 +76,69 @@ test "a header for Windows that asks for Linux's bit-fields is refused" {
     }
 }
 
+test "a number cast to an enum has the sign of the enum's integer" {
+    let t: Table = try Request{
+        target: Target{ arch: Arch.X8664, os: Os.Linux },
+        path: "/c.h",
+        text: List<u8>.from(r"""
+            enum plain { A, B };
+            enum below { C = -1, D };
+            #define PLAIN ((enum plain)-1)
+            #define BELOW ((enum below)-1)
+            """),
+        names: List<String>.from(["PLAIN", "BELOW"]),
+        ..
+    }.read()
+    for want in [["PLAIN", "4294967295 0"], ["BELOW", "18446744073709551615 -1"]] {
+        let value: Value = t.named(t.constants(), want[0]).value
+        match value {
+            Value.Int => testing::expect("${value.low} ${value.high}" == want[1])
+            _ => panic("no integer")
+        }
+    }
+}
+
+test "a header at a path of Windows reads the same with `\\` as with `/`" {
+    let text = r"""
+        #if __has_include("sub/nested.h")
+        #error it isn't there
+        #endif
+        #include <stddef.h>
+        size_t grow(size_t n);
+        """
+    var reads = List<Table>.new()
+    for at in [["C:/kova/e/c.h", "C:/mingw/include"], [r"C:\kova\e\c.h", r"C:\mingw/include"]] {
+        reads->push(
+            try Request{
+                target: Target{ arch: Arch.X8664, os: Os.Windows },
+                path: at[0].clone(),
+                text: List<u8>.from(text),
+                environment: Environment{
+                    includes: List<String>.from([at[1].clone()]),
+                    cpath: null,
+                    c_include_path: null,
+                    source_date_epoch: null,
+                },
+                trace: true,
+                ..
+            }.read(),
+        )
+    }
+    let t: Table = reads[1].clone()
+    testing::expect(t.wire_bytes() == reads[0].wire_bytes())
+    testing::expect(t.errors().len() == 0)
+    let at: Location = t.named(t.functions(), "grow").at
+    testing::expect(at.file.local && String.from(t.path_bytes(at.file)) == "C:/kova/e/c.h")
+    let receipt: ?Receipt = t.receipt()
+    if receipt == null || receipt.trace == null {
+        panic("missing trace")
+    }
+    // The header beside it is looked for below it, so a copy of the package elsewhere finds this table.
+    let looked: Observation = receipt.trace.observations[0]
+    testing::expect(looked.path.local && t.bytes(looked.path.name) == "sub/nested.h".bytes())
+    testing::expect(receipt.trace.portable)
+}
+
 test "simultaneous C reads keep separate declarations and only the traced receipt" (io: std::Io) {
     let a = Request{
         target: fixture_target(),
