@@ -101,8 +101,10 @@ KOVA_RT void kova_start_checked(void) {
 }
 
 // A checked static entry and both system-cc wrappers finish before returning to libc.
-// The end hook is a no-op if the system-cc runtime was built without checking.
 KOVA_RT int kova_native_status(int rc) {
+#ifdef KOVA_SYS_MAIN_RETURN
+    KOVA_SYS_MAIN_RETURN();
+#endif
     return kova_heap_check_end() ? rc : 1;
 }
 

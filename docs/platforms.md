@@ -169,34 +169,61 @@ libs = ["raylib.web"]
 Activate the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html). Put a fresh [raylib source tree](https://github.com/raysan5/raylib) in `../raylib` and build its web library:
 
 ```sh
-make -C ../raylib/src PLATFORM=PLATFORM_WEB
-cat > src/aim.kova <<'KOVA'
+make -C ../raylib/src PLATFORM=PLATFORM_WEB GRAPHICS=GRAPHICS_API_OPENGL_ES3
+export EMCC_CFLAGS="-L$PWD/../raylib/src -sUSE_GLFW=3 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2"
+```
+
+This build uses WebGL 2. For `c.h`, copy `../raylib/src/raylib.h` and append `#include <emscripten.h>`, or use just these declarations:
+
+```c c.h
+#include <stdbool.h>
+typedef struct Color { unsigned char r, g, b, a; } Color;
+void InitWindow(int width, int height, const char *title);
+void BeginDrawing(void);
+void ClearBackground(Color color);
+void DrawRectangle(int x, int y, int w, int h, Color color);
+void EndDrawing(void);
+int GetMouseX(void);
+Color GetColor(unsigned int hex);
+void emscripten_set_main_loop_arg(void (*frame)(void *), void *arg, int fps, bool simulate);
+void emscripten_cancel_main_loop(void);
+bool WindowShouldClose(void);
+void SetTargetFPS(int fps);
+```
+
+In `src/aim.kova`, choose one loop:
+
+- **`play`: a frame callback** needs WebAssembly SIMD but not JSPI (Chrome 91, Firefox 89, Safari 16.4 or later). With `0, false`, the browser sets the pace and `main` returns. `frame` can't wait. This example reads the mouse each frame. For state that lasts between frames, pass a pointer to a `static` object in C instead of `null`, never a pointer to a local of `main`. Close the tab to stop, or call `c::emscripten_cancel_main_loop()` from `frame` to stop drawing.
+- **`play_waiting`: a loop that waits** needs JavaScript Promise Integration (JSPI: Chrome 137, Firefox 153, Safari 27 or later). Here raylib gives the page a turn in `WindowShouldClose`. Without JSPI the page loads, but the first wait ends the program with an error.
+
+```kova
 import c
 
 #c(thread_bound)
-fn main() {
+pub fn play() {
+    c::InitWindow(320, 200, "Aim")
+    c::emscripten_set_main_loop_arg(frame, null, 0, false)
+}
+
+#c(thread_bound)
+pub fn play_waiting() {
     c::InitWindow(320, 200, "Aim")
     c::SetTargetFPS(60)
-    let ink: c::Color = c::GetColor(0x182336ff)
-    let gold: c::Color = c::GetColor(0xffc040ff)
-    var column: i32 = 1
     for !c::WindowShouldClose() {
-        if c::IsMouseButtonDown(0) && c::GetMouseX() / 40 == column {
-            column = (column + 3) % 8
-        }
-        c::BeginDrawing()
-        c::ClearBackground(ink)
-        c::DrawRectangle(40 * column, 0, 40, 200, gold)
-        c::EndDrawing()
+        frame(null)
     }
 }
-KOVA
-cp ../raylib/src/raylib.h c.h
-export EMCC_CFLAGS="-L$PWD/../raylib/src -sUSE_GLFW=3"
-kova run
+
+#c(thread_bound)
+c fn frame(_: ?AnyPtr) {
+    c::BeginDrawing()
+    c::ClearBackground(c::GetColor(0x182336ff))
+    c::DrawRectangle(c::GetMouseX() - 20, 0, 40, 200, c::GetColor(0xffc040ff))
+    c::EndDrawing()
+}
 ```
 
-Open the address it prints. Press the gold stripe to move it. The plain page provides a canvas, and the ordinary raylib loop waits between frames, so use a browser with [support for waits](#checking). Keep `EMCC_CFLAGS` set when you [build to deploy](#deploying-a-page).
+Add `fn main() { play() }` or `fn main() { play_waiting() }`. Run `kova run`, open the address it prints and move the mouse to move the stripe. Keep `EMCC_CFLAGS` set when you [build to deploy](#deploying-a-page).
 
 For a release build with C, `kova` asks Emscripten to keep large functions separate so the browser can optimise them between frames. If you set `-sBINARYEN_EXTRA_PASSES` in `EMCC_CFLAGS`, your setting replaces that request. If the linker reports that it doesn't know the setting or the inlining option, `kova` retries without its request, keeping your flags.
 

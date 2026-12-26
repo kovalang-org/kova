@@ -3,12 +3,14 @@
 // the whole program built for it, and the second turns in a circle there until the time has come, with the page frozen:
 // these definitions come before both.
 //
-// Such a wait is a task's as any other (`os/browser/tasks.h`). The page may call into C meanwhile, as for sound or a
-// key: that may not wait itself, as nothing under it can be suspended.
+// The page can call C both while main waits and after it returns. Neither callback has a stack that can wait.
+#define KOVA_SYS_MAIN_RETURN() do { kova_page_now = NULL; kova_page.running = false; } while (0)
+
+// Such a wait is a task's as any other (`os/browser/tasks.h`).
 // `ns`: 0 for until the page is drawn next.
 static void kova_browser_park(uint64_t ns) {
     if (kova_page_now == NULL)
-        kova_panic("C that the page called while the program waited has to wait itself, which it can't", kova_caller);
+        kova_panic("a C callback from the page can't wait; return and let the page call again", kova_caller);
     const int error = errno;
     if (ns == 0) kova_page_wait_frame(kova_caller);
     else kova_io_park_until(NULL, kova_sys_monotonic() + ns, kova_caller);

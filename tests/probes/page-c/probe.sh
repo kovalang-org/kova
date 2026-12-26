@@ -16,6 +16,26 @@ node=$(node -p process.execPath)
 KOVA_INTERNAL_RUNNER="$node $(realpath "$tools/wasm_run.mjs")" \
     python3 -B "$tools/c_record_fuzz.py" "$kova" --target=browser-wasm --keep="$scratch/records" --seeds=1..3 "${mode[@]}"
 
+# A wakeup import alone must not bring in the scheduler. Check the script as well as running it:
+# even a linked scheduler needs JSPI only at the first wait.
+without_jspi() {
+    "$node" -e 'delete WebAssembly.Suspending; delete WebAssembly.promising; require(process.argv[1])' "$1"
+}
+mkdir -p "$scratch/plain/src"
+printf 'name = "plain"\nversion = "0.1.0"\n' > "$scratch/plain/kova.toml"
+echo '#include <stdio.h>' > "$scratch/plain/c.h"
+cat > "$scratch/plain/src/main.kova" <<'KOVA'
+import c
+
+#c(thread_bound)
+fn main() {
+    c::puts("ran")
+}
+KOVA
+"$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/plain-out" "$scratch/plain"
+if grep -aqE 'Suspending|promising' "$scratch/plain-out/app.c.js"; then exit 1; fi
+[ "$(without_jspi "$scratch/plain-out/app.c.js")" = ran ]
+
 # A wasm-opt without the single-caller limit must still build a working page.
 mkdir "$scratch/bin"
 cat > "$scratch/bin/emcc" <<'SH'
@@ -42,19 +62,34 @@ wrapped_build() {
         "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$1"
 }
 wrapped_build "$here"
+if without_jspi "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said"; then exit 1; fi
+grep -q '^Error: this program waits, which needs WebAssembly' "$scratch/said"
 if [ "$4" = dev ]; then [ ! -e "$scratch/bin/rejected" ]; else [ -e "$scratch/bin/rejected" ]; fi
 status=0
 # Newer versions of node suspend WebAssembly without the option.
 "$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said" || status=$?
 [ "$status" = 134 ]
 [ "$(cat "$scratch/printed")" = "[2, 4, 6]" ]
-grep -q "^panic: C that the page called while the program waited has to wait itself" "$scratch/said"
+grep -q "^panic: a C callback from the page can't wait" "$scratch/said"
 # A page goes on after an error that nothing catches: the program mustn't, though its wait ends.
 status=0
 "$node" --experimental-wasm-jspi -e 'process.on("uncaughtException", () => {}); require(process.argv[1])' \
     "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said" || status=$?
 [ "$status" = 1 ]
 [ "$(cat "$scratch/printed")" = "[2, 4, 6]" ]
+
+# Even the first wait, after main has returned, belongs to a callback that can't suspend.
+cp "$here/kova.toml" "$scratch/plain/"
+echo 'void later(void);' > "$scratch/plain/c.h"
+sed -i 's/c::puts("ran")/c::later()/' "$scratch/plain/src/main.kova"
+cat > "$scratch/plain/waits.c" <<'C'
+#include <emscripten.h>
+static void called(void *unused) { emscripten_sleep(1); }
+void later(void) { emscripten_async_call(called, 0, 1); }
+C
+"$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/plain-out" "$scratch/plain"
+if without_jspi "$scratch/plain-out/app.c.js" > "$scratch/printed" 2> "$scratch/said"; then exit 1; fi
+grep -q "^panic: a C callback from the page can't wait" "$scratch/said"
 
 # `exit` in the page's call ends the whole program, as on a desktop.
 mkdir "$scratch/exits"
