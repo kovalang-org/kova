@@ -669,7 +669,7 @@ class Lanes:
         """Every program under every command. `least`: the share that all of it together must reuse; None for any. `part`:
         only some of the mode's edits, which may rightly reuse nothing."""
         programs = list(programs)
-        commands = [command for command in self.commands if command != 'run' or not programs or not all(program.waits for program in programs)]
+        commands = [command for command in self.commands if command != 'run' or any(not p.waits for p in programs)] or self.commands
         with ThreadPoolExecutor(self.jobs) as pool:
             work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in commands
                     if not (command == 'run' and program.waits)
@@ -1018,7 +1018,9 @@ def c_edits():
 def edited(files, changes):
     files = dict(files)
     for path, old, new in changes:
-        if old is None:
+        if new is None:
+            del files[path]
+        elif old is None:
             files[path] = new
         else:
             files = replaced(files, (path, old, new))
@@ -1751,7 +1753,7 @@ def commit_range(count):
 VERSION = re.compile(rb'^version = .*$', re.M)
 
 
-def commits(kova, n, only, **_):
+def commits(kova, n, only, work, **_):
     import compiler_package
     import cread
     from target_cases import host_target
@@ -1774,9 +1776,36 @@ def commits(kova, n, only, **_):
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
     files = at(base)
     version = VERSION.search(files['kova.toml'])[0]
+    edits = [Edit(commit[:12], edited(commit)) for commit in chosen]
+
+    def accepted(commit, files):
+        with tempfile.TemporaryDirectory(dir=work) as folder:
+            root = Path(folder)
+            put(root, files)
+            code, out, err = bounded([kova, 'check', '.'], cwd=root, env=env | switches(root, on=False))
+            if code == 1 and 'error[' in out + err:
+                return False
+            if code != 0:
+                raise RuntimeError(f'checking {commit}: exit {code}\n{out}{err}')
+            return True
+
+    # After a change that breaks the language, this compiler refuses its own sources from before it, and little is kept of a
+    # program with an error. So the first store is of the first commit that it accepts. If that is the last one, the edit is a
+    # line more in one of its files.
+    if not accepted(base, files):
+        for k, edit in enumerate(edits):
+            if accepted(edit.name, edit.files):
+                print(f'commits: this compiler refuses the sources before {edit.name}: the store is of that one', flush=True)
+                base, files, edits = edit.name, edit.files, edits[k + 1:]
+                break
+        else:
+            raise RuntimeError(f'no compiler sources accepted in {n}')
+        if not edits:
+            path = 'src/lexer/lexer.kova'
+            edits = [Edit(f'{base}, a line more', files | {path: b'// A line more.\n' + files[path]}, what=f'{path}: a line more')]
     # The compiler exports functions to C, and names of its `c.h` begin with `kova_`: for either a build keeps nothing. Its
     # tests link none of that C, so `test` is what shows kept code here.
-    yield Program(base, files, [Edit(commit[:12], edited(commit)) for commit in chosen if only in (None, base, commit[:12])], waits=True, proves=False, keeps_nothing=('build',),
+    yield Program(base, files, [edit for edit in edits if only in (None, base, edit.name)], waits=True, proves=False, keeps_nothing=('build',),
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 

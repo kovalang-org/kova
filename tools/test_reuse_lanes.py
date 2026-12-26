@@ -200,6 +200,9 @@ class ReuseLanesTest(unittest.TestCase):
             code = reuse.main(['kova', 'cases', '--only=none', '--commands=check'])
         self.assertEqual((code, printed.getvalue().count('nothing was compared')), (1, 1))
 
+    def test_run_alone_with_no_runnable_program_fails(self):
+        self.assertIn('nothing was compared', self.failures('', 'run', waits=True))
+
     def test_written_edits_change_the_program_once_each(self):
         d = reuse_programs.described()
         names = []

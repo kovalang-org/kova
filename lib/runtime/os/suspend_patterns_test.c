@@ -8,24 +8,42 @@
 #undef CHECK
 #define CHECK(ok) check((ok), "in " __FILE_NAME__ ", " #ok, __LINE__)
 
+enum { SLEEP_STEP = 20000000 };
+
 static size_t slept[3], slept_count;
+static uint64_t slept_from, slept_by; // Before the first sleep, and once all three have begun.
 
 // The later a task is spawned the sooner it wakes; the last to wake fails, and the group's stop
 // ends the sleep of an hour.
 static bool sleeper(struct job *j) {
+    if (j->index == 0) slept_from = kova_sys_monotonic();
     if (j->index == 3) {
+        slept_by = kova_sys_monotonic();
         CHECK(kova_os_sleep(NULL, stop_of(j), UINT64_C(3600000000000), here) == KOVA_CANCELLED);
         return false;
     }
 #ifndef KOVA_TEST_NO_ERRNO // of a system without C's errors
     errno = (int)j->index + 1;
 #endif
-    CHECK(kova_os_sleep(NULL, stop_of(j), (3 - j->index) * 20000000, here) == 0);
+    CHECK(kova_os_sleep(NULL, stop_of(j), (3 - j->index) * SLEEP_STEP, here) == 0);
 #ifndef KOVA_TEST_NO_ERRNO
     CHECK(errno == (int)j->index + 1);
 #endif
     slept[slept_count++] = j->index;
-    return j->index == 0;
+    return slept_count == 3;
+}
+
+// Where the machine held the thread up for a whole step between two sleeps, the later one may rightly end
+// later: that says nothing of the order, so the tasks sleep once more.
+static void test_sleepers(bool io) {
+    do {
+        slept_count = 0;
+        struct kova_group *g = open_group(io);
+        for (size_t i = 0; i < 4; i++) spawn(g, sleeper, NULL, i);
+        CHECK(end_group(g));
+        CHECK(slept_count == 3);
+    } while (slept_by - slept_from >= SLEEP_STEP);
+    CHECK(slept[0] == 2 && slept[1] == 1 && slept[2] == 0);
 }
 
 // Two write and two read, each asleep with the lock held, so the others wait for it: what the runtime
@@ -75,14 +93,10 @@ static void test_patterns(const size_t *stacks) {
     // `main`'s alone.
     CHECK(*stacks == 1);
     for (int io = 0; io < 2; io++) {
-        slept_count = 0;
-        struct kova_group *g = open_group(io);
-        for (size_t i = 0; i < 4; i++) spawn(g, sleeper, NULL, i);
-        CHECK(end_group(g));
-        CHECK(slept_count == 3 && slept[0] == 2 && slept[1] == 1 && slept[2] == 0);
+        test_sleepers(io);
         guarded.mutex = kova_os_rwmutex_new(here);
         fill(&guarded.rec, guarded.n = 0);
-        g = open_group(io);
+        struct kova_group *g = open_group(io);
         for (size_t i = 0; i < 4; i++) spawn(g, holder, NULL, i);
         CHECK(!end_group(g));
         CHECK(guarded.n == 2);

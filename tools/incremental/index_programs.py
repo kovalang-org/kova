@@ -347,6 +347,22 @@ def moved():
                more=lib | files)
 
 
+def javascript():
+    """`import js` is a module of its own in each package, though all write it the same."""
+    manifest = MANIFEST + 'targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "browser-wasm"]\n\n[deps]\nlib = { path = "lib" }\n'
+    count = '/** @returns {number} */\nexport function count() { return 3; }\n'
+    # What is wrong in a dependency is said where a program gets to it.
+    main = 'import js\nimport lib\n\nfn main() u8 {\n    let count: f64 = js::count()\n    if count < lib::made() {\n        return 1\n    }\n    return 0\n}\n'
+    for whose, path, missing in (("a dependency's", 'lib/js.js', 'js-missing'), ("the package's", 'js.js', 'unknown-module')):
+        yield Trap(f'{whose} js.js', {'kova.toml': manifest, 'js.js': count, 'src/main.kova': main, DECL: 'pub fn other() u32 {\n    return 1\n}\n',
+                                      'lib/kova.toml': 'name = "lib"\nversion = "0.1.0"\n', 'lib/js.js': count,
+                                      'lib/src/lib.kova': 'import js\n\npub fn made() f64 {\n    return js::count()\n}\n'}, [
+            Try('a body elsewhere', [(DECL, '1', '2')]),
+            Try('its function gives another type', [(path, '{number}', '{string}')], ('type-mismatch',)),
+            Try('its function goes', [(path, 'function count', 'function counted')], ('unknown-function',)),
+            Try('it goes', [(path, None, None)], (missing,))])
+
+
 def passes():
     """What is said of a file that stays the same, because another body or an import changed."""
     main = 'src/main.kova'
@@ -1488,6 +1504,6 @@ def read_by_the_compiler():
 
 
 def traps():
-    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, reserved_in_c, names_in_c, as_typed, reserved_here, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
+    for made in (closed, exports, nature, sets, reached, written, moved, javascript, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, reserved_in_c, names_in_c, as_typed, reserved_here, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
                  made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, read_by_the_compiler, habit_names, given_names, versions):
         yield from made()

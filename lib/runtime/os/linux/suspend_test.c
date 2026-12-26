@@ -177,19 +177,20 @@ static void toy_turns(void) {
             if (woken->notified || kova_stop_reason(woken->stop) != 0)
                 ((struct toy_wait *)woken)->until = 0;
         }
+        // The one due first, and of two the one that parked first.
         uint64_t next = UINT64_MAX;
-        const uint64_t now = kova_sys_monotonic();
-        struct toy_wait **link = &toy.parked;
-        for (; *link != NULL; link = &(*link)->next) {
+        struct toy_wait **soonest = NULL;
+        for (struct toy_wait **link = &toy.parked; *link != NULL; link = &(*link)->next) {
             const uint64_t stop = kova_stop_until((*link)->waiter.stop);
             const uint64_t due = stop < (*link)->until ? stop : (*link)->until;
-            if (due <= now) break;
-            if (due < next) next = due;
+            if (due >= next) continue;
+            next = due;
+            soonest = link;
         }
-        struct toy_wait *w = *link;
+        struct toy_wait *w = soonest != NULL && next <= kova_sys_monotonic() ? *soonest : NULL;
         struct kova_task *t = toy.first;
         if (w != NULL) {
-            *link = w->next;
+            *soonest = w->next;
             kova_wait_retire(&w->waiter);
             toy_run(w->fiber);
         }
