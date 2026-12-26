@@ -284,7 +284,8 @@ def check_archives(archives):
             allowed = {'wmain'}  # MinGW's entry for a program with C
         if names := visible(o.external(True) - allowed):
             yield f'{o.path}: defines names that are not Kova\'s own: {" ".join(names)}'
-        if names := sorted(n for n in o.external(False) - defined if n.removeprefix('__imp_') not in known):
+        imports = known.union(DLL_HEAP.split()) if Path(o.path).stem == 'runtime-library' else known
+        if names := sorted(n for n in o.external(False) - defined if n.removeprefix('__imp_') not in imports):
             yield f'{o.path}: needs names nothing is known to give: {" ".join(names)}'
         directives = b''.join(body for name, body, _ in o.sections[1:] if name == '.drectve').decode()
         if re.search(r'(?i)defaultlib', directives):
@@ -335,8 +336,9 @@ SUITE = ['-DKOVA_TEST_THREADS="os/windows/test_threads.h"', '-DKOVA_TEST_SYSTEM=
          '-DKOVA_TEST_LIBRARY="os/windows/test_library.h"', '-DKOVA_TEST_NO_PIPES']
 SUITES = ('conformance', 'stress', 'absent', 'library')
 LIBRARY_HOST = Path('tools/windows_library.c')
+DLL_HEAP = '_aligned_malloc _aligned_realloc _aligned_recalloc _aligned_free'
 SUITE_IMPORTS = {
-    'ucrtbase.dll': '''
+    'ucrtbase.dll': DLL_HEAP + '''
         __C_specific_handler _beginthreadex atof feclearexcept fegetround fesetround fflush fputc frexp ldexp nextafter
         _strnicmp remove setlocale strncmp strrchr strtoll''',
     'ws2_32.dll': 'gethostname htonl inet_pton socket',
@@ -483,7 +485,7 @@ def install(built, kova):
     """The archives `host::windows_inputs` names, beside this compiler's own."""
     place = Path(kova).resolve(strict=True).parent / 'kova-runtime/x86_64-windows'
     place.mkdir(parents=True, exist_ok=True)
-    for name in ('runtime-dev', 'runtime-release', 'std', 'heap', 'support'):
+    for name in ('runtime-dev', 'runtime-release', 'runtime-library', 'std', 'heap', 'support'):
         shutil.copyfile(built / X64 / f'libkova-{name}.a', place / f'libkova-{name}.a')
 
 

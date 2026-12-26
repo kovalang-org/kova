@@ -236,6 +236,57 @@ class Written(run_cases.Case):
                     self.counts['passed'] += 1
                 self.counts['failed'] -= 1
 
+    def windows_host(self, text):
+        """One unsanitized host. The first library snapshot gives its declarations, exports and run."""
+        dest = self.work / 'library'
+        dest.mkdir()
+        source = (self.cwd / self.target).resolve()
+        code, out, err = self.build(dest, source, source, self.target_flags, release=not self.dev, env=self.env)
+        target_refusal(code, err)
+        headers = list(dest.glob('*.h'))
+        if code or len(headers) != 1:
+            raise ValueError(f'DLL build failed ({code}): {out + err!r}')
+        header, = headers
+        dll, archive = header.with_suffix('.dll'), header.with_suffix('.lib')
+        if not dll.is_file() or not archive.is_file() or list(dest.glob('*.a')):
+            raise ValueError(f'wrong DLL products: {list(dest.iterdir())}')
+        api = header.read_bytes()
+        if api.splitlines()[1] != f'// Link {archive.name} and ship {dll.name}.'.encode():
+            raise ValueError('missing DLL link instructions')
+        library = text.partition(b'\nlibrary: ')[2].partition(b'\nlibrary: ')[0]
+        declarations, _, wanted = library.partition(b'host:\n')
+        if b'symbols: ' in declarations:
+            expected = declarations.partition(b'| #ifndef ')[2].partition(b'symbols: ')[0]
+            actual = program.quoted(api, self.env).partition(b'| #ifndef ')[2]
+            if expected != actual:
+                snapshot.compare('DLL header', expected, actual)
+        code, out, err = program.command(['llvm-readobj', '--coff-exports', '--coff-imports', dll], dest, self.env)
+        exports = sorted(re.findall(rb'Export \{\s+Ordinal: \d+\s+Name: (\S+)', out))
+        imports = re.findall(rb'import \{\s+name: (\S+)', out.lower())
+        if code or not imports or any(name.startswith(b'lib') for name in imports):
+            raise ValueError(f'unexpected DLL imports: {imports}, {err!r}')
+        if exports != program.header_functions(api):
+            raise ValueError(f'DLL exports disagree with header: {exports}')
+        # The relay carries the current directory as well as the executable. Keep the DLL in the former,
+        # so cases building libraries of the same name cannot pick up each other's.
+        exe = dest / 'host.exe'
+        cc = self.env['CC'].split()
+        headers_dir = Path(__file__).parent
+        code, out, err = program.command([*cc, '-Wall', '-Wextra', '-Werror', '-static', '-Wl,--no-insert-timestamp',
+                                          f'-ffile-prefix-map={headers_dir}=.', '-I', dest, '-I', headers_dir,
+                                          'host.c', archive, '-lwinpthread', '-o', exe], self.cwd, self.env)
+        if code:
+            raise ValueError(f'host.c failed to compile: {out + err!r}')
+        folder = dest / self.name
+        folder.mkdir()
+        dll.rename(folder / dll.name)
+        result = program.command([*self.env['KOVA_INTERNAL_RUNNER'].split(), exe], folder, self.env)
+        override = self.case / 'expected-host-windows.txt'
+        if override.exists():
+            wanted = override.read_bytes().partition(b'\n')[2]
+        code, out, err = result
+        return wanted, program.streams((code, out.replace(b'\r\n', b'\n'), err.replace(b'\r\n', b'\n')), self.env)
+
     def execute(self, lane, text, target, tests):
         native = target == case_files.HOST
         self.emulated = bool(target and not native)
@@ -280,19 +331,26 @@ class Written(run_cases.Case):
         if failures:
             raise ValueError('\n'.join(failures))
         if target and has_hosts(self.case, text):
-            if self.emulated:
+            if self.emulated and not self.windows:
                 counts['skipped'] += 1
                 return
             # Each host is timed, but the library snapshot has one outcome.
             counts['failed'] += 1
             try:
-                actual = self.run_hosts()
+                if self.windows:
+                    with self.action('host', None):
+                        wanted, actual = self.windows_host(text)
+                else:
+                    wanted = text[text.index(b'\nlibrary: '):]
+                    actual = self.run_hosts()
+            except Decline as exc:
+                counts['declined'] += 1
+                lane.setdefault('first_blocker', str(exc))
             except run_cases.NativeDecline as exc:
                 counts['declined'] += 1
                 lane.setdefault('first_blocker', exc.blocker)
             else:
-                wanted = text[text.index(b'\nlibrary: '):]
-                if not snapshot.matches(wanted, actual):
+                if not self.unjudged and not snapshot.matches(wanted, actual):
                     snapshot.compare('C hosts', wanted, actual)
                 counts['passed'] += 1
             counts['failed'] -= 1
@@ -396,7 +454,9 @@ def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
         excluded += len(tests) - len(selected)
         active = selected + active
         if has_hosts(case, text):
-            if native:
+            if target == 'windows-x86_64':
+                active.append(('host', None))
+            elif native:
                 host_variants = [('host', None if flag == '--sanitize' else flag) for flag in run_cases.hosts(case)]
             else:
                 excluded += 1

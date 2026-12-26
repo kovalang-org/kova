@@ -79,20 +79,25 @@ fn (outputs: BuildOutputs).build_library(
     io: std::Io,
 ) u8!std::IoError {
     let entries: List<String> = host::environment()
-    let words: List<String>
+    let bin: ?String = static_bin(io)
+    if bin == null {
+        return std::IoError.NotFound
+    }
+    let flags: c_build::Flags
     if opts.sanitizer == core::Sanitizer.None {
-        let cc: ?PackageCompiler = try PackageCompiler.startable(
-            entries,
-            opts.release,
-            Entry.Library,
-            io,
-        )
+        let mode = SystemRuntime{
+            entry: Entry.Library,
+            backend: host::IoBackend.Threads,
+            release: opts.release,
+            checked_heap: opts.checked_heap,
+        }
+        let cc: ?PackageCompiler = try mode.compiler(entries, machine, p.origins, bin, io)
         if cc == null {
             return 1
         }
-        words = own cc.flags.cc
+        flags = own cc.flags
     } else {
-        words = try host::c_command(
+        let words: List<String> = try host::c_command(
             entries,
             opts.release,
             opts.sanitizer == core::Sanitizer.Thread,
@@ -106,18 +111,14 @@ fn (outputs: BuildOutputs).build_library(
             )
             return 1
         }
-    }
-    let flags = c_build::Flags{
-        cc: own words,
-        machine: c_build::native_flags(machine),
-        release: opts.release,
-        sanitizer: opts.sanitizer,
-        library: true,
-        ..
-    }
-    let bin: ?String = static_bin(io)
-    if bin == null {
-        return std::IoError.NotFound
+        flags = c_build::Flags{
+            cc: own words,
+            machine: c_build::native_flags(machine),
+            release: opts.release,
+            sanitizer: opts.sanitizer,
+            library: true,
+            ..
+        }
     }
     let scratch = try host::Temp.make(entries, "kova-objects", io)
     var batch = c_build::Objects.new(scratch.path.clone(), own entries)
@@ -275,7 +276,9 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         && !compiles_runtime(machine, env::get(RUNTIME_SOURCE, io))
     )
     let runtime: String!c_build::SystemLinkError
-    if shipped {
+    if flags.windows != null {
+        runtime = flags.windows[0].clone()
+    } else if shipped {
         let mode = SystemRuntime{
             entry: Entry.Library,
             backend: host::IoBackend.Threads,
@@ -389,19 +392,25 @@ fn (outputs: BuildOutputs).stage_library_inputs(
     return assembly
 }
 
+fn library_products(name: String, os: target::Os) List<String> {
+    if os == target::Os.Windows {
+        return List<String>.from(["${name}.lib", "${name}.dll", "${name}.h"])
+    }
+    return List<String>.from(["lib${name}.a", "lib${name}.${host::shared_suffix(os)}", "${name}.h"])
+}
+
 fn (outputs: BuildOutputs).check_library(
     name: String,
     machine: target::Target,
     module: checked::Module,
 ) !LibraryBuildError {
-    if (
-        module.image == null
-        || outputs.members.len() < 3
-        || outputs.members[0].name != "lib${name}.a"
-        || outputs.members[1].name != "lib${name}.${host::shared_suffix(machine.os)}"
-        || outputs.members[2].name != "${name}.h"
-    ) {
+    if module.image == null || outputs.members.len() < 3 {
         return LibraryBuildError.Unsupported
+    }
+    for i, product in library_products(name, machine.os) {
+        if outputs.members[i].name != product {
+            return LibraryBuildError.Unsupported
+        }
     }
 }
 
@@ -420,72 +429,92 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     env: List<String>,
     io: std::Io,
 ) LibraryAssembly!LibraryBuildError {
-    let shared = "lib${name}.${host::shared_suffix(machine.os)}"
     try outputs.check_library(name, machine, module)
     let route: !c_build::SystemLinkError = c_build::check_native_c_route(machine, flags, true)
     if route.error != null || roots.len() == 0 {
         return LibraryBuildError.Unsupported
     }
 
-    var object = ""
-    let darwin: bool
-    match machine.object_format() {
-        target::ObjectFormat.Elf => darwin = false
-        target::ObjectFormat.Macho => darwin = true
-        target::ObjectFormat.Coff, target::ObjectFormat.Wasm => return LibraryBuildError.Unsupported
-    }
-    let rejected: ?LibraryAssembly
-    if darwin {
-        object = "${scratch}/${name}-all.o"
-        rejected = try inputs.darwin_object(flags, module, object, env, io)
-    } else {
-        rejected = try inputs.elf_object(name, flags, roots, module, scratch, env, mut object, io)
-    }
-    if rejected != null {
-        return rejected
-    }
+    let shared: String = outputs.members[1].name
     let archive_path = "${scratch}/${outputs.members[0].name}"
-    let failed: ?LibraryAssembly = try archive_object(archive_path, object, env, io)
-    if failed != null {
-        return failed
-    }
     let made = "${scratch}/${shared}"
-    var argv: List<String> = flags.cc.clone()
-    target::append_c_flags(mut argv, flags.machine)
-    if darwin {
-        argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
-        c_build::append_repeatable(mut argv, scratch)
+    if flags.windows != null {
+        let failed: ?LibraryAssembly = try inputs.link_dll(
+            flags,
+            flags.windows,
+            module,
+            shared,
+            made,
+            archive_path,
+            env,
+            io,
+        )
+        if failed != null {
+            return failed
+        }
     } else {
-        argv->append([
-            "-shared",
-            "-pthread",
-            "-Wl,--gc-sections",
-            "-Wl,-z,nostart-stop-gc",
-            "-Wl,-z,text",
-            "-Wl,-z,relro",
-        ])
-        if inputs.private_heap {
-            argv->push("-Wl,-z,nodelete")
+        var argv: List<String> = flags.cc.clone()
+        target::append_c_flags(mut argv, flags.machine)
+        var object = ""
+        let darwin: bool = machine.os == target::Os.Macos
+        let rejected: ?LibraryAssembly
+        if darwin {
+            object = "${scratch}/${name}-all.o"
+            rejected = try inputs.darwin_object(flags, module, object, env, io)
+        } else {
+            rejected = try inputs.elf_object(
+                name,
+                flags,
+                roots,
+                module,
+                scratch,
+                env,
+                mut object,
+                io,
+            )
         }
-        if flags.sanitizer == core::Sanitizer.None {
-            argv->push("-Wl,-z,defs")
+        if rejected != null {
+            return rejected
         }
-    }
-    match flags.sanitizer {
-        core::Sanitizer.None => {}
-        core::Sanitizer.Address => target::append_c_flags(mut argv, target::C_ADDRESS)
-        core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
-    }
-    argv->append(["-o", made.clone(), own object])
-    for lib in inputs.libraries {
-        argv->push("-l${lib}")
-    }
-    if !darwin {
-        argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
-    }
-    let linked: host::RunResult = try run_library_tool(argv, env, io)
-    if linked.term != host::Term.Exited{ code: 0 } {
-        return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
+        let failed: ?LibraryAssembly = try archive_object(archive_path, object, env, io)
+        if failed != null {
+            return failed
+        }
+        if darwin {
+            argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
+            c_build::append_repeatable(mut argv, scratch)
+        } else {
+            argv->append([
+                "-shared",
+                "-pthread",
+                "-Wl,--gc-sections",
+                "-Wl,-z,nostart-stop-gc",
+                "-Wl,-z,text",
+                "-Wl,-z,relro",
+            ])
+            if inputs.private_heap {
+                argv->push("-Wl,-z,nodelete")
+            }
+            if flags.sanitizer == core::Sanitizer.None {
+                argv->push("-Wl,-z,defs")
+            }
+        }
+        match flags.sanitizer {
+            core::Sanitizer.None => {}
+            core::Sanitizer.Address => target::append_c_flags(mut argv, target::C_ADDRESS)
+            core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
+        }
+        argv->append(["-o", made.clone(), own object])
+        for lib in inputs.libraries {
+            argv->push("-l${lib}")
+        }
+        if machine.os == target::Os.Linux {
+            argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+        }
+        let linked: host::RunResult = try run_library_tool(argv, env, io)
+        if linked.term != host::Term.Exited{ code: 0 } {
+            return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
+        }
     }
     for i, product in [archive_path, made] {
         let staged: !host::FileFailure = outputs.move_product(i, product, io)
@@ -493,7 +522,13 @@ pub fn (outputs: BuildOutputs).stage_native_library(
             return LibraryBuildError.Stage{ why: own staged.error }
         }
     }
-    let header: String = c_build::library_header(module, name, shared, inputs.libraries)
+    let header: String = c_build::library_header(
+        module,
+        name,
+        shared,
+        inputs.libraries,
+        flags.windows != null,
+    )
     let wrote: !host::FileFailure = outputs.write_product(2, header, 0o644, io)
     if wrote.error != null {
         return LibraryBuildError.Stage{ why: own wrote.error }

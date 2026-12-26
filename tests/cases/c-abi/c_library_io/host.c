@@ -32,8 +32,14 @@ const char *__tsan_default_options(void) {
 #endif
 #endif
 
+#ifdef _WIN32
+#include "windows_host.h"
+#endif
+
 static unsigned thread_count(void) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    return windows_threads();
+#elif defined(__APPLE__)
     thread_act_array_t threads;
     mach_msg_type_number_t count;
     assert(task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS);
@@ -110,8 +116,12 @@ int main(void) {
     assert(pthread_create(&first, NULL, nothing, NULL) == 0);
     assert(pthread_join(first, NULL) == 0);
 #endif
+#ifdef _WIN32
+    strcpy(dir, "stashXXXXXX");
+#else
     const char *tmp = getenv("TMPDIR");
     snprintf(dir, sizeof dir, "%s/stashXXXXXX", tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp");
+#endif
     assert(mkdtemp(dir) != NULL);
     unsigned before = thread_count();
     Stash *s = stash_open(dir, strlen(dir));

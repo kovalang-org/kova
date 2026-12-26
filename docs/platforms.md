@@ -58,7 +58,7 @@ scp kova-out/macos-arm64/release/app mac:
 
 - `kova build --target=OS-ARCH` writes into `kova-out/OS-ARCH/<mode>/`, so a build for another platform never replaces this machine's `kova-out/<mode>/`. `--out-dir=DIR` writes into `DIR`, as for any build.
 - A program of pure Kova needs nothing but `kova`: Kova's own linker writes it. A Linux program is a static executable that runs on any Linux of its architecture. A macOS program links only the system library every Mac has and is signed as Apple silicon requires, so a copy runs as it is.
-- A C library (`lib<name>.a` and `lib<name>.so`, or `lib<name>.dylib` on macOS) and `--sanitize` builds are made on a machine of their target, which has their C compiler, C library and sanitizer runtimes; for another target they are an error that says so. A C library or a sanitized program for macOS is built on a Mac.
+- A C library for Linux or macOS (`lib<name>.a` and `lib<name>.so`, or `lib<name>.dylib` on macOS) and `--sanitize` builds are made on a machine of their target, which has their C compiler, C library and sanitizer runtimes; for another target they are an error that says so. For `windows-x86_64`, an install with the Windows runtime and llvm-mingw can [build a DLL](c-abi.md#linking) on Linux, macOS or Windows.
 
 ## Programs with C
 

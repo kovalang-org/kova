@@ -8,7 +8,14 @@
 
 #include "../c.h"
 
-#ifdef __APPLE__
+#ifdef _WIN32
+// COFF sorts the pieces after the dollar sign. Keep each marker and the entries between them.
+#define HOOK __attribute__((used, section("hooks$m")))
+__attribute__((used, section("hooks$a"))) const int32_t hooks_first = 0;
+__attribute__((used, section("hooks$z"))) const int32_t hooks_last = 0;
+#define __start_hooks_set (&hooks_first + 1)
+#define __stop_hooks_set (&hooks_last)
+#elif defined(__APPLE__)
 #define HOOKS_SET "__DATA,hooks_set"
 #define HOOK __attribute__((used, no_sanitize("address"), section(HOOKS_SET)))
 extern const int32_t __start_hooks_set[] __asm("section$start$__DATA$hooks_set");

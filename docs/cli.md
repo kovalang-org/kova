@@ -138,7 +138,7 @@ Integer overflow then wraps, as `+%` does (`i64.MIN / -1` is `i64.MIN`), and eve
 Native outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
 
 - **Program** (root module has `fn main`): the executable `<name>`.
-- **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
+- **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. For Windows the three files are `<name>.lib` (an import library), `<name>.dll` and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
 - **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 

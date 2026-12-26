@@ -197,6 +197,7 @@ def in_mode(mode, stderr, developed):
 
 # Each run: its executable, that one's arguments and what it must show. A fixture's executable has the name of its entry
 # point in windows_fixtures.c.
+DLL_PANIC = b'panic: NULL for `out`, where `cbs_store` takes a `Ptr<u32>` at src/cbs.kova:19:23\n'
 RUNS = {
     'ordinary': ('ordinary', [], shown(3, b'to stdout\n', b'to stderr\n')),
     'exact_bytes': ('exact_bytes', [], shown(0xffffffff, bytes(range(256)), b'\xff\r\n\n\0')),
@@ -211,6 +212,11 @@ RUNS = {
                                                    shown(code, stdout, in_mode(mode, stderr, trace)))
        for program, runs in KOVA.items() for mode in MODES for linker in LINKERS[program]
        for suffix, arguments, code, stdout, stderr, trace in runs},
+    'dll_from_c': ('c_host', [], shown(0)),
+    'dll_from_kova': ('dll_host', [], shown(0)),
+    'dll_host_fault': ('c_host', ['host'], shown(0xc0000005)),
+    'dll_fault': ('c_host', ['dll'], shown(0xc0000005)),
+    'dll_panic': ('c_host', ['panic'], shown(FAILED, b'', DLL_PANIC)),
     'archives': ('archives', [], shown(0, checks())),
     **{f'{suite}_{mode}': (f'{suite}_{mode}', [], shown(0, printed)) for suite, printed in SUITES.items() for mode in MODES},
     'wrong_expectation': ('ordinary', [], shown(3, b'to stdout', b'to stderr\n')),
@@ -297,14 +303,48 @@ class Kova:
         return made
 
     def check_refusals(self):
-        # No compiler, even where the builder has llvm-mingw on the PATH.
-        for flags, expected in [([], ('llvm-mingw', '$CC', 'x86_64-w64-mingw32-clang', 'PATH')),
-                                (['--sanitize'], ('sanitizers', 'windows-x86_64'))]:
+        # Disabling automatic exports does not suppress dllexport in a package's C.
+        library = self.scratch / 'extra'
+        shutil.copytree(TOOLS.parent / 'tests/cases/c-abi/c_callbacks', library)
+        program = TOOLS / 'windows_program'
+        missing = self.env | dict(CC='', PATH='')
+        for package, env, flags, expected in [
+            (program, missing, [], ('error[not-supported]', 'llvm-mingw', '$CC', 'x86_64-w64-mingw32-clang', 'PATH')),
+            (program, missing, ['--sanitize'], ('error[not-supported]', 'sanitizers', 'windows-x86_64')),
+            (library, self.env, ['--static'], ('static library', '.lib', '.dll')),
+        ]:
             ran = subprocess.run([self.kova, 'build', '--target=windows-x86_64', *flags, '.'],
-                                 cwd=TOOLS / 'windows_program', env=self.env | dict(CC='', PATH=''),
-                                 capture_output=True, text=True)
-            if not ran.returncode or not all(word in ran.stderr for word in ('error[not-supported]', *expected)):
+                                 cwd=package, env=env, capture_output=True, text=True)
+            if not ran.returncode or not all(word in ran.stderr for word in expected):
                 raise SystemExit(f'{ran.args}: expected refusal naming {expected}, got {ran.stderr!r}')
+
+        # Names that double as keywords in a definition file.
+        with (library / 'src/cbs.kova').open('a') as source:
+            source.write('\nexport c fn data() {}\n\nexport c fn exports() {}\n\nexport c fn library() {}\n')
+        products = self.scratch / 'products'
+        command = [self.kova, 'build', '--target=windows-x86_64', f'--out-dir={products}', '.']
+        subprocess.run(command, cwd=library, env=self.env, check=True)
+
+        def contents():
+            return {p.name: p.read_bytes() for p in products.iterdir()}
+
+        before = contents()
+        if before.keys() != {'cbs.h', 'cbs.lib', 'cbs.dll'}:
+            raise SystemExit(f'wrong library products: {list(before)}')
+        source = library / 'walk.c'
+        original = source.read_text()
+        for name, directive in [
+            ('extra', '__declspec(dllexport) void extra(void) {}'),
+            ('DATA', '__declspec(dllexport) int DATA = 1;'),
+            ('cbs_store', r'__asm__(".section .drectve\n.ascii \" -export:cbs_store=other.store\"\n.text");'),
+            ('cbs_sort', r'__asm__(".section .drectve\n.ascii \" -export:cbs_sort=each\"\n.text");'),
+        ]:
+            source.write_text(f'{original}\n{directive}\n')
+            ran = subprocess.run(command, cwd=library, env=self.env, capture_output=True, text=True)
+            if not ran.returncode or not all(word in ran.stderr for word in (name, 'cbs.dll', 'dllexport')):
+                raise SystemExit(f'{directive}: expected export refusal, got {ran.stderr!r}')
+            if contents() != before:
+                raise SystemExit(f'{directive}: failed build changed the published library')
 
     def build(self, program, mode, **env):
         folder, source, _ = PACKAGES[program]
@@ -343,6 +383,17 @@ def link_pairs(out, scratch):
     return kova
 
 
+def dll_hosts(kova, out):
+    """Two DLLs together in both a C and a Kova program, one unloaded while its callers live on."""
+    cases = TOOLS.parent / 'tests/cases/c-abi'
+    host = TOOLS / 'windows_dll_host'
+    for package in (cases / 'c_library_dlclose', cases / 'c_callbacks', host):
+        subprocess.run([kova.kova, 'build', '--target=windows-x86_64', f'--out-dir={out}', '.'],
+                       cwd=package, env=kova.env, check=True)
+    subprocess.run([kova.env['CC'], '-Wall', '-Wextra', '-Werror', '-static', '-DC_HOST', 'host.c',
+                    '-o', out / 'c_host.exe'], cwd=host, check=True)
+
+
 def build(out):
     out.mkdir(parents=True)
     out = out.absolute()
@@ -360,6 +411,7 @@ def build(out):
                         '-Wall', '-Wextra', '-Werror', '-c', TOOLS / 'windows_fixtures.c', '-o', scratch / 'fixtures.obj'], check=True)
         kova = link_pairs(out, scratch)
         build_windows.link_suites(kova.built, kova.headers, out)
+        dll_hosts(kova, out)
         for program in sorted({program for program, _, _ in RUNS.values()}):
             if not (out / f'{program}.exe').exists():
                 entry = program if program not in ('bad_image', 'missing_dll') else 'ordinary'

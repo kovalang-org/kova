@@ -21,6 +21,11 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'leaves_child': (0, b'started\n', b'', ['left running: 1']),
            'bad_image': (None, b'', b'', ['not started: Windows error 193']),
            'missing_dll': (0xc0000135, b'', b'', []),
+           'dll_from_c': (0, b'', b'', []),
+           'dll_from_kova': (0, b'', b'', []),
+           'dll_host_fault': (0xc0000005, b'', b'', []),
+           'dll_fault': (0xc0000005, b'', b'', []),
+           'dll_panic': (0xc0000409, b'', windows_lane.DLL_PANIC, []),
            'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
            **{f'{suite}_{mode}': (0, printed.replace(b'N', b'12'), b'', [])
               for suite, printed in windows_lane.SUITES.items() for mode in windows_lane.MODES},
@@ -58,7 +63,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('66 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('71 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)
@@ -74,6 +79,7 @@ class Judge(unittest.TestCase):
         for name, result in {'exact_bytes': (0xffffffff, bytes(range(256)).replace(b'\n', b'\r\n'), b'\xff\r\n\n\0', []),
                              'crash': (5, b'before\n', b'', []), 'leaves_child': (0, b'started\n', b'', []),
                              'ordinary': (None, b'', b'', ['not started: Windows error 193']),
+                             'dll_fault': (0xc0000409, b'', b'', []),
                              'wrong_expectation': (3, b'to stdout', b'to stderr\n', [])}.items():
             with self.subTest(name):
                 status, text = self.judge(RESULTS | {name: result})

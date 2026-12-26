@@ -3,7 +3,9 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -31,8 +33,14 @@ const char *__tsan_default_options(void) {
 #endif
 #endif
 
+#ifdef _WIN32
+#include "windows_host.h"
+#endif
+
 static unsigned thread_count(void) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    return windows_threads();
+#elif defined(__APPLE__)
     thread_act_array_t threads;
     mach_msg_type_number_t count;
     assert(task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS);
@@ -126,6 +134,7 @@ int main(void) {
     }
     expect_baseline(&before);
     puts("50 host threads one after another: each call as on a new thread");
+#ifndef _WIN32
     // fork() between calls: the child calls on the thread that forked and on a new one.
     assert(entry_threads_squares(3) == squares(3));
     fflush(stdout);
@@ -142,5 +151,6 @@ int main(void) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(entry_threads_squares(4) == squares(4));
     puts("fork() between calls: the child's calls and the parent's after it");
+#endif
     return 0;
 }

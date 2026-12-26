@@ -335,6 +335,12 @@ def symbols(path, option):
     return sorted(name for name in names if not re.match(rb'__(?:start_|stop_|.*san_)', name))
 
 
+def header_functions(text):
+    declarations = [line.partition(b'/*')[0].rstrip() for line in text.splitlines()]
+    return sorted(re.split(rb'[ *]', line.partition(b'(')[0].rstrip())[-1] for line in declarations
+                  if line.endswith(b');') and not line.startswith(b'//'))
+
+
 def host(case, cwd, flag):
     text = host_output(case, cwd, flag)
     return text.replace(b'.dylib', b'.so') if sys.platform == 'darwin' else text
@@ -365,9 +371,7 @@ def host_output(case, cwd, flag):
         static = symbols(archive, '-g')
         dynamic = (symbols(archive.with_suffix('.dylib'), '-g') if sys.platform == 'darwin'
                    else symbols(archive.with_suffix('.so'), '-D'))
-        declarations = [line.partition(b'/*')[0].rstrip() for line in text.splitlines()]
-        functions = sorted(re.split(rb'[ *]', line.partition(b'(')[0].rstrip())[-1] for line in declarations
-                           if line.endswith(b');') and not line.startswith(b'//'))
+        functions = header_functions(text)
         if static != dynamic or static != functions:
             raise ValueError(f'library symbols disagree: {static}, {dynamic}, header: {functions}')
         shown += header.name.encode() + b':\n' + quoted(text, case.env) + b'symbols: ' + b' '.join(static) + b'\n'

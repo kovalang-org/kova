@@ -30,8 +30,14 @@ const char *__tsan_default_options(void) {
 #endif
 #endif
 
+#ifdef _WIN32
+#include "windows_host.h"
+#endif
+
 static unsigned thread_count(void) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    return windows_threads();
+#elif defined(__APPLE__)
     thread_act_array_t threads;
     mach_msg_type_number_t count;
     assert(task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS);
@@ -76,7 +82,7 @@ int main(void) {
     assert(pthread_join(first, NULL) == 0);
 #endif
     unsigned before = thread_count();
-#if !__has_feature(thread_sanitizer)
+#if !__has_feature(thread_sanitizer) && !defined(_WIN32)
     assert(before == 1);
 #endif
     assert(run_tasks() == 204);
@@ -85,7 +91,11 @@ int main(void) {
     expect_baseline(&before);
     assert(run_nested_tasks() == 204);
     expect_baseline(&before);
+#ifndef _WIN32
+    // A pthread key destructor in a DLL runs under the loader lock on Windows.
+    // It cannot wait for or start a thread there.
     run_tls_tasks();
+#endif
     expect_baseline(&before);
     puts("host threads returned to baseline after each call");
     return 0;

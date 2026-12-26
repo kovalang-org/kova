@@ -8,6 +8,9 @@
 #include <ucontext.h>
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "stack_room.h"
 
 // Enough of a thread's stack for its own frames and the first of the call's.
@@ -29,7 +32,21 @@ static void *small(void *arg) {
     return NULL;
 }
 
+#ifdef _WIN32
+static DWORD WINAPI run_here(void *arg) {
+    void *(*body)(void *) = *(void *(**)(void *))arg;
+    body(NULL);
+    return 0;
+}
+#endif
+
 static void run(void *(*body)(void *), size_t size, void *memory) {
+#ifdef _WIN32
+    (void)memory;
+    HANDLE thread = CreateThread(NULL, size, run_here, &body, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    assert(thread && WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+#else
     pthread_attr_t attr;
     pthread_t thread;
     assert(pthread_attr_init(&attr) == 0);
@@ -37,6 +54,7 @@ static void run(void *(*body)(void *), size_t size, void *memory) {
     assert(pthread_create(&thread, &attr, body, NULL) == 0);
     assert(pthread_attr_destroy(&attr) == 0);
     assert(pthread_join(thread, NULL) == 0);
+#endif
 }
 
 #ifdef SWITCHES
@@ -55,6 +73,7 @@ int main(void) {
     run(small, (size_t)192 << 10, NULL);
     run(roomy, (size_t)1 << 20, NULL);
     puts("threads of 8 MiB, 1 MiB and 192 KiB");
+#ifndef _WIN32
     void *memory;
     assert(posix_memalign(&memory, 65536, (size_t)2 << 20) == 0);
     run(roomy, (size_t)2 << 20, memory);
@@ -71,5 +90,6 @@ int main(void) {
 #endif
     puts("a stack that C switched to is low");
     free(memory);
+#endif
     return 0;
 }

@@ -1,6 +1,11 @@
 // Memory (`os/sys.h`) on Windows. `VirtualAlloc` gives and `VirtualFree` takes whole mappings, each
 // from a multiple of 64 KiB.
 
+#ifdef KOVA_LIBRARY
+KOVA_SYS void *kova_sys_alloc_aligned(size_t n, size_t alignment) {
+    return kova_dll_allocate(n, alignment);
+}
+#else
 KOVA_SYS size_t kova_sys_usable_size(void *p) {
     return kova__mi_usable_size(p);
 }
@@ -8,6 +13,8 @@ KOVA_SYS size_t kova_sys_usable_size(void *p) {
 KOVA_SYS void *kova_sys_alloc_aligned(size_t n, size_t alignment) {
     return kova__mi_malloc_aligned(n, alignment);
 }
+
+#endif
 
 // On x86-64 and arm64 alike.
 KOVA_SYS size_t kova_sys_page(void) {

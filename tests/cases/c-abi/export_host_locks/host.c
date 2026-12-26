@@ -34,7 +34,11 @@ static void both(const char *what, uint32_t (*f)(const Counts *, int32_t)) {
 }
 
 int main(void) {
+#ifdef _WIN32
+    if (_pipe(signal_pipe, 512, 0) != 0) return 1;
+#else
     if (pipe(signal_pipe) != 0) return 1;
+#endif
     counts = guarded_new();
     both("std::Mutex", guarded_add);
     both("std::ReadWriteMutex", guarded_write);

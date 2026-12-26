@@ -1,0 +1,116 @@
+//! Link the DLL and its import library. Only the package's own C API may be visible.
+
+import std
+import kova_compiler::c_build
+import kova_compiler::checked
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::target
+
+fn (inputs: LibraryInputs).link_dll(
+    flags: c_build::Flags,
+    archives: []String,
+    module: checked::Module,
+    shared: String,
+    made: String,
+    archive_path: String,
+    env: List<String>,
+    io: std::Io,
+) ?LibraryAssembly!LibraryBuildError {
+    var base: List<String> = flags.cc.clone()
+    target::append_c_flags(mut base, flags.machine)
+    base->append([
+        "-shared",
+        "-Wl,--exclude-all-symbols,--no-insert-timestamp,--gc-sections,--icf=none",
+        "-Xlinker",
+        "--output-def",
+        "-Xlinker",
+        "${made}.def",
+        "-Xlinker",
+        "--out-implib",
+        "-Xlinker",
+        archive_path.clone(),
+        "-o",
+        made.clone(),
+        inputs.kova_object.clone(),
+        inputs.objects.runtime.clone(),
+    ])
+    target::append_c_flags(mut base, inputs.objects.package_objects)
+    base->append(c_build::std_link_paths(inputs.objects.std_objects))
+    for lib in inputs.libraries {
+        base->push("-l${lib}")
+    }
+    c_build::append_windows_libraries(mut base, archives)
+
+    // A C directive can redirect a public name to another function or DLL.
+    // The final list would still show the right name. Link foreign inputs first
+    // with the same roots but no exports, so none can hide, even in an archive.
+    let exports: List<String> = library_exports(module)
+    for probe in [true, false] {
+        var argv: List<String> = base.clone()
+        var expected = Set<String>.new()
+        let file: String
+        var text = ""
+        if probe {
+            if inputs.objects.package_objects.len() == 0 && inputs.libraries.len() == 0 {
+                continue
+            }
+            file = "${made}.rsp"
+            for symbol in exports {
+                text->append("-Wl,--undefined=${symbol}\n")
+            }
+            argv->push("@${file}")
+        } else {
+            file = "${made}.exports.def"
+            text = "EXPORTS\n"
+            for symbol in exports {
+                text->append("  \"${symbol}\"\n")
+                expected->add(symbol.clone())
+            }
+            argv->push(file.clone())
+        }
+        let wrote: !std::IoError = c_build::write_link_input(file, text, io)
+        if wrote.error != null {
+            return LibraryBuildError.File{ why: wrote.error }
+        }
+        let result: host::RunResult = try run_library_tool(argv, env, io)
+        if result.term != host::Term.Exited{ code: 0 } {
+            return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own result }
+        }
+        try check_dll_exports(made, shared, mut expected, io)
+    }
+    return null
+}
+
+fn check_dll_exports(
+    made: String,
+    shared: String,
+    expected: mut Set<String>,
+    io: std::Io,
+) !LibraryBuildError {
+    let actual: String!std::IoError = package::read_file("${made}.def", io)
+    if actual.error != null {
+        return LibraryBuildError.File{ why: actual.error }
+    }
+    for i, line in actual.split("\n") {
+        let entry: String = line.trim()
+        if i == 0 || entry == "" {
+            continue
+        }
+        let symbol: String = entry[..<(entry.index_of(" @") ?? entry.len())]
+        if expected->remove(symbol) == null {
+            return LibraryBuildError.Preflight{
+                why: c_build::SystemLinkError.Diagnostic{
+                    text: "error: C exports `${symbol}` from `${shared}`: remove `__declspec(dllexport)` or the linker export directive from the C code or library; only `export c fn` can export a DLL function\n",
+                },
+            }
+        }
+    }
+    for symbol in expected.items() {
+        return LibraryBuildError.Preflight{
+            why: c_build::SystemLinkError.Diagnostic{
+                text: "error: the linker left `${symbol}` out of `${shared}`; ${host::BUG_REPORT}\n",
+            },
+        }
+    }
+}

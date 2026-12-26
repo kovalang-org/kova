@@ -1,7 +1,9 @@
 // Calls the library of this case through cache.h.
 #include <stddef.h>
 #include <stdio.h>
+#if __has_feature(address_sanitizer)
 #include <sanitizer/lsan_interface.h>
+#endif
 
 #include "cache.h"
 
@@ -72,6 +74,7 @@ int main(void) {
     outside_free(kept);
     fflush(stdout);
 
+#if __has_feature(address_sanitizer)
     // Everything given up so far is freed: the stale handle below ends the run before the leak
     // check at exit. Its second drop reads the freed payload before it can free the box again.
     __lsan_do_leak_check();
@@ -80,5 +83,6 @@ int main(void) {
     Counter *twice = counter_new();
     counter_free(twice);
     counter_free(twice);
+#endif
     return 0;
 }

@@ -5,7 +5,11 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include "windows_host.h"
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 #include "tally.h"
@@ -27,7 +31,12 @@ static void *count(void *arg) {
     return (void *)(uintptr_t)n;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        tally_at((uint32_t[]){5, 6}, 2, 2);
+        return 1;
+    }
     pthread_t a, b;
     uint32_t one = 0, two = 1000;
     pthread_create(&a, NULL, count, &one);
@@ -43,6 +52,9 @@ int main(void) {
     printf("at 1: %u\n", tally_at(xs, 2, 1));
     // A panic ends the process it is in, here a child's.
     fflush(stdout);
+#ifdef _WIN32
+    printf("the child: %s\n", child_panicked() ? "aborted" : "didn't abort");
+#else
     const pid_t child = fork();
     if (child == 0) {
         tally_at(xs, 2, 2);
@@ -51,5 +63,6 @@ int main(void) {
     int status;
     waitpid(child, &status, 0);
     printf("the child: %s\n", WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT ? "aborted" : "didn't abort");
+#endif
     return 0;
 }

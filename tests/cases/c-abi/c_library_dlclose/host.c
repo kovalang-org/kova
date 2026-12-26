@@ -2,7 +2,11 @@
 // handle before those threads end, and opens it again. A descriptor left open, or an
 // allocation LeakSanitizer sees at exit, fails the test. The `.a` on the link line goes unused.
 #include <assert.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -14,7 +18,9 @@
 #include <sys/prctl.h>
 #endif
 
-#ifdef __APPLE__
+#ifdef _WIN32
+#define SHARED "unload.dll"
+#elif defined(__APPLE__)
 #define SHARED "libunload.dylib"
 #else
 #define SHARED "libunload.so"
@@ -50,18 +56,29 @@ static void *worker(void *arg) {
 
 // The lowest free descriptor: the same before and after unless one was left open.
 static int free_fd(void) {
+#ifdef _WIN32
+    const int fd = open("NUL", O_RDONLY);
+#else
     const int fd = open("/dev/null", O_RDONLY);
+#endif
     assert(fd >= 0);
     assert(close(fd) == 0);
     return fd;
 }
 
 static void round_trip(const char *path) {
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA(path);
+    assert(lib != NULL);
+    add = (uint64_t (*)(uint64_t, uint64_t))GetProcAddress(lib, "unload_add");
+    tasks = (uint32_t (*)(uint32_t))GetProcAddress(lib, "unload_tasks");
+#else
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (lib == NULL) fprintf(stderr, "%s\n", dlerror());
     assert(lib != NULL);
     add = (uint64_t (*)(uint64_t, uint64_t))dlsym(lib, "unload_add");
     tasks = (uint32_t (*)(uint32_t))dlsym(lib, "unload_tasks");
+#endif
     assert(add != NULL && tasks != NULL);
     called = 0;
     handle_closed = false;
@@ -71,6 +88,10 @@ static void round_trip(const char *path) {
     pthread_mutex_lock(&lock);
     while (called < WORKERS) pthread_cond_wait(&changed, &lock);
     pthread_mutex_unlock(&lock);
+#ifdef _WIN32
+    assert(FreeLibrary(lib));
+    assert(GetModuleHandleA(path) == NULL);
+#else
     assert(dlclose(lib) == 0);
 #ifndef __APPLE__
     void *resident = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
@@ -80,6 +101,7 @@ static void round_trip(const char *path) {
     assert(dlclose(resident) == 0);
 #else
     assert(resident == NULL);
+#endif
 #endif
 #endif
     pthread_mutex_lock(&lock);

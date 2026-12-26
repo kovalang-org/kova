@@ -63,6 +63,6 @@ __attribute__((unused)) static inline void *kova_heap_grow(void *p, size_t n, si
     if (__builtin_expect(n <= KOVA_HEAP_MOVE_MIN, 1)) return realloc(p, n);
     return kova_heap_grow_large(p, n, alignment);
 }
-#else
+#elif !defined(kova_heap_grow)
 #define kova_heap_grow(p, n, alignment) realloc((p), (n))
 #endif
