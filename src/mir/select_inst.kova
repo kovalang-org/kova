@@ -516,12 +516,20 @@ fn Selector.float_compare_literal(m: mut Func, bits: u64) u32 {
     return k
 }
 
+// Verification requires a binding for every direct call and a prototype
+// for every foreign or indirect call.
+fn verified_id(id: ?u32) u32 {
+    if id == null {
+        panic("a verified call has no shape")
+    }
+    return id
+}
+
 fn (s: mut Selector)->select_inst(
     m: mut Func,
     g: core::Graph,
     p: core::Payloads,
-    x: core::Prototypes,
-    emitted: []u32,
+    inputs: core::VerifyInputs,
     i: core::Inst,
     frame: mut FrameValues,
 ) {
@@ -737,7 +745,7 @@ fn (s: mut Selector)->select_inst(
             s->foreign_call(
                 mut m,
                 g,
-                x,
+                inputs.shapes,
                 Op.ForeignCall{
                     callee: call.callee,
                     record: null,
@@ -746,20 +754,22 @@ fn (s: mut Selector)->select_inst(
                 },
                 p.values(call.args),
                 null,
-                x.shape(call.prototype ?? 0),
+                inputs.shapes.shape(inputs.prototypes[usize(verified_id(call.prototype))]),
                 i.result,
             )
         }
         core::Op.CallIndirect => {
             frame->clear()
             let call: core::CallRow = p.call(i.op.call)
-            let shape: core::Shape = x.shape(call.prototype ?? 0)
+            let shape: core::Shape = inputs.shapes.shape(
+                inputs.prototypes[usize(verified_id(call.prototype))],
+            )
             if shape.foreign {
                 s.note_site(mut m, g, p, call.site)
                 s->foreign_call(
                     mut m,
                     g,
-                    x,
+                    inputs.shapes,
                     Op.CallIndirect{ record: null, quads: 0, convention: s.rules.convention },
                     p.values(call.args),
                     i.op.code,
@@ -813,16 +823,12 @@ fn (s: mut Selector)->select_inst(
             frame->clear()
             let call: core::CallRow = p.call(i.op.call)
             let op = Op.Call{ code: Code.Entry{ ordinal: call.callee } }
-            let several: bool
-            let shape: core::Shape
-            if emitted.len() != 0 {
-                shape = x.shape(emitted[usize(call.callee)])
-                several = shape.results.count != 0
-            } else {
-                several = false
-                shape = core::Shape{ .. }
+            var shape: ?core::Shape = null
+            // Without a CallLane in this body, only the first result matters.
+            if s.lanes_of.len() != 0 {
+                shape = inputs.shapes.shape(verified_id(inputs.entries.get(call.callee)))
             }
-            if !several {
+            if shape == null || shape.results.count == 0 {
                 s->private_call(
                     mut m,
                     g,
@@ -838,7 +844,7 @@ fn (s: mut Selector)->select_inst(
             // A result of several lanes: the first is the call's, each later
             // one is defined in its register right after it.
             var regs: [3]Preg = [Preg.of(0), Preg.of(0), Preg.of(0)]
-            let n: usize = s.result_lanes(x, shape, mut regs)
+            let n: usize = s.result_lanes(inputs.shapes, shape, mut regs)
             s->private_call(
                 mut m,
                 g,

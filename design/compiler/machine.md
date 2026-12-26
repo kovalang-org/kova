@@ -7,7 +7,7 @@
 ## Verdict: a separate form, write-once
 
 The target-independent graph cannot hold machine code:
-- An instruction has one typed result: no flags, no tuple (divide's quotient and remainder, widening multiply, add with overflow). A call of several result lanes defines its first, and each later lane is a pure `CallLane` of it ([small values in registers](core-lowering.md#small-values-in-registers)); selection defines every lane at the call, each in its fixed register right after it, and the allocation checker holds those registers from the call to each definition.
+- An instruction has one typed result: no flags, no tuple (divide's quotient and remainder, widening multiply, add with overflow). A call of several result lanes defines its first, and each later lane is a pure `CallLane` of it ([small values in registers](core-lowering.md#small-values-in-registers)). Selection reads foreign and indirect call shapes by prototype ordinal from the verification inputs. In a body with any `CallLane` it also looks up direct calls by entry; otherwise it needs only the first result. Each `CallLane` is defined in its fixed register right after the call, and the allocation checker holds that register from the call to the definition.
 - A `Check` computes its own predicate; it cannot consume a flags value.
 - Its instruction tags are switched over exhaustively in lowering, the verifier and the selector. Per-target tags there would put machine facts in the layers every target shares.
 

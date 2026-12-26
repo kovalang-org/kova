@@ -60,11 +60,11 @@ fn (m: Func).calls_text() String {
 
 // A C call of `(i64, double, struct { i64, i64 }, i64, i64)`, then a Kova call of `(i64, f64)`.
 fn select_calls(convention: abi::Convention) Func {
-    var x = core::Prototypes.new()
+    var x = core::VerifyInputs.new(NATIVE)
     // The sixth is the site that every Kova entry has.
-    x.lanes->append([WORD, Lane.F64, Lane.Ptr, WORD, WORD, Lane.Ptr])
+    x.shapes.lanes->append([WORD, Lane.F64, Lane.Ptr, WORD, WORD, Lane.Ptr])
     for at in [u32(0), 8] {
-        x.leaves->push(abi::Leaf{ offset: at, size: 8, kind: abi::LeafKind.Signed })
+        x.shapes.leaves->push(abi::Leaf{ offset: at, size: 8, kind: abi::LeafKind.Signed })
     }
     let pair = abi::Value{
         leaves: abi::Span{ start: 0, count: 2 },
@@ -75,14 +75,14 @@ fn select_calls(convention: abi::Convention) Func {
     }
     for k in 0..<5 {
         if k == 2 {
-            x.records->push(pair)
+            x.shapes.records->push(pair)
         } else {
-            x.records->push(null)
+            x.shapes.records->push(null)
         }
     }
     let inputs = core::Run<Lane>{ start: 0, count: 5 }
-    x.rows->push(core::Shape{ params: inputs, result: WORD, .. })
-    x.rows->push(
+    x.shapes.rows->push(core::Shape{ params: inputs, result: WORD, .. })
+    x.shapes.rows->push(
         core::Shape{
             params: inputs,
             result: WORD,
@@ -91,23 +91,34 @@ fn select_calls(convention: abi::Convention) Func {
             ..
         },
     )
-    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, result: WORD, .. })
+    x.shapes.rows->push(
+        core::Shape{
+            params: core::Run<Lane>{ start: 0, count: 2 },
+            result: WORD,
+            results: core::Run<Lane>{ start: 0, count: 1 },
+            ..
+        },
+    )
     var g = core::Graph.new(NATIVE)
     var p = core::Payloads.new()
-    g->start(x.lanes[0..])
+    x.prototypes->push(1)
+    g->start(x.shapes.lanes[0..])
     var all = List<ValueId>.new()
     for k in 0..<5 {
         all->push(value_at(u32(k)))
     }
     let foreign: core::CallId = p->add_call(
-        core::CallRow{ callee: 0, args: p->add_values(all[0..]), prototype: 1, .. },
+        core::CallRow{ callee: 0, args: p->add_values(all[0..]), prototype: 0, .. },
     )
     let a: ValueId = g->emit(WORD, core::Op.ForeignCall{ call: foreign })
+    // Prototype 0 names shape 1, but entry 0 names shape 2. Only the latter returns two words.
+    x.entries->put(0, 2)
     let private: core::CallId = p->add_call(
         core::CallRow{ callee: 0, args: p->add_values([a, value_at(1)]), .. },
     )
     let b: ValueId = g->emit(WORD, core::Op.Call{ call: private })
-    g->end(core::Term.Ret{ value: b })
+    let second: ValueId = g->emit(WORD, core::Op.CallLane{ call: b, lane: 1 })
+    g->end(core::Term.Ret{ value: second })
     var s = Selector.new()
     var m = Func.new()
     s->select(
@@ -116,12 +127,22 @@ fn select_calls(convention: abi::Convention) Func {
         indexed(g, p, 6),
         x,
         0,
-        [2],
         Isa.X8664.rules_of(convention),
         Options{ .. },
         [],
         mut m,
     )
+    var found = false
+    for row in m.insts {
+        match row.op {
+            Op.CallPart => {
+                let dst: ?Operand = row.dst
+                found = dst != null && dst.value == second && dst.fixed != null
+            }
+            _ => {}
+        }
+    }
+    testing::expect(found)
     m.expect_allocates()
     return m
 }
@@ -142,7 +163,7 @@ test "a C call follows the target's convention, and a Kova call the one x86-64 h
 // A body whose last input is its site, by `convention` for C.
 fn select_one(
     convention: abi::Convention,
-    x: core::Prototypes,
+    x: core::VerifyInputs,
     g: core::Graph,
     p: core::Payloads,
     values: usize,
@@ -150,18 +171,18 @@ fn select_one(
     var s = Selector.new()
     var m = Func.new()
     let rules: Rules = Isa.X8664.rules_of(convention)
-    s->select(g, p, indexed(g, p, u32(values)), x, 0, [], rules, Options{ .. }, [], mut m)
+    s->select(g, p, indexed(g, p, u32(values)), x, 0, rules, Options{ .. }, [], mut m)
     m.expect_allocates()
     return m
 }
 
 // A C call of `(i64, ... f64, i64, f64, f64)`: the fifth argument is on the stack.
 fn select_variadic(convention: abi::Convention) Func {
-    var x = core::Prototypes.new()
-    x.lanes->append([WORD, Lane.F64, WORD, Lane.F64, Lane.F64, Lane.Ptr])
+    var x = core::VerifyInputs.new(NATIVE)
+    x.shapes.lanes->append([WORD, Lane.F64, WORD, Lane.F64, Lane.F64, Lane.Ptr])
     let inputs = core::Run<Lane>{ start: 0, count: 5 }
-    x.rows->push(core::Shape{ params: inputs, result: WORD, .. })
-    x.rows->push(
+    x.shapes.rows->push(core::Shape{ params: inputs, result: WORD, .. })
+    x.shapes.rows->push(
         core::Shape{
             params: core::Run<Lane>{ start: 0, count: 1 },
             result: WORD,
@@ -172,13 +193,14 @@ fn select_variadic(convention: abi::Convention) Func {
     )
     var g = core::Graph.new(NATIVE)
     var p = core::Payloads.new()
-    g->start(x.lanes[0..])
+    x.prototypes->push(1)
+    g->start(x.shapes.lanes[0..])
     var all = List<ValueId>.new()
     for k in 0..<5 {
         all->push(value_at(u32(k)))
     }
     let call: core::CallId = p->add_call(
-        core::CallRow{ callee: 0, args: p->add_values(all[0..]), prototype: 1, .. },
+        core::CallRow{ callee: 0, args: p->add_values(all[0..]), prototype: 0, .. },
     )
     let a: ValueId = g->emit(WORD, core::Op.ForeignCall{ call: call })
     g->end(core::Term.Ret{ value: a })
@@ -195,10 +217,10 @@ test "a variadic float goes to C in every register its convention says" {
 
 // Entry `callee`, called with `lanes`.
 fn select_entry(convention: abi::Convention, callee: u32, lanes: []Lane) Func {
-    var x = core::Prototypes.new()
-    x.lanes->append(lanes)
-    x.lanes->push(Lane.Ptr)
-    x.rows->push(
+    var x = core::VerifyInputs.new(NATIVE)
+    x.shapes.lanes->append(lanes)
+    x.shapes.lanes->push(Lane.Ptr)
+    x.shapes.rows->push(
         core::Shape{
             params: core::Run<Lane>{ start: 0, count: u32(lanes.len()) },
             result: lanes[0],
@@ -207,7 +229,7 @@ fn select_entry(convention: abi::Convention, callee: u32, lanes: []Lane) Func {
     )
     var g = core::Graph.new(NATIVE)
     var p = core::Payloads.new()
-    g->start(x.lanes[0..])
+    g->start(x.shapes.lanes[0..])
     var all = List<ValueId>.new()
     for k in 0..<lanes.len() {
         all->push(value_at(u32(k)))
