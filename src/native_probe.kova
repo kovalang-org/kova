@@ -217,6 +217,14 @@ fn (w: mut NativePipeline)->probe_image(
         }
     }
     w.transported->clear()
+    var out: ImageBuild = settings.image_build()
+    if (
+        out.optimise != null
+        && settings.packet_order == PacketOrder.Auto
+        && usize(w.plan.entry_count()) >= 2 * LOWERED_BODIES
+    ) {
+        out.budget = host::Budget.begin()
+    }
     w.native->begin_image(false, settings)
     w.native.bindings.pic = plan.system_link
     w.native.bindings.hosted = (
@@ -232,7 +240,7 @@ fn (w: mut NativePipeline)->probe_image(
     w.native->bind_tasks(m, w.plan)
     w->bind_c_entries(m)
     w.native.inputs->bind_runtime_abis()
-    var out: ImageBuild = settings.image_build()
+    out.budget->refresh()
     if settings.optimise != null && settings.optimise.report {
         out.demand.report.clock = host::monotonic_ns
     }
@@ -240,12 +248,7 @@ fn (w: mut NativePipeline)->probe_image(
         mem::swap(mut out.demand.recorder, mut w.recorder)
     }
     out->begin_release(w.plan, m, w.native.bindings, settings.out_of_line)
-    if (
-        settings.packet_order == PacketOrder.Auto
-        && usize(out.release_entries) >= 2 * OPTIMISED_BODIES
-    ) {
-        out.budget = host::Budget.begin()
-    }
+    out.budget->refresh()
     out->begin_packed(w.plan, m)
     if pack != null && plan.release {
         out->read_facts(w.plan, m, pack)
@@ -293,6 +296,7 @@ fn (w: mut NativePipeline)->probe_image(
         gaps,
         mut holes,
         mut out,
+        io,
     )
     cells::open_declarations()
     if probed.error != null {
@@ -318,6 +322,7 @@ fn (w: mut NativePipeline)->probe_image(
                 gaps,
                 mut holes,
                 mut out,
+                io,
             )
             unmade = entries.error.clone()
         }
@@ -622,7 +627,25 @@ fn (w: mut NativePipeline)->probe_entries(
     gaps: Map<u32, core::PlanGap>,
     holes: mut List<NativeHole>,
     out: mut ImageBuild,
+    io: std::Io,
 ) !NativeFault {
+    let parallel: bool = (
+        !out.collecting_operators
+        && out.optimise != null
+        && w.native.can_packet(settings, out)
+        && settings.plan.building_pack == null
+        && !settings.record_graphs
+        && !settings.record_transport
+        && !settings.note_facts
+        && out.demand.audit == null
+        && out.demand.report.clock == null
+        && w.stored == null
+        && cells::recording() == null
+        && !cells::makes_backwards()
+        && !cells::plans_backwards()
+    )
+    var work = LowerQueue{ budget: host::Budget.fixed(1), .. }
+    var rows = List<u32>.new()
     let count: u32 = w.plan.entry_count()
     for nth in 0..<count {
         let row: u32 = cells::turn(nth, count)
@@ -650,12 +673,29 @@ fn (w: mut NativePipeline)->probe_entries(
             pack != null,
             targets.get(job.function),
         )
-        let failure: ?NativeFault
+        var failure: ?NativeFault = null
         if gap != null {
             failure = NativeFault.Gap{ gap: gap }
         } else if admitted.error != null {
             failure = admitted.error.clone()
-        } else {
+        }
+        if parallel {
+            out.budget->refresh()
+            rows->push(row)
+            if failure != null {
+                work.faults->put(row, own failure)
+            } else if (
+                job.display_word == null
+                && job.handoff == null
+                && job.dispatch_slot == null
+                && job.heap == null
+                && f.runtime == null
+            ) {
+                work.rows->push(usize(row))
+            }
+            continue
+        }
+        if failure == null {
             let compiled: !NativeFault = w->compile_private(
                 m,
                 settings,
@@ -675,6 +715,10 @@ fn (w: mut NativePipeline)->probe_entries(
             }
             note_hole(mut holes, out, private_key(m, f, job), failure.clone())
         }
+    }
+    if parallel {
+        let cpu = io.cpu()
+        try w->lower_entries(m, settings, targets, rows, own work, mut holes, mut out, cpu)
     }
 }
 
@@ -774,4 +818,174 @@ fn (probe: NativeProbe).pack_stats(
         "std pack: ${form} linked=${hits}/${fragments.len()} std operator graphs=${operators}\n",
         io,
     )
+}
+
+// Only written entries are independent. Generated entries stay on the caller,
+// interleaved with publication of the finished jobs and faults in visit order.
+struct LowerQueue {
+    rows: List<usize> = List<usize>.new(),
+    budget: host::Budget,
+    faults: Map<u32, NativeFault> = Map<u32, NativeFault>.new(),
+    jobs: List<?QueuedBody> = List<?QueuedBody>.new(),
+    next: usize = 0,
+}
+
+// The caller (rank zero) always drains the queue, including after a drop to one.
+fn (q: mut LowerQueue)->claim(rank: usize, count: usize) ?usize {
+    if q.budget.workers == 1 {
+        q.budget->refresh()
+    } else {
+        q.budget->lower()
+    }
+    if rank >= q.budget.workers || q.next == count {
+        return null
+    }
+    let first: usize = q.next
+    q.next += 8
+    if q.next > count {
+        q.next = count
+    }
+    return first
+}
+
+fn (w: mut NativePipeline)->lower_entries(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    rows: []u32,
+    initial: own LowerQueue,
+    holes: mut List<NativeHole>,
+    out: mut ImageBuild,
+    cpu: std::Cpu,
+) !NativeFault {
+    var work: LowerQueue = own initial
+    settings.packet_order.arrange(mut work.rows)
+    if settings.packet_order == PacketOrder.Auto {
+        out.budget->start(work.rows.len() / LOWERED_BODIES)
+    } else {
+        out.budget = host::Budget.fixed(4)
+    }
+    let workers: usize = out.budget.workers
+    work.budget = mem::replace(mut out.budget, host::Budget.fixed(1))
+    let entries: List<usize> = mem::replace(mut work.rows, List<usize>.new())
+    work.jobs = List<?QueuedBody>.filled(usize(out.release_entries), null)
+    let queue = std::Mutex<LowerQueue>.new(own work)
+    var helpers = List<NativePipeline>.new()
+    // Lowering swaps the plan into its type workspace and can append local
+    // foreign shapes. Only the checked module and call targets are shared.
+    for _ in 1..<workers {
+        var other = NativePipeline.new(w.plan.width)
+        other.plan = w.plan.clone()
+        other.native.inputs = w.native.inputs.clone()
+        other.lower->explicit_addresses(settings.plan.explicit_addresses)
+        helpers->push(own other)
+    }
+    cells::reads_unknown()
+    taskgroup (cpu) {
+        for let other = helpers->pop() {
+            let rank: usize = helpers.len() + 1
+            spawn (own other).help_lower(queue, rank, entries, m, settings, targets)
+        }
+        w->lower_batch(queue, 0, entries, m, settings, targets)
+    }
+    if cpu.cancelled() || cpu.timed_out() {
+        return NativeFault.Refused{ row: STARTUP, reason: "release lowering stopped" }
+    }
+    var made = LowerQueue{ budget: host::Budget.fixed(1), .. }
+    lock mut queue {
+        mem::swap(mut made, mut queue)
+    }
+    mem::swap(mut out.budget, mut made.budget)
+    for row in rows {
+        let body: ?QueuedBody = mem::replace(mut made.jobs[usize(row)], null)
+        if body != null {
+            out->queue_release(own body.job)
+            continue
+        }
+        let entry: core::PlanEntry = w.plan.entry(row)
+        let f: checked::Function = planned_function(w.plan, m, entry.function)
+        var failure: ?NativeFault = made.faults->remove(row)
+        if failure == null {
+            let compiled: !NativeFault = w->compile_private(
+                m,
+                settings,
+                targets,
+                row,
+                entry,
+                f,
+                null,
+                cells::Reader.begin(),
+                mut out,
+            )
+            failure = compiled.error.clone()
+        }
+        if failure != null {
+            if f.identity == null {
+                return failure.clone()
+            }
+            note_hole(mut holes, out, private_key(m, f, entry), failure.clone())
+        }
+    }
+}
+
+fn (other: own NativePipeline).help_lower(
+    queue: std::Mutex<LowerQueue>,
+    rank: usize,
+    entries: []usize,
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+) {
+    var w: NativePipeline = own other
+    w->lower_batch(queue, rank, entries, m, settings, targets)
+}
+
+fn (w: mut NativePipeline)->lower_batch(
+    queue: std::Mutex<LowerQueue>,
+    rank: usize,
+    entries: []usize,
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+) {
+    var out: ImageBuild = settings.image_build()
+    out.collecting_jobs = true
+    out.release_entries = w.plan.entry_count()
+    for {
+        let first: ?usize
+        let end: usize
+        lock mut queue {
+            first = queue->claim(rank, entries.len())
+            end = queue.next
+        }
+        if first == null {
+            return
+        }
+        for i in first..<end {
+            let row = u32(entries[i])
+            let entry: core::PlanEntry = w.plan.entry(row)
+            let f: checked::Function = planned_function(w.plan, m, entry.function)
+            let compiled: !NativeFault = w->compile_private(
+                m,
+                settings,
+                targets,
+                row,
+                entry,
+                f,
+                null,
+                cells::Reader.begin(),
+                mut out,
+            )
+            lock mut queue {
+                if compiled.error != null {
+                    queue.faults->put(row, compiled.error.clone())
+                } else {
+                    if out.lowered == null {
+                        panic("a lowered private entry has no release job")
+                    }
+                    queue.jobs[usize(row)] = mem::replace(mut out.lowered, null)
+                }
+            }
+        }
+    }
 }

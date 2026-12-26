@@ -8,6 +8,7 @@ import kova_compiler::host
 import kova_compiler::reach
 import kova_compiler::mir
 import kova_compiler::opt
+import kova_compiler::checked
 
 fn closure_key(callee: u32, target: u32) opt::CopyKey {
     return opt::CopyKey{
@@ -688,6 +689,82 @@ test "a retiring worker wakes the caller and the last wake reaches every sleeper
                 } else {
                     testing::expect(next.wake == null)
                 }
+            }
+        }
+    }
+}
+
+test "a drop in the lowering budget retires helpers without losing the last batch" {
+    var queue = LowerQueue{ budget: host::Budget.fixed(4), .. }
+    testing::expect(queue->claim(3, 19) == 0)
+    queue.budget.workers = 2
+    testing::expect(queue->claim(2, 19) == null)
+    testing::expect(queue->claim(1, 19) == 8)
+    queue.budget.workers = 1
+    testing::expect(queue->claim(1, 19) == null)
+    testing::expect(queue->claim(0, 19) == 16)
+    testing::expect(queue.next == 19 && queue->claim(0, 19) == null)
+}
+
+test "private verification failures are reported in entry order even when lowered backwards" (
+    io: std::Io,
+) {
+    let source = """
+        fn main() u8 {
+            return one() + two() + three()
+        }
+
+        fn one() u8 {
+            return 1
+        }
+
+        fn two() u8 {
+            return 2
+        }
+
+        fn three() u8 {
+            return 3
+        }
+        """
+    let t: target::Target = target::LINUX_X86_64
+    let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
+    let m: checked::Module = fixture.module
+    for order in [PacketOrder.Direct, PacketOrder.Reverse, PacketOrder.Shuffle] {
+        var w = NativePipeline.new(NATIVE)
+        let settings = NativeSettings{
+            build_for: t,
+            plan: core::PlanSettings{ release: true, .. },
+            checked_heap: false,
+            literal_switches: true,
+            optimise: core::Config{ .. },
+            packet_order: order,
+            ..
+        }
+        try w->plan_image(m, settings.plan, [])
+        w.native->begin_image(false, settings)
+        let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
+        var out: ImageBuild = settings.image_build()
+        out->begin_release(w.plan, m, w.native.bindings, null)
+        // Give the verifier a void result for every body returning a byte.
+        for shape in mut w.native.inputs.shapes.rows {
+            shape.result = null
+        }
+        var holes = List<NativeHole>.new()
+        try w->probe_entries(
+            m,
+            settings,
+            null,
+            targets,
+            Map<u32, core::PlanGap>.new(),
+            mut holes,
+            mut out,
+            io,
+        )
+        testing::expect(holes.len() == 4)
+        for i, hole in holes {
+            match hole.fault {
+                NativeFault.Verify => testing::expect(hole.fault.row == u32(i))
+                _ => testing::expect(false)
             }
         }
     }
