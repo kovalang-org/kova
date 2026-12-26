@@ -16,6 +16,12 @@ class LinuxFloor(unittest.TestCase):
     @patch.object(linux_floor, 'inspect')
     def test_std_header_floor_and_nested_cross_objects(self, inspect, confstr):
         install = Path(self.enterContext(TemporaryDirectory()))
+        browser = install / 'kova-runtime/browser-wasm'
+        browser.mkdir(parents=True)
+        wasm = browser / 'runtime-dev.o'
+        wasm.write_bytes(b'\0asm\x01\0\0\0')
+        elf = browser / 'other.o'
+        elf.write_bytes(b'\x7fELF')
         pie = install / 'kova-runtime/std-pie'
         for host, cross in [('aarch64', 'x86_64'), ('x86_64', 'aarch64')]:
             with self.subTest(host=host), patch('platform.machine', return_value=host):
@@ -30,6 +36,8 @@ class LinuxFloor(unittest.TestCase):
                 member.touch()
                 linux_floor.check(install, install / 'reader')
                 inspect.assert_any_call(member, cross=cross)
+                inspect.assert_any_call(elf, cross=None)
+                self.assertNotIn(wasm, [call.args[0] for call in inspect.call_args_list])
 
     def test_native_compiler_and_wrong_reader_member(self):
         root = Path(self.enterContext(TemporaryDirectory()))
