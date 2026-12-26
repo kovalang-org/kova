@@ -122,7 +122,7 @@ index.free();
 
 Everything else is `export-type`, with what to write: enums, interfaces, `Map`, lists of structs, types of `std`, generic types, C's types, functions and `[N]T`. Hold such a value in a field of a struct, and give JavaScript that struct.
 
-- **A struct is a handle:** an object whose fields JavaScript can't see ([Objects](#objects)). `x: T` borrows it, `x: mut T` borrows it to change, and with `x: own T` JavaScript gives it up and can't use it again. A returned struct is a new object.
+- **A struct is a handle:** an object whose fields JavaScript can't see ([Objects](#objects)). `x: T` borrows it, `x: mut T` borrows it to change, and with `x: own T` JavaScript gives it up and can't use it again. Even a struct with just a number works this way. A returned struct is a new object.
 - **A copy is changed by returning it.** `mut` on anything but a struct is an error: take `pixels: own List<u8>`, change it and return it. `own String` and `own List<T>` keep the copy without making a second.
 - **No view is returned**, so nothing `in` a parameter: return a copy.
 

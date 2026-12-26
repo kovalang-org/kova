@@ -47,6 +47,12 @@ pub fn (library: Library).wrappers(root: String, package: []String) List<Wrapper
         }
         for i, c in library.classes {
             if c.type.module == module || (module == root && !package.contains(c.type.module)) {
+                if c.payload == Payload.Record {
+                    w.text->append(
+                        "\nexport c fn kovaDrop_${i}(kovaBlock: Ptr<u8>) { std::Js.free(kovaBlock) }\n",
+                    )
+                    continue
+                }
                 let type: String = w->named(c.type)
                 w.text->append("\nexport c fn kovaDrop_${i}(_: own ${type}) {}\n")
             }
@@ -122,6 +128,11 @@ fn (w: mut Writer)->named(type: Declared) String {
     return "${import_name(i)}::${type.name}"
 }
 
+// The C entry can take and return the handle itself unless C sees a record by value or a task needs its address.
+fn (f: Function).direct_handle(c: Class) bool {
+    return !f.waits && c.payload != Payload.Record
+}
+
 fn (w: mut Writer)->function(library: Library, f: Function) {
     var params = List<String>.new()
     var arguments = List<String>.new()
@@ -137,11 +148,16 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         }
         match p.form.js.kind {
             tables::JsKind.Handle => {
-                let type: String = w->named(library.classes[p.form.class].type)
-                if f.waits {
-                    let at: usize = words.len()
+                let c: Class = library.classes[p.form.class]
+                let type: String = w->named(c.type)
+                if !f.direct_handle(c) {
                     params->push("kovaP${i}: usize")
-                    words->push("u64(kovaP${i})")
+                    var address = "u64(kovaP${i})"
+                    if f.waits {
+                        let at: usize = words.len()
+                        words->push(own address)
+                        address = "kovaWords[${at}]"
+                    }
                     var or_null = ""
                     if p.form.js.nullable {
                         or_null = "_or_null"
@@ -155,17 +171,21 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
                         }
                         tables::ParamMode.Own => {
                             word = ""
-                            arguments->push("std::Js.given_up${or_null}<${type}>(kovaWords[${at}])")
+                            arguments->push("std::Js.given_up${or_null}<${type}>(${address})")
                         }
                     }
                     if word != "" {
                         body->append(
-                            "    ${word} kovaL${i}: std::JsLoan<${type}> = std::JsLoan<${type}>.of(kovaWords[${at}])\n",
+                            "    ${word} kovaL${i}: std::JsLoan<${type}> = std::JsLoan<${type}>.of(${address})\n",
                         )
                     }
                 } else {
                     params->push("kovaP${i}: ${mode}${p.form.optional()}${type}")
-                    arguments->push("${mode}kovaP${i}")
+                    if p.mode == tables::ParamMode.Own && c.payload == Payload.Plain {
+                        arguments->push("kovaP${i}")
+                    } else {
+                        arguments->push("${mode}kovaP${i}")
+                    }
                 }
             }
             tables::JsKind.Number, tables::JsKind.BigInt, tables::JsKind.Boolean => {
@@ -245,26 +265,31 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         none = "0"
     }
     let form: ?Form = f.result
+    var direct = false
     if form != null {
         value = form.optional()
         if form.js.kind == tables::JsKind.Handle {
-            let type: String = w->named(library.classes[form.class].type)
+            let c: Class = library.classes[form.class]
+            direct = f.direct_handle(c)
+            let type: String = w->named(c.type)
             value->append(type)
-            given = "${value}"
-            if f.throws != null {
-                given = "?${type}"
-            }
-            none = "null"
-            if f.waits {
+            if direct {
+                given = "${value}"
+                if f.throws != null {
+                    given = "?${type}"
+                }
+                none = "null"
+            } else {
                 given = "usize"
                 none = "0"
             }
         } else {
+            direct = form.goes_as_is()
             value->append(form.kova_type())
             none = "0"
             if form.js.nullable && form.js.kind == tables::JsKind.Boolean {
                 given = "u8"
-            } else if f.goes_as_is() {
+            } else if direct {
                 given = form.item()
                 if form.js.kind == tables::JsKind.Boolean {
                     none = "false"
@@ -291,7 +316,7 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
             body->append("        return ${none}\n")
         }
         body->append("    }\n")
-    } else if form != null && !f.goes_as_is() {
+    } else if form != null && !direct {
         body->append("    let kovaR: ${value} = ${call}\n")
     }
     if form == null {
@@ -301,7 +326,7 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         if f.waits {
             body->append("    return 0\n")
         }
-    } else if f.goes_as_is() {
+    } else if direct {
         if f.throws == null {
             body->append("    return ${call}\n")
         } else {
@@ -315,7 +340,7 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
             }
             body->append("    if kovaR == null {\n        return ${null_}\n    }\n")
         }
-        body->append("    return ${form.given("kovaR")}\n")
+        body->append("    return ${form.given("kovaR", library)}\n")
     }
     if f.waits {
         if words.len() == 0 {
@@ -354,14 +379,6 @@ fn of_word(type: String, at: usize) String {
     }
 }
 
-// Whether the wrapper gives what the function does.
-fn (f: Function).goes_as_is() bool {
-    if f.result == null || (f.waits && f.result.js.kind == tables::JsKind.Handle) {
-        return false
-    }
-    return f.result.goes_as_is()
-}
-
 fn (f: Form).optional() String {
     if f.js.nullable {
         return "?"
@@ -396,7 +413,6 @@ fn (f: Form).taken(p: String) String {
 
 fn (f: Form).goes_as_is() bool {
     match f.js.kind {
-        tables::JsKind.Handle => return true
         tables::JsKind.Number, tables::JsKind.BigInt, tables::JsKind.Boolean => {
             return !f.js.nullable
         }
@@ -406,10 +422,15 @@ fn (f: Form).goes_as_is() bool {
 
 // Of a `?bool`, 0 or 1, as 2 is null. Of anything else, the address of a block of the value `r`: a number that may
 // be null is an array of one.
-fn (f: Form).given(r: String) String {
+fn (f: Form).given(r: String, library: Library) String {
     match f.js.kind {
         tables::JsKind.Boolean => return "u8(${r})"
-        tables::JsKind.Handle => return "std::Js.give_object(own ${r})"
+        tables::JsKind.Handle => {
+            if library.classes[f.class].payload != Payload.Moving {
+                return "std::Js.give_object(${r})"
+            }
+            return "std::Js.give_object(own ${r})"
+        }
         tables::JsKind.Text => return "std::Js.give_text(${r})"
         tables::JsKind.Texts => return "std::Js.give_texts(${r})"
         tables::JsKind.Array => return "std::Js.give_list(${f.gap()}, own ${r})"
