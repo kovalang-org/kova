@@ -8,13 +8,13 @@
 
 Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Six are
 Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/), one of tasks and waits
-(windows_tasks/), one of C's records (windows_records/), one that calls Windows by <windows.h> (windows_headers/),
-which `kova` finds in the pinned llvm-mingw (llvm_mingw.py), and one of paths (windows_paths/). They are built
-in both modes and linked with the runtime, the heap and `std`'s C that build_windows.py makes.
-Each is linked twice: by lld-link, from the object `kova` writes, and by Kova's own linker, from its rows. The same two
-link the program that calls everything in the archives of the heap and `std`'s C (windows_check.c), which has the
-thread-local storage. Clang and lld-link build everything with no Windows SDK. `$KOVA` names the compiler; without it the
-bootstrap seed builds this checkout's, in well under a minute.
+(windows_tasks/), one of C's records (windows_records/), one that calls Windows by <windows.h> (windows_headers/), which
+`kova` finds in the pinned llvm-mingw (llvm_mingw.py), and one of paths (windows_paths/). They are built in both modes and linked by lld-link, from the object
+`kova` writes, with the runtime, the heap and `std`'s C that build_windows.py makes. Those without C are also linked by
+Kova's own linker, as `kova build` does it.
+Another calls everything in the archives of the heap and `std`'s C (windows_check.c). Clang and lld-link build everything
+with no Windows SDK. `$KOVA` names the compiler; without it the bootstrap seed builds this checkout's, in well under a
+minute. The cases are windows_cases.py's.
 
 Results are shown as a case's `expected.txt` shows a run and judged as the other target lanes are (target_cases.py), with
 one program expected to fail.
@@ -138,8 +138,11 @@ def deep(where):
     return f'panic: stack overflow in {where} (a development build names the line)\n'.encode()
 
 
-# How each Kova program is linked, which is also in its executable's name.
-LINKERS = ('lld', 'own')
+PACKAGES = {'route': ('windows_program', '.', 'route.c'), 'hello': ('windows_hello', 'hello.kova', None),
+            'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c'),
+            'headers': ('windows_headers', '.', None), 'paths': ('windows_paths', 'paths.kova', None)}
+# How each Kova program is linked, which is also in its executable's name: one with C by lld-link alone.
+LINKERS = {program: ('lld', 'own') if program in ('hello', 'paths') else ('lld',) for program in PACKAGES}
 MODES = ('development', 'release')
 # The runs of each Kova program: the last of the run's name, its arguments, its exit code, what it writes to stdout and
 # stderr, and what a development build does: the trace that it adds, or another panic with its own.
@@ -206,9 +209,9 @@ RUNS = {
     'missing_dll': ('missing_dll', [], shown(0xc0000135)),  # STATUS_DLL_NOT_FOUND
     **{f'{program}_{mode}_{linker}{suffix}': (f'{program}_{mode}_{linker}', arguments,
                                                    shown(code, stdout, in_mode(mode, stderr, trace)))
-       for program, runs in KOVA.items() for mode in MODES for linker in LINKERS
+       for program, runs in KOVA.items() for mode in MODES for linker in LINKERS[program]
        for suffix, arguments, code, stdout, stderr, trace in runs},
-    **{f'archives_{linker}': (f'archives_{linker}', [], shown(0, checks())) for linker in LINKERS},
+    'archives': ('archives', [], shown(0, checks())),
     **{f'{suite}_{mode}': (f'{suite}_{mode}', [], shown(0, printed)) for suite, printed in SUITES.items() for mode in MODES},
     'wrong_expectation': ('ordinary', [], shown(3, b'to stdout', b'to stderr\n')),
 }
@@ -227,28 +230,30 @@ def counted(name):
 KERNEL32 = '''CreateProcessA ExitProcess GetCommandLineA GetModuleFileNameA GetStdHandle Sleep WriteFile'''
 
 
-def compiler(scratch):
-    """The command of `$KOVA`, or of this checkout's compiler, and its environment."""
-    if named := os.environ.get('KOVA'):
-        return Path(named).absolute(), dict(os.environ)
-    # Built once and by the seed, it has no runtime or std of its own: an object needs none, and std's source is here.
-    dev_compiler.provision()
-    host = workflow.host_target()
-    pin = seed_build.PUBLIC[host].manifest
-    work = scratch / 'seed'
-    work.mkdir()
-    env = seed.environment(seed_build.location(pin), pin, work)
-    # The C reader of this checkout, not the seed's.
-    env.pop('LIBRARY_PATH')
-    env.update(cread.release_env(TOOLS.parent, host))
-    subprocess.run([env['KOVA'], 'build', '--no-cache', f'--out-dir={scratch}/compiler', 'cmd/kova'], cwd=TOOLS.parent,
-                   env=env, check=True)
-    return scratch / 'compiler/kova', dict(os.environ, KOVA_SELFHOST_STD_SOURCE=str(TOOLS.parent / 'lib/std'))
+def compiler(scratch, default=None):
+    """This checkout's compiler, or a copy of `$KOVA`, and its environment: it has no runtime or std of its own, so that the
+    runtime for Windows is put beside this one alone, and std's source is here."""
+    folder = scratch / 'compiler'
+    if named := os.environ.get('KOVA') or default:
+        folder.mkdir()
+        shutil.copy(named, folder / 'kova')
+    else:
+        dev_compiler.provision()
+        host = workflow.host_target()
+        pin = seed_build.PUBLIC[host].manifest
+        work = scratch / 'seed'
+        work.mkdir()
+        env = seed.environment(seed_build.location(pin), pin, work)
+        # The C reader of this checkout, not the seed's.
+        env.pop('LIBRARY_PATH')
+        env.update(cread.release_env(TOOLS.parent, host))
+        subprocess.run([env['KOVA'], 'build', '--no-cache', f'--out-dir={folder}', 'cmd/kova'], cwd=TOOLS.parent,
+                       env=env, check=True)
+    # The identity is of an install's own runtime, which nothing here links.
+    return folder / 'kova', dict(os.environ, KOVA_SELFHOST_STD_SOURCE=str(TOOLS.parent / 'lib/std'),
+                                 KOVA_SELFHOST_RUNTIME_BIN=str(folder), KOVA_SELFHOST_RUNTIME_ID='0' * 64)
 
 
-PACKAGES = {'route': ('windows_program', '.', 'route.c'), 'hello': ('windows_hello', 'hello.kova', None),
-            'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c'),
-            'headers': ('windows_headers', '.', None), 'paths': ('windows_paths', 'paths.kova', None)}
 # What the program of headers calls, beside what the linker knows of kernel32.dll.
 CALLED = {
     'kernel32.dll': '''
@@ -265,51 +270,36 @@ RECORDS_ABI = ['--target=x86_64-w64-mingw32', '-mms-bitfields', '-fno-function-s
 class Kova:
     """The compiler, and the archives that its programs are linked with."""
 
-    def __init__(self, scratch):
+    def __init__(self, scratch, default=None):
         self.scratch = scratch
-        self.kova, self.env = compiler(scratch)
+        self.kova, self.env = compiler(scratch, default)
         self.headers = headers = build_windows.unpack(scratch)
         self.cc = [*build_windows.cc(headers, build_windows.X64), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
         self.built = scratch / 'built'
         self.built.mkdir()
         build_windows.build(self.built, headers, [build_windows.X64])
         self.archives_image, _ = build_windows.link_check(self.built, headers)
+        build_windows.install(self.built, self.kova)
         self.imports = sorted((self.built / 'obj').glob('*.lib'))  # as link_check leaves them
         self.tls = self.built / 'obj' / f'{build_windows.TLS.stem}.o'
 
     def archives(self, runtime):
-        """The archives to link, in the order they are looked through: `runtime` is its mode, or None for none."""
-        return [self.built / build_windows.X64 / f'libkova-{name}.a' for name in (*([f'runtime-{runtime}'] if runtime else []),
-                                                                                  'std', 'heap', 'support')]
+        """The archives to link, in the order they are looked through."""
+        return [self.built / build_windows.X64 / f'libkova-{name}.a' for name in (f'runtime-{runtime}', 'std', 'heap', 'support')]
 
     def compile(self, source, *flags):
         made = self.scratch / f'{source.stem}.obj'
         subprocess.run([*self.cc, *flags, '-c', source, '-o', made], check=True)
         return made
 
-    def archive(self, made):
-        build_windows.lld_link('/lib', '/nologo', f'/out:{made.stem}.a', made, cwd=self.scratch)
-        return made.with_suffix('.a')
-
-    def build(self, program, mode, out, plan=None):
-        """What `kova` writes for `program`: its object, or the executable its linker makes by the lines of `plan`."""
+    def build(self, program, mode, **env):
         folder, source, _ = PACKAGES[program]
-        env = dict(self.env, KOVA_INTERNAL_OBJECT=str(out))
+        out = self.scratch / f'{program}_{mode}'
         if program == 'headers':
             env['CC'] = str(llvm_mingw.programs() / 'x86_64-w64-mingw32-clang')
-        if plan:
-            (self.scratch / 'plan').write_text(plan)
-            env['KOVA_INTERNAL_RUNTIME'] = str(self.scratch / 'plan')
-        subprocess.run([self.kova, 'build', '--target=windows-x86_64', f'--out-dir={self.scratch}/{mode}',
-                        *(['--release'] if mode == 'release' else []), source], cwd=TOOLS / folder, env=env, check=True)
+        subprocess.run([self.kova, 'build', '--target=windows-x86_64', f'--out-dir={out}',
+                        *(['--release'] if mode == 'release' else []), source], cwd=TOOLS / folder, env=self.env | env, check=True)
         return out
-
-
-def plan(archives, imports=None):
-    """What `kova`'s linker is told where it has no runtime installed (`KOVA_INTERNAL_RUNTIME`, src/native_link.kova).
-    `imports` are by DLL, beside those the linker knows itself."""
-    return '\n'.join(['entry kova_entry', *(f'archive {a}' for a in archives),
-                      *(f'import {dll} {" ".join(names.split())}' for dll, names in (imports or {}).items())])
 
 
 def link(entry, to, *inputs):
@@ -317,29 +307,26 @@ def link(entry, to, *inputs):
 
 
 def link_pairs(out, scratch):
-    """The Kova programs and the archives' check, each by lld-link and by Kova's linker, in the folder `out`."""
+    """The Kova programs by lld-link and, for pure Kova, by Kova’s linker."""
     kova = Kova(scratch)
-    c = {program: kova.compile(TOOLS / folder / file, *(RECORDS_ABI if program == 'records' else [])) for program, (folder, _, file) in PACKAGES.items() if file}
     called = []
     for dll, names in CALLED.items():
         definition = (scratch / f'called-{dll}').with_suffix('.def')
         definition.write_text(f'LIBRARY {dll}\nEXPORTS\n' + '\n'.join(names.split()) + '\n')
         called.append(definition.with_suffix('.lib'))
         build_windows.lld_link('/lib', '/nologo', '/machine:x64', f'/def:{definition}', f'/out:{called[-1]}', cwd=scratch)
-    for mode in MODES:
-        archives = kova.archives('dev' if mode == 'development' else 'release')
-        for program in KOVA:
-            own = [c[program]] if program in c else []
-            made = kova.build(program, mode, scratch / f'{program}_{mode}.obj')
+    for program, (folder, _, c) in PACKAGES.items():
+        own = [kova.compile(TOOLS / folder / c, *(RECORDS_ABI if program == 'records' else []))] if c else []
+        for mode in MODES:
+            made = scratch / f'{program}_{mode}.obj'
+            kova.build(program, mode, KOVA_INTERNAL_OBJECT=str(made))
             # As Kova's linker does: 8 MiB for the first thread's stack, and no two functions made one.
             link('kova_entry', out / f'{program}_{mode}_lld.exe', '/stack:0x800000', '/opt:ref,noicf', made, *own,
-                 kova.tls, *archives, *kova.imports, *(called if program == 'headers' else []))
-            kova.build(program, mode, out / f'{program}_{mode}_own.exe', plan([*archives, *(kova.archive(o) for o in own)], CALLED if program == 'headers' else None))
-    (out / 'archives_lld.exe').write_bytes(kova.archives_image)
-    # Nothing of the Kova program is reached from this entry, so none of it is in the executable.
-    kova.build('hello', 'release', out / 'archives_own.exe',
-               plan([kova.archive(kova.compile(build_windows.ROOT / build_windows.CHECK)), *kova.archives(None)],
-                    build_windows.CHECK_IMPORTS))
+                 kova.tls, *kova.archives('dev' if mode == 'development' else 'release'), *kova.imports,
+                 *(called if program == 'headers' else []))
+            if 'own' in LINKERS[program]:
+                shutil.copy(kova.build(program, mode) / f'{program}.exe', out / f'{program}_{mode}_own.exe')
+    (out / 'archives.exe').write_bytes(kova.archives_image)
     return kova
 
 
@@ -366,9 +353,10 @@ def build(out):
                 link(entry, out / f'{program}.exe', scratch / 'fixtures.obj',
                      scratch / ('absent.lib' if program == 'missing_dll' else 'kernel32.lib'))
     os.truncate(out / 'bad_image.exe', (out / 'bad_image.exe').stat().st_size // 2)
-    (out / 'runs.json').write_text(json.dumps({name: [SECONDS if RUNS[name][0].rpartition('_')[0] not in SUITES else SUITE_SECONDS,
-                                                      f'{program}.exe', *arguments]
-                                               for name, (program, arguments, _) in RUNS.items()}, indent=1))
+    # One at a time: some measure time, or the memory of the machine.
+    (out / 'runs.json').write_text(json.dumps(dict(at_once=1, runs={
+        name: dict(seconds=SUITE_SECONDS if program.rpartition('_')[0] in SUITES else SECONDS, program=f'{program}.exe',
+                   arguments=arguments) for name, (program, arguments, _) in RUNS.items()}), indent=1))
     shutil.copy(TOOLS / 'windows_run.py', out)
     return 0
 

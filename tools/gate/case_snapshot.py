@@ -159,6 +159,22 @@ def diagnostics(name, output, default):
     return normalized + rest
 
 
+def without_traces(text):
+    """`text` without what differs between a development and a release build: the traces of a panic and of an error, the
+    place of a stack overflow and of a use of freed memory, which a release build doesn't know, the lines that say `kova`
+    formatted a source, which it does as it builds, and the flag of a command that runs a test again."""
+    for pattern, kept in (
+            (rb'^(?:formatted|typed)  .*\n', b''),
+            (rb'^(    replay: <kova> test) --release', rb'\1'),
+            (r'^(?:\| |      )  (?:in .+ (?:\S+:\d+:\d+|\(unknown\)|\(no call yet\))(?: × \d+)?|… \d+ frames?(?: in std)?)\n'.encode(), b''),
+            (rb'^(?:\| |      )?error trace:\n', b''),
+            (rb'^(?:\| |      )?  (?:\S+:\d+:\d+ in .* \([^()]*\)|\.\.\. \d+ sites? omitted)\n', b''),
+            (rb'(panic: stack overflow) (?:in .* \(a development build names the line\)|at \S+:\d+:\d+)$', rb'\1'),
+            (rb'(panic: read or write of freed memory \(.*\)) at (?:\(unknown\)|\S+:\d+:\d+)$', rb'\1')):
+        text = re.sub(pattern, kept, text, flags=re.M)
+    return text
+
+
 def hunks(before, after):
     """Two context lines; align code ahead of blank lines, delete before inserting on ties."""
     a, b = [text.removesuffix(b'\n').split(b'\n') if text else [] for text in (before, after)]

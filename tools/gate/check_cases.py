@@ -376,13 +376,17 @@ class Run:
     native_only: dict
     update: bool
     verify_lowered: bool = False
+    unjudged: bool = False
+    development: bool = False
+    heap: bool = False
 
     def __call__(self, case, work):
         if self.mode == 'check':
             return check(self.kova, case, work, self.shared, self.packs)
         if self.mode == 'written-static':
             return written_cases.run(self.kova, case, work, self.shared, self.target, self.native_only.get(case.name),
-                                     verify_lowered=self.verify_lowered)
+                                     verify_lowered=self.verify_lowered, unjudged=self.unjudged,
+                                     development=self.development, heap=self.heap)
         return run_cases.execute(self.kova, case, work, self.shared, self.mode, self.update,
                                  verify_lowered=self.verify_lowered)
 
@@ -422,11 +426,16 @@ def main():
     parser.add_argument('--filter')
     parser.add_argument('--update', action='store_true')
     parser.add_argument('--verify-lowered', action='store_true')
-    parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64', 'browser-wasm'])
+    parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64', 'browser-wasm', 'windows-x86_64'])
+    parser.add_argument('--unjudged', action='store_true')
+    parser.add_argument('--development', action='store_true')
+    parser.add_argument('--heap', action='store_true')
     parser.add_argument('--native-only', nargs=2, action='append', default=[], metavar=('CASE', 'REASON'))
     args = parser.parse_args()
     if args.verify_lowered and (args.mode == 'check' or args.target):
         parser.error('--verify-lowered requires a native code-producing mode')
+    if (args.unjudged or args.development or args.heap) and not args.target:
+        parser.error('--unjudged, --development and --heap require --target')
     if args.native_only and not args.target:
         parser.error('--native-only requires --target')
     native_only = dict(args.native_only)
@@ -485,7 +494,8 @@ def main():
         warm_mode = 'ordinary' if args.target == case_files.HOST else args.mode
         shared = case_cache.warm(kova, cases, Path(scratch), warm_mode)
 
-        run = Run(kova, shared, args.mode, packs, args.target, native_only, args.update, args.verify_lowered)
+        run = Run(kova, shared, args.mode, packs, args.target, native_only, args.update, args.verify_lowered, args.unjudged,
+                  args.development, args.heap)
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
                 row = {'case': case.name, 'status': 'fail', 'class': 'eligible'}
@@ -514,7 +524,7 @@ def main():
         scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})'
     prefix = '' if args.mode == 'ordinary' else (args.target or args.mode) + ' '
     print(f'{prefix}cases: {scope}, {failed + declined} failed')
-    if written:
+    if written and not args.unjudged:
         print(*written_cases.summary(details, args.target), sep='\n')
     return 125 if declined else int(bool(failed))
 

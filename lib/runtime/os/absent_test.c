@@ -232,7 +232,7 @@ static void test_simulated_network(void *w) {
     kova_os_net_drop(listener, 0, here);
 }
 
-static KOVA_ABI uint8_t program(struct SimProgram *cell, const struct kova_sim_child_io *io, uint8_t *proc) {
+static uint8_t program(struct SimProgram *cell, const struct kova_sim_child_io *io, uint8_t *proc) {
     (void)cell;
     kova_string arg = {0};
     CHECK(kova_os_sim_process_arg(proc, 1, &arg, here));

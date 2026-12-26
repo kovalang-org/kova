@@ -4,10 +4,11 @@ check them.
 
   tools/build_windows.py OUT               # a new directory: OUT/<triple>/libkova-*.a, and OUT/check.exe
   tools/build_windows.py --check           # the same in a scratch directory
+  tools/build_windows.py --install KOVA    # the same, and x86-64's put beside the runtimes of the compiler KOVA
   tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
 
-The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. Nothing
-selects them as a target yet. The Clang on the PATH builds them, and each version writes other bytes: a build prints
+The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. No release
+has them: `kova build --target=windows-x86_64` works for an install they were put in, for programs of pure Kova. The Clang on the PATH builds them, and each version writes other bytes: a build prints
 which it was, and the checks are of what that one wrote. For a release that is the Clang of its container
 (tools/release/Containerfile.linux-x86_64).
 
@@ -472,6 +473,14 @@ def check_image(image, map_text, archives):
         yield f'check.exe: Windows would call {callbacks} for each thread'
 
 
+def install(built, kova):
+    """The archives `host::windows_inputs` names, beside this compiler's own."""
+    place = Path(kova).resolve(strict=True).parent / 'kova-runtime/x86_64-windows'
+    place.mkdir(parents=True, exist_ok=True)
+    for name in ('runtime-dev', 'runtime-release', 'std', 'heap', 'support'):
+        shutil.copyfile(built / X64 / f'libkova-{name}.a', place / f'libkova-{name}.a')
+
+
 def collect_headers(lib, out):
     """Copies to OUT the headers under `lib/libc/include/any-windows-any` of a Zig distribution that our C includes."""
     tree = lib.resolve() / 'libc/include/any-windows-any'
@@ -499,6 +508,7 @@ def main():
     what = parser.add_mutually_exclusive_group(required=True)
     what.add_argument('out', type=Path, nargs='?')
     what.add_argument('--check', action='store_true')
+    what.add_argument('--install', type=Path, metavar='KOVA')
     what.add_argument('--headers', type=Path, nargs=2, metavar=('LIB', 'OUT'))
     args = parser.parse_args()
     clang = shutil.which('clang')
@@ -520,6 +530,8 @@ def main():
             image, map_text = link_check(out, headers)
             wrong = list(check_image(Image(image), map_text, built[X64]))
             read_suites(out, headers)
+        if args.install and not wrong:
+            install(out, args.install)
         shutil.rmtree(out / 'obj')
     if wrong:
         print('the C built for Windows is wrong:', *wrong, sep='\n  ', file=sys.stderr)

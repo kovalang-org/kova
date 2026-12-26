@@ -29,7 +29,8 @@ The runtime, `lib/runtime/`:
   it left it out. `os/absent/` is read there too.
 - There the entries are also held to the compiler's table (`runtime_entries.py`). On x86-64 Windows generated code has
   a calling convention that C there doesn't (`KOVA_ABI` in `os/sys.h`), so an entry without it is refused, and so is a
-  pointer to generated code whose type lacks it, as an entry's parameter or in a record it reads.
+  pointer to generated code whose type lacks it, as an entry's parameter or in a record it reads. A `c fn` of `std`'s
+  is called as C's own functions are, without it.
 
 The compiler's calls to the system, `src/host/` and `src/hosted/`, are laid out so too, each with one file that picks a
 system's, `host.c` and `hosted.c`. The rules on an OS's names, headers, calls and paths are the same. There `core/` may

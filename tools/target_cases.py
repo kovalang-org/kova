@@ -290,9 +290,11 @@ def recordable(target, qemu):
 
 
 def record_command(ratchet, names=()):
+    cases = ','.join('=' + name for name in names)  # whole names: not a longer one that contains one
+    if ratchet == 'windows-x86_64':
+        return 'python3 tools/windows_cases.py vm VM --record' + (f' --filter={cases}' if cases else '')
     if ratchet in TARGETS:
-        cases = ','.join('=' + name for name in names) or 'CASE,...'  # whole names: not a longer one that contains one
-        return f'python3 tools/test.py fast --only {ratchet} --filter={cases} -Dupdate=true'
+        return f'python3 tools/test.py fast --only {ratchet} --filter={cases or "CASE,..."} -Dupdate=true'
     return f'python3 tools/target_cases.py remote {RATCHETS[ratchet].target} REPORT --record'
 
 
@@ -616,6 +618,8 @@ NATIVE = {
 RATCHETS = {p.ratchet: p for native in NATIVE.values() for p in native.passes}
 # A page's modules run in node wherever they were built: this target has no machine, and no lane on one.
 RATCHETS['browser-wasm'] = Pass('browser-wasm', ('--mode=written-static', '--target=browser-wasm'))
+# tools/windows_cases.py's, which runs the programs on another machine than it judges them on.
+RATCHETS['windows-x86_64'] = Pass('windows-x86_64', ('--mode=written-static', '--target=windows-x86_64'))
 
 
 def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candidate=None):

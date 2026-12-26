@@ -147,15 +147,19 @@ os.execvp(file, argv)
 
 
 class Written(run_cases.Case):
+    unjudged = False  # Build and run everything, whatever comes of it: the runs are judged another time.
+    windows = False
+    developed = False  # A development build is held to a release build's snapshot.
+
     @cached_property
     def copy(self):
         return run_cases.copy_case(self.case, Path(self.env['TMPDIR']) / 'dev-copy' / self.name)
 
     def build_program(self, flags, env):
-        number = sum(self.counts[key] for key in ('passed', 'failed', 'declined'))
+        number = sum(self.counts[key] for key in ('passed', 'failed', 'declined', 'skipped'))
         dest = Path(self.env['TMPDIR']) / f'written-{number}' / 'output'
         dest.mkdir(parents=True)
-        argv = [self.kova, 'build', f'--out-dir={dest}', *self.release(flags), *self.target_flags, *flags, self.target]
+        argv = [self.kova, 'build', f'--out-dir={dest}', *self.release(flags), *self.runtime(flags), *self.target_flags, *flags, self.target]
         code, out, err = program.command(self.compiler_argv(argv), self.cwd, env)
         if code == 125:
             match = re.search(rb'^(?:.+:\d+:\d+: )?native build blocked(?: in .+)?: .+$', err, re.M)
@@ -163,7 +167,7 @@ class Written(run_cases.Case):
                 raise Decline(match[0].removeprefix(b'native build blocked: ').decode(errors='replace'))
         if self.target_flags:
             target_refusal(code, err)
-        if code:
+        if code or self.windows and re.search(rb'^(?:.*:\d+:\d+: )?error(?:\[.*?\])?: ', out + err, re.M):
             raise ValueError(f'build failed ({code}): {out + err!r}')
         files = list(dest.iterdir())
         if self.target_flags == ['--target=browser-wasm']:
@@ -171,6 +175,8 @@ class Written(run_cases.Case):
             files = [file for file in files if file.name in ('app.wasm', 'app.c.js')]
         if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
             raise ValueError('expected one written executable')
+        if self.windows and files[0].suffix != '.exe':
+            raise ValueError(f'expected a Windows executable, got {files[0].name}')
         program_file = str(files[0])
         launch = [program_file, files[0].name]  # What to execute, and its arguments from the name on.
         if self.emulated:
@@ -190,16 +196,30 @@ class Written(run_cases.Case):
             report.write_bytes(err)
         return [sys.executable, '-I', '-S', '-c', LAUNCH, report, *launch]
 
+    @cached_property
+    def sets_release(self):
+        return any(b'\n[release]' in path.read_bytes() for path in self.case.rglob('kova.toml'))
+
+    def leaves(self, line):
+        """Whether the line of the case isn't for this pass: it is of what the case sets for a release build alone, or gives
+        a program that runs on another machine a device of this one."""
+        return (self.developed and ('KOVA_INTERNAL_OPT=' in (line or '') or self.sets_release)
+                or self.windows and (line or '').endswith('> /dev/full'))
+
     def execute_tests(self, lane, tests):
         for line, kind, flags, env, wanted in tests:
-            if wanted is None:
+            if wanted is None or self.leaves(line):
                 self.counts['skipped'] += 1
                 continue
             self.counts['failed'] += 1
             with self.action('test_variant' if line else 'test_default', line):
                 code, out, err = self.test(kind, flags, self.env | env)
+                if self.unjudged:
+                    self.counts['skipped'] += 1
+                    self.counts['failed'] -= 1
+                    continue
                 shown = snapshot.diagnostics(self.name, self.io_notes(out), False) + err
-                if self.emulated:
+                if self.emulated and not self.windows:
                     shown = re.sub(rb'^ *qemu: uncaught target signal \d+ \(.*\)(?: - core dumped)?(?:\n|\Z)',
                                    b'', shown, flags=re.M)
                 try:
@@ -209,6 +229,8 @@ class Written(run_cases.Case):
                     lane.setdefault('first_blocker', str(exc))
                 else:
                     actual = shown + program.status(code)
+                    if self.developed:
+                        actual, wanted = snapshot.without_traces(actual), snapshot.without_traces(wanted)
                     if not snapshot.matches(wanted, actual):
                         snapshot.compare(line or 'default tests', wanted, actual)
                     self.counts['passed'] += 1
@@ -217,6 +239,7 @@ class Written(run_cases.Case):
     def execute(self, lane, text, target, tests):
         native = target == case_files.HOST
         self.emulated = bool(target and not native)
+        self.windows = target == 'windows-x86_64'
         self.counts = counts = lane['actions']
         if target:
             self.target_flags = [f'--target={target}']
@@ -224,13 +247,19 @@ class Written(run_cases.Case):
         failures = []
         declined_run = False
         for line, flags, args, wanted in runs(text, self.run_lines(), native):
-            if wanted is None:
+            if wanted is None or self.leaves(line):
                 counts['skipped'] += 1
                 continue
             counts['failed'] += 1
             with self.action('run', line):
                 try:
                     actual = program.program(self, self.cwd, line, flags, args, build=self.build_program)
+                    if self.unjudged:
+                        counts['skipped'] += 1
+                        counts['failed'] -= 1
+                        continue
+                    if self.developed:
+                        actual, wanted = snapshot.without_traces(actual), snapshot.without_traces(wanted)
                     if not snapshot.matches(wanted, actual):
                         snapshot.compare(line, wanted, actual)
                 except Decline as exc:
@@ -238,8 +267,8 @@ class Written(run_cases.Case):
                     counts['declined'] += 1
                     lane.setdefault('first_blocker', str(exc))
                 except program.MissingInput as exc:
-                    # A declined producer cannot supply its scratch input to a later action.
-                    if not declined_run or not Path(exc.filename).is_relative_to(self.env['TMPDIR']):
+                    # A declined producer, or one that hasn't run, cannot supply its scratch input to a later action.
+                    if not (declined_run or self.unjudged) or not Path(exc.filename).is_relative_to(self.env['TMPDIR']):
                         raise
                     counts['skipped'] += 1
                 except ValueError as exc:
@@ -270,8 +299,10 @@ class Written(run_cases.Case):
 
 
 def oracle(case, target=None):
-    text = case_files.snapshot(case)
-    if (target or case_files.HOST).startswith(('macos-', 'browser-')) and (case / 'io-note.txt').is_file():
+    # An override is of the system the cases run on, which a program for Windows never is.
+    windows = bool(target) and target.startswith('windows-')
+    text = (case / 'expected.txt').read_bytes() if windows else case_files.snapshot(case)
+    if (target or case_files.HOST).startswith(('macos-', 'browser-', 'windows-')) and (case / 'io-note.txt').is_file():
         # A threads-only target never announces a choice of I/O backend.
         text = snapshot.without_io_notes(text)
     return snapshot.runtime_snapshot(text)
@@ -281,7 +312,8 @@ def detail(status='not-run'):
     return dict(status=status, actions=dict(passed=0, declined=0, failed=0, skipped=0, musl=0, glibc_linked=0))
 
 
-def run(kova, case, work, shared, target=None, native_notice=None, *, verify_lowered=False):
+def run(kova, case, work, shared, target=None, native_notice=None, *, verify_lowered=False, unjudged=False,
+        development=False, heap=False):
     lane = detail()
     row = {'case': case.name, 'class': case_files.case_class(case), 'status': 'not-run', 'written_static': lane}
     actions = []
@@ -299,6 +331,12 @@ def run(kova, case, work, shared, target=None, native_notice=None, *, verify_low
             env = case_files.environment(case, tmp, cc)
             case_cache.share_cache(case, tmp, shared)
             job = Written(kova, case, work, env, actions, verify_lowered=verify_lowered)
+            job.unjudged = unjudged
+            if heap:
+                job.mode = 'checked-heap'
+            if development and not job.dev:
+                # A development build may rewrite its sources.
+                job.dev, job.cwd, job.developed = True, job.copy, True
             job.execute(lane, text, target, tests)
     except (OSError, ValueError) as exc:
         row['status'], lane['status'] = 'fail', 'failed'

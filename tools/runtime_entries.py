@@ -27,7 +27,8 @@ TYPES = {'p': 'kova_entry_p', 'w': 'size_t', 'z': 'ptrdiff_t', 'b': 'uint8_t', '
 CHECKS = {'kova_panic': 'pp', 'kova_inline_panic': 'pppp', 'kova_index_fail': 'wwp', 'kova_native_slice_fail': 'wwwwp',
           'kova_endian_length': 'wwp'}
 # What an entry takes an address of. A pointer to a function is one to generated code: it is written out here, with the
-# convention, so that an entry whose own type for it lacks that is refused. A record that has one belongs in FIELDS too.
+# convention, so that an entry whose own type for it lacks that is refused. A `c fn` of `std`'s has C's convention instead:
+# `os::sim_set_program` takes one. A record that has one belongs in FIELDS too.
 POINTERS = '''
 void *; const void *; char *; const char *; void **; char **; bool *; uint8_t *; const uint8_t *; uint16_t *;
 int32_t *; uint32_t *; int64_t *; uint64_t *; const uint64_t *; size_t *; const size_t *;
@@ -38,7 +39,7 @@ struct kova_native_hold *; struct kova_file_mapping *; const struct kova_file_ma
 struct kova_frame *; struct kova_trace_run *; const struct kova_native_test_root *;
 void (KOVA_ABI *)(void *, const char *); bool (KOVA_ABI *)(void *, void *, const char *);
 void (KOVA_ABI *)(void *, void *, const char *);
-uint8_t (KOVA_ABI *)(struct SimProgram *, const struct kova_sim_child_io *, uint8_t *)'''
+uint8_t (*)(struct SimProgram *, const struct kova_sim_child_io *, uint8_t *)'''
 # The pointers to generated code that an entry finds in a record.
 FIELDS = {'struct kova_native_test_root': {'plain': 'void (KOVA_ABI *)(void)',
                                            'simulated': 'void (KOVA_ABI *)(struct kova_native_world)'}}

@@ -24,23 +24,24 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
            **{f'{suite}_{mode}': (0, printed.replace(b'N', b'12'), b'', [])
               for suite, printed in windows_lane.SUITES.items() for mode in windows_lane.MODES},
-           **{f'archives_{linker}': (0, windows_lane.checks(), b'', []) for linker in windows_lane.LINKERS}}
+           'archives': (0, windows_lane.checks(), b'', [])}
 # The Kova programs' runs, whose results are written out here once: that a stream or a code can't pass for another.
 for mode in windows_lane.MODES:
-    for linker in windows_lane.LINKERS:
-        for program, printed, panic, trace in (
-                ('route', windows_lane.ROUTE, windows_lane.PANIC, windows_lane.TRACE),
-                ('hello', b'hello, 42\n', windows_lane.HELLO_PANIC, windows_lane.HELLO_TRACE),
-                ('tasks', windows_lane.TASKS, windows_lane.TASKS_PANIC, windows_lane.TASKS_TRACE)):
+    for program, printed, panic, trace in (
+            ('route', windows_lane.ROUTE, windows_lane.PANIC, windows_lane.TRACE),
+            ('hello', b'hello, 42\n', windows_lane.HELLO_PANIC, windows_lane.HELLO_TRACE),
+            ('tasks', windows_lane.TASKS, windows_lane.TASKS_PANIC, windows_lane.TASKS_TRACE)):
+        for linker in ('lld', 'own') if program == 'hello' else ('lld',):
             RESULTS[f'{program}_{mode}_{linker}'] = 0, printed, b'', []
             RESULTS[f'{program}_{mode}_{linker}_panic'] = 0xc0000409, b'', panic + trace * (mode == 'development'), []
-        for suffix, where, lines in (('deep', 'main', windows_lane.DEEP), ('deep_task', 'a task', windows_lane.DEEP_TASK)):
-            RESULTS[f'tasks_{mode}_{linker}_{suffix}'] = (
-                0xc0000409, b'', lines.replace(b' N\n', b' 1309\n') if mode == 'development' else windows_lane.deep(where), [])
-        RESULTS[f'records_{mode}_{linker}'] = 0, windows_lane.RECORDS, b'', []
+    for suffix, where, lines in (('deep', 'main', windows_lane.DEEP), ('deep_task', 'a task', windows_lane.DEEP_TASK)):
+        RESULTS[f'tasks_{mode}_lld_{suffix}'] = (
+            0xc0000409, b'', lines.replace(b' N\n', b' 1309\n') if mode == 'development' else windows_lane.deep(where), [])
+    RESULTS[f'records_{mode}_lld'] = 0, windows_lane.RECORDS, b'', []
+    for linker in ('lld', 'own'):
         RESULTS[f'paths_{mode}_{linker}'] = 0, windows_lane.PATHS, b'', []
-        RESULTS[f'headers_{mode}_{linker}'] = 0, windows_lane.HEADERS, b'', []
-        RESULTS[f'tasks_{mode}_{linker}_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
+    RESULTS[f'headers_{mode}_lld'] = 0, windows_lane.HEADERS, b'', []
+    RESULTS[f'tasks_{mode}_lld_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
 
 
 class Judge(unittest.TestCase):
@@ -56,7 +57,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('67 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('48 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)
@@ -64,9 +65,9 @@ class Judge(unittest.TestCase):
             for other in ([], [line.replace(b'.kova:', b'.kova:1')]):
                 trace = b''.join(lines[:k] + other + lines[k + 1:])
                 with self.subTest(line=line, other=other):
-                    status, text = self.judge(RESULTS | {'route_development_own_panic': (0xc0000409, b'', windows_lane.PANIC + trace, [])})
+                    status, text = self.judge(RESULTS | {'route_development_lld_panic': (0xc0000409, b'', windows_lane.PANIC + trace, [])})
                     self.assertEqual(status, 1)
-                    self.assertIn('FAIL route_development_own_panic: ', text)
+                    self.assertIn('FAIL route_development_lld_panic: ', text)
 
     def test_a_changed_byte_code_or_note_fails_and_so_does_a_missing_result(self):
         for name, result in {'exact_bytes': (0xffffffff, bytes(range(256)).replace(b'\n', b'\r\n'), b'\xff\r\n\n\0', []),
@@ -94,13 +95,17 @@ class Run(unittest.TestCase):
     def test_a_program_windows_refuses_to_start_fails_alone(self):
         def start(command, **_):
             error = OSError('refused')
-            error.winerror = {('a.exe',): 193, ('b.exe', 'one'): 1260}[command[0].name, *command[1:]]  # a bad image, blocked by policy
+            error.winerror = {('a.exe',): 193, ('b.exe', 'one'): 1260, ('c.exe',): 225}[Path(command[0]).name, *command[1:]]  # a bad image, blocked by policy, malware
             raise error
 
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), mock.patch.multiple(
                 windows_run, platform=mock.DEFAULT, function=mock.DEFAULT, Job=mock.DEFAULT), mock.patch('subprocess.Popen', start):
-            (Path(tmp) / 'runs.json').write_text(json.dumps({'first': [10, 'a.exe'], 'second': [10, 'b.exe', 'one']}))
+            (Path(tmp) / 'folders/its').mkdir(parents=True)
+            (Path(tmp) / 'runs.json').write_text(json.dumps(dict(at_once=1, runs={
+                'first': dict(seconds=10, program='a.exe', arguments=[]), 'second': dict(seconds=10, program='b.exe', arguments=['one']),
+                'third': dict(seconds=10, program='c.exe', arguments=[], folder='its', started_in='src', case='a_case')})))
             windows_run.main(tmp, Path(tmp) / 'results.jsonl')
             rows = [json.loads(line) for line in (Path(tmp) / 'results.jsonl').read_text().splitlines()]
         self.assertEqual([(row['name'], row['exit'], row['notes']) for row in rows],
-                         [('first', None, ['not started: Windows error 193']), ('second', None, ['not started: Windows error 1260'])])
+                         [('first', None, ['not started: Windows error 193']), ('second', None, ['not started: Windows error 1260']),
+                          ('third', None, ['taken by Defender: a_case'])])

@@ -17,6 +17,9 @@ import kova_compiler::target
 const MAGIC: String = "KOVARTL\x02"
 const NONE: u32 = u32.MAX
 
+// Where Windows starts a program, in the runtime.
+const WINDOWS_ENTRY: String = "kova_entry"
+
 // The names generated code binds the runtime by, qualified, sorted and each
 // once.
 pub struct Interface {
@@ -155,7 +158,8 @@ pub fn (l: mut Link)->enter_at(name: String) !LinkError {
 
 // The written link of `generated` with `runtime`'s objects and `archives`:
 // on Linux musl's start file is the first object and its `_start` the
-// entry; on macOS the entry is the generated C `main`.
+// entry; on macOS the entry is the generated C `main`; for Windows it is the
+// runtime's, which calls that.
 pub fn Link.program(
     machine: Machine,
     generated: own image::Packet<image::Image>,
@@ -186,7 +190,8 @@ pub fn Link.program(
             }
             l->set_entry(main)
         }
-        target::Os.Windows, target::Os.Browser => return LinkError.UnsupportedObject
+        target::Os.Windows => try l->enter_at(WINDOWS_ENTRY)
+        target::Os.Browser => return LinkError.UnsupportedObject
     }
     return l
 }
@@ -222,7 +227,13 @@ fn (machine: Machine).reduced(
     let runtime: u32 = l->add_source(try decode(own crt))
     l->add_objects(runtime)
     try l->add_archives(own archives)
-    if l.source(runtime).packet.rows.fragments().len() != 0 {
+    // Those before the runtime's: the stand-in, and for Windows the one that names the entry,
+    // which the link of a program has of its own.
+    var before: usize = 1
+    if machine.target.os == target::Os.Windows {
+        try l->enter_at(WINDOWS_ENTRY)
+        before = 2
+    } else if l.source(runtime).packet.rows.fragments().len() != 0 {
         let start: ?u32 = l.start_symbol(ObjectRef{ source: runtime, fragment: 0 })
         if start == null {
             return null
@@ -249,7 +260,7 @@ fn (machine: Machine).reduced(
     // How many of the runtime's objects define each name, as binding counts
     // a definition.
     var definitions = List<u32>.filled(b.names.len(), 0)
-    for fi in 1..<b.objects.len() {
+    for fi in before..<b.objects.len() {
         let o: ObjectRef = b.objects[fi].object
         for si in 0..<l.symbols(o).len() {
             let name: ?u32 = l.defined_name(b, u32(fi), u32(si))
@@ -260,8 +271,8 @@ fn (machine: Machine).reduced(
     }
     var out = List<u8>.new()
     out->append(MAGIC)
-    out->append(u32.to_little_endian(u32(b.objects.len() - 1)))
-    for fi in 1..<b.objects.len() {
+    out->append(u32.to_little_endian(u32(b.objects.len() - before)))
+    for fi in before..<b.objects.len() {
         try l.cut(b, linked.layout, u32(fi), definitions, mut out)
     }
     return out

@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""The cases on Windows: built and judged on Linux, by the case runner every other target has, and run on a Windows machine.
+
+  tools/windows_cases.py build DIR [--filter=A,B | --sample]       the programs, and windows_run.py, in the new folder DIR
+  tools/windows_cases.py judge RESULTS [the same] [--record]       judge what windows_run.py wrote
+  tools/windows_cases.py vm VM [the same] [--record]               all of it, with a Windows VM of this machine
+
+VM is a command with four of its own: `VM start` boots a clean Windows, or fails while someone else uses it, `VM stop` ends
+it, `VM put FILE` copies a file to its user's folder, and `VM sh COMMAND` runs a line of cmd.exe there. That user should be an
+ordinary one, not an administrator.
+
+Every case is built three times: for release, with the checking heap, and as a development build, whose panics are held to
+the same text but for the traces it adds. A case passes if all three do, by the ratchet tests/targets/windows-x86_64.txt
+(target_cases.py). Its programs run by way of windows_relay.py, so the case runner goes over the cases once to collect
+them all and once more to judge what they did.
+
+The compiler is kova-out/compiler's (dev_compiler.py) or `$KOVA`; what build_windows.py makes is put beside its runtimes.
+`gh workflow run tests.yml -f only=windows-x86_64` does the three steps on GitHub's machines (tools/gate/README.md "Windows"),
+with `-f tier=full` over every case, else over a sample (`--sample`).
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import pinned
+import windows_lane
+import target_cases  # also puts tools/gate on the path
+from chunks import case_filter, case_rows, select, stage_cases
+
+TARGET = 'windows-x86_64'
+TOOLS = Path(__file__).resolve().parent
+MODES = {'release': [], 'development': ['--development'], 'checking heap': ['--heap']}
+SECONDS = 60  # that one run has there: enough for a slow machine that runs others beside it
+# For a VM that has none.
+PYTHON = 'https://www.python.org/ftp/python/3.13.11/python-3.13.11-embed-amd64.zip'
+PYTHON_SHA256 = '1ec066fb61ba5e8c73e29e048cd07c26850f74585e3a116005135b31b8004890'
+
+
+def passes(compiler, what, store, words):
+    """The case runner's rows for each mode, its programs run by windows_relay.py's `what`."""
+    # What the runner itself is given is no part of a program's run.
+    kova, env = compiler
+    (store / 'environment').write_text(json.dumps(env))
+    env = dict(env, KOVA_INTERNAL_RUNNER=f'{sys.executable} {TOOLS / "windows_relay.py"} {what} {store}')
+    with tempfile.TemporaryDirectory(prefix='kova-windows-') as scratch:
+        # Outside the checkout, whose root is a package: a case with no manifest of its own would find that one.
+        cases, staged = Path(scratch) / 'cases', target_cases.case_paths()
+        names = select(staged, case_filter(words.split(','), staged)) if words else staged.keys()
+        stage_cases(staged, cases, sorted(names))
+        for mode, flags in MODES.items():
+            report = Path(scratch) / 'report.jsonl'
+            report.unlink(missing_ok=True)
+            print(f'{TARGET}: {what}: {mode}', flush=True)
+            ran = subprocess.run([*target_cases.DELEGATED, sys.executable, '-B', TOOLS / 'gate/check_cases.py', kova, cases,
+                                  '--mode=written-static', f'--target={TARGET}', *flags, *(['--unjudged'] if what == 'note' else []),
+                                  f'--jobs={os.cpu_count()}', f'--report={report}'], env=env)
+            if ran.returncode not in (0, 1) or not report.is_file():
+                sys.exit(f'the case runner stopped (exit {ran.returncode})')
+            yield case_rows(report, names)
+
+
+def note(kova, store, out, words):
+    """Build everything, and leave in `out` what Windows needs to run it."""
+    for part in ('programs', 'folders', 'noted'):
+        (store / part).mkdir(parents=True)
+    for _ in passes(kova, 'note', store, words):
+        pass
+    runs = {path.name: dict(json.loads(path.read_text()), seconds=SECONDS) for path in sorted((store / 'noted').iterdir())}
+    if not runs:
+        sys.exit('no programs to run on Windows')
+    shutil.move(store / 'programs', out)
+    shutil.move(store / 'folders', out)
+    (out / 'runs.json').write_text(json.dumps(dict(at_once=None, runs=runs), indent=1))
+    shutil.copy(TOOLS / 'windows_run.py', out)
+
+
+def worse(rows):
+    """One row for a case's rows."""
+    return max(rows, key=lambda row: ('not-run', 'pass', 'decline', 'fail').index(row['status'])).copy()
+
+
+def answers(results, store):
+    """Only a complete batch can give a verdict, even for cases allowed to fail."""
+    (store / 'results').mkdir()
+    (store / 'missing').mkdir()
+    lines = results.read_text().splitlines()
+    if not lines:
+        sys.exit('no Windows results')
+    notes, missing, taken = {}, set(), set()
+    for line in lines:
+        result = json.loads(line)
+        name, case = result['name'], result['case']
+        if not re.fullmatch('[0-9a-f]{40}', name) or result['count'] != len(lines):
+            sys.exit(f'{case}: invalid or incomplete Windows results ({len(lines)} of {result["count"]})')
+        with (store / 'results' / name).open('x') as file:
+            file.write(line)
+        for note in result['notes']:
+            print(f'{case}: {name}: {note}')
+            if note == 'not started: Windows error 2':
+                missing.add((case, result['program']))
+                continue
+            notes.setdefault(case, set()).add(note)
+            if note == f'taken by Defender: {case}':
+                taken.add((case, result['program']))
+    # A file can disappear between tests after Windows reports it infected.
+    if missing - taken:
+        sys.exit(f'missing Windows programs: {sorted(missing - taken)}')
+    return notes
+
+
+def judge(kova, store, results, words, record, sampled):
+    notes = answers(results, store)
+    modes = list(passes(kova, 'answer', store, words))
+    rows = {name: worse([mode[name] for mode in modes]) for name in modes[0]}
+    ratchet = target_cases.read_ratchet(TARGET)
+    failing = ratchet.failing
+    problems = [f'{path.read_text()}: no Windows result for {path.name}' for path in (store / 'missing').iterdir()]
+    for name, row in rows.items():
+        # A Defender exception admits only that refusal, and only for the development build.
+        reasons = notes.pop(name, set())
+        if reasons:
+            row.update(status='fail', first_blocker='; '.join(sorted(reasons)))
+        taken = f'taken by Defender: {name}'
+        if failing.get(name, '').startswith('Defender '):
+            others = (mode[name]['status'] for label, mode in zip(MODES, modes) if label != 'development')
+            if row['status'] != 'pass' and (reasons != {taken} or any(status != 'pass' for status in others)):
+                problems.append(f'{name}: only a development build taken by Defender is expected')
+        elif taken in reasons:
+            problems.append(taken)
+    if notes:
+        sys.exit(f'unexpected Windows results: {sorted(notes)}')
+    for problem in problems:
+        print(f'FAIL {problem}')
+    # Why each case that doesn't pass doesn't: what the compiler says, or the ratchet.
+    for name, row in sorted(rows.items()):
+        if row['status'] == 'decline':
+            print(f'not yet {name}: {row["first_blocker"]}')
+        elif row['status'] == 'fail' and name in failing:
+            print(f'known failure {name}: {failing[name]}')
+    report = store / 'report.jsonl'
+    report.write_text(''.join(json.dumps(row) + '\n' for row in rows.values()))
+    # An administrator may make links, so on GitHub's machines some cases pass that an ordinary user's can't: a note.
+    known = {name for name, row in rows.items() if row['status'] == 'pass'} <= ratchet.names()
+    return target_cases.check(TARGET, report, record=record and not problems, new_ok=known,
+                              scope=rows.keys() if words else None, sampled=sampled, out=sys.stdout) or int(bool(problems))
+
+
+def on_vm(command, folder, results):
+    """Run what is in `folder` on the VM of `command`, and bring back the results."""
+    def vm(*words, **options):
+        return subprocess.run([*shlex.split(command), *words], check=True, **options)
+
+    def unpack(archive, into):
+        vm('put', archive)
+        vm('sh', f'mkdir {into} && tar -xf {archive.name} -C {into}')
+
+    python = folder.with_name('python.zip')
+    pinned.fetch(PYTHON, PYTHON_SHA256, python)
+    archive = Path(shutil.make_archive(folder, 'zip', folder))
+    for left in range(60, -1, -1):  # it may be on for someone else
+        try:
+            vm('start')
+            break
+        except subprocess.CalledProcessError:
+            if not left:
+                raise
+            time.sleep(30)
+    try:
+        unpack(python, 'python')
+        unpack(archive, 'cases')
+        vm('sh', 'python\\python.exe cases\\windows_run.py cases results.jsonl')
+        with open(results, 'wb') as out:
+            vm('sh', 'type results.jsonl', stdout=out)
+    finally:
+        vm('stop')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('build', 'judge', 'vm'):
+        command = commands.add_parser(name)
+        if name == 'vm':
+            command.add_argument('command_of_vm', metavar='VM', help='what its commands start with')
+        else:
+            command.add_argument('path', type=Path)
+        if name != 'build':
+            command.add_argument('--record', action='store_true', help='add the cases that pass beyond the ratchet')
+        which = command.add_mutually_exclusive_group()
+        which.add_argument('--filter', help='the cases, as the case runner takes them')
+        which.add_argument('--sample', action='store_true', help='a few passing cases of each subject (target_cases.py)')
+    args = parser.parse_args()
+    if args.sample:
+        names = target_cases.pass_sample(target_cases.RATCHETS[TARGET], target_cases.case_paths())
+        args.filter = ','.join(f'={name}' for name in sorted(names))
+    with tempfile.TemporaryDirectory(prefix='kova-windows-') as store:
+        store = Path(store)
+        # A private copy: neither overwrite an installed runtime nor change another lane's target list.
+        built = windows_lane.Kova(store, target_cases.DEV_COMPILER)
+        kova = built.kova, built.env
+        if args.command == 'build':
+            return note(kova, store, args.path, args.filter)
+        results = args.path if args.command == 'judge' else store / 'results.jsonl'
+        if args.command == 'vm':
+            note(kova, store, store / 'cases', args.filter)
+            on_vm(args.command_of_vm, store / 'cases', results)
+        return judge(kova, store, results, args.filter, args.record, args.sample)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
