@@ -757,6 +757,23 @@ class Receipts(unittest.TestCase):
         log.write_text('$ cmd\nfirst\nsecond\n')
         self.assertEqual(verdicts.excerpt(log, 5), ['first', 'second'])
 
+    def test_stale_results_survive_a_later_error(self):
+        log = self.root / 'reuse.log'
+        log.write_text('STALE import: build\ncounts\nmore totals\nerror: no C reader\n')
+        for pick in (None, verdicts.FAILURE):
+            self.assertEqual(verdicts.excerpt(log, 2, pick=pick), ['STALE import: build', 'error: no C reader'])
+
+    def test_stale_results_outnumber_the_excerpt(self):
+        g = self.driver()
+        log = g.artifacts / 'reuse/run.log'
+        log.parent.mkdir(parents=True)
+        stale = [f'STALE edit {i}: build' for i in range(41)]
+        log.write_text('\n'.join(stale + ['error: stopped']))
+        self.assertEqual(verdicts.excerpt(log, 40, pick=None), stale + ['error: stopped'])
+        g.alarm('reuse', 'run', ['no verdict'])
+        self.assertEqual(self.out.getvalue().count('STALE '), len(stale))
+        self.assertIn('error: stopped', self.out.getvalue())
+
     def test_fresh_check_cannot_accept_leftover_evidence(self):
         evidence = self.root / 'probe.tsv'
         g = self.driver()

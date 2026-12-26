@@ -1524,11 +1524,10 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         log = scratch / f'{failed.name}.log'
         if failed.name == 'private-refs':
             print(log.read_text(errors='replace'), end='')  # its findings, whole
-        elif verbose:
-            print(''.join(f'  {line}\n' for line in log.read_text(errors='replace').splitlines()[-40:]), end='')
         else:
-            print(f'FAIL {failed.name}{f" (exit {failed.rc})" if failed.rc is not None else ""}  log: {log}')
-            print(''.join(f'  {line}\n' for line in excerpt(log, 30, pick=None)), end='')
+            if not verbose:
+                print(f'FAIL {failed.name}{f" (exit {failed.rc})" if failed.rc is not None else ""}  log: {log}')
+            print(''.join(f'  {line}\n' for line in excerpt(log, 40 if verbose else 30, pick=None)), end='')
     parts = [f'{row.name} {row.seconds:.1f}s' + (f' ({row.count})' if row.count else '') for row in finished]
     if bootstrap:
         parts.insert(0, f'bootstrap {bootstrap_seconds:.1f}s')

@@ -491,7 +491,11 @@ class Gate:
         log = self.artifacts / lane / f'{label}.log'
         rc = next((s.rc for s in reversed(self.receipts.get(lane, [])) if s.label == label), None)
         why = [f for f in failures if not re.fullmatch(r'exit -?\d+', f)][:5]
-        lines = list(dict.fromkeys([*why, *(verdicts.excerpt(log, 15) if log.is_file() else [])]))[:15]
+        lines = list(dict.fromkeys(why))
+        if log.is_file():
+            for line in verdicts.excerpt(log, 15 - len(lines)):
+                if line.startswith('STALE ') or line not in lines:
+                    lines.append(line)
         with self.lock:
             print(f'FAIL {lane}/{label}{"" if rc is None else f" (exit {rc})"}  log: {log}',
                   *(f'  {line[:200]}' for line in lines), sep='\n', flush=True)

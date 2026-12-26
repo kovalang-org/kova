@@ -146,11 +146,15 @@ FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+E
 
 
 def excerpt(log, limit, pick=FAILURE):
-    """The last `limit` lines `pick` matches in `log`, else its last `limit` non-empty lines."""
+    """Keep every stale comparison and at least one line of context, otherwise at most `limit` lines."""
     lines = [line.rstrip() for line in log.read_text(errors='replace').splitlines()
              if line.strip() and not line.startswith('$ ')]
-    picked = [line for line in lines if pick.match(line)] if pick else []
-    return (picked or lines)[-limit:]
+    # A later mode can fail before reuse.py prints its verdict. Its error and the
+    # totals of earlier modes can push every stale comparison out of the tail.
+    stale = [line for line in lines if line.startswith('STALE ')]
+    rest = [line for line in lines if not line.startswith('STALE ')]
+    picked = [line for line in rest if pick.match(line)] if pick else []
+    return stale + (picked or rest)[-max(1, limit - len(stale)):]
 
 
 def require(lines, pattern, ok=lambda _: True, *, candidates=None):
