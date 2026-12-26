@@ -699,15 +699,14 @@ static bool mine_alone(kova_string path) {
     return rights_of(path, kova_user_sid(&user), &own, &rules) == FILE_ALL_ACCESS && rules == 1;
 }
 
-// Makes the directory `path`, in which everyone may do everything.
-static void everyones_dir(kova_string path) {
+// Makes the directory `path` with one inheritable rule giving `sid` full access.
+static void dir_for(kova_string path, PSID sid) {
     struct { _Alignas(8) uint8_t acl[128]; } list;
-    SID everyone = {SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, {SECURITY_WORLD_RID}};
     SECURITY_DESCRIPTOR sd;
     uint8_t failure;
     HANDLE h = NULL;
     CHECK(dir_made(path) && InitializeAcl((ACL *)list.acl, sizeof list.acl, ACL_REVISION) && InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
-    CHECK(AddAccessAllowedAceEx((ACL *)list.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, &everyone));
+    CHECK(AddAccessAllowedAceEx((ACL *)list.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, sid));
     CHECK(SetSecurityDescriptorDacl(&sd, TRUE, (ACL *)list.acl, FALSE));
     struct kova_path *const p = kova_path_new(path, &failure, here);
     CHECK(NT_SUCCESS(kova_path_open(&h, p, p->units, (struct kova_opening){.access = WRITE_DAC, .options = FILE_DIRECTORY_FILE})));
@@ -724,7 +723,7 @@ static void modes_body(void) {
     char a[600], b[600];
     bool own;
     DWORD rules;
-    everyones_dir(in_dir(a, sizeof a, "open"));
+    dir_for(in_dir(a, sizeof a, "open"), &everyone);
     const struct { uint32_t mode; ACCESS_MASK may; bool own; } modes[] = {
         {0666, FILE_ALL_ACCESS, false}, {0644, read, true}, {0600, 0, true}, {0640, 0, true}, {0444, read, true}, {0400, 0, true}, {0777, FILE_ALL_ACCESS, false},
     };
@@ -815,8 +814,8 @@ static void drafts_body(void) {
     char a[600], b[600], hidden[700];
     bool own;
     DWORD rules;
-    everyones_dir(in_dir(a, sizeof a, "open"));
     const kova_string folder = in_dir(a, sizeof a, "open"), file = in_dir(b, sizeof b, "open/file");
+    dir_for(folder, &everyone);
     // A new file: this user's alone while it is written, and then of its folder's rules.
     struct draft d = draft_new(file, false, 0666, "first");
     CHECK(d.fd >= 3 && kind_of(file, true) == 105 && names_in(folder, (const char *)d.temp.ptr, 1) == 1);
@@ -883,6 +882,20 @@ static void drafts_body(void) {
         draft_drop(&d);
         CHECK(kind_of(text(hidden), false) == 1 && file_is(text(hidden), "secret") && file_is(text(b), "through"));
     }
+    // OWNER RIGHTS stays a rule for the owner, not a grant to the user who made the file.
+    SID owner = {SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, {SECURITY_CREATOR_OWNER_RIGHTS_RID}};
+    dir_for(in_dir(a, sizeof a, "owner"), &owner);
+    const kova_string inherited = in_dir(b, sizeof b, "owner/file");
+    d = draft_new(inherited, false, 0666, "first");
+    CHECK(d.fd >= 3 && draft_finish(&d, false, 0666) == 0);
+    draft_drop(&d);
+    CHECK(file_is(inherited, "first") && rights_of(inherited, &owner, &own, &rules) == FILE_ALL_ACCESS && !own && rules == 1);
+    const kova_string secret = in_dir(hidden, sizeof hidden, "owner/private");
+    d = draft_new(secret, true, 0600, "secret");
+    CHECK(d.fd >= 3 && draft_finish(&d, true, 0600) == 0);
+    draft_drop(&d);
+    struct kova_user user;
+    CHECK(file_is(secret, "secret") && rights_of(secret, kova_user_sid(&user), &own, &rules) == FILE_ALL_ACCESS && own && rules == 1);
     CHECK(kova_native_os_remove_tree(REF(text(dir)), here) == 0);
 }
 

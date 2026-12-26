@@ -137,7 +137,13 @@ static bool kova_rules_unwritten(struct kova_rules *r, ACL *list, PSID sid, bool
 static bool kova_rules_inherit(struct kova_rules *r, PSECURITY_DESCRIPTOR above, PSECURITY_DESCRIPTOR held, bool dir) {
     GENERIC_MAPPING files = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
     HANDLE token;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    // With a creator descriptor, even just an owner, CreatePrivateObjectSecurityEx needs to duplicate the primary
+    // token to enforce a folder's OWNER RIGHTS rules.
+    const DWORD access = TOKEN_QUERY | (held != NULL ? TOKEN_DUPLICATE : 0);
+    if (!OpenProcessToken(GetCurrentProcess(), access, &token)) {
+        // A token may allow only queries. Let Windows decide whether these rules need more.
+        if (held == NULL || GetLastError() != ERROR_ACCESS_DENIED || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    }
     const BOOL ok = CreatePrivateObjectSecurityEx(above, held, &r->folder, NULL, dir, SEF_DACL_AUTO_INHERIT | SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK, token, &files);
     const DWORD e = GetLastError();
     CloseHandle(token);
