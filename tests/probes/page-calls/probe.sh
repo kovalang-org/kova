@@ -8,7 +8,7 @@ set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
-for package in rows library waits follow; do
+for package in rows library waits follow names; do
     "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/$package" "$here/$package" > "$3/$package.txt"
 done
 
@@ -28,3 +28,10 @@ node --experimental-wasm-jspi "$here/follow.mjs" "$3/follow"
 ! node --experimental-wasm-jspi "$3/waits/app.js" fail > "$3/waits.out" 2> "$3/waits.err"
 [ ! -s "$3/waits.out" ]
 grep -q 'panic: `js::fail` threw RangeError: from a task' "$3/waits.err"
+
+# Keep every name TypeScript accepts. A missing name gives way to a written one.
+grep -Fq 'default(eval: number, eval_: number, this_: number): Object;' "$3/names/app.d.ts"
+grep -Fq 'words(await: number, arguments: number, argument_3_: number, argument_3: number, delete_: number): number;' "$3/names/app.d.ts"
+grep -Fq 'await(at: Instance, signal: number, signal_: number, signal__?: AbortSignal | null): Promise<number>;' "$3/names/app.d.ts"
+cp "$here/names.mjs" "$3/names/"
+node --experimental-wasm-jspi "$3/names/names.mjs"

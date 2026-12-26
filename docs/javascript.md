@@ -224,7 +224,7 @@ job.free();
 ## Names
 
 - JavaScript calls a function by its name as written: `new_index`, not `newIndex`.
-- An export is a method of what `instantiate()` gives, so a word JavaScript reserves is fine: `notes.delete(id)`.
+- An export is a method of what `instantiate()` gives, so a word JavaScript reserves is fine: `notes.delete(id)`. Arguments go by position. `app.d.ts` keeps parameter names as written where TypeScript allows, as `await`. A name it can't use gets an `_`, as `class_` for `class`.
 - `main`, `then`, `constructor`, `__proto__`, `instantiate`, `free` and `memory` are taken (`export-name`).
 - Two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets objects of. So is a struct called `Promise`, `Error`, `AbortSignal`, `ArrayBuffer`, `Symbol`, `Library` or as one of the number arrays.
 

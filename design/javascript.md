@@ -83,7 +83,7 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 ## Names
 
 - **JavaScript uses the name as written,** `new_index`, so one search finds it in both languages.
-- **An export is a method of the object that `instantiate()` gives,** so a word JavaScript reserves is an ordinary name: `notes.delete(id)`. Parameters are never named by a caller, so they may have any name.
+- **An export is a method of the object that `instantiate()` gives,** so a word JavaScript reserves is an ordinary name: `notes.delete(id)`. Parameters are never named by a caller, so they may have any Kova name. Declarations keep those names where TypeScript allows. A name like `await` that only JavaScript forbids gets a private `$` suffix in the method, not in its documentation or errors.
 - **Six names are taken:** `then`, since `await` calls it on whatever it is given, `constructor` and `__proto__`, which JavaScript objects have, and `instantiate`, `free` and `memory`, kept for the module itself. Nor is there an `export js fn main`: `main` starts a program.
 - **One name, one function:** two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets classes for, and a struct with the name of a JavaScript type the module's types use, as `Promise`.
 

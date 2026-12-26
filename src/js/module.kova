@@ -1,8 +1,8 @@
 //! `app.js` and `app.d.ts`. A function there checks its arguments and calls its wrapper; the rest comes from the
 //! runtime (`lib/runtime/os/browser/library.mjs`).
 //!
-//! A name of its own in `app.js` starts with `$`, which no name of Kova's has, so a parameter or a struct may be
-//! called anything.
+//! `$` followed by a number names a handle class. Neither a Kova parameter nor the runtime's `$` words can have
+//! that name. Only the export, not the binding, has the struct's name.
 
 import kova_compiler::tables
 
@@ -78,13 +78,13 @@ pub fn (library: Library).module(name: String, shared: Shared, scripts: []Script
     text->append(shared.runtime(own kinds, scripts))
     for i, c in library.classes {
         text->append(
-            "\nclass $${c.type.name} extends $object {\n    static name = \"${c.type.name}\";\n    static drop = \"kovaDrop_${i}\";\n}\n",
+            "\nclass $${i} extends $object {\n    static name = \"${c.type.name}\";\n    static drop = \"kovaDrop_${i}\";\n}\n",
         )
     }
     if library.classes.len() != 0 {
         var names = List<String>.new()
-        for c in library.classes {
-            names->push("$${c.type.name} as ${c.type.name}")
+        for i, c in library.classes {
+            names->push("$${i} as ${c.type.name}")
         }
         text->append("export { ${names.join(", ")} };\n")
     }
@@ -238,7 +238,8 @@ fn chosen(text: String, kinds: []String) String {
 }
 
 fn (library: Library).method(f: Function, out: mut String) {
-    let names: List<String> = f.js_names()
+    let labels: List<String> = f.parameter_names()
+    var names = List<String>.new()
     var lent = List<String>.new()
     var changed = List<String>.new()
     var arguments = List<String>.new()
@@ -246,7 +247,14 @@ fn (library: Library).method(f: Function, out: mut String) {
     var first = ""
     var checks = ""
     for i, p in f.params {
-        var check: String = library.check(p, names[i])
+        let label: String = labels[i]
+        // These names are legal in a declaration, but not as bindings in a JavaScript module.
+        if STRICT_BINDINGS.contains(" ${label} ") {
+            names->push("${label}$")
+        } else {
+            names->push(label.clone())
+        }
+        var check: String = library.check(p, names[i], label)
         if p.form.js.kind == tables::JsKind.Handle {
             match p.mode {
                 tables::ParamMode.Borrow => lent->push(names[i].clone())
@@ -275,13 +283,13 @@ fn (library: Library).method(f: Function, out: mut String) {
                 && (p.mode != tables::ParamMode.Borrow || q.mode != tables::ParamMode.Borrow)
             ) {
                 checks->append(
-                    "            $check_apart(${names[i]}, \"${names[i]}\", ${names[j]}, \"${names[j]}\");\n",
+                    "            $check_apart(${names[i]}, \"${labels[i]}\", ${names[j]}, \"${labels[j]}\");\n",
                 )
             }
         }
     }
     if f.waits {
-        library.waiting_method(f, own names, lent, changed, "${first}${checks}", arguments, mut out)
+        f.waiting_method(own names, lent, changed, "${first}${checks}", arguments, mut out)
         return
     }
     if f.throws != null {
@@ -291,7 +299,7 @@ fn (library: Library).method(f: Function, out: mut String) {
     let result: ?Form = f.result
     var give = ""
     if result != null {
-        call = library.raised(result, call)
+        call = result.raised(call)
         give = "return "
     }
     if f.throws != null {
@@ -306,8 +314,7 @@ fn (library: Library).method(f: Function, out: mut String) {
 }
 
 // A function with `io`. It is `async`, so that a wrong argument rejects the promise too.
-fn (library: Library).waiting_method(
-    f: Function,
+fn (f: Function).waiting_method(
     given: own List<String>,
     lent: []String,
     changed: []String,
@@ -320,7 +327,7 @@ fn (library: Library).waiting_method(
     names->push(signal.clone())
     var take = "{}"
     if f.result != null {
-        take = library.raised(f.result, f.result.placed())
+        take = f.result.raised(f.result.placed())
     }
     if f.throws != null {
         take = "$.attempt(\"${f.throws.name}\", () => ${take})"
@@ -355,11 +362,12 @@ fn (f: Form).placed() String {
     return "$.number(${array}, at)"
 }
 
-// Words that name no parameter in JavaScript.
-const RESERVED: String = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield "
+// `this` in a declaration would describe the receiver, not a positional argument.
+const RESERVED: String = " break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with "
+const STRICT_BINDINGS: String = " arguments await eval implements interface let package private protected public static yield "
 
-// The names of its parameters in JavaScript, no two of them the same.
-fn (f: Function).js_names() List<String> {
+// The names a caller sees in the types, documentation and errors.
+fn (f: Function).parameter_names() List<String> {
     var names = List<String>.new()
     for i, p in f.params {
         var name: String = p.name.clone()
@@ -386,24 +394,24 @@ fn (f: Function).has_param(name: String) bool {
     return false
 }
 
-fn (library: Library).check(p: Param, name: String) String {
+fn (library: Library).check(p: Param, name: String, label: String) String {
     match p.form.js.kind {
         tables::JsKind.Handle => {
             var alone = ""
             if p.mode != tables::ParamMode.Borrow && library.waits() {
                 alone = ", true"
             }
-            return "$object.check(${name}, $${library.classes[p.form.class].type.name}, \"${name}\", $${alone})"
+            return "$object.check(${name}, $${p.form.class}, \"${label}\", $${alone})"
         }
-        tables::JsKind.Boolean => return "$check_type(${name}, \"${name}\", \"boolean\")"
-        tables::JsKind.Text => return "$check_type(${name}, \"${name}\", \"string\")"
-        tables::JsKind.Texts => return "${name} = $check_texts(${name}, \"${name}\")"
-        tables::JsKind.Array => return "$check_array(${name}, \"${name}\", ${p.form.js.name})"
+        tables::JsKind.Boolean => return "$check_type(${name}, \"${label}\", \"boolean\")"
+        tables::JsKind.Text => return "$check_type(${name}, \"${label}\", \"string\")"
+        tables::JsKind.Texts => return "${name} = $check_texts(${name}, \"${label}\")"
+        tables::JsKind.Array => return "$check_array(${name}, \"${label}\", ${p.form.js.name})"
         tables::JsKind.BigInt => {
             if p.form.item() == "u64" {
-                return "$check_bigint(${name}, \"${name}\", 0n, ${u64.MAX}n)"
+                return "$check_bigint(${name}, \"${label}\", 0n, ${u64.MAX}n)"
             }
-            return "$check_bigint(${name}, \"${name}\", ${i64.MIN}n, ${i64.MAX}n)"
+            return "$check_bigint(${name}, \"${label}\", ${i64.MIN}n, ${i64.MAX}n)"
         }
         tables::JsKind.Number => {
             let range: String
@@ -414,9 +422,9 @@ fn (library: Library).check(p: Param, name: String) String {
                 "i8" => range = "${i8.MIN}, ${i8.MAX}"
                 "i16" => range = "${i16.MIN}, ${i16.MAX}"
                 "i32", "isize" => range = "${i32.MIN}, ${i32.MAX}"
-                _ => return "$check_type(${name}, \"${name}\", \"number\")"
+                _ => return "$check_type(${name}, \"${label}\", \"number\")"
             }
-            return "$check_integer(${name}, \"${name}\", ${range})"
+            return "$check_integer(${name}, \"${label}\", ${range})"
         }
     }
 }
@@ -449,9 +457,9 @@ fn (p: Param).lowered(name: String) String {
 }
 
 // The result of `call`, as JavaScript has it. WebAssembly knows no unsigned numbers.
-fn (library: Library).raised(f: Form, call: String) String {
+fn (f: Form).raised(call: String) String {
     match f.js.kind {
-        tables::JsKind.Handle => return "$.object($${library.classes[f.class].type.name}, ${call})"
+        tables::JsKind.Handle => return "$.object($${f.class}, ${call})"
         tables::JsKind.Text => return "$.read_text(${call})"
         tables::JsKind.Texts => return "$.read_texts(${call})"
         tables::JsKind.Array => return "$.read_array(${f.js.name}, ${call})"
@@ -498,7 +506,7 @@ pub fn (library: Library).types(name: String) String {
         }
         var doc: List<String> = f.doc.clone()
         var params = List<String>.new()
-        let names: List<String> = f.js_names()
+        let names: List<String> = f.parameter_names()
         for j, p in f.params {
             let param: String = names[j]
             if p.form.js.kind == tables::JsKind.Handle && p.mode == tables::ParamMode.Own {
