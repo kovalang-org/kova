@@ -78,12 +78,12 @@ secret=$(basename -- "$(dirname -- "${address%%\?*}")")
 [ ${#secret} = 32 ]
 # Other users can read what a process was started with.
 ! pgrep -f -- "$secret" || exit 1
-file=${address%/*}/test.mjs
+file=${address%/*}/app.js
 status() { curl --silent --output /dev/null --write-out '%{http_code}' --noproxy '*' "$@"; }
 [ "$(status "$file")" = 200 ]
 [ "$(status -H 'Host: example.com' "$file")" = 404 ]
 [ "$(status "http://localhost:${file#http://127.0.0.1:}")" = 404 ]
-[ "$(status "${file%/*/*}/00000000000000000000000000000000/test.mjs")" = 404 ]
+[ "$(status "${file%/*/*}/00000000000000000000000000000000/app.js")" = 404 ]
 [ "$(status "${file%/*/*}/")" = 404 ]
 
 # A request to end ends the browser too. (Bash has what it starts beside it ignore an interrupt.)

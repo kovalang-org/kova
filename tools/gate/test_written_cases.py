@@ -306,8 +306,11 @@ class WrittenCases(unittest.TestCase):
 
             def command(argv, cwd, env, **kwargs):
                 if argv[0] == 'kova':
-                    product = Path(argv[2].removeprefix('--out-dir=')) / 'main'
-                    product.touch()
+                    # A page has more files than its program.
+                    names = ['app.js', 'app.wasm'] if target == 'browser-wasm' else ['main']
+                    for name in names:
+                        product = Path(argv[2].removeprefix('--out-dir=')) / name
+                        product.touch()
                     launch.append(str(product))
                 else:
                     self.assertEqual(argv[-len(launch):], launch)

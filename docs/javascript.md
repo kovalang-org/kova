@@ -364,7 +364,7 @@ Kova reads `export function name(a, b)`, `async` or not, with plain parameters, 
 
 ## Where It Runs
 
-- **A program with a `main` that calls a `js.js`** builds to `app.wasm` and an `app.js` that starts it: `<script type="module" src="app.js"></script>`. Its tasks may call JavaScript, and other tasks go on only once such a call has returned. A library has the three files [above](#the-module).
+- **A program with a `main` that calls a `js.js`** builds to a page with `app.wasm` and an `app.js` that starts it: `<script type="module" src="app.js"></script>`. `kova run` serves its page ([A Page](platforms.md#a-page)). Its tasks may call JavaScript, and other tasks go on only once such a call has returned. A library has the three files [above](#the-module).
 - Beside them, `js/PACKAGE/` holds the package's `js.js` and its folder `js/`, unchanged. A dependency's stand in a folder of their own.
 - `kova check` checks the calls on every target the package lists, and `targets` must have `browser-wasm`. Only a page has JavaScript: a program or a test on a computer that gets to such a call panics.
 - `not-built`: `js.js` together with C, and in a program of `cmd/`.

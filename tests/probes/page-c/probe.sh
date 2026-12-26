@@ -20,14 +20,14 @@ KOVA_INTERNAL_RUNNER="$node $(realpath "$tools/wasm_run.mjs")" \
 "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$here"
 status=0
 # Newer versions of node suspend WebAssembly without the option.
-"$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/page_c" > "$scratch/printed" 2> "$scratch/said" || status=$?
+"$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said" || status=$?
 [ "$status" = 134 ]
 [ "$(cat "$scratch/printed")" = "[2, 4, 6]" ]
 grep -q "^panic: C that the page called while the program waited has to wait itself" "$scratch/said"
 # A page goes on after an error that nothing catches: the program mustn't, though its wait ends.
 status=0
 "$node" --experimental-wasm-jspi -e 'process.on("uncaughtException", () => {}); require(process.argv[1])' \
-    "$scratch/out/page_c" > "$scratch/printed" 2> "$scratch/said" || status=$?
+    "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said" || status=$?
 [ "$status" = 1 ]
 [ "$(cat "$scratch/printed")" = "[2, 4, 6]" ]
 
@@ -47,7 +47,7 @@ int32_t across_wait(int32_t x, bool nested) {
 C
 "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$scratch/exits"
 status=0
-"$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/page_c" > "$scratch/printed" || status=$?
+"$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/app.c.js" > "$scratch/printed" || status=$?
 [ "$status" = 5 ]
 [ ! -s "$scratch/printed" ]
 
@@ -142,7 +142,7 @@ overflows() {
     rm "$scratch/over/src/main.kova.bak"
     "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$scratch/over"
     status=0
-    "$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/page_c" > "$scratch/printed" 2> "$scratch/said" || status=$?
+    "$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said" || status=$?
     [ "$status" = 134 ]
     [ "$(cat "$scratch/printed")" = "42 10" ]
     grep -qF "$3" "$scratch/said" || { cat "$scratch/said"; exit 1; }

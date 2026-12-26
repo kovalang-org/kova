@@ -1,0 +1,243 @@
+//! The server of `kova run` for a page, which the developer opens in a browser of their own.
+//!
+//! Its address is one to read, type and bookmark, so it has no secret, and other pages in that browser can guess it.
+//! `admits` keeps them out.
+
+import std
+import std::http
+import std::net
+import std::serde
+import std::stderr
+import std::stdout
+import std::unicode
+import std::utf8
+import kova_compiler::package
+
+pub struct Ask {
+    pub answer: std::Sender<bool>,
+}
+
+pub struct Preview {
+    // The package's directory, whose `web/` is served as it is now; null for a file that is no package's.
+    dir: ?String,
+    port: u16,
+    // What the last build made.
+    made: std::Mutex<List<File>>,
+    // Each request for a build gives the command a channel for its answer.
+    asks: std::Sender<Ask>,
+}
+
+// What a page sends what it printed to. No file of a page's has such a name.
+pub const RUN_DIR: String = ".kova"
+
+const PREVIEWED: String = "/{file...}"
+const PRINTED: String = "/.kova/printed"
+
+pub fn Preview.new(
+    dir: ?String,
+    port: u16,
+    made: own List<File>,
+    asks: own std::Sender<Ask>,
+) Preview {
+    return Preview{
+        dir: dir.clone(),
+        port: port,
+        made: std::Mutex<List<File>>.new(own made),
+        asks: own asks,
+    }
+}
+
+// A number and no name: `localhost` can lead to `::1` first, where another program may listen.
+pub fn (site: Preview).address() String {
+    return "http://127.0.0.1:${site.port}/"
+}
+
+// Serves until `io` stops.
+pub fn (site: Preview).serve(listener: mut net::Listener, io: std::Io) {
+    var routes = http::Routes<Preview>.new()
+    routes->add(http::Method.Get, PREVIEWED, preview_file)
+    routes->add(http::Method.Post, PRINTED, printed)
+    let never = std::Stop.new()
+    http::serve(
+        mut listener,
+        routes,
+        site,
+        http::Limits{ .. },
+        never,
+        http::report_faults_to_stderr,
+        io,
+    )
+}
+
+// Require the local address even when the browser says the request is same-origin. Check before any build, including
+// for a navigation: only an address the developer opens directly or a page of this origin may start one.
+fn (site: Preview).admits(req: http::Request) bool {
+    let host: String = req.headers.first("host") ?? ""
+    if host != "127.0.0.1:${site.port}" && host != "localhost:${site.port}" {
+        return false
+    }
+    let origin: ?String = req.headers.first("origin")
+    if origin != null && origin != "http://${host}" {
+        return false
+    }
+    match req.headers.first("sec-fetch-site") {
+        "same-origin", "none" => return true
+        // A command like curl sends no fetch metadata.
+        null => {
+            return (
+                req.headers.first("referer") == null && req.headers.first("sec-fetch-mode") == null
+            )
+        }
+        _ => return false
+    }
+}
+
+fn (site: Preview).refusal() http::Response {
+    return http::Response.text(403, "Open ${site.address()} directly in the address bar.\n")
+}
+
+fn preview_file(req: own http::Request, site: Preview, io: std::Io) http::Response!std::IoError {
+    if !site.admits(req) {
+        return site.refusal()
+    }
+    var name: String = req.parameter("file").clone()
+    if name == "" || name.ends_with("/") {
+        name->append("index.html")
+    }
+    let cpu = io.cpu()
+    // A fetch of an HTML asset (including C loading web/index.html) isn't another page load.
+    let page: bool = (req.headers.first("sec-fetch-mode") ?? "navigate") == "navigate"
+    if page && name.ends_with(".html") && !try site.rebuild(cpu) {
+        return http::Response.text(
+            500,
+            "Build failed. See the error in the `kova run` terminal, fix it and reload this page.\n",
+        )
+    }
+    lock site.made {
+        let bytes: ?[]u8 = find(site.made, name)
+        if bytes != null {
+            return part(req, name, bytes)
+        }
+    }
+    if site.dir != null {
+        let bytes: ?List<u8> = try package::read_page_file(site.dir, name, io)
+        if bytes != null {
+            return part(req, name, bytes)
+        }
+    }
+    return http::Response.text(404, "`web/` has no file `${name}`\n")
+}
+
+// Only the command installs a build, in order, even if the requesting tab has already closed.
+pub fn (site: Preview).publish(files: own List<File>) {
+    lock mut site.made {
+        site.made.* = own files
+    }
+}
+
+fn (site: Preview).rebuild(cpu: std::Cpu) bool!std::IoError {
+    let answer = std::Channel<bool>.new(1)
+    if site.asks.send(Ask{ answer: own answer.sender }, cpu).error != null {
+        return std::IoError.Cancelled
+    }
+    let ok: ?bool = answer.receiver.receive(cpu)
+    if ok == null {
+        return std::IoError.Cancelled
+    }
+    return ok
+}
+
+// The answer with a file, or with the part that is asked for: Safari plays no sound or video from a server that gives
+// none.
+fn part(req: http::Request, name: String, bytes: []u8) http::Response {
+    let asked: ?Range = range_of(req.headers.first("range") ?? "", bytes.len())
+    var answer = http::Response.empty(204)
+    if asked != null {
+        answer = http::Response.bytes(206, kind_of(name), bytes[asked.first..<asked.end])
+        answer.headers->put("content-range", "bytes ${asked.first}-${asked.end - 1}/${bytes.len()}")
+    } else {
+        answer = http::Response.bytes(200, kind_of(name), bytes)
+    }
+    answer.headers->put("accept-ranges", "bytes")
+    answer.headers->put("cross-origin-resource-policy", "same-origin")
+    answer.headers->put("cache-control", "no-cache")
+    return answer
+}
+
+struct Range {
+    first: usize,
+    end: usize,
+}
+
+// The one range that `bytes=FIRST-LAST`, `bytes=FIRST-` or `bytes=-COUNT` names. Null for anything else, as every request
+// may be answered with the whole.
+fn range_of(header: String, len: usize) ?Range {
+    if !header.starts_with("bytes=") {
+        return null
+    }
+    let cut: ?std::Cut = header["bytes=".len()..].cut("-")
+    if cut == null {
+        return null
+    }
+    var first: ?usize = usize.parse(cut.before)
+    var last: ?usize = usize.parse(cut.after)
+    if cut.before == "" && last != null && last <= len {
+        first = len - last
+        last = null
+    } else if last == null && cut.after != "" {
+        return null
+    }
+    if first == null || first >= len {
+        return null
+    }
+    var end: usize = len
+    if last != null {
+        if last < first {
+            return null
+        }
+        if last < len {
+            end = last + 1
+        }
+    }
+    return Range{ first: first, end: end }
+}
+
+struct Printed implements serde::Deserialize {
+    lines: List<Line> #key("lines"),
+}
+
+struct Line implements serde::Deserialize {
+    is_error: bool #key("is_error"),
+    text: String #key("text"),
+}
+
+// What a page printed. A page of another site could send this too, and its `Origin` tells.
+fn printed(req: own http::Request, site: Preview, io: std::Io) http::Response!std::IoError {
+    if !site.admits(req) || req.headers.first("origin") == null {
+        return site.refusal()
+    }
+    var asked: http::Request = own req
+    let said: Printed = try asked->read_json<Printed>(64 << 20, io)
+    for line in said.lines {
+        let text: String = shown(line.text)
+        if line.is_error {
+            stderr::print("${text}\n", io)
+        } else {
+            try stdout::print("${text}\n", io)
+        }
+    }
+    return http::Response.empty(204)
+}
+
+// `text` without what a terminal takes for a command: a page runs scripts of others too.
+fn shown(text: String) String {
+    var out = ""
+    for cp in utf8::code_points(text) {
+        if cp != 10 && cp != 9 && unicode::category(cp) == unicode::Category.Control {
+            out->append("\u{FFFD}")
+        } else {
+            utf8::push(mut out, cp)
+        }
+    }
+    return out
+}

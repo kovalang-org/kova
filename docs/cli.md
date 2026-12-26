@@ -110,7 +110,7 @@ There are two modes. No flag is development; `--release` is the production build
 | `--sanitize` | `test`, `run`, `build` | link with Clang's AddressSanitizer, LeakSanitizer and UBSan |
 | `--sanitize=thread` | `test`, `run`, `build` | link with ThreadSanitizer instead |
 | `--out-dir=DIR` | `build` | write outputs directly into `DIR`, relative to the working directory |
-| `--target=OS-ARCH` | all four | check or build for another platform (`kova doc platforms`); `test` and `run` take only this machine's |
+| `--target=OS-ARCH` | all four | check or build for another platform (`kova doc platforms`); `test` and `run` take only this machine's, or `browser-wasm` (`kova doc platforms#a-page`) |
 | `--internal-symbols` | `build --release` | keep function names in an executable from the built-in linker; dev includes them by default |
 | `--internals=std::module` | `test` | let test files access that standard-library module's private declarations; `--internals=std` opens `std`'s own, as `List`'s fields |
 | `--apply=code,...` | `check` | apply the compiler's edit fixes for those diagnostic codes |
@@ -139,6 +139,7 @@ Outputs are named after `name` in `kova.toml` (or the standalone file name witho
 
 - **Program** (root module has `fn main`): the executable `<name>`.
 - **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
+- **Program for `browser-wasm`**: a folder for a web server, with `index.html` (`kova doc platforms#a-page`).
 - **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 

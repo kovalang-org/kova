@@ -166,6 +166,9 @@ class Written(run_cases.Case):
         if code:
             raise ValueError(f'build failed ({code}): {out + err!r}')
         files = list(dest.iterdir())
+        if self.target_flags == ['--target=browser-wasm']:
+            # A page, whose program is one of these.
+            files = [file for file in files if file.name in ('app.wasm', 'app.c.js')]
         if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
             raise ValueError('expected one written executable')
         program_file = str(files[0])

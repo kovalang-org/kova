@@ -1,0 +1,189 @@
+//! `kova run` for a page: builds the program, serves what a build would write, and builds again when the page is loaded
+//! again.
+
+import std
+import std::crypto
+import std::fs
+import std::net
+import std::path
+import std::stderr
+import kova_compiler::browser
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::seam
+
+fn run_page(
+    input: String,
+    resolved: ResolvedTarget,
+    opts: BuildOptions,
+    dump: mut seam::FragmentDump,
+    started: Started,
+    io: std::Io,
+) u8!std::IoError {
+    if opts.program_args.len() != 0 {
+        stderr::print(
+            "error: a page's program has no arguments: leave out `--` and what follows it\n",
+            io,
+        )
+        return 2
+    }
+    var status: u8 = 0
+    let first: ?List<browser::File> = try build_page(input, opts, mut dump, started, mut status, io)
+    if first == null {
+        return status
+    }
+    let place: String = try fs::realpath(input, io) ?? input.clone()
+    let opened: net::Listener!std::IoError = open_port(resolved.root ?? place, io)
+    if opened.error != null {
+        stderr::print("error: can't serve the page on 127.0.0.1: ${opened.error}\n", io)
+        return 1
+    }
+    var listener: net::Listener = own opened
+    let asks = std::Channel<browser::Ask>.new(0)
+    let site = browser::Preview.new(resolved.root, listener.port(), own first, own asks.sender)
+    stderr::print("serving ${site.address()} until Ctrl-C\n", io)
+    taskgroup (io) {
+        spawn site.serve(mut listener, io)
+        rebuild_pages(site, asks.receiver, input, opts, mut dump, started, io)
+    }
+    return 0
+}
+
+fn rebuild_pages(
+    site: browser::Preview,
+    asks: std::Receiver<browser::Ask>,
+    input: String,
+    opts: BuildOptions,
+    dump: mut seam::FragmentDump,
+    started: Started,
+    io: std::Io,
+) {
+    var status: u8 = 0
+    for let ask = asks.receive(io) {
+        let made: ?List<browser::File>!std::IoError = build_page(
+            input,
+            opts,
+            mut dump,
+            started,
+            mut status,
+            io,
+        )
+        var ok = false
+        if made.error != null {
+            stderr::print("error: ${made.error}\n", io)
+        } else {
+            let files: ?List<browser::File> = own made
+            if files != null {
+                site.publish(own files)
+                ok = true
+            }
+        }
+        // Nobody waits any more where the page was closed.
+        if ask.answer.send(ok, io).error != null {}
+    }
+}
+
+const FIRST_PORT: u16 = 20000
+const PORTS: u16 = 10000
+
+// Listens at the port of the package in `place`, or at the next that is free. A page's address is what the browser keeps
+// its storage, its permissions and its service workers by, so prefer a stable port. Two paths can still
+// pick the same one.
+fn open_port(place: String, io: std::Io) net::Listener!std::IoError {
+    let hash: [32]u8 = crypto::sha256(place.bytes())
+    let from: u16 = (u16(hash[0]) * 256 + u16(hash[1])) % PORTS
+    for i in 0..<20 {
+        let port: u16 = FIRST_PORT + (from + u16(i)) % PORTS
+        let opened: net::Listener!std::IoError = net::Listener.open("127.0.0.1:${port}", io)
+        if opened.error == null {
+            return opened
+        }
+        if opened.error != std::IoError.AddressInUse {
+            return opened.error
+        }
+    }
+    return try net::Listener.open("127.0.0.1:0", io)
+}
+
+// What the server has from a build, but for the files of `web/`, which it reads as they are asked for. Null if there is
+// none: the build has said why, and `status` is its.
+fn build_page(
+    input: String,
+    opts: BuildOptions,
+    dump: mut seam::FragmentDump,
+    started: Started,
+    status: mut u8,
+    io: std::Io,
+) ?List<browser::File>!std::IoError {
+    // A request to end `kova` meanwhile does so once this is removed.
+    let temp: host::Temp = try host::Temp.make(started.program_env, "kova-run", io)
+    var made: BuildOptions = opts.clone()
+    made.for_page = true
+    made.out_dir = temp.path.clone()
+    let files: ?List<browser::File>!std::IoError = built_files(
+        input,
+        mut made,
+        mut dump,
+        started,
+        mut status,
+        io,
+    )
+    (own temp).finish(io)
+    if files.error != null {
+        return files.error
+    }
+    return files
+}
+
+fn built_files(
+    input: String,
+    opts: mut BuildOptions,
+    dump: mut seam::FragmentDump,
+    started: Started,
+    status: mut u8,
+    io: std::Io,
+) ?List<browser::File>!std::IoError {
+    // Dependency locks belong to one build, not to the lifetime of the server.
+    var pins = package::Pins.new()
+    let result: u8!std::IoError = build_selected(
+        "run",
+        input,
+        mut opts,
+        mut dump,
+        started,
+        mut pins,
+        io,
+    )
+    (own pins).finish(io)
+    if result.error != null {
+        return result.error
+    }
+    status.* = result
+    if status != 0 {
+        return null
+    }
+    let binding: ?RuntimeBinding = started.runtime_binding(opts.fresh, io)
+    if binding == null {
+        return std::IoError.NotFound
+    }
+    var out = List<browser::File>.new()
+    for file in [host::BROWSER_RUN, host::BROWSER_CONSOLE] {
+        let text: String = try package::read_file("${binding.bin}/${file}", io)
+        out->push(browser::File.text("${browser::RUN_DIR}/${path::basename(file)}", text))
+    }
+    let dir: String = opts.out_dir.clone() ?? ""
+    var walk: fs::Walk = try fs::Walk.open(dir, io)
+    for let e = try walk->next(io) {
+        if e.kind != fs::Kind.File {
+            continue
+        }
+        let name: String = e.path[(dir.len() + 1)..].clone()
+        var text: String = try package::read_file(e.path, io)
+        if name == "app.js" {
+            // On its first line, so that a trace names the lines of the file that a build writes.
+            text = "import \"./${browser::RUN_DIR}/run.mjs\"; ${text}"
+        }
+        out->push(browser::File.text(name, text))
+    }
+    return out
+}

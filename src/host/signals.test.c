@@ -30,6 +30,8 @@ static int forget(void) {
     sigaddset(&mask, SIGINT);
     if (sigaction(SIGINT, &outer, NULL) || sigprocmask(SIG_BLOCK, &mask, NULL)) return 1;
     kova_host_scope_begin();
+    kova_host_scope_begin();
+    if (kova_host_scope_end()) return 5;
     if (raise(SIGINT) || sigpending(&pending) || !sigismember(&pending, SIGINT)) return 2;
     kova_host_forget();
     kova_host_on_signal(SIGINT); // A handler that started before forget and finishes after.

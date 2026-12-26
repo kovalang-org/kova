@@ -123,7 +123,8 @@ bool kova_host_usage(bool children, int64_t *times, size_t times_len);
 uint64_t kova_host_cpu_ns(void);
 
 // The signal scope: INT, QUIT, TERM and HUP, where not ignored, caught and forwarded to the
-// children tracked; `scope_end` restores them and gives the first caught (0 for none).
+// children tracked; `scope_end` restores them and gives the first caught (0 for none). Of scopes
+// within each other, the outermost does so.
 void kova_host_scope_begin(void);
 int32_t kova_host_scope_end(void);
 // Tracks child `pid`; its slot, -1 where all are taken.

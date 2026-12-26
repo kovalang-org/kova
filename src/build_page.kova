@@ -1,0 +1,197 @@
+//! What a build makes of a program for a page, which any web server can serve as it is: `app.js`, which starts the
+//! program, the program itself, and the files of the package's `web/`, or a page of its own if that has no `index.html`.
+
+import std
+import std::ascii
+import std::stderr
+import kova_compiler::host
+import kova_compiler::js
+import kova_compiler::package
+
+// The files in the package's `web/`, by their paths from there.
+struct OwnPage {
+    dir: String = "",
+    names: List<String> = List<String>.new(),
+}
+
+// Those of the package in `dir`; none for a file in no package. Null, and says why, if a build can't take them.
+fn own_page(dir: String, in_package: bool, io: std::Io) ?OwnPage!std::IoError {
+    if !in_package {
+        return OwnPage{ .. }
+    }
+    let found: package::PageFiles = try package::PageFiles.list(dir, io)
+    if found.link != null {
+        stderr::print(
+            "error: `${found.link}` is a symbolic link, and a page has only files that are in the package's `web/`, as what a link leads to could be any file of this machine: put a copy there\n",
+            io,
+        )
+        return null
+    }
+    for name in found.names {
+        // The output may be on a case-insensitive filesystem, and a file can't also be a directory.
+        let top: String = ascii::lower(name[..<(name.index_of("/") ?? name.len())])
+        if (
+            top == "app.js"
+            || top == "app.wasm"
+            || top == "app.c.js"
+            || top == "js"
+            || (top == "index.html" && name != "index.html")
+        ) {
+            stderr::print(
+                "error: `web/${name}` has the name of a file that the build writes beside it (`app.js`, `app.wasm`, `app.c.js`, `js/` or `index.html`): rename it, or use exactly `web/index.html` for the page\n",
+                io,
+            )
+            return null
+        }
+    }
+    return OwnPage{ dir: dir.clone(), names: own found.names }
+}
+
+fn (page: OwnPage).read(name: String, io: std::Io) List<u8>!NativeLinkFault {
+    let bytes: ?List<u8>!std::IoError = package::read_page_file(page.dir, name, io)
+    if bytes.error != null {
+        return NativeLinkFault.Diagnostic{
+            text: "error: can't read `web/${name}`: ${bytes.error}\n",
+        }
+    }
+    if bytes == null {
+        return NativeLinkFault.Diagnostic{
+            text: "error: can't read `web/${name}`: it isn't there any more, or may not be read\n",
+        }
+    }
+    return bytes
+}
+
+// The page of a program whose package has none.
+fn plain_page(name: String, draws: bool) String {
+    let title: String = name.replace_all("&", "&amp;").replace_all("<", "&lt;")
+    var canvas = ""
+    if draws {
+        canvas = "<canvas id=\"canvas\"></canvas>\n"
+    }
+    return """
+        <!doctype html>
+        <!-- `web/index.html` in the package takes the place of this page. -->
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width">
+        <title>${title}</title>
+        ${canvas}<script type="module" src="app.js"></script>
+
+        """
+}
+
+// The names of the outputs, the program's own first. `copies` is whether the files of `web/` are among them.
+fn (p: ProgramProduct).page_outputs(copies: bool, nested: bool) List<String> {
+    let first: String
+    if p.origins.foreign {
+        first = "app.c.js"
+    } else {
+        first = "app.wasm"
+    }
+    var out = List<String>.from([first.clone(), "app.js"])
+    if p.javascript != null {
+        out->push("app.d.ts")
+    }
+    for s in p.scripts {
+        for file in s.files {
+            out->push("${s.script.path}/${file}")
+        }
+    }
+    if p.page != null {
+        if !p.page.names.contains("index.html") {
+            out->push("index.html")
+        }
+        if copies {
+            out->append(p.page.names.clone())
+        }
+    }
+    if nested {
+        var names = List<String>.new()
+        for file in out {
+            names->push("${p.name}/${file}")
+        }
+        return names
+    }
+    return out
+}
+
+// Writes the outputs after the first, which is number `index`.
+fn (p: ProgramProduct).write_page(
+    outputs: BuildOutputs,
+    index: usize,
+    started: Started,
+    opts: BuildOptions,
+    io: std::Io,
+) u8 {
+    let binding: ?RuntimeBinding = started.runtime_binding(opts.fresh, io)
+    if binding == null {
+        return print_refusal("bootstrap runtime", p.name, io)
+    }
+    let made: List<String>!NativeLinkFault = p.page_texts(binding.bin, opts.release, io)
+    if made.error != null {
+        return report_native_link("build", made.error, io)
+    }
+    var at: usize = index
+    for text in made {
+        at += 1
+        if !outputs.write_page_file(at, text.bytes(), io) {
+            return 1
+        }
+    }
+    if p.page != null && !opts.for_page {
+        for name in p.page.names {
+            let bytes: List<u8>!NativeLinkFault = p.page.read(name, io)
+            if bytes.error != null {
+                return report_native_link("build", bytes.error, io)
+            }
+            at += 1
+            if !outputs.write_page_file(at, bytes, io) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+fn (outputs: BuildOutputs).write_page_file(index: usize, bytes: []u8, io: std::Io) bool {
+    let written: !host::FileFailure = outputs.write_product(index, bytes, 0o666, io)
+    if written.error != null {
+        stderr::print(written.error.message("build"), io)
+        return false
+    }
+    return true
+}
+
+// What the build itself writes, or copies from a `js.js`.
+fn (p: ProgramProduct).page_texts(
+    bin: String,
+    release: bool,
+    io: std::Io,
+) List<String>!NativeLinkFault {
+    var texts = List<String>.new()
+    var used = List<js::Script>.new()
+    for s in p.scripts {
+        used->push(s.script.clone())
+    }
+    if p.javascript != null {
+        let shared: js::Shared = try shipped_script(bin, release, io)
+        texts->push(p.javascript.module(p.name, shared, used))
+        texts->push(p.javascript.types(p.name))
+    } else if p.origins.foreign {
+        var files = List<String>.new()
+        if p.page != null {
+            files = p.page.names.clone()
+        }
+        let script = String.from(try bundle_bytes(bin, host::BROWSER_SCRIPT, io))
+        texts->push(js::program_with_c(script, files, false))
+    } else {
+        texts->push((try shipped_script(bin, release, io)).program(used))
+    }
+    for s in p.scripts {
+        texts->append(try s.texts(io))
+    }
+    if p.page != null && !p.page.names.contains("index.html") {
+        texts->push(plain_page(p.name, p.origins.foreign))
+    }
+    return texts
+}

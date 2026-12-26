@@ -16,6 +16,9 @@ pub struct BuildOutputs {
     stage: host::WrittenDir,
     dest_path: String,
     stage_name: String,
+    stage_path: String,
+    // `dest_path` from the working directory.
+    relative: String,
     members: List<OutputMember>,
     keep_stage: bool = false,
 }
@@ -26,6 +29,22 @@ struct OutputMember {
     shown: String,
     backup: String,
     existed: bool = false,
+}
+
+fn check_names(names: []String, target_dir: String) !host::FileFailure {
+    for name in names {
+        let cause: host::Cause
+        if name == ".gitignore" {
+            cause = host::Cause.ReservedOutputName
+        } else if name.contains("\n") {
+            cause = host::Cause.MultilineOutputPath
+        } else if !target::stays_below(name) {
+            cause = host::Cause.BadPathName
+        } else {
+            continue
+        }
+        return host::FileFailure{ doing: build_writing(name, target_dir), cause: own cause }
+    }
 }
 
 // Prepares a private directory on the output filesystem. The caller fills
@@ -41,19 +60,7 @@ pub fn BuildOutputs.prepare(
     stop: std::Stop,
     io: std::Io,
 ) BuildOutputs!host::FileFailure {
-    for name in names {
-        let cause: host::Cause
-        if name == ".gitignore" {
-            cause = host::Cause.ReservedOutputName
-        } else if name.contains("\n") {
-            cause = host::Cause.MultilineOutputPath
-        } else if !target::stays_below(name) {
-            cause = host::Cause.BadPathName
-        } else {
-            continue
-        }
-        return host::FileFailure{ doing: build_writing(name, target_dir), cause: own cause }
-    }
+    try check_names(names, target_dir)
     let dest_path: String
     if override != null {
         dest_path = override.clone()
@@ -91,35 +98,43 @@ pub fn BuildOutputs.prepare(
     let stage_name = ".build-${output_nonce(io)}"
     let stage: host::WrittenDir = try open_build_stage(dest, stage_name, doing, io)
     let stage_path: String = package::join(absolute, stage_name)
-    for name in names {
-        for i, c in name.bytes() {
-            if c == '/' {
-                for dir in [stage, dest] {
-                    // It may be there already. If it can't be, the file in it says so.
-                    if dir.create_dir(name[..<i], 0o777).error != null {}
-                }
-            }
-        }
-    }
-    var members = List<OutputMember>.new()
-    for i, name in names {
-        members->push(
-            OutputMember{
-                name: name.clone(),
-                staged: package::join(stage_path, name),
-                shown: shown_output(relative, name),
-                backup: ".old-${i}",
-                ..
-            },
-        )
-    }
-    return BuildOutputs{
+    var outputs = BuildOutputs{
         dest: own dest,
         stage: own stage,
         dest_path: own dest_path,
         stage_name: own stage_name,
-        members: own members,
+        stage_path: own stage_path,
+        relative: own relative,
+        members: List<OutputMember>.new(),
         ..
+    }
+    outputs->add_members(names)
+    return outputs
+}
+
+// More outputs, for a program whose check says which they are.
+pub fn (outputs: mut BuildOutputs)->add(names: []String) !host::FileFailure {
+    try check_names(names, outputs.dest_path)
+    outputs->add_members(names)
+}
+
+fn (outputs: mut BuildOutputs)->add_members(names: []String) {
+    for name in names {
+        for i, c in name.bytes() {
+            if c == '/' {
+                // It may be there already. If it can't be, the file in it says so.
+                if outputs.stage.create_dir(name[..<i], 0o777).error != null {}
+            }
+        }
+        outputs.members->push(
+            OutputMember{
+                name: name.clone(),
+                staged: package::join(outputs.stage_path, name),
+                shown: shown_output(outputs.relative, name),
+                backup: ".old-${outputs.members.len()}",
+                ..
+            },
+        )
     }
 }
 
@@ -183,7 +198,7 @@ pub fn (outputs: mut BuildOutputs)->publish(
 fn (outputs: mut BuildOutputs)->backup_set(io: std::Io) !host::FileFailure {
     if outputs.members.len() > 1 {
         for i in 0..<outputs.members.len() {
-            let existed: bool = try outputs.backup_output(i, io)
+            let existed: bool = try outputs.at_output(i, Publication.Backup, io)
             outputs.members[i].existed = existed
         }
     }
@@ -202,7 +217,7 @@ fn (outputs: mut BuildOutputs)->publish_from(
             var n: usize = i
             for n > 0 {
                 n -= 1
-                if !outputs.restore_output(n, io) {
+                if outputs.at_output(n, Publication.Restore, io).error != null {
                     outputs.keep_stage = true
                 }
             }
@@ -216,44 +231,71 @@ fn (outputs: mut BuildOutputs)->publish_from(
     }
 }
 
-fn (outputs: BuildOutputs).backup_output(index: usize, io: std::Io) bool!host::FileFailure {
-    let f: OutputMember = outputs.members[index]
-    let doing: host::Doing = build_writing(f.shown, outputs.dest_path)
-    try check_output_stop(doing, io)
-    let linked: !host::SystemError = outputs.dest.transfer(f.name, outputs.stage, f.backup, true)
-    if linked.error == null {
-        return true
-    }
-    let cause: host::Cause = host::Cause.system(linked.error)
-    if cause == host::Cause.FileNotFound {
-        return false
-    }
-    // POSIX refuses hard links to directories with EPERM; name the kind specifically.
-    if outputs.dest.is_dir(f.name) {
-        return host::FileFailure.at(doing, std::IoError.IsDir)
-    }
-    return host::FileFailure{ doing: own doing, cause: own cause }
+enum Publication implements std::Equality {
+    Backup,
+    Replace,
+    Restore,
 }
 
 fn (outputs: BuildOutputs).replace_output(index: usize, io: std::Io) !host::FileFailure {
+    try outputs.at_output(index, Publication.Replace, io)
+}
+
+// Whether there was a file to back up. A page can have subdirectories: open each component under the publication
+// lock, without following links. A single name needs no extra descriptor.
+fn (outputs: BuildOutputs).at_output(
+    index: usize,
+    action: Publication,
+    io: std::Io,
+) bool!host::FileFailure {
     let f: OutputMember = outputs.members[index]
     let doing: host::Doing = build_writing(f.shown, outputs.dest_path)
     try check_output_stop(doing, io)
-    let moved: !host::SystemError = outputs.stage.transfer(f.name, outputs.dest, f.name, false)
-    if moved.error != null {
-        return host::FileFailure{ doing: own doing, cause: host::Cause.system(moved.error) }
-    }
+    return try outputs.place(f, action, outputs.dest, f.name, doing)
 }
 
-fn (outputs: BuildOutputs).restore_output(index: usize, io: std::Io) bool {
-    if io.cancelled() || io.timed_out() {
-        return false
+fn (outputs: BuildOutputs).place(
+    f: OutputMember,
+    action: Publication,
+    dir: host::WrittenDir,
+    name: String,
+    doing: host::Doing,
+) bool!host::FileFailure {
+    let part: ?std::Cut = name.cut("/")
+    if part != null {
+        if action == Publication.Backup && dir.create_dir(part.before, 0o777).error != null {}
+        let child: host::WrittenDir!host::SystemError = dir.open_child(part.before)
+        if child.error != null {
+            return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(child.error) }
+        }
+        return try outputs.place(f, action, child, part.after, doing)
     }
-    let f: OutputMember = outputs.members[index]
-    if f.existed {
-        return outputs.stage.transfer(f.backup, outputs.dest, f.name, false).error == null
+    let result: !host::SystemError
+    match action {
+        Publication.Backup => result = dir.transfer(name, outputs.stage, f.backup, true)
+        Publication.Replace => result = outputs.stage.transfer(f.name, dir, name, false)
+        Publication.Restore => {
+            if f.existed {
+                result = outputs.stage.transfer(f.backup, dir, name, false)
+            } else {
+                result = dir.remove(name, false)
+            }
+        }
     }
-    return outputs.dest.remove(f.name, false).error == null
+    if result.error == null {
+        return true
+    }
+    let cause: host::Cause = host::Cause.system(result.error)
+    if action == Publication.Backup {
+        if cause == host::Cause.FileNotFound {
+            return false
+        }
+        // POSIX refuses hard links to directories with EPERM; name the kind specifically.
+        if dir.is_dir(name) {
+            return host::FileFailure.at(doing, std::IoError.IsDir)
+        }
+    }
+    return host::FileFailure{ doing: doing.clone(), cause: own cause }
 }
 
 fn check_output_stop(doing: host::Doing, io: std::Io) !host::FileFailure {

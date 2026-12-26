@@ -1,0 +1,80 @@
+//! The files of a package's page: those in its folder `web/`, but for hidden ones.
+
+import std
+import std::fs
+import kova_compiler::target
+
+const PAGE_DIR: String = "web"
+
+pub struct PageFiles {
+    // By their paths from `web/`, in order.
+    pub names: List<String> = List<String>.new(),
+    // A symbolic link in it, or `web` itself. None is followed: it can lead to any file of whoever shows a page that
+    // another wrote, and the page would read it.
+    pub link: ?String = null,
+}
+
+pub fn PageFiles.list(dir: String, io: std::Io) PageFiles!std::IoError {
+    var out = PageFiles{ .. }
+    let top: ?fs::Stat = try fs::lstat(join(dir, PAGE_DIR), io)
+    if top == null {
+        return out
+    }
+    if top.kind == fs::Kind.Symlink {
+        out.link = PAGE_DIR.clone()
+    }
+    if top.kind == fs::Kind.Dir {
+        let package: fs::Dir = try fs::Dir.open(dir, io)
+        try out->list_below(try package.open_dir(PAGE_DIR, io), "", io)
+    }
+    out.names->sort()
+    return out
+}
+
+fn (out: mut PageFiles)->list_below(dir: fs::Dir, below: String, io: std::Io) !std::IoError {
+    for e in try dir.readdir(io) {
+        if e.name.starts_with(".") {
+            continue
+        }
+        let name = "${below}${e.name}"
+        match e.kind {
+            fs::Kind.File => out.names->push(own name)
+            fs::Kind.Dir => try out->list_below(try dir.open_dir(e.name, io), "${name}/", io)
+            fs::Kind.Symlink => out.link = "${PAGE_DIR}/${name}"
+            fs::Kind.Other => {}
+        }
+    }
+}
+
+// What the file `name` of the `web/` in `dir` holds, where `name` is a path as an address has it; null if `list` wouldn't
+// name it. Each part is opened from the one before, so that no link is followed.
+pub fn read_page_file(dir: String, name: String, io: std::Io) ?List<u8>!std::IoError {
+    if !target::stays_below(name) || name.starts_with(".") || name.contains("/.") {
+        return null
+    }
+    let file: fs::FileReader!std::IoError = open_below(dir, name, io)
+    if file.error != null {
+        if io.cancelled() || io.timed_out() {
+            return file.error
+        }
+        return null
+    }
+    var opened: fs::FileReader = own file
+    let text: String = try opened->read_all(usize(u32.MAX), io)
+    return List<u8>.from(text.bytes())
+}
+
+fn open_below(dir: String, name: String, io: std::Io) fs::FileReader!std::IoError {
+    let package: fs::Dir = try fs::Dir.open(dir, io)
+    var at: fs::Dir = try package.open_dir(PAGE_DIR, io)
+    var left: String = name.clone()
+    for {
+        let cut: ?std::Cut = left.cut("/")
+        if cut == null {
+            return try at.open_reader(left, io)
+        }
+        let next: fs::Dir = try at.open_dir(cut.before, io)
+        at = own next
+        left = cut.after.clone()
+    }
+}

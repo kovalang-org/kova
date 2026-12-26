@@ -156,8 +156,8 @@ ROUTES = (
     Route('programs for a browser', r'(?:src/(?:link/)?wasm/|lib/runtime/(?:os/browser|arch/wasm)/|tests/targets/browser'
           r'|tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$)',
           fast=frozenset({'browser-wasm'}), hand=frozenset({'browser-wasm corpus'})),
-    Route('how a page is made', r'src/(?:(?:(?:link/)?wasm|js|browser)/|page_tests\.kova$)|lib/runtime/os/browser/',
-          probes=('page-c', 'page-calls', 'page-library', 'page-modules', 'page-promises', 'page-tests', 'page-waits', 'page-words', 'wasm-operators'),
+    Route('how a page is made', r'src/(?:(?:(?:link/)?wasm|js|browser)/|(?:page_tests|page_run|build_page)\.kova$|package/page_files\.kova$)|lib/runtime/os/browser/',
+          probes=('page-c', 'page-calls', 'page-library', 'page-modules', 'page-promises', 'page-run', 'page-tests', 'page-waits', 'page-words', 'wasm-operators'),
           gate=frozenset({'native-probes'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
     Route('case runner', r'tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',

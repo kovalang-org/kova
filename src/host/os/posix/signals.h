@@ -6,6 +6,8 @@
 static const int kova_host_caught[4] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
 static struct sigaction kova_host_caught_old[4];
 static bool kova_host_caught_held[4];
+// Scopes open: one within another leaves the signals to the outermost.
+static int kova_host_scopes;
 // The first caught signal; 0 for none; UINT32_MAX once forgotten.
 static _Atomic uint32_t kova_host_signalled;
 #define KOVA_HOST_FORGOTTEN UINT32_MAX
@@ -42,6 +44,7 @@ static void kova_host_on_signal(int sig) {
 }
 
 void kova_host_scope_begin(void) {
+    if (kova_host_scopes++ != 0) return;
     struct sigaction catch_it;
     memset(&catch_it, 0, sizeof catch_it);
     catch_it.sa_handler = kova_host_on_signal;
@@ -58,6 +61,7 @@ void kova_host_scope_begin(void) {
 }
 
 int32_t kova_host_scope_end(void) {
+    if (--kova_host_scopes != 0) return 0;
     for (int i = 0; i < 4; i++)
         if (kova_host_caught_held[i]) sigaction(kova_host_caught[i], &kova_host_caught_old[i], NULL);
     const uint32_t sig = atomic_exchange(&kova_host_signalled, 0);

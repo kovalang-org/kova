@@ -57,7 +57,7 @@ The transport for [tasks that suspend](build.md#implementation) is `os/browser/t
 
 ## A program with C
 
-- **Emscripten links it.** `kova` writes its one object and gives it to the user's `emcc`, with the package's C, `std`'s C and the runtime, all compiled by that `emcc` from source, as for another Linux. `kova` ships and fetches nothing of Emscripten's. The result is one script with the module in it, since a program is one file here too; a file that a user's `EMCC_CFLAGS` makes `emcc` write beside it is an error.
+- **Emscripten links it.** `kova` writes its one object and gives it to the user's `emcc`, with the package's C, `std`'s C and the runtime, all compiled by that `emcc` from source, as for another Linux. `kova` ships and fetches nothing of Emscripten's. The result is one script with the module in it, `app.c.js`, which `app.js` starts; a file that a user's `EMCC_CFLAGS` makes `emcc` write beside it is an error.
 - **`--fatal-warnings` always:** without it, a C function used with other types than its definition's is a warning, and the call traps when it is reached.
 - **`mimalloc` for the heap.** Kova takes a block whose size is a multiple of 16 to start at one, as in every 64-bit C library. Emscripten's default heap gives multiples of 8.
 - **The runtime prints, reads clocks and takes entropy through Emscripten's C library** (`os/browser/system.h`), not through JavaScript of its own, so that what C and Kova print stands in one order.
@@ -72,13 +72,26 @@ The transport for [tasks that suspend](build.md#implementation) is `os/browser/t
 `kova test` links all tests as one program, as for any system without `fork`, and serves it with its page from a port of 127.0.0.1 that the system picks (`src/browser`, `src/page_tests.kova`). It starts the browser on the first test's address. The page (`os/browser/test.mjs`) runs its one test, sends what that printed and how it ended back to the server, and gets the next test's address as the answer.
 
 - **No protocol of a browser's is needed,** so any browser works that takes an address. The alternative, the DevTools protocol, is Chromium's alone, and would tell nothing more that a test needs.
-- **The program is started by the `app.js` that a build has** (`js::Shared.tests`), with `main`'s arguments and result added, whether it calls a `js.js` or not. One with C is the script that Emscripten made, told by `Module` what to print to. So there is no second way to start a program.
+- **The program is started by the `app.js` that a build has** (`js::Shared.tests`), with `main`'s arguments and result added, whether it calls a `js.js` or not. One with C has the `app.js` that a build of it has too (`os/browser/script.mjs`), whose `Module` says what to print to. So there is no second way to start a program.
 - **A page for each test,** because a page keeps what a test left in it: elements, listeners, globals. All are one site to the browser, so each page is answered with `Clear-Site-Data`, which empties what the last one stored. The next page takes 20 to 60 ms; a browser for each test would take 300 or more. One after the other, as pages of one site share a thread, and a tab behind another gets few timers.
 - **A page that dies can't say so,** so each holds one request open for as long as it lives, and ends it when it is left: Chrome would keep it, and the page, to go back to. When its connection ends before the test has, the test failed, and the rest go on in a new browser. A test over its time limit ends the browser too, as nothing else stops a loop in a page. The time counts from the page's start, not the browser's.
 - **Only this run's pages are answered.** Every address starts with 128 random bits. A process's arguments are open to every user of the machine, so the browser is started on a file in its profile, closed to others, that leads to the address. The bits must match, and a request whose `Host` isn't the server's own is refused: a site whose name leads to 127.0.0.1 has another.
 - **What nobody caught fails the test:** an exception in a timer or a promise that nobody waits for would otherwise pass unseen, as a passing test's output isn't shown. `alert`, `confirm` and `prompt` throw, because without a window they wait forever.
 - **Nothing is left behind.** The run's temporary directory holds each browser's profile, which is its `TMPDIR` too, as Chrome and Firefox leave things there when they are killed. That directory is in `/tmp` and not the developer's `TMPDIR`, because Chrome ends at once if the path of its socket is over 107 bytes. On Linux `kova` adopts what the browser starts and ends all of it before the directory goes; on macOS the other processes end with the browser. The browser dies with `kova`, also by SIGKILL, as every test does.
 - **A page with a view alone, in macOS's WebKit,** is put far outside the screen and told not to look whether it is covered. Without a window, or covered, WebKit gives it no frames and slows its timers.
+
+## `kova run`
+
+`src/page_run.kova` builds the program as `kova build` does, into a temporary directory, keeps the files in memory and serves them with the server of the tests (`src/browser`), to a browser that the developer opens. Files of `web/` are read when they are asked for.
+
+- **Loading an HTML page builds first.** One task builds and publishes in order, so two tabs don’t build at once. It releases dependency locks after each build. A failed build gives the tab a 500 with instructions to fix and reload, not the old program. Fetching an HTML file as data, as C does, doesn’t start another build.
+- **The address has no secret,** as one is to be read, typed and bookmarked. Any page in that browser can guess it, and so what the browser says of a request decides (`Preview.admits`):
+  - `Host` must be `127.0.0.1` or `localhost` with this port. Another site can have its name lead to 127.0.0.1, and would then be of one origin with these files, but its name is in `Host`.
+  - `Sec-Fetch-Site` must be `same-origin` or `none`, which is an address typed or a bookmark. Even a navigation from another site is refused: it would start a build. Files are marked `Cross-Origin-Resource-Policy: same-origin` too.
+  - An `Origin`, if sent, must match the address. Printing requires it. Control characters other than tabs and newlines are replaced before the text reaches the terminal.
+  - Local clients such as `curl` need no fetch metadata or referrer. This relies on a modern browser sending fetch metadata; it doesn’t separate users of the same machine.
+- **A path is opened folder by folder** (`package/page_files.kova`), without following links, so a link made while it runs leads nowhere.
+- **What the page prints** is sent by a module, `.kova/run.mjs`, which the served `app.js` imports on its first line, so lines keep their numbers. A build has none of it. One request at a time keeps the order. The tests' page takes the console by the same code, `console.mjs`.
 
 ## A library for JavaScript
 

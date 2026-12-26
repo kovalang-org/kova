@@ -63,9 +63,11 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
 | Calls of `js.js` in node: each type both ways, throws, wrong results and objects, calls from tasks that wait, and a library that waits for its promises and streams | `page-calls` |
 | A library whose functions wait, in node: each type, several calls at once, aborts, errors and panics | `page-waits` |
+| Interrupt `build`, `run` and `test` during C compilation, linking and execution | `cli-interrupt` |
 | A page's program that waits for promises and streams of `js.js`, in node; `tools/browser_lane.py` runs it in browsers | `page-promises` |
 | A page's program with C: structs by value and variable arguments against what Emscripten compiles, C that waits while the page calls into it, and C that a page's program can't have | `page-c` |
 | `kova test` in Chrome and Firefox: its output beside the same tests on this machine, pages that hang, leave or call JavaScript, who the server answers, and nothing left after a run, also one that is ended | `page-tests` |
+| `kova run` for a page: the files it serves and to whom, an edit at the next load, what the page prints in Chrome and Firefox, a program with C that reads a file, and what a build writes | `page-run` |
 | WebAssembly for each operation on numbers and vectors, run in node on every lane and compared with native results; and for random graphs, compared with a walk over each graph | `wasm-operators` |
 | The executables kova's own linker writes for Windows, read beside `lld-link`'s of the same inputs; nothing runs | `windows-image` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |

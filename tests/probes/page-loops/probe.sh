@@ -13,11 +13,11 @@ build normal
 # Both once and outer have a single caller site. The calls inside their
 # loops stay, including the call to outer when once is spliced into main.
 KOVA_INTERNAL_OUT_OF_LINE=app::outer,app::inner build separate
-cmp normal/app separate/app
+cmp normal/app.wasm separate/app.wasm
 # main calls once outside a loop. inner has two sites and can inline tiny.
 for name in once tiny; do
     KOVA_INTERNAL_OUT_OF_LINE=app::$name build "$name"
-    if cmp -s normal/app "$name/app"; then
+    if cmp -s normal/app.wasm "$name/app.wasm"; then
         echo "expected $name to be inlined despite its loop" >&2
         exit 1
     fi

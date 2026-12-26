@@ -51,8 +51,7 @@ def built(kova, scratch):
             native = subprocess.run([kova, 'run', *flags], cwd=package, stdout=subprocess.PIPE, text=True, check=True)
             subprocess.run([kova, 'build', *flags, f'--target={TARGET}'], cwd=package,
                            env=os.environ | target_cases.run_env(TARGET), check=True)
-            [module] = (path for path in (package / f'kova-out/{TARGET}/{mode}').iterdir() if path.is_file())
-            files.append(Path(shutil.copy(module, scratch / f'{name}-{mode}.wasm')))
+            files.append(Path(shutil.copy(package / f'kova-out/{TARGET}/{mode}/app.wasm', scratch / f'{name}-{mode}.wasm')))
             printed[files[-1].name] = native.stdout.rstrip()
     return files, printed
 

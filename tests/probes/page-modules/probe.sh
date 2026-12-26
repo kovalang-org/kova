@@ -24,17 +24,17 @@ else
     [ -s "$3/packages" ]
     while read -r package; do
         # A page lacks what some of them use, as arguments.
-        "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out" "$package" 2> "$3/said" ||
+        "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out/$(basename -- "$(dirname -- "$package")")" "$package" 2> "$3/said" ||
             grep -qE "error\[target-lacks\]|isn't built for .browser-wasm" "$3/said" ||
             { cat "$3/said"; exit 1; }
     done < "$3/packages"
-    modules=("$3"/out/*)
+    modules=("$3"/out/*/app.wasm)
     [ ${#modules[@]} -gt 5 ]
 fi
 node -e 'const { readFileSync } = require("node:fs")
 for (const path of process.argv.slice(1)) {
     try {
         const asks = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path))).map((asked) => asked.name);
-        if (/\/json$/.test(path) && asks.includes("suspend")) throw new Error("has the code of tasks, and none itself");
+        if (/\/json\/app\.wasm$/.test(path) && asks.includes("suspend")) throw new Error("has the code of tasks, and none itself");
     } catch (error) { console.log(path, error.message); process.exitCode = 1 }
 }' "${modules[@]}"

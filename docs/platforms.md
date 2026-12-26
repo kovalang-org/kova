@@ -13,6 +13,7 @@ aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, go
 - [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
 - [Checking](#checking): `kova check --target=OS-ARCH` checks for any target without building.
+- [A Page](#a-page): `kova run` serves a program for a browser, with the files of the package's `web/`.
 - [Tests and Runs](#tests-and-runs): Run tests and programs on a machine of their target.
 
 ## Targets
@@ -88,6 +89,40 @@ Tasks, channels, locks and `time::sleep` work in a page as on a desktop, on the 
 - Up to 1,500 tasks can wait at once, and one more is a panic: `limit: n` on a `taskgroup` keeps fewer.
 - A task has at least 128 KiB for its locals, and C that it calls at least 64 KiB. Keep a large array on the heap, in a `List`.
 
+## A Page
+
+`kova build` and `kova run` for `browser-wasm` aren't open yet, and say so: they are described here as they will be.
+
+In a package with `targets = ["browser-wasm"]`, or with `--target=browser-wasm`, `kova run` builds the program and serves its page:
+
+```text
+$ kova run
+serving http://127.0.0.1:24135/ until Ctrl-C
+```
+
+- Paste the address into the browser’s address bar or open a bookmark. Links from other sites are refused. What the program prints, a panic, and an error that nobody caught show in the terminal too.
+- Reload the page after an edit: the program is built again first. If it has errors, they are in the terminal.
+- The package’s path picks the port. Moving the folder or running a second copy can change the address, so the browser sees different storage. Renaming the package in `kova.toml` doesn’t change it.
+- Only this machine can open it. Other local users can too. Ports can be reused, so use a separate browser profile for a page you don’t trust.
+- A page's program has no arguments, so `--` is an error. A [library for JavaScript](javascript.md#the-module) has no program: import its `app.js` in a page of yours.
+
+Put a page's own files into the folder `web/` beside `kova.toml`:
+
+```text
+kova.toml
+src/game.kova
+web/index.html
+web/star.png
+```
+
+- `web/index.html` is the page. It starts the program with `<script type="module" src="app.js"></script>`; for C that draws, put a `<canvas id="canvas"></canvas>` before it. Without an `index.html` there is a plain page.
+- C opens the files by the same path as on a desktop, as `web/star.png`: all of `web/` is loaded before `main` starts.
+- Files and folders whose names start with a dot are left out. A symbolic link is an error, and so are the names that the build writes: `app.js`, `app.wasm`, `app.c.js` and `js`. Use exactly `index.html` for the page. These names are reserved even with different capital letters.
+
+`kova build --release` writes the page into `kova-out/browser-wasm/release/`: `index.html`, `app.js`, the program (`app.wasm`, or `app.c.js` with C) and the files of `web/`. A program in `cmd/NAME/` stands in a folder `NAME/`.
+
+To deploy, run `kova build --release --out-dir=dist` with a **new, empty folder** and copy it to a web server. A build lists the files it wrote. It doesn’t delete other files, even those from an earlier build. `kova run` uses a fresh folder each time.
+
 ## Tests and Runs
 
-`kova test` and `kova run` run code on the machine they run on, so `--target` there names this machine's own target alone. For another platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.
+`kova test` and `kova run` run code on the machine they run on, so `--target` there names this machine's own target, or [`browser-wasm`](#a-page). For another platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.

@@ -173,6 +173,9 @@ fn build_selected(
         opts.target = build_for
         opts.invocation = null
     }
+    if command == "run" && build_for.is_browser() && opts.runner.len() == 0 && !opts.for_page {
+        return try run_page(input, resolved, opts, mut dump, started, io)
+    }
     var kept = KeptTrial{ .. }
     let status: u8 = try run_programs(
         command,
@@ -235,6 +238,8 @@ struct ProgramProduct {
     javascript: ?js::Library,
     // Each `js.js` that a build for a page calls.
     scripts: List<PageScript>,
+    // The page of a program for one.
+    page: ?OwnPage,
     warnings: String,
     name: String,
     module: checked::Module,
@@ -247,7 +252,7 @@ struct ProgramProduct {
 
 // Whether a script goes with the module, `app.js`.
 fn (p: ProgramProduct).for_page() bool {
-    return p.javascript != null || p.scripts.len() != 0
+    return p.javascript != null || p.page != null
 }
 
 struct ProgramCheck {
@@ -256,6 +261,8 @@ struct ProgramCheck {
     reused: ?ReusedProgram = null,
     product: ?ProgramProduct = null,
     empty: bool = false,
+    // It is a library for JavaScript, which has no program.
+    exports_js: bool = false,
     reported_deps: bool = false,
     // What to say in place of what the check says (`KeptTrial`).
     left: ?String = null,
@@ -353,6 +360,13 @@ fn run_programs(
     }
     var primary: ?ProgramProduct = mem::replace(mut root.product, null)
     if primary == null && (!build || extra.len() == 0) {
+        if root.exports_js {
+            stderr::print(
+                "error: `${root.name}` is a library for JavaScript, which has no `fn main` to run: build it with `kova build --target=browser-wasm ${test_shell_word(input, false)}`, and import its `app.js` in a page of yours\n",
+                io,
+            )
+            return 1
+        }
         if resolved.stem != null {
             stderr::print(
                 "error: `${input}` has no `fn main`: add one to `${resolved.stem}.kova`, or run its tests with `kova test ${test_shell_word(input, false)}`\n",
@@ -396,7 +410,7 @@ fn run_programs(
     if graphs != null {
         receipt.graphs = GraphOutput.begin(graphs, io)
     }
-    if !build && primary != null {
+    if !build && primary != null && !opts.for_page {
         let ran: u8!std::IoError = primary->build_image(
             assets,
             mut indexes,
@@ -424,7 +438,9 @@ fn run_programs(
         let suffix: String = host::shared_suffix(opts.build_target().os)
         names->append(["lib${primary.name}.a", "lib${primary.name}.${suffix}", "${primary.name}.h"])
     } else if primary != null && primary.for_page() {
-        names->append(page_outputs(primary.javascript != null, primary.scripts))
+        names->append(
+            primary.page_outputs(!opts.for_page, !opts.for_page && resolved.programs.focused()),
+        )
     } else if primary != null {
         names->push(primary.name.clone())
     }
@@ -432,8 +448,9 @@ fn run_programs(
         stderr::print("error: select a single program for this compiler report\n", io)
         return 2
     }
-    for name in extra {
-        names->push(name.clone())
+    // Those of a page depend on its check.
+    if !opts.build_target().is_browser() {
+        names->append(extra.clone())
     }
     let stop = std::Stop.new()
     var outputs: BuildOutputs!host::FileFailure = BuildOutputs.prepare(
@@ -495,9 +512,14 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     stop: std::Stop,
     io: std::Io,
 ) u8!std::IoError {
+    // The others are among the members by now, but for a page's.
+    var primary_members: usize = outputs.members.len()
+    if !opts.build_target().is_browser() {
+        primary_members -= extra.len()
+    }
     let first: usize
     if primary != null {
-        first = outputs.members.len() - extra.len()
+        first = primary_members
         let status: u8 = try primary->build_image(
             assets,
             mut indexes,
@@ -548,6 +570,15 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         if next.product == null {
             return unhandled("driver/programs:Build.check", io)
         }
+        var index: usize = first + i
+        if next.product.for_page() {
+            index = outputs.members.len()
+            let added: !host::FileFailure = outputs->add(next.product.page_outputs(true, true))
+            if added.error != null {
+                stderr::print(added.error.message("build"), io)
+                return 1
+            }
+        }
         var child = BackendReceipt{ .. }
         if receipt.graphs != null {
             mem::swap(mut child.graphs, mut receipt.graphs)
@@ -556,7 +587,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             assets,
             mut indexes,
             outputs,
-            first + i,
+            index,
             mut dump,
             started,
             opts,
@@ -598,6 +629,9 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         stderr::print(published.error.message("build"), io)
         return 1
     }
+    if opts.for_page {
+        return 0
+    }
     try stdout::print(outputs.paths(), io)
     if saved != null && receipt.program != null {
         receipt.program->save(saved, receipt.evidence, io)
@@ -618,6 +652,7 @@ fn (out: mut ProgramCheck)->check_program(
 ) u8!std::IoError {
     let release: bool = opts.release
     let sanitizer: core::Sanitizer = opts.sanitizer
+    let writes: bool = command == "build" || opts.for_page
     let selected: TargetSelection = try resolved.select_sources(command, io)
     let chosen: CommandTarget
     match selected {
@@ -729,7 +764,7 @@ fn (out: mut ProgramCheck)->check_program(
         checks: flags.checks,
         verify_lowered: opts.test_run.verify_lowered,
         llvm: opts.llvm,
-        written_only: command == "build",
+        written_only: writes,
         internals: opts.internals.clone(),
         sanitized: flags.package_c || sanitizer != core::Sanitizer.None,
         build_for: opts.build_target(),
@@ -802,9 +837,17 @@ fn (out: mut ProgramCheck)->check_program(
                 }
             }
             var scripts = List<PageScript>.new()
-            if command == "build" && trial.build_for.is_browser() {
+            var page: ?OwnPage = null
+            if writes && trial.build_for.is_browser() {
                 scripts = try page_scripts(trial.dir, trial.local, texts, io)
+                if attempt.has_main {
+                    page = try own_page(trial.dir, trial.local.manifest != null, io)
+                    if page == null {
+                        return 1
+                    }
+                }
             }
+            out.exports_js = attempt.javascript != null
             var wrapped: ?CheckInput = null
             if attempt.javascript != null && command == "build" {
                 wrapped = trial.clone()
@@ -884,6 +927,7 @@ fn (out: mut ProgramCheck)->check_program(
                 library: library,
                 javascript: null,
                 scripts: own scripts,
+                page: own page,
                 warnings: own warnings,
                 name: own chosen.name,
                 module: own m,
@@ -1396,7 +1440,7 @@ fn (p: mut ProgramProduct)->build_image(
                 return product.status
             }
             SanitizedProduct.Made => {
-                return try finish_executable(
+                let status: u8 = try finish_executable(
                     m,
                     warnings,
                     outputs,
@@ -1408,6 +1452,10 @@ fn (p: mut ProgramProduct)->build_image(
                     mut receipt,
                     io,
                 )
+                if status == 0 && p.for_page() && outputs != null {
+                    return p.write_page(outputs, index, started, opts, io)
+                }
+                return status
             }
         }
     }
@@ -1447,7 +1495,7 @@ fn (p: mut ProgramProduct)->build_image(
         io,
     )
     if status == 0 && p.for_page() && outputs != null {
-        return write_script(p.javascript, p.scripts, name, outputs, started, opts, io)
+        return p.write_page(outputs, index, started, opts, io)
     }
     if status == 0 && opts.spills != null {
         if !try write_spill_report(opts.spills, mut pipeline.native.emitter.spills, io) {

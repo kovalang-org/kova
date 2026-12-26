@@ -14,7 +14,7 @@ for package in rows library waits follow; do
 done
 
 # The files of each package are as they were, in a directory of its own.
-(cd "$3/rows" && find . -type f | LC_ALL=C sort) | diff - <(printf './%s\n' app.js app.wasm js/kit/js.js js/kit/js/deep/name.js \
+(cd "$3/rows" && find . -type f | LC_ALL=C sort) | diff - <(printf './%s\n' app.js app.wasm index.html js/kit/js.js js/kit/js/deep/name.js \
     js/rows/js.js js/rows/js/crate.js)
 [ "$(ls "$3/library")" = "$(printf 'app.d.ts\napp.js\napp.wasm\njs')" ]
 for package in rows kit; do diff -r "$here/$package/js" "$3/rows/js/$package/js"; done
