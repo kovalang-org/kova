@@ -75,6 +75,18 @@ python3 -I -S tools/bootstrap/seed.py run "$HOME/.local/share/kova/seeds/$pin" "
 
 This produces a compiler executable, not a new runtime or standard library install. It links the C reader the seed holds: for this source's, build with the seed's `bin/kova` as in the next section.
 
+#### Direct compiler build on Windows
+
+On x86-64 Windows use Git, Python 3.12 or newer and a Windows compiler built from this checkout. Use a fresh clone: Git does not rewrite unchanged files in an older checkout when the line-ending rules change. To get the compiler, unpack `compiler.tar.zst` from the [Windows compiler job](#the-compiler-on-windows) into a new folder, or copy the folder made by `python3 tools/windows_compiler.py DIR` on Linux or a Mac. From the checkout in PowerShell, with that folder at `C:\kova`:
+
+```powershell
+$env:KOVA = 'C:\kova\kova.exe'
+python tools/windows_compiler.py kova-out\compiler
+.\kova-out\compiler\kova.exe version
+```
+
+In cmd use `set "KOVA=C:\kova\kova.exe"` instead of the first line. Use a new output folder each time, including after an interrupted build. Keep `kova-runtime` beside `kova.exe`. The first build downloads the pinned [llvm-mingw](../llvm_mingw.py); no Windows SDK is needed.
+
 #### Direct compiler build
 
 [dev_compiler.py](../dev_compiler.py) builds the working tree's compiler in one step and writes `kova-out/compiler/bin/kova`. For a local build on a Mac, install `wasm-ld` (`brew install lld`): without the Linux kits the build makes the browser runtime locally. To build just the command with an installed `kova`, give the C driver the [reader of this host](../../vendor/cread/VENDOR.md) (`linux-x86_64` here; `linux-arm64` or `macos-arm64` on those hosts):
@@ -390,6 +402,8 @@ The workflow takes a sample, 3 cases of each subject, and with `-f tier=full` ev
 - The unit tests of `src/host/`, and of `src/hosted/` those that load no code, run there too.
 - [windows-compiler.txt](../../tests/targets/windows-compiler.txt) names each case and test that differs, with why; one that no longer does fails until its line goes.
 - Left out, and counted: cases for other targets or with a link in their folder, programs with C, and lines with a terminal, a signal, a pipe or a sanitizer. C is read with the headers of the pinned [llvm-mingw](../llvm_mingw.py) on both sides. A case that fetches gets the repositories its own lane makes, made on Linux.
+
+`gh workflow run tests.yml -f only=windows-bootstrap` takes a [sample](../target_cases.py) of three cases per subject instead. From a checkout on Windows, the cross-built compiler builds A, A builds B and B builds C. All three must match the Linux cross-build byte for byte, including every file in `kova-runtime`. C runs the sample. To [build just once](#direct-compiler-build-on-windows), leave off `--bootstrap`.
 
 By hand, `python3 tools/windows_compiler.py --tests DIR` and `python3 tools/compiler_cases.py DIR` fill the new folder `DIR`, and on any Windows with Python and git `python compiler_run.py kova.exe . [NAME...]` in it runs all the cases, or those named.
 

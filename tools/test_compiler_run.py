@@ -21,6 +21,30 @@ sys.exit(1)
 """
 
 
+class Replay(unittest.TestCase):
+    def test_a_compiler_path_with_spaces_needs_two_matching_replays(self):
+        command = r'"D:\source tree\kova.exe" test --release --name="a test" --seed=43'
+        pair = f'    replay (cmd): {command} src/t.kova\n    replay (PowerShell): & {command} "src/t.kova"'
+        kova = r'D:\source tree\kova.exe'
+        folded = compiler_run.paired_replays(pair, kova)
+        self.assertEqual(folded, '    replay: $KOVA test --release --name="a test" --seed=43 src/t.kova')
+        self.assertEqual(compiler_run.paired_replays(pair, 'another.exe'), pair)
+        self.assertNotEqual(compiler_run.paired_replays(pair.replace('43', '42'), kova), folded)
+        for word in ('source', 'release', 'a test', '43', 'src/t.kova'):
+            changed = pair.replace(word, 'other', 1)
+            self.assertEqual(compiler_run.paired_replays(changed, kova), changed)
+
+    def test_only_the_named_driver_in_the_header_diagnostic(self):
+        driver = 'x86_64-w64-mingw32-clang'
+        path = f'D:/kit/bin/{driver}.exe'
+        message = f'C for Windows uses the headers of `{path}`, missing a.h: {path}'
+        normalize = lambda line: compiler_run.header_driver(line, Path('D:/kit/bin'), True)
+        self.assertEqual(normalize(message), message.replace(path, f'$MINGW/bin/{driver}', 1))
+        for other in (path + '.old', path[:-4], path.replace('kit', 'other')):
+            changed = message.replace(path, other)
+            self.assertEqual(normalize(changed), changed)
+
+
 @unittest.skipIf(sys.platform == 'win32', 'its compiler is a script')
 class Compare(unittest.TestCase):
     def setUp(self):

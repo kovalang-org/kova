@@ -356,8 +356,11 @@ class Matrix(unittest.TestCase):
         self.assertIn("    if: inputs.only == 'windows-x86_64'\n", jobs['windows-programs'])
         self.assertIn('    needs: windows-programs\n', jobs['windows-run'])
         self.assertIn('    needs: windows-run\n', jobs['windows-verdict'])
-        self.assertIn("    if: inputs.only == 'windows-compiler'\n", jobs['windows-compiler'])
-        self.assertIn('    needs: windows-compiler\n', jobs['windows-check'])
+        condition = "inputs.only == 'windows-compiler' || inputs.only == 'windows-bootstrap'"
+        self.assertIn(f"    if: {condition}\n", jobs['windows-compiler'])
+        for lane, job in [('windows-compiler', 'windows-check'), ('windows-bootstrap', 'windows-bootstrap')]:
+            self.assertIn(f"    if: inputs.only == '{lane}'\n", jobs[job])
+            self.assertIn('    needs: windows-compiler\n', jobs[job])
 
 
 class Summary(unittest.TestCase):

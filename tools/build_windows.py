@@ -63,7 +63,7 @@ def read_dlls(text):
 
 
 # What the archives may leave undefined, by who answers. An x86-64 function a DLL gives is named plain or `__imp_`.
-IMPORTS = read_dlls((ROOT / DLLS).read_text())
+IMPORTS = read_dlls((ROOT / DLLS).read_text(encoding='utf-8'))
 # What the check's own program needs beside them.
 CHECK_IMPORTS = {
     'ucrtbase.dll': '_crt_atexit wcscmp',
@@ -82,7 +82,7 @@ SUPPORT = {'__chkstk', '__udivti3', '_fltused', 'fprintf', 'printf'}
 NO_UNWIND = ('vale_aesgcm.', 'vale_cpuid.')
 
 
-def cc(headers, triple):
+def cc(headers, triple, clang='clang'):
     """Clang's command line for `triple`, with the unpacked kit at `headers`.
 
     The msvc triple gives the object format every Windows linker reads: with the gnu triple, a link in the style of
@@ -90,7 +90,7 @@ def cc(headers, triple):
     headers don't parse as Microsoft's compiler, so the preprocessor alone is told that this is mingw's.
     """
     arch = triple.split('-')[0]
-    return ['clang', '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', resource_headers(),
+    return [clang, '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', resource_headers(clang),
             '-isystem', headers, '-U_MSC_VER', '-U_MSC_FULL_VER', '-U_MSC_BUILD', '-fgnuc-version=4.2.1',
             '-D__MINGW32__', '-D__MINGW64__', '-D__GXX_ABI_VERSION=1002', '-fms-extensions',
             '-D_UCRT', '-D_WIN32_WINNT=0x0a00', '-DWINVER=0x0a00', '-DWIN32_LEAN_AND_MEAN',
@@ -100,8 +100,9 @@ def cc(headers, triple):
             '-ffunction-sections', '-fdata-sections', '-ffile-prefix-map=lib/=']
 
 
-def resource_headers():
-    out = subprocess.check_output(['clang', '--no-default-config', '-print-resource-dir'], env=C_ENV, text=True)
+@cache
+def resource_headers(clang='clang'):
+    out = subprocess.check_output([clang, '--no-default-config', '-print-resource-dir'], env=C_ENV, text=True)
     return Path(out.strip()) / 'include'
 
 
@@ -132,15 +133,15 @@ def sources(triple, entries):
         *common, '-DNDEBUG', '-DMI_SKIP_COLLECT_ON_EXIT=1', '-Ivendor/mimalloc/include',
         '-include', 'vendor/mimalloc/kova_names.h']
     std = Path('lib/std')
-    paths = [Path(s) for s in tomllib.loads((ROOT / std / 'kova.toml').read_text())['c']['sources']]
-    dirs = dict.fromkeys(f'-I{std / d}' for s in paths for d in (s.parent, s.parts[0]))
+    paths = [Path(s) for s in tomllib.loads((ROOT / std / 'kova.toml').read_text(encoding='utf-8'))['c']['sources']]
+    dirs = dict.fromkeys(f'-I{(std / d).as_posix()}' for s in paths for d in (s.parent, s.parts[0]))
     for s in paths:
         yield 'std', std / s, [*common, '-fno-optimize-sibling-calls', '-fno-math-errno', *dirs,
                                '-include', std / s.parts[0] / f'{s.parts[0]}_names.h']
 
 
 def run(argv, **options):
-    subprocess.run([str(a) for a in argv], check=True, env=C_ENV, **options)
+    subprocess.run([a.as_posix() if isinstance(a, Path) else str(a) for a in argv], check=True, env=C_ENV, **options)
 
 
 @cache
@@ -150,16 +151,17 @@ def linker():
                           text=True).stdout.strip()
 
 
-def lld_link(*argv, cwd):
-    run([linker(), *argv], cwd=cwd)
+def lld_link(*argv, cwd, lld=None):
+    run([*(lld or [linker()]), *argv], cwd=cwd)
 
 
-def build(out, headers, triples=TRIPLES):
+def build(out, headers, triples=TRIPLES, *, clang='clang', lld=None):
     """OUT/<triple>/libkova-*.a. Their bytes don't depend on OUT."""
     jobs, archives = [], {}
     for triple in triples:
-        command = cc(headers, triple)
-        for archive, source, flags in sources(triple, runtime_entries.flag(out / 'obj')):
+        command = cc(headers, triple, clang)
+        entries = runtime_entries.flag(out / 'obj').replace('\\', '/')
+        for archive, source, flags in sources(triple, entries):
             name = source.relative_to('lib/std') if archive == 'std' else Path(archive)
             obj = Path('obj', triple, archive, f'{name}.o')
             (out / obj).parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +170,7 @@ def build(out, headers, triples=TRIPLES):
     build_runtime.parallel(jobs)
     for archive, objects in archives.items():
         (out / archive).parent.mkdir(exist_ok=True)
-        lld_link('/lib', f'/out:{archive}', *objects, cwd=out)  # an index of COFF names, which not every `ar` writes
+        lld_link('/lib', f'/out:{archive}', *objects, cwd=out, lld=lld)  # an index of COFF names, which not every `ar` writes
     return {triple: {name: [Coff(o, (out / o).read_bytes()) for o in objects]
                      for (t, name), objects in ((a.parts, o) for a, o in archives.items()) if t == triple}
             for triple in triples}
@@ -396,7 +398,7 @@ def link_suites(built, headers, out):
                  *libraries, cwd=scratch)
 
 
-def import_libraries(out, folder, more):
+def import_libraries(out, folder, more, *, lld=None):
     """An import library in FOLDER for each DLL, of the functions in IMPORTS and in `more`."""
     libraries = []
     for dll, names in IMPORTS.items():
@@ -404,7 +406,7 @@ def import_libraries(out, folder, more):
         exports = '\n'.join(dict.fromkeys([*names, *more.get(dll, '').split()]))
         definition.write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
         libraries.append(definition.with_suffix('.lib'))
-        lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out)
+        lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out, lld=lld)
     return libraries
 
 

@@ -28,6 +28,9 @@ SECONDS = 120
 ABORTED = 0xc0000409  # how Windows shows a panic's end
 # What a program ends with there that a signal ends elsewhere, and 128 and that signal's number.
 ENDS = {ABORTED: 134, 0xc0000005: 139, 0xc00000fd: 139, 0xc000001d: 132, 0xc0000094: 136, 0xc000014b: 141}
+# A quoted executable needs a line per shell. Fold the pair only if the command, arguments and input agree.
+PAIR = re.compile(r'^    replay \(cmd\): ("[^"\n]+") test (.*) ("?)([^"\n]+)\3\n'
+                  r'    replay \(PowerShell\): & \1 test \2 "\4"$', re.M)
 REPLAY = re.compile(r'^    replay: .+? test (.*)$', re.M)
 DEEP = re.compile(r'(^ +panic: stack overflow at .*\n +in .* × )\d{3,}$', re.M)  # how deep a stack overflow got, which each system's frames decide
 SHOWN = 40  # differences, at most, printed whole
@@ -73,6 +76,22 @@ def replay(line):
     return '    replay: $KOVA test ' + args
 
 
+def paired_replays(message, kova):
+    def fold(pair):
+        if pair[1] != f'"{kova}"':
+            return pair[0]
+        return f'    replay: $KOVA test {pair[2]} {pair[3]}{pair[4]}{pair[3]}'
+
+    return PAIR.sub(fold, message)
+
+
+def header_driver(message, mingw, windows):
+    driver = 'x86_64-w64-mingw32-clang'
+    path = mingw / (driver + ('.exe' if windows else ''))
+    prefix = 'C for Windows uses the headers of `'
+    return message.replace(f'{prefix}{path.as_posix()}`', f'{prefix}$MINGW/bin/{driver}`')
+
+
 def content(data):
     return f'{len(data)} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}\n' if b'\0' in data else text(data)
 
@@ -87,7 +106,6 @@ def run(kova, cases, scratch, mingw, name, commands):
     places = {'$REPOS': repos if repos.startswith('/') else f'/{repos}', '$CACHE': str(cache),
               '$TMPDIR': temporary.as_posix()}
     shutil.copytree(source, folder)
-    # The toolchain's own folders for its headers are others in each system's archive.
     names = {folder.as_posix(): '$DIR', cache.as_posix(): '$CACHE', repos: '$REPOS',
              temporary.as_posix(): '$TMPDIR'} | {
         (mingw.parent / part / 'include').as_posix(): '$MINGW' for part in ('x86_64-w64-mingw32', 'generic-w64-mingw32', '')}
@@ -109,13 +127,16 @@ def run(kova, cases, scratch, mingw, name, commands):
         except subprocess.TimeoutExpired:
             sys.exit(f'{name}: over {SECONDS} s: kova {" ".join(words)}')
         after = files(folder)
-        shown = [text(stream) for stream in (*streams, ' '.join(words).encode())]
+        shown = [header_driver(text(stream), mingw, os.name == 'nt') for stream in streams]
+        shown.append(text(' '.join(words).encode()))
         for path, stands in names.items():
             shown = [stream.replace(path, stands) for stream in shown]
         changed = [f'removed {file}\n' if file not in after else f'wrote {file}\n{content(after[file])}'
                    for file in sorted(before.keys() | after.keys()) if before.get(file) != after.get(file)]
         before = after
         if words[0] == 'test':
+            if os.name == 'nt':
+                shown[0] = paired_replays(shown[0], kova)
             shown[0] = DEEP.sub(r'\1many', REPLAY.sub(replay, shown[0]))
         done.append(f'$ kova {shown[2]}\n{shown[0]}--- stderr\n{shown[1]}--- exit {code}\n{"".join(changed)}')
     for made in (folder, cache, temporary):

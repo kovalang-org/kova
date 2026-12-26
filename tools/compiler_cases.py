@@ -140,10 +140,14 @@ def variables(case, out, scratch):
     return {name: value.replace(str(made), '$REPOS') for name, value in env.items() if name.startswith('GIT_') or name == 'XDG_CACHE_HOME'}
 
 
-def pack(out, scratch):
+def pack(out, scratch, sampled=False):
     (out / 'cases').mkdir(parents=True)
     plan, out_of = {}, Counter()
-    for name, case in sorted(target_cases.case_paths().items()):
+    paths = target_cases.case_paths()
+    if sampled:
+        names = target_cases.sample(paths, paths, target_cases.TARGET_SAMPLE_PER_SUBJECT)
+        paths = {name: paths[name] for name in names}
+    for name, case in sorted(paths.items()):
         if why := left_out(case):
             out_of[why] += 1
             continue
@@ -162,7 +166,7 @@ def pack(out, scratch):
     for tool in ('compiler_run.py', 'llvm_mingw.py', 'pinned.py'):
         shutil.copy(TOOLS / tool, out)
     known = dict(line.split(': ', 1) for line in lines(KNOWN))
-    if gone := {name for name in known if not name.startswith('test ')} - plan.keys():
+    if not sampled and (gone := {name for name in known if not name.startswith('test ')} - plan.keys()):
         sys.exit(f'{KNOWN.name} names what is no case there: {" ".join(sorted(gone))}')
     (out / 'known.json').write_text(json.dumps(known, indent=1), encoding='utf-8')
     print(f'{len(plan)} cases, {sum(map(len, plan.values()))} commands')
@@ -178,9 +182,11 @@ def answers(kova, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('dir', type=Path)
-    out = parser.parse_args().dir.absolute()
+    parser.add_argument('--sample', action='store_true', help='a few cases of each subject')
+    args = parser.parse_args()
+    out = args.dir.absolute()
     with tempfile.TemporaryDirectory(prefix='kova-repos-') as scratch:
-        pack(out, Path(scratch))
+        pack(out, Path(scratch), args.sample)
         # Use the very archives of the install under test, without touching the Linux installation.
         source = Path(os.environ.get('KOVA') or target_cases.DEV_COMPILER).resolve(strict=True)
         kova = Path(scratch) / 'kova'

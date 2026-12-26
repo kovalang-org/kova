@@ -1,0 +1,79 @@
+"""The portable Windows install must agree with the native distribution writer."""
+import errno
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import verify_switch
+import windows_compiler as windows
+
+
+class WindowsInstall(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.binary = self.root / 'kova.exe'
+        self.binary.write_bytes(b'compiler')
+        self.assets = self.root / 'kova-runtime'
+        for name in ('lib/std/Z', 'lib/std/a/z', 'lib/std/a.b', 'docs/guide.md', 'lib/runtime/é.h',
+                     'kova-runtime/Z/a', 'kova-runtime/a/b', 'kova-runtime/a.c'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'one\r\ntwo\n')
+        archives = windows.manifest(self.assets)
+        for name in (*verify_switch.STD_ASSETS, 'commit'):
+            (self.assets / name).write_bytes(name.encode())
+        windows.snapshot(self.assets, windows.sources(self.root), verify_switch.driver_id(self.binary), b'r' * 32, archives)
+
+    def test_portable_bytes(self):
+        snap = self.assets / 'snapshot'
+        inputs = verify_switch.std_inputs(self.root)
+        record = b'r' * 32 + verify_switch.std_objects.std_digest(b'r' * 32, inputs['lib/std'])
+        verify_switch.verify_snapshot(self.assets, snap, inputs, record)
+        names = ('driver', 'sources', 'runtime', 'headers', 'seal')
+        written = {name: (snap / name).read_bytes() for name in names}
+        for name in names:
+            (snap / name).unlink()
+        verify_switch.bind_driver(self.binary, self.assets)
+        verify_switch.pin_files(self.assets, snap, inputs, distribution=True)
+        self.assertEqual(written, {name: (snap / name).read_bytes() for name in names})
+        (self.root / 'lib/std/Z').chmod(0o755)
+        self.assertEqual(inputs, windows.sources(self.root))
+        (self.root / 'lib/std/link').symlink_to('Z')
+        with self.assertRaisesRegex(ValueError, 'link'):
+            windows.sources(self.root)
+
+    def test_three_builds_and_whole_tree_comparison(self):
+        def copy(out, driver):
+            out.mkdir()
+            shutil.copytree(driver.parent / 'kova-runtime', out / 'kova-runtime')
+            return shutil.copyfile(driver, out / 'kova.exe')
+
+        with patch.object(windows, 'build', side_effect=copy) as build:
+            windows.bootstrap(self.root, self.binary)
+            self.assertEqual([c.args[1] for c in build.call_args_list],
+                             [self.binary, self.root / 'A/kova.exe', self.root / 'B/kova.exe'])
+        for name, data in [('kova.exe', b'other'), ('kova.exe', b''), ('kova-runtime/a/b', b''),
+                           ('kova-runtime/snapshot/headers', None), ('kova-runtime/snapshot/lib/std/Z', None),
+                           ('kova-runtime/extra', b'extra')]:
+            path = self.root / 'C' / name
+            with self.subTest(name=name, data=data), patch.object(windows, 'build', lambda out, driver: out / 'kova.exe'):
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    windows.bootstrap(self.root, self.binary)
+                shutil.rmtree(self.root / 'C')
+                copy(self.root / 'C', self.binary)
+
+    def test_failed_install_is_not_published(self):
+        out = self.root / 'new'
+        with patch.object(windows.llvm_mingw, 'programs', return_value=self.root), \
+                patch.object(windows.subprocess, 'run'), patch.object(windows, 'Linker'), \
+                patch.object(windows, 'install', side_effect=OSError(errno.ENOSPC, 'disk full')):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    windows.build(out, self.binary)
+                self.assertFalse(out.exists())
