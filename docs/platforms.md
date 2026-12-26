@@ -200,8 +200,7 @@ Open the address it prints. Press the gold stripe to move it. The plain page pro
 
 ## Browser Limits
 
-- `not-built`: A program or test cannot combine C with `js.js` or `std::browser`. A [JavaScript library](javascript.md#the-module) cannot use C. Write the C part in Kova or move it to a separate program.
-- `not-built`: A program in `cmd/` cannot use `js.js` or `std::browser`. Put that program in `src/` instead.
+- `not-built`: A [JavaScript library](javascript.md#the-module) cannot use C. Write the C part in Kova or move it to a separate program.
 - A browser target produces neither a native C library nor sanitized code. Use a native target for those.
 
 ## Checking

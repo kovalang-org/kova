@@ -80,26 +80,28 @@ static double kova_js_wall(void) {
 extern void kova_js_note(const char *path, const char *text);
 static void (*kova_note)(const char *path, const char *text);
 #define KOVA_SYS_NOTE_AT(path) (kova_note = kova_js_note)
+#define KOVA_JS(name) extern
 #else
 #define KOVA_JS(name) __attribute__((import_module("kova"), import_name(#name))) extern
 KOVA_JS(write) void kova_js_write(int32_t stream, const void *at, size_t count);
 KOVA_JS(random) void kova_js_random(void *at, size_t count);
 KOVA_JS(monotonic) double kova_js_monotonic(void);
 KOVA_JS(wall) double kova_js_wall(void);
-KOVA_JS(call) uint32_t kova_js_call(const uint64_t *arguments, uint64_t *given, uint32_t module, uint32_t function);
-#define KOVA_SYS_JS_CALL kova_js_call
+#define KOVA_SYS_JS_START kova_sys_js_start
 // Starts a call that the page waits for (`os/browser/tasks.h`).
 static void kova_sys_js_start(void (*run)(void *), void *call, const char *at);
+// `kova_sys_note` has no file to write to, and JavaScript gets a panic's message anyway.
+#define KOVA_SYS_NOTE_AT(path) kova_js_write(KOVA_JS_NOTE, path, strlen(path))
+#endif
+
+KOVA_JS(call) uint32_t kova_js_call(const uint64_t *arguments, uint64_t *given, uint32_t module, uint32_t function);
+#define KOVA_SYS_JS_CALL kova_js_call
+#undef KOVA_JS
 // Sets what the page may call inside an event (`os/browser/tasks.h`).
 static void kova_sys_js_filter(uint32_t (*run)(uint32_t test, uint32_t event));
 // Waits for `kova_page_came` with the address of `place`'s sixteen bytes, or for the stop (`os/browser/tasks.h`).
 struct kova_stop;
 static void kova_sys_js_wait(void *place, const struct kova_stop *stop, const char *at);
-#undef KOVA_JS
-
-// `kova_sys_note` has no file to write to, and JavaScript gets a panic's message anyway.
-#define KOVA_SYS_NOTE_AT(path) kova_js_write(KOVA_JS_NOTE, path, strlen(path))
-#endif
 
 // The calls' stack is the engine's, out of a program's reach, so the runtime finds no frame: JavaScript makes the
 // trace (`trace.mjs`).

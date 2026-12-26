@@ -149,6 +149,13 @@ overflows() {
 overflows large 256 'panic: stack overflow: C that a task calls has 256 KiB with it'
 overflows deeper 1000 'panic: stack overflow'
 
+if [ "$4" = dev ]; then
+    for flag in '-sMODULARIZE' '--closure 1'; do
+        if EMCC_CFLAGS="$flag" "$kova" build --target=browser-wasm --out-dir="$scratch/out" "$here" 2> "$scratch/said"; then exit 1; fi
+        grep -qF -- "${flag% 1}" "$scratch/said" && grep -qF 'out of EMCC_CFLAGS' "$scratch/said" || { cat "$scratch/said"; exit 1; }
+    done
+fi
+
 # refused SAYS C: the program with this line in its C isn't built, and the error says why.
 refused() {
     mkdir "$scratch/refused"

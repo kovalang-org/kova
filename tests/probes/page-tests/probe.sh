@@ -40,11 +40,30 @@ clean() {
 }
 
 if [ "$4" = c ]; then
+    # The same promises, streams and panic checks as without C, in the tests that also call C.
+    cp -R "$here/with_c" "$scratch/with_c"
+    cp -R "$here/calls/js" "$here/calls/js.js" "$scratch/with_c/"
+    cp "$here/calls/src/"*.kova "$scratch/with_c/src/"
     for name in chrome firefox; do
         browser $name
         tests 1 with_c
+        # Check every write of the stack pointer as tasks start, suspend, resume and end.
+        (cd "$scratch/with_c" && EMCC_CFLAGS=-sSTACK_OVERFLOW_CHECK=2 "$kova" test --target=browser-wasm --name='calls C' \
+            --name='a promise and a stream whose errors Kova catches' --name='a throw' --name='changes its page' \
+            --name='fetches from the test page' --name='a filter panics while main waits')
+        clean
         sed "/^    replay: /d" "$scratch/with_c.txt" | diff "$here/with_c.txt" -
     done
+    # A slow module doesn't use the test's time. Once it starts, even a busy loop has a limit.
+    echo '{ const until = performance.now() + 2500; while (performance.now() < until) {} }' > "$scratch/slow.js"
+    status=0
+    (cd "$scratch/with_c" && EMCC_CFLAGS="--pre-js $scratch/slow.js" "$kova" test --target=browser-wasm --release \
+        --internal-test-timeout=2 --name=loops --name='calls C') > "$scratch/slow.txt" || status=$?
+    cat "$scratch/slow.txt"
+    [ "$status" = 1 ]
+    grep -q '^pass .*"calls C"' "$scratch/slow.txt"
+    grep -A1 '^FAIL .*"loops"' "$scratch/slow.txt" | grep -q 'test timed out'
+    clean
     exit
 fi
 browser "$4"

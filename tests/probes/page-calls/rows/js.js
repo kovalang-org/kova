@@ -79,7 +79,7 @@ export function risky(what) {
 }
 
 /** @throws */
-export function fails() { document.title = ""; }
+export function fails() { throw new Error("on purpose"); }
 
 export function nothing() { return "which nobody gets"; }
 

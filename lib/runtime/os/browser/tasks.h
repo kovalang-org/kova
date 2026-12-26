@@ -53,10 +53,11 @@ enum {
 #endif
 
 struct kova_page_stack {
+    uintptr_t low; // First: Emscripten reads it when switching stacks.
     struct kova_io_locals locals;
     struct kova_page_stack *next; // In the queue of those that can go on, or of the idle.
     struct kova_task *job;        // What it starts with as it runs.
-    uintptr_t low, sp;
+    uintptr_t sp;
 };
 
 struct kova_page_wait {
@@ -111,6 +112,7 @@ KOVA_JS(ended) void kova_js_ended(void *call);
 struct kova_page_stack;
 extern void kova_js_suspend(struct kova_page_stack *stack, struct kova_page_stack *next,
                             struct kova_page_stack *(*task)(struct kova_page_stack *), struct kova_page_stack *(*turn)(int));
+extern void kova_js_limits(struct kova_page_stack *top, int fresh);
 extern void kova_js_turn(void);
 extern void kova_js_timer(double ms);
 // Has `kova_page_turn` called before the page is drawn next.
@@ -244,7 +246,7 @@ static struct kova_page_stack *kova_page_stack_new(const char *at) {
     // Its record is the block's last bytes.
     const uintptr_t top = ((uintptr_t)low + KOVA_PAGE_STACK - sizeof(struct kova_page_stack)) & ~(uintptr_t)15;
     struct kova_page_stack *s = (void *)top;
-    *s = (struct kova_page_stack){.low = (uintptr_t)low, .sp = top};
+    *s = (struct kova_page_stack){.low = (uintptr_t)low};
     *(uint64_t *)low = KOVA_PAGE_MARK;
     kova_page.stacks++;
     return s;
@@ -323,18 +325,28 @@ static void kova_page_leave(void) {
 __attribute__((noinline)) static void kova_page_switch(struct kova_page_stack *s, struct kova_page_stack *next) {
     s->locals = kova_io_save();
     s->sp = kova_stack_pointer();
-    if (s == &kova_page_main) kova_page.base = s->sp;
-    else kova_stack_pointer_set(kova_page.base);
     kova_page_leave();
     kova_page_check(s);
+    if (s == &kova_page_main) kova_page.base = s->sp;
+    else {
+#ifdef __EMSCRIPTEN__
+        kova_js_limits(NULL, 0);
+#endif
+        kova_stack_pointer_set(kova_page.base);
+    }
     KOVA_JS_SUSPEND(s, next);
+#ifdef __EMSCRIPTEN__
+    if (s != &kova_page_main) kova_js_limits(s, 0);
+#endif
     kova_stack_pointer_set(s->sp);
     kova_page_enter(s);
     kova_io_restore(s->locals);
 }
 
-// Runs one task after the other on `s`, until none is left for it. Gives who goes on then.
-__attribute__((noinline)) static struct kova_page_stack *kova_page_run(struct kova_page_stack *s) {
+// Runs one task after the other on `s`, until none is left for it. Returns the page's stack pointer,
+// which may have changed while `s` waited. Called from assembly, as is kova_page_finish.
+uintptr_t kova_page_run(struct kova_page_stack *s, uintptr_t base) {
+    kova_page.base = base;
     for (;;) {
         kova_page_enter(s);
         struct kova_task *t = s->job;
@@ -343,7 +355,10 @@ __attribute__((noinline)) static struct kova_page_stack *kova_page_run(struct ko
         kova_page_check(s);
         struct kova_page_stack *next = kova_page_next(s);
         if (next == s) continue;
-        if (kova_page.idles == KOVA_PAGE_IDLE) return next;
+        if (kova_page.idles == KOVA_PAGE_IDLE) {
+            s->next = next;
+            return kova_page.base;
+        }
         s->next = kova_page.idle;
         kova_page.idle = s;
         kova_page.idles++;
@@ -361,19 +376,21 @@ void kova_page_begin(void) {
 }
 #endif
 
-// A new stack's call, which gives what runs after it. `__stack_pointer` is changed below this function alone, which
-// has no frame there.
-struct kova_page_stack *kova_page_task(struct kova_page_stack *s) {
-    kova_page.base = kova_stack_pointer();
-    kova_stack_pointer_set(s->sp);
-    struct kova_page_stack *next = kova_page_run(s);
-    kova_stack_pointer_set(kova_page.base);
+// Back on the page's stack, give what goes on after this task.
+struct kova_page_stack *kova_page_finish(struct kova_page_stack *s) {
+    struct kova_page_stack *next = s->next;
     kova_page_leave();
     // Another at its address would take its limits.
     kova_stack_asked = (struct kova_stack_room){0};
     kova_sys_unmap((void *)s->low, KOVA_PAGE_STACK);
     kova_page.stacks--;
     return next;
+}
+
+// The page's stack is shared by all these calls. Keep nothing on it across a suspension, not even
+// a spill of `s` at -O0. A new stack starts at the address of its record (kova_page_stack_new).
+__attribute__((naked)) struct kova_page_stack *kova_page_task(struct kova_page_stack *s) {
+    KOVA_STACK_RUN(kova_page_run, kova_page_finish);
 }
 
 // The page had the turn it was asked for, the time has come, or it draws next: gives what runs now, or NULL.
@@ -516,7 +533,7 @@ KOVA_SYS bool kova_io_defer_cpu_start(struct kova_task *t) {
     return false;
 }
 
-#ifdef KOVA_SYS_JS_CALL
+#ifdef KOVA_SYS_JS_START
 // ── Calls that the page waits for ───────────────────────────────────────────────────────────
 // Each is a task, so that it can wait and hold a lock, of a group that nothing ever ends.
 struct kova_page_call {
@@ -619,13 +636,24 @@ KOVA_PAGE_EXPORT(kova_page_running) uint32_t kova_page_running(void) {
 }
 
 static void kova_sys_js_filter(uint32_t (*run)(uint32_t test, uint32_t event)) {
+#ifdef __EMSCRIPTEN__
+    extern void kova_js_filter(uint32_t (*filter)(uint32_t, uint32_t), uint32_t (*running)(void));
+    kova_js_filter(kova_page_filter, kova_page_running);
+#else
     KOVA_REACHES(kova_page_filter);
     KOVA_REACHES(kova_page_running);
+#endif
     kova_page_test = run;
 }
 
 static void kova_sys_js_wait(void *at_place, const struct kova_stop *stop, const char *at) {
+#ifdef __EMSCRIPTEN__
+    // As for task and turn, pass its table index rather than keep an export in every program.
+    extern void kova_js_listen(struct kova_page_stack *(*came)(struct kova_page_place *));
+    kova_js_listen(kova_page_came);
+#else
     KOVA_REACHES(kova_page_came);
+#endif
     struct kova_page_place *place = at_place;
     kova_page.outside++;
     kova_word_lock_take(&place->lock);

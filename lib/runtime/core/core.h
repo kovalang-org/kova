@@ -701,8 +701,8 @@ KOVA_RT void kova_os_js_filter(void *run, const char *at) {
 
 // `os::js_start()`: runs `run(call)`, a C function, as a task of its own, which nothing in the program waits for.
 KOVA_RT void kova_os_js_start(void *run, void *call, const char *at) {
-#ifdef KOVA_SYS_JS_CALL
-    kova_sys_js_start((void (*)(void *))run, call, at);
+#ifdef KOVA_SYS_JS_START
+    KOVA_SYS_JS_START((void (*)(void *))run, call, at);
 #else
     (void)run, (void)call;
     kova_panic("only a page can start a call that it waits for", at);

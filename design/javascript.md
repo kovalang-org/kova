@@ -118,7 +118,7 @@ let wide: f64 = js::width(panel)
 - **`js.js` imports only from `js/` beside it.** Then what a build must copy is two names, without following imports through a third-party library, whose own imports can be computed.
 - **An element of the page is a [`browser::Element`](#the-page),** in place of a handle of `js.js`'s own, so that one made by `std` goes to `js.js` and back. The kind that the JSDoc names is checked both ways when the call runs: Kova has one type for all kinds, so its checker can't.
 
-A program in `cmd/` cannot use `js.js` or `std::browser`. Neither a program nor a test can combine either with C (`not-built`).
+A program, including one in `cmd/`, may use C, `js.js` and `std::browser` together. The page imports the same JavaScript whether the program links C or not ([Calls of JavaScript](compiler/wasm.md#calls-of-javascript)).
 
 ## The page
 

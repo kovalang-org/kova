@@ -50,3 +50,11 @@ export function breaks(text) {
 export async function refuses() {
     throw new RangeError("caught by Kova too");
 }
+
+export function later() {
+    setTimeout(() => document.body.dispatchEvent(new Event("later")), 0);
+}
+
+export function type_input() {
+    document.querySelector("input").dispatchEvent(new Event("input"));
+}

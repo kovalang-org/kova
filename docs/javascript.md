@@ -254,7 +254,7 @@ fn main(io: std::Io) {
 - **Text is never code.** `set_text` shows `<b>` as it is written, and there is no `innerHTML`. `set_attribute` panics on `onclick` and the like and on `srcdoc`, and an address that begins with `javascript:` becomes `about:blank`. A `<script>` or `<base>` can't be made or changed.
 - **`store` gives whether the browser kept the text,** and null removes it. `go` shows another address of the same site without loading it, and gives false for one of another site.
 - [Events](#events) go to the loop that owns the page’s state.
-- It is for a page alone: for another target `import std::browser` is an error (`target-lacks`), and so is a call that leads to it through a dependency. C, and a program of `cmd/`, can't have it yet (`not-built`).
+- It is for a page alone: for another target `import std::browser` is an error (`target-lacks`), and so is a call that leads to it through a dependency.
 
 What isn't there, as the size of an element or a canvas, is a function of `js.js` that takes the element.
 
@@ -472,7 +472,7 @@ Kova reads `export function name(a, b)`, `async` or not, with plain parameters, 
 
 ## Where It Runs
 
-- **A program with a `main` that calls a `js.js`** builds to a page with `app.wasm` and an `app.js` that starts it: `<script type="module" src="app.js"></script>`. `kova run` serves its page ([A Page](platforms.md#a-page)). Its tasks may call JavaScript, and other tasks go on only once such a call has returned. A library has the three files [above](#the-module).
+- **A program with a `main` that calls a `js.js`** builds to a page with `app.wasm` (`app.c.js` with C) and an `app.js` that starts it: `<script type="module" src="app.js"></script>`. `kova run` serves its page ([A Page](platforms.md#a-page)). Its tasks may call JavaScript, and other tasks go on only once such a call has returned. A library has the three files [above](#the-module).
 - Beside them, `js/PACKAGE/` holds the package's `js.js` and its folder `js/`, unchanged. A dependency's stand in a folder of their own.
 - `kova check` checks the calls on every target the package lists, and `targets` must have `browser-wasm`. Only a page has JavaScript: a program or a test on a computer that gets to such a call panics.
-- `not-built`: `js.js` together with C, and in a program of `cmd/`.
+- A program can `import c` and `import js` together, in `src/` or `cmd/NAME/`. A game can draw with raylib and keep a score in `localStorage` through `js.js`. A task waiting for a promise or the next item of a stream lets the game loop go on. Leave `-sMODULARIZE`, `-sEXPORT_NAME` and `--closure` out of `EMCC_CFLAGS`: the page starts C through the global `Module`, and Closure cannot compile the private fields used by tasks.

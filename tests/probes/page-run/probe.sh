@@ -203,12 +203,31 @@ TEXT
     [ "$(grep -c 'index 3' "$scratch/page.err")" = 1 ]
     ;;
 c)
+    # Run page-calls after C has read a file. The same arguments and results as without C.
+    calls=$here/../page-calls
+    cp -R "$calls/kit" "$scratch/"
+    cp -R "$calls/rows/js" "$calls/rows/js.js" "$scratch/with_c/"
+    sed -n '/^\[deps\]/,$p' "$calls/rows/kova.toml" >> "$scratch/with_c/kova.toml"
+    sed 's/^fn main()/fn rows()/' "$calls/rows/src/rows.kova" > "$scratch/with_c/src/rows.kova"
+    sed -i '/c::print_first_line/a\    rows()' "$scratch/with_c/src/with_c.kova"
+    # Grow the heap inside the first number call, after the arguments were read but before the result is written.
+    cat >> "$scratch/with_c/first_line.c" <<'C'
+
+#include <emscripten.h>
+#include <emscripten/heap.h>
+EMSCRIPTEN_KEEPALIVE int grow(void) {
+    return emscripten_resize_heap(emscripten_get_heap_size() + 65536);
+}
+C
+    sed -i 's/function number(a, b) {/function number(a, b) { if (!Module._grow()) throw Error("could not grow");/' "$scratch/with_c/js.js"
+    # `run` replaces a control character (the NUL in the text row) before writing it to the terminal.
+    { echo "read: a file of the page's"; sed 's/\x00/�/g' "$calls/expected.txt"; } > "$scratch/expected"
     start with_c
     for name in chrome firefox; do
         : > "$scratch/with_c.out"
         open $name
-        until_it grep -q '^read: ' "$scratch/with_c.out"
-        [ "$(cat "$scratch/with_c.out")" = "read: a file of the page's" ]
+        until_it grep -q "^a dependency's: " "$scratch/with_c.out"
+        cmp "$scratch/expected" "$scratch/with_c.out"
         kill "${running[-1]}"
         wait "${running[-1]}" || true
         unset 'running[-1]'
