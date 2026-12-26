@@ -25,6 +25,10 @@ static struct kova_host_pipe *kova_host_pipe_of(int32_t fd, bool take) {
     return found;
 }
 
+void kova_host_stop_guard(int32_t fd) {
+    (void)fd; // A job takes the place of the guard.
+}
+
 int32_t kova_host_pipe(int32_t *fds, size_t fds_len) {
     (void)fds_len;
     HANDLE in, out;

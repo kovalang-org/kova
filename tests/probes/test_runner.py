@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import run
 import watchdog
+import process_group
 
 
 class RunnerTests(unittest.TestCase):
@@ -112,7 +113,7 @@ class RunnerTests(unittest.TestCase):
 
         def spawn(argv, *, cwd, env, start_new_session, **_):
             probe = argv[-4].parent.name
-            self.assertEqual(argv[3:8], ['timeout', '--verbose', '--kill-after=5', '150', 'bash'])
+            self.assertEqual(argv[3:8], ['timeout', '--verbose', '--kill-after=5', '750', 'bash'])
             self.assertEqual(argv[-4].name, 'probe.sh')
             self.assertEqual(argv[-1], cwd)
             self.assertEqual(env['TMPDIR'], str(cwd))
@@ -211,8 +212,8 @@ class RunnerTests(unittest.TestCase):
         for marked, leaked in ((True, False), (False, True)):
             with self.subTest(exiting=marked):
                 child = subprocess.Popen(['sleep', '0.3'])
-                with child, patch.object(watchdog, 'exiting', return_value=marked):
-                    self.assertEqual(watchdog.reap_leftovers(), leaked)
+                with child, patch.object(process_group, 'exiting', return_value=marked):
+                    self.assertEqual(process_group.reap_leftovers(), leaked)
                     child.returncode = 0  # Reaped by reap_leftovers.
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc/PID/stat')
@@ -220,16 +221,32 @@ class RunnerTests(unittest.TestCase):
         child = subprocess.Popen(['sleep', '60'])
         with child:
             try:
-                self.assertFalse(watchdog.exiting(child.pid))
+                self.assertFalse(process_group.exiting(child.pid))
             finally:
                 child.kill()
-        self.assertTrue(watchdog.exiting(child.pid))  # Gone.
+        self.assertTrue(process_group.exiting(child.pid))  # Gone.
         # Fields 3 on follow the last `)`; the ninth, flags, has PF_EXITING.
         stat = '7 (a) b) R 1 7 7 0 -1 4194372 0'
-        with patch.object(watchdog.Path, 'read_text', return_value=stat):
-            self.assertTrue(watchdog.exiting(7))
-        with patch.object(watchdog.Path, 'read_text', return_value=stat.replace('4194372', '4194368')):
-            self.assertFalse(watchdog.exiting(7))
+        with patch.object(process_group.Path, 'read_text', return_value=stat):
+            self.assertTrue(process_group.exiting(7))
+        with patch.object(process_group.Path, 'read_text', return_value=stat.replace('4194372', '4194368')):
+            self.assertFalse(process_group.exiting(7))
+
+    def test_watchdog_counts_only_time_without_progress(self):
+        # Two builds on a busy machine, then a hang. A fresh log line or temp file restarts the clock.
+        child = unittest.mock.Mock(pid=42)
+        child.wait.return_value = 0
+        with patch.object(watchdog.subprocess, 'Popen', return_value=child), \
+                patch.object(watchdog.os, 'waitid', return_value=None), patch.object(watchdog.os, 'kill') as kill, \
+                patch.object(watchdog.time, 'sleep'), \
+                patch.object(watchdog.signal, 'signal'), patch.object(process_group, 'adopt_orphans', return_value=True), \
+                patch.object(process_group, 'reap_leftovers', return_value=False), \
+                patch.object(watchdog.time, 'monotonic', side_effect=[0, 100, 200, 300, 350]), \
+                patch.object(watchdog, 'progress', side_effect=[(0, 0), (1, 0), (1, 1), (1, 1), (1, 1)]), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(watchdog.main(['probe']), 124)
+        self.assertIn('for 150 s', err.getvalue())
+        kill.assert_called_once_with(42, signal.SIGTERM)
 
     def test_watchdog_timeout_reaps_detached_child(self):
         pidfile, child = self.start_watchdog_with_detached_child('3')

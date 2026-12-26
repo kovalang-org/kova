@@ -37,7 +37,7 @@ static void *launches(void *arg) {
         struct trace *t = kova_host_trace_start(0, i >= 4);
         assert(t);
         assert(!kova_host_spawn((const uint8_t *)tool, strlen(tool) + 1, 1, NULL, 0, -1, NULL, 0,
-                                streams, 3, NULL, 0, NULL, 0, t, &pid, &error));
+                                streams, 3, NULL, 0, NULL, 0, t, false, &pid, &error));
         size_t count = kova_host_trace_join(t);
         int status;
         assert(waitpid(pid, &status, 0) == pid);
@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
     struct trace *t = kova_host_trace_start(0, mode != 0);
     assert(t);
     assert(kova_host_spawn(words, len, argc - 2, NULL, 0, -1, NULL, 0,
-                           NULL, 0, NULL, 0, NULL, 0, t, &pid, &report) == 0);
+                           NULL, 0, NULL, 0, NULL, 0, t, false, &pid, &report) == 0);
     assert(report == 0);
     size_t count = kova_host_trace_join(t);
     int status;

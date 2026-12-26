@@ -1,9 +1,11 @@
 """Runs a page in a browser without a window, and takes what the page gives back."""
 
+from contextlib import contextmanager, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import queue
+import select
 import shutil
 import signal
 import subprocess
@@ -12,7 +14,7 @@ import tempfile
 import threading
 import time
 
-from process_group import signal_group
+from process_group import adopt_orphans, reap_leftovers, signal_group
 
 # Each browser, by the names it may have on the PATH, and what starts it on an address with a profile of its own.
 # Chrome stays when its page's process dies, and says so only in its log.
@@ -22,10 +24,76 @@ BROWSERS = {
                 '--user-data-dir={}')),
     'firefox': (('firefox',), ('--headless', '--no-remote', '--profile', '{}')),
 }
-# It has no mode without a window: a tab of the user's own, which closes itself. So only for who asks for it.
-# `-W` has `open` wait for Safari, as a command that has ended says that the browser has.
+# Use a private WebKit view as `kova test` does. Killing `open -W` leaves a tab of the user's Safari running.
 if sys.platform == 'darwin' and os.environ.get('KOVA_TEST_SAFARI'):
-    BROWSERS['safari'] = (('open',), ('-W', '-g', '-a', 'Safari'))
+    BROWSERS['safari'] = (('osascript',), ('-l', 'JavaScript', '-e', """
+        ObjC.import('WebKit');
+        ObjC.import('AppKit');
+        function run([address]) {
+            const app = $.NSApplication.sharedApplication;
+            app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+            const config = $.WKWebViewConfiguration.alloc.init;
+            config.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
+            const frame = $.NSMakeRect(-20000, -20000, 1280, 720);
+            const view = $.WKWebView.alloc.initWithFrameConfiguration(frame, config);
+            view._setWindowOcclusionDetectionEnabled(false);
+            const window = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(frame, 0, 2, false);
+            window.contentView = view;
+            window.orderFrontRegardless;
+            view.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(address)));
+            app.run;
+        }
+    """))
+
+
+@contextmanager
+def private_profile():
+    # A launcher may rename its profile. Never recursively remove a replacement at that name.
+    path = tempfile.mkdtemp(prefix='kova-browser-', dir='/tmp')
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield path
+    finally:
+        try:
+            for entry in os.scandir(fd):
+                with suppress(FileNotFoundError):
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.name, dir_fd=fd)
+                    else:
+                        os.unlink(entry.name, dir_fd=fd)
+            with suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(fd), os.lstat(path)):
+                    os.rmdir(path)
+        finally:
+            os.close(fd)
+
+
+def watch(program, browser, address):
+    """Only the runner holds stdin's write end. Even SIGKILL closes it. Keep the profile and the whole
+    browser group here, not just the launcher, which may be a script or start other processes."""
+    # A supervisor may ask every descendant to stop. Don't die before the runner closes the pipe.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, lambda *_: None)
+    # Even if the caller ignored SIGCHLD, the launcher must keep its PID until we wait.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    subreaper = adopt_orphans()
+    line = select.poll()
+    line.register(0, select.POLLIN)
+    with private_profile() as profile:
+        command = [program, *(flag.replace('{}', profile) for flag in BROWSERS[browser][1]), address]
+        env = dict(os.environ, TMPDIR=profile, MAC_CHROMIUM_TMPDIR=profile)
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        try:
+            while not line.poll(200):
+                # Keep the leader waitable until after the kill so the group number can't be reused.
+                if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    break
+        finally:
+            signal_group(child.pid, signal.SIGKILL)
+            child.wait()
+            if subreaper:
+                reap_leftovers()
+        return child.returncode
 
 
 class Failed(Exception):
@@ -103,12 +171,10 @@ def run(program, browser, files, script, timeout, handler=Handler):
     given, progress = queue.Queue(), Progress()
     served = {'/page.html': PAGE, '/main.mjs': script.encode(), **files}
     with (ThreadingHTTPServer(('127.0.0.1', 0), partial(handler, served, given, progress)) as server,
-          tempfile.TemporaryDirectory(prefix='kova-browser-', ignore_cleanup_errors=True) as profile,
           tempfile.TemporaryFile() as errors):
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
-        command = [program, *(flag.format(profile) for flag in BROWSERS[browser][1]),
-                   f'http://127.0.0.1:{server.server_port}/page.html']
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        command = [sys.executable, '-EB', __file__, program, browser, f'http://127.0.0.1:{server.server_port}/page.html']
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                  stderr=errors, start_new_session=True)
         try:
             end = time.monotonic() + timeout
@@ -131,6 +197,10 @@ def run(program, browser, files, script, timeout, handler=Handler):
                         how += f': {said}'
                     raise Failed(f'{browser} {how}\n{progress}') from None
         finally:
-            signal_group(child.pid, signal.SIGKILL)
+            child.stdin.close()
             child.wait()
             server.shutdown()
+
+
+if __name__ == '__main__':
+    sys.exit(watch(*sys.argv[1:]))

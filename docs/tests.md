@@ -223,7 +223,7 @@ test "a full channel with no receiver deadlocks" (sim: testing::World) panics "a
 In a package with `targets = ["browser-wasm"]`, or with `--target=browser-wasm`, `kova test` runs the tests in a real browser on this machine, without a window. Selection, output, `replay:` line and exit status are those of any other test.
 
 - It takes the first it finds of Chrome, Chromium, Edge and Firefox, and on macOS, where there is none of them, the WebKit that Safari is made of. `KOVA_BROWSER` names another: `chrome`, `chromium`, `edge`, `firefox`, `safari` (macOS alone), or the path of a browser. `KOVA_BROWSER=firefox kova test` tests in Firefox.
-- The browser has an empty profile, which is deleted afterwards. Yours isn't touched.
+- The browser has an empty profile, deleted afterwards. On Linux and macOS, even killing `kova test` while a page runs ends the browser and removes its profile. Yours isn't touched.
 - Each test has a page of its own with nothing stored, one after the other in one browser. A page that dies fails its test, and the next one gets a new browser.
 - The files of the package's `web/` are there, for a `js.js` to fetch and for C to open ([A Page](platforms.md#a-page)).
 - What a [`js.js`](javascript.md#calling-javascript) writes to the console is shown with what the test printed.

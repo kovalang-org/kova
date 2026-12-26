@@ -3,7 +3,7 @@
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, const uint8_t *exe_path, size_t exe_len,
-                        void *trace, int32_t *pid, int32_t *exec_error) {
+                        void *trace, bool group, int32_t *pid, int32_t *exec_error) {
     char *word_copy = NULL, *env_copy = NULL, *cwd_copy = NULL, *exe_copy = NULL;
     char **argv = kova_host_words(words, words_len, count, &word_copy);
     char **envp = environ;
@@ -44,6 +44,10 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     if ((err = posix_spawn_file_actions_init(&actions)) != 0) goto words;
     if ((err = posix_spawnattr_init(&attr)) != 0) goto actions;
     short flags = POSIX_SPAWN_SETSIGMASK;
+    if (group) {
+        flags |= POSIX_SPAWN_SETPGROUP;
+        if ((err = posix_spawnattr_setpgroup(&attr, 0)) != 0) goto attr;
+    }
     if ((err = kova_host_inherit(&actions, stdio, stdio_len, &flags)) != 0) goto attr;
     if ((err = posix_spawnattr_setflags(&attr, flags)) != 0 ||
         (err = posix_spawnattr_setsigmask(&attr, &kova_host_start_mask)) != 0)

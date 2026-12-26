@@ -19,6 +19,21 @@ class BrowserLane(unittest.TestCase):
                 self.assertEqual(browser_lane.main('kova', 'report', sampled=False), 1)
                 self.assertEqual(said.getvalue(), f'FAIL: browser-wasm: this machine lacks {tool}\n')
 
+    def test_cleanup_does_not_follow_a_replaced_profile(self):
+        with TemporaryDirectory(dir='/tmp') as tmp:
+            moved = Path(tmp) / 'moved'
+            with browser.private_profile() as profile:
+                path = Path(profile)
+                path.rename(moved)
+                path.mkdir()
+                self.addCleanup(path.rmdir)
+                sentinel = path / 'keep'
+                sentinel.touch()
+                self.addCleanup(sentinel.unlink)
+                (moved / 'link').symlink_to(path)
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(list(moved.iterdir()), [])
+
     def test_a_browser_that_ends_early_fails_with_what_it_said(self):
         with TemporaryDirectory() as tmp:
             program = Path(tmp) / 'browser'

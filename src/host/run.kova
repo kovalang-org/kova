@@ -9,6 +9,7 @@
 
 import c
 import std
+import kova_compiler::target
 
 #c(never_blocks)
 pub fn process_cpu_ns() u64 {
@@ -39,6 +40,8 @@ pub struct RunOptions {
     pub stdin: Stream = Stream.Null,
     // The tie by which it dies with this process, for a child that will hold it.
     pub line: ?Lifeline = null,
+    // A directory passed to a guard, at the same descriptor number.
+    pub guard_dir: ?i32 = null,
     // A test's deadline in seconds, past which its tree is ended: the test driver runs one test
     // at a time then.
     pub test_timeout: ?u32 = null,
@@ -114,8 +117,8 @@ pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
     return try run_process(argv, options, options.file, false, null, mut trace)
 }
 
-// As `run`, but the child's tree is ended once `stop` is requested or this process is asked to end, with
-// `RunError.Interrupted`. It is this process's one child then, as under a test deadline.
+// On POSIX the child is a guard outside the terminal's group, tied to this process by its standard input.
+// On Windows every child already has a job that dies with this process.
 pub fn run_until(argv: []String, options: RunOptions, stop: std::Stop) RunResult!RunError {
     var trace = IncludeTrace{ .. }
     return try run_process(argv, options, options.file, false, stop.after(0ms), mut trace)
@@ -142,8 +145,14 @@ fn run_process(
     }
     var capture: Capture = try Capture.open(options.test_timeout)
     if until != null {
-        if !adopt_orphans() {
-            return RunError.CaseSubreaper
+        if running_target().os != target::Os.Windows {
+            let input: Pipe = try Pipe.open()
+            how.stdin = Stream.Fd{ fd: input.read }
+            how.group = true
+            if options.guard_dir != null {
+                how.keep->push(options.guard_dir)
+            }
+            capture.input = own input
         }
         capture.until = own until
     }
@@ -178,6 +187,7 @@ pub struct Capture {
     limit: ?u32,
     // What ends it before.
     until: ?std::Stop = null,
+    input: ?Pipe = null,
     // The crash notes from this one on may be the child's.
     from: u64,
 }
@@ -373,7 +383,7 @@ fn reap_adopted(leader: i32) {
     var pids = List<i32>.filled(64, 0)
     for {
         var count: i64 = c::kova_host_adopted(leader, mut pids, pids.len())
-        if count > i64(pids.len()) {
+        for count > i64(pids.len()) {
             pids = List<i32>.filled(usize(count), 0)
             count = c::kova_host_adopted(leader, mut pids, pids.len())
         }
@@ -388,10 +398,51 @@ fn reap_adopted(leader: i32) {
     }
 }
 
+// The guard is the browser's parent. Its standard input is the only link to the test runner. Watch the
+// launcher without reaping it so its process group number can't be reused before the kill.
+#c(blocks)
+pub fn guard_group(argv: []String) Term!RunError {
+    if !adopt_orphans() {
+        return RunError.CaseSubreaper
+    }
+    let how = Spawn{ stdin: Stream.Null, group: true, .. }
+    let started: Child!SystemError = Child.start(argv, how)
+    if started.error != null {
+        return RunError.System{ errno: started.error.errno }
+    }
+    var child: Child = own started
+    let fd: i32 = c::kova_host_exit_watch(child.pid)
+    let input: [1]i32 = [0]
+    if fd >= 0 {
+        c::kova_host_ready(input, 1, fd, -1)
+        c::kova_host_close(fd)
+    } else if fd == -2 {
+        // No pidfd on an older Linux kernel.
+        for !c::kova_host_exited(child.pid) && poll_streams(input) == 0 {}
+    }
+    c::kova_host_kill(-child.pid)
+    c::kova_host_wait_exited(child.pid)
+    reap_adopted(child.pid)
+    let term: Term!SystemError = child->wait()
+    if term.error != null {
+        return RunError.System{ errno: term.error.errno }
+    }
+    return term
+}
+
+// EOF without a stop byte: nobody remains to remove the test directory.
+#c(blocks)
+pub fn abandoned() bool {
+    let input: [1]i32 = [0]
+    var byte: [1]u8 = [0]
+    return c::kova_host_ready(input, 1, -1, 0) == 1 && c::kova_host_read(0, mut byte, 1) == 0
+}
+
 // Reads both pipes to their ends, and watches the leader meanwhile; whether its deadline passed.
 #c(blocks)
 fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!RunError {
-    var watch: Watch = try Watch.start(pid, s.limit, s.limit != null || s.until != null, observe)
+    let tree: bool = s.limit != null || (s.until != null && s.input == null)
+    var watch: Watch = try Watch.start(pid, s.limit, tree, observe)
     var buffer = List<u8>.filled(65536, 0)
     for s.out.read != -1 || s.err.read != -1 || watch.active {
         if observe && check_interrupted().error != null {
@@ -399,11 +450,17 @@ fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!
         }
         if (
             s.until != null
-            && watch.active
+            && !watch.expired
             && (s.until.requested() || check_interrupted().error != null)
         ) {
-            watch->expire()
-            continue
+            if s.input == null {
+                watch->expire()
+                continue
+            }
+            // We keep the read end too, so an early exit can't give us SIGPIPE.
+            c::kova_host_stop_guard(s.input.write)
+            s.input->close_write()
+            watch.expired = true
         }
         var fds = List<i32>.new()
         if s.out.read != -1 {
@@ -424,7 +481,7 @@ fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!
                 continue
             }
             timeout = i32(math_min(left, 1 << 30))
-        } else if watch.active && s.until != null {
+        } else if s.until != null && !watch.expired {
             timeout = 10
         } else if observe {
             // Even with no output left, allow interruption before joining the observer.

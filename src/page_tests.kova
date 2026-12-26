@@ -2,6 +2,7 @@
 
 import std
 import std::fs
+import std::hex
 import std::net
 import std::time
 import kova_compiler::browser
@@ -32,6 +33,53 @@ pub fn clear_page_dir(dir: String, io: std::Io) {
             return
         }
     }
+}
+
+// A normal stop leaves the directory to the runner, which still needs the notes and may start another browser.
+fn browser_guard(args: []String, io: std::Io) u8 {
+    if args.len() < 5 {
+        return 125
+    }
+    let dir: String = args[2]
+    let prefix = "/tmp/kova-test-"
+    if !dir.starts_with(prefix) || dir.len() != prefix.len() + 16 {
+        return 125
+    }
+    if hex::decode(dir.bytes()[prefix.len()..]).error != null {
+        return 125
+    }
+    let fd: ?i32 = i32.parse(args[3])
+    if fd == null || fd < 3 {
+        return 125
+    }
+    let held: host::WrittenDir!host::SystemError = host::WrittenDir.inherited(fd)
+    if held.error != null || !held.is_dir(dir) || !held.matches_path(dir) {
+        return 125
+    }
+    let term: host::Term!host::RunError = host::guard_group(args[4..])
+    if host::abandoned() {
+        // Empty only the inherited directory, never a replacement at the same name.
+        for _ in 0..<100 {
+            held.clear()
+            if !held.matches_path(dir) || fs::remove(dir, io).error == null {
+                break
+            }
+            if time::sleep(20ms, io).error != null {
+                break
+            }
+        }
+    }
+    if term.error != null {
+        if term.error == host::RunError.CaseSubreaper {
+            host::write_stderr(
+                "can't supervise the browser; run with /proc mounted for this PID namespace and child subreapers allowed\n",
+            )
+        } else {
+            host::write_stderr("${term.error}\n")
+        }
+        return 125
+    }
+    return term.program_status()
 }
 
 // Time for a page to load the program, and separately to send the results.
@@ -187,7 +235,7 @@ fn (p: PageTests).in_browser(
     let cpu = io.cpu()
     taskgroup (io) {
         spawn site.serve(mut listener, over, io)
-        spawn browser::open(words, env, run.state, over, own heard.sender, cpu)
+        spawn browser::open(p.dir, words, env, run.state, over, own heard.sender, cpu)
         left = run_pages(run, site, first, order, heard.receiver, turns.sender, events, io)
         over.request()
     }

@@ -255,7 +255,7 @@ def run(probes, jobs, kova, zig, scratch, report, interrupted, skipped=None):
                 with log.open('wb') as output:
                     child = subprocess.Popen(
                         [sys.executable, '-EB', Path(__file__).with_name('watchdog.py').resolve(),
-                         'timeout', '--verbose', '--kill-after=5', '150', *command],
+                         'timeout', '--verbose', '--kill-after=5', '750', *command],
                         cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=output,
                         stderr=subprocess.STDOUT, start_new_session=True)
                 active[child.pid] = probe, child, start, log

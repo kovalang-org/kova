@@ -1,5 +1,9 @@
 // Children awaited, asked and ended, and the pipes and descriptors they are heard through.
 
+void kova_host_stop_guard(int32_t fd) {
+    while (write(fd, "x", 1) < 0 && errno == EINTR) {}
+}
+
 int32_t kova_host_wait(int32_t pid, int32_t *status) {
     int s;
     for (;;) {

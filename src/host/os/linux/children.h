@@ -21,6 +21,10 @@ int32_t kova_host_exit_watch(int32_t pid) {
 }
 
 bool kova_host_subreaper(void) {
+    // A container may see a different PID namespace's procfs, or no children file at all.
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%d/children", (int)getpid());
+    if (access(path, R_OK) != 0) return false;
     return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0;
 }
 
@@ -32,7 +36,10 @@ int64_t kova_host_adopted(int32_t leader, int32_t *out, size_t out_len) {
     int64_t count = 0;
     long pid;
     while (fscanf(f, "%ld", &pid) == 1) {
-        if (pid == leader) continue;
+        if (pid == leader || pid <= 0 || pid > INT32_MAX) continue;
+        // Never trust a numeric PID alone. Only our unreaped children keep their number for us.
+        siginfo_t info;
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | WNOHANG) != 0) continue;
         if ((size_t)count < out_len) out[count] = (int32_t)pid;
         count++;
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# needs: curl google-chrome firefox pgrep
+# needs: curl google-chrome firefox pgrep ps python3
 # linux-only: it finds the browser's processes by /proc's command lines
 # x86-64-only: every host writes the same pages, and Chrome for Linux is for x86-64 alone
 # variants: chrome firefox c
@@ -88,7 +88,7 @@ sed -E '/^    replay: /d; /^ +(at .*\(?|.*@)(js|app\.js|wasm:)/d' "$scratch/call
 # The address of a run's pages is a secret, and so is all behind it.
 (cd "$here/calls" && exec "$kova" test --target=browser-wasm --name=loops) > "$scratch/loops.txt" 2>&1 &
 loops=$!
-for _ in $(seq 200); do
+for _ in $(seq 1200); do
     [ ! -s "$scratch/started" ] || break
     sleep 0.1
 done
@@ -113,6 +113,9 @@ ended=0
 wait "$loops" || ended=$?
 [ "$ended" != 0 ] || { cat "$scratch/loops.txt"; exit 1; }
 clean
+
+# Also an uncatchable kill, an interrupt or a closed terminal while the page is already running.
+python3 -B "$here/lifetime.py" "$kova" "$4" "$scratch"
 
 # A name that doesn't say which options it takes starts nothing.
 cp "$KOVA_BROWSER" "$scratch/other"

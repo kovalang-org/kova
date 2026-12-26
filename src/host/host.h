@@ -84,13 +84,13 @@ int32_t kova_host_batch_restore(int32_t saved);
 // device, else that descriptor. `keep` descriptors stay open in it at their numbers. It starts
 // with the signal mask this process started with. `exe_path`, if nonempty, overrides the selected
 // executable but not argv[0].
-// With a trace, stop before exec and return the launcher errno in `exec_error`.
+// `group` starts a new process group on POSIX. With a trace instead, stop before exec and return the launcher errno in `exec_error`.
 // The child's pid in `pid`; returns errno, except that Windows protection errors 225 and 4551
 // retain their numbers (outside the range of UCRT errno).
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, const uint8_t *exe_path, size_t exe_len,
-                        void *trace, int32_t *pid, int32_t *exec_error);
+                        void *trace, bool group, int32_t *pid, int32_t *exec_error);
 // Waits for child `pid` (-1: any) and reaps it: its status in `status` (the system's word); errno.
 int32_t kova_host_wait(int32_t pid, int32_t *status);
 // `kova_host_wait` for a child `kova_host_track` gave `slot`: it leaves the slot once it has ended
@@ -108,6 +108,8 @@ int32_t kova_host_status_kind(int32_t status, int32_t *value);
 // Sends child `pid`, not reaped yet, SIGKILL; SIGTERM.
 void kova_host_kill(int32_t pid);
 void kova_host_ask_to_end(int32_t pid);
+// One byte on a guard's pipe: a normal stop, as opposed to the parent's death.
+void kova_host_stop_guard(int32_t fd);
 // A close-on-exec pipe: its read end in fds[0]; errno.
 int32_t kova_host_pipe(int32_t *fds, size_t fds_len);
 // read(2): bytes read, 0 at end of file, -errno.

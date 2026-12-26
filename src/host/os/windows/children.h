@@ -69,8 +69,8 @@ static uint8_t kova_host_give(HANDLE *out, int i, int32_t fd) {
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, const uint8_t *exe_path, size_t exe_len,
-                        void *trace, int32_t *pid, int32_t *exec_error) {
-    (void)words_len, (void)env_len, (void)stdio_len, (void)keep, (void)trace;
+                        void *trace, bool group, int32_t *pid, int32_t *exec_error) {
+    (void)words_len, (void)env_len, (void)stdio_len, (void)keep, (void)trace, (void)group;
     *exec_error = 0;
     if (count == 0 || keep_len != 0) return ENOTSUP;
     kova_string *const args = kova_alloc(count * sizeof *args, "kova");

@@ -245,8 +245,11 @@ fn ended(req: own http::Request, site: Site, io: std::Io) http::Response!std::Io
     return http::Response.text(200, own next)
 }
 
+pub const GUARD: String = "--internal-browser-guard"
+
 // Runs the browser by `words` until `over`, with every process that it starts.
 pub fn open(
+    dir: String,
     words: List<String>,
     env: List<String>,
     state: host::LaunchState,
@@ -256,25 +259,35 @@ pub fn open(
 ) {
     var said = ""
     var interrupted = false
-    let line: host::Lifeline!host::LifelineError = host::Lifeline.of_this_process()
-    if line.error != null {
-        said = line.error.name()
-    } else {
-        let args: List<String> = host::file_args(host::self_path(), state, words[0], words, line)
-        let ran: host::RunResult!host::RunError = host::run_until(
-            args,
-            host::RunOptions{ env: env.clone(), program: true, line: line, .. },
-            over,
-        )
-        if ran.error != null {
-            interrupted = ran.error == host::RunError.Interrupted
-            said = "${ran.error}"
-        } else {
-            said = "it ${ran.term}"
-            let wrote: String = String.over(ran.stderr).trim()
-            if wrote != "" {
-                said->append(", and wrote:\n${wrote}")
+    let start: host::FileStart = state.start_of(words[0], words, null)
+    var args = List<String>.new()
+    var options = host::RunOptions{ env: env.clone(), program: true, file: start.file.clone(), .. }
+    var held: ?host::WrittenDir = null
+    if start.file == "" {
+        let opened: host::WrittenDir!host::SystemError = host::WrittenDir.open(dir)
+        if opened.error != null {
+            let failure = Event.Over{
+                said: "can't open ${dir}: ${opened.error}",
+                interrupted: false,
             }
+            if events.send(own failure, cpu).error != null {}
+            return
+        }
+        held = own opened
+        let fd: i32 = held.descriptor()
+        options.guard_dir = fd
+        args->append([host::self_path(), GUARD, dir.clone(), "${fd}"])
+    }
+    args->append(own start.argv)
+    let ran: host::RunResult!host::RunError = host::run_until(args, options, over)
+    if ran.error != null {
+        interrupted = ran.error == host::RunError.Interrupted
+        said = "${ran.error}"
+    } else {
+        said = "it ${ran.term}"
+        let wrote: String = String.over(ran.stderr).trim()
+        if wrote != "" {
+            said->append(", and wrote:\n${wrote}")
         }
     }
     if events.send(Event.Over{ said: own said, interrupted: interrupted }, cpu).error != null {}
