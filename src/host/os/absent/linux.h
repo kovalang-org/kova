@@ -23,3 +23,11 @@ bool kova_host_usage(bool children, int64_t *times, size_t times_len) {
     (void)times_len;
     return false;
 }
+
+size_t kova_host_load_size(void) { return 0; }
+
+bool kova_host_load(uint64_t *out, size_t len) {
+    (void)out;
+    (void)len;
+    return false;
+}

@@ -1,0 +1,123 @@
+//! A rolling sample, never a sleep. The optimiser refreshes the older end
+//! so that a long build doesn't average away a neighbour that just started.
+import c
+
+struct Load {
+    wall: u64 = 0,
+    process: u64 = 0,
+    busy: u64 = 0,
+    cores: u64 = 0,
+    quota: u64 = 0,
+}
+
+#c(never_blocks)
+fn sample(data: mut []u64) Load {
+    if !c::kova_host_load(mut data, data.len()) {
+        return Load{ .. }
+    }
+    let process: u64 = process_cpu_ns()
+    if process == 0 {
+        return Load{ .. }
+    }
+    return Load{
+        wall: monotonic_ns() / 1000,
+        process: process / 1000,
+        busy: data[2],
+        cores: data[0],
+        quota: data[1],
+    }
+}
+
+fn (before: Load).available(now: Load, limit: usize) usize {
+    if (
+        before.cores == 0
+        || now.cores != before.cores
+        || now.wall <= before.wall
+        || now.busy < before.busy
+        || now.process < before.process
+    ) {
+        return 1
+    }
+    let elapsed: u64 = now.wall - before.wall
+    // Two sampling periods without a fresh baseline: a single long pass
+    // or body can hide the arrival of another build.
+    if elapsed > 400000 {
+        return 1
+    }
+    let busy: u64 = now.busy - before.busy
+    let process: u64 = now.process - before.process
+    var others: u64 = 0
+    if busy > process {
+        let other: u64 = busy - process
+        others = other / elapsed
+        if other % elapsed * 2 >= elapsed {
+            others += 1
+        }
+    }
+    var cores: u64 = now.cores
+    if now.quota < cores {
+        cores = now.quota
+    }
+    if cores <= others || limit <= 1 {
+        return 1
+    }
+    if cores - others < u64(limit) {
+        return usize(cores - others)
+    }
+    return limit
+}
+
+pub struct Budget {
+    counters: List<u64> = List<u64>.new(),
+    older: Load = Load{ .. },
+    recent: Load = Load{ .. },
+    pub workers: usize = 1,
+}
+
+#c(never_blocks)
+pub fn Budget.begin() Budget {
+    let n: usize = c::kova_host_load_size()
+    var b = Budget{ .. }
+    if n != 0 {
+        b.counters = List<u64>.filled(n, 0)
+        b.recent = sample(mut b.counters[0..])
+    }
+    return b
+}
+
+pub fn (b: mut Budget)->refresh() {
+    if b.recent.cores != 0 && monotonic_ns() / 1000 >= b.recent.wall + 120000 {
+        b.older = b.recent
+        b.recent = sample(mut b.counters[0..])
+    }
+}
+
+pub fn (b: mut Budget)->start(limit: usize) {
+    if b.recent.cores == 0 {
+        return
+    }
+    let now: Load = sample(mut b.counters[0..])
+    if b.older.cores == 0 || now.wall >= b.recent.wall + 180000 {
+        b.older = b.recent
+    }
+    b.workers = b.older.available(now, limit)
+    b.recent = now
+}
+
+pub fn (b: mut Budget)->lower() {
+    if b.recent.cores == 0 || b.workers == 1 {
+        return
+    }
+    let wall: u64 = monotonic_ns() / 1000
+    if wall < b.recent.wall {
+        b.workers = 1
+    } else if wall - b.recent.wall >= 200000 {
+        let now: Load = sample(mut b.counters[0..])
+        b.workers = b.recent.available(now, b.workers)
+        b.recent = now
+    }
+}
+
+pub fn Budget.fixed(workers: usize) Budget {
+    return Budget{ workers: workers, .. }
+}

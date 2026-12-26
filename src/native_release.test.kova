@@ -1,3 +1,6 @@
+import std
+import kova_compiler::image
+import kova_compiler::target
 import std::testing
 import kova_compiler::abi
 import kova_compiler::core
@@ -340,5 +343,77 @@ test "late splices visit only newly known code and move the check to the split t
             testing::expect(store.repeated(callback) == 128)
             store->repeat(callback, 4096 - 128)
         }
+    }
+}
+
+// Each body names a different constant first, then a shared one. Merging
+// in completion order would change the order of the three definitions.
+test "release packets publish the same fragments in import order" (io: std::Io) {
+    let source = """
+        const FIRST: [3]String = ["a", "b", "c"]
+        const SECOND: [3]String = ["x", "y", "z"]
+        const WORDS: [3]String = ["zero", "one", "two"]
+
+        fn left(i: usize) usize {
+            return FIRST[i].len() + WORDS[i].len()
+        }
+
+        fn right(i: usize) usize {
+            return SECOND[i].len() + WORDS[i + 1].len()
+        }
+
+        fn main() u8 {
+            return u8(left(1) + right(0))
+        }
+        """
+    let t: target::Target = target::LINUX_X86_64
+    let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
+    var expected = List<List<u8>>.new()
+    for order in [PacketOrder.Direct, PacketOrder.Reverse, PacketOrder.Shuffle] {
+        var w = NativePipeline.new(NATIVE)
+        let settings = NativeSettings{
+            build_for: t,
+            plan: core::PlanSettings{ release: true, .. },
+            checked_heap: false,
+            literal_switches: true,
+            optimise: core::Config{ .. },
+            packet_order: order,
+            ..
+        }
+        let probe: NativeProbe = try w->probe_image(
+            fixture.module,
+            settings,
+            null,
+            null,
+            false,
+            null,
+            [],
+            false,
+            io,
+        )
+        testing::expect(probe.holes.len() == 0)
+        let count: usize = probe.emitted.rows.fragments().len()
+        testing::expect(count >= 5 && (order == PacketOrder.Direct || count == expected.len()))
+        var definitions: usize = 0
+        for i in 0..<count {
+            for symbol in probe.emitted.rows.symbols(probe.emitted.rows.fragments()[i]) {
+                match symbol.linkage {
+                    image::Linkage.Global => {
+                        let scope: image::Span = symbol.linkage.definition.name.scope
+                        if String.over(probe.emitted.bytes(scope)) == mir::CONSTANT_SCOPE {
+                            definitions += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let bytes: List<u8> = try image::encode_fragment(probe.emitted, u32(i))
+            if order == PacketOrder.Direct {
+                expected->push(own bytes)
+            } else {
+                testing::expect(bytes[0..] == expected[i][0..])
+            }
+        }
+        testing::expect(definitions == 3)
     }
 }

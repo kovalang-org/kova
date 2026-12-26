@@ -9,7 +9,15 @@ import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::target
 import kova_compiler::image
+import kova_compiler::mir
 import kova_compiler::opt
+
+enum PacketOrder implements std::Equality {
+    Direct,
+    Auto,
+    Reverse,
+    Shuffle,
+}
 
 fn NativeSettings.development(build_for: target::Target) NativeSettings {
     return NativeSettings{
@@ -61,6 +69,7 @@ fn cold_native_settings(
         input_views: config.simplify.places,
         hoist_invariants: config.passes.has(core::Pass.HoistInvariants),
         optimise: config,
+        packet_order: PacketOrder.Auto,
         out_of_line: opt::OutOfLine.of(own no_splice ?? ""),
         ..
     }
@@ -1160,119 +1169,6 @@ fn (b: mut NativeBackend)->release_recipe(
     try b->emit_verified_core(work.graph, work.payloads, work.id, space, work.row, null, mut out)
 }
 
-fn (b: mut NativeBackend)->finish_release(
-    plan: core::Plan,
-    bodies: mut ReleaseBodies,
-    out: mut ImageBuild,
-) !NativeFault {
-    let config: ?core::Config = out.optimise
-    if config == null {
-        return
-    }
-    let demanded: bool = (
-        config.passes.has(core::Pass.Inline) || config.passes.has(core::Pass.Specialise)
-    )
-    var capacity = usize(out.release_entries + plan.closure_count() + plan.pass_count())
-    if config.passes.has(core::Pass.Specialise) {
-        capacity += out.demand.copy_cap
-    }
-    if out.demand.audit != null {
-        out.demand.audit.inputs = b.inputs.clone()
-    }
-    var store = opt::Store.new(capacity)
-    out.demand.positions.generated = out.out.rows.fragments().len()
-    out.demand.positions.entries = out.demand.positions.generated
-    if demanded {
-        if out.demand.generated.len() == 0 {
-            out.demand.positions.recipes = out.demand.positions.generated
-        }
-        var generated = List<opt::Code>.new()
-        mem::swap(mut generated, mut out.demand.generated)
-        for target in generated {
-            out.demand->build(target, false, mut store)
-        }
-        out.demand.positions.entries = out.demand.positions.generated + out.demand.built.len()
-        let order: List<u32> = release_order(plan, config.called_once)
-        for row in order {
-            if out.demand.code.contains(row) && out.demand.called.contains(row) {
-                continue
-            }
-            out.demand->build(opt::Code.Entry{ id: row }, false, mut store)
-        }
-        var i: usize = 0
-        for i < out.demand.copies.len() {
-            let id: u32 = out.demand.base + u32(i)
-            out.demand->build(opt::Code.Entry{ id: id }, false, mut store)
-            i += 1
-        }
-        if out.demand.code.len() != 0 {
-            out.demand->build_called(mut store)
-        }
-    } else {
-        out.demand.positions.recipes = out.demand.positions.generated
-        for row in 0..<out.release_entries {
-            let pending: ?ReleaseJob = out.demand.pending->remove(opt::Code.Entry{ id: row })
-            if pending != null {
-                var work: ReleaseJob = own pending
-                try out.demand->optimise(mut work, mut store, false, false)
-                out.demand.built->push(own work)
-            }
-        }
-    }
-    let fault: ?NativeFault = out.demand.fault
-    if fault != null {
-        return fault.clone()
-    }
-    if out.note_facts {
-        out.facts = b.fact_rows(out.demand)
-    }
-    b->bind_copies(out.demand)
-    // What only the passes needed goes before the back end starts.
-    var spent = ReleaseDemand.new()
-    mem::swap(mut spent, mut out.demand)
-    out.demand.report = own spent.report
-    out.demand.positions = spent.positions
-    mem::swap(mut out.demand.recorder, mut spent.recorder)
-    bodies.layouts = own spent.layouts
-    var roots = List<usize>.new()
-    for i, job in spent.built {
-        bodies.fragments->push(null)
-        bodies.jobs->push(null)
-        let held: bool
-        if spent.offers == null {
-            held = job.held
-        } else {
-            held = (
-                job.space != core::BindingSpace.Private
-                || !spent.offers.contains(job.row)
-                || job.splices
-            )
-        }
-        if spent.offers != null && !held {
-            let name: core::BindingName = b.bindings.name(job.space, job.row)
-            out.offered->put(
-                String.over(b.bindings.text_of(name.spelling)).clone(),
-                spent.accesses.access(job.row),
-            )
-        }
-        if held && b.ir == null {
-            let name: core::BindingName = b.bindings.name(job.space, job.row)
-            let spelling = "${String.over(b.bindings.text_of(name.scope))}\t${String.over(b.bindings.text_of(name.spelling))}"
-            bodies.held->put(own spelling, i)
-        } else {
-            roots->push(i)
-        }
-    }
-    for spent.built.len() != 0 {
-        let job: ?ReleaseJob = spent.built->pop()
-        bodies.jobs[spent.built.len()] = own job
-    }
-    for i in roots {
-        try b->emit_body(i, mut bodies, mut out)
-    }
-    try b->emit_reached(0, mut bodies, mut out)
-}
-
 // What a caller of each function is compiled from: its convention, and what the passes know of its
 // body. The same for a function whichever way it came, by source or from a pack.
 fn (b: NativeBackend).fact_rows(d: ReleaseDemand) List<String> {
@@ -1292,10 +1188,30 @@ fn (b: NativeBackend).fact_rows(d: ReleaseDemand) List<String> {
     return rows
 }
 
+struct BodyPacket {
+    payloads: core::Payloads,
+    code: image::Packet<image::Image>,
+    statics: List<core::StaticId>,
+    matched: usize,
+    fault: ?NativeFault,
+}
+
+fn (made: BodyPacket).merge(layout: mut mir::LayoutProfile, out: mut ImageBuild) !NativeFault {
+    if made.fault != null {
+        return made.fault.clone()
+    }
+    layout.matched += made.matched
+    for id in made.statics {
+        out.pool->name(made.payloads, id, mut out.out)
+    }
+    image::append_body(mut out.out, made.code)
+}
+
 // The bodies of a release image once each is optimised, waiting for the back
 // end. One whose calls were all spliced or redirected to a copy is held: it is
 // selected and encoded only when an emitted fragment imports it.
 struct ReleaseBodies {
+    packets: List<?BodyPacket> = List<?BodyPacket>.new(),
     // Null once emitted.
     jobs: List<?ReleaseJob> = List<?ReleaseJob>.new(),
     layouts: core::SlotArrayLayouts,
@@ -1314,38 +1230,60 @@ fn (b: mut NativeBackend)->emit_body(
     bodies: mut ReleaseBodies,
     out: mut ImageBuild,
 ) !NativeFault {
-    let reader: cells::Reader = cells::Reader.begin()
-    // The normal verified writer, without re-entering optimisation.
+    bodies.fragments[i] = out.out.rows.fragments().len()
+    if bodies.packets.len() != 0 {
+        let made: ?BodyPacket = mem::replace(mut bodies.packets[i], null)
+        if made != null {
+            return try made.merge(mut b.layout, mut out)
+        }
+    }
     let pending: ?ReleaseJob = mem::replace(mut bodies.jobs[i], null)
     if pending == null {
         panic("release body emitted twice")
     }
     let job: ReleaseJob = own pending
-    let config: ?core::Config = mem::replace(mut out.optimise, null)
-    let recorder: ?GraphRecorder = mem::replace(mut out.demand.recorder, null)
+    try b->write_job(job, bodies.layouts, mut out)
+}
+
+// Direct and speculative emission use the same verifier, selector and writer.
+fn (b: mut NativeBackend)->write_job(
+    job: ReleaseJob,
+    layouts: core::SlotArrayLayouts,
+    out: mut ImageBuild,
+) !NativeFault {
+    let reader: cells::Reader = cells::Reader.begin()
     let after_pass: bool = b.inputs.rules.after_pass
     b.inputs.rules.after_pass = true
-    bodies.fragments[i] = out.out.rows.fragments().len()
-    var calls = core::Prototypes.new()
-    for id in job.calls.prototypes {
-        calls->copy_shape(job.calls.shapes, id)
-    }
-    try b->compile_body(
+    let mark = ShapeMark.at(b.inputs)
+    job.bind_calls(mut b.inputs)
+    // This graph has already been optimised. Go straight from verification
+    // to selection without touching the image's passes or recorder.
+    var written: !NativeFault = verify_bound(
+        b.inputs,
         job.graph,
         job.payloads,
-        calls,
-        bodies.layouts,
+        layouts,
         job.id,
-        job.space,
         job.row,
-        job.key,
-        null,
-        mut out,
+        mut b.index,
     )
+    if written.error == null {
+        written = b->emit_verified_core(
+            job.graph,
+            job.payloads,
+            job.id,
+            job.space,
+            job.row,
+            job.key,
+            mut out,
+        )
+    }
+    mark.restore(mut b.inputs)
     b.inputs.rules.after_pass = after_pass
-    out.demand.recorder = own recorder
-    out.optimise = config
     (own reader).end()
+    if written.error != null {
+        return written.error
+    }
 }
 
 // Emits each held body a fragment from `first` on imports, and what those
@@ -1498,6 +1436,7 @@ fn (out: mut ImageBuild)->order_bodies(bodies: mut ReleaseBodies) {
     }
     // The held bodies nothing reached.
     bodies.jobs->clear()
+    bodies.packets->clear()
     if out.demand.recorder != null {
         out.demand.recorder->drop_held()
     }

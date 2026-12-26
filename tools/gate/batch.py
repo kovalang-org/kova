@@ -1702,6 +1702,7 @@ UNIT_TEST_FILES = (
     'src/host/c_tools.test.kova',
     'src/host/io_failure.test.kova',
     'src/host/launch.test.kova',
+    'src/host/load.test.kova',
     'src/host/run.test.kova',
     'src/host/temp.test.kova',
     'src/hosted/launch.test.kova',

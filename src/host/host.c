@@ -43,6 +43,7 @@
 #if defined(__linux__)
 #include "os/posix/sys.h"
 #include "os/linux/heap.h"
+#include "os/linux/load.h"
 #include "os/linux/launch.h"
 #include "os/posix/launch.h"
 #include "os/absent/guard.h"

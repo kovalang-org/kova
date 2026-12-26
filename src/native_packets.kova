@@ -1,0 +1,355 @@
+//! Finished release graphs can be encoded in any order. Only the import walk
+//! publishes their output (including an error), in the order it needs them.
+
+import std
+import std::mem
+import kova_compiler::cells
+import kova_compiler::core
+import kova_compiler::host
+import kova_compiler::image
+import kova_compiler::mir
+import kova_compiler::opt
+
+fn (b: mut NativeBackend)->finish_release(
+    plan: core::Plan,
+    settings: NativeSettings,
+    bodies: mut ReleaseBodies,
+    out: mut ImageBuild,
+    io: std::Io,
+) !NativeFault {
+    let config: ?core::Config = out.optimise
+    if config == null {
+        return
+    }
+    let packets: bool = (
+        out.release
+        && settings.packet_order != PacketOrder.Direct
+        && out.rules != null
+        && b.ir == null
+        && !b.record_graphs
+        && !settings.keep_makers
+        && b.block_map == null
+        && out.demand.recorder == null
+        && out.pack_passes == null
+        && !cells::keeps_units()
+    )
+    var budget = host::Budget.fixed(1)
+    if packets && settings.packet_order == PacketOrder.Auto && out.release_entries >= 1000 {
+        budget = host::Budget.begin()
+    }
+    let demanded: bool = (
+        config.passes.has(core::Pass.Inline) || config.passes.has(core::Pass.Specialise)
+    )
+    var capacity = usize(out.release_entries + plan.closure_count() + plan.pass_count())
+    if config.passes.has(core::Pass.Specialise) {
+        capacity += out.demand.copy_cap
+    }
+    if out.demand.audit != null {
+        out.demand.audit.inputs = b.inputs.clone()
+    }
+    var store = opt::Store.new(capacity)
+    out.demand.positions.generated = out.out.rows.fragments().len()
+    out.demand.positions.entries = out.demand.positions.generated
+    if demanded {
+        if out.demand.generated.len() == 0 {
+            out.demand.positions.recipes = out.demand.positions.generated
+        }
+        var generated = List<opt::Code>.new()
+        mem::swap(mut generated, mut out.demand.generated)
+        for target in generated {
+            budget->refresh()
+            out.demand->build(target, false, mut store)
+        }
+        out.demand.positions.entries = out.demand.positions.generated + out.demand.built.len()
+        let order: List<u32> = release_order(plan, config.called_once)
+        for row in order {
+            budget->refresh()
+            if out.demand.code.contains(row) && out.demand.called.contains(row) {
+                continue
+            }
+            out.demand->build(opt::Code.Entry{ id: row }, false, mut store)
+        }
+        var i: usize = 0
+        for i < out.demand.copies.len() {
+            budget->refresh()
+            let id: u32 = out.demand.base + u32(i)
+            out.demand->build(opt::Code.Entry{ id: id }, false, mut store)
+            i += 1
+        }
+        if out.demand.code.len() != 0 {
+            out.demand->build_called(mut store)
+        }
+    } else {
+        out.demand.positions.recipes = out.demand.positions.generated
+        for row in 0..<out.release_entries {
+            budget->refresh()
+            let pending: ?ReleaseJob = out.demand.pending->remove(opt::Code.Entry{ id: row })
+            if pending != null {
+                var work: ReleaseJob = own pending
+                try out.demand->optimise(mut work, mut store, false, false)
+                out.demand.built->push(own work)
+            }
+        }
+    }
+    let fault: ?NativeFault = out.demand.fault
+    if fault != null {
+        return fault.clone()
+    }
+    if out.note_facts {
+        out.facts = b.fact_rows(out.demand)
+    }
+    b->bind_copies(out.demand)
+    // What only the passes needed goes before the back end starts.
+    var spent = ReleaseDemand.new()
+    mem::swap(mut spent, mut out.demand)
+    out.demand.report = own spent.report
+    out.demand.positions = spent.positions
+    mem::swap(mut out.demand.recorder, mut spent.recorder)
+    bodies.layouts = own spent.layouts
+    var roots = List<usize>.new()
+    for i, job in spent.built {
+        bodies.fragments->push(null)
+        bodies.jobs->push(null)
+        let held: bool
+        if spent.offers == null {
+            held = job.held
+        } else {
+            held = (
+                job.space != core::BindingSpace.Private
+                || !spent.offers.contains(job.row)
+                || job.splices
+            )
+        }
+        if spent.offers != null && !held {
+            let name: core::BindingName = b.bindings.name(job.space, job.row)
+            out.offered->put(
+                String.over(b.bindings.text_of(name.spelling)).clone(),
+                spent.accesses.access(job.row),
+            )
+        }
+        if held && b.ir == null {
+            let name: core::BindingName = b.bindings.name(job.space, job.row)
+            let spelling = "${String.over(b.bindings.text_of(name.scope))}\t${String.over(b.bindings.text_of(name.spelling))}"
+            bodies.held->put(own spelling, i)
+        } else {
+            roots->push(i)
+        }
+    }
+    var work = List<usize>.new()
+    if packets {
+        if settings.packet_order != PacketOrder.Auto {
+            // Exercise the merge even on a small test fixture.
+            budget = host::Budget.fixed(2)
+        } else if spent.built.len() >= 1000 {
+            budget->start(spent.built.len() / 500)
+        }
+        if budget.workers > 1 {
+            work = bodies.predict(spent.built, roots, out.out, settings.packet_order)
+            var worth: usize = work.len()
+            if settings.packet_order == PacketOrder.Auto {
+                worth /= 500
+            }
+            if worth < budget.workers {
+                budget.workers = worth
+            }
+        }
+    }
+    for spent.built.len() != 0 {
+        let job: ?ReleaseJob = spent.built->pop()
+        bodies.jobs[spent.built.len()] = own job
+    }
+    if budget.workers > 1 {
+        let cpu = io.cpu()
+        b.prepare_packets(mut bodies, work, own budget, settings, out.direct_code, cpu)
+    }
+    for i in roots {
+        try b->emit_body(i, mut bodies, mut out)
+    }
+    try b->emit_reached(0, mut bodies, mut out)
+}
+
+// Include imports from code already written (startup, recipes and witnesses).
+// Cleanup steps don't have graphs yet; a body only they need is made on demand.
+fn (bodies: ReleaseBodies).predict(
+    jobs: []ReleaseJob,
+    roots: List<usize>,
+    packet: image::Packet<image::Image>,
+    order: PacketOrder,
+) List<usize> {
+    var index = Map<opt::Code, usize>.new()
+    for i, job in jobs {
+        index->put(job.target(), i)
+    }
+    var work: List<usize> = roots.clone()
+    for i in roots {
+        index->remove(jobs[i].target())
+    }
+    for f in packet.rows.fragments() {
+        for symbol in packet.rows.symbols(f) {
+            match symbol.linkage {
+                image::Linkage.Imported => {
+                    let i: ?usize = bodies.held.get(release_name(packet, symbol.linkage.name))
+                    if i != null && index->remove(jobs[i].target()) != null {
+                        work->push(i)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var at: usize = 0
+    for at < work.len() && index.len() != 0 {
+        let job: ReleaseJob = jobs[work[at]]
+        at += 1
+        for inst in job.graph.inst_rows() {
+            let op: core::Op = inst.op
+            let code: ?opt::Code
+            match op {
+                core::Op.Call => code = opt::Code.Entry{ id: job.payloads.call(op.call).callee }
+                _ => code = opt::Code.of(op)
+            }
+            if code != null {
+                let next: ?usize = index->remove(code)
+                if next != null {
+                    work->push(next)
+                }
+            }
+        }
+    }
+    if order == PacketOrder.Reverse {
+        work[0..]->reverse()
+    } else if order == PacketOrder.Shuffle {
+        var seed: u64 = 1
+        for i in 0..<work.len() {
+            seed = (seed * 1664525 + 1013904223) & 0xffffffff
+            work->swap(i, usize(seed) % (i + 1))
+        }
+    }
+    return work
+}
+
+struct PacketQueue {
+    budget: host::Budget,
+    next: usize = 0,
+    jobs: List<?ReleaseJob>,
+    packets: List<?BodyPacket>,
+}
+
+fn (b: NativeBackend).prepare_packets(
+    bodies: mut ReleaseBodies,
+    work: []usize,
+    budget: own host::Budget,
+    settings: NativeSettings,
+    direct_code: bool,
+    cpu: std::Cpu,
+) {
+    let workers: usize = budget.workers
+    let queue = std::Mutex<PacketQueue>.new(
+        PacketQueue{
+            budget: own budget,
+            jobs: mem::replace(mut bodies.jobs, List<?ReleaseJob>.new()),
+            packets: List<?BodyPacket>.filled(bodies.fragments.len(), null),
+            ..
+        },
+    )
+    taskgroup (cpu) {
+        for rank in 1..<workers {
+            spawn make_packets(
+                queue,
+                rank,
+                work,
+                bodies.layouts,
+                b.inputs,
+                b.bindings,
+                b.layout,
+                settings,
+                direct_code,
+            )
+        }
+        make_packets(
+            queue,
+            0,
+            work,
+            bodies.layouts,
+            b.inputs,
+            b.bindings,
+            b.layout,
+            settings,
+            direct_code,
+        )
+    }
+    lock mut queue {
+        mem::swap(mut bodies.jobs, mut queue.jobs)
+        mem::swap(mut bodies.packets, mut queue.packets)
+    }
+}
+
+fn make_packets(
+    queue: std::Mutex<PacketQueue>,
+    rank: usize,
+    work: []usize,
+    layouts: core::SlotArrayLayouts,
+    inputs: core::VerifyInputs,
+    bindings: core::Bindings,
+    layout: mir::LayoutProfile,
+    settings: NativeSettings,
+    direct_code: bool,
+) {
+    // One workspace per worker, not per body. Appending call-site shapes and
+    // counting profile hits change only the worker's copies.
+    var worker = NativeBackend.new(inputs.width)
+    worker->begin_image(false, settings)
+    worker.inputs = inputs.clone()
+    worker.bindings = bindings.clone()
+    worker.layout = layout.clone()
+    var out: ImageBuild = settings.new_image()
+    out.direct_code = direct_code
+    let pointer: u16 = out.pool.pointer
+    var batch = List<ReleaseJob>.new()
+    for {
+        let first: usize
+        lock mut queue {
+            queue.budget->lower()
+            first = queue.next
+            if rank >= queue.budget.workers || first == work.len() {
+                return
+            }
+            for queue.next < work.len() && batch.len() < 8 {
+                let i: usize = work[queue.next]
+                let job: ?ReleaseJob = mem::replace(mut queue.jobs[i], null)
+                if job == null {
+                    panic("duplicate release packet")
+                }
+                batch->push(own job)
+                queue.next += 1
+            }
+        }
+        for batch.len() != 0 {
+            let job: ?ReleaseJob = batch->pop()
+            if job == null {
+                panic("empty release batch")
+            }
+            let i: usize = work[first + batch.len()]
+            out.pool = mir::Constants.body_pool(pointer)
+            worker.layout.matched = 0
+            let written: !NativeFault = worker->write_job(job, layouts, mut out)
+            var packet = BodyPacket{
+                payloads: core::Payloads.new(),
+                code: mem::replace(
+                    mut out.out,
+                    image::Packet<image::Image>.new(image::Image.new()),
+                ),
+                statics: out.pool->take_statics(),
+                matched: worker.layout.matched,
+                fault: written.error.clone(),
+            }
+            // Only a static needs its source bytes again at the merge.
+            if packet.statics.len() != 0 {
+                packet.payloads = own job.payloads
+            }
+            lock mut queue {
+                queue.packets[i] = own packet
+            }
+        }
+    }
+}
