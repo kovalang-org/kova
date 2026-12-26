@@ -72,6 +72,13 @@ class PrivateReferences(unittest.TestCase):
         for sample in ('sources = ["vendor/fold.c"]', 'src/main.kova', 'cmd/<name>/'):
             self.assertEqual(list(refs.matches(sample, refs.STD_SCAN)), [])
 
+    def test_binary_paths_without_prose_or_user_names(self):
+        prefixes = ['/hom' 'e/', '/Users/', '\\Users\\', '/var/tm' 'p/', 'agent-lang-w' 't/']
+        self.write('vendor/sample.o', '\0' + '\0'.join('X' + p + 'example/src' for p in prefixes))
+        self.write('clean.o', '\0' + 'T' '123 /hom' 'e/linuxbrew/.linuxbrew')
+        self.assertEqual(list(refs.scan(self.root)),
+                         [('vendor/sample.o', 1, 'binary path', p) for p in sorted(prefixes)])
+
     def test_named_paths(self):
         note = 'See ' + 'T' + '123'
         for path in ('a.md', 'b.md'):

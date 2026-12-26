@@ -10,5 +10,5 @@ c thread_local -DTHREAD_LOCAL -x c -pthread -matomics -mbulk-memory
 c comdat -DCOMDAT
 c exception -DEXCEPTION -fwasm-exceptions
 c position_independent -DPOSITION_INDEPENDENT -fPIC
-c debug_info -g
+c debug_info -g "-ffile-prefix-map=$PWD=." -fdebug-compilation-dir=.
 c wide --target=wasm64

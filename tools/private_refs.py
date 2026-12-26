@@ -74,6 +74,9 @@ def patterns(rules):
     return re.compile('|'.join(f'(?P<p{i}>{expr})' for i, expr in enumerate(rules.values()))), tuple(rules)
 
 
+# A binary's length byte may look like part of a word. Match path prefixes anywhere,
+# without treating arbitrary bytes as prose or printing what follows a home directory.
+BINARY_PATH = re.compile(rb'/(?:hom[e]/(?!linuxbrew/)|Users/|var/tm[p]/)|\\Users\\|agent-lang-w[t][/\\]')
 PRIVATE_SCAN = patterns(PRIVATE)
 STD_SCAN = patterns(STD)
 STD_TREES = ('lib/std/', 'docs/', 'lib/runtime/')
@@ -102,7 +105,7 @@ def contents(root, name):
             with gzip.open(path, 'rt', encoding='utf-8') as receipt:
                 return receipt.read()
         raw = path.read_bytes()
-        return '' if b'\0' in raw else raw.decode('utf-8', errors='surrogateescape')
+        return raw if b'\0' in raw else raw.decode('utf-8', errors='surrogateescape')
     except FileNotFoundError:  # A tracked deletion in the worktree is no longer published.
         return ''
 
@@ -132,13 +135,18 @@ def matches(text, scanner, *, code=False):
 
 def scan(root, paths=None):
     """Every tracked file's findings; with `paths`, only those files'."""
-    names = [name for name in tracked(root)
-             if name not in EXEMPT_FILES and (not name.startswith(VENDORED_TREES) or name.startswith('vendor/'))
-             and not PORTED_TEXT.match(name)]
-    if paths is not None:
-        names = [name for name in names if name in set(paths)]
-    for name in names:
+    selected = None if paths is None else set(paths)
+    for name in tracked(root):
+        if selected is not None and name not in selected:
+            continue
         text = contents(root, name)
+        if isinstance(text, bytes):
+            for prefix in sorted(set(BINARY_PATH.findall(text))):
+                yield name, 1, 'binary path', prefix.decode('ascii')
+            continue
+        if (name in EXEMPT_FILES or (name.startswith(VENDORED_TREES) and not name.startswith('vendor/'))
+                or PORTED_TEXT.match(name)):
+            continue
         if name == 'AGENTS.md':
             text = LOCAL_POINTER.sub(lambda block: '\n' * block[0].count('\n'), text, count=1)
         elif RECEIPT.fullmatch(name):
