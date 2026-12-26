@@ -113,6 +113,12 @@ document.body.innerHTML = '<div id="cross">CROSS</div><div id="absent">ABSENT</d
 const real = globalThis.fetch, lines = [], slow = [], stalled = [];
 console.log = console.error = text => lines.push(text);
 globalThis.fetch = (url, options) => {
+    if (url.pathname?.startsWith("/reject/")) return Promise.reject(new DOMException("fetch", url.pathname.slice(8)));
+    if (url.pathname?.startsWith("/broken/")) {
+        return Promise.resolve(new Response(new ReadableStream({
+            start(out) { out.error(new DOMException("body", url.pathname.slice(8))); },
+        })));
+    }
     if (String(url).endsWith('/chunk')) {
         const bytes = new Uint8Array(200000);
         bytes[bytes.length - 1] = 1;

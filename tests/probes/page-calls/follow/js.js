@@ -31,3 +31,10 @@ export function lines(name, count) {
     if (name === "long") longStarted.resolve(stream);
     return stream;
 }
+
+export const waiting = {};
+
+/** @returns {Promise<void>} */
+export function rejection() {
+    return new Promise((_, reject) => waiting.rejection.resolve(reject));
+}

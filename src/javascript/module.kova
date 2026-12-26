@@ -24,10 +24,12 @@ pub fn module_number(package: ?u32) u32 {
 
 // `this` and `arguments` can't be functions of a JavaScript module, so these names are never another's.
 const ERROR: String = r"""
-    // What a function of `js.js` threw, if it says `@throws`.
+    // What JavaScript threw or why the wait ended.
     pub struct Error implements std::Error, std::Format {
         pub name: String,
         pub message: String,
+        // TimedOut or Cancelled if `io` ended the wait, null for a JavaScript error.
+        pub stopped: ?std::IoError = null,
     }
 
     pub fn (this: Error).format(arguments: mut String) {
@@ -49,7 +51,7 @@ const STREAM: String = r"""
 
     // Waits for the next value. Null is the end. A value that comes after a time limit is the next call's.
     pub fn (this: mut Stream<T>)->next(io: std::Io) ?T!Error {
-        return std::Js.maybe(try std::Js.settled(u64(this.id), mut this.place, this.function, io, Error.of), this.make)
+        return std::Js.maybe(try std::Js.settled(u64(this.id), mut this.place, this.function, io, Error.of, Error.interrupted), this.make)
     }
 
     fn (this: mut Stream<T>)->cleanup() {
@@ -59,7 +61,18 @@ const STREAM: String = r"""
 
 const MAKE_ERROR: String = """
     fn Error.of(this: String, arguments: String) Error {
-        return Error{ name: this.clone(), message: arguments.clone() }
+        return Error{ name: this.clone(), message: arguments.clone(), .. }
+    }
+
+    """
+
+const INTERRUPTED: String = r"""
+    fn Error.interrupted(this: u8) Error {
+        let arguments: std::IoError = std::Js.stop_reason(this)
+        if arguments == std::IoError.TimedOut {
+            return Error{ name: "TimeoutError", message: "the time limit of the call's `io` has passed", stopped: arguments }
+        }
+        return Error{ name: "AbortError", message: "the call's `io` was stopped", stopped: arguments }
     }
 
     """
@@ -84,12 +97,17 @@ pub fn (s: Script).kova(number: u32) String {
     text->append("\n\n${ERROR}")
     var streams = false
     var throws = false
+    var waits = false
     for f in s.functions {
         streams = streams || (f.result != null && f.result.stream)
         throws = throws || f.throws
+        waits = waits || f.waits
     }
     if throws || streams {
         text->append(MAKE_ERROR)
+    }
+    if waits || streams {
+        text->append(INTERRUPTED)
     }
     if streams {
         text->append(STREAM)
@@ -255,12 +273,12 @@ fn (s: Script).kova_function(module: u32, at: usize) String {
     var throws = ""
     if f.throws {
         var how = "attempt"
-        var waiting = ""
+        var failure = "Error.of"
         if f.waits {
             how = "wait"
-            waiting = "io, "
+            failure = "io, Error.of, Error.interrupted"
         }
-        call = "try std::Js.${how}([${given.join(", ")}], ${module}, ${at}, \"js::${f.name}\", ${waiting}Error.of)"
+        call = "try std::Js.${how}([${given.join(", ")}], ${module}, ${at}, \"js::${f.name}\", ${failure})"
         if f.result == null {
             return "${head} !Error { ${call} }"
         }

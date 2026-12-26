@@ -158,3 +158,14 @@ export function cancels() { const all = cancelled.join(","); cancelled = []; ret
 export function mode() { return globalThis.mode; }
 /** @returns {number} */
 export function clock() { return performance.now(); }
+
+/** @param {string} name @returns {Promise<void>} */
+export async function refuse(name) { throw new DOMException("from JavaScript", name); }
+
+/** @returns {ReadableStream<string>} */
+export function broken() {
+    return new ReadableStream({
+        start(out) { out.enqueue("first"); },
+        pull(out) { out.error(new DOMException("from JavaScript", "AbortError")); },
+    });
+}

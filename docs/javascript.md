@@ -330,7 +330,7 @@ fn main(io: std::Io) !std::IoError {
 - **A 404 or 500 is an answer.** `answer.url` is the address after redirects. `answer.headers.first("content-type")` gives a header the browser lets the page read, or null.
 - **Send JSON with `browser::Request.json(http::Method.Post, note)`**, or bytes with `Request.bytes`. Set a header with `request.headers->put("Accept", "application/json")`. Invalid headers give `BadHeader`. The browser may ignore a header, as `Host` or `Cookie`. Cookies go only to the page's own origin; set `request.cookies = false` to omit them.
 - **Read JSON with `try answer->read_json<Note>(100000, io)`** instead of `read_all`. Both limits count bytes after decompression. For a large file, repeat `try answer.body->read(mut buf, io)` until it gives null.
-- **A stop or time limit during either wait aborts the request.** For a stop, pass `io.until(stop)`. A stopped read ends the stream; unlike a native `http::Body`, it can’t resume. Dropping an unread body also cancels it. A request may already have reached the server.
+- **A stop or time limit on `io` aborts the request** and gives `std::IoError.Cancelled` or `std::IoError.TimedOut`. An abort by JavaScript instead gives `FetchFailed`, or `BadResponse` while reading the body. For a stop, pass `io.until(stop)`. A stopped read ends the stream; unlike a native `http::Body`, it can’t resume. Dropping an unread body also cancels it. A request may already have reached the server.
 - **`FetchFailed` doesn't tell you why.** Check the URL, network and cross-origin rules in the browser's developer tools. The browser doesn't tell the page which failed. If the download breaks off after the headers, the read gives `BadResponse`.
 
 ## Calling JavaScript
@@ -432,11 +432,13 @@ export js fn follow(url: String, io: std::Io) List<String>!js::Error {
 ```
 
 - **The call waits for the promise, and gives `T!js::Error`,** with `@throws` or without. A rejection is the error, and so is a throw. Other tasks go on meanwhile: for several calls at once, `spawn` each in a `taskgroup (io)`.
-- **A time limit or a stop of `io` ends the wait** with an error whose `name` is `TimeoutError` or `AbortError`. If `io` has stopped already, the function isn't called.
+- **Check `error.stopped`, not `error.name`.** Kova sets `error.stopped` only to `std::IoError.TimedOut` for a time limit on `io` or `std::IoError.Cancelled` for cancellation. A throw or rejection gives `null` in `stopped`, even for a `TimeoutError` or `AbortError`. The error prints as `name: message` either way.
+- If `io` has stopped already, the function isn't called. If it stops before the task takes the answer, the stop wins even if the promise has already rejected.
+- In an error you make yourself, `js::Error{ name: "Error", message: "no rows", .. }`, `stopped` defaults to null.
 - **A last parameter `AbortSignal` isn't in Kova's call.** Kova gives the signal, and it aborts when the wait ends early. If the function ignores the signal or takes none, it may keep working. Its answer is dropped.
 - **In an `export js fn` the page's own signal does the same,** as it stops the function's `io`: it ends the wait, aborts the signal that `js.js` got, and rejects the page's promise with the page's reason.
 - **`next(io)` waits for a stream's next value.** Null is the end. An error comes after the values Kova has read ahead. Each later call gives the error again. `out.error(…)` discards whatever is still in the browser's queue.
-- A `next` that a time limit ends loses nothing: the value is the next call's.
+- A `next` that `io` ends has the same `error.stopped` as a promise wait. It takes nothing: another `next` with a fresh `io` can still read the value or the stream's own error.
 - Dropping a `js::Stream` cancels it, which calls the `cancel()` that `js.js` gave it. It moves to another task like any value, and has no `clone()`.
 - Kova reads up to 1,000 values ahead. Then a stream that heeds its `pull()` waits, and one that doesn't keeps the rest in the browser's memory.
 

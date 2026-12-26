@@ -3,7 +3,7 @@ import { deepEqual, equal, rejects } from "node:assert/strict";
 
 const [directory] = process.argv.slice(2);
 const { instantiate } = await import(`${directory}/app.js`);
-const { ended, longStarted, race, started } = await import(`${directory}/js/follow/js.js`);
+const { ended, longStarted, race, started, waiting } = await import(`${directory}/js/follow/js.js`);
 const after = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // What was stopped since the last look. A stream is cancelled soon, and not at once.
 const stopped = async () => { await after(5); return ended.splice(0); };
@@ -38,6 +38,23 @@ deepEqual(await stopped(), []);
     await rejects(call, { name: "AbortError" });
     equal(signal.aborted, true);
     deepEqual(lib.lines(seen), []);
+}
+
+// A stop wins even if the rejection has already woken the task.
+for (const stopFirst of [false, true]) {
+    const control = new AbortController(), seen = lib.new_seen();
+    waiting.rejection = Promise.withResolvers();
+    const call = lib.observe(seen, control.signal);
+    const reject = await waiting.rejection.promise;
+    const reason = new Error("from the page");
+    if (stopFirst) control.abort(reason);
+    reject(new DOMException("from JavaScript", "TimeoutError"));
+    if (!stopFirst) {
+        await Promise.resolve(); // Run the rejection handler, not the task it wakes.
+        control.abort(reason);
+    }
+    await rejects(call, error => error === reason);
+    deepEqual(lib.lines(seen), ["cancelled"]);
 }
 
 // And one for a stream, which is cancelled. The other call goes on.
