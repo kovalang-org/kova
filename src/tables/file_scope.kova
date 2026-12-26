@@ -15,6 +15,12 @@ pub struct FileScope {
     asks: cells::Asks,
 }
 
+pub struct Binding {
+    pub module: u32,
+    pub at: u32,
+    pub name: String,
+}
+
 // What a file imports.
 struct FileImports {
     // Dotted type repairs, in parser order, for the written-type reader.
@@ -24,13 +30,12 @@ struct FileImports {
     // Imports with an alias that no other import's last name calls for, by their
     // position in the file's imports: an unused one gets the error an unused import has.
     lone_aliases: List<u32> = List<u32>.new(),
-    // Where each module is first imported, if it is, by index in `Modules`.
-    imports: List<?u32> = List<?u32>.new(),
-    // The name each module imported goes by in the file: its last name, or its alias.
-    binds: List<?String> = List<?String>.new(),
-    // Source scopes also keep the bound module IDs in import order. Decoded
-    // scopes and standalone readers can use the full module table instead.
-    bound_modules: ?List<u32> = null,
+    // In module order for diagnostics and cycle detection. Only the installed image
+    // needs a slot for every module, including those this file doesn't import.
+    modules: usize = 0,
+    bindings: List<Binding> = List<Binding>.new(),
+    // Only long import lists need an index by name as well.
+    by_name: Map<String, u32> = Map<String, u32>.new(),
     // The package's C header, by its row, which `import c` binds.
     c: ?u32 = null,
     exported_module: bool = false,
@@ -67,19 +72,30 @@ fn (f: mut FileScope)->change_imports() mut FileImports in f {
     return f.imports->change(f.asks, of)
 }
 
-// Record each binding once. Written imports arrive in source order, and
-// generated bindings use a fresh spelling so they cannot hide an earlier one.
+fn (known: FileImports).position(m: u32) usize {
+    return known.bindings[0..].binary_search(fn(b: Binding) bool {
+        return b.module >= m
+    })
+}
+
+// Each module is bound once.
 pub fn (f: mut FileScope)->bind_module(m: u32, at: u32, name: String) {
     let known: mut FileImports = mut f->change_imports()
-    known.imports[usize(m)] = at
-    known.binds[usize(m)] = name.clone()
-    if known.bound_modules != null {
-        known.bound_modules->push(m)
+    let i: usize = known.position(m)
+    known.bindings->insert_at(i, Binding{ module: m, at: at, name: name.clone() })
+}
+
+fn (f: FileScope).bound(m: u32) ?Binding in f {
+    let known: FileImports = f.own_imports()
+    let i: usize = known.position(m)
+    if i < known.bindings.len() && known.bindings[i].module == m {
+        return known.bindings[i]
     }
+    return null
 }
 
 pub fn (f: FileScope).imported(m: u32) bool {
-    return f.own_imports().imports[usize(m)] != null
+    return f.bound(m) != null
 }
 
 // A file that imports nothing.
@@ -89,11 +105,7 @@ pub fn FileScope.bare(in_test: bool) FileScope {
 
 // A file whose imports are not read yet: `modules` modules, none imported.
 pub fn FileScope.new(source: ?usize, in_test: bool, exported: bool, modules: usize) FileScope {
-    var f = FileImports{ bound_modules: List<u32>.new(), exported_module: exported, .. }
-    for _ in 0..<modules {
-        f.imports->push(null)
-        f.binds->push(null)
-    }
+    let f = FileImports{ modules: modules, exported_module: exported, .. }
     return FileScope.of(source, in_test, own f)
 }
 
@@ -118,7 +130,14 @@ pub fn (f: mut FileScope)->mark_lone_alias(at: u32) {
 }
 
 pub fn (f: mut FileScope)->end_imports(last: u32) {
-    f->change_imports().last_import = cells::Place.of(last)
+    let known: mut FileImports = mut f->change_imports()
+    known.last_import = cells::Place.of(last)
+    // For a handful of imports scanning costs less than building a map.
+    if known.bindings.len() > 16 {
+        for b in known.bindings {
+            known.by_name->put(b.name.clone(), b.module)
+        }
+    }
 }
 
 pub fn (f: FileScope).rejected_imports() usize {
@@ -131,16 +150,24 @@ pub fn (f: FileScope).aliases_alone() []u32 in f {
 
 // Where the file imports module `m`, null where it doesn't.
 pub fn (f: FileScope).import_at(m: u32) ?u32 {
-    return f.own_imports().imports[usize(m)]
+    let b: ?Binding = f.bound(m)
+    if b != null {
+        return b.at
+    }
+    return null
 }
 
-// The name of each module the file imports, by the module's index.
-pub fn (f: FileScope).bindings() []?String in f {
-    return f.own_imports().binds[0..]
+pub fn (f: FileScope).bindings() []Binding in f {
+    return f.own_imports().bindings[0..]
 }
 
 pub fn (f: FileScope).has_binding(name: String) bool {
-    return f.own_imports().binds.contains(name)
+    for b in f.bindings() {
+        if b.name == name {
+            return true
+        }
+    }
+    return false
 }
 
 pub fn (f: FileScope).header_number() ?u32 {

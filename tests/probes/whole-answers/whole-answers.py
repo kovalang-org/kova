@@ -23,9 +23,10 @@ LEFT_OUT = {
     # For a pass after the bodies: a warning to drop, the C header's text.
     'SingleTypeParam.diagnostic', 'Export.doc', 'Export.at', 'Export.line_text',
     'ExportParam.at',
-    # Where something is written or kept: a tree's node, a file, a directory, the order of the imports.
-    'Const.value', 'Variant.file', 'Record.file', 'Package.dir', 'Package.c_src', 'FileImports.imports',
-    'FileImports.bound_modules',
+    # Where something is written or kept: a tree's node, a file, a directory.
+    'Const.value', 'Variant.file', 'Record.file', 'Package.dir', 'Package.c_src',
+    # The width of an installed scope row, and an index derived from the digested bindings.
+    'FileImports.modules', 'FileImports.by_name',
     # Offsets and lines that are plain numbers: of a tree's node, which only its declaration's check reads;
     # for a message about an import or a manifest; and where a folded literal stands, which code names and a
     # check doesn't.
