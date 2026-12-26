@@ -518,12 +518,19 @@ int main(int argc, char **argv) {
     replace(shadow, b'#!/bin/sh\nif /usr/bin/grep -q "^TracerPid:[[:space:]]*[1-9]" /proc/$$/status; then exit 23; fi\n'
                     + f'exec "{lld}" "$@"\n'.encode())
     state(cc, path=path, reuse=False)
+    # Only the unobserved attempt may run the wrapper or report diagnostics.
+    log = work / 'calls'
+    replace(shadow, f'#!/bin/sh\necho "$TMPDIR" >> "{log}"\necho refused >&2\nexit 19\n'.encode())
+    env = ON | {'CC': cc, 'PATH': path, 'TMPDIR': str(work)}
+    clean = tried(app, 'build', '--no-cache', env=env)
+    assert clean[0] and clean[2].count('refused') == 1, clean
+    assert tried(app, 'build', env=env) == clean
+    assert log.read_text().splitlines() == [str(work)] * 2
     shadow.unlink()
     selected = last / 'ld.lld'
     replace(selected, Path(lld).read_bytes())
     state(cc, path=path, reuse=False)
     selected.unlink()
-    env = ON | {'CC': cc, 'PATH': path}
     clean = tried(app, 'build', '--no-cache', '--out-dir=clean', env=env)
     actual = tried(app, 'build', env=env)
     assert clean[0] == actual[0], (clean, actual)

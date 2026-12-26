@@ -13,6 +13,15 @@ PROBE = r'''
 #include "host.c"
 #include <assert.h>
 
+static atomic_uint steps;
+int __real_waitid(idtype_t, id_t, siginfo_t *, int);
+int __wrap_waitid(idtype_t type, id_t id, siginfo_t *info, int options) {
+    int rc = __real_waitid(type, id, info, options);
+    if (!rc && !(options & WNOWAIT) && info->si_code == CLD_TRAPPED && info->si_status == (SIGTRAP | 0x80))
+        steps++;
+    return rc;
+}
+
 // Exercise death while memory is still shared, not just after exec.
 int __real_execve(const char *, char *const [], char *const []);
 int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
@@ -86,7 +95,8 @@ int main(int argc, char **argv) {
         memcpy(words + len, argv[i], n);
         len += n;
     }
-    struct trace *t = kovac_host_trace_start(0, mode != 0 ? KOVAC_TRACE_FILTER : KOVAC_TRACE_ALL);
+    int kind = mode == 4 ? KOVAC_TRACE_LINK : mode ? KOVAC_TRACE_FILTER : KOVAC_TRACE_ALL;
+    struct trace *t = kovac_host_trace_start(0, kind);
     assert(t);
     assert(kovac_host_spawn(words, len, argc - 2, NULL, 0, -1, NULL, 0,
                             NULL, 0, NULL, 0, NULL, 0, t, false, &pid, &report) == 0);
@@ -94,7 +104,9 @@ int main(int argc, char **argv) {
     size_t count = kovac_host_trace_join(t);
     int status;
     assert(waitpid(pid, &status, 0) == pid && status == 0);
-    assert(t->filtered == (mode == 1 || mode == 3));
+    assert(t->filtered == (mode == 1 || mode == 3 || mode == 4));
+    // After the launcher, only lookups need a syscall exit stop.
+    if (mode == 4) assert(count != SIZE_MAX && steps <= count + 16);
     assert(mode == 3 ? count == 0 && !t->complete : count != 0);
     for (size_t i = 0; i < count; i++) {
         struct event *e = &t->events[i];
@@ -115,7 +127,7 @@ class IncludeTrace(unittest.TestCase):
             self.skipTest('inherited sandbox requires full stepping')
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'TMPDIR': str(root)}
-        subprocess.run(['gcc', '-pthread', '-Wl,--wrap=execve', '-ffunction-sections', '-Wl,--gc-sections', '-I', HOST,
+        subprocess.run(['gcc', '-pthread', '-Wl,--wrap=execve,--wrap=waitid', '-ffunction-sections', '-Wl,--gc-sections', '-I', HOST,
                         '-x', 'c', '-', '-o', 'probe'],
                        cwd=root, env=env, input=PROBE, text=True, check=True)
         subprocess.run(['./probe', 'parallel'], cwd=root, env=env, check=True, timeout=30)
@@ -145,6 +157,8 @@ class IncludeTrace(unittest.TestCase):
             self.assertTrue(any(event.startswith(('0 ', '4 ')) and event.endswith(miss) for event, _ in full))
             self.assertEqual(full, trace('1', args, outputs))
             self.assertEqual(full, trace('2', args, outputs))
+            if '-r' in args:
+                self.assertEqual(full, trace('4', args, outputs))
 
         # A filtered helper outliving the driver still needs a tracer for open.
         self.assertEqual(subprocess.check_output(['./probe', '3', './probe', 'survive'],

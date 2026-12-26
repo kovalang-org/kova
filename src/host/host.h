@@ -253,11 +253,12 @@ bool kovac_host_trace_supported(void);
 // In the tool about to run: stops until its observer has it; errno.
 int32_t kovac_host_trace_stop(void *trace);
 // An observer on a thread of its own: of process `pid`, or with 0 of the one `kovac_host_spawn` then starts
-// with it. A driver can use a filter for just the calls that name a file. Links instead stop at every
-// call so the observer can detach from an unexpected linker before its first instruction.
+// with it. A driver can use a filter for just the calls that name a file. Links also check the
+// executable at each exec stop.
 enum { KOVAC_TRACE_ALL, KOVAC_TRACE_FILTER, KOVAC_TRACE_LINK, KOVAC_TRACE_LLD };
 void *kovac_host_trace_start(int32_t pid, int32_t mode);
-// Waits for the tool's end: how many events there are, 0 where some may be missing.
+// Waits for the tool's end: how many events there are, 0 where some may be missing,
+// SIZE_MAX to retry a link without the observer.
 size_t kovac_host_trace_join(void *trace);
 // Event `at`: its path's length, the path in `path`, and its numbers in `words` (`include_trace.kova`).
 size_t kovac_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count);

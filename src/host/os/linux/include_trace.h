@@ -48,7 +48,7 @@ struct trace {
     atomic_bool armed;
     pid_t root;
     int32_t mode;
-    bool filter_driver, filtered, complete, ran_linker;
+    bool filter_driver, filtered, complete, ran_linker, retry;
     size_t count, room, bytes;
     struct event *events;
     struct pending tasks[TRACE_THREADS];
@@ -309,14 +309,14 @@ static bool syscall_stop(struct trace *t, pid_t pid, bool seccomp) {
     return ok;
 }
 
-static void forget_task(struct trace *t, pid_t pid) {
-    for (size_t i = 0; i < TRACE_THREADS; i++) {
-        struct pending *p = t->tasks + i;
-        if (p->pid != pid) continue;
-        free(p->path);
-        *p = (struct pending){0};
-        return;
-    }
+// A thread killed by exit_group may never report a lookup's result.
+static bool forget_task(struct trace *t, pid_t pid) {
+    struct pending *p = slot(t, pid, false);
+    if (!p) return false;
+    bool complete = p->path == NULL;
+    free(p->path);
+    *p = (struct pending){0};
+    return complete;
 }
 
 // Wait for a tracee of this thread, but leave the root's exit for the launcher:
@@ -361,6 +361,14 @@ static bool release_others(struct trace *t, pid_t pid) {
     return any;
 }
 
+// Both ptrace and no_new_privs can suppress a tool's credential change.
+static bool ordinary_exec(pid_t pid) {
+    char path[80];
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/%d/exe", pid);
+    return stat(path, &st) == 0 && !(st.st_mode & (S_ISUID | S_ISGID));
+}
+
 // At the exec stop the kernel has resolved links and script interpreters, but
 // no wrapper has run yet. A wrapper can itself check whether it is traced.
 static bool link_helper(struct trace *t, pid_t pid) {
@@ -395,13 +403,14 @@ static void *observe(void *opaque) {
     const unsigned opts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
                           PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT |
                           PTRACE_O_EXITKILL | (t->filter_driver ? PTRACE_O_TRACESECCOMP : 0);
+    bool linking = t->mode == KOVAC_TRACE_LINK || t->mode == KOVAC_TRACE_LLD;
     if (ptrace(PTRACE_SEIZE, t->root, 0, opts) < 0) {
-        kill(t->root, SIGCONT);
+        t->retry = linking;
+        kill(t->root, linking ? SIGKILL : SIGCONT);
         return NULL;
     }
     atomic_store(&t->armed, t->filter_driver);
     kill(t->root, SIGCONT);
-    bool linking = t->mode == KOVAC_TRACE_LINK || t->mode == KOVAC_TRACE_LLD;
     bool valid = true, execed = false, detaching = false;
     int changes = WSTOPPED | WEXITED;
     slot(t, t->root, true);
@@ -423,7 +432,7 @@ static void *observe(void *opaque) {
             continue;
         }
         if (pid < 0) {
-            forget_task(t, -pid);
+            if (!forget_task(t, -pid)) valid = false;
             continue;
         }
         unsigned event = (unsigned)status >> 8;
@@ -456,7 +465,7 @@ static void *observe(void *opaque) {
                 continue;
             }
             lost = true;
-        } else if (event == PTRACE_EVENT_EXEC && !detaching) {
+        } else if (event == PTRACE_EVENT_EXEC && (!detaching || t->filtered)) {
             lost = ptrace(PTRACE_GETEVENTMSG, pid, 0, &related) < 0;
             if (!lost && (pid_t)related != pid) {
                 // A non-leader exec changes pid and loses its pending lookup.
@@ -464,7 +473,13 @@ static void *observe(void *opaque) {
                 forget_task(t, (pid_t)related);
                 lost = slot(t, pid, true) == NULL;
             }
-            if (execed && linking && !link_helper(t, pid)) lost = true;
+            if (linking && (!ordinary_exec(pid) || (execed && !link_helper(t, pid)))) {
+                // Detach cannot undo a credential decision, RET_TRACE or the
+                // private TMPDIR. Let the driver reap the helper, then retry.
+                t->retry = true;
+                kill(pid, SIGKILL);
+                lost = true;
+            }
             if (pid == t->root) execed = true;
         }
         if (!detaching && (driver_exit || lost)) {
@@ -473,7 +488,7 @@ static void *observe(void *opaque) {
         }
         if (detaching && (driver_exit || !t->filtered)) {
             if (ptrace(PTRACE_DETACH, pid, 0, deliver) == 0) {
-                forget_task(t, pid);
+                if (!forget_task(t, pid)) valid = false;
                 if (driver_exit) t->complete = valid && !lost && execed && (!linking || t->ran_linker);
                 continue;
             }
@@ -484,7 +499,10 @@ static void *observe(void *opaque) {
         // Keep stepping across an exec event if we still need execve's result.
         struct pending *p = valid && t->filtered ? slot(t, pid, false) : NULL;
         bool step = !t->filtered || (p != NULL && p->path != NULL);
-        if (ptrace(step ? PTRACE_SYSCALL : PTRACE_CONT, pid, 0, deliver) < 0) valid = false;
+        // LLD's exit_group can take a worker out of its exit stop before
+        // we resume it. No further lookups are possible at that stop.
+        if (ptrace(step ? PTRACE_SYSCALL : PTRACE_CONT, pid, 0, deliver) < 0 &&
+            !(event == PTRACE_EVENT_EXIT && errno == ESRCH)) valid = false;
     }
     return NULL;
 }
@@ -498,7 +516,7 @@ void *kovac_host_trace_start(int32_t pid, int32_t mode) {
     // An inherited sandbox can return ERRNO before TRACE, hiding failed
     // probes. Keep stepping in that case, including under the core limit filter.
     t->mode = mode;
-    t->filter_driver = mode == KOVAC_TRACE_FILTER && prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0;
+    t->filter_driver = mode != KOVAC_TRACE_ALL && prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0;
     atomic_init(&t->armed, false);
     if (sem_init(&t->ready, 0, pid != 0) != 0) {
         free(t);
@@ -518,6 +536,7 @@ size_t kovac_host_trace_join(void *trace) {
     sem_post(&t->ready);
     pthread_join(t->thread, NULL);
     sem_destroy(&t->ready);
+    if (t->retry) return SIZE_MAX;
     return t->complete ? t->count : 0;
 }
 

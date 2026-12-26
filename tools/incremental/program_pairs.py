@@ -2,7 +2,6 @@
 """Uninstrumented Linux development build differential (ordinary GCC install)."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -65,11 +64,11 @@ def exercise(root, compiler):
         product.unlink(missing_ok=True)
         expected = compare('prime')
         assert expected[0] == 0 and expected[3], expected[:3]
-        # The program manifest ends in digest + product length. A hit must not
-        # replace that inode; a second ordinary build alone isn't a hit witness.
+        # Removing the product forces a fresh receipt. Find it by its trailing
+        # length, then prove the hit reads it without replacing either file.
         size = len(expected[3]).to_bytes(4, 'little')
-        digest = hashlib.sha256(expected[3]).digest()
-        matches = [p for p in blobs.glob('*/*') if p.read_bytes().endswith(digest + size)]
+        matches = [p for p in blobs.glob('*/*') if p.read_bytes().endswith(size)]
+        assert matches, 'no receipt for the built program'
         receipt = max(matches, key=lambda p: p.stat().st_mtime_ns)
         stamp = receipt.stat().st_mtime_ns
         os.utime(receipt, ns=(1, stamp))
