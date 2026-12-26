@@ -257,6 +257,9 @@ def cross_install(root, native, target, cross, *, distribution=False, macos=Fals
     else:
         require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
         if cross is not None:
+            if distribution:
+                import build_windows
+                build_windows.release(dest)
             build_darwin.install(root, target / mac, *cross)
             run(root, native / 'runtime_index', target / 'bin', stamp, 'darwin')
     for mode in () if cross is None else ('dev', 'release'):

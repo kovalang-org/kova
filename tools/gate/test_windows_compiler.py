@@ -17,7 +17,7 @@ class WindowsInstall(unittest.TestCase):
         self.binary.write_bytes(b'compiler')
         self.assets = self.root / 'kova-runtime'
         for name in ('lib/std/Z', 'lib/std/a/z', 'lib/std/a.b', 'docs/guide.md', 'lib/runtime/é.h',
-                     'kova-runtime/Z/a', 'kova-runtime/a/b', 'kova-runtime/a.c'):
+                     'kova-runtime/include/a.h', 'kova-runtime/Z/a', 'kova-runtime/a/b', 'kova-runtime/a.c'):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'one\r\ntwo\n')

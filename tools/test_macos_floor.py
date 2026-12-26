@@ -44,7 +44,7 @@ class MacFloor(unittest.TestCase):
         assets.mkdir()
         kits = root / 'kits.tar.gz'
         with tarfile.open(kits, 'w:gz') as tar:
-            for name in ('include', 'aarch64-linux-musl', 'x86_64-linux-musl', 'browser-wasm'):
+            for name in ('include', 'aarch64-linux-musl', 'x86_64-linux-musl', 'browser-wasm', 'x86_64-windows'):
                 tar.add(assets, f'current/{name}')
         digest = linux_kits.runtime.digest(kits)
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
@@ -53,4 +53,4 @@ class MacFloor(unittest.TestCase):
             linux_kits.install(assets, 'old', kits, digest)
         self.assertEqual(list(assets.iterdir()), [])
         linux_kits.install(assets, 'current', kits, digest)
-        self.assertEqual({p.name for p in assets.iterdir()}, {'include', 'aarch64-linux-musl', 'x86_64-linux-musl', 'browser-wasm'})
+        self.assertEqual({p.name for p in assets.iterdir()}, {'include', 'aarch64-linux-musl', 'x86_64-linux-musl', 'browser-wasm', 'x86_64-windows'})

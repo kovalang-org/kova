@@ -89,8 +89,8 @@ def check(install, reader):
             header = stream.read(8)
         if header == b'\0asm\x01\0\0\0' and path.parent == runtime / 'browser-wasm':
             continue  # WebAssembly objects also end in .o, but readelf cannot inspect them.
-        if header == b'!<arch>\n' and path.parent == runtime / 'aarch64-macos':
-            continue  # Mach-O cross-link inputs, checked by the SDK transfer.
+        if header == b'!<arch>\n' and path.parent in (runtime / 'aarch64-macos', runtime / 'x86_64-windows'):
+            continue  # Mach-O and COFF cross-link inputs, checked by their builders.
         if header.startswith(b'\x7fELF') or header == b'!<arch>\n' or path.suffix in {'.o', '.a', '.so'}:
             cross = kits.get(path.parent) or next((arch for root, arch in pie.items() if path.is_relative_to(root)), None)
             inspect(path, cross=cross)

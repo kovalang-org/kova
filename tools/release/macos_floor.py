@@ -77,17 +77,17 @@ def objects(path):
 
 
 def reject_extra_images(directory, checked):
-    # A renamed image must not escape the inventory. Only Linux cross inputs
+    # A renamed image must not escape the inventory. Only cross inputs
     # may contain other static archives.
     magics = {0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcafebabf}
     headers = {m.to_bytes(4, order) for m in magics for order in ('big', 'little')}
-    linux = {directory / 'kova-runtime' / f'{arch}-linux-musl' for arch in ('x86_64', 'aarch64')}
+    cross = {directory / 'kova-runtime' / name for name in ('x86_64-linux-musl', 'aarch64-linux-musl', 'x86_64-windows')}
     for path in directory.rglob('*'):
         if path in checked or not path.is_file():
             continue
         with path.open('rb') as stream:
             head = stream.read(8)
-        if head[:4] in headers or (head == b'!<arch>\n' and path.parent not in linux):
+        if head[:4] in headers or (head == b'!<arch>\n' and path.parent not in cross):
             raise ValueError(f'unexpected native image: {path}')
 
 

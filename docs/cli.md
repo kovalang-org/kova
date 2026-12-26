@@ -22,7 +22,7 @@ section_aliases:
 - [Release Settings](#release-settings): `--release` optimizes and keeps runtime checks unless `kova.toml` sets `checks = false`.
 - [Build Outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
 
-One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux and on Apple-silicon macOS, and builds for the machine it runs on unless `--target` or the package’s `targets` selects another platform (`kova doc platforms`).
+One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux, Apple-silicon macOS and x86-64 Windows (preview), and builds for the machine it runs on unless `--target` or the package’s `targets` selects another platform (`kova doc platforms`).
 
 ## Commands
 
@@ -137,9 +137,9 @@ Integer overflow then wraps, as `+%` does (`i64.MIN / -1` is `i64.MIN`), and eve
 
 Native outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
 
-- **Program** (root module has `fn main`): the executable `<name>`.
+- **Program** (root module has `fn main`): the executable `<name>` (`<name>.exe` on Windows).
 - **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. For Windows the three files are `<name>.lib` (an import library), `<name>.dll` and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
-- **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
+- **Program in `cmd/<name>/`**: the executable `<name>` (`<name>.exe` on Windows), beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 
 For `browser-wasm`, a program builds to a folder for a web server (`kova doc platforms#a-page`). A JavaScript library builds to `app.js`, `app.wasm` and `app.d.ts` (`kova doc javascript#the-module`).

@@ -79,12 +79,12 @@ For a dependency update, reproduce twice before replacing the archive and updati
 
 ## Windows headers
 
-`windows-headers.tar.xz` (SHA-256 `6bf0460f02d91b89799c4ba71ad9655e7b53128086d4e41bf9368f5c8fac1808`) holds the 143 headers of the C library (the UCRT) and the Windows API that the runtime, the private heap, `std`'s C, the runtime's tests and `tools/windows_check.c` include, for x86-64 and arm64. `tools/build_windows.py` compiles those for Windows on any host with Clang and LLD; no target uses the result yet. They are inputs of that build only: no release or program holds one. A source that includes a header the archive lacks fails to compile: rebuild the archive.
+`windows-headers.tar.xz` (SHA-256 `6bf0460f02d91b89799c4ba71ad9655e7b53128086d4e41bf9368f5c8fac1808`) holds the 143 headers of the C library (the UCRT) and the Windows API that the runtime, the private heap, `std`'s C, the runtime's tests and `tools/windows_check.c` include, for x86-64 and arm64. `tools/build_windows.py` compiles those for Windows on any host with Clang and LLD. The release archives include the x86-64 Windows runtime. They are inputs of that build only: no release or program holds one. A source that includes a header the archive lacks fails to compile: rebuild the archive.
 
 They are [mingw-w64](https://www.mingw-w64.org)'s, at commit `31bd54ab7d5fe03c67ed2bb1a57e531b9c7f8cc4`, as Zig 0.17.1 ships them: each is byte for byte that commit's, but `_mingw.h`, which mingw-w64's `configure` makes (here for the UCRT). None is edited. Keep the notices, which are in the archive:
 
 - Most headers name the public domain or the `DISCLAIMER` of the mingw-w64 runtime: the Zope Public License 2.1 (`COPYING`, `DISCLAIMER`, `DISCLAIMER.PD`). `minwindef.h`, `minwinbase.h` and `_mingw_off_t.h` say nothing, so `COPYING` covers them.
-- `pthread_compat.h` and `pthread_time.h`, which `<time.h>` includes, are winpthreads': MIT, with the text in each.
+- `pthread_compat.h` and `pthread_time.h`, which `<time.h>` includes, are winpthreads': MIT, with the text in each; `pthread_compat.h` also carries a BSD-3-Clause notice from Lockless Inc.
 
 Some headers beside these are under other terms and stay out. `stdarg.h` is GCC's, under the GPL with an exception; Clang's serves. `msxml.h` is generated from a Wine file under the LGPL, and `<windows.h>` includes it unless `WIN32_LEAN_AND_MEAN` is defined, which the build does. `devpkey.h`, which `<iphlpapi.h>` leads to, is Wine's, under the LGPL. The rebuild refuses a header that names either licence; check the notices of every header it adds.
 

@@ -103,6 +103,18 @@ class MacosTarget(unittest.TestCase):
 
 
 class Pack(unittest.TestCase):
+    def test_build_paths_in_binary_files_never_ship(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / 'runtime.a'
+        for writer in (archive.write, archive.write_zip):
+            for path in (str(archive.ROOT), str(root), '/Users/builder/work', '/' + 'home/builder/work', '/work/proof/source'):
+                for encoding in ('utf-8', 'utf-16le'):
+                    source.write_bytes(b'\0\xff' + path.encode(encoding) + b'\0')
+                    out = root / 'archive'
+                    with self.assertRaisesRegex(ValueError, 'runtime.a: contains a build machine path'):
+                        writer(out, 'kova', [('runtime.a', source)], 1700000000, archive.build_paths(root))
+                    out.unlink()
+
     def test_layout_and_bytes_follow_the_checked_out_commit(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(archive.version, 'checkout', return_value=('1.2.3', 'a' * 40)))
@@ -119,6 +131,28 @@ class Pack(unittest.TestCase):
                 archive.pack('linux-x86_64', install, out)
             self.assertEqual(list(out.iterdir()), [])
             (install / 'kova-runtime/commit').write_text('a' * 40 + '\n')
+            runtime = install / 'kova-runtime'
+            (runtime / 'snapshot').mkdir()
+            (runtime / 'snapshot/manifest').write_text(archive.verify_switch.runtime_manifest(runtime))
+            member = runtime / 'std/math.so'
+            member.unlink()
+            with self.assertRaisesRegex(ValueError, 'runtime differs'):
+                archive.checked_runtime(install)
+            member.write_text('foreign')
+            with self.assertRaisesRegex(ValueError, 'runtime differs'):
+                archive.checked_runtime(install)
+            member.write_text('library')
+            kit = runtime / 'x86_64-windows'
+            kit.mkdir()
+            for part in archive.build_windows.INSTALL:
+                if part != 'runtime-library':
+                    (kit / f'libkova-{part}.a').write_bytes(b'archive')
+            manifest = runtime / 'snapshot/manifest'
+            manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
+            with self.assertRaisesRegex(ValueError, 'missing Windows archive: .*libkova-runtime-library'):
+                archive.checked_runtime(install)
+            (kit / 'libkova-runtime-library.a').write_bytes(b'library')
+            manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
             packed.append(archive.pack('linux-x86_64', install, out))
         self.assertEqual(packed[0].read_bytes(), packed[1].read_bytes())
         with tarfile.open(packed[0]) as tar:
@@ -140,15 +174,17 @@ class Notices(unittest.TestCase):
             for name in ('glibc/LICENSES', 'gcc/COPYING3', 'gcc/COPYING.RUNTIME'):
                 self.assertTrue(linux.pop(f'licenses/{name}'))
             self.assertEqual(linux, inventory('macos-arm64'))
+            self.assertEqual(linux, inventory('windows-x86_64'))
             for name in ('linux/Linux-syscall-note', 'musl/COPYRIGHT', 'zig/LICENSE', 'compiler-rt/LICENSE.TXT',
-                         'compiler-rt/CREDITS.TXT', 'musl-NOTICES'):
+                         'compiler-rt/CREDITS.TXT', 'musl-NOTICES', 'mingw-w64/COPYING', 'mingw-w64/winpthreads-NOTICES'):
                 self.assertTrue(linux[f'licenses/{name}'])
 
     def test_missing_altered_and_unaccounted_notices(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for source in [*archive.LICENSES.values(), 'kova.toml', 'tools/release/notices.sha256',
-                           'LICENSE', 'THIRD_PARTY_NOTICES.md', archive.build_runtime.bundle(archive.build_runtime.TARGET)]:
+                           'LICENSE', 'THIRD_PARTY_NOTICES.md', 'vendor/runtime/windows-headers.tar.xz',
+                           archive.build_runtime.bundle(archive.build_runtime.TARGET)]:
                 path = root / source
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.symlink_to(archive.ROOT / source)

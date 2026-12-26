@@ -5,8 +5,7 @@
 Run from a clone, with `gh` signed in (GH_TOKEN) and the workflow's GITHUB_REPOSITORY and GITHUB_SHA. PUBLISH=true
 publishes; anything else makes a draft, which makes no tag. First it deletes every draft of tag v<VERSION>: a draft
 makes no tag, so nothing else stops each run by hand adding another beside the release, and one of them published
-from the web page would publish that run's commit. So a draft replaces the earlier ones, and publishing leaves none. (A run by hand on another branch that drafts while a
-publish uploads deletes that publish's unfinished draft: the publish fails and is run again.)
+from the web page would publish that run's commit. So a draft replaces the earlier ones, and publishing leaves none.
 
 A version with a pre-release part (`0.2.0-rc.1`) is published as a pre-release. The release is the repository's
 latest (the one `releases/latest/download/…` serves) when VERSION is a final version at least as high as every final

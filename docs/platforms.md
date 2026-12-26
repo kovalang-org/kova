@@ -2,13 +2,14 @@
 id: platforms
 title: Building for Another Platform
 section: tooling
-summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
-aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, antivirus, browser-wasm, raylib, emscripten]
+summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS, Windows and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
+aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, powershell, antivirus, browser-wasm, raylib, emscripten]
 ---
 
 # Building for Another Platform
 
 - [Targets](#targets): Name a platform `os-arch`; `kova build --help` lists those this machine builds for.
+- [Windows](#windows): Build an executable and check what Windows needs.
 - [What a Package Is For](#what-a-package-is-for): `targets = ["linux-x86_64"]` in `kova.toml` names its targets.
 - [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
@@ -22,7 +23,7 @@ aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, go
 
 ## Targets
 
-A target is named `os-arch`. Kova makes code for four:
+A target is named `os-arch`. Kova makes code for:
 
 | Target | Platform |
 |---|---|
@@ -30,8 +31,17 @@ A target is named `os-arch`. Kova makes code for four:
 | `linux-arm64` | Linux on arm64 (AArch64) |
 | `macos-arm64` | macOS 15 or later on Apple silicon |
 | `browser-wasm` | WebAssembly in a web page |
+| `windows-x86_64` | Windows 11 or Windows Server 2025 or later on x86-64 (preview) |
 
-Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). `kova` builds for all four, on Linux and on a Mac. `kova build --help` lists the targets this machine builds for and what each needs here. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`, `windows-x86_64` and `windows-arm64`.
+Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). The release archives include all five targets. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64` and `windows-arm64`.
+
+## Windows
+
+On Linux or a Mac, `kova build --target=windows-x86_64` writes an `.exe` in `kova-out/windows-x86_64/dev/`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
+
+Windows on arm64 is for `kova check` only. If a compiler lacks `kova-runtime/x86_64-windows/`, you can check for x86-64 too, but need a distribution with that runtime to build.
+
+Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
 
 ## What a Package Is For
 
@@ -44,7 +54,7 @@ targets = ["macos-arm64"]
 ```
 
 - The package is for the targets listed and no others. Without the line it doesn't say, and builds for any target.
-- Each item is one of the names above, `windows-x86_64` and the other checked ones included. An unknown name, a name listed twice and an empty list are errors (`manifest-value`).
+- Each item is one of the names above, `windows-arm64` and the other checked ones included. An unknown name, a name listed twice and an empty list are errors (`manifest-value`).
 - Without `--target`, a command builds for this machine if the line lists it. If it doesn't and lists one target, the command takes that one: on Linux, `kova check` checks `tray` for macOS and `kova build` writes `kova-out/macos-arm64/dev/`. If it lists several, pass `--target` (`package-target`). `kova run` and `kova test` take this machine's target or `browser-wasm`.
 - `--target` with a target the line leaves out is an error (`package-target`). Add the target to the line if the package works there.
 - A dependency must be for every target your package lists, or, if your package has no line, for the one being built. If its own `targets` leaves one out, the error (`package-target`) names both lines. A dependency without the line is accepted, and a name in its line that this `kova` doesn't know is ignored.
@@ -65,6 +75,7 @@ scp kova-out/macos-arm64/release/app mac:
 A program that imports `c`, or has `[c]` sources, compiles that C for its target and links it there (`kova doc c-abi#linking`).
 
 - **Another Linux:** Clang compiles the C, and LLD links it with the C library `kova` carries into a static executable, so `clang` and `ld.lld` must be on the `PATH` (packages `clang` and `lld`); `$CC` may name another Clang. On a Mac, Apple's `clang` serves, and `ld.lld` comes from Homebrew's `lld` (`brew install lld`), which Xcode lacks. A `[c] libs` library has no copy for another target, so a program that links one is built on a machine of its target.
+- **Windows:** Use [llvm-mingw with the UCRT](c-abi.md#linking) on the machine doing the build.
 - **macOS:** Apple's linker links it, on a Mac. From Linux the build is an error that says to build it on a Mac.
 - **A browser:** Put `emcc` from the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html) on the `PATH`. It compiles and links the C, whatever `CC` names. Build any libraries in `[c] libs` with it too.
 

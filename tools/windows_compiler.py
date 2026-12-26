@@ -8,7 +8,7 @@ Kova writes the object. The pinned llvm-mingw supplies the headers Kova reads, t
 compiler's own C, and LLD to link them with the pinned C reader, the heap and `std`'s C. No Windows SDK is needed.
 
 DIR can be moved whole. Its `kova-runtime` has `std`, its declarations and code, the guides, and the runtime for Windows. It
-has what programs for Linux and macOS link as far as the install of `$KOVA` has.
+has what programs for Linux, macOS and browsers link as far as the install of `$KOVA` has.
 """
 
 import argparse
@@ -47,7 +47,7 @@ C_FLAGS = ['-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-func
 
 
 # What a program for another system links, from an install that has it.
-KITS = ('x86_64-linux-musl', 'aarch64-linux-musl', 'aarch64-macos')
+KITS = ('x86_64-linux-musl', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm', 'include')
 
 PACKS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack', 'std-release.pack')
 INDEX = b'KOVARIX\x03'  # how an index of a runtime's archives begins (src/link/runtime_index.kova)
@@ -118,8 +118,11 @@ def snapshot(assets, inputs, driver, runtime, archives):
     (dest / 'manifest').write_bytes(listing(archives))
     (dest / 'driver').write_bytes(driver + runtime)
     (dest / 'sources').write_bytes('\n'.join(pins).encode())
-    (dest / 'runtime').write_bytes('\n'.join(f'sha256:{value} {name}' for name, value in archives.items()).encode())
-    (dest / 'headers').write_bytes(b'')  # No bundled system headers.
+    binaries, headers = [], []
+    for name, value in archives.items():
+        (headers if name.startswith('include/') else binaries).append(f'sha256:{value} {name}')
+    (dest / 'runtime').write_bytes('\n'.join(binaries).encode())
+    (dest / 'headers').write_bytes('\n'.join(headers).encode())
     sealed = [dest / name for name in ('inventory', 'runtime', 'sources', 'headers')]
     sealed.extend(assets / name for name in ('std.inputs', *PACKS, 'snapshot/manifest', 'snapshot/driver', 'commit'))
     (dest / 'seal').write_bytes(','.join('sha256:' + digest(path) for path in sealed).encode())
@@ -129,6 +132,8 @@ def install(kova, built, writer, env):
     """`kova-runtime` beside `kova`, sealed as a release's is, so that it can be moved. `built`: the archives for Windows."""
     assets = kova.with_name('kova-runtime')
     assets.mkdir()
+    reader = cread.verified(ROOT, TARGET) / 'libkova_cread.a'
+    shutil.copyfile(reader, assets / reader.name)
     inputs = sources(ROOT)
     build_windows.install(built, kova)
     for kit in KITS:
@@ -266,7 +271,7 @@ def products(binary):
     result = {}
     for name in files(runtime):
         path = runtime / name
-        if (path.stat().st_size == 0) != (name == 'snapshot/headers'):
+        if not path.stat().st_size and name != 'snapshot/headers' and not name.startswith('include/'):
             raise ValueError(f'unexpected size: {path}')
         result[name] = digest(path)
     for required in (*PACKS, 'std.inputs', 'commit', 'snapshot/headers', 'snapshot/seal', 'snapshot/manifest',

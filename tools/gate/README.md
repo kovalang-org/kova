@@ -148,11 +148,17 @@ The script builds the image of `tools/release/Containerfile.<platform>`, then ru
 
 ### Building the macOS arm64 release archive
 
-[macos.py](../release/macos.py) builds the archive twice in different directories and stops unless both are the same bytes. The Linux targets come from [linux_kits.py](../release/linux_kits.py) on x86-64 Linux: `macos.py` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity.
+[macos.py](../release/macos.py) builds the archive twice in different directories and stops unless both are the same bytes. The Linux, Windows and browser targets come from [linux_kits.py](../release/linux_kits.py) on x86-64 Linux: `macos.py` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity.
 
 On `macos-15` look for the pinned reader digest, matching B and C and formatter hashes, macOS 15.0 for both reader objects, every runtime member, the compiler and all six dylibs, only system dependencies, and `Identical macOS archives including UUIDs and timestamps`. `Executed extracted ... on macOS 15... arm64` must name C's digest: the script loads the dylibs and runs the unpacked compiler with an empty PATH, checks its version and packs, runs and tests hello and executes a release build.
 
 To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" "$out"`, with `out` a new directory. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
+
+### Building the Windows x86-64 zip
+
+On x86-64 Linux with Clang and LLD, run `python3 tools/release/windows.py LINUX_INSTALL OUT` with the extracted x86-64 Linux archive of this commit. Its compiler builds `kova.exe` twice, and its cross targets, including the Mac's archives, go into the zip. [windows.py](../release/windows.py) compares both zips byte for byte. On a disposable Windows machine, `python tools/release/check_windows.py OUT COMMIT` tests both PowerShell versions and the installed compiler. It temporarily changes the user's Path.
+
+The workflow keeps the zip and its checksum as `release-windows-x86_64`, not a release asset.
 
 ### Rehearsing a release
 

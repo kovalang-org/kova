@@ -561,7 +561,9 @@ class Permissions(unittest.TestCase):
         check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')
         self.assertIn("    if: ${{ !cancelled() && needs.build.result != 'skipped' }}\n", check)
         # No status function here: a job it needs, or one those need, that didn't succeed skips it.
-        self.assertTrue(publish.startswith('    needs: [version, tests, build, check]\n    if: ${{ !inputs.archives_only }}\n'))
+        self.assertTrue(publish.startswith('    needs: [version, tests, build, check]\n'
+                                           "    if: ${{ !inputs.archives_only && github.repository == 'kovalang-org/kova' "
+                                           "&& github.ref == 'refs/heads/main' }}\n"))
         platforms = sorted(re.findall(r'\{ platform: ([\w-]+),', release))
         self.assertEqual(len(platforms), 3)
         self.assertIn('archive-{' + ','.join(platforms) + '}/SHA256SUMS', publish)

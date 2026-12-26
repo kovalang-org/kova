@@ -29,12 +29,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools'))
+sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/gate')]
+import verify_switch  # noqa: E402
 import build_runtime  # noqa: E402
+import build_windows  # noqa: E402
 from macos_target import MACOS_MIN  # noqa: E402
 from release import version  # noqa: E402
 from target_cases import host_target  # noqa: E402
@@ -101,10 +105,19 @@ def notices(platform, scratch):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(tar.extractfile(f'{target}/{name}').read())
             entries[f'licenses/{name}'] = path
+    # Even an inline function from a Windows header can contribute to every distribution.
+    with tarfile.open(ROOT / 'vendor/runtime/windows-headers.tar.xz') as tar:
+        for name in ('COPYING', 'DISCLAIMER', 'DISCLAIMER.PD', 'include/pthread_compat.h'):
+            data = tar.extractfile(f'windows/{name}').read()
+            if name.endswith('.h'):
+                name, data = 'winpthreads-NOTICES', data.split(b'#ifndef', 1)[0]
+            path = scratch / name
+            path.write_bytes(data)
+            entries[f'licenses/mingw-w64/{name}'] = path
     sums = ''.join(f'{build_runtime.digest(path)}  {name}\n' for name, path in sorted(entries.items()))
     if sums != (ROOT / 'tools/release/notices.sha256').read_text():
         raise ValueError('release notices changed; check paths and texts against tools/release/notices.sha256')
-    if platform == 'macos-arm64':
+    if not platform.startswith('linux-'):
         for name in LINUX_ONLY:
             del entries[f'licenses/{name}']
     return entries.items()
@@ -142,7 +155,24 @@ def files(platform, install, scratch):
     yield from notices(platform, scratch)
 
 
-def write(archive, top, entries, mtime):
+def build_paths(work):
+    # Cross kits can come from a different runner. Include home directories on both hosts and the
+    # Linux build container's private tree, not just this checkout and staging directory.
+    paths = {f'/{name}/' for name in ('home', 'Users', 'root', 'private/var/folders', 'work/proof')}
+    paths.update((str(ROOT), str(work.resolve())))
+    if runner := os.environ.get('RUNNER_TEMP'):
+        paths.add(runner)
+    return tuple(path.encode(encoding) for path in paths for encoding in ('utf-8', 'utf-16le'))
+
+
+def contents(source, forbidden):
+    data = source.read_bytes()
+    if any(path in data for path in forbidden):
+        raise ValueError(f'{source.name}: contains a build machine path')
+    return data
+
+
+def write(archive, top, entries, mtime, forbidden):
     """A gzipped tar of `entries` under `top/`, the same bytes for the same inputs."""
     names = {name: source for name, source in entries}
     dirs = {top} | {f'{top}/{parent}' for name in names for parent in map(str, Path(name).parents) if parent != '.'}
@@ -161,29 +191,54 @@ def write(archive, top, entries, mtime):
                 tar.addfile(info(name, 0o755, kind=tarfile.DIRTYPE))
                 continue
             source = names[name.removeprefix(top + '/')]
-            data = source.read_bytes()
+            data = contents(source, forbidden)
             tar.addfile(info(name, 0o755 if os.access(source, os.X_OK) else 0o644, len(data)), io.BytesIO(data))
 
 
+def write_zip(archive, top, entries, mtime, forbidden):
+    # Zip timestamps are local by default. Don't let the builder's zone or file modes into the archive.
+    with zipfile.ZipFile(archive, 'x') as packed:
+        for name, source in sorted(entries):
+            entry = zipfile.ZipInfo(f'{top}/{name}', time.gmtime(mtime)[:6])
+            packed.writestr(entry, contents(source, forbidden), zipfile.ZIP_DEFLATED, 9)
+
+
 def sums(out):
-    lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in sorted(out.glob('kova-*.tar.gz'))]
+    paths = [*out.glob('kova-*.tar.gz'), *out.glob('kova-*.zip')]
+    lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in sorted(paths)]
     (out / 'SHA256SUMS').write_text(''.join(lines))
 
 
-def pack(platform, install, out):
-    """Write the archive of `install`, built from the checked-out commit, whose time its entries carry."""
+def checked_runtime(install):
+    """Never ship or re-seal a cross kit with extra, changed or missing members."""
     _, commit = version.checkout(ROOT)
     runtime = install / 'kova-runtime'
     if (runtime / 'commit').read_text() != commit + '\n':
         raise ValueError(f'{install}: not built from the checked-out commit {commit}')
+    if (runtime / 'snapshot/manifest').read_text() != verify_switch.runtime_manifest(runtime):
+        raise ValueError(f'{install}: runtime differs from its manifest')
+    for name in build_windows.INSTALL:
+        member = runtime / 'x86_64-windows' / f'libkova-{name}.a'
+        if not member.is_file() or not member.stat().st_size:
+            raise ValueError(f'missing Windows archive: {member}')
+    return commit
+
+
+def pack(platform, install, out):
+    """Write the archive of `install`, built from the checked-out commit, whose time its entries carry."""
+    commit = checked_runtime(install)
+    runtime = install / 'kova-runtime'
     with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
         entries = list(files(platform, install, Path(scratch)))
-        archive = out / f'kova-{platform}.tar.gz'
-        write(archive, f'kova-{platform}', entries, commit_time())
+        windows = platform.startswith('windows-')
+        suffix, writer = ('.zip', write_zip) if windows else ('.tar.gz', write)
+        binary = install / ('kova.exe' if windows else 'kova')
+        archive = out / f'kova-{platform}{suffix}'
+        writer(archive, f'kova-{platform}', entries, commit_time(), build_paths(install.parent))
         installed = sum(path.stat().st_size for _, path in entries)
     packs = sum(path.stat().st_size for path in runtime.glob('std-*.pack'))
     print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
-          f'kova {(install / "kova").stat().st_size / 2**20:.1f} MiB, commit {commit}; '
+          f'kova {binary.stat().st_size / 2**20:.1f} MiB, commit {commit}; '
           f'installed {installed} bytes including {packs} bytes of std packs and '
           f'{(runtime / "std-prefix.image").stat().st_size} bytes of std declarations')
     return archive

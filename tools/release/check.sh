@@ -144,6 +144,16 @@ mv "$work/aside/$bundle" "$runtime/"
 step '' "$kova" verify
 packed hosted 'hello, world' "$kova" run hello
 
+# A package can select Windows itself. Checking it needs no runtime, linking it does.
+cp -R hello tray
+echo 'targets = ["windows-x86_64"]' >>tray/kova.toml
+mv "$runtime/x86_64-windows" "$work/aside/"
+refused 'error: `kova build` makes no program for `windows-x86_64` here: this install has no runtime for it, `kova-runtime/x86_64-windows/`; `kova check --target=windows-x86_64` checks for it' "$kova" build tray
+step '' "$kova" check tray
+mv "$work/aside/x86_64-windows" "$runtime/"
+step '' "$kova" build tray
+test -s tray/kova-out/windows-x86_64/dev/hello.exe
+
 # A page needs only the archive, even on a machine without a C toolchain.
 step '' "$kova" build --target=browser-wasm --out-dir=page hello
 for file in index.html app.js app.wasm; do

@@ -196,7 +196,7 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 ## Status
 
 - **Experimental**: breaking changes are expected before v1.
-- **Platforms**: Linux (x86-64, arm64) and macOS (Apple silicon). Windows is planned.
+- **Platforms**: Linux (x86-64, arm64) and macOS (Apple silicon). Also [build for x86-64 Windows](docs/platforms.md#windows) (preview).
 - **Not security-audited**: `std::tls` is Kova's own implementation, on top of vendored C crypto primitives: formally verified HACL\*, fiat-crypto, Vale, and mlkem-native, plus C that isn't verified: SHA-Intrinsics' SHA-256 in the CPU's instructions and, off x86-64 Linux, constant-time BearSSL AES-GCM.
 - **Issues only, no PRs for now**: bug reports are the most helpful, especially valid programs that fail to build and compiler errors that suggest a wrong fix. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

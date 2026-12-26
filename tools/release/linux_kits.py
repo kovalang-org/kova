@@ -1,4 +1,4 @@
-"""Transfer both written Linux targets, and the browser's runtime, to a Mac. The Mac writes its own indexes."""
+"""Transfer the Linux, Windows and browser runtimes, to a Mac. The Mac writes its own indexes."""
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +7,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_runtime as runtime  # noqa: E402
+import build_windows  # noqa: E402
 from release import version  # noqa: E402
 
 
@@ -17,6 +18,7 @@ def build(output):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / 'kits'
         runtime.build_c(root, Path(tmp) / 'obj', Path(resource.strip()) / 'include', cross=True)
+        build_windows.release(root)
         with tarfile.open(output, 'x:gz') as tar:
             tar.add(root, arcname=commit)
     print(runtime.digest(output))
@@ -29,7 +31,7 @@ def install(dest, commit, archive, expected):
         with tarfile.open(archive) as tar:
             tar.extractall(tmp, filter='data')
         root = Path(tmp) / commit
-        if {p.name for p in root.iterdir()} != {*runtime.PINS, runtime.BROWSER, 'include'}:
+        if {p.name for p in root.iterdir()} != {*runtime.PINS, runtime.BROWSER, 'include', 'x86_64-windows'}:
             raise ValueError('unexpected Linux kit contents')
         for path in root.iterdir():
             path.rename(dest / path.name)

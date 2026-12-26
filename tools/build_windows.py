@@ -7,9 +7,9 @@ check them.
   tools/build_windows.py --install KOVA    # the same, and x86-64's put beside the runtimes of the compiler KOVA
   tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
 
-The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. No release
-has them: `kova build --target=windows-x86_64` works for an install they were put in. The Clang on the PATH
-builds them, and each version writes other bytes: a build prints
+The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. Linux and macOS releases
+carry the x86-64 archives for `kova build --target=windows-x86_64`. The Clang on the PATH builds them,
+and each version writes other bytes: a build prints
 which it was, and the checks are of what that one wrote. For a release that is the Clang of its container
 (tools/release/Containerfile.linux-x86_64).
 
@@ -481,11 +481,28 @@ def check_image(image, map_text, archives):
         yield f'check.exe: Windows would call {callbacks} for each thread'
 
 
+def release(assets):
+    """Build just the archives a release ships, before its runtime manifest is sealed."""
+    with tempfile.TemporaryDirectory(dir=assets.parent) as tmp:
+        out = Path(tmp)
+        archives = build(out, unpack(out), (X64,))[X64]
+        if errors := list(check_archives(archives)):
+            raise ValueError('\n'.join(errors))
+        for name, members in archives.items():
+            data = (out / X64 / name).read_bytes()
+            if any(obj.machine != 0x8664 or obj.data not in data for obj in members):
+                raise ValueError(f'{name}: missing or foreign Windows object')
+        (out / X64).rename(assets / 'x86_64-windows')
+
+
+INSTALL = ('runtime-dev', 'runtime-release', 'runtime-library', 'std', 'heap', 'support')
+
+
 def install(built, kova):
     """The archives `host::windows_inputs` names, beside this compiler's own."""
     place = Path(kova).resolve(strict=True).parent / 'kova-runtime/x86_64-windows'
     place.mkdir(parents=True, exist_ok=True)
-    for name in ('runtime-dev', 'runtime-release', 'runtime-library', 'std', 'heap', 'support'):
+    for name in INSTALL:
         shutil.copyfile(built / X64 / f'libkova-{name}.a', place / f'libkova-{name}.a')
 
 
