@@ -16,6 +16,7 @@ aliases: [js, browser, dom, element, localstorage, page, web, wasm, typescript, 
 - [Waiting](#waiting): `io` makes a call a `Promise`; a `lock` needs it.
 - [Names](#names): Which names are taken.
 - [The Page](#the-page): `std::browser`: elements, the address, text that the browser keeps.
+- [Events](#events): Listeners, messages, timers and the loop that reads them.
 - [Fetching](#fetching): Requests, JSON and streamed responses.
 - [Calling JavaScript](#calling-javascript): `js.js`, its JSDoc types, and `import js`.
 - [Promises and Streams](#promises-and-streams): Calls that wait, time limits, `AbortSignal`, and `js::Stream`.
@@ -252,10 +253,58 @@ fn main(io: std::Io) {
 - **Setting what is so already does nothing,** so a program may set everything it shows each time something changes: a selection, the focus and the scroll position stay.
 - **Text is never code.** `set_text` shows `<b>` as it is written, and there is no `innerHTML`. `set_attribute` panics on `onclick` and the like and on `srcdoc`, and an address that begins with `javascript:` becomes `about:blank`. A `<script>` or `<base>` can't be made or changed.
 - **`store` gives whether the browser kept the text,** and null removes it. `go` shows another address of the same site without loading it, and gives false for one of another site.
-- A program has no events yet: write the listener in `js.js`, and a function there that gives what it noted.
+- [Events](#events) go to the loop that owns the page’s state.
 - It is for a page alone: for another target `import std::browser` is an error (`target-lacks`), and so is a call that leads to it through a dependency. C, and a program of `cmd/`, can't have it yet (`not-built`).
 
 What isn't there, as the size of an element or a canvas, is a function of `js.js` that takes the element.
+
+## Events
+
+One loop owns the state. A listener puts a message in its queue; it doesn't call the loop, even when a call such as `focus` fires the event.
+
+```kova
+import std
+import std::browser
+
+enum Message {
+    Add,
+    Delete {
+        index: usize,
+    },
+}
+
+fn main(io: std::Io) {
+    let events = browser::Events<Message>.new()
+    let form: browser::Element = browser::at("form", io)
+    let list: browser::Element = browser::at("ul", io)
+    events.on_with(form, "submit", browser::Listen{ instead: true, .. }, Message.Add, io)
+    var items = List<String>.new()
+    var rows: browser::Events<Message> = events.view()
+    for let hit = events.next(io) {
+        match hit.message {
+            Message.Add => items->push(form.at("input", io).value(io))
+            Message.Delete => items->remove_at(hit.message.index)
+        }
+        list.clear(io)
+        // The listeners of the old rows end here.
+        rows = events.view()
+        for i, item in items {
+            let row: browser::Element = browser::create("li", io)
+            row.set_text(item, io)
+            rows.on(row, "click", Message.Delete{ index: i }, io)
+            list.append(row, io)
+        }
+    }
+}
+```
+
+- **`hit.message` is a copy of what you registered.** To tell which row was clicked, put its id in the message. `hit.event` is a snapshot: `value`, `checked`, `key`, `x`, `y` and the other fields are as they were when the event fired, not when you read it.
+- **Register on `events` for the life of the loop.** For a row or view you replace, store `let row: browser::Events<Message> = events.view()` with it and call `row.on(…)`. The same loop gets its messages. Taking an element out of the page and putting it back keeps its listeners. Dropping `row` removes its listeners, cancels its timers and discards its unread messages. A list that is drawn anew each time needs one view for all its rows, as above. Without the view, each drawing leaves its listeners behind, and memory grows. A development build says so in the console once there are many.
+- **`Listen` decides what happens right away.** `instead` prevents the browser's action, `stop` keeps the event from going up to the surrounding elements. `only` takes a named `fn(browser::Event) bool` without `io`. On false, neither happens and no message is sent. That's how to leave a ctrl-click on a link to the browser.
+- **`composing` is true for keys that belong to an input method**, also the Enter that accepts its text. Skip those where Enter sends a message.
+- **`on_page` hears the window**, as for `"resize"` and `"popstate"`, or the document for `"visibilitychange"`. For keyboard shortcuts use `on_with` on `browser::at("html", io)`.
+- **`next(io)` waits, and gives null when stopped.** Two readers at once panic. A task sends with `events.send(message, io)`. A timer (`send_after(300ms, message, io)`) or a frame (`send_at_frame(message, io)`) sends once. Another frame request before the first is read does nothing.
+- **Up to 1,000 messages wait.** A `pointermove`, `mousemove`, `scroll`, `resize` or `input` replaces the last queued message only if it came from that same listener. For every point of a stroke use `getCoalescedEvents()` in `js.js` and send batches on a stream. Any other page event that finds no room is dropped, and the next hit has `lost` set, so do slow work in a task, not in the loop. `send` waits for room, except in a task that reads the queue, which would wait for itself: a loop that sends itself more than it reads grows the queue. Timers and frames always find room.
 
 ## Fetching
 

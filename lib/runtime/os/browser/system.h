@@ -90,6 +90,8 @@ KOVA_JS(call) uint32_t kova_js_call(const uint64_t *arguments, uint64_t *given, 
 #define KOVA_SYS_JS_CALL kova_js_call
 // Starts a call that the page waits for (`os/browser/tasks.h`).
 static void kova_sys_js_start(void (*run)(void *), void *call, const char *at);
+// Sets what the page may call inside an event (`os/browser/tasks.h`).
+static void kova_sys_js_filter(uint32_t (*run)(uint32_t test, uint32_t event));
 // Waits for `kova_page_came` with the address of `place`'s sixteen bytes, or for the stop (`os/browser/tasks.h`).
 struct kova_stop;
 static void kova_sys_js_wait(void *place, const struct kova_stop *stop, const char *at);

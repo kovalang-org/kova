@@ -1,0 +1,229 @@
+import std
+import std::os
+
+// The page as it was when the event fired. A field the event doesn't have is empty, zero or false.
+pub struct Event {
+    pub key: String = "",
+    // The position in the window, in CSS pixels.
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub button: u8 = 0,
+    // Of the element the event came from, even when heard on an element around it.
+    pub value: String = "",
+    pub checked: bool = false,
+    pub repeat: bool = false,
+    pub composing: bool = false,
+    // Time since the page's time origin.
+    pub at: std::Duration = 0s,
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+    pub alt: bool = false,
+    pub meta: bool = false,
+}
+
+// What must be decided before the listener returns: the loop would be too late.
+pub struct Listen {
+    // Prevent the browser's own action, as following a link.
+    pub instead: bool = false,
+    // Don't tell the elements around this one.
+    pub stop: bool = false,
+    // A named function without `io`. On false, do none of the above and send no message.
+    pub only: ?fn(Event) bool = null,
+}
+
+// What `events.next(io)` gives. A send has an empty `event`.
+pub struct Hit<M> {
+    pub message: M,
+    pub event: Event,
+    // One or more events of the page found the queue full since the last read.
+    pub lost: bool,
+}
+
+// One loop reads this queue. Tasks can send to it, and the page can put in events. Dropping
+// this value ends its listeners and timers and takes their unread messages out of the queue.
+pub struct Events<M: std::Clone> implements std::Cleanup {
+    id: u32,
+}
+
+// In the order of `$events` in browser.mjs.
+const OPEN: u32 = 0
+const CLOSE: u32 = 1
+const ON: u32 = 2
+const WAIT: u32 = 3
+const SEND: u32 = 4
+const TAKE: u32 = 5
+const POSITION: u32 = 6
+const FIELDS: u32 = 7
+const TEXTS: u32 = 8
+
+fn events_call(number: u32, arguments: []u64) [2]u64 {
+    return std::Js.call(arguments, PAGE, 32 + number, "browser::Events")
+}
+
+// A fresh queue, with room for 1,000 messages.
+#needs(page)
+pub fn Events<M>.new() Events<M> {
+    os::js_filter(accepts)
+    return Events<M>{ id: u32(events_call(OPEN, [0])[0]) }
+}
+
+// A lifetime of its own on the same queue. Keep the result in a row or view and register its
+// listeners on that. Taking the row out of the page and putting it back keeps them; dropping
+// the row ends them, even if a message holds the element itself.
+pub fn (events: Events<M>).view() Events<M> {
+    return Events<M>{ id: u32(events_call(OPEN, [u64(events.id)])[0]) }
+}
+
+// Each message is kept by address while the page has it. Closing gives back every address
+// not already given up by `next`.
+fn (events: mut Events<M>)->cleanup() {
+    for {
+        let item: [2]u64 = events_call(CLOSE, [u64(events.id)])
+        if item[0] == 0 {
+            break
+        }
+        std::Js.given_up<M>(item[0])
+        if item[1] != 0 {
+            std::Js.given_up<Listen>(item[1])
+        }
+    }
+    std::Js.drop_object(events.id)
+}
+
+// Sends a copy of `message` each time `el` hears `name`, as `"click"` or `"input"`.
+pub fn (events: Events<M>).on(el: Element, name: String, message: own M, io: std::Io) {
+    events.on_with(el, name, Listen{ .. }, own message, io)
+}
+
+// As `on`, with what to do before the browser goes on, as `Listen{ instead: true, .. }`
+// to handle a form's `"submit"` instead of loading a page.
+pub fn (events: Events<M>).on_with(
+    el: Element,
+    name: String,
+    listen: Listen,
+    message: own M,
+    io: std::Io,
+) {
+    events.listen_to(el.number(), name, listen, own message, io)
+}
+
+// Listens on the window (`"resize"`, `"popstate"`) or, for `"visibilitychange"`, the document.
+pub fn (events: Events<M>).on_page(name: String, message: own M, io: std::Io) {
+    events.listen_to(0, name, Listen{ .. }, own message, io)
+}
+
+fn (events: Events<M>).listen_to(
+    target: u64,
+    name: String,
+    listen: Listen,
+    message: own M,
+    _: std::Io,
+) {
+    var predicate: u64 = 0
+    if listen.only != null {
+        predicate = u64(std::Js.give_object(listen))
+    }
+    events_call(
+        ON,
+        [
+            u64(events.id),
+            target,
+            std::Js.text_view(name),
+            u64(std::Js.give_object(own message)),
+            predicate,
+            std::Js.bit(listen.instead),
+            std::Js.bit(listen.stop),
+        ],
+    )
+}
+
+// A promise's wait, but for a nonempty queue or room in one. Between the answer and taking
+// the message or the room nothing can run. A stopped wait takes neither.
+fn (events: Events<M>).ready(read: bool, io: std::Io) bool {
+    let waiter: u64 = events_call(WAIT, [u64(events.id), std::Js.bit(read)])[0]
+    var place: [2]u64 = [0, 0]
+    let result: [2]u64!std::JsThrown = std::Js.settled(
+        waiter,
+        mut place,
+        "browser::Events",
+        io,
+        std::JsThrown.of,
+    )
+    std::Js.drop_object(u32(waiter))
+    return result.error == null
+}
+
+// Sends from a task. Waits while the queue is full, but never in a task that reads it with
+// `next`, which would wait for itself. Drops `message` if `io` stops first.
+pub fn (events: Events<M>).send(message: own M, io: std::Io) {
+    if events.ready(false, io) {
+        events.post(own message, 0, 0)
+    }
+}
+
+// Asks the page to send after `d`, also to a full queue. A timer can be late, especially in a
+// hidden tab.
+pub fn (events: Events<M>).send_after(d: std::Duration, message: own M, _: std::Io) {
+    events.post(own message, 1, u64.wrap(d / 1ns))
+}
+
+// Asks the page to send before it draws next. While a frame is pending another request
+// on the queue is ignored.
+pub fn (events: Events<M>).send_at_frame(message: own M, _: std::Io) {
+    events.post(own message, 2, 0)
+}
+
+// The page gives back the message of an ignored frame request.
+fn (events: Events<M>).post(message: own M, when: u64, ns: u64) {
+    let payload: u64 = u64(std::Js.give_object(own message))
+    let item: u64 = events_call(SEND, [u64(events.id), payload, when, ns])[0]
+    if item != 0 {
+        std::Js.given_up<M>(item)
+    }
+}
+
+// Waits for the oldest message. Null when `io` stops. Two tasks waiting here at once panic.
+// `pointermove`, `mousemove`, `scroll`, `resize` and `input` replace the last queued event
+// if it is from the same listener. Other events of the page that find the queue full set `lost`.
+pub fn (events: Events<M>).next(io: std::Io) ?Hit<M> {
+    if !events.ready(true, io) {
+        return null
+    }
+    let item: [2]u64 = events_call(TAKE, [u64(events.id)])
+    let data = u32(item[1] >> 32)
+    let lost: bool = u32.wrap(item[1]) != 0
+    if data == 0 {
+        return Hit<M>{ message: std::Js.given_up<M>(item[0]), event: Event{ .. }, lost: lost }
+    }
+    let held = std::JsLoan<M>.of(item[0])
+    return Hit<M>{ message: held.object().clone(), event: Event.of(data), lost: lost }
+}
+
+c fn accepts(predicate: u32, data: u32) u32 {
+    let held = std::JsLoan<Listen>.of(u64(predicate))
+    let only: ?fn(Event) bool = held.object().only
+    return u32(only != null && only(Event.of(data)))
+}
+
+fn Event.of(data: u32) Event {
+    let point: [2]u64 = events_call(POSITION, [u64(data)])
+    let fields: [2]u64 = events_call(FIELDS, [u64(data)])
+    let flags: u64 = fields[0]
+    let texts: List<String> = std::Js.given_texts(events_call(TEXTS, [u64(data)])[0])
+    std::Js.drop_object(data)
+    return Event{
+        key: texts[0].clone(),
+        x: f64.from_bits(point[0]),
+        y: f64.from_bits(point[1]),
+        button: u8.wrap(flags),
+        value: texts[1].clone(),
+        checked: (flags & 256) != 0,
+        repeat: (flags & 512) != 0,
+        composing: (flags & 1024) != 0,
+        at: i64(fields[1]) * 1ns,
+        ctrl: (flags & 2048) != 0,
+        shift: (flags & 4096) != 0,
+        alt: (flags & 8192) != 0,
+        meta: (flags & 16384) != 0,
+    }
+}

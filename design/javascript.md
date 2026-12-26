@@ -150,6 +150,16 @@ A program in `cmd/` cannot use `js.js` or `std::browser`. Neither a program nor 
 
 What a page needs of these is written in its HTML or in `js.js`, which the author vouches for.
 
+### Events
+
+One loop owns the page's state. It reads `Events<M>.next(io)`; a task sends it a message with `send`. This is a queue rather than a set of callbacks because a call such as `focus` can itself fire an event. Calling the loop then would change state under the call that owns it. A second reader panics: there is no right choice of who gets a message.
+
+- **Take a snapshot in the listener.** By the time the loop reads it the fields of the form may have changed. A named `Listen.only` without `io` is the one test that runs then, to decide whether to enqueue and whether `instead` and `stop` apply. The loop is too late to prevent a default action.
+- **Only the tail can be replaced**, by another `input`, `scroll`, `resize`, `mousemove` or `pointermove` from the very same listener. Replacing further back puts typing after a submit before it. A drawing program that needs every point uses a stream from `js.js`. At 1,000 queued, `send` waits. The browser can't wait: a dropped event sets `lost` on the next hit instead of making a user's action panic.
+- **A task that has read the queue never waits to send to it**, nor does any before the first read. The page's user can fill the queue, so a loop that sends to itself could otherwise stop for ever through no mistake of its author. Such a send goes past the 1,000, as do timers and frames: the program asked for each, so their number is its own. Every task that ever read counts, not the last alone, or a loop would hang after a dialog's task had read for a while and ended.
+- **A registration lives with the `Events` value it was made on.** A row that comes and goes holds `events.view()`: one field for all its registrations. This keeps a detached view working, but a discarded view leaves no listeners, timers or stale clicks. Who forgets the view leaks, so a development build counts the listeners on elements out of the page and names the fix in the console. In a router, putting the row id in the message makes comparing elements unnecessary.
+- **Not the browser's collector.** After a million rows in Firefox, waiting for the collector to free each message retained 618,292 at the peak and 224,500 after ten idle seconds. A message that itself holds the element would never go. A number on the listener alone can carry a row id, but not a message with text or a handle: a table behind the number has the same lifetime problem.
+
 ## Fetching
 
 - **`browser::fetch(url, request, io)` uses the page's Fetch API, not `http::Client`.** The page has no pool of its own, can't set every header, follows redirects itself and may hide the reason a request failed. The URL comes first as in JavaScript: a `Request` first would make `fetch` a method on it. A relative URL starts at the page's address. Cookies are for the same origin only, or omitted with `request.cookies = false`.

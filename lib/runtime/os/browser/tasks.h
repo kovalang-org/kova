@@ -601,6 +601,29 @@ KOVA_PAGE_EXPORT(kova_page_came) struct kova_page_stack *kova_page_came(struct k
     return start ? kova_page_next(NULL) : NULL;
 }
 
+// `Listen.only`, before an event is queued. The event may have fired inside a call by a task, whose stack then has
+// frames of JavaScript that can't be suspended. So nothing in here is on a task's stack: a lock gives no other task a
+// turn, and one that would have to wait panics.
+static uint32_t (*kova_page_test)(uint32_t test, uint32_t event);
+KOVA_PAGE_EXPORT(kova_page_filter) uint32_t kova_page_filter(uint32_t test, uint32_t event) {
+    struct kova_page_stack *const s = kova_page_now;
+    kova_page_now = NULL;
+    const uint32_t wanted = kova_page_test(test, event);
+    kova_page_now = s;
+    return wanted;
+}
+
+// The running task's number, 0 for `main`: who reads the queue of events, and who sends to it.
+KOVA_PAGE_EXPORT(kova_page_running) uint32_t kova_page_running(void) {
+    return (uint32_t)kova_task_id(kova_task_now);
+}
+
+static void kova_sys_js_filter(uint32_t (*run)(uint32_t test, uint32_t event)) {
+    KOVA_REACHES(kova_page_filter);
+    KOVA_REACHES(kova_page_running);
+    kova_page_test = run;
+}
+
 static void kova_sys_js_wait(void *at_place, const struct kova_stop *stop, const char *at) {
     KOVA_REACHES(kova_page_came);
     struct kova_page_place *place = at_place;

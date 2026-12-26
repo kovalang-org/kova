@@ -688,6 +688,17 @@ KOVA_RT uint32_t kova_os_js_call(const uint64_t *arguments, uint64_t *given, uin
 #endif
 }
 
+// `os::js_filter()`: `run` answers for `Listen.only`, inside an event.
+KOVA_RT void kova_os_js_filter(void *run, const char *at) {
+#ifdef KOVA_SYS_JS_CALL
+    (void)at;
+    kova_sys_js_filter((uint32_t (*)(uint32_t, uint32_t))run);
+#else
+    (void)run;
+    kova_panic("only a page can listen for events", at);
+#endif
+}
+
 // `os::js_start()`: runs `run(call)`, a C function, as a task of its own, which nothing in the program waits for.
 KOVA_RT void kova_os_js_start(void *run, void *call, const char *at) {
 #ifdef KOVA_SYS_JS_CALL
