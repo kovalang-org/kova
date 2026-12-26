@@ -10,9 +10,8 @@
 //! `add` of one; a shared library's link refuses it of the library's own
 //! export too (one its `c.h` declares), which a program may interpose.
 //!
-// Sections follow the fragments' order, then the symbol and string tables,
-// extended symbol section indexes if needed, one relocation section per
-// section with fixups, the empty `.note.GNU-stack` and the section names.
+// Like sections share one header and one run of relocations. GNU ld through
+// 2.45 can reread the whole local symbol table per section during GC.
 // Symbols are the null symbol, the object-local definitions, the external
 // ones, then each import, in fragment and symbol order.
 
@@ -103,16 +102,10 @@ pub fn (n: ObjectNames).external(scope: []u8, spelling: []u8) ?String {
     return null
 }
 
-// Where a section's bytes are: the packet's, or a range of the writer's own
-// pool (the tables it builds, and code it rewrote).
-enum ObjectBytes {
-    Packet {
-        span: image::Span,
-    },
-    Pool {
-        start: usize,
-        len: usize,
-    },
+// A fragment section's place in its output section.
+struct ObjectPlace {
+    section: usize,
+    offset: u64,
 }
 
 struct ObjectSection {
@@ -125,14 +118,8 @@ struct ObjectSection {
     info: u32 = 0,
     alignment: u64 = 0,
     entry_size: u64 = 0,
-    bytes: ObjectBytes = ObjectBytes.Pool{ start: 0, len: 0 },
-}
-
-fn (s: ObjectSection).len() usize {
-    match s.bytes {
-        ObjectBytes.Packet => return usize(s.bytes.span.len)
-        ObjectBytes.Pool => return s.bytes.len
-    }
+    bytes: List<u8> = List<u8>.new(),
+    relas: List<u8> = List<u8>.new(),
 }
 
 struct ObjectSymbol {
@@ -143,18 +130,9 @@ struct ObjectSymbol {
     size: u64 = 0,
 }
 
-struct ObjectRela {
-    section: u32,
-    offset: u64,
-    info: u64,
-    addend: i64,
-}
-
-// The object under construction: section headers, the pool their own bytes
-// live in, and the name tables.
 struct ObjectWriter {
     sections: List<ObjectSection> = List<ObjectSection>.new(),
-    pool: List<u8> = List<u8>.new(),
+    last: Map<String, usize> = Map<String, usize>.new(),
     section_names: List<u8> = List<u8>.new(),
     names: List<u8> = List<u8>.new(),
     symbols: List<ObjectSymbol> = List<ObjectSymbol>.new(),
@@ -170,45 +148,79 @@ fn table_string(table: mut List<u8>, s: []u8) u32!ObjectError {
     return at
 }
 
-fn (w: mut ObjectWriter)->pooled(bytes: []u8) ObjectBytes {
-    let start: usize = w.pool.len()
-    w.pool->append(bytes)
-    return ObjectBytes.Pool{ start: start, len: bytes.len() }
-}
-
-fn (w: mut ObjectWriter)->add_named(
+fn (w: mut ObjectWriter)->add_section(
     name: []u8,
     kind: u32,
-    bytes: ObjectBytes,
-    len: usize,
+    bytes: own List<u8>,
     alignment: u64,
-) !ObjectError {
+) usize!ObjectError {
+    let index: usize = w.sections.len()
+    // Only arm64 veneer boundaries can add more sections of the same kind.
+    // Keep the count itself, not just the last index, below the escape.
+    if index + 1 >= usize(SHN_LORESERVE) {
+        return ObjectError.Unsupported
+    }
     let at: u32 = try table_string(mut w.section_names, name)
     w.sections->push(
         ObjectSection{
             name: at,
             kind: kind,
-            size: u64(len),
+            size: u64(bytes.len()),
             alignment: alignment,
-            bytes: bytes,
+            bytes: own bytes,
             ..
         },
     )
+    return index
 }
 
-fn (w: mut ObjectWriter)->add_section(
-    name: []u8,
-    kind: u32,
-    bytes: ObjectBytes,
-    len: usize,
-    alignment: u64,
-) u32!ObjectError {
-    let index: ?u32 = u32.checked(w.sections.len())
-    if index == null {
-        return ObjectError.Unsupported
+// Only between input sections can an arm64 linker insert a veneer for a
+// branch beyond 128 MiB. Leave it room on either side, never split a body.
+fn (w: mut ObjectWriter)->place(
+    arch: target::Arch,
+    name: String,
+    flags: u64,
+    s: image::Section,
+    bytes: []u8,
+) ObjectPlace!ObjectError {
+    let alignment: u64 = u64(1) << u64(s.alignment_log)
+    let size: u64 = u64(bytes.len()) + s.zero_fill
+    var index: ?usize = w.last.get(name)
+    var offset: u64 = 0
+    if index != null {
+        let end: u64 = w.sections[index].size
+        if end > u64.MAX - (alignment - 1) {
+            return ObjectError.Unsupported
+        }
+        offset = align_forward(end, alignment)
+        if size > u64.MAX - offset {
+            return ObjectError.Unsupported
+        }
+        if (
+            arch == target::Arch.Arm64
+            && s.permissions == image::Permissions.Code
+            && offset + size > 64 * 1024 * 1024
+        ) {
+            index = null
+            offset = 0
+        }
     }
-    try w->add_named(name, kind, bytes, len, alignment)
-    return index
+    if index == null {
+        var kind: u32 = SHT_PROGBITS
+        if s.zero_fill != 0 {
+            kind = SHT_NOBITS
+        }
+        index = try w->add_section(name, kind, List<u8>.new(), alignment)
+        w.sections[index].flags = flags
+        w.last->put(name.clone(), index)
+    }
+    w.sections[index].alignment = max(alignment, w.sections[index].alignment)
+    w.sections[index].size = offset + size
+    if s.zero_fill == 0 {
+        pad_to(mut w.sections[index].bytes, offset)
+        w.sections[index].bytes->append(bytes)
+    }
+    return ObjectPlace{ section: index, offset: offset }
 }
 
 // The ELF relocation type of a fixup kind of `arch`, and its field's width.
@@ -264,19 +276,14 @@ const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277
 const R_AARCH64_ADR_GOT_PAGE: u32 = 311
 const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312
 
-// The relocation type `rela`, of `fix` in section `index`, of arm64 code
-// against a C import, defined elsewhere or exported here: an `adrp` of its
+// An arm64 relocation at `offset` in the joined section, against a C
+// import defined elsewhere or exported here: an `adrp` of its
 // page becomes one of its GOT slot's page, and the `add` of its offset in
 // the page a 64-bit `ldr` of the slot. A branch or a pointer in data is the
 // linker's to bind and stays. Generated code reads no data of another
 // object: a load or store of one is refused, as its `adrp` now names the
 // slot.
-fn (w: mut ObjectWriter)->got_load(
-    p: image::Packet<image::Image>,
-    index: usize,
-    fix: image::Fixup,
-    rela: u32,
-) u32!ObjectError {
+fn got_load(code: mut []u8, offset: u64, fix: image::Fixup, rela: u32) u32!ObjectError {
     if rela == R_AARCH64_ADR_PREL_PG_HI21 || rela == R_AARCH64_ADR_PREL_PG_HI21_NC {
         if fix.addend != 0 {
             return ObjectError.Unsupported
@@ -287,13 +294,13 @@ fn (w: mut ObjectWriter)->got_load(
         if fix.addend != 0 {
             return ObjectError.Unsupported
         }
-        let at: usize = w->own_bytes(p, index) + usize(fix.offset)
-        let instruction = u32.from_little_endian(w.pool[at..<(at + 4)])
+        let at: usize = usize(offset)
+        let instruction = u32.from_little_endian(code[at..<(at + 4)])
         // `add xd, xn, #imm12`, 64 bits, unshifted, as `ldr xd, [xn, #0]`.
         if (instruction & 0xffc0_0000) != 0x9100_0000 {
             return ObjectError.Unsupported
         }
-        w.pool[at..<(at + 4)] = u32.to_little_endian(0xf940_0000 | (instruction & 0x3ff))
+        code[at..<(at + 4)] = u32.to_little_endian(0xf940_0000 | (instruction & 0x3ff))
         return R_AARCH64_LD64_GOT_LO12_NC
     }
     // A load or store of `LDST8` … `LDST128_ABS_LO12_NC`.
@@ -303,48 +310,11 @@ fn (w: mut ObjectWriter)->got_load(
     return rela
 }
 
-// Where section `index`'s bytes start in the pool, copied there first if
-// they are still the packet's: code rewritten in a copy of its own, made
-// once.
-fn (w: mut ObjectWriter)->own_bytes(p: image::Packet<image::Image>, index: usize) usize {
-    let bytes: ObjectBytes = w.sections[index].bytes
-    match bytes {
-        ObjectBytes.Packet => {
-            let start: usize = w.pool.len()
-            w.pool->append(p.bytes(bytes.span))
-            w.sections[index].bytes = ObjectBytes.Pool{ start: start, len: usize(bytes.span.len) }
-            return start
-        }
-        ObjectBytes.Pool => return bytes.start
-    }
-}
-
-// Where a section made as the `k`th is once some moved.
-fn after_move(places: []usize, k: usize) usize {
-    if places.len() == 0 {
-        return k
-    }
-    return places[k]
-}
-
-// Moves the sections of these ascending indices behind the others. Returns each one's place.
-fn (w: mut ObjectWriter)->move_last(last: []usize) List<usize> {
-    var places = List<usize>.new()
-    var kept = List<ObjectSection>.new()
-    var moved = List<ObjectSection>.new()
-    let first: usize = w.sections.len() - last.len()
-    for k, s in w.sections {
-        if moved.len() < last.len() && last[moved.len()] == k {
-            places->push(first + moved.len())
-            moved->push(s)
-        } else {
-            places->push(kept.len())
-            kept->push(s)
-        }
-    }
-    kept->append(own moved)
-    w.sections = own kept
-    return places
+// Defer cold parts so even a linker that just concatenates input sections
+// puts them after all ordinary code.
+struct ColdPart {
+    at: usize,
+    section: image::Section,
 }
 
 // An ELF relocatable object of `p`'s fragments, the code of `arch`, its
@@ -362,14 +332,14 @@ pub fn write_elf_object(
     w.section_names->push(0)
     w.names->push(0)
     w.symbols->push(ObjectSymbol{ .. })
-    // Each fragment's first section's index, and each symbol's in the table,
-    // one run per fragment.
+    // Each fragment has a run of section placements and one of symbol IDs.
     var firsts = List<usize>.new()
     var id_starts = List<usize>.new()
     var ids = List<u32>.new()
-    var cold = List<usize>.new()
+    var places = List<ObjectPlace>.new()
+    var cold = List<ColdPart>.new()
     for f in fragments {
-        firsts->push(w.sections.len())
+        firsts->push(places.len())
         id_starts->push(ids.len())
         for _ in im.symbols(f) {
             ids->push(0)
@@ -425,8 +395,12 @@ pub fn write_elf_object(
                 image::Permissions.Frames => return ObjectError.Unsupported
             }
             if s.cold {
-                name = ".text.unlikely"
-                cold->push(w.sections.len())
+                if s.permissions != image::Permissions.Code || s.pc_table {
+                    return ObjectError.InvalidImage
+                }
+                cold->push(ColdPart{ at: places.len(), section: s })
+                places->push(ObjectPlace{ section: 0, offset: 0 })
+                continue
             } else if s.pc_table {
                 name = "kova_pc"
             } else if tls && s.zero_fill != 0 {
@@ -437,36 +411,18 @@ pub fn write_elf_object(
             if tls {
                 flags |= SHF_TLS
             }
-            let kind: u32
-            if s.zero_fill != 0 {
-                kind = SHT_NOBITS
-            } else {
-                kind = SHT_PROGBITS
-            }
-            let at: u32 = try table_string(mut w.section_names, name)
-            w.sections->push(
-                ObjectSection{
-                    name: at,
-                    kind: kind,
-                    flags: flags,
-                    size: u64(s.bytes.len) + s.zero_fill,
-                    alignment: u64(1) << u64(s.alignment_log),
-                    bytes: ObjectBytes.Packet{ span: s.bytes },
-                    ..
-                },
-            )
+            places->push(try w->place(arch, name, flags, s, p.bytes(s.bytes)))
         }
     }
-    // Cold code goes after all other code: a system linker keeps the order or puts what has this
-    // name elsewhere together.
-    let places: List<usize>
-    if cold.len() != 0 {
-        places = w->move_last(cold)
-    } else {
-        places = List<usize>.new()
-    }
-    if w.sections.len() > usize(u32.MAX) {
-        return ObjectError.Unsupported
+    for part in cold {
+        let s: image::Section = part.section
+        places[part.at] = try w->place(
+            arch,
+            ".text.unlikely",
+            SHF_ALLOC | SHF_EXECINSTR,
+            s,
+            p.bytes(s.bytes),
+        )
     }
     // Each qualified name a fragment defines (by its ID in `bindings`), and
     // each external label, to its symbol.
@@ -489,8 +445,9 @@ pub fn write_elf_object(
                 if usize(range.section) >= sections.len() {
                     return ObjectError.InvalidImage
                 }
-                let section: usize = after_move(places, firsts[fi] + usize(range.section))
-                let size: u64 = w.sections[section].size
+                let part: image::Section = sections[usize(range.section)]
+                let place: ObjectPlace = places[firsts[fi] + usize(range.section)]
+                let size: u64 = u64(part.bytes.len) + part.zero_fill
                 if range.offset > size || range.size > size - range.offset {
                     return ObjectError.InvalidImage
                 }
@@ -525,7 +482,7 @@ pub fn write_elf_object(
                     bindings->intern(scope, spelling)
                     bound_symbols->push(id)
                 }
-                let code: bool = (w.sections[section].flags & SHF_EXECINSTR) != 0
+                let code: bool = part.permissions == image::Permissions.Code
                 let name_at: u32
                 if label != null {
                     if globals.contains(label) {
@@ -561,8 +518,8 @@ pub fn write_elf_object(
                     ObjectSymbol{
                         name: name_at,
                         info: info,
-                        section: u32(section),
-                        value: range.offset,
+                        section: u32(place.section),
+                        value: place.offset + range.offset,
                         size: range.size,
                     },
                 )
@@ -606,57 +563,25 @@ pub fn write_elf_object(
         }
     }
     var table = List<u8>.new()
-    var needs_extended = false
+    table->reserve(w.symbols.len() * usize(SYMBOL_SIZE))
     for sym in w.symbols {
         table->append(u32.to_little_endian(sym.name))
         table->push(sym.info)
         table->push(0)
-        if sym.section >= SHN_LORESERVE {
-            table->append(u16.to_little_endian(SHN_XINDEX))
-            needs_extended = true
-        } else {
-            table->append(u16.to_little_endian(u16(sym.section)))
-        }
+        table->append(u16.to_little_endian(u16(sym.section)))
         table->append(u64.to_little_endian(sym.value))
         table->append(u64.to_little_endian(sym.size))
     }
-    let table_bytes: ObjectBytes = w->pooled(table)
-    let symtab: u32 = try w->add_section(".symtab", SHT_SYMTAB, table_bytes, table.len(), 8)
+    let symtab: usize = try w->add_section(".symtab", SHT_SYMTAB, own table, 8)
     let strings: List<u8> = mem::replace(mut w.names, List<u8>.new())
-    let string_bytes: ObjectBytes = w->pooled(strings)
-    let strtab: u32 = try w->add_section(".strtab", SHT_STRTAB, string_bytes, strings.len(), 1)
-    w.sections[usize(symtab)].link = strtab
-    w.sections[usize(symtab)].info = first_global
-    w.sections[usize(symtab)].entry_size = SYMBOL_SIZE
-    if needs_extended {
-        // The companion table has a zero word for each unescaped symbol.
-        var words = List<u8>.new()
-        words->reserve(w.symbols.len() * 4)
-        for sym in w.symbols {
-            if sym.section >= SHN_LORESERVE {
-                words->append(u32.to_little_endian(sym.section))
-            } else {
-                words->append([0, 0, 0, 0])
-            }
-        }
-        let word_bytes: ObjectBytes = w->pooled(words)
-        let index: u32 = try w->add_section(
-            ".symtab_shndx",
-            SHT_SYMTAB_SHNDX,
-            word_bytes,
-            words.len(),
-            4,
-        )
-        w.sections[usize(index)].link = symtab
-        w.sections[usize(index)].entry_size = 4
-    }
-    var relas = List<ObjectRela>.new()
-    var counts = List<usize>.new()
+    let strtab: usize = try w->add_section(".strtab", SHT_STRTAB, own strings, 1)
+    w.sections[symtab].link = u32(strtab)
+    w.sections[symtab].info = first_global
+    w.sections[symtab].entry_size = SYMBOL_SIZE
     for fi, f in fragments {
         let first: usize = firsts[fi]
         let sections: []image::Section = im.sections(f)
         let symbols: []image::Symbol = im.symbols(f)
-        relas->clear()
         for fix in im.fixups(f) {
             if usize(fix.section) >= sections.len() || usize(fix.symbol) >= symbols.len() {
                 return ObjectError.InvalidImage
@@ -668,6 +593,8 @@ pub fn write_elf_object(
                 return ObjectError.InvalidImage
             }
             let symbol: u32 = ids[id_starts[fi] + usize(fix.symbol)]
+            let place: ObjectPlace = places[first + usize(fix.section)]
+            let offset: u64 = place.offset + fix.offset
             var imported = false
             match symbols[usize(fix.symbol)].linkage {
                 image::Linkage.Imported => imported = true
@@ -678,82 +605,45 @@ pub fn write_elf_object(
                 && imported
                 && (w.symbols[usize(symbol)].info >> 4) == STB_GLOBAL
             ) {
-                rela = try w->got_load(p, after_move(places, first + usize(fix.section)), fix, rela)
+                rela = try got_load(mut w.sections[place.section].bytes, offset, fix, rela)
             }
-            relas->push(
-                ObjectRela{
-                    section: fix.section,
-                    offset: fix.offset,
-                    info: (u64(symbol) << 32) | u64(rela),
-                    addend: fix.addend,
-                },
-            )
-        }
-        // Each section's relocations, in fixup order, sections in order.
-        counts->clear()
-        for _ in sections {
-            counts->push(0)
-        }
-        for r in relas {
-            counts[usize(r.section)] += 1
-        }
-        for si in 0..<sections.len() {
-            if counts[si] == 0 {
-                continue
-            }
-            var rows = List<u8>.new()
-            for r in relas {
-                if usize(r.section) == si {
-                    rows->append(u64.to_little_endian(r.offset))
-                    rows->append(u64.to_little_endian(r.info))
-                    rows->append(i64.to_little_endian(r.addend))
-                }
-            }
-            let target: usize = after_move(places, first + si)
-            let name_at = usize(w.sections[target].name)
-            var label = List<u8>.from(".rela")
-            var end: usize = name_at
-            for w.section_names[end] != 0 {
-                end += 1
-            }
-            label->append(w.section_names[name_at..<end])
-            let rows_bytes: ObjectBytes = w->pooled(rows)
-            let index: u32 = try w->add_section(label, SHT_RELA, rows_bytes, rows.len(), 8)
-            w.sections[usize(index)].link = symtab
-            w.sections[usize(index)].info = u32(target)
-            w.sections[usize(index)].flags = SHF_INFO_LINK
-            w.sections[usize(index)].entry_size = RELA_SIZE
+            push64(mut w.sections[place.section].relas, offset)
+            push64(mut w.sections[place.section].relas, (u64(symbol) << 32) | u64(rela))
+            w.sections[place.section].relas->append(i64.to_little_endian(fix.addend))
         }
     }
-    let empty: ObjectBytes = ObjectBytes.Pool{ start: 0, len: 0 }
-    try w->add_named(".note.GNU-stack", SHT_PROGBITS, empty, 0, 1)
-    let names_index: u32 = try w->add_section(".shstrtab", SHT_STRTAB, empty, 0, 1)
-    let section_names: List<u8> = mem::replace(mut w.section_names, List<u8>.new())
-    let names_bytes: ObjectBytes = w->pooled(section_names)
-    w.sections[usize(names_index)].bytes = names_bytes
-    w.sections[usize(names_index)].size = u64(section_names.len())
-    // The section count and the names' section index escape independently.
-    var count_field: u16 = 0
-    if w.sections.len() >= usize(SHN_LORESERVE) {
-        w.sections[0].size = u64(w.sections.len())
-    } else {
-        count_field = u16(w.sections.len())
+    for target in 1..<symtab {
+        if w.sections[target].relas.len() == 0 {
+            continue
+        }
+        let name_at = usize(w.sections[target].name)
+        var label = List<u8>.from(".rela")
+        var end: usize = name_at
+        for w.section_names[end] != 0 {
+            end += 1
+        }
+        label->append(w.section_names[name_at..<end])
+        let rows: List<u8> = mem::replace(mut w.sections[target].relas, List<u8>.new())
+        let index: usize = try w->add_section(label, SHT_RELA, own rows, 8)
+        w.sections[index].link = u32(symtab)
+        w.sections[index].info = u32(target)
+        w.sections[index].flags = SHF_INFO_LINK
+        w.sections[index].entry_size = RELA_SIZE
     }
-    var names_field: u16 = SHN_XINDEX
-    if names_index >= SHN_LORESERVE {
-        w.sections[0].link = names_index
-    } else {
-        names_field = u16(names_index)
-    }
+    try w->add_section(".note.GNU-stack", SHT_PROGBITS, List<u8>.new(), 1)
+    let names_index: usize = try w->add_section(".shstrtab", SHT_STRTAB, List<u8>.new(), 1)
+    w.sections[names_index].size = u64(w.section_names.len())
+    w.sections[names_index].bytes = mem::replace(mut w.section_names, List<u8>.new())
     var cursor: u64 = EHDR_SIZE
     for i in 1..<w.sections.len() {
         let alignment: u64 = w.sections[i].alignment
         cursor = align_forward(cursor, alignment)
         w.sections[i].offset = cursor
-        cursor += u64(w.sections[i].len())
+        cursor += u64(w.sections[i].bytes.len())
     }
     let shoff: u64 = align_forward(cursor, 8)
     var out = List<u8>.new()
+    out->reserve(usize(shoff) + w.sections.len() * usize(SHDR_SIZE))
     out->append([0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     out->append(u16.to_little_endian(1))  // ET_REL
     out->append(u16.to_little_endian(elf_machine(arch)))
@@ -766,15 +656,12 @@ pub fn write_elf_object(
     out->append(u16.to_little_endian(0))
     out->append(u16.to_little_endian(0))
     out->append(u16.to_little_endian(u16(SHDR_SIZE)))
-    out->append(u16.to_little_endian(count_field))
-    out->append(u16.to_little_endian(names_field))
+    out->append(u16.to_little_endian(u16(w.sections.len())))
+    out->append(u16.to_little_endian(u16(names_index)))
     for i in 1..<w.sections.len() {
         let s: ObjectSection = w.sections[i]
         pad_to(mut out, s.offset)
-        match s.bytes {
-            ObjectBytes.Packet => out->append(p.bytes(s.bytes.span))
-            ObjectBytes.Pool => out->append(w.pool[s.bytes.start..<(s.bytes.start + s.bytes.len)])
-        }
+        out->append(s.bytes[0..])
     }
     pad_to(mut out, shoff)
     for s in w.sections {

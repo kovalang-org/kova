@@ -97,7 +97,7 @@ export CC="cc -fuse-ld=lld -L$reader"  # on macOS without -fuse-ld=lld
 "$KOVA" build cmd/kova
 ```
 
-GNU `ld` needs many minutes for the one section per function of a development object; LLD takes a moment.
+LLD also works with older compilers that write one ELF section per function. Linking those objects with GNU `ld` through 2.45 can take minutes.
 
 The result has no `kova-runtime/` beside it. Point it at the install's declarations image and at the std sources that image was made from:
 
