@@ -182,6 +182,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(quiet, {'library, runtime or vendored source', 'code generation or std', 'std', 'std source', 'std names', 'doc lookup and search'})
         loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'c fn f() {']}))}
         self.assertEqual(loud, quiet | {'std public signature', 'std c fn'})
+        imports = {route.why for route, _ in t.matches(Diff((path,), {path: ['import std::json']}))}
+        self.assertEqual(imports, quiet | {'browser std imports'})
 
     def test_what_fast_leaves_to_main_names_a_lane_main_runs_after_that_change(self):
         for route in t.ROUTES:
@@ -871,7 +873,8 @@ class Fast(unittest.TestCase):
         for route in t.ROUTES:
             # Those of the tables only read the source, a page's take seconds, those of the C are its only tests from
             # outside, and the Windows lane's programs are built nowhere else on Linux.
-            if route.probes and route.why not in ('checker tables', 'how a page is made', "the compiler's C", 'Windows programs'):
+            if route.probes and route.why not in ('checker tables', 'how a page is made', 'browser std',
+                                                  'browser std imports', "the compiler's C", 'Windows programs'):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
             with self.subTest(path=path):

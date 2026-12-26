@@ -156,6 +156,11 @@ ROUTES = (
     Route('programs for a browser', r'(?:src/(?:link/)?wasm/|lib/runtime/(?:os/browser|arch/wasm)/|tests/targets/browser'
           r'|tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$)',
           fast=frozenset({'browser-wasm'}), hand=frozenset({'browser-wasm corpus'})),
+    Route('browser std', r'src/(?:browser_(?:std|headers)|std_headers|std_templates|std_suggestions|release_std|source_std)\.kova$'
+          r'|tools/playground/std\.mjs$',
+          probes=('page-std',), gate=frozenset({'native-probes'})),
+    Route('browser std imports', r'lib/std/.*\.kova$', lines=r'\s*import\b',
+          probes=('page-std',), gate=frozenset({'native-probes'})),
     Route('how a page is made', r'src/(?:(?:(?:link/)?wasm|js|browser)/|(?:page_tests|page_run|build_page)\.kova$|package/page_files\.kova$)|lib/runtime/os/browser/',
           probes=('page-c', 'page-calls', 'page-handles', 'page-library', 'page-memory', 'page-modules', 'page-promises', 'page-run', 'page-tests', 'page-waits', 'page-words', 'wasm-operators'),
           gate=frozenset({'native-probes'})),

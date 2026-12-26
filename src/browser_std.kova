@@ -1,0 +1,232 @@
+//! A closed subset of the installed std, for a compiler running in a page. Its file and header
+//! numbers belong to this image alone. No file of the installation or compiler cache is published.
+import std
+import std::crypto
+import std::fs
+import std::hex
+import std::json
+import std::path
+import std::serde
+import kova_compiler::ast
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::std_assets
+import kova_compiler::store
+import kova_compiler::target
+import kova_compiler::tables
+
+const BROWSER_ROOTS: [12]String = [
+    "std",
+    "std::ascii",
+    "std::stdout",
+    "std::stderr",
+    "std::math",
+    "std::time",
+    "std::random",
+    "std::json",
+    "std::mem",
+    "std::utf8",
+    "std::hex",
+    "std::base64",
+]
+
+struct BrowserAsset implements serde::Serialize {
+    name: String #key("name"),
+    sha256: String #key("sha256"),
+}
+
+struct BrowserHeader implements serde::Serialize {
+    path: String #key("path"),
+    file: usize #key("file"),
+    line: u32 #key("line"),
+    col: u32 #key("col"),
+    text: String #key("text"),
+    table: BrowserAsset #key("table"),
+}
+
+struct BrowserStd implements serde::Serialize {
+    build: String #key("build"),
+    host: String #key("host"),
+    target: String #key("target"),
+    stamp: String #key("stamp"),
+    paths: List<String> #key("paths"),
+    modules: List<String> #key("modules"),
+    headers: List<BrowserHeader> #key("headers"),
+    files: List<BrowserAsset> #key("files"),
+}
+
+fn browser_asset(dir: String, name: String, data: []u8, io: std::Io) BrowserAsset!std::IoError {
+    try publish_std_asset("${dir}/${name}", data, io)
+    return BrowserAsset{ name: name.clone(), sha256: hex::encode(crypto::sha256(data)) }
+}
+
+// Discover imports with the std parser. Then assign the ordinary sorted file numbers, not
+// discovery order. Keep the first `import c` in each module, as `publish_headers` does.
+fn browser_sources(
+    root: String,
+    all: tables::StdFiles,
+    paths: mut List<String>,
+    headers: mut List<BrowserHeader>,
+    dir: String,
+    io: std::Io,
+) StdProducer!std::IoError {
+    var pending = List<String>.from(BROWSER_ROOTS)
+    var sources = Map<String, String>.new()
+    var imports = Map<String, u32>.new()
+    var next: usize = 0
+    for next < pending.len() {
+        let module: String = pending[next].clone()
+        next += 1
+        if all.module_index(module) == null {
+            return std::IoError.NotFound
+        }
+        for f in all.all() {
+            if f.module != module {
+                continue
+            }
+            let name: String = f.name.trim_prefix("std/")
+            var src: diag::Source = std_source(f, try package::read_file("${root}/${name}", io), [])
+            let tree: ?ast::File = try parse_std_file(mut src, io)
+            if tree == null {
+                return std::IoError.Other
+            }
+            for imp in tree.imports {
+                if imp.path == "c" {
+                    imports->put(f.name.clone(), imp.start)
+                    let header: String = "${path::dirname(name)}/c.h"
+                    if !paths.contains(header) {
+                        paths->push(own header)
+                    }
+                } else if !pending.contains(imp.path) {
+                    pending->push(imp.path.clone())
+                }
+            }
+            paths->push(name.clone())
+            sources->put(f.name.clone(), own src.text)
+        }
+    }
+    paths->sort()
+    var s = StdProducer{
+        product: StdProduct.Prefix,
+        root: root.clone(),
+        files: tables::StdFiles.of(paths),
+        texts: List<String>.new(),
+        build_for: target::BROWSER_WASM,
+        ..
+    }
+    for f in s.files.all() {
+        s.texts->push(sources.at(f.name).clone())
+    }
+    for i in 0..<s.files.len() {
+        let f: tables::StdFile = s.files.at(i).clone()
+        let at: ?u32 = imports.get(f.name)
+        if at == null || s.modules.contains(f.module) {
+            continue
+        }
+        let slot: u32 = try s->header(f.module, io)
+        let h: ?tables::ForeignHeader = s.headers[usize(slot)]
+        if h == null || h.table.errors().len() != 0 {
+            return std::IoError.Other
+        }
+        let src = diag::Source.init(f.name.clone(), s.texts[i].clone())
+        let lc: diag::LineCol = src.line_col(at)
+        headers->push(
+            BrowserHeader{
+                path: h.shown.trim_prefix("std/").clone(),
+                file: i,
+                line: lc.line,
+                col: lc.col,
+                text: src.line_text(lc.line).clone(),
+                table: try browser_asset(dir, "header-${slot}.bin", h.table.table_bytes(), io),
+            },
+        )
+    }
+    return s
+}
+
+fn make_browser_std(dir: String, io: std::Io) !std::IoError {
+    let entries: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if entries == null {
+        return std::IoError.NotFound
+    }
+    if entries.len() != 0 {
+        return std::IoError.NotEmpty
+    }
+    let snapshot: ?std_assets::Snapshot = try std_assets::open_snapshot("verify", io)
+    if snapshot == null {
+        return std::IoError.Other
+    }
+    let inventory: std_assets::Inventory = try std_assets::inventory(snapshot.dir, io)
+    let all: tables::StdFiles = tables::StdFiles.of(inventory.paths())
+    var paths = List<String>.new()
+    var headers = List<BrowserHeader>.new()
+    var s: StdProducer = try browser_sources(
+        "${snapshot.dir}/snapshot/lib/std",
+        all,
+        mut paths,
+        mut headers,
+        dir,
+        io,
+    )
+    var reports = diag::DiagnosticList{ .. }
+    let made: StdProduction = try s->produce([], false, mut reports, io)
+    if made.gap != null || checker::has_error(reports.items) {
+        return std::IoError.Other
+    }
+    // A different path list denotes a different prefix even for the same compiler and target.
+    let stamp: store::Key = std_assets::prefix_stamp(
+        inventory.build,
+        host::running_target(),
+        target::BROWSER_WASM,
+        paths,
+        [],
+    )
+    let search: DocSearchIndex = try std_index_in(s.root, s.files.modules(), io)
+    var encoded = List<u8>.new()
+    search.write(mut encoded)
+    let bytes: ?List<u8> = (own made).encode(stamp, String.from(own encoded))
+    if bytes == null {
+        return std::IoError.Other
+    }
+    var files = List<BrowserAsset>.new()
+    files->push(try browser_asset(dir, "std.bin", bytes, io))
+    for name in [host::browser_runtime(false), host::BROWSER_STD] {
+        let data: String = try package::read_file("${path::dirname(snapshot.dir)}/${name}", io)
+        files->push(try browser_asset(dir, path::basename(name), data.bytes(), io))
+    }
+    let manifest = BrowserStd{
+        build: hex::encode(inventory.build),
+        host: host::running_target().name().clone(),
+        target: target::BROWSER_WASM.name().clone(),
+        stamp: hex::encode(stamp),
+        paths: own paths,
+        modules: all.modules().clone(),
+        headers: own headers,
+        files: own files,
+    }
+    let text: String!serde::SerializeError = json::serialize(manifest)
+    if text.error != null {
+        return std::IoError.Other
+    }
+    try publish_std_asset("${dir}/std.json", text.bytes(), io)
+}
+
+fn write_browser_std(args: []String, io: std::Io) u8 {
+    if args.len() != 1 || args[0] == "" {
+        return probe_output("expected --internal-browser-std DIRECTORY\n", 2, io)
+    }
+    if !std_assets::uses_snapshot(io) {
+        return probe_output("unset KOVA_SELFHOST_STD_SOURCE to use the installed std\n", 2, io)
+    }
+    let result: !std::IoError = make_browser_std(args[0], io)
+    if result.error != null {
+        return probe_output(
+            "cannot produce browser std (${result.error}): use a complete installation and create an empty, writable output directory\n",
+            1,
+            io,
+        )
+    }
+    return 0
+}

@@ -1,0 +1,111 @@
+//! Read the same source header once per reached module.
+
+import std
+import kova_compiler::std_assets
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::package
+import kova_compiler::tables
+
+fn (t: PrefixTemplates).publish_headers(
+    image: mut checker::PackageImage,
+    library: tables::Prefix,
+    build_for: c_table::Target,
+    io: std::Io,
+) !tables::RowError {
+    if t.headers.len() == 0 {
+        return
+    }
+    let imports: List<StdImport> = try t.header_imports(image, library)
+    let files: tables::StdFiles = library.std_files()
+    let root: ?String = std_assets::source_dir(io)
+    if root == null {
+        return tables::RowError.Malformed
+    }
+    for item in imports {
+        if item.uses.len() != 0 {
+            let rel: String = item.directory(files)
+            let verify = std_assets::Inputs.Module{ dir: "lib/std/${rel}/" }
+            if verify.verify(io).error != null {
+                return tables::RowError.Malformed
+            }
+            try item.publish(mut image, root, files, rel, build_for, io)
+        }
+    }
+}
+
+fn (item: StdImport).directory(files: tables::StdFiles) String {
+    return files.at(item.file).module.trim_prefix("std::").replace_all("::", "/")
+}
+
+fn (item: StdImport).publish(
+    image: mut checker::PackageImage,
+    root: String,
+    files: tables::StdFiles,
+    rel: String,
+    build_for: c_table::Target,
+    io: std::Io,
+) !tables::RowError {
+    let first: tables::StdFile = files.at(item.file)
+    let module: String = first.module
+    let path: String = "${root}/${rel}/c.h"
+    let text: String!std::IoError = package::read_file(path, io)
+    if text.error != null {
+        return tables::RowError.Malformed
+    }
+    var names = List<String>.new()
+    var asked: ?checked::Where = null
+    for i, file in files.all() {
+        if file.module != module {
+            continue
+        }
+        let source: String!std::IoError = package::read_file(
+            "${root}/${file.name.trim_prefix("std/")}",
+            io,
+        )
+        if source.error != null {
+            return tables::RowError.Malformed
+        }
+        var spans = List<[2]u32>.new()
+        lexer::c_names(source, mut spans)
+        for span in spans {
+            names->push(source[usize(span[0])..<usize(span[1])].clone())
+        }
+        if i == item.file {
+            let src = diag::Source.init(file.name.clone(), own source)
+            let lc: diag::LineCol = src.line_col(item.at)
+            asked = checked::Where{
+                file: image.module->intern(file.name),
+                line: lc.line,
+                col: lc.col,
+                text: image.module->intern(src.line_text(lc.line)),
+            }
+        }
+    }
+    let request = c_table::Request{
+        target: build_for,
+        path: path.clone(),
+        text: List<u8>.from(text),
+        names: own names,
+        ..
+    }
+    let table: c_table::Table!c_table::ReadError = request.read()
+    if table.error != null || table.errors().len() != 0 {
+        return tables::RowError.Malformed
+    }
+    if asked == null {
+        return tables::RowError.Malformed
+    }
+    let h: tables::ForeignHeader = tables::ForeignHeader.of(
+        0,
+        "std",
+        own path,
+        "std/${rel}/c.h",
+        null,
+        own table,
+    )
+    try publish_std_header(mut image, own h, item.uses, asked)
+}

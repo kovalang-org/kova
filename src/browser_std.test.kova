@@ -1,0 +1,192 @@
+import std
+import std::fs
+import std::mem
+import std::testing
+import kova_compiler::c_table
+import kova_compiler::c_build
+import kova_compiler::core
+import kova_compiler::checked
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::package
+import kova_compiler::target
+import kova_compiler::tables
+import kova_compiler::wasm
+import kova_compiler::parser
+
+// No fallback to the source library. Compare the generated object, including the call of
+// libm, a generic list and the callback used to run a waiting JavaScript export.
+fn browser_program(
+    library: own tables::Prefix,
+    text: String,
+    headers: ?[]BrowserTable,
+    root: String,
+    io: std::Io,
+) List<u8>!tables::RowError {
+    var sources = List<diag::Source>.new()
+    var src = diag::Source.init("main.kova", text.clone())
+    if text.contains("Js.start") {
+        src.internals->push("std")
+    }
+    sources->push(own src)
+    var reports = diag::DiagnosticList{ .. }
+    var units: List<tables::Unit>!parser::Error = checker::read_units(mut sources, mut reports, io)
+    if units.error != null {
+        panic("failed to parse the example")
+    }
+    let request = tables::Request{
+        build_for: target::BROWSER_WASM,
+        require_std: true,
+        export_facts: true,
+        emit: true,
+        builds: true,
+        std_modules: library.std_files().modules().clone(),
+        ..
+    }
+    var inventory = checker::CheckInventory{ .. }
+    var program = checker::PackageImage.new(true, false)
+    var templates = PrefixTemplates{ .. }
+    var typed = checker::Typed.new()
+    let gap: ?tables::CheckGap = try checker::check_package(
+        mut units,
+        request,
+        List<?tables::ForeignHeader>.new(),
+        false,
+        own library,
+        mut reports,
+        mut inventory,
+        mut program,
+        mut templates,
+        mut typed,
+        io,
+    )
+    for d in reports.items {
+        panic("${d.file}:${d.line}: ${d.message}")
+    }
+    if gap != null {
+        panic("${gap.reason}")
+    }
+    let prefix: ?tables::Prefix = mem::replace(mut program.library, null)
+    if prefix == null {
+        panic("missing library")
+    }
+    try publish_executable_library(mut program, prefix, null, mut templates)
+    if headers != null {
+        if templates.headers.len() != 0 {
+            testing::expect(
+                templates.publish_browser_headers(mut program, prefix, []).error != null,
+            )
+        }
+        try templates.publish_browser_headers(mut program, prefix, headers)
+    } else {
+        let target_c: c_table::Target = c_build::c_target(target::BROWSER_WASM)
+        for item in try templates.header_imports(program, prefix) {
+            if item.uses.len() != 0 {
+                try item.publish(
+                    mut program,
+                    root,
+                    prefix.std_files(),
+                    item.directory(prefix.std_files()),
+                    target_c,
+                    io,
+                )
+            }
+        }
+    }
+    let published: List<c_table::Table> = mem::replace(
+        mut program.c_tables,
+        List<c_table::Table>.new(),
+    )
+    let m: ?checked::Module = (own program).finish()
+    if m == null || m.image == null {
+        panic("no checked image")
+    }
+    if text.contains("math::sin") {
+        testing::expect(m.header_rows().len() == 1)
+    }
+    let settings: NativeSettings!core::ParseError = cold_native_settings(
+        target::BROWSER_WASM,
+        false,
+        true,
+        io,
+    )
+    if settings.error != null {
+        panic("invalid settings")
+    }
+    if text.contains("Js.start") {
+        testing::expect(m.image.fn_entries.count != 0)
+    }
+    var pipeline = NativePipeline.new(target::BROWSER_WASM.width())
+    let packet: image::Packet<image::Image>!NativeFault = pipeline->written(
+        m,
+        settings,
+        null,
+        published,
+    )
+    if packet.error != null {
+        panic("no image: ${packet.error} for ${text}")
+    }
+    let result = wasm::image_object("main", packet, link::ObjectNames.new(), [], false).write()
+    if result.error != null {
+        panic("no object")
+    }
+    return result
+}
+
+test "the browser std and the full std compile the same program" (io: std::Io) {
+    var full: StdProducer = try repo_std(target::BROWSER_WASM, io)
+    full.product = StdProduct.Prefix
+    let files: List<String> = try live_std_paths(full.root, io)
+    let dir: String = try fs::mkdtemp(io)
+    var paths = List<String>.new()
+    var rows = List<BrowserHeader>.new()
+    var small: StdProducer = try browser_sources(
+        full.root,
+        full.files,
+        mut paths,
+        mut rows,
+        dir,
+        io,
+    )
+    let complete: DocSearchIndex = try std_index_in(full.root, null, io)
+    let included: DocSearchIndex = try std_index_in(small.root, small.files.modules(), io)
+    testing::expect(
+        complete.std_suggestions("ClientRequest", true, true).contains("http::ClientRequest"),
+    )
+    testing::expect(!included.std_suggestions("ClientRequest", true, true).contains("http::"))
+    testing::expect(included.std_suggestions("sin", false, true).contains("math::sin"))
+    var headers = List<BrowserTable>.new()
+    for h in rows {
+        let bytes: String = try package::read_file("${dir}/${h.table.name}", io)
+        headers->push(
+            BrowserTable{
+                path: h.path.clone(),
+                file: h.file,
+                line: h.line,
+                col: h.col,
+                text: h.text.clone(),
+                bytes: List<u8>.from(bytes),
+            },
+        )
+    }
+    try fs::remove_tree(dir, io)
+    testing::expect(paths.len() < files.len() && paths.contains("math/c.h"))
+    var reports = diag::DiagnosticList{ .. }
+    let stamp = [32]u8.filled(1)
+    let a: ?List<u8> = (try full->produce([], false, mut reports, io)).encode(stamp, "")
+    let b: ?List<u8> = (try small->produce([], false, mut reports, io)).encode(stamp, "")
+    if a == null || b == null {
+        panic("cannot encode the library")
+    }
+    for text in [
+        "import std::math\n\nfn main() {\n    var xs = List<f64>.new()\n    xs->push(math::sin(1.0))\n    if xs[0] < 0.0 { panic(\"negative\") }\n}\n",
+        "import std\n\nfn run(n: u32, _: Ptr<usize>, _: std::Io) u32 { return n }\nfn main() { if std::Js.start(1, run) == 0 { panic(\"null\") } }\n",
+    ] {
+        let all: tables::Prefix = try tables::Prefix.read(String.from(a.clone()), stamp, files)
+        let subset: tables::Prefix = try tables::Prefix.read(String.from(b.clone()), stamp, paths)
+        let expected: List<u8> = try browser_program(own all, text, null, full.root, io)
+        testing::expect(try browser_program(own subset, text, headers, full.root, io) == expected)
+    }
+}

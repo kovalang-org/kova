@@ -37,6 +37,14 @@ A slot, a local whose address is taken, lies in the function's frame on a stack 
 
 The built-in linker normally declares only an initial memory. For an embedded program, `build --internal-wasm-maximum-pages=2048` also sets a maximum (128 MiB). It must fit the stack and data rounded up to 64 KiB pages and cannot exceed 65,536 pages. This limits linear memory, not browser memory. The maximum belongs to the link, not to reusable code: browser builds always link anew, and the memory section distinguishes outputs with different limits.
 
+## Standard library for a compiler running in a page
+
+`kova --internal-browser-std DIR` writes into an existing empty directory. It verifies the installed snapshot, follows parsed imports from `BROWSER_ROOTS` in [browser_std.kova](../../src/browser_std.kova) and runs the declarations producer for `browser-wasm` on those files. This is a new prefix, not a slice of a larger one: slots, import ordinals and layouts all refer to its own sorted paths. Keep the checked generic bodies and index the included modules for search, so diagnostics only suggest available names. Keep all module names, so the caller can distinguish an omitted import from a misspelling.
+
+`std.json` binds the compiler build (`kova-runtime/std.inputs`' first 32 bytes), producer host, target, expected prefix stamp, paths and module names. It lists the SHA-256 of `std.bin`, `runtime-dev.o`, `std.o` and each `header-N.bin`. The stamp covers the selected paths in addition to the build, host and target. Moving an installation does not change the bundle. A different producer host or toolchain can change the stamp or runtime objects, so publish one build for all readers. Header order is by first `import c`, not by directory. Each header records that site's file number among Kova files, line, column and text. Its bytes are the producer's target table without the disk receipt. When a lowered slot names a position in a table, the browser and the command publish the same names and callbacks.
+
+Pin the build and SHA-256 of `std.json` with the compiler. Before passing bytes to it, call [readStd](../../tools/playground/std.mjs) with an async reader by file name and `{ build, sha256 }` in lowercase hex. A mismatch rejects the whole load. Use the manifest stamp and paths to open the prefix; never take the expected stamp from the image. Pair `manifest.headers` and `tables` by index for `BrowserTable`. After `publish_executable_library`, call `PrefixTemplates.publish_browser_headers` with these tables. A missing required table is a row error, not an empty set of declarations. Keep `program.c_tables` before `finish` and pass them as the fourth argument to `NativePipeline.written`.
+
 ## Tasks
 
 The transport for [tasks that suspend](build.md#implementation) is `os/browser/tasks.h`, with `tasks.mjs` for what only JavaScript can do: hold a promise, set a timer, ask for a turn.
