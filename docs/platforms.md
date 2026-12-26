@@ -3,7 +3,7 @@ id: platforms
 title: Building for Another Platform
 section: tooling
 summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
-aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, browser-wasm, raylib, emscripten]
+aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, antivirus, browser-wasm, raylib, emscripten]
 ---
 
 # Building for Another Platform
@@ -18,6 +18,7 @@ aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, go
 - [Browser Limits](#browser-limits): What to do about `not-built`.
 - [Checking](#checking): `kova check --target=OS-ARCH` checks for any target without building.
 - [Tests and Runs](#tests-and-runs): Test on this machine or in a browser.
+- [Blocked on Windows](#blocked-on-windows): Where to look for errors 225 and 4551.
 
 ## Targets
 
@@ -233,3 +234,12 @@ Tasks, channels, locks and `time::sleep` work in a page as on a desktop, on the 
 ## Tests and Runs
 
 `kova run --target=browser-wasm` serves [a page](#a-page). `kova test --target=browser-wasm` runs [tests in a browser](tests.md#tests-in-a-browser) on this machine. With `targets = ["browser-wasm"]`, `kova test` does the same. For another native platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.
+
+## Blocked on Windows
+
+Windows can block a new program even on the PC that built it. This includes the temporary programs `kova run` and `kova test` start.
+
+- **Error 225:** Check your antivirus alerts or Windows Security > Protection history. Look there too if a file disappears between building and running it. If you think Microsoft Defender flagged a safe file by mistake, you can [ask Microsoft to review it](https://www.microsoft.com/en-us/wdsi/filesubmission). Only submit files you have permission to share.
+- **Error 4551:** A Windows policy blocked the program. Check Windows Security > App & browser control or ask your administrator which policy applies. [Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview), for example, may not recognize a new program or be able to verify its publisher if it's unsigned.
+
+If you distribute a program, [sign the executable](https://learn.microsoft.com/en-us/windows/win32/seccrypto/using-signtool-to-sign-a-file) with a trusted code signing certificate to identify yourself as its publisher. Signing `kova.exe` doesn't sign the programs it builds.

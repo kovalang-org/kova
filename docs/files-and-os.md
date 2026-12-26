@@ -317,6 +317,7 @@ Set your program's own exit status by returning it from `main` (`kova doc io#mai
 - `var cmd = process::Command.new(program, args)`; fields `env` (`cmd.env->put(k, v)`, `->remove`, `->clear`), `cwd: ?String`, `own_group: bool`. No shell: `Command.new("sh", ["-c", script])`. `"${cmd}"` is shell-quoted.
 - A `program` with `/` is a path, else looked up on the child's `PATH` (`UnknownProgram`).
 - On Windows `\` makes a path too, a name without an end finds `.com`, `.exe`, `.bat`, `.cmd`, and arguments are quoted for the program, a batch file included: one it can't be given, such as a line's end, is `IoError.Other`. `cmd.env->clear()` leaves `SystemRoot`.
+- If [Windows blocks the program](platforms.md#blocked-on-windows) at startup (error 225 or 4551), `cmd.run` and `process::Child.open` return `IoError.PermissionDenied`.
 - `cmd.run(stdin, io) process::Output!std::IoError`: runs to the end, keeps all of `stdout` and `stderr`. `exit` is `Exit.Exited{ code }` or `Exit.Killed{ signal }`; a non-zero exit is data, not an error. If `io` stops, the child is killed and `run` fails: bound it with `io.within(d)`.
 - If `s` is the signal in `Exit.Killed`, `${s}` writes its C name (e.g. `SIGTERM`), or `signal 34` for `Other{ number: 34 }`. For a shell-style exit status, use `128 + u32(s.number())`: `Exit.Killed{ signal: std::Signal.Terminate }` gives 143.
 - Streams: `process::Stdin.Empty`, `.Bytes{ bytes }`, `.File{ file }`; `process::Stdout.Discard`, `.File{ file }`; `process::Stderr.Discard`, `.File{ file }`, `.Stdout` (`2>&1`). A file given is moved in.

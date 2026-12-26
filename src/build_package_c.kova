@@ -61,7 +61,22 @@ fn PackageCompiler.startable(
     }
 }
 
-fn (cc: PackageCompiler).cannot_execute() String {
+// A fresh copy of the C side files won't help if the driver can't start.
+fn (cc: PackageCompiler).start_failure(failure: c_build::SystemLinkError) ?String {
+    let why: host::RunError
+    match failure {
+        c_build::SystemLinkError.Tool => why = failure.why
+        _ => return null
+    }
+    match why {
+        host::RunError.System => {
+            if why.errno != 8 {
+                let error = host::SystemError{ errno: why.errno }
+                return error.start_message("`${cc.driver}`")
+            }
+        }
+        _ => return null
+    }
     return cant_start(
         cc.driver,
         cc.from_env,
@@ -131,23 +146,22 @@ fn build_package_c(
     )
     if result.error != null {
         (own scratch).finish(io)
+        let failure: c_build::SystemLinkError = result.error
+        let message: ?String = cc.start_failure(failure)
+        if message != null {
+            stderr::print(message, io)
+            return SanitizedProduct.Stopped{ status: 1 }
+        }
         if sides.before != null {
             sides.refused = true
             return SanitizedProduct.Stopped{ status: 1 }
         }
-        let failure: c_build::SystemLinkError = result.error
         match failure {
             c_build::SystemLinkError.Diagnostic => {
                 stderr::print(failure.text, io)
                 return SanitizedProduct.Stopped{ status: 1 }
             }
             c_build::SystemLinkError.File => return failure.why
-            c_build::SystemLinkError.Tool => {
-                if failure.why == host::RunError.System{ errno: 8 } {
-                    stderr::print(cc.cannot_execute(), io)
-                    return SanitizedProduct.Stopped{ status: 1 }
-                }
-            }
             _ => {}
         }
         return SanitizedProduct.Stopped{

@@ -83,9 +83,10 @@ int32_t kova_host_batch_restore(int32_t saved);
 // `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -3 the null
 // device, else that descriptor. `keep` descriptors stay open in it at their numbers. It starts
 // with the signal mask this process started with. `exe_path`, if nonempty, overrides the selected
-// executable but not argv[0]. A failure is EPERM where a policy of the system's lets the executable not run.
+// executable but not argv[0].
 // With a trace, stop before exec and return the launcher errno in `exec_error`.
-// The child's pid in `pid`; returns errno.
+// The child's pid in `pid`; returns errno, except that Windows protection errors 225 and 4551
+// retain their numbers (outside the range of UCRT errno).
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, const uint8_t *exe_path, size_t exe_len,

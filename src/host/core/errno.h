@@ -1,4 +1,4 @@
-// The C library's error numbers, which every function of `host.h` that fails gives.
+// Names and numbers of the C library's errors.
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>

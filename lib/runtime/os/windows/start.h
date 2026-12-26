@@ -384,10 +384,10 @@ struct kova_child {
     uint32_t pid;
     bool own_group;
     bool over; // a wait has given its end
-    bool blocked; // it didn't start, as a policy of the machine's lets this file not run
     // What this program sent it last that may have ended it: Windows keeps only an exit code, which tells nobody who asked.
     uint8_t sent;
     bool killed;
+    DWORD blocked; // Windows protection refused the program: keep its error for the compiler.
     HANDLE pipes[2]; // `run`'s: the read ends of the pipes of its standard output and error, or NULL
 };
 
@@ -403,11 +403,14 @@ static bool kova_child_ended(const struct kova_child *c) {
 
 // The failure of a start. A program that asks for an administrator's rights, or that the system's policy blocks, is one this
 // program may not run.
-static uint8_t kova_start_failure(DWORD e) {
+static uint8_t kova_start_failure(struct kova_child *c, DWORD e) {
     switch (e) {
+    case ERROR_VIRUS_INFECTED:
+    case KOVA_BLOCKED:
+        c->blocked = e;
+        return 6;
     case ERROR_ELEVATION_REQUIRED:
     case ERROR_ACCESS_DISABLED_BY_POLICY:
-    case KOVA_BLOCKED:
         return 6;
     case ERROR_DIRECTORY: // the child's, which was there just now: longer than Windows lets one be
         return 4;
@@ -446,8 +449,7 @@ static uint8_t kova_process_create(struct kova_child *c, const wchar_t *path, wc
     }
     const DWORD failed = ok ? 0 : GetLastError();
     free(more);
-    c->blocked = failed == KOVA_BLOCKED;
-    if (!ok) return kova_start_failure(failed);
+    if (!ok) return kova_start_failure(c, failed);
     CloseHandle(made.hThread);
     c->process = made.hProcess;
     c->pid = made.dwProcessId;

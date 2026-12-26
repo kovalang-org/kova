@@ -680,6 +680,10 @@ static void *wait_main(void *p) {
 }
 
 static void test_processes(void) {
+    struct kova_child c = {0};
+    CHECK(kova_start_failure(&c, ERROR_ACCESS_DENIED) == 6 && c.blocked == 0);
+    CHECK(kova_start_failure(&c, 225) == 6 && c.blocked == 225);
+    CHECK(kova_start_failure(&c, 4551) == 6 && c.blocked == 4551);
     CHECK(ends_so("exit", "0", 0, 0) && ends_so("exit", "3", 3, 0) && ends_so("exit", "137", 137, 0) && ends_so("exit", "259", 259, 0));
     CHECK(ends_so("exit", "4294967295", 4294967295, 0) && ends_so("exit", "3221225477", 0, 11)); // a crash's code handed on
     CHECK(ends_so("write", "", 0, 11) && ends_so("divide", "", 0, 8) && ends_so("illegal", "", 0, 4));

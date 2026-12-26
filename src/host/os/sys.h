@@ -4,8 +4,8 @@
 // or makes a system call.
 //
 // Rules for `os/<system>/`:
-// - A failure is an `errno` of the C library, whatever the system's own number: callers name it
-//   (`kova_host_errno_name`) and compare it (`kova_host_errno_code`).
+// - A failure is an `errno` of the C library: callers name it (`kova_host_errno_name`) and compare it
+//   (`kova_host_errno_code`). Only `kova_host_spawn` preserves Windows protection codes (see `host.h`).
 // - A descriptor is an `int32_t`, -1 for none, and 0 to 2 are the standard streams wherever the
 //   system has numbers of its own.
 // - A child is an `int32_t` too, `host.h`'s `pid`, that `kova_host_spawn` chooses: the callers only hand it

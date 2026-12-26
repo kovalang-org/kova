@@ -95,7 +95,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
         if (c.job == NULL || !kova_host_job_ends_with_us(c.job, true)) err = kova_host_errno_last();
     }
     if (err == 0) err = kova_host_errno_code_of(kova_process_create(&c, path, line, &e, dir, from, "kova"));
-    if (c.blocked) err = EPERM;
+    if (c.blocked != 0) err = (int32_t)c.blocked;
     for (int i = 0; i < 3; i++)
         if (from[i] != NULL) CloseHandle(from[i]);
     free(line);
