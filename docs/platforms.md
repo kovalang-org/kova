@@ -211,7 +211,7 @@ Open the address it prints. Press the gold stripe to move it. The plain page pro
 
 C for `browser-wasm` is Emscripten's: a pointer, `size_t` and `long` take 4 bytes there. A `c.h` that includes only headers `kova` has, as `<stddef.h>` and `<stdint.h>`, needs nothing else. For the C library's headers `kova` asks the `emcc` on the `PATH` where they are; without one the error (`c-header`) says how to install the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html), and no module is left out. A struct that holds a `long double` crosses only by its address.
 
-C for Windows is MinGW's, as Clang compiles it. For the C library's headers and Windows' own (`<windows.h>`), `kova` asks the first of `$CC`, `x86_64-w64-mingw32-clang` (`aarch64-…` for `windows-arm64`) and `clang` that has them. [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) is the toolchain it is tested with: add its `bin` at the end of the `PATH`. `CC="zig cc"` works too. Without one the error (`c-header`) says so, and no module is left out.
+For a [Windows program with C](c-abi.md#linking), unpack [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) with the UCRT and add its `bin` to `PATH`. Kova tries `CC`, then `x86_64-w64-mingw32-clang` (`aarch64-…` for `windows-arm64`) and `clang` on `PATH`. A check alone can also use another Clang with MinGW-w64 headers, including `CC="zig cc"`. Without headers the check reports `c-header`; it doesn't skip the module.
 
 What a page can't have is an error where it is used (`target-lacks`):
 

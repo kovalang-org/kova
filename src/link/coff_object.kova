@@ -266,19 +266,11 @@ pub fn (l: mut Link)->read_coff(
     return try l.sources[usize(source)]->append_object(rows)
 }
 
-fn coff_rows(file: []u8, base: usize, c_scope: image::Span) ObjectRows!LinkError {
-    var t: CoffTables = try coff_tables(file)
-    var out = ObjectRows{ .. }
-    var headers = List<CoffHeader>.new()
-    var directives = List<[2]usize>.new()
-    for i in 0..<t.section_count {
-        let at: usize = t.sections + i * COFF_SECTION_SIZE
-        headers->push(try out->coff_section(file, base, at, mut t, mut directives))
-    }
-    var symbols = List<CoffSymbol>.new()
-    // Each entry of the symbol table's place in `symbols`, `NOWHERE` for an
-    // auxiliary one: what relocations and weak names count by.
-    var by_index = List<u32>.filled(t.symbol_count, NOWHERE)
+fn (t: mut CoffTables)->read_symbols(
+    file: []u8,
+    symbols: mut List<CoffSymbol>,
+    by_index: mut List<u32>,
+) !LinkError {
     var i: usize = 0
     for i < t.symbol_count {
         by_index[i] = u32(symbols.len())
@@ -292,6 +284,61 @@ fn coff_rows(file: []u8, base: usize, c_scope: image::Span) ObjectRows!LinkError
         symbols->push(s)
         i += 1 + aux
     }
+}
+
+// Package C goes to an external linker: read names and COMDAT selection, not contents or relocations.
+fn coff_c_symbols(file: []u8) List<ExternalSymbol>!LinkError {
+    var t: CoffTables = try coff_tables(file)
+    var symbols = List<CoffSymbol>.new()
+    var by_index = List<u32>.filled(t.symbol_count, NOWHERE)
+    try t->read_symbols(file, mut symbols, mut by_index)
+    var headers = List<CoffHeader>.new()
+    for i in 0..<t.section_count {
+        let at: usize = t.sections + i * COFF_SECTION_SIZE
+        headers->push(CoffHeader{ flags: le32(file, at + 36), size: 0, .. })
+    }
+    try coff_comdats(file, t, symbols, mut headers)
+    var out = List<ExternalSymbol>.new()
+    for s in symbols {
+        let kind: ExternalSymbolKind
+        if s.class == CLASS_WEAK {
+            let at: CoffSymbol = try coff_default(file, symbols, by_index, s)
+            if at.section > 0 {
+                kind = ExternalSymbolKind.Weak
+            } else {
+                kind = ExternalSymbolKind.Undefined
+            }
+        } else if s.class != CLASS_EXTERNAL || s.section < -1 {
+            continue
+        } else if s.section > 0 && headers[usize(s.section) - 1].selection == SELECT_ANY {
+            // `selectany` and Clang's `.refptr` slots can occur in several objects.
+            kind = ExternalSymbolKind.Weak
+        } else if s.section != 0 {
+            kind = ExternalSymbolKind.Strong
+        } else if s.value != 0 {
+            kind = ExternalSymbolKind.Common
+        } else {
+            kind = ExternalSymbolKind.Undefined
+        }
+        out->push(ExternalSymbol{ kind: kind, name_start: s.start, name_len: s.end - s.start })
+    }
+    return out
+}
+
+fn coff_rows(file: []u8, base: usize, c_scope: image::Span) ObjectRows!LinkError {
+    var t: CoffTables = try coff_tables(file)
+    var out = ObjectRows{ .. }
+    var headers = List<CoffHeader>.new()
+    var directives = List<[2]usize>.new()
+    for i in 0..<t.section_count {
+        let at: usize = t.sections + i * COFF_SECTION_SIZE
+        headers->push(try out->coff_section(file, base, at, mut t, mut directives))
+    }
+    var symbols = List<CoffSymbol>.new()
+    // Each entry of the symbol table's place in `symbols`, `NOWHERE` for an
+    // auxiliary one: what relocations and weak names count by.
+    var by_index = List<u32>.filled(t.symbol_count, NOWHERE)
+    try t->read_symbols(file, mut symbols, mut by_index)
     try coff_comdats(file, t, symbols, mut headers)
     try out->coff_groups(base, headers, symbols)
     try out->coff_symbols(file, base, c_scope, headers, symbols, by_index)

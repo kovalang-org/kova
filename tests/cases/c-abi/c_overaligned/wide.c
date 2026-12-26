@@ -35,7 +35,17 @@ wide_fn wide_get(void) { return wide_step; }
 
 static _Thread_local uintptr_t inbound_frame;
 
-#ifdef __wasm__
+#ifdef _WIN32
+#include <windows.h>
+// Windows walks unwind tables, not a frame pointer chain. Reach the caller of wide_inbound.
+bool wide_backtrace(void) {
+    void *frames[32];
+    USHORT count = CaptureStackBackTrace(0, 32, frames, NULL);
+    for (USHORT i = 0; i < count; i++)
+        if ((uintptr_t)frames[i] == inbound_frame) return true;
+    return false;
+}
+#elif defined(__wasm__)
 // Its frames hold no address of the caller's.
 bool wide_backtrace(void) { return true; }
 #else
@@ -54,7 +64,11 @@ __attribute__((noinline)) bool wide_backtrace(void) {
 uint64_t wide_inbound(wide_fn big, small_wide_fn small) {
     struct wide32 x = small((struct wide32){10});
     if (x.n != 11) return 0;
+#ifdef _WIN32
+    inbound_frame = (uintptr_t)__builtin_return_address(0);
+#else
     inbound_frame = (uintptr_t)__builtin_frame_address(0);
+#endif
     struct wide64 y = big(1, 2, 3, 4, 5, 6, 7, x, (struct wide64){12}, 13);
     inbound_frame = 0;
     return y.n;

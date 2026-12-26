@@ -31,6 +31,8 @@ pub struct SourceJob {
 pub struct Flags {
     pub cc: List<String>,
     pub machine: List<String> = List<String>.new(),
+    // Installed COFF archives, shared with the built-in linker.
+    pub windows: ?List<String> = null,
     pub cross: ?Cross = null,
     pub release: bool,
     pub sanitizer: core::Sanitizer = core::Sanitizer.None,
@@ -39,6 +41,9 @@ pub struct Flags {
 
 // Apple's driver otherwise defaults to the build machine's deployment target.
 pub fn native_flags(t: target::Target) List<String> {
+    if t.os == target::Os.Windows {
+        return mingw_flags(t.arch)
+    }
     if t == target::MACOS_ARM64 {
         return List<String>.from(["-arch", "arm64", "-mmacosx-version-min=${target::MACOS_MIN}"])
     }
@@ -55,8 +60,8 @@ fn (flags: Flags).add_sanitizer(words: mut List<String>) {
 
 // Appends what every C of a build is compiled with, as far as its target has it.
 fn (flags: Flags).add_native(words: mut List<String>, set: []String) {
-    if flags.cross != null && flags.cross.page {
-        target::append_page_flags(mut words, set)
+    if flags.windows != null || (flags.cross != null && flags.cross.page) {
+        target::append_non_unix_flags(mut words, set)
     } else {
         target::append_c_flags(mut words, set)
     }
@@ -692,6 +697,9 @@ fn (source: SourceJob).read_inputs(
     let text: String = try file->read_all(usize.MAX, io)
     var names: List<String> = dep_names(text, out)
     for entry in mut names {
+        if host::this_names() == host::Names.Windows {
+            entry.* = host::Names.Windows.slashed(entry)
+        }
         entry.* = absolute_input(cwd, entry)
     }
     return names
@@ -729,6 +737,9 @@ fn dep_names(text: String, out: String) List<String> {
     var i: usize = 0
     if text.starts_with(out) {
         i = out.len()
+    } else if text.len() > 2 && text[1] == ':' && ascii::is_letter(text[0]) {
+        // A drive, even when Clang escaped a space in the output name.
+        i = 2
     }
     for i < text.len() && text[i] != ':' {
         i += 1
@@ -748,7 +759,13 @@ fn dep_names(text: String, out: String) List<String> {
         if (ch == '\\' && (next == ' ' || next == '#')) || (ch == '$' && next == '$') {
             name->push(next)
             i += 1
-        } else if ch == '\\' && next == '\n' {
+        } else if (
+            ch == '\\'
+            && (next == '\n' || (next == '\r' && i + 1 < text.len() && text[i + 1] == '\n'))
+        ) {
+            if next == '\r' {
+                i += 1
+            }
             i += 1
             if name != "" {
                 names->push(own name)

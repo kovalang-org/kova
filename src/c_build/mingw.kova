@@ -3,6 +3,8 @@
 //! a header is read for that processor, in about 20 ms.
 
 import std
+import std::fs
+import std::path
 import kova_compiler::host
 import kova_compiler::target
 
@@ -20,7 +22,9 @@ struct MingwLookup {
 struct MingwToolchain {
     arch: target::Arch,
     // As the user would type it; null where no driver has them.
-    driver: ?String = null,
+    driver: ?List<String> = null,
+    // Only llvm-mingw with the Universal CRT supplies the link we use.
+    links: bool = false,
     // The directories it searches, in its order, but for its Clang's own headers.
     includes: List<String> = List<String>.new(),
 }
@@ -53,34 +57,41 @@ fn (m: Mingw).toolchain(arch: target::Arch, io: std::Io) MingwToolchain {
 // A header for Windows that isn't found: what the user does.
 pub fn (m: Mingw).header_fix(arch: target::Arch, shown: String, io: std::Io) String {
     let toolchain: MingwToolchain = m.toolchain(arch, io)
-    let driver: ?String = toolchain.driver
+    let driver: ?List<String> = toolchain.driver
     if driver == null {
-        let given: List<String> = given_driver(host::environment())
-        var yours = ""
-        if given.len() > 0 {
-            yours = " (now it is `${given.join(" ")}`, which has none)"
-        }
-        return "install llvm-mingw, whose headers C for Windows uses, and add its `bin` at the end of the `PATH`: https://github.com/mstorsjo/llvm-mingw/releases (the `ucrt` archive for this machine); or set `$CC` to a Clang that has MinGW-w64's headers, as `zig cc`${yours}"
+        return "${mingw_install(host::environment(), arch)}. For a check alone, `$CC` can also be a Clang with MinGW-w64 headers, such as `zig cc`"
     }
-    return "correct the name in `${shown}`, or put the header in the package: C for Windows uses the headers of `${driver}`, which has none of this name"
+    return "correct the name in `${shown}`, or put the header in the package: C for Windows uses the headers of `${driver.join(" ")}`, which has none of this name"
+}
+
+fn mingw_install(env: []String, arch: target::Arch) String {
+    let given: List<String> = host::configured_cc(env)
+    var cc = "`$CC`"
+    if given.len() != 0 {
+        cc->append(" (`${given.join(" ")}`)")
+    }
+    return "install llvm-mingw (the `ucrt` archive for this machine from https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) and add its `bin` to `PATH` or set `$CC` to its Clang. Tried ${cc}, `${arch.triple()}-w64-mingw32-clang` and `clang` on `PATH`"
 }
 
 // The longest time a driver gets.
 const CLANG_SECONDS: u32 = 20
 
-// The words of `$CC`.
-fn given_driver(env: []String) List<String> {
-    var out = List<String>.new()
-    for entry in env {
-        if entry.starts_with("CC=") {
-            for word in entry["CC=".len()..].split(" ") {
-                if word != "" {
-                    out->push(word.clone())
-                }
-            }
+pub fn mingw_compiler(env: []String, arch: target::Arch, io: std::Io) List<String>!SystemLinkError {
+    let tools: MingwToolchain = asked_mingw(env, arch, io)
+    var driver: ?List<String> = own tools.driver
+    if driver == null || !tools.links {
+        return SystemLinkError.Diagnostic{
+            text: "error[not-supported]: C for Windows needs llvm-mingw with the UCRT: ${mingw_install(env, arch)}\n",
         }
     }
-    return out
+    if host::this_names().is_path(driver[0]) && !path::is_absolute(driver[0]) {
+        let here: String!std::IoError = fs::cwd(io)
+        if here.error != null {
+            return SystemLinkError.File{ why: here.error }
+        }
+        driver[0] = "${here}/${driver[0]}"
+    }
+    return driver
 }
 
 // `$CC` first, which may be the host's compiler: one without Windows' headers is passed over. Then
@@ -88,20 +99,31 @@ fn given_driver(env: []String) List<String> {
 // for Windows, or where the system has them where Clang looks.
 fn asked_mingw(env: []String, arch: target::Arch, io: std::Io) MingwToolchain {
     var drivers = List<List<String>>.new()
-    let given: List<String> = given_driver(env)
+    let given: List<String> = host::configured_cc(env)
     if given.len() > 0 {
         drivers->push(own given)
     }
     drivers->push(List<String>.from(["${arch.triple()}-w64-mingw32-clang"]))
     drivers->push(List<String>.from(["clang"]))
+    var headers = MingwToolchain{ arch: arch, .. }
     for driver in drivers {
-        if host::find_program(env, driver[0], io) == null {
+        let exe: ?String = host::find_program(env, driver[0], io)
+        if exe == null {
             continue
         }
         var argv: List<String> = driver.clone()
-        // The one spelling both Clang and `zig cc` take.
-        argv->push("--target=${arch.triple()}-windows-gnu")
-        let includes: List<String>!SearchFault = searched(argv, env, CLANG_SECONDS, io)
+        // Probe that exact file, not a second search with different suffix or PATH rules.
+        argv[0] = exe.clone()
+        // An ordinary Clang on Windows can find the headers of an unrelated GCC.
+        // llvm-mingw has its own driver configuration for LLD and compiler-rt.
+        let llvm: bool = holds(path::dirname(exe), "mingw32-common.cfg", io)
+        if llvm {
+            argv->append(mingw_flags(arch))
+        } else {
+            // The spelling both Clang and `zig cc` take for a header-only check.
+            argv->push("--target=${arch.triple()}-windows-gnu")
+        }
+        let includes: List<String>!SearchFault = searched(argv, env, CLANG_SECONDS, llvm, io)
         if includes.error != null {
             continue
         }
@@ -109,9 +131,26 @@ fn asked_mingw(env: []String, arch: target::Arch, io: std::Io) MingwToolchain {
         for dir in includes {
             windows = windows || holds(dir, "_mingw.h", io)
         }
-        if windows {
-            return MingwToolchain{ arch: arch, driver: driver.join(" "), includes: own includes }
+        if windows && (llvm || headers.driver == null) {
+            var chosen: List<String> = driver.clone()
+            if llvm {
+                chosen[0] = exe.clone()
+            }
+            headers = MingwToolchain{
+                arch: arch,
+                driver: own chosen,
+                links: llvm,
+                includes: own includes,
+            }
+            if llvm {
+                break
+            }
         }
     }
-    return MingwToolchain{ arch: arch, .. }
+    return headers
+}
+
+// `-windows-gnu` alone misses the driver configuration and asks for libgcc and GNU ld.
+fn mingw_flags(arch: target::Arch) List<String> {
+    return List<String>.from(["--target=${arch.triple()}-w64-mingw32", "-mms-bitfields"])
 }

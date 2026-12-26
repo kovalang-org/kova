@@ -24,7 +24,7 @@ class Relay(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.store = Path(folder.name)
+        self.store = Path(folder.name).resolve()
         for part in ('programs', 'folders', 'noted', 'results', 'missing', 'one/case/testdata', 'two/case/testdata'):
             (self.store / part).mkdir(parents=True)
         for place in ('one', 'two'):
@@ -102,11 +102,11 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.relay('answer', 'greet.exe').returncode, 70)
 
     def test_a_tests_panic_note_goes_where_the_command_waits_for_it(self):
-        self.relay('note', 'tests', '4', '99', '$TMPDIR/note', '$TMPDIR/case/testdata')
+        self.relay('note', 'tests.exe', '4', '99', '$TMPDIR/note', '$TMPDIR/case/testdata')
         (run,) = self.noted().values()
         self.assertEqual((run['arguments'], run['note']), (['4', '99', '', 'testdata'], True))
         self.ran(0xc0000409, note=b'division by zero')
-        self.relay('answer', 'tests', '4', '99', '$TMPDIR/note', '$TMPDIR/case/testdata', place='two')
+        self.relay('answer', 'tests.exe', '4', '99', '$TMPDIR/note', '$TMPDIR/case/testdata', place='two')
         self.assertEqual((self.store / 'two/note').read_bytes(), b'division by zero')
 
 

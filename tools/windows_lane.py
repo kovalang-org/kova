@@ -10,8 +10,8 @@ Some of the programs are the lane's own (windows_fixtures.c), which check that i
 Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/), one of tasks and waits
 (windows_tasks/), one of C's records (windows_records/), one that calls Windows by <windows.h> (windows_headers/), which
 `kova` finds in the pinned llvm-mingw (llvm_mingw.py), and one of paths (windows_paths/). They are built in both modes and linked by lld-link, from the object
-`kova` writes, with the runtime, the heap and `std`'s C that build_windows.py makes. Those without C are also linked by
-Kova's own linker, as `kova build` does it.
+`kova` writes, with the runtime, the heap and `std`'s C that build_windows.py makes. `kova build` also links each one,
+with the pinned llvm-mingw for programs with C, and Kova's own linker otherwise.
 Another calls everything in the archives of the heap and `std`'s C (windows_check.c). Clang and lld-link build everything
 with no Windows SDK. `$KOVA` names the compiler; without it the bootstrap seed builds this checkout's, in well under a
 minute. The cases are windows_cases.py's.
@@ -141,8 +141,8 @@ def deep(where):
 PACKAGES = {'route': ('windows_program', '.', 'route.c'), 'hello': ('windows_hello', 'hello.kova', None),
             'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c'),
             'headers': ('windows_headers', '.', None), 'paths': ('windows_paths', 'paths.kova', None)}
-# How each Kova program is linked, which is also in its executable's name: one with C by lld-link alone.
-LINKERS = {program: ('lld', 'own') if program in ('hello', 'paths') else ('lld',) for program in PACKAGES}
+# Compare the direct lld-link link with what `kova build` writes with or without C.
+LINKERS = {program: ('lld', 'own') if program in ('hello', 'paths') else ('lld', 'mingw') for program in PACKAGES}
 MODES = ('development', 'release')
 # The runs of each Kova program: the last of the run's name, its arguments, its exit code, what it writes to stdout and
 # stderr, and what a development build does: the trace that it adds, or another panic with its own.
@@ -273,6 +273,10 @@ class Kova:
     def __init__(self, scratch, default=None):
         self.scratch = scratch
         self.kova, self.env = compiler(scratch, default)
+        # A case can override CC. Leave the prefixed driver where `kova` looks next.
+        tools = llvm_mingw.programs()
+        self.env['CC'] = str(tools / 'x86_64-w64-mingw32-clang')
+        self.env['PATH'] = os.pathsep.join((self.env['PATH'], str(tools)))
         self.headers = headers = build_windows.unpack(scratch)
         self.cc = [*build_windows.cc(headers, build_windows.X64), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
         self.built = scratch / 'built'
@@ -292,11 +296,19 @@ class Kova:
         subprocess.run([*self.cc, *flags, '-c', source, '-o', made], check=True)
         return made
 
+    def check_refusals(self):
+        # No compiler, even where the builder has llvm-mingw on the PATH.
+        for flags, expected in [([], ('llvm-mingw', '$CC', 'x86_64-w64-mingw32-clang', 'PATH')),
+                                (['--sanitize'], ('sanitizers', 'windows-x86_64'))]:
+            ran = subprocess.run([self.kova, 'build', '--target=windows-x86_64', *flags, '.'],
+                                 cwd=TOOLS / 'windows_program', env=self.env | dict(CC='', PATH=''),
+                                 capture_output=True, text=True)
+            if not ran.returncode or not all(word in ran.stderr for word in ('error[not-supported]', *expected)):
+                raise SystemExit(f'{ran.args}: expected refusal naming {expected}, got {ran.stderr!r}')
+
     def build(self, program, mode, **env):
         folder, source, _ = PACKAGES[program]
         out = self.scratch / f'{program}_{mode}'
-        if program == 'headers':
-            env['CC'] = str(llvm_mingw.programs() / 'x86_64-w64-mingw32-clang')
         subprocess.run([self.kova, 'build', '--target=windows-x86_64', f'--out-dir={out}',
                         *(['--release'] if mode == 'release' else []), source], cwd=TOOLS / folder, env=self.env | env, check=True)
         return out
@@ -307,8 +319,9 @@ def link(entry, to, *inputs):
 
 
 def link_pairs(out, scratch):
-    """The Kova programs by lld-link and, for pure Kova, by Kova’s linker."""
+    """The Kova programs, each by lld-link and by `kova build`."""
     kova = Kova(scratch)
+    kova.check_refusals()
     called = []
     for dll, names in CALLED.items():
         definition = (scratch / f'called-{dll}').with_suffix('.def')
@@ -324,8 +337,8 @@ def link_pairs(out, scratch):
             link('kova_entry', out / f'{program}_{mode}_lld.exe', '/stack:0x800000', '/opt:ref,noicf', made, *own,
                  kova.tls, *kova.archives('dev' if mode == 'development' else 'release'), *kova.imports,
                  *(called if program == 'headers' else []))
-            if 'own' in LINKERS[program]:
-                shutil.copy(kova.build(program, mode) / f'{program}.exe', out / f'{program}_{mode}_own.exe')
+            driver = LINKERS[program][1]
+            shutil.copy(kova.build(program, mode) / f'{program}.exe', out / f'{program}_{mode}_{driver}.exe')
     (out / 'archives.exe').write_bytes(kova.archives_image)
     return kova
 

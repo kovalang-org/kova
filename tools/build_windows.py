@@ -8,7 +8,8 @@ check them.
   tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
 
 The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. No release
-has them: `kova build --target=windows-x86_64` works for an install they were put in, for programs of pure Kova. The Clang on the PATH builds them, and each version writes other bytes: a build prints
+has them: `kova build --target=windows-x86_64` works for an install they were put in. The Clang on the PATH
+builds them, and each version writes other bytes: a build prints
 which it was, and the checks are of what that one wrote. For a release that is the Clang of its container
 (tools/release/Containerfile.linux-x86_64).
 
@@ -276,7 +277,10 @@ def check_archives(archives):
     for o in objects:
         if o.time:
             yield f'{o.path}: holds the time it was made'
-        if names := visible(o.external(True) - (SUPPORT if Path(o.path).stem == 'support' else set())):
+        allowed = SUPPORT if Path(o.path).stem == 'support' else set()
+        if Path(o.path).stem in ('runtime-dev', 'runtime-release'):
+            allowed = {'wmain'}  # MinGW's entry for a program with C
+        if names := visible(o.external(True) - allowed):
             yield f'{o.path}: defines names that are not Kova\'s own: {" ".join(names)}'
         if names := sorted(n for n in o.external(False) - defined if n.removeprefix('__imp_') not in known):
             yield f'{o.path}: needs names nothing is known to give: {" ".join(names)}'
@@ -291,7 +295,7 @@ def check_archives(archives):
         # Windows' covers has to, for what it calls of the other.
         saves = set(o.saves_xmm()) if Path(o.path).stem.startswith('runtime-') else set()
         for name, section, start in o.functions():
-            if (section, start) in saves and name in o.external(True):
+            if (section, start) in saves and name in o.external(True) - allowed:
                 yield f'{o.path}: {name} is an entry and saves SSE registers: is it `KOVA_RT`?'
         for k, (name, _, targets) in enumerate(o.sections[1:], 1):
             if name.split('$')[0] == '.pdata' and targets:

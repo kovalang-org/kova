@@ -31,17 +31,18 @@ for mode in windows_lane.MODES:
             ('route', windows_lane.ROUTE, windows_lane.PANIC, windows_lane.TRACE),
             ('hello', b'hello, 42\n', windows_lane.HELLO_PANIC, windows_lane.HELLO_TRACE),
             ('tasks', windows_lane.TASKS, windows_lane.TASKS_PANIC, windows_lane.TASKS_TRACE)):
-        for linker in ('lld', 'own') if program == 'hello' else ('lld',):
+        for linker in ('lld', 'own') if program == 'hello' else ('lld', 'mingw'):
             RESULTS[f'{program}_{mode}_{linker}'] = 0, printed, b'', []
             RESULTS[f'{program}_{mode}_{linker}_panic'] = 0xc0000409, b'', panic + trace * (mode == 'development'), []
-    for suffix, where, lines in (('deep', 'main', windows_lane.DEEP), ('deep_task', 'a task', windows_lane.DEEP_TASK)):
-        RESULTS[f'tasks_{mode}_lld_{suffix}'] = (
-            0xc0000409, b'', lines.replace(b' N\n', b' 1309\n') if mode == 'development' else windows_lane.deep(where), [])
-    RESULTS[f'records_{mode}_lld'] = 0, windows_lane.RECORDS, b'', []
+    for linker in ('lld', 'mingw'):
+        for suffix, where, lines in (('deep', 'main', windows_lane.DEEP), ('deep_task', 'a task', windows_lane.DEEP_TASK)):
+            RESULTS[f'tasks_{mode}_{linker}_{suffix}'] = (
+                0xc0000409, b'', lines.replace(b' N\n', b' 1309\n') if mode == 'development' else windows_lane.deep(where), [])
+        RESULTS[f'records_{mode}_{linker}'] = 0, windows_lane.RECORDS, b'', []
+        RESULTS[f'headers_{mode}_{linker}'] = 0, windows_lane.HEADERS, b'', []
+        RESULTS[f'tasks_{mode}_{linker}_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
     for linker in ('lld', 'own'):
         RESULTS[f'paths_{mode}_{linker}'] = 0, windows_lane.PATHS, b'', []
-    RESULTS[f'headers_{mode}_lld'] = 0, windows_lane.HEADERS, b'', []
-    RESULTS[f'tasks_{mode}_lld_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
 
 
 class Judge(unittest.TestCase):
@@ -57,7 +58,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('48 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('66 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)

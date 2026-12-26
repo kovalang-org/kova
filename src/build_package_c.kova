@@ -127,6 +127,8 @@ fn build_package_c(
     if machine.target.is_browser() {
         // What `emcc` makes goes by the ending.
         path->append(".js")
+    } else if machine.target.os == target::Os.Windows {
+        path->append(".exe")
     }
     let result: !c_build::SystemLinkError = compile_with(
         selected,
@@ -285,7 +287,11 @@ fn compile_with(
     )
     let std_root: String = std_assets::source_dir(io) ?? ""
     let runtime_object: String
-    if flags.cross != null || compiles_runtime(machine.target, env::get(RUNTIME_SOURCE, io)) {
+    if flags.windows != null {
+        runtime_object = flags.windows[0].clone()
+    } else if (
+        flags.cross != null || compiles_runtime(machine.target, env::get(RUNTIME_SOURCE, io))
+    ) {
         let root: String = runtime_dir(std_root)
         let source: String!std::IoError = runtime_source(root, flags.sanitizer, io)
         if source.error != null {
@@ -446,7 +452,7 @@ fn (runtime: SystemRuntime).compiler(
     bin: String,
     io: std::Io,
 ) ?PackageCompiler!std::IoError {
-    // On Windows itself a program with C is refused as it is anywhere else (`cross_compiler`).
+    // MinGW supplies the same tools on Windows itself as on other hosts.
     if t == host::running_target() && t.os != target::Os.Windows {
         return try PackageCompiler.startable(entries, runtime.release, runtime.entry, io)
     }
@@ -488,8 +494,27 @@ fn cross_compiler(
         }
         target::Os.Browser => return try emscripten_compiler(entries, runtime, io)
         target::Os.Windows => {
-            return c_build::SystemLinkError.Diagnostic{
-                text: "error[not-supported]: a program with C for ${t} needs a C toolchain for Windows, which kova doesn't run yet; it builds programs of pure Kova for ${t}\n",
+            let words: List<String> = try c_build::mingw_compiler(entries, t.arch, io)
+            var mode = host::Runtime.Dev
+            if runtime.release {
+                mode = host::Runtime.Release
+            }
+            var archives = List<String>.new()
+            for file in mode.windows_inputs(t.arch) {
+                let path = "${bin}/${file}"
+                try c_build::require_runtime(t, path, io)
+                archives->push(own path)
+            }
+            return PackageCompiler{
+                driver: words[0].clone(),
+                from_env: env::get("CC", io) != null,
+                flags: c_build::Flags{
+                    cc: own words,
+                    machine: c_build::native_flags(t),
+                    windows: own archives,
+                    release: runtime.release,
+                    ..
+                },
             }
         }
     }

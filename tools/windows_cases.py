@@ -28,10 +28,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zipfile
 
 import pinned
+from gzip_fuzz import fuzz as zlib_source
 import windows_lane
 import target_cases  # also puts tools/gate on the path
 from chunks import case_filter, case_rows, select, stage_cases
@@ -43,6 +46,29 @@ SECONDS = 60  # that one run has there: enough for a slow machine that runs othe
 # For a VM that has none.
 PYTHON = 'https://www.python.org/ftp/python/3.13.11/python-3.13.11-embed-amd64.zip'
 PYTHON_SHA256 = '1ec066fb61ba5e8c73e29e048cd07c26850f74585e3a116005135b31b8004890'
+
+
+def libraries(store, env):
+    """Static MinGW libraries for the cases with needs.txt. Leave the installed toolchain alone."""
+    cache = Path.home() / '.cache/kova/llvm-mingw'
+    kit = store / 'libraries'
+    kit.mkdir()
+    with tarfile.open(pinned.fetch(zlib_source.URL, zlib_source.SHA256, cache / f'zlib-{zlib_source.VERSION}.tar.gz')) as tar:
+        tar.extractall(store, filter='data')
+    sqlite = 'sqlite-amalgamation-3500400'
+    digest = '1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032'
+    with zipfile.ZipFile(pinned.fetch(f'https://www.sqlite.org/2025/{sqlite}.zip', digest, cache / f'{sqlite}.zip')) as archive:
+        archive.extractall(store)
+    cc = Path(env['CC'])
+    for lib, source, headers in [('z', store / f'zlib-{zlib_source.VERSION}', ['zlib.h', 'zconf.h']),
+                                 ('sqlite3', store / sqlite, ['sqlite3.h'])]:
+        for header in headers:
+            shutil.copy(source / header, kit)
+        files = sorted(source.glob('*.c')) if lib == 'z' else [source / 'sqlite3.c']
+        subprocess.run([cc, '-c', *(file.name for file in files)], cwd=source, check=True)
+        subprocess.run([cc.with_name('llvm-ar'), 'rcs', kit / f'lib{lib}.a', *sorted(source.glob('*.o'))], check=True)
+    env['CC'] += f' -I{kit}'
+    env['LIBRARY_PATH'] = str(kit)
 
 
 def passes(compiler, what, store, words):
@@ -206,6 +232,7 @@ def main():
         store = Path(store)
         # A private copy: neither overwrite an installed runtime nor change another lane's target list.
         built = windows_lane.Kova(store, target_cases.DEV_COMPILER)
+        libraries(store, built.env)
         kova = built.kova, built.env
         if args.command == 'build':
             return note(kova, store, args.path, args.filter)

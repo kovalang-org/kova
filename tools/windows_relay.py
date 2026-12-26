@@ -44,7 +44,8 @@ def taken(program, arguments, before):
     with open(program, 'rb') as f:
         name = hashlib.file_digest(f, 'sha256').hexdigest()[:40]
     note, arguments = None, list(arguments)
-    if os.path.basename(program) == 'tests':  # A test's place, its seed, the panic's note, its `testdata`.
+    executable = os.path.basename(program).removesuffix('.exe')
+    if executable == 'tests':  # A test's place, its seed, the panic's note, its `testdata`.
         if len(arguments) > 2 and arguments[2]:
             note, arguments[2] = arguments[2], ''
         if len(arguments) > 3 and arguments[3]:
@@ -52,7 +53,7 @@ def taken(program, arguments, before):
     # The directory a case gets for its files is another in each pass.
     steady = {k: v.replace(os.environ['TMPDIR'], '$TMPDIR') for k, v in os.environ.items()}
     environment = {k: v for k, v in steady.items() if before.get(k) != v and not k.startswith(OURS)}
-    return dict(program=f'{name}.exe', name=os.path.basename(program).removesuffix('.exe'), environment=environment,
+    return dict(program=f'{name}.exe', name=executable, environment=environment,
                 arguments=[a.replace(os.environ['TMPDIR'], '$TMPDIR') for a in arguments], note=note is not None,
                 started_in=os.path.basename(os.getcwd()), case=case(), stdin=given()), note
 
