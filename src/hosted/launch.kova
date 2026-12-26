@@ -114,6 +114,18 @@ pub fn (g: TestGraph).runtime_of(i: usize) []image::Span in g {
 // By fragment, whether it leads to one that takes the program's executable: to C, `std`'s included, or
 // to the function that says where the executable is.
 pub fn (g: TestGraph).take_executable(packet: image::Packet<image::Image>) List<bool> {
+    return g.reaches(packet, needs_executable)
+}
+
+fn needs_executable(name: String) bool {
+    return name == "kova_os_process_executable"
+}
+
+// All callers of C or any given runtime entry, including indirect callers.
+fn (g: TestGraph).reaches(
+    packet: image::Packet<image::Image>,
+    takes_entry: fn(String) bool,
+) List<bool> {
     let n: usize = g.std_c.len()
     // The callers of `i` are from `starts[i]` to `starts[i + 1]`.
     var starts = List<usize>.filled(n + 1, 0)
@@ -133,7 +145,7 @@ pub fn (g: TestGraph).take_executable(packet: image::Packet<image::Image>) List<
             filled[usize(callee)] += 1
         }
         for name in g.runtime_of(i) {
-            takes[i] = takes[i] || String.over(packet.bytes(name)) == "kova_os_process_executable"
+            takes[i] = takes[i] || takes_entry(String.over(packet.bytes(name)))
         }
     }
     var next = List<u32>.new()
@@ -820,6 +832,8 @@ pub struct TestJob {
     // Its spans, including the panic note, refer to the run's image packet.
     pub launch: image::Test,
     pub keyed: bool = false,
+    // Number of jobs taken here, one stride apart. Zero means taken by an earlier job.
+    pub count: usize = 1,
     // It runs in a process of the executable, not of the loaded code.
     pub written: bool = false,
 }
@@ -830,6 +844,7 @@ pub struct TestRun {
     pub code: image::Packet<image::Image>,
     pub entries: ?List<image::Ref> = null,
     pub jobs: List<TestJob>,
+    pub stride: usize = 1,
     pub written: ?WrittenTests = null,
     pub graph: ?TestGraph = null,
     pub pool: ?TestPool = null,
@@ -885,19 +900,36 @@ pub fn (run: TestRun).work(
         if index == null {
             break
         }
-        let start = TestEvent.Started{ worker: worker, index: index, at: time::monotonic(io) }
-        if events.send(own start, io).error != null {
-            return
-        }
-        let outcome: TestOutcome!LaunchFailure = run.one(os, worker, index, mut shipper, io)
-        let done: TestEvent
-        if outcome.error != null {
-            done = TestEvent.Failed{ index: index, reason: own outcome.error }
-        } else {
-            done = TestEvent.Done{ index: index, outcome: own outcome }
-        }
-        if events.send(own done, io).error != null {
-            return
+        var i: usize = index
+        let end: usize = i + run.jobs[i].count * run.stride
+        for i < end {
+            let start = TestEvent.Started{ worker: worker, index: i, at: time::monotonic(io) }
+            if events.send(own start, io).error != null {
+                return
+            }
+            if run.pool != null && i + run.stride < end {
+                let group: !LaunchFailure = run.pool.group(os, worker, run, mut i, end, events, io)
+                if group.error != null && group.error != LaunchFailure.NotForked {
+                    run.pool.servers.abandoned.request()
+                    let failed = TestEvent.Failed{ index: i, reason: own group.error }
+                    if events.send(own failed, io).error != null {}
+                    return
+                }
+                if i == end {
+                    break
+                }
+            }
+            let outcome: TestOutcome!LaunchFailure = run.one(os, worker, i, mut shipper, io)
+            let done: TestEvent
+            if outcome.error != null {
+                done = TestEvent.Failed{ index: i, reason: own outcome.error }
+            } else {
+                done = TestEvent.Done{ index: i, outcome: own outcome }
+            }
+            if events.send(own done, io).error != null {
+                return
+            }
+            i += run.stride
         }
     }
     if events.send(TestEvent.Idle{ worker: worker }, io).error != null {

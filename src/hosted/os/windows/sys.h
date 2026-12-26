@@ -99,6 +99,10 @@ void kovac_hosted_ready_test(uint8_t setup) {
     (void)setup;
 }
 
+bool kovac_hosted_silent(void) {
+    return false;
+}
+
 bool kovac_hosted_test_streams(const int32_t *streams) {
     (void)streams;
     return false;

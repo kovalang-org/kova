@@ -47,6 +47,9 @@ bool kovac_hosted_child(uint64_t handle, int32_t kind, bool hashes, bool need_si
 // its status, 0 where `main` returns nothing, or 1 where the checking heap found a leak.
 _Noreturn void kovac_hosted_run_program(uint64_t entry, bool returns_status, const uint8_t *bytes, size_t bytes_len,
                                         const uint64_t *lens, size_t count);
+// A group starts the runtime once. Each entry must return success without writing either stream.
+bool kovac_hosted_quiet_test(uint64_t entry, uint64_t seed, bool first);
+bool kovac_hosted_silent(void);
 // Starts the runtime as a test and runs the test at `entry`, with its seed, its panic note's
 // path (`has_note`), and its simulated world's test data where it has one; exits with the test's
 // status, or 1 where its world couldn't be made.

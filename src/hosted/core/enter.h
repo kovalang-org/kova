@@ -119,6 +119,17 @@ static char *kovac_hosted_string(const uint8_t *bytes, size_t len) {
     return z;
 }
 
+// A quiet return is the only result we keep. Give a speculative call less stack
+// than a single test, never more: an overflow here gets a second try alone.
+bool kovac_hosted_quiet_test(uint64_t entry, uint64_t seed, bool first) {
+    volatile uint8_t reserve[4096];
+    reserve[seed & 4095] = 0;
+    if (first) kovac_hosted_begin(true, NULL);
+    if (kovac_hosted_rt.start_test_hash != NULL) kovac_hosted_rt.start_test_hash(seed);
+    ((void (KOVA_ABI *)(void))(uintptr_t)entry)();
+    return kovac_hosted_rt.status() == 0 && reserve[seed & 4095] == 0;
+}
+
 _Noreturn void kovac_hosted_run_test(uint64_t entry, uint64_t seed, bool simulated, bool has_note, const uint8_t *note,
                                      size_t note_len, const uint8_t *testdata, size_t testdata_len) {
     kovac_hosted_begin(true, has_note ? kovac_hosted_string(note, note_len) : NULL);

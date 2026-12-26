@@ -5,6 +5,7 @@ ends at once and leaves no process of its session behind."""
 import ctypes
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -204,3 +205,91 @@ out, _ = ended(p, 1)
 assert b'killed by signal 9' in out, out
 print('test fork lifeline: kova, helper, server and test die with the one that started them; '
       'TERM, INT, a dead server or helper end the run at once, with no process left')
+
+# One worker, so these adjacent tests can share a fork. Compare the entire
+# report (including order, traces and replay commands) with forced singles.
+if sys.platform == 'linux' and os.uname().machine == 'x86_64':
+    def one_cpu():
+        os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+
+    shared = pkg / 'quiet.test.kova'
+    shared.write_text('''import std::testing
+
+fn recurse(n: u32) u32 {
+    if n == 0 {
+        return 0
+    }
+    return 1 + recurse(n - 1)
+}
+
+test "a hash is the same every run" {
+    testing::expect(u64(1).hash() == 18000273543427585355)
+}
+
+test "another name hashes with another seed" {
+    testing::expect(u64(1).hash() == 8079384728038035956)
+}
+
+test "fails in the middle" {
+    testing::expect(false)
+}
+
+test "after failure" {}
+
+test "panics in the middle" {
+    panic("unexpected panic")
+}
+
+test "after panic" {}
+
+test "overflows" {
+    testing::expect(recurse(10_000_000) == 10_000_000)
+}
+
+test "after overflow" {}
+
+test "expects a panic" panics "expected" {
+    panic("expected")
+}
+''')
+    env.pop('KOVA_TEST_FRESH', None)
+
+    def report(**options):
+        result = subprocess.run([kova, 'test', shared.name], cwd=pkg, env=env | options,
+                                preexec_fn=one_cpu, capture_output=True, timeout=30)
+        assert result.returncode == 1, result
+        # Stack randomization changes the number of frames before the guard.
+        return re.sub(rb'\xc3\x97 [0-9]+', b'REPEATS', result.stdout), result.stderr
+
+    alone = report(KOVA_TEST_FRESH='1')
+    together = report()
+    assert together == alone, (alone, together)
+    assert b'9 tests: 6 passed, 3 failed' in together[0] and b'stack overflow' in together[0], together
+    assert report()[0].count(b'cached  ') == 6
+
+    # The second test never acknowledges a pass. Cancel while the worker
+    # waits on its socket, then kill just the child and check that the server
+    # retries the interrupted test alone (another child that hangs).
+    shared.write_text('''test "before the loop" {}
+
+test "loops" {
+    for {}
+}
+
+test "after the loop" {}
+''')
+    p, *_ = started(shared.name, setup=one_cpu)
+    p.send_signal(signal.SIGINT)
+    ended(p, -signal.SIGINT)
+    p, _, servers, tests = started(shared.name, setup=one_cpu)
+    try:
+        os.kill(tests[0], signal.SIGKILL)
+        for _ in range(100):
+            if any(parent in servers and pid not in tests for pid, (parent, _) in tree(p.pid).items()):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError('the interrupted test was not retried')
+    finally:
+        p.terminate()
+        ended(p, -signal.SIGTERM)

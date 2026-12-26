@@ -1,13 +1,15 @@
 //! One helper loads a test run's image, then forks one server per worker socket. Each server
-//! receives one request and its output streams at a time, forks the test, and answers first
-//! with which process it is, then with how it ended and its setup byte. Each child holds a
+//! forks a child for one request at a time. A single test reports its pid, status and setup
+//! byte; a group reports each quiet pass and retries anything else alone. Each child holds a
 //! lifeline to its immediate parent, so ending the launcher also ends its helpers, servers and
 //! tests.
 
 import c
 import std
+import std::time
 import kova_compiler::host
 import kova_compiler::image
+import kova_compiler::target
 
 struct TestServer {
     roots: List<u64>,
@@ -75,6 +77,13 @@ fn serve_socket(socket: i32, run: TestServer) {
             return
         }
         bytes->keep_first(usize(len))
+        // An impossible root marks a run of (root, seed) pairs, without paths.
+        if bytes.len() >= 4 && u32.from_little_endian(bytes[..<4]) == u32.MAX {
+            if !serve_group(socket, streams, line, run, bytes[4..]) {
+                return
+            }
+            continue
+        }
         let request: image::Packet<image::ForkedTest>!image::WireError = image::decode_forked_test(
             own bytes,
         )
@@ -389,6 +398,7 @@ fn send_request(os: HelperSystem, socket: i32, bytes: []u8, streams: [2]i32) boo
 fn (s: Servers).read_answer(socket: i32, into: mut []u8, io: std::Io) !LaunchFailure {
     var got: usize = 0
     for got < into.len() {
+        try interrupted()
         if io.cancelled() || io.timed_out() {
             return LaunchFailure.Canceled
         }
@@ -410,4 +420,206 @@ fn (s: Servers).read_answer(socket: i32, into: mut []u8, io: std::Io) !LaunchFai
 #c(blocks)
 fn read_socket(socket: i32, into: mut []u8) i64 {
     return c::kovac_host_read(socket, mut into, into.len())
+}
+
+// The child alone writes a byte for each quiet pass. Only after it dies does
+// the server write the terminator. No wait status can stand in for a pass.
+#c(thread_bound)
+fn serve_group(
+    socket: i32,
+    streams: [2]i32,
+    line: host::Lifeline,
+    run: TestServer,
+    pairs: []u8,
+) bool {
+    let forked: host::Fork = host::fork()
+    match forked {
+        host::Fork.Copy => {
+            if !c::kovac_hosted_test_streams(streams) || line.hold_closed().error != null {
+                c::kovac_host_exit(125)
+            }
+            close_streams(streams)
+            run.state.restore_signals()
+            c::kovac_hosted_execute_mode()
+            var at: usize = 0
+            for at + 12 <= pairs.len() {
+                let root = usize(u32.from_little_endian(pairs[at..<(at + 4)]))
+                let seed = u64.from_little_endian(pairs[(at + 4)..<(at + 12)])
+                if (
+                    root >= run.roots.len()
+                    || !c::kovac_hosted_quiet_test(run.base + run.roots[root], seed, at == 0)
+                    || !c::kovac_hosted_silent()
+                    || !answer(socket, [1])
+                ) {
+                    break
+                }
+                at += 12
+            }
+            c::kovac_host_exit(0)
+        }
+        host::Fork.Parent => {
+            if forked.copy.wait() == null {
+                c::kovac_host_exit(124)
+            }
+        }
+        host::Fork.Failed => {}
+    }
+    close_streams(streams)
+    return answer(socket, [0])
+}
+
+// Only consecutive misses share a request. Bound retained heap and leave
+// enough requests for all workers. A test can make a World even without a
+// parameter; keep its scheduler and tasks in a child of their own too.
+pub fn (run: mut TestRun)->group_tests(order: []usize, workers: usize) {
+    if run.graph == null || order.len() <= workers {
+        return
+    }
+    let limits: [7]u64!host::SystemError = host::inherited_limits()
+    if limits.error != null || !can_share(host::running_target(), limits) {
+        return
+    }
+    let separate: List<bool> = run.graph.reaches(run.code, needs_process)
+    run.stride = workers
+    plan_groups(mut run.jobs, order, separate, workers)
+}
+
+// Reusing mapped pages can make an allocation succeed under a limit on
+// address space or data where it would have failed in a fresh heap.
+fn can_share(machine: target::Target, limits: [7]u64) bool {
+    return machine == target::LINUX_X86_64 && limits[1] == u64.MAX && limits[2] == u64.MAX
+}
+
+// A pass key alone isn't enough: even without Io a test can start a World,
+// draw a HandleMap salt from a process counter or ask how much stack is left.
+// Admit only calls whose effects die with the call, are reset for each test
+// (hash keys) or matter only on failure (diagnostics, retried alone).
+fn needs_process(name: String) bool {
+    match name {
+        "kova_panic", "kova_inline_panic", "kova_index_fail", "kova_endian_length" => return false
+        "kova_native_slice_fail", "kova_trace_enter_run", "kova_trace_leave" => return false
+        "kova_error_trace_step" => return false
+        "kova_error_trace_capture", "kova_native_record_test_error" => return false
+        "kova_hash_seed", "kova_os_hash_seed", "kova_os_hash_bytes" => return false
+        "memcmp", "memmove", "memset", "kova_native_copy_run" => return false
+        "kova_alloc", "kova_free_alloc", "kova_resize", "kova_resize_aligned" => return false
+        "kova_walk_stack_resize" => return false
+        "kova_native_read_bytes", "kova_native_read_string" => return false
+        "kova_os_string_append", "kova_os_string_push", "kova_os_string_reserve" => return false
+        "kova_os_string_keep_first" => return false
+        "kova_native_clone_string", "kova_native_compare_bytes" => return false
+        "kova_native_string_from_list" => return false
+        "kova_native_text_put", "kova_native_lit_string_ref" => return false
+        "kova_os_utf8_decode", "kova_os_utf8_count", "kova_os_utf8_first_invalid" => return false
+        "kova_os_find_byte", "kova_os_find" => return false
+        "kova_os_find_last", "kova_os_find_control" => return false
+        "kova_native_fmt_u64", "kova_native_fmt_i64", "kova_native_fmt_bool" => return false
+        "kova_native_fmt_f64", "kova_native_fmt_float", "kova_native_fmt_radix" => return false
+        "kova_native_fmt_exp", "kova_native_fmt_fixed", "kova_native_fmt_word_exp" => return false
+        "kova_native_fmt_columns_ref" => return false
+        "kova_native_fmt_padded", "kova_native_places" => return false
+        "kova_native_lit_int" => return false
+        "kova_native_swap_lit_hex", "kova_native_append_hex_byte" => return false
+        "kova_native_pad", "kova_native_pad_columns", "kova_native_pad_zeros" => return false
+        "kova_native_plus", "kova_native_pretty", "kova_native_parse_f64" => return false
+        "kova_native_rem_f32", "kova_native_rem_f64", "fma", "fmaf" => return false
+        "floor", "floorf", "ceil", "ceilf", "round" => return false
+        "roundf", "rint", "rintf", "trunc", "truncf" => return false
+        _ => return true
+    }
+}
+
+// Deal consecutive misses across workers. Neighbouring slow tests can run
+// at once, and the first results needn't wait for a whole group to finish.
+fn plan_groups(jobs: mut []TestJob, order: []usize, separate: []bool, workers: usize) {
+    var length: usize = 0
+    for at, root in order {
+        let job: TestJob = jobs[root]
+        if (
+            !job.keyed
+            || job.written
+            || job.launch.note != null
+            || separate[root]
+            || simulated(job.launch)
+        ) {
+            length = 0
+            continue
+        }
+        if length == 32 * workers || (at > 0 && order[at - 1] + 1 != root) {
+            length = 0
+        }
+        if length >= workers {
+            let head: usize = root - length + length % workers
+            jobs[head].count += 1
+            jobs[root].count = 0
+        }
+        length += 1
+    }
+}
+
+// The worker has announced `index`. Advance it only on a quiet pass. On
+// any other return it retries the current test through the ordinary path.
+fn (pool: TestPool).group(
+    os: HelperSystem,
+    worker: usize,
+    run: TestRun,
+    index: mut usize,
+    end: usize,
+    events: std::Sender<TestEvent>,
+    io: std::Io,
+) !LaunchFailure {
+    let s: Servers = pool.servers
+    if s.down.requested() || s.abandoned.requested() {
+        return
+    }
+    let fd: i32 = os.private_file(false)
+    if fd < 0 {
+        return
+    }
+    let output = Descriptor{ fd: fd }
+    let stride: usize = run.stride
+    let fragments: usize = run.code.rows.fragments().len()
+    let count: usize = (end - index) / stride
+    var message = List<u8>.from(u32.to_little_endian(u32(4 + 12 * count)))
+    message->append(u32.to_little_endian(u32.MAX))
+    var i: usize = index
+    for i < end {
+        message->append(u32.to_little_endian(pool.root_of[i]))
+        message->append(u64.to_little_endian(run.jobs[i].launch.seed))
+        i += stride
+    }
+    let socket: i32 = s.sockets[worker].fd
+    if !send_request(os, socket, message, [output.fd, output.fd]) {
+        return s.lost()
+    }
+    var reply: [1]u8 = [0]
+    for index < end {
+        try s.read_answer(socket, mut reply, io)
+        if reply[0] == 0 {
+            return
+        }
+        if reply[0] != 1 {
+            return s.lost()
+        }
+        if index + stride == end {
+            try s.read_answer(socket, mut reply, io)
+            if reply[0] != 0 {
+                return s.lost()
+            }
+        }
+        var result = host::RunResult.empty()
+        result.term = host::Term.Exited{ code: 0 }
+        let passed = TestOutcome.Ran{ result: own result, fragments: fragments, crash: "" }
+        let done = TestEvent.Done{ index: index, outcome: own passed }
+        if events.send(own done, io).error != null {
+            return LaunchFailure.Canceled
+        }
+        index.* += stride
+        if index < end {
+            let start = TestEvent.Started{ worker: worker, index: index, at: time::monotonic(io) }
+            if events.send(own start, io).error != null {
+                return LaunchFailure.Canceled
+            }
+        }
+    }
 }

@@ -119,6 +119,11 @@ void kovac_hosted_ready_test(uint8_t setup) {
     kovac_hosted_read_test_report();
 }
 
+// Both streams share the offset of one empty private file. Nobody reads it.
+bool kovac_hosted_silent(void) {
+    return fflush(NULL) == 0 && lseek(STDOUT_FILENO, 0, SEEK_CUR) == 0;
+}
+
 bool kovac_hosted_test_streams(const int32_t *streams) {
     return dup2(streams[0], STDOUT_FILENO) >= 0 && dup2(streams[1], STDERR_FILENO) >= 0;
 }
