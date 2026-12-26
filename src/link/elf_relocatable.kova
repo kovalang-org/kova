@@ -16,6 +16,7 @@
 // ones, then each import, in fragment and symbol order.
 
 import std
+import std::math
 import std::mem
 import kova_compiler::abi
 import kova_compiler::image
@@ -109,6 +110,7 @@ struct ObjectPlace {
 }
 
 struct ObjectSection {
+    section_symbol: u32 = 0,
     name: u32 = 0,
     kind: u32 = 0,
     flags: u64 = 0,
@@ -310,6 +312,31 @@ fn got_load(code: mut []u8, offset: u64, fix: image::Fixup, rela: u32) u32!Objec
     return rela
 }
 
+// Before assigning symbol IDs, use their slots to distinguish unused locals
+// (zero) from ordinary addresses and references that require a distinct symbol.
+const ADDRESS_ONLY: u32 = 1
+const NEEDS_SYMBOL: u32 = 2
+
+fn mark_data_uses(ids: mut []u32, fixups: []image::Fixup) !ObjectError {
+    for fix in fixups {
+        let i = usize(fix.symbol)
+        if i >= ids.len() {
+            return ObjectError.InvalidImage
+        }
+        // A GOT slot belongs to the symbol, not its section. Only fold
+        // ordinary addresses with nonpositive addends: adding an offset
+        // into the section's byte buffer then always fits a signed RELA.
+        if (
+            fix.addend > 0
+            || (fix.kind != abi::X86Fixup.Rel32.tag() && fix.kind != abi::X86Fixup.Abs64.tag())
+        ) {
+            ids[i] = NEEDS_SYMBOL
+        } else if ids[i] == 0 {
+            ids[i] = ADDRESS_ONLY
+        }
+    }
+}
+
 // Defer cold parts so even a linker that just concatenates input sections
 // puts them after all ordinary code.
 struct ColdPart {
@@ -340,11 +367,15 @@ pub fn write_elf_object(
     var cold = List<ColdPart>.new()
     for f in fragments {
         firsts->push(places.len())
-        id_starts->push(ids.len())
+        let start: usize = ids.len()
+        id_starts->push(start)
         for _ in im.symbols(f) {
             ids->push(0)
         }
         let fixups: []image::Fixup = im.fixups(f)
+        if arch == target::Arch.X8664 {
+            try mark_data_uses(mut ids[start..], fixups)
+        }
         for i, s in im.sections(f) {
             var relro = false
             for fix in fixups {
@@ -471,8 +502,29 @@ pub fn write_elf_object(
                 if (label != null) != external {
                     continue
                 }
+                let slot: usize = id_starts[fi] + si
+                if (
+                    arch == target::Arch.X8664
+                    && qualified == null
+                    && s.storage == image::Storage.Ordinary
+                    && part.permissions != image::Permissions.Code
+                    && ids[slot] != NEEDS_SYMBOL
+                    && part.zero_fill == 0
+                    && part.storage == image::Storage.Ordinary
+                ) {
+                    if ids[slot] == ADDRESS_ONLY {
+                        if w.sections[place.section].section_symbol == 0 {
+                            w.sections[place.section].section_symbol = u32(w.symbols.len())
+                            w.symbols->push(
+                                ObjectSymbol{ info: STT_SECTION, section: u32(place.section), .. },
+                            )
+                        }
+                        ids[slot] = w.sections[place.section].section_symbol
+                    }
+                    continue
+                }
                 let id = u32(w.symbols.len())
-                ids[id_starts[fi] + si] = id
+                ids[slot] = id
                 if qualified != null {
                     let scope: []u8 = p.bytes(qualified.scope)
                     let spelling: []u8 = p.bytes(qualified.spelling)
@@ -595,21 +647,44 @@ pub fn write_elf_object(
             let symbol: u32 = ids[id_starts[fi] + usize(fix.symbol)]
             let place: ObjectPlace = places[first + usize(fix.section)]
             let offset: u64 = place.offset + fix.offset
+            var addend: i64 = fix.addend
+            let to: ObjectSymbol = w.symbols[usize(symbol)]
+            if to.info == STT_SECTION {
+                let range: ?image::Range = symbols[usize(fix.symbol)].range()
+                if range == null {
+                    return ObjectError.InvalidImage
+                }
+                let base: u64 = places[first + usize(range.section)].offset + range.offset
+                addend += i64(base)
+            }
+            // Only STB_LOCAL functions in this same input section move with
+            // the field. Leave indirection and overflow to the linker.
+            if (
+                arch == target::Arch.X8664
+                && fix.kind == abi::X86Fixup.Rel32.tag()
+                && to.info == STT_FUNC
+                && usize(to.section) == place.section
+            ) {
+                let delta: ?i64 = math::checked_add(i64(to.value) - i64(offset), addend)
+                if delta != null && delta >= i64(i32.MIN) && delta <= i64(i32.MAX) {
+                    let at = usize(offset)
+                    w.sections[place.section].bytes[at..<(at + 4)] = i32.to_little_endian(
+                        i32(delta),
+                    )
+                    continue
+                }
+            }
             var imported = false
             match symbols[usize(fix.symbol)].linkage {
                 image::Linkage.Imported => imported = true
                 _ => {}
             }
-            if (
-                arch == target::Arch.Arm64
-                && imported
-                && (w.symbols[usize(symbol)].info >> 4) == STB_GLOBAL
-            ) {
+            if arch == target::Arch.Arm64 && imported && (to.info >> 4) == STB_GLOBAL {
                 rela = try got_load(mut w.sections[place.section].bytes, offset, fix, rela)
             }
             push64(mut w.sections[place.section].relas, offset)
             push64(mut w.sections[place.section].relas, (u64(symbol) << 32) | u64(rela))
-            w.sections[place.section].relas->append(i64.to_little_endian(fix.addend))
+            w.sections[place.section].relas->append(i64.to_little_endian(addend))
         }
     }
     for target in 1..<symtab {

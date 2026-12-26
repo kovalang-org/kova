@@ -359,3 +359,80 @@ test "joining zero-fill at the last aligned offset checks the final size" {
     let result: List<u8>!ObjectError = write_elf_object(p, target::Arch.X8664, ObjectNames.new())
     testing::expect(result.error == ObjectError.Unsupported)
 }
+
+test "x86-64 binds local calls and shifts data addends but keeps GOT identity" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let data: image::Span = packet_bytes(mut p, [1, 2, 3])
+    let code: image::Span = packet_bytes(mut p, [0xe8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let constants = image::Section{ permissions: image::Permissions.ReadOnly, bytes: data, .. }
+    try p.rows->append_fragment([constants], [local_symbol(0, 0, 3)], [], [], false)
+    let sections: [_]image::Section = [
+        image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+        constants,
+    ]
+    let symbols: [_]image::Symbol = [
+        local_symbol(0, 0, 13),
+        local_symbol(1, 2, 1),
+        local_symbol(1, 1, 1),
+    ]
+    let fixups: [_]image::Fixup = [
+        code_fixup(1, 0, abi::X86Fixup.Rel32.tag(), -4),
+        code_fixup(5, 1, abi::X86Fixup.Rel32.tag(), -4),
+        code_fixup(9, 2, abi::X86Fixup.GotPc32.tag(), -4),
+    ]
+    try p.rows->append_fragment(sections, symbols, fixups, [], false)
+    let bytes: List<u8> = try write_elf_object(p, target::Arch.X8664, ObjectNames.new())
+    testing::expect(object_word(object_section(bytes, ".text"), 1) == 0xffff_fffb)
+    let rela: []u8 = object_section(bytes, ".rela.text")
+    let table: []u8 = object_section(bytes, ".symtab")
+    testing::expect(rela.len() == 48 && table.len() == 4 * 24)
+    testing::expect(table[usize(object_word(rela, 12)) * 24 + 4] == STT_SECTION)
+    testing::expect(object_wide(rela, 16) == 1)
+    let got: usize = usize(object_word(rela, 36)) * 24
+    testing::expect(table[got + 4] == STT_OBJECT && object_wide(table, got + 8) == 4)
+    testing::expect(object_word(rela, 32) == 9 && object_wide(rela, 40) == 0xffff_ffff_ffff_fffc)
+}
+
+test "a large positive ELF addend stays on its own symbol" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let data: image::Span = packet_bytes(mut p, [0, 0, 0, 0, 0, 0, 0, 0])
+    let sections: [_]image::Section = [
+        image::Section{ permissions: image::Permissions.ReadOnly, bytes: data, .. },
+    ]
+    let fix: image::Fixup = code_fixup(0, 0, abi::X86Fixup.Abs64.tag(), i64.MAX)
+    try p.rows->append_fragment(sections, [local_symbol(0, 1, 1)], [fix], [], false)
+    let bytes: List<u8> = try write_elf_object(p, target::Arch.X8664, ObjectNames.new())
+    let rela: []u8 = object_section(bytes, ".rela.data.rel.ro")
+    let table: []u8 = object_section(bytes, ".symtab")
+    testing::expect(object_wide(rela, 16) == u64(i64.MAX))
+    testing::expect(table[usize(object_word(rela, 12)) * 24 + 4] == STT_OBJECT)
+}
+
+test "local PC32 resolves both signed limits and leaves overflow to the linker" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = packet_bytes(mut p, arm_code([0, 0, 0, 0, 0]))
+    let text = image::Section{ permissions: image::Permissions.Code, bytes: code, .. }
+    // S is zero; include each field's offset in A to cancel P.
+    let low = i64(i32.MIN)
+    let high = i64(i32.MAX)
+    let kind: u16 = abi::X86Fixup.Rel32.tag()
+    let fixups: [_]image::Fixup = [
+        code_fixup(0, 0, kind, low),
+        code_fixup(4, 0, kind, high + 4),
+        code_fixup(8, 0, kind, low + 8 - 1),
+        code_fixup(12, 0, kind, high + 12 + 1),
+        code_fixup(16, 0, kind, i64.MIN),
+    ]
+    try p.rows->append_fragment([text], [local_symbol(0, 0, 20)], fixups, [], false)
+    let bytes: List<u8> = try write_elf_object(p, target::Arch.X8664, ObjectNames.new())
+    let fields: []u8 = object_section(bytes, ".text")
+    testing::expect(object_word(fields, 0) == 0x8000_0000)
+    testing::expect(object_word(fields, 4) == 0x7fff_ffff)
+    let rela: []u8 = object_section(bytes, ".rela.text")
+    testing::expect(rela.len() == 3 * 24)
+    for i, fix in fixups[2..] {
+        testing::expect(object_wide(rela, i * 24) == fix.offset)
+        let at: usize = i * 24 + 16
+        testing::expect(i64.from_little_endian(rela[at..<(at + 8)]) == fix.addend)
+    }
+}
