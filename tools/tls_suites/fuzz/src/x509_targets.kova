@@ -113,14 +113,24 @@ fn pem_mutated(rng: mut random::PredictableGenerator, text: []u8) List<u8> {
     return spliced(text, at, at, pieces[below(mut rng, pieces.len())])
 }
 
-// `x509::verify` of a limbo case's chain mutated: a certificate's DER mutated where the
-// result still parses; intermediates repeated, taken out, reordered, a root or another
+// What a case of `verify` verifies: a chain, the roots, a name and a time.
+struct Verification {
+    chain: List<x509::Certificate>,
+    roots: List<x509::Certificate>,
+    name: String,
+    at: std::Timestamp,
+    // A certificate the peer sent was mutated.
+    mutated: bool,
+}
+
+// A limbo case's chain mutated: a certificate's DER mutated where the result still parses;
+// intermediates repeated, taken out, reordered, a root or another
 // case's certificate put among them; the name or the time changed. Three cases in four the
 // chain is first put under the fuzzer's keys (`sign.kova`), and a certificate mutated or put
 // in is signed again, so the mutation reaches what is checked after its signature: the
 // issuer's key usage and path length, a mutated intermediate's name constraints, a leaf's
 // names under them.
-fn verify_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
+fn drawn(rng: mut random::PredictableGenerator, inputs: Inputs) Verification {
     var k: usize = below(mut rng, inputs.chains.len())
     if inputs.others.len() > 0 && one_in(mut rng, 2) {
         k = inputs.others[below(mut rng, inputs.others.len())]
@@ -134,7 +144,6 @@ fn verify_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
         chain = inputs.signer.all_rewritten(chain)
         roots = inputs.signer.all_rewritten(roots)
     }
-    // A certificate the peer sent was mutated: the outcome says so.
     var mutated = false
     for _ in 0..<(1 + below(mut rng, 4)) {
         let way: usize = below(mut rng, 11)
@@ -230,15 +239,27 @@ fn verify_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
             parsed_roots->push(own c)
         }
     }
-    let verified: !std::IoError = x509::verify(parsed_chain, parsed_roots, name, at_seconds(now))
+    return Verification{
+        chain: own parsed_chain,
+        roots: own parsed_roots,
+        name: own name,
+        at: at_seconds(now),
+        mutated: mutated,
+    }
+}
+
+// `x509::verify` of a chain `drawn`; the outcome says where a certificate of it was mutated.
+fn verify_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
+    let v: Verification = drawn(mut rng, inputs)
+    let verified: !std::IoError = x509::verify(v.chain, v.roots, v.name, v.at)
     var outcome = "verified"
     if verified.error != null {
         outcome = "${verified.error:?}"
     }
-    if mutated {
+    if v.mutated {
         outcome = "mutated, ${outcome}"
     }
-    if !constrained(parsed_chain) && !constrained(parsed_roots) {
+    if !constrained(v.chain) && !constrained(v.roots) {
         return outcome
     }
     // Name constraints are compared once a path's signatures reach a root: where the
@@ -247,10 +268,10 @@ fn verify_case(rng: mut random::PredictableGenerator, inputs: Inputs) String {
     // taken away, they refused it.
     if verified.error == std::IoError.CertificateUntrusted {
         let freed: !std::IoError = x509::verify(
-            unconstrained(parsed_chain),
-            unconstrained(parsed_roots),
-            name,
-            at_seconds(now),
+            unconstrained(v.chain),
+            unconstrained(v.roots),
+            v.name,
+            v.at,
         )
         if freed.error != std::IoError.CertificateUntrusted {
             return "${outcome}, refused by name constraints"

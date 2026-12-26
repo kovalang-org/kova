@@ -1,0 +1,80 @@
+// A client on Windows asks the system for a root its list lacks (`tls::Roots`). No answer may make
+// it accept a chain that it wouldn't accept with that root in its list from the start: checked on
+// the chains of the fuzzer's `verify`. It is a test, not a target, as only a test may call what
+// `std::tls` keeps to itself.
+import std
+import std::env
+import std::fs
+import std::random
+import std::testing
+import std::tls
+import std::x509
+
+// Verifies a chain `drawn` as a client on Windows does, some of its roots in the client's list and
+// the system asked for one more, and panics unless the outcome is that of a list with the answer
+// in it from the start. The answer is a root of the case, a certificate the peer sent, one that has
+// nothing to do with the chain, a mutated one, mostly no certificate, or nothing.
+fn check_asked(rng: mut random::PredictableGenerator, inputs: Inputs) String {
+    let v: Verification = drawn(mut rng, inputs)
+    var known = List<x509::Certificate>.new()
+    for root in v.roots {
+        if one_in(mut rng, 3) {
+            known->push(root.clone())
+        }
+    }
+    var answer: ?List<u8> = null
+    let way: usize = below(mut rng, 8)
+    if way <= 3 && v.roots.len() > 0 {
+        answer = List<u8>.from(v.roots[below(mut rng, v.roots.len())].raw())
+    } else if way == 4 && v.chain.len() > 0 {
+        answer = List<u8>.from(v.chain[below(mut rng, v.chain.len())].raw())
+    } else if way == 5 {
+        answer = inputs.ders[below(mut rng, inputs.ders.len())].clone()
+    } else if way == 6 {
+        answer = mutated_der(mut rng, inputs)
+    }
+    var all: List<x509::Certificate> = known.clone()
+    if answer != null {
+        let given: x509::Certificate!x509::ParseError = x509::Certificate.parse(answer)
+        // More than the system is asked about: the answer never comes.
+        var size: usize = 0
+        for c in v.chain {
+            size += 2 + c.raw().len()
+        }
+        if given.error == null && v.chain.len() <= 10 && size <= 65535 {
+            all->push(own given)
+        }
+    }
+    let asked: !std::IoError = tls::verify_asking(
+        v.chain,
+        known,
+        v.name,
+        v.at,
+        fn(_: []u8) ?String {
+            if answer == null {
+                return null
+            }
+            return String.from(answer.clone())
+        },
+    )
+    let held: ?std::IoError = x509::verify(v.chain, all, v.name, v.at).error
+    if asked.error != held {
+        panic("asked for a root: ${asked.error:?}; with that root from the start: ${held:?}")
+    }
+    return "${asked.error:?}"
+}
+
+test "a root the system is asked for is as one held from the start" (io: std::Io) {
+    // fuzz.sh sets them.
+    var lines = try fs::FileReader.open(env::get("KOVA_FUZZ_LINES", io) ?? "", io)
+    var bundle = try fs::FileReader.open(env::get("KOVA_FUZZ_BUNDLE", io) ?? "", io)
+    let inputs = Inputs.read(try lines->read_all(64 << 20, io), try bundle->read_all(64 << 20, io))
+    var rng = random::PredictableGenerator.new(u64.parse(env::get("KOVA_FUZZ_SEED", io) ?? "") ?? 0)
+    var seen = Map<String, u64>.new()
+    for _ in 0..<500 {
+        let outcome: String = check_asked(mut rng, inputs)
+        seen->put(outcome.clone(), (seen.get(outcome) ?? 0) + 1)
+    }
+    // Each outcome came up: verified, untrusted, expired and for another name.
+    testing::expect(seen.len() == 4)
+}

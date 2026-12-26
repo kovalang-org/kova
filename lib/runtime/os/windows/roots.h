@@ -2,6 +2,9 @@
 // chain itself. They are in a store, the user's own and the machine's together, not in a file, and Windows trusts many of
 // them for less than all: some never for servers, some no more since a date, which is a property beside the certificate.
 // Whatever Windows would refuse is left out.
+//
+// The store holds only the roots that some program has needed so far. Windows has the others in a file of its own, and
+// copies one to the store when it checks a chain that ends there (`os::root_for`).
 #include <wincrypt.h>
 
 // Microsoft's names for these properties, which mingw-w64's header lacks: from when on Windows no longer trusts what a root
@@ -27,14 +30,15 @@ static bool kova_root_ended(const CERT_CONTEXT *c) {
 }
 
 // Whether Windows itself takes `c` for a server's root: it knows of every way to distrust one, the user's, a company's and
-// Microsoft's own list, and by date and use. It asks nothing of the network for this.
+// Microsoft's own list, and by date and use. A chain of more than `c` is trust that comes from another root, whose limits
+// taking `c` for one would skip. It asks nothing of the network for this.
 static bool kova_root_trusted(const CERT_CONTEXT *c) {
     char *server = szOID_PKIX_KP_SERVER_AUTH;
     CERT_CHAIN_PARA want = {.cbSize = sizeof want, .RequestedUsage = {USAGE_MATCH_TYPE_AND, {1, &server}}};
     const CERT_CHAIN_CONTEXT *chain;
     if (kova_root_ended(c)) return false;
     if (!CertGetCertificateChain(NULL, c, NULL, NULL, &want, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain)) return false;
-    const bool trusted = chain->TrustStatus.dwErrorStatus == 0;
+    const bool trusted = chain->TrustStatus.dwErrorStatus == 0 && chain->rgpChain[0]->cElement == 1;
     CertFreeCertificateChain(chain);
     return trusted;
 }
@@ -61,4 +65,41 @@ KOVA_RT uint8_t kova_os_root_store(kova_string *out, const char *at) {
     kova_drop_string(out);
     *out = (kova_string){all, len, cap};
     return 0;
+}
+
+// Windows looks through the certificates given, its own stores and its own copy of the roots, and adds the root it finds to
+// the machine's store. It must not follow an address in a certificate, which a server nobody trusts yet has written: hence
+// `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`, which leaves it no use of the network at all.
+KOVA_RT bool kova_os_root_for(const struct kova_native_bytes *chain, kova_string *out, const char *at) {
+    const HCERTSTORE sent = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    if (sent == NULL) return false;
+    const CERT_CONTEXT *server = NULL;
+    bool read = true;
+    for (size_t i = 0; read && i < chain->count;) {
+        const DWORD size = (DWORD)(chain->items[i] << 8 | chain->items[i + 1]);
+        read = CertAddEncodedCertificateToStore(sent, X509_ASN_ENCODING, chain->items + i + 2, size, CERT_STORE_ADD_ALWAYS, server == NULL ? &server : NULL);
+        i += 2 + (size_t)size;
+    }
+    char *use = szOID_PKIX_KP_SERVER_AUTH;
+    CERT_CHAIN_PARA want = {.cbSize = sizeof want, .RequestedUsage = {USAGE_MATCH_TYPE_AND, {1, &use}}};
+    const CERT_CHAIN_CONTEXT *found = NULL;
+    bool trusted = false;
+    if (read && server != NULL && CertGetCertificateChain(NULL, server, NULL, sent, &want, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL, &found)) {
+        const CERT_SIMPLE_CHAIN *path = found->rgpChain[0];
+        const CERT_CHAIN_ELEMENT *last = path->rgpElement[path->cElement - 1];
+        // What else is wrong with the chain is for `std::x509` to say: here only its end counts.
+        trusted = kova_root_trusted(last->pCertContext);
+        if (trusted) {
+            const size_t size = last->pCertContext->cbCertEncoded;
+            uint8_t *root = kova_alloc(size + 1, at);
+            memcpy(root, last->pCertContext->pbCertEncoded, size);
+            root[size] = 0;
+            kova_drop_string(out);
+            *out = (kova_string){root, size, size + 1};
+        }
+        CertFreeCertificateChain(found);
+    }
+    if (server != NULL) CertFreeCertificateContext(server);
+    CertCloseStore(sent, 0);
+    return trusted;
 }

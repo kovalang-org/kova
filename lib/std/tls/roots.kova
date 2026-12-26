@@ -4,6 +4,7 @@ import std
 import std::der
 import std::fs
 import std::os
+import std::time
 import std::x509
 
 // The files a system keeps its roots in, one bundle of PEM each, as Go's `crypto/x509` lists
@@ -21,10 +22,20 @@ const BUNDLES: [6]String = [
 // The line that ends a certificate's block of PEM.
 const PEM_END: String = "-----END CERTIFICATE-----"
 
+// The most certificates of a server's chain, and the most bytes of them, the two before each
+// counted, that the system is asked about: its code reads them while nobody trusts the server.
+// Real chains have two to five, of 1 to 2 KB each. A certificate's length then fits its two bytes.
+const MAX_ASKED: usize = 10
+const MAX_ASKED_BYTES: usize = 65535
+
 // Certificates trusted as roots: a server's chain must lead to one of them.
 // Also: Rust "RootCertStore".
 pub struct Roots {
     certificates: List<x509::Certificate>,
+    // Asks the system for the root of a chain that `certificates` don't make trusted, as
+    // `os::root_for` takes the chain; gives its DER, or null. Only where they are those of a
+    // system that has more roots than it lists.
+    ask: ?fn([]u8) ?String,
 }
 
 // The system's roots: the bundle `SSL_CERT_FILE` names, where it is set, else the first of
@@ -32,15 +43,18 @@ pub struct Roots {
 // doesn't parse is left out, as Go leaves it. No bundle is `NotFound`.
 //
 // Windows has a store of them: there they are those that Windows itself trusts for servers, a
-// company's own among them, less any whose new certificates it refuses. A new Windows has few, and
-// fetches another when a program that leaves the check to Windows first meets it: until then a
-// site under it is `CertificateUntrusted`. To bring it, open the site once with Windows' own
-// `curl.exe`, which fails too where Windows is set to fetch none; or name a bundle in
-// `SSL_CERT_FILE`, or add the root to these.
+// company's own among them, less any whose new certificates it refuses. The store of a new Windows
+// has few, and Windows adds others out of a file of its own as programs need them. So where a
+// server's chain leads to none of these that is valid, Windows is asked for its root, which it
+// adds to the machine's store, as for any program, and the chain is checked again with that root, as strictly.
+// Nothing is fetched for this, not even an address the server's chain names. Where Windows has no
+// such root, or is set to add none, the site is `CertificateUntrusted`: name a bundle in
+// `SSL_CERT_FILE`, or add the root to these. So a store with no root for servers is no error here,
+// as no bundle is elsewhere. A bundle's roots, and those a program gives alone, never ask Windows.
 // Also: Go "x509.SystemCertPool".
 #needs(files)
 pub fn Roots.system(io: std::Io) Roots!std::IoError {
-    var roots = Roots{ certificates: List<x509::Certificate>.new() }
+    var roots = Roots{ certificates: List<x509::Certificate>.new(), ask: null }
     let chosen: ?String = io.env("SSL_CERT_FILE")
     if chosen != null && chosen.len() > 0 {
         let text: String = try read_file(chosen, io)
@@ -53,9 +67,7 @@ pub fn Roots.system(io: std::Io) Roots!std::IoError {
         if got != os::ROOTS_IN_FILES {
             try std::IoError.of(got)
             roots->add_store(store)
-            if roots.certificates.len() == 0 {
-                return std::IoError.NotFound
-            }
+            roots.ask = ask_system
             return roots
         }
     }
@@ -79,7 +91,7 @@ fn read_file(path: String, io: std::Io) String!std::IoError {
 // a block that doesn't parse is its error, and so is text with no certificate, as an empty
 // file, `x509::ParseErrorKind.BadPem` at 0.
 pub fn Roots.parse_pem(text: String) Roots!x509::ParseError {
-    var roots = Roots{ certificates: List<x509::Certificate>.new() }
+    var roots = Roots{ certificates: List<x509::Certificate>.new(), ask: null }
     try roots->add_pem(text)
     return roots
 }
@@ -92,6 +104,86 @@ pub fn (roots: mut Roots)->add_pem(text: String) !x509::ParseError {
         return x509::ParseError{ at: 0, kind: x509::ParseErrorKind.BadPem }
     }
     roots.certificates->append(own certificates)
+}
+
+// Verifies that `chain`, a server's, makes it trusted for `name` now, by the clock of `io`'s
+// world, as `x509::verify` does with these roots; the system's may be asked for one more.
+fn (roots: Roots).verify(chain: []x509::Certificate, name: String, io: std::Io) !std::IoError {
+    let at: std::Timestamp = time::now(io)
+    let ask: ?fn([]u8) ?String = roots.ask
+    if ask == null || !os::real(io.world()) {
+        try x509::verify(chain, roots.certificates, name, at)
+        return
+    }
+    try verify_asking(chain, roots.certificates, name, at, ask)
+}
+
+// `x509::verify`, and where another root might mend it, once more with the one that `ask` gives for
+// `chain`: where it leads to none of `roots`, or only by a certificate that has expired, as when an
+// authority's old root is held and its new one isn't. The answer decides nothing itself: the
+// outcome is what it would be had that root been one of `roots` from the start.
+fn verify_asking(
+    chain: []x509::Certificate,
+    roots: []x509::Certificate,
+    name: String,
+    at: std::Timestamp,
+    ask: fn([]u8) ?String,
+) !std::IoError {
+    let failed: ?std::IoError = x509::verify(chain, roots, name, at).error
+    if failed == null {
+        return
+    }
+    if failed == std::IoError.CertificateWrongName {
+        return failed
+    }
+    let question: ?List<u8> = root_question(chain)
+    if question == null {
+        return failed
+    }
+    let answer: ?String = ask(question)
+    if answer == null {
+        return failed
+    }
+    let root: x509::Certificate!x509::ParseError = x509::Certificate.parse(answer)
+    if root.error != null {
+        return failed
+    }
+    var found = List<x509::Certificate>.new()
+    found->push(own root)
+    let again: ?std::IoError = x509::verify(chain, found, name, at).error
+    if again == std::IoError.CertificateUntrusted {
+        return failed
+    }
+    if again != null {
+        return again
+    }
+}
+
+// `chain` as `os::root_for` takes it; null where it is more than the system is asked about.
+fn root_question(chain: []x509::Certificate) ?List<u8> {
+    if chain.len() > MAX_ASKED {
+        return null
+    }
+    var question = List<u8>.new()
+    for certificate in chain {
+        let bytes: []u8 = certificate.raw()
+        if question.len() + 2 + bytes.len() > MAX_ASKED_BYTES {
+            return null
+        }
+        question->push(u8(bytes.len() >> 8))
+        question->push(u8(bytes.len() & 0xff))
+        question->append(bytes)
+    }
+    return question
+}
+
+// The system's answer.
+fn ask_system(chain: []u8) ?String {
+    var root = ""
+    if !os::root_for(chain, mut root) {
+        return null
+    }
+    return root
 }
 
 // Adds each certificate of `store`, one's DER after another's, that parses.

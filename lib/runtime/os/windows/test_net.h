@@ -626,6 +626,19 @@ static void test_net_roots(void) {
         n++;
     }
     CHECK(at == all.len && n > 0);
+    // A root that comes as a chain of itself is what Windows ends at.
+    const size_t size = 4 + ((size_t)all.ptr[2] << 8 | all.ptr[3]);
+    uint8_t chain[8192];
+    CHECK(size + 2 <= sizeof chain);
+    chain[0] = (uint8_t)(size >> 8), chain[1] = (uint8_t)size;
+    memcpy(chain + 2, all.ptr, size);
+    kova_string root = {0};
+    CHECK(kova_os_root_for(BYTES(chain, size + 2), &root, here) && root.len == size && memcmp(root.ptr, all.ptr, size) == 0);
+    kova_drop_string(&root);
+    root = (kova_string){0};
+    chain[2] = 0;
+    CHECK(!kova_os_root_for(BYTES(chain, size + 2), &root, here) && root.ptr == NULL);
+    CHECK(!kova_os_root_for(BYTES(chain, 0), &root, here) && root.ptr == NULL);
     kova_drop_string(&all);
 }
 

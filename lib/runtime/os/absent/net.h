@@ -15,5 +15,6 @@ KOVA_SYS bool kova_real_net_heard(struct kova_sock *s) { return true; }
 KOVA_SYS void kova_real_net_drop(struct kova_sock *s, uint8_t part, const char *at) {}
 // No store of certificates: `std::tls` looks for files.
 KOVA_RT uint8_t kova_os_root_store(kova_string *out, const char *at) { return KOVA_ROOTS_IN_FILES; }
+KOVA_RT bool kova_os_root_for(const struct kova_native_bytes *chain, kova_string *out, const char *at) { return false; }
 
 #pragma GCC diagnostic pop

@@ -490,3 +490,8 @@ KOVA_RT uint8_t kova_os_root_store(kova_string *out, const char *at) {
     (void)out, (void)at;
     return KOVA_ROOTS_IN_FILES;
 }
+
+KOVA_RT bool kova_os_root_for(const struct kova_native_bytes *chain, kova_string *out, const char *at) {
+    (void)chain, (void)out, (void)at;
+    return false;
+}

@@ -17,8 +17,10 @@
 # chose; a flight the client must
 # accept completes the handshake, and the records after it are mutated; a case panics
 # where the client completes on a flight, or reads past a record, it must refuse). Before the
-# targets run, the package's tests (`kova test`, under a second) check that oracle where a case
-# found it wrong: a flight it called refused that the client may take. The seed
+# targets run, the package's tests (`kova test`, some seconds) check that oracle where a case
+# found it wrong: a flight it called refused that the client may take; and 500 of `verify`'s
+# chains as a client on Windows checks them, which asks the system for a root it lacks: whatever
+# the answer, the outcome is that of a client with that root in its list from the start. The seed
 # is printed, $KOVA_FUZZ_SEED or --seed sets it: a run of one seed draws the same cases on
 # the same `std` and inputs. A case that panics, or that the
 # sanitizer stops, fails the run, printed with the report's head and the commands that run
@@ -76,7 +78,8 @@ python3 "$here/limbo.py" lines "$limbo" 1767225600 >"$work/lines.txt"
 # The modules of `std` the targets reach: their panics name their own lines.
 internals="--internals=std::der --internals=std::x509 --internals=std::crypto --internals=std::tls"
 (cd "$work" && kova build --out-dir=. --release --sanitize $internals "$here/fuzz" >/dev/null)
-if ! kova test --release "$here/fuzz" >"$work/tests.out" 2>&1; then
+export KOVA_FUZZ_LINES=$work/lines.txt KOVA_FUZZ_BUNDLE=$bundle KOVA_FUZZ_SEED=$seed
+if ! kova test --release $internals "$here/fuzz" >"$work/tests.out" 2>&1; then
   echo "fuzz: the fuzzer's own tests failed:"
   head -n 30 "$work/tests.out" | sed 's/^/  /'
   exit 1

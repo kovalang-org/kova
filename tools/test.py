@@ -301,7 +301,7 @@ ROUTES = (
     # main's tls-suites lane runs the external suites.
     Route('HTTP client', r'lib/std/http/(?:client(?:_stream)?|redirects)\.kova$',
           cases=('=http_client', '=http_client_stream', '=http_client_redirects')),
-    Route('TLS', r'lib/std/tls/', cases=('=tls13', '=tls12_flight', '=http_client_tls')),
+    Route('TLS', r'lib/std/tls/', cases=('=tls13', '=tls12_flight', '=http_client_tls', '=tls_roots_asked')),
     Route('certificates', r'lib/std/x509/', cases=('=x509_verify', '=tls13_flight_certificate')),
     # The parser, its limits and the searches, about 11 CPU-s together; main's whole corpus runs the differential and
     # exhaustive cases.

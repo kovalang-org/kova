@@ -1,0 +1,227 @@
+// When the system is asked for a root that `tls::Roots` lacks, as Windows is, with stand-ins for
+// its answer: only where another root might make a server's chain trusted, on the real OS, and for
+// the system's own roots alone. The answer is one more root, and the chain is checked again whole.
+import std
+import std::fs
+import std::testing
+import std::tls
+import std::x509
+
+// The question about `LEAF` and `INTERMEDIATE`: each one's length, then its DER.
+fn question() List<u8>!x509::ParseError {
+    var out = List<u8>.new()
+    for certificate in try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}") {
+        out->push(u8(certificate.raw().len() >> 8))
+        out->push(u8(certificate.raw().len() & 0xff))
+        out->append(certificate.raw())
+    }
+    return out
+}
+
+fn der_of(lines: []String) String {
+    let parsed: List<x509::Certificate>!x509::ParseError = x509::parse_pem(pem(lines))
+    if parsed.error != null {
+        panic("a certificate of these tests doesn't parse")
+    }
+    return String.from(List<u8>.from(parsed[0].raw()))
+}
+
+// The DER of `OTHER_ROOT` with a signature so long, though no real one, that all of it is `len`
+// bytes.
+fn der_of_len(len: usize) List<u8> {
+    let whole: String = der_of(OTHER_ROOT)
+    // Its signed part, whose own head is 4 bytes, and the algorithm after it, 12 bytes.
+    let signed: usize = 4 + 4 + ((usize(whole[6]) << 8) | usize(whole[7])) + 12
+    var out = List<u8>.from(whole.bytes()[..<signed])
+    put_len(mut out, 2, len - 4)
+    let signature: usize = len - signed - 4
+    out->append([u8(0x03), 0x82, 0, 0])
+    put_len(mut out, signed + 2, signature)
+    out->append(List<u8>.filled(signature, 0))
+    return out
+}
+
+fn put_len(out: mut List<u8>, at: usize, len: usize) {
+    out[at] = u8(len >> 8)
+    out[at + 1] = u8(len & 0xff)
+}
+
+fn never(_: []u8) ?String {
+    panic("the system was asked")
+}
+
+fn gives_root(chain: []u8) ?String {
+    let expected: List<u8>!x509::ParseError = question()
+    testing::expect(expected.error == null && chain == expected)
+    return der_of(ROOT)
+}
+
+fn gives_root_to_any(_: []u8) ?String {
+    return der_of(ROOT)
+}
+
+fn gives_intermediate(_: []u8) ?String {
+    return der_of(INTERMEDIATE)
+}
+
+fn gives_other(_: []u8) ?String {
+    return der_of(OTHER_ROOT)
+}
+
+fn gives_no_certificate(_: []u8) ?String {
+    return "no certificate"
+}
+
+fn gives_nothing(_: []u8) ?String {
+    return null
+}
+
+// What `roots` say of the chain `sent`, PEM, for `name`.
+fn verdict(
+    roots: tls::Roots,
+    sent: String,
+    name: String,
+    io: std::Io,
+) ?std::IoError!x509::ParseError {
+    let chain: List<x509::Certificate> = try x509::parse_pem(sent)
+    return roots.verify(chain, name, io).error
+}
+
+test "a chain that leads to no root: the system is asked, and its root taken" (io: std::Io) {
+    var roots = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    roots.ask = gives_root
+    let sent = "${pem(LEAF)}${pem(INTERMEDIATE)}"
+    testing::expect(try verdict(roots, sent, "example.com", io) == null)
+    // The roots are as they were: a second connection asks again.
+    testing::expect(roots.certificates.len() == 1)
+    testing::expect(try verdict(roots, sent, "example.com", io) == null)
+}
+
+test "the root sent along is no more trusted for it, and doesn't stop the question" (io: std::Io) {
+    let sent = "${pem(LEAF)}${pem(INTERMEDIATE)}${pem(ROOT)}"
+    var refused = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    refused.ask = gives_nothing
+    testing::expect(
+        try verdict(refused, sent, "example.com", io) == std::IoError.CertificateUntrusted,
+    )
+    var given = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    given.ask = gives_root_to_any
+    testing::expect(try verdict(given, sent, "example.com", io) == null)
+}
+
+test "a chain to a root that is held asks nothing, for its name or another" (io: std::Io) {
+    var roots = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    roots.ask = never
+    // The program's own, beside the system's.
+    try roots->add_pem(pem(ROOT))
+    let sent = "${pem(LEAF)}${pem(INTERMEDIATE)}"
+    testing::expect(try verdict(roots, sent, "example.com", io) == null)
+    testing::expect(
+        try verdict(roots, sent, "example.org", io) == std::IoError.CertificateWrongName,
+    )
+}
+
+test "a chain that is expired to the root held may have a newer one" (io: std::Io) {
+    let sent = "${pem(LEAF)}${pem(OLD_INTERMEDIATE)}"
+    var roots = try tls::Roots.parse_pem(pem(ROOT))
+    let answers: [2]fn([]u8) ?String = [gives_nothing, gives_other]
+    for answer in answers {
+        roots.ask = answer
+        testing::expect(
+            try verdict(roots, sent, "example.com", io) == std::IoError.CertificateExpired,
+        )
+    }
+    // The same authority as the expired one, as Windows gives one that has become a root.
+    roots.ask = gives_intermediate
+    testing::expect(try verdict(roots, sent, "example.com", io) == null)
+}
+
+test "a chain that fails with its root too says why, as if the root had been held" (io: std::Io) {
+    let intermediate: String = pem(INTERMEDIATE)
+    let chains: [6]String = [
+        // Expired, the server's own or the one above it.
+        "${pem(EXPIRED_LEAF)}${intermediate}",
+        "${pem(LEAF)}${pem(OLD_INTERMEDIATE)}",
+        // Not a server's, or not signed by the one it names.
+        "${pem(CLIENT_LEAF)}${intermediate}",
+        "${pem(BROKEN_LEAF)}${intermediate}",
+        // Without the one between.
+        pem(LEAF),
+        "",
+    ]
+    let held = try tls::Roots.parse_pem(pem(ROOT))
+    var asked = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    asked.ask = gives_root_to_any
+    for i, sent in chains {
+        let said: ?std::IoError = try verdict(asked, sent, "example.com", io)
+        testing::expect(said == try verdict(held, sent, "example.com", io))
+        let expired: bool = i < 2
+        testing::expect((said == std::IoError.CertificateExpired) == expired)
+        testing::expect((said == std::IoError.CertificateUntrusted) == !expired)
+    }
+    testing::expect(
+        try verdict(asked, "${pem(LEAF)}${intermediate}", "example.org", io)
+        == std::IoError.CertificateWrongName,
+    )
+}
+
+test "what the system is given is bounded: 10 certificates, 65,535 bytes" (io: std::Io) {
+    var sent = "${pem(LEAF)}${pem(INTERMEDIATE)}"
+    for _ in 0..<8 {
+        sent->append(pem(OTHER_ROOT))
+    }
+    var roots = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    roots.ask = gives_root_to_any
+    testing::expect(try verdict(roots, sent, "example.com", io) == null)
+    sent->append(pem(OTHER_ROOT))
+    var asked = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    asked.ask = never
+    testing::expect(
+        try verdict(asked, sent, "example.com", io) == std::IoError.CertificateUntrusted,
+    )
+    // With one more certificate that brings the question to the most, then to a byte more.
+    let room: usize = 65535 - (try question()).len() - 2
+    var chain: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}")
+    chain->push(try x509::Certificate.parse(der_of_len(room)))
+    testing::expect(roots.verify(chain, "example.com", io).error == null)
+    chain->pop()
+    chain->push(try x509::Certificate.parse(der_of_len(room + 1)))
+    testing::expect(
+        asked.verify(chain, "example.com", io).error == std::IoError.CertificateUntrusted,
+    )
+}
+
+test "an answer that isn't the chain's root changes nothing" (io: std::Io) {
+    let sent = "${pem(LEAF)}${pem(INTERMEDIATE)}"
+    let answers: [3]fn([]u8) ?String = [gives_nothing, gives_no_certificate, gives_other]
+    for answer in answers {
+        var roots = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+        roots.ask = answer
+        testing::expect(
+            try verdict(roots, sent, "example.com", io) == std::IoError.CertificateUntrusted,
+        )
+    }
+    // One made up to name a real root, which the system then gives.
+    var roots = try tls::Roots.parse_pem(pem(LEAF))
+    roots.ask = gives_root_to_any
+    testing::expect(
+        try verdict(roots, "${pem(LEAF)}${pem(FORGED_INTERMEDIATE)}", "example.com", io)
+        == std::IoError.CertificateUntrusted,
+    )
+}
+
+test "a program's own roots, a bundle's and a simulated world's ask nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect((try tls::Roots.parse_pem(pem(ROOT))).ask == null)
+    var bundle = try fs::FileWriter.open("bundle.pem", fs::IfExists.Fail, io)
+    try bundle->write(pem(ROOT), io)
+    sim.set_env("SSL_CERT_FILE", "bundle.pem")
+    testing::expect((try tls::Roots.system(io)).ask == null)
+    // The system's roots, given to a connection of a simulated world.
+    var roots = try tls::Roots.parse_pem(pem(OTHER_ROOT))
+    roots.ask = never
+    testing::expect(
+        try verdict(roots, "${pem(LEAF)}${pem(INTERMEDIATE)}", "example.com", io)
+        == std::IoError.CertificateUntrusted,
+    )
+}
