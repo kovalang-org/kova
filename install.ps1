@@ -18,11 +18,22 @@
     if ($os.Version.Build -lt 26100 -and (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) {
         throw 'Kova needs Windows Server 2025 or later.'
     }
-    $cpu = $env:PROCESSOR_ARCHITECTURE
-    if ($env:PROCESSOR_ARCHITEW6432) { $cpu = $env:PROCESSOR_ARCHITEW6432 }
-    $arch = switch ($cpu) {
-        AMD64 { 'x86_64' }
-        default { throw "Kova needs x86-64 Windows; this computer reports $cpu." }
+    # An emulated PowerShell can report its own processor instead of the computer's.
+    if (!('Kova.Machine' -as [type])) {
+        Add-Type -Namespace Kova -Name Machine -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern bool IsWow64Process2(IntPtr process, out ushort emulated, out ushort native);
+'@
+    }
+    $emulated = [uint16]0
+    $native = [uint16]0
+    if (![Kova.Machine]::IsWow64Process2([IntPtr](-1), [ref]$emulated, [ref]$native)) {
+        throw 'Could not determine the Windows processor.'
+    }
+    $arch = switch ($native) {
+        0x8664 { 'x86_64' }
+        0xaa64 { 'arm64' }
+        default { throw "Kova needs x86-64 or arm64 Windows; this computer reports $native." }
     }
     $top = "kova-windows-$arch"
     $requested = $env:KOVA_VERSION -replace '^v',''

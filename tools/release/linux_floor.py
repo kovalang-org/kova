@@ -81,6 +81,7 @@ def check(install, reader):
     if not receipts.read_bytes().startswith(b'glibc-2.34\n'):
         raise ValueError('expected std PIE members built with glibc 2.34 headers')
     kits = {runtime / f'{arch}-linux-musl': arch for arch in MACHINES}
+    foreign = {runtime / 'aarch64-macos', *(runtime / f'{arch}-windows' for arch in MACHINES)}
     pie = {runtime / 'std-pie' / kit.name: arch for kit, arch in kits.items()}
     for path in sorted(install.rglob('*')):
         if not path.is_file() or path == install / 'kova':
@@ -89,7 +90,7 @@ def check(install, reader):
             header = stream.read(8)
         if header == b'\0asm\x01\0\0\0' and path.parent == runtime / 'browser-wasm':
             continue  # WebAssembly objects also end in .o, but readelf cannot inspect them.
-        if header == b'!<arch>\n' and path.parent in (runtime / 'aarch64-macos', runtime / 'x86_64-windows'):
+        if header == b'!<arch>\n' and path.parent in foreign:
             continue  # Mach-O and COFF cross-link inputs, checked by their builders.
         if header.startswith(b'\x7fELF') or header == b'!<arch>\n' or path.suffix in {'.o', '.a', '.so'}:
             cross = kits.get(path.parent) or next((arch for root, arch in pie.items() if path.is_relative_to(root)), None)

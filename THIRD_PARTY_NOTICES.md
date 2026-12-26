@@ -43,7 +43,7 @@ A release archive, `kova-<platform>.tar.gz` (`.zip` on Windows), unpacks to `kov
 | GCC's start-up and support objects (Linux archives) | `kova`; the `.so` files of `kova-runtime/` | `gcc/COPYING3`, `gcc/COPYING.RUNTIME` |
 | musl's C library, start file and headers | `kova-runtime/<arch>-linux-musl/libc.a` and `crt1.o`; `kova-runtime/include/` | `musl/COPYRIGHT`, `musl-NOTICES` |
 | Linux's user-space API headers | `kova-runtime/include/` | `linux/`: `COPYING`, `GPL-2.0`, `Linux-syscall-note`, `LGPL-2.1`, `MIT`, `BSD-3-Clause` |
-| mingw-w64 | Windows code in `kova-runtime/x86_64-windows/` and `kova.exe` | `mingw-w64/` |
+| mingw-w64 | Windows code in `kova-runtime/x86_64-windows/`, `kova-runtime/aarch64-windows/` and `kova.exe` | `mingw-w64/` |
 | mimalloc | `kova`; the runtime libraries, objects and archives of `kova-runtime/` | `mimalloc/LICENSE` |
 | HACL\*, fiat-crypto, SHA-Intrinsics, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a`, `kova-runtime/std/` and, on Linux, `kova-runtime/std-pie/`; as source in `kova-runtime/snapshot/lib/std/`, which `kova` compiles for a program with C; SHA-256, HACL\*'s and SHA-Intrinsics', also in `kova` | `hacl/`, `fiat-crypto/`, `sha-intrinsics/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `musl-NOTICES`, `monocypher/`; for Vale's AES-GCM, which every archive has in its libraries for x86-64 Linux and Windows and as source, the [terms below](#vale-aes-gcm) |
 | Chromium's and Mark Adler's CRC code, in `std::checksum` | compiled into `std`'s C, and as source, as the row above | `chromium/LICENSE`, `adler/LICENSE` |

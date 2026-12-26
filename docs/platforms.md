@@ -31,15 +31,16 @@ A target is named `os-arch`. Kova makes code for:
 | `linux-arm64` | Linux on arm64 (AArch64) |
 | `macos-arm64` | macOS 15 or later on Apple silicon |
 | `browser-wasm` | WebAssembly in a web page |
-| `windows-x86_64` | Windows 11 or Windows Server 2025 or later on x86-64 (preview) |
+| `windows-x86_64` | Windows 11 or Windows Server 2025 or later on x86-64 |
+| `windows-arm64` | Windows 11 or later on arm64 |
 
-Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). The release archives include all five targets. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64` and `windows-arm64`.
+Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). The release archives include all six targets. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`.
 
 ## Windows
 
-On Linux or a Mac, `kova build --target=windows-x86_64` writes an `.exe` in `kova-out/windows-x86_64/dev/`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
+On Linux, macOS or Windows, `kova build --target=windows-arm64` writes an `.exe` in `kova-out/windows-arm64/dev/`. For x86-64 use `--target=windows-x86_64`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
 
-Releases support `kova check` for `windows-arm64`. To build for it, use a compiler with the arm64 Windows runtime installed. If a compiler lacks `kova-runtime/x86_64-windows/`, you can check for x86-64 too, but need a distribution with that runtime to build.
+Windows builds do not support static libraries or `--sanitize`. On Windows, `kova test` runs every test each time instead of keeping previous passes. The Windows compiler and installer are not published yet.
 
 Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
 
@@ -54,7 +55,7 @@ targets = ["macos-arm64"]
 ```
 
 - The package is for the targets listed and no others. Without the line it doesn't say, and builds for any target.
-- Each item is one of the names above, `windows-arm64` and the other checked ones included. An unknown name, a name listed twice and an empty list are errors (`manifest-value`).
+- Each item is one of the names above, `macos-x86_64` included. An unknown name, a name listed twice and an empty list are errors (`manifest-value`).
 - Without `--target`, a command builds for this machine if the line lists it. If it doesn't and lists one target, the command takes that one: on Linux, `kova check` checks `tray` for macOS and `kova build` writes `kova-out/macos-arm64/dev/`. If it lists several, pass `--target` (`package-target`). `kova run` and `kova test` take this machine's target or `browser-wasm`.
 - `--target` with a target the line leaves out is an error (`package-target`). Add the target to the line if the package works there.
 - A dependency must be for every target your package lists, or, if your package has no line, for the one being built. If its own `targets` leaves one out, the error (`package-target`) names both lines. A dependency without the line is accepted, and a name in its line that this `kova` doesn't know is ignored.

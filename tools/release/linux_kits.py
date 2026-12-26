@@ -7,6 +7,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_runtime as runtime  # noqa: E402
+from windows_target import RUNTIMES  # noqa: E402
 import build_windows  # noqa: E402
 from release import version  # noqa: E402
 
@@ -31,7 +32,7 @@ def install(dest, commit, archive, expected):
         with tarfile.open(archive) as tar:
             tar.extractall(tmp, filter='data')
         root = Path(tmp) / commit
-        if {p.name for p in root.iterdir()} != {*runtime.PINS, runtime.BROWSER, 'include', 'x86_64-windows'}:
+        if {p.name for p in root.iterdir()} != {*runtime.PINS, runtime.BROWSER, 'include', *RUNTIMES}:
             raise ValueError('unexpected Linux kit contents')
         for path in root.iterdir():
             path.rename(dest / path.name)

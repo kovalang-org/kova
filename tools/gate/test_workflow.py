@@ -606,6 +606,20 @@ class Permissions(unittest.TestCase):
             self.assertTrue(name.startswith('release-') and name not in shared, name)
             self.assertIn(f"'{name}'", build)
 
+    def test_windows_installs_the_matching_zip_after_checking_the_build_digest(self):
+        release = (WORKFLOWS / 'release.yml').read_text()
+        build, install = release.split('\n  windows-zip:\n')[1].split('\n  publish:\n')[0].split('\n  windows-install:\n')
+        for target, runner in [('windows-arm64', 'windows-11-arm'), ('windows-x86_64', 'windows-2025')]:
+            self.assertIn(f'target: {target}, runner: {runner}', build)
+            self.assertIn(f'{target}: ${{{{ steps.zip.outputs.{target} }}}}', build)
+        self.assertIn('strategy: &windows', build)
+        self.assertIn('strategy: *windows', install)
+        self.assertIn('runs-on: ${{ matrix.runner }}', install)
+        self.assertIn('EXPECTED: ${{ needs.windows-zip.outputs[matrix.target] }}', install)
+        for job in (build, install):
+            self.assertIn('name: release-${{ matrix.target }}', job)
+            self.assertIn('--target="$TARGET"', job)
+
     def test_a_platform_without_an_archive_stops_the_release_but_no_other_check(self):
         release = (WORKFLOWS / 'release.yml').read_text()
         check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')

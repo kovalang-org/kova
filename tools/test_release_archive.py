@@ -142,16 +142,16 @@ class Pack(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'runtime differs'):
                 archive.checked_runtime(install)
             member.write_text('library')
-            kit = runtime / 'x86_64-windows'
-            kit.mkdir()
-            for part in archive.build_windows.INSTALL:
-                if part != 'runtime-library':
-                    (kit / f'libkova-{part}.a').write_bytes(b'archive')
             manifest = runtime / 'snapshot/manifest'
-            manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
-            with self.assertRaisesRegex(ValueError, 'missing Windows archive: .*libkova-runtime-library'):
-                archive.checked_runtime(install)
-            (kit / 'libkova-runtime-library.a').write_bytes(b'library')
+            for kit in (runtime / 'x86_64-windows', runtime / 'aarch64-windows'):
+                kit.mkdir()
+                for part in archive.build_windows.INSTALL:
+                    if part != 'runtime-library':
+                        (kit / f'libkova-{part}.a').write_bytes(b'archive')
+                manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
+                with self.assertRaisesRegex(ValueError, f'missing Windows archive: .*{kit.name}.*libkova-runtime-library'):
+                    archive.checked_runtime(install)
+                (kit / 'libkova-runtime-library.a').write_bytes(b'library')
             manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
             packed.append(archive.pack('linux-x86_64', install, out))
         self.assertEqual(packed[0].read_bytes(), packed[1].read_bytes())
@@ -175,6 +175,7 @@ class Notices(unittest.TestCase):
                 self.assertTrue(linux.pop(f'licenses/{name}'))
             self.assertEqual(linux, inventory('macos-arm64'))
             self.assertEqual(linux, inventory('windows-x86_64'))
+            self.assertEqual(linux, inventory('windows-arm64'))
             for name in ('linux/Linux-syscall-note', 'musl/COPYRIGHT', 'zig/LICENSE', 'compiler-rt/LICENSE.TXT',
                          'compiler-rt/CREDITS.TXT', 'musl-NOTICES', 'mingw-w64/COPYING', 'mingw-w64/winpthreads-NOTICES'):
                 self.assertTrue(linux[f'licenses/{name}'])

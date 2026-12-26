@@ -8,7 +8,7 @@ check them.
   tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
 
 The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. Linux and macOS releases
-carry the x86-64 archives for `kova build --target=windows-x86_64`. The Clang on the PATH builds them,
+carry the archives for both processors. The Clang on the PATH builds them,
 and each version writes other bytes: a build prints
 which it was, and the checks are of what that one wrote. For a release that is the Clang of its container
 (tools/release/Containerfile.linux-x86_64).
@@ -492,14 +492,17 @@ def release(assets):
     """Build just the archives a release ships, before its runtime manifest is sealed."""
     with tempfile.TemporaryDirectory(dir=assets.parent) as tmp:
         out = Path(tmp)
-        archives = build(out, unpack(out), (X64,))[X64]
-        if errors := list(check_archives(archives)):
-            raise ValueError('\n'.join(errors))
-        for name, members in archives.items():
-            data = (out / X64 / name).read_bytes()
-            if any(obj.machine != 0x8664 or obj.data not in data for obj in members):
-                raise ValueError(f'{name}: missing or foreign Windows object')
-        (out / X64).rename(assets / 'x86_64-windows')
+        built = build(out, unpack(out))
+        for target in TARGETS.values():
+            archives = built[target.triple]
+            if errors := list(check_archives(archives)):
+                raise ValueError('\n'.join(errors))
+            folder = out / target.triple
+            for name, members in archives.items():
+                data = (folder / name).read_bytes()
+                if any(obj.machine != target.pe or obj.data not in data for obj in members):
+                    raise ValueError(f'{target.name}/{name}: missing or foreign Windows object')
+            folder.rename(assets / target.runtime)
 
 
 INSTALL = ('runtime-dev', 'runtime-release', 'runtime-library', 'std', 'heap', 'support')

@@ -217,10 +217,11 @@ def checked_runtime(install):
         raise ValueError(f'{install}: not built from the checked-out commit {commit}')
     if (runtime / 'snapshot/manifest').read_text() != verify_switch.runtime_manifest(runtime):
         raise ValueError(f'{install}: runtime differs from its manifest')
-    for name in build_windows.INSTALL:
-        member = runtime / 'x86_64-windows' / f'libkova-{name}.a'
-        if not member.is_file() or not member.stat().st_size:
-            raise ValueError(f'missing Windows archive: {member}')
+    for target in build_windows.TARGETS.values():
+        for name in build_windows.INSTALL:
+            member = runtime / target.runtime / f'libkova-{name}.a'
+            if not member.is_file() or not member.stat().st_size:
+                raise ValueError(f'missing Windows archive: {member}')
     return commit
 
 

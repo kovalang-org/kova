@@ -145,14 +145,33 @@ step '' "$kova" verify
 packed hosted 'hello, world' "$kova" run hello
 
 # A package can select Windows itself. Checking it needs no runtime, linking it does.
-cp -R hello tray
-echo 'targets = ["windows-x86_64"]' >>tray/kova.toml
-mv "$runtime/x86_64-windows" "$work/aside/"
-refused 'error: `kova build` makes no program for `windows-x86_64` here: this install has no runtime for it, `kova-runtime/x86_64-windows/`; `kova check --target=windows-x86_64` checks for it' "$kova" build tray
-step '' "$kova" check tray
-mv "$work/aside/x86_64-windows" "$runtime/"
-step '' "$kova" build tray
-test -s tray/kova-out/windows-x86_64/dev/hello.exe
+missing_kit() {
+    refused "$missing" "$kova" build "$@"
+    [ "$status" = 2 ] || { echo "check: expected exit 2, got $status" >&2; exit 1; }
+}
+for cpu in x86_64 arm64; do
+    target=windows-$cpu
+    # A successful cross-build caches declarations for its target. Test each refusal with a fresh cache.
+    XDG_CACHE_HOME=$work/cache-$target
+    case $cpu in
+        x86_64) kit=x86_64-windows machine=6486 ;;
+        arm64) kit=aarch64-windows machine=64aa ;;
+    esac
+    cp -R hello "$target"
+    echo "targets = [\"$target\"]" >>"$target/kova.toml"
+    mv "$runtime/$kit" "$work/aside/"
+    missing="error: \`kova build\` makes no program for \`$target\` here: this install has no runtime for it, \`kova-runtime/$kit/\`; \`kova check --target=$target\` checks for it"
+    missing_kit "$target"
+    missing_kit "--target=$target" hello
+    step '' "$kova" check "$target"
+    mv "$work/aside/$kit" "$runtime/"
+    step '' "$kova" build "$target"
+    # The DOS header points to the PE signature and two-byte machine code.
+    exe="$target/kova-out/$target/dev/hello.exe"
+    offset=$(od -An -tu4 -j60 -N4 "$exe" | tr -d '[:space:]')
+    header=$(od -An -tx1 -j"$offset" -N6 "$exe" | tr -d '[:space:]')
+    [ "$header" = "50450000$machine" ] || { echo "check: wrong PE header for $target: $header" >&2; exit 1; }
+done
 
 # A page needs only the archive, even on a machine without a C toolchain.
 step '' "$kova" build --target=browser-wasm --out-dir=page hello

@@ -154,15 +154,15 @@ On `macos-15` look for the pinned reader digest, matching B and C and formatter 
 
 To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" "$out"`, with `out` a new directory. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
 
-### Building the Windows x86-64 zip
+### Building the Windows zips
 
-On x86-64 Linux with Clang and LLD, run `python3 tools/release/windows.py LINUX_INSTALL OUT` with the extracted x86-64 Linux archive of this commit. Its compiler builds `kova.exe` twice, and its cross targets, including the Mac's archives, go into the zip. [windows.py](../release/windows.py) compares both zips byte for byte. On a disposable Windows machine, `python tools/release/check_windows.py OUT COMMIT` tests both PowerShell versions and the installed compiler. It temporarily changes the user's Path.
+On x86-64 Linux with Clang and LLD, run `python3 tools/release/windows.py --target=windows-arm64 LINUX_INSTALL OUT` with the extracted x86-64 Linux archive of this commit. Its compiler builds `kova.exe` twice, and its cross targets, including the Mac's archives, go into the zip. [windows.py](../release/windows.py) compares both zips byte for byte. On a disposable Windows machine, `python tools/release/check_windows.py --target=windows-arm64 OUT COMMIT` tests both PowerShell versions and the installed compiler. It temporarily changes the user's Path. For x86-64 use `--target=windows-x86_64` in both commands. The check runs a program with C, links a C host against a DLL, and on arm64 also reinstalls from an emulated x86-64 PowerShell.
 
-The workflow keeps the zip and its checksum as `release-windows-x86_64`, not a release asset.
+The workflow keeps the zips and their checksums as `release-windows-x86_64` and `release-windows-arm64`, not release assets. A failed or missing Windows runner does not hold up the Linux and Mac release.
 
 ### Rehearsing a release
 
-Run `gh workflow run release.yml --ref BRANCH -f archives_only=true -f publish=false` on the branch holding the commit to check, and verify the run's head SHA. It builds and checks the three archives exactly as a release does, but starts no `main` tier and makes no draft, tag or release. The artifacts `archive-<platform>` hold what a release would publish.
+Run `gh workflow run release.yml --ref BRANCH -f archives_only=true -f publish=false` on the branch holding the commit to check, and verify the run's head SHA. It builds and checks all five archives exactly as a release does, but starts no `main` tier and makes no draft, tag or release. The artifacts `archive-<platform>` hold what a release would publish.
 
 ### Compiler package on x86-64 Linux
 

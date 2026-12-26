@@ -1,9 +1,10 @@
 # Releases Kova when a push to main changes kova.toml's `version` (tools/release/version.sh decides).
-# Alongside the `main` tier (tests.yml, every job of it), each platform's runner builds its own archive from the
+# Alongside the `main` tier (tests.yml, every job of it), Linux and macOS build their own archives from the
 # pinned Kova seed, with no Zig (tools/release/linux.sh in a glibc 2.34 container, tools/release/macos.py on the
 # oldest macOS Kova supports). An archive holds every target's runtime, so the C archives a platform can't build come
 # from the `darwin` and `linux-kits` jobs, checked against digests in those jobs' outputs, not in the artifacts.
-# A fresh runner of the same platform checks each archive, first with nothing else
+# Linux also builds both Windows zips. The Windows runners test the installer and installed compilers.
+# A fresh runner of the same platform checks each Unix archive, first with nothing else
 # installed (tools/release/check.sh; on macOS,
 # check_bare_mac.py moves Xcode aside for it and fails a kova that starts a developer tool), then again with the
 # runner's C compiler and headers, as most developers' machines have them, then over the cases
@@ -13,9 +14,8 @@
 # run only on the newer one.
 # On x86-64 Linux it also counts the instructions of a check of correct programs against the last release's
 # (tools/release/speed.py): over 1% more, or no comparison, stops here, but not a run by hand with `allow_slower`.
-# Only when all of them pass are tag v<version>
-# and its GitHub Release made on the commit, with the archives and SHA256SUMS. A red tier or a failed job
-# publishes nothing: fix it, then run this again by hand. `archives_only` builds and checks even a tagged
+# `publish` requires the main tier and the Linux and macOS archives and checks. Windows failures show in
+# the run but do not prevent a release. `archives_only` builds and checks even a tagged
 # version, skipping the tier, draft and publication. Otherwise a run by hand publishes only on main with `publish`
 # ticked; on main without it, the run replaces the version's earlier drafts. Other branches and forks
 # only check the code, never creating even a draft. Publishing deletes the version's drafts,
@@ -253,13 +253,22 @@ jobs:
         if: runner.os == 'macOS' && !cancelled()
         run: python3 tools/runtime_conformance.py host
 
-  # Keep the Windows zip for testing only. It is not one of publish's archive-* artifacts.
+  # Keep both Windows zips for testing only. Neither is one of publish's archive-* artifacts.
   windows-zip:
     needs: build
+    strategy: &windows
+      fail-fast: false
+      matrix:
+        include:
+          - { target: windows-x86_64, runner: windows-2025 }
+          - { target: windows-arm64, runner: windows-11-arm }
+    env:
+      TARGET: ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     outputs:
-      sha256: ${{ steps.zip.outputs.sha256 }}
+      windows-x86_64: ${{ steps.zip.outputs.windows-x86_64 }}
+      windows-arm64: ${{ steps.zip.outputs.windows-arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -276,11 +285,11 @@ jobs:
           linux="$RUNNER_TEMP/linux/kova-linux-x86_64.tar.gz"
           echo "$EXPECTED  $linux" | sha256sum -c -
           tar xzf "$linux" -C "$RUNNER_TEMP"
-          python3 -B tools/release/windows.py "$RUNNER_TEMP/kova-linux-x86_64" "$RUNNER_TEMP/release"
-          echo "sha256=$(cut -d' ' -f1 "$RUNNER_TEMP/release/SHA256SUMS")" >> "$GITHUB_OUTPUT"
+          python3 -B tools/release/windows.py --target="$TARGET" "$RUNNER_TEMP/kova-linux-x86_64" "$RUNNER_TEMP/release"
+          echo "$TARGET=$(cut -d' ' -f1 "$RUNNER_TEMP/release/SHA256SUMS")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-windows-x86_64
+          name: release-${{ matrix.target }}
           path: ${{ runner.temp }}/release
           if-no-files-found: error
           retention-days: 7
@@ -288,7 +297,8 @@ jobs:
 
   windows-install:
     needs: windows-zip
-    runs-on: windows-2025
+    strategy: *windows
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -298,16 +308,23 @@ jobs:
           sparse-checkout: |
             /install.ps1
             /tools/release/check_windows.py
+            /tools/windows_target.py
+            /tools/llvm_mingw.py
+            /tools/pinned.py
+            /tools/windows_program/
+            /tools/gate/windows_host.h
+            /tests/cases/c-abi/c_callbacks/
             /tests/cases/programs/hello/
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-windows-x86_64
+          name: release-${{ matrix.target }}
           path: release
       - env:
-          EXPECTED: ${{ needs.windows-zip.outputs.sha256 }}
+          TARGET: ${{ matrix.target }}
+          EXPECTED: ${{ needs.windows-zip.outputs[matrix.target] }}
         run: |
-          echo "$EXPECTED  release/kova-windows-x86_64.zip" | sha256sum -c -
-          python tools/release/check_windows.py release "$GITHUB_SHA"
+          echo "$EXPECTED  release/kova-$TARGET.zip" | sha256sum -c -
+          python tools/release/check_windows.py --target="$TARGET" release "$GITHUB_SHA"
 
   publish:
     needs: [version, tests, build, check]

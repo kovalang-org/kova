@@ -1,9 +1,10 @@
 """Exercise install.ps1 against the actual zip on a Windows runner, restoring the user's Path afterwards.
 
-    python tools/release/check_windows.py DIR COMMIT
+    python tools/release/check_windows.py --target=windows-arm64 DIR COMMIT
 
 DIR has the zip and its SHA256SUMS. Only run on a disposable machine: the test changes the user's Path.
 """
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import hashlib
@@ -20,6 +21,11 @@ import winreg
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+import llvm_mingw  # noqa: E402
+import pinned  # noqa: E402
+from windows_target import TARGETS, native  # noqa: E402
+
 WAIT = '''import std
 import std::fs
 import std::stdout
@@ -33,12 +39,50 @@ fn main(io: std::Io) !std::IoError {
 '''
 
 
-def check(shell, release, commit, url, key, tmp):
+def x64_shell(tmp):
+    shell = Path(shutil.which('pwsh.exe'))
+    x64 = TARGETS['windows-x86_64']
+    try:
+        x64.check_compiler(shell)
+    except ValueError:
+        archive = pinned.fetch('https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip',
+                               '8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48', tmp / 'shell.zip')
+        folder = tmp / 'x64'
+        folder.mkdir()
+        subprocess.run(['tar', '-xf', archive, '-C', folder], check=True)
+        shell = folder / 'pwsh.exe'
+        x64.check_compiler(shell)
+    return shell
+
+
+def programs(kova, target, tmp):
+    for other in TARGETS.values():
+        subprocess.run([kova, 'build', f'--target={other.name}', f'--out-dir={other.name}', 'hello'], cwd=tmp, check=True)
+        other.check_compiler(tmp / other.name / 'hello.exe')
+    driver = llvm_mingw.programs() / f'{target.mingw}-clang.exe'
+    env = dict(os.environ, CC=str(driver))
+    shutil.copytree(ROOT / 'tools/windows_program', tmp / 'route')
+    subprocess.run([kova, 'build', '--out-dir=bin', 'route'], cwd=tmp, env=env, check=True)
+    target.check_compiler(tmp / 'bin/route.exe')
+    if b'length 7.5, of which C counted 7.5' not in subprocess.check_output([tmp / 'bin/route.exe']):
+        raise ValueError('wrong result from C')
+    shutil.copytree(ROOT / 'tests/cases/c-abi/c_callbacks', tmp / 'callbacks')
+    subprocess.run([kova, 'build', '--out-dir=dll', 'callbacks'], cwd=tmp, env=env, check=True)
+    dll = tmp / 'dll'
+    target.check_compiler(dll / 'cbs.dll')
+    subprocess.run([driver, '-I.', '-I', ROOT / 'tools/gate', tmp / 'callbacks/host.c', 'cbs.lib', '-o', 'host.exe'],
+                   cwd=dll, check=True)
+    target.check_compiler(dll / 'host.exe')
+    if b'sorted: 1 2 3 4' not in subprocess.check_output([dll / 'host.exe'], cwd=dll):
+        raise ValueError('wrong result from the DLL')
+
+
+def check(shell, release, commit, url, key, tmp, target):
     print(shell, flush=True)
     root = tmp / 'Kova for 李'
     mirror = tmp / 'downloads'
     shutil.copytree(release, mirror)
-    archive, = mirror.glob('kova-windows-*.zip')
+    archive = mirror / f'kova-{target.name}.zip'
     # Two different distributions of the same version: even a rebuild must leave a running command alone.
     with zipfile.ZipFile(archive, 'a') as z:
         z.comment = b'first build'
@@ -49,9 +93,9 @@ def check(shell, release, commit, url, key, tmp):
     winreg.SetValueEx(key, 'Path', 0, key_type, initial)
     env = dict(os.environ, KOVA_INSTALL=str(root), KOVA_DOWNLOAD_URL=str(mirror))
 
-    def install(command='& $env:SCRIPT', error=None, **change):
+    def install(command='& $env:SCRIPT', error=None, *, exe=shell, **change):
         after = f"if ((kova version) -notlike '*{commit[:12]}*') {{ throw 'wrong version on Path' }}"
-        run = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command',
+        run = subprocess.run([exe, '-NoProfile', '-NonInteractive', '-Command',
                               f"$ErrorActionPreference='Stop'; {command}; {after}"], cwd=tmp,
                              env=dict(env, SCRIPT=str(ROOT / 'install.ps1'), **change),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
@@ -67,7 +111,9 @@ def check(shell, release, commit, url, key, tmp):
 
     mark = b'[ZoneTransfer]\r\nZoneId=3\r\n'
     Path(f'{archive}:Zone.Identifier').write_bytes(mark)
-    first = install(f'irm {url}/install.ps1 | iex')
+    command = f'irm {url}/install.ps1 | iex'
+    first = install(command)
+    target.check_compiler(first / 'kova.exe')
     if (first / 'kova.exe:Zone.Identifier').read_bytes() != mark:
         raise ValueError('lost Mark of the Web')
     if install(error=b'Expected Kova', KOVA_VERSION='v999.0.0') != first:
@@ -116,17 +162,30 @@ def check(shell, release, commit, url, key, tmp):
         output, _ = running.communicate(b'done', timeout=30)
         if running.returncode or output != b'done':
             raise ValueError('the running command lost its input or failed')
+    target.check_compiler(new / 'kova.exe')
     subprocess.run([first / 'kova.exe', 'verify'], check=True)
     shutil.copytree(ROOT / 'tests/cases/programs/hello', tmp / 'hello')
     subprocess.run([new / 'kova.exe', 'test', 'hello'], cwd=tmp, check=True)
     subprocess.run([new / 'kova.exe', 'build', '--release', 'hello'], cwd=tmp, check=True)
-    if subprocess.check_output([tmp / 'hello/kova-out/release/hello.exe']).strip() != b'hello, world':
+    hello = tmp / 'hello/kova-out/release/hello.exe'
+    target.check_compiler(hello)
+    if subprocess.check_output([hello]).strip() != b'hello, world':
         raise ValueError('wrong release program output')
-    for target, name, magic in [('linux-x86_64', 'hello', b'\x7fELF'), ('linux-arm64', 'hello', b'\x7fELF'),
+    programs(new / 'kova.exe', target, tmp)
+    if shell == 'powershell.exe':
+        x86 = Path(os.environ['SystemRoot']) / 'SysWOW64/WindowsPowerShell/v1.0/powershell.exe'
+        print('Reinstall from 32-bit Windows PowerShell', flush=True)
+        if install(command, exe=x86) != new:
+            raise ValueError('32-bit PowerShell selected another version')
+    elif target.name == 'windows-arm64':
+        print('Reinstall arm64 Kova from x86-64 PowerShell', flush=True)
+        if install(exe=x64_shell(tmp)) != new:
+            raise ValueError('x86-64 PowerShell selected another version')
+    for platform, name, magic in [('linux-x86_64', 'hello', b'\x7fELF'), ('linux-arm64', 'hello', b'\x7fELF'),
                                 ('macos-arm64', 'hello', b'\xcf\xfa\xed\xfe'), ('browser-wasm', 'app.wasm', b'\0asm')]:
-        subprocess.run([new / 'kova.exe', 'build', f'--target={target}', f'--out-dir={target}', 'hello'], cwd=tmp, check=True)
-        if not (tmp / target / name).read_bytes().startswith(magic):
-            raise ValueError(f'wrong output for {target}')
+        subprocess.run([new / 'kova.exe', 'build', f'--target={platform}', f'--out-dir={platform}', 'hello'], cwd=tmp, check=True)
+        if not (tmp / platform / name).read_bytes().startswith(magic):
+            raise ValueError(f'wrong output for {platform}')
     before = winreg.QueryValueEx(key, 'Path')
     if install() != new or winreg.QueryValueEx(key, 'Path') != before:
         raise ValueError('reinstall changed the version or user Path')
@@ -137,7 +196,7 @@ def check(shell, release, commit, url, key, tmp):
         raise ValueError('uninstall lost other entries')
 
 
-def main(release, commit):
+def main(release, commit, target):
     with tempfile.TemporaryDirectory() as web:
         shutil.copy(ROOT / 'install.ps1', web)
         server = ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=web))
@@ -150,7 +209,7 @@ def main(release, commit):
             try:
                 for shell in ('powershell.exe', 'pwsh.exe'):
                     with tempfile.TemporaryDirectory() as tmp:
-                        check(shell, release, commit, f'http://127.0.0.1:{server.server_port}', key, Path(tmp))
+                        check(shell, release, commit, f'http://127.0.0.1:{server.server_port}', key, Path(tmp), target)
             finally:
                 if saved is None:
                     winreg.DeleteValue(key, 'Path')
@@ -160,4 +219,12 @@ def main(release, commit):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve(), sys.argv[2])
+    host = native()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--target', choices=TARGETS, default=host.name)
+    parser.add_argument('release', type=Path)
+    parser.add_argument('commit')
+    args = parser.parse_args()
+    if args.target != host.name:
+        parser.error(f'expected Python for {args.target}, got {host.name}')
+    main(args.release.resolve(), args.commit, host)

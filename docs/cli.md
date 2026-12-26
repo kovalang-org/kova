@@ -22,7 +22,7 @@ section_aliases:
 - [Release Settings](#release-settings): `--release` optimizes and keeps runtime checks unless `kova.toml` sets `checks = false`.
 - [Build Outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
 
-One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux, Apple-silicon macOS and x86-64 Windows (preview), and builds for the machine it runs on unless `--target` or the package’s `targets` selects another platform (`kova doc platforms`).
+One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on Linux and Windows (x86-64 and arm64) and Apple-silicon macOS, and builds for the machine it runs on unless `--target` or the package’s `targets` selects another platform (`kova doc platforms`).
 
 ## Commands
 

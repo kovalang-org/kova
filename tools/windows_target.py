@@ -29,6 +29,7 @@ class Target:
 
 DEFAULT = Target('windows-x86_64', 'x86_64', 'x64', 0x8664)
 TARGETS = {t.name: t for t in (DEFAULT, Target('windows-arm64', 'aarch64', 'arm64', 0xaa64))}
+RUNTIMES = tuple(t.runtime for t in TARGETS.values())
 
 
 def native():

@@ -36,7 +36,6 @@ sys.path.insert(0, str(build_windows.ROOT / 'tools/gate'))
 import std_objects  # noqa: E402
 
 ROOT = build_windows.ROOT
-TARGET = build_windows.DEFAULT.name
 EXE = '.exe' if os.name == 'nt' else ''
 # The import libraries of llvm-mingw for what the compiler's own C and the reader call beside a program of Kova's.
 MORE = ('ucrtbase', 'kernel32', 'ntdll')
@@ -49,7 +48,7 @@ C_FLAGS = ['-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-func
 
 
 # What a program for another system links, from an install that has it.
-KITS = ('x86_64-linux-musl', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm', 'include')
+KITS = ('x86_64-linux-musl', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm', 'include', *windows_target.RUNTIMES)
 
 PACKS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack', 'std-release.pack')
 INDEX = b'KOVARIX\x03'  # how an index of a runtime's archives begins (src/link/runtime_index.kova)
@@ -139,6 +138,8 @@ def install(kova, built, writer, env, target):
     inputs = sources(ROOT)
     build_windows.install(built, kova, target)
     for kit in KITS:
+        if kit == target.runtime:  # rebuilt above with this compiler
+            continue
         found = writer.with_name('kova-runtime') / kit
         if found.is_dir():
             for relative in files(found):

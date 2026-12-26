@@ -4,6 +4,7 @@ import subprocess
 from uuid import UUID
 
 from macos_target import MACOS_MIN
+from windows_target import RUNTIMES
 
 
 def commands(data, name, kind):
@@ -81,7 +82,7 @@ def reject_extra_images(directory, checked):
     # may contain other static archives.
     magics = {0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcafebabf}
     headers = {m.to_bytes(4, order) for m in magics for order in ('big', 'little')}
-    cross = {directory / 'kova-runtime' / name for name in ('x86_64-linux-musl', 'aarch64-linux-musl', 'x86_64-windows')}
+    cross = {directory / 'kova-runtime' / name for name in ('x86_64-linux-musl', 'aarch64-linux-musl', *RUNTIMES)}
     for path in directory.rglob('*'):
         if path in checked or not path.is_file():
             continue
