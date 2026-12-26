@@ -83,16 +83,16 @@ struct kova_trace_jump {
 KOVA_STATE _Thread_local struct kova_frame *kova_top;
 __attribute__((unused)) static void kova_trace(struct kova_diag *d, const char *at);
 __attribute__((noreturn, unused)) static void kova_trace_overflow(void);
-static uintptr_t kova_trace_hi(uintptr_t lo);
+static uintptr_t kova_trace_hi(uintptr_t lo, bool overflow);
 static const char kova_trace_jump_marker;
 // Where the calling function's frame is, for a helper thread's trace to go on there.
 #define KOVA_TRACE_HERE()                                                                        \
     ((struct kova_trace_jump){{kova_top, &kova_trace_jump_marker, NULL},                          \
                               (uintptr_t)__builtin_frame_address(0), (uintptr_t)__builtin_frame_address(0), \
-                              kova_trace_hi((uintptr_t)__builtin_frame_address(0))})
+                              kova_trace_hi((uintptr_t)__builtin_frame_address(0), false)})
 // Where a fault interrupted the thread, for the trace to start (`kova_on_fault`): its registers,
-// NULL while no fault is handled, and, for a stack overflow, the lowest address of the stack a
-// trace may read, else 0. Where the fault came before the function made its frame, each
+// NULL while no fault is handled, and, for a stack overflow, the lowest address a trace may
+// read (the stack's top if none), else 0. Where the fault came before the function made its frame, each
 // processor's `arch/*/fault.h` finds the return address its caller's line is at (`trace.h`).
 struct kova_fault {
     const struct kova_sys_fault *regs;
@@ -729,9 +729,16 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
         // rest of the stack being above it: the page just above, where the frame was of a page
         // or less or probed each page, else one the system says can be read.
         if (kova_fault.regs == fault) {
-            const uintptr_t page = kova_sys_page(), hi = kova_trace_hi(addr);
+            const uintptr_t page = kova_sys_page(), hi = kova_trace_hi(addr, true);
             uintptr_t floor = (addr | (page - 1)) + 1;
-            while (floor < hi && !kova_sys_readable(floor)) floor += page;
+            // If even the handler's own stack can't be probed, don't try every page of the stack.
+            while (floor < hi && !kova_sys_readable(floor)) {
+                if (!kova_sys_readable((uintptr_t)&floor)) {
+                    floor = hi;
+                    break;
+                }
+                floor += page;
+            }
             kova_fault.floor = floor;
         }
 #endif

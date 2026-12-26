@@ -126,15 +126,18 @@ static const char *kova_trace_name(const struct kova_frame *f) {
 
 // The top of the stack `lo` is on: a fiber's, or this thread's (`kova_stack_hi`); on a thread
 // the runtime didn't start, as far as a stack reaches.
-static uintptr_t kova_trace_hi(uintptr_t lo) {
+static uintptr_t kova_trace_hi(uintptr_t lo, bool overflow) {
     const uintptr_t reach = kova_native_reach() != 0 ? kova_native_reach() : (uintptr_t)9 << 20;
 #ifdef KOVA_TASKS_SUSPEND
     const struct kova_fiber_guard *guard = kova_io_guard;
     if (guard != NULL) {
         const uintptr_t top = guard->lo + guard->size + KOVA_STACK_SIZE;
-        if (lo - guard->lo < top - guard->lo) return top;
+        if (overflow || lo - guard->lo < top - guard->lo) return top;
     }
 #endif
+    // Bound an overflow's probe and walk by the same top, even if the interrupted stack
+    // pointer is past it. Without exact bounds, stop at a known frame.
+    if (overflow) return kova_stack_hi != 0 ? kova_stack_hi : kova_stack_top;
     if (kova_stack_hi != 0 && lo < kova_stack_hi && kova_stack_hi - lo <= reach) return kova_stack_hi;
     return lo + reach;
 }
@@ -286,12 +289,13 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
         // From the caller's frame, which outlives this one.
         c.fp = *(const uintptr_t *)__builtin_frame_address(0);
         c.lo = c.fp;
-        c.hi = kova_trace_hi(c.lo);
+        c.hi = kova_trace_hi(c.lo, false);
         return c;
     }
     c.fp = fault->fp;
     c.lo = fault->sp > floor ? fault->sp : floor;
-    c.hi = kova_trace_hi(c.lo);
+    c.hi = kova_trace_hi(c.lo, floor != 0);
+    if (c.lo >= c.hi) return (struct kova_cursor){0};
     // C that uses the frame pointer for data, as a sanitizer's allocator does, leaves no frame
     // there: the walk starts at the innermost frame record on the stack instead.
     if ((c.fp & 7) != 0 || c.fp < c.lo || c.fp >= c.hi) c.fp = kova_trace_record(&c.pc, c.lo, c.hi);

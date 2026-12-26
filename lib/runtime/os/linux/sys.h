@@ -208,15 +208,26 @@ KOVA_SYS struct kova_stack kova_sys_stack(void) {
     return known ? (struct kova_stack){(uintptr_t)lo, size} : unknown;
 }
 
-// A read of this process's own memory by the system call that reads another's, which fails
-// with `EFAULT` where `p` can't be read; one that a sandbox refuses says nothing.
+// Ask the kernel to copy one byte from this process. Where a sandbox refuses process_vm_readv
+// or the system lacks it, a write to an empty pipe also needs the kernel to read that byte.
+// Use direct system calls in the fault handler: no cancellation points or user-space loads.
 KOVA_SYS bool kova_sys_readable(uintptr_t p) {
     char byte;
     struct iovec to = {&byte, 1}, from = {(void *)p, 1};
     const int saved = errno;
-    const bool readable = syscall(SYS_process_vm_readv, getpid(), &to, 1UL, &from, 1UL, 0UL) == 1 || errno != EFAULT;
+    long n = syscall(SYS_process_vm_readv, getpid(), &to, 1UL, &from, 1UL, 0UL);
+    if (n < 0 && errno != EFAULT) {
+        int ends[2];
+        // Keep the reader until after the write. Never wait, even if the pipe took the
+        // number of a closed standard stream and another thread wrote to it first.
+        if (syscall(SYS_pipe2, ends, O_CLOEXEC | O_NONBLOCK) == 0) {
+            n = syscall(SYS_write, ends[1], from.iov_base, 1UL);
+            syscall(SYS_close, ends[1]);
+            syscall(SYS_close, ends[0]);
+        }
+    }
     errno = saved;
-    return readable;
+    return n == 1;
 }
 
 // Linux's `fsync` writes the drive's cache too.

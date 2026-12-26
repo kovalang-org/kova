@@ -338,7 +338,7 @@ KOVA_SYS void kova_sys_faults_start(void (*handler)(const struct kova_sys_fault 
 // none to give: an overflow there ends the process with no panic. Nor does a library call this.
 KOVA_SYS bool kova_sys_faults_thread(void);
 // Whether the byte at `p` can be read, asked of the system, so a fault's handler may ask of
-// memory that isn't mapped or readable; true where the system won't say.
+// memory that isn't mapped or readable; false where the system won't say.
 KOVA_SYS bool kova_sys_readable(uintptr_t p);
 
 // ── Subjects an OS may lack ─────────────────────────────────────────────────────────────────

@@ -242,6 +242,8 @@ def main(args):
             for suite, argv in suites:
                 for name, flags in BUILDS.items():
                     exe = str(Path(scratch) / f'{target}-{suite.stem}-{name}')
+                    if suite == SUITE and how.prefix and target == 'aarch64-linux-musl':
+                        flags = [*flags, '-DKOVA_TEST_QEMU=1']
                     built = pool.submit(how.compile, *common, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
                     jobs.append((target, name, how.prefix, exe, suite, argv, built))
             if seconds is None and suspends(target):

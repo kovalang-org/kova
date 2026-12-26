@@ -1304,6 +1304,21 @@ __attribute__((no_sanitize("address", "thread"))) static void fault_child(int ki
 }
 
 static void test_faults(void) {
+#ifdef KOVA_TRACE
+    // No readable page, or the interrupted stack pointer already at the top: the walk
+    // ends before reading a frame or even the faulting instruction.
+    const uintptr_t hi = kova_trace_hi(kova_stack_top, true);
+    struct kova_sys_fault fault = {.sp = hi - 16};
+    kova_fault = (struct kova_fault){&fault, hi};
+    struct kova_cursor c = kova_cursor_start();
+    struct kova_trace_line line;
+    CHECK(!kova_cursor_peek(&c, &line));
+    fault.sp = hi;
+    kova_fault.floor = hi - 16;
+    c = kova_cursor_start();
+    CHECK(!kova_cursor_peek(&c, &line));
+    kova_fault = (struct kova_fault){0};
+#endif
     for (int kind = 0; kind < FAULT_KINDS; kind++) {
         const pid_t pid = fork();
         if (pid == 0) fault_child(kind);
@@ -1369,12 +1384,10 @@ static void test_mappings(void) {
     for (int i = 0; i < made; i++) {
         const size_t n = (size_t)(1 + i % 3) * page;
         CHECK(filled(maps[i], (uint8_t)(i + 1), n));
-        // Denied, none of it can be read, where the system says; it is unmapped either way. A write to
-        // such a mapping is `fault_child`'s.
+        // Denied, none of it can be read. A write to such a mapping is `fault_child`'s.
         if (i % 2 == 0) {
-            const bool says = !kova_sys_readable(UINTPTR_MAX & ~(uintptr_t)(page - 1));
             CHECK(kova_sys_deny(maps[i], n));
-            if (says) CHECK(!kova_sys_readable((uintptr_t)maps[i]) && !kova_sys_readable((uintptr_t)maps[i] + n - 1));
+            CHECK(!kova_sys_readable((uintptr_t)maps[i]) && !kova_sys_readable((uintptr_t)maps[i] + n - 1));
         }
         kova_sys_unmap(maps[i], n);
     }
@@ -1420,16 +1433,14 @@ static void test_stack_mapping(void) {
         stack[0] = 1;
         stack[len - 1] = 2;
         CHECK(stack[0] + stack[len - 1] == 3);
-        // A page that can't be read is told from one that can, without a fault, where the
-        // system says; one unmapped then too. `errno` is kept.
+        // A page that can't be read is told from one that can, without a fault. `errno` is kept.
         const size_t page = (size_t)sysconf(_SC_PAGESIZE);
         CHECK(mprotect(stack, page, PROT_NONE) == 0);
         errno = EINTR;
         CHECK(kova_sys_readable((uintptr_t)stack + page) && errno == EINTR);
-        const bool says = !kova_sys_readable((uintptr_t)stack + page - 1);
-        CHECK(errno == EINTR);
+        CHECK(!kova_sys_readable((uintptr_t)stack + page - 1) && errno == EINTR);
         CHECK(munmap(stack, len) == 0);
-        if (says) CHECK(!kova_sys_readable((uintptr_t)stack + page));
+        CHECK(!kova_sys_readable((uintptr_t)stack + page));
     }
 }
 #endif
@@ -1891,6 +1902,13 @@ static void test_panics(void) {
     CHECK(in_child(panic_nested_main, "once", got, sizeof got) == CHILD_ABORTED);
     CHECK(strncmp(got, "panic: nested at there\n", 23) == 0 && strstr(got + 23, "panic: ") == NULL);
     CHECK(in_child(panic_nested_main, "again", got, sizeof got) == CHILD_ABORTED);
+#ifdef KOVA_TEST_QEMU
+    // qemu-user can append its own diagnostic even when the child disabled core dumps.
+    if (strcmp(got, "qemu: uncaught target signal 6 (Aborted) - core dumped\n") == 0) {
+        printf("panics: only qemu's SIGABRT diagnostic on stderr\n");
+        got[0] = 0;
+    }
+#endif
     CHECK(got[0] == 0);
 }
 
