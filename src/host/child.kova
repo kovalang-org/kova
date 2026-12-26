@@ -49,6 +49,8 @@ pub struct Spawn {
     pub keep: List<i32> = List<i32>.new(),
     // The tie by which it dies with this process, for a child that will hold it.
     pub line: ?Lifeline = null,
+    // The file it runs, where that isn't the one its first word names; empty: that one.
+    pub file: String = "",
 }
 
 // A system call that failed, by its errno.
@@ -74,6 +76,13 @@ pub enum Term implements std::Equality, std::Format {
     },
     // Not known, as before it has ended.
     Unknown,
+}
+
+// Ends this process with the exit code of the program it ran (`run_program`), if it ran one and
+// that system's exit codes hold more than the `u8` a `main` returns; else it returns.
+#c(never_blocks)
+pub fn end_as_program() {
+    c::kova_host_end_as_program()
 }
 
 // The system's word for how a process ended.
@@ -161,7 +170,7 @@ pub struct Child implements std::Cleanup {
 // Starts `argv[0]`, found on the `PATH` where it has no `/`, with `argv` as its arguments.
 pub fn Child.start(argv: []String, how: Spawn) Child!SystemError {
     var trace = IncludeTrace{ .. }
-    return try trace->launch(argv, how, "")
+    return try trace->launch(argv, how, how.file)
 }
 
 // Starts this executable, whatever file its path names by now, with `argv` as its arguments, the
@@ -216,12 +225,28 @@ fn (trace: mut IncludeTrace)->launch(argv: []String, how: Spawn, exe: String) Ch
     return Child{ pid: pid, slot: slot, reaped: false, exec_error: exec_error }
 }
 
+// Runs a program the user asked for to its end, on this process's own streams and with `env`, as
+// `kova run` does; `end_as_program` then ends this process with its whole exit code.
+#c(blocks)
+pub fn (start: FileStart).run_program(env: List<String>) Term!SystemError {
+    var child: Child = try Child.start(
+        start.argv,
+        Spawn{ env: env.clone(), file: start.file.clone(), .. },
+    )
+    return try child->wait_for(true)
+}
+
 // Waits for the child to end, however long that takes, and gives how it did. Once: nothing is
 // left of the child after.
-#c(blocks)
 pub fn (ch: mut Child)->wait() Term!SystemError {
+    return try ch->wait_for(false)
+}
+
+// `program`: its end is to be this process's (`end_as_program`).
+#c(blocks)
+fn (ch: mut Child)->wait_for(program: bool) Term!SystemError {
     var status: i32 = 0
-    let err: i32 = c::kova_host_wait_tracked(ch.pid, ch.slot, mut status)
+    let err: i32 = c::kova_host_wait_tracked(ch.pid, ch.slot, program, mut status)
     // Another child may have the slot from here on.
     ch.slot = -1
     if err != 0 {
@@ -241,7 +266,7 @@ fn (ch: mut Child)->cleanup() {
     }
     c::kova_host_ask_to_end(ch.pid)
     var status: i32 = 0
-    c::kova_host_wait_tracked(ch.pid, ch.slot, mut status)
+    c::kova_host_wait_tracked(ch.pid, ch.slot, false, mut status)
 }
 
 // Ends the child at once, whatever it is doing; `wait` still tells how it ended. Nothing once it

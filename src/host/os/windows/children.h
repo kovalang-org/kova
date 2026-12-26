@@ -87,7 +87,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     uint8_t failure = kova_host_env(&e, env, env_count);
     if (failure == 0 && cwd_len != 0) failure = kova_process_directory(KOVA_STRING(cwd, cwd_len), &base, &dir, "kova");
     if (failure == 0)
-        failure = kova_process_program(exe_len != 0 ? KOVA_STRING(exe_path, exe_len) : args[0], args + 1, count - 1, &e, base, &path, &line, &batch, "kova");
+        failure = kova_process_program(exe_len != 0 ? KOVA_STRING(exe_path, exe_len) : args[0], args[0], args + 1, count - 1, &e, base, &path, &line, &batch, "kova");
     for (int i = 0; i < 3 && failure == 0; i++) failure = kova_host_give(&from[i], i, stdio[i]);
     int32_t err = failure == KOVA_UNKNOWN_PROGRAM ? ENOENT : kova_host_errno_code_of(failure);
     if (err == 0) {
@@ -95,6 +95,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
         if (c.job == NULL || !kova_host_job_ends_with_us(c.job, true)) err = kova_host_errno_last();
     }
     if (err == 0) err = kova_host_errno_code_of(kova_process_create(&c, path, line, &e, dir, from, "kova"));
+    if (c.blocked) err = EPERM;
     for (int i = 0; i < 3; i++)
         if (from[i] != NULL) CloseHandle(from[i]);
     free(line);
@@ -126,8 +127,8 @@ int32_t kova_host_wait(int32_t pid, int32_t *status) {
     if (err == 0 && !GetExitCodeProcess(kova_handle(pid), &code)) err = kova_host_errno_last();
     const HANDLE job = kova_host_job_of(pid, true);
     if (job != NULL) {
-        // What it left running goes on, as on any system.
-        (void)kova_host_job_ends_with_us(job, false);
+        // After a normal wait what it left running goes on, but never after an interruption.
+        if (err == 0 && !kova_host_interrupted()) (void)kova_host_job_ends_with_us(job, false);
         CloseHandle(job);
     }
     CloseHandle(kova_handle(pid));
@@ -135,9 +136,17 @@ int32_t kova_host_wait(int32_t pid, int32_t *status) {
     return err;
 }
 
-int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, int32_t *status) {
+int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, bool program, int32_t *status) {
     (void)slot;
-    return kova_host_wait(pid, status);
+    const HANDLE events[] = {kova_handle(pid), program ? atomic_load(&kova_host_force_event) : atomic_load(&kova_host_asked_event)};
+    if (events[1] != NULL && WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        // The same status whether the console or this wait ends it first.
+        const HANDLE job = kova_host_job_of(pid, false);
+        if (job != NULL) (void)TerminateJobObject(job, STATUS_CONTROL_C_EXIT);
+    }
+    const int32_t err = kova_host_wait(pid, status);
+    if (program && err == 0) kova_host_program_ended(*status);
+    return err;
 }
 
 int32_t kova_host_fork(void) {

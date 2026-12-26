@@ -158,7 +158,14 @@ fn open_build_stage(
     io: std::Io,
 ) host::WrittenDir!host::FileFailure {
     try check_output_stop(doing, io)
-    let made: !host::SystemError = dest.create_dir(name, 0o700)
+    // On Windows a file that is moved keeps the rules of access it was made with, so it is made with the destination's.
+    let mode: u32
+    if host::running_target().os == target::Os.Windows {
+        mode = 0o777
+    } else {
+        mode = 0o700
+    }
+    let made: !host::SystemError = dest.create_dir(name, mode)
     if made.error != null {
         return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(made.error) }
     }
@@ -286,10 +293,10 @@ fn (outputs: BuildOutputs).place(
         return true
     }
     let cause: host::Cause = host::Cause.system(result.error)
-    if action == Publication.Backup {
-        if cause == host::Cause.FileNotFound {
-            return false
-        }
+    if action == Publication.Backup && cause == host::Cause.FileNotFound {
+        return false
+    }
+    if action == Publication.Backup || host::running_target().os == target::Os.Windows {
         // POSIX refuses hard links to directories with EPERM; name the kind specifically.
         if dir.is_dir(name) {
             return host::FileFailure.at(doing, std::IoError.IsDir)
@@ -391,6 +398,17 @@ fn link_ignore(dir: fs::Dir, temp: String, file: own fs::FileWriter, io: std::Io
     try out.sync(io)
     let linked: !std::IoError = dir.hard_link(temp, dir, ".gitignore", io)
     if linked.error != null && linked.error != std::IoError.AlreadyExists {
-        return linked.error
+        if host::running_target().os != target::Os.Windows {
+            return linked.error
+        }
+        // FAT and exFAT, as on a stick, know no second names.
+        var direct: fs::FileWriter!std::IoError = dir.create_file(".gitignore", io)
+        if direct.error == std::IoError.AlreadyExists {
+            return
+        }
+        if direct.error != null {
+            return linked.error
+        }
+        try direct->write("*\n", io)
     }
 }

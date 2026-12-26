@@ -9,6 +9,8 @@ import std
 import std::fs
 import std::hex
 import std::random
+import std::time
+import kova_compiler::target
 
 // A caught signal stopped the work: no more of it starts.
 pub enum Interrupted implements std::Error, std::Equality {
@@ -72,7 +74,12 @@ pub fn Temp.make(env: []String, prefix: String, io: std::Io) Temp!std::IoError {
     let scope = Scope.open()
     var bytes: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
     random::fill(mut bytes, io)
-    let path = "${this_names().temp_root(env)}/${prefix}-${hex::encode(bytes)}"
+    var root: String = this_names().temp_root(env)
+    if running_target().os == target::Os.Windows {
+        // `%TMP%` may spell a name short, `C:\Users\RUNNER~1`, which a program that asks for its own path never sees.
+        root = try fs::realpath(root, io) ?? own root
+    }
+    let path = "${root}/${prefix}-${hex::encode(bytes)}"
     try fs::mkdir_mode(path, 0o700, io)
     return Temp{ path: own path, scope: own scope }
 }
@@ -80,8 +87,30 @@ pub fn Temp.make(env: []String, prefix: String, io: std::Io) Temp!std::IoError {
 // Removes the directory, then closes the scope, which ends the process by a signal caught
 // meanwhile and not forgotten.
 pub fn (t: own Temp).finish(io: std::Io) {
+    var removed: !std::IoError = fs::remove_tree(t.path, io)
+    if running_target().os == target::Os.Windows {
+        // An executable that ended a moment ago, or a file a virus scanner is reading, can't be removed yet.
+        var pause: std::Duration = 10ms
+        let start: std::Instant = time::monotonic(io)
+        for (
+            removed.error == std::IoError.PermissionDenied || removed.error == std::IoError.NotEmpty
+        ) {
+            let left: std::Duration = 1s - (time::monotonic(io) - start)
+            if left <= 0s {
+                break
+            }
+            if pause > left {
+                pause = left
+            }
+            if time::sleep(pause, io).error != null {
+                break
+            }
+            removed = fs::remove_tree(t.path, io)
+            pause = pause * 2
+        }
+    }
     // A directory that can't be removed is left, unreported.
-    if fs::remove_tree(t.path, io).error != null {}
+    if removed.error != null {}
 }
 
 // The status `kova run` ends with for a program that ended so: its exit code, as it decided,

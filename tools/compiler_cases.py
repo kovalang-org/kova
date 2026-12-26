@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The cases by `kova.exe` on Windows: what `check` and `doc` say there, held to what the compiler here says of the same.
+"""The cases by `kova.exe` on Windows: what each command does there, held to what the compiler here does with the same.
 
   tools/compiler_cases.py DIR    write into DIR what Windows needs: the cases, what the compiler here does, compiler_run.py
 
@@ -8,10 +8,12 @@ DIR also needs `kova.exe` and its `kova-runtime`, as windows_compiler.py makes t
 
 Each case is checked as its own lane does, for a release and with every fix tried, and then twice as a person would, so that
 the first one's edits are compared and the second one's silence, always for Windows; so is each line of `check` in its
-`tests.txt`, for the target it names if it names one, and each question to `doc` in its `docs.txt`. Its other lines build or run. The other cases of the corpus hold the
-compiler here to `expected.txt`, so equal bytes are right ones. A case passes if every exit code, byte of output and file
-written is the same. tests/targets/windows-compiler.txt names each case that isn't, with why, and as `test NAME` each unit
-test of the compiler's (`windows_compiler.py --tests`) that fails there.
+`tests.txt` for the target it names if it names one, and each question to `doc` in its `docs.txt`. As `run NAME`, a case whose program runs is tested, built and run
+for the machine itself, as its own lane does it (`program_commands`), and built for Windows and Linux in both modes, to the
+same bytes. The other cases of the corpus hold the compiler here to `expected.txt`, so equal bytes are right ones. A case
+passes if every exit code, byte of output and file written is the same, but for what no two systems share: a signal's end has
+another code, and a replay line other quotes. tests/targets/windows-compiler.txt names each case that isn't, with why, and as
+`test NAME` each unit test of the compiler's (`windows_compiler.py --tests`) that fails there.
 
 The compiler here is kova-out/compiler's (dev_compiler.py), or `$KOVA`.
 """
@@ -21,6 +23,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -29,10 +32,13 @@ import tempfile
 import target_cases  # also puts tools/gate on the path
 import case_files
 from case_program import lines, plain, words
+import case_snapshot as snapshot
 import run_cases
 
 TARGET = 'windows-x86_64'
 TOOLS = Path(__file__).resolve().parent
+# What a line of `tests.txt` may set there: the rest names tools of Unix.
+VARIABLES = {'KOVA_INTERNAL_OPT', 'KOVA_INTERNAL_OUT_OF_LINE', 'KOVA_TEST_LONG_DIGEST', 'SOURCE_DATE_EPOCH'}
 KNOWN = target_cases.ROOT / 'tests/targets/windows-compiler.txt'
 
 
@@ -57,6 +63,59 @@ def commands(case):
         if args[:1] == ['cd'] and args[2:3] == ['&&']:
             cwd, args = args[1], args[3:]
         yield ['doc', *args], cwd, {}
+
+
+def program_commands(case, out_of):
+    """What builds and runs the case's program, as its own lane does and, for `out_of`, the lines that stay out. The program
+    built for Windows must have the same bytes on both machines."""
+    here = case_files.target(case)
+    development = case.name.startswith('dev_')
+    internals = case / 'internals.txt'
+    shared = [f'--internals={internals.read_text().strip()}'] if internals.exists() else []
+    release = [] if development else ['--release']
+    env = dict(TMPDIR='$TMPDIR', LC_ALL='C', KOVA_INTERNAL_REUSE='off', KOVA_TEST_FRESH='1', KOVA_INTERNAL_TEST_NOTICE_SECONDS='0')
+    yield ['test', *release, *shared, here], '.', env
+    for mode in ([], ['--release']) if any(lines(case / 'runs.txt')) else ():  # else it has no `main`
+        for target in (TARGET, 'linux-x86_64'):
+            # An install has `std`'s ready-made code for its own machine alone, which lies elsewhere in a program.
+            yield (['build', f'--target={target}', f'--out-dir=built-{target}', *mode, here], '.',
+                   env | {'KOVA_INTERNAL_NO_STD_PACK': '1'})
+    for line in lines(case / 'tests.txt'):
+        kind, flags, more, _ = run_cases.variant(line)
+        if kind == 'check':  # one of `commands`
+            continue
+        if kind == 'build' or any(flag.startswith(('--sanitize', '--target')) for flag in flags) or not more.keys() <= VARIABLES:
+            out_of['a line of `tests.txt` for a build, a sanitizer, another target or a tool of Unix'] += 1
+            continue
+        target = [] if any(not flag.startswith('-') for flag in flags) else [here]
+        yield ['test', *([] if kind == 'dev' or '--release' in flags else release), *shared, *flags, *target], '.', env | more
+    for line in lines(case / 'runs.txt'):
+        flags, args = run_cases.program.run_args(line)
+        args, more = list(args), {}
+        while args and run_cases.variable(args[0]):
+            name, value = plain(args.pop(0)).split('=', 1)
+            more[name] = value
+        args, stdin = [plain(arg) for arg in args], None
+        if args[-2:-1] == ['<']:
+            stdin = args[-1]
+            del args[-2:]
+        # Even with no window the child on Windows can open CONIN$. The bare `tty` asks for no terminal at all.
+        if (case.name == 'tty' or set(args) & {'<', '>', '|', '&'}
+                or any(flag.startswith(('--sanitize', '--target')) for flag in flags)):
+            out_of['a line of `runs.txt` with a terminal, a signal, a pipe or a sanitizer'] += 1
+            continue
+        words = ['run', *([] if '--release' in flags else release), '--internal-report-run-fault', *flags, here]
+        yield [*words, *(['--', *args[1:]] if len(args) > 1 else [])], '.', env | more, stdin
+
+
+def no_program(case):
+    """Why the case's program isn't built and run there, or None."""
+    if not snapshot.executable(case):
+        return 'has no program that runs'
+    if any(not line.startswith('targets:') for line in case_files.needs(case)):
+        return 'needs a tool, a library or a CPU'
+    if any(case.rglob('*.[ch]')) or any(re.search(r'^(import c$|export c )', path.read_text(), re.M) for path in case.rglob('*.kova')):
+        return 'has C'
 
 
 def left_out(case):
@@ -93,7 +152,12 @@ def pack(out, scratch):
         # Only git needs these, and has them in what it made. An ordinary user of Windows can't unpack one.
         for link in [path for path in (out / 'cases' / name).rglob('*') if path.is_symlink()]:
             link.unlink()
-        plan[name] = [(words, cwd, shared | env) for words, cwd, env in commands(case)]
+        plan[name] = [(words, cwd, shared | env, None) for words, cwd, env in commands(case)]
+        if why := no_program(case):
+            out_of[f'as a program: {why}'] += 1
+            continue
+        plan[f'run {name}'] = [(words, cwd, shared | env, *(stdin or [None]))
+                               for words, cwd, env, *stdin in program_commands(case, out_of)]
     (out / 'commands.json').write_text(json.dumps(plan, indent=1), encoding='utf-8')
     for tool in ('compiler_run.py', 'llvm_mingw.py', 'pinned.py'):
         shutil.copy(TOOLS / tool, out)
@@ -103,7 +167,7 @@ def pack(out, scratch):
     (out / 'known.json').write_text(json.dumps(known, indent=1), encoding='utf-8')
     print(f'{len(plan)} cases, {sum(map(len, plan.values()))} commands')
     for why, count in out_of.most_common():
-        print(f'left out: {count} cases: {why}')
+        print(f'left out: {count}: {why}')
 
 
 def answers(kova, out):
@@ -117,7 +181,18 @@ def main():
     out = parser.parse_args().dir.absolute()
     with tempfile.TemporaryDirectory(prefix='kova-repos-') as scratch:
         pack(out, Path(scratch))
-    answers(Path(os.environ.get('KOVA') or target_cases.DEV_COMPILER).absolute(), out)
+        # Use the very archives of the install under test, without touching the Linux installation.
+        source = Path(os.environ.get('KOVA') or target_cases.DEV_COMPILER).resolve(strict=True)
+        kova = Path(scratch) / 'kova'
+        shutil.copy(source, kova)
+        assets = kova.with_name('kova-runtime')
+        assets.mkdir()
+        kit = out / 'kova-runtime/x86_64-windows'
+        (assets / kit.name).symlink_to(kit.resolve(strict=True))
+        for file in source.with_name('kova-runtime').iterdir():
+            if file.name != kit.name:
+                (assets / file.name).symlink_to(file)
+        answers(kova, out)
 
 
 if __name__ == '__main__':

@@ -65,7 +65,7 @@ KOVA_SYS void kova_real_process_start(struct kova_launch *job) {
     struct kova_child c = {.own_group = job->own_group};
     HANDLE from[3] = {NULL, NULL, NULL}, ends[2] = {NULL, NULL}, input = NULL, none = NULL;
     uint8_t failure = job->cwd.ptr == NULL ? 0 : kova_process_directory(job->cwd, &base, &dir, at);
-    if (failure == 0) failure = kova_process_program(job->program, job->args, job->arg_count, &e, base, &path, &line, &batch, at);
+    if (failure == 0) failure = kova_process_program(job->program, job->program, job->args, job->arg_count, &e, base, &path, &line, &batch, at);
     const int fds[3] = {job->stdin_kind == 0 ? -1 : job->stdin_fd, job->stdout_fd, job->stderr_fd};
     for (int i = 0; i < 3 && failure == 0; i++) {
         if (i == 0 && job->stdin_kind == 1) {

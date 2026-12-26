@@ -384,6 +384,7 @@ struct kova_child {
     uint32_t pid;
     bool own_group;
     bool over; // a wait has given its end
+    bool blocked; // it didn't start, as a policy of the machine's lets this file not run
     // What this program sent it last that may have ended it: Windows keeps only an exit code, which tells nobody who asked.
     uint8_t sent;
     bool killed;
@@ -397,13 +398,16 @@ static bool kova_child_ended(const struct kova_child *c) {
     return WaitForSingleObject(c->process, 0) == WAIT_OBJECT_0;
 }
 
+// `ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION`: Smart App Control, or an App Control policy of the machine's.
+#define KOVA_BLOCKED 4551
+
 // The failure of a start. A program that asks for an administrator's rights, or that the system's policy blocks, is one this
 // program may not run.
 static uint8_t kova_start_failure(DWORD e) {
     switch (e) {
     case ERROR_ELEVATION_REQUIRED:
     case ERROR_ACCESS_DISABLED_BY_POLICY:
-    case 4551: // `ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION`, by Smart App Control
+    case KOVA_BLOCKED:
         return 6;
     case ERROR_DIRECTORY: // the child's, which was there just now: longer than Windows lets one be
         return 4;
@@ -442,6 +446,7 @@ static uint8_t kova_process_create(struct kova_child *c, const wchar_t *path, wc
     }
     const DWORD failed = ok ? 0 : GetLastError();
     free(more);
+    c->blocked = failed == KOVA_BLOCKED;
     if (!ok) return kova_start_failure(failed);
     CloseHandle(made.hThread);
     c->process = made.hProcess;
@@ -461,8 +466,9 @@ static int kova_batch(const struct kova_path *p, bool plain) {
     return n == p->units && plain ? KOVA_BATCH : KOVA_BATCH_REFUSED;
 }
 
-// The program's path and the line that starts it: 0, or the failure. `base`: the child's directory, or NULL.
-static uint8_t kova_process_program(kova_string program, const kova_string *args, size_t arg_count, const struct kova_env *e, const struct kova_path *base, wchar_t **path, wchar_t **line, bool *batch, const char *at) {
+// The program's path and the line that starts it: 0, or the failure. `name`: what the program sees itself called, its
+// first argument. `base`: the child's directory, or NULL.
+static uint8_t kova_process_program(kova_string program, kova_string name, const kova_string *args, size_t arg_count, const struct kova_env *e, const struct kova_path *base, wchar_t **path, wchar_t **line, bool *batch, const char *at) {
     size_t added;
     uint8_t failure = KOVA_UNKNOWN_PROGRAM;
     struct kova_path *const p = kova_program_is_path(program) ? kova_program_at(program, base, &added, &failure, at)
@@ -474,7 +480,7 @@ static uint8_t kova_process_program(kova_string program, const kova_string *args
     free(p);
     *batch = is == KOVA_BATCH;
     if (is == KOVA_BATCH_REFUSED) return 4;
-    *line = kova_line_new(program, *batch ? *path : NULL, args, arg_count, at);
+    *line = kova_line_new(name, *batch ? *path : NULL, args, arg_count, at);
     if (*line == NULL) return 4;
     if (*batch) {
         // Windows' own, whatever `%ComSpec%` or the `PATH` say.

@@ -1,5 +1,5 @@
-// This process: its executable, handles, environment and end. It takes no launch state: Windows has no signals to have
-// been ignored, and a program it starts gets the handles it is given and no other.
+// This process: its executable, handles, environment and end. Its launch state is always there and empty: Windows has no
+// signals to have been ignored, and a program it starts gets the handles it is given and no other.
 
 // The file this process runs, opened: its image's, wherever that is now. The path it was started by may be a junction's,
 // which an update turns to another version, and a running executable can be renamed.
@@ -84,6 +84,17 @@ void kova_host_write_stderr(const uint8_t *text, size_t text_len) {
 _Noreturn void kova_host_exit(int32_t status) {
     (void)TerminateProcess(GetCurrentProcess(), (UINT)status);
     __builtin_unreachable();
+}
+
+static _Atomic uint64_t kova_host_program; // its exit code, with bit 32 set once there is one
+
+static void kova_host_program_ended(int32_t status) {
+    atomic_store(&kova_host_program, UINT64_C(1) << 32 | (uint32_t)status);
+}
+
+void kova_host_end_as_program(void) {
+    const uint64_t kept = atomic_load(&kova_host_program);
+    if (kept != 0) kova_host_exit((int32_t)(uint32_t)kept);
 }
 
 int32_t kova_host_pid(void) {

@@ -5,6 +5,7 @@
 import std
 import kova_compiler::std_assets
 import std::env
+import std::hex
 import std::stderr
 import kova_compiler::core
 import kova_compiler::host
@@ -100,9 +101,12 @@ struct FlagSpec {
     value: FlagValue = FlagValue.No,
 }
 
-// Order breaks ties between equally near suggestions. Both spellings of
+// Only replay lines on Windows need this spelling. `--name` itself is always literal.
+const HEX_NAME: String = "--internal-name-hex"
+
+// Order breaks ties between equally near suggestions. All spellings of
 // the test selector count as the same flag for duplicate detection.
-fn flag_specs() [25]FlagSpec {
+fn flag_specs() [26]FlagSpec {
     return [
         FlagSpec{ name: "--release", flag: OptionFlag.Release, .. },
         FlagSpec{ name: "--sanitize", flag: OptionFlag.Sanitize, value: FlagValue.Optional },
@@ -110,6 +114,7 @@ fn flag_specs() [25]FlagSpec {
         FlagSpec{ name: "--no-cache", flag: OptionFlag.Fresh, .. },
         FlagSpec{ name: "--seed", flag: OptionFlag.Seed, value: FlagValue.Yes },
         FlagSpec{ name: "--name", flag: OptionFlag.Name, value: FlagValue.Yes },
+        FlagSpec{ name: HEX_NAME, flag: OptionFlag.Name, value: FlagValue.Yes },
         FlagSpec{ name: "--out-dir", flag: OptionFlag.OutDir, value: FlagValue.Yes },
         FlagSpec{ name: "--target", flag: OptionFlag.Target, value: FlagValue.Yes },
         FlagSpec{ name: "--list", flag: OptionFlag.List, .. },
@@ -350,6 +355,15 @@ fn parse_driver_line(
             OptionFlag.Name => {
                 if command == "init" {
                     opts.package_name = value.clone()
+                } else if spec.name == HEX_NAME {
+                    let plain: List<u8>!std::DecodeError = hex::decode(value)
+                    if plain.error != null {
+                        return misuse(
+                            "`${word}` needs pairs of hex digits: write `--name=NAME`",
+                            io,
+                        )
+                    }
+                    opts.test_names->add(String.from(own plain))
                 } else {
                     opts.test_names->add(value.clone())
                 }
@@ -443,13 +457,6 @@ fn parse_driver_line(
                 opts.target = t
             }
         }
-    }
-    let makes: bool = command == "build" || command == "run" || command == "test"
-    if makes && opts.target == null && !opts.here.codegen() && !compiles_unlinked(io) {
-        return misuse(
-            "`kova ${command}` makes no code for this machine, a `${opts.here.name()}` one, yet: `kova check` checks for it",
-            io,
-        )
     }
     if command == "add" && opts.dependencies.len() == 0 {
         return missing_option(
@@ -676,13 +683,13 @@ fn target_names(command: String, here: target::Target) String {
     if command == "test" || command == "run" {
         return "`${here.name()}` or `browser-wasm`"
     }
-    return cli_target_names(command == "build")
+    return cli_target_names(command == "build", here)
 }
 
-fn cli_target_names(only_built: bool) String {
+fn cli_target_names(only_built: bool, here: target::Target) String {
     var text = "one of "
     for t in target::ALL {
-        if !only_built || t.codegen() {
+        if !only_built || t.codegen() || t == here {
             if text != "one of " {
                 text->append(", ")
             }
@@ -728,7 +735,7 @@ const USAGE: String = r"""
 fn build_usage(here: target::Target) String {
     var rows = ""
     for t in target::ALL {
-        if !t.codegen() {
+        if !t.codegen() && t != here {
             continue
         }
         let name: String = t.name()
@@ -736,7 +743,9 @@ fn build_usage(here: target::Target) String {
         for _ in name.len()..<21 {
             rows->append(" ")
         }
-        if t == here {
+        if t == here && t.os == target::Os.Windows {
+            rows->append("this machine's own: programs of pure Kova\n")
+        } else if t == here {
             rows->append("this machine's own: programs and C libraries\n")
         } else {
             match t.os {

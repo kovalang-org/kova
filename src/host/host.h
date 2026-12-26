@@ -52,6 +52,9 @@ int32_t kova_host_errno_code(int32_t which);
 // Writes `text` to standard error with `write` alone.
 void kova_host_write_stderr(const uint8_t *text, size_t text_len);
 _Noreturn void kova_host_exit(int32_t status);
+// Ends this process with that program's exit code, where one ended and the system's exit codes hold more than `main`
+// returns; else it returns.
+void kova_host_end_as_program(void);
 
 // This process's id.
 int32_t kova_host_pid(void);
@@ -80,7 +83,7 @@ int32_t kova_host_batch_restore(int32_t saved);
 // `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -3 the null
 // device, else that descriptor. `keep` descriptors stay open in it at their numbers. It starts
 // with the signal mask this process started with. `exe_path`, if nonempty, overrides the selected
-// executable but not argv[0].
+// executable but not argv[0]. A failure is EPERM where a policy of the system's lets the executable not run.
 // With a trace, stop before exec and return the launcher errno in `exec_error`.
 // The child's pid in `pid`; returns errno.
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
@@ -91,7 +94,8 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
 int32_t kova_host_wait(int32_t pid, int32_t *status);
 // `kova_host_wait` for a child `kova_host_track` gave `slot`: it leaves the slot once it has ended
 // and before it is reaped, so the slot never holds a pid that may be another process's.
-int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, int32_t *status);
+// `program`: keep the exit code for `kova_host_end_as_program` where `main` cannot return it whole.
+int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, bool program, int32_t *status);
 // fork(2), with children waitable from here on whatever SIGCHLD's disposition was.
 int32_t kova_host_fork(void);
 // Waits for child `pid` to exit without reaping it; errno.
@@ -209,7 +213,8 @@ int32_t kova_host_dir_lock(int32_t dir);
 // Whether the open file is the one `path` names, through links.
 bool kova_host_same_file(int32_t fd, const char *path);
 bool kova_host_is_dir_at(int32_t fd, const char *name);
-// Moves the entry over `target`, or gives the file that second name, which must be free: errno.
+// Moves the entry over `target`, or gives the file that second name, which must be free: errno, ETXTBSY where Windows
+// lets nobody replace it while it runs or is open.
 int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link);
 // Removes a file or link, or an empty directory (`dir`): errno.
 int32_t kova_host_unlink_at(int32_t fd, const char *name, bool dir);

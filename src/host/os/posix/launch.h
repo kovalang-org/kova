@@ -164,6 +164,9 @@ int32_t kova_host_exec(const uint8_t *words, size_t words_len, size_t count) {
     return err;
 }
 
+// An exit code has 8 bits, which `main` returns whole.
+void kova_host_end_as_program(void) {}
+
 void kova_host_write_stderr(const uint8_t *text, size_t text_len) {
     while (text_len > 0) {
         const ssize_t n = write(STDERR_FILENO, text, text_len);

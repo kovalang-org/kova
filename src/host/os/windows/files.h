@@ -150,15 +150,40 @@ bool kova_host_is_dir_at(int32_t fd, const char *name) {
     return dir;
 }
 
+// Whether something has the file so that nobody may write to it or put another in its place: it is a running program's, or
+// open without sharing writes or deletion, as a scanner may open a new file.
+static bool kova_host_held(int32_t dir, const char *name) {
+    const kova_string text = KOVA_STRING(name, strlen(name));
+    struct kova_path *const p = kova_entry_new(text, "kova");
+    if (p == NULL) return false;
+    HANDLE h;
+    const NTSTATUS s = kova_path_open(&h, p, p->units, (struct kova_opening){.in = kova_handle(dir), .access = FILE_WRITE_DATA | DELETE, .links = KOVA_LINK_REFUSED});
+    free(p);
+    if (NT_SUCCESS(s)) CloseHandle(h);
+    return (uint32_t)s == 0xc0000043; // `STATUS_SHARING_VIOLATION`
+}
+
+// As long as a scanner may have a new file.
+#define KOVA_HOST_PATIENCE 1000
+
 int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
     int32_t err;
     struct kova_path *const p = kova_entry_new(KOVA_STRING(target, strlen(target)), "kova");
     if (p == NULL) return EINVAL;
-    const HANDLE h = kova_host_open(from, name, (struct kova_opening){
-        .access = link ? FILE_WRITE_ATTRIBUTES : DELETE, .links = KOVA_LINK_ITSELF}, &err);
-    if (h != NULL) {
-        err = kova_host_errno_status(kova_publish_open(h, kova_handle(to), p->at, p->units, link ? KOVA_LINK_ENTRY : KOVA_MOVE_REPLACE, "kova"));
-        CloseHandle(h);
+    const uint64_t begun = GetTickCount64();
+    for (DWORD pause = 10;; pause *= 2) {
+        const HANDLE h = kova_host_open(from, name, (struct kova_opening){
+            .access = link ? FILE_WRITE_ATTRIBUTES : DELETE, .links = KOVA_LINK_ITSELF}, &err);
+        if (h != NULL) {
+            err = kova_host_errno_status(kova_publish_open(h, kova_handle(to), p->at, p->units, link ? KOVA_LINK_ENTRY : KOVA_MOVE_REPLACE, "kova"));
+            CloseHandle(h);
+        }
+        if (err != EACCES || link || !(kova_host_held(to, target) || kova_host_held(from, name))) break;
+        err = ETXTBSY;
+        const uint64_t elapsed = GetTickCount64() - begun;
+        if (elapsed >= KOVA_HOST_PATIENCE) break;
+        const DWORD left = KOVA_HOST_PATIENCE - (DWORD)elapsed;
+        Sleep(pause < left ? pause : left);
     }
     free(p);
     return err;
@@ -238,25 +263,33 @@ int32_t kova_host_sync_file(int32_t fd) {
     return FlushFileBuffers(kova_handle(fd)) ? 0 : kova_host_errno_last();
 }
 
-// A build's products aren't written here yet.
+// Writable too, as Windows writes a file through to the disk for no other handle.
 int32_t kova_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
-    (void)dir;
-    (void)name;
-    (void)mode;
-    return -ENOSYS;
+    int32_t err;
+    struct kova_facts f;
+    const HANDLE h = kova_host_open(dir, name, (struct kova_opening){.access = FILE_READ_DATA | FILE_WRITE_DATA}, &err);
+    if (h == NULL) return -err;
+    err = kova_host_errno_code_of(kova_facts(h, &f));
+    if (err == 0 && f.kind != 1) err = EINVAL;
+    *mode = 0755;
+    if (err == 0) return kova_host_fd(h, 0);
+    CloseHandle(h);
+    return -err;
 }
 
+// Its rules are those its folder gives, whatever the mode: a file moved to another folder keeps the rules it was made with,
+// and the stage's are the destination's.
 int32_t kova_host_create_product(int32_t dir, const char *name, uint32_t mode) {
-    (void)dir;
-    (void)name;
     (void)mode;
-    return -ENOSYS;
+    int32_t err;
+    const HANDLE h = kova_host_open(dir, name, (struct kova_opening){.access = FILE_WRITE_DATA, .how = FILE_CREATE, .links = KOVA_LINK_ITSELF}, &err);
+    return kova_host_fd(h, err);
 }
 
 int32_t kova_host_set_file_mode(int32_t fd, uint32_t mode) {
     (void)fd;
     (void)mode;
-    return ENOSYS;
+    return 0;
 }
 
 int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {

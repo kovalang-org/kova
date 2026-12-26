@@ -21,6 +21,9 @@ __declspec(dllimport) void (*signal(int sig, void (*handler)(int)))(int);
 #define EOTHER 131
 #endif
 
+// A launch state is always there (`launch.h`).
+#define KOVA_HOST_LAUNCH_AT_FIRST 0
+
 typedef int32_t kova_sys_error;
 struct kova_sys_c_error {
     int32_t c;

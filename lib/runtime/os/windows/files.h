@@ -645,6 +645,8 @@ static uint8_t kova_mkdir_all(const struct kova_path *p, size_t units, uint32_t 
             // Another may have made it meanwhile.
             s = kova_path_open(&h, p, units, (struct kova_opening){.options = FILE_DIRECTORY_FILE});
             if (NT_SUCCESS(s)) CloseHandle(h);
+            // FILE_CREATE can report a collision with a directory we may not open.
+            if (failure == 7 && s == KOVA_STATUS_ACCESS_DENIED) return kova_status_failure(s);
             return NT_SUCCESS(s) ? 0 : failure;
         }
         const uint8_t made = kova_mkdir_all(p, kova_path_above(p, units), mode, at);

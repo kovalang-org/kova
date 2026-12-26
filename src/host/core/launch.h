@@ -3,6 +3,10 @@
 
 #define NATIVE_HELPER "--internal-native-helper"
 
+#ifndef KOVA_HOST_LAUNCH_AT_FIRST
+#define KOVA_HOST_LAUNCH_AT_FIRST -1
+#endif
+
 // Taken before the runtime starts, by a constructor of the system's: `status` stays -1 for a process
 // that takes none. `fds` are the inherited descriptors that stay open across exec, ascending.
 static struct {
@@ -10,7 +14,7 @@ static struct {
     uint8_t mask;
     int32_t *fds;
     size_t count;
-} kova_host_launch = {-1, 0, NULL, 0};
+} kova_host_launch = {KOVA_HOST_LAUNCH_AT_FIRST, 0, NULL, 0};
 
 static bool kova_host_starts_programs(const char *command) {
     return strcmp(command, "run") == 0 || strcmp(command, "test") == 0 ||

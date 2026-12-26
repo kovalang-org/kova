@@ -90,10 +90,12 @@ int64_t kova_host_read(int32_t fd, uint8_t *out, size_t out_len) {
     return n;
 }
 
+// A request to end this process ends the wait, as a signal does elsewhere: a child that lives on may keep a pipe open.
 int64_t kova_host_ready(const int32_t *fds, size_t fds_len, int32_t exit_watch, int32_t timeout_ms) {
     HANDLE events[8];
-    if (fds_len > sizeof events / sizeof *events - 1) return -EINVAL;
+    if (fds_len > sizeof events / sizeof *events - 2) return -EINVAL;
     for (bool waited = false;; waited = true) {
+        if (kova_host_interrupted()) return -EINTR;
         int64_t ready = 0;
         DWORD count = 0;
         for (size_t i = 0; i < fds_len; i++) {
@@ -107,6 +109,8 @@ int64_t kova_host_ready(const int32_t *fds, size_t fds_len, int32_t exit_watch, 
             if (WaitForSingleObject(events[count - 1], 0) == WAIT_OBJECT_0) ready |= (int64_t)1 << 31;
         }
         if (ready != 0 || waited) return ready;
+        const HANDLE asked = atomic_load(&kova_host_asked_event);
+        if (asked != NULL) events[count++] = asked;
         const DWORD most = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
         if (count == 0) Sleep(most);
         else if (WaitForMultipleObjects(count, events, FALSE, most) == WAIT_FAILED) return -kova_host_errno_last();

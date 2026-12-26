@@ -11,7 +11,8 @@
 // - A child is an `int32_t` too, `host.h`'s `pid`, that `kova_host_spawn` chooses: the callers only hand it
 //   back, and to nothing once a wait has taken it. It may be a handle that the wait closes.
 // - Before the runtime starts, a constructor takes the launch state into `kova_host_launch`, by the
-//   command word (`kova_host_starts_programs`, `kova_host_helper`).
+//   command word (`kova_host_starts_programs`, `kova_host_helper`). A system where a process inherits nothing that
+//   its children must get back has an empty one from the first (`KOVA_HOST_LAUNCH_AT_FIRST`).
 //
 // A system may lack these subjects. Its list in `host.c` then has the file of `os/absent/` that
 // answers for each, and the callers do without:

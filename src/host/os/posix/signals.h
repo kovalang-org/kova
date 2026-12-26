@@ -89,7 +89,8 @@ int32_t kova_host_track(int32_t pid) {
     return slot;
 }
 
-int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, int32_t *status) {
+int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, bool program, int32_t *status) {
+    (void)program;
     kova_host_wait_exited(pid);
     if (slot >= 0) atomic_store(&kova_host_running[slot], 0);
     return kova_host_wait(pid, status);

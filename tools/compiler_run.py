@@ -12,9 +12,11 @@ The copy's own path reads `$DIR` in them, as it is another on each machine.
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -23,8 +25,11 @@ import tempfile
 import llvm_mingw
 
 SECONDS = 120
-LATE = 'time limit'  # in place of an exit code
 ABORTED = 0xc0000409  # how Windows shows a panic's end
+# What a program ends with there that a signal ends elsewhere, and 128 and that signal's number.
+ENDS = {ABORTED: 134, 0xc0000005: 139, 0xc00000fd: 139, 0xc000001d: 132, 0xc0000094: 136, 0xc000014b: 141}
+REPLAY = re.compile(r'^    replay: .+? test (.*)$', re.M)
+DEEP = re.compile(r'(^ +panic: stack overflow at .*\n +in .* × )\d{3,}$', re.M)  # how deep a stack overflow got, which each system's frames decide
 SHOWN = 40  # differences, at most, printed whole
 
 
@@ -47,37 +52,73 @@ def text(data):
     return data.decode('utf-8', 'backslashreplace').replace('\r', '\\r')
 
 
+def ended(code):
+    """An exit code, with the death of a program as a shell of Unix shows it, which is how `kova run` does there."""
+    if code < 0 and os.name != 'nt':
+        return 128 - code
+    return ENDS.get(code & 0xffffffff, code & 0xffffffff)
+
+
+def replay(line):
+    """Keep the arguments, not the compiler's path. Spell Windows' quoted words as the Unix compiler does,
+    preserving literal apostrophes and double quotes as different characters."""
+    def quoted(word):
+        return "'" + word.replace("'", r"'\''") + "'"
+
+    args = line[1]
+    if os.name == 'nt':
+        args = re.sub(r'"([^"\n]*)"', lambda match: quoted(match[1]), args)
+        args = re.sub(r'^((?:--[^ ]+ )*)--internal-name-hex=([0-9a-f]+) ',
+                      lambda m: m[1] + '--name=' + quoted(bytes.fromhex(m[2]).decode()) + ' ', args)
+    return '    replay: $KOVA test ' + args
+
+
+def content(data):
+    return f'{len(data)} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}\n' if b'\0' in data else text(data)
+
+
 def run(kova, cases, scratch, mingw, name, commands):
     """What the commands of a case did, as a person reads it: a text for each."""
-    source, folder = cases / 'cases' / name, scratch / name
-    repos, cache = (cases / 'repos' / name).as_posix(), scratch / f'{name}.cache'
+    case, folder = name.removeprefix('run '), scratch / name.replace(' ', '-')
+    source, temporary = cases / 'cases' / case, scratch / f'{folder.name}.tmp'
+    repos, cache = (cases / 'repos' / case).as_posix(), scratch / f'{folder.name}.cache'
+    temporary.mkdir()
     # `file:///C:/…`: a URL's path starts with `/`.
-    places = {'$REPOS': repos if repos.startswith('/') else f'/{repos}', '$CACHE': str(cache)}
+    places = {'$REPOS': repos if repos.startswith('/') else f'/{repos}', '$CACHE': str(cache),
+              '$TMPDIR': temporary.as_posix()}
     shutil.copytree(source, folder)
     # The toolchain's own folders for its headers are others in each system's archive.
-    names = {folder.as_posix(): '$DIR', cache.as_posix(): '$CACHE', repos: '$REPOS'} | {
+    names = {folder.as_posix(): '$DIR', cache.as_posix(): '$CACHE', repos: '$REPOS',
+             temporary.as_posix(): '$TMPDIR'} | {
         (mingw.parent / part / 'include').as_posix(): '$MINGW' for part in ('x86_64-w64-mingw32', 'generic-w64-mingw32', '')}
     done = []
     base, before = environment(mingw, scratch), files(folder)
-    for words, cwd, env in commands:
-        env = dict(env)
+    for words, cwd, env, stdin in commands:
+        env, given = dict(env), b''
         for place, path in places.items():
             env = {name: value.replace(place, path) for name, value in env.items()}
+            words = [word.replace(place, path) for word in words]
+            stdin = stdin and stdin.replace(place, path)
+        if stdin and (folder / stdin).is_file():  # else a line that is left out makes it
+            given = (folder / stdin).read_bytes()
         try:
-            ran = subprocess.run([kova, *words], cwd=folder / cwd, env=base | env, stdin=subprocess.DEVNULL,
+            ran = subprocess.run([kova, *words], cwd=folder / cwd, env=base | env, input=given,
                                  capture_output=True, timeout=SECONDS)
-            code, streams = ran.returncode & 0xffffffff, (ran.stdout, ran.stderr)
-        except subprocess.TimeoutExpired as late:
-            code, streams = LATE, (late.stdout or b'', late.stderr or b'')
+            code = ended(ran.returncode) if words[0] == 'run' else ran.returncode & 0xffffffff
+            streams = ran.stdout, ran.stderr
+        except subprocess.TimeoutExpired:
+            sys.exit(f'{name}: over {SECONDS} s: kova {" ".join(words)}')
         after = files(folder)
-        shown = [text(stream) for stream in streams]
+        shown = [text(stream) for stream in (*streams, ' '.join(words).encode())]
         for path, stands in names.items():
             shown = [stream.replace(path, stands) for stream in shown]
-        changed = [f'removed {file}\n' if file not in after else f'wrote {file}\n{text(after[file])}'
+        changed = [f'removed {file}\n' if file not in after else f'wrote {file}\n{content(after[file])}'
                    for file in sorted(before.keys() | after.keys()) if before.get(file) != after.get(file)]
         before = after
-        done.append(f'$ kova {" ".join(words)}\n{shown[0]}--- stderr\n{shown[1]}--- exit {code}\n{"".join(changed)}')
-    for made in (folder, cache):
+        if words[0] == 'test':
+            shown[0] = DEEP.sub(r'\1many', REPLAY.sub(replay, shown[0]))
+        done.append(f'$ kova {shown[2]}\n{shown[0]}--- stderr\n{shown[1]}--- exit {code}\n{"".join(changed)}')
+    for made in (folder, cache, temporary):
         shutil.rmtree(made, ignore_errors=True)
     return done
 
@@ -89,16 +130,20 @@ def verdict(answers, wanted, known):
     different = {name: [''.join(difflib.unified_diff(a.splitlines(True), b.splitlines(True), 'wanted', 'got', n=2))
                         for a, b in zip(wanted[name], got, strict=True) if a != b] for name, got in answers.items()}
     different = {name: diffs for name, diffs in different.items() if diffs}
-    new, cured = sorted(different.keys() - known.keys()), sorted((known.keys() & answers.keys()) - different.keys())
+    # A known difference in what a program does never excuses different bytes in a build of it.
+    builds = {name for name in different.keys() & known.keys()
+              if any(a.startswith('$ kova build ') and a != b for a, b in zip(wanted[name], answers[name], strict=True))}
+    new = sorted((different.keys() - known.keys()) | builds)
+    cured = sorted((known.keys() & answers.keys()) - different.keys())
     for name in new[:SHOWN]:
         print(f'FAIL {name}\n{"".join(different[name])[:3000]}')
     if len(new) > SHOWN:
         print('FAIL too:', *new[SHOWN:])
     for name in cured:
         print(f'FAIL {name}: the same now, though named as another')
-    for why, count in Counter(known[name] for name in different if name in known).most_common():
+    for why, count in Counter(known[name] for name in different.keys() - set(new)).most_common():
         print(f'known: {count} cases: {why}')
-    refused = {name for name in answers if '\n--- exit 0\n' not in wanted[name][0]}
+    refused = {name for name in answers if not name.startswith('run ') and '\n--- exit 0\n' not in wanted[name][0]}
     print(f'{len(answers) - len(different)} of {len(answers)} cases the same, of them '
           f'{len(refused - different.keys())} of the {len(refused)} that `check` refuses')
     return 1 if new or cured else 0
@@ -153,9 +198,6 @@ def main():
         known = {} if record else read('known.json')
         failed = 0 if record or names else tests(cases, scratch, pool, known)
     if record:
-        # An answer cut short says nothing, and two of them would be the same.
-        if late := [name for name, done in answers.items() if any(f'\n--- exit {LATE}\n' in did for did in done)]:
-            sys.exit(f'over {SECONDS} s: {" ".join(late)}')
         (cases / 'answers.json').write_text(json.dumps(answers, indent=1), encoding='utf-8')
         return 0
     wanted = read('answers.json')

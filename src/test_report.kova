@@ -1,10 +1,11 @@
 //! Render cold test output and replay commands from observed child verdicts.
 
 import std
-import std::ascii
 import std::fs
+import std::hex
 import std::path
 import kova_compiler::core
+import kova_compiler::host
 import kova_compiler::package
 import kova_compiler::target
 
@@ -36,51 +37,73 @@ fn (r: TestReplay).write(
     if cwd == null {
         return std::IoError.NotFound
     }
-    let target: ?String = path::relative(package::join(r.dir, file), cwd)
-    if target == null {
-        return std::IoError.NotFound
-    }
+    let whole: String = package::join(r.dir, file)
+    // On Windows nothing leads from one drive to another.
+    let target: String = package::relative_dir(cwd, whole)
     let lead: String
     if target.starts_with("-") {
         lead = "./"
     } else {
         lead = ""
     }
-    let exe: String = test_shell_word(r.exe, r.exe != "kova" && !r.exe.contains("/"))
+    let names: host::Names = host::this_names()
+    var found: ?String = null
+    if names == host::Names.Windows && names.is_path(r.exe) {
+        let slashed: String = names.slashed(r.exe)
+        found = host::find_program(host::environment(), path::basename(slashed), io)
+    }
+    let program: String = names.typed_program(r.exe, found)
+    let exe: String = test_shell_word(
+        program,
+        names == host::Names.Unix && r.exe != "kova" && !names.is_path(r.exe),
+    )
     if show_seed && seed != null {
         out->append("      seed: ${seed}\n")
     }
-    out->append("    replay: ${exe} test")
+    var args = " test"
     if r.release {
-        out->append(" --release")
+        args->append(" --release")
     }
     match r.sanitizer {
         core::Sanitizer.None => {}
-        core::Sanitizer.Address => out->append(" --sanitize")
-        core::Sanitizer.Thread => out->append(" --sanitize=thread")
+        core::Sanitizer.Address => args->append(" --sanitize")
+        core::Sanitizer.Thread => args->append(" --sanitize=thread")
     }
     if r.build_for != r.here {
-        out->append(" --target=${r.build_for.name()}")
+        args->append(" --target=${r.build_for.name()}")
     }
-    out->append(" --name=${test_shell_word(name, true)}")
+    if names.quotes_whole(name) {
+        args->append(" --name=${test_shell_word(name, true)}")
+    } else {
+        args->append(" ${HEX_NAME}=${hex::encode(name.bytes())}")
+    }
     if seed != null {
-        out->append(" --seed=${seed}")
+        args->append(" --seed=${seed}")
     }
-    out->append(" ${lead}${test_shell_word(target, false)}\n")
+    let input = "${lead}${target}"
+    let word = "${lead}${test_shell_word(target, false)}"
+    // In PowerShell a quoted executable is a string, not a command. Only this less common
+    // form, and paths that the shells expand differently, need a line for each shell.
+    if names == host::Names.Windows && (exe.starts_with("\"") || !names.quotes_whole(input)) {
+        out->append("    replay (cmd): ${exe}${args} ${word}\n")
+        out->append(
+            "    replay (PowerShell): & ${powershell_path(program)}${args} ${powershell_path(input)}\n",
+        )
+    } else {
+        out->append("    replay: ${exe}${args} ${word}\n")
+    }
+}
+
+fn powershell_path(text: String) String {
+    var word: String = text.replace_all("`", "``").replace_all("$", "`$")
+    for quote in ["“", "”", "„"] {
+        word = word.replace_all(quote, "`${quote}")
+    }
+    return "\"${word}\""
 }
 
 fn test_shell_word(text: String, quote: bool) String {
-    var bare: bool = text != "" && !quote
-    for byte in text.bytes() {
-        if !(ascii::is_letter(byte) || ascii::is_digit(byte) || "-._/:=".bytes().contains(byte)) {
-            bare = false
-            break
-        }
-    }
-    if bare {
-        return text.clone()
-    }
-    return "'${text.replace_all("'", "'\\''")}'"
+    return host::this_names().shell_word(text, "-._/:=", quote)
 }
 
 struct TestTotals {

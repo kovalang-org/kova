@@ -29,7 +29,7 @@ class Compare(unittest.TestCase):
         self.root = Path(scratch.name)
         (self.root / 'cases/one').mkdir(parents=True)
         (self.root / 'cases/one/a.kova').write_text('fn a(){}')
-        (self.root / 'commands.json').write_text(json.dumps({'one': [[['check', '.'], '.', {}]] * 2}))
+        (self.root / 'commands.json').write_text(json.dumps({'one': [[['check', '.'], '.', {}, None]] * 2}))
         self.known({})
         self.assertEqual(self.run_with(SAME, '--record'), 0)
 
@@ -66,12 +66,20 @@ class Compare(unittest.TestCase):
 
     def test_no_answer_is_never_the_same(self):
         late = 'import time; time.sleep(60)'
-        self.assertEqual(self.run_with(late, seconds=1), 1)
-        with self.assertRaisesRegex(SystemExit, 'over 1 s: one'):
-            self.run_with(late, '--record', seconds=1)
+        self.known({'one': 'why'})
+        for flags in ([], ['--record']):
+            with self.assertRaisesRegex(SystemExit, 'one: over 1 s: kova check'):
+                self.run_with(late, *flags, seconds=1)
         (self.root / 'commands.json').write_text('{}')
         self.assertEqual(self.run_with(SAME), 1)
         self.assertIn('FAIL not run: one', self.out.getvalue())
+
+    def test_a_known_difference_never_excuses_a_different_build(self):
+        (self.root / 'commands.json').write_text(json.dumps({'one': [[['build', '.'], '.', {}, None]]}))
+        self.assertEqual(self.run_with(SAME, '--record'), 0)
+        self.known({'one': 'another program result'})
+        self.assertEqual(self.run_with(SAME.replace('fn a() {}', 'other bytes')), 1)
+        self.assertIn('FAIL one', self.out.getvalue())
 
     def test_a_known_difference_passes_until_it_is_gone(self):
         self.known({'one': 'why'})
