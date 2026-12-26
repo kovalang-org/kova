@@ -166,7 +166,13 @@ static void names_body(void) {
     CHECK(file_is(text(a), "one"));
     // From the current directory, and from its drive's root.
     wchar_t before[MAX_PATH], now[600];
-    CHECK(GetCurrentDirectoryW(MAX_PATH, before) != 0 && kova_wide(dir, now, 600) && SetCurrentDirectoryW(now));
+    const DWORD n = GetCurrentDirectoryW(MAX_PATH, before);
+    const bool entered = n != 0 && n < MAX_PATH && kova_wide(dir, now, 600) && SetCurrentDirectoryW(now);
+    CHECK(entered);
+    if (!entered) {
+        CHECK(kova_native_os_remove_tree(REF(text(dir)), here) == 0);
+        return;
+    }
     CHECK(file_is(text("case"), "one") && file_is(text("./x/../case"), "one") && file_open(text("case/"), 0) == -9);
     CHECK(kind_of(text("/"), true) == 2 && kind_of(text("."), true) == 2);
     in_dir(a, sizeof a, "case");
@@ -176,10 +182,22 @@ static void names_body(void) {
     bool one = false;
     CHECK(kova_native_os_same_file(&cwd, REF(text(dir)), &one, here) == 0 && one);
     kova_drop_string(&cwd);
-    // A device only by its own name.
-    file_put(text("NUL"), "kept");
-    CHECK(file_is(in_dir(a, sizeof a, "nul"), "kept") && kind_of(text("nul"), true) == 1);
+    // Even a bare reserved name can come from a directory listing.
+    CHECK(dir_made(text("sub")));
+    static const struct { const char *path, *parent, *name; } reserved[] = {
+        {"NUL", ".", "NUL"}, {"nul", ".", "nul"}, {"sub/NUL", "sub", "NUL"}, {"NUL.txt", ".", "NUL.txt"}, {"CON", ".", "CON"},
+    };
+    for (size_t i = 0; i < sizeof reserved / sizeof *reserved; i++) {
+        const kova_string file = text(reserved[i].path), moved = text("moved");
+        file_put(file, "first");
+        names_in(text(reserved[i].parent), reserved[i].name, 1);
+        CHECK(file_is(file, "first"));
+        file_put(moved, "second");
+        CHECK(kova_native_os_rename(&moved, &file, here) == 0 && file_is(file, "second"));
+        CHECK(removed(file) == 0 && kind_of(file, true) == 105);
+    }
     CHECK(SetCurrentDirectoryW(before));
+    // A device only by its own name.
     file_put(text("//./NUL"), "gone");
     CHECK(file_is(text("//./nul"), "") && kind_of(text("//./NUL"), true) == 4);
     CHECK(kova_native_os_remove_tree(REF(text(dir)), here) == 0);
@@ -850,6 +868,9 @@ static void drafts_body(void) {
         CHECK(d.fd == none[i].fd);
         draft_drop(&d);
     }
+    d = draft_new(text("//./NUL"), false, 0666, "");
+    CHECK(d.fd == -4);
+    draft_drop(&d);
     // An ordinary one goes through a link, a private one takes its place.
     if (links_made(in_dir(hidden, sizeof hidden, "link"))) {
         CHECK(link_to("open/made", hidden) == 0);
