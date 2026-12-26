@@ -34,18 +34,18 @@
 #define KOVA_SYS_PC_STOP __stop_kova_pc
 #define KOVA_SYS_PC_LABEL(bound)
 
-// C for x86-64 Windows keeps no chain of frame pointers: `rbp` holds data, or points into the middle
-// of a frame. On arm64 every function that has a frame keeps the chain.
-#if defined(__x86_64__)
+// C may omit its frame pointer. Keep only the registers needed for an unwind: a trace
+// has two or three walks at once on the 64 KiB a fault's handler has.
 #define KOVA_SYS_UNWINDS 1
-// The registers a call preserves, all that finding its caller takes, not the 1,232 bytes of a
-// `CONTEXT`: a trace has two or three walks at once, on the 64 KiB a fault's handler has.
 struct kova_sys_walk {
-    uint64_t rip, rsp, rbx, rbp, rsi, rdi, r12, r13, r14, r15;
-    uintptr_t hi; // the top of the stack
+#if defined(__x86_64__)
+    uint64_t pc, sp, rbx, fp, rsi, rdi, r12, r13, r14, r15;
+#else
+    uint64_t pc, sp, fp, lr;
+#endif
+    uintptr_t hi;
     bool leaf; // stopped by a fault, so perhaps in a function that has no frame
 };
-#endif
 
 // `ucrtbase.dll` exports no `snprintf`: a toolchain's own C library makes it of what the DLL has, and
 // the runtime has none behind it. 2: the result is C's, the length it would take; 32: a number halfway

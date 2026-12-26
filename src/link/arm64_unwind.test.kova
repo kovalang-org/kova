@@ -1,0 +1,198 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::image
+import kova_compiler::target
+
+const ARM_WINDOWS: Machine = Machine{
+    target: target::Target{ arch: target::Arch.Arm64, os: target::Os.Windows },
+    libc: target::Libc.System,
+}
+
+test "arm64 PE and COFF: an import, a frame record and an epilogue" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let main: image::Name = c_name(mut p, "main")
+    let external: image::Name = c_name(mut p, "strlen")
+    var code = List<u8>.new()
+    for insn in [u64(0xa9bf7bfd), 0x910003fd, 0x94000000, 0x910003bf, 0xa8c17bfd, 0xd65f03c0] {
+        push32(mut code, insn)
+    }
+    let body: image::Span = packet_bytes(mut p, code)
+    let facts: image::Span = packet_bytes(mut p, [24, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0])
+    push_fragment(
+        mut p,
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: body, .. },
+            image::Section{ permissions: image::Permissions.Frames, bytes: facts, .. },
+        ],
+        [
+            exported(main, 0, 24),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: external }, .. },
+        ],
+        [code_fixup(8, 1, abi::ArmFixup.Call26.tag(), 0)],
+    )
+    let obj: List<u8> = try write_coff_object(p, target::Arch.Arm64, ObjectNames.new())
+    var l = Link.new(ARM_WINDOWS)
+    let dump: String = coff_dump(obj)
+    testing::expect(dump.contains(".pdata size 8") && dump.contains("8 type 3 strlen"))
+    testing::expect(dump.contains("0 type 2 ") && dump.contains("4 type 2 "))
+    let source: u32 = l->add_source(Source.of(own p))
+    l->add_generated(source)
+    try l->enter_at("main")
+    var rows = Placement.off()
+    let b: List<u8> = try l->write_pe(mut rows, test_dlls())
+    let text: u32 = le32(b, 0x68)
+    let unwind: [2]u32 = pe_directory(b, 3)
+    testing::expect(unwind[1] == 8 && pe_word(b, unwind[0]) == text)
+    let info: u32 = pe_word(b, unwind[0] + 4)
+    testing::expect(pe_word(b, info) == 0x08400006 && pe_word(b, info + 4) == 3)
+    testing::expect(pe_word(b, info + 8) == 0xe3e481e1)
+    let thunk: u32 = text +% 8 +% ((pe_word(b, text + 8) & 0x3ffffff) << 2)
+    testing::expect(pe_word(b, thunk + 8) == 0xd61f0200)
+}
+
+test "arm64 extended scopes and an epilogue across the row limit" {
+    var pool = List<u8>.new()
+    push32(mut pool, 0xa9bf7bfd)
+    push32(mut pool, 0x910003fd)
+    let last: usize = 0x3ffff * 4 - 4
+    for i in 0..<33 {
+        if i == 32 {
+            pad_to(mut pool, u64(last))
+        }
+        push32(mut pool, 0x910003bf)
+        push32(mut pool, 0xa8c17bfd)
+        push32(mut pool, 0xd65f03c0)
+    }
+    let size = u32(pool.len())
+    push32(mut pool, u64(size))
+    push32(mut pool, 0)
+    for i in 0..<32 {
+        push32(mut pool, 8 + 12 * u64(i))
+    }
+    push32(mut pool, u64(last))
+    let sections: [_]image::Section = [
+        image::Section{
+            permissions: image::Permissions.Code,
+            bytes: image::Span{ start: 0, len: size },
+            ..
+        },
+        image::Section{
+            permissions: image::Permissions.Frames,
+            bytes: image::Span{ start: size, len: u32(pool.len()) - size },
+            ..
+        },
+    ]
+    let rows: ?List<Win64Row> = arm64_rows(pool, sections, [])
+    if rows == null {
+        panic("expected unwind data")
+    }
+    testing::expect(rows.len() == 2 && le32(rows[0].info, 4) == 0x10020)
+    testing::expect(rows[1].start == u32(last) && le32(rows[1].info, 4) == (1 << 22))
+    testing::expect(le32(rows[1].info, 8) == 0xe481e1e5)
+    pool[last] = 0
+    testing::expect(arm64_rows(pool, sections, []) == null)
+}
+
+test "arm64 COFF instruction addends and both forms of unwind row" {
+    var code = List<u8>.filled(32, 0)
+    put32(mut code, 0, 0x94000002)  // bl main+8
+    put32(mut code, 4, 0x90008000)  // adrp x0, main+4096 (addend in bytes)
+    put32(mut code, 8, 0xf9400c00)  // ldr x0, [x0, #24]
+    var obj: List<u8> = coff_file(
+        false,
+        [
+            coff_part(".text", TEST_CODE, code, [[0, 0, 3], [4, 0, 4], [8, 0, 7]]),
+            coff_part(".xdata", TEST_READ_ONLY, [4, 0, 0, 8, 0x81, 0xe4, 0xe3, 0xe3], []),
+            // The second function's packed record precedes the first one's full row.
+            coff_part(
+                ".pdata",
+                TEST_READ_ONLY,
+                [16, 0, 0, 0, 17, 0, 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [[0, 0, 2], [8, 0, 2], [12, 1, 2]],
+            ),
+        ],
+        [coff_entry("main", 1, 0, 2), coff_entry("unwind", 2, 0, 3)],
+    )
+    put16(mut obj, 0, COFF_ARM64)
+    var l = Link.new(ARM_WINDOWS)
+    let o: ObjectRef = try l->read_coff_bytes(obj)
+    l->add_objects(o.source)
+    try l->enter_at("main")
+    var rows = Placement.off()
+    let b: List<u8> = try l->write_pe(mut rows, test_dlls())
+    let text: u32 = le32(b, 0x68)
+    testing::expect(pe_word(b, text) == 0x94000002)
+    testing::expect(pe_word(b, text + 4) == 0xb0000000)
+    testing::expect(pe_word(b, text + 8) == 0xf9400c00)
+    let table: [2]u32 = pe_directory(b, 3)
+    testing::expect(table[1] == 16 && pe_word(b, table[0]) == text)
+    testing::expect(pe_word(b, pe_word(b, table[0] + 4)) == 0x08000004)
+    testing::expect(pe_word(b, table[0] + 8) == text + 16 && pe_word(b, table[0] + 12) == 0xa00011)
+}
+
+test "arm64 COFF keeps a signed byte addend until the page is known" {
+    for addend in [_]i64([-1048577, -1048576, -4097, -4, 4097, 1048575, 1048576]) {
+        var page: [4]u8 = u32.to_little_endian(0x90000003)
+        let fix: image::Fixup = code_fixup(0, 0, abi::ArmFixup.AdrPrelPgHi21.tag(), addend)
+        let wrote: u16!ObjectError = arm_coff_fixup(mut page, fix, CoffTarget{ symbol: 0, .. })
+        if addend < -1048576 || addend >= 1048576 {
+            testing::expect(wrote.error != null)
+            continue
+        }
+        testing::expect(wrote.error == null && wrote == 4)
+        testing::expect(arm_coff_addend(4, page, 0) == addend)
+        testing::expect((le32(page, 0) & 0x9f00001f) == 0x90000003)
+    }
+}
+
+test "arm64 PE branches at both limits and thread offsets across a page" {
+    var code = List<u8>.filled(0x100008, 0)
+    put32(mut code, 0, 0x54000001)  // b.ne
+    put32(mut code, 4, 0xb7080003)  // tbnz x3, #33
+    put32(mut code, 8, 0x91400000)  // add x0, x0, :secrel_hi12:var
+    put32(mut code, 12, 0xf9400001)  // ldr x1, [x0, :secrel_lo12:var]
+    put32(mut code, 16, 0x91000002)  // add x2, x0, :secrel_lo12:var
+    put32(mut code, 0x8000, 0xb7080003)
+    put32(mut code, 0x100000, 0x54000001)
+    var obj: List<u8> = coff_file(
+        false,
+        [
+            coff_part(
+                ".text",
+                TEST_CODE,
+                code,
+                [
+                    [0, 1, 15],
+                    [4, 2, 16],
+                    [8, 3, 10],
+                    [12, 3, 11],
+                    [16, 3, 9],
+                    [0x8000, 0, 16],
+                    [0x100000, 0, 15],
+                ],
+            ),
+            coff_part(".tls$", TEST_DATA, [4128]u8.filled(0), []),
+        ],
+        [
+            coff_entry("main", 1, 0, 2),
+            coff_entry("far", 1, 0xffffc, 3),
+            coff_entry("near", 1, 0x8000, 3),
+            coff_entry("var", 2, 4120, 2),
+        ],
+    )
+    put16(mut obj, 0, COFF_ARM64)
+    var l = Link.new(ARM_WINDOWS)
+    let o: ObjectRef = try l->read_coff_bytes(obj)
+    l->add_objects(o.source)
+    try l->enter_at("main")
+    var rows = Placement.off()
+    let b: List<u8> = try l->write_pe(mut rows, test_dlls())
+    let text: u32 = le32(b, 0x68)
+    testing::expect(pe_word(b, text) == 0x547fffe1)
+    testing::expect(pe_word(b, text + 4) == 0xb70bffe3)
+    testing::expect(pe_word(b, text + 8) == 0x91400400)
+    testing::expect(pe_word(b, text + 12) == 0xf9400c01)
+    testing::expect(pe_word(b, text + 16) == 0x91006002)
+    testing::expect(pe_word(b, text + 0x8000) == 0xb70c0003)
+    testing::expect(pe_word(b, text + 0x100000) == 0x54800001)
+}

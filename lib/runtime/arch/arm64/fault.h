@@ -1,3 +1,16 @@
+#ifdef KOVA_SYS_UNWINDS
+// The table walk already leaves the interrupted frame, including a leaf's link register.
+#define KOVA_FAULT_RETURN(ret, ip, f, fault, fp, floor, hi) ((void)(ip), (void)(f), (void)(floor), (void)(hi))
+
+// System DLLs sign return addresses (pacibsp). A trace needs the address,
+// not a return through it. XPACLRI is a hint on CPUs without pointer authentication.
+__attribute__((unused)) static inline uint64_t kova_arm_pc(uint64_t lr) {
+    register uint64_t link __asm__("x30") = lr;
+    __asm__("hint #7" : "+r"(link));
+    return link;
+}
+
+#else
 // Sets `ret` to the return address whose call the faulting function was at, where the fault came
 // before it made its frame (`trace.h`). A call (`bl`, `blr`) writes no memory, so it never faults:
 // its callee's prologue does, and until that has stored its frame record, the link register holds
@@ -19,6 +32,8 @@
         } else if (kova_record == 0xa9007bfd || kova_record == 0xa9807bfd) (ret) = (fault)->link;  \
         else if ((kova_word & 0xffc003ff) == 0xf90003ff) (ret) = (fault)->link;                    \
     } while (0)
+
+#endif
 
 // The stack pointer, which needs no frame of its own as `__builtin_frame_address` does.
 __attribute__((always_inline, unused)) static inline uintptr_t kova_stack_pointer(void) {

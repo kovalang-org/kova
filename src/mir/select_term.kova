@@ -429,7 +429,10 @@ fn (s: mut Selector)->runtime_call(m: mut Func, callee: u32, args: []ValueId, re
                 }
             }
         }
-        abi::Convention.Sysv, abi::Convention.Aapcs64, abi::Convention.Private => {
+        abi::Convention.Sysv,
+        abi::Convention.WinArm64,
+        abi::Convention.Aapcs64,
+        abi::Convention.Private => {
             var cursor = ArgCursor{ private: false, .. }
             for arg in args {
                 let loc: Arg = cursor->next(s.env, m.types[usize(arg.index)])
@@ -555,7 +558,16 @@ fn (s: Selector).place_arg(
     }
     if !record {
         let placed: []abi::Part = s.plan.parts_of(parts)
-        s.place_scalar(mut m, mut uses, placed[0].loc, value)
+        let first: abi::Loc = placed[0].loc
+        let ty: Lane = m.types[usize(value.index)]
+        if lane_float(ty) && is_reg(first) && is_gpr(reg_of(first)) {
+            let bits: Lane = float_bits(ty)
+            let word: ValueId = Selector.temp(mut m, bits)
+            s.add1(mut m, Op.Canonical{ lane: bits }, in_reg(value), in_reg(word), 0)
+            s.place_scalar(mut m, mut uses, first, word)
+            return
+        }
+        s.place_scalar(mut m, mut uses, first, value)
         if placed.len() == 2 {
             // Win64 passes a variadic call's float in both registers of its
             // slot, as the callee may read either.
@@ -783,6 +795,7 @@ fn (s: mut Selector)->c_entry(m: mut Func, g: core::Graph, x: core::Prototypes) 
         _ => {}
     }
     // Records in registers, each with the parts it stores.
+    var floats = List<[2]ValueId>.new()
     var homes = List<HomeRow>.new()
     var words = List<ValueId>.new()
     for i in 0..<inputs.len() {
@@ -825,6 +838,12 @@ fn (s: mut Selector)->c_entry(m: mut Func, g: core::Graph, x: core::Prototypes) 
         }
         if is_reg(loc) {
             let r: abi::Reg = reg_of(loc)
+            if is_gpr(r) && lane_float(g.lane(v)) {
+                let bits: ValueId = Selector.temp(mut m, float_bits(g.lane(v)))
+                s.add0(mut m, Op.Parameter, pinned(s.env.abi_reg(r), bits))
+                floats->push([bits, v])
+                continue
+            }
             s.add0(mut m, Op.Parameter, pinned(s.env.abi_reg(r), v))
             match r {
                 abi::Reg.Fpr => {
@@ -837,6 +856,9 @@ fn (s: mut Selector)->c_entry(m: mut Func, g: core::Graph, x: core::Prototypes) 
         }
     }
     m.sse_inputs = fp
+    for pair in floats {
+        s.add1(mut m, Op.Canonical{ lane: g.lane(pair[1]) }, in_reg(pair[0]), in_reg(pair[1]), 0)
+    }
     for h in homes {
         var alignment: u32 = h.record.alignment
         if alignment < 8 {
@@ -901,6 +923,13 @@ fn record_size(v: ?abi::Value) u32 {
         panic("a record result has a size")
     }
     return v.size
+}
+
+fn is_gpr(r: abi::Reg) bool {
+    match r {
+        abi::Reg.Gpr => return true
+        _ => return false
+    }
 }
 
 fn is_reg(loc: abi::Loc) bool {

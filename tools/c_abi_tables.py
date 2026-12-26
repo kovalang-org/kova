@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes the C ABI placement tables, src/abi/testdata/<convention>.txt: where Clang
 passes every scalar leaf of the arguments and the result of each case in CASES, under x86-64 SysV
-(`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`) and Win64 (`win64`).
+(`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`) and Windows (`win64`, `win_arm64`).
 src/abi/placement.test.kova checks the compiler's placement functions against every line. It
 also reads sysv_corpus.txt there, a fixed record this script doesn't write.
 
@@ -62,6 +62,7 @@ TARGETS = {
     'sysv': 'x86_64-linux-gnu',
     'aapcs64': 'aarch64-linux-gnu',
     'apple_arm64': 'arm64-apple-macos15',
+    'win_arm64': 'aarch64-windows-gnu',
     'win64': 'x86_64-windows-gnu',
 }
 
@@ -75,7 +76,7 @@ SCALARS = {
     'f32': ('float', 4, 'f'), 'f64': ('double', 8, 'f'),
     'f80': ('long double', 16, 'f'),  # x86-64 only: x87, sixteen bytes; on Win64 only in records
     'f128': ('long double', 16, 'f'),  # AAPCS64 (Linux) only: IEEE quad precision
-    'f64l': ('long double', 8, 'f'),  # Apple arm64 only: `double`
+    'f64l': ('long double', 8, 'f'),  # Apple and Windows arm64: `double`
     'v2f32': ('vf2', 8, 'v'), 'v4f32': ('vf4', 16, 'v'), 'v2f64': ('vd2', 16, 'v'),
 }
 VECTOR_TYPEDEFS = ('typedef float vf2 __attribute__((vector_size(8)));\n'
@@ -346,6 +347,11 @@ CASES = [
     Case('apple_ld_hfa', [S('f64l'), S('f64l', 'f64', A(2, 'f64l'))], S('f64', 'f64l'), only={'apple_arm64'}),
     Case('apple_ld_mixed', [S('f32', 'f64l')], S('f32', 'f64l'), only={'apple_arm64'}),
     # Variadic calls: the extras already promoted.
+    # At x7 Clang puts the whole named record on the stack, even before an ellipsis.
+    Case('win_pair_last', ['i32'] * 7 + [LL, 'i32'], only={'win_arm64'}),
+    Case('win_named_pair_last', ['i32'] * 7 + [LL, 'f64'], named=8, only={'win_arm64'}),
+    Case('win_ld_hfa', ['f64l', S('f64l', 'f64', A(2, 'f64l'))], S('f64', 'f64l'), only={'win_arm64'}),
+    Case('win_named_hfa', ['f32', DD, S('f64', 'f64', 'f64'), 'f64'], named=3, only={'win_arm64'}),
     Case('var_ints', ['i32', 'i64', 'i32', 'ptr'], named=1),
     Case('var_floats', ['i32', 'f64', 'f64', 'f64'], named=1),
     Case('var_named_float', ['f64', 'f64', 'i32'], named=1),
@@ -936,12 +942,14 @@ ARGS = {
     'sysv': (['rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9'], [f'xmm{i}' for i in range(8)]),
     'win64': (['rcx', 'rdx', 'r8', 'r9'], [f'xmm{i}' for i in range(4)]),
     'aapcs64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
+    'win_arm64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
     'apple_arm64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
 }
 RETS = {
     'sysv': ['rax', 'rdx', 'xmm0', 'xmm1'],
     'win64': ['rax', 'xmm0'],
     'aapcs64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
+    'win_arm64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
     'apple_arm64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
 }
 
@@ -1144,7 +1152,7 @@ def by_reference(conv, argregs, mem, sp, g, leaves):
 
 def run(conv, funcs, name):
     """The machine after running function `name` to its return."""
-    arm = conv in ('aapcs64', 'apple_arm64')
+    arm = conv in ('aapcs64', 'apple_arm64', 'win_arm64')
     body = funcs.get(name)
     if body is None:
         raise Fail(f'no function {name} in the assembly')
@@ -1162,7 +1170,7 @@ def run(conv, funcs, name):
 
 
 def table(conv, clang='clang'):
-    arm = conv in ('aapcs64', 'apple_arm64')
+    arm = conv in ('aapcs64', 'apple_arm64', 'win_arm64')
     cases = [c for c in CASES if c.only is None or conv in c.only]
     with tempfile.TemporaryDirectory(prefix='c-abi-tables.') as scratch:
         asm = compile_asm(conv, emit_c(conv, cases), scratch, clang)

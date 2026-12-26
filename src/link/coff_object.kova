@@ -1,4 +1,4 @@
-//! Reader for the x86-64 COFF relocatable objects a Windows program is
+//! Reader for the COFF relocatable objects a Windows program is
 //! linked from, as Clang, LLVM's tools and Kova's own writer make them, in
 //! the ordinary format and the extended one (`/bigobj`). File-format numbers
 //! stop here; binding sees image rows and their metadata. Section bytes and
@@ -25,6 +25,7 @@ import kova_compiler::abi
 import kova_compiler::image
 import kova_compiler::target
 
+const COFF_ARM64: u16 = 0xaa64
 const COFF_X86_64: u16 = 0x8664
 const COFF_UNINITIALIZED: u32 = 0x80
 // Of a section that no image holds: a note to the linker, one it removes.
@@ -84,6 +85,7 @@ const COFF_RELOCATIONS: [17]String = [
 
 // Where an object's tables are, each checked against the file.
 struct CoffTables {
+    arm: bool,
     // The extended format's symbols are 20 bytes, the ordinary one's 18.
     extended: bool,
     sections: usize,
@@ -130,7 +132,7 @@ fn (t: CoffTables).symbol_size() usize {
     return 18
 }
 
-fn coff_tables(file: []u8) CoffTables!LinkError {
+fn coff_tables(file: []u8, arch: ?target::Arch) CoffTables!LinkError {
     if file.len() < 20 {
         return LinkError.InvalidObject
     }
@@ -160,10 +162,19 @@ fn coff_tables(file: []u8) CoffTables!LinkError {
         symbols_at = u64(le32(file, 8))
         symbol_count = u64(le32(file, 12))
     }
-    if machine != COFF_X86_64 {
+    let found: target::Arch
+    if machine == COFF_X86_64 {
+        found = target::Arch.X8664
+    } else if machine == COFF_ARM64 {
+        found = target::Arch.Arm64
+    } else {
+        return LinkError.UnsupportedObject
+    }
+    if arch != null && arch != found {
         return LinkError.UnsupportedObject
     }
     var t = CoffTables{
+        arm: found == target::Arch.Arm64,
         extended: extended,
         sections: try block(file, sections_at, section_count * u64(COFF_SECTION_SIZE)),
         section_count: usize(section_count),
@@ -262,7 +273,12 @@ pub fn (l: mut Link)->read_coff(
     size: usize,
 ) u32!LinkError {
     let pool: []u8 = l.sources[usize(source)].packet.pool()
-    let rows: ObjectRows = try coff_rows(pool[base..<(base + size)], base, c_scope)
+    let rows: ObjectRows = try coff_rows(
+        pool[base..<(base + size)],
+        base,
+        c_scope,
+        l.machine.target.arch,
+    )
     return try l.sources[usize(source)]->append_object(rows)
 }
 
@@ -288,7 +304,7 @@ fn (t: mut CoffTables)->read_symbols(
 
 // Package C goes to an external linker: read names and COMDAT selection, not contents or relocations.
 fn coff_c_symbols(file: []u8) List<ExternalSymbol>!LinkError {
-    var t: CoffTables = try coff_tables(file)
+    var t: CoffTables = try coff_tables(file, null)
     var symbols = List<CoffSymbol>.new()
     var by_index = List<u32>.filled(t.symbol_count, NOWHERE)
     try t->read_symbols(file, mut symbols, mut by_index)
@@ -325,8 +341,13 @@ fn coff_c_symbols(file: []u8) List<ExternalSymbol>!LinkError {
     return out
 }
 
-fn coff_rows(file: []u8, base: usize, c_scope: image::Span) ObjectRows!LinkError {
-    var t: CoffTables = try coff_tables(file)
+fn coff_rows(
+    file: []u8,
+    base: usize,
+    c_scope: image::Span,
+    arch: target::Arch,
+) ObjectRows!LinkError {
+    var t: CoffTables = try coff_tables(file, arch)
     var out = ObjectRows{ .. }
     var headers = List<CoffHeader>.new()
     var directives = List<[2]usize>.new()
@@ -348,7 +369,7 @@ fn coff_rows(file: []u8, base: usize, c_scope: image::Span) ObjectRows!LinkError
             try out->coff_relocations(file, base, at, h, by_index, mut t)
         }
     }
-    try out->coff_directives(file, base, c_scope, directives)
+    try out->coff_directives(file, base, c_scope, directives, arch)
     return out
 }
 
@@ -430,7 +451,10 @@ fn (out: mut ObjectRows)->coff_section(
         retain: (flags & COFF_COMDAT) == 0 && size != 0,
         ..
     }
-    if meta.unwind && (size % 12 != 0 || permissions != image::Permissions.ReadOnly) {
+    if (
+        meta.unwind
+        && (size % u32(unwind_size(t.arm)) != 0 || permissions != image::Permissions.ReadOnly)
+    ) {
         return LinkError.InvalidObject
     }
     var storage = image::Storage.Ordinary
@@ -843,6 +867,33 @@ fn (out: mut ObjectRows)->coff_relocations(
         if kind == 0 {
             continue
         }
+        if t.arm {
+            let width: u32 = 4 + 4 * u32(kind == 14)
+            if (
+                index >= by_index.len()
+                || by_index[index] == NOWHERE
+                || offset > bytes.len
+                || width > bytes.len - offset
+            ) {
+                return LinkError.InvalidObject
+            }
+            let field: usize = usize(bytes.start) - base + usize(offset)
+            let mapped: ?abi::ArmFixup = arm_coff_kind(kind, le32(file, field))
+            if mapped == null {
+                out->refuse("the relocation ${kind} of arm64 COFF")
+                continue
+            }
+            out.fixups->push(
+                image::Fixup{
+                    section: h.section,
+                    offset: u64(offset),
+                    symbol: by_index[index],
+                    kind: mapped.tag(),
+                    addend: arm_coff_addend(kind, file, field),
+                },
+            )
+            continue
+        }
         let fix: ?CoffFixup = coff_fixup_of(kind)
         if fix == null {
             if usize(kind) < COFF_RELOCATIONS.len() {
@@ -887,6 +938,7 @@ fn (out: mut ObjectRows)->coff_directives(
     base: usize,
     c_scope: image::Span,
     directives: [][2]usize,
+    arch: target::Arch,
 ) !LinkError {
     var included: u64 = 0
     let section = u32(out.sections.len())
@@ -935,7 +987,7 @@ fn (out: mut ObjectRows)->coff_directives(
                     section: section,
                     offset: 8 * included,
                     symbol: u32(out.symbols.len()),
-                    kind: pointer_fixup(target::Arch.X8664),
+                    kind: pointer_fixup(arch),
                     ..
                 },
             )
@@ -983,4 +1035,52 @@ fn is_option(text: []u8, name: String) bool {
         }
     }
     return true
+}
+
+fn unwind_size(arm: bool) usize {
+    if arm {
+        return 8
+    }
+    return 12
+}
+
+fn arm_coff_kind(kind: u16, insn: u32) ?abi::ArmFixup {
+    match kind {
+        1 => return abi::ArmFixup.Abs32
+        2 => return abi::ArmFixup.ImageRel32
+        3 => return abi::ArmFixup.Call26
+        4 => return abi::ArmFixup.AdrPrelPgHi21
+        6 => return abi::ArmFixup.AddAbsLo12Nc
+        7 => return abi::arm_page_offset(insn)
+        9 => return abi::ArmFixup.TlsleAddTprelLo12Nc
+        10 => return abi::ArmFixup.TlsleAddTprelHi12
+        11 => return abi::ArmFixup.TlsLoadLo12
+        14 => return abi::ArmFixup.Abs64
+        15 => return abi::ArmFixup.Condbr19
+        16 => return abi::ArmFixup.Tstbr14
+        17 => return abi::ArmFixup.Prel32
+        _ => return null
+    }
+}
+
+fn arm_coff_addend(kind: u16, file: []u8, at: usize) i64 {
+    let insn: u32 = le32(file, at)
+    let imm: u32 = (insn >> 10) & 4095
+    match kind {
+        3 => return i64(i32.wrap(insn << 6) >> 4)
+        4 => return i64(i32.wrap((((insn >> 29) & 3) | ((insn >> 5) << 2)) << 11) >> 11)
+        6, 9 => return i64(imm)
+        7, 11 => {
+            if (insn & 0xc4800000) == 0x04800000 {
+                return i64(imm) << 4
+            }
+            return i64(imm << (insn >> 30))
+        }
+        10 => return i64(imm) << 12
+        14 => return i64.wrap(le64(file, at))
+        15 => return i64(i32.wrap(insn << 8) >> 11) & -4
+        16 => return i64(i32.wrap(insn << 13) >> 16) & -4
+        17 => return i64(i32.wrap(insn)) - 4
+        _ => return i64(i32.wrap(insn))
+    }
 }

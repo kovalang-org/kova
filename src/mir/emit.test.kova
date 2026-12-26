@@ -13,6 +13,16 @@ fn emitted(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) List<u8> {
 
 // An image of `m` alone, allocated in `mode` and checked.
 fn fragment_of(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) image::Packet<image::Image> {
+    return fragment_with_unwind(g, p, m, mode, false)
+}
+
+fn fragment_with_unwind(
+    g: core::Graph,
+    p: core::Payloads,
+    m: Func,
+    mode: Mode,
+    unwind: bool,
+) image::Packet<image::Image> {
     var out = image::Packet<image::Image>.new(image::Image.new())
     var x = Allocator.new()
     let bindings = core::Bindings.new()
@@ -36,6 +46,7 @@ fn fragment_of(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) image::Pa
         )
     } else {
         var w = ArmEmitter.new()
+        w.unwind = unwind
         w.check = true
         var pool = Constants.new(abi::ArmFixup.Abs64.tag())
         fragment = w->arm64_fragment(
@@ -762,6 +773,18 @@ test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, ne
     for w in arm_words(code) {
         testing::expect((w & 0xff200000) != 0x8b000000 || ((w >> 5) & 31) != 31)
     }
+    // Windows makes the record above the area and probes it before moving sp.
+    let made: image::Packet<image::Image> = fragment_with_unwind(g, p, m, Mode.Fast, true)
+    let f: image::Fragment = made.rows.fragments()[0]
+    let sections: []image::Section = made.rows.sections(f)
+    let insns: List<u32> = arm_words(made.bytes(sections[0].bytes))
+    testing::expect(insns[0] == 0xa9bf7bfd && insns[1] == 0x910003fd)
+    testing::expect(insns[2] == 0xd280244f && insns[3] == 0x94000000)  // mov x15, #290; bl __chkstk
+    let fixes: []image::Fixup = made.rows.fixups(f)
+    testing::expect(
+        fixes.len() == 1 && fixes[0].offset == 12 && fixes[0].kind == abi::ArmFixup.Call26.tag(),
+    )
+    testing::expect(sections[sections.len() - 1].permissions == image::Permissions.Frames)
 }
 
 test "a body's cold part is a section of its own, and the linker binds the jumps between the parts" {

@@ -1,4 +1,4 @@
-//! A64 ELF and Mach-O relocation fields, without symbol or slot placement.
+//! A64 ELF, COFF and Mach-O relocation fields, without symbol or slot placement.
 
 import std
 
@@ -24,6 +24,8 @@ pub enum ArmFixup implements std::Equality {
     GotLoadPageoff12,
     TlvpLoadPage21,
     TlvpLoadPageoff12,
+    ImageRel32,
+    TlsLoadLo12,
 }
 
 pub fn (k: ArmFixup).tag() u16 {
@@ -49,6 +51,8 @@ pub fn (k: ArmFixup).tag() u16 {
         ArmFixup.GotLoadPageoff12 => return 0x112
         ArmFixup.TlvpLoadPage21 => return 0x113
         ArmFixup.TlvpLoadPageoff12 => return 0x114
+        ArmFixup.ImageRel32 => return 0x115
+        ArmFixup.TlsLoadLo12 => return 0x116
     }
 }
 
@@ -75,6 +79,8 @@ pub fn ArmFixup.from_tag(tag: u16) ?ArmFixup {
         0x112 => return ArmFixup.GotLoadPageoff12
         0x113 => return ArmFixup.TlvpLoadPage21
         0x114 => return ArmFixup.TlvpLoadPageoff12
+        0x115 => return ArmFixup.ImageRel32
+        0x116 => return ArmFixup.TlsLoadLo12
         _ => return null
     }
 }
@@ -176,7 +182,11 @@ pub fn (k: ArmFixup).apply_file(
     if field.len() < k.file_width() {
         return RelocationError.Unsupported
     }
-    let tls: bool = k == ArmFixup.TlsleAddTprelHi12 || k == ArmFixup.TlsleAddTprelLo12Nc
+    let tls: bool = (
+        k == ArmFixup.TlsleAddTprelHi12
+        || k == ArmFixup.TlsleAddTprelLo12Nc
+        || k == ArmFixup.TlsLoadLo12
+    )
     let base: Wide = try binding.base(tls)
     let sum: Wide = base.plus(addend)
     match k {
@@ -188,9 +198,9 @@ pub fn (k: ArmFixup).apply_file(
             field[0..<8] = u64.to_little_endian(value.lo)
             return
         }
-        ArmFixup.Abs32, ArmFixup.Prel32 => {
+        ArmFixup.Abs32, ArmFixup.Prel32, ArmFixup.ImageRel32 => {
             var value: Wide = sum
-            if k == ArmFixup.Prel32 {
+            if k != ArmFixup.Abs32 {
                 value = value.minus(place)
             }
             let signed: ?i64 = value.checked_signed()
@@ -233,6 +243,13 @@ fn (k: ArmFixup).instruction(word: u32, place: u64, sum: Wide) u32!RelocationErr
         }
         ArmFixup.AddAbsLo12Nc, ArmFixup.TlsleAddTprelLo12Nc => {
             return arm_imm12(word, u32(sum.lo & 0xfff))
+        }
+        ArmFixup.TlsLoadLo12 => {
+            let load: ?ArmFixup = arm_page_offset(word)
+            if load == null || load == ArmFixup.AddAbsLo12Nc {
+                return RelocationError.Unsupported
+            }
+            return try load.instruction(word, place, sum)
         }
         ArmFixup.Ldst8AbsLo12Nc => return try arm_scaled_lo12(word, sum.lo, 0)
         ArmFixup.Ldst16AbsLo12Nc => return try arm_scaled_lo12(word, sum.lo, 1)

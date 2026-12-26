@@ -410,16 +410,23 @@ static void test_faults(void) {
 
 #ifdef KOVA_SYS_UNWINDS
 // ── The walk of a fault's stack ─────────────────────────────────────────────────────────────
+static uint8_t *fault_from;
+static bool fault_whole;
+
+#if defined(__aarch64__)
+// A leaf with no unwind row, interrupted by a read of the protected page.
+__attribute__((noinline)) static void fault_read(void) {
+    (void)*(volatile uint8_t *)fault_from;
+}
+#else
 void kova__crypto_EverCrypt_AEAD_encrypt_expand_aes128_gcm_no_check(
     uint8_t *key, uint8_t *iv, uint32_t iv_n, uint8_t *more, uint32_t more_n, uint8_t *plain, uint32_t n, uint8_t *cipher, uint8_t *tag);
 
-static uint8_t *aes_from;
-static bool fault_whole;
-
-static void aes_encrypt(void) {
+static void fault_read(void) {
     static uint8_t key[16], iv[12], to[4096], tag[16];
-    kova__crypto_EverCrypt_AEAD_encrypt_expand_aes128_gcm_no_check(key, iv, sizeof iv, NULL, 0, aes_from, 4096, to, tag);
+    kova__crypto_EverCrypt_AEAD_encrypt_expand_aes128_gcm_no_check(key, iv, sizeof iv, NULL, 0, fault_from, 4096, to, tag);
 }
+#endif
 
 static size_t walk_length(const struct kova_sys_fault *fault) {
     struct kova_sys_walk w;
@@ -433,7 +440,23 @@ static size_t walk_length(const struct kova_sys_fault *fault) {
 // As Windows' own walk goes: the same addresses, from this function's caller on.
 static void check_walk(void) {
     void *theirs[64];
+#if defined(__aarch64__)
+    // RtlCaptureStackBackTrace follows the frame chain here, missing C callers.
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    size_t n = 0;
+    while (n < 64) {
+        ULONG_PTR image, frame;
+        void *data;
+        RUNTIME_FUNCTION *row = RtlLookupFunctionEntry(c.Pc, &image, NULL);
+        if (row == NULL) break;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Pc, row, &c, &data, &frame, NULL);
+        if (!c.Pc) break;
+        theirs[n++] = (void *)c.Pc;
+    }
+#else
     const size_t n = RtlCaptureStackBackTrace(1, 64, theirs, NULL);
+#endif
     struct kova_sys_walk w;
     uintptr_t frame;
     size_t same = 0;
@@ -457,8 +480,9 @@ static int CALLBACK check_walk_compared(const void *a, const void *b) {
     return memcmp(a, b, 1);
 }
 
-// Each row of the tables of this program and of Windows' own DLLs, at the end of each instruction that its prologue notes and
-// after them all, is undone as `RtlVirtualUnwind` does it, over a stack of random numbers.
+// Compare with RtlVirtualUnwind over a stack of random numbers, at each
+// instruction in this program on arm64, at each prologue step and in the
+// body in both this program and system DLLs on x64.
 static void check_rows(HMODULE module) {
     static uint64_t stack[1 << 17];
     uint64_t random = 0x8afc34e562d19b07;
@@ -474,6 +498,20 @@ static void check_rows(HMODULE module) {
     RUNTIME_FUNCTION *const rows = (void *)(image + table.VirtualAddress);
     size_t same = 0, unlike = 0;
     for (size_t k = 0; k < table.Size / sizeof *rows; k++) {
+#if defined(__aarch64__)
+        const uint32_t d = rows[k].UnwindData;
+        const unsigned length = d & 3 ? d >> 2 & 2047 : *(const uint32_t *)(image + d) & 0x3ffff;
+        // Include every epilogue, from the first restore to the return.
+        for (unsigned i = 0; i < length; i++) {
+            const uintptr_t at = image + rows[k].BeginAddress + 4 * i;
+            CONTEXT c = {.ContextFlags = CONTEXT_FULL, .Pc = at, .Sp = sp, .Fp = sp + 1024, .Lr = sp + 2048};
+            struct kova_sys_walk w = {.pc = at, .sp = sp, .fp = c.Fp, .lr = c.Lr, .hi = hi, .leaf = true};
+            const bool ok = kova_walk_unwind(&w, image, &rows[k]);
+            void *data;
+            ULONG_PTR frame;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at, &rows[k], &c, &data, &frame, NULL);
+            const bool as_theirs = ok && w.pc == c.Pc && w.sp == c.Sp && w.fp == c.Fp;
+#else
         if (rows[k].UnwindData & 1) continue;
         const struct kova_unwind_info *u = (const void *)(image + rows[k].UnwindData);
         for (size_t i = 0; i <= u->codes; i += i < u->codes ? kova_unwind_size(u, i) : 1) {
@@ -482,7 +520,7 @@ static void check_rows(HMODULE module) {
             if (*(const uint8_t *)at == 0xc3) continue; // a `ret` alone, whose frame is gone
             CONTEXT c = {.ContextFlags = CONTEXT_FULL, .Rip = at, .Rsp = sp, .Rbx = sp + 1024, .Rbp = sp + 1040, .Rsi = sp + 1056, .Rdi = sp + 1072,
                          .R12 = sp + 1088, .R13 = sp + 1104, .R14 = sp + 1120, .R15 = sp + 1136};
-            struct kova_sys_walk w = {.rip = at, .rsp = sp, .rbx = c.Rbx, .rbp = c.Rbp, .rsi = c.Rsi, .rdi = c.Rdi,
+            struct kova_sys_walk w = {.pc = at, .sp = sp, .rbx = c.Rbx, .fp = c.Rbp, .rsi = c.Rsi, .rdi = c.Rdi,
                                       .r12 = c.R12, .r13 = c.R13, .r14 = c.R14, .r15 = c.R15, .hi = hi};
             const bool ok = kova_walk_unwind(&w, image, &rows[k]);
             void *data;
@@ -490,8 +528,9 @@ static void check_rows(HMODULE module) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at, &rows[k], &c, &data, &frame, NULL);
             // One that leaves the stack, by an interrupted thread's stack pointer read from it, ends the walk.
             const bool as_theirs = c.Rsp <= sp || c.Rsp > hi ? !ok
-                                                             : ok && w.rip == c.Rip && w.rsp == c.Rsp && w.rbx == c.Rbx && w.rbp == c.Rbp && w.rsi == c.Rsi &&
+                                                             : ok && w.pc == c.Rip && w.sp == c.Rsp && w.rbx == c.Rbx && w.fp == c.Rbp && w.rsi == c.Rsi &&
                                                                    w.rdi == c.Rdi && w.r12 == c.R12 && w.r13 == c.R13 && w.r14 == c.R14 && w.r15 == c.R15;
+#endif
             if (as_theirs) same++;
             else if (unlike++ < 5) fprintf(stderr, "  %#lx, %llu bytes in\n", rows[k].BeginAddress, at - image - rows[k].BeginAddress);
         }
@@ -500,7 +539,28 @@ static void check_rows(HMODULE module) {
 }
 
 static void test_unwind_rows(void) {
+#if defined(__aarch64__)
+    const uint8_t *end;
+    const uint32_t truncated[] = {0x08000002, 0xe0e3e3e3}; // alloc_l without its size
+    const uint32_t bad_index[] = {0x09200002, 0xe3e3e3e4}; // single epilogue, index 4 in four bytes
+    CHECK(kova_arm_codes(bad_index, 1, &end) == NULL);
+    CHECK(kova_arm_codes(NULL, 0, &end) == NULL);
+    RUNTIME_FUNCTION malformed = {.BeginAddress = 0, .UnwindData = 0};
+    struct kova_sys_walk w = {.pc = (uintptr_t)truncated, .lr = 8, .leaf = true};
+    CHECK(!kova_walk_unwind(&w, w.pc, &malformed));
+    // sub sp; stp x19, lr; body; ldp x19, lr; add sp; ret. Between
+    // allocation and the store (or after the load), lr is still live.
+    const RUNTIME_FUNCTION pair = {.UnwindData = 0x00a10019};
+    uint64_t saved[2] = {0, 16};
+    const uintptr_t sp = (uintptr_t)saved;
+    for (unsigned i = 1; i <= 4; i++) {
+        w = (struct kova_sys_walk){.pc = 4 * i, .sp = sp, .hi = sp + 16, .lr = 8, .leaf = true};
+        CHECK(kova_walk_unwind(&w, 0, &pair) && w.sp == sp + 16 && w.pc == (i == 1 || i == 4 ? 8 : 16));
+    }
+    static const wchar_t *const names[] = {NULL};
+#else
     static const wchar_t *const names[] = {NULL, L"ntdll.dll", L"kernelbase.dll", L"ucrtbase.dll"};
+#endif
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) check_rows(GetModuleHandleW(names[i]));
 }
 
@@ -512,8 +572,13 @@ static void fault_walked(const struct kova_sys_fault *fault) {
     CONTEXT at = *(const CONTEXT *)fault->os;
     struct kova_sys_fault spoiled = *fault;
     spoiled.os = &at;
+#if defined(__aarch64__)
+    const DWORD64 real[] = {at.Sp, at.Fp, at.Lr, at.Pc};
+    DWORD64 *const set[] = {&at.Sp, &at.Fp, &at.Lr, &at.Pc};
+#else
     const DWORD64 real[] = {at.Rsp, at.Rbp, at.Rbx, at.Rsi, at.Rdi, at.R12, at.R14, at.Rip};
     DWORD64 *const set[] = {&at.Rsp, &at.Rbp, &at.Rbx, &at.Rsi, &at.Rdi, &at.R12, &at.R14, &at.Rip};
+#endif
     uint64_t random = 0x8afc34e562d19b07;
     for (int round = 0; round < 20000; round++) {
         for (size_t i = 0; i < sizeof set / sizeof *set; i++) {
@@ -533,17 +598,17 @@ static void walk_main(const char *where) {
     if (where[0] == 'r') {
         // The real handler, of a block freed on the checking heap.
         CHECK(kova_heap_check_start());
-        aes_from = kova_alloc(4096, here);
-        free(aes_from);
-        aes_encrypt();
+        fault_from = kova_alloc(4096, here);
+        free(fault_from);
+        fault_read();
         return;
     }
     kova_sys_faults_start(fault_walked);
     volatile char *p = fault_page();
     fault_wanted = (uintptr_t)p;
-    aes_from = (uint8_t *)p;
+    fault_from = (uint8_t *)p;
     fault_whole = where[0] != 'a';
-    if (!fault_whole) aes_encrypt();
+    if (!fault_whole) fault_read();
     else p[0] = 1;
 }
 

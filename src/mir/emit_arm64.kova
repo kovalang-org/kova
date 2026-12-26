@@ -1,9 +1,9 @@
-//! arm64 fragments, for Linux and Apple targets alike: lay out a body's
+//! arm64 fragments, for Linux, Apple and Windows targets: lay out a body's
 //! frame from its allocation and encode its instructions and the
 //! allocation's edits. The sections beside the code, the frame layout, the
 //! PC table and jump tables are the x86-64 emitter's (`Sections`, `Frame`).
 //!
-//! A frame keeps its record (`x29`, `x30`) at its low end, above the
+//! On Linux and Apple targets a frame keeps its record (`x29`, `x30`) at its low end, above the
 //! outgoing area, with `x29` pointing at it, the preserved registers the
 //! body writes just above (and, in a body C calls, the low halves of
 //! `v8`–`v15` C expects kept), then every slot and spill at a positive
@@ -106,7 +106,8 @@ struct ArmPlace {
 
 // A body's frame as encoding reads it. `sp` moves down by `size`: the
 // outgoing area, then `top` bytes up to the frame's top, where homes are
-// placed down from.
+// placed down from. With a fixed record instead, `size` is the area below
+// that record and `top` the distance from the record to the caller's sp.
 struct ArmFrame {
     size: u64,
     top: u64,
@@ -126,6 +127,11 @@ struct ArmFrame {
 pub struct ArmEmitter {
     // Check each body's allocation (`Allocator.check`) before emitting it.
     pub check: bool,
+    // Windows unwinds a fixed record above the locals. The slots and
+    // spills then start at sp, not at the record.
+    pub unwind: bool = false,
+    locals: abi::ArmReg = abi::ARM_FP,
+    returns: List<usize> = List<usize>.new(),
     // What the last body refused (`EmitError.Unsupported`) uses that this
     // back end doesn't build, in the writer's words.
     pub gap: String,
@@ -193,6 +199,7 @@ pub fn ArmEmitter.new() ArmEmitter {
         at_inst: 0,
         seed_slot: null,
         retain: Retain{ .. },
+        ..
     }
 }
 
@@ -210,15 +217,20 @@ pub fn (w: mut ArmEmitter)->end_body() {
     keep(mut w.addresses, 8, mut w.retain)
     keep(mut w.slot_offsets, 8, mut w.retain)
     keep_pushed(mut w.saves, 16, 0, mut w.retain)
+    if w.unwind {
+        keep_pushed(mut w.returns, 8, 0, mut w.retain)
+    }
     keep(mut w.landings, 1, mut w.retain)
     for k in 0..<2 {
         keep_pushed(mut w.ways[k], 4, 0, mut w.retain)
     }
     keep_pushed(mut w.gone, 8, 0, mut w.retain)
     if w.retain.bytes > WORKSPACE_BYTES {
+        let unwind: bool = w.unwind
         let check: bool = w.check
         w.* = ArmEmitter.new()
         w.check = check
+        w.unwind = unwind
     }
 }
 
@@ -309,6 +321,11 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
     // Positions keep their alignment down from the area's top, so a
     // realigned frame's top, `sp + outgoing + top`, is a multiple of the
     // strictest too.
+    w.locals = abi::ARM_FP
+    if w.unwind {
+        w.locals = abi::ARM_SP
+        fixed = 0
+    }
     let area: u64 = align_up(fixed + w.frame.end, 16)
     let top: u64 = align_up(outgoing + area, alignment) - outgoing
     let size: u64 = outgoing + top
@@ -327,6 +344,7 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
         && outgoing == 0
         && w.saves.len() == 0
         && m.leaf()
+        && (!w.unwind || !m.has_panic())
     )
     // `stack` moves `sp` by two 12-bit immediates, a realigned frame's by up
     // to the alignment more.
@@ -334,18 +352,24 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
         w.gap = "a stack frame of 16 MiB or more"
         return EmitError.Unsupported
     }
+    var homes: u64 = top
+    var incoming: u64 = top
+    if w.unwind {
+        homes = size
+        incoming = align_up(caller_sp, 16)
+    }
     fit(mut w.slot_offsets, slots, 0)
     for k in 0..<slots {
         if w.frame.shapes[k].slab {
             w.slot_offsets[k] = w.frame.positions[k]
         } else {
-            w.slot_offsets[k] = top - w.frame.positions[k]
+            w.slot_offsets[k] = homes - w.frame.positions[k]
         }
     }
-    w.spill_top = top - w.frame.spill_base
+    w.spill_top = homes - w.frame.spill_base
     let frame = ArmFrame{
         size: size,
-        top: top,
+        top: incoming,
         outgoing: outgoing,
         caller_sp: caller_sp,
         alignment: alignment,
@@ -379,6 +403,19 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
         cold = w.cold_at
         w.s->part(mut out, cold, w.e.code.len(), exported)
     }
+    if w.unwind && !frameless {
+        // The frame section on arm64 is the code length (excluding the
+        // literal pool), saved registers in store order and each return's
+        // first instruction. All epilogues undo the same prologue.
+        w.s.frames->append(u32.to_little_endian(u32(w.body_size)))
+        w.s.frames->append(u32.to_little_endian(u32(w.saves.len())))
+        for saved in w.saves {
+            w.s.frames->append(u32.to_little_endian(u32(saved.reg)))
+        }
+        for at in w.returns {
+            w.s.frames->append(u32.to_little_endian(u32(at)))
+        }
+    }
     return w.s->finish(mut out, w.e.code, w.body_size, 16, name, exported, pc, cold, 2)
 }
 
@@ -406,7 +443,10 @@ fn (w: mut ArmEmitter)->encode(
     w.nears->clear()
     w.seed_slot = null
     w.at_inst = 0
-    if !frame.frameless {
+    w.returns->clear()
+    if w.unwind && !frame.frameless {
+        w->enter_fixed(frame, mut out)
+    } else if !frame.frameless {
         if frame.realigned {
             // `sp` rounded down from the frame's size below the caller's is
             // at most the alignment less 16 further: that much more is
@@ -441,7 +481,7 @@ fn (w: mut ArmEmitter)->encode(
             w.e->mov(abi::ArmWidth.X, abi::ARM_FP, xr(16))
         }
     }
-    if frame.realigned {
+    if frame.realigned && !w.unwind {
         w.e->memory(
             abi::ArmAccess.Store,
             abi::ArmSize.B8,
@@ -450,7 +490,9 @@ fn (w: mut ArmEmitter)->encode(
             i64(frame.caller_sp),
         )
     }
-    w->saved(abi::ArmAccess.Store)
+    if !w.unwind {
+        w->saved(abi::ArmAccess.Store)
+    }
     // The sanitizer's entry hooks, with the inputs kept around them: every
     // argument register but the vector ones no input is in, and x8, a C
     // result's address.
@@ -660,6 +702,11 @@ fn (w: mut ArmEmitter)->split(m: Func) bool {
         if w.local_jumps[j].at >= cold {
             w.local_jumps[j].at += added
             w.local_jumps[j].to += added
+        }
+    }
+    for j in 0..<w.returns.len() {
+        if w.returns[j] >= cold {
+            w.returns[j] += added
         }
     }
     for j in usize(w.cold)..<m.insts.len() {
@@ -1115,7 +1162,7 @@ fn (w: mut ArmEmitter)->spill_pair(first: Edit, second: Edit) bool {
         abi::ArmSize.B8,
         general(low),
         general(high),
-        abi::ARM_FP,
+        w.locals,
         offset,
     )
     return true
@@ -1275,11 +1322,11 @@ fn (w: mut ArmEmitter)->spill_slot(load: bool, r: u8, slot: u32, wide: bool) {
         } else {
             size = abi::ArmVectorSize.D
         }
-        w.e->vector_memory(load, size, vreg(r), abi::ARM_FP, offset)
+        w.e->vector_memory(load, size, vreg(r), w.locals, offset)
     } else if load {
-        w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, general(r), abi::ARM_FP, offset)
+        w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, general(r), w.locals, offset)
     } else {
-        w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, general(r), abi::ARM_FP, offset)
+        w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, general(r), w.locals, offset)
     }
 }
 
@@ -1304,7 +1351,7 @@ fn (w: ArmEmitter).slot_at(slot: SlotId) ArmPlace {
     if w.frame.shapes[k].slab {
         return ArmPlace{ base: general(ARM_SLAB), offset: i64(w.slot_offsets[k]) }
     }
-    return ArmPlace{ base: abi::ARM_FP, offset: i64(w.slot_offsets[k]) }
+    return ArmPlace{ base: w.locals, offset: i64(w.slot_offsets[k]) }
 }
 
 // `regs` stored below `sp` (`Store`, `sp` moved down first) or loaded back
@@ -1987,6 +2034,9 @@ fn (w: mut ArmEmitter)->fuse_jumps(m: Func, x: Allocator) {
     for j in 0..<w.local_jumps.len() {
         let local: LocalJump = w.local_jumps[j]
         w.local_jumps[j] = LocalJump{ at: moved(w.gone, local.at), to: moved(w.gone, local.to) }
+    }
+    for j in 0..<w.returns.len() {
+        w.returns[j] = moved(w.gone, w.returns[j])
     }
     for j in 0..<w.nears.len() {
         w.nears[j].at = moved(w.gone, w.nears[j].at)
@@ -3059,7 +3109,7 @@ fn (w: mut ArmEmitter)->inst(
             } else {
                 how = abi::ArmAccess.Load
             }
-            if frame.realigned {
+            if frame.realigned && !w.unwind {
                 w.e->memory(
                     abi::ArmAccess.Load,
                     abi::ArmSize.B8,
@@ -3074,7 +3124,7 @@ fn (w: mut ArmEmitter)->inst(
             after = false
         }
         Op.StackRecord => {
-            if frame.realigned {
+            if frame.realigned && !w.unwind {
                 w.e->memory(
                     abi::ArmAccess.Load,
                     abi::ArmSize.B8,
@@ -3375,6 +3425,21 @@ fn (w: mut ArmEmitter)->ret(
         }
         w->record_parts(m, true, record, base)
     }
+    if w.unwind && !frame.frameless {
+        w.returns->push(w.e.at())
+        w.e->mov_sp(abi::ARM_SP, abi::ARM_FP)
+        w->fixed_saves(true)
+        w.e->pair(
+            true,
+            abi::ArmPair.PostIndex,
+            abi::ARM_FP,
+            abi::ARM_LR,
+            abi::ARM_SP,
+            i64(frame.top),
+        )
+        w.e->ret()
+        return
+    }
     w->saved(abi::ArmAccess.Load)
     if frame.frameless {} else if frame.realigned {
         w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, xr(16), abi::ARM_FP, i64(frame.caller_sp))
@@ -3396,4 +3461,64 @@ fn (w: mut ArmEmitter)->ret(
         w->stack(abi::ArmArith.Add, frame.top)
     }
     w.e->ret()
+}
+
+// A panic path in an otherwise frameless leaf makes a frame of its own.
+// Where every such frame needs a row, make the record on entry instead.
+fn (m: Func).has_panic() bool {
+    for i in m.insts {
+        match i.op {
+            Op.Panic => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Windows: one unwind code per instruction, in reverse order on entry,
+// forward on exit. Setting x29 last leaves even a variable allocation
+// outside the prologue: unwinding always starts by copying x29 to sp.
+fn (w: mut ArmEmitter)->enter_fixed(frame: ArmFrame, out: mut image::Packet<image::Image>) {
+    w.e->pair(false, abi::ArmPair.PreIndex, abi::ARM_FP, abi::ARM_LR, abi::ARM_SP, -i64(frame.top))
+    w->fixed_saves(false)
+    w.e->mov_sp(abi::ARM_FP, abi::ARM_SP)
+    var reserve: u64 = frame.size
+    if frame.realigned {
+        reserve += frame.alignment - 16
+    }
+    if reserve + frame.top >= ARM_PAGE {
+        w.e->imm(xr(15), reserve / 16)
+        w->call(named(mut out, "C", "__chkstk"))
+    }
+    w->stack(abi::ArmArith.Sub, reserve)
+    if frame.realigned {
+        w->add_imm(xr(16), abi::ARM_SP, i64(frame.alignment - 1))
+        let bits = u32(ctz64(frame.alignment))
+        w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsr, xr(16), xr(16), bits)
+        w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsl, xr(16), xr(16), bits)
+        w.e->mov_sp(abi::ARM_SP, xr(16))
+    }
+}
+
+fn (w: mut ArmEmitter)->fixed_saves(load: bool) {
+    for i in 0..<w.saves.len() {
+        var k: usize = i
+        if load {
+            k = w.saves.len() - 1 - i
+        }
+        let s: ArmSave = w.saves[k]
+        if is_vec(s.reg) {
+            w.e->vector_memory(load, abi::ArmVectorSize.D, vreg(s.reg), abi::ARM_SP, s.offset)
+        } else if load {
+            w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, general(s.reg), abi::ARM_SP, s.offset)
+        } else {
+            w.e->memory(
+                abi::ArmAccess.Store,
+                abi::ArmSize.B8,
+                general(s.reg),
+                abi::ARM_SP,
+                s.offset,
+            )
+        }
+    }
 }

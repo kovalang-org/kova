@@ -1,4 +1,4 @@
-//! COFF relocatable object writer for selected x86-64 code, not a linker: the
+//! COFF relocatable object writer for selected native code, not a linker: the
 //! user's C toolchain links it for Windows. As the ELF writer, it takes the
 //! real C spellings at the ABI boundary from the caller (`ObjectNames`); other
 //! qualified names are object-local.
@@ -185,6 +185,7 @@ struct CoffUnwind {
     shared: u32 = 0,
     infos: Win64Infos = Win64Infos{ .. },
     encoder: abi::X86Encoder,
+    arm: bool,
 }
 
 // Appends `name` as a symbol's or section's eight bytes: itself, or its
@@ -243,7 +244,8 @@ fn (o: mut CoffObject)->unwind(
     f: image::Fragment,
     numbers: []u32,
 ) !ObjectError {
-    let made: ?List<Win64Row> = win64_rows(
+    let made: ?List<Win64Row> = windows_rows(
+        u.arm,
         p.pool(),
         p.rows.sections(f),
         p.rows.fixups(f),
@@ -252,6 +254,7 @@ fn (o: mut CoffObject)->unwind(
     if made == null {
         return ObjectError.InvalidImage
     }
+    let stride: usize = unwind_size(u.arm)
     var rows = List<UnwindRow>.new()
     var from: usize = 0
     for i, m in made {
@@ -268,10 +271,10 @@ fn (o: mut CoffObject)->unwind(
         rows->push(row)
         // The rows of one section of code are one section.
         if i + 1 == made.len() || made[i + 1].section != m.section {
-            let size = u64(12 * (rows.len() - from))
+            let size = u64(stride * (rows.len() - from))
             let to: u32 = o->unwind_section(mut u, CoffKind.UnwindRow, number, size)
             for k in from..<rows.len() {
-                u->put_row(to, u64(12 * (k - from)), rows[k])
+                u->put_row(to, u64(stride * (k - from)), rows[k])
             }
             from = rows.len()
         }
@@ -323,16 +326,17 @@ fn (o: mut CoffObject)->unwind_info(u: mut CoffUnwind, info: []u8) u32 {
 fn (u: mut CoffUnwind)->put_row(number: u32, at: u64, row: UnwindRow) {
     let code: u32 = section_symbol(row.code)
     u.bytes->append(u32.to_little_endian(row.start))
-    u.bytes->append(u32.to_little_endian(row.end))
+    var kind: u16 = RELOC_IMAGE32
+    if u.arm {
+        kind = 2  // ARM64_ADDR32NB
+    } else {
+        u.bytes->append(u32.to_little_endian(row.end))
+    }
     u.bytes->append(u32.to_little_endian(row.info_offset))
-    for k, symbol in [code, code, section_symbol(row.info)] {
+    let symbols: [3]u32 = [code, code, section_symbol(row.info)]
+    for k, symbol in symbols[usize(u.arm)..] {
         u.relocations->push(
-            CoffRelocation{
-                section: number,
-                offset: at + u64(4 * k),
-                symbol: symbol,
-                kind: RELOC_IMAGE32,
-            },
+            CoffRelocation{ section: number, offset: at + u64(4 * k), symbol: symbol, kind: kind },
         )
     }
 }
@@ -439,9 +443,7 @@ pub fn write_coff_object(
     let machine: u16
     match arch {
         target::Arch.X8664 => machine = 0x8664
-        // Its relocations aren't written yet. An `adrp`'s addend reaches 1 MiB,
-        // so a target there must be a symbol near it, not a section's.
-        target::Arch.Arm64 => return ObjectError.Unsupported
+        target::Arch.Arm64 => machine = COFF_ARM64
         target::Arch.Wasm => return ObjectError.Unsupported
     }
     let im: image::Image = p.rows
@@ -454,7 +456,7 @@ pub fn write_coff_object(
     var numbers = List<u32>.new()
     var target_firsts = List<usize>.new()
     var targets = List<?CoffTarget>.new()
-    var unwind = CoffUnwind{ encoder: abi::X86Encoder.new(), .. }
+    var unwind = CoffUnwind{ encoder: abi::X86Encoder.new(), arm: arch == target::Arch.Arm64, .. }
     for f in fragments {
         let first: usize = numbers.len()
         let sections: []image::Section = im.sections(f)
@@ -591,6 +593,9 @@ pub fn write_coff_object(
                 }
                 shown->append(".")
                 shown->append(p.bytes(s.local_code.role))
+            } else if arch == target::Arch.Arm64 && range.offset != 0 {
+                // PAGEBASE_REL21 has only a signed 21-bit byte addend.
+                shown = List<u8>.from("$${number:x}.${range.offset:x}")
             } else {
                 targets[target_firsts[fi] + si] = CoffTarget{
                     symbol: section_symbol(number),
@@ -683,7 +688,12 @@ pub fn write_coff_object(
             }
             let at: usize = o.sections[usize(number) - 1].bytes_at
             let len = usize(sections[usize(fix.section)].bytes.len)
-            let kind: u16 = try coff_fixup(mut out[at..<(at + len)], fix, to)
+            let kind: u16
+            if arch == target::Arch.Arm64 {
+                kind = try arm_coff_fixup(mut out[at..<(at + len)], fix, to)
+            } else {
+                kind = try coff_fixup(mut out[at..<(at + len)], fix, to)
+            }
             relocations->push(
                 CoffRelocation{
                     section: number,
@@ -714,8 +724,11 @@ pub fn write_coff_object(
         section.bytes_at = out.len()
         out->append(unwind.bytes[made_at..<(made_at + size)])
         made_at += size
-        // Three a row: a section of `.xdata` here has one, after four bytes.
+        // One per word except the header of an x64 chain.
         section.relocations = size / 12 * 3
+        if unwind.arm {
+            section.relocations = size / 4
+        }
         let rows: []CoffRelocation = unwind.relocations[rows_at..<(rows_at + section.relocations)]
         put_relocations(mut out, mut section, number, rows)
         rows_at += section.relocations
@@ -807,4 +820,52 @@ fn (s: CoffSection).relocation_count() u16 {
 // COMDATs of one name for the same.
 fn numbered(section: u32) List<u8> {
     return List<u8>.from("$${section:x}")
+}
+
+// ARM64 COFF stores the addend in the instruction itself. For ADRP the
+// 21-bit field is in bytes, not pages, until the linker applies it.
+fn arm_coff_fixup(bytes: mut []u8, fix: image::Fixup, to: CoffTarget) u16!ObjectError {
+    let k: ?abi::ArmFixup = abi::ArmFixup.from_tag(fix.kind)
+    if k == null || to.tls {
+        return ObjectError.Unsupported
+    }
+    if fix.offset > u64(bytes.len()) || k.file_width() > bytes.len() - usize(fix.offset) {
+        return ObjectError.InvalidImage
+    }
+    let at = usize(fix.offset)
+    let addend: ?i64 = math::checked_add(i64(to.offset), fix.addend)
+    if addend == null {
+        return ObjectError.Unsupported
+    }
+    let kind: u16
+    match k {
+        abi::ArmFixup.Abs64 => kind = 14
+        abi::ArmFixup.Prel32 => {
+            let past: ?i64 = math::checked_add(addend, 4)
+            if past == null || i32.checked(past) == null {
+                return ObjectError.Unsupported
+            }
+            bytes[at..<(at + 4)] = i32.to_little_endian(i32(past))
+            return 17
+        }
+        abi::ArmFixup.Call26 => kind = 3
+        abi::ArmFixup.AdrPrelPgHi21 => {
+            if addend < -1048576 || addend >= 1048576 {
+                return ObjectError.Unsupported
+            }
+            let bits: u32 = u32.wrap(addend) & 0x1fffff
+            let insn: u32 = le32(bytes, at) & 0x9f00001f
+            bytes[at..<(at + 4)] = u32.to_little_endian(
+                insn | ((bits & 3) << 29) | ((bits >> 2) << 5),
+            )
+            return 4
+        }
+        abi::ArmFixup.AddAbsLo12Nc => kind = 6
+        abi::ArmFixup.Ldst64AbsLo12Nc => kind = 7
+        _ => return ObjectError.Unsupported
+    }
+    if k.apply_file(mut bytes[at..], 0, abi::FileBinding.WeakZero, addend).error != null {
+        return ObjectError.Unsupported
+    }
+    return kind
 }

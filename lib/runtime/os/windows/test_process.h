@@ -111,8 +111,12 @@ static int process_child(int argc, char **argv) {
     } else if (strcmp(role, "write") == 0) {
         *(volatile int *)16 = 1;
     } else if (strcmp(role, "divide") == 0) {
+#if defined(__aarch64__)
+        RaiseException((DWORD)STATUS_INTEGER_DIVIDE_BY_ZERO, 0, 0, NULL); // sdiv doesn't trap
+#else
         volatile int one = 1, zero = 0;
         return one / zero;
+#endif
     } else if (strcmp(role, "illegal") == 0) {
         RaiseException((DWORD)STATUS_ILLEGAL_INSTRUCTION, 0, 0, NULL);
     } else if (strcmp(role, "abort") == 0) {
@@ -833,7 +837,12 @@ static void test_process_environment(void) {
     const kova_string clear[] = {text("*"), text("+b"), text("+A"), text("-SYSTEMROOT")}, set[] = {text(""), text("2"), text("1"), text("")};
     e = run((struct launch){.role = "env", .steps = clear, .values = set, .step_count = 3});
     CHECK(e.failure == 0 && env_count(e.out, "SystemRoot") == 1 && e.out.len > 8 && memcmp(e.out.ptr, "A=1\0b=2\0", 8) == 0);
-    CHECK(e.out.len == 8 + strlen((const char *)e.out.ptr + 8) + 1);
+    size_t prefix = 8;
+#if defined(__aarch64__)
+    // Windows on Arm may insert the child's architecture even in a cleared environment.
+    if (env_holds(e.out, "PROCESSOR_ARCHITECTURE=ARM64")) prefix += sizeof "PROCESSOR_ARCHITECTURE=ARM64";
+#endif
+    CHECK(e.out.len > prefix && e.out.len == prefix + strlen((const char *)e.out.ptr + prefix) + 1);
     ended_free(&e);
     struct ended bare = run((struct launch){.role = "exit", .args = REF(text("4")), .arg_count = 1, .steps = (const kova_string[]){text("*"), text("-SystemRoot")}, .values = set, .step_count = 2});
     CHECK(bare.failure == 0 && bare.code == 4);

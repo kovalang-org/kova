@@ -1,4 +1,4 @@
-//! Windows executable writer for x86-64: what Kova's linker writes for a pure
+//! Windows executable writer for x86-64 and arm64: what Kova's linker writes for a pure
 //! program, as `elf.kova` writes a static Linux one, from the same layout.
 //! The C library is a DLL on Windows as `libSystem` is on macOS: each C name
 //! no input defines is imported from the DLL whose list has it.
@@ -31,7 +31,6 @@ const PE_DIRECTORIES: usize = 16
 // `jmp [rip + slot]`, and two bytes that are never reached.
 const THUNK: [8]u8 = [0xff, 0x25, 0, 0, 0, 0, 0xcc, 0xcc]
 const TLS_DIRECTORY_SIZE: u64 = 40
-const UNWIND_ROW_SIZE: u64 = 12
 
 pub fn coff_format() Format {
     var segments = List<SegmentSpec>.new()
@@ -181,7 +180,8 @@ fn (linked: Linked).frames(l: Link) ImageFrames!LinkError {
     var e = abi::X86Encoder.new()
     for fi in 0..<linked.bound.generated {
         let o: ObjectRef = linked.bound.objects[usize(fi)].object
-        let made: ?List<Win64Row> = win64_rows(
+        let made: ?List<Win64Row> = windows_rows(
+            linked.layout.arch == target::Arch.Arm64,
             l.sources[usize(o.source)].pool(),
             l.sections(o),
             l.fixups(o),
@@ -232,7 +232,12 @@ fn (lay: Layout).unwind_row(row: FrameRow, infos: u64) [3]u64 {
     return [at + u64(row.start), at + u64(row.end), infos + u64(row.info)]
 }
 
-fn put_unwind_row(out: mut List<u8>, at: usize, row: [3]u64) {
+fn put_unwind_row(out: mut List<u8>, at: usize, row: [3]u64, arm: bool) {
+    if arm {
+        set32(mut out, at, row[0])
+        set32(mut out, at + 4, row[2])
+        return
+    }
     for k, x in row {
         set32(mut out, at + 4 * k, x)
     }
@@ -248,22 +253,36 @@ fn (lay: Layout).segment_range(c: Class) [2]u64 {
 // Sorts the unwind table by address, as Windows searches it, and checks that
 // it can: rows of code, none over another.
 fn (lay: mut Layout)->sort_unwind() !LinkError {
+    let arm: bool = lay.arch == target::Arch.Arm64
+    let stride: usize = unwind_size(arm)
     let k: usize = lay.segment_index(Class.Unwind) ?? 0
     let code: [2]u64 = lay.segment_range(Class.Code)
     let data: [2]u64 = lay.segment_range(Class.ReadOnly)
     // A row is never of zeros that the file leaves out.
-    if (
-        lay.segments[k].size % UNWIND_ROW_SIZE != 0
-        || lay.segments[k].backed != lay.segments[k].size
-    ) {
+    if lay.segments[k].size % u64(stride) != 0 || lay.segments[k].backed != lay.segments[k].size {
         return LinkError.InvalidImage
     }
-    let bytes: mut List<u8> = mut lay.segments[k].bytes
+    let bytes: []u8 = lay.segments[k].bytes
     var rows = List<[3]u64>.new()
-    for at in 0..<(bytes.len() / usize(UNWIND_ROW_SIZE)) {
+    for at in 0..<(bytes.len() / stride) {
         var row: [3]u64 = [0, 0, 0]
-        for i in 0..<3 {
-            row[i] = u64(le32(bytes, 12 * at + 4 * i))
+        row[0] = u64(le32(bytes, stride * at))
+        row[2] = u64(le32(bytes, stride * at + stride - 4))
+        if !arm {
+            row[1] = u64(le32(bytes, stride * at + 4))
+        } else if row[2] % 4 == 0 {
+            if row[2] < data[0] || row[2] + 4 > data[1] {
+                return LinkError.InvalidImage
+            }
+            let ro: usize = lay.segment_index(Class.ReadOnly) ?? 0
+            let header: u32 = le32(lay.segments[ro].bytes, usize(row[2] - data[0]))
+            row[1] = row[0] + 4 * u64(header & 0x3ffff)
+        } else {
+            // Clang also writes packed rows: the length is in the row.
+            if row[2] % 4 == 3 {
+                return LinkError.UnsupportedObject
+            }
+            row[1] = row[0] + 4 * ((row[2] >> 2) & 0x7ff)
         }
         rows->push(row)
     }
@@ -276,14 +295,15 @@ fn (lay: mut Layout)->sort_unwind() !LinkError {
             row[0] < from
             || row[1] < row[0]
             || row[1] > code[1]
-            || row[2] % 4 != 0
-            || row[2] < data[0]
-            || row[2] >= data[1]
+            || (
+                (!arm || row[2] % 4 == 0)
+                && (row[2] % 4 != 0 || row[2] < data[0] || row[2] >= data[1])
+            )
         ) {
             return LinkError.InvalidImage
         }
         from = row[1]
-        put_unwind_row(mut bytes, 12 * i, row)
+        put_unwind_row(mut lay.segments[k].bytes, stride * i, row, arm)
     }
 }
 
@@ -336,6 +356,17 @@ pub fn (w: mut PeFixups)->fixup(
             moves = false
         }
         _ => to = lay.relocation_target(l, b, field.value, field.rel)
+    }
+    if lay.arch == target::Arch.Arm64 {
+        if moves && field.rel.kind == abi::ArmFixup.Abs64.tag() {
+            w.pointers->push(field.place - lay.format.base)
+        }
+        return FixupAction.Encode{
+            kind: field.rel.kind,
+            binding: to.binding,
+            addend: to.addend,
+            instruction: null,
+        }
     }
     var kind: ?abi::X86Fixup = abi::X86Fixup.from_tag(field.rel.kind)
     if kind == null {
@@ -416,7 +447,14 @@ fn too_large() LinkError {
 // the issue that declines it, or the fault in its inputs.
 pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkError {
     var linked: Linked = try l->keep(coff_format(), mut rows)
-    if linked.layout.arch != target::Arch.X8664 {
+    let arm: bool = linked.layout.arch == target::Arch.Arm64
+    let stride: usize = unwind_size(arm)
+    var thunk_size = u64(THUNK.len())
+    var machine: u16 = COFF_X86_64
+    if arm {
+        thunk_size = 12
+        machine = COFF_ARM64
+    } else if linked.layout.arch != target::Arch.X8664 {
         return LinkError.UnsupportedObject
     }
     let used: List<UsedDll> = try linked.layout.used_dlls(linked.bound, dlls)
@@ -449,12 +487,12 @@ pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkEr
         ..
     }
     linked.layout.reserved[Class.Code.index()] = Reserve{
-        size: u64(THUNK.len()) * thunks,
+        size: thunk_size * thunks,
         alignment: 8,
         ..
     }
     linked.layout.reserved[Class.Unwind.index()] = Reserve{
-        size: UNWIND_ROW_SIZE * u64(frames.rows.len()),
+        size: u64(stride) * u64(frames.rows.len()),
         alignment: 4,
         ..
     }
@@ -500,11 +538,20 @@ pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkEr
             if f.plain != null {
                 w.imports[usize(f.plain)] = thunk
                 let at = usize(thunk - linked.layout.segments[text].addr)
-                linked.layout.segments[text].bytes[at..<(at + THUNK.len())] = THUNK
-                // From the end of the jump. The slots come before the code.
-                let distance: u32 = u32.wrap(slot -% (thunk + 6))
-                set32(mut linked.layout.segments[text].bytes, at + 2, u64(distance))
-                thunk += u64(THUNK.len())
+                if arm {
+                    // adrp x16, slot; ldr x16, [x16, :lo12:slot]; br x16
+                    let pages: u32 = u32.wrap((slot >> 12) -% (thunk >> 12)) & 0x1fffff
+                    let code: mut List<u8> = mut linked.layout.segments[text].bytes
+                    set32(mut code, at, u64(0x90000010 | ((pages & 3) << 29) | ((pages >> 2) << 5)))
+                    set32(mut code, at + 4, 0xf9400210 | ((slot & 0xfff) << 7))
+                    set32(mut code, at + 8, 0xd61f0200)
+                } else {
+                    linked.layout.segments[text].bytes[at..<(at + THUNK.len())] = THUNK
+                    // From the end of the jump. The slots come before the code.
+                    let distance: u32 = u32.wrap(slot -% (thunk + 6))
+                    set32(mut linked.layout.segments[text].bytes, at + 2, u64(distance))
+                }
+                thunk += thunk_size
             }
             slot += 8
         }
@@ -527,13 +574,10 @@ pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkEr
     for i, row in frames.rows {
         if row.first != null {
             let first: [3]u64 = linked.layout.unwind_row(frames.rows[usize(row.first)], infos)
-            put_unwind_row(mut frames.infos.bytes, usize(row.info) + 4, first)
+            put_unwind_row(mut frames.infos.bytes, usize(row.info) + 4, first, false)
         }
         let made: [3]u64 = linked.layout.unwind_row(row, infos)
-        put_unwind_row(mut linked.layout.segments[unwind].bytes, unwind_at + 12 * i, made)
-    }
-    if linked.layout.segments[unwind].present {
-        try linked.layout->sort_unwind()
+        put_unwind_row(mut linked.layout.segments[unwind].bytes, unwind_at + stride * i, made, arm)
     }
     var added = List<u8>.new()
     if threads {
@@ -546,6 +590,9 @@ pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkEr
     added->append(own frames.infos.bytes)
     linked.layout.segments[ro].bytes[usize(reserve)..<(usize(reserve) + added.len())] = added
 
+    if linked.layout.segments[unwind].present {
+        try linked.layout->sort_unwind()
+    }
     var sections = List<PeSection>.new()
     for k, seg in mut linked.layout.segments {
         if seg.present && seg.size != 0 {
@@ -589,7 +636,7 @@ pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkEr
             bytes: own relocations,
         },
     )
-    return pe_file(sections, directories, (try linked.entry_address(l)) - base, base)
+    return pe_file(sections, directories, (try linked.entry_address(l)) - base, base, machine)
 }
 
 // The end of the thread callbacks and the directory of thread-local storage,
@@ -620,7 +667,13 @@ fn (lay: Layout).tls_directory(at: u64) List<u8> {
 
 // The file of `sections`, whose program starts at `entry` from the image's
 // start.
-fn pe_file(sections: []PeSection, directories: [][2]u64, entry: u64, base: u64) List<u8> {
+fn pe_file(
+    sections: []PeSection,
+    directories: [][2]u64,
+    entry: u64,
+    base: u64,
+    machine: u16,
+) List<u8> {
     // The sizes of the code and of the other data, and where the code starts.
     var code: u64 = 0
     var data: u64 = 0
@@ -638,7 +691,7 @@ fn pe_file(sections: []PeSection, directories: [][2]u64, entry: u64, base: u64) 
     pad_to(mut out, 0x3c)
     push32(mut out, 0x40)  // where the header is
     out->append(['P', 'E', 0, 0])
-    push16(mut out, u64(COFF_X86_64))
+    push16(mut out, u64(machine))
     push16(mut out, u64(sections.len()))
     for _ in 0..<3 {
         push32(mut out, 0)  // time, symbols, their count

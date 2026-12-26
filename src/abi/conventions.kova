@@ -394,14 +394,15 @@ pub fn aapcs64_clobbers() Clobbers {
     return Clobbers{ gpr: 0x7ffff | reg_bit(30), fpr: 0xffff_00ff, fpr_upper: 0xff00, .. }
 }
 
-fn variant(apple: bool) Variant {
-    if apple {
+fn (c: Convention).variant() Variant {
+    let apple: bool = c == Convention.AppleArm64
+    if apple || c == Convention.WinArm64 {
         let linux: Clobbers = aapcs64_clobbers()
         return Variant{
-            packed_stack: true,
-            variadic_on_stack: true,
-            widens: true,
-            even_pairs: false,
+            packed_stack: apple,
+            variadic_on_stack: apple,
+            widens: apple,
+            even_pairs: !apple,
             gcc: false,
             clobbers: Clobbers{
                 gpr: linux.gpr & ~reg_bit(18),
@@ -555,8 +556,9 @@ fn (plan: mut Plan)->stacked(stack: mut Stack, v: Value, size: u32, alignment: u
     }
 }
 
-pub fn (sig: Signature).aapcs64_place(plan: mut Plan, apple: bool) !PlaceError {
-    let w: Variant = variant(apple)
+pub fn (sig: Signature).aapcs64_place(plan: mut Plan, c: Convention) !PlaceError {
+    let w: Variant = c.variant()
+    let integer_args: bool = c == Convention.WinArm64 && sig.named != null
     var ngrn: u8 = 0
     var nsrn: u8 = 0
     var stack = Stack{ .. }
@@ -580,7 +582,15 @@ pub fn (sig: Signature).aapcs64_place(plan: mut Plan, apple: bool) !PlaceError {
         }
     }
     for i, p in sig.params {
-        let s: A64Shape = try sig.a64_shape(w, p)
+        var s: A64Shape = try sig.a64_shape(w, p)
+        // Windows uses no SIMD arguments at all for a variadic prototype,
+        // even before the ellipsis. The result still follows AAPCS64.
+        if integer_args && (p.record || sig.leaf(p).kind == LeafKind.Float) {
+            s = A64Shape.Gpr
+            if p.size > 16 {
+                s = A64Shape.Reference
+            }
+        }
         if w.variadic_on_stack && sig.variadic(i) {
             if s == A64Shape.Reference {
                 plan.args->push(Arg.Indirect{ loc: Loc.Stack{ offset: stack->take(8, 8) } })
@@ -602,6 +612,8 @@ pub fn (sig: Signature).aapcs64_place(plan: mut Plan, apple: bool) !PlaceError {
                 let alignment: u32
                 if w.packed_stack {
                     alignment = u32(s.size)
+                } else if c == Convention.WinArm64 {
+                    alignment = max32(8, u32(s.size))
                 } else if p.natural() >= 16 {
                     alignment = 16
                 } else {
@@ -622,7 +634,15 @@ pub fn (sig: Signature).aapcs64_place(plan: mut Plan, apple: bool) !PlaceError {
                 }
             }
             A64Shape.Gpr => {
-                if p.record && p.natural() == 16 && w.even_pairs {
+                var alignment: u32 = p.natural()
+                if w.packed_stack || c == Convention.WinArm64 {
+                    alignment = p.alignment
+                }
+                if (
+                    p.record
+                    && (alignment == 16 || (c == Convention.WinArm64 && alignment > 16))
+                    && w.even_pairs
+                ) {
                     ngrn = (ngrn + 1) / 2 * 2
                 }
                 let words = u8((p.size + 7) / 8)
@@ -638,10 +658,6 @@ pub fn (sig: Signature).aapcs64_place(plan: mut Plan, apple: bool) !PlaceError {
                     continue
                 }
                 ngrn = A64_REGISTERS
-                var alignment: u32 = p.natural()
-                if w.packed_stack {
-                    alignment = p.alignment
-                }
                 if w.packed_stack && !p.record {
                     plan.args->push(plan->stacked(mut stack, p, p.size, p.alignment))
                 } else {

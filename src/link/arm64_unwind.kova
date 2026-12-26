@@ -1,0 +1,184 @@
+//! Windows arm64 exception data. A row contains at most 18 bits of
+//! instruction count and 16 bits of epilogue count. Split only between
+//! epilogues; cold code and continuations start with end_c, followed by
+//! the original unwind codes (a phantom prologue).
+
+import std::math
+import kova_compiler::abi
+import kova_compiler::image
+
+// Every return undoes the prologue in reverse order. Verify both against
+// the frame facts while making the single sequence of codes they share.
+fn arm64_rows(pool: []u8, sections: []image::Section, fixups: []image::Fixup) ?List<Win64Row> {
+    var rows = List<Win64Row>.new()
+    var frame_bytes = image::Span{ .. }
+    for s in sections {
+        if s.permissions == image::Permissions.Frames {
+            if frame_bytes.len != 0 {
+                return null
+            }
+            frame_bytes = s.bytes
+        }
+    }
+    let facts: []u8 = frame_bytes.view(pool)
+    if facts.len() == 0 {
+        for s in sections {
+            if s.permissions == image::Permissions.Code {
+                let code: []u8 = s.bytes.view(pool)
+                if code.len() >= 4 && (le32(code, 0) & 0xffc07fff) == 0xa9807bfd {
+                    return null
+                }
+            }
+        }
+        // A branch to another section shares the call relocation, but only
+        // bl needs a saved return address.
+        for fix in fixups {
+            if fix.kind != abi::ArmFixup.Call26.tag() {
+                continue
+            }
+            if usize(fix.section) >= sections.len() {
+                return null
+            }
+            let code: []u8 = sections[usize(fix.section)].bytes.view(pool)
+            if (
+                code.len() < 4
+                || fix.offset > u64(code.len() - 4)
+                || (le32(code, usize(fix.offset)) >> 26) != 5
+            ) {
+                return null
+            }
+        }
+        return rows
+    }
+    if facts.len() < 8 || facts.len() % 4 != 0 {
+        return null
+    }
+    let size = usize(le32(facts, 0))
+    let count = usize(le32(facts, 4))
+    if count > 18 || facts.len() < 8 + 4 * count || size % 4 != 0 {
+        return null
+    }
+    let words: usize = 2 + (count + 1) / 2 * 2
+    var entry = List<u32>.new()
+    var exit = List<u32>.new()
+    entry->push(0xa9807bfd | (u32(128 - words) << 15))
+    exit->push(0xa8c07bfd | (u32(words) << 15))
+    var codes = List<u8>.new()
+    codes->push(0xe1)  // set_fp
+    for i in 0..<count {
+        let reg: u32 = le32(facts, 8 + 4 * i)
+        let slot = u32(i + 2)
+        if reg >= 19 && reg <= 28 {
+            entry->push(0xf90003e0 | (slot << 10) | reg)
+        } else if reg >= 40 && reg <= 47 {
+            entry->push(0xfd0003e0 | (slot << 10) | (reg - 32))
+        } else {
+            return null
+        }
+        exit->push(entry[i + 1] | 0x00400000)
+    }
+    for i in 0..<count {
+        let k: usize = count - i - 1
+        let reg: u32 = le32(facts, 8 + 4 * k)
+        var op: u32 = 0xd000 | ((reg - 19) << 6)  // save_reg
+        if reg >= 40 {
+            op = 0xdc00 | ((reg - 40) << 6)  // save_freg
+        }
+        op |= u32(2 + k)
+        codes->push(u8(op >> 8))
+        codes->push(u8.wrap(op))
+    }
+    entry->push(0x910003fd)
+    exit->push(0x910003bf)
+    codes->push(0x80 | u8(words - 1))  // save_fplr_x
+    codes->push(0xe4)  // end
+    let epilogue: usize = 4 * (exit.len() + 1)
+    var next: usize = 8 + 4 * count
+    var from: usize = 0
+    var past: usize = 4 * entry.len()
+    for section, s in sections {
+        if s.permissions != image::Permissions.Code || from >= size {
+            continue
+        }
+        let code: []u8 = s.bytes.view(pool)
+        let limit: usize = math::min(size, from + code.len())
+        if limit % 4 != 0 {
+            return null
+        }
+        if from == 0 {
+            if limit < past {
+                return null
+            }
+            for i, insn in entry {
+                if le32(code, 4 * i) != insn {
+                    return null
+                }
+            }
+        }
+        var start: usize = from
+        for start < limit {
+            var end: usize = math::min(limit, start + 0x3ffff * 4)
+            let first: usize = next
+            for next < facts.len() {
+                let at = usize(le32(facts, next))
+                if at >= end {
+                    break
+                }
+                if at < past || at % 4 != 0 || at + epilogue > limit {
+                    return null
+                }
+                if at + epilogue > end || next - first == 65535 * 4 {
+                    end = at
+                    break
+                }
+                for i, insn in exit {
+                    if le32(code, at - from + 4 * (exit.len() - i - 1)) != insn {
+                        return null
+                    }
+                }
+                past = at + epilogue
+                if le32(code, past - from - 4) != 0xd65f03c0 {
+                    return null
+                }
+                next += 4
+            }
+            let scopes: usize = (next - first) / 4
+            let chain = usize(start != 0)
+            let length: usize = (codes.len() + chain + 3) / 4
+            let instructions = u64((end - start) / 4)
+            var info = List<u8>.new()
+            if scopes > 31 {
+                push32(mut info, instructions)
+                push32(mut info, u64(scopes) | (u64(length) << 16))
+            } else {
+                push32(mut info, instructions | (u64(scopes) << 22) | (u64(length) << 27))
+            }
+            for i in 0..<scopes {
+                let at = usize(le32(facts, first + 4 * i))
+                push32(mut info, u64((at - start) / 4) | (u64(chain) << 22))
+            }
+            if chain != 0 {
+                info->push(0xe5)
+            }
+            info->append(codes[0..])
+            for info.len() % 4 != 0 {
+                info->push(0xe3)
+            }
+            rows->push(
+                Win64Row{
+                    section: u32(section),
+                    start: u32(start - from),
+                    end: u32(end - from),
+                    info: own info,
+                    ..
+                },
+            )
+            start = end
+        }
+        from = limit
+    }
+    if from != size || next != facts.len() || rows.len() == 0 {
+        return null
+    }
+    return rows
+}

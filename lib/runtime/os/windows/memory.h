@@ -51,10 +51,15 @@ KOVA_SYS void kova_sys_unmap(void *p, size_t n) {
 }
 
 // Asked of the system, so of any address. A guard page is one no read has reached yet: it would fault.
-KOVA_SYS bool kova_sys_readable(uintptr_t p) {
+static size_t kova_readable_bytes(uintptr_t p) {
     const DWORD saved = GetLastError(), unreadable = PAGE_NOACCESS | PAGE_EXECUTE | PAGE_GUARD;
     MEMORY_BASIC_INFORMATION at;
     const bool known = VirtualQuery((const void *)p, &at, sizeof at) != 0;
     SetLastError(saved);
-    return known && at.State == MEM_COMMIT && !(at.Protect & unreadable);
+    if (!known || at.State != MEM_COMMIT || (at.Protect & unreadable)) return 0;
+    return at.RegionSize - (p - (uintptr_t)at.BaseAddress);
+}
+
+KOVA_SYS bool kova_sys_readable(uintptr_t p) {
+    return kova_readable_bytes(p) != 0;
 }
