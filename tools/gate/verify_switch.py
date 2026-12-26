@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_darwin  # noqa: E402
+import build_runtime  # noqa: E402
 import compiler_package  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
@@ -338,6 +339,9 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
     first = build('A', builder / 'bin/kova')
     with chdir(root):
         native_assets.install_darwin(native, first, builder)
+        if not kits:  # Otherwise the browser runtime comes with the Linux targets.
+            with tempfile.TemporaryDirectory(dir=out) as obj:
+                build_runtime.build_browser(native / seed.ASSETS / build_runtime.BROWSER, Path(obj), native_assets.headers())
     assets = native / seed.ASSETS
     (assets / 'commit').write_text(source + '\n')
     bind_std(assets, inputs)

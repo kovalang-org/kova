@@ -2,8 +2,8 @@
 id: platforms
 title: Building for Another Platform
 section: tooling
-summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux and Apple-silicon macOS, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
-aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon]
+summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
+aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, browser-wasm, raylib, emscripten]
 ---
 
 # Building for Another Platform
@@ -12,21 +12,25 @@ aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, go
 - [What a Package Is For](#what-a-package-is-for): `targets = ["linux-x86_64"]` in `kova.toml` names its targets.
 - [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
+- [A Page](#a-page): Write a greeting, run it in a browser and deploy it.
+- [A Library for JavaScript](#a-library-for-javascript): Import a Kova library in a web app.
+- [A raylib Game](#a-raylib-game): Draw and play with C.
+- [Browser Limits](#browser-limits): What to do about `not-built`.
 - [Checking](#checking): `kova check --target=OS-ARCH` checks for any target without building.
-- [A Page](#a-page): `kova run` serves a program for a browser, with the files of the package's `web/`.
-- [Tests and Runs](#tests-and-runs): Run tests and programs on a machine of their target.
+- [Tests and Runs](#tests-and-runs): Test on this machine or in a browser.
 
 ## Targets
 
-A target is named `os-arch`. Kova makes code for three:
+A target is named `os-arch`. Kova makes code for four:
 
 | Target | Platform |
 |---|---|
 | `linux-x86_64` | Linux on x86-64 |
 | `linux-arm64` | Linux on arm64 (AArch64) |
 | `macos-arm64` | macOS 15 or later on Apple silicon |
+| `browser-wasm` | WebAssembly in a web page |
 
-Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). `kova` builds for all three, on Linux and on a Mac. `kova build --help` lists the targets this machine builds for and what each needs here. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`, `windows-x86_64`, `windows-arm64` and `browser-wasm`, which have no code generation yet.
+Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). `kova` builds for all four, on Linux and on a Mac. `kova build --help` lists the targets this machine builds for and what each needs here. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`, `windows-x86_64` and `windows-arm64`.
 
 ## What a Package Is For
 
@@ -40,7 +44,7 @@ targets = ["macos-arm64"]
 
 - The package is for the targets listed and no others. Without the line it doesn't say, and builds for any target.
 - Each item is one of the names above, `windows-x86_64` and the other checked ones included. An unknown name, a name listed twice and an empty list are errors (`manifest-value`).
-- Without `--target`, a command builds for this machine if the line lists it. If it doesn't and lists one target, the command takes that one: on Linux, `kova check` checks `tray` for macOS and `kova build` writes `kova-out/macos-arm64/dev/`. If it lists several, pass `--target` (`package-target`). `kova run` and `kova test` need a machine the line lists.
+- Without `--target`, a command builds for this machine if the line lists it. If it doesn't and lists one target, the command takes that one: on Linux, `kova check` checks `tray` for macOS and `kova build` writes `kova-out/macos-arm64/dev/`. If it lists several, pass `--target` (`package-target`). `kova run` and `kova test` take this machine's target or `browser-wasm`.
 - `--target` with a target the line leaves out is an error (`package-target`). Add the target to the line if the package works there.
 - A dependency must be for every target your package lists, or, if your package has no line, for the one being built. If its own `targets` leaves one out, the error (`package-target`) names both lines. A dependency without the line is accepted, and a name in its line that this `kova` doesn't know is ignored.
 
@@ -61,6 +65,143 @@ A program that imports `c`, or has `[c]` sources, compiles that C for its target
 
 - **Another Linux:** Clang compiles the C, and LLD links it with the C library `kova` carries into a static executable, so `clang` and `ld.lld` must be on the `PATH` (packages `clang` and `lld`); `$CC` may name another Clang. On a Mac, Apple's `clang` serves, and `ld.lld` comes from Homebrew's `lld` (`brew install lld`), which Xcode lacks. A `[c] libs` library has no copy for another target, so a program that links one is built on a machine of its target.
 - **macOS:** Apple's linker links it, on a Mac. From Linux the build is an error that says to build it on a Mac.
+- **A browser:** Put `emcc` from the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html) on the `PATH`. It compiles and links the C, whatever `CC` names. Build any libraries in `[c] libs` with it too.
+
+## A Page
+
+`kova build --target=browser-wasm` builds for a page. Only a program with C needs Emscripten. For each example, start in an empty folder, make a `src/` directory and write this `kova.toml`, changing `hello` to the example's name:
+
+```toml
+name = "hello"
+version = "0.1.0"
+targets = ["browser-wasm"]
+```
+
+For `hello`, use [std::browser](javascript.md#the-page) to put a greeting on the page:
+
+```sh
+cat > src/hello.kova <<'KOVA'
+import std
+import std::browser
+
+fn main(io: std::Io) {
+    browser::at("body", io).set_text("Hello from Kova!", io)
+}
+KOVA
+kova run
+```
+
+```text
+$ kova run
+serving http://127.0.0.1:24135/ until Ctrl-C
+```
+
+- Paste the address it prints into your browser to see `Hello from Kova!`. Links from other sites are refused. What the program prints, a panic, and an error that nobody caught show in the terminal too.
+- Reload the page after an edit: the program is built again first. If it has errors, they are in the terminal.
+- The package’s path picks the port. Moving the folder or running a second copy can change the address, so the browser sees different storage. Renaming the package in `kova.toml` doesn’t change it.
+- Only this machine can open it. Other local users can too. Ports can be reused, so use a separate browser profile for a page you don’t trust.
+- A page has no arguments, so `--` is an error. A [library for JavaScript](javascript.md#the-module) has no program: import its `app.js` in a page of yours.
+
+### Deploying a Page
+
+Stop the server with Ctrl-C, then build the page:
+
+```sh
+kova build --release --out-dir=dist
+```
+
+Use a new folder. Copy the whole folder to a web server: open the HTTP or HTTPS address, not `index.html` as `file://`. Browsers can block modules loaded from files. Serve `.js` as JavaScript and `.wasm` as `application/wasm`.
+
+Without `--out-dir`, `kova build --release` writes the page into `kova-out/browser-wasm/release/`: `index.html`, `app.js`, the program (`app.wasm`, or `app.c.js` with C) and the files of `web/`. A program in `cmd/NAME/` stands in a folder `NAME/`. A build lists the files it wrote but doesn't delete old files. `kova run` uses a fresh folder each time.
+
+### Your Own HTML and Assets
+
+Put a page's own files into the folder `web/` beside `kova.toml`:
+
+```text
+kova.toml
+src/game.kova
+web/index.html
+web/star.png
+```
+
+- `web/index.html` is the page. It starts the program with `<script type="module" src="app.js"></script>`; for C that draws, put a `<canvas id="canvas"></canvas>` before it. Without an `index.html` there is a plain page.
+- C opens the files by the same path as on a desktop, as `web/star.png`: all of `web/` is loaded before `main` starts.
+- Files and folders whose names start with a dot are left out. A symbolic link is an error, and so are the names reserved for the program and its runtime: `app.js`, `app.wasm`, `app.c.js`, `browser.mjs` and `js`. Use exactly `index.html` for the page. These names are reserved even with different capital letters.
+
+## A Library for JavaScript
+
+In `score`, write `src/score.kova` without a `main`:
+
+```kova
+export js fn double(n: u32) u32 {
+    return n * 2
+}
+```
+
+Build the [library](javascript.md#the-module) and use it in a small app. The build writes `app.js`, `app.wasm` and `app.d.ts`, not a page. Supply your own `index.html`:
+
+```sh
+kova build --release --out-dir=site
+cat > site/index.html <<'HTML'
+<!doctype html><body>
+<script type="module">
+import { instantiate } from "./app.js";
+const score = await instantiate();
+document.body.textContent = score.double(21);
+</script>
+HTML
+python3 -m http.server --bind 127.0.0.1 --directory site 8000
+```
+
+Open `http://127.0.0.1:8000/` to see `42`. Stop the server with Ctrl-C.
+
+## A raylib Game
+
+In `aim`, add these lines to `kova.toml`:
+
+```toml
+[c]
+libs = ["raylib.web"]
+```
+
+Activate the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html). Put a fresh [raylib source tree](https://github.com/raysan5/raylib) in `../raylib` and build its web library:
+
+```sh
+make -C ../raylib/src PLATFORM=PLATFORM_WEB
+cat > src/aim.kova <<'KOVA'
+import c
+
+#c(thread_bound)
+fn main() {
+    c::InitWindow(320, 200, "Aim")
+    c::SetTargetFPS(60)
+    let ink: c::Color = c::GetColor(0x182336ff)
+    let gold: c::Color = c::GetColor(0xffc040ff)
+    var column: i32 = 1
+    for !c::WindowShouldClose() {
+        if c::IsMouseButtonDown(0) && c::GetMouseX() / 40 == column {
+            column = (column + 3) % 8
+        }
+        c::BeginDrawing()
+        c::ClearBackground(ink)
+        c::DrawRectangle(40 * column, 0, 40, 200, gold)
+        c::EndDrawing()
+    }
+}
+KOVA
+cp ../raylib/src/raylib.h c.h
+export EMCC_CFLAGS="-L$PWD/../raylib/src -sUSE_GLFW=3"
+kova run
+```
+
+Open the address it prints. Press the gold stripe to move it. The plain page provides a canvas, and the ordinary raylib loop waits between frames, so use a browser with [support for waits](#checking). Keep `EMCC_CFLAGS` set when you [build to deploy](#deploying-a-page).
+
+## Browser Limits
+
+- `not-built`: A program or test cannot combine C with `js.js` or `std::browser`. A [JavaScript library](javascript.md#the-module) cannot use C. Write the C part in Kova or move it to a separate program.
+- `not-built`: A program in `cmd/` cannot use `js.js` or `std::browser`. Put that program in `src/` instead.
+- A browser target produces neither a native C library nor sanitized code. Use a native target for those.
 
 ## Checking
 
@@ -79,7 +220,6 @@ error[target-lacks]: `fs::FileReader.open` isn't available on `browser-wasm`: a 
 ```
 
 - That is files, standard input, sockets and servers, processes, the terminal, the environment and `main`'s `args`, signals (`Stop.on`), simulated worlds (`testing::World`), and in `std::crypto` whatever works with a secret key: `AeadKey`, `hmac`, `hkdf`, key exchange and `constant_time_equal`. Hashes, passwords, `PublicKey.verify` and `std::random` are there, and so is all other code of `std`.
-- The other way round, `std::browser` is there for a page alone: for any other target `import std::browser` is this error, and so is a call into a dependency that leads there ([javascript.md](javascript.md#the-page)).
 - `kova doc` says it of each function, as `kova doc fs::FileReader.open` does.
 - A use in a dependency is an error only if your package leads to it, and is told on your line that does. Keep code that needs the desktop in a package of its own, which the page's package doesn't use.
 
@@ -90,40 +230,6 @@ Tasks, channels, locks and `time::sleep` work in a page as on a desktop, on the 
 - Up to 1,500 tasks can wait at once, and one more is a panic: `limit: n` on a `taskgroup` keeps fewer.
 - A task has at least 128 KiB for its locals, and C that it calls at least 64 KiB. Keep a large array on the heap, in a `List`.
 
-## A Page
-
-`kova build` and `kova run` for `browser-wasm` aren't open yet, and say so: they are described here as they will be.
-
-In a package with `targets = ["browser-wasm"]`, or with `--target=browser-wasm`, `kova run` builds the program and serves its page:
-
-```text
-$ kova run
-serving http://127.0.0.1:24135/ until Ctrl-C
-```
-
-- Paste the address into the browser’s address bar or open a bookmark. Links from other sites are refused. What the program prints, a panic, and an error that nobody caught show in the terminal too.
-- Reload the page after an edit: the program is built again first. If it has errors, they are in the terminal.
-- The package’s path picks the port. Moving the folder or running a second copy can change the address, so the browser sees different storage. Renaming the package in `kova.toml` doesn’t change it.
-- Only this machine can open it. Other local users can too. Ports can be reused, so use a separate browser profile for a page you don’t trust.
-- A page's program has no arguments, so `--` is an error. A [library for JavaScript](javascript.md#the-module) has no program: import its `app.js` in a page of yours.
-
-Put a page's own files into the folder `web/` beside `kova.toml`:
-
-```text
-kova.toml
-src/game.kova
-web/index.html
-web/star.png
-```
-
-- `web/index.html` is the page. It starts the program with `<script type="module" src="app.js"></script>`; for C that draws, put a `<canvas id="canvas"></canvas>` before it. Without an `index.html` there is a plain page.
-- C opens the files by the same path as on a desktop, as `web/star.png`: all of `web/` is loaded before `main` starts.
-- Files and folders whose names start with a dot are left out. A symbolic link is an error, and so are the names reserved for the program and its runtime: `app.js`, `app.wasm`, `app.c.js`, `browser.mjs` and `js`. Use exactly `index.html` for the page. These names are reserved even with different capital letters.
-
-`kova build --release` writes the page into `kova-out/browser-wasm/release/`: `index.html`, `app.js`, the program (`app.wasm`, or `app.c.js` with C) and the files of `web/`. A program in `cmd/NAME/` stands in a folder `NAME/`.
-
-To deploy, run `kova build --release --out-dir=dist` with a **new, empty folder** and copy it to a web server. A build lists the files it wrote. It doesn’t delete other files, even those from an earlier build. `kova run` uses a fresh folder each time.
-
 ## Tests and Runs
 
-`kova test` and `kova run` run code on the machine they run on, so `--target` there names this machine's own target, or [`browser-wasm`](#a-page). For another platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.
+`kova run --target=browser-wasm` serves [a page](#a-page). `kova test --target=browser-wasm` runs [tests in a browser](tests.md#tests-in-a-browser) on this machine. With `targets = ["browser-wasm"]`, `kova test` does the same. For another native platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.

@@ -11,9 +11,8 @@ import sys
 import time
 
 kova, work = str(Path(sys.argv[1]).absolute()), Path(sys.argv[2])
-# `kova` admits the browser to nobody else yet.
+
 base = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL_') and name != 'KOVA_CACHE_MIB'}
-base |= {'KOVA_INTERNAL_WASM': '1'}
 CACHE = work / 'cache'
 STORE = CACHE / 'kova/std-prefix'
 TARGETS = ('browser-wasm', 'linux-x86_64' if platform.machine() in ('aarch64', 'arm64') else 'linux-arm64')

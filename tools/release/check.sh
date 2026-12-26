@@ -143,4 +143,10 @@ mv "$work/aside/$bundle" "$runtime/"
 # Whole again, and no command above changed it.
 step '' "$kova" verify
 packed hosted 'hello, world' "$kova" run hello
+
+# A page needs only the archive, even on a machine without a C toolchain.
+step '' "$kova" build --target=browser-wasm --out-dir=page hello
+for file in index.html app.js app.wasm; do
+    test -s "page/$file" || { echo "check: missing or empty page/$file" >&2; exit 1; }
+done
 echo "check: $(basename "$archive") passed"

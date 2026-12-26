@@ -155,24 +155,27 @@ def side_by_side(c, target=''):
     """Each state is built as a user would, and again, and clean. The first two must be the third, whatever was built before."""
     at = package(work / f'edits-{c}{target}', c=c)
     to = [f'--target={target}'] if target else []
-    # `kova` admits the browser to nobody else yet.
-    env = ON | ({'KOVA_INTERNAL_WASM': '1'} if target else {})
+
     part, other, big = (at / f'src/{name}.kova' for name in ('part3/part3', 'part5/part5', 'big'))
     texts = {path: path.read_text() for path in (part, other, big)}
-    product = at / 'kova-out' / target / 'dev/big'
+    folder = at / 'kova-out' / target / 'dev'
+    product = folder / 'big'  # Only native builds here reuse an executable.
     reused = 0
+
+    def outputs(directory):
+        return {path.name: path.read_bytes() for path in directory.iterdir()}
 
     def state(what):
         nonlocal reused
-        clean = run(at, 'build', *to, '--no-cache', '--out-dir=clean', env=env)
-        want = (at / 'clean/big').read_bytes()
+        clean = run(at, 'build', *to, '--no-cache', '--out-dir=clean')
+        want = outputs(at / 'clean')
         for again in (False, True):
             time.sleep(.15)  # a file as young as that isn't trusted to be unchanged
             before = product.stat().st_mtime_ns if product.exists() else None
-            said = run(at, 'build', *to, env=env)
+            said = run(at, 'build', *to)
             assert said[1] == clean[1], (what, said, clean)
-            assert product.read_bytes() == want, (what, again, 'other bytes than a clean build')
-            reused += again and before == product.stat().st_mtime_ns
+            assert outputs(folder) == want, (what, again, 'other bytes than a clean build')
+            reused += again and before is not None and before == product.stat().st_mtime_ns
         shutil.rmtree(at / 'clean')
 
     state('first')
@@ -200,14 +203,14 @@ def side_by_side(c, target=''):
     # The build after a header changed is a clean one, but the one after that has what it keeps.
     if sys.platform == 'linux' and not target:
         assert reused, 'no unchanged build was reused'
-    assert linked(at, env, to) > 0
+    assert linked(at, flags=to) > 0
     if target:
         part.write_text(module(3, 5))
         # Neither machine's code is ever the other's, nor is a release's or a checked heap's.
         for flags in ([], ['--release'], ['--internal-checked-heap'], to, [*to, '--release'], [*to, '--internal-checked-heap'], []):
-            run(at, 'build', *flags, '--no-cache', '--out-dir=clean', env=env)
-            run(at, 'build', *flags, '--out-dir=kept', env=env)
-            assert sorted(path.read_bytes() for path in (at / 'kept').iterdir()) == sorted(path.read_bytes() for path in (at / 'clean').iterdir()), flags
+            run(at, 'build', *flags, '--no-cache', '--out-dir=clean')
+            run(at, 'build', *flags, '--out-dir=kept')
+            assert outputs(at / 'kept') == outputs(at / 'clean'), flags
             for out in 'kept', 'clean':
                 shutil.rmtree(at / out)
     fresh()

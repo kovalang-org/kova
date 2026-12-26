@@ -2,7 +2,6 @@
 # needs: cmp
 # x86-64-only: every host writes the same WebAssembly
 set -eu
-export KOVA_INTERNAL_WASM=1
 source_file=$(dirname "$(realpath "$0")")/app.kova
 build() {
     "$kova" build --no-cache --release --target=browser-wasm --out-dir="$1" "$source_file"

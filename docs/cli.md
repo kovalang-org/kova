@@ -22,7 +22,7 @@ section_aliases:
 - [Release Settings](#release-settings): `--release` optimizes and keeps runtime checks unless `kova.toml` sets `checks = false`.
 - [Build Outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
 
-One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux and on Apple-silicon macOS, and builds for the machine it runs on unless `--target` names another platform (`kova doc platforms`).
+One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux and on Apple-silicon macOS, and builds for the machine it runs on unless `--target` or the package’s `targets` selects another platform (`kova doc platforms`).
 
 ## Commands
 
@@ -135,14 +135,15 @@ Integer overflow then wraps, as `+%` does (`i64.MIN / -1` is `i64.MIN`), and eve
 
 `kova build` writes to `kova-out/<mode>/` beside `kova.toml` or beside the standalone file, or to `kova-out/<os-arch>/<mode>/` for another platform (`--target`). The mode is `dev` or `release`, with `-sanitize` or `-sanitize-thread` appended for sanitizer builds. Kova adds a `.gitignore` containing `*` to `kova-out/` if it doesn't have one. With `--out-dir=DIR`, Kova writes directly into that directory, without adding a mode subdirectory or ignore file.
 
-Outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
+Native outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
 
 - **Program** (root module has `fn main`): the executable `<name>`.
 - **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
-- **Program for `browser-wasm`**: a folder for a web server, with `index.html` (`kova doc platforms#a-page`).
 - **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 
-Kova prepares all outputs before publishing them under a lock on the destination directory. Concurrent builds publish one at a time. Use a separate output directory if you need to keep the result of a particular build. Standard output lists just the written paths, one per line, relative to your working directory. Output paths can't contain newlines. Diagnostics and source rewrite notices go to standard error. When building one program, use `bin=$(kova build --release cmd/migrate)` and run `"$bin"` if the build succeeds. From a package's parent, `kova build app` writes `app/kova-out/dev/app` when the package and its folder are both named `app`.
+For `browser-wasm`, a program builds to a folder for a web server (`kova doc platforms#a-page`). A JavaScript library builds to `app.js`, `app.wasm` and `app.d.ts` (`kova doc javascript#the-module`).
 
-A program without C links with Kova's built-in linker and needs no C toolchain. A program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler. The import decides, not its use: a program whose `import c` nothing uses links that way too (and is told so by `unused-import`).
+Kova prepares all outputs before publishing them under a lock on the destination directory. Concurrent builds publish one at a time. Use a separate output directory if you need to keep the result of a particular build. Standard output lists just the written paths, one per line, relative to your working directory. Output paths can't contain newlines. Diagnostics and source rewrite notices go to standard error. When building one native program, use `bin=$(kova build --release cmd/migrate)` and run `"$bin"` if the build succeeds. From a package's parent, `kova build app` writes `app/kova-out/dev/app` when the package and its folder are both named `app`.
+
+A program without C links with Kova's built-in linker and needs no C toolchain. A native program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler. The import decides, not its use: a program whose `import c` nothing uses links that way too (and is told so by `unused-import`).

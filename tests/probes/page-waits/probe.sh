@@ -8,7 +8,7 @@ set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
-KOVA_INTERNAL_WASM=1 "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out" "$here" > /dev/null
+"$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out" "$here" > /dev/null
 diff "$here/app.d.ts" "$3/out/app.d.ts"
 cp "$here/check.mjs" "$3/out/"
 cd "$3/out"

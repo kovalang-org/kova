@@ -22,7 +22,7 @@ aliases: [js, browser, dom, element, localstorage, page, web, wasm, typescript, 
 - [What Is Read](#what-is-read): The forms of a function that Kova can call.
 - [Where It Runs](#where-it-runs): What a build writes, and what a test does.
 
-A web page calls Kova through `export js fn`, and Kova calls JavaScript through [`js.js`](#calling-javascript). `kova check` reads and checks both today, on every target the package lists. `kova build --target=browser-wasm` isn't open yet, and says so: what it writes is described here as it will be. A package for a page has `targets = ["browser-wasm"]` in `kova.toml`.
+A web page calls Kova through `export js fn`, and Kova calls JavaScript through [`js.js`](#calling-javascript). `kova check` checks both. [Build for a browser](platforms.md) with `kova build --target=browser-wasm`. A package for a page has `targets = ["browser-wasm"]` in `kova.toml`.
 
 ## Exports
 

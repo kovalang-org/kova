@@ -77,7 +77,7 @@ This produces a compiler executable, not a new runtime or standard library insta
 
 #### Direct compiler build
 
-[dev_compiler.py](../dev_compiler.py) builds the working tree's compiler in one step and writes `kova-out/compiler/bin/kova`. To build just the command with an installed `kova`, give the C driver the [reader of this host](../../vendor/cread/VENDOR.md) (`linux-x86_64` here; `linux-arm64` or `macos-arm64` on those hosts):
+[dev_compiler.py](../dev_compiler.py) builds the working tree's compiler in one step and writes `kova-out/compiler/bin/kova`. For a local build on a Mac, install `wasm-ld` (`brew install lld`): without the Linux kits the build makes the browser runtime locally. To build just the command with an installed `kova`, give the C driver the [reader of this host](../../vendor/cread/VENDOR.md) (`linux-x86_64` here; `linux-arm64` or `macos-arm64` on those hosts):
 
 ```sh
 reader=$(python3 tools/cread.py linux-x86_64) || exit 1

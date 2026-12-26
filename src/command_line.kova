@@ -425,7 +425,6 @@ fn parse_driver_line(
                     command != "check"
                     && !t.codegen()
                     && !(t.compiles_only() && compiles_unlinked(io))
-                    && !(t.is_browser() && admits_browser(io))
                 ) {
                     return misuse(
                         "`kova ${command}` makes no code for `${value}` yet: write `--target=OS-ARCH`, ${target_names(command, opts.here)}; `kova check ${word}` checks for it",
@@ -532,8 +531,8 @@ fn (opts: BuildOptions).build_target() target::Target {
 }
 
 // The checks of the target `command` is to build for, before the package is
-// read: a program for another target runs here only through the runner the case
-// lanes name, and a sanitized one is made on a machine of its target. Null when
+// read: code for another native target runs here only through the runner the
+// case lanes name, and sanitized code needs a machine of its target. Null when
 // they pass; else the command's status.
 fn target_status(
     command: String,
@@ -547,8 +546,7 @@ fn target_status(
     let launch: bool = command == "run" || command == "test"
     let words: ?String = env::get("KOVA_INTERNAL_RUNNER", io)
     let name: String = build_for.name()
-    let in_page: bool = build_for.is_browser() && admits_browser(io)
-    if foreign && launch && words == null && !in_page {
+    if foreign && launch && words == null && !build_for.is_browser() {
         if command == "run" {
             stderr::print(
                 "error: `kova run` runs the program on this machine, a `${here.name()}` one, and a program for `${name}` doesn't run here: build it with `kova build --target=${name}` and run it on a `${name}` machine\n",
@@ -575,11 +573,6 @@ fn target_status(
 // `layout_written` writes to this file.
 fn compiles_unlinked(io: std::Io) bool {
     return env::get("KOVA_INTERNAL_OBJECT", io) != null
-}
-
-// `KOVA_INTERNAL_WASM=1` admits the browser, which users can't build for yet.
-fn admits_browser(io: std::Io) bool {
-    return env::get("KOVA_INTERNAL_WASM", io) == "1"
 }
 
 fn misuse(message: String, io: std::Io) CommandLine {
@@ -672,12 +665,10 @@ fn distance(word: String, candidate: String) usize {
     return row[want.len()]
 }
 
-// All three installs carry the written inputs for every code generation target.
-// The targets `--target` takes, as a fix lists them: those `kova` here makes code for for
-// `build`, and this machine's own for `run`, which runs what it builds here.
+// The targets `--target` takes for this command, as a fix lists them.
 fn target_names(command: String, here: target::Target) String {
-    if command == "run" || command == "test" {
-        return "`${here.name()}`, this machine's own"
+    if command == "test" || command == "run" {
+        return "`${here.name()}` or `browser-wasm`"
     }
     return cli_target_names(command == "build")
 }
@@ -702,7 +693,7 @@ const USAGE: String = r"""
       add   <dependency>...           add or upgrade dependencies (see `kova add --help`)
       check [flags] [path]            check without generating code
       test  [flags] [path…]           compile and run tests in one package
-      run   [flags] [path] [-- args…] build and run a program
+      run   [flags] [path] [-- args…] run a program or serve a browser page
       build [flags] [path]            write build outputs under kova-out/
       doc   [flags] [name]            read guides and API docs (see `kova doc --help`)
       version                        print the version and commit of the compiler (also `--version`)
@@ -721,7 +712,7 @@ const USAGE: String = r"""
       --seed=N                       set the seed for simulated tests (`test`)
       --sanitize[=thread]            use Clang sanitizers (`test`, `run`, `build`)
       --out-dir=DIR                  write outputs directly into DIR (`build`)
-      --target=OS-ARCH               check or build for another platform; `kova help build`
+      --target=OS-ARCH               choose a platform, e.g. browser-wasm; `kova help build`
       --help, -h, help               show usage
 
     Report a bug in kova at https://github.com/kovalang-org/kova/issues
@@ -740,14 +731,17 @@ fn build_usage(here: target::Target) String {
             rows->append(" ")
         }
         if t == here {
-            rows->append("this machine's own: everything\n")
+            rows->append("this machine's own: programs and C libraries\n")
         } else {
             match t.os {
                 target::Os.Linux => {
                     rows->append("programs; with C, needs `clang` and `ld.lld` on the PATH\n")
                 }
                 target::Os.Macos => rows->append("programs of pure Kova; with C, build on a Mac\n")
-                target::Os.Windows, target::Os.Browser => panic("no code is made for ${name}")
+                target::Os.Browser => {
+                    rows->append("pages and JavaScript libraries; C needs `emcc` on the PATH\n")
+                }
+                target::Os.Windows => panic("no code is made for ${name}")
             }
         }
     }
@@ -781,22 +775,21 @@ const BUILD_USAGE: String = r"""
     usage: kova build [flags] [path]
 
     Check, then write what the package, one of its `cmd/` programs, or a standalone
-    file produces: programs, and a C library (`lib<name>.a`, `lib<name>.{suffix}`,
-    `<name>.h`) for a package whose root module exports C functions. Outputs go
-    into kova-out/<mode>/ beside `kova.toml` or the file; stdout lists their paths.
+    file produces: programs, a native C library (`lib<name>.a`, `lib<name>.{suffix}`,
+    `<name>.h`) for C exports, or a JavaScript library for `export js fn` on
+    browser-wasm. Outputs go into kova-out/<mode>/ for this machine or
+    kova-out/OS-ARCH/<mode>/ for another target. Stdout lists their paths.
 
       --release              optimize, reject warnings and skip automatic edits
       --no-cache             build again even when nothing changed
       --sanitize[=thread]    use Clang sanitizers
       --out-dir=DIR          write outputs directly into DIR, with no mode folder
-      --target=OS-ARCH       build for another platform, into kova-out/OS-ARCH/<mode>/.
-                             What each needs on this machine:
+      --target=OS-ARCH       choose a platform. What each needs on this machine:
     {targets}
-                             A C library or `--sanitize` builds on a machine of its
-                             target; `kova check --target=OS-ARCH` checks for any.
       --help, -h             show this usage
 
-    See `kova doc platforms` for building for another platform.
+    C libraries and `--sanitize` need a matching native host.
+    `kova check --target=OS-ARCH` checks for any. See `kova doc platforms`.
 
     """
 

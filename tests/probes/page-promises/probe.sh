@@ -8,7 +8,7 @@ set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
-KOVA_INTERNAL_WASM=1 "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/page" "$here" > "$3/build.txt"
+"$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/page" "$here" > "$3/build.txt"
 node --expose-gc --experimental-wasm-jspi --input-type=module - "$3/page" "$here" > "$3/said.txt" <<'EOF'
 const [directory, here] = process.argv.slice(2);
 const { check, MODES } = await import(`${here}/check.mjs`);

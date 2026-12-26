@@ -6,7 +6,7 @@
 # after every pass, and node takes every module. A program without tasks has nothing of theirs. Nothing runs.
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
-export KOVA_INTERNAL_WASM=1 KOVA_INTERNAL_VERIFY_LOWERED=1
+export KOVA_INTERNAL_VERIFY_LOWERED=1
 if [ "$4" = std ]; then
     # From the checkout's sources, not the snapshot the gate pins beside the compiler. A pack is
     # written from the checkout's root: what it holds is listed in a file named from there.

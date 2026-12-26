@@ -169,7 +169,14 @@ def std_objects(obj, cc):
 
 
 def join_std(objects, output):
-    run_c('wasm-ld', '-r', '--fatal-warnings', *objects, '-o', output)
+    linker = 'wasm-ld'
+    if sys.platform == 'darwin' and not shutil.which(linker):
+        # Homebrew's lld can be keg-only, including a versioned installation.
+        choices = sorted(Path('/opt/homebrew/opt').glob('lld*/bin/wasm-ld'))
+        if not choices:
+            raise ValueError('install wasm-ld to build the browser runtime: brew install lld')
+        linker = choices[0]
+    run_c(linker, '-r', '--fatal-warnings', *objects, '-o', output)
     output.chmod(0o644)  # `wasm-ld` makes it executable, as if it were a program.
 
 

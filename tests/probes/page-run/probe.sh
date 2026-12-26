@@ -8,7 +8,6 @@
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 kova=$1 scratch=$3
-export KOVA_INTERNAL_WASM=1
 cp -R "$here/page" "$here/with_c" "$scratch"
 running=()
 trap end EXIT

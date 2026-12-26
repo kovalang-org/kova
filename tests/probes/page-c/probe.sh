@@ -10,7 +10,6 @@ here=$(dirname -- "$(realpath -- "$0")")
 kova=$1 scratch=$3
 mode=()
 [ "$4" = dev ] || mode=(--release)
-export KOVA_INTERNAL_WASM=1
 tools=$here/../../../tools
 # Itself: a version manager's stand-in for it would end otherwise than by the program's signal.
 node=$(node -p process.execPath)

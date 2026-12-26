@@ -9,7 +9,6 @@
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 kova=$1 scratch=$3
-export KOVA_INTERNAL_WASM=1
 # browser NAME: it is NAME from now on, started by a script that notes its directory.
 browser() {
     export KOVA_BROWSER=$scratch/$1

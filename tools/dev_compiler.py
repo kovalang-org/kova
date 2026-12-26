@@ -6,7 +6,8 @@
 It replaces kova-out/compiler and prints kova-out/compiler/bin/kova, which finds its runtime and std beside it and
 has its threaded twin, kova-threads, there too. The seed is fetched on first use.
 The compiler builds itself until two generations agree (verify_switch.py's bootstrap), so don't edit src/, cmd/ or
-lib/ meanwhile. On Linux it links for both Linux targets; on a Mac, for macOS alone.
+lib/ meanwhile. On Linux it links for both Linux targets; on a Mac, for macOS. Both build for browsers
+(on a Mac, install `wasm-ld` with `brew install lld`).
 `tools/test.py fast` keeps a compiler of its own; this one is for running tools and programs by hand, and is what
 remote_run.py builds on another host.
 """

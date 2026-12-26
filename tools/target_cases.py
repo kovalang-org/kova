@@ -153,10 +153,7 @@ def run_env(target):
     program, *words = TARGETS[target].split()
     if shutil.which(program) is None:
         return None
-    env = {RUNNER: ' '.join([node() if program == 'node' else program, *words])}
-    if target == 'browser-wasm':
-        env['KOVA_INTERNAL_WASM'] = '1'  # `kova` admits this target to nobody else yet.
-    return env
+    return {RUNNER: ' '.join([node() if program == 'node' else program, *words])}
 
 
 def node():

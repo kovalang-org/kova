@@ -8,7 +8,6 @@ set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
-export KOVA_INTERNAL_WASM=1
 for package in rows library waits follow; do
     "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/$package" "$here/$package" > "$3/$package.txt"
 done

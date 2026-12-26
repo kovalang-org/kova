@@ -8,8 +8,8 @@ set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
-KOVA_INTERNAL_WASM=1 "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/page" "$here/page"
+"$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/page" "$here/page"
 for library in library rows; do
-    KOVA_INTERNAL_WASM=1 "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/page/$library" "$here/$library"
+    "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/page/$library" "$here/$library"
 done
 python3 -B "$here/run.py" "$3/page" "$here/expected.txt"

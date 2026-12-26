@@ -8,5 +8,5 @@ set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
-KOVA_INTERNAL_WASM=1 "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out" "$here"
+"$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out" "$here"
 [ "$(node "$here/../../../tools/wasm_run.mjs" "$3/out/app.wasm")" = done ]
