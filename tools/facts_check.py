@@ -235,9 +235,6 @@ def case_command(case, mode, action):
         argv = ['check', *([] if writes else ['--internal-format-probe']), target]
         if writes:
             repeats = 2
-        elif name not in {'crc_tables', 'decompress_room', 'err_internals', 'gzip_engine', 'tls13_records', 'tls_schedule',
-                          'tls_schedule_aes', 'zlib_adler32', 'zstd_engine', 'zstd_writing_engine'}:
-            count = 0
     else:
         flag = '--internals=' + (case / 'internals.txt').read_text().strip()
         if flag not in action['compiler_flags']:
@@ -247,6 +244,7 @@ def case_command(case, mode, action):
 
 
 def case_reports(work, paths, mode, directory):
+    import case_snapshot
     import check_cases
     import chunks
 
@@ -285,7 +283,14 @@ def case_reports(work, paths, mode, directory):
                 if folder.is_symlink() or len(files) != count or any(p.suffix != '.json' for p in files):
                     raise ValueError(f'{folder}: expected {count} facts reports, got {files}')
                 for path in files:
-                    yield validate_report(read_json(path), source)
+                    report = read_json(path)
+                    if path.name == 'syntax.json' and '--internal-format-probe' in argv and report == {'syntax_only': str(source)}:
+                        continue
+                    validate_report(report, source)
+                    if (action['kind'] == 'test_default' and not report['counts']['checked']['validated']
+                            and case_snapshot.ran_tests(check_cases.expected(case)[0])):
+                        raise ValueError(f'{name}: tests ran but no checked bodies')
+                    yield report
         inventory(reports / name, expected)
 
 

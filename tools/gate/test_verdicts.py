@@ -580,7 +580,7 @@ class Receipts(unittest.TestCase):
                 errors = std_case_pass(g, paths, 'std-pack')
                 self.assertEqual(bool(errors), status == 'fail' or rc == 2)
                 self.assertEqual(invoke.call_args.args[2][5:7], ['--mode=written-static', '--target=linux-arm64'])
-                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64', packs=False)
+                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64', pack_compiler=None)
 
     def test_mac_pack_pass_is_its_lane_s_first_pass_on_the_candidate(self):
         from batch import CASE_JOBS, std_case_pass

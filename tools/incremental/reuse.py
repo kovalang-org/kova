@@ -254,12 +254,11 @@ def tree(root, skip=('kova-out', '.git')):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     read(entry.path, before + entry.name + '/')
+                elif entry.is_symlink():
+                    found[before + entry.name] = Link(os.readlink(entry.path))
                 elif entry.is_file():
-                    if entry.is_symlink():
-                        found[before + entry.name] = Link(os.readlink(entry.path))
-                    else:
-                        with open(entry.path, 'rb', buffering=0) as file:
-                            found[before + entry.name] = file.read()
+                    with open(entry.path, 'rb', buffering=0) as file:
+                        found[before + entry.name] = file.read()
     if os.path.isdir(root):
         read(root, '')
     return found
@@ -633,6 +632,8 @@ class Lanes:
             wrong += [f'once more: {line}' for line in differences(clean, runner.run(edit, way=way))]
         if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files) and not counts['nothing kept']:
             counts.update(made=1, linking=counts['linked'] != 0)
+            if counts['sliced']:
+                counts.update(made_sliced=1, linking_sliced=counts['linked'] != 0)
             if counts['beside_c']:
                 counts.update(made_c=1, linking_c=counts['linked'] != 0)
         if wrong:
@@ -703,8 +704,14 @@ class Lanes:
                     if of['made']:
                         self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made; {of["small"]} small files left')
                         self.say(f'  of programs that link C, in {of["linking_c"]} of {of["made_c"]}')
-                    if least is not None and command != 'check' and of['linking'] <= of['made'] * LINKING:
-                        wrong.append(f'kept code is linked in {of["linking"]} of {of["made"]}: it says too little of that')
+                    linking, made = of['linking'], of['made']
+                    if name == 'commits' and command == 'test':
+                        # Several commits can require a whole check for the same change, as for a C mark
+                        # the slice can't prove. Only a successful slice can link kept code.
+                        linking, made = of['linking_sliced'], of['made_sliced']
+                        self.say(f'  of test images built by a slice, in {linking} of {made}')
+                    if least is not None and command != 'check' and linking <= made * LINKING:
+                        wrong.append(f'kept code is linked in {linking} of {made}: it says too little of that')
                     elif command != 'check' and n['shown'] and not of['linking'] and not part:
                         wrong.append('no kept code is linked by any edit: it says nothing of that')
                     if least is not None and command != 'check' and name in WITH_C and of['linking_c'] <= of['made_c'] * LINKING_C:
@@ -738,7 +745,7 @@ def bodies(files):
     """By file, each function and test with a body: its name as the compiler shows it, its first and its last line."""
     found = {}
     for path, text in files.items():
-        if path.endswith('.kova'):
+        if path.endswith('.kova') and not isinstance(text, Link):
             text = text if isinstance(text, str) else text.decode(errors='replace')
             for d in mutate.scan(path, text)[1]:
                 if d.kind in ('fn', 'iterator', 'test'):
@@ -1803,8 +1810,8 @@ def commits(kova, n, only, work, **_):
         if not edits:
             path = 'src/lexer/lexer.kova'
             edits = [Edit(f'{base}, a line more', files | {path: b'// A line more.\n' + files[path]}, what=f'{path}: a line more')]
-    # The compiler exports functions to C, and names of its `c.h` begin with `kova_`: for either a build keeps nothing. Its
-    # tests link none of that C, so `test` is what shows kept code here.
+    # The compiler exports functions to C, and names of its `c.h` begin with `kova_`: for either a build keeps nothing.
+    # Its test image can reuse code, even alongside C.
     yield Program(base, files, [edit for edit in edits if only in (None, base, edit.name)], waits=True, proves=False, keeps_nothing=('build',),
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
@@ -1827,7 +1834,7 @@ def cases(kova, only, work, blank=False, **_):
         alone = target.endswith('.kova')
         if blank:
             # A main can't be missing, and what a file that is only a comment lacks is said nowhere.
-            sources = [path for path in files if path.endswith('.kova') and not path.startswith('.')][:4]
+            sources = [path for path, data in files.items() if path.endswith('.kova') and not path.startswith('.') and not isinstance(data, Link)][:4]
             for path in sources:
                 before = files | {path: b'fn main() {}\n' if path.endswith('main.kova') else b'// Nothing.\n'}
                 yield Program(f'{name} {path}', before, [Edit(f'{name}: {path} arrives', files, alone=alone)], quiet=False, waits=waits, targets=dict.fromkeys(COMMANDS, target),
@@ -1879,9 +1886,14 @@ def varied(kova, seed, n, only, work, **_):
             continue
         env = case_files.environment(case, tmp, cc)
         env = {key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'}
+        # Links belong to the fixture, not to the sources we split, move and edit.
+        original = tree(case)
+        fixture = {path: data for path, data in original.items() if isinstance(data, Link)}
+        if fixture:  # Even a top-level text file can be a link's target.
+            fixture.update((path, data) for path, data in original.items() if '/' not in path and path.endswith('.txt'))
         try:
-            files = {path: data.decode() if path.endswith(('.kova', '.toml')) else data for path, data in tree(case).items()
-                     if '/' in path or not path.endswith('.txt')}
+            files = {path: data.decode() if path.endswith(('.kova', '.toml')) else data for path, data in original.items()
+                     if path not in fixture and ('/' in path or not path.endswith('.txt'))}
         except UnicodeDecodeError:
             continue
         for which, program, target in ((name, files, case_files.target(case)), (name + '/apart', case_edits.apart(files), '.')):
@@ -1889,11 +1901,11 @@ def varied(kova, seed, n, only, work, **_):
                 continue
             if which == name and target != '.':
                 continue  # a check of one file uses no index
-            made = [Edit(f'{which}:{i}', changed, what=what)
+            made = [Edit(f'{which}:{i}', changed | fixture, what=what)
                     for i, (what, changed) in enumerate(case_edits.chains(program, random.Random(f'{seed} {which}'), VARIED_EDITS))]
             if only is not None and ':' in only:
                 made = made[:int(only.split(':')[1]) + 1]
-            yield Program(which, program, made, targets=dict.fromkeys(COMMANDS, target), env=env, keeps_headers=True, chained=True)
+            yield Program(which, program | fixture, made, targets=dict.fromkeys(COMMANDS, target), env=env, keeps_headers=True, chained=True)
 
 
 def silent_part(kova, files, uses, show):

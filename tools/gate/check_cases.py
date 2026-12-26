@@ -23,6 +23,7 @@ import chunks
 import run_cases
 import verdicts
 import written_cases
+import windows_target
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
@@ -30,18 +31,41 @@ PACK_COMMANDS = {'build': ('build',), 'run': ('run',), 'test': ('test',), 'relea
 PACK_PASSES = ('prime', 'source', 'pack')
 
 
+def sole_target(case):
+    # Match package::stated_targets: only the first targets line before any table
+    # can select a foreign build. General TOML also accepts lists Kova rejects.
+    manifest = case / 'kova.toml'
+    if not manifest.is_file():
+        return None
+    for raw in manifest.read_bytes().split(b'\n'):
+        line = raw.strip(b' \t\r')
+        if line.startswith(b'['):
+            break
+        key, eq, value = line.partition(b'=')
+        if eq and key.rstrip(b' \t') == b'targets':
+            match = re.fullmatch(rb'[ \t]*\[[ \t]*"([a-z0-9_-]+)"[ \t]*\][ \t]*(?:#.*)?', value)
+            return match[1].decode() if match else None
+
+
+def missing_pack_runtime(case, kova):
+    target = windows_target.TARGETS.get(sole_target(case))
+    if target and not (kova.resolve().with_name('kova-runtime') / target.runtime).exists():
+        return target.name
+
+
 def expected(case):
     section = case_files.default_section(case)
     summary, _ = case_snapshot.default_result(section)
     errors = section.partition(b'\nfix of ')[0].split(b'error[')[1:]
     build_only = bool(errors) and all(b']' in e and e.partition(b']')[0] in BUILD_ONLY for e in errors)
+    # Unlike test, check takes the package's sole native target even on another machine.
+    if len(errors) == 1 and errors[0].startswith(b'package-target]') and summary == b'1 error':
+        build_only = sole_target(case) in case_files.TARGETS - {case_files.HOST, 'browser-wasm'}
     return summary, build_only
 
 
 # Refused cases where `check` reports fewer errors than the snapshot: (the snapshot's count, `check`'s).
 FEWER_IN_CHECK = {'err_borrows': (63, 61), 'err_views': (118, 116)}
-# Packages for another target alone: `test` refuses this machine, and `check` checks them for that target.
-CLEAN_IN_CHECK = {'err_targets_one', 'err_targets_unbuilt'}
 ERRORS = re.compile(rb'(\d+) errors?(, \d+ warnings?)?')
 
 
@@ -50,7 +74,7 @@ def matches(want, build_only, code, out, err, name=None):
         return False
     if wanted := ERRORS.fullmatch(want):
         if code == 0:
-            return not out and (build_only or name in CLEAN_IN_CHECK)
+            return not out and build_only
         # The snapshot holds what `test` reports, and `test` stops earlier in a refused body than `check` does: the case
         # is refused with at least as many errors. Compare exactly again once `test` reports every error `check` reports.
         found = ERRORS.fullmatch(case_snapshot.last_line(out))
@@ -198,6 +222,9 @@ def check(kova, case, work, shared, packs=False):
         case_files.target(case)  # Only the compiler action is exempt, not the fixture layout.
         return row, actions, ''
     want, build_only = expected(case)
+    if packs and (missing := missing_pack_runtime(case, kova)):
+        row['missing_runtime'] = missing
+        return row, actions, ''
     case_cache.share_cache(case, tmp, shared)
     job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
     try:
@@ -265,7 +292,7 @@ def verified_flags(name, mode, action):
             and all(f in flags for f in required if f.startswith('--')))
 
 
-def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), packs=False,
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), pack_compiler=None,
              verify_lowered=False):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
@@ -290,6 +317,11 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if not skipped and mode in ('checked-heap', 'sanitized-runtime'):
                 skipped = not case_snapshot.executable(case)
             row = rows[name]
+            if pack_compiler and not skipped:
+                missing = missing_pack_runtime(case, pack_compiler)
+                if row.get('missing_runtime') != missing:
+                    failures.append(f'{name}: wrong missing runtime')
+                skipped = bool(missing)
             # A failing worker may stop mid-action. The chunk already rejected it;
             # still require complete evidence for every sibling before retrying it alone.
             if name in retry and row['status'] == 'fail':
@@ -307,7 +339,7 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             else:
                 if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
                     failures.append(f'{name}: unexpected blocker or fixes in release sweep')
-                expected = check_actions(packs) if mode == 'check' else run_cases.expected_actions(case, mode)
+                expected = check_actions(pack_compiler) if mode == 'check' else run_cases.expected_actions(case, mode)
                 # A native ordinary verdict belongs to the ratchet, but even a known
                 # failure must account for the entire action plan.
                 statuses = ('pass', 'fail', 'decline') if target and mode == 'ordinary' else ('pass',)
@@ -474,6 +506,7 @@ def main():
     if not darwin and (hard == resource.RLIM_INFINITY or hard >= 8 << 20):
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = declined = 0
+    missing_runtimes = []
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
         if args.update:
             staged = Path(scratch) / 'cases'
@@ -513,10 +546,14 @@ def main():
                 details.append(row.setdefault('written_static', written_cases.detail('failed')))
             if message:
                 print(message, flush=True)
+            if 'missing_runtime' in row:
+                missing_runtimes.append(f'{case.name} ({row["missing_runtime"]})')
             skipped += message.startswith('skip ')
             declined += args.mode == 'release-compile' and row['status'] == 'decline'
             failed += row['status'] == 'fail'
             print(json.dumps(row, separators=(',', ':')), file=report)
+    if missing_runtimes:
+        print(f'std pack: {len(missing_runtimes)} skipped for missing runtime: ' + ', '.join(sorted(missing_runtimes)))
     if skipped:
         print(f'cases: {skipped} case(s) skipped for missing prerequisites, named above')
     scope = f'{len(names)} cases'

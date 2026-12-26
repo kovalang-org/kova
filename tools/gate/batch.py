@@ -1610,7 +1610,7 @@ def std_case_pass(g, scope, lane):
     failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
     mode = 'check' if diff else 'written-static' if '--mode=written-static' in flags else 'ordinary'
     failures += check_cases.validate(report, scope, step.summary, mode, case_pass.ratchet if case_pass else None,
-                                     packs=diff)
+                                     pack_compiler=g.candidate if diff else None)
     if case_pass or diff:
         try:
             rows = case_rows(report, set(scope))

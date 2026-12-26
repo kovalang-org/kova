@@ -144,6 +144,32 @@ class ReuseLanesTest(unittest.TestCase):
         self.assertIn('nothing is to be kept, yet', self.failures(part, 'build', ways=('index',), keeps_nothing=('build',)))
         self.assertIn('nothing is to be kept, yet', self.failures('', 'build', ways=('index',), keeps_nothing=('build',)))
 
+    def test_compiler_commits_must_link_kept_code_in_most_sliced_test_images(self):
+        whole = 'reuse: full: other: a C mark'
+        sliced = 'reuse: slice: 1 of 9 files, 2 of 30 declarations; 7% of the text'
+        files = {'kova.toml': ''}
+        parts = {'exit': 0, 'functions': {'f': 1}, 'products': {}}
+
+        def failures(mode, edits):
+            lanes = reuse.Lanes(None, ['test'], None, 1, ways=('index',))
+            program = reuse.Program('compiler', files, [reuse.Edit(str(i), files) for i in range(len(edits))], targets={'test': '.'})
+            clean = reuse.Result(parts, '')
+            with patch.object(reuse, 'Runner') as runner, contextlib.redirect_stdout(io.StringIO()):
+                runner.return_value.stored.return_value = []
+                runs = [clean, clean]  # fill
+                for how, linked in edits:
+                    runs += [clean, reuse.Result(parts, f'{how}\nreuse: linked {linked} of 10 definitions, beside C\n')]
+                runner.return_value.run.side_effect = runs
+                lanes.mode(mode, [program], 0.5)
+            return lanes.failed
+
+        sample = [(sliced, 8), (whole, 0), (whole, 0)]
+        self.assertFalse(failures('commits', sample))
+        self.assertTrue(failures('commits', sample + [(sliced, 0)]))
+        self.assertTrue(failures('commits', [(whole, 0)]))
+        self.assertTrue(failures('commits', [(sliced, 0)]))
+        self.assertTrue(failures('written', sample))
+
     def test_a_linkers_error_is_the_same_wherever_the_objects_are(self):
         said = '/usr/bin/ld: /tmp/kova-objects-{}/p-all.o: in function `f\':\n/usr/bin/ld: /tmp/kova-objects-{}/.work-{}/x.o: no\n'
         one, other = (reuse.WORK.sub('/kova-objects', said.format(*names)) for names in (('1a', '1a', '2b'), ('3c', '3c', '4d')))
@@ -227,6 +253,26 @@ class ReuseLanesTest(unittest.TestCase):
         made = [list(reuse.case_edits.chains(apart, random.Random('7'), 6)) for _ in range(2)]
         self.assertEqual(made[0], made[1])
         self.assertTrue(all(changed != apart for what, changed in made[0][:1]))
+
+    def test_case_edits_leave_links_alone_even_when_the_target_goes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        case = root / 'sample'
+        links = {'src/alias.kova': reuse.Link('part.kova'), 'vendor/kova.toml': reuse.Link('missing'),
+                 'alias': reuse.Link('src'), 'testdata/data': reuse.Link('../input.txt')}
+        fixture = links | {'input.txt': b'words'}
+        reuse.put(case, fixture | {'kova.toml': '', 'src/part.kova': 'fn first() {}\n\nfn second() {}\n'})
+        self.assertEqual(set(reuse.bodies(reuse.tree(case))), {'src/part.kova'})
+        with patch('chunks.case_paths', return_value={'sample': case}):
+            programs = list(reuse.varied(None, 7, 1, None, root))
+            arriving = list(reuse.cases(None, None, root, blank=True))
+        self.assertEqual(len(arriving), 1)
+        self.assertEqual([p.name for p in programs], ['sample', 'sample/apart'])
+        for program in programs + arriving:
+            self.assertTrue(program.edits)
+            for step in [program, *program.edits]:
+                self.assertLessEqual(fixture.items(), step.files.items())
+        reuse.put(case, links)
+        self.assertEqual(reuse.tree(case), links)
 
     def test_programs_follow_from_their_seed(self):
         def edits(only=None):

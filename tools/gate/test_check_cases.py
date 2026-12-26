@@ -62,8 +62,6 @@ class CheckCases(unittest.TestCase):
 
         def invoke(argv, cwd, env):
             self.assertEqual(argv[0], kova)
-            if '--internal-format-probe' in argv:
-                return 0, b'', b''
             if argv[1] == 'test':
                 self.assertIn('--internals=std', argv)
                 self.assertIn('--internal-verify-lowered', argv)
@@ -93,7 +91,38 @@ class CheckCases(unittest.TestCase):
                 return list(facts.census_rows(receipts, scratch, paths, identity))
 
         (receipts / 'benchmarks').mkdir()
+        # A format probe can need the checker, independently of the case name.
+        self.assertEqual(len(validate()), 4)
+        probe = receipts / 'ordinary/reports/internal/1.0/body.json'
+        syntax = json.dumps({'syntax_only': facts.read_json(probe)['input']})
+        probe.unlink()
+        with self.assertRaisesRegex(ValueError, 'expected 1 facts'):
+            validate()
+        probe.write_text('')
+        with self.assertRaises(json.JSONDecodeError):
+            validate()
+        probe.write_text(syntax)
+        with self.assertRaisesRegex(ValueError, 'unexpected facts report'):
+            validate()
+        probe = probe.rename(probe.with_name('syntax.json'))
         self.assertEqual(len(validate()), 3)
+        extra = probe.with_name('extra.json')
+        extra.write_text(syntax)
+        with self.assertRaisesRegex(ValueError, 'expected 1 facts'):
+            validate()
+        extra.unlink()
+        test = receipts / 'ordinary/reports/internal/0.0/body.json'
+        checked = test.read_text()
+        test.write_text(json.dumps({'syntax_only': facts.read_json(test)['input']}))
+        with self.assertRaisesRegex(ValueError, 'unexpected facts report'):
+            validate()
+        empty = json.loads(checked)
+        for counters in [*empty['counts'].values(), empty['profile']]:
+            counters.update(dict.fromkeys(counters, 0))
+        test.write_text(json.dumps(empty))
+        with self.assertRaisesRegex(ValueError, 'no checked bodies'):
+            validate()
+        test.write_text(checked)
         with self.assertRaisesRegex(ValueError, 'wrong facts compiler'):
             list(facts.census_rows(receipts, scratch, paths, dict(identity, runner='other')))
         body = receipts / 'check/reports/normal/0.0/body.json'
@@ -362,11 +391,19 @@ class CheckCases(unittest.TestCase):
         self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', 'another'))
         self.assertFalse(check_cases.matches(b'%d errors' % (snapshot + 1), False, 1, b'%d errors\n' % shown, b'', name))
 
-    def test_no_errors_only_for_a_listed_case(self):
-        for name in check_cases.CLEAN_IN_CHECK:
-            self.assertTrue(check_cases.matches(b'1 error', False, 0, b'', b'', name))
-            self.assertFalse(check_cases.matches(b'1 error', False, 0, b'1 error\n', b'', name))
-        self.assertFalse(check_cases.matches(b'1 error', False, 0, b'', b'', 'another'))
+    def test_check_can_take_the_sole_target_that_test_cannot_run(self):
+        manifest = self.case / 'kova.toml'
+        self.expected.write_bytes(b'kova.toml:3:1: error[package-target]: another machine\n1 error\nexit: 1\n')
+        with patch.object(case_files, 'HOST', 'linux-x86_64'):
+            for targets, clean in [('"windows-arm64"', True), ('"linux-arm64"', True), ('"linux-x86_64"', False),
+                                   ('"windows-arm64", "linux-arm64"', False), ('"unknown"', False)]:
+                manifest.write_text(f'targets = [{targets}]')
+                want = check_cases.expected(self.case)
+                self.assertEqual(check_cases.matches(*want, 0, b'', b''), clean)
+                self.assertFalse(check_cases.matches(*want, 0, b'1 error\n', b''))
+            manifest.write_text('targets = ["windows-arm64"]')
+            self.expected.write_bytes(b'error[package-target]\nerror[type]\n2 errors\nexit: 1\n')
+            self.assertFalse(check_cases.matches(*check_cases.expected(self.case), 0, b'', b''))
 
     def test_count_before_fix_reports_and_build_only_exception(self):
         self.expected.write_bytes(b'error[c-link]\n1 error, 1 warning\n\nfix of x\n2 errors\nexit: 1\n\nrun: x\n')
@@ -408,6 +445,30 @@ class CheckCases(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected kova.toml'):
             check_cases.check('kova', self.case, self.root, self.root / 'shared')
 
+    def test_pack_comparison_needs_the_sole_targets_runtime(self):
+        kova = self.root / 'kova'
+        manifest = self.case / 'kova.toml'
+        manifest.write_text('targets = ["windows-arm64"]')
+        row, actions, _ = check_cases.check(kova, self.case, self.root, self.root, packs=True)
+        self.assertEqual((row['status'], row['missing_runtime'], actions), ('not-run', 'windows-arm64', []))
+        self.report.write_text(json.dumps(row | {'timing': self.cost | {'actions': actions}}) + '\n')
+
+        def validate():
+            return check_cases.validate(self.report, {'example': self.case}, self.lines, pack_compiler=kova)
+
+        self.assertFalse(validate())
+        self.assertTrue(self.verdict())  # The ordinary check still runs.
+        manifest.write_text('targets = ["windows-arm64",]')  # Valid TOML, not a Kova target list.
+        self.assertIn('example: wrong missing runtime', validate())
+        manifest.write_text('targets = ["windows-arm64"]  # cross build')
+        self.assertFalse(validate())
+        (self.root / 'kova-runtime/aarch64-windows').mkdir(parents=True)
+        self.assertTrue(validate())
+        manifest.write_text('targets = ["windows-x86_64", "linux-x86_64"]')
+        self.assertTrue(validate())
+        manifest.write_text('targets = ["windows-x86_64"')
+        self.assertTrue(validate())
+
     def test_std_pack_fragments_match_what_source_compiles(self):
         """Each fault alone is red: only an image that is exactly what the source compiles to passes."""
         (self.case / 'main.kova').touch()
@@ -445,7 +506,7 @@ class CheckCases(unittest.TestCase):
         def validate(plan):
             self.row['timing']['actions'] = plan
             self.report.write_text(json.dumps(self.row) + '\n')
-            return check_cases.validate(self.report, {'example': self.case}, self.lines, packs=True)
+            return check_cases.validate(self.report, {'example': self.case}, self.lines, pack_compiler=self.root / 'kova')
 
         self.assertFalse(validate(actions))
         self.assertTrue(validate(actions[:-1]))
