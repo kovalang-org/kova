@@ -61,6 +61,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Release calls to loops in a page: kept inside another loop in roots and single-site callers, still inlined elsewhere | `page-loops` |
 | Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
 | A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
+| `std::browser`: each function, what is refused, what is left alone as it is so already, and elements that `js.js` takes and gives, including in promises and streams | `page-elements` |
 | Calls of `js.js` in node: each type both ways, throws, wrong results and objects, calls from tasks that wait, and a library that waits for its promises and streams | `page-calls` |
 | A library whose functions wait, in node: each type, several calls at once, aborts, errors and panics | `page-waits` |
 | Interrupt `build`, `run` and `test` during C compilation, linking and execution | `cli-interrupt` |

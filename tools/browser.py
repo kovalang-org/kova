@@ -23,8 +23,9 @@ BROWSERS = {
     'firefox': (('firefox',), ('--headless', '--no-remote', '--profile', '{}')),
 }
 # It has no mode without a window: a tab of the user's own, which closes itself. So only for who asks for it.
+# `-W` has `open` wait for Safari, as a command that has ended says that the browser has.
 if sys.platform == 'darwin' and os.environ.get('KOVA_TEST_SAFARI'):
-    BROWSERS['safari'] = (('open',), ('-g', '-a', 'Safari'))
+    BROWSERS['safari'] = (('open',), ('-W', '-g', '-a', 'Safari'))
 
 
 class Failed(Exception):
@@ -74,7 +75,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.partition('?')[0]
         content = self.files.get(path)
         self.send_response(404 if content is None else 200)
-        kind = {'js': 'text/javascript', 'mjs': 'text/javascript', 'html': 'text/html; charset=utf-8'}.get(path.rpartition('.')[2])
+        kind = {'js': 'text/javascript', 'mjs': 'text/javascript',
+                'html': 'text/html; charset=utf-8'}.get(path.rpartition('.')[2])
         self.send_header('Content-Type', kind or 'application/octet-stream')
         self.send_header('Content-Length', str(len(content or b'')))
         self.end_headers()

@@ -6,7 +6,8 @@ cross-references; backticked kebab-case words name a topic or diagnostic code), 
 test file of the ```kova block before it, checked beside it as one module). On a host whose target the
 compiler covers only in part (a target lane's, tests/cases/README.md "Other targets"), a block it refuses at a limit
 it names for the target is "not yet", counted, not failed, by the case lanes' rule (`kova_output.target_refusal`). On
-a host `kova` makes no code for yet, blocks are only checked, and the summary says so."""
+a host `kova` makes no code for yet, blocks are only checked, and the summary says so. A block that imports
+`std::browser` is checked for `browser-wasm` and never run."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ERROR_ANNOTATION = re.compile(r"^kova\s+error\[([a-z0-9-]+)\]$")
 TEST_DECL = re.compile(r'^[ \t]*test\s+"', re.M)
+PAGE_IMPORT = re.compile(r'^import std::browser$', re.M)  # for a page alone
 MAIN_DECL = re.compile(r'^[ \t]*(?:pub\s+)?fn\s+main\s*\(', re.M)
 HEADING = re.compile(r"^ {0,3}##[ \t](.*)$")  # a `kova doc <topic>#<section>` section
 MAX_SLUG_LEN = 24
@@ -318,7 +320,12 @@ def check_block(kova: Path, block: CodeBlock, case_dir: Path, env: dict[str, str
     case_dir.mkdir(parents=True)
     has_test = bool(TEST_DECL.search(block.code)) or block.module is not None
     filename = "example.test.kova" if has_test else "example.kova"
-    (case_dir / "kova.toml").write_text('name = "example"\nversion = "0.1.0"\n', encoding="utf-8")
+    manifest, flags = 'name = "example"\nversion = "0.1.0"\n', ["--release"]
+    if PAGE_IMPORT.search(block.code):
+        manifest += 'targets = ["browser-wasm"]\n'
+        flags.append("--target=browser-wasm")
+        runs = False
+    (case_dir / "kova.toml").write_text(manifest, encoding="utf-8")
     (case_dir / "src").mkdir()
     if block.module is not None:
         (case_dir / "src" / "example.kova").write_text(block.module, encoding="utf-8")
@@ -336,7 +343,7 @@ def check_block(kova: Path, block: CodeBlock, case_dir: Path, env: dict[str, str
     for subcmd in commands:
         try:
             proc = subprocess.run(
-                [str(kova), subcmd, "--release"],
+                [str(kova), subcmd, *flags],
                 cwd=case_dir,
                 env=env,
                 stdin=subprocess.DEVNULL,

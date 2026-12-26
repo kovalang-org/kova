@@ -2,8 +2,8 @@
 id: javascript
 title: JavaScript
 section: language
-summary: export js fn for a page to call, js.js for Kova to call JavaScript, what crosses between Kova and a web page, handles, thrown errors, promises, locks, and names
-aliases: [js, browser, page, web, wasm, typescript, promise, es module, export js, import js, js.js, jsdoc]
+summary: export js fn for a page to call, std::browser for a page's elements, js.js for Kova to call JavaScript, what crosses between Kova and a web page, handles, thrown errors, promises, locks, and names
+aliases: [js, browser, dom, element, localstorage, page, web, wasm, typescript, promise, es module, export js, import js, js.js, jsdoc]
 ---
 
 # JavaScript
@@ -15,6 +15,7 @@ aliases: [js, browser, page, web, wasm, typescript, promise, es module, export j
 - [Errors and Panics](#errors-and-panics): What a call throws.
 - [Waiting](#waiting): `io` makes a call a `Promise`; a `lock` needs it.
 - [Names](#names): Which names are taken.
+- [The Page](#the-page): `std::browser`: elements, the address, text that the browser keeps.
 - [Calling JavaScript](#calling-javascript): `js.js`, its JSDoc types, and `import js`.
 - [Promises and Streams](#promises-and-streams): Calls that wait, time limits, `AbortSignal`, and `js::Stream`.
 - [Types of js.js](#types-of-jsjs): Which JSDoc type is what in Kova.
@@ -225,6 +226,36 @@ job.free();
 - `main`, `then`, `constructor`, `__proto__`, `instantiate`, `free` and `memory` are taken (`export-name`).
 - Two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets objects of. So is a struct called `Promise`, `Error`, `AbortSignal`, `ArrayBuffer`, `Symbol`, `Library` or as one of the number arrays.
 
+## The Page
+
+`std::browser` reads and changes the page a program runs in, with no JavaScript of your own:
+
+```kova
+import std
+import std::browser
+
+fn main(io: std::Io) {
+    let list: browser::Element = browser::at("#notes", io)
+    let text: String = browser::stored("notes", io) ?? "raylib"
+    for note in text.split("\n") {
+        let item: browser::Element = browser::create("li", io)
+        item.set_text(note, io)
+        item.set_class("long", note.len() > 40, io)
+        list.append(item, io)
+    }
+}
+```
+
+- **`at` panics if nothing matches, `find` gives null.** Both take a CSS selector, for the whole page or inside an element. `kova doc std::browser` lists all functions.
+- **An element is a handle.** `clone()` gives a second one to the same element. Dropping a handle leaves the page as it is; `remove` takes the element out.
+- **Setting what is so already does nothing,** so a program may set everything it shows each time something changes: a selection, the focus and the scroll position stay.
+- **Text is never code.** `set_text` shows `<b>` as it is written, and there is no `innerHTML`. `set_attribute` panics on `onclick` and the like and on `srcdoc`, and an address that begins with `javascript:` becomes `about:blank`. A `<script>` or `<base>` can't be made or changed.
+- **`store` gives whether the browser kept the text,** and null removes it. `go` shows another address of the same site without loading it, and gives false for one of another site.
+- A program has no events yet: write the listener in `js.js`, and a function there that gives what it noted.
+- It is for a page alone: for another target `import std::browser` is an error (`target-lacks`), and so is a call that leads to it through a dependency. C, and a program of `cmd/`, can't have it yet (`not-built`).
+
+What isn't there, as the size of an element or a canvas, is a function of `js.js` that takes the element.
+
 ## Calling JavaScript
 
 A package has one ordinary JavaScript file `js.js`, beside its `kova.toml`. `import js` makes its exported functions `js::name(…)`, and the JSDoc block above each is its declaration:
@@ -232,20 +263,18 @@ A package has one ordinary JavaScript file `js.js`, beside its `kova.toml`. `imp
 ```js js.js
 import { Chart } from "./js/chart.js";
 
-/** @typedef {HTMLElement} Panel */
-
-/** @param {string} id  @returns {Panel | null} */
+/** @param {string} id  @returns {HTMLElement | null} */
 export function find(id) {
     return document.getElementById(id);
 }
 
-/** @param {Panel} panel  @returns {number} */
+/** @param {HTMLElement} panel  @returns {number} */
 export function width(panel) {
     return panel.getBoundingClientRect().width;
 }
 
 /**
- * @param {Panel} panel
+ * @param {HTMLElement} panel
  * @param {Float64Array} values
  * @returns {Chart}
  * @throws {RangeError} if there are no values
@@ -257,6 +286,7 @@ export function draw(panel, values) {
 
 ```kova
 import js
+import std::browser
 
 struct Report {
     chart: js::Chart,
@@ -264,7 +294,7 @@ struct Report {
 }
 
 export js fn report(id: String, sales: []f64) ?Report!js::Error {
-    let panel: ?js::Panel = js::find(id)
+    let panel: ?browser::Element = js::find(id)
     if panel == null {
         return null
     }
@@ -343,6 +373,7 @@ export js fn follow(url: String, io: std::Io) List<String>!js::Error {
 | `{Float32Array}`, `{Int32Array}` and the other number arrays | the same of `f32`, `i32` and so on |
 | `{string[]}`, `{number[]}` | parameter `[]String`, `[]f64`, result `List<String>`, `List<f64>`, copied |
 | `{Chart}`, any other name with a capital | `js::Chart`, a handle |
+| `{HTMLElement}`, `{SVGElement}`, `{Element}` and their kinds, as `{HTMLCanvasElement}` | [`browser::Element`](#the-page). One of another kind is a panic that names both |
 | `{T \| null}` of any of these | `?T`. In a result, `undefined` is null too |
 | no `@returns`, or `{void}` | nothing |
 | result `{Promise<T>}` of any of these | `T!js::Error`, and the function takes `io` last |
@@ -350,7 +381,7 @@ export js fn follow(url: String, io: std::Io) List<String>!js::Error {
 | last parameter `{AbortSignal}` of a function that gives a `Promise` | not in the call: Kova gives it |
 
 - `any`, `Object`, a choice such as `{string \| number}`, callbacks, records and arrays of objects are `js-type`, with what to write.
-- For an element of the page (`HTMLElement`, `SVGElement` and their kinds) give the type a name of your own by `@typedef`, as `Panel` above. The same goes for the few names that Kova reads otherwise, as `Map`. Where a `@typedef` names text, a number or a choice, write that type itself in place of the name.
+- For the few names that Kova reads otherwise, as `Map`, give the type a name of your own by `@typedef`, as `/** @typedef {Map<string, number>} Index */`. Where a `@typedef` names text, a number or a choice, write that type itself in place of the name. One that names an element makes it a handle with that name, not a `browser::Element`.
 - An `async function` without a `@returns` gives a promise of nothing. With one, that says `{Promise<…>}`.
 
 ## What Is Read

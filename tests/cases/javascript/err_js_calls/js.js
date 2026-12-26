@@ -12,7 +12,7 @@ export function gives() {}
 export function match() {}
 export { add as listed };
 
-/** @param {HTMLCanvasElement} on */
+/** @param {HTMLCanvasElement | HTMLVideoElement} on */
 export function draw(on) {}
 /** @returns {Object} */
 export function options() {}

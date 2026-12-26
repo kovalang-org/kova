@@ -131,6 +131,7 @@ serve)
     (cd "$scratch/page/kova-out/browser-wasm/dev" && find . -type f | LC_ALL=C sort) | diff - <(printf './%s\n' \
         app.js app.wasm img/dot.svg index.html js/page/js.js js/page/js/greet.js style.css)
     out=$scratch/page/kova-out/browser-wasm/dev
+    grep -Fq 'function $document()' "$out/app.js"
     cmp "$scratch/page/web/index.html" "$out/index.html"
     if grep -q '\.kova/' "$out/app.js"; then exit 1; fi
     # Reusing a build directory doesn't make the old files part of the next build or preview.
@@ -156,10 +157,10 @@ errors)
     }
     fails 2 "error: a page's program has no arguments: leave out \`--\`" run -- one
     mkdir "$scratch/page/web/js"
-    for name in app.js App.Wasm INDEX.HTML js/own.js; do
+    for name in app.js App.Wasm Browser.Mjs INDEX.HTML js/own.js; do
         touch "$scratch/page/web/$name"
         for command in run build test; do
-            fails 1 "error: \`web/$name\` has the name of a file that the build writes" $command
+            fails 1 "error: \`web/$name\` has a name reserved for the page" $command
         done
         rm "$scratch/page/web/$name"
     done
@@ -184,6 +185,7 @@ errors)
     printf 'fn main() {\n}\n' > "$scratch/site/src/site.kova"
     cp "$scratch/site/src/site.kova" "$scratch/site/cmd/second/second.kova"
     (cd "$scratch/site" && "$kova" build && "$kova" build cmd/second) > "$scratch/built"
+    if grep -Fq 'function $document()' "$scratch/site/kova-out/browser-wasm/dev/app.js"; then exit 1; fi
     grep -q '<title>site</title>' "$scratch/site/kova-out/browser-wasm/dev/index.html"
     grep -q '<title>second</title>' "$scratch/site/kova-out/browser-wasm/dev/second/index.html"
     ;;
@@ -193,9 +195,11 @@ chrome | firefox)
     until_it grep -q '^uncaught Error: nobody caught this' "$scratch/page.err"
     diff - "$scratch/page.out" <<'TEXT'
 js.js shows Hello, Ada
+page shows Hello, Ada
 ran to its end
 TEXT
     grep -q '^panic: index 3 is out of range for a length of 0 at src/page.kova:' "$scratch/page.err"
+    (cd "$scratch/page" && KOVA_BROWSER=$4 "$kova" test)
     # The program's panic is told once.
     [ "$(grep -c 'index 3' "$scratch/page.err")" = 1 ]
     ;;

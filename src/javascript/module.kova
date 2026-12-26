@@ -17,6 +17,11 @@ pub fn is_module_path(path: String) bool {
     return path == "js" || path.ends_with("::js.js::js")
 }
 
+// The number of the package's functions in `app.js`: 0 is for the runtime's own, 1 for those of `std::browser`.
+pub fn module_number(package: ?u32) u32 {
+    return (package ?? 0) + 2
+}
+
 // `this` and `arguments` can't be functions of a JavaScript module, so these names are never another's.
 const ERROR: String = r"""
     // What a function of `js.js` threw, if it says `@throws`.
@@ -62,6 +67,10 @@ const MAKE_ERROR: String = """
 // `number` is the package's among those of the program.
 pub fn (s: Script).kova(number: u32) String {
     var text = "import std"
+    // The parser allows a second import on the line in such a module, as each function has its own line below.
+    if s.takes_elements() {
+        text->append(" import std::browser")
+    }
     var line: u32 = 1
     for i, f in s.functions {
         text->append("\n")
@@ -206,6 +215,20 @@ fn (s: Script).takes_null(handle: String) bool {
     return false
 }
 
+fn (s: Script).takes_elements() bool {
+    for f in s.functions {
+        for p in f.params {
+            if p.type.shape == Shape.Element {
+                return true
+            }
+        }
+        if f.result != null && f.result.shape == Shape.Element {
+            return true
+        }
+    }
+    return false
+}
+
 fn (t: Type).add_handle(names: mut List<String>) {
     if t.shape == Shape.Handle && !names.contains(t.name) {
         names->push(t.name.clone())
@@ -228,7 +251,7 @@ fn (s: Script).kova_function(module: u32, at: usize) String {
         given->push("0")
     }
     let head = "pub fn ${f.name}(${params.join(", ")})"
-    var call = "std::Js.call([${given.join(", ")}], ${module}, ${at}, \"${f.name}\")"
+    var call = "std::Js.call([${given.join(", ")}], ${module}, ${at}, \"js::${f.name}\")"
     var throws = ""
     if f.throws {
         var how = "attempt"
@@ -237,7 +260,7 @@ fn (s: Script).kova_function(module: u32, at: usize) String {
             how = "wait"
             waiting = "io, "
         }
-        call = "try std::Js.${how}([${given.join(", ")}], ${module}, ${at}, \"${f.name}\", ${waiting}Error.of)"
+        call = "try std::Js.${how}([${given.join(", ")}], ${module}, ${at}, \"js::${f.name}\", ${waiting}Error.of)"
         if f.result == null {
             return "${head} !Error { ${call} }"
         }
@@ -293,7 +316,7 @@ fn (t: Type).stream_of(given: String, function: String, at: usize) String {
         // An anonymous function can't be kept.
         make = "Error.list_${at}"
     }
-    return "${t.stream_type()}{ id: u32(${given}), function: \"${function}\", make: ${make}, place: [0, 0] }"
+    return "${t.stream_type()}{ id: u32(${given}), function: \"js::${function}\", make: ${make}, place: [0, 0] }"
 }
 
 fn (t: Type).in_kova(parameter: bool) String {
@@ -310,6 +333,7 @@ fn (t: Type).in_kova(parameter: bool) String {
         Shape.Boolean => text->append("bool")
         Shape.Text => text->append("String")
         Shape.Handle => text->append(t.name)
+        Shape.Element => text->append("browser::Element")
         Shape.Array, Shape.Texts => {
             if parameter {
                 text->append("[]${t.item()}")
@@ -353,6 +377,12 @@ fn (t: Type).lowered(p: String) String {
             }
             return "u64(${p}.id)"
         }
+        Shape.Element => {
+            if t.nullable {
+                return "browser::Element.or_null(${p})"
+            }
+            return "${p}.number()"
+        }
     }
 }
 
@@ -363,6 +393,7 @@ fn (t: Type).maker() String {
         Shape.Boolean => return "std::Js.given_bit"
         Shape.Text => return "std::Js.given_text"
         Shape.Texts => return "std::Js.given_texts"
+        Shape.Element => return "browser::Element.of"
         Shape.BigInt => return "std::Js.given_bigint"
         Shape.Array => {
             return "fn(this: u64) ${t.item_type().in_kova(false)} { return ${t.raised("this")} }"

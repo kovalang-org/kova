@@ -52,7 +52,7 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 - **A struct is a handle.** It is borrowed by `x: T` and `x: mut T`, given up by `x: own T`, and a returned one is JavaScript's to free. As for C, `own` is allowed on plain data too, since what JavaScript gives up is the object, and `mut ?T` is an error. One plain struct may be a handle for both sides, and an `export c struct` is one for JavaScript too.
 - **`usize` is a `number`, `u64` a `bigint`,** by type and never by value, so that a count doesn't change its type as it grows. A page's `usize` has 32 bits.
 - **An enum doesn't cross yet.** C gets one as a handle, but JavaScript has a better form for it, a string or a tagged object, and a handle now would be in the way of that. The error says to return a `String` or a number, or a struct that holds it. An error's enum is no value here: it is thrown.
-- **A list of structs, a `Map` and a type of `std` don't cross.** A struct that holds one does, with a function for each thing a page reads from it.
+- **A list of structs, a `Map` and a type of `std` don't cross.** A struct that holds one does, with a function for each thing a page reads from it. An element of the page crosses to and from a `js.js` alone, which is where one is needed.
 
 ## The module
 
@@ -90,7 +90,7 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 ## Calling JavaScript
 
 ```js
-/** @param {Panel} panel  @returns {number} */
+/** @param {HTMLElement} panel  @returns {number} */
 export function width(panel) { return panel.getBoundingClientRect().width; }
 ```
 
@@ -105,8 +105,8 @@ let wide: f64 = js::width(panel)
 - **Only `export function name(a, b)` is read.** Any other form is an error where Kova uses the name, with the form to write, and nowhere else: `js.js` is the author's, and may hold what Kova has no use for.
 - **An error is better than a wrong reading.** JavaScript can't be cut into words without a full parser: after a `}`, a `/` divides or begins a regular expression by what came long before. There the reader stops. What stands above is right, and a name from below is an error that names the line.
 - **What crosses follows [the same table](#what-crosses), read from the other side,** and is copied. A `number` is `f64`, since that is what it is: an integer would need a check at each call that a JSDoc type can't ask for.
-- **A result is checked when it returns,** because JSDoc is a promise nobody keeps for the author. A wrong one is a panic that names the function. An argument needs no check: Kova's types are.
-- **`@throws` decides between an error and a panic.** A throw that nobody declared is a mistake in `js.js`, as an index out of range is in Kova.
+- **A result is checked when it returns,** because JSDoc is a promise nobody keeps for the author. A wrong one is a panic that names the function. Kova checks the arguments, except for the kind of an element.
+- **For a call that gives no promise, `@throws` decides between an error and a panic.** A throw that nobody declared is a mistake in `js.js`, as an index out of range is in Kova.
 - **An object is a handle that moves.** Kova can't look inside, so it has no fields; `clone()` is another handle to one object, and dropping the last lets JavaScript collect it.
 - **A function that gives a `Promise` takes `io` last and gives `T!js::Error`.** It is a wait like any other of Kova's: the task waits, the others go on, and a time limit or a stop ends it. The error is always there, as each wait can end early: `TimeoutError` and `AbortError`, the names that the browser's own functions use for the same.
 - **A last parameter `AbortSignal` is Kova's to give.** It aborts when the wait ends early, so that the function can stop too, and never after the answer. Without one the work goes on, and its answer is dropped when it comes: the function may have done what it was asked, as a request that timed out may have. An `io` that has stopped before doesn't call the function at all.
@@ -116,9 +116,39 @@ let wide: f64 = js::width(panel)
 - **No function goes to JavaScript.** A callback would run Kova code at a time no line of Kova names. A listener stays in `js.js`, and feeds a stream.
 - **`js::` names stay inside the package.** Another package would otherwise depend on the JSDoc of a file it never sees.
 - **`js.js` imports only from `js/` beside it.** Then what a build must copy is two names, without following imports through a third-party library, whose own imports can be computed.
-- **A page's elements have no type of their own yet,** and are refused rather than made handles, so that code written now doesn't change its meaning when they have one. A `@typedef` gives a name until then.
+- **An element of the page is a [`browser::Element`](#the-page),** in place of a handle of `js.js`'s own, so that one made by `std` goes to `js.js` and back. The kind that the JSDoc names is checked both ways when the call runs: Kova has one type for all kinds, so its checker can't.
 
-`js.js` in a program with C, and in a program of `cmd/`, isn't built yet, and is an error.
+A program with C or one in `cmd/` can use neither `js.js` nor `std::browser` yet.
+
+## The page
+
+`std::browser` has a page's elements, its address, and the text that the browser keeps for a site.
+
+- **One type for all elements.** A class for each tag would be a second copy of the browser's list, and a cast at each `at`. What only some have, as `value`, is a panic on the others that names the tag.
+- **What most programs do has a function, and the rest is `js.js`,** which takes elements. The browser has thousands of functions, and each of them here would be one more to know.
+- **Functions, not fields,** and each takes `io`: they read and change what is outside the program, and a line that does shows it. None waits.
+- **Setting what is so already does nothing.** So a program can set all it shows after each change, and needs neither a copy of the page nor a comparison of its own. The browser alone would drop a selection for the same text set again.
+- **Nothing in the page is null from `find` and a panic from `at`,** as with a list's items: most selectors name what the author wrote in the page's own HTML.
+- **`store` gives a `bool` that must be used.** The browser refuses when the site's room is used up or the user forbids it, and what isn't kept is a user's work.
+- **For another target the import is the error,** on one line, and not each call. A dependency that imports it is let through, as its other functions may be what is used: what makes an element or asks of the page is marked `#needs(page)`, and a line that leads there is told, as for [what a page lacks](modules.md). A program without the module pays nothing for that.
+- **`go` gives a `bool` that may be dropped.** The address is often a link of the page's text, as in a router, so another site's is no mistake of the program's. Most calls name a path of the program's own, and have nothing to ask.
+- **What panics is what the program's author wrote wrong:** a tag, a CSS name, an element without a `value`. It shows the first time the line runs. A selector or a class made of a user's text is the exception, as in JavaScript, and the documentation of both says so.
+
+**Text never becomes code,** since a program shows what other people wrote. Each way there is, and what is done:
+
+| Way | What is done | Why |
+|---|---|---|
+| `innerHTML` and its like | not there | `set_text` and `create` do what it is for |
+| `on…` attributes, `srcdoc` | a panic | their text is code, or a whole page with the site's own rights. No text is safe there, so to set one is a mistake of the program's |
+| `javascript:` in `href`, `src`, `action`, `formaction`, `data`, with any prefix (`xlink:href`), and however spaced | becomes `about:blank` | here the text is often a user's link, and one bad link shouldn't end the program |
+| `<script>` | not made, and neither its text nor its attributes set | its text and its `src` are code |
+| `<base>` | the same | it decides where every relative address is loaded from, scripts too |
+| `<animate>`, `<set>` of SVG | the same | they set another element's `href` later, past the check |
+| `<iframe>`, `<object>`, `<embed>` | allowed | a `data:` page in one runs its code, but gets at nothing of this page (tried in the three browsers), and any other address is a site's own page |
+| `<style>`, `style`, `<link>` | allowed | CSS runs nothing. It can hide things and load pictures, so a program shouldn't put a stranger's text there |
+| `<meta>` | allowed | the three browsers ignore `javascript:` in its `refresh`, and a policy in it only forbids more |
+
+What a page needs of these is written in its HTML or in `js.js`, which the author vouches for.
 
 ## Alternatives considered
 

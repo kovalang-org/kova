@@ -1,0 +1,318 @@
+// `std::browser`: the page that a program for `browser-wasm` runs in: its elements, its address,
+// and text that the browser keeps for it. Only such a program can import it: for any other
+// target the import is an error.
+//
+// Each call that reads or changes the page takes `io`. None of them waits, so no other task runs
+// meanwhile, and one works after `io` was stopped too. What is already as asked is left alone:
+// setting the text an element has keeps the user's selection, and nothing is drawn.
+//
+// Text is never read as HTML or as code. There is no `innerHTML`; `set_attribute` refuses `on…`
+// and `srcdoc`, and sets an address that begins with `javascript:` as `about:blank`; and what can
+// run code by itself, as `<script>`, can't be made or changed. What needs that, or a thing of the
+// page that has no function here, is a function of the package's `js.js` (`kova doc
+// javascript#calling-javascript`), which takes and gives a `browser::Element` too.
+import std
+
+// An element of the page. It is a handle: `clone()` gives a second one to the same element, and
+// dropping it leaves the page as it is. The browser frees the element once no handle is left and
+// the page doesn't show it.
+//
+// An element that isn't in the page, as a new one or one after `remove`, can be read and changed
+// as any other, and put in again with all it holds.
+pub struct Element implements std::Cleanup, std::Clone {
+    id: u32,
+}
+
+// The functions of `browser.mjs`, in its order.
+const FIND: u32 = 0
+const CREATE: u32 = 1
+const HIDDEN: u32 = 2
+const STORED: u32 = 3
+const STORE: u32 = 4
+const ADDRESS: u32 = 5
+const GO: u32 = 6
+const TEXT: u32 = 7
+const SET_TEXT: u32 = 8
+const VALUE: u32 = 9
+const SET_VALUE: u32 = 10
+const CHECKED: u32 = 11
+const SET_CHECKED: u32 = 12
+const ATTRIBUTE: u32 = 13
+const SET_ATTRIBUTE: u32 = 14
+const REMOVE_ATTRIBUTE: u32 = 15
+const SET_CLASS: u32 = 16
+const SET_STYLE: u32 = 17
+const APPEND: u32 = 18
+const INSERT_BEFORE: u32 = 19
+const FOCUS: u32 = 20
+const SCROLL_INTO_VIEW: u32 = 21
+const CLEAR: u32 = 22
+const REMOVE: u32 = 23
+
+// Its number among those whose functions `app.js` has.
+const PAGE: u32 = 1
+
+// Calls one of them. `name` is as a program writes it.
+fn ask(function: u32, name: String, arguments: []u64, _: std::Io) [2]u64 {
+    let given: [2]u64!std::JsThrown = std::Js.attempt(
+        arguments,
+        PAGE,
+        function,
+        name,
+        std::JsThrown.of,
+    )
+    if given.error != null {
+        // The browser threw it.
+        panic("`${name}` failed: ${given.error.name}: ${given.error.message}")
+    }
+    return given
+}
+
+fn (el: Element).number() u64 {
+    return u64(el.id)
+}
+
+// 0 is no element.
+fn Element.or_null(el: ?Element) u64 {
+    if el == null {
+        return 0
+    }
+    return el.number()
+}
+
+fn Element.of(number: u64) Element {
+    return Element{ id: u32(number) }
+}
+
+fn first(name: String, inside: u64, selector: String, io: std::Io) ?Element {
+    return std::Js.maybe(ask(FIND, name, [inside, std::Js.text_view(selector)], io), Element.of)
+}
+
+// The first element of the page that matches the CSS selector, as `browser::at("#new", io)`.
+// None is a panic: `find` asks. So is a selector that the browser can't read, here and in `find`: don't
+// make one of a user's text, but keep the element itself, in a `Map` by that text.
+// Also: JavaScript "document.querySelector", "document.getElementById".
+#needs(page)
+pub fn at(selector: String, io: std::Io) Element {
+    let found: ?Element = first("browser::at", 0, selector, io)
+    if found == null {
+        panic("`browser::at`: nothing in the page matches `${selector}`; `browser::find` gives null then")
+    }
+    return found
+}
+
+// The first element of the page that matches the CSS selector, or null.
+// Also: JavaScript "document.querySelector".
+#needs(page)
+pub fn find(selector: String, io: std::Io) ?Element {
+    return first("browser::find", 0, selector, io)
+}
+
+// A new element of HTML, as `browser::create("li", io)`, which `append` puts into the page. A
+// `<script>`, a `<base>` and an animation of SVG are refused with a panic, as they can run code or
+// say where it comes from, and so are `<svg>` and `<math>`, which aren't HTML: write those into the
+// page, or make them in `js.js`.
+// Also: JavaScript "document.createElement".
+#needs(page)
+pub fn create(tag: String, io: std::Io) Element {
+    return Element.of(ask(CREATE, "browser::create", [std::Js.text_view(tag)], io)[0])
+}
+
+// Whether nobody sees the page now, as its tab is in the background or its window minimised.
+// Also: JavaScript "document.hidden", "document.visibilityState".
+#needs(page)
+pub fn hidden(io: std::Io) bool {
+    return ask(HIDDEN, "browser::hidden", [0], io)[0] != 0
+}
+
+// The text that `store` kept under `key`, on an earlier visit too, or null. Anyone at this browser
+// can read and change it, and a visit may find it gone, so check what it says.
+// Also: JavaScript "localStorage.getItem".
+#needs(page)
+pub fn stored(key: String, io: std::Io) ?String {
+    let given: [2]u64 = ask(STORED, "browser::stored", [std::Js.text_view(key)], io)
+    return std::Js.maybe(given, std::Js.given_text)
+}
+
+// Keeps `text` under `key` in this browser, for all pages of the site, and gives whether it did:
+// the browser refuses once the site has some 5 MB, or where the user allows no storage. Null
+// removes the key.
+// Also: JavaScript "localStorage.setItem", "localStorage.removeItem".
+#must_use
+#needs(page)
+pub fn store(key: String, text: ?String, io: std::Io) bool {
+    let given: [2]u64 = ask(
+        STORE,
+        "browser::store",
+        [std::Js.text_view(key), std::Js.text_view_or_null(text)],
+        io,
+    )
+    return given[0] != 0
+}
+
+// The page's whole address, as `https://example.org/notes/3?sort=title#end`.
+// Also: JavaScript "location.href", "window.location".
+#needs(page)
+pub fn address(io: std::Io) String {
+    return std::Js.given_text(ask(ADDRESS, "browser::address", [0], io)[0])
+}
+
+// Shows another address of the same site without loading it, whole or from this one on, as
+// `browser::go("/notes/3", io)`, and gives whether the page has that address now. The back button
+// returns to this one. The page stays as it is: the program draws what the address stands for. An
+// address of another site, or none at all, is false.
+// Also: JavaScript "history.pushState".
+#needs(page)
+pub fn go(to: String, io: std::Io) bool {
+    return ask(GO, "browser::go", [std::Js.text_view(to)], io)[0] != 0
+}
+
+// The first element inside `el` that matches the CSS selector. None is a panic: `find` asks.
+// Also: JavaScript "querySelector".
+pub fn (el: Element).at(selector: String, io: std::Io) Element {
+    let found: ?Element = first("el.at", el.number(), selector, io)
+    if found == null {
+        panic("`el.at`: nothing in the element matches `${selector}`; `el.find` gives null then")
+    }
+    return found
+}
+
+// The first element inside `el` that matches the CSS selector, or null.
+// Also: JavaScript "querySelector".
+pub fn (el: Element).find(selector: String, io: std::Io) ?Element {
+    return first("el.find", el.number(), selector, io)
+}
+
+// All text in `el`, that of the elements in it included.
+// Also: JavaScript "textContent", "innerText".
+pub fn (el: Element).text(io: std::Io) String {
+    return std::Js.given_text(ask(TEXT, "el.text", [el.number()], io)[0])
+}
+
+// Puts `text` in place of all that `el` holds, elements too. `<` and `&` are shown as they are. For
+// what a field shows, use `set_value`.
+// Also: JavaScript "textContent", "innerText", "innerHTML".
+pub fn (el: Element).set_text(text: String, io: std::Io) {
+    ask(SET_TEXT, "el.set_text", [el.number(), std::Js.text_view(text)], io)
+}
+
+// What an `<input>`, `<textarea>` or `<select>` holds now. An element that has no value is a panic.
+// Also: JavaScript "value".
+pub fn (el: Element).value(io: std::Io) String {
+    return std::Js.given_text(ask(VALUE, "el.value", [el.number()], io)[0])
+}
+
+// Fills in an `<input>` or `<textarea>`, or chooses the option of a `<select>` that has the value.
+// An element that has no value is a panic.
+// Also: JavaScript "value".
+pub fn (el: Element).set_value(value: String, io: std::Io) {
+    ask(SET_VALUE, "el.set_value", [el.number(), std::Js.text_view(value)], io)
+}
+
+// Whether a checkbox or a radio button is on. Any other element than an `<input>` is a panic.
+// Also: JavaScript "checked".
+pub fn (el: Element).checked(io: std::Io) bool {
+    return ask(CHECKED, "el.checked", [el.number()], io)[0] != 0
+}
+
+// Turns a checkbox or a radio button on or off. Any other element than an `<input>` is a panic.
+// Also: JavaScript "checked".
+pub fn (el: Element).set_checked(on: bool, io: std::Io) {
+    ask(SET_CHECKED, "el.set_checked", [el.number(), std::Js.bit(on)], io)
+}
+
+// The attribute as the page's HTML or `set_attribute` wrote it, or null if there is none. What the
+// user typed or ticked is in `value` and `checked`.
+// Also: JavaScript "getAttribute", "hasAttribute", "dataset".
+pub fn (el: Element).attribute(name: String, io: std::Io) ?String {
+    let given: [2]u64 = ask(ATTRIBUTE, "el.attribute", [el.number(), std::Js.text_view(name)], io)
+    return std::Js.maybe(given, std::Js.given_text)
+}
+
+// Sets an attribute; one that only has to be there, as `hidden` or `disabled`, takes `""`. In
+// `href`, `src`, `action`, `formaction` and `data`, a `javascript:` address becomes `about:blank`.
+// `on…` and `srcdoc`, whose text is code or HTML, are a panic, and so is any attribute of what
+// `create` refuses because it can run code.
+// Also: JavaScript "setAttribute", "dataset".
+pub fn (el: Element).set_attribute(name: String, value: String, io: std::Io) {
+    ask(
+        SET_ATTRIBUTE,
+        "el.set_attribute",
+        [el.number(), std::Js.text_view(name), std::Js.text_view(value)],
+        io,
+    )
+}
+
+// Removes an attribute, if it is there.
+// Also: JavaScript "removeAttribute".
+pub fn (el: Element).remove_attribute(name: String, io: std::Io) {
+    ask(REMOVE_ATTRIBUTE, "el.remove_attribute", [el.number(), std::Js.text_view(name)], io)
+}
+
+// Gives `el` the class `name` or takes it away, as `row.set_class("done", todo.done, io)`. The
+// other classes stay. A name that is empty or has a space is a panic.
+// Also: JavaScript "classList.add", "classList.remove", "classList.toggle".
+pub fn (el: Element).set_class(name: String, on: bool, io: std::Io) {
+    ask(SET_CLASS, "el.set_class", [el.number(), std::Js.text_view(name), std::Js.bit(on)], io)
+}
+
+// Sets one property of the element's own style, by its name in CSS: `background-color`, or
+// `--width` for one of the page's own. `""` takes it away. The browser ignores a property it
+// doesn't know, and a value that the property can't have.
+// Also: JavaScript "style.setProperty", "style".
+pub fn (el: Element).set_style(property: String, value: String, io: std::Io) {
+    ask(
+        SET_STYLE,
+        "el.set_style",
+        [el.number(), std::Js.text_view(property), std::Js.text_view(value)],
+        io,
+    )
+}
+
+// Puts `child` last in `el`. One that is somewhere else in the page moves here.
+// Also: JavaScript "appendChild".
+pub fn (el: Element).append(child: Element, io: std::Io) {
+    ask(APPEND, "el.append", [el.number(), child.number()], io)
+}
+
+// Puts `child` into `el`, right before `before`, which has to be a child of `el`. One that is
+// somewhere else in the page moves here.
+// Also: JavaScript "insertBefore".
+pub fn (el: Element).insert_before(child: Element, before: Element, io: std::Io) {
+    ask(INSERT_BEFORE, "el.insert_before", [el.number(), child.number(), before.number()], io)
+}
+
+// Makes `el` the one that hears the keyboard. It has to be in the page, and nothing happens if the
+// user couldn't choose it either.
+// Also: JavaScript "focus".
+pub fn (el: Element).focus(io: std::Io) {
+    ask(FOCUS, "el.focus", [el.number()], io)
+}
+
+// Scrolls as little as shows `el`, and not at all if it is in view.
+// Also: JavaScript "scrollIntoView", "scrollTop".
+pub fn (el: Element).scroll_into_view(io: std::Io) {
+    ask(SCROLL_INTO_VIEW, "el.scroll_into_view", [el.number()], io)
+}
+
+// Takes out all that `el` holds.
+// Also: JavaScript "replaceChildren", "innerHTML".
+pub fn (el: Element).clear(io: std::Io) {
+    ask(CLEAR, "el.clear", [el.number()], io)
+}
+
+// Takes `el` out of the page. The handle stays good, and `append` puts it back.
+// Also: JavaScript "remove", "removeChild".
+pub fn (el: Element).remove(io: std::Io) {
+    ask(REMOVE, "el.remove", [el.number()], io)
+}
+
+// Another handle to the same element, not another element.
+pub fn (el: Element).clone() Element {
+    return Element{ id: std::Js.clone_object(el.id) }
+}
+
+// Lets the element go. The page keeps it if it shows it.
+fn (el: mut Element)->cleanup() {
+    std::Js.drop_object(el.id)
+}

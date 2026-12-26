@@ -79,6 +79,7 @@ error[target-lacks]: `fs::FileReader.open` isn't available on `browser-wasm`: a 
 ```
 
 - That is files, standard input, sockets and servers, processes, the terminal, the environment and `main`'s `args`, signals (`Stop.on`), simulated worlds (`testing::World`), and in `std::crypto` whatever works with a secret key: `AeadKey`, `hmac`, `hkdf`, key exchange and `constant_time_equal`. Hashes, passwords, `PublicKey.verify` and `std::random` are there, and so is all other code of `std`.
+- The other way round, `std::browser` is there for a page alone: for any other target `import std::browser` is this error, and so is a call into a dependency that leads there ([javascript.md](javascript.md#the-page)).
 - `kova doc` says it of each function, as `kova doc fs::FileReader.open` does.
 - A use in a dependency is an error only if your package leads to it, and is told on your line that does. Keep code that needs the desktop in a package of its own, which the page's package doesn't use.
 
@@ -117,7 +118,7 @@ web/star.png
 
 - `web/index.html` is the page. It starts the program with `<script type="module" src="app.js"></script>`; for C that draws, put a `<canvas id="canvas"></canvas>` before it. Without an `index.html` there is a plain page.
 - C opens the files by the same path as on a desktop, as `web/star.png`: all of `web/` is loaded before `main` starts.
-- Files and folders whose names start with a dot are left out. A symbolic link is an error, and so are the names that the build writes: `app.js`, `app.wasm`, `app.c.js` and `js`. Use exactly `index.html` for the page. These names are reserved even with different capital letters.
+- Files and folders whose names start with a dot are left out. A symbolic link is an error, and so are the names reserved for the program and its runtime: `app.js`, `app.wasm`, `app.c.js`, `browser.mjs` and `js`. Use exactly `index.html` for the page. These names are reserved even with different capital letters.
 
 `kova build --release` writes the page into `kova-out/browser-wasm/release/`: `index.html`, `app.js`, the program (`app.wasm`, or `app.c.js` with C) and the files of `web/`. A program in `cmd/NAME/` stands in a folder `NAME/`.
 

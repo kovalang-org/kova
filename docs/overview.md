@@ -136,4 +136,5 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 - **Text and encoding**: `ascii` `utf8` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `gzip` `zlib` `raw_deflate` `zstd` `serde` `json`
 - **I/O and OS**: `stdout` `stderr` `time` `fs` `path` `env` `flags` `process` `tty`
 - **Network and security**: `net` (TCP) `http` `httptest` `tls` (client) `x509` `crypto` `random`
+- **A web page**: `browser` (elements, the address, kept text; only for `browser-wasm`)
 - **C and testing**: `ptr` (raw pointers, C strings), `testing`
