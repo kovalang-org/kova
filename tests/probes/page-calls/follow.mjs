@@ -19,7 +19,7 @@ deepEqual(await stopped(), []);
 // The page's signal ends a wait for a promise, whose function has a signal of its own.
 {
     const control = new AbortController(), seen = lib.new_seen();
-    const call = lib.follow(seen, "never", 1, control.signal);
+    const call = lib.follow(seen, "never", 1, { signal: control.signal });
     await after(3);
     control.abort();
     await rejects(call, { name: "AbortError" });
@@ -31,7 +31,7 @@ deepEqual(await stopped(), []);
 // no task should take that answer, or panic over it.
 {
     const control = new AbortController(), seen = lib.new_seen();
-    const call = lib.follow(seen, "race", 1, control.signal);
+    const call = lib.follow(seen, "race", 1, { signal: control.signal });
     const signal = await started.promise;
     race.resolve(5);
     control.abort();
@@ -44,7 +44,7 @@ deepEqual(await stopped(), []);
 for (const stopFirst of [false, true]) {
     const control = new AbortController(), seen = lib.new_seen();
     waiting.rejection = Promise.withResolvers();
-    const call = lib.observe(seen, control.signal);
+    const call = lib.observe(seen, { signal: control.signal });
     const reject = await waiting.rejection.promise;
     const reason = new Error("from the page");
     if (stopFirst) control.abort(reason);
@@ -60,7 +60,7 @@ for (const stopFirst of [false, true]) {
 // And one for a stream, which is cancelled. The other call goes on.
 {
     const control = new AbortController(), seen = lib.new_seen(), others = lib.new_seen();
-    const call = lib.follow(seen, "long", 1e9, control.signal), beside = lib.follow(others, "beside", 30);
+    const call = lib.follow(seen, "long", 1e9, { signal: control.signal }), beside = lib.follow(others, "beside", 30);
     const stream = await longStarted.promise;
     equal(stream.locked, true);
     control.abort(new Error("the page was left"));

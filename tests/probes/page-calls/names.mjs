@@ -17,6 +17,6 @@ const third = lib.promise(second);
 if (!(first instanceof WrongResult && second instanceof Tasks && third instanceof Instance)) {
     throw new Error("wrong class");
 }
-if (await lib.await(third, 5, 6, new AbortController().signal) !== 53) throw new Error("wrong result");
+if (await lib.await(third, 5, 6, { signal: new AbortController().signal }) !== 53) throw new Error("wrong result");
 if (lib.words(1, 2, 0, 3, 4) !== 127) throw new Error("wrong arguments");
 for (const object of [first, second, third]) object.free();

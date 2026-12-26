@@ -32,6 +32,6 @@ grep -q 'panic: `js::fail` threw RangeError: from a task' "$3/waits.err"
 # Keep every name TypeScript accepts. A missing name gives way to a written one.
 grep -Fq 'default(eval: number, eval_: number, this_: number): Object;' "$3/names/app.d.ts"
 grep -Fq 'words(await: number, arguments: number, argument_3_: number, argument_3: number, delete_: number): number;' "$3/names/app.d.ts"
-grep -Fq 'await(at: Instance, signal: number, signal_: number, signal__?: AbortSignal | null): Promise<number>;' "$3/names/app.d.ts"
+grep -Fq 'await(at: Instance, options: number, options_: number, options__?: { signal?: AbortSignal }): Promise<number>;' "$3/names/app.d.ts"
 cp "$here/names.mjs" "$3/names/"
 node --experimental-wasm-jspi "$3/names/names.mjs"

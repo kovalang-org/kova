@@ -73,8 +73,9 @@ import { instantiate } from "./notes/app.js";
 const notes = await instantiate();
 const index = notes.new_index();
 notes.add(index, "raylib");
-const hits = notes.search(index, "ray", 20);     // a Uint32Array
-const loaded = await notes.load("text", signal); // it takes io: a Promise, and an AbortSignal if you like
+const hits = notes.search(index, "ray", 20); // a Uint32Array
+const signal = AbortSignal.timeout(5000);
+const loaded = await notes.load("text", { signal }); // stop after five seconds
 loaded.free();
 index.free();
 ```
@@ -118,7 +119,7 @@ index.free();
 | your struct, or a dependency's | an object of a class with the struct's name |
 | `?T` of any of these | `T \| null` |
 | result `T!E` | `T`; an error is thrown |
-| last parameter `io: std::Io` | a `Promise` of the result, and an optional `AbortSignal` as the last argument |
+| last parameter `io: std::Io` | a `Promise` of the result, and an optional last argument `options?: { signal?: AbortSignal }` |
 
 Everything else is `export-type`, with what to write: enums, interfaces, `Map`, lists of structs, types of `std`, generic types, C's types, functions and `[N]T`. Hold such a value in a field of a struct, and give JavaScript that struct.
 
@@ -203,18 +204,22 @@ export js fn run(job: mut Job, steps: u32, io: std::Io) u32!std::IoError {
 ```
 
 ```js
+const job = jobs.new_job();
 const control = new AbortController();
 stop_button.onclick = () => control.abort();
 try {
-    show(await jobs.run(job, 50, control.signal));
+    show(await jobs.run(job, 50, { signal: control.signal }));
 } catch (error) {
     if (error.name !== "AbortError") throw error;
+} finally {
+    job.free();
 }
-job.free();
 ```
 
 - **Whatever goes wrong rejects the promise:** a wrong argument, an error, a panic. Nothing is thrown by the call itself.
-- **An `AbortSignal` is the last argument, and optional.** Pass the signal itself, not `{ signal }`. When it aborts, the function's `io` stops as by a `std::Stop`: its waits end with `Cancelled`, and `io.cancelled()` is true. The promise is then rejected with the signal's reason, an `AbortError` unless you gave `abort(reason)` another, whatever the function returned. That comes once the function has ended, so one that computes for long asks `io.cancelled()` now and then, which also gives the page its turns. With a signal that has aborted before the call, the function isn't called, and takes nothing.
+- **To stop a call, pass `{ signal }` last, as with `fetch`.** You can leave out the options, but not a preceding `?T`: pass `null` if it has no value. One signal can stop several calls. If it has already aborted, the function never starts and takes nothing.
+- **An abort stops the function's `io`** just like a `std::Stop`: waits end with `Cancelled` and `io.cancelled()` returns `true`. A long computation should check `io.cancelled()` now and then to give the page a turn.
+- **After an abort, the promise rejects once the function ends**, whatever it returned. It rejects with the signal's reason: `abort()` gives an `AbortError`, and `abort(reason)` gives `reason`.
 - **An object is borrowed until the promise settles.** A call that borrows it (`x: T`) shares it with other calls that only borrow it, and one that takes `x: mut T` has it alone. Any other use, `free()` included, throws a `TypeError` that names the call to `await`.
 - **A panic ends every call that waits,** and rejects each promise with the same `Panic`. Later calls are rejected too.
 - Up to 1,000 calls run at once, fewer if they start tasks of their own, and the next ones start as others end. So a call that waits for a later one can wait for ever once so many run.

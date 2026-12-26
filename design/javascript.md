@@ -14,7 +14,8 @@ export js fn load(url: String, io: std::Io) Index!LoadError { … }
 import { instantiate } from "./notes/app.js";
 
 const notes = await instantiate();
-const index = await notes.load("/notes.idx", signal);
+const signal = AbortSignal.timeout(5000);
+const index = await notes.load("/notes.idx", { signal });
 const hits = notes.search(index, "raylib", 20);
 index.free();
 ```
@@ -44,7 +45,7 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 | a struct of a package | an object of a class of its name, with a `free()` |
 | `?T` of a row above | `T \| null` |
 | `T!E`, a result | `T`, and the error is thrown |
-| `io: std::Io`, last | the result as a `Promise`, and an optional `AbortSignal`, last |
+| `io: std::Io`, last | the result as a `Promise`, and `options?: { signal?: AbortSignal }` last for an export |
 
 - **Text and arrays are copied, both ways.** A view of Kova's memory goes empty in JavaScript when that memory grows, which any allocation may do. 10 KB costs microseconds.
 - **So `mut` on them is an error:** JavaScript would never see the change. An image filter takes `pixels: own List<u8>` and returns it. `own` on a parameter that is copied anyway gives the body the copy, where a borrow would make it copy again.
@@ -68,6 +69,7 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 
 - **With `io` last, the call is a `Promise`;** without it, it is an ordinary call that runs to its end. The signature so says on both sides whether it waits. An `io` that the body doesn't use gets no warning there: it is what lets a `lock` wait.
 - **Each such call is a task of its own.** Several run at once, and each can hold a `lock`. Nothing in the program waits for them, which no Kova code can write: the page does.
+- **The page can pass `{ signal }` last, as with `fetch`.** Options follow all the declared arguments, even a `?T` given as `null`, so each argument has a fixed position.
 - **An abort stops the `io`, and the promise is rejected with the signal's reason once the function has ended.** The reason is what the web's own functions reject with, so a page has one test for all. The function's result is dropped, even a good one: a stop can end a loop early in a way that looks like success, and a page that has aborted wants no answer. The browser's `fetch` rejects at once. Here that would leave a function running with objects that the page believes are its own again.
 - **An object is borrowed until the promise settles,** by the rules that borrows have in Kova: many calls may read it, and one that changes it has it alone. A free in the middle of a call would be a use after free, so `app.js` refuses it. Letting the free wait for the call instead would hide who still uses the object.
 - **A panic rejects every call that waits, with one error.** Their stacks are gone, and a promise that never settles is the worst answer.

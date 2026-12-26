@@ -49,10 +49,20 @@ export async function run(library, { development, log = () => {} }) {
     is(await lib.sleep(1), undefined);
     await fails(lib.i8_back(128), "TypeError", "`x` is 128");
     await fails(lib.text_back(5), "TypeError", "`x`");
-    await fails(lib.sleep(1, { signal: new AbortController().signal }), "TypeError", "`signal` is an object of the class Object, and has to be an AbortSignal");
-    is(await lib.sleep(1, null), undefined);
+    for (const options of [undefined, null, {}, { signal: null }, { other: true }]) {
+        is(await lib.sleep(1, options), undefined);
+    }
+    await fails(lib.sleep(1, { signal: {} }), "TypeError", "`options.signal` is an object of the class Object, and has to be an AbortSignal");
+    const signal = AbortSignal.abort();
+    await fails(lib.maybe_text({ signal }), "TypeError", "`x`");
+    await fails(lib.maybe_text(null, { signal }), "AbortError", "");
 
     log("objects");
+    // A getter can run page code, so read it once and before checking the object.
+    const freed = lib.new_store();
+    let reads = 0;
+    await fails(lib.read_twice(freed, 1, { get signal() { reads++; freed.free(); return null; } }), "TypeError", "`store` can't be used");
+    is(reads, 1);
     const store = lib.new_store();
     lib.note(store, "first");
     is(await lib.many(false, store, store, null), 2);
@@ -85,7 +95,7 @@ export async function run(library, { development, log = () => {} }) {
         is(lib.notes(back), ["first", "second", "a", "b"]);
         // A wrong argument takes nothing.
         await fails(lib.note_all(back, 5), "TypeError", "`texts`");
-        await fails(lib.note_all(back, [], AbortSignal.abort()), "AbortError", "");
+        await fails(lib.note_all(back, [], { signal: AbortSignal.abort() }), "AbortError", "");
         is(lib.finish(back), 4);
     }
 
@@ -108,37 +118,37 @@ export async function run(library, { development, log = () => {} }) {
     log("aborts");
     {
         const before = AbortSignal.abort(new Error("too late"));
-        await fails(lib.stubborn(1, before), "Error", "too late");
+        await fails(lib.stubborn(1, { signal: before }), "Error", "too late");
         // At once, before its task has begun.
         const at_once = new AbortController();
-        const never = lib.late(2, at_once.signal);
+        const never = lib.late(2, { signal: at_once.signal });
         at_once.abort();
         await fails(never, "AbortError", "");
         // While it waits: it ends then, and not after its hour.
         const during = new AbortController();
-        const long = lib.sleep(3_600_000, during.signal);
+        const long = lib.sleep(3_600_000, { signal: during.signal });
         await after(5);
         const reason = { any: "value" };
         during.abort(reason);
         is(await long.catch((error) => error === reason), true);
         // One signal for several calls, one of which has ended.
-        const all = new AbortController();
-        const ended = lib.sleep(1, all.signal), held = lib.new_store();
+        const all = new AbortController(), options = { signal: all.signal };
+        const ended = lib.sleep(1, options), held = lib.new_store();
         lib.note(held, "a");
-        const waiting = [lib.sleep(3_600_000, all.signal), lib.late(3_600_000, all.signal), lib.stubborn(3_600_000, all.signal), lib.read_twice(held, 3_600_000, all.signal)];
+        const waiting = [lib.sleep(3_600_000, options), lib.late(3_600_000, options), lib.stubborn(3_600_000, options), lib.read_twice(held, 3_600_000, options)];
         await ended;
         refuses(() => held.free(), "TypeError", "in use");
         all.abort();
         for (const promise of waiting) await fails(promise, "AbortError", "");
         held.free();
-        await fails(lib.sleep(3_600_000, AbortSignal.timeout(5)), "TimeoutError", "");
-        is(await lib.stopped(all.signal).catch((error) => error.name), "AbortError");
+        await fails(lib.sleep(3_600_000, { signal: AbortSignal.timeout(5) }), "TimeoutError", "");
+        is(await lib.stopped(options).catch((error) => error.name), "AbortError");
         is(await lib.stopped(), false);
-        await fails(lib.compute(AbortSignal.timeout(20)), "TimeoutError", "");
-        await fails(lib.spin(AbortSignal.timeout(20)), "TimeoutError", "");
+        await fails(lib.compute({ signal: AbortSignal.timeout(20) }), "TimeoutError", "");
+        await fails(lib.spin({ signal: AbortSignal.timeout(20) }), "TimeoutError", "");
         // The signal has let the calls go: nothing happens.
         const late = new AbortController();
-        const given = await lib.late(2, late.signal);
+        const given = await lib.late(2, { signal: late.signal });
         late.abort();
         given.free();
     }
@@ -166,7 +176,7 @@ export async function run(library, { development, log = () => {} }) {
         is(inside.map((message) => message.slice(0, 25)), Array(2).fill("the library runs just now"));
         // An abort from there ends a call that waits.
         const control = new AbortController();
-        const long = fails(lib.sleep(3_600_000, control.signal), "AbortError", "");
+        const long = fails(lib.sleep(3_600_000, { signal: control.signal }), "AbortError", "");
         await after(1);
         console.log = () => control.abort();
         try { await lib.say("abort"); } finally { console.log = own; }
@@ -192,7 +202,7 @@ export async function run(library, { development, log = () => {} }) {
         "as an object is dropped": async (one) => { const page = await one.open_page("bad"); page.free(); },
         "as an aborted call's object is dropped": async (one) => {
             const control = new AbortController();
-            const page = one.open_page("bad", control.signal);
+            const page = one.open_page("bad", { signal: control.signal });
             control.abort();
             await page;
         },
