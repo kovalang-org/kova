@@ -23,6 +23,10 @@ Design notes: [Builds](build.md), [Later checks](later-checks.md), [Checked fact
 
 `kova check` formats after parsing: `parser/format.kova` prints syntax trees with `doc/`. For system-linked builds, `c_build/side.kova` generates checks of the C compiler's view of `c.h`, `c_build/compile.kova` compiles and caches package C and side files, and `c_build/exports.kova` writes the public header for a Kova library. `llvm/` writes LLVM IR from core instead, for comparing results (`--internal-llvm`).
 
+Deep walks in `parser/`, `checker/` and `tables/` pass their state and result to typed continuations. Each module's `native_stack.kova` starts a 64 MiB thread and joins it before returning the borrows. The parser turns every 32 levels, still subject to `MAX_DEPTH`; other walks test `host::stack_low()` before large frames. For an in-memory browser build, `tools/playground/` supplies `bounded_stack.kova` in place of those files and `host/fresh_stack.kova`. It tests `std::stack::is_low()` before continuing on the same stack. Low space ends the instance with a panic. This guards linear memory, not the browser's own call stack.
+
+For a new walk, keep the continuation beside the walk. Give both stack files the same launch method. Only the native file needs a `c fn`: the C call must name the callback beside its borrows so the compiler can check their types and modes. `tools/stack_policies.py` checks the methods and the bounded guards.
+
 ## To change X, start at Y
 
 | Change | Start here |

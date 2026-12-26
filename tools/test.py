@@ -328,6 +328,7 @@ class Lint:
 LINTS = {
     'markdown': Lint('tools/unwrap_md.py', ('--check',), each=True),  # prose one line a paragraph
     'doc-links': Lint('tools/doc_links.py', ('--check',)),  # Markdown links and paths, to what exists
+    'stack-policies': Lint('tools/stack_policies.py'),  # both builds guard the same continuations
     'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
     'checker-size': Lint('tools/checker_size.py'),  # the checker is at most 5% longer than after its last clean-up
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
