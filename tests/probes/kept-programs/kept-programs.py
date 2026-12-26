@@ -630,8 +630,8 @@ def release_program():
         subprocess.run([twin, *args], cwd=app, env=base | ON, check=True, capture_output=True)
         assert (product.stat().st_mtime_ns == before) == hit, (hit, twin.stat())
         if hit:
-            with twin.open('ab') as out:
-                out.write(b'\0')
+            # Linux can still hold the old executable open after the process exits.
+            replace(twin, twin.read_bytes() + b'\0')
     # A seal still names the release pack after it has disappeared.
     (runtime / 'std-release.pack').unlink()
     clean = subprocess.run([twin, *args, '--no-cache'], cwd=app, env=base | ON, capture_output=True)

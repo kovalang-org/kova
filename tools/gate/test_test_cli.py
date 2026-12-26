@@ -863,17 +863,24 @@ class Fast(unittest.TestCase):
         self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['cases'].argv)
 
     def test_a_probe_runs_in_fast_for_its_own_files_and_the_compilers_c_main_runs_it_for_the_rest(self):
-        for path in ('src/c_objects.kova', 'src/abi/sysv.kova', 'cmd/kova/main.kova',
+        for path in ('src/c_objects.kova', 'src/c_build/system_link.kova', 'src/program_receipt.kova',
+                     'src/host/include_trace.kova', 'src/host/host.h', 'src/host/os/linux/include_trace.h',
+                     'src/host/os/absent/include_trace.h'):
+            with self.subTest(path=path):
+                argv = steps(Diff((path,)))[0]['probes'].argv
+                filters = next(arg.removeprefix('--filter=') for arg in argv if arg.startswith('--filter='))
+                self.assertIn('warm-object-cache-system', filters.split(','))
+                self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
+        for path in ('src/abi/sysv.kova', 'cmd/kova/main.kova',
                      'src/build_outputs.kova', 'src/package.kova', 'src/add.kova',
-                     'src/native/emit.kova', 'src/image/wire.kova',
-                     'src/c_build/system_link.kova', 'src/host/process.kova'):
+                     'src/native/emit.kova', 'src/image/wire.kova', 'src/host/process.kova'):
             with self.subTest(path=path):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
         for route in t.ROUTES:
             # Those of the tables only read the source, a page's take seconds, those of the C are its only tests from
             # outside, and the Windows lane's programs are built nowhere else on Linux.
-            if route.probes and route.why not in ('checker tables', 'how a page is made', 'browser std',
+            if route.probes and route.why not in ('checker tables', 'how a page is made', 'C object cache', 'browser std',
                                                   'browser std imports', "the compiler's C", 'Windows programs'):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
@@ -884,6 +891,7 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 planned = steps(Diff((path,)))[0]
                 self.assertIn('py-tools', planned)
+                self.assertNotIn('warm-object-cache', ' '.join(planned['probes'].argv))
                 self.assertTrue(any('compiler-crash' in arg and 'launch-state' in arg for arg in planned['probes'].argv))
         for path in ('tools/windows_lane.py', 'tools/windows_new/src/main.kova', 'tools/windows_check.c'):
             with self.subTest(path=path):

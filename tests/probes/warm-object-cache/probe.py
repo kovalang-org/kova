@@ -210,6 +210,9 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
         if p.suffix == '.o':
             os.utime(p, ns=(st.st_mtime_ns + 60_000_000_000, st.st_mtime_ns))
             untouched[p] = p.stat().st_atime_ns
+    # Force a new link: an unchanged executable can bypass the object cache entirely.
+    if written:
+        product.unlink()
     run()
     warm = entries(cache)
     # What the warm build skipped changes no code the compiler writes.

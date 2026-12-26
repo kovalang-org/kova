@@ -61,7 +61,7 @@ import uuid
 #   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
 #           case source it builds), to the source a probe reads, to the compiler's C, which little else tests, or to
-#           how a page is made, whose probes take seconds; another change a probe checks from outside routes main's
+#           how a page is made or C objects are reused, whose probes take seconds; other changes route main's
 #           native-probes instead
 #   fast    `fast`: extra checks: 'api' (std/API.txt),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
@@ -192,8 +192,9 @@ ROUTES = (
     Route('std C on a page', r'lib/std/.*\.[ch]$', fast=frozenset({'runtime-conformance'})),
     Route('library symbols', r'src/(?:library_outputs|link/elf_keep)', cases=C_ABI),
     # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
-    Route('C object cache', r'src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)',
-          gate=frozenset({'native-probes'})),
+    Route('C object cache', r'src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags|program_receipt'
+          r'|host/(?:include_trace\.kova$|host\.h$|os/[^/]+/include_trace\.h$))',
+          probes=('warm-object-cache-system',), gate=frozenset({'native-probes'})),
     # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
     Route('C calling convention', KOVA_ABI, cases=C_ABI, gate=frozenset({'native-probes'})),
     # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
