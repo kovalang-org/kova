@@ -34,7 +34,7 @@ static void *launches(void *arg) {
     for (int i = 0; i < 8; i++) {
         const char *tool = tools[i % 4];
         int32_t pid, error, streams[] = {-3, -3, -3};
-        struct trace *t = kovac_host_trace_start(0, i >= 4);
+        struct trace *t = kovac_host_trace_start(0, i >= 4 ? KOVAC_TRACE_FILTER : KOVAC_TRACE_ALL);
         assert(t);
         assert(!kovac_host_spawn((const uint8_t *)tool, strlen(tool) + 1, 1, NULL, 0, -1, NULL, 0,
                                  streams, 3, NULL, 0, NULL, 0, t, false, &pid, &error));
@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
         memcpy(words + len, argv[i], n);
         len += n;
     }
-    struct trace *t = kovac_host_trace_start(0, mode != 0);
+    struct trace *t = kovac_host_trace_start(0, mode != 0 ? KOVAC_TRACE_FILTER : KOVAC_TRACE_ALL);
     assert(t);
     assert(kovac_host_spawn(words, len, argc - 2, NULL, 0, -1, NULL, 0,
                             NULL, 0, NULL, 0, NULL, 0, t, false, &pid, &report) == 0);

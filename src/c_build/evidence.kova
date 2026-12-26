@@ -157,19 +157,37 @@ fn (e: mut Evidence)->observe(
 
 // Resolve the driver again on lookup. The observer starts at its exec,
 // not at the PATH search in the parent.
-pub fn link_tools(entries: []String, io: std::Io) ?List<String> {
+pub fn link_tools(
+    entries: []String,
+    release: bool,
+    key: mut store::KeyBuilder,
+    io: std::Io,
+) ?List<String> {
     if !cacheable_environment(entries) {
         return null
     }
-    let words: List<String>!std::IoError = host::c_command(entries, false, false, false, io)
-    if words.error != null || words.len() != 1 {
+    let words: List<String>!std::IoError = host::c_command(entries, release, false, false, io)
+    if words.error != null || compile_start(words) != words.len() {
         return null
     }
     let exe: ?String = host::find_program(entries, words[0], io)
     if exe == null {
         return null
     }
-    return host::system_tools(exe, entries, io)
+    // LLD can probe files without ever probing the directory itself.
+    for word in words[1..] {
+        if word.starts_with("-L") {
+            let dir: Stamp!StatError = stat_path(word[2..])
+            if dir.error == StatError.Missing {
+                key->add("")
+            } else if dir.error != null || dir.kind != KIND_DIRECTORY {
+                return null
+            } else {
+                key->add(u64.to_little_endian(dir.inode))
+            }
+        }
+    }
+    return host::system_tools(exe, entries, words.contains("-fuse-ld=lld"), io)
 }
 
 fn (e: mut Evidence)->preprocess(
@@ -207,7 +225,7 @@ fn (e: mut Evidence)->link(
         }
     }
     entries->push("TMPDIR=${scratch}")
-    let run: host::ObservedRun = try host::run_observed(
+    let run: host::ObservedRun = try host::run_observed_link(
         argv,
         host::RunOptions{ env: entries, .. },
         io,

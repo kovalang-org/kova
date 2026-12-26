@@ -15,7 +15,7 @@ pub const TRACE_PATH_ROOM: usize = 8192
 
 pub struct IncludeTrace implements std::Cleanup, std::AnyThread {
     handle: ?AnyPtr = null,
-    filter_driver: bool = false,
+    mode: i32 = c::KOVAC_TRACE_ALL,
     pub count: usize = 0,
 }
 
@@ -45,6 +45,20 @@ pub fn include_trace_supported() bool {
 // Resolve the command once: the launcher uses the same argv, cwd, environment and descriptors
 // as the unobserved run, including with a supplied PATH.
 pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRun!RunError {
+    return try observe_tool(argv, options, false, io)
+}
+
+// A link needs an actual linker exec, not just the driver's PATH search.
+pub fn run_observed_link(argv: []String, options: RunOptions, io: std::Io) ObservedRun!RunError {
+    return try observe_tool(argv, options, true, io)
+}
+
+fn observe_tool(
+    argv: []String,
+    options: RunOptions,
+    linking: bool,
+    io: std::Io,
+) ObservedRun!RunError {
     if argv.len() == 0 || options.test_timeout != null || options.program {
         panic("expected a compiler command without a test deadline")
     }
@@ -61,7 +75,15 @@ pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRu
     let exe: String = own found
     var trace = IncludeTrace{ .. }
     if include_trace_supported() {
-        trace.filter_driver = filter_driver(exe, argv, env, io)
+        if linking {
+            if argv.contains("-fuse-ld=lld") {
+                trace.mode = c::KOVAC_TRACE_LLD
+            } else {
+                trace.mode = c::KOVAC_TRACE_LINK
+            }
+        } else if filter_driver(exe, argv, env, io) {
+            trace.mode = c::KOVAC_TRACE_FILTER
+        }
         let result: RunResult!RunError = run_process(argv, options, exe, true, null, mut trace)
         if result.error == null {
             let ran: RunResult = own result
@@ -92,15 +114,16 @@ fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
             return false
         }
     }
-    return system_tools(exe, env, io) != null
+    return system_tools(exe, env, false, io) != null
 }
 
 // Both filtered tracing and replay require the same known driver tree.
-pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
+pub fn system_tools(exe: String, env: []String, lld: bool, io: std::Io) ?List<String> {
     // The driver can locate sibling tools relative to its invoked name.
     let compiler: SystemTool
     match exe.trim_prefix("/usr") {
-        "/bin/cc", "/bin/gcc" => compiler = SystemTool.Gcc
+        "/bin/cc" => compiler = SystemTool.Cc
+        "/bin/gcc" => compiler = SystemTool.Gcc
         "/bin/clang" => compiler = SystemTool.Clang
         _ => return null
     }
@@ -128,21 +151,28 @@ pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
         }
     }
     let assembler: ?String = find_program(env, "as", io)
-    let linker: ?String = find_program(env, "ld", io)
     if (
         assembler == null
-        || linker == null
         || !executable(exe)
         || !system_tool(exe, compiler, io)
         || !system_tool(assembler, SystemTool.Assembler, io)
-        || !system_tool(linker, SystemTool.Linker, io)
     ) {
+        return null
+    }
+    // With -fuse-ld=lld the observer checks the actual exec instead. The
+    // driver can prefer its own directories and target-prefixed names.
+    if lld {
+        return List<String>.from([exe.clone(), own assembler])
+    }
+    let linker: ?String = find_program(env, "ld", io)
+    if linker == null || !system_tool(linker, SystemTool.Linker, io) {
         return null
     }
     return List<String>.from([exe.clone(), own assembler, own linker])
 }
 
 enum SystemTool {
+    Cc,
     Gcc,
     Clang,
     Assembler,
@@ -156,6 +186,11 @@ enum SystemTool {
 fn (tool: SystemTool).installed_as(real: String, arch: target::Arch) bool {
     let debian = "/usr/bin/${arch.triple()}-linux-gnu-"
     match tool {
+        SystemTool.Cc => {
+            return (
+                SystemTool.Gcc.installed_as(real, arch) || SystemTool.Clang.installed_as(real, arch)
+            )
+        }
         SystemTool.Gcc => return real == "/usr/bin/gcc" || versioned(real, "${debian}gcc-")
         SystemTool.Clang => {
             return (
@@ -215,7 +250,7 @@ pub fn (child: Child).observe_stopped() IncludeTrace {
 
 #c(never_blocks)
 fn (t: mut IncludeTrace)->start(pid: i32) bool {
-    t.handle = c::kovac_host_trace_start(pid, t.filter_driver)
+    t.handle = c::kovac_host_trace_start(pid, t.mode)
     return t.handle != null
 }
 

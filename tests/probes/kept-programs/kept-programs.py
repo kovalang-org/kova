@@ -401,6 +401,145 @@ def patched(path):
     os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
 
 
+def linker():
+    """A new search result matters even when neither the command nor any old input changed."""
+    lld = shutil.which('ld.lld', path=base['PATH'])
+    if sys.platform != 'linux' or not lld:
+        return
+    app = package(work / 'link', files=1, c=True)
+    write(app / 'kova.toml', (app / 'kova.toml').read_text() + '\n[c]\nlibs = ["weight"]\n')
+    write(app / 'c.h', 'unsigned weight(void);\n')
+    write(app / 'src/limit/limit.kova', 'import c\n\n#c(never_blocks)\npub fn limit() u32 {\n    return c::weight()\n}\n')
+    run(app, 'check')
+    early, late = work / 'early', work / 'late'
+
+    def library(directory, value):
+        directory.mkdir(exist_ok=True)
+        obj = directory / 'weight.o'
+        subprocess.run(['cc', '-x', 'c', '-c', '-', '-o', obj], env=base, check=True,
+                       text=True, input=f'unsigned weight(void) {{ return {value}; }}')
+        subprocess.run(['ar', 'rcs', directory / 'libweight.a', obj], env=base, check=True)
+
+    def state(cc, release=False, reuse=True, path=base['PATH']):
+        env = ON | {'CC': cc, 'PATH': path}
+        args = ('build', '--release') if release else ('build',)
+        product = app / ('kova-out/release/big' if release else 'kova-out/dev/big')
+        clean = tried(app, *args, '--no-cache', '--out-dir=clean', env=env)
+        assert clean[0] == 0, (cc, clean)
+        want = (app / 'clean/big').read_bytes()
+        for hit in (False, reuse):
+            before = product.stat().st_mtime_ns if product.exists() else None
+            time.sleep(.15)
+            said = run(app, *args, env=env)
+            assert (product.stat().st_mtime_ns == before) == hit, (cc, path, release, hit, said)
+            assert product.read_bytes() == want, (cc, 'different from clean')
+        return want
+
+    library(late, 1)
+    words = f'-fuse-ld=lld -L{late}'
+    state(f'cc {words}')
+    state(f'cc {words}', release=True)
+    if shutil.which('clang', path=base['PATH']):
+        # Clang can prefer a target-prefixed name even to ld.lld beside itself.
+        search = f"{work}:{base['PATH']}"
+        state(f'clang {words}', path=search)
+        triple = subprocess.check_output(['clang', '-dumpmachine'], env=base, text=True).strip()
+        earlier = work / f'{triple}-ld.lld'
+        shutil.copy(lld, earlier)
+        chosen = subprocess.check_output(['clang', '-print-prog-name=ld.lld'], env=base | {'PATH': search}, text=True)
+        if chosen.strip() == str(earlier):
+            state(f'clang {words}', path=search, reuse=False)
+        # The default linker can be target-prefixed too. A binary wrapper
+        # can use shell bookkeeping that the system linker doesn't read.
+        default = work / f'{triple}-ld'
+        subprocess.run(['cc', '-x', 'c', '-', '-o', default], env=base, check=True, text=True, input='''
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (getenv("OLDPWD") && !strcmp(getenv("OLDPWD"), "/reject")) return 17;
+    execv("/usr/bin/ld", argv);
+    return 1;
+}
+''')
+        chosen = subprocess.check_output(['clang', '-print-prog-name=ld'], env=base | {'PATH': search}, text=True)
+        if chosen.strip() == str(default):
+            env = ON | {'CC': f'clang -L{late}', 'PATH': search, 'OLDPWD': '/allow'}
+            run(app, 'build', env=env)
+            env['OLDPWD'] = '/reject'
+            clean = tried(app, 'build', '--no-cache', env=env)
+            assert clean[0] != 0 and tried(app, 'build', env=env) == clean, clean
+    both = f'gcc -fuse-ld=lld -L{early} -L{late}'
+    one = state(both)
+    early.mkdir()
+    assert state(both) == one
+    library(late, 2)
+    two = state(both)
+    assert two != one
+    library(early, 3)
+    three = state(both)
+    assert three != two
+    # A new .so takes precedence over an existing .a. The .so can itself be
+    # a linker script, and the input it names can change without a script edit.
+    script = early / 'libweight.so'
+    member = late / 'member.o'
+    member.symlink_to(late / 'weight.o')
+    write(script, f'INPUT("{member}")\n')
+    assert state(both) == two
+    member.unlink()
+    member.symlink_to(early / 'weight.o')
+    assert state(both) == three
+    script.unlink()
+    assert state(f'gcc {words} -L{early}') == two
+    assert state(f'gcc {words}') == two
+    state(f'gcc {words} -DOTHER', reuse=False)
+    state(f'gcc -L{late}')
+    state(f'gcc -L{late} -L{early}')
+    wrapper = work / 'cc'
+    write(wrapper, '#!/bin/sh\nexec gcc "$@"\n')
+    wrapper.chmod(0o755)
+    state(f'{wrapper} {words}', reuse=False)
+
+    # Restrict GCC's PATH without replacing the driver. The first linker is a
+    # link to the installed binary; copies at other paths aren't trusted tools.
+    first, last = work / 'first', work / 'last'
+    first.mkdir()
+    last.mkdir()
+    for tool in ('as', 'ld', 'ld.lld'):
+        (last / tool).symlink_to(shutil.which(tool, path=base['PATH']))
+    path = f'{first}:{last}'
+    cc = f'/usr/bin/gcc {words}'
+    state(cc, path=path)
+    shadow = first / 'ld.lld'
+    shutil.copy(lld, shadow)
+    state(cc, path=path, reuse=False)
+    # A wrapper can depend on running unobserved. Checking its name after
+    # the link would prevent reuse but would still break this build.
+    replace(shadow, b'#!/bin/sh\nif /usr/bin/grep -q "^TracerPid:[[:space:]]*[1-9]" /proc/$$/status; then exit 23; fi\n'
+                    + f'exec "{lld}" "$@"\n'.encode())
+    state(cc, path=path, reuse=False)
+    shadow.unlink()
+    selected = last / 'ld.lld'
+    replace(selected, Path(lld).read_bytes())
+    state(cc, path=path, reuse=False)
+    selected.unlink()
+    env = ON | {'CC': cc, 'PATH': path}
+    clean = tried(app, 'build', '--no-cache', '--out-dir=clean', env=env)
+    actual = tried(app, 'build', env=env)
+    assert clean[0] == actual[0], (clean, actual)
+    if clean[0]:
+        assert clean[2] == actual[2], (clean, actual)
+    else:
+        assert (app / 'clean/big').read_bytes() == (app / 'kova-out/dev/big').read_bytes()
+
+    # An explicit clang builds std's C from source, including the checksum helper.
+    if shutil.which('clang', path=base['PATH']):
+        write(app / 'src/limit/limit.kova', 'import c\nimport std::checksum\n\n#c(never_blocks)\npub fn limit() u32 {\n'
+              '    return c::weight() ^ checksum::crc32c("sample")\n}\n')
+        run(app, 'check')
+        state(f'clang {words}')
+
+
 def release_program():
     """A native release can skip the build, never the diagnostics or the output check."""
     if sys.platform != 'linux':
@@ -451,6 +590,11 @@ def release_program():
         os.umask(mask)
     assert build(product.stat().st_mode == mode) == first
     assert build(False, ON | {'OTHER': '1'}) == first
+    # With CC unset release uses cc even where development prefers clang.
+    search = ON | {'PATH': f"{work}:{base['PATH']}"}
+    assert build(False, search) == first and build(True, search) == first
+    (work / 'cc').symlink_to('/usr/bin/cc')
+    assert build(False, search) == first
     args += (f'--target={native}',)
     assert build(False) == first and build(True) == first
     args += ('--out-dir=other',)
@@ -586,7 +730,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
-         'c-side': (c_side,),
+         'linker': (linker,), 'c-side': (c_side,),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()

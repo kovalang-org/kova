@@ -29,7 +29,7 @@ struct syscall_info {
 
 // Shared with the Kova reader, not an on-disk format.
 enum { PRESENT = 1, LISTING = 2, FIXED = 4, WRITE = 8 };
-enum lookup { OPEN, PROBE };
+enum lookup { OPEN, PROBE, EXECUTE };
 struct event {
     char *path;
     int64_t words[8];
@@ -47,7 +47,8 @@ struct trace {
     sem_t ready;
     atomic_bool armed;
     pid_t root;
-    bool filter_driver, filtered, complete;
+    int32_t mode;
+    bool filter_driver, filtered, complete, ran_linker;
     size_t count, room, bytes;
     struct event *events;
     struct pending tasks[TRACE_THREADS];
@@ -251,7 +252,7 @@ static bool enter(struct trace *t, struct pending *p, const struct syscall_info 
     case SYS_faccessat2:
 #endif
         how = PROBE; at = true; break;
-    case SYS_execve: how = PROBE; break;
+    case SYS_execve: how = EXECUTE; break;
 #ifdef __x86_64__
     case SYS_open: how = OPEN; open_flags = a[1]; break;
     case SYS_creat: case SYS_unlink: case SYS_chmod:
@@ -293,9 +294,13 @@ static bool syscall_stop(struct trace *t, pid_t pid, bool seccomp) {
     const int64_t result = s.data.leave.result;
     bool ok;
     if (result >= 0) {
-        char fd[80];
-        snprintf(fd, sizeof fd, "/proc/%d/fd/%lld", pid, (long long)result);
-        ok = append_event(t, p->path, p->flags | PRESENT, p->how == OPEN ? fd : p->path);
+        char actual[80];
+        if (p->how == EXECUTE) {
+            snprintf(actual, sizeof actual, "/proc/%d/exe", pid);
+        } else if (p->how == OPEN) {
+            snprintf(actual, sizeof actual, "/proc/%d/fd/%lld", pid, (long long)result);
+        }
+        ok = append_event(t, p->path, p->flags | PRESENT, p->how == PROBE ? p->path : actual);
     } else {
         ok = result == -ENOENT && append_event(t, p->path, p->flags, NULL);
     }
@@ -356,6 +361,28 @@ static bool release_others(struct trace *t, pid_t pid) {
     return any;
 }
 
+// At the exec stop the kernel has resolved links and script interpreters, but
+// no wrapper has run yet. A wrapper can itself check whether it is traced.
+static bool link_helper(struct trace *t, pid_t pid) {
+    char exe[PATH_MAX];
+    if (t->ran_linker || !proc_link(pid, "exe", exe)) return false;
+    if ((prefix(exe, "/usr/libexec/gcc/") || prefix(exe, "/usr/lib/gcc/")) &&
+        !strcmp(strrchr(exe, '/'), "/collect2")) return true;
+    bool bfd = !strcmp(exe, "/usr/bin/ld.bfd") || !strcmp(exe, "/usr/bin/x86_64-linux-gnu-ld.bfd") ||
+               !strcmp(exe, "/usr/bin/aarch64-linux-gnu-ld.bfd");
+    if (bfd) {
+        if (t->mode == KOVAC_TRACE_LLD) return false;
+    } else if (strcmp(exe, "/usr/bin/lld") != 0) {
+        const char *llvm = "/usr/lib/llvm-";
+        if (!prefix(exe, llvm)) return false;
+        const char *version = exe + strlen(llvm);
+        size_t n = strspn(version, "0123456789");
+        if (!n || strcmp(version + n, "/bin/lld") != 0) return false;
+    }
+    t->ran_linker = true;
+    return true;
+}
+
 static void *observe(void *opaque) {
     struct trace *t = opaque;
     int rc;
@@ -374,6 +401,7 @@ static void *observe(void *opaque) {
     }
     atomic_store(&t->armed, t->filter_driver);
     kill(t->root, SIGCONT);
+    bool linking = t->mode == KOVAC_TRACE_LINK || t->mode == KOVAC_TRACE_LLD;
     bool valid = true, execed = false, detaching = false;
     int changes = WSTOPPED | WEXITED;
     slot(t, t->root, true);
@@ -436,6 +464,7 @@ static void *observe(void *opaque) {
                 forget_task(t, (pid_t)related);
                 lost = slot(t, pid, true) == NULL;
             }
+            if (execed && linking && !link_helper(t, pid)) lost = true;
             if (pid == t->root) execed = true;
         }
         if (!detaching && (driver_exit || lost)) {
@@ -445,7 +474,7 @@ static void *observe(void *opaque) {
         if (detaching && (driver_exit || !t->filtered)) {
             if (ptrace(PTRACE_DETACH, pid, 0, deliver) == 0) {
                 forget_task(t, pid);
-                if (driver_exit) t->complete = valid && !lost && execed;
+                if (driver_exit) t->complete = valid && !lost && execed && (!linking || t->ran_linker);
                 continue;
             }
             valid = false;
@@ -462,13 +491,14 @@ static void *observe(void *opaque) {
 
 bool kovac_host_trace_supported(void) { return true; }
 
-void *kovac_host_trace_start(int32_t pid, bool filter_driver) {
+void *kovac_host_trace_start(int32_t pid, int32_t mode) {
     struct trace *t = calloc(1, sizeof *t);
     if (t == NULL) return NULL;
     t->root = pid;
     // An inherited sandbox can return ERRNO before TRACE, hiding failed
     // probes. Keep stepping in that case, including under the core limit filter.
-    t->filter_driver = filter_driver && prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0;
+    t->mode = mode;
+    t->filter_driver = mode == KOVAC_TRACE_FILTER && prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0;
     atomic_init(&t->armed, false);
     if (sem_init(&t->ready, 0, pid != 0) != 0) {
         free(t);
