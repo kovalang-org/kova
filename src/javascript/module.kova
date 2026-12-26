@@ -31,6 +31,27 @@ const ERROR: String = r"""
 
     """
 
+// `io` can't be a function's name either.
+const STREAM: String = r"""
+
+    // The values of a `ReadableStream`, one after the other. Dropping it cancels the stream.
+    pub struct Stream<T> implements std::Cleanup {
+        id: u32,
+        function: String,
+        make: fn(u64) T,
+        place: [2]u64,
+    }
+
+    // Waits for the next value. Null is the end. A value that comes after a time limit is the next call's.
+    pub fn (this: mut Stream<T>)->next(io: std::Io) ?T!Error {
+        return std::Js.maybe(try std::Js.settled(u64(this.id), mut this.place, this.function, io, Error.of), this.make)
+    }
+
+    fn (this: mut Stream<T>)->cleanup() {
+        std::Js.drop_stream(this.id)
+    }
+    """
+
 const MAKE_ERROR: String = """
     fn Error.of(this: String, arguments: String) Error {
         return Error{ name: this.clone(), message: arguments.clone() }
@@ -52,10 +73,24 @@ pub fn (s: Script).kova(number: u32) String {
         text->append(s.kova_function(number, i))
     }
     text->append("\n\n${ERROR}")
+    var streams = false
+    var throws = false
     for f in s.functions {
-        if f.throws {
-            text->append(MAKE_ERROR)
-            break
+        streams = streams || (f.result != null && f.result.stream)
+        throws = throws || f.throws
+    }
+    if throws || streams {
+        text->append(MAKE_ERROR)
+    }
+    if streams {
+        text->append(STREAM)
+    }
+    for i, f in s.functions {
+        if f.result != null && f.result.stream && f.result.shape == Shape.Array {
+            let list: Type = f.result.item_type()
+            text->append(
+                "\nfn Error.list_${i}(this: u64) ${list.in_kova(false)} { return ${list.raised("this")} }\n",
+            )
         }
     }
     for name in s.handles() {
@@ -64,6 +99,10 @@ pub fn (s: Script).kova(number: u32) String {
             // An object of JavaScript's: `clone()` gives another handle to the same one.
             pub struct ${name} implements std::Cleanup, std::Clone {
                 id: u32,
+            }
+
+            fn ${name}.of(this: u64) ${name} {
+                return ${name}{ id: u32(this) }
             }
 
             pub fn (this: ${name}).clone() ${name} {
@@ -182,6 +221,9 @@ fn (s: Script).kova_function(module: u32, at: usize) String {
         params->push("${name}: ${p.type.in_kova(true)}")
         given->push(p.type.lowered(name))
     }
+    if f.waits {
+        params->push("io: std::Io")
+    }
     if given.len() == 0 {
         given->push("0")
     }
@@ -189,7 +231,13 @@ fn (s: Script).kova_function(module: u32, at: usize) String {
     var call = "std::Js.call([${given.join(", ")}], ${module}, ${at}, \"${f.name}\")"
     var throws = ""
     if f.throws {
-        call = "try std::Js.attempt([${given.join(", ")}], ${module}, ${at}, \"${f.name}\", Error.of)"
+        var how = "attempt"
+        var waiting = ""
+        if f.waits {
+            how = "wait"
+            waiting = "io, "
+        }
+        call = "try std::Js.${how}([${given.join(", ")}], ${module}, ${at}, \"${f.name}\", ${waiting}Error.of)"
         if f.result == null {
             return "${head} !Error { ${call} }"
         }
@@ -201,13 +249,14 @@ fn (s: Script).kova_function(module: u32, at: usize) String {
     }
     let t: Type = f.result
     let made: String
-    if t.nullable {
+    if t.nullable && t.stream {
+        made = "std::Js.maybe(${call}, fn(this: u64) ${t.stream_type()} { return ${t.stream_of("this", f.name, at)} })"
+    } else if t.nullable {
         made = "std::Js.maybe(${call}, ${t.maker()})"
+    } else if t.stream {
+        made = t.stream_of("${call}[0]", f.name, at)
     } else {
-        match t.shape {
-            Shape.Handle, Shape.Array, Shape.BigInt => made = t.raised("${call}[0]")
-            _ => made = "${t.maker()}(${call}[0])"
-        }
+        made = t.raised("${call}[0]")
     }
     return "${head} ${t.in_kova(false)}${throws} { return ${made} }"
 }
@@ -228,10 +277,32 @@ fn (s: Script).kova_param(f: Function, i: usize) String {
     return "argument_${i + 1}"
 }
 
+// What a stream of these gives.
+fn (t: Type).item_type() Type {
+    return Type{ shape: t.shape, name: t.name.clone(), .. }
+}
+
+fn (t: Type).stream_type() String {
+    return "Stream<${t.item_type().in_kova(false)}>"
+}
+
+// `function` is its name, and `at` its number.
+fn (t: Type).stream_of(given: String, function: String, at: usize) String {
+    var make: String = t.item_type().maker()
+    if t.shape == Shape.Array {
+        // An anonymous function can't be kept.
+        make = "Error.list_${at}"
+    }
+    return "${t.stream_type()}{ id: u32(${given}), function: \"${function}\", make: ${make}, place: [0, 0] }"
+}
+
 fn (t: Type).in_kova(parameter: bool) String {
     var text = ""
     if t.nullable {
         text = "?"
+    }
+    if t.stream {
+        return "${text}${t.stream_type()}"
     }
     match t.shape {
         Shape.Number => text->append("f64")
@@ -292,22 +363,19 @@ fn (t: Type).maker() String {
         Shape.Boolean => return "std::Js.given_bit"
         Shape.Text => return "std::Js.given_text"
         Shape.Texts => return "std::Js.given_texts"
-        Shape.BigInt, Shape.Array, Shape.Handle => {
-            return "fn(this: u64) ${t.bare().in_kova(false)} { return ${t.raised("this")} }"
+        Shape.BigInt => return "std::Js.given_bigint"
+        Shape.Array => {
+            return "fn(this: u64) ${t.item_type().in_kova(false)} { return ${t.raised("this")} }"
         }
+        Shape.Handle => return "${t.name}.of"
     }
-}
-
-fn (t: Type).bare() Type {
-    return Type{ shape: t.shape, name: t.name.clone(), .. }
 }
 
 fn (t: Type).raised(given: String) String {
-    match t.shape {
-        Shape.BigInt => return "i64.wrap(${given})"
-        Shape.Array => return "std::Js.given_list<${t.item()}>(${given}, ${t.gap()})"
-        _ => return "${t.name}{ id: u32(${given}) }"
+    if t.shape == Shape.Array {
+        return "std::Js.given_list<${t.item()}>(${given}, ${t.gap()})"
     }
+    return "${t.maker()}(${given})"
 }
 
 // How many of its numbers take eight bytes.

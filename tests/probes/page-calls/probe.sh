@@ -3,13 +3,13 @@
 # x86-64-only: every host writes the same bytes, and other machines need no node
 # variants: dev release
 # Kova calls the functions of `js.js`: each type both ways, throws, wrong results and handles, in node; and from
-# tasks that wait.
+# tasks that wait. A library whose exports wait for its promises and streams.
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 mode=()
 [ "$4" = dev ] || mode=(--release)
 export KOVA_INTERNAL_WASM=1
-for package in rows library waits; do
+for package in rows library waits follow; do
     "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/$package" "$here/$package" > "$3/$package.txt"
 done
 
@@ -22,6 +22,7 @@ diff "$here/rows/js.js" "$3/rows/js/rows/js.js"
 
 node "$3/rows/app.js" | diff "$here/expected.txt" -
 node --expose-gc "$here/check.mjs" "$3/library" "$4"
+node --experimental-wasm-jspi "$here/follow.mjs" "$3/follow"
 
 # A throw in one task ends the program, whose other tasks wait.
 [ "$(node --experimental-wasm-jspi "$3/waits/app.js" pass)" = "all done, and the page ran: true" ]

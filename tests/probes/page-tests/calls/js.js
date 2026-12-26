@@ -35,3 +35,18 @@ export function log(text) {
 export function fail() {
     throw new RangeError("from js.js");
 }
+
+/** @param {string} text @returns {ReadableStream<string>} */
+export function breaks(text) {
+    return new ReadableStream({
+        start(out) {
+            out.enqueue(text);
+            setTimeout(() => out.error(new RangeError("caught by Kova")), 1);
+        },
+    });
+}
+
+/** @returns {Promise<number>} */
+export async function refuses() {
+    throw new RangeError("caught by Kova too");
+}

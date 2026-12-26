@@ -108,12 +108,17 @@ let wide: f64 = js::width(panel)
 - **A result is checked when it returns,** because JSDoc is a promise nobody keeps for the author. A wrong one is a panic that names the function. An argument needs no check: Kova's types are.
 - **`@throws` decides between an error and a panic.** A throw that nobody declared is a mistake in `js.js`, as an index out of range is in Kova.
 - **An object is a handle that moves.** Kova can't look inside, so it has no fields; `clone()` is another handle to one object, and dropping the last lets JavaScript collect it.
-- **No function goes to JavaScript.** A callback would run Kova code at a time no line of Kova names. A listener stays in `js.js`.
+- **A function that gives a `Promise` takes `io` last and gives `T!js::Error`.** It is a wait like any other of Kova's: the task waits, the others go on, and a time limit or a stop ends it. The error is always there, as each wait can end early: `TimeoutError` and `AbortError`, the names that the browser's own functions use for the same.
+- **A last parameter `AbortSignal` is Kova's to give.** It aborts when the wait ends early, so that the function can stop too, and never after the answer. Without one the work goes on, and its answer is dropped when it comes: the function may have done what it was asked, as a request that timed out may have. An `io` that has stopped before doesn't call the function at all.
+- **What gives many values gives a `ReadableStream`,** the browser's own form for a socket, clicks or a download. In Kova it is a `js::Stream<T>`, whose `next(io)` gives the next value, null at the end, or an error. The obvious other form, a function that waits for the next one, loses what comes between two calls.
+- **Up to 1,000 values of a stream are read ahead,** since a browser drops what nobody has read when a stream fails. Kova gives the values it has read, then the error. This bounds only what Kova keeps: a source that ignores back pressure can still fill the browser's queue.
+- **A `next` that ends early loses nothing,** and the value is the next call's. Dropping the stream cancels it, and one inside a promise that nobody waits for any more is cancelled when it comes.
+- **No function goes to JavaScript.** A callback would run Kova code at a time no line of Kova names. A listener stays in `js.js`, and feeds a stream.
 - **`js::` names stay inside the package.** Another package would otherwise depend on the JSDoc of a file it never sees.
 - **`js.js` imports only from `js/` beside it.** Then what a build must copy is two names, without following imports through a third-party library, whose own imports can be computed.
 - **A page's elements have no type of their own yet,** and are refused rather than made handles, so that code written now doesn't change its meaning when they have one. A `@typedef` gives a name until then.
 
-Promises, streams and `AbortSignal`, `js.js` in a program with C, and in a program of `cmd/` aren't built yet, and are errors.
+`js.js` in a program with C, and in a program of `cmd/`, isn't built yet, and is an error.
 
 ## Alternatives considered
 
@@ -124,6 +129,8 @@ Promises, streams and `AbortSignal`, `js.js` in a program with C, and in a progr
 | Views of Kova's memory in place of copies | Any allocation can empty them, in the middle of a call |
 | `js fn` declarations in Kova for functions of `js.js` | Two texts of one signature, which can disagree |
 | A full JavaScript parser | A second language to follow for a few lines of declarations |
+| A stream as a `std::Receiver` | A channel has no error at its end, and every program with a stream would carry channels |
+| A promise as a value, waited for later | Two forms of one call. A task that waits is what Kova has for work beside other work |
 | `mut []T` that copies back | Costs a second copy at every call, and hides it |
 | A `lock` that can't wait where there is no `io`, checked at run time | A panic that depends on what another task happens to hold |
 

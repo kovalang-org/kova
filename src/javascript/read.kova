@@ -24,6 +24,10 @@ pub struct Function {
     // Null if it gives nothing.
     pub result: ?Type,
     pub throws: bool,
+    // It gives a promise of the result.
+    pub waits: bool,
+    // Its last parameter is an `AbortSignal`, which isn't one of `params`.
+    pub signal: bool,
 }
 
 pub struct Param {
@@ -31,7 +35,7 @@ pub struct Param {
     pub type: Type,
 }
 
-// An exported name that Kova can't call, or not yet.
+// An exported name that Kova can't call.
 pub struct Unread {
     pub name: String,
     pub line: u32,
@@ -121,7 +125,7 @@ fn (s: mut Script)->export_of(l: mut Lexer, line: u32) {
                 l.word(t),
                 line,
                 "it is a generator, `function*`, whose values Kova can't ask for",
-                "return a `string[]` or an array of numbers",
+                "return a `string[]` or an array of numbers, or a `ReadableStream` for values that come later",
             )
             return
         }
@@ -251,7 +255,7 @@ fn (l: mut Lexer)->parameters() Parameters {
     return out
 }
 
-fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parameters, doc: String) {
+fn (s: mut Script)->function(name: String, line: u32, async: bool, given: Parameters, doc: String) {
     let writable: ?String = unwritable(name)
     if writable != null {
         s->add(name, line, writable, "give the function another name")
@@ -266,12 +270,6 @@ fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parame
         s->add(name, line, given.unread.why, given.unread.fix)
         return
     }
-    if waits {
-        s.unread->push(
-            not_built(name, line, "it is `async`, and Kova can't wait for a promise yet"),
-        )
-        return
-    }
     let tags: List<Tag> = tags_of(doc)
     for tag in tags {
         if tag.kind == TagKind.Other {
@@ -284,19 +282,37 @@ fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parame
             return
         }
     }
+    var waits: bool = async
+    for tag in tags {
+        if tag.kind == TagKind.Returns {
+            waits = inside(tag.type, "Promise") != null
+            if async && !waits && tag.type != "" {
+                s->add(
+                    name,
+                    line,
+                    "it is `async`, and its JSDoc says that it gives `{${tag.type}}`",
+                    "write `@returns {Promise<${tag.type}>}`",
+                )
+                return
+            }
+            break
+        }
+    }
     var params = List<Param>.new()
-    for param in given.names {
+    var signal = false
+    for i, param in given.names {
         var found: ?String = null
         for tag in tags {
             if tag.kind != TagKind.Param || tag.name.trim_prefix("[").trim_suffix("]") != param {
                 continue
             }
             if tag.name.starts_with("[") || tag.type.ends_with("=") {
+                let bare: String = tag.type.trim_suffix("=")
                 s->add(
                     name,
                     line,
                     "its parameter `${param}` may be left out",
-                    "write `@param {… | null} ${param}`: Kova gives every argument",
+                    "write `@param {${bare} | null} ${param}`: Kova gives every argument",
                 )
                 return
             }
@@ -313,7 +329,20 @@ fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parame
             )
             return
         }
-        let reading: Reading = read_type(found, true, s.names)
+        if i + 1 == given.names.len() && is_signal(found) {
+            if !waits {
+                s->add(
+                    name,
+                    line,
+                    "`${param}` is an `AbortSignal`, and the function gives no promise that a signal could end",
+                    "leave the parameter out, or return a `Promise`; Kova ends a `ReadableStream` by its `cancel()`",
+                )
+                return
+            }
+            signal = true
+            break
+        }
+        let reading: Reading = read_type(found, Position.Parameter, s.names)
         match reading {
             Reading.Type => params->push(Param{ name: param.clone(), type: reading.value.clone() })
             Reading.Nothing => {
@@ -348,7 +377,11 @@ fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parame
                 )
                 return
             }
-            let reading: Reading = read_type(tag.type, false, s.names)
+            let reading: Reading = read_type(
+                inside(tag.type, "Promise") ?? tag.type,
+                Position.Result,
+                s.names,
+            )
             match reading {
                 Reading.Type => result = reading.value.clone()
                 Reading.Nothing => {}
@@ -365,7 +398,10 @@ fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parame
             line: line,
             params: own params,
             result: own result,
-            throws: throws,
+            // A time limit or a stop is an error too.
+            throws: throws || waits,
+            waits: waits,
+            signal: signal,
         },
     )
 }
@@ -377,10 +413,6 @@ fn (s: mut Script)->refuse_type(
     type: String,
     refused: Refusal,
 ) {
-    if refused.later {
-        s.unread->push(not_built(name, line, "${what} is `{${type}}`: ${refused.why}"))
-        return
-    }
     s.unread->push(
         Unread{
             name: name.clone(),
@@ -390,16 +422,6 @@ fn (s: mut Script)->refuse_type(
             fix: refused.fix.clone(),
         },
     )
-}
-
-fn not_built(name: String, line: u32, why: String) Unread {
-    return Unread{
-        name: name.clone(),
-        line: line,
-        code: "not-built",
-        why: why.clone(),
-        fix: "export a function that returns at once for now",
-    }
 }
 
 // Why Kova can't write `js::name(…)`.

@@ -5,10 +5,12 @@
 
 It runs every case's programs in node, or with `--sample` those of a fixed sample (`pass_sample`), whose rows go to
 REPORT and are judged by tests/targets/browser-wasm.txt (target_cases.py), difftest's seeds, seven programs of bench/, development and release, in headless Chrome and
-Firefox, whose output must be that of the native program, and the runtime's own suite in all three
+Firefox, whose output must be that of the native program, a page that waits for JavaScript (`tests/probes/page-promises`)
+there too, and the runtime's own suite in all three
 (runtime_conformance.py). It fails on a machine that lacks one of the browsers, node or Emscripten's `emcc`, which the
 cases with C need."""
 
+import difflib
 import json
 import os
 from pathlib import Path
@@ -72,6 +74,32 @@ def programs(kova):
     return wrong == 0
 
 
+def pages(kova):
+    """The page of the probe `page-promises`, which says in a browser what it says in node."""
+    probe = ROOT / 'tests/probes/page-promises'
+    wanted = (probe / 'expected.txt').read_text()
+    script = 'const { check, MODES } = await import("/check.mjs"); await give(await check("/page", MODES));'
+    wrong = 0
+    with tempfile.TemporaryDirectory(prefix='kova-browser-lane-') as scratch:
+        for mode, flags in ('dev', []), ('release', ['--release']):
+            page = Path(scratch) / mode
+            subprocess.run([kova, 'build', *flags, f'--target={TARGET}', f'--out-dir={page}', probe],
+                           env=os.environ | target_cases.run_env(TARGET), check=True)
+            files = {f'/page/{path.relative_to(page)}': path.read_bytes() for path in page.rglob('*') if path.is_file()}
+            files['/check.mjs'] = (probe / 'check.mjs').read_bytes()
+            for engine in browser.BROWSERS:
+                try:
+                    said = browser.run(browser.find(engine), engine, files, script, SECONDS)
+                except (browser.Failed, subprocess.TimeoutExpired) as error:
+                    said = f'{error}\n'
+                if said != wanted:
+                    wrong += 1
+                    print(f'FAIL: page-promises, {mode}, in {engine}:')
+                    print(''.join(difflib.unified_diff(wanted.splitlines(True), said.splitlines(True), 'expected.txt', engine)))
+    print(f'browser pages: 2 in {" and ".join(browser.BROWSERS)}, {wrong} wrong', flush=True)
+    return wrong == 0
+
+
 def main(kova, report, sampled):
     missing = runtime_browser.missing() or ', '.join(
         [*(name for name, path in runtime_browser.engines().items() if not path), *target_cases.missing_cross_c_tools(TARGET)])
@@ -83,6 +111,7 @@ def main(kova, report, sampled):
              subprocess.run([sys.executable, '-B', 'tools/difftest.py', kova, f'--target={TARGET}',
                              f'--seeds={target_cases.DIFFTEST_SEEDS}'], cwd=ROOT).returncode == 0,
              programs(kova),
+             pages(kova),
              subprocess.run([sys.executable, '-B', 'tools/runtime_conformance.py', TARGET], cwd=ROOT).returncode == 0]
     return int(not all(parts))
 

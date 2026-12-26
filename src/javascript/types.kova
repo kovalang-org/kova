@@ -21,6 +21,8 @@ pub struct Type {
     // As JSDoc writes it, without `| null`.
     pub name: String,
     pub nullable: bool = false,
+    // A `ReadableStream` of these. Then `nullable` is the stream's, as no value in one is null.
+    pub stream: bool = false,
 }
 
 enum Reading {
@@ -36,9 +38,7 @@ enum Reading {
 
 struct Refusal {
     why: String,
-    fix: String = "",
-    // It will be read one day.
-    later: bool = false,
+    fix: String,
 }
 
 // The arrays of numbers. A `number[]` is one of `f64`.
@@ -57,8 +57,14 @@ const ARRAYS: [12]String = [
     "number[] f64",
 ]
 
+enum Position implements std::Equality {
+    Parameter,
+    Result,
+    Chunk,
+}
+
 // `names` are the file's `@typedef`s.
-fn read_type(given: String, parameter: bool, names: Map<String, String>) Reading {
+fn read_type(given: String, position: Position, names: Map<String, String>) Reading {
     let written: String = without_brackets(given)
     var nullable = false
     var name = ""
@@ -96,6 +102,16 @@ fn read_type(given: String, parameter: bool, names: Map<String, String>) Reading
     if name == "void" || name == "undefined" {
         return Reading.Nothing
     }
+    let items: ?String = inside(name, "ReadableStream")
+    if items != null && position != Position.Parameter {
+        if position == Position.Chunk {
+            return no(
+                "a stream of streams",
+                "give a stream of texts or numbers that say which, and write a function that gives the stream of one",
+            )
+        }
+        return read_stream(items, nullable, names)
+    }
     let shape: Shape
     match name {
         "number" => shape = Shape.Number
@@ -107,13 +123,13 @@ fn read_type(given: String, parameter: bool, names: Map<String, String>) Reading
             if item_of(name) != null {
                 shape = Shape.Array
             } else {
-                let refused: ?Refusal = refusal(name, parameter)
+                let refused: ?Refusal = refusal(name, position == Position.Parameter)
                 if refused != null {
                     return Reading.Not{ refused: own refused }
                 }
                 if names_value(name, names, 0) {
                     let value: String = names.get(name) ?? ""
-                    let reading: Reading = read_type(value, parameter, Map<String, String>.new())
+                    let reading: Reading = read_type(value, position, Map<String, String>.new())
                     match reading {
                         Reading.Not => return reading
                         _ => return no("a name for `{${value}}`", "write `{${value}}`")
@@ -123,11 +139,52 @@ fn read_type(given: String, parameter: bool, names: Map<String, String>) Reading
             }
         }
     }
-    return Reading.Type{ value: Type{ shape: shape, name: own name, nullable: nullable } }
+    return Reading.Type{ value: Type{ shape: shape, name: own name, nullable: nullable, .. } }
+}
+
+fn is_signal(type: String) bool {
+    var signal = false
+    for part in parts(without_brackets(type)) {
+        if part != "AbortSignal" && part != "null" {
+            return false
+        }
+        signal = signal || part == "AbortSignal"
+    }
+    return signal
+}
+
+fn read_stream(items: String, nullable: bool, names: Map<String, String>) Reading {
+    var reading: Reading = read_type(items, Position.Chunk, names)
+    match reading {
+        Reading.Nothing => {
+            return no("which gives nothing each time", "give a value, as `{boolean}`")
+        }
+        Reading.Type => {
+            if reading.value.nullable {
+                return no(
+                    "and null is the end of a stream in Kova",
+                    "give `{ReadableStream<${reading.value.name}>}`, and leave out what is null",
+                )
+            }
+            reading.value.nullable = nullable
+            reading.value.stream = true
+        }
+        _ => {}
+    }
+    return reading
+}
+
+// What stands between the `<` and `>` of a `name` around all of it.
+fn inside(type: String, name: String) ?String in type {
+    let text: String = without_brackets(type)
+    if !text.starts_with("${name}<") || !text.ends_with(">") || parts(text).len() != 1 {
+        return null
+    }
+    return text[(name.len() + 1)..<(text.len() - 1)]
 }
 
 fn no(why: String, fix: String) Reading {
-    return Reading.Not{ refused: Refusal{ why: why.clone(), fix: fix.clone(), .. } }
+    return Reading.Not{ refused: Refusal{ why: why.clone(), fix: fix.clone() } }
 }
 
 // Whether a `@typedef` gives `name` to a value, as text, and not to an object. One may name another.
@@ -150,6 +207,8 @@ fn names_value(name: String, names: Map<String, String>, depth: usize) bool {
             || (first != '{' && !is_word(first))
             || (first >= '0' && first <= '9')
             || part == "Function"
+            || word == "Promise"
+            || word == "ReadableStream"
             || item_of(part) != null
             || names_value(part, names, depth + 1)
         ) {
@@ -223,13 +282,46 @@ pub fn item_of(name: String) ?String {
 fn refusal(name: String, parameter: bool) ?Refusal {
     let base: String = name[..<(name.index_of("<") ?? name.len())]
     if base == "Promise" {
-        return Refusal{ why: "Kova can't wait for a promise yet", later: true, .. }
+        if parameter {
+            return Refusal{
+                why: "and Kova has no promise to give",
+                fix: "take the value itself, as in `{string}`, and pass the result of the call that waits for it",
+            }
+        }
+        if name == base {
+            return Refusal{
+                why: "which doesn't say what it gives",
+                fix: "write `{Promise<string>}`, with that type, or `{Promise<void>}`",
+            }
+        }
+        return Refusal{
+            why: "and Kova waits for a promise only where that is all that a function gives",
+            fix: "write one `Promise` around the result, as in `@returns {Promise<string | null>}`",
+        }
     }
     if base == "ReadableStream" {
-        return Refusal{ why: "Kova can't read a stream yet", later: true, .. }
+        if parameter {
+            return Refusal{
+                why: "and Kova has no stream to give",
+                fix: "take an array, or one value at a call; for a stream of JavaScript's that Kova only holds, name it by `/** @typedef {object} Source */`, and write `{Source}`",
+            }
+        }
+        return Refusal{
+            why: "which doesn't say what it gives",
+            fix: "write `{ReadableStream<string>}`, with the type of its values",
+        }
+    }
+    if base == "AsyncGenerator" || base == "AsyncIterable" || base == "AsyncIterator" {
+        return Refusal{
+            why: "and Kova reads a `ReadableStream`",
+            fix: "return `new ReadableStream({ … })`, with `@returns {ReadableStream<string>}`",
+        }
     }
     if base == "AbortSignal" && parameter {
-        return Refusal{ why: "Kova has no signal to give yet", later: true, .. }
+        return Refusal{
+            why: "and Kova gives one signal, last",
+            fix: "put one `AbortSignal` after all other parameters",
+        }
     }
     if (
         name == "Element"
@@ -241,7 +333,6 @@ fn refusal(name: String, parameter: bool) ?Refusal {
         return Refusal{
             why: "and Kova has no type for the page's elements yet",
             fix: "give it a name of your own, by `/** @typedef {${name}} Panel */` in `js.js`, and write `{Panel}`: Kova holds that as a `js::Panel`",
-            ..
         }
     }
     match name {
@@ -249,7 +340,6 @@ fn refusal(name: String, parameter: bool) ?Refusal {
             return Refusal{
                 why: "which says nothing of the value",
                 fix: "write what it is; for an object that Kova only holds, write its class, or a name you give it by `/** @typedef {object} Panel */`",
-                ..
             }
         }
         "Function" => return function_refusal()
@@ -257,25 +347,21 @@ fn refusal(name: String, parameter: bool) ?Refusal {
             return Refusal{
                 why: "the object, not the value",
                 fix: "write `{${ascii::lower(name)}}`",
-                ..
             }
         }
         "int", "integer", "float", "double" => {
-            return Refusal{ why: "which JavaScript doesn't have", fix: "write `{number}`", .. }
+            return Refusal{ why: "which JavaScript doesn't have", fix: "write `{number}`" }
         }
-        "bool" => {
-            return Refusal{ why: "which JavaScript doesn't have", fix: "write `{boolean}`", .. }
-        }
-        "str" => return Refusal{ why: "which JavaScript doesn't have", fix: "write `{string}`", .. }
+        "bool" => return Refusal{ why: "which JavaScript doesn't have", fix: "write `{boolean}`" }
+        "str" => return Refusal{ why: "which JavaScript doesn't have", fix: "write `{string}`" }
         "Array", "Array<number>" => {
             return Refusal{
                 why: "which isn't read",
                 fix: "write `{number[]}`, `{string[]}` or `{Uint8Array}`",
-                ..
             }
         }
-        "Array<string>" => return Refusal{ why: "which isn't read", fix: "write `{string[]}`", .. }
-        "bigint[]" => return Refusal{ why: "which isn't read", fix: "write `{BigInt64Array}`", .. }
+        "Array<string>" => return Refusal{ why: "which isn't read", fix: "write `{string[]}`" }
+        "bigint[]" => return Refusal{ why: "which isn't read", fix: "write `{BigInt64Array}`" }
         "Error",
         "List",
         "Map",
@@ -290,7 +376,6 @@ fn refusal(name: String, parameter: bool) ?Refusal {
             return Refusal{
                 why: "a name that Kova reads as another type",
                 fix: "give it a name of your own, by `/** @typedef {${name}} Table */` in `js.js`, and write `{Table}`",
-                ..
             }
         }
         _ => {}
@@ -303,7 +388,7 @@ fn refusal(name: String, parameter: bool) ?Refusal {
         if name.contains("?") {
             fix = "write `{${bare} | null}`"
         }
-        return Refusal{ why: "which isn't read", fix: own fix, .. }
+        return Refusal{ why: "which isn't read", fix: own fix }
     }
     if name.contains("=>") || name.starts_with("function") {
         return function_refusal()
@@ -312,18 +397,16 @@ fn refusal(name: String, parameter: bool) ?Refusal {
         return Refusal{
             why: "an array that Kova has no form for",
             fix: "give an array of numbers or of text, or an object with a function for each thing Kova reads of it",
-            ..
         }
     }
     if name.starts_with("{") || base == "Record" || base == "Array" || base == "Partial" {
         return Refusal{
             why: "an object whose fields Kova can't read",
-            fix: "give each value by a parameter or a function of its own",
-            ..
+            fix: "give each value by a parameter or a function of its own, or all as a `{number[]}` or a `{string[]}`",
         }
     }
     if name.starts_with("\"") || name.starts_with("'") || name.starts_with("`") {
-        return Refusal{ why: "a fixed text", fix: "write `{string}`", .. }
+        return Refusal{ why: "a fixed text", fix: "write `{string}`" }
     }
     let first: u8 = name.get(0) ?? 0
     var plain: bool = first >= 'A' && first <= 'Z'
@@ -337,13 +420,11 @@ fn refusal(name: String, parameter: bool) ?Refusal {
         return Refusal{
             why: "which is no type of JavaScript's, and a class starts with a capital",
             fix: "write `{number}`, `{string}`, `{boolean}`, or the name of a class",
-            ..
         }
     }
     return Refusal{
         why: "which is no plain name",
         fix: "give it one, by `/** @typedef {${name}} Thing */` in `js.js`, and write `{Thing}`",
-        ..
     }
 }
 
@@ -351,6 +432,5 @@ fn function_refusal() Refusal {
     return Refusal{
         why: "and no function goes from Kova to JavaScript",
         fix: "write the function in `js.js`, and give Kova what it was called with by a function of its own",
-        ..
     }
 }

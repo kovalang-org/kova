@@ -14,6 +14,7 @@
 //   random(at, count)         `crypto.getRandomValues` over at most 65,536 bytes.
 //   monotonic() f64           `performance.now()`: milliseconds, never less than before.
 //   wall() f64                `Date.now()`: milliseconds since 1970.
+//   call(arguments, given, module, function) u32   calls a function of `js.js` (`calls.mjs`).
 //   suspend, turn, timer      tasks that wait: `tasks.mjs` has them, and calls what `os/browser/tasks.h` exports.
 //   ended(call)               a call that the page waits for is over: `library.mjs` takes its result.
 // From the module: `memory`, which only the runtime grows, and what the program exports. JavaScript reads the
@@ -89,6 +90,9 @@ KOVA_JS(call) uint32_t kova_js_call(const uint64_t *arguments, uint64_t *given, 
 #define KOVA_SYS_JS_CALL kova_js_call
 // Starts a call that the page waits for (`os/browser/tasks.h`).
 static void kova_sys_js_start(void (*run)(void *), void *call, const char *at);
+// Waits for `kova_page_came` with the address of `place`'s sixteen bytes, or for the stop (`os/browser/tasks.h`).
+struct kova_stop;
+static void kova_sys_js_wait(void *place, const struct kova_stop *stop, const char *at);
 #undef KOVA_JS
 
 // `kova_sys_note` has no file to write to, and JavaScript gets a panic's message anyway.

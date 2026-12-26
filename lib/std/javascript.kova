@@ -327,6 +327,57 @@ fn Js.call(arguments: []u64, module: u32, function: u32, name: String) [2]u64 {
     return given
 }
 
+// Calls a function that gives a promise, and waits for what that gives.
+fn Js.wait<E: std::Error>(
+    arguments: []u64,
+    module: u32,
+    function: u32,
+    name: String,
+    io: std::Io,
+    fail: fn(String, String) E,
+) [2]u64!E {
+    let stopped: u8 = os::stopped(io.stop())
+    if stopped != 0 {
+        return Js.stopped(stopped, fail)
+    }
+    let promise: [2]u64 = try Js.attempt(arguments, module, function, name, fail)
+    var place: [2]u64 = [0, 0]
+    return try Js.settled(promise[0], mut place, name, io, fail)
+}
+
+// What the promise or the stream of the number `source` gives next. The second number is 1 at a stream's end. As for
+// every wait, an `io` that has stopped takes nothing.
+fn Js.settled<E: std::Error>(
+    source: u64,
+    // Where it is woken by: JavaScript has the address while this waits.
+    place: mut [2]u64,
+    name: String,
+    io: std::Io,
+    fail: fn(String, String) E,
+) [2]u64!E {
+    let at: Ptr<u8> = ptr::cast(ptr::of(mut place[0]))
+    var stopped: u8 = os::stopped(io.stop())
+    for stopped == 0 {
+        let given: [2]u64 = try Js.attempt([source, u64(Js.address(at))], 0, JS_NEXT, name, fail)
+        if given[1] != JS_PENDING {
+            return given
+        }
+        stopped = os::js_wait(ptr::of(mut place[0]), io.stop())
+    }
+    let left: [2]u64 = [source, u64(stopped)]
+    var given: u64 = 0
+    Js.own_call(ptr::of(left[0]), ptr::of(mut given), JS_LEAVE)
+    return Js.stopped(stopped, fail)
+}
+
+// The names are those that the browser's own functions give a signal's end.
+fn Js.stopped<E: std::Error>(why: u8, fail: fn(String, String) E) E {
+    if std::IoError.of(why).error == std::IoError.TimedOut {
+        return fail("TimeoutError", "the time limit of the call's `io` has passed")
+    }
+    return fail("AbortError", "the call's `io` was stopped")
+}
+
 // A block of the bytes that JavaScript keeps, with the number of its items.
 fn Js.taken(count: u32, bytes: usize) Ptr<u8> {
     let block: Ptr<u8> = Js.room(count, bytes)
@@ -341,6 +392,10 @@ fn Js.given_number(x: u64) f64 {
 
 fn Js.given_bit(x: u64) bool {
     return x != 0
+}
+
+fn Js.given_bigint(x: u64) i64 {
+    return i64.wrap(x)
 }
 
 fn Js.given_text(length: u64) String {
@@ -374,6 +429,12 @@ fn Js.maybe<T>(given: [2]u64, make: fn(u64) T) ?T {
 const JS_TAKE: u32 = 0
 const JS_CLONE: u32 = 1
 const JS_DROP: u32 = 2
+// These are there if a function gives a promise or a stream.
+const JS_NEXT: u32 = 3
+const JS_LEAVE: u32 = 4
+const JS_CANCEL: u32 = 5
+// The second number of a result that isn't there yet.
+const JS_PENDING: u64 = 2
 
 fn Js.own_call(arguments: Ptr<u64>, given: Ptr<u64>, function: u32) {
     if os::js_call(arguments, given, 0, function) != 0 {
@@ -391,4 +452,9 @@ fn Js.clone_object(object: u32) u32 {
 fn Js.drop_object(object: u32) {
     var given: u64 = u64(object)
     Js.own_call(ptr::of(given), ptr::of(mut given), JS_DROP)
+}
+
+fn Js.drop_stream(stream: u32) {
+    var given: u64 = u64(stream)
+    Js.own_call(ptr::of(given), ptr::of(mut given), JS_CANCEL)
 }

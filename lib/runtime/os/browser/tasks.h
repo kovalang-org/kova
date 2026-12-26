@@ -8,7 +8,8 @@
 // **One runs at a time, and names the next.** A stack that has to wait takes the next one that can run from the
 // queues here and gives it to JavaScript with its own, so no more than one is ever on its way: a wake only puts a
 // wait into the inbox, and what a panic leaves behind can't go on by itself. Where none is left, this chain ends,
-// and the page has its thread until it calls `kova_page_turn`: at a timer, or at a turn that was asked for.
+// and the page has its thread until it calls `kova_page_turn`: at a timer or a turn that was asked for,
+// or until JavaScript gives an answer (`kova_page_came`).
 //
 // **The page gets a turn after 8 ms.** Two tasks that only wake each other would never leave the browser's queue of
 // promises, which comes before all it has to draw and to answer. So a chain that has run that long asks for a turn
@@ -77,6 +78,7 @@ struct kova_io_worker {
     uint64_t turn_end, read, alarm; // `alarm`: when JavaScript's timer comes; 0 for none.
     unsigned unread;                // How many looks at the time may be left out.
     uintptr_t base;                 // The stack pointer for the page's calls.
+    size_t outside;                 // How many wait for something of JavaScript's (`kova_sys_js_wait`).
     // `running`: a chain is, and looks at the queues before it ends. `asked`: a turn is on its way.
     bool running, asked, over, started;
 };
@@ -90,7 +92,7 @@ struct kova_io_worker {
 KOVA_JS(suspend) void kova_js_suspend(struct kova_page_stack *stack, struct kova_page_stack *next);
 // Has `kova_page_turn` called once the page has had a turn.
 KOVA_JS(turn) void kova_js_turn(void);
-// Has it called after `ms`, and not at the time asked for before.
+// Has it called after `ms` instead of at the time asked for before. Zero cancels it.
 KOVA_JS(timer) void kova_js_timer(double ms);
 // A call that the page waits for has ended.
 KOVA_JS(ended) void kova_js_ended(void *call);
@@ -271,7 +273,7 @@ static struct kova_page_stack *kova_page_next(struct kova_page_stack *own) {
                 if (kova_page.timers->due == kova_page.alarm) return NULL;
                 kova_page.alarm = kova_page.timers->due;
                 kova_js_timer((double)(kova_page.alarm - kova_page.read) / 1e6);
-            } else if (KOVA_PAGE_ALONE && kova_page_main.next == &kova_page_main) {
+            } else if (KOVA_PAGE_ALONE && kova_page_main.next == &kova_page_main && kova_page.outside == 0) {
                 // Only the program itself can wake what waits: the page calls nothing of a program with a `main`.
                 kova_panic("a deadlock: every task waits for another, so none can go on", kova_page_main.locals.caller);
             }
@@ -576,6 +578,42 @@ static void kova_sys_js_start(void (*run)(void *), void *call, const char *at) {
     c->run = run;
     c->call = call;
     kova_spawn(g, &c->task, kova_page_call_run, NULL, NULL, false, at);
+}
+#endif
+
+#ifdef KOVA_SYS_JS_CALL
+// ── What JavaScript gives later ─────────────────────────────────────────────────────────────
+// Where a task waits for a promise or a stream, in its own frame: JavaScript has the address as long as it waits.
+struct kova_page_place {
+    struct kova_word_lock lock;
+    struct kova_waiter *parked;
+};
+_Static_assert(sizeof(struct kova_page_place) <= 16, "`std::Js.settled` has sixteen bytes for it");
+
+// From JavaScript, in a turn of the page or between two tasks, never in a call by the program: something came.
+// Continue the chain within its old time budget. Starting a fresh turn here would starve the page when a loop
+// waits for promises that are already resolved. Asking the page for a turn on every answer costs a message each.
+KOVA_PAGE_EXPORT(kova_page_came) struct kova_page_stack *kova_page_came(struct kova_page_place *place) {
+    if (place->parked == NULL) return NULL;
+    const bool start = !kova_page.running && !kova_page.asked;
+    if (start) kova_page.running = true;
+    kova_notify(place->parked);
+    return start ? kova_page_next(NULL) : NULL;
+}
+
+static void kova_sys_js_wait(void *at_place, const struct kova_stop *stop, const char *at) {
+    KOVA_REACHES(kova_page_came);
+    struct kova_page_place *place = at_place;
+    kova_page.outside++;
+    kova_word_lock_take(&place->lock);
+    kova_io_park_notified(&place->lock, &place->parked, stop, at);
+    kova_word_lock_drop(&place->lock);
+    kova_page.outside--;
+    // A long deadline must not keep an otherwise idle library alive after the answer.
+    if (kova_page.alarm && !kova_page.timers) {
+        kova_page.alarm = 0;
+        kova_js_timer(0);
+    }
 }
 #endif
 

@@ -158,6 +158,7 @@ class Verdicts(unittest.TestCase):
         sample = cases + '; a sample: 61 of the 866 cases the ratchet names as passing, 3 a subject'
         rest = ['difftest: 128 seeds (0..127), fast native = recorded results; 0 mismatches; for browser-wasm',
                 'browser programs: 14 in chrome and firefox, 0 unlike native',
+                'browser pages: 2 in chrome and firefox, 0 wrong',
                 'runtime conformance: 30 passed, 0 built only, 0 failed, 0 not run']
 
         def green(sampled, lines):
@@ -168,7 +169,7 @@ class Verdicts(unittest.TestCase):
         self.assertTrue(green(True, [sample, *rest]))
         self.assertFalse(green(False, [sample, *rest]))
         self.assertFalse(green(True, [cases, *rest]))
-        for i in range(3):
+        for i in range(len(rest)):
             self.assertFalse(green(False, [cases, *rest[:i], *rest[i + 1:]]))
 
     def test_missing_duplicate_and_red_summary(self):

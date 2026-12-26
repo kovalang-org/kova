@@ -1,0 +1,236 @@
+//! Waits for promises and streams: many at once, ended early, failed and wrong.
+
+import js
+import std
+import std::time
+
+fn main(io: std::Io) {
+    match js::mode() {
+        "waits" => {
+            told(promises(io).error)
+            many(io)
+            told(signals(io).error)
+            told(streams(io).error)
+            told(streams_of_promises(io).error)
+        }
+        "speed" => told(speed(io).error)
+        "wrong value" => told(js::wrong_value(io).error)
+        "no promise" => told(js::no_promise(io).error)
+        "panic" => {
+            var ticks: js::Stream<String> = js::slowly(1.0, 1000000.0)
+            next_text(mut ticks, io)
+            taskgroup (io) {
+                spawn wait_for_signal(io)
+                spawn fail(io)
+            }
+            next_text(mut ticks, io)
+        }
+        _ => {
+            var values: js::Stream<String> = js::odd(js::mode())
+            next_text(mut values, io)
+            next_text(mut values, io)
+        }
+    }
+}
+
+// Says how a call ended.
+fn told(error: ?js::Error) {
+    if error == null {
+        js::show("no error")
+    } else {
+        js::show("${error}")
+    }
+}
+
+fn next_text(values: mut js::Stream<String>, io: std::Io) {
+    let got: ?String!js::Error = values->next(io)
+    if got.error != null {
+        js::show("next: ${got.error}")
+    } else {
+        js::show("next: ${own got ?? "the end"}")
+    }
+}
+
+fn wait_for_signal(io: std::Io) {
+    told(js::with_signal(io).error)
+}
+
+fn fail(io: std::Io) {
+    if time::sleep(10ms, io).error == null {
+        panic("on purpose")
+    }
+}
+
+fn pause(d: std::Duration, io: std::Io) {
+    if time::sleep(d, io).error != null {
+        panic("stopped")
+    }
+}
+
+fn promises(io: std::Io) !js::Error {
+    js::show(try js::soon("soon", io))
+    js::show(try js::after(5.0, "after", io))
+    try js::nothing(io)
+    try js::quiet(io)
+    let some: ?String = try js::maybe(true, io)
+    js::show("some: ${some == "here"}")
+    js::show("none: ${(try js::maybe(false, io)) == null}")
+    let bytes: List<u8> = try js::bytes(io)
+    js::show("bytes: ${bytes.len()} ${bytes[99999]}")
+    js::show((try js::texts(io)).join("|"))
+    js::show("no bytes: ${(try js::no_bytes(io)).len()}")
+    told(js::rejects(io).error)
+    told(js::throws(io).error)
+    told(js::rejects_oddly(io).error)
+}
+
+// Each gets its own answer, in whatever order they come, and none waits for another's.
+fn many(io: std::Io) {
+    taskgroup (io) {
+        for n in 0..<100 {
+            spawn ask(n, io)
+        }
+    }
+    js::show("many at once: ${js::most_waiting() >= 50.0}")
+}
+
+fn ask(n: usize, io: std::Io) {
+    for i in 0..<5 {
+        let text = "${n}.${i}"
+        let got: String!js::Error = js::after(f64((n * 7 + i * 3) % 11), text, io)
+        if got.error != null || got != text {
+            panic("another's answer")
+        }
+    }
+}
+
+fn signals(io: std::Io) !js::Error {
+    // Before: the function isn't called.
+    told(js::with_signal(io.within(0s)).error)
+    js::show("before: ${js::aborts()}")
+    // During, by a limit, and by a stop.
+    told(js::with_signal(io.within(5ms)).error)
+    js::show("during: ${js::aborts()}")
+    let stop = std::Stop.new()
+    taskgroup (io) {
+        spawn wait_for_stop(stop, io)
+        pause(5ms, io)
+        stop.request()
+    }
+    js::show("stopped: ${js::aborts()}")
+    // After: it has its answer, and hears no more.
+    js::show(try js::quick_signal("in time", io.within(200ms)))
+    pause(250ms, io)
+    js::show("after: ${js::aborts()}")
+    // What comes too late is let go.
+    var late: usize = 0
+    for _ in 0..<20 {
+        if js::large(10.0, io.within(1ms)).error != null {
+            late += 1
+        }
+    }
+    pause(30ms, io)
+    js::show("late: ${late}, still held: ${try js::left(io)}")
+}
+
+fn wait_for_stop(stop: std::Stop, io: std::Io) {
+    told(js::with_signal(io.until(stop)).error)
+}
+
+fn total(numbers: own js::Stream<f64>, io: std::Io) !js::Error {
+    var from: js::Stream<f64> = own numbers
+    var count: usize = 0
+    var sum: f64 = 0.0
+    for let x = try from->next(io) {
+        count += 1
+        sum += x
+    }
+    js::show("numbers: ${count} ${sum}")
+    // The end stays.
+    js::show("again: ${(try from->next(io)) == null}")
+}
+
+fn in_a_task(numbers: own js::Stream<f64>, io: std::Io) {
+    told(total(own numbers, io).error)
+}
+
+fn first_of(numbers: own js::Stream<f64>, io: std::Io) !js::Error {
+    var from: js::Stream<f64> = own numbers
+    js::show("first: ${(try from->next(io)) ?? -1.0}")
+}
+
+fn slow(io: std::Io) {
+    var ticks: js::Stream<String> = js::slowly(100.0, 3.0)
+    // A limit loses nothing.
+    next_text(mut ticks, io.within(1ms))
+    next_text(mut ticks, io.within(1ms))
+    for _ in 0..<4 {
+        next_text(mut ticks, io)
+    }
+    // One that has stopped takes nothing.
+    next_text(mut ticks, io.within(0s))
+    var unfinished: js::Stream<String> = js::slowly(1.0, 1000000.0)
+    next_text(mut unfinished, io)
+}
+
+// What came before an error is given first, and the error stays.
+fn flood(io: std::Io) {
+    var lines: js::Stream<String> = js::floods(900.0)
+    pause(50ms, io)
+    var count: usize = 0
+    for {
+        let got: ?String!js::Error = lines->next(io)
+        if got.error != null || got == null {
+            break
+        }
+        count += 1
+    }
+    js::show("before the error: ${count}")
+    next_text(mut lines, io)
+}
+
+fn streams(io: std::Io) !js::Error {
+    try total(js::numbers(5000.0), io)
+    js::show("cancelled: [${js::cancels()}]")
+    try first_of(js::numbers(1000000.0), io)
+    js::show("cancelled: [${js::cancels()}]")
+    taskgroup (io) {
+        spawn in_a_task(js::numbers(10.0), io)
+    }
+    slow(io)
+    js::show("cancelled: [${js::cancels()}]")
+    flood(io)
+
+    var body: ?js::Stream<List<u8>> = js::body(true)
+    if body != null {
+        let bytes: ?List<u8> = try body->next(io)
+        js::show("body: ${bytes != null && bytes.len() == 10}")
+    }
+    js::show("no body: ${js::body(false) == null}")
+    var longs: js::Stream<i64> = js::longs()
+    js::show("long: ${(try longs->next(io)) ?? 0}")
+}
+
+fn streams_of_promises(io: std::Io) !js::Error {
+    var objects: js::Stream<js::Large> = try js::opens(1.0, io)
+    var held = List<js::Large>.new()
+    for let one = try objects->next(io) {
+        held->push(own one)
+    }
+    js::show("opened: ${held.len()}")
+    // One that comes too late is cancelled.
+    told(js::opens(20.0, io.within(1ms)).error)
+    pause(60ms, io)
+    js::show("cancelled: [${js::cancels()}]")
+}
+
+fn speed(io: std::Io) !js::Error {
+    let start: f64 = js::clock()
+    for _ in 0..<2000 {
+        try js::quiet(io)
+    }
+    let middle: f64 = js::clock()
+    try total(js::numbers(100000.0), io)
+    js::show("a wait: ${(middle - start) / 2.0} us")
+    js::show("a value: ${(js::clock() - middle) / 100.0} us")
+}

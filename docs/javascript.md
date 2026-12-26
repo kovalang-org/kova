@@ -16,6 +16,7 @@ aliases: [js, browser, page, web, wasm, typescript, promise, es module, export j
 - [Waiting](#waiting): `io` makes a call a `Promise`; a `lock` needs it.
 - [Names](#names): Which names are taken.
 - [Calling JavaScript](#calling-javascript): `js.js`, its JSDoc types, and `import js`.
+- [Promises and Streams](#promises-and-streams): Calls that wait, time limits, `AbortSignal`, and `js::Stream`.
 - [Types of js.js](#types-of-jsjs): Which JSDoc type is what in Kova.
 - [What Is Read](#what-is-read): The forms of a function that Kova can call.
 - [Where It Runs](#where-it-runs): What a build writes, and what a test does.
@@ -274,11 +275,63 @@ export js fn report(id: String, sales: []f64) ?Report!js::Error {
 
 - **The types are checked in Kova**, as at any call. Kova never reads a body: `tsc --checkJs` and editors check those against the same JSDoc.
 - **What a function gives is checked when it returns.** A value of another type than its JSDoc says is a panic that names the function.
-- **`@throws` makes the result `T!js::Error`**, with the `name` and `message` of what was thrown. A throw from a function without it is a panic, whose `cause` in JavaScript is what was thrown.
+- **`@throws` makes the result `T!js::Error`**, with the `name` and `message` of what was thrown. A throw from a function without it that returns no promise is a panic, whose `cause` in JavaScript is what was thrown.
 - **An object is a handle,** as `js::Chart`: Kova holds it and never looks inside. It moves like any value of Kova's, `clone()` gives a second handle to the same object, and JavaScript may collect the object once each handle is dropped. If the object needs a `destroy()`, export a function that calls it.
-- **No function goes to JavaScript.** Write the listener in `js.js`, and a function there that gives what it noted.
+- **No function goes to JavaScript.** Write the listener in `js.js`, and give Kova a [stream](#promises-and-streams) of what it hears.
 - `js::` names stay inside the package: a `pub` declaration that other packages see can't name one (`js-in-pub`). Hold the handle in a private field of your own struct.
 - During a call JavaScript may not call the same module back: that throws an error in JavaScript.
+
+## Promises and Streams
+
+A function that gives a `Promise` takes `io` last, and one that gives a `ReadableStream` gives a `js::Stream`:
+
+```js js.js
+/**
+ * @param {string} url
+ * @param {AbortSignal} signal
+ * @returns {Promise<string>}
+ */
+export async function load(url, signal) {
+    const response = await fetch(url, { signal });
+    return response.text();
+}
+
+/** @param {string} url  @returns {ReadableStream<string>} */
+export function messages(url) {
+    const socket = new WebSocket(url);
+    return new ReadableStream({
+        start(out) {
+            socket.onmessage = (event) => out.enqueue(event.data);
+            socket.onclose = (event) => event.wasClean ? out.close() : out.error(new Error("the connection was lost"));
+        },
+        cancel() { socket.onmessage = socket.onclose = null; socket.close(); },
+    });
+}
+```
+
+```kova
+import js
+import std
+
+export js fn follow(url: String, io: std::Io) List<String>!js::Error {
+    var seen = List<String>.new()
+    seen->push(try js::load("/news.txt", io.within(2s)))
+    var messages: js::Stream<String> = js::messages(url)
+    for let text = try messages->next(io) {
+        seen->push(own text)
+    }
+    return seen
+}
+```
+
+- **The call waits for the promise, and gives `T!js::Error`,** with `@throws` or without. A rejection is the error, and so is a throw. Other tasks go on meanwhile: for several calls at once, `spawn` each in a `taskgroup (io)`.
+- **A time limit or a stop of `io` ends the wait** with an error whose `name` is `TimeoutError` or `AbortError`. If `io` has stopped already, the function isn't called.
+- **A last parameter `AbortSignal` isn't in Kova's call.** Kova gives the signal, and it aborts when the wait ends early. If the function ignores the signal or takes none, it may keep working. Its answer is dropped.
+- **In an `export js fn` the page's own signal does the same,** as it stops the function's `io`: it ends the wait, aborts the signal that `js.js` got, and rejects the page's promise with the page's reason.
+- **`next(io)` waits for a stream's next value.** Null is the end. An error comes after the values Kova has read ahead. Each later call gives the error again. `out.error(…)` discards whatever is still in the browser's queue.
+- A `next` that a time limit ends loses nothing: the value is the next call's.
+- Dropping a `js::Stream` cancels it, which calls the `cancel()` that `js.js` gave it. It moves to another task like any value, and has no `clone()`.
+- Kova reads up to 1,000 values ahead. Then a stream that heeds its `pull()` waits, and one that doesn't keeps the rest in the browser's memory.
 
 ## Types of js.js
 
@@ -292,14 +345,17 @@ export js fn report(id: String, sales: []f64) ?Report!js::Error {
 | `{Chart}`, any other name with a capital | `js::Chart`, a handle |
 | `{T \| null}` of any of these | `?T`. In a result, `undefined` is null too |
 | no `@returns`, or `{void}` | nothing |
+| result `{Promise<T>}` of any of these | `T!js::Error`, and the function takes `io` last |
+| result `{ReadableStream<T>}`, `T` without `null` | `js::Stream<T>` |
+| last parameter `{AbortSignal}` of a function that gives a `Promise` | not in the call: Kova gives it |
 
 - `any`, `Object`, a choice such as `{string \| number}`, callbacks, records and arrays of objects are `js-type`, with what to write.
 - For an element of the page (`HTMLElement`, `SVGElement` and their kinds) give the type a name of your own by `@typedef`, as `Panel` above. The same goes for the few names that Kova reads otherwise, as `Map`. Where a `@typedef` names text, a number or a choice, write that type itself in place of the name.
-- `Promise`, `ReadableStream`, `AbortSignal` and an `async function` are `not-built`.
+- An `async function` without a `@returns` gives a promise of nothing. With one, that says `{Promise<…>}`.
 
 ## What Is Read
 
-Kova reads `export function name(a, b)` with plain parameters, and the `/** … */` just above it. Each parameter needs a `@param {type} name`. Other forms may stand in `js.js`, and are an error only where Kova calls the name (`js-form`): `export const f = …`, `export { f }`, a default value, `...rest`, `{ a }`, a generator, a class, a JSDoc `@type`, `@template` or `@overload`.
+Kova reads `export function name(a, b)`, `async` or not, with plain parameters, and the `/** … */` just above it. Each parameter needs a `@param {type} name`. Other forms may stand in `js.js`, and are an error only where Kova calls the name (`js-form`): `export const f = …`, `export { f }`, a default value, `...rest`, `{ a }`, a generator, a class, a JSDoc `@type`, `@template` or `@overload`.
 
 - A function is called by its name as written, `js::createChart`. A parameter's name is in snake_case in Kova.
 - A name that starts with a capital or that Kova uses itself, as `match`, `main` or `io`, can't be called: rename the function.

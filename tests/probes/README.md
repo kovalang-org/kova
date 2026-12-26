@@ -61,8 +61,9 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Release calls to loops in a page: kept inside another loop in roots and single-site callers, still inlined elsewhere | `page-loops` |
 | Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
 | A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
-| Calls of `js.js` in node: each type both ways, throws, wrong results and objects, and calls from tasks that wait | `page-calls` |
+| Calls of `js.js` in node: each type both ways, throws, wrong results and objects, calls from tasks that wait, and a library that waits for its promises and streams | `page-calls` |
 | A library whose functions wait, in node: each type, several calls at once, aborts, errors and panics | `page-waits` |
+| A page's program that waits for promises and streams of `js.js`, in node; `tools/browser_lane.py` runs it in browsers | `page-promises` |
 | A page's program with C: structs by value and variable arguments against what Emscripten compiles, C that waits while the page calls into it, and C that a page's program can't have | `page-c` |
 | `kova test` in Chrome and Firefox: its output beside the same tests on this machine, pages that hang, leave or call JavaScript, who the server answers, and nothing left after a run, also one that is ended | `page-tests` |
 | WebAssembly for each operation on numbers and vectors, run in node on every lane and compared with native results; and for random graphs, compared with a walk over each graph | `wasm-operators` |

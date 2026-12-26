@@ -120,7 +120,7 @@ SUMMARY = re.compile(
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'(?:orders|reuse|record-cost|test-passes): (?:passed\b|\d+ failed$)|record-cost: .*: lower the limit|checker-size: |written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|ratchet|probes|units|tls-suites|times):|'
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
-    r'facts census:|CLI smoke:|difftest:|browser programs:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
+    r'facts census:|CLI smoke:|difftest:|browser programs:|browser pages:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|known_answers:|ordinary:|mixed:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
@@ -335,6 +335,7 @@ def browser(sampled):
                                            + (r'; a sample: \d+ of the \d+ cases .+' if sampled else ' not run'),
             'difftest:': r'difftest: 128 seeds .+; 0 mismatches; for browser-wasm',
             'browser programs:': r'browser programs: 14 in chrome and firefox, 0 unlike native',
+            'browser pages:': r'browser pages: 2 in chrome and firefox, 0 wrong',
             'runtime conformance:': r'runtime conformance: \d+ passed, 0 built only, 0 failed, 0 not run'}
 
 

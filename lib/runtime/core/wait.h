@@ -394,3 +394,14 @@ __attribute__((unused)) static int kova_wait_on(const struct kova_sys_ready *on,
     kova_wait_end(me);
     return r;
 }
+
+// `os::js_wait()`: only after a call that gave something to wait for, so never where none can.
+KOVA_RT uint8_t kova_os_js_wait(uint64_t *place, void *stop, const char *at) {
+    (void)at;
+#ifdef KOVA_SYS_JS_CALL
+    kova_sys_js_wait(place, stop, at);
+#else
+    (void)place;
+#endif
+    return (uint8_t)kova_stop_reason(stop);
+}

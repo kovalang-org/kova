@@ -48,9 +48,10 @@ class Handler(BaseHTTPRequestHandler):
         super().__init__(*args)
 
     def do_GET(self):
-        content = self.files.get(self.path)
+        path = self.path.partition('?')[0]
+        content = self.files.get(path)
         self.send_response(404 if content is None else 200)
-        kind = {'mjs': 'text/javascript', 'html': 'text/html; charset=utf-8'}.get(self.path.rpartition('.')[2])
+        kind = {'js': 'text/javascript', 'mjs': 'text/javascript', 'html': 'text/html; charset=utf-8'}.get(path.rpartition('.')[2])
         self.send_header('Content-Type', kind or 'application/octet-stream')
         self.send_header('Content-Length', str(len(content or b'')))
         self.end_headers()
