@@ -468,6 +468,8 @@ static bool arrives(const char *in, const uint32_t *n, const char *what) {
 #define SHOWN(c, what) CHECK(arrives((c)->shown, &(c)->seen, what))
 
 static void console_close(struct console *c, DWORD code) {
+    // A missed input transition can leave the child waiting for keys the test will never send.
+    if (WaitForSingleObject(c->process, 10000) == WAIT_TIMEOUT) CHECK(TerminateProcess(c->process, 1));
     const DWORD ended = child_end(c->process);
     CHECK(ended == code);
     ClosePseudoConsole(c->itself);
@@ -726,9 +728,26 @@ static void test_console_stops(void) {
 }
 
 // ── Lines ───────────────────────────────────────────────────────────────────────────────────
+static uint32_t ctrl_count;
+
 static BOOL WINAPI ctrl_heard(DWORD which) {
     tell(which == CTRL_C_EVENT ? "ctrl-c;" : "another;");
+    if (which == CTRL_C_EVENT) __atomic_add_fetch(&ctrl_count, 1, __ATOMIC_RELEASE);
     return TRUE;
+}
+
+// Before the secret read changes the mode, Windows takes Ctrl-C itself and leaves the preceding keys queued.
+// The read restores that mode before it sends Ctrl-C to the handler, then changes it again for the next line.
+static void *secret_ready(void *in) {
+    for (uint32_t heard = 1; heard <= 2; Sleep(1)) {
+        if (__atomic_load_n(&ctrl_count, __ATOMIC_ACQUIRE) < heard) continue;
+        DWORD mode;
+        if (!GetConsoleMode(in, &mode)) return NULL;
+        if (mode & (ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) continue;
+        tell(heard == 1 ? "quiet;" : "retry;");
+        heard++;
+    }
+    return NULL;
 }
 
 static void *waiting_reader(void *p) {
@@ -774,8 +793,9 @@ static void lines_child(const char *told) {
     CHECK(tty_line(tty, false, &line) == 0 && same(line, "for the terminal"));
     CHECK(pthread_join(id, NULL) == 0 && read_after);
     // Ctrl-C in a secret is the program's to hear, and the secret is asked for again.
-    tell("quiet;");
+    CHECK(pthread_create(&id, NULL, secret_ready, kova_handle(tty)) == 0);
     CHECK(tty_line(tty, true, &line) == 0 && same(line, "again"));
+    CHECK(pthread_join(id, NULL) == 0);
     kova_drop_string(&line);
     console_child_end();
 }
@@ -804,8 +824,7 @@ static void test_console_lines(void) {
     type(c, "for the reader\r");
     TOLD(c, "quiet;");
     type(c, "wrong\x03");
-    TOLD(c, "quiet;ctrl-c;");
-    Sleep(1200);
+    TOLD(c, "quiet;ctrl-c;retry;");
     type(c, "again\r");
     console_close(c, 0);
 }

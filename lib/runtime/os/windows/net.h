@@ -299,6 +299,11 @@ static bool kova_net_self(SOCKET s, const struct sockaddr *peer) {
     return memcmp(&((const struct sockaddr_in6 *)&mine)->sin6_addr, &((const struct sockaddr_in6 *)(const void *)peer)->sin6_addr, sizeof(struct in6_addr)) == 0;
 }
 
+#ifdef KOVA_TEST_NET
+// The client test distinguishes Winsock's resource limits from other failures with the same IoError.
+static _Thread_local int kova_net_connect_error, kova_net_so_error;
+#endif
+
 // Connects `fd` to `a`: 0, the failure, or the reason `stop` stopped with.
 static uint8_t kova_net_to(int fd, const ADDRINFOEXW *a, const struct kova_stop *stop, const char *at) {
     const SOCKET s = kova_net_of(fd);
@@ -310,6 +315,10 @@ static uint8_t kova_net_to(int fd, const ADDRINFOEXW *a, const struct kova_stop 
         (void)WSAIoctl(s, SIO_TCP_INITIAL_RTO, &once, sizeof once, NULL, 0, &size, NULL, NULL);
     }
     int e = connect(s, a->ai_addr, (int)a->ai_addrlen) == 0 ? 0 : WSAGetLastError();
+#ifdef KOVA_TEST_NET
+    kova_net_connect_error = e;
+    kova_net_so_error = -1;
+#endif
     if (e == WSAEWOULDBLOCK) {
         int32_t seen;
         do {
@@ -323,7 +332,10 @@ static uint8_t kova_net_to(int fd, const ADDRINFOEXW *a, const struct kova_stop 
         const bool failed = (seen & KOVA_AFD_SEND) == 0;
         int size = sizeof e;
         e = 0;
-        if (failed && getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&e, &size) != 0) e = WSAGetLastError();
+        if (failed && getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&e, &size) != 0) return kova_net_failure(WSAGetLastError());
+#ifdef KOVA_TEST_NET
+        if (failed) kova_net_so_error = e;
+#endif
         if (failed && e == 0) e = WSAECONNRESET;
     }
     // A connect to a port of this machine that nothing listens at may be given that port as its own and connect to itself.

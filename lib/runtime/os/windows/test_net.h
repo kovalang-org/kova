@@ -187,9 +187,17 @@ static void *net_client_main(void *p) {
     kova_stack_start();
     for (uint32_t i = 0; i < NET_MEETINGS; i++) {
         void *c;
-        struct kova_stop stop = net_within_us(i % 4 == 0 ? 20000000 : net_random(&seed) % 300);
+        const unsigned us = i % 4 == 0 ? 20000000 : net_random(&seed) % 300;
+        struct kova_stop stop = net_within_us(us);
+        kova_net_connect_error = kova_net_so_error = -1;
         const uint8_t e = kova_native_os_net_connect(NULL, &stop, REF(text(at)), &c, here);
-        CHECK(e == 0 || e == KOVA_TIMED_OUT);
+        // A burst can run Windows out of buffers at connect, or of local ports while earlier connections wait to expire.
+        const bool buffers = e == KOVA_NET_OTHER && kova_net_connect_error == WSAENOBUFS;
+        const bool ports = e == KOVA_NET_IN_USE && kova_net_so_error == WSAEADDRINUSE;
+        const bool expected = e == 0 || e == KOVA_TIMED_OUT || buffers || ports;
+        if (!expected) fprintf(stderr, "  connect %s (%u us): error %u, connect %d, SO_ERROR %d, stop %d\n",
+                               at, us, e, kova_net_connect_error, kova_net_so_error, kova_stop_reason(&stop));
+        CHECK(expected);
         if (e != 0) continue;
         const uint32_t number = me * NET_MEETINGS + i;
         uint32_t back = 0;
