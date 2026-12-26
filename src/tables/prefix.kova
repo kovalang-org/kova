@@ -4,10 +4,9 @@
 //! then the rows, each after an eight-byte check of its type and position.
 //! Opening checks the sections' shapes and that their counts agree, without
 //! reading a row; an image that fails is another build's, and the caller
-//! produces the library instead. A row is checked when it is first read; a
+//! produces the library instead. A row is checked on demand; a
 //! row that fails returns `RowError`, so the check can retry from source.
 
-import std
 import kova_compiler::cells
 import kova_compiler::image
 import kova_compiler::std_assets
@@ -32,7 +31,6 @@ pub struct Prefix {
     pub pack_stamps: ?std_assets::PackStamps = null,
     header_fingerprints: List<?[16]u8> = List<?[16]u8>.new(),
     image: ?std_assets::PrefixImage = null,
-    // Per section and row, the verified wire key. Zero never grants trust.
     verified: List<RowChecks> = List<RowChecks>.new(),
     live: List<LivePrefix> = List<LivePrefix>.new(),
     files: StdFiles,
@@ -42,26 +40,6 @@ pub struct Prefix {
 // Whether it was read from an image of `std` for `t`.
 pub fn (p: Prefix).is_for(t: target::Target) bool {
     return p.pack_stamps != null && p.pack_stamps.host == t
-}
-
-// Only the frame and immutable directories travel to the next program.
-pub fn (p: mut Prefix)->reset_checks() {
-    p.verified = p.verified.clone()
-}
-
-pub struct RowChecks implements std::Cleanup, std::Clone {
-    pub count: usize,
-    pub keys: std::Mutex<List<u64>>,
-}
-
-pub fn RowChecks.new(count: usize) RowChecks {
-    return RowChecks{ count: count, keys: std::Mutex<List<u64>>.new(List<u64>.filled(count, 0)) }
-}
-
-pub fn (_: mut RowChecks)->cleanup() {}
-
-pub fn (r: RowChecks).clone() RowChecks {
-    return RowChecks.new(r.count)
 }
 
 pub fn le(bytes: []u8, at: usize) usize!RowError {
@@ -82,7 +60,7 @@ pub fn row_section(data: []u8) usize!RowError {
     var last: usize = 4 + 4 * n
     for i in 0..<n {
         let end: usize = try le(data, 4 + 4 * i)
-        if end < last + 8 {
+        if end > data.len() || end < last || end - last < 8 {
             return RowError.Malformed
         }
         last = end
@@ -228,18 +206,16 @@ pub fn (p: Prefix).row(s: std_assets::PrefixSection, i: usize, key: u64) []u8!Ro
     }
     let body: []u8 = data[(start + 8)..<end]
     if key != 0 {
-        let verified: std::Mutex<List<u64>> = checks.keys
-        lock mut verified {
-            if verified[i] != key {
-                var c = In{ at: start, .. }
-                if try c->wide(data) != image::wyhash(key ^ u64(i), body) {
-                    return RowError.Malformed
-                }
-                verified[i] = key
-            }
-        }
+        try checks.verify_row(data, start, i, key, body)
     }
     return body
+}
+
+fn verify_checksum(data: []u8, start: usize, i: usize, key: u64, body: []u8) !RowError {
+    var c = In{ at: start, .. }
+    if try c->wide(data) != image::wyhash(key ^ u64(i), body) {
+        return RowError.Malformed
+    }
 }
 
 pub fn (p: Prefix).type_count() u32 {
