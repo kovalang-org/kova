@@ -150,6 +150,14 @@ A program in `cmd/` cannot use `js.js` or `std::browser`. Neither a program nor 
 
 What a page needs of these is written in its HTML or in `js.js`, which the author vouches for.
 
+## Fetching
+
+- **`browser::fetch(url, request, io)` uses the page's Fetch API, not `http::Client`.** The page has no pool of its own, can't set every header, follows redirects itself and may hide the reason a request failed. The URL comes first as in JavaScript: a `Request` first would make `fetch` a method on it. A relative URL starts at the page's address. Cookies are for the same origin only, or omitted with `request.cookies = false`.
+- **Keep the parts that do mean the same thing.** `browser::Request.new`, `.json` and `.bytes` take an `http::Method`; the request and response have `http::Headers`. A status is a `u16`, even a 404. A response has the final `url`, a body that implements `std::Reader`, and `read_json<T>` like the native client's. The browser undoes compression before any read or size check.
+- **Each wait takes `io`.** Stopping a fetch aborts it; stopping a body read or dropping an unfinished body cancels the download rather than keeping the connection and unread data. No stop can undo a request already sent. A failure the browser doesn't explain is `FetchFailed`: cross-origin rules and no server look the same. A broken body gives `BadResponse`.
+- **Errors are `std::IoError`** so the same `try` handles the request and the body. The `FetchFailed` message costs 105 bytes even in a release page that prints an I/O error but never fetches (14,609 to 14,714 bytes of WebAssembly). A page that only sets an element's text is unchanged.
+- **Use `js.js` for other Fetch options**, including cross-origin credentials, cache and redirect policies, `FormData`, upload streams and access to the browser's `Response` object. None can override the browser's rules.
+
 ## Alternatives considered
 
 | Alternative | Why not |

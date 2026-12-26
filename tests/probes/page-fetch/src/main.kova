@@ -1,0 +1,224 @@
+//! Fetch without a `js.js`, including the two requests of a signup form.
+import std
+import std::browser
+import std::http
+import std::serde
+import std::stdout
+import std::time
+
+struct TakenReply implements serde::Deserialize {
+    taken: bool #key("taken"),
+}
+
+struct Account implements serde::Serialize {
+    name: String #key("name"),
+}
+
+fn main(io: std::Io) !std::IoError {
+    let fault: ?browser::Element = browser::find("#fault", io)
+    if fault != null {
+        var reply: browser::Response = try get("/stall", io)
+        var buf = [1]u8.filled(0)
+        let room = usize(fault.text(io) != "empty")
+        if try reply.body->read(mut buf[..<room], io) == null {
+            panic("unexpected end")
+        }
+        if reply->read_json<TakenReply>(10, io).error != null {
+            panic("expected a panic, not an error")
+        }
+        panic("expected a panic")
+    }
+    try signup(io.within(15s))
+    try methods(io)
+    try answers(io)
+    try large(io)
+    try failures(io)
+    try stops(io)
+    try stdout::print("passed\n", io)
+}
+
+fn get(url: String, io: std::Io) browser::Response!std::IoError {
+    return try browser::fetch(url, browser::Request.new(http::Method.Get), io)
+}
+
+fn signup(io: std::Io) !std::IoError {
+    let name = "Ada & Eve"
+    var answer: browser::Response = try get("api/taken?name=${http::percent_encode(name)}", io)
+    let reply: TakenReply = try answer->read_json<TakenReply>(1024, io)
+    if reply.taken || answer.headers.first("set-cookie") != null {
+        panic("lookup")
+    }
+    let account = Account{ name: name.clone() }
+    var request = browser::Request.json(http::Method.Post, account)
+    request.headers->put("X-Token", "key")
+    request.headers->put("Cookie", "not-mine=yes")
+    let created: browser::Response = try browser::fetch("/api/accounts", request, io)
+    if created.status != 201 {
+        panic("signup: ${created.status}")
+    }
+    var check = browser::Request.new(http::Method.Get)
+    check.cookies = false
+    var omitted: browser::Response = try browser::fetch("/cookie", check, io)
+    if omitted.status != 204 || try omitted.body->read_all(0, io) != "" {
+        panic("sent cookies")
+    }
+}
+
+fn methods(io: std::Io) !std::IoError {
+    let verbs: [_]http::Method = [
+        http::Method.Get,
+        http::Method.Head,
+        http::Method.Post,
+        http::Method.Put,
+        http::Method.Delete,
+        http::Method.Patch,
+        http::Method.Options,
+    ]
+    let names: [_]String = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
+    for i, method in verbs {
+        var answer: browser::Response = try browser::fetch(
+            "/method",
+            browser::Request.new(method),
+            io,
+        )
+        let text: String = try answer.body->read_all(10, io)
+        if (
+            answer.headers.first("X-Method") != names[i]
+            || (method == http::Method.Head) != (text == "")
+        ) {
+            panic("method ${names[i]}")
+        }
+    }
+}
+
+fn answers(io: std::Io) !std::IoError {
+    var empty: browser::Response = try get("/empty", io)
+    if try empty.body->read_all(0, io) != "" {
+        panic("empty body")
+    }
+    var data: browser::Response = try get("data:application/octet-stream,%FF", io)
+    if try data.body->read_all(1, io) != "\xff" {
+        panic("binary data URL")
+    }
+    for status in [_]u16([404, 500]) {
+        var answer: browser::Response = try get("/${status}", io)
+        if answer.status != status || try answer.body->read_all(4, io) != "oops" {
+            panic("status ${status}")
+        }
+    }
+    var final: browser::Response = try get("/redirect", io)
+    if !final.url.ends_with("/method") || try final.body->read_all(3, io) != "GET" {
+        panic("redirect")
+    }
+}
+
+fn large(io: std::Io) !std::IoError {
+    var chunk: browser::Response = try get("/chunk", io)
+    let bytes: String = try chunk.body->read_all(200000, io)
+    if bytes.len() != 200000 || bytes[199999] != 1 {
+        panic("single chunk")
+    }
+    let data: String = "\x00\xffabc".repeat(500000)
+    let request = browser::Request.bytes(http::Method.Put, "application/octet-stream", data.bytes())
+    var answer: browser::Response = try browser::fetch("/echo", request, io)
+    var buf = [8191]u8.filled(0)
+    var at: usize = 0
+    for let piece = try answer.body->read(mut buf, io) {
+        if String.over(piece) != data[at..<(at + piece.len())] {
+            panic("wrong bytes at ${at}")
+        }
+        at += piece.len()
+    }
+    if at != data.len() {
+        panic("short stream: ${at}")
+    }
+    var whole: browser::Response = try browser::fetch("/echo", request, io)
+    if try whole.body->read_all(data.len(), io) != data {
+        panic("whole body")
+    }
+}
+
+fn failures(io: std::Io) !std::IoError {
+    for selector in ["#cross", "#absent"] {
+        let url: String = browser::at(selector, io).text(io)
+        let answer: browser::Response!std::IoError = get(url, io)
+        if answer.error != std::IoError.FetchFailed || !"${answer.error}".contains("cross-origin") {
+            panic("failure ${selector}")
+        }
+    }
+    for value in ["a\r\nb: c", "a\n"] {
+        var request = browser::Request.new(http::Method.Get)
+        request.headers->put("x-name", value)
+        if browser::fetch("/never", request, io).error != std::IoError.BadHeader {
+            panic("header with a line break")
+        }
+    }
+    if get("javascript:alert(1)", io).error != std::IoError.FetchFailed {
+        panic("script URL")
+    }
+    var json: browser::Response = try get("/api/taken", io)
+    if json->read_json<TakenReply>(1, io).error != std::IoError.TooLarge {
+        panic("JSON limit")
+    }
+    var broken: browser::Response = try get("/short", io)
+    if broken.body->read_all(10000, io).error != std::IoError.BadResponse {
+        panic("accepted a broken body")
+    }
+    var long: browser::Response = try get("/method", io)
+    if long.body->read_all(2, io).error != std::IoError.TooLarge {
+        panic("limit")
+    }
+    var bad: browser::Response = try get("/method", io)
+    if bad->read_json<TakenReply>(10, io).error != std::IoError.BadResponse {
+        panic("invalid JSON")
+    }
+    let invalid = browser::Request.json(http::Method.Post, "\xff")
+    if browser::fetch("/never", invalid, io).error != std::IoError.BadBody {
+        panic("invalid value")
+    }
+}
+
+fn stop_soon(stop: std::Stop, io: std::Io) {
+    if time::sleep(40ms, io).error == null {
+        stop.request()
+    }
+}
+
+fn stops(io: std::Io) !std::IoError {
+    let before = std::Stop.new()
+    before.request()
+    if get("/never", io.until(before)).error != std::IoError.Cancelled {
+        panic("stop before")
+    }
+    if get("/slow", io.within(40ms)).error != std::IoError.TimedOut {
+        panic("time limit")
+    }
+    let stop = std::Stop.new()
+    taskgroup (io) {
+        spawn stop_soon(stop, io)
+        if get("/slow", io.until(stop)).error != std::IoError.Cancelled {
+            panic("stop during headers")
+        }
+    }
+    var between: browser::Response = try get("/stall", io)
+    if between.body->read_all(0, io.until(before)).error != std::IoError.Cancelled {
+        panic("stop after headers")
+    }
+    var answer: browser::Response = try get("/stall", io)
+    let reading = std::Stop.new()
+    taskgroup (io) {
+        spawn stop_soon(reading, io)
+        if answer.body->read_all(10000, io.until(reading)).error != std::IoError.Cancelled {
+            panic("stop during body")
+        }
+    }
+    // An unread body is cancelled even without a stop.
+    let dropped: browser::Response = try get("/stall", io)
+    if dropped.status != 200 {
+        panic("unread response")
+    }
+    var timed: browser::Response = try get("/stall", io)
+    if timed.body->read_all(10000, io.within(40ms)).error != std::IoError.TimedOut {
+        panic("time limit during body")
+    }
+}

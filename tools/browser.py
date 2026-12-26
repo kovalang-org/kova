@@ -97,12 +97,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def run(program, browser, files, script, timeout):
+def run(program, browser, files, script, timeout, handler=Handler):
     """What the page gives: the text that the module SCRIPT of JavaScript passes to `give`. FILES, by path, are what it
     can import and fetch. It may tell `begin` what it begins, for the message of Failed. PROGRAM is `find`'s."""
     given, progress = queue.Queue(), Progress()
     served = {'/page.html': PAGE, '/main.mjs': script.encode(), **files}
-    with (ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, served, given, progress)) as server,
+    with (ThreadingHTTPServer(('127.0.0.1', 0), partial(handler, served, given, progress)) as server,
           tempfile.TemporaryDirectory(prefix='kova-browser-', ignore_cleanup_errors=True) as profile,
           tempfile.TemporaryFile() as errors):
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()

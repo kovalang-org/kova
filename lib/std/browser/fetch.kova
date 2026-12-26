@@ -1,0 +1,224 @@
+// A request through the page's Fetch API. The browser owns the connection, redirects and cookies.
+import std
+import std::http
+import std::json
+import std::math
+import std::os
+import std::serde
+
+// What `browser::fetch` sends. The browser can omit a header, as `Cookie` or `Host`,
+// and joins repeated lines. An invalid header gives `BadHeader`. Set `cookies` to false
+// to send and accept none.
+pub struct Request {
+    // The HTTP method. GET and HEAD can't have a body.
+    pub method: http::Method,
+    // The headers to ask for, as `request.headers->put("Accept", "application/json")`.
+    pub headers: http::Headers,
+    // Allow cookies for the page's own origin only.
+    pub cookies: bool = true,
+    content: ?String = null,
+    unwritable: bool = false,
+}
+
+// A request without a body, as `browser::Request.new(http::Method.Get)`.
+pub fn Request.new(method: http::Method) Request {
+    return Request{ method: method, headers: http::Headers.new(), .. }
+}
+
+// Sends `value` as `application/json`. A value JSON can't hold makes `fetch` fail with `BadBody`.
+pub fn Request.json(method: http::Method, value: serde::Serialize) Request {
+    var request = Request.new(method)
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        request.unwritable = true
+    } else {
+        request.content = own text
+    }
+    request.headers->put("content-type", "application/json")
+    return request
+}
+
+// Sends a copy of `bytes` with the given `content-type`, as `image/png`.
+pub fn Request.bytes(method: http::Method, content_type: String, bytes: []u8) Request {
+    var request = Request.new(method)
+    request.content = String.over(bytes).clone()
+    request.headers->put("content-type", content_type)
+    return request
+}
+
+// The answer after any redirects. Dropping it cancels an unread body.
+pub struct Response {
+    // The HTTP status, as 200 or 404.
+    pub status: u16,
+    // Only those headers the browser shows the page. No `Set-Cookie`.
+    pub headers: http::Headers,
+    // The final URL.
+    pub url: String,
+    // The bytes after the browser has undone any compression.
+    pub body: Body,
+}
+
+// Sends `request` to `url`, absolute or relative to the page's address.
+// Waits for the answer's headers, not its body. A 404 or 500 is an answer. A failure
+// the browser doesn't explain is `FetchFailed`: check the URL, the network and the
+// server's cross-origin rules. Stopping this wait aborts the request. Give the body
+// reads the same `io` for one limit on both.
+#needs(page)
+pub fn fetch(url: String, request: Request, io: std::Io) Response!std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    if request.unwritable {
+        return std::IoError.BadBody
+    }
+    var lines = List<String>.new()
+    for field in request.headers.entries() {
+        lines->push(field.name.clone())
+        lines->push(field.value.clone())
+    }
+    let method: String = request.method.wire()
+    let args: [5]u64 = [
+        std::Js.text_view(url),
+        std::Js.text_view(method),
+        std::Js.view(lines),
+        std::Js.text_view_or_null(request.content),
+        std::Js.bit(request.cookies),
+    ]
+    let answer: [2]u64 = try std::Js.wait(args, PAGE, 64, "fetch", io, fetch_error)
+    // One block of text for the URL and the fields. The second word holds the stream
+    // and the status, never the 2 that means a promise hasn't settled.
+    let fields: List<String> = std::Js.given_texts(answer[0])
+    var headers = http::Headers.new()
+    var i: usize = 1
+    for i < fields.len() {
+        headers->add(fields[i], fields[i + 1])
+        i += 2
+    }
+    return Response{
+        status: u16(answer[1] >> 32),
+        headers: own headers,
+        url: fields[0].clone(),
+        body: Body{ stream: u32.wrap(answer[1]), .. },
+    }
+}
+
+fn fetch_error(name: String, _: String) std::IoError {
+    match name {
+        "BadHeader" => return std::IoError.BadHeader
+        "TimeoutError" => return std::IoError.TimedOut
+        "AbortError" => return std::IoError.Cancelled
+        _ => return std::IoError.FetchFailed
+    }
+}
+
+// A response's stream, read once. A failure, including a stop, ends the stream.
+// A broken download gives `BadResponse`.
+pub struct Body implements std::Reader, std::Cleanup {
+    stream: u32,
+    piece: String = "",
+    at: usize = 0,
+    started: bool = false,
+    failed: ?std::IoError = null,
+}
+
+fn (body: mut Body)->cleanup() {
+    body->cancel()
+}
+
+fn (body: mut Body)->cancel() {
+    if body.stream != 0 {
+        std::Js.drop_stream(body.stream)
+        body.stream = 0
+    }
+}
+
+fn (body: mut Body)->fail(error: std::IoError) std::IoError {
+    body->cancel()
+    body.failed = error
+    return error
+}
+
+// Makes at least one byte available, or says the stream has ended.
+fn (body: mut Body)->ready(io: std::Io) bool!std::IoError {
+    if body.failed != null {
+        return body.failed
+    }
+    body.started = true
+    let stop: !std::IoError = std::IoError.of(os::stopped(io.stop()))
+    if stop.error != null {
+        return body->fail(stop.error)
+    }
+    for body.at == body.piece.len() {
+        if body.stream == 0 {
+            return false
+        }
+        var place: [2]u64 = [0, 0]
+        let next: [2]u64!std::IoError = std::Js.settled(
+            u64(body.stream),
+            mut place,
+            "fetch",
+            io,
+            fetch_error,
+        )
+        if next.error == std::IoError.FetchFailed {
+            return body->fail(std::IoError.BadResponse)
+        }
+        if next.error != null {
+            return body->fail(next.error)
+        }
+        if next[1] != 0 {
+            body->cancel()
+            return false
+        }
+        body.piece = std::Js.given_text(next[0])
+        body.at = 0
+    }
+    return true
+}
+
+// Reads into a nonempty buffer and gives the filled prefix, or null at the end.
+#must_use
+pub fn (body: mut Body)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("body->read(mut buf, io) needs room for at least one byte")
+    }
+    if !try body->ready(io) {
+        return null
+    }
+    let n: usize = math::min(buf.len(), body.piece.len() - body.at)
+    buf[..<n] = body.piece.bytes()[body.at..<(body.at + n)]
+    body.at += n
+    return buf[..<n]
+}
+
+// The remaining bytes as a string, or `TooLarge` past `limit` bytes. For binary data
+// use the string's `bytes()`.
+pub fn (body: mut Body)->read_all(limit: usize, io: std::Io) String!std::IoError {
+    var out = ""
+    for try body->ready(io) {
+        if body.piece.len() - body.at > limit - out.len() {
+            return body->fail(std::IoError.TooLarge)
+        }
+        out->append(body.piece[body.at..])
+        body.at = body.piece.len()
+    }
+    return out
+}
+
+// Reads an untouched body as JSON regardless of `content-type`: `TooLarge` past
+// `limit` bytes, `BadResponse` for a document `T` can't read.
+pub fn (response: mut Response)->read_json<T: serde::Deserialize>(
+    limit: usize,
+    io: std::Io,
+) T!std::IoError {
+    if response.body.started {
+        if response.body.failed != null {
+            return response.body.failed
+        }
+        panic("response->read_json<T>(limit, io) needs an untouched body: call it once, instead of reading `response.body` first")
+    }
+    let text: String = try response.body->read_all(limit, io)
+    let value: T!serde::DocumentError = json::deserialize<T>(own text)
+    if value.error != null {
+        return response.body->fail(std::IoError.BadResponse)
+    }
+    return value
+}

@@ -16,6 +16,7 @@ aliases: [js, browser, dom, element, localstorage, page, web, wasm, typescript, 
 - [Waiting](#waiting): `io` makes a call a `Promise`; a `lock` needs it.
 - [Names](#names): Which names are taken.
 - [The Page](#the-page): `std::browser`: elements, the address, text that the browser keeps.
+- [Fetching](#fetching): Requests, JSON and streamed responses.
 - [Calling JavaScript](#calling-javascript): `js.js`, its JSDoc types, and `import js`.
 - [Promises and Streams](#promises-and-streams): Calls that wait, time limits, `AbortSignal`, and `js::Stream`.
 - [Types of js.js](#types-of-jsjs): Which JSDoc type is what in Kova.
@@ -255,6 +256,33 @@ fn main(io: std::Io) {
 - It is for a page alone: for another target `import std::browser` is an error (`target-lacks`), and so is a call that leads to it through a dependency. C, and a program of `cmd/`, can't have it yet (`not-built`).
 
 What isn't there, as the size of an element or a canvas, is a function of `js.js` that takes the element.
+
+## Fetching
+
+`browser::fetch` waits for the headers. Give it and the body the same `io` for one time limit:
+
+```kova
+import std
+import std::browser
+import std::http
+
+fn main(io: std::Io) !std::IoError {
+    let io_load: std::Io = io.within(5s)
+    let request = browser::Request.new(http::Method.Get)
+    var answer: browser::Response = try browser::fetch("/news", request, io_load)
+    if answer.status != 200 {
+        return std::IoError.BadResponse
+    }
+    let text: String = try answer.body->read_all(100000, io_load)
+    browser::at("#news", io).set_text(text, io)
+}
+```
+
+- **A 404 or 500 is an answer.** `answer.url` is the address after redirects. `answer.headers.first("content-type")` gives a header the browser lets the page read, or null.
+- **Send JSON with `browser::Request.json(http::Method.Post, note)`**, or bytes with `Request.bytes`. Set a header with `request.headers->put("Accept", "application/json")`. Invalid headers give `BadHeader`. The browser may ignore a header, as `Host` or `Cookie`. Cookies go only to the page's own origin; set `request.cookies = false` to omit them.
+- **Read JSON with `try answer->read_json<Note>(100000, io)`** instead of `read_all`. Both limits count bytes after decompression. For a large file, repeat `try answer.body->read(mut buf, io)` until it gives null.
+- **A stop or time limit during either wait aborts the request.** For a stop, pass `io.until(stop)`. A stopped read ends the stream; unlike a native `http::Body`, it can’t resume. Dropping an unread body also cancels it. A request may already have reached the server.
+- **`FetchFailed` doesn't tell you why.** Check the URL, network and cross-origin rules in the browser's developer tools. The browser doesn't tell the page which failed. If the download breaks off after the headers, the read gives `BadResponse`.
 
 ## Calling JavaScript
 
