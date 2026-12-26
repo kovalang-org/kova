@@ -114,13 +114,26 @@ def compiler(path, role):
     return digest, f'compiler: {role} {path.name} sha256={digest} version={version}'
 
 
-# The lines of a command's log that REPORT.md and test.py's receipts show verbatim.
+def browser(sampled):
+    """tools/browser_lane.py's parts: each one's verdict, by how its line starts."""
+    return {'target cases: browser-wasm:': r'target cases: browser-wasm: \d+ passed .+'
+                                           + (r'; a sample: \d+ of the \d+ cases .+' if sampled else ' not run'),
+            'difftest:': r'difftest: 128 seeds .+; 0 mismatches; for browser-wasm',
+            'browser programs:': r'browser programs: 14 in chrome and firefox, 0 unlike native',
+            'playground compiler:': r'playground compiler: ok in chrome and firefox, within size limit',
+            'browser pages:': r'browser pages: 2 in chrome and firefox, 0 wrong',
+            'runtime conformance:': r'runtime conformance: \d+ passed, 0 built only, 0 failed, 0 not run'}
+
+
+# The lines kept for judging a command and showing its receipts. Sampling changes counts, not prefixes.
+BROWSER_PREFIXES = '|'.join(map(re.escape, browser(sampled=False)))
 SUMMARY = re.compile(
     r'^\s*(?:command comparison:|command I/O:|command ratchet:|check inventory:|check no-crash:|compiler:|front-end:|native-probes:|program pairs:|std pack:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'(?:orders|reuse|record-cost|test-passes): (?:passed\b|\d+ failed$)|record-cost: .*: lower the limit|checker-size: |written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|ratchet|probes|units|tls-suites|times):|'
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
-    r'facts census:|CLI smoke:|difftest:|browser programs:|browser pages:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
+    rf'facts census:|CLI smoke:|difftest:|{BROWSER_PREFIXES}|'
+    r'tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|known_answers:|ordinary:|mixed:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
@@ -327,17 +340,6 @@ def probes(lines, *, every=True, names=None, skipped=0):
         return (f'epoll receipts: missing {sorted(expected - actual)}; '
                 f'unexpected or duplicate {sorted(actual - expected)}')
     return None
-
-
-def browser(sampled):
-    """tools/browser_lane.py's parts: each one's verdict, by how its line starts."""
-    return {'target cases: browser-wasm:': r'target cases: browser-wasm: \d+ passed .+'
-                                           + (r'; a sample: \d+ of the \d+ cases .+' if sampled else ' not run'),
-            'difftest:': r'difftest: 128 seeds .+; 0 mismatches; for browser-wasm',
-            'browser programs:': r'browser programs: 14 in chrome and firefox, 0 unlike native',
-            'playground compiler:': r'playground compiler: ok in chrome and firefox, within size limit',
-            'browser pages:': r'browser pages: 2 in chrome and firefox, 0 wrong',
-            'runtime conformance:': r'runtime conformance: \d+ passed, 0 built only, 0 failed, 0 not run'}
 
 
 DIFFTEST = r'difftest: 128 seeds \(0\.\.127\), fast native = optimised native = recorded results; 0 mismatches'

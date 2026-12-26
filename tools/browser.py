@@ -147,8 +147,7 @@ class Handler(BaseHTTPRequestHandler):
                 'html': 'text/html; charset=utf-8'}.get(path.rpartition('.')[2])
         self.send_header('Content-Type', kind or 'application/octet-stream')
         self.send_header('Content-Length', str(len(content or b'')))
-        self.end_headers()
-        self.wfile.write(content or b'')
+        self.reply(content)
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
@@ -159,7 +158,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.progress.free = self.progress.now()
         self.send_response(204)
-        self.end_headers()
+        self.reply()
+
+    def reply(self, content=None):
+        # The browser can cancel a fetch while we're sending the response.
+        with suppress(ConnectionResetError, BrokenPipeError):
+            self.end_headers()
+            if content:
+                self.wfile.write(content)
 
     def log_message(self, *_):
         pass

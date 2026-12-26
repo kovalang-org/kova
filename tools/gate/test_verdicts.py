@@ -163,6 +163,7 @@ class Verdicts(unittest.TestCase):
                 'runtime conformance: 30 passed, 0 built only, 0 failed, 0 not run']
 
         def green(sampled, lines):
+            lines = [line for line in lines if verdicts.SUMMARY.match(line)]
             return not any(verdicts.require(lines, pattern, candidates=start)
                            for start, pattern in verdicts.browser(sampled).items())
 
