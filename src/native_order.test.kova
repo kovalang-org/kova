@@ -1,6 +1,28 @@
+import std
 import std::testing
+import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
+import kova_compiler::target
+
+test "only a development program for this machine can reuse the name check" (io: std::Io) {
+    for t in [target::LINUX_X86_64, target::LINUX_ARM64] {
+        let fixture: CheckedFixture = try checked_fixture("fn main() {}\n", null, t, io)
+        var w = NativePipeline.new(NATIVE)
+        let probe: NativeProbe = try w->probe_image(
+            fixture.module,
+            NativeSettings.development(t),
+            null,
+            null,
+            false,
+            null,
+            [],
+            false,
+            io,
+        )
+        testing::expect(probe.names_checked == (t == host::running_target()))
+    }
+}
 
 struct Row {
     name: String,
@@ -69,6 +91,30 @@ test "an image is its roots, its exports by name, then a depth-first walk, howev
         testing::expect((try order_image(mut p, [0], null, mut none, false)).order.len() == 8)
         testing::expect(names_of(p) == "main x y a c d b e ")
     }
+}
+
+test "only the imports of placed fragments need definitions, including unused symbols" {
+    var p: image::Packet<image::Image> = try image_of([
+        Row{ name: "main", imports: "a a", .. },
+        Row{ name: "a", imports: "main", .. },
+        Row{ name: "unused", imports: "missing", .. },
+    ])
+    var none: ?StoredCode = null
+    let ordered: OrderedImage = try order_image(mut p, [0], null, mut none, false)
+    testing::expect(ordered.names_checked && name_fault(p) == null)
+
+    var broken: image::Packet<image::Image> = try image_of([
+        Row{ name: "main", imports: "a", .. },
+        Row{ name: "a", imports: "missing", .. },
+    ])
+    let missing: OrderedImage = try order_image(mut broken, [0], null, mut none, false)
+    testing::expect(!missing.names_checked && name_fault(broken) == "no definition of missing")
+
+    // The same unresolved name in C is for the linker.
+    let scope: image::Span = try broken->append_bytes("C")
+    broken.rows->rescope(broken.rows.fragments()[1], 1, scope)
+    let external: OrderedImage = try order_image(mut broken, [0], null, mut none, false)
+    testing::expect(external.names_checked && name_fault(broken) == null)
 }
 
 test "a name defined twice is refused" {
