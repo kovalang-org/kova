@@ -28,7 +28,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BODY = 'src/checker/check_package.kova'
-AFTER_BODY = '        let noted: bool = cells::all_noted()\n        (own reader).end()\n'
+AFTER_BODY = '        if image.answers != null && image.known != null {\n            let body: JudgeBody = image.answers.body\n'
 AFTER_BODIES = '    (own endless_).end()\n'
 FILE = 'src/checker/planted.kova'
 
@@ -37,12 +37,13 @@ TYPED = (
     ('all signatures, with no word of what is looked for', 'argument-count', 'src/checker/planted_signatures.kova', None),
     ('all files, with no word of what is looked for', 'argument-count', 'src/checker/planted_files.kova', None),
     ('a word of it that says nothing', 'private-field', 'src/checker/planted_word.kova', None),
+    ('a forged log', 'private-field', 'src/checker/planted_log.kova', None),
     ('a field of `TypeRow`', 'missing-defaults', 'src/tables/natures.kova',
      ('src/tables/type_rows.kova', 'pub struct TypeRow {\n', '    pub planted: bool = false,\n')),
     ('a fact', 'TypeFact.Planted', 'src/tables/natures.kova', ('src/tables/natures.kova', 'pub enum TypeFact {\n', '    Planted,\n')),
-    ('a question', 'Question.Planted', 'src/checker/slice_answers.kova',
+    ('a question', 'Question.Planted', 'src/checker/slice_recording.kova',
      ('src/cells/cells.kova', 'pub enum Question implements std::Equality {\n', '    Planted,\n')),
-    ('a pass', 'PackagePass.Planted', 'src/checker/slice_answers.kova',
+    ('a pass', 'PackagePass.Planted', 'src/checker/slice_recording.kova',
      ('src/cells/cells.kova', 'pub enum PackagePass implements std::Equality {\n', '    Planted,\n')),
     ('a kind of declaration', 'Kind.Planted', 'src/index/index.kova',
      ('src/index/index.kova', 'pub enum Kind implements std::Equality {\n', '    Planted,\n')),
@@ -50,6 +51,7 @@ TYPED = (
 UNTYPED = {
     'all signatures, with no word of what is looked for': 'types.sought_signatures().len()',
     'all files, with no word of what is looked for': 'files.sought().len()',
+    'a forged log': 'cells::Log{ proves: false }.keep_notes()',
     'a word of it that says nothing': 'files.sought(cells::Sought{ noted: true }).len()',
 }
 
@@ -167,7 +169,7 @@ def asked(kova, work):
 }
 
 ''', before=True)
-    follow(root, 'src/cells/cells.kova', '#c(never_blocks)\npub fn says(', '#c(never_blocks)\npub fn planted() i32 {\n    return c::kova_notes_planted()\n}\n\n', before=True)
+    follow(root, 'src/cells/recording.kova', '#c(never_blocks)\npub fn says(', '#c(never_blocks)\npub fn planted() i32 {\n    return c::kova_notes_planted()\n}\n\n', before=True)
     built = run(kova, 'build', f'--out-dir={work / "bin"}', 'cmd/kova', cwd=root, **with_reader())
     if built.returncode:
         return ['the compiler with the questions is not built:\n' + (built.stderr + built.stdout)[-3000:]]

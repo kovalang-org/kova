@@ -496,7 +496,8 @@ pub fn check_package(
     )
     image.known = mem::replace(mut declared.known, null)
     if image.answers != null && image.known != null {
-        image.answers->judge_heads(image.known, units, declared.input.types, diags.items)
+        let heads: JudgeHeads = image.answers.heads
+        heads(mut image.answers, image.known, units, declared.input.types, diags.items)
     }
     match pass {
         Pass.Diagnosed => {
@@ -603,10 +604,16 @@ pub fn check_package(
     var reported_missing = Set<String>.new()
     var unit: ?usize = null
     var bindings = FunctionScopes{ .. }
+    let notes: ?Recording
+    if image.slice {
+        notes = null
+    } else {
+        notes = recording()
+    }
     var mono = CheckMono{
         walk: WitnessReplay.new(first_slot, input.types.package_signatures().len()),
         every: release,
-        records: cells::records_reads() && !image.slice,
+        notes: notes,
         ..
     }
     var lacks: ?TargetLacks = TargetLacks.of(input.types)
@@ -686,10 +693,15 @@ pub fn check_package(
             return null
         }
     }
-    let records: bool = mono.records && !image.keep && !producing
+    let records: ?Recording
+    if image.keep || producing {
+        records = null
+    } else {
+        records = notes
+    }
     var draft: ?IndexDraft = null
     // Without an index to write it is still what the proof of what a body reads is held against.
-    let proves: bool = records && cells::checks_types()
+    let proves: bool = records != null && records.log.checks_types()
     if (
         (
             (proves && !declarations_erred)
@@ -721,8 +733,9 @@ pub fn check_package(
         image.damaged = earlier == null
     }
     let bodies: usize = functions.jobs.len()
-    if records {
-        cells::forget_notes()
+    if records != null {
+        let reset: fn() = records.reset
+        reset()
     }
     let stale: List<bool>
     // By job, what a body that is left out does, and whether one is.
@@ -754,7 +767,7 @@ pub fn check_package(
             image.reuse_report->push("${image.stale} of ${image.units} stale")
         }
         // A check that records needs every body: it finds what is new by comparing.
-        if !records && !image.keep && !producing {
+        if records == null && !image.keep && !producing {
             for k, job in functions.jobs {
                 let same: ?u32 = compared.unchanged[k]
                 // An instance is made from its template's checked body.
@@ -1267,7 +1280,7 @@ pub fn check_package(
                 )
             }
         }
-        if records {
+        if records != null {
             mono.log->use(
                 mono.body_of(job),
                 workspace.called,
@@ -1290,18 +1303,19 @@ pub fn check_package(
             before,
             errors_end,
         )
-        let noted: bool = cells::all_noted()
-        (own reader).end()
         if image.answers != null && image.known != null {
-            let asked: List<u32> = cells::last_asked()
-            let types: tables::TypeStore = workspace.rules.input.types
-            if workspace.rules.diags.items.len() != before || workspace.typed.len() != 0 {
-                image.answers->judge(image.known, types, asked, noted)
-            } else {
-                image.answers->judge_silent(image.known, types, asked)
-            }
+            let body: JudgeBody = image.answers.body
+            body(
+                mut image.answers,
+                own reader,
+                image.known,
+                workspace.rules.input.types,
+                workspace.rules.diags.items.len() != before || workspace.typed.len() != 0,
+            )
+        } else {
+            (own reader).end()
         }
-        if records || draft != null {
+        if records != null || draft != null {
             // An inserted type rewrites the source.
             silent = (
                 silent
@@ -1311,9 +1325,10 @@ pub fn check_package(
                 && authority.candidates.len() == candidates
             )
         }
-        if records {
+        if records != null {
             let text: identity::Answer = body_text(workspace.rules.src, workspace.rules.file, job)
-            mono.log->take(mono.body_of(job), silent, text, nth)
+            let take: TakeReads = records.take
+            take(mut mono.log, records.log, mono.body_of(job), silent, text, nth)
         }
         if draft != null {
             // Once the notes are taken: what the index asks isn't what the body asked.
@@ -1689,10 +1704,13 @@ pub fn check_package(
     }
     image.earlier = List<u8>.new()
     let found: ?Record
-    if records && !declarations_erred && !image.slice {
+    if records != null && !declarations_erred {
         var today: Today = Today.of(declaring, input, units)
         let log: ReadLog = mem::replace(mut mono.log, ReadLog{ .. })
-        var now: Record = mono.record(
+        let finish: FinishReads = records.finish
+        var now: Record = finish(
+            mono,
+            records.log,
             own log,
             mut today,
             mut input.types,

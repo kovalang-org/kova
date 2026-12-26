@@ -1,0 +1,506 @@
+//! Only a slice needs to compare its readers' questions against the whole program.
+
+import std::mem
+import kova_compiler::cells
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::slice
+import kova_compiler::tables
+
+fn Answers.of(count: usize, texts: own List<diag::Source>, taken: []u32, bare: []u32) Answers {
+    let roots: List<u64> = root_scopes(texts)
+    var out = Answers{
+        notes: cells::Slicing.begin(),
+        heads: Answers.judge_heads,
+        body: Answers.judge_body,
+        texts: own texts,
+        taken: List<bool>.filled(count, false),
+        bare: List<bool>.filled(count, false),
+        roots: own roots,
+        ..
+    }
+    for row in taken {
+        out.taken[usize(row)] = true
+    }
+    for row in bare {
+        out.bare[usize(row)] = true
+    }
+    return out
+}
+
+fn (a: mut Answers)->judge_body(
+    reader: own cells::Reader,
+    known: slice::Known,
+    types: tables::TypeStore,
+    spoke: bool,
+) {
+    let noted: bool = cells::all_noted()
+    (own reader).end()
+    let asked: List<u32> = cells::last_asked()
+    if spoke {
+        a->judge(known, types, asked, noted)
+    } else {
+        a->judge_silent(known, types, asked)
+    }
+}
+
+// One who spoke asked `asked`, by number; `noted` says whether that is all it read.
+fn (a: mut Answers)->judge(
+    known: slice::Known,
+    types: tables::TypeStore,
+    asked: []u32,
+    noted: bool,
+) {
+    if !noted {
+        a->lose("read what no question names")
+        return
+    }
+    for i in asked {
+        a->question(known, types, i, false)
+    }
+    a->find_sought(known)
+}
+
+// The same of one that said nothing.
+fn (a: mut Answers)->judge_silent(known: slice::Known, types: tables::TypeStore, asked: []u32) {
+    for i in asked {
+        a->question(known, types, i, true)
+    }
+}
+
+// What was sought by `cells::seeks`. What a message may name instead of a name that it didn't find is
+// chosen here as the message chooses it, but among all names of the program.
+fn (a: mut Answers)->find_sought(known: slice::Known) {
+    let all: List<String> = cells::sought()
+    if a.sought == all.len() {
+        return
+    }
+    let kept: ?List<PlainName> = mem::replace(mut a.plain, null)
+    let plain: List<PlainName>
+    if kept == null {
+        plain = plain_names(known.program, a.texts)
+    } else {
+        plain = own kept
+    }
+    var rows = List<u32>.new()
+    for i in a.sought..<all.len() {
+        if all[i].starts_with(tables::CALLERS) {
+            a->want_callers(known, all[i].trim_prefix(tables::CALLERS))
+            continue
+        }
+        if all[i].starts_with(tables::VARIANTS) {
+            let name: String = all[i].trim_prefix(tables::VARIANTS)
+            a->want(a.types_with(known.program, index::Kind.Enum, name))
+            continue
+        }
+        if all[i].starts_with(tables::FILES) {
+            a->want_file(known.program, all[i].trim_prefix(tables::FILES))
+            continue
+        }
+        if all[i].starts_with(".") {
+            // A function of any type, so an interface's too.
+            a->want_named(known.program, index::word(all[i][1..]))
+            a->want(a.types_with(known.program, index::Kind.Interface, all[i][1..]))
+            continue
+        }
+        for p in plain {
+            let found: bool
+            if all[i].ends_with("::") {
+                found = p.module == all[i].trim_suffix("::")
+            } else {
+                found = (
+                    tables::near_distance(all[i], p.name) != null
+                    || tables::near_distance(all[i], p.path) != null
+                )
+            }
+            if found {
+                rows->push(p.row)
+            }
+        }
+    }
+    a->want(rows)
+    a.plain = own plain
+    a.sought = all.len()
+}
+
+// The same for each declaration that spoke: its head and what it is given.
+fn (a: mut Answers)->judge_heads(
+    known: slice::Known,
+    units: []tables::Unit,
+    types: tables::TypeStore,
+    said: []diag::Diagnostic,
+) {
+    // By file of the check, the rows that spoke; without one for what is said of an import.
+    var rows = Set<u32>.new()
+    var imports = Set<u32>.new()
+    for d in said {
+        // A ring is told by the first of its types in the order of the program.
+        if d.name == "recursive-type" {
+            a->lose("a ring of types")
+        }
+        var found = false
+        for k, u in units {
+            if u.src.name != d.file {
+                continue
+            }
+            let file = usize(known.files[k])
+            for row in a.rows_at(known.program, file, d.line) {
+                found = true
+                rows->add(row)
+            }
+            if !found {
+                found = true
+                imports->add(u32(k))
+            }
+        }
+        if !found {
+            a->lose("said ${d.name} of no file of the slice")
+        }
+    }
+    if cells::asked_by_none() {
+        a->lose("a read without a reader")
+    }
+    let turns: List<cells::Turn> = cells::turns()
+    // A message may stand on another declaration than the one that asked: on a function, for a type.
+    for turn in turns {
+        if turn.said && turn.owner.part != cells::OwnerPart.Package {
+            let row: ?u32 = known.row_at(usize(turn.owner.file), turn.owner.at)
+            if row != null {
+                rows->add(row)
+            }
+        }
+    }
+    for row in rows.items() {
+        if a.bare[usize(row)] && !a.wants.heads.contains(row) {
+            a.wants.heads->push(row)
+        }
+    }
+    for turn in turns {
+        let owner: cells::Owner = turn.owner
+        let pass: ?cells::PackagePass = owner.pass()
+        if pass != null {
+            tells_whole(pass)
+            continue
+        }
+        let row: ?u32 = known.row_at(usize(owner.file), owner.at)
+        let spoke: bool
+        if row == null {
+            spoke = imports.contains(owner.file)
+        } else {
+            spoke = rows.contains(row)
+        }
+        if spoke {
+            a->judge(known, types, turn.asked, !turn.lost)
+        } else {
+            a->judge_silent(known, types, turn.asked)
+        }
+    }
+}
+
+// Question `number`, once; of a silent one only if it looks for one name.
+fn (a: mut Answers)->question(
+    known: slice::Known,
+    types: tables::TypeStore,
+    number: u32,
+    silent: bool,
+) {
+    let at = usize(number)
+    if at < a.met.len() && a.met[at] {
+        return
+    }
+    let asked: cells::Noted = cells::question(number)
+    if usize(asked.tag) >= cells::QUESTIONS.len() {
+        return
+    }
+    let q: cells::Question = cells::QUESTIONS[usize(asked.tag)]
+    if silent && (asked.name == cells::name_hash("") || !looks_for_name(q)) {
+        return
+    }
+    for at >= a.met.len() {
+        a.met->push(false)
+    }
+    a.met[at] = true
+    let every: bool = asked.of == u64.MAX
+    let any: bool = asked.name == cells::name_hash("")
+    match q {
+        cells::Question.TypeNamed, cells::Question.FunctionNamed, cells::Question.ConstantNamed => {
+            if any {
+                a->lose("${q} of any name")
+            } else {
+                a->want(a.declared(known.program, cells::question_name(number)))
+            }
+        }
+        cells::Question.Callee => {
+            if any || every {
+                a->lose("${q} of any name")
+            } else {
+                // The functions of the file's module.
+                let file = usize(known.files[usize(asked.of)])
+                let key: u64 = index::key(
+                    index::scope_of(a.texts[file].module),
+                    "",
+                    cells::question_name(number),
+                )
+                var rows = List<u32>.new()
+                known.program.named(key, mut rows)
+                a->want(rows)
+            }
+        }
+        cells::Question.PairedNamed, cells::Question.ContextMethods, cells::Question.Rejected => {
+            if any {
+                a->lose("${q} of any name")
+            } else {
+                a->want_named(known.program, index::word(cells::question_name(number)))
+            }
+        }
+        cells::Question.OperatorsOf, cells::Question.Operator => {
+            a->make_lists(known.program)
+            a->want(a.lists.operators.clone())
+        }
+        cells::Question.Alias => {
+            // Whether there is any. That of one type is with the type.
+            if every {
+                a->make_lists(known.program)
+                a->want_one(a.lists.aliases.clone())
+            }
+        }
+        cells::Question.Spelling => {
+            a->make_lists(known.program)
+            a->want(a.lists.aliases.clone())
+        }
+        cells::Question.Export, cells::Question.ExportOf, cells::Question.IoExport => {
+            a->make_lists(known.program)
+            a->want(a.lists.exports.clone())
+        }
+        cells::Question.OwnerMethods, cells::Question.ValueFunction, cells::Question.Method => {
+            if every {
+                a->lose("${q} of every type")
+                return
+            }
+            let of = u32(asked.of & 0xFFFFFFFF)
+            if !types.is_type(of) {
+                return
+            }
+            let r: tables::TypeRow = types.row(types.row(of).decl(of))
+            match r.src {
+                tables::SourceRef.File => {
+                    let row: ?u32 = known.row_at(usize(r.src.index), r.name_start.at())
+                    if row != null {
+                        let file = usize(known.files[usize(r.src.index)])
+                        a->function_of(known.program, q, file, row, number)
+                    }
+                }
+                _ => {}
+            }
+        }
+        cells::Question.Source => {
+            // Of a file that isn't there, as by one who goes through all: the program may have it.
+            if asked.of >= u64(known.files.len()) {
+                a->lose("${q} of all")
+            }
+        }
+        // Of one item that whoever asks has: it is in the slice as it is in the program.
+        cells::Question.Home,
+        cells::Question.Module,
+        cells::Question.ModulePath,
+        cells::Question.ModuleNames,
+        cells::Question.File,
+        cells::Question.Erred,
+        cells::Question.UsedUp,
+        cells::Question.CalleeName,
+        cells::Question.Endless,
+        cells::Question.Signature,
+        cells::Question.Attached,
+        cells::Question.Bound,
+        cells::Question.AttachedAt,
+        cells::Question.Candidate,
+        cells::Question.Constant,
+        cells::Question.TypeRow,
+        cells::Question.Members,
+        cells::Question.Fact,
+        cells::Question.Layout,
+        cells::Question.Entries,
+        cells::Question.EndlessSites,
+        cells::Question.InterfaceFunctions,
+        cells::Question.Scope,
+        cells::Question.Header,
+        cells::Question.Packages,
+        cells::Question.FirstSource,
+        cells::Question.Place => {
+            if every {
+                a->lose("${q} of all")
+            }
+        }
+        // Asked as code is made, which no check does.
+        cells::Question.CheckedFunction,
+        cells::Question.ChangedFunction,
+        cells::Question.CheckedTest,
+        cells::Question.CheckedType,
+        cells::Question.ChangedType,
+        cells::Question.TypeSlot,
+        cells::Question.ChangedTypeSlot,
+        cells::Question.ChangedTypeAt,
+        cells::Question.ChangedFunctionAt,
+        cells::Question.ImageConstant,
+        cells::Question.HeaderUse,
+        cells::Question.SourceKey,
+        cells::Question.ImageTable,
+        cells::Question.ImageThunk,
+        cells::Question.FunctionEntry,
+        cells::Question.CheckedBody,
+        cells::Question.EntryOf,
+        cells::Question.Entry,
+        cells::Question.CallTarget,
+        cells::Question.DropOf,
+        cells::Question.DropNamed,
+        cells::Question.DropJob,
+        cells::Question.DropStep,
+        cells::Question.PartialOf,
+        cells::Question.DisplayOf,
+        cells::Question.DisplayNamed,
+        cells::Question.Display,
+        cells::Question.KeyOf,
+        cells::Question.KeyNamed,
+        cells::Question.KeyRecipe,
+        cells::Question.ClonePlan,
+        cells::Question.CloneNamed,
+        cells::Question.CloneRecipe,
+        cells::Question.Visit,
+        cells::Question.VisitOf,
+        cells::Question.Runner,
+        cells::Question.WitnessOf,
+        cells::Question.Witness,
+        cells::Question.WitnessSlot,
+        cells::Question.ClosureOf,
+        cells::Question.Closure,
+        cells::Question.DynamicClosure,
+        cells::Question.NamedAddressOf,
+        cells::Question.NamedThunk,
+        cells::Question.Callable,
+        cells::Question.ForeignName,
+        cells::Question.ForeignImport,
+        cells::Question.ForeignAddressOf,
+        cells::Question.ForeignBridgeOf,
+        cells::Question.ForeignCallback,
+        cells::Question.PublicEntry,
+        cells::Question.PassOf,
+        cells::Question.IteratorPass,
+        cells::Question.TaskOf,
+        cells::Question.Task,
+        cells::Question.TaskDetached,
+        cells::Question.Extent,
+        cells::Question.SparseExtent,
+        cells::Question.MemberOffset,
+        cells::Question.TransportOf,
+        cells::Question.ConstantOf,
+        cells::Question.LoopTextOf,
+        cells::Question.TestInput,
+        cells::Question.InlinedOperator,
+        cells::Question.ArrayLayout,
+        cells::Question.CalledOnce,
+        cells::Question.Referenced => a->lose("${q} in a check")
+    }
+}
+
+// Why a pass over a slice says of what is in it what it would say in the program. A new pass needs its
+// reason here, or a `lose` where it is called. In the lanes one that says something without being named
+// here stops the compiler (`cells::says`).
+fn tells_whole(pass: cells::PackagePass) {
+    match pass {
+        // The index has what the files and bodies that are left out use.
+        cells::PackagePass.Usage => {}
+        // An edit that may close a ring has the whole program checked, and a ring of types is no
+        // message that a slice may give.
+        cells::PackagePass.ImportCycles, cells::PackagePass.TypeCycles => {}
+        // So has one of what C or JavaScript sees, or of `main`.
+        cells::PackagePass.Exports => {}
+        // A head is in the slice with all that it names, through all levels.
+        cells::PackagePass.Links,
+        cells::PackagePass.Constraints,
+        cells::PackagePass.Lengths,
+        cells::PackagePass.Pending,
+        cells::PackagePass.Layouts,
+        cells::PackagePass.CastTargets,
+        cells::PackagePass.Constants,
+        cells::PackagePass.Values,
+        cells::PackagePass.Defaults => {}
+        // It says nothing.
+        cells::PackagePass.Origins, cells::PackagePass.Tables => {}
+        // It asks each head about itself alone.
+        cells::PackagePass.Twins => {}
+        // One in a slice has the whole program checked.
+        cells::PackagePass.Endless => {}
+        // On a target that lacks something, no slice is made once there is a dependency.
+        cells::PackagePass.Lacks => {}
+        // Where a slice can't prove that it has none, so has any of a mark.
+        cells::PackagePass.Marks => {}
+        // What the bodies that are left out call and take as values is in the index (`Omitted`).
+        cells::PackagePass.Authority, cells::PackagePass.Unused => {}
+        // How big the biggest type is, is in the index, and near the limit every type that holds a changed
+        // one is in the slice (`slice/settle.kova`).
+        cells::PackagePass.Sizes => {}
+        // It was said when the file was read, and is dropped here.
+        cells::PackagePass.Text => {}
+    }
+}
+
+fn looks_for_name(q: cells::Question) bool {
+    match q {
+        cells::Question.TypeNamed,
+        cells::Question.FunctionNamed,
+        cells::Question.ConstantNamed,
+        cells::Question.Method => return true
+        _ => return false
+    }
+}
+
+fn (a: mut Answers)->make_lists(program: slice::Program) {
+    if !a.lists.made {
+        a.lists = Lists.of(program, a.texts.len())
+    }
+}
+
+fn (a: mut Answers)->want_named(program: slice::Program, word: u64) {
+    a->make_lists(program)
+    a->want(a.lists.names.get(word).clone())
+}
+
+// What was asked of the functions of the type at `row`.
+fn (a: mut Answers)->function_of(
+    program: slice::Program,
+    q: cells::Question,
+    file: usize,
+    row: u32,
+    number: u32,
+) {
+    var methods = List<u32>.new()
+    let shown: String = slice::shown_name(a.texts[file].text, program.row(row))
+    program.methods_of(file, shown, mut methods)
+    let name: String = cells::question_name(number)
+    if q == cells::Question.Method && name != "" {
+        let word: u64 = index::word(name)
+        for m in methods {
+            if program.row(m).name == word {
+                a->want(List<u32>.from([m]))
+            }
+        }
+        return
+    }
+    if q == cells::Question.ValueFunction {
+        // The answer is the first one.
+        for m in methods {
+            let d: index::Declaration = program.row(m)
+            if d.has(index::ON_VALUE) && d.name != index::word("cleanup") {
+                a->want(List<u32>.from([m]))
+                return
+            }
+        }
+        return
+    }
+    if q == cells::Question.OwnerMethods {
+        // Whether it has any: which name was sought is a question of its own.
+        a->want_one(methods)
+        return
+    }
+    a->want(methods)
+}

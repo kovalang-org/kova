@@ -1,16 +1,14 @@
-//! What the compiler's tables keep their items in. An item can't be had from one without
-//! noting who asked: a function that gives an item out, or says that there is none, notes the
-//! question first. A lookup that finds nothing is a question like any other, as a declaration
+//! The compiler's tables. When recording, a function that gives an item out or says
+//! that there is none notes who asked first. A lookup that finds nothing is a question like any other, as a declaration
 //! added later changes its answer. Whole tables, their lengths and every write need
 //! `Declarations`, which a check of a body never holds.
 //!
-//! Each thread has one `Reader` at a time. A body has one, and so has each declaration's head,
+//! In a recording pass each thread has one `Reader` at a time. A body has one, and so has each declaration's head,
 //! constant, default and import (`Reader.of`). While reads are recorded, a read without one stops
 //! the compiler, but before the declarations are begun: a check whose answers go to a store records
 //! only what bodies read.
 import std
 import std::mem
-import c
 
 // The right to see whole tables and to write them. A pass over the declarations makes one and
 // hands it on; a check of a body never holds one.
@@ -307,25 +305,6 @@ pub fn (q: Question).tag() u32 {
     }
 }
 
-// Whose reads are noted, in this thread, until it is dropped.
-pub struct Reader implements std::Cleanup {
-    open: bool,
-}
-
-#c(never_blocks)
-pub fn Reader.begin() Reader {
-    c::kova_notes_begin()
-    return Reader{ open: true }
-}
-
-#c(never_blocks)
-fn (r: mut Reader)->cleanup() {
-    if r.open {
-        r.open = false
-        c::kova_notes_end()
-    }
-}
-
 // Which part of a declaration asks. A head is checked apart from what follows it.
 pub enum OwnerPart implements std::Equality {
     Head,
@@ -479,138 +458,6 @@ pub fn (o: Owner).pass() ?PackagePass {
     return PASSES[usize(o.at)]
 }
 
-// A turn of `owner`, which may have several. It may begin inside another reader, for what is worked
-// out when it is first asked for: that one has asked for the answer and not for what the answer
-// rests on.
-#c(never_blocks)
-pub fn Reader.of(owner: Owner) Reader {
-    let place: u64 = (u64(owner.file) << 32) | u64(owner.at)
-    return Reader{ open: c::kova_notes_begin_for(owner.part.tag(), place) }
-}
-
-#c(never_blocks)
-pub fn Reader.package(pass: PackagePass) Reader {
-    return Reader.of(Owner{ part: OwnerPart.Package, file: 0, at: pass.tag() })
-}
-
-// Whether who reads for a declaration is noted now.
-#c(never_blocks)
-pub fn notes_askers() bool {
-    return c::kova_notes_declaring()
-}
-
-// Another turn of who had one, for what was put off then. Null where that isn't recorded.
-#c(never_blocks)
-pub fn Reader.again(owner: ?Owner) Reader {
-    if owner == null {
-        return Reader{ open: false }
-    }
-    return Reader.of(owner)
-}
-
-// Who has a turn now, if any.
-#c(never_blocks)
-pub fn asker() ?Owner {
-    var part: u32 = 0
-    var at: u64 = 0
-    if !c::kova_notes_asker(mut part, mut at) {
-        return null
-    }
-    return Owner.of(part, at)
-}
-
-// A turn that ended, with the numbers of what was asked in it.
-pub struct Turn {
-    pub owner: Owner,
-    // Whether it read what no question names.
-    pub lost: bool,
-    // Whether a message came of it, which may stand on another declaration.
-    pub said: bool,
-    pub asked: List<u32>,
-}
-
-// The turns since the notes were last forgotten.
-#c(never_blocks)
-pub fn turns() List<Turn> {
-    var out = List<Turn>.new()
-    var from: usize = 0
-    for i in 0..<c::kova_notes_turns() {
-        var asked = List<u32>.new()
-        for _ in 0..<c::kova_notes_turn_count(i) {
-            asked->push(c::kova_notes_turn_asked(from))
-            from += 1
-        }
-        out->push(
-            Turn{
-                owner: Owner.of(c::kova_notes_turn_part(i), c::kova_notes_turn_at(i)),
-                lost: c::kova_notes_turn_lost(i),
-                said: c::kova_notes_turn_said(i),
-                asked: own asked,
-            },
-        )
-    }
-    return out
-}
-
-// Until it is dropped, the declarations are read, each by who asks for it. Where that is recorded, a
-// read without a reader stops the compiler.
-pub struct Declaring implements std::Cleanup {
-    open: bool,
-}
-
-#c(never_blocks)
-pub fn Declaring.begin() Declaring {
-    c::kova_notes_declare(true)
-    return Declaring{ open: true }
-}
-
-#c(never_blocks)
-fn (d: mut Declaring)->cleanup() {
-    d.open = false
-    c::kova_notes_declare(false)
-}
-
-pub fn (d: own Declaring).end() {}
-
-// Until it is dropped, whoever has a message is a reader or `Speaking`: see `says`.
-pub struct Watched implements std::Cleanup {
-    open: bool,
-}
-
-#c(never_blocks)
-pub fn Watched.begin() Watched {
-    c::kova_notes_watch(true)
-    return Watched{ open: true }
-}
-
-#c(never_blocks)
-fn (w: mut Watched)->cleanup() {
-    w.open = false
-    c::kova_notes_watch(false)
-}
-
-pub fn (w: own Watched).end() {}
-
-// Until it is dropped, `pass` says something and no table is asked for a reader. It may go through all
-// declarations or bodies there are, of which a slice has a part.
-pub struct Speaking implements std::Cleanup {
-    open: bool,
-}
-
-#c(never_blocks)
-pub fn Speaking.of(_: PackagePass) Speaking {
-    c::kova_notes_speak(true)
-    return Speaking{ open: true }
-}
-
-#c(never_blocks)
-fn (s: mut Speaking)->cleanup() {
-    s.open = false
-    c::kova_notes_speak(false)
-}
-
-pub fn (s: own Speaking).end() {}
-
 // A piece of code that is made, or taken from an earlier build, as a whole. Its number means
 // something within one build only.
 pub enum Unit {
@@ -684,50 +531,6 @@ fn (u: Unit).number() u32 {
     }
 }
 
-// The readers of the units of one image, from its plan to its last code. A pass that only
-// makes units is run with the declarations closed.
-#c(never_blocks)
-pub fn begin_units() {
-    c::kova_notes_units()
-}
-
-// The reader reads for the plan of `u`. Only a function has such a span: a recipe's plan is an
-// answer.
-#c(never_blocks)
-pub fn (r: Reader).plans(u: Unit) {
-    if r.open {
-        c::kova_notes_unit(u.kind(), u.number(), true, false)
-    }
-}
-
-// The reader reads for its code. A function's code needs its plan to have been read for in this
-// build: one kept without the other would lose half of what the unit asked.
-#c(never_blocks)
-pub fn (r: Reader).makes(u: Unit) {
-    let planned: bool
-    match u {
-        Unit.Function => planned = true
-        _ => planned = false
-    }
-    if r.open {
-        c::kova_notes_unit(u.kind(), u.number(), planned, true)
-    }
-}
-
-// Whether an image's functions are planned last to first, for a lane that compares what each unit
-// read with the usual order (`tools/incremental/orders.py`).
-#c(never_blocks)
-pub fn plans_backwards() bool {
-    return c::kova_notes_plan_backwards()
-}
-
-// The same for making its units. The plan numbers what they are made by, so with both at once
-// much is made in the usual order again.
-#c(never_blocks)
-pub fn makes_backwards() bool {
-    return c::kova_notes_units_backwards()
-}
-
 // Which of `count` units is made as the `nth`.
 pub fn turn(nth: u32, count: u32) u32 {
     if makes_backwards() {
@@ -736,81 +539,6 @@ pub fn turn(nth: u32, count: u32) u32 {
     return nth
 }
 
-// Whether each unit's reads are kept until the image is made, for the same lane.
-#c(never_blocks)
-pub fn keeps_units() bool {
-    return c::kova_notes_keeping()
-}
-
-// The present unit made the definition that the caller knows as `index`.
-#c(never_blocks)
-pub fn unit_made(index: u32) {
-    c::kova_notes_product(index)
-}
-
-// What was kept, as `notes.h` lays it out.
-#c(never_blocks)
-pub fn kept_units() List<u64> {
-    var words = List<u64>.new()
-    for i in 0..<c::kova_notes_kept_count() {
-        words->push(c::kova_notes_kept(i))
-    }
-    return words
-}
-
-#c(never_blocks)
-pub fn write_units(text: String) {
-    c::kova_notes_write(text.bytes(), text.len())
-}
-
-// Whether the code was made and all that was asked for it is known. For the end of an image: a
-// function's closures, passes and tasks are made after its own code.
-#c(never_blocks)
-pub fn (u: Unit).known() bool {
-    return c::kova_notes_unit_known(u.kind(), u.number())
-}
-
-// Code of the image couldn't be made: from here to the next `begin_units` no unit is known.
-#c(never_blocks)
-pub fn unit_failed() {
-    c::kova_notes_unit_failed()
-}
-
-// A turn of a loop that ends early drops its reader, which ends it too.
-pub fn (r: own Reader).end() {}
-
-// Records what is read for each declaration too, as `KOVA_INTERNAL_RECORD_READS` does. For a test.
-#c(never_blocks)
-pub fn record_declarations() {
-    c::kova_notes_record_declarations()
-}
-
-// Records what this thread reads from here on. A test calls it before it makes its tables.
-#c(never_blocks)
-pub fn record_reads() {
-    c::kova_notes_record(true)
-}
-
-// Until it is dropped, a slice of a program is checked, and what each part of it asks is noted. It
-// begins before the slice's tables are made.
-pub struct Slicing implements std::Cleanup {
-    open: bool,
-}
-
-#c(never_blocks)
-pub fn Slicing.begin() Slicing {
-    c::kova_notes_slice(true)
-    return Slicing{ open: true }
-}
-
-#c(never_blocks)
-fn (s: mut Slicing)->cleanup() {
-    s.open = false
-    c::kova_notes_slice(false)
-}
-
-pub fn (s: own Slicing).end() {}
-
 // That who asks has said what it looks for, so that it may look through a whole table for it: a slice
 // says then whether the program has more of that. Only a message may, as a body without one isn't looked
 // at again when there is more: so what it reads counts as unknown, as with `Index.whole`.
@@ -818,75 +546,13 @@ pub struct Sought {
     noted: bool,
 }
 
-// Who asks looks for each name like `name`, for all that a module declares, `module::`, for whatever
-// has the one name in any module or type, `.name`, for the bodies
-// whose text calls a function, `<Type.name`, or for the enums with a variant, `#name`.
-#c(never_blocks)
-pub fn seeks(name: String) Sought {
-    c::kova_notes_seek(name.bytes(), name.len())
-    return Sought{ noted: true }
+// Only a pass recording reads can keep and copy a reader's notes.
+pub struct Log {
+    proves: bool,
 }
 
-// The same for what a slice has whenever its asker is in it, or for the modules, of which it has each.
-#c(never_blocks)
-pub fn seeks_present() Sought {
-    c::kova_notes_seek_none()
-    return Sought{ noted: true }
-}
-
-// What was looked for so in the slice, by anyone.
-#c(never_blocks)
-pub fn sought() List<String> {
-    var none: [0]u8 = []
-    var all: List<u8> = List<u8>.filled(c::kova_notes_sought(0, mut none), 0)
-    if c::kova_notes_sought(all.len(), mut all) != all.len() {
-        panic("what is sought changes as it is read")
-    }
-    var out = List<String>.new()
-    for line in String.from(own all).lines() {
-        out->push(line.clone())
-    }
-    return out
-}
-
-// Whether something was asked in the slice that nobody is known to have asked.
-#c(never_blocks)
-pub fn asked_by_none() bool {
-    return c::kova_notes_unread()
-}
-
-// What the last reader asked, by number.
-#c(never_blocks)
-pub fn last_asked() List<u32> {
-    var out = List<u32>.new()
-    for i in 0..<c::kova_notes_count() {
-        out->push(c::kova_notes_asked(i))
-    }
-    return out
-}
-
-// Whether reads are recorded at all, for who keeps more than their notes.
-#c(never_blocks)
-pub fn records_reads() bool {
-    return c::kova_notes_wanted()
-}
-
-// Whether the reader has asked `q` of the item numbered `of`, for a test.
-#c(never_blocks)
-pub fn (r: Reader).has_asked(q: Question, of: u64) bool {
-    for i in 0..<c::kova_notes_count() {
-        let read: Noted = question(c::kova_notes_asked(i))
-        if read.tag == q.tag() && read.of == of {
-            return r.open
-        }
-    }
-    return false
-}
-
-// Whether every read was noted, for a test.
-#c(never_blocks)
-pub fn (r: Reader).knows_all() bool {
-    return r.open && c::kova_notes_storable()
+pub fn (l: Log).checks_types() bool {
+    return l.proves
 }
 
 // One question, as it is noted: the table by its tag, the item by its number, and the hash of a
@@ -897,118 +563,6 @@ pub struct Noted implements std::Equality, std::Hash {
     pub name: u64,
 }
 
-// Drops what this thread kept and the numbers it gave to questions, for a check that begins.
-#c(never_blocks)
-pub fn forget_notes() {
-    c::kova_notes_forget()
-}
-
-// Keeps the notes of the last reader of this thread with those kept before. Each is the number of
-// a question, all of them are in one list, and this is its length now.
-#c(never_blocks)
-pub fn keep_notes() usize {
-    return c::kova_notes_keep()
-}
-
-// Fills `out` with those from `from` on.
-#c(never_blocks)
-pub fn kept_notes(from: usize, out: mut []u32) {
-    c::kova_notes_copy(from, out.len(), mut out)
-}
-
-// How many questions have a number. They are given from 0 on.
-#c(never_blocks)
-pub fn questions_known() usize {
-    return usize(c::kova_notes_known())
-}
-
-#c(never_blocks)
-pub fn question(number: u32) Noted {
-    return Noted{
-        tag: c::kova_notes_kind(number),
-        of: c::kova_notes_of(number),
-        name: c::kova_notes_named(number),
-    }
-}
-
-// The name in a question that was asked in a slice, or an empty text if it isn't known.
-#c(never_blocks)
-pub fn question_name(number: u32) String {
-    var none: [0]u8 = []
-    var name: List<u8> = List<u8>.filled(c::kova_notes_text(number, 0, mut none), 0)
-    if c::kova_notes_text(number, name.len(), mut name) != name.len() {
-        panic("a question's name changes as it is read")
-    }
-    return String.from(own name)
-}
-
-// The number of a question, given now if nobody asked it.
-#c(never_blocks)
-pub fn (q: Noted).number() u32 {
-    return c::kova_notes_number(q.tag, q.of, q.name)
-}
-
-// Whether what the last reader's result rests on is all noted.
-#c(never_blocks)
-pub fn all_noted() bool {
-    return c::kova_notes_storable()
-}
-
-// Whether it read what no question names, though it had nothing to say.
-#c(never_blocks)
-pub fn strayed() bool {
-    return c::kova_notes_strayed()
-}
-
-// The hash a read of `name` is noted with.
-#c(never_blocks)
-pub fn name_hash(name: String) u64 {
-    return c::kova_notes_hash(name.bytes(), name.len())
-}
-
-// The declarations are all read: until `open_declarations`, each read has a reader.
-#c(never_blocks)
-pub fn close_declarations() {
-    c::kova_notes_close(true)
-}
-
-#c(never_blocks)
-pub fn open_declarations() {
-    c::kova_notes_close(false)
-}
-
-// For a write by what works something out as the declarations are read, as `Column.work`: once
-// they are closed this stops the compiler.
-#c(never_blocks)
-pub fn still_declaring() {
-    c::kova_notes_work()
-}
-
-// The reader has a message, `name`. In a slice that is noted of it; else it counts as `reads_unknown`, as
-// who says something isn't stored. Where the lanes check that, a message of nobody stops the compiler:
-// it is a pass that no rule knows, so nothing tells whether a slice says the same.
-#c(never_blocks)
-pub fn says(name: String) {
-    c::kova_notes_said()
-    if c::kova_notes_unheard() {
-        panic("`${name}` is said by no body, head or `cells::PackagePass`")
-    }
-}
-
-// Types that a body made are gone, and their numbers are given again: what was read of one is noted
-// under the number of another. A slice asks for none of them.
-#c(never_blocks)
-pub fn withdraws_types() {
-    c::kova_notes_withdrawn()
-}
-
-// The reader reads what no question names, so that it isn't known what its result rests on. A
-// body with a message may, and code made from the whole image does: neither is stored.
-#c(never_blocks)
-pub fn reads_unknown() {
-    c::kova_notes_lost()
-}
-
 // A question as its table keeps it. Whether any read is recorded is settled before the first
 // table is made: where none is, a read costs one branch.
 pub struct Asks {
@@ -1016,16 +570,7 @@ pub struct Asks {
     on: bool,
 }
 
-#c(never_blocks)
-pub fn (q: Question).asked() Asks {
-    return Asks{
-        tag: q.tag(),
-        on: c::kova_notes_wanted() && (!q.of_type() || c::kova_notes_types()),
-    }
-}
-
 // Notes the question, for who has the answer from elsewhere than its table.
-#c(never_blocks)
 pub fn (q: Question).ask(of: u64, name: String) {
     q.asked().note_name(of, name)
 }
@@ -1036,26 +581,6 @@ pub fn (q: Question).of_type() bool {
     match q {
         Question.TypeRow, Question.Layout, Question.Members, Question.Fact => return true
         _ => return false
-    }
-}
-
-// Whether a check notes the types it reads all the same, to show that its answers name them.
-#c(never_blocks)
-pub fn checks_types() bool {
-    return c::kova_notes_types_checked()
-}
-
-#c(never_blocks)
-fn (q: Asks).note(a: u64) {
-    if q.on {
-        c::kova_notes_row(q.tag, a)
-    }
-}
-
-#c(never_blocks)
-fn (q: Asks).note_name(a: u64, name: String) {
-    if q.on {
-        c::kova_notes_name(q.tag, a, name.bytes(), name.len())
     }
 }
 
@@ -1082,12 +607,6 @@ pub const NOWHERE: Place = Place{ offset: 0 }
 
 pub fn Place.of(offset: u32) Place {
     return Place{ offset: offset }
-}
-
-#c(never_blocks)
-pub fn (p: Place).at() u32 {
-    c::kova_notes_row(Question.Place.tag(), 0)
-    return p.offset
 }
 
 // Whether it is written at all, which no line above it changes.
@@ -1151,9 +670,8 @@ pub fn (c: Column<T>).at_as(i: u32, number: u32) T in c {
 }
 
 // As `Index.whole`.
-#c(never_blocks)
 pub fn (c: Column<T>).whole() []T in c {
-    c::kova_notes_lost()
+    reads_unknown()
     return c.items[0..]
 }
 
@@ -1208,16 +726,14 @@ pub fn (c: mut Column<T>)->lend_for_another(i: u32) mut T in c {
 
 // Lends an item to what works it out as the declarations are read, in whatever order they ask
 // for each other. Once they are closed this stops the compiler.
-#c(never_blocks)
 pub fn (c: mut Column<T>)->work(i: u32) mut T in c {
-    c::kova_notes_work()
+    still_declaring()
     return c.items[usize(i)]
 }
 
 // Lends the table all its items, or takes them back, as `work`.
-#c(never_blocks)
 pub fn (c: mut Column<T>)->exchange(items: mut List<T>) {
-    c::kova_notes_work()
+    still_declaring()
     mem::swap(mut c.items, mut items)
 }
 
@@ -1265,9 +781,8 @@ pub fn (g: Grown<T>).all(_: Declarations) []T in g {
 }
 
 // As `Index.whole`.
-#c(never_blocks)
 pub fn (g: Grown<T>).whole() List<T> in g {
-    c::kova_notes_lost()
+    reads_unknown()
     return g.items
 }
 
@@ -1458,11 +973,9 @@ pub fn Index<T>.within(asks: Question, owner: u64, items: own Map<String, T>) In
 }
 
 // The same for who asks for each name in it.
-#c(never_blocks)
 pub fn (x: Index<T>).seeks() Sought {
     x.asks.note_name(x.owner, "")
-    c::kova_notes_seek_none()
-    return Sought{ noted: true }
+    return seeks_present()
 }
 
 // Whether it has a name at all, asked as the empty name, which nothing has.
@@ -1478,9 +991,8 @@ pub fn (x: Index<T>).get(name: String) ?T in x {
 
 // All of it, for a message that suggests from it and for a pass over the declarations: a body
 // with a message isn't stored, so its reader's reads count as unknown from here.
-#c(never_blocks)
 pub fn (x: Index<T>).whole() Map<String, T> in x {
-    c::kova_notes_lost()
+    reads_unknown()
     return x.items
 }
 
@@ -1569,33 +1081,6 @@ pub fn (m: Mark<T>).get(_: Declarations) ?T in m {
     return m.left
 }
 
-// An answer being worked out by whoever asked first. It is noted as itself, so that everyone who
-// has it rests on the same: once it is kept, what was read for it is no read of its reader's.
-// One that is given up leaves those reads with the reader.
-pub struct Working {
-    pub of: u64,
-    // How much was noted before.
-    from: usize,
-}
-
-// For an answer kept elsewhere than in a `Numbered`, whose question was noted already.
-#c(never_blocks)
-pub fn Working.begin() Working {
-    return Working{ of: 0, from: c::kova_notes_count() }
-}
-
-#c(never_blocks)
-pub fn (q: Asks).begin(of: u64) Working {
-    q.note(of)
-    return Working{ of: of, from: c::kova_notes_count() }
-}
-
-// The answer is kept: nothing that belongs to it is read from here on.
-#c(never_blocks)
-pub fn (w: Working).kept() {
-    c::kova_notes_answered(w.from)
-}
-
 // Items by a number that isn't their place. The declarations put them in, and whoever asks first
 // may work one out: an answer.
 pub struct Numbered<T> {
@@ -1650,9 +1135,8 @@ pub fn (n: mut Numbered<T>)->declare(key: u64, v: own T) {
 }
 
 // As `Index.whole`.
-#c(never_blocks)
 pub fn (n: Numbered<T>).whole() Map<u64, T> in n {
-    c::kova_notes_lost()
+    reads_unknown()
     return n.items
 }
 
@@ -1704,11 +1188,10 @@ pub fn Keyed<K, T>.new(asks: Question) Keyed<K, T> {
     return Keyed<K, T>{ items: Map<K, T>.new(), asks: asks.asked() }
 }
 
-#c(never_blocks)
 pub fn (k: Keyed<K, T>).get(key: K) ?T in k {
     if k.asks.on {
         let words: [2]u64 = key.words()
-        c::kova_notes_pair(k.asks.tag, words[0], words[1])
+        k.asks.note_pair(words)
     }
     return k.items.get(key)
 }

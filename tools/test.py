@@ -244,7 +244,7 @@ ROUTES = (
     Route('reuse file', r'src/reuse/', gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
     # They read these files, for what the compiler doesn't refuse: an answer that leaves something out, an open table.
-    Route('checker tables', r'src/(?:tables/|cells/|checker/reads\.kova$)', probes=('private-tables', 'whole-answers')),
+    Route('checker tables', r'src/(?:tables/|cells/|checker/(?:reads|recording|slice_recording)\.kova$)', probes=('private-tables', 'whole-answers')),
     # How the compiler starts, watches and ends processes: what its own tests can't see, as they run inside it. About
     # 40 CPU-s together; a tool's test runs the include tracer.
     Route("the compiler's C", r'src/host(?:ed)?/(?:(?:core|os)/.*|hosted|host)\.[ch]$', python=('tools',),
