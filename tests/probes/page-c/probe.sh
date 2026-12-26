@@ -16,7 +16,33 @@ node=$(node -p process.execPath)
 KOVA_INTERNAL_RUNNER="$node $(realpath "$tools/wasm_run.mjs")" \
     python3 -B "$tools/c_record_fuzz.py" "$kova" --target=browser-wasm --keep="$scratch/records" --seeds=1..3 "${mode[@]}"
 
-"$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$here"
+# A wasm-opt without the single-caller limit must still build a working page.
+mkdir "$scratch/bin"
+cat > "$scratch/bin/emcc" <<'SH'
+#!/bin/sh
+case " $* " in
+    *' -lnowhere '*)
+        echo "$*" >&2
+        echo link >> "${0%/*}/attempts"
+        exec "$REAL_EMCC" "$@" ;;
+esac
+for arg do
+    case $arg in
+        -sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=*)
+            echo "Unknown option '--one-caller-inline-max-function-size'" >&2
+            touch "${0%/*}/rejected"
+            exit 1 ;;
+    esac
+done
+exec "$REAL_EMCC" "$@"
+SH
+chmod +x "$scratch/bin/emcc"
+wrapped_build() {
+    REAL_EMCC=$(command -v emcc) PATH="$scratch/bin:$PATH" \
+        "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$1"
+}
+wrapped_build "$here"
+if [ "$4" = dev ]; then [ ! -e "$scratch/bin/rejected" ]; else [ -e "$scratch/bin/rejected" ]; fi
 status=0
 # Newer versions of node suspend WebAssembly without the option.
 "$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/app.c.js" > "$scratch/printed" 2> "$scratch/said" || status=$?
@@ -168,7 +194,9 @@ refused() {
 cat >> "$scratch/exits/kova.toml" <<'TOML'
 libs = ["nowhere"]
 TOML
-if "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$scratch/exits" 2> "$scratch/said"; then exit 1; fi
+# Echoing the command on a link error must not cause a second link.
+if wrapped_build "$scratch/exits" 2> "$scratch/said"; then exit 1; fi
+[ "$(cat "$scratch/bin/attempts")" = link ]
 grep -qF 'as in `EMCC_CFLAGS=-L' "$scratch/said"
 refused 'the `EM_ASYNC_JS` function `later`' \
     'EM_ASYNC_JS(int, later, (int x), { return x; }); int32_t across_wait(int32_t x, bool n) { return later(x); }'

@@ -198,6 +198,8 @@ kova run
 
 Open the address it prints. Press the gold stripe to move it. The plain page provides a canvas, and the ordinary raylib loop waits between frames, so use a browser with [support for waits](#checking). Keep `EMCC_CFLAGS` set when you [build to deploy](#deploying-a-page).
 
+For a release build with C, `kova` asks Emscripten to keep large functions separate so the browser can optimise them between frames. If you set `-sBINARYEN_EXTRA_PASSES` in `EMCC_CFLAGS`, your setting replaces that request. If the linker reports that it doesn't know the setting or the inlining option, `kova` retries without its request, keeping your flags.
+
 ## Browser Limits
 
 - `not-built`: A [JavaScript library](javascript.md#the-module) cannot use C. Write the C part in Kova or move it to a separate program.
