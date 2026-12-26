@@ -729,43 +729,116 @@ test "private verification failures are reported in entry order even when lowere
     let t: target::Target = target::LINUX_X86_64
     let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
     let m: checked::Module = fixture.module
+    for release in [false, true] {
+        for order in [PacketOrder.Direct, PacketOrder.Reverse, PacketOrder.Shuffle] {
+            var w = NativePipeline.new(NATIVE)
+            var settings = NativeSettings.development(t)
+            settings.packet_order = order
+            if release {
+                settings.plan = core::PlanSettings{ release: true, .. }
+                settings.optimise = core::Config{ .. }
+            }
+            try w->plan_image(m, settings.plan, [])
+            w.native->begin_image(false, settings)
+            let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
+            var out: ImageBuild = settings.image_build()
+            out->begin_release(w.plan, m, w.native.bindings, null)
+            // Give the verifier a void result for every body returning a byte.
+            for shape in mut w.native.inputs.shapes.rows {
+                shape.result = null
+            }
+            var holes = List<NativeHole>.new()
+            try w->probe_entries(
+                m,
+                settings,
+                null,
+                targets,
+                Map<u32, core::PlanGap>.new(),
+                mut holes,
+                mut out,
+                io,
+            )
+            testing::expect(holes.len() == 4)
+            for i, hole in holes {
+                match hole.fault {
+                    NativeFault.Verify => testing::expect(hole.fault.row == u32(i))
+                    _ => testing::expect(false)
+                }
+            }
+        }
+    }
+}
+
+test "development workers preserve code, makers and inlined operators" (io: std::Io) {
+    let source = """
+        struct Count {
+            n: usize,
+        }
+
+        fn (a: Count) + (b: Count) Count {
+            return Count{ n: a.n +% b.n }
+        }
+
+        const WORDS: [3]String = ["zero", "one", "two"]
+
+        fn leaf(i: usize) Count {
+            return Count{ n: WORDS[i].len() } + Count{ n: 1 }
+        }
+
+        fn left(i: usize) Count {
+            return leaf(i)
+        }
+
+        fn right(i: usize) Count {
+            return Count{ n: WORDS[i + 1].len() } + Count{ n: 2 }
+        }
+
+        fn main() u8 {
+            let total: Count = left(1) + right(0)
+            return u8(total.n)
+        }
+        """
+    let t: target::Target = target::LINUX_X86_64
+    let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
+    var expected = List<List<u8>>.new()
+    var slots = List<u32>.new()
+    var inlined = List<[2]u32>.new()
     for order in [PacketOrder.Direct, PacketOrder.Reverse, PacketOrder.Shuffle] {
         var w = NativePipeline.new(NATIVE)
-        let settings = NativeSettings{
-            build_for: t,
-            plan: core::PlanSettings{ release: true, .. },
-            checked_heap: false,
-            literal_switches: true,
-            optimise: core::Config{ .. },
-            packet_order: order,
-            ..
-        }
-        try w->plan_image(m, settings.plan, [])
-        w.native->begin_image(false, settings)
-        let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
-        var out: ImageBuild = settings.image_build()
-        out->begin_release(w.plan, m, w.native.bindings, null)
-        // Give the verifier a void result for every body returning a byte.
-        for shape in mut w.native.inputs.shapes.rows {
-            shape.result = null
-        }
-        var holes = List<NativeHole>.new()
-        try w->probe_entries(
-            m,
+        var settings = NativeSettings.development(t)
+        settings.packet_order = order
+        settings.keep_makers = true
+        let probe: NativeProbe = try w->probe_image(
+            fixture.module,
             settings,
             null,
-            targets,
-            Map<u32, core::PlanGap>.new(),
-            mut holes,
-            mut out,
+            null,
+            false,
+            null,
+            [],
+            false,
             io,
         )
-        testing::expect(holes.len() == 4)
-        for i, hole in holes {
-            match hole.fault {
-                NativeFault.Verify => testing::expect(hole.fault.row == u32(i))
-                _ => testing::expect(false)
+        testing::expect(probe.holes.len() == 0 && w.inlined.len() == 3)
+        for i in 1..<w.inlined.len() {
+            testing::expect(w.inlined[i - 1][0] <= w.inlined[i][0])
+        }
+        testing::expect(w.makers.len() == probe.emitted.rows.fragments().len())
+        var bytes = List<List<u8>>.new()
+        var makers = List<u32>.new()
+        for i, by in w.makers {
+            bytes->push(try image::encode_fragment(probe.emitted, u32(i)))
+            match by {
+                MadeBy.Function => makers->push(by.slot)
+                _ => makers->push(u32.MAX)
             }
+        }
+        if order == PacketOrder.Direct {
+            expected = own bytes
+            slots = own makers
+            inlined = own w.inlined
+        } else {
+            testing::expect(expected == bytes && slots == makers && inlined == w.inlined)
         }
     }
 }

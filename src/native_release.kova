@@ -1133,12 +1133,48 @@ fn (b: NativeBackend).fact_rows(d: ReleaseDemand) List<String> {
     return rows
 }
 
+// Release needs the graph for later passes. Development can return machine code
+// and the operators whose bodies it used, without keeping the graph alive.
+enum LoweredBody {
+    Graph {
+        job: indirect ReleaseJob,
+    },
+    Code {
+        packet: indirect BodyPacket,
+        inlined: List<[2]u32>,
+    },
+}
+
 struct BodyPacket {
     payloads: core::Payloads,
     code: image::Packet<image::Image>,
     statics: List<core::StaticId>,
     matched: usize,
     fault: ?NativeFault,
+}
+
+fn (out: mut ImageBuild)->take_packet(matched: usize, fault: ?NativeFault) BodyPacket {
+    return BodyPacket{
+        payloads: core::Payloads.new(),
+        code: mem::replace(mut out.out, image::Packet<image::Image>.new(image::Image.new())),
+        statics: out.pool->take_statics(),
+        matched: matched,
+        fault: fault.clone(),
+    }
+}
+
+// Development selects before reusing the lowering workspace. The graph may be an
+// operator splice, so take its constants here, not from the original translation.
+fn (out: mut ImageBuild)->save_code(payloads: core::Payloads) {
+    var packet: BodyPacket = out->take_packet(0, null)
+    if packet.statics.len() != 0 {
+        packet.payloads = payloads.static_payloads()
+    }
+    var inlined = List<[2]u32>.new()
+    if out.makers != null {
+        mem::swap(mut inlined, mut out.makers.inlined)
+    }
+    out.lowered = LoweredBody.Code{ packet: own packet, inlined: own inlined }
 }
 
 fn (made: BodyPacket).merge(layout: mut mir::LayoutProfile, out: mut ImageBuild) !NativeFault {

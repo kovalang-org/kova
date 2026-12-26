@@ -13,10 +13,23 @@ import kova_compiler::tables
 // Amortise a worker and its formatter over at least this many files.
 const FILES_PER_WORKER: usize = 32
 
+// Beyond four workers development spends more CPU and memory for little wall time.
+fn worker_limit(release: bool, limit: usize) usize {
+    if !release && limit > 4 {
+        return 4
+    }
+    return limit
+}
+
+struct FileFormat {
+    unchanged: bool = false,
+    text: ?String = null,
+}
+
 struct ParsedFile {
     unit: tables::Unit,
     reports: diag::DiagnosticList,
-    format: ?String,
+    format: FileFormat,
 }
 
 struct FileQueue {
@@ -27,12 +40,12 @@ struct FileQueue {
     done: List<?ParsedFile>,
 }
 
-fn release_files(
+fn parallel_files(
     sources: mut List<diag::Source>,
     lexed: mut List<lexer::Lexed>,
     declared: parser::Habits,
     reports: mut diag::DiagnosticList,
-    formats: mut List<?String>,
+    formats: mut List<FileFormat>,
     budget: own host::Budget,
     cpu: std::Cpu,
 ) List<tables::Unit>!parser::Error {
@@ -100,7 +113,7 @@ fn parse_files(queue: std::Mutex<FileQueue>, declared: parser::Habits, rank: usi
         if file.error != null {
             return
         }
-        var format: ?String = null
+        var format = FileFormat{ .. }
         if (
             reports.items.len() == 0
             && !src.in_dependency()
@@ -110,8 +123,9 @@ fn parse_files(queue: std::Mutex<FileQueue>, declared: parser::Habits, rank: usi
             // token list for every unformatted file until the workers join.
             let checked: parser::Outcome = writer->checked(mut src, file, mut run)
             match checked {
-                parser::Outcome.Changed => format = own checked.src.text
-                _ => {}
+                parser::Outcome.Changed => format.text = own checked.src.text
+                parser::Outcome.Unchanged => format.unchanged = true
+                parser::Outcome.Bug => {}
             }
         }
         lock mut queue {

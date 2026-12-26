@@ -219,8 +219,8 @@ fn (w: mut NativePipeline)->probe_image(
     w.transported->clear()
     var out: ImageBuild = settings.image_build()
     if (
-        out.optimise != null
-        && settings.packet_order == PacketOrder.Auto
+        settings.packet_order == PacketOrder.Auto
+        && w.stored == null
         && usize(w.plan.entry_count()) >= 2 * LOWERED_BODIES
     ) {
         out.budget = host::Budget.begin()
@@ -629,9 +629,9 @@ fn (w: mut NativePipeline)->probe_entries(
     out: mut ImageBuild,
     io: std::Io,
 ) !NativeFault {
-    let parallel: bool = (
+    let count: u32 = w.plan.entry_count()
+    var parallel: bool = (
         !out.collecting_operators
-        && out.optimise != null
         && w.native.can_packet(settings, out)
         && settings.plan.building_pack == null
         && !settings.record_graphs
@@ -644,9 +644,13 @@ fn (w: mut NativePipeline)->probe_entries(
         && !cells::makes_backwards()
         && !cells::plans_backwards()
     )
+    // At one worker, keep the direct development path: no queue or packet copies.
+    if parallel && !out.release && settings.packet_order == PacketOrder.Auto {
+        out.budget->start(worker_limit(false, usize(count) / LOWERED_BODIES))
+        parallel = out.budget.workers > 1
+    }
     var work = LowerQueue{ budget: host::Budget.fixed(1), .. }
     var rows = List<u32>.new()
-    let count: u32 = w.plan.entry_count()
     for nth in 0..<count {
         let row: u32 = cells::turn(nth, count)
         let reader: cells::Reader = cells::Reader.begin()
@@ -826,7 +830,7 @@ struct LowerQueue {
     rows: List<usize> = List<usize>.new(),
     budget: host::Budget,
     faults: Map<u32, NativeFault> = Map<u32, NativeFault>.new(),
-    jobs: List<?QueuedBody> = List<?QueuedBody>.new(),
+    jobs: List<?LoweredBody> = List<?LoweredBody>.new(),
     next: usize = 0,
 }
 
@@ -860,22 +864,37 @@ fn (w: mut NativePipeline)->lower_entries(
 ) !NativeFault {
     var work: LowerQueue = own initial
     settings.packet_order.arrange(mut work.rows)
-    if settings.packet_order == PacketOrder.Auto {
+    if settings.packet_order != PacketOrder.Auto {
+        out.budget = host::Budget.fixed(4)
+    } else if out.release {
         out.budget->start(work.rows.len() / LOWERED_BODIES)
     } else {
-        out.budget = host::Budget.fixed(4)
+        // Packed definitions can leave too few actual jobs. Publish these directly too.
+        let worth: usize = work.rows.len() / LOWERED_BODIES
+        if worth < out.budget.workers {
+            out.budget.workers = worth
+        }
+        if worth < 2 {
+            work.rows->clear()
+            out.budget.workers = 1
+        }
     }
     let workers: usize = out.budget.workers
     work.budget = mem::replace(mut out.budget, host::Budget.fixed(1))
     let entries: List<usize> = mem::replace(mut work.rows, List<usize>.new())
-    work.jobs = List<?QueuedBody>.filled(usize(out.release_entries), null)
+    work.jobs = List<?LoweredBody>.filled(usize(w.plan.entry_count()), null)
     let queue = std::Mutex<LowerQueue>.new(own work)
     var helpers = List<NativePipeline>.new()
     // Lowering swaps the plan into its type workspace and can append local
-    // foreign shapes. Only the checked module and call targets are shared.
+    // foreign shapes. Development also emits on these threads, so needs the
+    // bindings and the same target-specific emitter setup as the caller.
     for _ in 1..<workers {
         var other = NativePipeline.new(w.plan.width)
         other.plan = w.plan.clone()
+        if !out.release {
+            other.native->begin_image(false, settings)
+            other.native.bindings = w.native.bindings.clone()
+        }
         other.native.inputs = w.native.inputs.clone()
         other.lower->explicit_addresses(settings.plan.explicit_addresses)
         helpers->push(own other)
@@ -884,12 +903,12 @@ fn (w: mut NativePipeline)->lower_entries(
     taskgroup (cpu) {
         for let other = helpers->pop() {
             let rank: usize = helpers.len() + 1
-            spawn (own other).help_lower(queue, rank, entries, m, settings, targets)
+            spawn (own other).help_lower(queue, rank, entries, m, settings, targets, out)
         }
-        w->lower_batch(queue, 0, entries, m, settings, targets)
+        w->lower_batch(queue, 0, entries, m, settings, targets, out)
     }
     if cpu.cancelled() || cpu.timed_out() {
-        return NativeFault.Refused{ row: STARTUP, reason: "release lowering stopped" }
+        return NativeFault.Refused{ row: STARTUP, reason: "function lowering stopped" }
     }
     var made = LowerQueue{ budget: host::Budget.fixed(1), .. }
     lock mut queue {
@@ -897,9 +916,21 @@ fn (w: mut NativePipeline)->lower_entries(
     }
     mem::swap(mut out.budget, mut made.budget)
     for row in rows {
-        let body: ?QueuedBody = mem::replace(mut made.jobs[usize(row)], null)
+        let body: ?LoweredBody = mem::replace(mut made.jobs[usize(row)], null)
         if body != null {
-            out->queue_release(own body.job)
+            match body {
+                LoweredBody.Graph => out->queue_release(own body.job)
+                LoweredBody.Code => {
+                    out->made_by(MadeBy.Function{ slot: w.plan.entry(row).function })
+                    if out.makers != null {
+                        let next = u32(out.out.rows.fragments().len())
+                        for call in body.inlined {
+                            out.makers.inlined->push([next, call[1]])
+                        }
+                    }
+                    try body.packet.merge(mut w.native.layout, mut out)
+                }
+            }
             continue
         }
         let entry: core::PlanEntry = w.plan.entry(row)
@@ -935,9 +966,10 @@ fn (other: own NativePipeline).help_lower(
     m: checked::Module,
     settings: NativeSettings,
     targets: core::CallTargets,
+    image_build: ImageBuild,
 ) {
     var w: NativePipeline = own other
-    w->lower_batch(queue, rank, entries, m, settings, targets)
+    w->lower_batch(queue, rank, entries, m, settings, targets, image_build)
 }
 
 fn (w: mut NativePipeline)->lower_batch(
@@ -947,8 +979,14 @@ fn (w: mut NativePipeline)->lower_batch(
     m: checked::Module,
     settings: NativeSettings,
     targets: core::CallTargets,
+    image_build: ImageBuild,
 ) {
     var out: ImageBuild = settings.image_build()
+    if !out.release {
+        out.operators = image_build.operators.clone()
+        out.operator_store = image_build.operator_store.clone()
+        out.demand.layouts = image_build.demand.layouts.clone()
+    }
     out.collecting_jobs = true
     out.release_entries = w.plan.entry_count()
     for {
@@ -962,6 +1000,9 @@ fn (w: mut NativePipeline)->lower_batch(
             return
         }
         for i in first..<end {
+            if !out.release {
+                out.pool = mir::Constants.body_pool(out.pool.pointer)
+            }
             let row = u32(entries[i])
             let entry: core::PlanEntry = w.plan.entry(row)
             let f: checked::Function = planned_function(w.plan, m, entry.function)
@@ -981,7 +1022,7 @@ fn (w: mut NativePipeline)->lower_batch(
                     queue.faults->put(row, compiled.error.clone())
                 } else {
                     if out.lowered == null {
-                        panic("a lowered private entry has no release job")
+                        panic("a lowered private entry has no result")
                     }
                     queue.jobs[usize(row)] = mem::replace(mut out.lowered, null)
                 }
