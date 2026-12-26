@@ -221,12 +221,12 @@ test "a package's hash covers what a build reads, and a fetch prunes the rest" (
 fn hashes(root: String, io: std::Io) !std::IoError {
     try write("${root}/kova.toml", "name = \"a\"\n", io)
     try write("${root}/src/a.kova", "", io)
-    let bare: ?String = try tree_hash(root, false, io)
+    let bare: ?String = try tree_hash(root, null, io)
     testing::expect(bare != null)
     // A README is no part of it, and a fetch deletes it.
     try write("${root}/README.md", "", io)
-    testing::expect(try tree_hash(root, false, io) == null)
-    testing::expect(try tree_hash(root, true, io) == bare)
+    testing::expect(try tree_hash(root, null, io) == null)
+    testing::expect(try tree_hash(root, Set<String>.new(), io) == bare)
     testing::expect(try fs::stat("${root}/README.md", io) == null)
     // `c.h` is, and the directory of each source `[c]` lists, with its headers.
     try write("${root}/c.h", "", io)
@@ -238,24 +238,24 @@ fn hashes(root: String, io: std::Io) !std::IoError {
     for p in ["vendor/x/crc.c", "vendor/crc.h", "top.c", "other/y.c"] {
         try write("${root}/${p}", p, io)
     }
-    let with_c: ?String = try tree_hash(root, true, io)
+    let with_c: ?String = try tree_hash(root, Set<String>.new(), io)
     testing::expect(with_c != null && with_c != bare)
     testing::expect(try fs::stat("${root}/other", io) == null)
-    testing::expect(try tree_hash(root, false, io) == with_c)
+    testing::expect(try tree_hash(root, null, io) == with_c)
     for p in ["c.h", "vendor/x/crc.c", "vendor/crc.h", "top.c"] {
         testing::expect(try fs::stat("${root}/${p}", io) != null)
     }
     // Only module fixture directories are excluded, not files or C directories.
     try write("${root}/src/testdata/fixture.kova", "x", io)
     try write("${root}/src/nested/testdata/fixture.h", "x", io)
-    testing::expect(try tree_hash(root, true, io) == with_c)
+    testing::expect(try tree_hash(root, Set<String>.new(), io) == with_c)
     for dir in ["src/testdata", "src/nested/testdata"] {
         testing::expect(try fs::stat("${root}/${dir}", io) == null)
     }
     var previous: ?String = own with_c
     for p in ["src/nested/testdata", "src/testdata_extra/input.kova", "vendor/testdata/crc.h"] {
         try write("${root}/${p}", p, io)
-        let next: ?String = try tree_hash(root, false, io)
+        let next: ?String = try tree_hash(root, null, io)
         testing::expect(next != null && next != previous)
         previous = own next
     }
@@ -333,4 +333,43 @@ test "the cache lock protects a new directory until the fetch can lock it" (io: 
     try sweep_stale(dir, root, io)
     testing::expect(try fs::stat(starting, io) == null)
     try fs::remove_tree(root, io)
+}
+
+test "what git lists as a link is no part of a fetch, also where it is a plain file" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    try fs::mkdir("${root}/src", io)
+    for name in ["kova.toml", "js.js", "src/shapes.kova"] {
+        var file = try fs::FileWriter.open("${root}/${name}", fs::IfExists.Fail, io)
+        try file->write("a", io)
+    }
+    let plain: ?String = try tree_hash(root, null, io)
+    for name in ["src/old name.kova", "src/Shapes.kova.old"] {
+        var file = try fs::FileWriter.open("${root}/${name}", fs::IfExists.Fail, io)
+        try file->write("shapes.kova", io)
+    }
+    // Another package's directory, which a link leads to by a name that git lists.
+    let other: String = try fs::mkdtemp(io)
+    try fs::mkdir("${other}/lib", io)
+    var kept = try fs::FileWriter.open("${other}/lib/kept", fs::IfExists.Fail, io)
+    try kept->write("kept", io)
+    try fs::symlink("${other}/lib", "${root}/src/lib", io)
+    let id = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    var stage = "100644 ${id} 0\tsrc/shapes.kova\x00"
+    for name in [
+        "src/old name.kova",
+        "src/Shapes.kova.old",
+        "src/lib",
+        "src/lib/kept",
+        "src/gone",
+    ] {
+        stage->append("120000 ${id} 0\t${name}\x00")
+    }
+    let fetched: ?String = try tree_hash(root, listed_links(stage), io)
+    let left: ?List<fs::DirEntry> = try fs::readdir("${root}/src", io)
+    let safe: ?fs::Stat = try fs::stat("${other}/lib/kept", io)
+    try fs::remove_tree(root, io)
+    try fs::remove_tree(other, io)
+    testing::expect(plain != null && fetched == plain)
+    testing::expect(left != null && left.len() == 1 && left[0].name == "shapes.kova")
+    testing::expect(safe != null)
 }

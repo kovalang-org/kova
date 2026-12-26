@@ -35,13 +35,14 @@ The compiler's calls to the system, `src/host/` and `src/hosted/`, are laid out 
 system's, `host.c` and `hosted.c`. The rules on an OS's names, headers, calls and paths are the same. There `core/` may
 include `<errno.h>`, as the C library's numbers are what `host.h` gives, `os/`'s files hold what assembly they need, and a
 `*.test.c` or `*.test.h` may name a system. That file includes each file of `core/` and `os/`.
-Clang reads `core/` and `os/absent/` over `os/sys.h` for Windows on x86-64 and arm64.
+Clang reads `core/` and `os/absent/` over `os/sys.h` for Windows on x86-64 and arm64, and then the whole with Windows' files.
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import itertools
 from pathlib import Path
 import re
 import shutil
@@ -266,15 +267,18 @@ def unlisted(sources, lists):
 
 
 def compiler_portable(scratch, directory, lists):
-    """What Clang says against `core/` and `os/absent/` of a directory of the compiler's C, on Windows."""
+    """What Clang says against a directory of the compiler's C on Windows: `core/` and `os/absent/` over the interface
+    alone, and the whole, which has to define all that the interface declares: only a link would tell."""
     windows = Path(scratch) / 'windows/include'
     if not windows.exists():
         windows = build_windows.unpack(scratch)
     absent = sorted(p.name for p in (ROOT / directory / 'os/absent').glob('*.h'))
-    source = ''.join(f'#include "{file}"\n' for file in (lists, *(f'os/absent/{name}' for name in absent)))
+    alone = ''.join(f'#include "{file}"\n' for file in (lists, *(f'os/absent/{name}' for name in absent)))
+    declared = re.findall(r'^\w[^(/]*\b(kova_host\w*)\(', (ROOT / directory / lists).with_suffix('.h').read_text(), re.M)
     refused = {}
-    for triple in build_windows.TRIPLES:
-        done = subprocess.run([*map(str, build_windows.cc(windows, triple)), '-DKOVA_INTERFACE_ONLY', '-std=gnu11', '-fsyntax-only',
+    for triple, (source, how) in itertools.product(build_windows.TRIPLES, (
+            (alone, ['-DKOVA_INTERFACE_ONLY', '-fsyntax-only']), (f'#include "{lists}"\n', ['-S', '-emit-llvm', '-o', '-']))):
+        done = subprocess.run([*map(str, build_windows.cc(windows, triple)), *how, '-std=gnu11',
                                '-ferror-limit=0', '-Wall', '-Wextra', '-Werror', '-Wshorten-64-to-32', '-Wundefined-internal',
                                '-Wno-error=undefined-internal', '-Wno-unused-function', '-Wno-unknown-warning-option',
                                '-Wno-unterminated-string-initialization', f'-I{directory}', '-x', 'c', '-'],
@@ -283,8 +287,11 @@ def compiler_portable(scratch, directory, lists):
                 if not ('-Wundefined-internal' in text and path.endswith('os/sys.h'))]
         if done.returncode != 0 and not said:
             raise RuntimeError(f'{triple}: clang failed\n{done.stderr}')
+        if source != alone and done.returncode == 0:
+            defined = set(re.findall(r'^define .*?@(\w+)\(', done.stdout, re.M))
+            said += [f'{directory}/os/windows/ lacks `{name}`' for name in declared if name not in defined]
         for what in said:
-            refused.setdefault(what, []).append(triple)
+            refused.setdefault(what, {})[triple] = True
     found = [f'{what} ({", ".join(triples)})' for what, triples in refused.items()]
     return found + [f'{directory}/{lists} reads `core/` where the system isn\'t POSIX: take what it lacks there from os/sys.h'] * bool(found)
 

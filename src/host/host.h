@@ -47,7 +47,7 @@ int64_t kova_host_open_fds(int32_t *out, size_t out_len);
 int32_t kova_host_exec(const uint8_t *words, size_t words_len, size_t count);
 // errno's name without its E ("NOENT"), into `out`; its length.
 size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len);
-// errno's value: 0 ENOENT, 1 EACCES, 2 ENOTDIR.
+// errno's value: 0 ENOENT, 1 EACCES, 2 ENOTDIR, 3 EAGAIN.
 int32_t kova_host_errno_code(int32_t which);
 // Writes `text` to standard error with `write` alone.
 void kova_host_write_stderr(const uint8_t *text, size_t text_len);
@@ -203,8 +203,9 @@ int32_t kova_host_open_read(const uint8_t *path, size_t path_len);
 // `name` in the open directory `parent`, or the path `name` where that is -1: its descriptor, -errno.
 int32_t kova_host_open_dir(int32_t parent, const char *name);
 int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode);
-// Takes the directory's lock, held until `fd` closes: 0, -1 where another holds it, or errno.
-int32_t kova_host_try_dir_lock(int32_t fd);
+// Takes the lock of the open directory `dir`: a descriptor that holds it until it closes, -EAGAIN where another holds
+// it, or -errno.
+int32_t kova_host_dir_lock(int32_t dir);
 // Whether the open file is the one `path` names, through links.
 bool kova_host_same_file(int32_t fd, const char *path);
 bool kova_host_is_dir_at(int32_t fd, const char *name);

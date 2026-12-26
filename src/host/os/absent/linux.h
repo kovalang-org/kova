@@ -1,17 +1,6 @@
-// What only Linux has, on a system without it: no orphan reaches this process, no filter keeps a
+// What only Linux has, on a system without it: no filter keeps a
 // program from raising its core limit, and the C heap needs no pinning.
 #include <errno.h>
-
-bool kova_host_subreaper(void) {
-    return true;
-}
-
-int64_t kova_host_adopted(int32_t leader, int32_t *out, size_t out_len) {
-    (void)leader;
-    (void)out;
-    (void)out_len;
-    return 0;
-}
 
 void kova_host_core_limit_filter(void) {}
 

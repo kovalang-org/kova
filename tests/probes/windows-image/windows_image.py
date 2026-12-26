@@ -199,7 +199,9 @@ def check(programs, tool):
 
 def main(kova, work):
     os.environ['KOVA'] = kova
-    windows_lane.build(work / 'programs')
+    (work / 'programs').mkdir()
+    (work / 'scratch').mkdir()
+    windows_lane.link_pairs(work / 'programs', work / 'scratch')
     tool = shutil.which('llvm-readobj') or shutil.which('llvm-readobj-18')
     assert tool or not os.environ.get('GITHUB_ACTIONS'), 'llvm-readobj is missing'
     if not tool:

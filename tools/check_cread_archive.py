@@ -80,7 +80,8 @@ def main():
             parser.error('rebuild on x86-64 Linux')
         built = rebuild(work, args.rebuild)
         cross = {'linux-arm64': 'aarch64-linux-gnu.2.34', 'macos-arm64': f'aarch64-macos.{MACOS_MIN}'}
-        probe(work, built, cross=cross.get(args.rebuild))
+        if args.rebuild != 'windows-x86_64':  # that one's consumer is kova.exe itself (windows_compiler.py)
+            probe(work, built, cross=cross.get(args.rebuild))
         for name in ('libkova_cread.a', 'kova_cread.h'):
             if not filecmp.cmp(built / name, VENDOR / args.rebuild / name, shallow=False):
                 raise SystemExit(f'C reader: rebuilt {name} differs from the pin')

@@ -176,11 +176,12 @@ class RuntimeLayoutTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which('clang'), 'needs clang')
     def test_the_compilers_core_is_read_for_windows(self):
         with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as copy:
-            shutil.copytree(layout.ROOT / 'src/host', Path(copy) / 'host')
-            directory = Path(copy) / 'host'
+            directory = Path(copy) / 'src/host'
+            shutil.copytree(layout.ROOT / 'src/host', directory)
+            (Path(copy) / 'lib').symlink_to(layout.ROOT / 'lib')
             self.assertEqual(layout.compiler_portable(scratch, directory, 'host.c'), [])
             for file in ('core/crash.h', 'os/absent/guard.h'):
-                path = Path(copy) / 'host' / file
+                path = directory / file
                 before = path.read_text()
                 path.write_text(before + 'int32_t kova_host_a(void) { return fork(); }\n')
                 found = layout.compiler_portable(scratch, directory, 'host.c')
@@ -188,7 +189,10 @@ class RuntimeLayoutTest(unittest.TestCase):
                 self.assertIn('fork', found[0])
                 self.assertIn('(x86_64-pc-windows-msvc, aarch64-pc-windows-msvc)', found[0])
                 path.write_text(before)
-            path = Path(copy) / 'host/core/crash.h'
+            path = directory / 'host.h'
+            path.write_text(path.read_text() + 'int32_t kova_host_a(int32_t fd);\n')
+            self.assertRegex(layout.compiler_portable(scratch, directory, 'host.c')[0], 'os/windows/ lacks `kova_host_a`')
+            path = directory / 'core/crash.h'
             path.write_text(path.read_text() + 'static void a(void);\nvoid b(void);\nvoid b(void) { a(); }\n')
             self.assertIn("'a' has internal linkage but is not defined", layout.compiler_portable(scratch, directory, 'host.c')[0])
 

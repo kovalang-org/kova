@@ -3,7 +3,7 @@
 // programs take on the whole file conflicts with it. It is the open file's, so two opens in one process are two locks, and
 // Windows lets go of it as the file is closed, however its program ended.
 //
-// A wait needs neither a helper nor another try: a stop ends the call itself. A directory can't be locked: 4.
+// A wait needs neither a helper nor another try: a stop ends the call itself. A directory's lock is on a stream of its own (`kova_open_dir_lock`).
 #define KOVA_LOCK_BYTE ((uint64_t)INT64_MAX - 1)
 
 static uint8_t kova_fslock_take(HANDLE h, bool shared, bool just_try, const struct kova_stop *stop, const char *at) {

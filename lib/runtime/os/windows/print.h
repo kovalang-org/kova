@@ -1,8 +1,5 @@
 // Printing, to standard output and standard error (`stdout::print`), apart from the other streams (`os/sys.h`).
 
-// Windows' own `STATUS_PIPE_BROKEN`, an exit code no program has by chance.
-#define KOVA_EXIT_PIPE_BROKEN 0xC000014Bu
-
 // What is printed to a console by standard output, by standard error and by a `tty::Terminal`.
 struct kova_print_stream {
     struct kova_word_lock lock;

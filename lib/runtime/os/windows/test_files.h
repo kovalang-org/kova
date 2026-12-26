@@ -938,7 +938,7 @@ static void test_file_locks(void) {
     for (int i = 0; i < 3; i++) CHECK(pthread_join(id[i], NULL) == 0);
     CHECK(lock_within(file, 5000, &fd) == 0 && file_is(file, "content"));
     kova_os_file_unlock(NULL, fd, here);
-    // Two readers at once, by an open directory; no writer beside them. Neither a directory nor what isn't there.
+    // Two readers at once, by an open directory; no writer beside them. Not what isn't there.
     const int32_t top = dir_open(text(dir));
     int32_t one = -1, two = -1, three = -1;
     CHECK(kova_native_os_lock_entry(NULL, NULL, top, REF(text("lock")), true, false, &one, here) == 0);
@@ -952,7 +952,21 @@ static void test_file_locks(void) {
     CHECK(kova_native_os_lock_entry(NULL, NULL, top, REF(text("new")), false, false, &one, here) == 5);
     CHECK(kova_native_os_lock_entry(NULL, NULL, top, REF(text("new")), false, true, &one, here) == 0);
     kova_os_file_unlock(NULL, one, here);
-    CHECK(kova_native_os_lock_entry(NULL, NULL, top, REF(text(".")), true, false, &one, here) == 4);
+    // A directory's, by either name: two readers and no writer. It holds up neither the directory's move nor its removal.
+    char b[600], c[600];
+    const kova_string inner = in_dir(b, sizeof b, "inner"), moved = in_dir(c, sizeof c, "moved");
+    CHECK(kova_native_os_mkdir(REF(inner), 0777, here) == 0);
+    const int32_t in = dir_open(inner);
+    CHECK(kova_native_os_lock_entry(NULL, NULL, in, REF(text(".")), true, false, &one, here) == 0);
+    CHECK(kova_native_os_lock_entry(NULL, &over, top, REF(text("inner")), true, false, &two, here) == 0);
+    CHECK(kova_native_os_lock_entry(NULL, &over, top, REF(text("inner")), false, false, &three, here) == KOVA_TIMED_OUT);
+    kova_os_file_unlock(NULL, one, here);
+    kova_os_file_unlock(NULL, two, here);
+    CHECK(kova_native_os_lock_entry(NULL, &over, top, REF(text("inner")), false, false, &three, here) == 0);
+    CHECK(kova_native_os_rename(REF(inner), REF(moved), here) == 0);
+    CHECK(kova_native_os_remove_tree(REF(moved), here) == 0);
+    kova_os_file_unlock(NULL, three, here);
+    kova_os_close(NULL, in, here);
     kova_os_close(NULL, top, here);
     CHECK(kova_native_os_remove_tree(REF(text(dir)), here) == 0);
 }

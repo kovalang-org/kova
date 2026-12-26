@@ -6,7 +6,8 @@
 // system, `os/` what differs: `os/sys.h` says what a system supplies, `os/posix/` is what Linux and
 // macOS share, `os/absent/` the answers of a system that lacks a subject. This file alone picks a
 // system's files, by the compiler's predefined macros, so a cross build has those of its target.
-// A new system adds its two lists, around `core/`'s, and changes neither another's nor `core/`.
+// A new system adds its two lists, around `core/`'s, and changes neither another's nor `core/`. Windows' has the runtime's
+// files for its text, paths and handles in it, so what those know is written once.
 
 // ── What declares the system ────────────────────────────────────────────────────────────────
 #if defined(__linux__)
@@ -15,6 +16,16 @@
 #elif defined(__APPLE__)
 #include "os/darwin/system.h"
 #include "os/posix/system.h"
+#elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)
+#include "../../lib/runtime/os/windows/system.h"
+#include "os/windows/system.h"
+#include "../../lib/runtime/os/windows/failure.h"
+#include "../../lib/runtime/os/windows/text.h"
+#include "../../lib/runtime/os/windows/console.h"
+#include "../../lib/runtime/os/windows/paths.h"
+#include "../../lib/runtime/os/windows/access.h"
+#include "../../lib/runtime/os/windows/handles.h"
+#include "../../lib/runtime/os/windows/start.h"
 #elif !defined(KOVA_INTERFACE_ONLY)
 // Without a system, `core/` is read against the interface alone (tools/runtime_layout.py).
 #error "the compiler has no src/host/os/ files for this system"
@@ -64,7 +75,24 @@
 #include "os/posix/stack.h"
 #include "os/posix/crash.h"
 #include "os/darwin/sys.h"
+#include "os/absent/orphans.h"
 #include "os/absent/linux.h"
 #include "os/absent/include_trace.h"
 #include "os/darwin/crash_note.h"
+#elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/windows/errors.h"
+#include "os/windows/launch.h"
+#include "os/absent/guard.h"
+#include "os/windows/files.h"
+#include "os/windows/pipes.h"
+#include "os/windows/children.h"
+#include "os/windows/signals.h"
+#include "os/windows/report.h"
+#include "os/windows/settings.h"
+#include "os/windows/stack.h"
+#include "os/windows/crash.h"
+#include "os/windows/sys.h"
+#include "os/absent/linux.h"
+#include "os/absent/include_trace.h"
+#include "os/absent/crash_note.h"
 #endif

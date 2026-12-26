@@ -77,9 +77,12 @@ int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode) {
     return mkdirat(dir, name, (mode_t)mode) == 0 ? 0 : errno;
 }
 
-int32_t kova_host_try_dir_lock(int32_t fd) {
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
-    return errno == EWOULDBLOCK || errno == EINTR ? -1 : errno;
+int32_t kova_host_dir_lock(int32_t dir) {
+    const int32_t fd = kova_host_open_dir(dir, ".");
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+    const int err = errno;
+    close(fd);
+    return err == EWOULDBLOCK || err == EINTR ? -EAGAIN : -err;
 }
 
 bool kova_host_same_file(int32_t fd, const char *path) {

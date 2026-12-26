@@ -152,10 +152,10 @@ def lld_link(*argv, cwd):
     run([linker(), *argv], cwd=cwd)
 
 
-def build(out, headers):
+def build(out, headers, triples=TRIPLES):
     """OUT/<triple>/libkova-*.a. Their bytes don't depend on OUT."""
     jobs, archives = [], {}
-    for triple in TRIPLES:
+    for triple in triples:
         command = cc(headers, triple)
         for archive, source, flags in sources(triple, runtime_entries.flag(out / 'obj')):
             name = source.relative_to('lib/std') if archive == 'std' else Path(archive)
@@ -169,7 +169,7 @@ def build(out, headers):
         lld_link('/lib', f'/out:{archive}', *objects, cwd=out)  # an index of COFF names, which not every `ar` writes
     return {triple: {name: [Coff(o, (out / o).read_bytes()) for o in objects]
                      for (t, name), objects in ((a.parts, o) for a, o in archives.items()) if t == triple}
-            for triple in TRIPLES}
+            for triple in triples}
 
 
 class Coff:

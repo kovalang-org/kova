@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""The cases by `kova.exe` on Windows: what `check` and `doc` say there, held to what the compiler here says of the same.
+
+  tools/compiler_cases.py DIR    write into DIR what Windows needs: the cases, what the compiler here does, compiler_run.py
+
+DIR also needs `kova.exe` and its `kova-runtime`, as windows_compiler.py makes them. Then, there, with nothing but Python, and git for the cases that fetch:
+`python compiler_run.py kova.exe .` runs the cases and prints the verdict.
+
+Each case is checked as its own lane does, for a release and with every fix tried, and then twice as a person would, so that
+the first one's edits are compared and the second one's silence, always for Windows; so is each line of `check` in its
+`tests.txt`, for the target it names if it names one, and each question to `doc` in its `docs.txt`. Its other lines build or run. The other cases of the corpus hold the
+compiler here to `expected.txt`, so equal bytes are right ones. A case passes if every exit code, byte of output and file
+written is the same. tests/targets/windows-compiler.txt names each case that isn't, with why, and as `test NAME` each unit
+test of the compiler's (`windows_compiler.py --tests`) that fails there.
+
+The compiler here is kova-out/compiler's (dev_compiler.py), or `$KOVA`.
+"""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import target_cases  # also puts tools/gate on the path
+import case_files
+from case_program import lines, plain, words
+import run_cases
+
+TARGET = 'windows-x86_64'
+TOOLS = Path(__file__).resolve().parent
+KNOWN = target_cases.ROOT / 'tests/targets/windows-compiler.txt'
+
+
+def commands(case):
+    """The case's commands: each its words, the directory it runs in and what it adds to the environment."""
+    here = case_files.target(case)
+    internals = case / 'internals.txt'
+    check = ['check', f'--target={TARGET}', *([f'--internals={internals.read_text().strip()}'] if internals.exists() else [])]
+    yield [*check, '--release', '--fixes', here], '.', {}
+    yield [*check, here], '.', {}
+    yield [*check, here], '.', {}
+    for line in lines(case / 'tests.txt'):
+        kind, flags, env, _ = run_cases.variant(line)
+        if kind == 'check':
+            to = [] if any(flag.startswith('--target') for flag in flags) else [f'--target={TARGET}']
+            target = [] if any(not f.startswith('-') for f in flags) else [here]
+            yield ['check', *to, *([] if '--release' in flags else ['--release']), *flags, *target], '.', env
+    if (case / 'expected-doc.txt').is_file():
+        yield ['doc', '--list'], '.', {}
+    for line in lines(case / 'docs.txt'):
+        args, cwd = list(map(plain, words(line))), '.'
+        if args[:1] == ['cd'] and args[2:3] == ['&&']:
+            cwd, args = args[1], args[3:]
+        yield ['doc', *args], cwd, {}
+
+
+def left_out(case):
+    """Why the case has no commands there, or None."""
+    for line in case_files.needs(case):
+        if line.startswith('targets:') and case_files.target_skip(line, TARGET):
+            return 'is for other targets'
+    if any(path.is_symlink() for path in case.rglob('*') if path.relative_to(case).parts[0] != 'repos'):
+        return 'has a symbolic link in its folder'
+
+
+def variables(case, out, scratch):
+    """What its commands have in their environment. A case that fetches gets the repositories that its own lane makes, whole,
+    and a cache of its own; `$REPOS` is where they are there."""
+    if not (case / 'repos').is_dir():
+        return {}
+    env = case_files.environment(case, scratch, [])
+    made = scratch / 'repos' / case.name
+    shutil.copytree(made, out / 'repos' / case.name)
+    # Whoever unpacked them there is their owner, and git reads another's only if told to.
+    env.update(XDG_CACHE_HOME='$CACHE', GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_2='safe.directory', GIT_CONFIG_VALUE_2='*')
+    return {name: value.replace(str(made), '$REPOS') for name, value in env.items() if name.startswith('GIT_') or name == 'XDG_CACHE_HOME'}
+
+
+def pack(out, scratch):
+    (out / 'cases').mkdir(parents=True)
+    plan, out_of = {}, Counter()
+    for name, case in sorted(target_cases.case_paths().items()):
+        if why := left_out(case):
+            out_of[why] += 1
+            continue
+        run_cases.copy_case(case, out / 'cases' / name)
+        shared = variables(case, out, scratch)
+        # Only git needs these, and has them in what it made. An ordinary user of Windows can't unpack one.
+        for link in [path for path in (out / 'cases' / name).rglob('*') if path.is_symlink()]:
+            link.unlink()
+        plan[name] = [(words, cwd, shared | env) for words, cwd, env in commands(case)]
+    (out / 'commands.json').write_text(json.dumps(plan, indent=1), encoding='utf-8')
+    for tool in ('compiler_run.py', 'llvm_mingw.py', 'pinned.py'):
+        shutil.copy(TOOLS / tool, out)
+    known = dict(line.split(': ', 1) for line in lines(KNOWN))
+    if gone := {name for name in known if not name.startswith('test ')} - plan.keys():
+        sys.exit(f'{KNOWN.name} names what is no case there: {" ".join(sorted(gone))}')
+    (out / 'known.json').write_text(json.dumps(known, indent=1), encoding='utf-8')
+    print(f'{len(plan)} cases, {sum(map(len, plan.values()))} commands')
+    for why, count in out_of.most_common():
+        print(f'left out: {count} cases: {why}')
+
+
+def answers(kova, out):
+    """What the compiler here does with them."""
+    subprocess.run([sys.executable, out / 'compiler_run.py', kova, out, '--record'], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('dir', type=Path)
+    out = parser.parse_args().dir.absolute()
+    with tempfile.TemporaryDirectory(prefix='kova-repos-') as scratch:
+        pack(out, Path(scratch))
+    answers(Path(os.environ.get('KOVA') or target_cases.DEV_COMPILER).absolute(), out)
+
+
+if __name__ == '__main__':
+    main()

@@ -265,16 +265,15 @@ RECORDS_ABI = ['--target=x86_64-w64-mingw32', '-mms-bitfields', '-fno-function-s
 class Kova:
     """The compiler, and the archives that its programs are linked with."""
 
-    def __init__(self, scratch, out):
+    def __init__(self, scratch):
         self.scratch = scratch
         self.kova, self.env = compiler(scratch)
-        headers = build_windows.unpack(scratch)
+        self.headers = headers = build_windows.unpack(scratch)
         self.cc = [*build_windows.cc(headers, build_windows.X64), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
         self.built = scratch / 'built'
         self.built.mkdir()
-        build_windows.build(self.built, headers)
+        build_windows.build(self.built, headers, [build_windows.X64])
         self.archives_image, _ = build_windows.link_check(self.built, headers)
-        build_windows.link_suites(self.built, headers, out)
         self.imports = sorted((self.built / 'obj').glob('*.lib'))  # as link_check leaves them
         self.tls = self.built / 'obj' / f'{build_windows.TLS.stem}.o'
 
@@ -313,9 +312,13 @@ def plan(archives, imports=None):
                       *(f'import {dll} {" ".join(names.split())}' for dll, names in (imports or {}).items())])
 
 
-def link_kova(out, scratch, link):
-    """The Kova programs and the archives' check, each by lld-link and by Kova's linker."""
-    kova = Kova(scratch, out)
+def link(entry, to, *inputs):
+    subprocess.run([build_windows.linker(), '/nologo', '/nodefaultlib', '/subsystem:console', f'/entry:{entry}', f'/out:{to}', *inputs], check=True)
+
+
+def link_pairs(out, scratch):
+    """The Kova programs and the archives' check, each by lld-link and by Kova's linker, in the folder `out`."""
+    kova = Kova(scratch)
     c = {program: kova.compile(TOOLS / folder / file, *(RECORDS_ABI if program == 'records' else [])) for program, (folder, _, file) in PACKAGES.items() if file}
     called = []
     for dll, names in CALLED.items():
@@ -337,6 +340,7 @@ def link_kova(out, scratch, link):
     kova.build('hello', 'release', out / 'archives_own.exe',
                plan([kova.archive(kova.compile(build_windows.ROOT / build_windows.CHECK)), *kova.archives(None)],
                     build_windows.CHECK_IMPORTS))
+    return kova
 
 
 def build(out):
@@ -346,9 +350,6 @@ def build(out):
     for tool in ('clang', lld):
         subprocess.run([tool, '--version'], check=True)
 
-    def link(entry, to, *inputs):
-        subprocess.run([lld, '/nologo', '/nodefaultlib', '/subsystem:console', f'/entry:{entry}', f'/out:{to}', *inputs], check=True)
-
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
         for dll in ('kernel32', 'absent'):  # Windows has no absent.dll
@@ -357,7 +358,8 @@ def build(out):
                            check=True)
         subprocess.run(['clang', '--no-default-config', '--target=x86_64-pc-windows-msvc', '-ffreestanding', '-O1',
                         '-Wall', '-Wextra', '-Werror', '-c', TOOLS / 'windows_fixtures.c', '-o', scratch / 'fixtures.obj'], check=True)
-        link_kova(out, scratch, link)
+        kova = link_pairs(out, scratch)
+        build_windows.link_suites(kova.built, kova.headers, out)
         for program in sorted({program for program, _, _ in RUNS.values()}):
             if not (out / f'{program}.exe').exists():
                 entry = program if program not in ('bad_image', 'missing_dll') else 'ordinary'

@@ -55,7 +55,7 @@ jobs:
   # Every x86-64 or arm64 Linux run that builds the compiler links for macOS too. The archives depend only on their C
   # sources and recipe, so a run takes the last ones built from the same inputs: hosted Macs are often unavailable.
   darwin-cached:
-    if: ${{ !startsWith(inputs.only, 'macos-arm64') && !contains(fromJSON('["python-tests","runtime-conformance","windows-x86_64"]'), inputs.only) }}
+    if: ${{ !startsWith(inputs.only, 'macos-arm64') && !startsWith(inputs.only, 'windows-') && !contains(fromJSON('["python-tests","runtime-conformance"]'), inputs.only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -165,7 +165,7 @@ jobs:
     needs: [darwin-cached, darwin, linux-kits]
     # Only the Mac takes linux-kits: without them its job fails at the download, and the others still run. Without the
     # Darwin archives, Linux leaves out what links for macOS and its report names it; the run isn't green.
-    if: ${{ !cancelled() && inputs.only != 'windows-x86_64' }}
+    if: ${{ !cancelled() && !startsWith(inputs.only, 'windows-') }}
     name: >-
       ${{ fromJSON('{"ubuntu-24.04": "x86-64 Linux", "ubuntu-24.04-arm": "arm64 Linux", "macos-26": "arm64 macOS"}')[matrix.runner] }}
     strategy:
@@ -418,6 +418,44 @@ jobs:
           python3 tests/probes/watchdog.py "$timeout" --verbose --kill-after=5 150 \
             python3 tests/probes/zig_interop.py check "$RUNNER_TEMP/interop" "$MANIFEST"
 
+  # The compiler on Windows, on demand only (`only`): Linux builds it and does the cases, then Windows does them.
+  windows-compiler:
+    if: inputs.only == 'windows-compiler'
+    name: Compiler for Windows
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: &windows-source
+          ref: ${{ inputs.at }}
+          persist-credentials: false
+      - run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
+      - run: python3 tools/dev_compiler.py
+      - run: KOVA=kova-out/compiler/bin/kova python3 tools/windows_compiler.py --tests "$RUNNER_TEMP/compiler"
+      - run: python3 tools/compiler_cases.py "$RUNNER_TEMP/compiler"
+      - run: tar --zstd -cf compiler.tar.zst -C "$RUNNER_TEMP/compiler" .  # thousands of small files
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-compiler
+          path: compiler.tar.zst
+          if-no-files-found: error
+          overwrite: true
+
+  windows-check:
+    needs: windows-compiler
+    name: Compiler on x86-64 Windows
+    permissions: {}  # it needs no checkout: the runner's script comes with the cases
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: windows-compiler
+      - run: tar -xf compiler.tar.zst
+      - run: python compiler_run.py kova.exe .
+
   # The Windows lane, on demand only (`only`): Linux builds the programs, Windows runs them, Linux judges what they did.
   windows-programs:
     if: inputs.only == 'windows-x86_64'
@@ -428,9 +466,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with: &windows-source
-          ref: ${{ inputs.at }}
-          persist-credentials: false
+        with: *windows-source
       - run: python3 tools/windows_lane.py build "$RUNNER_TEMP/programs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

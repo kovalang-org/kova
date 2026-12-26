@@ -2075,6 +2075,11 @@ fn run_git(args: []String, io: std::Io) process::Output!std::IoError {
     if env::get("GIT_ALLOW_PROTOCOL", io) == null {
         c.env->put("GIT_ALLOW_PROTOCOL", "https:ssh")
     }
+    if host::this_names() == host::Names.Windows {
+        // A `git` there can be a batch file that calls another `git`, which its shell looks for first
+        // in the working directory: in the package, which nobody may have read yet.
+        c.env->put("NoDefaultCurrentDirectoryInExePath", "1")
+    }
     // What git says is read in English: the refusal of a protocol.
     c.env->put("LC_ALL", "C")
     return try c.run(process::Stdin.Empty, io)
@@ -2219,6 +2224,7 @@ fn (rs: mut Resolver)->fetch(
         return null
     }
     var outcome: process::Output = own cloned
+    var links = Set<String>.new()
     if succeeded(outcome) {
         let ref = "refs/tags/${tag}"
         let tagged: ?process::Output = try rs.git_at(
@@ -2294,6 +2300,20 @@ fn (rs: mut Resolver)->fetch(
             }
             outcome = own checked
         }
+        if fetched_ok && succeeded(outcome) {
+            let listed: ?process::Output = try rs.git_at(
+                tmp,
+                ["-C", tmp, "ls-files", "--stage", "-z"],
+                a,
+                mut diags,
+                io,
+            )
+            if listed == null {
+                return null
+            }
+            outcome = own listed
+            links = listed_links(outcome.stdout)
+        }
     }
     if !succeeded(outcome) {
         var detail = ""
@@ -2341,7 +2361,7 @@ fn (rs: mut Resolver)->fetch(
         )
         return null
     }
-    let hash: String = try tree_hash(tmp, true, io) ?? ""
+    let hash: String = try tree_hash(tmp, links, io) ?? ""
     let before: usize = diags.items.len()
     let node: ?u32 = try rs->read_node(tmp, a, hash, true, true, mut diags, io)
     if node == null || diags.items.len() > before {
@@ -2427,7 +2447,7 @@ fn pin_verified(cache: String, dir: String, hash: String, io: std::Io) ?fs::Lock
 
 // Whether the cache entry `dir` holds the files of `hash`, and nothing else.
 fn verified(dir: String, hash: String, io: std::Io) bool!std::IoError {
-    let got: ?String!std::IoError = tree_hash(dir, false, io)
+    let got: ?String!std::IoError = tree_hash(dir, null, io)
     if (
         got.error == std::IoError.NotFound
         || got.error == std::IoError.NotDir
@@ -2611,13 +2631,27 @@ fn tree_size(p: String, io: std::Io) ?u64 {
     return total
 }
 
-// The hash of the package in `p`. With `prune`, a fetch's, everything else
-// in `p`, the repository's history included, is deleted first; without, the
-// cache's, null if there is anything else.
-fn tree_hash(p: String, prune: bool, io: std::Io) ?String!std::IoError {
+// The links among the files that git lists in `stage`. Where git can't make one, as on Windows, it
+// writes a plain file with the target in it, which only this list tells from another.
+fn listed_links(stage: String) Set<String> {
+    var links = Set<String>.new()
+    for file in stage.split("\x00") {
+        let cut: ?std::Cut = file.cut("\t")
+        if cut != null && cut.before.starts_with("120000 ") {
+            links->add(cut.after.clone())
+        }
+    }
+    return links
+}
+
+// The hash of the package in `p`. With `links`, those a fetch's files hold (`listed_links`), everything
+// else in `p`, them and the repository's history included, is deleted first; without, the
+// cache's, null if there is anything else. A link goes by the name found on the disk: a path that git
+// lists can lead out of `p`, where names differ by case alone and another link took a directory's place.
+fn tree_hash(p: String, links: ?Set<String>, io: std::Io) ?String!std::IoError {
     let manifest: ?fs::Stat = try fs::lstat(join(p, "kova.toml"), io)
     let text: String
-    if manifest != null && manifest.kind == fs::Kind.File {
+    if manifest != null && manifest.kind == fs::Kind.File && !linked(links, "kova.toml") {
         text = try read_file(join(p, "kova.toml"), io)
     } else {
         text = ""
@@ -2631,13 +2665,15 @@ fn tree_hash(p: String, prune: bool, io: std::Io) ?String!std::IoError {
         return std::IoError.NotFound
     }
     for e in top {
-        if e.kind == fs::Kind.File && e.name == "js.js" {
+        if e.kind == fs::Kind.File && e.name == "js.js" && !linked(links, e.name) {
             // With what it imports.
             sources->append(["js.js", "js/"])
         }
     }
     for e in top {
-        if e.kind == fs::Kind.File && keeps(sources, e.name) {
+        if linked(links, e.name) {
+            gone->push(e.name.clone())
+        } else if e.kind == fs::Kind.File && keeps(sources, e.name) {
             paths->push(e.name.clone())
         } else if e.kind == fs::Kind.Dir && keeps_dir(sources, e.name) {
             walked->push(e.name.clone())
@@ -2656,7 +2692,7 @@ fn tree_hash(p: String, prune: bool, io: std::Io) ?String!std::IoError {
                 let entry_path = "${rel}/${e.name}"
                 if e.kind == fs::Kind.Dir && !(modules && e.name == "testdata") {
                     stack->push(own entry_path)
-                } else if e.kind == fs::Kind.File {
+                } else if e.kind == fs::Kind.File && !linked(links, entry_path) {
                     // A module's test data, a link, or anything else that is no
                     // file is not part of the package.
                     paths->push(own entry_path)
@@ -2666,7 +2702,7 @@ fn tree_hash(p: String, prune: bool, io: std::Io) ?String!std::IoError {
             }
         }
     }
-    if !prune && gone.len() > 0 {
+    if links == null && gone.len() > 0 {
         return null
     }
     for name in gone {
@@ -2683,6 +2719,10 @@ fn tree_hash(p: String, prune: bool, io: std::Io) ?String!std::IoError {
         h->update(bytes)
     }
     return "b3:${hex::encode(h.digest())}"
+}
+
+fn linked(links: ?Set<String>, path: String) bool {
+    return links != null && links.contains(path)
 }
 
 // Whether a dependency's files hold the file `p`, from the package's

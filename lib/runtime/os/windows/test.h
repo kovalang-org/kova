@@ -60,6 +60,7 @@ static DWORD in_child_code(child_main *run, const char *arg, char *got, size_t s
 
 static int in_child(child_main *run, const char *arg, char *got, size_t size) {
     const DWORD code = in_child_code(run, arg, got, size);
+    if (code >= CHILD_ABORTED && code != (DWORD)STATUS_STACK_BUFFER_OVERRUN) fprintf(stderr, "  exit code %#lx\n", code);
     return code == (DWORD)STATUS_STACK_BUFFER_OVERRUN ? CHILD_ABORTED : code < CHILD_ABORTED ? (int)code : CHILD_OTHER;
 }
 

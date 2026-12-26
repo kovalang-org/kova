@@ -16,6 +16,9 @@
 #include <windows.h>
 #include <winternl.h>
 
+// How a program ends that printed to a pipe no one reads: Windows' own `STATUS_PIPE_BROKEN`, an exit code no program has by chance.
+#define KOVA_EXIT_PIPE_BROKEN 0xC000014Bu
+
 // Kova's code keeps System V's convention on x86-64, where C for Windows has one of its own. On
 // arm64 the two are the same.
 #if defined(__x86_64__)

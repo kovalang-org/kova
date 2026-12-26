@@ -47,6 +47,10 @@ size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len) {
         KOVA_HOST_ERRNO(NAMETOOLONG)
         KOVA_HOST_ERRNO(NOSYS)
         KOVA_HOST_ERRNO(LOOP)
+        KOVA_HOST_ERRNO(NOTEMPTY)
+#ifdef EOTHER
+        KOVA_HOST_ERRNO(OTHER)
+#endif
 #ifdef ELIBBAD
         KOVA_HOST_ERRNO(LIBBAD)
 #endif
@@ -72,5 +76,5 @@ size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len) {
 }
 
 int32_t kova_host_errno_code(int32_t which) {
-    return which == 0 ? ENOENT : which == 1 ? EACCES : ENOTDIR;
+    return which == 0 ? ENOENT : which == 1 ? EACCES : which == 2 ? ENOTDIR : EAGAIN;
 }

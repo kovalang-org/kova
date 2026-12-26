@@ -10,6 +10,8 @@
 #elif defined(__APPLE__)
 #include "os/darwin/system.h"
 #include "os/posix/system.h"
+#elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/windows/system.h"
 #elif !defined(KOVA_INTERFACE_ONLY)
 // Without a system, `core/` is read against the interface alone (tools/runtime_layout.py).
 #error "the compiler has no src/hosted/os/ files for this system"
@@ -42,4 +44,6 @@
 #include "os/posix/process.h"
 #include "os/darwin/sys.h"
 #include "os/posix/fork.h"
+#elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/windows/sys.h"
 #endif

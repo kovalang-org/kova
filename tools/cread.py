@@ -12,6 +12,7 @@ ARCHIVES = {
     'macos-arm64': '2ffb104f20d058ce3abb16b8b2d27fac186ea083d7063c89eff651203be73b28',
     'linux-arm64': 'e5ef2b1454daea69eb39fae531be758c22dc5d77d33aea59b47603650c02276a',
     'linux-x86_64': 'cae9799f711eb506ab97c26e203674e98caf89e8b73ca7ce296e9f7c608a13cb',
+    'windows-x86_64': '1cc0b7876d4e8a91299299038ee22f74739ec68644f2242ab7a6e97ff6f22c49',
 }
 
 

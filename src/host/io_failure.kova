@@ -131,6 +131,7 @@ pub fn Cause.system(error: SystemError) Cause {
         "NFILE" => return Cause.SystemFdQuotaExceeded
         "IO" => return Cause.InputOutput
         "EXIST" => return Cause.PathAlreadyExists
+        "NOTEMPTY" => return Cause.DirNotEmpty
         "TXTBSY" => return Cause.FileBusy
         "BUSY" => return Cause.DeviceBusy
         "NODEV", "NXIO" => return Cause.NoDevice
@@ -255,7 +256,7 @@ fn (f: FileFailure).message_on(n: Names, command: ?String) String {
     var out = "error: "
     out->append(doing.what(n))
     out->append(": ")
-    out->append(doing.why(f.cause))
+    out->append(doing.why(f.cause, n))
     out->append(": ")
     out->append(doing.fix(f.cause, class ?? Class.Unclassed, n, command))
     out->append("\n")
@@ -294,16 +295,35 @@ fn (d: Doing).what(n: Names) String {
 }
 
 // `EACCES` on a write names the directory; `EPERM` is a file of another user's in a sticky
-// directory, or an immutable one, in a directory that may well be writable.
-fn (d: Doing).why(cause: Cause) String {
+// directory, or an immutable one, in a directory that may well be writable. Windows gives its one
+// refusal also for a file that another program has open for itself.
+fn (d: Doing).why(cause: Cause, n: Names) String {
     if cause == Cause.AccessDenied {
+        let held: String
+        match n {
+            Names.Unix => held = ""
+            Names.Windows => held = "another program has it open, or "
+        }
         match d {
-            Doing.WriteSource => return "the directory `${d.dir}` isn't writable"
-            Doing.WriteOutput => return "the directory `${d.dir}` isn't writable"
+            Doing.WriteSource => return "${held}the directory `${d.dir}` isn't writable"
+            Doing.WriteOutput => return "${held}the directory `${d.dir}` isn't writable"
             _ => {}
         }
     }
+    if d.unexpanded(n) {
+        return "no file there can have a `*` or a `?` in its name"
+    }
     return cause.reason()
+}
+
+// Whether it is a pattern that a shell of Unix's would have turned into the files' names.
+fn (d: Doing).unexpanded(n: Names) bool {
+    match d {
+        Doing.ReadPackage => {
+            return n == Names.Windows && (d.path.contains("*") || d.path.contains("?"))
+        }
+        _ => return false
+    }
 }
 
 fn (d: Doing).fix(cause: Cause, class: Class, n: Names, command: ?String) String {
@@ -317,6 +337,9 @@ fn (d: Doing).fix(cause: Cause, class: Class, n: Names, command: ?String) String
     }
     match d {
         Doing.ReadPackage => {
+            if d.unexpanded(n) {
+                return "name one file or a package's directory: a shell of Windows' passes a pattern on as it is"
+            }
             match class {
                 Class.Missing => {
                     return "name an existing path in a package, or a standalone `.kova` file"
@@ -352,10 +375,15 @@ fn (d: Doing).fix(cause: Cause, class: Class, n: Names, command: ?String) String
         Doing.WriteSource => {
             match class {
                 Class.Denied => {
-                    if command != null {
-                        return "make it writable, or run `kova ${command} --release`, which skips automatic source rewrites"
+                    let close: String
+                    match n {
+                        Names.Unix => close = ""
+                        Names.Windows => close = "close that program, or "
                     }
-                    return "make it writable"
+                    if command != null {
+                        return "${close}make it writable, or run `kova ${command} --release`, which skips automatic source rewrites"
+                    }
+                    return "${close}make it writable"
                 }
                 Class.Full => return "${room}, then run again"
                 Class.Missing => return "run again: it was moved or deleted while kova ran"

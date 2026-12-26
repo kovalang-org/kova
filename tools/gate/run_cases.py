@@ -20,11 +20,11 @@ import case_snapshot as snapshot
 
 
 def copy_case(case, dest):
-    # Only testdata contains links that are themselves fixture inputs.
+    # Only testdata and a dependency's repository contain links that are themselves fixture inputs.
     shutil.copytree(case, dest, symlinks=True)
     for path in dest.rglob('*'):
         rel = path.relative_to(dest)
-        if path.is_symlink() and 'testdata' not in rel.parts:
+        if path.is_symlink() and not {'testdata', 'repos'} & {*rel.parts}:
             path.unlink()
             shutil.copyfile(case / rel, path)
     stand_in = case / 'std-files.txt'
