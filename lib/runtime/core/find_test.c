@@ -33,18 +33,6 @@ static size_t reference(const uint8_t *items, size_t count, uint8_t b) {
 
 static unsigned long failures;
 
-static void check_any(const uint8_t *items, size_t count, uint8_t b, const char *what);
-
-// `kova_find_byte`, then the searches for any of three bytes, `b` among them.
-static void check(const uint8_t *items, size_t count, uint8_t b, const char *what) {
-    check_any(items, count, b, what);
-    const size_t want = reference(items, count, b), got = kova_find_byte(items, count, b);
-    if (got == want) return;
-    if (failures++ < 20)
-        fprintf(stderr, "%s: offset %zu count %zu byte %u: got %zu, want %zu\n", what,
-                (size_t)((uintptr_t)items & 63), count, b, got, want);
-}
-
 static size_t any_reference(const uint8_t *items, size_t count, uint32_t set) {
     for (size_t i = 0; i < count; i++)
         if (kova_find_in_set(items[i], set)) return i;
@@ -57,21 +45,25 @@ static size_t last_any_reference(const uint8_t *items, size_t count, uint32_t se
     return count;
 }
 
-static void check_set(const uint8_t *items, size_t count, uint32_t set, const char *what) {
-    size_t want = any_reference(items, count, set), got = kova_find_any(items, count, set);
-    if (got != want && failures++ < 20)
+static void check_set(const uint8_t *items, size_t count, uint32_t set, size_t first, size_t last, const char *what) {
+    size_t got = kova_find_any(items, count, set);
+    if (got != first && failures++ < 20)
         fprintf(stderr, "%s, any: offset %zu count %zu set %06x: got %zu, want %zu\n", what,
-                (size_t)((uintptr_t)items & 63), count, set, got, want);
-    want = last_any_reference(items, count, set), got = kova_find_last_any(items, count, set);
-    if (got != want && failures++ < 20)
+                (size_t)((uintptr_t)items & 63), count, set, got, first);
+    got = kova_find_last_any(items, count, set);
+    if (got != last && failures++ < 20)
         fprintf(stderr, "%s, last any: offset %zu count %zu set %06x: got %zu, want %zu\n", what,
-                (size_t)((uintptr_t)items & 63), count, set, got, want);
+                (size_t)((uintptr_t)items & 63), count, set, got, last);
 }
 
 // `kova_find_control` for the bytes below 0x20, `a` and `b`.
-static void check_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b, const char *what) {
+static size_t control_reference(const uint8_t *items, size_t count, uint8_t a, uint8_t b) {
     size_t want = 0;
     while (want < count && items[want] >= 0x20 && items[want] != a && items[want] != b) want++;
+    return want;
+}
+
+static void check_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b, size_t want, const char *what) {
     const size_t got = kova_find_control(items, count, a, b);
     if (got != want && failures++ < 20)
         fprintf(stderr, "%s, control: offset %zu count %zu bytes %02x, %02x: got %zu, want %zu\n", what,
@@ -85,19 +77,29 @@ static void controls(void) {
         for (size_t at = 0; at < 100; at++) {
             memset(buf, at & 1 ? 0x20 : 0xff, sizeof buf);
             buf[at + 3] = (uint8_t)b;
-            check_control(buf + 3, 100, '"', '\\', "each byte");
-            check_control(buf + 3, 100, 0x7f, 0x7f, "each byte");
+            check_control(buf + 3, 100, '"', '\\', control_reference(buf + 3, 100, '"', '\\'), "each byte");
+            check_control(buf + 3, 100, 0x7f, 0x7f, control_reference(buf + 3, 100, 0x7f, 0x7f), "each byte");
         }
 }
 
-// `kova_find_any` and `kova_find_last_any` for `b` with two other bytes, the same byte three
-// times, and `b` twice with another.
-static void check_any(const uint8_t *items, size_t count, uint8_t b, const char *what) {
-    check_set(items, count, b | 0x7a7900u, what);
-    check_set(items, count, b * 0x010101u, what);
-    check_set(items, count, (uint32_t)b << 16 | (uint32_t)b << 8 | 0x7a, what);
-    check_control(items, count, b, 0x7a, what);
-    check_control(items, count, 0x7a, b, what);
+// Besides `b`, the sets add only 'y' and 'z'. Neither occurs in these ranges, so one
+// forward and one backward byte loop give the answers for all three sets and `find_byte`.
+static void check(const uint8_t *items, size_t count, uint8_t b, const char *what) {
+    const size_t first = reference(items, count, b);
+    size_t last = count;
+    if (first < count) {
+        do last--; while (items[last] != b);
+    }
+    const size_t got = kova_find_byte(items, count, b);
+    if (got != first && failures++ < 20)
+        fprintf(stderr, "%s: offset %zu count %zu byte %u: got %zu, want %zu\n", what,
+                (size_t)((uintptr_t)items & 63), count, b, got, first);
+    check_set(items, count, b | 0x7a7900u, first, last, what);
+    check_set(items, count, b * 0x010101u, first, last, what);
+    check_set(items, count, (uint32_t)b << 16 | (uint32_t)b << 8 | 0x7a, first, last, what);
+    const size_t control = control_reference(items, count, b, 0x7a);
+    check_control(items, count, b, 0x7a, control, what);
+    check_control(items, count, 0x7a, b, control, what);
 }
 
 // The places of a range of `count` bytes at `items` a search is tried with its byte at: every
@@ -187,6 +189,7 @@ static void random_ranges(void) {
     uint64_t seed = 0x9e3779b97f4a7c15u;
     for (unsigned round = 0; round < 200000; round++) {
         if (round % 10000 == 0) {
+            // At most 249 values from 0x7e, wrapping through 0x76: no 'y' or 'z' (`check`).
             const unsigned spread = 2u + round / 10000 * 13;
             for (size_t i = 0; i < size; i++) {
                 seed = seed * 6364136223846793005u + 1442695040888963407u;
@@ -199,7 +202,9 @@ static void random_ranges(void) {
         check(buf + start, count, (uint8_t)(0x7e + (seed >> 8) % 6), "random");
         // Any of three of the bytes the buffer holds, so the first and the last found are far
         // apart.
-        check_set(buf + start, count, (uint32_t)(0x7e7e7e + (seed & 0x030303)), "random");
+        const uint32_t set = (uint32_t)(0x7e7e7e + (seed & 0x030303));
+        check_set(buf + start, count, set, any_reference(buf + start, count, set),
+                  last_any_reference(buf + start, count, set), "random");
     }
 }
 

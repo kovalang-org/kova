@@ -129,63 +129,40 @@ test "std's C tables never read this machine's headers" (io: std::Io) {
     try fs::remove_tree(dir, io)
 }
 
-test "a program that imports one module of std checks, whichever module it is" (io: std::Io) {
-    let s: StdProducer = try repo_std(host::running_target(), io)
-    let dir: String = try fs::mkdtemp(io)
-    var assets = CommandStd{ .. }
-    for module in s.files.modules() {
-        try put_product("${dir}/main.kova", "import ${module}\n\nfn main() {}\n", io)
-        var local = package::Local{ .. }
-        local.files->push(
-            package::File{
-                path: "main.kova",
-                read: "main.kova",
-                module: "",
-                root: true,
-                package: null,
-                ..
-            },
-        )
-        // One module is for a page alone.
-        let build_for: target::Target
-        if module == "std::browser" {
-            build_for = target::BROWSER_WASM
+test "each native std module checks as the only import" (io: std::Io) {
+    try check_std_imports(host::running_target(), io)
+}
+
+test "the browser std module checks as the only import" (io: std::Io) {
+    try check_std_imports(target::BROWSER_WASM, io)
+}
+
+fn check_std_imports(build_for: target::Target, io: std::Io) !std::IoError {
+    var session: Session = try repo_session(build_for, io)
+    let modules: List<String> = session.request.std_modules.clone()
+    for module in modules {
+        if (module == "std::browser") != build_for.is_browser() {
+            continue
+        }
+        var files = List<diag::Source>.new()
+        files->push(diag::Source.init("main.kova", "import ${module}\n\nfn main() {}\n"))
+        let result: SessionResult = session->snapshot(own files, false)
+        // An unused import is a warning, except of the modules only std may import.
+        let want: String
+        if tables::std_only_of(module) != null {
+            want = "not-built"
         } else {
-            build_for = host::running_target()
+            want = "unused-import"
         }
-        let input = CheckInput{
-            dir: dir.clone(),
-            local: own local,
-            release: false,
-            report_format: true,
-            inputs: SourceInputs.new(),
-            build_for: build_for,
-            ..
-        }
-        var inventory = checker::CheckInventory{ .. }
-        let checked: CheckAttempt = input.run_with_library(mut assets, null, mut inventory, io)
-        match checked {
-            CheckAttempt.Checked => {
-                // An import nothing uses is a warning, except of the modules only std may import.
-                let diags: []diag::Diagnostic = checked.snapshot.diags
-                let want: String
-                if tables::std_only_of(module) != null {
-                    want = "not-built"
-                } else {
-                    want = "unused-import"
-                }
-                for d in diags {
-                    if d.name != want || d.file != "main.kova" {
-                        panic("import ${module}: ${d.file}:${d.line}: ${d.message}")
-                    }
-                }
-                testing::expect(diags.len() == 1)
+        for d in result.reports.items {
+            if d.name != want || d.file != "main.kova" {
+                panic("import ${module}: ${d.file}:${d.line}: ${d.message}")
             }
-            _ => panic("import ${module}: not checked")
         }
-        try fs::remove("${dir}/main.kova", io)
+        if result.discard || result.gap != null || result.reports.items.len() != 1 {
+            panic("import ${module}: not checked")
+        }
     }
-    try fs::remove_tree(dir, io)
 }
 
 test "a warning in std still leaves a library to check against" (io: std::Io) {

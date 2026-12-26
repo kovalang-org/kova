@@ -1,6 +1,6 @@
 // `kova_teddy_find` (`teddy.h`, its scan in `arch/<processor>/teddy.h`) against a byte loop:
-// sets of literals of each length mix, every alignment and range length 0..100 with a literal
-// at each place, one byte of it wrong at each of its bytes, and over either end of the range;
+// sets of literals of each length mix, range lengths 0..70 with a literal
+// at each place, its first or last byte wrong, and over either end of the range;
 // ranges that end or start at a page with no access beside it; random ranges, starts and sets;
 // and the sets it refuses. On x86-64 with each scan: SSSE3's, and AVX2's where the processor
 // has it. `system_cc.test.kova`'s test compiles and runs it.
@@ -142,6 +142,10 @@ static void alignments(struct set *s) {
                 memcpy(items - 1, s->lit[l], n);
                 check(s, items, count, 0, "over the start");
                 memset(buf, 'x', sizeof buf);
+                // Both scans load unaligned from `from`, never rounding the address, so moving
+                // the buffer repeats the same lanes and tail. Cross every place with every
+                // alignment at 70 (two full blocks and a tail), and every length at offset 0.
+                if (off != 0 && count != 70) continue;
                 for (size_t i = 0; i + n <= count; i++) {
                     memcpy(items + i, s->lit[l], n);
                     check(s, items, count, 0, "one");

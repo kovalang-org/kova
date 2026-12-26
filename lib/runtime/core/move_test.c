@@ -13,16 +13,12 @@
 #include <unistd.h>
 
 #define SIZE 4800
-static uint8_t buffer[SIZE], want[SIZE], held[SIZE];
+static uint8_t initial[SIZE], buffer[SIZE], want[SIZE], held[SIZE];
 static unsigned long failures;
-
-static void fill(void) {
-    for (size_t i = 0; i < SIZE; i++) buffer[i] = (uint8_t)(i * 131 + i / 251);
-}
 
 // Move `n` bytes from `buffer + from` to `buffer + to` and check the whole buffer.
 static void check(size_t to, size_t from, size_t n, const char *what) {
-    fill();
+    memcpy(buffer, initial, SIZE);
     memcpy(want, buffer, SIZE);
     for (size_t i = 0; i < n; i++) held[i] = buffer[from + i];
     for (size_t i = 0; i < n; i++) want[to + i] = held[i];
@@ -56,6 +52,7 @@ static void pages(void) {
 }
 
 int main(void) {
+    for (size_t i = 0; i < SIZE; i++) initial[i] = (uint8_t)(i * 131 + i / 251);
     for (size_t n = 0; n <= 300; n++)
         for (size_t to = 0; to < 16; to++)
             for (size_t from = 0; from < 16; from++) check(1024 + to, 64 + from, n, "apart");

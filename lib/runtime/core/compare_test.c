@@ -39,23 +39,24 @@ static const uint8_t pairs[][2] = {{0x00, 0x01}, {0x7f, 0x80}, {0x00, 0xff}, {'a
 // `n` equal bytes at `a` and `b`, then each place unequal in turn, each pair both ways round,
 // with the bytes after it unequal the other way, which must not count.
 static void each_place(uint8_t *a, uint8_t *b, size_t n) {
-    for (size_t i = 0; i < n; i++) a[i] = b[i] = (uint8_t)(i * 37 + 11);
+    uint8_t same[n + 1];
+    for (size_t i = 0; i < n; i++) same[i] = a[i] = b[i] = (uint8_t)(i * 37 + 11);
     check(a, b, n, "equal");
     for (size_t p = 0; p < n; p++) {
         for (size_t k = 0; k < sizeof pairs / sizeof *pairs; k++) {
             for (int swap = 0; swap < 2; swap++) {
                 a[p] = pairs[k][swap];
                 b[p] = pairs[k][!swap];
-                for (size_t i = p + 1; i < n; i++) {
-                    a[i] = pairs[k][!swap];
-                    b[i] = pairs[k][swap];
-                }
+                const size_t tail = n - p - 1;
+                memset(a + p + 1, b[p], tail);
+                memset(b + p + 1, a[p], tail);
                 check(a, b, n, "one unequal");
-                for (size_t i = p + 1; i < n; i++) a[i] = b[i] = (uint8_t)(i * 37 + 11);
+                memcpy(a + p + 1, same + p + 1, tail);
+                memcpy(b + p + 1, same + p + 1, tail);
                 check(a, b, n, "one unequal, the rest equal");
             }
         }
-        a[p] = b[p] = (uint8_t)(p * 37 + 11);
+        a[p] = b[p] = same[p];
     }
 }
 
