@@ -235,6 +235,7 @@ ROUTES = (
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
     Route('CLI output contract', KOVA_CLI + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
           fast=frozenset({'cli-smoke'})),
+    Route('compile-only targets', r'src/target/target\.kova$', cases=('=compile_only_target',)),
     Route('build outputs', r'src/(?:build_outputs|library_outputs|output_products)', gate=frozenset({'native-probes'})),
     Route('package initialization', r'src/(?:package|command_line|init\.)', gate=frozenset({'native-probes'})),
     Route('Git dependencies', r'src/(?:package|command_line|add\.)',

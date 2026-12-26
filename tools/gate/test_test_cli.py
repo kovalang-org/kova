@@ -1569,7 +1569,7 @@ class FastCheckout(unittest.TestCase):
         self.write('.gitignore', 'kova-out/\n')
         self.write('tools/selfhost/cases-ratchet.tsv', 'programs/example\tcheck\tformat probe\t1\n')
         self.write('tests/cases/programs/example/expected.txt', 'exit: 0\n\nrun: ok\n')
-        for case in ('cabi', 'err_module_names', 'deps'):
+        for case in ('cabi', 'err_module_names', 'deps', 'compile_only_target'):
             self.write(f'tests/cases/programs/{case}/expected.txt', 'exit: 1\n')
         for tool in ('tools/selfhost/routing.py', 'tools/gate/verdicts.py'):
             self.write(tool, (t.ROOT / tool).read_text())
@@ -1806,7 +1806,7 @@ class FastSelection(FastCheckout):
         for path, extra, dev in (
             ('checker/rules_moves.kova', ['cases', 'mixed-fuzz'], ['cases', 'mixed-fuzz']),
             ('parser/new.kova', ['cases', 'mixed-fuzz', 'selfhost'], ['cases', 'mixed-fuzz']),
-            ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', [], []),
+            ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', ['cases'], ['cases']),
             ('native_link.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
             ('check_report.kova', ['cases', 'core', 'cli-smoke', 'mixed-fuzz'], ['cases', 'core', 'cli-smoke', 'mixed-fuzz']),
         ):
