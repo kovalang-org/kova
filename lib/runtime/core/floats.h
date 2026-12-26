@@ -505,15 +505,6 @@ KOVA_FN unsigned kova_fixed_pop(unsigned __int128 *n, uint64_t base) {
     return r;
 }
 
-KOVA_FN void kova_fixed_pair(char *out, unsigned pair) {
-    static const char digits[] =
-        "00010203040506070809" "10111213141516171819" "20212223242526272829"
-        "30313233343536373839" "40414243444546474849" "50515253545556575859"
-        "60616263646566676869" "70717273747576777879" "80818283848586878889"
-        "90919293949596979899";
-    memcpy(out, digits + 2 * pair, 2);
-}
-
 // The rounded integer counts units of 10^-places; split its digits at the point.
 KOVA_FN void kova_fixed_digits(kova_string *o, unsigned __int128 n, bool neg, int places) {
     char buf[39 + 1 + 1]; // Up to 39 digits in 128 bits, plus point and sign.
@@ -523,17 +514,17 @@ KOVA_FN void kova_fixed_digits(kova_string *o, unsigned __int128 n, bool neg, in
         if (places & 1) *--p = (char)('0' + kova_fixed_pop(&n, 10));
         for (int i = 0; i < places / 2; i++) {
             p -= 2;
-            kova_fixed_pair(p, kova_fixed_pop(&n, 100));
+            kova_decimal_pair(p, kova_fixed_pop(&n, 100));
         }
         *--p = '.';
     }
     while (n >= 100) {
         p -= 2;
-        kova_fixed_pair(p, kova_fixed_pop(&n, 100));
+        kova_decimal_pair(p, kova_fixed_pop(&n, 100));
     }
     if (n >= 10) {
         p -= 2;
-        kova_fixed_pair(p, (unsigned)n);
+        kova_decimal_pair(p, (unsigned)n);
     } else {
         *--p = (char)('0' + (unsigned)n);
     }

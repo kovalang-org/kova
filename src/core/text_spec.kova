@@ -90,13 +90,7 @@ fn (w: mut BodyLowering)->text_scope_end(
         return
     }
     let fill: String = utf8_of(spec.fill)
-    var side: u64 = 0
-    match spec.align {
-        ast::Align.Right => side = 1
-        ast::Align.Center => side = 2
-        _ => {}
-    }
-    let align: ValueId = w.graph->emit(SIGNED32, Op.Iconst{ bits: side })
+    let align: ValueId = w->text_alignment(spec.align)
     let bytes: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(fill) })
     let len: ValueId = w.graph->integer(u64(fill.len()))
     var pad: u32 = runtime("text_pad_columns")
@@ -104,6 +98,55 @@ fn (w: mut BodyLowering)->text_scope_end(
         pad = runtime("text_pad")
     }
     w->runtime_value(null, pad, [out, start, n, align, bytes, len])
+}
+
+fn (w: mut BodyLowering)->text_alignment(align: ast::Align) ValueId {
+    var side: u64 = 0
+    match align {
+        ast::Align.Right => side = 1
+        ast::Align.Center => side = 2
+        _ => {}
+    }
+    return w.graph->emit(SIGNED32, Op.Iconst{ bits: side })
+}
+
+// Plain decimal with a single-byte fill needs neither a column scan nor a shift.
+fn (w: mut BodyLowering)->padded_integer(
+    out: ValueId,
+    input: TextInput,
+    spec: checked::Spec,
+) bool!LowerFault {
+    if (spec.width == 0 && input.width == null) || spec.fill >= 128 || spec.zero || spec.plus {
+        return false
+    }
+    match input.recipe {
+        TextRecipe.Integer => {}
+        _ => return false
+    }
+    let bits: [2]ValueId = try w->integer_bits(input)
+    let width: ValueId = input.width ?? w.graph->integer(u64(spec.width))
+    let align: ValueId = w->text_alignment(spec.align)
+    let fill: ValueId = w.graph->emit(STATUS, Op.Iconst{ bits: u64(spec.fill) })
+    w->runtime_value(null, runtime("text_padded"), [out, bits[0], bits[1], width, align, fill])
+    return true
+}
+
+// Extend signed values before taking their bits. The runtime also needs the signedness.
+fn (w: mut BodyLowering)->integer_bits(input: TextInput) [2]ValueId!LowerFault {
+    let value: ValueId = try input.value.lane()
+    let lane: Lane = w.graph.lane(value)
+    match lane {
+        Lane.Int => {
+            let wide: ValueId = w.graph->emit(
+                Lane.Int{ bits: 64, signed: lane.signed },
+                Op.Convert{ value: value },
+            )
+            let word: ValueId = w.graph->emit(WIDE, Op.Convert{ value: wide })
+            let signed: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(lane.signed) })
+            return [word, signed]
+        }
+        _ => return LowerFault.BadFacts
+    }
 }
 
 fn utf8_of(c: u32) String {
@@ -193,32 +236,10 @@ fn (w: mut BodyLowering)->write_number(
             w->runtime_value(null, runtime("text_pointer"), [out, try input.value.lane()])
         }
         TextRecipe.IntegerExponent => {
-            let value: ValueId = try input.value.lane()
-            let lane: Lane = w.graph.lane(value)
-            match lane {
-                Lane.Int => {
-                    let wide: ValueId = w.graph->emit(
-                        Lane.Int{ bits: 64, signed: lane.signed },
-                        Op.Convert{ value: value },
-                    )
-                    let word: ValueId = w.graph->emit(WIDE, Op.Convert{ value: wide })
-                    let signed: ValueId = w.graph->emit(
-                        Lane.Bool,
-                        Op.Iconst{ bits: u64(lane.signed) },
-                    )
-                    let digits: ValueId = try w->text_places(spec, places, site)
-                    let upper: ValueId = w.graph->emit(
-                        Lane.Bool,
-                        Op.Iconst{ bits: u64(recipe.upper) },
-                    )
-                    w->runtime_value(
-                        null,
-                        runtime("text_exp_int"),
-                        [out, word, signed, digits, upper],
-                    )
-                }
-                _ => return LowerFault.BadFacts
-            }
+            let bits: [2]ValueId = try w->integer_bits(input)
+            let digits: ValueId = try w->text_places(spec, places, site)
+            let upper: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(recipe.upper) })
+            w->runtime_value(null, runtime("text_exp_int"), [out, bits[0], bits[1], digits, upper])
         }
         TextRecipe.Fixed, TextRecipe.NoDotZero, TextRecipe.Exponent => {
             let value: ValueId = try input.value.lane()

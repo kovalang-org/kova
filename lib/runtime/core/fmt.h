@@ -19,12 +19,16 @@ KOVA_FN void kova_pad_room(kova_string *o, size_t n, size_t len) {
     kova_string_reserve(o, n * len, "a value being formatted");
 }
 
+KOVA_FN size_t kova_pad_before(size_t n, int how) {
+    return how == 0 ? 0 : how == 1 ? n : n / 2;
+}
+
 // A width: pads what was written from `start` on, which counts `have`, to `width` with
 // `fill`, a code point of `len` bytes written once for each one missing, after it (`how` 0),
 // before it (1), or on both sides, the extra one after (2), as Rust's `<`, `>` and `^`.
 KOVA_FN void kova_pad_from(kova_string *o, size_t start, size_t have, size_t width, int how, const char *fill, size_t len) {
     if (have >= width) return;
-    const size_t n = width - have, before = how == 0 ? 0 : how == 1 ? n : n / 2;
+    const size_t n = width - have, before = kova_pad_before(n, how);
     kova_pad_room(o, n, len);
     const size_t after = n - before, shift = before * len;
     uint8_t *b = (uint8_t *)o->ptr;
@@ -101,16 +105,54 @@ KOVA_FN void kova_fmt_columns(kova_string *o, kova_string s, size_t n) {
     kova_text_put(o, s.ptr, end);
 }
 
+KOVA_FN void kova_decimal_pair(char *out, unsigned pair) {
+    static const char digits[] =
+        "00010203040506070809" "10111213141516171819" "20212223242526272829"
+        "30313233343536373839" "40414243444546474849" "50515253545556575859"
+        "60616263646566676869" "70717273747576777879" "80818283848586878889"
+        "90919293949596979899";
+    memcpy(out, digits + 2 * pair, 2);
+}
+
 // An integer, `-` first when `neg`, then the digits of `mag` in base 10.
+KOVA_FN char *kova_decimal(char *end, bool neg, uint64_t mag) {
+    char *p = end;
+    while (mag >= 100) {
+        p -= 2;
+        kova_decimal_pair(p, (unsigned)(mag % 100));
+        mag /= 100;
+    }
+    if (mag >= 10) {
+        p -= 2;
+        kova_decimal_pair(p, (unsigned)mag);
+    } else {
+        *--p = (char)('0' + mag);
+    }
+    if (neg) *--p = '-';
+    return p;
+}
+
 KOVA_FN void kova_fmt_int(kova_string *o, bool neg, uint64_t mag) {
-    char buf[24];
-    size_t n = sizeof buf;
-    do {
-        buf[--n] = (char)('0' + mag % 10);
-        mag /= 10;
-    } while (mag != 0);
-    if (neg) buf[--n] = '-';
-    kova_text_put(o, buf + n, sizeof buf - n);
+    char buf[24], *end = buf + sizeof buf;
+    char *p = kova_decimal(end, neg, mag);
+    kova_text_put(o, p, (size_t)(end - p));
+}
+
+// As in kova_pad_from, repeat the fill once per missing column, even for a tab.
+// With one byte per fill, have + n is max(have, width), safe even at SIZE_MAX.
+KOVA_FN void kova_fmt_padded(kova_string *o, uint64_t v, bool is_signed, size_t width, int how, uint8_t fill) {
+    const bool neg = is_signed && v > INT64_MAX;
+    char buf[24], *end = buf + sizeof buf;
+    char *p = kova_decimal(end, neg, neg ? -v : v);
+    const size_t have = (size_t)(end - p);
+    const size_t n = width > have ? width - have : 0, before = kova_pad_before(n, how);
+    kova_string_reserve(o, have + n, "a value being formatted");
+    uint8_t *out = (uint8_t *)o->ptr + o->len;
+    if (before) memset(out, fill, before);
+    memcpy(out + before, p, have);
+    if (n > before) memset(out + before + have, fill, n - before);
+    o->len += have + n;
+    out[have + n] = 0;
 }
 
 KOVA_FN void kova_fmt_i64(kova_string *o, int64_t v) {
