@@ -1,0 +1,195 @@
+import std
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::reuse
+import kova_compiler::stored_code
+
+// `first` is the number of the first part. Null for a damaged file, of which no code is used: every
+// checksum is checked here, once. The one that is damaged is removed, so that no other build tries it.
+pub fn Store.read(file: reuse::File, first: usize, io: std::Io) ?Store {
+    var s = Store{
+        first: first,
+        names: link::Names.new(),
+        definitions: List<Definition>.new(),
+        by_name: List<?u32>.new(),
+        by_row: Map<u32, List<u32>>.new(),
+        links: List<u32>.new(),
+        types: List<u32>.new(),
+        ..
+    }
+    file.use_(io)
+    var sizes = List<usize>.new()
+    if file.rests() {
+        let whole: ?reuse::File = file.whole(io)
+        if whole == null || s->read_file(whole, mut sizes).error != null {
+            if whole != null {
+                whole.remove(io)
+            }
+            file.remove(io)
+            return null
+        }
+        let taken: ?[]u8 = file.item(first + BELOW, 0)
+        if taken == null || s->take(own whole, sizes.len(), taken).error != null {
+            file.remove(io)
+            return null
+        }
+    }
+    if s->read_file(file, mut sizes).error != null {
+        file.remove(io)
+        return null
+    }
+    return s
+}
+
+// Null for a damaged file.
+pub fn Base.of(file: own reuse::File, first: usize, rows: own List<u32>, io: std::Io) ?Base {
+    let store: ?Store = Store.read(file, first, io)
+    if store == null || file.rests() || !store.fits(rows.len()) {
+        return null
+    }
+    var size: usize = 0
+    for d in store.definitions {
+        size += usize(d.end - d.from)
+    }
+    let count: usize = store.count()
+    return Base{
+        file: own file,
+        store: own store,
+        rows: own rows,
+        size: size,
+        taken: List<bool>.filled(count, false),
+    }
+}
+
+// Appends the fragment. One without a name is left out: nothing could ask for it. `parts` are the names of
+// what its code is made with though it doesn't name it, as an operator whose body is in it. `types` are the
+// index's rows of the types that an earlier build knew it to be made for or with. `same` is whether its code is
+// known to be what the whole file has, on which this one rests.
+pub fn (d: mut Draft)->add(
+    code: image::Packet<image::Image>,
+    fragment: u32,
+    made: Made,
+    types: []u32,
+    parts: []u32,
+    same: bool,
+    filler: mut reuse::Filler,
+    io: std::Io,
+) !image::WireError {
+    d.symbols->clear()
+    var links = List<u32>.new()
+    var own_name: ?u32 = null
+    var wraps = false
+    for symbol in code.rows.symbols(code.rows.fragments()[usize(fragment)]) {
+        let name: ?image::Name = symbol.name()
+        if name == null {
+            d.symbols->push(0)
+            continue
+        }
+        let id: u32 = d.names->intern_hashed(
+            code.bytes(name.scope),
+            code.bytes(name.spelling),
+            name.hash,
+        )
+        d.symbols->push(id)
+        match symbol.linkage {
+            image::Linkage.Imported => {
+                wraps = (
+                    wraps || image::is_wrapper(code.bytes(name.scope), code.bytes(name.spelling))
+                )
+                if !links.contains(id) {
+                    links->push(id)
+                }
+            }
+            _ => own_name = own_name ?? id
+        }
+    }
+    if own_name == null {
+        return
+    }
+    for id in parts {
+        if !links.contains(id) {
+            links->push(id)
+        }
+    }
+    var kept: Made = made
+    var all: List<u32> = List<u32>.from(types)
+    let known: bool = (
+        made.source == Source.Pack
+        || named_types(d.names.spelling(own_name), d.type_rows, mut all)
+        || types.len() != 0
+    )
+    if !known && made.source == Source.Here {
+        kept.source = Source.Anew
+        if d.rowless == null {
+            d.rowless = String.over(d.names.spelling(own_name)).clone()
+        }
+    }
+    // The side file has a wrapper only for a body that the build checks, be it called or used as a value.
+    if wraps && kept.source == Source.Here {
+        kept.source = Source.Anew
+    }
+    let from: usize = d.item.len()
+    var there: ?u32 = d.there(own_name)
+    if kept.source == Source.Here && !(same && there != null) {
+        d.writer->definition(code, fragment, d.symbols, mut d.item)
+        if there != null && d.base != null {
+            let size: usize = d.item.len() - from
+            if d.base.store.has_code(there) && size == d.base.code(there).len() {
+                let was: []u8 = d.base.code(there)
+                if d.item[from..] == was {
+                    d.item->keep_first(from)
+                } else {
+                    let by: List<u8> = patch_of(was, d.item[from..])
+                    if by.len() < size {
+                        d.item->keep_first(from)
+                        d.item->append(own by)
+                    } else {
+                        there = null
+                    }
+                }
+            } else {
+                there = null
+            }
+        }
+    }
+    if d.item.len() == from && d->take(there, own_name, kept, all, links) {
+        return
+    }
+    if kept.source != Source.Here {
+        there = null
+    }
+    d->put(own_name, kept, all, there, d.item.len() - from, links)
+    d.size += d.item.len() - from
+    if d.item.len() >= ITEM {
+        filler->add(d.first + CODE, d.item, io)
+        d.item->clear()
+    }
+}
+
+pub fn (d: own Draft).finish(filler: mut reuse::Filler, io: std::Io) {
+    if d.item.len() != 0 {
+        filler->add(d.first + CODE, d.item, io)
+    }
+    filler->add(d.first + NAMES, stored_code::write_names(d.names, d.known), io)
+    var table = List<u8>.new()
+    stored_code::put_number(mut table, u64(d.kind))
+    stored_code::put_number(mut table, d.count)
+    table->append(own d.table)
+    filler->add(d.first + LINKS, table, io)
+    var below = List<u8>.new()
+    if d.base != null {
+        below->append(d.base.file.digest())
+        stored_code::put_number(mut below, u64(d.base.rows.len()))
+        for row in d.base.rows {
+            put_row(mut below, row)
+        }
+        let bits: usize = below.len()
+        for i, is in d.base.taken {
+            if i % 8 == 0 {
+                below->push(0)
+            }
+            below[bits + i / 8] |= u8(is) << u8(i % 8)
+        }
+    }
+    filler->add(d.first + BELOW, below, io)
+}

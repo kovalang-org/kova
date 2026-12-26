@@ -9,9 +9,7 @@
 //! comes last, so a file cut short has none, and a file is written front to back with only its
 //! index held in memory. Opening one reads no item: each is checked when it is read.
 
-import std
 import std::checksum
-import std::fs
 import std::hex
 import kova_compiler::image
 import kova_compiler::store
@@ -20,7 +18,12 @@ const FORMAT: String = "KOVAUSE\x01"
 const HEAD: usize = 40
 const ROW: usize = 8
 const TAIL: usize = 12
-const BUFFER: usize = 64 << 10
+
+struct Slot {
+    dir: String,
+    name: String,
+    key: store::Key,
+}
 
 pub struct File {
     slot: Slot,
@@ -150,76 +153,4 @@ pub fn (f: File).item_span(part: usize, i: usize) [2]usize {
         return [HEAD, word_at(all, row)]
     }
     return [word_at(all, row - ROW), word_at(all, row)]
-}
-
-struct Writer {
-    out: fs::FileWriter,
-    // Bytes not written yet, and how many there are with those that are.
-    buffer: List<u8>,
-    size: usize,
-    // Of the head; `finish` adds the index.
-    sum: checksum::Crc32c,
-    rows: List<u8> = List<u8>.new(),
-    starts: List<u8> = List<u8>.new(),
-    // Of the whole file, once it is finished (`File.digest`).
-    digest: String = "",
-    failed: bool = false,
-    // More bytes than the whole budget has aren't written: the next sweep would remove them.
-    most: u64,
-}
-
-fn Writer.of(out: own fs::FileWriter, key: store::Key, most: u64) Writer {
-    let head: List<u8> = head_of(key)
-    var sum: checksum::Crc32c = checksum::Crc32c.new()
-    sum->update(head)
-    return Writer{ out: own out, buffer: own head, size: HEAD, sum: sum, most: most, .. }
-}
-
-fn (w: mut Writer)->put(bytes: []u8, io: std::Io) {
-    w.size += bytes.len()
-    w.failed = w.failed || u64(w.size) > w.most
-    if w.buffer.len() + bytes.len() > BUFFER {
-        w->flush(io)
-    }
-    if bytes.len() <= BUFFER {
-        w.buffer->append(bytes)
-    } else if !w.failed && w.out->write(bytes, io).error != null {
-        w.failed = true
-    }
-}
-
-fn (w: mut Writer)->flush(io: std::Io) {
-    if !w.failed && w.out->write(w.buffer, io).error != null {
-        w.failed = true
-    }
-    w.buffer->clear()
-}
-
-fn (w: mut Writer)->add(part: usize, bytes: []u8, io: std::Io) {
-    let started: usize = w.starts.len() / 4
-    if part + 1 < started {
-        panic("an item of part ${part} after part ${started - 1} has begun")
-    }
-    for _ in started..<(part + 1) {
-        w.starts->append(u32.to_little_endian(u32(w.rows.len() / ROW)))
-    }
-    w->put(bytes, io)
-    w.rows->append(u32.to_little_endian(u32.wrap(w.size)))
-    w.rows->append(u32.to_little_endian(checksum::crc32c(bytes)))
-}
-
-// Writes the index and the tail. False if anything failed to be written.
-fn (w: mut Writer)->finish(io: std::Io) bool {
-    let index: usize = w.size
-    var end: List<u8> = w.rows.clone()
-    end->append(w.starts.clone())
-    end->append(u32.to_little_endian(u32.wrap(index)))
-    end->append(u32.to_little_endian(u32(w.starts.len() / 4)))
-    w.sum->update(end)
-    end->append(u32.to_little_endian(w.sum.digest()))
-    w.digest = digest_of(end)
-    w->put(end, io)
-    w->flush(io)
-    // Offsets are four bytes.
-    return !w.failed && w.size <= usize(u32.MAX)
 }

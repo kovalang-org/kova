@@ -131,10 +131,10 @@ KOVA_NATIVE = (r'src/(?:(?:abi|core|lower|mir|native|opt|image|link|target)/|nat
                r'|sanitized_image|c_build/system_link|(?:build|run|test)_command|test_cache|backend_report|route_gap'
                r'|library_outputs|checker/target_limit|seam/fragment_hashes)')
 KOVA_ABI = r'src/(?:abi/|core/(?:c_entries|(?:plan_)?foreign))'
-KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|diag/|host/io_failure'
+KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|diag/|host/(?:io_failure|child)'
             r'|test_|build_outputs|library_outputs|output_products|native_|target_route|route_gap|core/backend_report'
             r'|build_package_c|c_build/cross|c_objects|format_probe|package_io|hosted/launch|sanitized_image'
-            r'|source_std|std_executable|std_units|checker/target_limit))')
+            r'|source_std|std_executable|release_std|std_units|checker/target_limit))')
 
 ROUTES = (
     Route('library, runtime or vendored source', r'(?:lib|vendor)/(?!.*\.md$)',
@@ -227,7 +227,7 @@ ROUTES = (
     # The independent check baseline binds the entire case, including its snapshot.
     Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), python=('tools/selfhost',),
           fast=frozenset({'checked-heap', 'linux-arm64 cases', 'browser-wasm cases'})),
-    Route('command line and package lookup', r'(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))',
+    Route('command line and package lookup', r'(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|release_std|std_units))',
           fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
     # buildSearchIndex uses docTopicsModule's top-level Markdown and loadStdEmbedded's Kova sources.
     # Match whole std files: declarations as well as comments affect search and lookup.

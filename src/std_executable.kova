@@ -5,13 +5,10 @@
 import std
 import std::env
 import std::stderr
-import kova_compiler::checker
-import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::mir
-import kova_compiler::seam
 import kova_compiler::std_assets
 import kova_compiler::tables
 import kova_compiler::target
@@ -66,139 +63,6 @@ fn (assets: mut CommandStd)->select_packs(
     }
     assets.packs = own packs
     return true
-}
-
-fn publish_executable_library(
-    image: mut checker::PackageImage,
-    library: tables::Prefix,
-    pack: ?std_assets::Pack,
-    templates: mut PrefixTemplates,
-) !tables::RowError {
-    let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
-    var demands: Set<u32> = image.installed_demands()
-    for slot in image.layouts {
-        var row: checked::TypeDecl = try read_library_layout(
-            mut image.module,
-            library,
-            objects,
-            slot,
-        )
-        if image.clear_derived_hash(slot) {
-            row.derived_hash = false
-        }
-        // Edit a prefix row with the functions the package made for it, each of them
-        // compiled.
-        let fns: ?checker::TypeFunctions = image.type_functions_of(slot)
-        if fns != null {
-            fns.apply_to(mut row)
-            for f in [fns.eq, fns.lt, fns.hash, fns.drop, fns.clone, fns.format] {
-                if f != null {
-                    demands->add(f)
-                }
-            }
-        }
-        image.module->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
-    }
-    try publish_std_bodies(mut image, library, objects, demands, pack, mut templates)
-    if templates.callbacks.len() != 0 {
-        try image->publish_prefix_entries(templates)
-    }
-}
-
-fn read_library_layout(
-    m: mut checked::Module,
-    library: tables::Prefix,
-    objects: []u8,
-    slot: u32,
-) checked::TypeDecl!tables::RowError {
-    if library.from_source() {
-        return library.source_layout(slot)
-    }
-    let bytes: []u8 = try library.row(
-        std_assets::PrefixSection.Layouts,
-        usize(slot),
-        tables::row_kind("checked.TypeDecl"),
-    )
-    let row: checked::TypeDecl!seam::WireError = seam::read_prefix_layout(mut m, objects, bytes)
-    if row.error != null {
-        return tables::RowError.Malformed
-    }
-    // A raw pointer needs its pointee's layout, not its cleanup. Only
-    // type_functions_of above supplies hooks for values the program holds.
-    return row
-}
-
-fn read_boundary(
-    m: mut checked::Module,
-    library: tables::Prefix,
-    objects: []u8,
-    slot: u32,
-    template: []u8,
-    pack: ?std_assets::Pack,
-) ?seam::PrefixRead!tables::RowError {
-    let stub: []u8 = try library.row(
-        std_assets::PrefixSection.Stubs,
-        usize(slot),
-        tables::row_kind("checked.Function"),
-    )
-    let row: ?seam::PrefixRead!seam::WireError = seam::read_unpacked_function(
-        mut m,
-        objects,
-        stub,
-        template,
-        [],
-        pack,
-    )
-    if row.error != null {
-        return null
-    }
-    return row
-}
-
-// A pack hit supplies the boundary, including its transitive runtime and
-// C requirements. Only a miss needs the installed template.
-fn link_packed(
-    m: mut checked::Module,
-    library: tables::Prefix,
-    pack: std_assets::Pack,
-    stub: checked::Function,
-    slot: u32,
-) ?checked::Function!tables::RowError {
-    let record: ?std_assets::PackRecord = seam::written_record(m, pack, stub)
-    if record == null {
-        return null
-    }
-    let modes: []u8 = pack.modes(record)
-    let stub_body: checked::Body = m.bodies.body(stub.body)
-    if modes.len() != usize(stub.params) + 1 || stub_body.locals.count != stub.params {
-        return tables::RowError.Malformed
-    }
-    for mode in modes {
-        if usize(mode) >= checked::MODES.len() {
-            return tables::RowError.Malformed
-        }
-    }
-    let view: ?u32 = try library.view_formal(slot)
-    if view != null && view >= stub.params {
-        return tables::RowError.Malformed
-    }
-    return packed_function(mut m.bodies, stub, stub_body, record.flags, modes, view, slot)
-}
-
-fn packed_function(
-    bodies: mut checked::Bodies,
-    stub: checked::Function,
-    stub_body: checked::Body,
-    flags: std_assets::PackFlags,
-    modes: []u8,
-    view: ?u32,
-    slot: u32,
-) checked::Function {
-    var f: checked::Function = stub
-    f.reached = true
-    f.pack_flags = flags
-    f.body = checker::packed_boundary(mut bodies, stub_body, f, modes, view, slot)
-    return f
 }
 
 fn written_run_body(scope: String) bool {
