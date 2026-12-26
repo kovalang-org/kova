@@ -128,8 +128,8 @@ uint64_t kova_host_now_ns(void);
 // User and system time (seconds, microseconds each) for self or waited-for children.
 bool kova_host_usage(bool children, int64_t *times, size_t times_len);
 uint64_t kova_host_cpu_ns(void);
-// Three totals (cores, quota, busy microseconds), then the previous busy
-// ticks by CPU. Start with zeros and discard the buffer on any failure.
+// Three totals (cores, quota, busy microseconds), then system-specific
+// state to check the next sample. Start with zeros; discard on failure.
 size_t kova_host_load_size(void);
 bool kova_host_load(uint64_t *out, size_t len);
 
