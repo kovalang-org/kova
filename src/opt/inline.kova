@@ -7,11 +7,9 @@
 //!
 //! An `Inline` owns the pass's work lists and reuses them across bodies.
 //! Cuts, call arguments and shapes are rows of its own lists, named by
-//! index; a variant is borrowed from the `Store` only between the
-//! resolver's calls, which may add to it.
+//! index. The store is read-only throughout the splice.
 
 import std
-import std::math
 import std::mem
 import kova_compiler::cells
 import kova_compiler::core
@@ -75,10 +73,10 @@ pub fn (k: CopyKey).text() String {
 // What the pass asks of the image being optimised: the variants calls may
 // splice, the calls' and bodies' facts, and where its decisions go.
 pub interface Resolver {
-    // The variant of `callee` a call may splice, null if none: it builds
-    // the callee first when it isn't built. `once`: the call may splice a
+    // The variant of `callee` a call may splice, null if none.
+    // `once`: the call may splice a
     // body the program calls only there, at any size.
-    fn (r: mut Self)->resolve(callee: Code, once: bool, store: mut Store) ?VariantId
+    fn (r: mut Self)->resolve(callee: Code, once: bool, store: Store) ?VariantId
     // One admission decision, in decision order.
     fn (r: mut Self)->admission(row: Admission)
     // The body being optimised.
@@ -290,9 +288,8 @@ struct Call {
 }
 
 // A splice: the call at `inst` of `block` (in the IDs of the graph it is
-// in) and the variant it splices; then where its blocks begin and its
-// caller continues, and the splices and redirected calls planned inside
-// it, runs of `Inline.cuts` and `Inline.redirects`.
+// in), the variant it splices, where its blocks begin and its caller
+// continues, and the run of planned splices inside it.
 struct Cut {
     block: BlockId,
     inst: u32,
@@ -302,12 +299,6 @@ struct Cut {
     suffix: BlockId = BlockId{ index: UNSET },
     hot: bool = false,
     children: core::Run<Cut> = core::Run<Cut>{ .. },
-    redirects: core::Run<Redirect> = core::Run<Redirect>{ .. },
-}
-
-struct Redirect {
-    inst: u32,
-    callee: u32,
 }
 
 struct Site {
@@ -418,13 +409,11 @@ pub struct Inline {
     // splices planned inside them.
     cuts: List<Cut> = List<Cut>.new(),
     top: usize = 0,
-    redirects: List<Redirect> = List<Redirect>.new(),
     frames: List<Frame> = List<Frame>.new(),
     // The index of each spliced variant on the planning path, by level.
     indexes: List<Index> = List<Index>.new(),
     ranks: List<LoopRank> = List<LoopRank>.new(),
     homes: Homes = Homes{ .. },
-    params: List<ValueId> = List<ValueId>.new(),
     operands: List<ValueId> = List<ValueId>.new(),
     // The prototypes of calls a splice copied, numbered after the caller's
     // own (`base`): prototype numbers are per body, so the caller appends
@@ -445,7 +434,6 @@ fn (s: mut Inline)->reset(calls: core::VerifyInputs) {
     s.doubtful->clear()
     s.cuts->clear()
     s.top = 0
-    s.redirects->clear()
     s.frames->clear()
     s.ranks->clear()
     s.imported = core::Prototypes{ .. }
@@ -522,7 +510,7 @@ pub fn (s: mut Inline)->operators(
     counts: mut InlineCounts,
 ) bool {
     s->reset(calls)
-    s.frames->push(Frame{ variant: VariantId{ index: UNSET }, args: core::Run<ValueId>{ .. } })
+    s.frames->push(Frame{ variant: VariantId{ index: UNSET, .. }, args: core::Run<ValueId>{ .. } })
     var budget = Budget{ .. }
     for b in ix.rpo() {
         let basic: Basic = g.basic(b)
@@ -585,7 +573,7 @@ pub fn (s: mut Inline)->run(
     ix: mut core::Index,
     caller: Caller,
     calls: core::VerifyInputs,
-    store: mut Store,
+    store: Store,
     resolver: mut Resolver,
     rules: Rules,
     out: mut core::Graph,
@@ -613,7 +601,7 @@ pub fn (s: mut Inline)->run(
     s.args->clear()
     s.lanes->clear()
     s.shapes->clear()
-    s.frames->push(Frame{ variant: VariantId{ index: UNSET }, args: core::Run<ValueId>{ .. } })
+    s.frames->push(Frame{ variant: VariantId{ index: UNSET, .. }, args: core::Run<ValueId>{ .. } })
     s.ranks->push(LoopRank{ .. })
     let loops: List<bool> = loop_blocks(g, p, ix)
     let wrapper: bool = within_small(g)
@@ -652,7 +640,7 @@ pub fn (s: mut Inline)->run(
                 hot,
                 g,
                 ix,
-                mut store,
+                store,
                 mut resolver,
             )
             if callee == null {
@@ -750,8 +738,11 @@ pub fn (s: mut Inline)->run(
         let here = Where.Call{ block: site.cut.block, inst: site.cut.inst }
         // Cleanup can bring an overestimate back under the limit. Don't
         // give up on the producer by adding a large rare splice first.
+        // A cold large splice in a wrapper should leave the wrapper
+        // spliceable too, not expand a chain of calls into one huge body.
+        let wraps: bool = wrapper && site.class == Class.Cold && !priced_small(site.growth, v)
         if (
-            site.class == Class.Keep
+            (site.class == Class.Keep || wraps)
             && (insts + site.growth > i64(LARGE_OPS) || grown > LARGE_BLOCKS)
         ) {
             counts.placement += 1
@@ -780,7 +771,7 @@ pub fn (s: mut Inline)->run(
             heat,
             g,
             mut ix,
-            mut store,
+            store,
             mut counts,
         )
         let reason: Reason
@@ -828,18 +819,7 @@ pub fn (s: mut Inline)->run(
     })
     if resolver.specialising() {
         for k in 0..<s.top {
-            s->reconsider(
-                k,
-                0,
-                0,
-                g,
-                mut p,
-                mut ix,
-                mut store,
-                mut resolver,
-                mut budget,
-                mut counts,
-            )
+            s->reconsider(k, 0, 0, g, mut p, mut ix, store, mut resolver, mut budget, mut counts)
         }
     }
     s->emit(g, mut p, ix, caller, store, mut out)
@@ -939,10 +919,10 @@ fn (s: Inline).candidate(
     hot: bool,
     g: Graph,
     ix: Index,
-    store: mut Store,
+    store: Store,
     resolver: mut Resolver,
 ) ?VariantId {
-    let found: ?VariantId = resolver->resolve(call.target, once, mut store)
+    let found: ?VariantId = resolver->resolve(call.target, once, store)
     if found == null {
         return null
     }
@@ -1340,10 +1320,9 @@ fn (r: mut Recursion)->admits(
     return false
 }
 
-// Claim a splice of `callee` from the caller's caps. A large variant's
-// repeated copies are capped per image too: only the sites that return
-// more can spend past the first band, deeper loops or sites that remove
-// most of the copy.
+// Would this splice fit if all static sites grew by this much? Give
+// loops and sites removing most of the copy more room. The caller's
+// own caps still charge every copied row, including eliminated ones.
 fn (s: mut Inline)->claim(
     budget: mut Budget,
     callee: VariantId,
@@ -1353,14 +1332,13 @@ fn (s: mut Inline)->claim(
     heat: Heat,
     g: Graph,
     ix: mut Index,
-    store: mut Store,
+    store: Store,
     counts: mut InlineCounts,
 ) bool {
     let v: Variant = store.variant(callee)
     let ops: usize = v.insts()
-    let copied = u32(math::max(ops, v.blocks()))
     let repeats: bool = !within_small(v.g) && within_large(v.g)
-    if repeats {
+    if repeats && growth > 0 {
         var credit: u32 = 0
         if heat.hot {
             credit += 1
@@ -1369,7 +1347,7 @@ fn (s: mut Inline)->claim(
             credit += 1
         }
         let limit: u64 = u64(SPLICE_INSTS) << u64(credit)
-        let next: u64 = u64(store.repeated(callee)) + u64(copied)
+        let next: u64 = u64(v.sites) * u64(growth)
         if (
             next > limit
             && (
@@ -1381,13 +1359,7 @@ fn (s: mut Inline)->claim(
             return false
         }
     }
-    if !budget->claim(store.variant(callee), p, site, mut counts) {
-        return false
-    }
-    if repeats {
-        store->repeat(callee, copied)
-    }
-    return true
+    return budget->claim(store.variant(callee), p, site, mut counts)
 }
 
 fn explicit(p: Payloads, site: ?core::SiteId) bool {
@@ -1717,7 +1689,7 @@ fn (s: mut Inline)->reconsider(
     g: Graph,
     p: mut Payloads,
     ix: mut Index,
-    store: mut Store,
+    store: Store,
     resolver: mut Resolver,
     budget: mut Budget,
     counts: mut InlineCounts,
@@ -1762,27 +1734,15 @@ fn (s: mut Inline)->reconsider(
         let basic: Basic = v.g.basic(b)
         for pos in usize(basic.insts.start)..<basic.insts.end() {
             match v.g.inst_rows()[pos].op {
-                Op.Call, Op.CallIndirect => {
-                    pending->push(Pending{ block: b, inst: u32(pos), hot: hot })
-                }
+                Op.CallIndirect => pending->push(Pending{ block: b, inst: u32(pos), hot: hot })
                 _ => {}
             }
         }
     }
     let first_child = u32(s.cuts.len())
     var children = List<Cut>.new()
-    let first_redirect = u32(s.redirects.len())
     for item in pending {
-        let found: ?Call = s->nested_call(
-            item,
-            inner,
-            cut.call.site,
-            g,
-            mut p,
-            ix,
-            mut store,
-            mut resolver,
-        )
+        let found: ?Call = s->nested_call(item, inner, cut.call.site, g, mut p, ix, store)
         if found == null {
             continue
         }
@@ -1798,7 +1758,7 @@ fn (s: mut Inline)->reconsider(
             g,
             p,
             mut ix,
-            mut store,
+            store,
             mut resolver,
             mut budget,
             mut counts,
@@ -1818,8 +1778,7 @@ fn (s: mut Inline)->reconsider(
         )
         counts.spliced += 1
     }
-    let redirects = u32(s.redirects.len()) - first_redirect
-    if children.len() == 0 && redirects == 0 {
+    if children.len() == 0 {
         s.frames->pop()
         s.ranks->pop()
         return
@@ -1827,7 +1786,6 @@ fn (s: mut Inline)->reconsider(
     let count = u32(children.len())
     s.cuts->append(own children)
     s.cuts[k].children = core::Run<Cut>{ start: first_child, count: count }
-    s.cuts[k].redirects = core::Run<Redirect>{ start: first_redirect, count: redirects }
     for c in 0..<usize(count) {
         s->reconsider(
             usize(first_child) + c,
@@ -1836,7 +1794,7 @@ fn (s: mut Inline)->reconsider(
             g,
             mut p,
             mut ix,
-            mut store,
+            store,
             mut resolver,
             mut budget,
             mut counts,
@@ -1847,8 +1805,8 @@ fn (s: mut Inline)->reconsider(
 }
 
 // The call at `item` of the variant at level `level`, if an actual
-// reveals its code: an indirect call of a formal, or a direct call whose
-// code parameter a copy fixes (redirected to that copy).
+// reveals its code. Copies have already been assigned; only an indirect
+// call through a formal can now become a new inline candidate.
 fn (s: mut Inline)->nested_call(
     item: Pending,
     level: usize,
@@ -1856,8 +1814,7 @@ fn (s: mut Inline)->nested_call(
     g: Graph,
     p: mut Payloads,
     ix: Index,
-    store: mut Store,
-    resolver: mut Resolver,
+    store: Store,
 ) ?Call {
     let frame: Frame = s.frames[level]
     let v: Variant = store.variant(frame.variant)
@@ -1882,35 +1839,6 @@ fn (s: mut Inline)->nested_call(
             let kept: u32 = s->keep_shape(v.shapes, shape)
             return Call{ target: code, args: args, site: site, shape: kept }
         }
-        Op.Call => {
-            let row: core::CallRow = v.p.call(op.call)
-            let callee: u32 = row.callee
-            let kept: core::Run<ValueId> = s->keep_args(v.p.values(row.args))
-            let site: ?core::SiteId = composed(mut p, parent_site, v.p, row.site)
-            s.params->clear()
-            resolver.code_params(callee, mut s.params)
-            for k in 0..<s.params.len() {
-                let lane: ValueId = s.params[k]
-                let arg: ValueId = s.args[usize(kept.start + lane.index)]
-                if arg.index >= frame.args.count {
-                    continue
-                }
-                let code: ?Code = s.code(level, arg, g, ix, store)
-                if code == null {
-                    continue
-                }
-                let id: ?u32 = resolver->specialise(
-                    CopyKey{ callee: callee, lane: lane, code: code },
-                    mut store,
-                )
-                if id == null {
-                    continue
-                }
-                s.redirects->push(Redirect{ inst: item.inst, callee: id })
-                return Call{ target: Code.Entry{ id: id }, args: kept, site: site, shape: null }
-            }
-            return null
-        }
         _ => return null
     }
 }
@@ -1925,13 +1853,13 @@ fn (s: mut Inline)->admit(
     g: Graph,
     p: Payloads,
     ix: mut Index,
-    store: mut Store,
+    store: Store,
     resolver: mut Resolver,
     budget: mut Budget,
     counts: mut InlineCounts,
 ) ?VariantId {
     counts.calls += 1
-    let found: ?VariantId = s.candidate(call, false, heat.hot, g, ix, mut store, mut resolver)
+    let found: ?VariantId = s.candidate(call, false, heat.hot, g, ix, store, mut resolver)
     if found == null {
         resolver->admission(
             Admission{
@@ -1969,7 +1897,7 @@ fn (s: mut Inline)->admit(
         heat,
         g,
         mut ix,
-        mut store,
+        store,
         mut counts,
     )
     let reason: Reason
@@ -2211,7 +2139,6 @@ fn (s: mut Inline)->splice(
     g->end(Term.Jump{ to: cut.entry, args: core::Run<ValueId>{ .. } })
     var suffixes = Map<ValueId, BlockId>.new()
     var child_at = usize(cut.children.start)
-    var redirect_at = usize(cut.redirects.start)
     for b in v.order {
         g->begin(m.heads[usize(b.index)])
         if site_text != null && b == v.site_block {
@@ -2221,13 +2148,6 @@ fn (s: mut Inline)->splice(
         m.ends = true
         for pos in usize(basic.insts.start)..<basic.insts.end() {
             let inst: Inst = v.g.inst_rows()[pos]
-            let callee: ?u32
-            if redirect_at < cut.redirects.end() && usize(s.redirects[redirect_at].inst) == pos {
-                callee = s.redirects[redirect_at].callee
-                redirect_at += 1
-            } else {
-                callee = null
-            }
             if child_at < cut.children.end() && usize(s.cuts[child_at].inst) == pos {
                 let child: usize = child_at
                 child_at += 1
@@ -2253,7 +2173,7 @@ fn (s: mut Inline)->splice(
                 }
                 _ => {}
             }
-            var row: Op = splice_op(mut p, v, op, m, site, callee, slots, mut s.imported, s.base)
+            var row: Op = splice_op(mut p, v, op, m, site, slots, mut s.imported, s.base)
             match row {
                 Op.PtrAdd => {
                     if inst.result != null && v.early_items.len() != 0 {
@@ -2336,34 +2256,31 @@ fn (s: mut Inline)->splice(
 
 // Instruction `op` of variant `v` in the caller: operands through `m`,
 // payloads copied, slots after the caller's `slots`, a call without a
-// site of its own passing the spliced call's `site`, and a redirected
-// call naming `callee`, its prototype one of `imported` after `base`.
+// site of its own passing the spliced call's `site`, its prototype one
+// of `imported` after `base`.
 fn splice_op(
     p: mut Payloads,
     v: Variant,
     op: Op,
     m: SpliceMap,
     site: ?core::SiteId,
-    callee: ?u32,
     slots: u32,
     imported: mut core::Prototypes,
     base: u32,
 ) Op {
     match op {
         Op.Call => {
-            return Op.Call{
-                call: splice_call(mut p, v, op.call, m, site, callee, mut imported, base),
-            }
+            return Op.Call{ call: splice_call(mut p, v, op.call, m, site, mut imported, base) }
         }
         Op.CallIndirect => {
             return Op.CallIndirect{
                 code: m.value(op.code),
-                call: splice_call(mut p, v, op.call, m, site, callee, mut imported, base),
+                call: splice_call(mut p, v, op.call, m, site, mut imported, base),
             }
         }
         Op.ForeignCall => {
             return Op.ForeignCall{
-                call: splice_call(mut p, v, op.call, m, site, callee, mut imported, base),
+                call: splice_call(mut p, v, op.call, m, site, mut imported, base),
             }
         }
         Op.SlotAddr => return Op.SlotAddr{ slot: core::SlotId{ index: slots + op.slot.index } }
@@ -2381,7 +2298,6 @@ fn splice_call(
     id: core::CallId,
     m: SpliceMap,
     site: ?core::SiteId,
-    callee: ?u32,
     imported: mut core::Prototypes,
     base: u32,
 ) core::CallId {
@@ -2403,7 +2319,7 @@ fn splice_call(
         own_site = null
     }
     let copied = core::CallRow{
-        callee: callee ?? row.callee,
+        callee: row.callee,
         args: args,
         prototype: prototype,
         site: own_site,

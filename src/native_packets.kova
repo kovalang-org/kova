@@ -10,6 +10,10 @@ import kova_compiler::image
 import kova_compiler::mir
 import kova_compiler::opt
 
+// The fewest bodies worth a thread, to optimise and to write.
+const OPTIMISED_BODIES: usize = 250
+const WRITTEN_BODIES: usize = 500
+
 fn (b: mut NativeBackend)->finish_release(
     plan: core::Plan,
     settings: NativeSettings,
@@ -33,67 +37,37 @@ fn (b: mut NativeBackend)->finish_release(
         && out.pack_passes == null
         && !cells::keeps_units()
     )
-    var budget = host::Budget.fixed(1)
-    if packets && settings.packet_order == PacketOrder.Auto && out.release_entries >= 1000 {
-        budget = host::Budget.begin()
-    }
     let demanded: bool = (
         config.passes.has(core::Pass.Inline) || config.passes.has(core::Pass.Specialise)
     )
-    var capacity = usize(out.release_entries + plan.closure_count() + plan.pass_count())
-    if config.passes.has(core::Pass.Specialise) {
-        capacity += out.demand.copy_cap
+    var budget: host::Budget = mem::replace(mut out.budget, host::Budget.fixed(1))
+    // The check after each pass and the pass report are one thread's.
+    if packets && demanded && out.demand.audit == null && out.demand.report.clock == null {
+        if settings.packet_order == PacketOrder.Auto {
+            budget->start(usize(out.release_entries) / OPTIMISED_BODIES)
+        } else {
+            // Exercise the threads even on a small test fixture.
+            budget = host::Budget.fixed(4)
+        }
     }
     if out.demand.audit != null {
         out.demand.audit.inputs = b.inputs.clone()
     }
-    var store = opt::Store.new(capacity)
-    out.demand.positions.generated = out.out.rows.fragments().len()
-    out.demand.positions.entries = out.demand.positions.generated
+    var store = opt::Store.new()
+    out.demand.first_body = out.out.rows.fragments().len()
     if demanded {
-        if out.demand.generated.len() == 0 {
-            out.demand.positions.recipes = out.demand.positions.generated
-        }
-        var generated = List<opt::Code>.new()
-        mem::swap(mut generated, mut out.demand.generated)
-        for target in generated {
-            budget->refresh()
-            out.demand->build(target, false, mut store)
-        }
-        out.demand.positions.entries = out.demand.positions.generated + out.demand.built.len()
-        let order: List<u32> = release_order(plan, config.called_once)
-        for row in order {
-            budget->refresh()
-            if out.demand.code.contains(row) && out.demand.called.contains(row) {
-                continue
-            }
-            out.demand->build(opt::Code.Entry{ id: row }, false, mut store)
-        }
-        var i: usize = 0
-        for i < out.demand.copies.len() {
-            budget->refresh()
-            let id: u32 = out.demand.base + u32(i)
-            out.demand->build(opt::Code.Entry{ id: id }, false, mut store)
-            i += 1
-        }
-        if out.demand.code.len() != 0 {
-            out.demand->build_called(mut store)
-        }
+        let cpu = io.cpu()
+        try out.demand->build_all(plan, mut store, mut budget, settings.packet_order, cpu)
     } else {
-        out.demand.positions.recipes = out.demand.positions.generated
         for row in 0..<out.release_entries {
             budget->refresh()
             let pending: ?ReleaseJob = out.demand.pending->remove(opt::Code.Entry{ id: row })
             if pending != null {
                 var work: ReleaseJob = own pending
-                try out.demand->optimise(mut work, mut store, false, false)
+                try out.demand->optimise(mut work, mut store, false)
                 out.demand.built->push(own work)
             }
         }
-    }
-    let fault: ?NativeFault = out.demand.fault
-    if fault != null {
-        return fault.clone()
     }
     if out.note_facts {
         out.facts = b.fact_rows(out.demand)
@@ -103,11 +77,13 @@ fn (b: mut NativeBackend)->finish_release(
     var spent = ReleaseDemand.new()
     mem::swap(mut spent, mut out.demand)
     out.demand.report = own spent.report
-    out.demand.positions = spent.positions
+    out.demand.first_body = spent.first_body
     mem::swap(mut out.demand.recorder, mut spent.recorder)
     bodies.layouts = own spent.layouts
     var roots = List<usize>.new()
+    // Collecting the roots alone can outlast a load sample on large images.
     for i, job in spent.built {
+        budget->refresh()
         bodies.fragments->push(null)
         bodies.jobs->push(null)
         let held: bool
@@ -140,14 +116,14 @@ fn (b: mut NativeBackend)->finish_release(
         if settings.packet_order != PacketOrder.Auto {
             // Exercise the merge even on a small test fixture.
             budget = host::Budget.fixed(2)
-        } else if spent.built.len() >= 1000 {
-            budget->start(spent.built.len() / 500)
+        } else {
+            budget->start(spent.built.len() / WRITTEN_BODIES)
         }
         if budget.workers > 1 {
             work = bodies.predict(spent.built, roots, out.out, settings.packet_order)
             var worth: usize = work.len()
             if settings.packet_order == PacketOrder.Auto {
-                worth /= 500
+                worth /= WRITTEN_BODIES
             }
             if worth < budget.workers {
                 budget.workers = worth

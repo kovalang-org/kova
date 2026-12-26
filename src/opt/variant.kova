@@ -6,6 +6,7 @@
 
 import std
 import std::math
+import std::mem
 import kova_compiler::abi
 import kova_compiler::core
 import kova_compiler::image
@@ -20,7 +21,8 @@ pub const LARGE_BLOCKS: usize = 40
 pub const SPLICE_INSTS: usize = 4096
 pub const SPLICE_BLOCKS: usize = 512
 
-const MIN_LIMIT: u64 = 8 * 1024 * 1024
+const VARIANT_LIMIT: u64 = 64 * 1024
+const ONCE_LIMIT: u64 = 1024 * 1024
 const MAX_TESTS: usize = 16
 const NONE: u32 = u32.MAX
 
@@ -71,6 +73,8 @@ pub fn pipeline_frame_limit(g: core::Graph) ?u64 {
 // A retained variant, by the order the store kept it in.
 pub struct VariantId implements std::Equality, std::Hash {
     pub index: u32,
+    // Storage is reusable; the index in graph receipts is not.
+    slot: u32 = 0,
 }
 
 // An incoming array a receipt checks: a splice onto a caller's slot must
@@ -125,10 +129,14 @@ pub struct Variant {
     pub tests: List<FormalTest> = List<FormalTest>.new(),
     test_keys: List<u64> = List<u64>.new(),
     test_arms: List<u32> = List<u32>.new(),
+    // Static sites, including specialised copies.
+    sites: u32 = 1,
     // A reachable back edge in the body a caller would splice.
     pub looped: bool = false,
     // Blocks that end in a return.
     pub returns: u32 = 0,
+    // What graph receipts call it: `VariantId.index` in every store it is in.
+    number: u32 = 0,
 }
 
 pub fn (v: Variant).formals() u32 {
@@ -169,58 +177,63 @@ pub fn (v: Variant).removed(t: FormalTest, value: u64) u32 {
 
 // Which of the store's accounts a kept variant is charged to.
 enum Account implements std::Equality {
-    // Within the small size: past the budget.
+    // Within the small size: no charge.
     Small,
     // Past the large size, kept for the one call that can splice it.
     Once,
     Budget,
 }
 
+// A variant on its way between stores, which moves without its rows' tables.
+pub struct MovedVariant {
+    v: indirect Variant,
+}
+
 pub struct Store {
-    variants: List<Variant> = List<Variant>.new(),
-    // Per variant, the operations large splices copied from it.
-    repeats: List<u32> = List<u32>.new(),
-    // Units charged to the budget, of variants kept past it, and of those
-    // past the large size kept for the one call that can splice them.
+    variants: List<?MovedVariant> = List<?MovedVariant>.new(),
+    free: List<u32> = List<u32>.new(),
+    // Cumulative costs for graph receipts, not inputs to admission.
     pub units: u64 = 0,
-    pub unbudgeted: u64 = 0,
     pub once_units: u64 = 0,
     pub kept: usize = 0,
     pub capped: usize = 0,
-    pub limit: u64 = MIN_LIMIT,
 }
 
-// A store for an image of `bodies` candidate bodies: repeated modules need
-// room for their own copies, with headroom for small images.
-pub fn Store.new(bodies: usize) Store {
-    var limit: u64 = MIN_LIMIT
-    let wanted: ?u64 = math::checked_mul(u64(bodies), 2 * 1024)
-    if wanted == null {
-        limit = u64.MAX
-    } else if wanted > limit {
-        limit = wanted
-    }
-    return Store{ limit: limit, .. }
+pub fn Store.new() Store {
+    return Store{ .. }
 }
 
 pub fn (s: Store).variant(id: VariantId) Variant in s {
-    return s.variants[usize(id.index)]
-}
-
-// The operations large splices copied from `id` so far.
-pub fn (s: Store).repeated(id: VariantId) u32 {
-    return s.repeats[usize(id.index)]
-}
-
-pub fn (s: mut Store)->repeat(id: VariantId, copied: u32) {
-    s.repeats[usize(id.index)] += copied
-}
-
-fn budget_left(limit: u64, used: u64) u64 {
-    if used >= limit {
-        return 0
+    let kept: ?MovedVariant = s.variants[usize(id.slot)]
+    if kept == null {
+        panic("variant used after its last caller")
     }
-    return limit - used
+    return kept.v
+}
+
+// Moves the variant out, for another store.
+pub fn (s: mut Store)->take(id: VariantId) MovedVariant {
+    let kept: ?MovedVariant = mem::replace(mut s.variants[usize(id.slot)], null)
+    if kept == null {
+        panic("variant taken twice")
+    }
+    s.free->push(id.slot)
+    return kept
+}
+
+pub fn (s: mut Store)->drop(id: VariantId) {
+    s.variants[usize(id.slot)] = null
+    s.free->push(id.slot)
+}
+
+pub fn (s: mut Store)->put(kept: own MovedVariant) VariantId {
+    let id = VariantId{ index: kept.v.number, slot: s.free->pop() ?? u32(s.variants.len()) }
+    if usize(id.slot) == s.variants.len() {
+        s.variants->push(own kept)
+    } else {
+        s.variants[usize(id.slot)] = own kept
+    }
+    return id
 }
 
 // Keep the finished body `g` for its callers, if a splice may take it:
@@ -237,6 +250,7 @@ pub fn (s: mut Store)->keep_for_call(
     shape: core::Shape,
     calls: core::VerifyInputs,
     called_once: bool,
+    sites: u32,
 ) ?VariantId {
     let trace: core::Trace = g.trace
     match trace {
@@ -248,20 +262,13 @@ pub fn (s: mut Store)->keep_for_call(
     if !within_large(g) && !(called_once && insts <= SPLICE_INSTS && blocks < SPLICE_BLOCKS) {
         return null
     }
-    // One within the small size is kept past the budget: the size bounds
-    // it, so the store stays linear in the bodies, and a trivial callee
-    // built late is never left a call. One past the large size called from
-    // one site draws on a budget of its own, so the larger variants loops
-    // splice keep theirs.
     if within_small(g) {
-        return s->keep_graph(g, p, ix, sig, results, shape, calls, u64.MAX, Account.Small)
+        return s->keep_graph(g, p, ix, sig, results, shape, calls, sites, u64.MAX, Account.Small)
     }
     if !within_large(g) {
-        let limit: u64 = budget_left(s.limit, s.once_units)
-        return s->keep_graph(g, p, ix, sig, results, shape, calls, limit, Account.Once)
+        return s->keep_graph(g, p, ix, sig, results, shape, calls, sites, ONCE_LIMIT, Account.Once)
     }
-    let limit: u64 = budget_left(s.limit, s.units)
-    return s->keep_graph(g, p, ix, sig, results, shape, calls, limit, Account.Budget)
+    return s->keep_graph(g, p, ix, sig, results, shape, calls, sites, VARIANT_LIMIT, Account.Budget)
 }
 
 fn inline_bulk_copy(bytes: u32) bool {
@@ -351,7 +358,7 @@ pub fn (s: mut Store)->keep_operator(
         }
     }
     // Unrelated operators must not affect admission, so cap each leaf separately.
-    return s->keep_graph(g, p, ix, sig, results, shape, calls, 32 * 1024, Account.Budget)
+    return s->keep_graph(g, p, ix, sig, results, shape, calls, 1, 32 * 1024, Account.Budget)
 }
 
 // `limit`: the units this variant may charge to `account`.
@@ -363,6 +370,7 @@ fn (s: mut Store)->keep_graph(
     results: []Lane,
     shape: core::Shape,
     calls: core::VerifyInputs,
+    sites: u32,
     limit: u64,
     account: Account,
 ) ?VariantId {
@@ -420,7 +428,7 @@ fn (s: mut Store)->keep_graph(
     if returns == 0 {
         return null
     }
-    var v = Variant{ g: core::Graph.new(g.width), p: core::Payloads.new(), .. }
+    var v = Variant{ g: core::Graph.new(g.width), p: core::Payloads.new(), sites: sites, .. }
     for item in g.item_rows() {
         let backing: Backing = item.backing
         match backing {
@@ -470,7 +478,10 @@ fn (s: mut Store)->keep_graph(
     v->formal_tests(g, p, ix, formals)
     // Size the copy and charge the graph budget in the same walk. A giant
     // static literal can fit the instruction limit, not this cap.
-    let units: u64 = weigh(g, p, ix, shape, calls, v)
+    var units: u64 = 0
+    if account != Account.Small {
+        units = weigh(g, p, ix, shape, calls, v)
+    }
     if units > limit {
         s.capped += 1
         return null
@@ -488,15 +499,13 @@ fn (s: mut Store)->keep_graph(
         v.prototypes->push(v.shapes->copy_shape(calls.shapes, id))
     }
     match account {
-        Account.Small => s.unbudgeted += units
+        Account.Small => {}
         Account.Once => s.once_units += units
         Account.Budget => s.units += units
     }
+    v.number = u32(s.kept)
     s.kept += 1
-    let id = VariantId{ index: u32(s.variants.len()) }
-    s.variants->push(own v)
-    s.repeats->push(0)
-    return id
+    return s->put(MovedVariant{ v: own v })
 }
 
 // The first operand of the address computation that defines `pointer`.

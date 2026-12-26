@@ -93,6 +93,8 @@ struct ReleaseJob {
     splices: bool = false,
     // Whether promotion edited the graph, once it ran (`prepare`).
     promoted: ?bool = null,
+    // The formals its first tests may read, if a caller may take those alone.
+    guard_formals: ?List<u32> = null,
     observation: ?GraphBody = null,
     // Whether a pass changed the graph.
     edited: bool = false,
@@ -110,15 +112,6 @@ fn (job: ReleaseJob).target() opt::Code {
 const IMAGE_CAP: usize = 128
 const PACK_CAP: usize = 4096
 
-// Closures and outlines demand entries before the recipes between them and
-// the ordinary entry run. Translation queues those bodies, so reserve their
-// position relative to recipes that are emitted immediately.
-struct ReleasePositions {
-    recipes: usize = 0,
-    generated: usize = 0,
-    entries: usize = 0,
-}
-
 struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
     // The entries a pack in the making may offer; null in a program.
     offers: ?Set<u32> = null,
@@ -131,15 +124,17 @@ struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayou
     pending: Map<opt::Code, ReleaseJob> = Map<opt::Code, ReleaseJob>.new(),
     base: u32 = 0,
     outlines: u32 = 0,
-    positions: ReleasePositions = ReleasePositions{ .. },
+    first_body: usize = 0,
     out_of_line: opt::OutOfLine,
-    generated: List<opt::Code> = List<opt::Code>.new(),
+    links: ReleaseLinks = ReleaseLinks{ .. },
     copies: List<opt::CopyKey> = List<opt::CopyKey>.new(),
     originals: Map<u32, ReleaseJob> = Map<u32, ReleaseJob>.new(),
     built: List<ReleaseJob> = List<ReleaseJob>.new(),
     variants: Map<opt::Code, opt::VariantId> = Map<opt::Code, opt::VariantId>.new(),
+    guards: Map<opt::Code, opt::VariantId> = Map<opt::Code, opt::VariantId>.new(),
+    // Of bodies with a cut call to them, from before their own passes.
+    cut_guards: Map<opt::Code, opt::VariantId> = Map<opt::Code, opt::VariantId>.new(),
     guard_formals: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
-    deferred: Set<opt::Code> = Set<opt::Code>.new(),
     code: Map<u32, List<core::ValueId>> = Map<u32, List<core::ValueId>>.new(),
     eligible_code: Map<u32, List<core::ValueId>> = Map<u32, List<core::ValueId>>.new(),
     accesses: ReleaseAccess = ReleaseAccess{ .. },
@@ -152,7 +147,6 @@ struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayou
     layouts: core::SlotArrayLayouts,
     current: opt::Code = opt::Code.Entry{ id: STARTUP },
     producer: bool = false,
-    depth: u32 = 0,
     fault: ?NativeFault = null,
 }
 
@@ -229,7 +223,7 @@ fn (d: mut ReleaseDemand)->specialise(key: opt::CopyKey, store: mut opt::Store) 
     let callee = opt::Code.Entry{ id: key.callee }
     d->prepare(callee, mut store)
     let eligible: ?List<core::ValueId> = d.eligible_code.get(key.callee)
-    if d.fault != null || eligible == null || !eligible[0..].contains(key.lane) {
+    if eligible == null || !eligible[0..].contains(key.lane) {
         if d.recorder != null && d.fault == null {
             d.recorder->event("copy-declined", "(${d.current.text()},${key.text()},\"ineligible\")")
         }
@@ -287,7 +281,11 @@ fn (d: ReleaseDemand).copy_key() ?opt::CopyKey {
     return null
 }
 
-fn (d: mut ReleaseDemand)->find_lanes(job: ReleaseJob, ix: mut core::Index, shape: core::Shape) {
+fn (d: mut ReleaseDemand)->find_lanes(job: mut ReleaseJob, store: mut opt::Store) !NativeFault {
+    try d->run_passes(mut job, mut store, true, ReleaseStage.Promoted)
+    let shape: core::Shape = job.calls.shapes.shape(0)
+    var ix = core::Index.new()
+    try job.index(u32(shape.inputs()), mut ix)
     var params = List<core::ValueId>.new()
     d.code_params(job.row, mut params)
     let lanes: List<core::ValueId> = opt::eligible(
@@ -336,13 +334,20 @@ fn (d: ReleaseDemand).keep_loop_call() bool {
 fn (d: mut ReleaseDemand)->resolve(
     callee: opt::Code,
     once: bool,
-    store: mut opt::Store,
+    store: opt::Store,
 ) ?opt::VariantId {
     if d.recorder != null {
         d.recorder->event("resolve", "(${d.current.text()},${callee.text()},${once})")
     }
-    d->build(callee, once, mut store)
-    let kept: ?opt::VariantId = d.variants.get(callee)
+    var kept: ?opt::VariantId = d.cut_guards.get(callee)
+    if d.links.known(callee) {
+        kept = d.variants.get(callee)
+        // A call outside a loop cannot take an oversized body, but it can
+        // still take the leading guard that would otherwise be hidden by it.
+        if !once && kept != null && !opt::within_large(store.variant(kept).g) {
+            kept = d.guards.get(callee) ?? kept
+        }
+    }
     if d.recorder != null {
         d.recorder->event(
             "resolved",
@@ -352,6 +357,8 @@ fn (d: mut ReleaseDemand)->resolve(
     return kept
 }
 
+// Only bodies that every caller finishes after publish a summary: any other
+// caller would read it or not by when it ran.
 struct ReleaseAccess implements opt::AccessLookup {
     rows: Map<u32, opt::Access> = Map<u32, opt::Access>.new(),
 }
@@ -360,66 +367,8 @@ fn (a: ReleaseAccess).access(entry: u32) opt::Access {
     return a.rows.get(entry) ?? opt::Access{ .. }
 }
 
-fn (a: mut ReleaseAccess)->resolve_access(entry: u32) opt::Access {
-    return a.access(entry)
-}
-
-// The forward scan may demand a callee too. Keep its store with the adapter
-// for the duration of that scan; the inline resolver receives it directly.
-struct SnapshotDemand implements opt::AccessLookup {
-    demand: ReleaseDemand,
-    store: opt::Store,
-}
-
-fn (s: SnapshotDemand).access(entry: u32) opt::Access {
-    return s.demand.accesses.access(entry)
-}
-
-fn (s: mut SnapshotDemand)->resolve_access(entry: u32) opt::Access {
-    s.demand->build(opt::Code.Entry{ id: entry }, false, mut s.store)
-    return s.access(entry)
-}
-
-const RELEASE_DEPTH: u32 = 32
-
-fn (d: mut ReleaseDemand)->build(target: opt::Code, once: bool, store: mut opt::Store) {
-    if (
-        d.fault != null
-        || d.depth > RELEASE_DEPTH
-        || (d.depth == RELEASE_DEPTH && d.deferred.contains(target))
-    ) {
-        return
-    }
-    d->prepare(target, mut store)
-    let pending: ?ReleaseJob = d.pending->remove(target)
-    if d.fault != null || pending == null {
-        // Already built, an active recursive edge, or not a body entry.
-        return
-    }
-    var job: ReleaseJob = own pending
-    if d.depth == RELEASE_DEPTH && release_calls(job.graph) {
-        d.deferred->add(target)
-        d.pending->put(target, own job)
-        return
-    }
-    let caller: opt::Code = d.current
-    let producer: bool = d.producer
-    d.current = target
-    d.producer = job.producer
-    d.depth += 1
-    let done: !NativeFault = d->optimise(mut job, mut store, true, once)
-    d.depth -= 1
-    d.current = caller
-    d.producer = producer
-    if d.fault == null && done.error != null {
-        d.fault = done.error.clone()
-    }
-    d.built->push(own job)
-}
-
 // Promotes a body with a code parameter and finds the lanes a copy can take as
-// a constant, which every copy of it starts from. Its own passes run only if a
-// call is left to it: each call may go to a copy.
+// a constant. Every copy starts from the same promoted graph.
 fn (d: mut ReleaseDemand)->prepare(target: opt::Code, store: mut opt::Store) {
     let row: u32
     match target {
@@ -436,7 +385,7 @@ fn (d: mut ReleaseDemand)->prepare(target: opt::Code, store: mut opt::Store) {
     var job: ReleaseJob = own pending
     let caller: opt::Code = d.current
     d.current = target
-    let done: !NativeFault = d->run_passes(mut job, mut store, true, false, true)
+    let done: !NativeFault = d->find_lanes(mut job, mut store)
     d.current = caller
     if done.error != null {
         d.fault = done.error.clone()
@@ -445,66 +394,47 @@ fn (d: mut ReleaseDemand)->prepare(target: opt::Code, store: mut opt::Store) {
     d.pending->put(target, own job)
 }
 
-// Builds the entries that only calls reach and that `finish_release` left, if
-// a call to one is still there once every caller is built.
-fn (d: mut ReleaseDemand)->build_called(store: mut opt::Store) {
-    var at: usize = 0
-    for at < d.built.len() && d.pending.len() != 0 {
-        var called = List<opt::Code>.new()
-        let job: ReleaseJob = d.built[at]
-        for inst in job.graph.inst_rows() {
-            let op: core::Op = inst.op
-            match op {
-                core::Op.Call => {
-                    called->push(opt::Code.Entry{ id: job.payloads.call(op.call).callee })
-                }
-                _ => {}
-            }
-        }
-        for target in called {
-            d->build(target, false, mut store)
-        }
-        at += 1
-    }
+enum ReleaseStage implements std::Equality {
+    Promoted,
+    Copies,
+    Finish,
 }
 
 fn (d: mut ReleaseDemand)->optimise(
     job: mut ReleaseJob,
     store: mut opt::Store,
     demanded: bool,
-    once: bool,
 ) !NativeFault {
-    try d->run_passes(mut job, mut store, demanded, once, false)
+    try d->run_passes(mut job, mut store, demanded, ReleaseStage.Finish)
 }
 
-// With `prepare`, stops where specialisation would start.
+// A copy starts from the promoted graph. The serial pass that assigns its
+// entry stops just after specialisation, before any inter-body reads.
 fn (d: mut ReleaseDemand)->run_passes(
     job: mut ReleaseJob,
     store: mut opt::Store,
     demanded: bool,
-    once: bool,
-    prepare: bool,
+    stage: ReleaseStage,
 ) !NativeFault {
+    let prepare: bool = stage == ReleaseStage.Promoted
     let shape: core::Shape = job.calls.shapes.shape(0)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     // Owned: a splice appends to the prototype rows it is read from.
     let results: List<core::Lane> = job.calls.shapes.result_lanes(shape).clone()
-    let previous: String
+    let resumed: bool = job.observation != null && job.observation.pre == null
     if d.recorder != null && job.observation != null && !prepare {
         let parts: ?core::VerifiedParts = mem::replace(mut job.observation.pre, null)
         if parts != null {
             d.recorder->pre(job.observation, own parts, job.graph.inst_rows().len())
         }
-        previous = mem::replace(mut d.recorder.caller, job.observation.name.clone())
-    } else {
-        previous = ""
+        d.recorder.caller = job.observation.name.clone()
     }
     let config: core::Config = d.config
     var ix = core::Index.new()
     var next = core::Graph.new(job.graph.width)
     var indexed = false
     let limit: ?u64 = opt::pipeline_frame_limit(job.graph)
-    if limit != null && d.recorder != null && job.observation != null && !prepare {
+    if limit != null && d.recorder != null && job.observation != null && !prepare && !resumed {
         d.recorder->event("optimizer-declined", "(${d.recorder.caller},${limit})")
         for pass in core::Pass.all() {
             if config.passes.has(pass) {
@@ -518,6 +448,10 @@ fn (d: mut ReleaseDemand)->run_passes(
         var forwarded = false
         var snapshots = false
         for i, pass in core::Pass.all() {
+            if prepare && pass == core::Pass.Specialise {
+                job.promoted = promoted
+                return
+            }
             if pass == core::Pass.ForwardSnapshots {
                 snapshots = demanded && opt::has_snapshot(job.graph)
             }
@@ -543,7 +477,8 @@ fn (d: mut ReleaseDemand)->run_passes(
                         )
                     )
                 }
-                core::Pass.Specialise, core::Pass.Inline => skip = !demanded
+                core::Pass.Specialise => skip = stage == ReleaseStage.Finish
+                core::Pass.Inline => skip = !demanded
                 core::Pass.ForwardSnapshots => skip = !snapshots
                 core::Pass.Memory => skip = !opt::memory_candidate(job.graph, config.memory_all)
                 core::Pass.Switches => skip = !opt::switches_candidate(job.graph)
@@ -560,7 +495,12 @@ fn (d: mut ReleaseDemand)->run_passes(
                 }
             }
             if skip {
-                if d.recorder != null && job.observation != null && pass != core::Pass.Promote {
+                if (
+                    d.recorder != null
+                    && job.observation != null
+                    && pass != core::Pass.Promote
+                    && !(resumed && pass == core::Pass.Specialise)
+                ) {
                     d.recorder->skip(job.observation, pass)
                 }
                 continue
@@ -577,11 +517,6 @@ fn (d: mut ReleaseDemand)->run_passes(
             if !indexed {
                 try job.index(sig.inputs, mut ix)
                 indexed = true
-            }
-            if prepare && pass == core::Pass.Specialise {
-                job.promoted = promoted
-                d->find_lanes(job, mut ix, shape)
-                return
             }
             let edited: bool = try d->pass(
                 pass,
@@ -600,7 +535,7 @@ fn (d: mut ReleaseDemand)->run_passes(
                 mut counts,
             )
             if clock != null {
-                // Resolving a call can run the entire pipeline recursively.
+                // Specialisation can promote the callee first.
                 let elapsed: u64 = clock() - started - (d.report.ns - nested)
                 d.report->record(i, pass, edited, elapsed, counts)
             }
@@ -622,9 +557,13 @@ fn (d: mut ReleaseDemand)->run_passes(
             if d.recorder != null {
                 d.recorder->stage(job, pass.name(), edited)
             }
+            if stage == ReleaseStage.Copies && pass == core::Pass.Specialise {
+                job.promoted = promoted
+                return
+            }
         }
     }
-    if prepare {
+    if stage != ReleaseStage.Finish {
         job.promoted = false
         return
     }
@@ -634,7 +573,11 @@ fn (d: mut ReleaseDemand)->run_passes(
     }
     if demanded {
         ix->analyse(job.graph, job.payloads)
-        if job.space == core::BindingSpace.Private && job.row < d.base {
+        if (
+            job.space == core::BindingSpace.Private
+            && job.row < d.base
+            && !d.links.cut.contains(d.links.row(d.current))
+        ) {
             let summary: opt::Access = opt::summarise_access(
                 job.graph,
                 job.payloads,
@@ -656,12 +599,17 @@ fn (d: mut ReleaseDemand)->run_passes(
                 results[0..],
                 shape,
                 job.calls,
-                once && job.space == core::BindingSpace.Private && d.called_once(job.row),
+                config.called_once
+                && job.space == core::BindingSpace.Private
+                && d.called_once(job.row)
+                && d.links.hot(d.current),
+                d.links.count(d.current),
             )
             if kept != null {
                 whole = true
                 d.variants->put(d.current, kept)
-            } else if !opt::within_large(job.graph) && config.passes.has(core::Pass.Inline) {
+            }
+            if !opt::within_large(job.graph) && config.passes.has(core::Pass.Inline) {
                 let guard: ?opt::VariantId = try d->keep_guard(
                     mut job,
                     ix,
@@ -672,7 +620,11 @@ fn (d: mut ReleaseDemand)->run_passes(
                 )
                 if guard != null {
                     leading_guard = true
-                    d.variants->put(d.current, guard)
+                    if whole {
+                        d.guards->put(d.current, guard)
+                    } else {
+                        d.variants->put(d.current, guard)
+                    }
                 }
             }
         }
@@ -691,7 +643,7 @@ fn (d: mut ReleaseDemand)->run_passes(
                 variant = "out-of-line"
             } else if kept == null {
                 variant = "declined"
-            } else if leading_guard {
+            } else if leading_guard && !whole {
                 variant = "leading-guard"
             } else {
                 variant = "whole"
@@ -716,14 +668,13 @@ fn (d: mut ReleaseDemand)->run_passes(
         if job.held {
             d.recorder->reserve_graph(
                 job,
-                d.positions.generated + d.built.len(),
+                d.first_body + d.recorder.next_body,
                 config.unroll,
                 unrolled,
             )
         } else if config.unroll {
             d.recorder->stage(job, "unroll", unrolled)
         }
-        d.recorder.caller = own previous
     }
 }
 
@@ -738,7 +689,7 @@ fn (d: mut ReleaseDemand)->keep_guard(
     if job.space != core::BindingSpace.Private || job.row >= d.base {
         return null
     }
-    let formals: ?List<u32> = d.guard_formals.get(job.row)
+    let formals: ?List<u32> = job.guard_formals
     if formals == null {
         return null
     }
@@ -794,6 +745,7 @@ fn (d: mut ReleaseDemand)->keep_guard(
         shape,
         job.calls,
         false,
+        1,
     )
 }
 
@@ -861,19 +813,14 @@ fn (d: mut ReleaseDemand)->pass(
             )
         }
         core::Pass.ForwardSnapshots => {
-            var access = SnapshotDemand{ demand: ReleaseDemand.new(), store: opt::Store.new(0) }
-            mem::swap(mut access.demand, mut d)
-            mem::swap(mut access.store, mut store)
             totals.forwarded = opt::forward_snapshots(
                 g,
                 mut p,
                 mut ix,
                 sig.inputs,
-                mut access,
+                d.accesses,
                 mut next,
             )
-            mem::swap(mut access.store, mut store)
-            mem::swap(mut access.demand, mut d)
             return totals.forwarded != 0
         }
         core::Pass.Inline => {
@@ -891,7 +838,7 @@ fn (d: mut ReleaseDemand)->pass(
                 mut ix,
                 caller,
                 calls,
-                mut store,
+                store,
                 mut d,
                 rules,
                 mut next,
@@ -1082,11 +1029,13 @@ fn pack_offers(plan: core::Plan, m: checked::Module) Set<u32> {
 }
 
 fn (out: mut ImageBuild)->queue_release(job: own ReleaseJob) {
+    out.budget->refresh()
     var work: ReleaseJob = own job
     let row: u32 = work.row
     work.result_home = out.demand.homes.contains(row)
     work.producer = out.producers.contains(row)
     work.no_splice = out.no_splice.contains(row)
+    work.guard_formals = out.demand.guard_formals->remove(row)
     out.demand.pending->put(opt::Code.Entry{ id: row }, own work)
 }
 
@@ -1105,9 +1054,6 @@ fn (b: mut NativeBackend)->release_recipe(
             || (space == core::BindingSpace.Outlines && work.row < out.demand.outlines)
         )
     ) {
-        if out.demand.generated.len() == 0 {
-            out.demand.positions.recipes = out.out.rows.fragments().len()
-        }
         let name: core::BindingName = b.bindings.name(space, work.row)
         work.no_splice = out.demand.out_of_line.names(
             b.bindings.text_of(name.scope),
@@ -1115,7 +1061,6 @@ fn (b: mut NativeBackend)->release_recipe(
         )
         work.space = space
         let target: opt::Code = work.target()
-        out.demand.generated->push(target)
         out.demand.pending->put(target, own work)
         return
     }
@@ -1127,12 +1072,12 @@ fn (b: mut NativeBackend)->release_recipe(
         mem::swap(mut d.audit, mut out.demand.audit)
     }
     d.config = config
-    var store = opt::Store.new(0)
+    var store = opt::Store.new()
     mem::swap(mut d.report, mut out.demand.report)
     if out.demand.recorder != null {
         mem::swap(mut d.recorder, mut out.demand.recorder)
     }
-    let done: !NativeFault = d->optimise(mut work, mut store, false, false)
+    let done: !NativeFault = d->optimise(mut work, mut store, false)
     if d.audit != null {
         mem::swap(mut b.inputs, mut d.audit.inputs)
         mem::swap(mut d.audit, mut out.demand.audit)
@@ -1157,7 +1102,7 @@ fn (b: mut NativeBackend)->release_recipe(
     if verified.error != null {
         return NativeFault.Verify{ row: work.row, fault: verified.error }
     }
-    // This body isn't in `built`, where `build_called` looks for calls: a
+    // This body is not held for the import walk. A
     // spawned worker's only call is in its task's body.
     for inst in work.graph.inst_rows() {
         let op: core::Op = inst.op
@@ -1309,7 +1254,7 @@ fn (b: mut NativeBackend)->emit_reached(
         }
         for i in reached {
             if out.demand.recorder != null {
-                out.demand.recorder->emit_held(out.demand.positions.generated + i)
+                out.demand.recorder->emit_held(out.demand.first_body + i)
             }
             try b->emit_body(i, mut bodies, mut out)
         }
@@ -1356,78 +1301,6 @@ fn (b: mut NativeBackend)->bind_copies(d: ReleaseDemand) {
     b.inputs.entry_count = d.base + u32(d.copies.len())
 }
 
-struct ReleaseWalk {
-    row: u32,
-    next: usize,
-}
-
-// Plan-edge DFS postorder (cycles may refer back to an active body). With
-// called-once enabled, postpone single-use entries so their callers demand
-// them precisely where the pass needs them.
-fn release_order(plan: core::Plan, called_once: bool) List<u32> {
-    let count = usize(plan.entry_count())
-    var starts: List<usize> = List<usize>.filled(count + 1, 0)
-    let edges: [][2]u32 = plan.edge_rows()
-    for edge in edges {
-        starts[usize(edge[0]) + 1] += 1
-    }
-    for i in 0..<count {
-        starts[i + 1] += starts[i]
-    }
-    var fill: List<usize> = starts[0..<count].clone()
-    var targets: List<u32> = List<u32>.filled(edges.len(), 0)
-    for edge in edges {
-        let caller: usize = usize(edge[0])
-        targets[fill[caller]] = edge[1]
-        fill[caller] += 1
-    }
-    var order: List<u32> = List<u32>.filled(count, 0)
-    var first: usize = 0
-    var last: usize = count
-    var seen: List<bool> = List<bool>.filled(count, false)
-    var stack = List<ReleaseWalk>.new()
-    for i in 0..<count {
-        if seen[i] {
-            continue
-        }
-        seen[i] = true
-        stack->push(ReleaseWalk{ row: u32(i), next: starts[i] })
-        for stack.len() != 0 {
-            let top: usize = stack.len() - 1
-            let row: u32 = stack[top].row
-            let edge: usize = stack[top].next
-            if edge == starts[usize(row) + 1] {
-                stack->remove_at(top)
-                if called_once && plan.called_once(row) {
-                    last -= 1
-                    order[last] = row
-                } else {
-                    order[first] = row
-                    first += 1
-                }
-                continue
-            }
-            stack[top].next += 1
-            let next: u32 = targets[edge]
-            if !seen[usize(next)] {
-                seen[usize(next)] = true
-                stack->push(ReleaseWalk{ row: next, next: starts[usize(next)] })
-            }
-        }
-    }
-    return order
-}
-
-fn release_calls(g: core::Graph) bool {
-    for inst in g.inst_rows() {
-        match inst.op {
-            core::Op.Call, core::Op.CallIndirect => return true
-            _ => {}
-        }
-    }
-    return false
-}
-
 // Bodies were emitted as they were reached: roots, held bodies and cleanups in
 // first-demand order. The image has them callees first, as they were built.
 fn (out: mut ImageBuild)->order_bodies(bodies: mut ReleaseBodies) {
@@ -1440,33 +1313,22 @@ fn (out: mut ImageBuild)->order_bodies(bodies: mut ReleaseBodies) {
     if out.demand.recorder != null {
         out.demand.recorder->drop_held()
     }
-    let pos: ReleasePositions = out.demand.positions
+    let first: usize = out.demand.first_body
     let count: usize = out.out.rows.fragments().len()
-    let generated: usize = pos.entries - pos.generated
     var order = List<u32>.new()
-    for i in 0..<pos.recipes {
+    for i in 0..<first {
         order->push(u32(i))
     }
-    for i, at in bodies.fragments {
-        if i == generated {
-            for k in pos.recipes..<pos.generated {
-                order->push(u32(k))
-            }
-        }
+    for at in bodies.fragments {
         if at != null {
             order->push(u32(at))
-        }
-    }
-    if generated >= bodies.fragments.len() {
-        for k in pos.recipes..<pos.generated {
-            order->push(u32(k))
         }
     }
     var placed: List<bool> = List<bool>.filled(count, false)
     for i in order {
         placed[usize(i)] = true
     }
-    for i in pos.generated..<count {
+    for i in first..<count {
         if !placed[i] {
             order->push(u32(i))
         }

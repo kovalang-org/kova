@@ -1,0 +1,291 @@
+//! The release call graph, including calls through code values. Assign copies
+//! before finding cycles, then cut enough calls that every body has finished
+//! callees.
+
+import std::math
+import std::mem
+import kova_compiler::core
+import kova_compiler::opt
+import kova_compiler::reach
+
+// Dense rows: closures, outlines, private entries (including copies).
+struct ReleaseLinks {
+    closures: u32 = 0,
+    entries: u32 = 0,
+    ends: List<u32> = List<u32>.new(),
+    targets: List<u32> = List<u32>.new(),
+    sites: List<u32> = List<u32>.new(),
+    loops: List<bool> = List<bool>.new(),
+    // Rows some call in a cycle must not read, whether finished or not.
+    cut: Set<u32> = Set<u32>.new(),
+    current: u32 = 0,
+    // By callee, the last body whose calls may splice it.
+    inputs: List<u32> = List<u32>.new(),
+}
+
+fn (l: ReleaseLinks).row(code: opt::Code) u32 {
+    match code {
+        opt::Code.Closure => return code.id
+        opt::Code.Outline => return l.closures + code.id
+        opt::Code.Entry => return l.entries + code.id
+    }
+}
+
+fn (l: ReleaseLinks).code(row: u32) opt::Code {
+    if row < l.closures {
+        return opt::Code.Closure{ id: row }
+    }
+    if row < l.entries {
+        return opt::Code.Outline{ id: row - l.closures }
+    }
+    return opt::Code.Entry{ id: row - l.entries }
+}
+
+fn (l: ReleaseLinks).count(code: opt::Code) u32 {
+    return l.sites.get(usize(l.row(code))) ?? 0
+}
+
+fn (l: ReleaseLinks).hot(code: opt::Code) bool {
+    return l.loops.get(usize(l.row(code))) ?? false
+}
+
+// Whether the body being built may splice `target`. A newly revealed target
+// or a cut one is not available just because it happened to finish early.
+fn (l: ReleaseLinks).known(target: opt::Code) bool {
+    return l.inputs.get(usize(l.row(target))) == l.current
+}
+
+fn (l: mut ReleaseLinks)->scan(job: ReleaseJob) {
+    for inst in job.graph.inst_rows() {
+        let op: core::Op = inst.op
+        let code: ?opt::Code
+        match op {
+            core::Op.Call => code = opt::Code.Entry{ id: job.payloads.call(op.call).callee }
+            _ => code = opt::Code.of(op)
+        }
+        if code == null {
+            continue
+        }
+        let row: u32 = l.row(code)
+        if usize(row) >= l.sites.len() {
+            continue
+        }
+        l.targets->push(row)
+        l.sites[usize(row)] += 1
+        // A call in a straight-line body cannot splice an oversized callee.
+        if job.graph.block_rows().len() > 1 {
+            l.loops[usize(row)] = true
+        }
+    }
+}
+
+// Cutting one body at a time could take a pass over a cycle per body in it.
+// Cut this fraction of a larger cycle at once: at most about this many passes.
+const CUT_SHARE: usize = 256
+
+// Leave no cycle but self-calls: in each, cut the calls into the largest
+// bodies (the least likely to be spliced), and look for cycles in what is left.
+fn (l: mut ReleaseLinks)->cut_cycles(groups: reach::Groups, sizes: []usize) {
+    var cyclic = List<u32>.new()
+    for i in 0..<u32(groups.ends.len()) {
+        let members: []u32 = reach::edges(groups.ends, groups.members, i)
+        if members.len() > 1 {
+            cyclic->append(members)
+        }
+    }
+    // Every part below keeps this order.
+    cyclic->sort_by(fn(x: u32, y: u32) bool {
+        let left: usize = sizes[usize(x)]
+        let right: usize = sizes[usize(y)]
+        return left > right || (left == right && x < y)
+    })
+    var place = List<u32>.filled(l.ends.len(), u32.MAX)
+    var work = List<List<u32>>.new()
+    work->push(own cyclic)
+    // The first pass only separates the cycles.
+    var cuts: usize = 0
+    for let part = work->pop() {
+        for i, row in part {
+            place[usize(row)] = u32(i)
+        }
+        var ends = List<u32>.new()
+        var names = List<u32>.new()
+        for row in part {
+            var from: usize = 0
+            if row != 0 {
+                from = usize(l.ends[usize(row) - 1])
+            }
+            for e in from..<usize(l.ends[usize(row)]) {
+                let to: u32 = l.targets[e]
+                let at: u32 = place[usize(to)]
+                if to == row || at == u32.MAX {
+                    continue
+                }
+                if usize(at) < cuts {
+                    // As a self-call, it is no cycle and names no input.
+                    l.targets[e] = row
+                } else {
+                    names->push(at)
+                }
+            }
+            ends->push(u32(names.len()))
+        }
+        for i, row in part {
+            place[usize(row)] = u32.MAX
+            if i < cuts {
+                l.cut->add(row)
+            }
+        }
+        let left: reach::Groups = reach::Groups.of(ends, names)
+        var parts: List<List<u32>> = List<List<u32>>.new()
+        for _ in left.ends {
+            parts->push(List<u32>.new())
+        }
+        for i, row in part {
+            parts[usize(left.group[i])]->push(row)
+        }
+        for let next = parts->pop() {
+            if next.len() > 1 {
+                work->push(own next)
+            }
+        }
+        if work.len() != 0 {
+            cuts = math::max(1, work[work.len() - 1].len() / CUT_SHARE)
+        }
+    }
+}
+
+// Only a call with a code argument can make a copy. Promotion may expose
+// the argument but cannot invent its address. A copy binds its own address.
+fn (d: ReleaseDemand).may_copy(target: opt::Code) bool {
+    let job: ?ReleaseJob = d.pending.get(target)
+    if job == null {
+        return false
+    }
+    var address = false
+    var call = false
+    for inst in job.graph.inst_rows() {
+        let op: core::Op = inst.op
+        match op {
+            core::Op.Call => {
+                if !call && d.code.contains(job.payloads.call(op.call).callee) {
+                    call = true
+                }
+            }
+            core::Op.EntryAddr, core::Op.ClosureAddr, core::Op.OutlineAddr => address = true
+            _ => {}
+        }
+        if address && call {
+            return true
+        }
+    }
+    return false
+}
+
+fn (d: mut ReleaseDemand)->plan_copies(store: mut opt::Store) !NativeFault {
+    if d.code.len() == 0 {
+        return
+    }
+    let originals: u32 = d.links.entries + d.base
+    var at: u32 = 0
+    for at < originals + u32(d.copies.len()) {
+        let row: u32 = at
+        at += 1
+        let target: opt::Code = d.links.code(row)
+        if row < originals && !d.may_copy(target) {
+            continue
+        }
+        d->prepare(target, mut store)
+        if d.fault != null {
+            return d.fault.clone()
+        }
+        let pending: ?ReleaseJob = d.pending->remove(target)
+        if pending != null {
+            var job: ReleaseJob = own pending
+            d.current = target
+            try d->run_passes(mut job, mut store, true, ReleaseStage.Copies)
+            // A callback site may have asked to prepare another body.
+            if d.fault != null {
+                return d.fault.clone()
+            }
+            d.pending->put(target, own job)
+        }
+    }
+    // A later splice may reveal a callback, but cannot allocate a new
+    // private entry or introduce an edge to an unplanned copy.
+    d.code->clear()
+    d.originals->clear()
+    d.eligible_code->clear()
+}
+
+// Finds which bodies each body may read and an order with callees first.
+// Nothing here depends on the order between bodies that don't call each other.
+fn (d: mut ReleaseDemand)->plan_bodies(
+    plan: core::Plan,
+    store: mut opt::Store,
+) BodyOrder!NativeFault {
+    d.links.closures = plan.closure_count()
+    d.links.entries = d.links.closures + plan.pass_count()
+    try d->plan_copies(mut store)
+    let count: u32 = d.links.entries + d.base + u32(d.copies.len())
+    d.links.sites = List<u32>.filled(usize(count), 0)
+    d.links.loops = List<bool>.filled(usize(count), false)
+    var sizes = List<usize>.filled(usize(count), 0)
+    for row in 0..<count {
+        let job: ?ReleaseJob = d.pending.get(d.links.code(row))
+        if job != null {
+            d.links->scan(job)
+            sizes[usize(row)] = job.graph.admission_size()
+        }
+        d.links.ends->push(u32(d.links.targets.len()))
+    }
+    var groups: reach::Groups = reach::Groups.of(d.links.ends, d.links.targets)
+    if groups.ends.len() != groups.members.len() {
+        d.links->cut_cycles(groups, sizes)
+        groups = reach::Groups.of(d.links.ends, d.links.targets)
+        for row in groups.members {
+            if d.links.cut.contains(row) {
+                try d->guard_cut(d.links.code(row), mut store)
+            }
+        }
+    }
+    d.links.inputs = List<u32>.filled(usize(count), u32.MAX)
+    return BodyOrder.of(
+        mem::replace(mut groups.members, List<u32>.new()),
+        mem::replace(mut d.links.ends, List<u32>.new()),
+        mem::replace(mut d.links.targets, List<u32>.new()),
+    )
+}
+
+// A cut call can still take the callee's first tests. They are read once
+// promotion has taken them out of memory, which needs no other body, so they
+// don't depend on when the callee finishes.
+fn (d: mut ReleaseDemand)->guard_cut(target: opt::Code, store: mut opt::Store) !NativeFault {
+    let pending: ?ReleaseJob = d.pending->remove(target)
+    if pending == null {
+        return
+    }
+    var job: ReleaseJob = own pending
+    if !job.no_splice && d.config.passes.has(core::Pass.Inline) {
+        d.current = target
+        try d->run_passes(mut job, mut store, true, ReleaseStage.Promoted)
+        let shape: core::Shape = job.calls.shapes.shape(0)
+        let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+        let results: List<core::Lane> = job.calls.shapes.result_lanes(shape).clone()
+        var ix = core::Index.new()
+        try job.index(sig.inputs, mut ix)
+        ix->analyse(job.graph, job.payloads)
+        let guard: ?opt::VariantId = try d->keep_guard(
+            mut job,
+            ix,
+            sig,
+            shape,
+            results[0..],
+            mut store,
+        )
+        if guard != null {
+            d.cut_guards->put(target, guard)
+        }
+    }
+    d.pending->put(target, own job)
+}

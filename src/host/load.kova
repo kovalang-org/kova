@@ -28,6 +28,8 @@ fn sample(data: mut []u64) Load {
     }
 }
 
+const STALE_US: u64 = 400000
+
 fn (before: Load).available(now: Load, limit: usize) usize {
     if (
         before.cores == 0
@@ -39,15 +41,13 @@ fn (before: Load).available(now: Load, limit: usize) usize {
         return 1
     }
     let elapsed: u64 = now.wall - before.wall
-    // Two sampling periods without a fresh baseline: a single long pass
-    // or body can hide the arrival of another build.
-    if elapsed > 400000 {
-        return 1
-    }
     let busy: u64 = now.busy - before.busy
     let process: u64 = now.process - before.process
     var others: u64 = 0
-    if busy > process {
+    // A long body or serial setup can outlast two sample periods. Start a
+    // fresh interval without granting new workers or retiring the existing
+    // ones for the entire phase. A tighter quota still applies immediately.
+    if elapsed <= STALE_US && busy > process {
         let other: u64 = busy - process
         others = other / elapsed
         if other % elapsed * 2 >= elapsed {
@@ -93,14 +93,21 @@ pub fn (b: mut Budget)->refresh() {
 }
 
 pub fn (b: mut Budget)->start(limit: usize) {
-    if b.recent.cores == 0 {
+    b.workers = 1
+    if b.recent.cores == 0 || limit <= 1 {
         return
     }
     let now: Load = sample(mut b.counters[0..])
-    if b.older.cores == 0 || now.wall >= b.recent.wall + 180000 {
+    if (
+        b.older.cores == 0
+        || now.wall >= b.recent.wall + 120000
+        || now.wall > b.older.wall + STALE_US
+    ) {
         b.older = b.recent
     }
-    b.workers = b.older.available(now, limit)
+    if now.wall <= b.older.wall + STALE_US {
+        b.workers = b.older.available(now, limit)
+    }
     b.recent = now
 }
 
@@ -114,6 +121,7 @@ pub fn (b: mut Budget)->lower() {
     } else if wall - b.recent.wall >= 200000 {
         let now: Load = sample(mut b.counters[0..])
         b.workers = b.recent.available(now, b.workers)
+        b.older = b.recent
         b.recent = now
     }
 }

@@ -1,0 +1,544 @@
+//! Optimising release bodies on several threads. A thread takes the first
+//! body, in one fixed order, whose callees have all finished, so what a body
+//! can read never depends on timing.
+//!
+//! What a thread writes while it builds is its own: a `ReleaseDemand` and an
+//! `opt::Store`. A finished variant goes to its callers by value: copied for a
+//! thread that still needs it later, moved to the last one.
+
+import std
+import std::mem
+import kova_compiler::core
+import kova_compiler::host
+import kova_compiler::opt
+import kova_compiler::reach
+
+// Fixed while bodies are built. Rows are `ReleaseLinks`'.
+struct BodyOrder {
+    // Callees first.
+    rows: List<u32>,
+    // By row, its place in `rows`.
+    places: List<u32>,
+    // What each row calls, with repeats and self-calls.
+    ends: List<u32>,
+    targets: List<u32>,
+    // The other bodies calling each row, once each.
+    caller_ends: List<u32>,
+    callers: List<u32>,
+    // By row, how many other bodies it calls.
+    waits: List<u32>,
+}
+
+fn BodyOrder.of(rows: own List<u32>, ends: own List<u32>, targets: own List<u32>) BodyOrder {
+    let count: usize = rows.len()
+    var places = List<u32>.filled(count, 0)
+    for i, row in rows {
+        places[usize(row)] = u32(i)
+    }
+    var waits = List<u32>.filled(count, 0)
+    var caller_ends = List<u32>.filled(count, 0)
+    var last = List<u32>.filled(count, u32.MAX)
+    for row in 0..<u32(count) {
+        last[usize(row)] = row
+        for target in reach::edges(ends, targets, row) {
+            if last[usize(target)] != row {
+                last[usize(target)] = row
+                waits[usize(row)] += 1
+                caller_ends[usize(target)] += 1
+            }
+        }
+    }
+    var sum: u32 = 0
+    for end in mut caller_ends {
+        sum += end
+        end.* = sum
+    }
+    // Filled from each end backwards, then the ends are put back.
+    var callers = List<u32>.filled(usize(sum), 0)
+    var at: List<u32> = caller_ends.clone()
+    last = List<u32>.filled(count, u32.MAX)
+    for row in 0..<u32(count) {
+        last[usize(row)] = row
+        for target in reach::edges(ends, targets, row) {
+            if last[usize(target)] != row {
+                last[usize(target)] = row
+                at[usize(target)] -= 1
+                callers[usize(at[usize(target)])] = row
+            }
+        }
+    }
+    return BodyOrder{
+        rows: own rows,
+        places: own places,
+        ends: own ends,
+        targets: own targets,
+        caller_ends: own caller_ends,
+        callers: own callers,
+        waits: own waits,
+    }
+}
+
+// What the callers of a finished body may splice, until the last one has it.
+struct FinishedBody {
+    variant: ?opt::MovedVariant,
+    // The callee's first tests, for a call that can't take the whole variant.
+    guard: ?opt::MovedVariant = null,
+    // How many of them haven't started.
+    callers: usize,
+}
+
+// Finished bodies by row, split so that threads seldom meet at one lock.
+const SHELVES: usize = 64
+
+struct BodySummary {
+    entry: u32,
+    access: opt::Access,
+}
+
+// A body between the queue and a thread, which moves without its tables.
+struct QueuedBody {
+    job: indirect ReleaseJob,
+}
+
+// A thread's report on the body it took last.
+struct BuiltBody {
+    row: u32,
+    body: QueuedBody,
+    summary: ?opt::Access,
+    fault: ?NativeFault,
+    // Callees whose last caller this was.
+    spent: List<u32>,
+}
+
+struct BodyQueue {
+    workers: usize,
+    // Bodies whose callees have finished: the key to take them by, then the place.
+    ready: std::MinHeap<u64>,
+    keys: PacketOrder,
+    waits: List<u32>,
+    pending: Map<opt::Code, ReleaseJob>,
+    // By place.
+    built: List<?QueuedBody>,
+    running: usize = 0,
+    // The first place that failed. Bodies before it still run, so that the
+    // fault reported is the one a single thread meets first.
+    end: usize,
+    fault: ?NativeFault = null,
+    // Logs that each thread reads on from where it was.
+    summaries: List<BodySummary> = List<BodySummary>.new(),
+    spent: List<u32> = List<u32>.new(),
+    // By rank, whether that thread waits for work.
+    asleep: List<bool>,
+}
+
+fn (q: mut BodyQueue)->offer(order: BodyOrder, row: u32) {
+    let place: u32 = order.places[usize(row)]
+    let key: u32
+    match q.keys {
+        PacketOrder.Reverse => key = u32.MAX - place
+        PacketOrder.Shuffle => key = u32((u64(place) * 1664525 + 1013904223) & 0xffffffff)
+        _ => key = place
+    }
+    q.ready->push((u64(key) << 32) | u64(place))
+}
+
+fn (q: mut BodyQueue)->finished(order: BodyOrder, row: u32) {
+    for caller in reach::edges(order.caller_ends, order.callers, row) {
+        q.waits[usize(caller)] -= 1
+        if q.waits[usize(caller)] == 0 {
+            q->offer(order, caller)
+        }
+    }
+}
+
+fn (q: mut BodyQueue)->publish(order: BodyOrder, done: own BuiltBody) {
+    q.running -= 1
+    let place = usize(order.places[usize(done.row)])
+    if done.fault != null {
+        if place < q.end {
+            q.end = place
+            q.fault = own done.fault
+        }
+        return
+    }
+    if done.summary != null {
+        q.summaries->push(BodySummary{ entry: done.body.job.row, access: done.summary })
+    }
+    q.spent->append(done.spent[0..])
+    q.built[place] = own done.body
+    q->finished(order, done.row)
+}
+
+fn (q: mut BodyQueue)->take(order: BodyOrder, links: ReleaseLinks) ?QueuedBody {
+    for let next = q.ready->pop() {
+        let place = usize(next & 0xffffffff)
+        if place >= q.end {
+            continue
+        }
+        let row: u32 = order.rows[place]
+        let job: ?ReleaseJob = q.pending->remove(links.code(row))
+        if job != null {
+            q.running += 1
+            return QueuedBody{ job: own job }
+        }
+        // Not a body.
+        q->finished(order, row)
+    }
+    return null
+}
+
+// What a thread does next: a body, or a wait unless it is over.
+struct Turn {
+    body: ?QueuedBody = null,
+    over: bool = false,
+    // No other thread builds or will.
+    alone: bool = false,
+    // A thread to wake.
+    wake: ?usize = null,
+}
+
+fn (q: mut BodyQueue)->turn(rank: usize, order: BodyOrder, links: ReleaseLinks) Turn {
+    var t = Turn{ .. }
+    q.asleep[rank] = false
+    if rank < q.workers {
+        t.body = q->take(order, links)
+        t.over = t.body == null && q.running == 0
+        t.alone = q.workers == 1 && q.running == 1
+        q.asleep[rank] = t.body == null && !t.over
+    } else {
+        t.over = true
+    }
+    // Claim one sleeper under the lock. The buffered send can arrive before
+    // its receive; it cannot be claimed again until it has received and
+    // taken another turn. Even a retiring worker passes on the last wake.
+    if q.ready.len() != 0 || q.running == 0 {
+        for i in 0..<q.asleep.len() {
+            if q.asleep[i] {
+                t.wake = i
+                q.asleep[i] = false
+                break
+            }
+        }
+    }
+    return t
+}
+
+// What the threads share.
+struct BodyWork {
+    order: BodyOrder,
+    queue: std::Mutex<BodyQueue>,
+    shelves: List<std::Mutex<Map<u32, FinishedBody>>>,
+    // By rank, to wake a thread that waits; none if there is only one.
+    wakes: List<std::Sender<bool>>,
+}
+
+// The demand and store of another thread: the same facts, nothing built. The
+// store holds the first tests of cut bodies.
+fn (d: ReleaseDemand).helper() ReleaseDemand {
+    var h = ReleaseDemand.new()
+    h.config = d.config
+    h.browser = d.browser
+    h.base = d.base
+    h.links = d.links.clone()
+    h.cut_guards = d.cut_guards.clone()
+    h.accesses.rows = d.accesses.rows.clone()
+    h.homes = d.homes.clone()
+    h.single = d.single.clone()
+    h.called = d.called.clone()
+    h.slices = d.slices.clone()
+    h.layouts = d.layouts.clone()
+    return h
+}
+
+// Optimises every body on `budget`'s threads, this one included, and leaves
+// them in `built`, callees first.
+fn (d: mut ReleaseDemand)->build_all(
+    plan: core::Plan,
+    store: mut opt::Store,
+    budget: mut host::Budget,
+    keys: PacketOrder,
+    cpu: std::Cpu,
+) !NativeFault {
+    var order: BodyOrder = try d->plan_bodies(plan, mut store)
+    let count: usize = order.rows.len()
+    let workers: usize = budget.workers
+    var queue = BodyQueue{
+        workers: workers,
+        ready: std::MinHeap<u64>.new(),
+        keys: keys,
+        waits: List<u32>.new(),
+        pending: mem::replace(mut d.pending, Map<opt::Code, ReleaseJob>.new()),
+        built: List<?QueuedBody>.new(),
+        end: count,
+        asleep: List<bool>.filled(workers, false),
+        ..
+    }
+    for row in order.rows {
+        queue.built->push(null)
+        if order.waits[usize(row)] == 0 {
+            queue->offer(order, row)
+        }
+    }
+    queue.waits = mem::replace(mut order.waits, List<u32>.new())
+    var shelves = List<std::Mutex<Map<u32, FinishedBody>>>.new()
+    for _ in 0..<SHELVES {
+        shelves->push(std::Mutex<Map<u32, FinishedBody>>.new(Map<u32, FinishedBody>.new()))
+    }
+    var wakes = List<std::Sender<bool>>.new()
+    var waiting = List<std::Receiver<bool>>.new()
+    var helpers = List<ReleaseDemand>.new()
+    if workers > 1 {
+        for rank in 0..<workers {
+            let ch = std::Channel<bool>.new(1)
+            wakes->push(own ch.sender)
+            waiting->push(own ch.receiver)
+            if rank != 0 {
+                helpers->push(d.helper())
+            }
+        }
+    }
+    let work = BodyWork{
+        order: own order,
+        queue: std::Mutex<BodyQueue>.new(own queue),
+        shelves: own shelves,
+        wakes: own wakes,
+    }
+    taskgroup (cpu) {
+        for let other = helpers->pop() {
+            let rank: usize = helpers.len() + 1
+            spawn (own other).help_build(store.clone(), rank, work, waiting[rank], cpu)
+        }
+        d->build_ready(mut store, 0, work, waiting.get(0), mut budget, cpu)
+    }
+    if cpu.cancelled() || cpu.timed_out() {
+        return NativeFault.Refused{ row: STARTUP, reason: "release optimisation stopped" }
+    }
+    lock mut work.queue {
+        if work.queue.fault != null {
+            return work.queue.fault.clone()
+        }
+        for made in mut work.queue.built {
+            let body: ?QueuedBody = mem::replace(mut made, null)
+            if body != null {
+                d.built->push(own body.job)
+            }
+        }
+    }
+}
+
+fn (demand: own ReleaseDemand).help_build(
+    store: own opt::Store,
+    rank: usize,
+    work: BodyWork,
+    wake: std::Receiver<bool>,
+    cpu: std::Cpu,
+) {
+    var d: ReleaseDemand = own demand
+    var kept: opt::Store = own store
+    var fixed = host::Budget.fixed(1)
+    d->build_ready(mut kept, rank, work, wake, mut fixed, cpu)
+}
+
+fn (d: mut ReleaseDemand)->build_ready(
+    store: mut opt::Store,
+    rank: usize,
+    work: BodyWork,
+    wake: ?std::Receiver<bool>,
+    budget: mut host::Budget,
+    cpu: std::Cpu,
+) {
+    var done: ?BuiltBody = null
+    // How far this thread has read the queue's logs.
+    var summaries: usize = 0
+    var spent: usize = 0
+    var unused = List<u32>.new()
+    for {
+        var next = Turn{ .. }
+        let body: ?BuiltBody = mem::replace(mut done, null)
+        // Only the caller samples load. Never hold up the queue reading /proc.
+        if rank == 0 {
+            if budget.workers == 1 {
+                budget->refresh()
+            } else {
+                budget->lower()
+            }
+        }
+        lock mut work.queue {
+            if rank == 0 {
+                work.queue.workers = budget.workers
+            }
+            if body != null {
+                work.queue->publish(work.order, own body)
+            }
+            next = work.queue->turn(rank, work.order, d.links)
+            for item in work.queue.summaries[summaries..] {
+                d.accesses.rows->put(item.entry, item.access)
+            }
+            summaries = work.queue.summaries.len()
+            unused->append(work.queue.spent[spent..])
+            spent = work.queue.spent.len()
+        }
+        let wakes: ?usize = next.wake
+        if wakes != null && work.wakes[wakes].send(true, cpu).error != null {
+            // Only if `cpu` has stopped, and then no wait lasts either.
+        }
+        for row in unused {
+            for kept in [
+                d.variants->remove(d.links.code(row)),
+                d.guards->remove(d.links.code(row)),
+            ] {
+                if kept != null {
+                    store->drop(kept)
+                }
+            }
+        }
+        unused->clear()
+        let taken: ?QueuedBody = mem::replace(mut next.body, null)
+        if taken != null {
+            done = d->build_body(own taken, mut store, work, next.alone)
+        } else if next.over {
+            return
+        } else if wake != null {
+            if wake.receive(cpu) == null {
+                // A stopped capability will never wait again. The caller
+                // checks it after joining, before consuming any results.
+                return
+            }
+        } else {
+            panic("release bodies wait for each other")
+        }
+    }
+}
+
+// Brings in what the body may splice, builds it, and shelves its own variant.
+fn (d: mut ReleaseDemand)->build_body(
+    taken: own QueuedBody,
+    store: mut opt::Store,
+    work: BodyWork,
+    alone: bool,
+) BuiltBody {
+    var body: QueuedBody = own taken
+    let code: opt::Code = body.job.target()
+    let row: u32 = d.links.row(code)
+    let spent: List<u32> = d->fetch_callees(row, mut store, work, alone)
+    d.links.current = row
+    d.current = code
+    d.producer = body.job.producer
+    let done: !NativeFault = d->optimise(mut body.job, mut store, true)
+    if d.recorder != null {
+        d.recorder.next_body += 1
+    }
+    d->shelve(code, row, mut store, work)
+    let summary: ?opt::Access
+    if body.job.space == core::BindingSpace.Private {
+        summary = d.accesses.rows.get(body.job.row)
+    } else {
+        summary = null
+    }
+    return BuiltBody{
+        row: row,
+        body: own body,
+        summary: summary,
+        fault: done.error.clone(),
+        spent: own spent,
+    }
+}
+
+// Gives the body's variants to its callers.
+fn (d: mut ReleaseDemand)->shelve(
+    code: opt::Code,
+    row: u32,
+    store: mut opt::Store,
+    work: BodyWork,
+) {
+    let kept: ?opt::VariantId = d.variants->remove(code)
+    if kept == null {
+        return
+    }
+    let first: ?opt::VariantId = d.guards->remove(code)
+    let callers: usize = reach::edges(work.order.caller_ends, work.order.callers, row).len()
+    var finished = FinishedBody{ variant: store->take(kept), callers: callers, .. }
+    if first != null {
+        finished.guard = store->take(first)
+    }
+    if callers == 0 {
+        return
+    }
+    let shelf: usize = usize(row) % SHELVES
+    lock mut work.shelves[shelf] {
+        work.shelves[shelf]->put(row, own finished)
+    }
+}
+
+// Marks the callees of `row` as its inputs and puts the variants of those this
+// thread doesn't hold yet in its store. Returns those `row` was the last to need.
+fn (d: mut ReleaseDemand)->fetch_callees(
+    row: u32,
+    store: mut opt::Store,
+    work: BodyWork,
+    alone: bool,
+) List<u32> {
+    var spent = List<u32>.new()
+    for target in reach::edges(work.order.ends, work.order.targets, row) {
+        if d.links.inputs[usize(target)] == row {
+            continue
+        }
+        d.links.inputs[usize(target)] = row
+        if target == row {
+            continue
+        }
+        let code: opt::Code = d.links.code(target)
+        let held: bool = d.variants.contains(code)
+        var last = false
+        let shelf: usize = usize(target) % SHELVES
+        lock mut work.shelves[shelf] {
+            let found: ?mut FinishedBody = mut work.shelves[shelf]->get(target)
+            if found != null {
+                found.callers -= 1
+                last = found.callers == 0
+                if !held {
+                    d->bring(code, mut found, last || alone, mut store)
+                }
+            }
+            if last {
+                work.shelves[shelf]->remove(target)
+            }
+        }
+        if last {
+            spent->push(target)
+        }
+    }
+    return spent
+}
+
+// Puts a callee's variants in this thread's store: moved there if no other
+// thread will ask for them.
+fn (d: mut ReleaseDemand)->bring(
+    code: opt::Code,
+    found: mut FinishedBody,
+    move: bool,
+    store: mut opt::Store,
+) {
+    let variant: ?opt::VariantId = copy_or_move(mut found.variant, move, mut store)
+    if variant != null {
+        d.variants->put(code, variant)
+    }
+    let guard: ?opt::VariantId = copy_or_move(mut found.guard, move, mut store)
+    if guard != null {
+        d.guards->put(code, guard)
+    }
+}
+
+fn copy_or_move(from: mut ?opt::MovedVariant, move: bool, store: mut opt::Store) ?opt::VariantId {
+    if from == null {
+        return null
+    }
+    if !move {
+        return store->put(from.clone())
+    }
+    let taken: ?opt::MovedVariant = mem::replace(mut from, null)
+    if taken == null {
+        return null
+    }
+    return store->put(own taken)
+}

@@ -4,6 +4,8 @@ import kova_compiler::target
 import std::testing
 import kova_compiler::abi
 import kova_compiler::core
+import kova_compiler::host
+import kova_compiler::reach
 import kova_compiler::mir
 import kova_compiler::opt
 
@@ -102,7 +104,7 @@ test "recursive forwarding reuses one copy and keeps the actual callback context
     demand.eligible_code->put(0, own lanes)
     testing::expect(demand->claim(closure_key(0, 0)) == 0)
     demand.current = opt::Code.Entry{ id: 1 }
-    var store = opt::Store.new(2)
+    var store = opt::Store.new()
     var out = core::Graph.new(NATIVE)
     var counts = opt::SpecialiseCounts{ .. }
     testing::expect(
@@ -192,12 +194,13 @@ fn keep_callback(
     shape: u32,
     g: core::Graph,
     p: core::Payloads,
+    sites: u32,
 ) opt::VariantId!core::Fault {
     let proto: core::Shape = calls.shapes.shape(shape)
     let sig = core::Signature{ inputs: u32(proto.inputs()), result: WORD }
     var ix = core::Index.new()
     try g.verify(p, sig, [], calls, core::NoLayouts{}, mut ix)
-    let id: ?opt::VariantId = store->keep_for_call(g, p, ix, sig, [], proto, calls, false)
+    let id: ?opt::VariantId = store->keep_for_call(g, p, ix, sig, [], proto, calls, false, sites)
     if id == null {
         panic("callback not retained")
     }
@@ -220,7 +223,7 @@ fn callback_site(p: mut core::Payloads) core::SiteId {
 
 test "late splices visit only newly known code and move the check to the split tail" {
     let calls: core::VerifyInputs = callback_inputs()
-    var store = opt::Store.new(2)
+    var store = opt::Store.new()
     var leaf = core::Graph.new(NATIVE)
     leaf->start([core::Lane.Ptr, core::Lane.Ptr])
     for _ in 0..<127 {
@@ -228,14 +231,6 @@ test "late splices visit only newly known code and move the check to the split t
     }
     let last: core::ValueId = leaf->emit(WORD, core::Op.Iconst{ bits: 17 })
     leaf->end(core::Term.Ret{ value: last })
-    let callback: opt::VariantId = try keep_callback(
-        mut store,
-        calls,
-        0,
-        leaf,
-        core::Payloads.new(),
-    )
-
     // The first callback is known already. Only the second becomes known
     // when the wrapper is spliced, splitting the block that checks the sum.
     var body = core::Graph.new(NATIVE)
@@ -270,7 +265,7 @@ test "late splices visit only newly known code and move the check to the split t
         core::PanicRow{ site: site, reason: core::PanicReason.Message{ text: text } },
     )
     body->end(core::Term.Panic{ payload: fail })
-    let wrapper: opt::VariantId = try keep_callback(mut store, calls, 1, body, p)
+    let wrapper: opt::VariantId = try keep_callback(mut store, calls, 1, body, p, 1)
 
     var caller = core::Graph.new(NATIVE)
     caller->start([core::Lane.Ptr, core::Lane.Ptr])
@@ -284,9 +279,19 @@ test "late splices visit only newly known code and move the check to the split t
     caller->end(core::Term.Ret{ value: result })
     let sig = core::Signature{ inputs: 2, result: WORD }
     var ix = core::Index.new()
-    for exhausted in [false, true] {
+    for sites in [_]u32([1, 34]) {
+        let callback: opt::VariantId = try keep_callback(
+            mut store,
+            calls,
+            0,
+            leaf,
+            core::Payloads.new(),
+            sites,
+        )
         var demand = ReleaseDemand.new()
         demand.config.passes->insert(core::Pass.Specialise)
+        // The caller names both the closure's address and the entry.
+        demand.links = ReleaseLinks{ closures: 1, entries: 1, inputs: List<u32>.from([0, 0]), .. }
         demand.variants->put(opt::Code.Entry{ id: 0 }, wrapper)
         demand.variants->put(opt::Code.Closure{ id: 0 }, callback)
         demand.recorder = GraphRecorder{ operators: false, .. }
@@ -314,10 +319,8 @@ test "late splices visit only newly known code and move the check to the split t
         )
         try out.verify(rows, sig, [], inputs, core::NoLayouts{}, mut ix)
         let counts: opt::InlineCounts = totals.inline
-        testing::expect(store.repeated(wrapper) == 0)
-        if exhausted {
+        if sites == 34 {
             testing::expect(counts.spliced == 1 && counts.growth == 1)
-            testing::expect(store.repeated(callback) == 4096)
             var kept: usize = 0
             for inst in out.inst_rows() {
                 match inst.op {
@@ -340,8 +343,6 @@ test "late splices visit only newly known code and move the check to the split t
                 }
             }
             testing::expect(requests == 2 && counts.spliced == 2)
-            testing::expect(store.repeated(callback) == 128)
-            store->repeat(callback, 4096 - 128)
         }
     }
 }
@@ -415,5 +416,279 @@ test "release packets publish the same fragments in import order" (io: std::Io) 
             }
         }
         testing::expect(definitions == 3)
+    }
+}
+
+// Every kind of thing one body learns from another: a variant, first tests
+// (`guarded`), a summary (`total`), a copy for a callback (`apply`), and calls
+// cut from a cycle (`even`, `odd`).
+test "release bodies are the same whatever order threads finish them in" (io: std::Io) {
+    let source = """
+        fn total(xs: []u64) u64 {
+            var sum: u64 = 0
+            for x in xs {
+                sum += x
+            }
+            return sum
+        }
+
+        fn guarded(xs: []u64, i: usize) u64 {
+            if i >= xs.len() {
+                return 0
+            }
+            var best: u64 = 0
+            for x in xs {
+                if x > best && x % 3 != 1 {
+                    best = x + total(xs)
+                } else if x + best > 1000 {
+                    best -= 1
+                }
+            }
+            return best + xs[i]
+        }
+
+        fn even(n: u64) bool {
+            if n == 0 {
+                return true
+            }
+            return odd(n - 1)
+        }
+
+        fn odd(n: u64) bool {
+            if n == 0 {
+                return false
+            }
+            return even(n - 1)
+        }
+
+        fn apply(xs: []u64, f: fn(u64) u64) u64 {
+            var sum: u64 = 0
+            for x in xs {
+                sum += f(x)
+            }
+            return sum
+        }
+
+        fn double(x: u64) u64 {
+            return x * 2
+        }
+
+        fn main() u8 {
+            let xs: [4]u64 = [1, 2, 3, 4]
+            var sum: u64 = guarded(xs[0..], 2) + guarded(xs[0..], 9) + total(xs[0..])
+            sum += apply(xs[0..], double) + apply(xs[0..], fn(x: u64) u64 { return x + 1 })
+            if even(sum) || odd(sum + 1) {
+                sum += guarded(xs[1..], 0)
+            }
+            return u8(sum % 100)
+        }
+        """
+    let t: target::Target = target::LINUX_X86_64
+    let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
+    let expected: List<List<u8>> = try fixture.released(t, PacketOrder.Direct, io)
+    testing::expect(expected.len() >= 4)
+    for order in [PacketOrder.Reverse, PacketOrder.Shuffle] {
+        for _ in 0..<8 {
+            testing::expect(try fixture.released(t, order, io) == expected)
+        }
+    }
+}
+
+fn (fixture: CheckedFixture).released(
+    t: target::Target,
+    order: PacketOrder,
+    io: std::Io,
+) List<List<u8>>!NativeFault {
+    var w = NativePipeline.new(NATIVE)
+    let made: NativeSettings!core::ParseError = cold_native_settings(t, true, true, io)
+    if made.error != null {
+        panic("no release settings")
+    }
+    var settings: NativeSettings = own made
+    settings.packet_order = order
+    let probe: NativeProbe = try w->probe_image(
+        fixture.module,
+        settings,
+        null,
+        null,
+        false,
+        null,
+        [],
+        false,
+        io,
+    )
+    var out = List<List<u8>>.new()
+    for i in 0..<u32(probe.emitted.rows.fragments().len()) {
+        let bytes: List<u8>!image::WireError = image::encode_fragment(probe.emitted, i)
+        if bytes.error != null {
+            panic("a fragment has no encoding")
+        }
+        out->push(own bytes)
+    }
+    return out
+}
+
+// A body that returns its argument, or whose graph has no end.
+fn small_job(row: u32, broken: bool) ReleaseJob {
+    var g = core::Graph.new(NATIVE)
+    g->start([core::Lane.Ptr, core::Lane.Ptr])
+    if !broken {
+        g->end(core::Term.Ret{ value: core::ValueId{ index: 0 } })
+    }
+    return release_job(g, core::Payloads.new(), callback_inputs(), 0, row, null)
+}
+
+test "the fault reported is the first in the fixed order, whichever thread is first" (io: std::Io) {
+    let cpu = io.cpu()
+    for keys in [PacketOrder.Direct, PacketOrder.Reverse, PacketOrder.Shuffle] {
+        for workers in 1..=4 {
+            var demand = ReleaseDemand.new()
+            demand.config = core::Config.release()
+            demand.base = 200
+            for row in 0..<u32(200) {
+                let broken: bool = row == 61 || row == 62 || row == 150 || row == 199
+                demand.pending->put(opt::Code.Entry{ id: row }, small_job(row, broken))
+            }
+            var store = opt::Store.new()
+            var budget: host::Budget = host::Budget.fixed(workers)
+            let built: !NativeFault = demand->build_all(
+                core::Plan.new(NATIVE),
+                mut store,
+                mut budget,
+                keys,
+                cpu,
+            )
+            match built.error {
+                NativeFault.Verify => testing::expect(built.error.row == 61)
+                null, _ => panic("a broken graph was built")
+            }
+        }
+    }
+}
+
+fn call_links(ends: []u32, targets: []u32) ReleaseLinks {
+    return ReleaseLinks{ ends: ends.clone(), targets: targets.clone(), .. }
+}
+
+test "a cycle loses only the calls into its largest body" {
+    // 0 and 1 call each other, 1 and 2 too, 2 calls itself; 3 calls all.
+    var links: ReleaseLinks = call_links([1, 3, 5, 8], [1, 0, 2, 1, 2, 0, 1, 2])
+    links->cut_cycles(reach::Groups.of(links.ends, links.targets), [5, 9, 5, 20])
+    // The calls from 0 and 2 are gone; the one from outside the cycle stays.
+    testing::expect(links.targets == [0, 0, 2, 2, 2, 0, 1, 2])
+    testing::expect(links.cut.len() == 1 && links.cut.contains(1))
+    links.current = 2
+    links.inputs = List<u32>.from([u32.MAX, u32.MAX, 2, u32.MAX])
+    testing::expect(!links.known(opt::Code.Entry{ id: 1 }))
+    testing::expect(links.known(opt::Code.Entry{ id: 2 }))
+}
+
+test "equal bodies are cut in row order" {
+    var links: ReleaseLinks = call_links([1, 2, 3], [1, 2, 0])
+    links->cut_cycles(reach::Groups.of(links.ends, links.targets), [4, 4, 4])
+    testing::expect(links.cut.len() == 1 && links.cut.contains(0))
+    testing::expect(links.targets == [1, 2, 2])
+}
+
+// Each body calls both neighbours and is smaller than the one before it, so
+// one cut at a time would take a pass over the cycle for each body.
+test "a cycle of ten thousand bodies is cut in a bounded number of passes" {
+    let count: u32 = 10_000
+    var links = ReleaseLinks{ .. }
+    var sizes = List<usize>.new()
+    for i in 0..<count {
+        if i != 0 {
+            links.targets->push(i - 1)
+        }
+        if i + 1 != count {
+            links.targets->push(i + 1)
+        }
+        links.ends->push(u32(links.targets.len()))
+        sizes->push(usize(count - i))
+    }
+    links->cut_cycles(reach::Groups.of(links.ends, links.targets), sizes)
+    let left: reach::Groups = reach::Groups.of(links.ends, links.targets)
+    testing::expect(left.ends.len() == usize(count))
+    testing::expect(!links.cut.contains(count - 1))
+}
+
+test "the recorder reserves distinct places for held bodies, skipping empty rows" (io: std::Io) {
+    var demand = ReleaseDemand.new()
+    demand.config = core::Config.release()
+    demand.recorder = GraphRecorder{ operators: false, .. }
+    demand.base = 4
+    demand.first_body = 7
+    for row in [_]u32([0, 2, 3]) {
+        var job: ReleaseJob = small_job(row, false)
+        job.observation = GraphBody{ key: "key", name: "${row}", spelling: "body", .. }
+        demand.pending->put(job.target(), own job)
+    }
+    var store = opt::Store.new()
+    var budget = host::Budget.fixed(1)
+    let cpu = io.cpu()
+    try demand->build_all(core::Plan.new(NATIVE), mut store, mut budget, PacketOrder.Auto, cpu)
+    if demand.recorder == null {
+        panic("no recorder")
+    }
+    testing::expect(demand.recorder.held.len() == 3)
+    for i, job in demand.built {
+        let held: ?HeldGraph = demand.recorder.held.get(7 + i)
+        testing::expect(held != null && held.name == "${job.row}")
+    }
+}
+
+test "a retiring worker wakes the caller and the last wake reaches every sleeper" {
+    // 1 waits for 0, which the last worker has taken. The caller lowers
+    // the limit to one and parks before that worker finishes.
+    let links = ReleaseLinks{ .. }
+    let order = BodyOrder.of(List<u32>.from([0, 1]), List<u32>.from([0, 1]), List<u32>.from([0]))
+    for n in 2..=16 {
+        for failed in [false, true] {
+            var q = BodyQueue{
+                workers: n,
+                ready: std::MinHeap<u64>.new(),
+                keys: PacketOrder.Auto,
+                waits: order.waits.clone(),
+                pending: Map<opt::Code, ReleaseJob>.new(),
+                built: List<?QueuedBody>.filled(2, null),
+                end: 2,
+                asleep: List<bool>.filled(n, false),
+                ..
+            }
+            q.pending->put(links.code(1), small_job(1, false))
+            q.running = 1
+            for rank in 1..<(n - 1) {
+                testing::expect(!q->turn(rank, order, links).over && q.asleep[rank])
+            }
+            q.workers = 1
+            testing::expect(!q->turn(0, order, links).over && q.asleep[0])
+            var done = BuiltBody{
+                row: 0,
+                body: QueuedBody{ job: small_job(0, failed) },
+                summary: null,
+                fault: null,
+                spent: List<u32>.new(),
+            }
+            if failed {
+                done.fault = NativeFault.Refused{ row: 0, reason: "broken" }
+            }
+            q->publish(order, own done)
+            let leaving: Turn = q->turn(n - 1, order, links)
+            testing::expect(leaving.over && leaving.wake == 0)
+            if !failed {
+                let last: Turn = q->turn(0, order, links)
+                testing::expect(last.alone && last.body != null && last.wake == null)
+                q.running -= 1
+            }
+            for rank in 0..<(n - 1) {
+                let next: Turn = q->turn(rank, order, links)
+                testing::expect(next.over)
+                if rank + 2 < n {
+                    testing::expect(next.wake == rank + 1)
+                } else {
+                    testing::expect(next.wake == null)
+                }
+            }
+        }
     }
 }
