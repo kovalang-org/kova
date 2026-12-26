@@ -58,6 +58,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Where kova keeps what later runs of a large program rest on, when it keeps nothing, and an unchanged build beside kept code | `kept-programs` |
 | The object for Windows, linked by `lld-link` and read back; nothing runs | `windows-object` |
 | `std`, and what a page can run of `bench/`, as modules: every graph, of 32-bit words, verified after every pass, and every module taken by node; nothing runs | `page-modules` |
+| Release calls to loops in a page: kept inside another loop in roots and single-site callers, still inlined elsewhere | `page-loops` |
 | Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
 | A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
 | Calls of `js.js` in node: each type both ways, throws, wrong results and objects, and calls from tasks that wait | `page-calls` |

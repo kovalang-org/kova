@@ -300,8 +300,25 @@ KOVA_RT void *kova_walk_stack_resize(void *p, size_t n, size_t size, const char 
 
 // `xs[i]` of a `List`: an index past the last item panics with the numbers.
 KOVA_RT_COLD kova_index_fail(size_t i, size_t len, const char *at) {
+#ifdef KOVA_SYS_OWN_PRINTF
+    // A single bounds check shouldn't link the whole formatter, floats included.
+    static const char prefix[] = "index ", middle[] = " is out of range for a length of ";
+    char index[KOVA_DIAG_DIGITS], length[KOVA_DIAG_DIGITS];
+    char reason[sizeof prefix + sizeof index + sizeof middle + sizeof length];
+    const struct kova_sys_part parts[] = {
+        kova_diag_text(prefix), kova_diag_uint(index, i),
+        kova_diag_text(middle), kova_diag_uint(length, len),
+    };
+    char *p = reason;
+    for (size_t j = 0; j < sizeof parts / sizeof *parts; j++) {
+        memcpy(p, parts[j].p, parts[j].n);
+        p += parts[j].n;
+    }
+    *p = 0;
+#else
     char reason[96];
     snprintf(reason, sizeof reason, "index %zu is out of range for a length of %zu", i, len);
+#endif
     kova_panic(reason, at);
 }
 

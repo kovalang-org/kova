@@ -8,6 +8,7 @@
 typedef struct kova_console FILE;
 #define stdout ((FILE *)1)
 #define stderr ((FILE *)2)
+#define KOVA_SYS_OWN_PRINTF 1
 // They write integers, strings, `%c`, `%p`, `%.*f` and `%.*e`, with widths, `-` and `0`.
 int snprintf(char *restrict to, size_t size, const char *restrict format, ...) __attribute__((format(printf, 3, 4)));
 int vsnprintf(char *restrict to, size_t size, const char *restrict format, va_list args);
