@@ -6,6 +6,12 @@ void kovac_host_core_limit_filter(void) {}
 
 void kovac_host_pin_malloc(void) {}
 
+int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
+    (void)file;
+    (void)dir;
+    return -ENOSYS;
+}
+
 int32_t kovac_host_memory_file(const char *name) {
     (void)name;
     return -ENOSYS;

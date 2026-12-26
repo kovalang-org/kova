@@ -1,4 +1,4 @@
-//! An exact development build. Re-run selection and validate its reads
+//! An exact native build. Re-run selection and validate its reads
 //! before trusting the executable still at the destination.
 import std
 import std::fs
@@ -38,14 +38,26 @@ fn assignment_name(entry: String) String in entry {
 // Tool children inherit the environment. Bind even assignments we don't
 // interpret, but never suppress a report, audit or requested side effect.
 fn program_invocation(args: []String, io: std::Io) ?store::Key {
-    if !host::runs_on_linux() || args.len() > 1 || (args.len() == 1 && args[0].starts_with("-")) {
+    if !host::runs_on_linux() {
         return null
+    }
+    // The command line is already valid. Only allow flags that still
+    // publish a single executable with no other requested effects.
+    for word in args {
+        if (
+            word.starts_with("-")
+            && word != "--release"
+            && !word.starts_with("--out-dir=")
+            && !word.starts_with("--target=")
+        ) {
+            return null
+        }
     }
     let boot: ?host::Boot = store::memo_boot(false, io)
     if boot == null {
         return null
     }
-    var key: store::KeyBuilder = store::memo_key(boot, "development build")
+    var key: store::KeyBuilder = store::memo_key(boot, "native build")
     var entries: List<String> = host::environment()
     entries->sort_by(fn(a: String, b: String) bool {
         return assignment_name(a) < assignment_name(b)
@@ -79,6 +91,20 @@ fn program_invocation(args: []String, io: std::Io) ?store::Key {
     if cwd.error != null || producer == null {
         return null
     }
+    // Read the creation mask without changing it for other threads.
+    let status: String!std::IoError = package::read_file("/proc/self/status", io)
+    if status.error != null {
+        return null
+    }
+    let mask: ?std::Cut = status.cut("\nUmask:\t")
+    if mask == null {
+        return null
+    }
+    let line: ?std::Cut = mask.after.cut("\n")
+    if line == null {
+        return null
+    }
+    key->add(line.before)
     key->add(cwd)
     key->add(host::self_path())
     key->add(producer.digest)
@@ -93,6 +119,7 @@ fn program_head(
     invocation: store::Key,
     resolved: ResolvedTarget,
     chosen: CommandTarget,
+    release: bool,
     io: std::Io,
 ) ?store::Key!std::IoError {
     if resolved.root == null {
@@ -102,7 +129,7 @@ fn program_head(
     if assets == null {
         return null
     }
-    var key = store::KeyBuilder.new(invocation, "program receipt", "2")
+    var key = store::KeyBuilder.new(invocation, "program receipt", "3")
     // A symlink can select another subtree of the same package without
     // changing argv, the program name or a single catalog entry.
     key->add(resolved.root)
@@ -112,17 +139,8 @@ fn program_head(
     }
     key->add(chosen.dir)
     key->add(chosen.name)
-    // Startup checked the published generation against the running driver.
-    // Its seal covers the runtime, packs and PIE manifest. Do not walk the
-    // immutable install or revalidate archive inputs on a receipt lookup.
-    if std_assets::uses_snapshot(io) {
-        let seal: String = try std_assets::read_seal(assets, io)
-        if seal.starts_with("sha256:") {
-            key->add(assets)
-            key->add(seal)
-            return key.finish()
-        }
-    }
+    // A seal identifies the published generation. A missing or replaced
+    // pack, image or runtime must still reach the normal build's checks.
     let dir: ?String = std_assets::source_dir(io)
     let prefix_file: ?String = installed_prefix_path(io)
     // Startup already selected the snapshot and checked its pairing.
@@ -143,7 +161,13 @@ fn program_head(
         return null
     }
     key->add(inventory.key)
-    var files = List<String>.from([prefix_file.clone(), "${assets}/std-written.pack"])
+    var mode = host::Runtime.Dev
+    var form = std_assets::PackForm.Written
+    if release {
+        mode = host::Runtime.Release
+        form = std_assets::PackForm.Release
+    }
+    var files = List<String>.from([prefix_file.clone(), "${assets}/${form.file()}"])
     if std_assets::uses_snapshot(io) {
         files->append([
             "${assets}/snapshot/seal",
@@ -154,10 +178,10 @@ fn program_head(
         ])
     }
     for backend in [host::IoBackend.Auto, host::IoBackend.Threads] {
-        for file in machine.static_inputs(host::Runtime.Dev, backend, false) {
+        for file in machine.static_inputs(mode, backend, false) {
             files->push("${bin}/${file}")
         }
-        files->push("${bin}/${host::runtime_index(machine.target, host::Runtime.Dev, backend)}")
+        files->push("${bin}/${host::runtime_index(machine.target, mode, backend)}")
     }
     return runtime_key(key, "", files)
 }
@@ -301,6 +325,7 @@ fn foreign_key(profile: ?store::Key, io: std::Io) ?store::Key {
 fn reuse_program(
     head: store::Key,
     dir: String,
+    opts: BuildOptions,
     chosen: CommandTarget,
     pins: mut package::Pins,
     io: std::Io,
@@ -373,6 +398,7 @@ fn reuse_program(
     }
     let hit: ?ReusedProgram!host::FileFailure = verified_output(
         dir,
+        opts,
         chosen.name,
         candidate[end..],
         warnings,
@@ -389,7 +415,7 @@ struct ProgramDigest {
     size: u32,
 }
 
-fn program_digest(path: String) ?ProgramDigest {
+fn program_digest(path: String, dest: host::WrittenDir) ?ProgramDigest {
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
     if (
         file.error != null
@@ -399,29 +425,40 @@ fn program_digest(path: String) ?ProgramDigest {
     ) {
         return null
     }
+    let mode: i32 = file.output_mode(dest)
+    if mode < 0 {
+        return null
+    }
     let digest: ?store::Key = executable_digest(file)
     let now: ?host::FileStamp = host::local_stamp(path)
     if digest == null || now == null || now.producer_words() != file.initial.producer_words() {
         return null
     }
-    return ProgramDigest{ digest: digest, size: u32(file.initial.size()) }
+    var key = store::KeyBuilder.new(digest, "published executable", "1")
+    key->add(i32.to_little_endian(mode))
+    return ProgramDigest{ digest: key.finish(), size: u32(file.initial.size()) }
 }
 
-// Only the default single native development output is eligible. Serialize
-// validation with publication, without creating a stage or touching the file.
+// Serialize validation with publication, without creating a stage or touching the file.
 fn verified_output(
     dir: String,
+    opts: BuildOptions,
     name: String,
     expected: []u8,
     warnings: String,
     io: std::Io,
 ) ?ReusedProgram!host::FileFailure {
-    let root: String = package::join(dir, "kova-out")
-    let ignore: ?fs::Stat!std::IoError = fs::lstat("${root}/.gitignore", io)
-    if ignore.error != null || ignore == null {
-        return null
+    let dest_path: String
+    if opts.out_dir != null {
+        dest_path = opts.out_dir.clone()
+    } else {
+        let root: String = package::join(dir, "kova-out")
+        let ignore: ?fs::Stat!std::IoError = fs::lstat("${root}/.gitignore", io)
+        if ignore.error != null || ignore == null {
+            return null
+        }
+        dest_path = "${root}/${output_mode(opts.release)}"
     }
-    let dest_path = "${root}/dev"
     let dest: host::WrittenDir!host::SystemError = host::WrittenDir.open(dest_path)
     if dest.error != null {
         return null
@@ -435,7 +472,7 @@ fn verified_output(
     if stat == null || !stat.regular() || stat.size() != u64(size) {
         return null
     }
-    let product: ?ProgramDigest = program_digest(file)
+    let product: ?ProgramDigest = program_digest(file, dest)
     if (
         product == null
         || product.size != size

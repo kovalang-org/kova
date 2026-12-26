@@ -401,6 +401,105 @@ def patched(path):
     os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
 
 
+def release_program():
+    """A native release can skip the build, never the diagnostics or the output check."""
+    if sys.platform != 'linux':
+        return
+    app = package(work / 'release', files=1, c=True)
+    body = app / 'src/limit/limit.kova'
+    header = app / 'c.h'
+    write(header, header.read_text() + 'static inline int extra(void) { return 1; }\n')
+    write(body, body.read_text().replace('pub fn limit', '#c(thread_bound)\npub fn limit').replace('u32(p.b)', 'u32(p.b + c::extra())'))
+    run(app, 'check')  # format the generated inputs
+    native = 'linux-arm64' if FOREIGN == 'linux-x86_64' else 'linux-x86_64'
+    args = ('build', '--release')
+    product = app / 'kova-out/release/big'
+
+    def build(hit, env=ON):
+        before = product.stat().st_mtime_ns if product.exists() else None
+        time.sleep(.15)
+        said = run(app, *args, env=env)
+        assert (product.stat().st_mtime_ns == before) == hit, (args, hit, said)
+        return said
+
+    first = build(False)
+    assert 'note[threaded-io]' in first[1], first
+    assert build(True) == first
+    want = product.read_bytes()
+    mode = product.stat().st_mode
+    for change in (product.unlink, lambda: patched(product), lambda: product.write_bytes(b''),
+                   lambda: product.chmod(0o644), lambda: product.chmod(mode ^ 0o040)):
+        change()
+        assert build(False) == first and product.read_bytes() == want and product.stat().st_mode == mode
+    saved = product.rename(app / 'saved')
+    product.symlink_to(saved)
+    assert build(False) == first and not product.is_symlink() and saved.read_bytes() == want
+    if os.geteuid() != 0:
+        directory = product.parent
+        permissions = directory.stat().st_mode
+        directory.chmod(0o555)
+        try:
+            failed = tried(app, *args, '--no-cache', env=ON)
+            assert failed[0] != 0 and tried(app, *args, env=ON) == failed, failed
+        finally:
+            directory.chmod(permissions)
+    mask = os.umask(0o077)
+    try:
+        os.umask(mask ^ 0o044)
+        assert build(False) == first
+    finally:
+        os.umask(mask)
+    assert build(product.stat().st_mode == mode) == first
+    assert build(False, ON | {'OTHER': '1'}) == first
+    args += (f'--target={native}',)
+    assert build(False) == first and build(True) == first
+    args += ('--out-dir=other',)
+    product = app / 'other/big'
+    other = build(False)
+    assert build(True) == other and product.read_bytes() == want
+    for _ in range(2):
+        run(app, 'build', '--out-dir=other')
+        assert product.read_bytes() != want
+        assert build(False) == other and product.read_bytes() == want
+    write(header, header.read_text().replace('LIMIT 7', 'LIMIT 9'))
+    build(False)
+    assert product.read_bytes() != want
+    write(body, body.read_text().replace('p.b = c::LIMIT', 'p.b = c::LIMIT + 1'))
+    build(False)
+    assert build(True) == other
+    # Replace the driver at the same path, keeping its installation and embedded ID.
+    twin = work / 'bin/kova'
+    runtime = twin.with_name('kova-runtime')
+    original = Path(kova).resolve().with_name('kova-runtime')
+    twin.parent.mkdir()
+    runtime.mkdir()
+    for child in original.iterdir():
+        if child.name == 'std-pie':  # its inventory walk refuses links
+            shutil.copytree(child, runtime / child.name)
+        else:
+            (runtime / child.name).symlink_to(child)
+    shutil.copyfile(kova, twin)
+    twin.chmod(0o755)
+    for hit in (False, True, False):
+        before = product.stat().st_mtime_ns
+        time.sleep(.15)
+        subprocess.run([twin, *args], cwd=app, env=base | ON, check=True, capture_output=True)
+        assert (product.stat().st_mtime_ns == before) == hit, (hit, twin.stat())
+        if hit:
+            with twin.open('ab') as out:
+                out.write(b'\0')
+    # A seal still names the release pack after it has disappeared.
+    (runtime / 'std-release.pack').unlink()
+    clean = subprocess.run([twin, *args, '--no-cache'], cwd=app, env=base | ON, capture_output=True)
+    again = subprocess.run([twin, *args], cwd=app, env=base | ON, capture_output=True)
+    assert clean.returncode != 0 and (again.returncode, again.stdout, again.stderr) == (
+        clean.returncode, clean.stdout, clean.stderr), (clean, again)
+    write(body, body.read_text() + '\nfn unrelated() u32 {\n    return missing\n}\n')
+    failed = tried(app, *args, '--no-cache', env=ON)
+    assert failed[0] != 0 and 'missing' in ''.join(failed[1:]), failed
+    assert tried(app, *args, env=ON) == failed
+
+
 def c_side():
     """What only the C compiler or the link says of a program's C, where no body that uses it is checked again."""
     c, dep, body, fine = 'c.h', '../dep/c.h', 'src/part3/part3.kova', '#define LIMIT 7\n'
@@ -486,7 +585,7 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,),
+parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
          'c-side': (c_side,),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
