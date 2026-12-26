@@ -84,6 +84,9 @@ static DWORD WINAPI child_over(void *ms) {
 }
 
 static void parked(size_t n);
+#ifdef KOVA_TEST_PROCESSES
+static int process_child(int argc, char **argv);
+#endif
 static void run_test(size_t i);
 
 static bool system_main(int argc, char **argv, int *status) {
@@ -92,6 +95,12 @@ static bool system_main(int argc, char **argv, int *status) {
         *status = failures != 0;
         return true;
     }
+#ifdef KOVA_TEST_PROCESSES
+    if (argc >= 3 && strcmp(argv[1], "process") == 0) {
+        *status = process_child(argc, argv);
+        return true;
+    }
+#endif
     if (argc != 4) return false;
     const uintptr_t which = (uintptr_t)strtoull(argv[2], NULL, 10);
     const bool child = strcmp(argv[1], "child") == 0;
@@ -696,7 +705,7 @@ static void test_print_overlapped(void) {
     CHECK(whole == PRINTERS * PRINTED);
 }
 
-#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS STREAM_TESTS NET_TESTS
+#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS STREAM_TESTS PROCESS_TESTS NET_TESTS
 
 // ── What a parked task costs ────────────────────────────────────────────────────────────────
 // `parked N` prints the memory that N tasks asleep commit, each: in this process, and in the system, which counts what

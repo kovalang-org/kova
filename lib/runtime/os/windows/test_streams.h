@@ -77,6 +77,10 @@ static void test_pipes(void) {
     CHECK(from >= 3 && to >= 3 && cloexec(from) && cloexec(to));
     CHECK(write_all(to, NULL, "abc", 3) == 0 && read_some(from, NULL, got, 2) == 2 && read_some(from, NULL, got + 2, 6) == 1);
     CHECK(memcmp(got, "abc", 3) == 0);
+    // What a stop could end too, to a reader that isn't there yet.
+    const struct kova_stop later = within(10000);
+    CHECK(write_all(to, &later, "de", 2) == 0 && write_all(to, &later, "f", 1) == 0 && read_some(from, &later, got, 8) == 3);
+    CHECK(memcmp(got, "def", 3) == 0);
     CHECK(read_some(to, NULL, got, 1) < 0 && write_all(from, NULL, "x", 1) != 0);
     CHECK(kova_native_os_read_exact_at(NULL, NULL, from, 0, &(struct kova_native_mut_bytes){(uint8_t *)got, 1}, here) == 4);
     uint8_t kind = 0;

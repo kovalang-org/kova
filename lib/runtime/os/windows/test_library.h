@@ -18,6 +18,14 @@ static void test_stopped_pipe(void) {
         CHECK(WriteFile(to, "x", 1, &count, NULL) && ReadFile(from, &byte, 1, &count, NULL) && count == 1 && byte == 'x');
     }
     CHECK(SetStdHandle(STD_INPUT_HANDLE, saved) && CloseHandle(from) && CloseHandle(to));
+    // Signals are the host's: a stop may list them, and none comes, nor is Windows told of a function in this DLL.
+    kova_library_enter();
+    void *const stop = kova_os_stop_on(NULL, UINT64_C(1) << 1 | UINT64_C(1) << 14 | UINT64_C(1) << 27, here);
+    CHECK(!kova_os_stop_requested(stop, here));
+    kova_os_stop_request(stop, here);
+    CHECK(kova_os_stop_requested(stop, here));
+    kova_os_stop_drop(stop, here);
+    kova_library_leave();
 }
 
 // Nor does one of a line of the host's console, which gets the next line whole.

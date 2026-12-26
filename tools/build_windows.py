@@ -324,13 +324,14 @@ CHECKED = ('std', 'heap', 'support')
 SUITE_MODES = {'development': ['-DKOVA_TRACE=1'], 'release': []}
 SUITE = ['-DKOVA_TEST_THREADS="os/windows/test_threads.h"', '-DKOVA_TEST_SYSTEM="os/windows/test.h"',
          '-DKOVA_TEST_FILES="os/windows/test_files.h"', '-DKOVA_TEST_STREAMS="os/windows/test_streams.h"',
-         '-DKOVA_TEST_NET="os/windows/test_net.h"', '-DKOVA_TEST_LIBRARY="os/windows/test_library.h"', '-DKOVA_TEST_NO_PIPES']
+         '-DKOVA_TEST_PROCESSES="os/windows/test_process.h"', '-DKOVA_TEST_NET="os/windows/test_net.h"',
+         '-DKOVA_TEST_LIBRARY="os/windows/test_library.h"', '-DKOVA_TEST_NO_PIPES']
 SUITES = ('conformance', 'stress', 'absent', 'library')
 LIBRARY_HOST = Path('tools/windows_library.c')
 SUITE_IMPORTS = {
     'ucrtbase.dll': '''
         __C_specific_handler _beginthreadex atof feclearexcept fegetround fesetround fflush fputc frexp ldexp nextafter
-        remove setlocale strncmp strtoll''',
+        _strnicmp remove setlocale strncmp strrchr strtoll''',
     'ws2_32.dll': 'gethostname htonl inet_pton socket',
     'kernel32.dll': '''
         AllocConsole AssignProcessToJobObject ClosePseudoConsole CopyFileW CreateDirectoryA CreateFileA CreateJobObjectW CreateNamedPipeA
@@ -338,7 +339,7 @@ SUITE_IMPORTS = {
         GetActiveProcessorCount GetConsoleOutputCP GetCurrentProcessId GetExitCodeProcess GetFileAttributesA
         GetHandleInformation GetModuleFileNameA GetModuleFileNameW GetModuleHandleW GetProcAddress GetProcessHandleCount
         GetTempPathA GetTickCount64 InitializeProcThreadAttributeList K32GetPerformanceInfo K32GetProcessMemoryInfo
-        LoadLibraryW PeekConsoleInputW PeekNamedPipe RaiseException RemoveDirectoryA ResizePseudoConsole
+        LoadLibraryW OpenProcess PeekConsoleInputW PeekNamedPipe RaiseException RemoveDirectoryA ResizePseudoConsole
         RtlCaptureStackBackTrace RtlVirtualUnwind SetConsoleCtrlHandler SetCurrentDirectoryW SetEnvironmentVariableW
         SetHandleInformation SetInformationJobObject SetNamedPipeHandleState SetStdHandle UpdateProcThreadAttribute''',
 }

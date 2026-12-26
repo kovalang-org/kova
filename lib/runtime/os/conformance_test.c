@@ -1715,6 +1715,9 @@ static void test_files(void) {
 #ifdef KOVA_TEST_STREAMS
 #include KOVA_TEST_STREAMS
 #endif
+#ifdef KOVA_TEST_PROCESSES
+#include KOVA_TEST_PROCESSES
+#endif
 
 // ── Failures ────────────────────────────────────────────────────────────────────────────────
 static void test_failures(void) {
@@ -2494,7 +2497,7 @@ static const struct {
     TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
     TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
     POSIX_TEST(wakeup_descriptors, "no standard stream's number to take, and no fork"),
-    POSIX_TEST(sleep_signals, "no signals"),
+    POSIX_TEST(sleep_signals, "no signal interrupts a call"),
     POSIX_TEST(sleep_no_descriptors, "no limit on handles"),
 #ifdef KOVA_INTERNAL_IO_EPOLL
     TEST(wake_order),
@@ -2507,9 +2510,9 @@ static const struct {
     POSIX_TEST(last_words_unread, "a write can't be given up: the test of the system's own"),
     TEST(panics),
     TEST(files), TEST(pipes), TEST(pipe_stops),
-    POSIX_TEST(process_event, "no processes yet"), POSIX_TEST(processes, "no processes yet"),
-    POSIX_TEST(this_executable, "no processes yet"), TEST(terminal),
-    TEST(hangup), TEST(addresses), POSIX_TEST(signals, "no signals yet"),
+    POSIX_TEST(process_event, "a child's handle is waited for itself"), TEST(processes),
+    TEST(this_executable), TEST(terminal),
+    TEST(hangup), TEST(addresses), TEST(signals),
 #if defined(KOVA_INTERNAL_IO_EPOLL) || !defined(KOVA_TEST_SYSTEM)
     TEST(fibers),
 #endif

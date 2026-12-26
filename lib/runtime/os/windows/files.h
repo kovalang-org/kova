@@ -815,8 +815,9 @@ static void kova_random_letters(wchar_t *to, size_t n) {
     }
 }
 
-// Under the directory Windows gives for that, this user's alone from the start; so not on a disk that keeps no rules.
-KOVA_RT uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
+// Makes a new file or directory, by `o`, under the directory Windows gives for that, this user's alone from the start; so not
+// on a disk that keeps no rules.
+static uint8_t kova_temp_new(HANDLE *out, struct kova_opening o, const char *at) {
     wchar_t under[MAX_PATH + 2];
     const DWORD n = GetTempPath2W(sizeof under / sizeof *under, under);
     if (n == 0 || n >= sizeof under / sizeof *under) return n == 0 ? kova_os_failure((kova_sys_error)GetLastError()) : 4;
@@ -826,29 +827,39 @@ KOVA_RT uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
     struct kova_path *const p = kova_path_new(dir, &failure, at);
     kova_drop_string(&dir);
     if (p == NULL) return failure;
-    HANDLE in, h;
-    NTSTATUS s = kova_path_open(&in, p, p->units, (struct kova_opening){.access = FILE_TRAVERSE, .options = FILE_DIRECTORY_FILE});
+    NTSTATUS s = kova_path_open(&o.in, p, p->units, (struct kova_opening){.access = FILE_TRAVERSE, .options = FILE_DIRECTORY_FILE});
     failure = NT_SUCCESS(s) ? 0 : kova_path_failure(s, p);
     free(p);
     if (failure != 0) return failure;
     struct kova_rules rules = {0};
-    failure = kova_rules_new(&rules, in, KOVA_PRIVATE, true, NULL, at);
+    failure = kova_rules_new(&rules, o.in, KOVA_PRIVATE, (o.options & FILE_DIRECTORY_FILE) != 0, NULL, at);
     if (failure == 0) {
         wchar_t name[] = L"tmp.XXXXXX";
+        o.at = name;
+        o.units = 10;
+        o.how = FILE_CREATE;
+        o.links = KOVA_LINK_ITSELF;
+        o.rules = rules.sd;
         int tries = 100;
         do {
             kova_random_letters(name + 4, 6);
-            s = kova_nt_open(&h, NULL, (struct kova_opening){
-                .in = in, .at = name, .units = 10, .how = FILE_CREATE, .options = FILE_DIRECTORY_FILE, .links = KOVA_LINK_ITSELF, .rules = rules.sd});
+            s = kova_nt_open(out, NULL, o);
         } while (s == KOVA_STATUS_NAME_COLLISION && --tries != 0);
         failure = NT_SUCCESS(s) ? 0 : kova_status_failure(s);
-        struct kova_path *const made = failure != 0 ? NULL : kova_final_path(h, &failure, at);
-        if (NT_SUCCESS(s)) CloseHandle(h);
-        if (made != NULL) kova_path_text(out, made->at, made->units, at);
-        free(made);
     }
     kova_rules_free(&rules);
-    CloseHandle(in);
+    CloseHandle(o.in);
+    return failure;
+}
+
+KOVA_RT uint8_t kova_os_mkdtemp(kova_string *out, const char *at) {
+    HANDLE h;
+    uint8_t failure = kova_temp_new(&h, (struct kova_opening){.options = FILE_DIRECTORY_FILE}, at);
+    if (failure != 0) return failure;
+    struct kova_path *const made = kova_final_path(h, &failure, at);
+    CloseHandle(h);
+    if (made != NULL) kova_path_text(out, made->at, made->units, at);
+    free(made);
     return failure;
 }
 

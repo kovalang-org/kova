@@ -1,9 +1,12 @@
 // Reading and writing open files, pipes and the standard streams on Windows (`os/sys.h`, "Subjects an OS may lack").
 //
-// A file or a pipe of the program's own is open for overlapped calls: each says where in the file it reads or writes, so
+// A file of the program's own is open for overlapped calls: each says where in the file it reads or writes, so
 // tasks that share a file for reads at offsets don't meet, and a stop can end it. It returns only once Windows is done with
 // the caller's bytes: a stop asks Windows to give the call up, and then waits for its end. If the call was done first, that
 // is the result.
+//
+// A pipe of the program's own isn't: each end may go to a child, any program, which makes plain calls. On a handle open for
+// overlapped ones these can return before they are done, once two threads or two programs write to it at a time.
 //
 // A standard stream may be open either way, and to ask which would wait for a read under way. So where a stop may have to
 // end a call on one, another thread makes it: it is right for both, and the stop's `CancelIoEx` ends it on both.
@@ -71,7 +74,7 @@ static uint8_t kova_write_at(HANDLE h, uint64_t offset, const uint8_t *items, si
 static struct kova_claim kova_std_claims[3];
 
 struct kova_std_call {
-    int32_t fd;
+    struct kova_claim *turn; // or NULL, where the handle is one owner's
     HANDLE h, over; // over: an event
     uint8_t *in; // or NULL, and
     const uint8_t *out;
@@ -89,8 +92,7 @@ static void kova_std_call_run(void *p) {
 
 // Makes the call, which `c` holds but for its events: 0 with the bytes, the reason of `stop`, or the failure.
 static uint8_t kova_std_call(struct kova_std_call *c, const struct kova_stop *stop, const char *at) {
-    struct kova_claim *const turn = &kova_std_claims[c->fd];
-    int stopped = kova_claim_take(turn, false, stop, at);
+    int stopped = c->turn == NULL ? 0 : kova_claim_take(c->turn, false, stop, at);
     if (stopped != 0) return (uint8_t)stopped;
     uint8_t failure = kova_overlapped_start(&c->o, 0);
     if (failure == 0 && stop == NULL) {
@@ -110,7 +112,7 @@ static uint8_t kova_std_call(struct kova_std_call *c, const struct kova_stop *st
         CloseHandle(c->over);
         failure = c->failure != 0 && c->o.e == ERROR_OPERATION_ABORTED && stopped != 0 ? (uint8_t)stopped : c->failure;
     }
-    kova_claim_give(turn);
+    if (c->turn != NULL) kova_claim_give(c->turn);
     return failure;
 }
 
@@ -133,7 +135,7 @@ static int64_t kova_std_read(int32_t fd, HANDLE h, uint8_t *items, size_t count,
         return got;
     }
     for (;;) {
-        struct kova_std_call c = {.fd = fd, .h = h, .in = items, .count = piece};
+        struct kova_std_call c = {.turn = &kova_std_claims[fd], .h = h, .in = items, .count = piece};
         const uint8_t failure = kova_std_call(&c, stop, at);
         if (failure == 0 || c.o.e == ERROR_MORE_DATA) return c.o.done;
         if (c.o.e == ERROR_HANDLE_EOF || c.o.e == ERROR_BROKEN_PIPE) return 0;
@@ -150,7 +152,7 @@ static uint8_t kova_std_write(int32_t fd, const uint8_t *items, size_t count, co
     if (fd == 0 || h == NULL) return kova_os_failure(ERROR_INVALID_HANDLE);
     if (stop == NULL || GetFileType(h) == FILE_TYPE_DISK || kova_console_is(h)) return kova_os_print_write((void *)stop, fd == 2, items, count, at);
     while (count != 0) {
-        struct kova_std_call c = {.fd = fd, .h = h, .out = items, .count = (DWORD)(count < KOVA_CALL_MAX ? count : KOVA_CALL_MAX)};
+        struct kova_std_call c = {.turn = &kova_std_claims[fd], .h = h, .out = items, .count = (DWORD)(count < KOVA_CALL_MAX ? count : KOVA_CALL_MAX)};
         const uint8_t failure = kova_std_call(&c, stop, at);
         if (failure != 0) return c.o.e == 0 || c.o.e == ERROR_OPERATION_ABORTED ? failure : kova_print_failure(fd == 2, c.o.e);
         items += c.o.done;
@@ -174,6 +176,47 @@ static void kova_std_place_end(int32_t fd, HANDLE h, LARGE_INTEGER place) {
     kova_claim_give(&kova_std_claims[fd]);
 }
 
+// ── The program's own pipes ─────────────────────────────────────────────────────────────────
+
+// The place of a pipe's end, which has none (`kova_place`).
+#define KOVA_PLACE_PIPE UINT64_MAX
+
+// A call that Windows can end at once is made here, and only one that may wait, which a stop has to end, by another thread.
+// An end has one owner, so nobody else empties or fills the pipe from this side between the look and the call.
+static uint8_t kova_pipe_call(struct kova_std_call *c, const struct kova_stop *stop, const char *at) {
+    if (stop == NULL) return kova_std_call(c, NULL, at);
+    DWORD there = 0;
+    FILE_PIPE_LOCAL_INFORMATION room;
+    IO_STATUS_BLOCK io;
+    bool waits;
+    if (c->in != NULL) {
+        waits = PeekNamedPipe(c->h, NULL, 0, NULL, &there, NULL) && there == 0;
+    } else {
+        waits = NT_SUCCESS(NtQueryInformationFile(c->h, &io, &room, sizeof room, FilePipeLocalInformation)) && room.WriteQuotaAvailable < c->count;
+        if (waits && room.WriteQuotaAvailable != 0) c->count = room.WriteQuotaAvailable, waits = false;
+    }
+    return kova_std_call(c, waits ? stop : NULL, at);
+}
+
+static int64_t kova_pipe_read(HANDLE h, uint8_t *items, size_t count, const struct kova_stop *stop, const char *at) {
+    struct kova_std_call c = {.h = h, .in = items, .count = (DWORD)(count < KOVA_CALL_MAX ? count : KOVA_CALL_MAX)};
+    const uint8_t failure = kova_pipe_call(&c, stop, at);
+    return failure == 0 ? c.o.done : c.o.e == ERROR_BROKEN_PIPE ? 0 : -(int64_t)failure;
+}
+
+static uint8_t kova_pipe_write(HANDLE h, const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at) {
+    while (count != 0) {
+        const int stopped = kova_stop_reason(stop);
+        if (stopped != 0) return (uint8_t)stopped;
+        struct kova_std_call c = {.h = h, .out = items, .count = (DWORD)(count < KOVA_CALL_MAX ? count : KOVA_CALL_MAX)};
+        const uint8_t failure = kova_pipe_call(&c, stop, at);
+        if (failure != 0) return failure;
+        items += c.o.done;
+        count -= c.o.done;
+    }
+    return 0;
+}
+
 // ── What `core/streams.h` asks ──────────────────────────────────────────────────────────────
 
 KOVA_SYS int64_t kova_real_file_read(const struct kova_stop *stop, int32_t fd, bool regular, uint8_t *items, size_t count, const char *at) {
@@ -185,6 +228,7 @@ KOVA_SYS int64_t kova_real_file_read(const struct kova_stop *stop, int32_t fd, b
     if (!regular && kova_console_is(h)) return kova_console_read(h, items, count, stop, at);
     if (fd < 3) return kova_std_read(fd, h, items, count, stop, at);
     uint64_t *const place = kova_place(fd);
+    if (*place == KOVA_PLACE_PIPE) return kova_pipe_read(h, items, count, stop, at);
     const int64_t n = kova_read_at(h, *place, items, count, stop, at);
     if (n > 0) *place += (uint64_t)n;
     return n;
@@ -317,6 +361,7 @@ KOVA_RT uint8_t kova_native_os_file_write_ref(void *stop, int32_t *fd, const str
     if (bytes->count == 0) return 0;
     if (*fd < 3) return kova_std_write(*fd, bytes->items, bytes->count, stop, at);
     uint64_t *const place = kova_place(*fd);
+    if (*place == KOVA_PLACE_PIPE) return kova_pipe_write(kova_handle(*fd), bytes->items, bytes->count, stop, at);
     size_t done;
     const uint8_t failure = kova_write_at(kova_handle(*fd), *place, bytes->items, bytes->count, &done, stop, at);
     *place += done;

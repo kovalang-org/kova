@@ -221,7 +221,7 @@ test "tell shutdown signals apart" (sim: testing::World) {
 }
 ```
 
-`std::Signal` variants: `Interrupt`, `Terminate`, `Hangup`, `Quit`, `Kill`, `Abort`, `Alarm`, `BrokenPipe`, `User1`, `User2`, `Pause`, `Suspend`, `Continue`, `WindowChange`, `SegmentationFault`, `BusError`, `Arithmetic`, `IllegalInstruction`, and `Other{ number: u8 }` for the remaining signal numbers. For delivery in a test, see `kova doc tests#simulated-worlds`.
+`std::Signal` variants: `Interrupt`, `Terminate`, `Hangup`, `Quit`, `Kill`, `Abort`, `Alarm`, `BrokenPipe`, `User1`, `User2`, `Pause`, `Suspend`, `Continue`, `WindowChange`, `SegmentationFault`, `BusError`, `Arithmetic`, `IllegalInstruction`, and `Other{ number: u8 }` for the remaining signal numbers. On Windows, `Interrupt` is Ctrl-C, `Terminate` Ctrl-Break, a log-off or a shutdown, `Hangup` the closing of the console, which leaves the program a few seconds, and `WindowChange` a new window size; the others never come. For delivery in a test, see `kova doc tests#simulated-worlds`.
 
 ## Thread Safety
 

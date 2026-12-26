@@ -22,11 +22,15 @@ KOVA_SYS const char *kova_sys_decimal_point(void) {
     return localeconv()->decimal_point;
 }
 
+// Has Windows tell this program of Ctrl-C and the like (`os/windows/signal.h`).
+static void kova_signals_start(void);
+
 // No window that asks for a disk or a network drive: the call fails instead. A test's crash also ends it
 // at once, with neither a window nor a report to wait for. Children inherit both. The console needs no
 // set-up, as it is written to in UTF-16 (`os/windows/console.h`): its code page outlives the program and
 // is every other's there too.
 KOVA_SYS size_t kova_sys_start(bool testing) {
     (void)SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | (testing ? SEM_NOGPFAULTERRORBOX : 0u));
+    kova_signals_start();
     return kova_sys_stack().size;
 }
