@@ -103,6 +103,8 @@ test "read a byte over TCP" (sim: testing::World) {
 
 `crypto::Secret.from(bytes)` copies key bytes into a secret whose cleanup wipes its storage; `crypto::Secret.random(n, io)` draws a key through `io`. Use `key.hmac(algorithm, message)` to produce a tag and `try key.verify_hmac(algorithm, message, tag)` to verify the entire tag. Don't compare tags with `==`. For other secret byte comparisons use `crypto::constant_time_equal`.
 
+A secret prints as `crypto::Secret(hidden)`, even inside another value, with `:?` or `:#?`, and in test failures. To read the bytes, call `key.bytes()`. That view and the original input print normally, so keep both out of logs and panic messages.
+
 For public-key signatures, construct a `crypto::PublicKey` with `rsa`, `p256` or `p384` and call `try key.verify(algorithm, message, signature)`. The `crypto::SignatureAlgorithm` value names the signature family, hash and encoding.
 
 ## Passwords
