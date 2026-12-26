@@ -36,19 +36,6 @@ fn (c: mut Rules)->wire_file(wires: []tables::Wire) bool!tables::BodyError {
     if wire.erred {
         return false
     }
-    let m: ?u32 = c.input.types.find_module("std::serde")
-    if m == null {
-        return tables::BodyError.PrefixDamage
-    }
-    if c.input.scope.binding(m) == null {
-        var name = "serde"
-        var n: u32 = 0
-        for c.input.scope.has_binding(name) {
-            n += 1
-            name = "serde_${n}"
-        }
-        c.input.scope->bind_module(m, 0, name)
-    }
     let text: String = try c->wire_source(wire.decl)
     let virtual = diag::Source.init("<written by kova: ${sig.name}>", own text)
     c.src.name = own virtual.name
@@ -56,6 +43,27 @@ fn (c: mut Rules)->wire_file(wires: []tables::Wire) bool!tables::BodyError {
     c.src.line_starts = own virtual.line_starts
     c.input.request_types = false
     return true
+}
+
+// An alias can stand for types whose modules the declaring file never names.
+// Bind those modules only in the generated method, apart from its locals.
+fn (c: mut Rules)->wire_binding(m: u32) String {
+    let bound: ?String = c.input.scope.binding(m)
+    if bound != null {
+        return bound.clone()
+    }
+    var base: String = c.input.types.module_last(m).clone()
+    if tables::is_wire_local(base) {
+        base->append("_wire")
+    }
+    var name: String = base.clone()
+    var n: u32 = 0
+    for c.file_binds_name(name) {
+        n += 1
+        name = "${base}_${n}"
+    }
+    c.input.scope->bind_module(m, 0, name)
+    return name
 }
 
 fn (c: mut Rules)->wire_source(at: tables::DeclAt) String!tables::BodyError {
@@ -66,8 +74,8 @@ fn (c: mut Rules)->wire_source(at: tables::DeclAt) String!tables::BodyError {
     if m == null {
         return tables::BodyError.PrefixDamage
     }
-    let serde: ?String = c.input.scope.binding(m)
-    if serde == null || sig.owner_text == null {
+    let serde: String = c->wire_binding(m)
+    if sig.owner_text == null {
         panic("incomplete wire signature")
     }
     var w = WireWriter{ info: own info, owner: k, serde: serde.clone(), .. }
@@ -196,12 +204,11 @@ fn (w: mut WireWriter)->struct_body(
                 w->line(depth, "try ${w.serde}::write_presence(mut ${w.s}, ${key}, ${read})")
                 continue
             }
-            let held: String = try w->slot(c)
             w->line(depth, "if ${read}.is_present() {")
             w->line(depth + 1, "try ${w.s}->field(${key})")
             w->line(depth + 1, "match ${read} {")
-            w->line(depth + 2, "${f.type_name.text(c.src)}.Value{ value: ${held} } => {")
-            try w->value(mut c, depth + 3, held, item)
+            w->line(depth + 2, "${f.type_name.text(c.src)}.Value => {")
+            try w->value(mut c, depth + 3, "${read}.value", item)
             w->line(depth + 2, "}")
             w->line(depth + 2, "_ => try ${w.s}->write_null()")
             w->line(depth + 1, "}")
@@ -392,8 +399,13 @@ fn (w: mut WireWriter)->enum_body(c: mut Rules, en: ast::Enum, k: u32) !tables::
     w->line(1, "}")
 }
 
-fn (w: WireWriter).type_text(c: mut Rules, t: checked::Type) String!tables::BodyError {
-    return try c->type_name_in(t, w.info.src)
+fn (c: mut Rules)->wire_type_text(t: checked::Type) String!tables::BodyError {
+    var s = RulesSpeller{ wire: true, .. }
+    let text: ?String = try c->speller_spell(mut s, t)
+    if text == null {
+        return c->unhandled("wire:type")
+    }
+    return text
 }
 
 struct WireInPlace {
@@ -470,7 +482,7 @@ fn (w: mut WireWriter)->read_struct(
     for i, f in fields[..<asts.len()] {
         let slot: String = try w->slot(c)
         slots->push(slot.clone())
-        let shown: String = try w.type_text(mut c, f.type)
+        let shown: String = try c->wire_type_text(f.type)
         if try w.presence(mut c, f.type) != null {
             w->line(depth, "var ${slot}: ${shown} = ${shown}.Absent")
             continue
@@ -641,14 +653,14 @@ fn (w: mut WireWriter)->arm(
 ) !tables::BodyError {
     let in_place: bool = try c->wire_container(t) != null && try c->wire_read_in_place(t)
     if !in_place && try w.wire_implements(mut c, t, "serde::Deserialize") {
-        let shown: String = try w.type_text(mut c, t)
+        let shown: String = try c->wire_type_text(t)
         w->line(depth, "${slot} = try ${w.serde}::read_field<${shown}>(mut ${w.d}, ${key})")
         return
     }
     let container: ?WireContainer = try c->wire_container(t)
     if container != null {
         let result: String = try w->slot(c)
-        let shown: String = try w.type_text(mut c, t)
+        let shown: String = try c->wire_type_text(t)
         let reader: String = try w->reader(mut c, container.item, depth)
         w->line(
             depth,
@@ -738,7 +750,7 @@ fn (w: mut WireWriter)->reader(
     if try c->types_list_of(t) != null {
         return "${w.serde}::read_bytes"
     }
-    let shown: String = try w.type_text(mut c, t)
+    let shown: String = try c->wire_type_text(t)
     return "${shown}.deserialize"
 }
 
@@ -750,7 +762,7 @@ fn (w: mut WireWriter)->in_place(
 ) String!tables::BodyError {
     w.readers += 1
     let d: String = try w->fresh(c, "${w.d}_${w.readers}")
-    let shown: String = try w.type_text(mut c, t)
+    let shown: String = try c->wire_type_text(t)
     var out = "fn(${d}: mut ${w.serde}::Deserializer) ${shown}!${w.serde}::DeserializeError {\n"
     for _ in 0..<(depth + 1) {
         out->append("    ")

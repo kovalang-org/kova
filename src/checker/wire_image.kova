@@ -94,7 +94,7 @@ fn (image: mut PackageImage)->publish_wire(
     mono: mut CheckMono,
     emit: bool,
     slot: tables::InterfaceSlot,
-    diags: mut diag::DiagnosticList,
+    diags: []diag::Diagnostic,
 ) ?tables::CheckGap!tables::RowError {
     let callee: tables::Callee = slot.callee
     let sig: tables::SignatureRow = try input.types.signature_at(callee.slot)
@@ -113,8 +113,10 @@ fn (image: mut PackageImage)->publish_wire(
     var w = BodyWorkspace.new()
     mem::swap(mut w.walk, mut walk)
     w.rules.src = src.clone()
-    let before: usize = diags.items.len()
-    w.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
+    // The virtual file has no entry in the package source list. Only a check gap
+    // at the declaration can escape, never a diagnostic against generated text.
+    var generated = diag::DiagnosticList{ .. }
+    w.rules->exchange_job(mut input, mut image.module.bodies, mut generated)
     var later = Unchecked{ .. }
     let status: !tables::BodyError = later->check(
         body_reader(w.rules.input.scope),
@@ -123,7 +125,7 @@ fn (image: mut PackageImage)->publish_wire(
         wires,
     )
     mem::swap(mut w.walk, mut walk)
-    w.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
+    w.rules->exchange_job(mut input, mut image.module.bodies, mut generated)
     if status.error != null {
         match status.error {
             tables::BodyError.PrefixDamage => return tables::RowError.Malformed
@@ -132,7 +134,7 @@ fn (image: mut PackageImage)->publish_wire(
     }
     let result: BodyOutcome = later.outcome
     var failed: bool = (
-        status.error != null || diags.items.len() != before || w.rules.warnings.items.len() != 0
+        status.error != null || generated.items.len() != 0 || w.rules.warnings.items.len() != 0
     )
     match result {
         BodyOutcome.Unparsed => failed = true
@@ -140,8 +142,7 @@ fn (image: mut PackageImage)->publish_wire(
     }
     // The function spells the types of the fields. An error reported for one,
     // as an import its file lacks, fails here again, in text nobody wrote.
-    if failed && !later.skipped && has_reached_error(diags.items[..<before]) {
-        diags.items->keep_first(before)
+    if failed && !later.skipped && has_reached_error(diags) {
         image.keep = false
         return null
     }
@@ -162,7 +163,7 @@ fn (image: mut PackageImage)->publish_wire(
         image.keep = false
         return null
     }
-    if diags.items.len() != before || w.rules.warnings.items.len() != 0 {
+    if generated.items.len() != 0 || w.rules.warnings.items.len() != 0 {
         return unhandled("wire:provenance", src, slot.name_start)
     }
     if w.fact_gap != null {
