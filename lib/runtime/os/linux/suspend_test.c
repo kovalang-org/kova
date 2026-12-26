@@ -49,10 +49,27 @@ static void toy_run(struct toy_fiber *f) {
     toy_stacks--;
 }
 
+// The CPU join runs the first job on its stack. As soon as it resumes it takes the
+// second, still queued when the loop chose to resume it. Neither may start twice.
+static bool toy_yield(struct job *j) {
+    bool *started = j->test;
+    if (started[j->index]) kova_panic("the loop started a task twice", here);
+    started[j->index] = true;
+    kova_io_park_until(NULL, 0, here);
+    return false;
+}
+
 static void toy_entry(void) {
     struct toy_fiber *f = toy_running;
     if (f->job != NULL) kova_task_run(f->job);
-    else test_patterns(&toy_most_stacks);
+    else {
+        test_patterns(&toy_most_stacks);
+        bool started[2] = {false};
+        struct kova_group *g = open_group(false);
+        for (size_t i = 0; i < 2; i++) spawn(g, toy_yield, started, i);
+        CHECK(!end_group(g));
+        CHECK(started[0] && started[1]);
+    }
     f->done = true;
     kova_fiber_swap(&f->context, &toy_loop, true);
     kova_invariant_trap();
@@ -187,20 +204,23 @@ static void toy_turns(void) {
             next = due;
             soonest = link;
         }
-        struct toy_wait *w = soonest != NULL && next <= kova_sys_monotonic() ? *soonest : NULL;
-        struct kova_task *t = toy.first;
-        if (w != NULL) {
+        const bool resume = soonest != NULL && next <= kova_sys_monotonic();
+        if (resume) {
+            struct toy_wait *w = *soonest;
             *soonest = w->next;
             kova_wait_retire(&w->waiter);
             toy_run(w->fiber);
         }
-        if (t != NULL) {
+        // A resumed join can take the head itself in kova_io_help.
+        if (toy.first != NULL) {
+            struct kova_task *t = toy.first;
             toy.first = t->queued;
             if (toy.first == NULL) toy.last = NULL;
             t->queued = NULL;
             toy_start(t);
+            continue;
         }
-        if (w != NULL || t != NULL) continue;
+        if (resume) continue;
         if (toy.parked == NULL) return;
         if (next == UINT64_MAX) kova_panic("every task waits for another", here);
         kova_sys_wait(NULL, NULL, 0, next);
