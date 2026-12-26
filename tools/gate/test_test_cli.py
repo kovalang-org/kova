@@ -1776,7 +1776,8 @@ class FastSelection(FastCheckout):
                                        f'native-probes: {len(names)} passed, 0 failed, 0 skipped\n')
             return self.command(argv, **kwargs)
 
-        with (patch.object(t.native_assets, 'darwin', return_value=()),
+        with (patch.dict('os.environ', DARWIN_MANIFEST='fixture'),
+              patch.object(t.native_assets, 'darwin', return_value=()),
               patch.object(t.verify_switch.build_darwin, 'install', side_effect=lambda root, dest: dest.mkdir()),
               patch.object(t.Commands, 'call', side_effect=command)):
             self.fast('--only', 'probes')

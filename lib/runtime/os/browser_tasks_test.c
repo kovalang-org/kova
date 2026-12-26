@@ -4,6 +4,8 @@
 #define KOVA_TEST_NO_PIPES 1
 #define KOVA_TEST_NO_ERRNO 1
 #define atof atoi
+// To a stream that only `runtime_browser.mjs` has.
+#define KOVA_TEST_BEGIN(name) kova_js_write(5, name, strlen(name))
 #include "os/suspend_patterns_test.c"
 
 #define MS UINT64_C(1000000)
@@ -244,10 +246,15 @@ int main(void) {
     kova_start();
     const size_t one = 1;
     test_patterns(&one);
+    KOVA_TEST_BEGIN("stop by the page");
     test_page_wakes();
+    KOVA_TEST_BEGIN("turns");
     test_turns();
+    KOVA_TEST_BEGIN("many stacks");
     test_many();
+    KOVA_TEST_BEGIN("sort");
     test_sort();
+    KOVA_TEST_BEGIN("chain");
     test_chain();
     if (failures != 0) return 1;
     printf("browser tasks: every pattern passed\n");

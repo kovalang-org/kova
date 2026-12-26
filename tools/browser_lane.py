@@ -64,8 +64,10 @@ def programs(kova):
         for engine in browser.BROWSERS:
             try:
                 ran = runtime_browser.in_browser(engine, browser.find(engine), files, SECONDS)
-            except (browser.Failed, subprocess.TimeoutExpired) as error:
-                ran = [(f'{error}\n', False)] * len(files)
+            except browser.Failed as error:
+                print(f'FAIL: browser programs in {engine}: {error}')
+                wrong += len(files)
+                continue
             for file, (said, passed) in zip(files, ran, strict=True):
                 if not passed or said.rstrip() != printed[file.name]:
                     wrong += 1
@@ -90,7 +92,7 @@ def pages(kova):
             for engine in browser.BROWSERS:
                 try:
                     said = browser.run(browser.find(engine), engine, files, script, SECONDS)
-                except (browser.Failed, subprocess.TimeoutExpired) as error:
+                except browser.Failed as error:
                     said = f'{error}\n'
                 if said != wanted:
                     wrong += 1

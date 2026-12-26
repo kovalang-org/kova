@@ -135,19 +135,18 @@ def on_this_machine(scratch, how):
     return subprocess.run([program], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
 
 
-def in_node(node, programs, timeout):
-    """What each program said in node, and whether it passed."""
-    for program in programs:
-        ran = subprocess.run([node, *JSPI, DRIVER, program], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-        yield ran.stdout + ran.stderr, ran.returncode == 0
+def in_node(node, program, timeout):
+    """What the program said in node, and whether it passed."""
+    ran = subprocess.run([node, *JSPI, DRIVER, program], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    return ran.stdout + ran.stderr, ran.returncode == 0
 
 
 def in_browser(name, path, programs, timeout):
-    """The same in a page, which has every program in it."""
+    """The same of each program, in one page."""
     files = {f'/{file.name}': file.read_bytes() for file in (DRIVER, RUNNER, *programs)}
     files[f'/{TASKS.relative_to(ROOT)}'] = TASKS.read_bytes()
     said = browser.run(path, name, files, f"""import {{ run }} from "./{DRIVER.name}";
-const load = async (name) => run(name, new Uint8Array(await (await fetch(name)).arrayBuffer()));
+const load = async (name) => run(name, new Uint8Array(await (await fetch(name)).arrayBuffer()), begin);
 const said = [];
 for (const name of {json.dumps([file.name for file in programs])}) said.push(await load(name));
 await give(JSON.stringify(said));""", timeout)
@@ -182,15 +181,14 @@ def conformance(target, scratch, absent, host, timeout):
             print(f'{target} not run in {engine} (none on the PATH)')
             not_run += len(programs)
             continue
-        files = [program for *_, program in programs]
-        try:
-            results = list(in_node(path, files, timeout) if engine == 'node' else in_browser(engine, path, files, timeout))
-        except (browser.Failed, subprocess.TimeoutExpired) as error:
-            print(f'{target}: {engine}: {error}')
-            failed += len(programs)
-            continue
-        for (name, mode, _), (said, ok) in zip(programs, results):
-            if name == STD.name and said != expected:
+        for name, mode, program in programs:
+            # Start a fresh browser per program. Two builds of browser_test.c (4 GB of memory and 1,500
+            # stacks each) can exceed Chrome's 8 GB limit before it collects the first one's memory.
+            try:
+                said, ok = in_node(path, program, timeout) if engine == 'node' else in_browser(engine, path, [program], timeout)[0]
+            except (browser.Failed, subprocess.TimeoutExpired) as error:
+                said, ok = f'{error}\n', False
+            if ok and name == STD.name and said != expected:
                 print(f'{target} {mode} in {engine}: this machine gives otherwise (`-`):')
                 print('\n'.join(difflib.unified_diff((expected or '').splitlines(), said.splitlines(), n=0, lineterm='')))
                 ok = False

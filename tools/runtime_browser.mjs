@@ -3,14 +3,20 @@
 
 import { Instance } from "./wasm_run.mjs";
 
+// The stream of a suite with a `main` for the name of each test it begins.
+const BEGUN = 5;
+
 // With the text it wrote.
 class Written extends Instance {
-    // By stream: standard output, standard error, and a panic's.
+    // By stream, from 1 on: standard output, standard error, and a panic's.
     text = ["", "", "", ""];
     #decoders = this.text.map(() => new TextDecoder());
 
-    constructor(module) {
-        super(module, (stream, bytes) => { this.text[stream] += this.#decoders[stream].decode(bytes, { stream: true }); });
+    constructor(module, begin) {
+        super(module, (stream, bytes) => {
+            if (stream === BEGUN) begin(new TextDecoder().decode(bytes));
+            else this.text[stream] += this.#decoders[stream].decode(bytes, { stream: true });
+        });
     }
 
     string(at) {
@@ -22,7 +28,9 @@ class Written extends Instance {
 const PRINTED = ["", "one\ntwo, é and", "apart\ufffd\n", ""];
 
 // Runs the program of `bytes`: a suite, or one with a `main`. Gives what it says, and whether all passed.
-export async function run(name, bytes) {
+// `begin` gets the name of each test before it runs.
+export async function run(name, bytes, begin = () => {}) {
+    begin(name);
     const module = new WebAssembly.Module(bytes);
     const said = [];
     let failed = 0, checks = 0;
@@ -31,7 +39,7 @@ export async function run(name, bytes) {
         if (from !== "kova" || !["write", "random", "monotonic", "wall", "suspend", "turn", "timer"].includes(what)) fail(`imports ${from}.${what}`);
 
     if (!WebAssembly.Module.exports(module).some((e) => e.name === "test_run")) {
-        const it = new Written(module);
+        const it = new Written(module, (test) => begin(`${name}: ${test}`));
         const ticks = it.exports.test_tick && setInterval(() => it.call("test_tick"), 5);
         try {
             // Clang's name for a `main` that takes arguments; there are none.
@@ -47,6 +55,7 @@ export async function run(name, bytes) {
     const list = new Written(module);
     for (let i = 0; i < list.call("test_count"); i++) {
         const test = list.string(list.call("test_name", i)), it = new Written(module);
+        begin(`${name}: ${test}`);
         try {
             const bad = await it.run("test_run", i);
             if (bad !== 0) fail(`${test}: ${bad} checks failed`);
@@ -60,6 +69,7 @@ export async function run(name, bytes) {
     for (let i = 0; i < list.call("end_count"); i++) {
         const end = list.string(list.call("end_name", i)), says = list.string(list.call("end_says", i));
         const it = new Written(module);
+        begin(`${name}: ${end}`);
         let thrown = null;
         try {
             await it.run("end_run", i);

@@ -2,7 +2,6 @@
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -27,6 +26,9 @@ class BrowserLane(unittest.TestCase):
             program.chmod(0o755)
             with self.assertRaisesRegex(browser.Failed, 'chrome ended with status 3: no sandbox'):
                 browser.run(str(program), 'chrome', {}, '', 60)
+            program.write_text('#!/bin/sh\necho "V8 process OOM (StackMemory::StackSegment)" >&2\nexec sleep 60\n')
+            with self.assertRaisesRegex(browser.Failed, 'chrome ran out of memory: V8 process OOM'):
+                browser.run(str(program), 'chrome', {}, '', 5)
             program.write_text('#!/bin/sh\nexec sleep 60\n')
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaisesRegex(browser.Failed, 'chrome gave nothing in 1 s\nit never asked for the page'):
                 browser.run(str(program), 'chrome', {}, '', 1)

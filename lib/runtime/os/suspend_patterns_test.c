@@ -8,6 +8,11 @@
 #undef CHECK
 #define CHECK(ok) check((ok), "in " __FILE_NAME__ ", " #ok, __LINE__)
 
+// Where a run that hangs can't be asked how far it was, its transport's test says which pattern begins.
+#ifndef KOVA_TEST_BEGIN
+#define KOVA_TEST_BEGIN(name) ((void)0)
+#endif
+
 enum { SLEEP_STEP = 20000000 };
 
 static size_t slept[3], slept_count;
@@ -93,7 +98,9 @@ static void test_patterns(const size_t *stacks) {
     // `main`'s alone.
     CHECK(*stacks == 1);
     for (int io = 0; io < 2; io++) {
+        KOVA_TEST_BEGIN("sleep");
         test_sleepers(io);
+        KOVA_TEST_BEGIN("sleep with a lock");
         guarded.mutex = kova_os_rwmutex_new(here);
         fill(&guarded.rec, guarded.n = 0);
         struct kova_group *g = open_group(io);
@@ -105,7 +112,9 @@ static void test_patterns(const size_t *stacks) {
 #ifndef KOVA_TEST_NO_PIPES
             if (tests[i].run == test_race) continue;
 #endif
-            if (tests[i].run != test_halt_polled) tests[i].run(io);
+            if (tests[i].run == test_halt_polled) continue;
+            KOVA_TEST_BEGIN(tests[i].name);
+            tests[i].run(io);
         }
     }
 }
