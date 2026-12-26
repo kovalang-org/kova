@@ -342,3 +342,49 @@ test "an or of apart bits is a sum, and any other one is not" {
         }
     }
 }
+
+test "only arm64 offers a scaled access's frame base to spare registers" {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    let inputs: [3]Lane = [WORD, WORD, Lane.Bool]
+    g->start(inputs)
+    let slot: SlotId = g->add_slot(core::SlotRow{ size: 8192, alignment: 32, stored: 0, .. })
+    let base: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+    let body: BlockId = g->block([])
+    let done: BlockId = g->block([])
+    g->end(jump(mut p, body, []))
+    g->begin(body)
+    let eight: ValueId = word(mut g, 8)
+    let i: ValueId = lane_math(mut g, WORD, core::Arithmetic.Mul, value_at(0), eight)
+    let item: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [base, i] })
+    let old: ValueId = g->read_at(WORD, item, 0)
+    let next: ValueId = lane_math(mut g, WORD, core::Arithmetic.Add, old, value_at(1))
+    g->write_at(item, 0, next)
+    g->end(branch(value_at(2), body, done))
+    g->begin(done)
+    g->end(core::Term.Ret{ value: null })
+    let release: Options = Options.of(true, false, false, false)
+    let arm: Func = select_graph(g, p, inputs, null, Isa.Arm64, release)
+    testing::expect(arm.spare_constants.len() == 2)
+    for v in arm.spare_constants {
+        testing::expect(v == base)
+    }
+    var a = Allocator.new()
+    testing::expect(a->allocate(arm, 0, Mode.Full) == Outcome.Full)
+    testing::expect(a.check(arm).error == null)
+    for e in a.scan.edits {
+        testing::expect(e.kind != EditKind.Remat || !arm.insts[usize(e.data)].defines(base))
+    }
+    testing::expect(emitted(g, p, arm, Mode.Full).len() != 0)
+    let dev: Func = select_graph(
+        g,
+        p,
+        inputs,
+        null,
+        Isa.Arm64,
+        Options.of(false, false, false, false),
+    )
+    testing::expect(dev.spare_constants.len() == 0)
+    let intel: Func = select_graph(g, p, inputs, null, Isa.X8664, release)
+    testing::expect(intel.spare_constants.len() == 0)
+}
