@@ -67,6 +67,7 @@ fn (run: TestServer).serve() {
 #c(thread_bound)
 fn serve_socket(socket: i32, run: TestServer) {
     let line: host::Lifeline = run.line.of_fork()
+    var trial: ?host::ForkTrial = null
     let capacity: usize = c::kovac_hosted_forked_capacity()
     for {
         // A test inherits only the current request, not any previous request's bytes.
@@ -77,9 +78,12 @@ fn serve_socket(socket: i32, run: TestServer) {
             return
         }
         bytes->keep_first(usize(len))
-        // An impossible root marks a run of (root, seed) pairs, without paths.
-        if bytes.len() >= 4 && u32.from_little_endian(bytes[..<4]) == u32.MAX {
-            if !serve_group(socket, streams, line, run, bytes[4..]) {
+        // Two impossible roots mark groups of (root, seed) pairs, without paths.
+        if bytes.len() >= 4 && u32.from_little_endian(bytes[..<4]) >= TRIAL_GROUP {
+            if trial == null && u32.from_little_endian(bytes[..<4]) == TRIAL_GROUP {
+                trial = host::ForkTrial.begin()
+            }
+            if !serve_group(socket, streams, line, run, bytes[4..], mut trial) {
                 return
             }
             continue
@@ -431,7 +435,12 @@ fn serve_group(
     line: host::Lifeline,
     run: TestServer,
     pairs: []u8,
+    trial: mut ?host::ForkTrial,
 ) bool {
+    if trial != null && !trial->busy() {
+        close_streams(streams)
+        return answer(socket, [0])
+    }
     let forked: host::Fork = host::fork()
     match forked {
         host::Fork.Copy => {
@@ -458,6 +467,9 @@ fn serve_group(
             c::kovac_host_exit(0)
         }
         host::Fork.Parent => {
+            if trial != null {
+                trial->limit(forked.copy)
+            }
             if forked.copy.wait() == null {
                 c::kovac_host_exit(124)
             }
@@ -471,17 +483,90 @@ fn serve_group(
 // Only consecutive misses share a request. Bound retained heap and leave
 // enough requests for all workers. A test can make a World even without a
 // parameter; keep its scheduler and tasks in a child of their own too.
-pub fn (run: mut TestRun)->group_tests(order: []usize, workers: usize) {
-    if run.graph == null || order.len() <= workers {
-        return
+pub fn (run: TestRun).separate_tests() ?List<bool> {
+    if run.graph == null || host::running_target() != target::LINUX_X86_64 {
+        return null
     }
     let limits: [7]u64!host::SystemError = host::inherited_limits()
     if limits.error != null || !can_share(host::running_target(), limits) {
-        return
+        return null
     }
-    let separate: List<bool> = run.graph.reaches(run.code, needs_process)
+    return run.graph.reaches(run.code, needs_process)
+}
+
+pub fn (run: mut TestRun)->group_tests(order: []usize, separate: []bool, workers: usize) {
     run.stride = workers
     plan_groups(mut run.jobs, order, separate, workers)
+}
+
+fn (job: TestJob).quiet(separate: bool) bool {
+    return (
+        job.keyed && !job.written && job.launch.note == null && !separate && !simulated(job.launch)
+    )
+}
+
+// Beyond one full group per worker the cost of starting the pool is
+// already spread over many tests. Don't risk loading a large image twice.
+pub fn try_one_server(jobs: []TestJob, order: []usize, separate: []bool, workers: usize) bool {
+    if order.len() > GROUP_LIMIT * workers {
+        return false
+    }
+    for i in order {
+        if !jobs[i].quiet(separate[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+const TRIAL_GROUP: u32 = u32.MAX - 1
+const GROUP_LIMIT: usize = 32
+
+fn group_end(order: []usize) usize {
+    var n: usize = 1
+    for n < GROUP_LIMIT && n < order.len() && order[n] == order[0] + n {
+        n += 1
+    }
+    return order[0] + n
+}
+
+// With no spare core, try one server first. Only an acknowledged quiet
+// pass survives. A slow group gives the rest back to the ordinary pool.
+pub fn (run: TestRun).quick_passes(
+    os: HelperSystem,
+    graph: TestGraph,
+    order: []usize,
+    backend: host::IoBackend,
+    results: mut []?TestEvent,
+    io: std::Io,
+) usize {
+    let pool: TestPool!LaunchFailure = run.start_servers(os, graph, order, backend, 1)
+    if pool.error != null {
+        return 0
+    }
+    var done: usize = 0
+    for done < order.len() {
+        var i: usize = order[done]
+        let end: usize = group_end(order[done..])
+        let group: !LaunchFailure = pool.group(os, 0, run, mut i, end, null, io)
+        for done < order.len() && order[done] < i {
+            results[order[done]] = quiet_pass(order[done], run.code.rows.fragments().len())
+            done += 1
+        }
+        if group.error != null {
+            pool.servers.abandoned.request()
+            if group.error != LaunchFailure.NotForked {
+                // A lost server is a command failure, not a missing pass.
+                results[i] = TestEvent.Failed{ index: i, reason: own group.error }
+                return order.len()
+            }
+            break
+        }
+        if i != end {
+            break
+        }
+    }
+    return done
 }
 
 // Reusing mapped pages can make an allocation succeed under a limit on
@@ -535,17 +620,11 @@ fn plan_groups(jobs: mut []TestJob, order: []usize, separate: []bool, workers: u
     var length: usize = 0
     for at, root in order {
         let job: TestJob = jobs[root]
-        if (
-            !job.keyed
-            || job.written
-            || job.launch.note != null
-            || separate[root]
-            || simulated(job.launch)
-        ) {
+        if !job.quiet(separate[root]) {
             length = 0
             continue
         }
-        if length == 32 * workers || (at > 0 && order[at - 1] + 1 != root) {
+        if length == GROUP_LIMIT * workers || (at > 0 && order[at - 1] + 1 != root) {
             length = 0
         }
         if length >= workers {
@@ -557,15 +636,15 @@ fn plan_groups(jobs: mut []TestJob, order: []usize, separate: []bool, workers: u
     }
 }
 
-// The worker has announced `index`. Advance it only on a quiet pass. On
-// any other return it retries the current test through the ordinary path.
+// Advance only on a confirmed quiet pass. A worker reports these as
+// they arrive. The single server's caller collects the prefix instead.
 fn (pool: TestPool).group(
     os: HelperSystem,
     worker: usize,
     run: TestRun,
     index: mut usize,
     end: usize,
-    events: std::Sender<TestEvent>,
+    events: ?std::Sender<TestEvent>,
     io: std::Io,
 ) !LaunchFailure {
     let s: Servers = pool.servers
@@ -581,7 +660,11 @@ fn (pool: TestPool).group(
     let fragments: usize = run.code.rows.fragments().len()
     let count: usize = (end - index) / stride
     var message = List<u8>.from(u32.to_little_endian(u32(4 + 12 * count)))
-    message->append(u32.to_little_endian(u32.MAX))
+    if events == null {
+        message->append(u32.to_little_endian(TRIAL_GROUP))
+    } else {
+        message->append(u32.to_little_endian(u32.MAX))
+    }
     var i: usize = index
     for i < end {
         message->append(u32.to_little_endian(pool.root_of[i]))
@@ -607,19 +690,25 @@ fn (pool: TestPool).group(
                 return s.lost()
             }
         }
-        var result = host::RunResult.empty()
-        result.term = host::Term.Exited{ code: 0 }
-        let passed = TestOutcome.Ran{ result: own result, fragments: fragments, crash: "" }
-        let done = TestEvent.Done{ index: index, outcome: own passed }
-        if events.send(own done, io).error != null {
-            return LaunchFailure.Canceled
+        if events != null {
+            let done: TestEvent = quiet_pass(index, fragments)
+            if events.send(own done, io).error != null {
+                return LaunchFailure.Canceled
+            }
         }
         index.* += stride
-        if index < end {
+        if events != null && index < end {
             let start = TestEvent.Started{ worker: worker, index: index, at: time::monotonic(io) }
             if events.send(own start, io).error != null {
                 return LaunchFailure.Canceled
             }
         }
     }
+}
+
+fn quiet_pass(index: usize, fragments: usize) TestEvent {
+    var result = host::RunResult.empty()
+    result.term = host::Term.Exited{ code: 0 }
+    let passed = TestOutcome.Ran{ result: own result, fragments: fragments, crash: "" }
+    return TestEvent.Done{ index: index, outcome: own passed }
 }

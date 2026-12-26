@@ -53,6 +53,42 @@ pub fn (f: Forked).kill() {
     c::kovac_host_kill(f.pid)
 }
 
+// All groups on the trial server share one deadline. A stale or missing
+// reading must not serialize slow tests, even if the quota looks tight.
+pub struct ForkTrial {
+    load: Budget,
+    deadline: u64,
+}
+
+pub fn ForkTrial.begin() ForkTrial {
+    return ForkTrial{ load: Budget.begin(), deadline: monotonic_ns() + 100000000 }
+}
+
+pub fn (t: mut ForkTrial)->busy() bool {
+    let now: u64 = monotonic_ns()
+    return now < t.deadline && (now / 1000 < t.load.recent.wall + TICK_US || t.load->busy_host())
+}
+
+// Only this server can reap the child. End a speculative group here, not
+// by killing the helper and orphaning both server and child. Without a
+// usable exit descriptor give the work back to the normal pool at once.
+#c(thread_bound)
+pub fn (t: mut ForkTrial)->limit(f: Forked) {
+    let fd: i32 = c::kovac_host_exit_watch(f.pid)
+    if fd >= 0 {
+        let fds: [_]i32 = [fd]
+        var ready: i64 = 0
+        for ready == 0 && t->busy() {
+            ready = c::kovac_host_ready(fds, 1, -1, 10)
+        }
+        c::kovac_host_close(fd)
+        if ready > 0 {
+            return
+        }
+    }
+    f.kill()
+}
+
 // Waits for the copy to end: how it did, for `Capture.fork_ended`; null where the system
 // can't say.
 #c(thread_bound)

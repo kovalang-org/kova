@@ -293,3 +293,55 @@ test "after the loop" {}
     finally:
         p.terminate()
         ended(p, -signal.SIGTERM)
+
+    # On a pair of sibling CPUs even an idle machine has only one physical
+    # core available. A slow test can outlast the single-server trial. Its
+    # server must reap it, not leave it to an enclosing process to collect.
+    cpus = os.sched_getaffinity(0)
+    siblings = {}
+    for cpu in cpus:
+        topology = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list')
+        if topology.is_file():
+            siblings.setdefault(topology.read_text(), set()).add(cpu)
+    pair = next((group for group in siblings.values() if len(group) == 2), None)
+    if pair and ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0:  # PR_SET_CHILD_SUBREAPER
+        # Enough pass-key work for a measurable interval even in a release build.
+        source = (pkg / 'src/sleepers.kova').read_text()
+        shared.write_text('''import std::testing
+
+test "before slow" {
+''' + ''.join(f'    testing::expect(minutes_{i}() == 5)\n' for i in range(8)) + '''}
+
+test "slow" {
+    var n: u32 = 0
+    for n < 2_000_000_000 {
+        n += 1
+    }
+    testing::expect(n == 2_000_000_000)
+}
+
+test "after slow" {}
+''' + ''.join(source.replace('minutes', f'minutes_{i}').replace('step_', f'step_{i}_') for i in range(8)))
+        for label in (b'pass', b'cached'):
+            result = subprocess.run([kova, 'test', shared.name], cwd=pkg, env=env, capture_output=True,
+                                    preexec_fn=lambda: os.sched_setaffinity(0, pair), timeout=30)
+            reports = re.findall(rb'^(pass|cached)  quiet\.test\.kova "(.*)"$', result.stdout, re.M)
+            assert result.returncode == 0 and reports == [
+                (label, name) for name in (b'before slow', b'slow', b'after slow')], result
+            try:
+                leftover = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                continue
+            raise AssertionError(f'the test runner left a child behind: {leftover}')
+
+        assert ctypes.CDLL(None).prctl(36, 0, 0, 0, 0) == 0
+        # A trial server that dies is still a setup failure. Force new pass
+        # keys; not every host can sample load or start a trial.
+        shared.write_text(shared.read_text().replace('slow', 'slow again'))
+        killed = subprocess.run(['strace', '-f', '-e', 'trace=pidfd_open', '-e', 'inject=pidfd_open:signal=SIGKILL',
+                                 kova, 'test', shared.name], cwd=pkg, env=env, capture_output=True,
+                                preexec_fn=lambda: os.sched_setaffinity(0, pair), timeout=30)
+        if b'pidfd_open(' in killed.stderr:
+            assert killed.returncode == 1 and b'NativeHelperSetup' in killed.stdout + killed.stderr, killed
+        else:
+            assert killed.returncode == 0, killed

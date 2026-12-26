@@ -936,6 +936,7 @@ fn (receipt: mut BackendReceipt)->run_with_core(
         receipt.pending.report.built = true
     }
     let tests: []checked::Test = m.test_rows()
+    var budget = host::Budget.fixed(1)
     let graph: ?hosted::TestGraph = run.graph
     let raw_code: ?List<bool>
     if graph != null && raw != null {
@@ -956,6 +957,9 @@ fn (receipt: mut BackendReceipt)->run_with_core(
     ) {
         let runtime: ?store::Key = bootstrap_runtime_digest(io)
         if runtime != null {
+            if machine.target == target::LINUX_X86_64 && tests.len() > 1 {
+                budget = host::Budget.begin()
+            }
             cache.* = TestCache.open(
                 runtime,
                 machine.target,
@@ -1054,6 +1058,7 @@ fn (receipt: mut BackendReceipt)->run_with_core(
         workers = hosted::worker_count(order.len(), 1, cpu)
     }
     let plain: bool = !replay.run.checked_heap && replay.sanitizer == core::Sanitizer.None
+    var results = List<?hosted::TestEvent>.filled(tests.len(), null)
     if (
         loaded.len() != 0
         && graph != null
@@ -1065,25 +1070,44 @@ fn (receipt: mut BackendReceipt)->run_with_core(
             started.program_env,
         )
     ) {
-        let pool: hosted::TestPool!hosted::LaunchFailure = hosted::start_servers(
-            os,
-            state,
-            run.code,
-            run.entries,
-            graph,
-            loaded,
-            run.options,
-            backend,
-            workers,
-        )
-        if pool.error == null {
-            run.pool = own pool
+        var separate: ?List<bool> = null
+        if pages == null && cache != null && order.len() > 1 {
+            let busy: bool = workers > 1 && budget->busy_host()
+            if busy || order.len() > workers {
+                separate = run.separate_tests()
+            }
+            if (
+                busy
+                && separate != null
+                && hosted::try_one_server(run.jobs, order, separate, workers)
+            ) {
+                let done: usize = run.quick_passes(os, graph, order, backend, mut results, io)
+                order->drop_first(done)
+                loaded->drop_first(done)
+                workers = hosted::worker_count(order.len(), timeout, cpu)
+                if order.len() != 0 {
+                    // Retry the first unconfirmed test alone.
+                    separate[order[0]] = true
+                }
+            }
+        }
+        if loaded.len() != 0 {
+            let pool: hosted::TestPool!hosted::LaunchFailure = run.start_servers(
+                os,
+                graph,
+                loaded,
+                backend,
+                workers,
+            )
+            if pool.error == null {
+                run.pool = own pool
+                if separate != null {
+                    run->group_tests(order, separate, workers)
+                }
+            }
         }
     }
     let queue = std::Channel<usize>.new(order.len())
-    if pages == null && run.pool != null && cache != null {
-        run->group_tests(order, workers)
-    }
     for i in order {
         if run.jobs[i].count == 0 {
             continue
@@ -1095,7 +1119,6 @@ fn (receipt: mut BackendReceipt)->run_with_core(
     (own queue.sender).close()
     let events = std::Channel<hosted::TestEvent>.new(workers)
     var notices = LongTests.of(workers, io)
-    var results = List<?hosted::TestEvent>.filled(tests.len(), null)
     var report: String = replay.lead.clone()
     var totals = TestTotals{ count: tests.len(), .. }
     taskgroup (io) {
