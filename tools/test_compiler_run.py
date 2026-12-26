@@ -35,14 +35,14 @@ class Replay(unittest.TestCase):
             self.assertEqual(compiler_run.paired_replays(changed, kova), changed)
 
     def test_only_the_named_driver_in_the_header_diagnostic(self):
-        driver = 'x86_64-w64-mingw32-clang'
-        path = f'D:/kit/bin/{driver}.exe'
-        message = f'C for Windows uses the headers of `{path}`, missing a.h: {path}'
-        normalize = lambda line: compiler_run.header_driver(line, Path('D:/kit/bin'), True)
-        self.assertEqual(normalize(message), message.replace(path, f'$MINGW/bin/{driver}', 1))
-        for other in (path + '.old', path[:-4], path.replace('kit', 'other')):
-            changed = message.replace(path, other)
-            self.assertEqual(normalize(changed), changed)
+        for driver in ('x86_64-w64-mingw32-clang', 'aarch64-w64-mingw32-clang'):
+            path = f'D:/kit/bin/{driver}.exe'
+            message = f'C for Windows uses the headers of `{path}`, missing a.h: {path}'
+            normalize = lambda line: compiler_run.header_driver(line, Path('D:/kit/bin'), True)
+            self.assertEqual(normalize(message), message.replace(path, f'$MINGW/bin/{driver}', 1))
+            for other in (path + '.old', path[:-4], path.replace('kit', 'other')):
+                changed = message.replace(path, other)
+                self.assertEqual(normalize(changed), changed)
 
 
 @unittest.skipIf(sys.platform == 'win32', 'its compiler is a script')
@@ -81,6 +81,20 @@ class Compare(unittest.TestCase):
         with mock.patch.object(compiler_run, 'tests', side_effect=AssertionError):
             self.assertEqual(self.run_with(SAME, '--sample'), 0)
             self.assertEqual(self.run_with(SAME.replace('1 error', 'no'), '--sample'), 1)
+
+    def test_only_the_requested_processors_headers_are_interchangeable_with_shared_headers(self):
+        for target, arch, other in [('arm64', 'aarch64', 'x86_64'), ('x86_64', 'x86_64', 'aarch64')]:
+            command = ['check', f'--target=windows-{target}', '.']
+            (self.root / 'commands.json').write_text(json.dumps({'one': [[command, '.', {}, None]]}))
+            source = f"print('{self.root}/mingw/generic-w64-mingw32/include/a.h')"
+            self.assertEqual(self.run_with(source, '--record'), 0)
+            self.assertEqual(self.run_with(source.replace('generic', arch)), 0)
+            self.assertEqual(self.run_with(source.replace('generic', other)), 1)
+
+    def test_a_named_unit_test_must_run(self):
+        self.known({'test missing': 'why'})
+        self.assertEqual(self.run_with(SAME), 1)
+        self.assertIn('FAIL not run: test missing', self.out.getvalue())
 
     def test_each_difference_fails(self):
         for a, b in (('1 error', '1 Error'), ("'checked'", "'checked '"), ('exit(1)', 'exit(2)'), ('fn a() {}', 'fn a() { }'),

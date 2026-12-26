@@ -39,6 +39,9 @@ BROWSER_CPU = ['--target=wasm32-unknown-unknown', '-mcpu=mvp', '-mbulk-memory', 
 BROWSER_MODES = {'dev': ['-O2', '-DKOVA_TRACE=1'], 'release': ['-O2', '-DKOVA_PLAIN_HEAP=1']}
 # Don't let the host include paths needed to link the writer leak into target C.
 C_ENV = dict(PATH=os.environ['PATH'], LC_ALL='C', SOURCE_DATE_EPOCH='0')
+if os.name == 'nt':
+    # Clang writes the preprocessed assembly to a temporary file. Windows has no /tmp.
+    C_ENV['TMP'] = tempfile.gettempdir()
 
 
 def digest(path):

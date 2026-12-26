@@ -77,7 +77,7 @@ This produces a compiler executable, not a new runtime or standard library insta
 
 #### Direct compiler build on Windows
 
-On x86-64 Windows use Git, Python 3.12 or newer and a Windows compiler built from this checkout. Use a fresh clone: Git does not rewrite unchanged files in an older checkout when the line-ending rules change. To get the compiler, unpack `compiler.tar.zst` from the [Windows compiler job](#the-compiler-on-windows) into a new folder, or copy the folder made by `python3 tools/windows_compiler.py DIR` on Linux or a Mac. From the checkout in PowerShell, with that folder at `C:\kova`:
+On x86-64 or arm64 Windows use Git, Python 3.12 or newer and a Windows compiler built from this checkout. Use a fresh clone: Git does not rewrite unchanged files in an older checkout when the line-ending rules change. To get the compiler, unpack `compiler.tar.zst` from the [Windows compiler job](#the-compiler-on-windows) into a new folder, or copy the folder made by `python3 tools/windows_compiler.py DIR` on Linux or a Mac. For arm64, add `--target=windows-arm64` to both invocations of `windows_compiler.py`. From the checkout in PowerShell, with that folder at `C:\kova`:
 
 ```powershell
 $env:KOVA = 'C:\kova\kova.exe'
@@ -410,18 +410,18 @@ With `only=windows-cases`, `only=windows-x86_64` or `only=windows-arm64` the def
 
 ##### The compiler on Windows
 
-`gh workflow run tests.yml -f only=windows-compiler` runs `kova.exe` over the cases on `windows-2025`, as `full` does (about 27 minutes). `Compiler for Windows` builds the commit's development compiler, with that `kova.exe` ([windows_compiler.py](../windows_compiler.py)), and writes down what the Linux compiler does with each case ([compiler_cases.py](../compiler_cases.py)). `Compiler on x86-64 Windows` does the same with `kova.exe` ([compiler_run.py](../compiler_run.py)) and compares the exit code, every byte of both streams and every file written. The case lanes hold the Linux compiler to `expected.txt`, so equal answers are right ones.
+`gh workflow run tests.yml -f only=windows-compiler` runs `kova.exe` over the cases on `windows-2025` and `windows-11-arm`, as `full` does. For each target the Linux job builds the commit's development compiler, with that `kova.exe` ([windows_compiler.py](../windows_compiler.py)), and writes down what the Linux compiler does with each case ([compiler_cases.py](../compiler_cases.py)). The corresponding Windows job does the same with `kova.exe` ([compiler_run.py](../compiler_run.py)) and compares the exit code, every byte of both streams and every file written. The case lanes hold the Linux compiler to `expected.txt`, so equal answers are right ones.
 
-- Each case is checked for the target `windows-x86_64`, with the edits `check` makes, and asked what its `docs.txt` asks `doc`.
+- Each case is checked for the target `windows-x86_64` or `windows-arm64`, with the edits `check` makes, and asked what its `docs.txt` asks `doc`.
 - A case whose program runs is also, as `run NAME`, tested and run by each compiler for its own machine, with the lines of its `tests.txt` and `runs.txt`, and built for Windows and for Linux in both modes. A build must have the same bytes on both machines; it links none of `std`'s ready-made code, which an install has for its own machine alone.
 - Three things are made alike first: a signal's end and the exit code Windows has for it, the quotes of a replay line, and the depth of a stack overflow.
 - The unit tests of `src/host/`, and of `src/hosted/` those that load no code, run there too.
 - [windows-compiler.txt](../../tests/targets/windows-compiler.txt) names each case and test that differs, with why; one that no longer does fails until its line goes.
 - Left out, and counted: cases for other targets or with a link in their folder, programs with C, and lines with a terminal, a signal, a pipe or a sanitizer. C is read with the headers of the pinned [llvm-mingw](../llvm_mingw.py) on both sides. A case that fetches gets the repositories its own lane makes, made on Linux.
 
-`gh workflow run tests.yml -f only=windows-bootstrap` runs the self-build and a [sample](../target_cases.py) of three cases per subject (about 12 minutes on its own). In `full` the two lanes share one Linux build and its answers; the self-build selects the same sample from the whole set, without repeating the unit tests. From a checkout on Windows, the cross-built compiler builds A, A builds B and B builds C. All three must match the Linux cross-build byte for byte, including every file in `kova-runtime`. C runs the sample. To [build just once](#direct-compiler-build-on-windows), leave off `--bootstrap`.
+`gh workflow run tests.yml -f only=windows-bootstrap` runs the self-build and a [sample](../target_cases.py) of three cases per subject on both processors. In `full` the two lanes for each processor share one Linux build and its answers; the self-build selects the same sample from the whole set, without repeating the unit tests. From a checkout on Windows, the cross-built compiler builds A, A builds B and B builds C. All three must match the Linux cross-build byte for byte, including every file in `kova-runtime`. C runs the sample. To [build just once](#direct-compiler-build-on-windows), leave off `--bootstrap`.
 
-By hand, `python3 tools/windows_compiler.py --tests DIR` and `python3 tools/compiler_cases.py DIR` fill the new folder `DIR`, and on any Windows with Python and git `python compiler_run.py kova.exe . [NAME...]` in it runs all the cases, or those named.
+By hand, `python3 tools/windows_compiler.py --tests DIR` and `python3 tools/compiler_cases.py DIR` fill the new folder `DIR`. For arm64 add `--target=windows-arm64` to both commands. On the matching Windows with Python and git, `python compiler_run.py kova.exe . [NAME...]` in it runs all the cases, or those named.
 
 On Linux, `check_cases.py --check-containment` tests the Python case watchdog in a delegated cgroup before case chunks run. It checks CPU accounting (including detached children and sanitizer threads), hung actions and setup, coordinator death and cleanup. The controls shorten the budgets in a separate process; `python3 tools/gate/check_containment.py --limits` runs them with production limits instead. Both need Clang and its sanitizer runtimes.
 

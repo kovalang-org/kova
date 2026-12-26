@@ -37,21 +37,8 @@ import build_runtime
 from build_runtime import C_ENV, ROOT
 import runtime_conformance
 import runtime_entries
+from windows_target import DEFAULT, TARGETS
 
-
-class Target:
-    """One Windows processor as Clang, MinGW, LLD and the installed compiler name it."""
-
-    def __init__(self, name, arch, machine):
-        self.name = name
-        self.triple = f'{arch}-pc-windows-msvc'
-        self.mingw = f'{arch}-w64-mingw32'
-        self.machine = f'/machine:{machine}'
-        self.runtime = f'{arch}-windows'
-
-
-DEFAULT = Target('windows-x86_64', 'x86_64', 'x64')
-TARGETS = {t.name: t for t in (DEFAULT, Target('windows-arm64', 'aarch64', 'arm64'))}
 X64, ARM64 = TRIPLES = tuple(t.triple for t in TARGETS.values())
 KIT = Path('vendor/runtime/windows-headers.tar.xz')
 KIT_SHA256 = '6bf0460f02d91b89799c4ba71ad9655e7b53128086d4e41bf9368f5c8fac1808'
@@ -61,7 +48,7 @@ RUNTIME_READ = (Path('tools/runtime_portable.c'), ['-Ilib/runtime'])
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
 READS = (r'(?:lib/runtime/|lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
          r'src/(?:link/dlls|core/runtime(?:_names)?|mir/emit\w*)\.kova$|'
-         r'tools/(?:(?:build_runtime|runtime_conformance|runtime_entries)\.py|windows_(?:check|library|tls)\.c)$)')
+         r'tools/(?:(?:build_runtime|runtime_conformance|runtime_entries|windows_target)\.py|windows_(?:check|library|tls)\.c)$)')
 
 # The table Kova's linker imports from.
 DLLS = Path('src/link/dlls.kova')
@@ -416,7 +403,7 @@ def link_suites(built, headers, out, target):
                  *libraries, cwd=scratch)
 
 
-def import_libraries(out, folder, more, target=DEFAULT, *, lld=None):
+def import_libraries(out, folder, more, target, *, lld=None):
     """An import library in FOLDER for each DLL, of the functions in IMPORTS and in `more`."""
     libraries = []
     for dll, names in IMPORTS.items():
@@ -518,7 +505,7 @@ def release(assets):
 INSTALL = ('runtime-dev', 'runtime-release', 'runtime-library', 'std', 'heap', 'support')
 
 
-def install(built, kova, target=DEFAULT):
+def install(built, kova, target):
     """The archives `host::windows_inputs` names, beside this compiler's own."""
     place = Path(kova).resolve(strict=True).parent / 'kova-runtime' / target.runtime
     place.mkdir(parents=True, exist_ok=True)

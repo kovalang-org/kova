@@ -5,7 +5,8 @@
   python compiler_run.py KOVA CASES --record       write that file
 
 It runs on the machine of the compiler, Windows or not, with nothing but Python and, from the same folder,
-llvm_mingw.py and pinned.py, which fetch the pinned toolchain, up to 190 MB, into the user's cache. Each case gets a fresh copy of its folder, and its commands run there one after
+windows_target.py, llvm_mingw.py and pinned.py. It fetches the pinned toolchain into the user's cache.
+Each case gets a fresh copy of its folder, and its commands run there one after
 another; many cases run at once, over one cache. An answer has the exit code, both streams and the files the command changed.
 The copy's own path reads `$DIR` in them, as it is another on each machine.
 """
@@ -24,6 +25,7 @@ import sys
 import tempfile
 
 import llvm_mingw
+from windows_target import TARGETS, native
 
 SECONDS = 120
 ABORTED = 0xc0000409  # how Windows shows a panic's end
@@ -87,10 +89,13 @@ def paired_replays(message, kova):
 
 
 def header_driver(message, mingw, windows):
-    driver = 'x86_64-w64-mingw32-clang'
-    path = mingw / (driver + ('.exe' if windows else ''))
     prefix = 'C for Windows uses the headers of `'
-    return message.replace(f'{prefix}{path.as_posix()}`', f'{prefix}$MINGW/bin/{driver}`')
+    if prefix in message:
+        for target in TARGETS.values():
+            driver = f'{target.mingw}-clang'
+            path = mingw / (driver + ('.exe' if windows else ''))
+            message = message.replace(f'{prefix}{path.as_posix()}`', f'{prefix}$MINGW/bin/{driver}`')
+    return message
 
 
 def content(data):
@@ -109,7 +114,8 @@ def run(kova, cases, scratch, mingw, name, commands):
     shutil.copytree(source, folder)
     names = {folder.as_posix(): '$DIR', cache.as_posix(): '$CACHE', repos: '$REPOS',
              temporary.as_posix(): '$TMPDIR'} | {
-        (mingw.parent / part / 'include').as_posix(): '$MINGW' for part in ('x86_64-w64-mingw32', 'generic-w64-mingw32', '')}
+        (mingw.parent / part / 'include').as_posix(): '$MINGW'
+        for part in ('generic-w64-mingw32', '')}
     done = []
     base, before = environment(mingw, scratch), files(folder)
     for words, cwd, env, stdin in commands:
@@ -130,6 +136,11 @@ def run(kova, cases, scratch, mingw, name, commands):
         after = files(folder)
         shown = [header_driver(text(stream), mingw, os.name == 'nt') for stream in streams]
         shown.append(text(' '.join(words).encode()))
+        # Only the requested processor's include directory aliases the shared headers.
+        for target in TARGETS.values():
+            if f'--target={target.name}' in words:
+                include = (mingw.parent / target.mingw / 'include').as_posix()
+                shown = [stream.replace(include, '$MINGW') for stream in shown]
         for path, stands in names.items():
             shown = [stream.replace(path, stands) for stream in shown]
         changed = [f'removed {file}\n' if file not in after else f'wrote {file}\n{content(after[file])}'
@@ -185,11 +196,13 @@ def test(program, scratch, place, name, panics):
 
 def tests(cases, scratch, pool, known):
     """The unit tests that windows_compiler.py built, if it did."""
-    if not (cases / 'tests.json').exists():
-        return 0
-    programs = json.loads((cases / 'tests.json').read_text(encoding='utf-8'))
+    manifest = cases / 'tests.json'
+    programs = json.loads(manifest.read_text(encoding='utf-8')) if manifest.exists() else {}
     jobs = {f'test {name}': pool.submit(test, str(cases / program), scratch, place, name, panics)
             for program, listed in programs.items() for place, (name, panics) in enumerate(listed)}
+    if missing := {name for name in known if name.startswith('test ')} - jobs.keys():
+        print('FAIL not run:', *sorted(missing))
+        return 1
     failed = {name: job.result() for name, job in jobs.items() if job.result()}
     new, cured = sorted(failed.keys() - known.keys()), sorted((known.keys() & jobs.keys()) - failed.keys())
     for name in new:
@@ -214,6 +227,11 @@ def main():
         if not names:
             sys.exit('empty compiler sample')
     plan = {name: commands for name, commands in read('commands.json').items() if not names or name in names}
+    if os.name == 'nt':
+        try:
+            native().check_compiler(Path(kova))
+        except (OSError, ValueError) as error:
+            sys.exit(str(error))
     mingw = Path(llvm_mingw.programs())
     # The real path: Windows may give the temporary directory by a short name.
     with tempfile.TemporaryDirectory(prefix='kova-cases-') as scratch, ThreadPoolExecutor(os.cpu_count()) as pool:

@@ -369,6 +369,12 @@ class Matrix(unittest.TestCase):
         self.assertIn("inputs.target == 'windows-arm64' && 'windows-11-arm' || 'windows-2025'", programs)
         self.assertIn('PROGRAMS: ${{ inputs.target }}-${{ inputs.shard }}', programs)
         self.assertEqual(programs.count('--target="$ONLY"'), 2)
+        for name in ('windows-compiler', 'windows-bootstrap', 'windows-check'):
+            self.assertIn('name: ${{ inputs.target }}-compiler', jobs[name])
+        for name in ('windows-bootstrap', 'windows-check'):
+            self.assertIn("inputs.target == 'windows-arm64' && 'windows-11-arm' || 'windows-2025'", jobs[name])
+        self.assertEqual(jobs['windows-compiler'].count('--target="$WINDOWS_TARGET"'), 2)
+        self.assertIn('--target="$env:WINDOWS_TARGET"', jobs['windows-bootstrap'])
         self.assertIn("inputs.only == 'windows-bootstrap'", jobs['windows-compiler'])
         self.assertIn("inputs.only == 'windows-compiler'", jobs['windows-check'])
         self.assertIn('    needs: windows-compiler\n', jobs['windows-check'])
@@ -384,26 +390,21 @@ class Summary(unittest.TestCase):
     def test_windows_requires_each_selected_job_even_if_its_build_failed(self):
         jobs = {'windows-runtime': 'success', 'windows-cases': 'failure',
                 'windows-compiler': 'success', 'windows-check': 'cancelled'}
-        x64, arm = 'windows-x86_64', 'windows-arm64'
-        for target, only, red in [
-                (x64, '', ['windows-bootstrap', 'windows-cases', 'windows-compiler']),
-                (arm, '', ['windows-cases']),
-                (x64, 'windows-bootstrap', ['windows-bootstrap']),
-                (x64, 'windows-compiler', ['windows-compiler']),
-                (x64, 'windows-runtime', []), (arm, 'windows-runtime', []),
-                (x64, 'windows-cases', ['windows-cases']), (arm, 'windows-cases', ['windows-cases']),
-                (x64, x64, ['windows-cases']), (arm, arm, ['windows-cases'])]:
-            with self.subTest(target=target, only=only), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                subprocess.run(['git', 'init', '-q', tmp], check=True)
-                env = dict(TIER='full', ONLY=only, GITHUB_SHA='a' * 40, AT='', GITHUB_OUTPUT=str(root / 'output'),
-                           GITHUB_STEP_SUMMARY=str(root / 'summary'),
-                           WINDOWS_TARGET=target,
-                           WINDOWS_JOBS=json.dumps({key: dict(result=value) for key, value in jobs.items()}))
-                with patch.object(workflow, 'ROOT', root), patch.dict('os.environ', env):
-                    self.assertEqual(workflow.windows(root / 'report'), int(bool(red)))
-                self.assertEqual(red_lanes(json.loads((root / 'report/verdicts.json').read_text())), red)
-                self.assertEqual((root / 'report/result').read_text().strip(), 'fail' if red else 'pass')
+        for target in workflow.WINDOWS:
+            for only, red in [('', ['windows-bootstrap', 'windows-cases', 'windows-compiler']),
+                              ('windows-bootstrap', ['windows-bootstrap']), ('windows-compiler', ['windows-compiler']),
+                              ('windows-runtime', []), ('windows-cases', ['windows-cases']), (target, ['windows-cases'])]:
+                with self.subTest(target=target, only=only), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    subprocess.run(['git', 'init', '-q', tmp], check=True)
+                    env = dict(TIER='full', ONLY=only, GITHUB_SHA='a' * 40, AT='', GITHUB_OUTPUT=str(root / 'output'),
+                               GITHUB_STEP_SUMMARY=str(root / 'summary'),
+                               WINDOWS_TARGET=target,
+                               WINDOWS_JOBS=json.dumps({key: dict(result=value) for key, value in jobs.items()}))
+                    with patch.object(workflow, 'ROOT', root), patch.dict('os.environ', env):
+                        self.assertEqual(workflow.windows(root / 'report'), int(bool(red)))
+                    self.assertEqual(red_lanes(json.loads((root / 'report/verdicts.json').read_text())), red)
+                    self.assertEqual((root / 'report/result').read_text().strip(), 'fail' if red else 'pass')
 
     def test_the_lane_table_and_the_sections_of_the_lanes_that_did_not_pass(self):
         report = ('# Native test report\n\n| Lane | Verdict |\n| cases | FAIL |\n\n## Verdict lines\n\n'

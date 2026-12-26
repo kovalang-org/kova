@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build `kova.exe`, the compiler for x86-64 Windows, on Windows, Linux or a Mac.
+"""Build `kova.exe`, the compiler for x86-64 or arm64 Windows, on Windows, Linux or a Mac.
 
-  python tools/windows_compiler.py DIR    # new folder: kova.exe, kova-runtime and kova.map
+  python tools/windows_compiler.py DIR [--target=windows-arm64]    # new folder: kova.exe, kova-runtime and kova.map
 
+The default target is the native processor on Windows and windows-x86_64 elsewhere.
 Set KOVA to the compiler executable. On Linux or macOS, leave it unset to build this checkout's compiler from the seed.
 Kova writes the object. The pinned llvm-mingw supplies the headers Kova reads, the compiler of the runtime and the
 compiler's own C, and LLD to link them with the pinned C reader, the heap and `std`'s C. No Windows SDK is needed.
@@ -28,13 +29,14 @@ import tomllib
 import build_windows
 import cread
 import llvm_mingw
+import windows_target
 from build_runtime import digest
 
 sys.path.insert(0, str(build_windows.ROOT / 'tools/gate'))
 import std_objects  # noqa: E402
 
 ROOT = build_windows.ROOT
-TARGET = 'windows-x86_64'
+TARGET = build_windows.DEFAULT.name
 EXE = '.exe' if os.name == 'nt' else ''
 # The import libraries of llvm-mingw for what the compiler's own C and the reader call beside a program of Kova's.
 MORE = ('ucrtbase', 'kernel32', 'ntdll')
@@ -128,14 +130,14 @@ def snapshot(assets, inputs, driver, runtime, archives):
     (dest / 'seal').write_bytes(','.join('sha256:' + digest(path) for path in sealed).encode())
 
 
-def install(kova, built, writer, env):
+def install(kova, built, writer, env, target):
     """`kova-runtime` beside `kova`, sealed as a release's is, so that it can be moved. `built`: the archives for Windows."""
     assets = kova.with_name('kova-runtime')
     assets.mkdir()
-    reader = cread.verified(ROOT, TARGET) / 'libkova_cread.a'
+    reader = cread.verified(ROOT, target.name) / 'libkova_cread.a'
     shutil.copyfile(reader, assets / reader.name)
     inputs = sources(ROOT)
-    build_windows.install(built, kova)
+    build_windows.install(built, kova, target)
     for kit in KITS:
         found = writer.with_name('kova-runtime') / kit
         if found.is_dir():
@@ -159,10 +161,10 @@ def install(kova, built, writer, env):
             file.write(name)
     archives = manifest(assets)
     env = dict(env, KOVA_SELFHOST_RUNTIME_ID=name.hex(), KOVA_SELFHOST_STD_SOURCE=str(ROOT / 'lib/std'))
-    subprocess.run([writer, '--internal-std-prefix-image', assets / 'std-prefix.image', TARGET], cwd=ROOT, env=env, check=True)
+    subprocess.run([writer, '--internal-std-prefix-image', assets / 'std-prefix.image', target.name], cwd=ROOT, env=env, check=True)
     # No program is loaded in memory there.
     (assets / 'std-hosted.pack').write_bytes(b'none for Windows\n')
-    making = [subprocess.Popen([writer, '--internal-std-pack', form, assets / f'std-{form}.pack', TARGET], cwd=ROOT, env=env)
+    making = [subprocess.Popen([writer, '--internal-std-pack', form, assets / f'std-{form}.pack', target.name], cwd=ROOT, env=env)
               for form in ('written', 'release')]
     if any([pack.wait() for pack in making]):
         raise SystemExit('windows_compiler: a pack of std failed')
@@ -173,7 +175,8 @@ def install(kova, built, writer, env):
 class Linker:
     """Links an object of `kova`'s with the compiler's own C, the reader, the runtime, the heap and `std`'s C."""
 
-    def __init__(self, scratch):
+    def __init__(self, scratch, target):
+        self.target = target
         self.scratch = scratch
         headers = build_windows.unpack(scratch)
         self.built = built = scratch / 'built'
@@ -182,17 +185,17 @@ class Linker:
         compiler = tools / f'clang-23{EXE}'
         # The Windows distribution names LLD only ld.lld.exe.
         self.lld = [tools / f'ld.lld{EXE}', '-flavor', 'link']
-        build_windows.build(built, headers, (build_windows.X64,), clang=compiler, lld=self.lld)
-        clang = build_windows.cc(headers, build_windows.X64, compiler)
+        build_windows.build(built, headers, (target.triple,), clang=compiler, lld=self.lld)
+        clang = build_windows.cc(headers, target.triple, compiler)
         self.parts = []
         for source in (*tomllib.loads((ROOT / 'kova.toml').read_text(encoding='utf-8'))['c']['sources'], build_windows.TLS):
             self.parts.append(scratch / f'{Path(source).stem}.o')
             build_windows.run([*clang, *C_FLAGS, '-c', source, '-o', self.parts[-1]], cwd=ROOT)
         self.parts += [
-            cread.verified(ROOT, TARGET) / 'libkova_cread.a',
-            *(built / build_windows.X64 / f'libkova-{name}.a' for name in ('runtime-release', 'std', 'heap', 'support')),
-            *build_windows.import_libraries(built, scratch, {}, lld=self.lld),
-            *(tools.parent / f'x86_64-w64-mingw32/lib/lib{name}.a' for name in MORE)]
+            cread.verified(ROOT, target.name) / 'libkova_cread.a',
+            *(built / target.triple / f'libkova-{name}.a' for name in ('runtime-release', 'std', 'heap', 'support')),
+            *build_windows.import_libraries(built, scratch, {}, target, lld=self.lld),
+            *(tools.parent / f'{target.mingw}/lib/lib{name}.a' for name in MORE)]
 
     def link(self, code, out):
         # As Kova's linker does: 8 MiB for the first thread's stack, and no two functions made one. Sections on pages in the
@@ -208,7 +211,7 @@ def tests(kova, env, linker, out):
     names = {}
     for tested in TESTED:
         code = linker.scratch / 'tests.obj'
-        words = [kova, 'test', f'--target={TARGET}', '--release', tested]
+        words = [kova, 'test', f'--target={linker.target.name}', '--release', tested]
         unlinked = dict(env, KOVA_INTERNAL_OBJECT=str(code), KOVA_INTERNAL_RUNNER='none')
         subprocess.run(words, cwd=ROOT, env=unlinked, check=True)
         listed = subprocess.run([*words, '--list'], cwd=ROOT, env=unlinked, check=True, stdout=subprocess.PIPE, text=True).stdout
@@ -235,7 +238,7 @@ def publishing(destination, scratch):
         raise
 
 
-def build(out, kova, with_tests=False):
+def build(out, kova, with_tests=False, *, target=build_windows.DEFAULT):
     start = time.monotonic()
     destination = out.absolute()
     if destination.exists():
@@ -252,13 +255,13 @@ def build(out, kova, with_tests=False):
         env.pop('KOVA_SELFHOST_STD_PREFIX', None)
         env.pop('KOVA_SELFHOST_STD_SNAPSHOT', None)
         code = scratch / 'kova.obj'
-        env['CC'] = str(llvm_mingw.programs() / f'x86_64-w64-mingw32-clang{EXE}')
-        subprocess.run([kova, 'build', '--no-cache', f'--target={TARGET}', '--release', f'--out-dir={scratch}/kova', 'cmd/kova'],
+        env['CC'] = str(llvm_mingw.programs() / f'{target.mingw}-clang{EXE}')
+        subprocess.run([kova, 'build', '--no-cache', f'--target={target.name}', '--release', f'--out-dir={scratch}/kova', 'cmd/kova'],
                        cwd=ROOT, env=dict(env, KOVA_INTERNAL_OBJECT=str(code)), check=True)
-        linker = Linker(scratch)
+        linker = Linker(scratch, target)
         with publishing(destination, scratch) as stage:
             linker.link(code, stage / 'kova.exe')
-            install(stage / 'kova.exe', linker.built, kova, env)
+            install(stage / 'kova.exe', linker.built, kova, env, target)
             if with_tests:
                 tests(kova, env, linker, stage)
     binary = destination / 'kova.exe'
@@ -283,11 +286,12 @@ def products(binary):
     return {'kova.exe': digest(binary)} | {f'kova-runtime/{name}': value for name, value in result.items()}
 
 
-def bootstrap(out, cross):
+def bootstrap(out, cross, target):
+    target.check_compiler(cross)
     expected = products(cross)
     driver = cross
     for generation in ('A', 'B', 'C'):
-        driver = build(out / generation, driver)
+        driver = build(out / generation, driver, target=target)
         got = products(driver)
         different = [name for name in expected.keys() | got.keys() if expected.get(name) != got.get(name)]
         if different:
@@ -298,6 +302,7 @@ def bootstrap(out, cross):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('dir', type=Path)
+    parser.add_argument('--target', choices=windows_target.TARGETS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--tests', action='store_true', help='also build unit tests of the compiler, for compiler_run.py')
     mode.add_argument('--bootstrap', action='store_true', help='rebuild three times and compare with the cross-build')
@@ -306,9 +311,13 @@ if __name__ == '__main__':
         driver = Path(os.environ['KOVA']).resolve(strict=True) if os.environ.get('KOVA') else None
         if (os.name == 'nt' or args.bootstrap) and not driver:
             parser.error('set KOVA to the path of the cross-built kova.exe')
+        host = windows_target.native() if os.name == 'nt' else None
+        target = windows_target.TARGETS[args.target] if args.target else host or windows_target.DEFAULT
+        if args.bootstrap and host and target != host:
+            parser.error(f'cannot bootstrap {target.name} on {host.name}')
         if args.bootstrap:
-            bootstrap(args.dir, driver)
+            bootstrap(args.dir, driver, target)
         else:
-            build(args.dir, driver, args.tests)
+            build(args.dir, driver, args.tests, target=target)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f'windows_compiler: {error}')

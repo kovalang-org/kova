@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The cases by `kova.exe` on Windows: what each command does there, held to what the compiler here does with the same.
 
-  tools/compiler_cases.py DIR    write into DIR what Windows needs: the cases, what the compiler here does, compiler_run.py
+  tools/compiler_cases.py DIR [--target=windows-arm64]    write into DIR what Windows needs: the cases, what the compiler here does, compiler_run.py
 
 DIR also needs `kova.exe` and its `kova-runtime`, as windows_compiler.py makes them. Then, there, with nothing but Python, and git for the cases that fetch:
 `python compiler_run.py kova.exe .` runs the cases and prints the verdict.
@@ -34,28 +34,28 @@ import case_files
 from case_program import lines, plain, words
 import case_snapshot as snapshot
 import run_cases
+from windows_target import DEFAULT, TARGETS
 
-TARGET = 'windows-x86_64'
 TOOLS = Path(__file__).resolve().parent
 # What a line of `tests.txt` may set there: the rest names tools of Unix.
 VARIABLES = {'KOVA_INTERNAL_OPT', 'KOVA_INTERNAL_OUT_OF_LINE', 'KOVA_TEST_LONG_DIGEST', 'SOURCE_DATE_EPOCH'}
 KNOWN = target_cases.ROOT / 'tests/targets/windows-compiler.txt'
 
 
-def commands(case):
+def commands(case, target):
     """The case's commands: each its words, the directory it runs in and what it adds to the environment."""
     here = case_files.target(case)
     internals = case / 'internals.txt'
-    check = ['check', f'--target={TARGET}', *([f'--internals={internals.read_text().strip()}'] if internals.exists() else [])]
+    check = ['check', f'--target={target}', *([f'--internals={internals.read_text().strip()}'] if internals.exists() else [])]
     yield [*check, '--release', '--fixes', here], '.', {}
     yield [*check, here], '.', {}
     yield [*check, here], '.', {}
     for line in lines(case / 'tests.txt'):
         kind, flags, env, _ = run_cases.variant(line)
         if kind == 'check':
-            to = [] if any(flag.startswith('--target') for flag in flags) else [f'--target={TARGET}']
-            target = [] if any(not f.startswith('-') for f in flags) else [here]
-            yield ['check', *to, *([] if '--release' in flags else ['--release']), *flags, *target], '.', env
+            to = [] if any(flag.startswith('--target') for flag in flags) else [f'--target={target}']
+            source = [] if any(not f.startswith('-') for f in flags) else [here]
+            yield ['check', *to, *([] if '--release' in flags else ['--release']), *flags, *source], '.', env
     if (case / 'expected-doc.txt').is_file():
         yield ['doc', '--list'], '.', {}
     for line in lines(case / 'docs.txt'):
@@ -65,7 +65,7 @@ def commands(case):
         yield ['doc', *args], cwd, {}
 
 
-def program_commands(case, out_of):
+def program_commands(case, out_of, windows):
     """What builds and runs the case's program, as its own lane does and, for `out_of`, the lines that stay out. The program
     built for Windows must have the same bytes on both machines."""
     here = case_files.target(case)
@@ -76,7 +76,7 @@ def program_commands(case, out_of):
     env = dict(TMPDIR='$TMPDIR', LC_ALL='C', KOVA_INTERNAL_REUSE='off', KOVA_TEST_FRESH='1', KOVA_INTERNAL_TEST_NOTICE_SECONDS='0')
     yield ['test', *release, *shared, here], '.', env
     for mode in ([], ['--release']) if any(lines(case / 'runs.txt')) else ():  # else it has no `main`
-        for target in (TARGET, 'linux-x86_64'):
+        for target in (windows, 'linux-x86_64'):
             # An install has `std`'s ready-made code for its own machine alone, which lies elsewhere in a program.
             yield (['build', f'--target={target}', f'--out-dir=built-{target}', *mode, here], '.',
                    env | {'KOVA_INTERNAL_NO_STD_PACK': '1'})
@@ -87,8 +87,8 @@ def program_commands(case, out_of):
         if kind == 'build' or any(flag.startswith(('--sanitize', '--target')) for flag in flags) or not more.keys() <= VARIABLES:
             out_of['a line of `tests.txt` for a build, a sanitizer, another target or a tool of Unix'] += 1
             continue
-        target = [] if any(not flag.startswith('-') for flag in flags) else [here]
-        yield ['test', *([] if kind == 'dev' or '--release' in flags else release), *shared, *flags, *target], '.', env | more
+        source = [] if any(not flag.startswith('-') for flag in flags) else [here]
+        yield ['test', *([] if kind == 'dev' or '--release' in flags else release), *shared, *flags, *source], '.', env | more
     for line in lines(case / 'runs.txt'):
         flags, args = run_cases.program.run_args(line)
         args, more = list(args), {}
@@ -118,10 +118,10 @@ def no_program(case):
         return 'has C'
 
 
-def left_out(case):
+def left_out(case, target):
     """Why the case has no commands there, or None."""
     for line in case_files.needs(case):
-        if line.startswith('targets:') and case_files.target_skip(line, TARGET):
+        if line.startswith('targets:') and case_files.target_skip(line, target):
             return 'is for other targets'
     if any(path.is_symlink() for path in case.rglob('*') if path.relative_to(case).parts[0] != 'repos'):
         return 'has a symbolic link in its folder'
@@ -140,7 +140,7 @@ def variables(case, out, scratch):
     return {name: value.replace(str(made), '$REPOS') for name, value in env.items() if name.startswith('GIT_') or name == 'XDG_CACHE_HOME'}
 
 
-def pack(out, scratch, sampled=False):
+def pack(out, scratch, target, sampled=False):
     (out / 'cases').mkdir(parents=True)
     plan, out_of = {}, Counter()
     paths = target_cases.case_paths()
@@ -148,7 +148,7 @@ def pack(out, scratch, sampled=False):
     if sampled:
         paths = {name: paths[name] for name in names}
     for name, case in sorted(paths.items()):
-        if why := left_out(case):
+        if why := left_out(case, target):
             out_of[why] += 1
             continue
         run_cases.copy_case(case, out / 'cases' / name)
@@ -156,16 +156,16 @@ def pack(out, scratch, sampled=False):
         # Only git needs these, and has them in what it made. An ordinary user of Windows can't unpack one.
         for link in [path for path in (out / 'cases' / name).rglob('*') if path.is_symlink()]:
             link.unlink()
-        plan[name] = [(words, cwd, shared | env, None) for words, cwd, env in commands(case)]
+        plan[name] = [(words, cwd, shared | env, None) for words, cwd, env in commands(case, target)]
         if why := no_program(case):
             out_of[f'as a program: {why}'] += 1
             continue
         plan[f'run {name}'] = [(words, cwd, shared | env, *(stdin or [None]))
-                               for words, cwd, env, *stdin in program_commands(case, out_of)]
+                               for words, cwd, env, *stdin in program_commands(case, out_of, target)]
     sample = [key for key in plan if key.removeprefix('run ') in names]
     (out / 'sample.json').write_text(json.dumps(sample), encoding='utf-8')
     (out / 'commands.json').write_text(json.dumps(plan, indent=1), encoding='utf-8')
-    for tool in ('compiler_run.py', 'llvm_mingw.py', 'pinned.py'):
+    for tool in ('compiler_run.py', 'windows_target.py', 'llvm_mingw.py', 'pinned.py'):
         shutil.copy(TOOLS / tool, out)
     known = dict(line.split(': ', 1) for line in lines(KNOWN))
     if not sampled and (gone := {name for name in known if not name.startswith('test ')} - plan.keys()):
@@ -184,18 +184,24 @@ def answers(kova, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('dir', type=Path)
+    parser.add_argument('--target', choices=TARGETS, default=DEFAULT.name)
     parser.add_argument('--sample', action='store_true', help='a few cases of each subject')
     args = parser.parse_args()
     out = args.dir.absolute()
+    target = TARGETS[args.target]
+    try:
+        target.check_compiler(out / 'kova.exe')
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     with tempfile.TemporaryDirectory(prefix='kova-repos-') as scratch:
-        pack(out, Path(scratch), args.sample)
+        pack(out, Path(scratch), args.target, args.sample)
         # Use the very archives of the install under test, without touching the Linux installation.
         source = Path(os.environ.get('KOVA') or target_cases.DEV_COMPILER).resolve(strict=True)
         kova = Path(scratch) / 'kova'
         shutil.copy(source, kova)
         assets = kova.with_name('kova-runtime')
         assets.mkdir()
-        kit = out / 'kova-runtime/x86_64-windows'
+        kit = out / 'kova-runtime' / target.runtime
         (assets / kit.name).symlink_to(kit.resolve(strict=True))
         for file in source.with_name('kova-runtime').iterdir():
             if file.name != kit.name:

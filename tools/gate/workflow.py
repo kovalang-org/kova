@@ -324,8 +324,8 @@ def windows(out):
     required = {'windows-runtime': ['windows-runtime'], 'windows-cases': ['windows-cases'],
                 'windows-compiler': ['windows-compiler', 'windows-check'],
                 'windows-bootstrap': ['windows-compiler', 'windows-bootstrap']}
-    if only or target == 'windows-arm64':
-        selected = ['windows-runtime', 'windows-cases'] if not only or only == target else [only]
+    if only:
+        selected = ['windows-runtime', 'windows-cases'] if only == target else [only]
         required = {lane: required[lane] for lane in selected}
     folder = ROOT / '.git/kova-test' / tier / f'{tested_commit()}-{target}'
     folder.mkdir(parents=True)
