@@ -2,7 +2,9 @@
 
 A first `kova check` of a program leaves an *index* of it. A later check compares the sources with the index, and checks only a *slice*: the bodies whose messages an edit can have changed, and the declarations those rest on. It prints what a check of the whole program would print.
 
-The indexes lie in `programs/`, beside the [other caches](build.md#machine-caches), and `KOVA_CACHE=0`, `KOVA_CACHE_MIB=0` and `--no-cache` turn all of this off. A check with `--release`, with `--fixes`, of one file, of a target that selects files, or of less than 64 KiB of source never uses it, nor does one with a `KOVA_INTERNAL_` variable that isn't known to leave the result as it is (`HARMLESS` in `code_reuse.kova`).
+A check of `cmd/` or `cmd/<name>/` has its own index, apart from the whole package and from each other program. Naming a file in a program selects the same program as naming its directory. Each check discovers the files and imports again; if that selection has diagnostics, the command is checked whole.
+
+The indexes lie in `programs/`, beside the [other caches](build.md#machine-caches), and `KOVA_CACHE=0`, `KOVA_CACHE_MIB=0` and `--no-cache` turn all of this off. A check with `--release`, with `--fixes`, of a standalone file, of a selection under `src/`, or of less than 64 KiB of source never uses it, nor does one with a `KOVA_INTERNAL_` variable that isn't known to leave the result as it is (`HARMLESS` in `code_reuse.kova`).
 
 ## The rule it rests on
 
@@ -38,7 +40,7 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 
 `src/index/` is the format: arrays of fixed-width numbers, read in place. `checker/index_rows.kova` makes the rows from the syntax, `checker/index_draft.kova` adds what only a check knows: what each body uses, the types it has values of, the natures. It holds digests, no text and no messages. What it says of a body with a message is only that there was one.
 
-`src/reuse/` is the file: one for each project, worktree, target and compiler (for builds see [below](#builds)). It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A project is a git repository's common directory and the package's path in it, so its worktrees share and a clone or a copy doesn't; without git it is the package's own path. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, as in a home that is read-only or another user's, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
+`src/reuse/` is the file: one for each project, selection, worktree, target and compiler (for builds see [below](#builds)). It is written under another name and renamed, so a reader has a whole file or none. For each selection, target and compiler, a project keeps at most the 16 newest worktree files, subject to the [shared size and age limits](build.md#machine-caches); a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A project is a git repository's common directory and the package's path in it, so its worktrees share and a clone or a copy doesn't; without git it is the package's own path. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, as in a home that is read-only or another user's, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
 
 ## Builds
 

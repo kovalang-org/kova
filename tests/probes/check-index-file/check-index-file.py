@@ -115,16 +115,20 @@ def digest(text, seed=0):
     return mix((product & WORD) ^ SECRET[0] ^ size, (product >> 64) ^ SECRET[1])
 
 
+def environment(top, store):
+    # Some lanes set switches to verify lowered code or count facts, under which the compiler keeps nothing.
+    return {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {
+        'KOVA_INTERNAL_INDEX_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0',
+        'KOVA_INTERNAL_REUSE_REPORT': '1', 'XDG_CACHE_HOME': str(top / 'cache')}
+
+
 def main(kova, top):
     store = top / 'store'
 
     def check(at, **env):
         """Its exit code, what it says of the index, and the index if it left one."""
         shutil.rmtree(store, ignore_errors=True)
-        # The lanes set switches of their own, to verify lowered code or to count facts, under which the compiler keeps nothing.
-        env = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL_')} | {
-            'KOVA_INTERNAL_INDEX_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0',
-            'KOVA_INTERNAL_REUSE_REPORT': '1', 'XDG_CACHE_HOME': str(top / 'cache')} | env
+        env = environment(top, store) | env
         env = {name: value for name, value in env.items() if value is not None}
         ran = subprocess.run([kova, 'check', at], env=env, capture_output=True, text=True, timeout=300)
         said = [line for line in ran.stderr.splitlines() if line.startswith('reuse: index: ')]
@@ -194,5 +198,109 @@ def main(kova, top):
     assert index is not None and said == ['reuse: index: written'], (code, output)
 
 
+def commands(kova, top):
+    root = top / 'pair'
+    env = environment(top, top / 'indexes')
+    clean_env = env.copy()
+    del clean_env['KOVA_INTERNAL_REUSE_REPORT']
+
+    def put(name, text):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def compare(target, status=0, report=b''):
+        # All sources are already formatted: neither check rewrites the other's input.
+        args = [kova, 'check']
+        clean = subprocess.run([*args, '--no-cache', root / target], env=clean_env, capture_output=True, timeout=30)
+        ran = subprocess.run([*args, root / target], env=env, capture_output=True, timeout=30)
+        err = b''.join(line for line in ran.stderr.splitlines(True) if not line.startswith(b'reuse: '))
+        assert clean.returncode == status, (target, clean)
+        assert (ran.returncode, ran.stdout, err) == (status, clean.stdout, clean.stderr), (target, clean, ran)
+        assert report in ran.stderr, (target, ran)
+        return ran.stdout + err
+
+    manifest = 'name = "pair"\nversion = "0.1.0"\n'
+    header = 'static inline unsigned char value(void) { return 1; }\n'
+    lib = 'import c\n\n#c(never_blocks)\npub fn value() u8 {\n    return c::value()\n}\n'
+    main = 'import pair\n\nfn main() u8 {\n    return pair::value()\n}\n'
+    put('kova.toml', manifest)
+    put('c.h', '#include "src/value.h"\n')
+    put('src/value.h', header)
+    put('src/lib.kova', lib)
+    compare('.')
+    put('src/lib.kova', lib.replace('c::value', 'c::bad'))
+    assert b'warning[unknown-name]' in compare('.')
+    put('src/lib.kova', lib)
+
+    # Switch away and back. A file in a command selects the same program as the directory.
+    put('cmd/one/main.kova', main)
+    other = main.replace('pair::value()', 'pair::value() + only()')
+    put('cmd/two/main.kova', other)
+    helper = put('cmd/two/only.kova', 'fn only() u8 {\n    return 2\n}\n')
+    for target in ('cmd/one', 'cmd/two', 'cmd'):
+        compare(target, report=b'reuse: full: none')
+    compare('src')
+    compare('.')
+    put('cmd/one/main.kova', main.replace('value()', 'value() + 1'))
+    for target in ('cmd/one/main.kova', 'cmd/two', 'cmd/one'):
+        compare(target, report=b'reuse: slice:')
+
+    put('cmd/two/main.kova', main)
+    warning = compare('cmd/two')
+    assert b'unused-function' in warning
+    compare('cmd/one')
+    assert compare('cmd/two/main.kova', report=b'reuse: slice:') == warning
+    put('cmd/two/main.kova', other)
+    helper = helper.rename(helper.with_name('more.kova'))
+    compare('cmd/two')
+    helper.unlink()
+    compare('cmd/one')
+    compare('cmd/two', 1)
+    compare('.', 1)
+    put('cmd/two/main.kova', main)
+    compare('cmd/two')
+
+    for name, text, broken in [('src/lib.kova', lib, lib.replace('c::value', 'c::bad')),
+                               ('src/value.h', header, header.replace('value', 'other')),
+                               ('kova.toml', manifest, manifest.replace('pair', 'renamed'))]:
+        put(name, broken)
+        compare('cmd/one', 1)
+        put(name, text)
+        compare('cmd/one')
+
+    # Both layout and body diagnostics, then the body alone.
+    bad = root / 'cmd/one/Broken'
+    bad.mkdir()
+    put('cmd/one/main.kova', main.replace('value', 'absent'))
+    compare('cmd/one', 1)
+    compare('cmd/two')
+    compare('cmd', 1)
+    bad.rmdir()
+    compare('cmd/one', 1)
+    put('cmd/one/main.kova', main)
+    compare('cmd/one')
+
+    put('../dep/kova.toml', manifest.replace('pair', 'dep'))
+    dep = 'pub fn value() u8 {\n    return 1\n}\n'
+    put('../dep/src/lib.kova', dep)
+    put('kova.toml', manifest + '\n[deps]\ndep = { path = "../dep" }\n')
+    put('cmd/two/main.kova', main.replace('pair', 'dep'))
+    compare('cmd/two')
+    put('../dep/src/lib.kova', dep.replace('u8', 'bool').replace('1', 'true'))
+    compare('cmd/two', 1)
+    compare('cmd/one')
+    put('../dep/src/lib.kova', dep)
+    compare('cmd/two')
+
+    (root / 'src/Broken').mkdir()
+    compare('src', 1)
+    compare('src/lib.kova')
+    compare('cmd/one')
+    compare('.', 1)
+
+
 with tempfile.TemporaryDirectory() as made:
     main(sys.argv[1], Path(made).resolve())
+    commands(sys.argv[1], Path(made).resolve())
