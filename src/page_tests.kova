@@ -34,7 +34,7 @@ pub fn clear_page_dir(dir: String, io: std::Io) {
     }
 }
 
-// How long a browser may take to open its first page.
+// Time for a page to load the program, and separately to send the results.
 const START: std::Duration = 60s
 
 fn PageTests.of(
@@ -188,6 +188,9 @@ fn (p: PageTests).in_browser(
 // What test `index` is run with beside its number.
 fn page_query(run: hosted::TestRun, index: usize) String {
     let launch: image::Test = run.jobs[index].launch
+    if run.options.timeout != null {
+        return "seed=${launch.seed}&timed"
+    }
     return "seed=${launch.seed}"
 }
 
@@ -287,7 +290,7 @@ fn page_result(
     }
 }
 
-// Waits for the end of the test in page `index`. Its time counts from when the page is open.
+// Loading the program and reporting what happened each have their own limit.
 fn wait_for_page(
     run: hosted::TestRun,
     index: usize,
@@ -295,14 +298,20 @@ fn wait_for_page(
     io: std::Io,
 ) PageEnd {
     var open = false
+    var finished = false
     var io_step: std::Io = io.within(START)
     for {
         let event: ?browser::Event = heard.receive(io_step)
         if event == null {
-            if !open && io_step.timed_out() {
-                return no_page("it opened no page in ${START}")
-            }
             if io_step.timed_out() && !io.timed_out() {
+                if !open {
+                    return PageEnd.Lost{
+                        why: "the page never finished loading in ${START}: check the browser and the top level of `js.js`",
+                    }
+                }
+                if finished {
+                    return PageEnd.Lost{ why: "the page didn't report the result in ${START}" }
+                }
                 return PageEnd.TimedOut
             }
             return PageEnd.Failed{ reason: hosted::LaunchFailure.Canceled }
@@ -314,6 +323,12 @@ fn wait_for_page(
                     // Nobody waits this long where there is no limit.
                     let seconds: u32 = run.options.timeout ?? u32.MAX
                     io_step = io.within(1s * i64(seconds))
+                }
+            }
+            browser::Event.Finished => {
+                if event.index == index {
+                    finished = true
+                    io_step = io.within(START)
                 }
             }
             browser::Event.Ended => {

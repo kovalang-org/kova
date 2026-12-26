@@ -58,6 +58,9 @@ done
 tests 0 plain --name=passes --name=waits
 [ "$(tail -n 1 "$scratch/plain.txt")" = "2 of 7 tests (.): 2 passed" ]
 
+# Loading and reporting each take more than a second. The test itself does not.
+tests 0 clock --internal-test-timeout=1
+
 # A page of its own for each test, and a new browser after one that left or was stopped.
 tests 1 calls --internal-test-timeout=2
 # Without the calls that led to an error of JavaScript's, which each browser writes in its own way.
