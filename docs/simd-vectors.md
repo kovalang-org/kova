@@ -12,6 +12,7 @@ aliases: [simd, vector, lane, mask, load, store, saturating, reduction, packed a
 - [Masks](#masks): Use comparisons and masks to select lanes.
 - [Loads and Stores](#loads-and-stores): Load and store lanes through slices.
 - [Reductions](#reductions): Reduce lanes to a single value.
+- [Speeding Up a Loop](#speeding-up-a-loop): Rewrite a hot scalar loop with vectors.
 
 ## Lanes and Arithmetic
 
@@ -44,5 +45,42 @@ test "saturate, then count or sum lanes" {
     testing::expect(hits.count() == 1)
     testing::expect(hits.first() == 0)
     testing::expect(raised.sum() == 412)
+}
+```
+
+## Speeding Up a Loop
+
+A release build never turns a scalar loop into a vector one, so write a hot numeric loop with vectors yourself. The gain is largest where every item needs a slow operation such as a division or a square root: `f64x2` can halve the time of such a loop. Measure both versions.
+
+Keep one running sum per lane, step through whole vectors with `chunks`, and load the tail padded with a value that adds nothing. Lanes add up in a different order from the scalar loop, so the last bits of a float result can differ.
+
+```kova
+import std::testing
+
+fn scalar(xs: []f64) f64 {
+    var sum: f64 = 0.0
+    for i, x in xs {
+        sum += x / f64(i + 1)
+    }
+    return sum
+}
+
+fn vector(xs: []f64) f64 {
+    let step = f64x2.filled(2.0)
+    var divisor = f64x2.load([1.0, 2.0])
+    var sum = f64x2.filled(0.0)
+    let whole: usize = xs.len() - xs.len() % 2
+    for part in xs[0..<whole].chunks(2) {
+        sum += f64x2.load(part) / divisor
+        divisor += step
+    }
+    sum += f64x2.load_padded(xs[whole..], 0.0) / divisor
+    return sum.sum()
+}
+
+test "a vector loop with a tail" {
+    let xs: [5]f64 = [1.0, 4.0, 9.0, 16.0, 25.0]
+    testing::expect(scalar(xs) == 15.0)
+    testing::expect(vector(xs) == 15.0)
 }
 ```
