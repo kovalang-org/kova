@@ -1,6 +1,6 @@
 // ---- a loaded helper's fork and socket operations ----
 
-size_t kova_hosted_forked_capacity(void) {
+size_t kovac_hosted_forked_capacity(void) {
     // Length prefix, root, two optional paths with length and NUL, capability, seed, backend.
     return 4 + 4 + 2 * (4 + PATH_MAX + 1) + 1 + 8 + 1;
 }
@@ -19,14 +19,14 @@ static int above_stdio(int fd) {
     return copy < 0 ? -err : copy;
 }
 
-int32_t kova_hosted_private_file(bool report) {
-    const int fd = kova_hosted_nameless_file(report);
+int32_t kovac_hosted_private_file(bool report) {
+    const int fd = kovac_hosted_nameless_file(report);
     return fd < 0 ? fd : above_stdio(fd);
 }
 
-bool kova_hosted_socket_pair(int32_t *pair) {
+bool kovac_hosted_socket_pair(int32_t *pair) {
     int sockets[2];
-    if (!kova_hosted_open_pair(sockets)) return false;
+    if (!kovac_hosted_open_pair(sockets)) return false;
     for (int i = 0; i < 2; ++i) {
         sockets[i] = above_stdio(sockets[i]);
         if (sockets[i] < 0) {
@@ -38,7 +38,7 @@ bool kova_hosted_socket_pair(int32_t *pair) {
     return true;
 }
 
-int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len, const int32_t *streams, size_t count) {
+int64_t kovac_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len, const int32_t *streams, size_t count) {
     struct iovec iov = {.iov_base = (void *)bytes, .iov_len = len};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
     union StreamRights control = {0};
@@ -56,7 +56,7 @@ int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len
     return n < 0 ? -errno : n;
 }
 
-int32_t kova_hosted_receive_test(int32_t sock, uint8_t *buf, size_t capacity, int32_t *streams) {
+int32_t kovac_hosted_receive_test(int32_t sock, uint8_t *buf, size_t capacity, int32_t *streams) {
     union StreamRights control;
     struct iovec iov = {.iov_base = buf, .iov_len = capacity};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
@@ -86,7 +86,7 @@ int32_t kova_hosted_receive_test(int32_t sock, uint8_t *buf, size_t capacity, in
     }
 }
 
-bool kova_hosted_answer(int32_t sock, const uint8_t *bytes, size_t len) {
+bool kovac_hosted_answer(int32_t sock, const uint8_t *bytes, size_t len) {
     while (len != 0) {
         const ssize_t n = send(sock, bytes, len, KOVA_HOSTED_SEND);
         if (n < 0 && errno == EINTR) continue;
@@ -100,25 +100,25 @@ bool kova_hosted_answer(int32_t sock, const uint8_t *bytes, size_t len) {
 // Shared only between this server and its current test. The child unmaps it before entry.
 static volatile uint8_t *forked_setup;
 
-bool kova_hosted_make_test_report(void) {
+bool kovac_hosted_make_test_report(void) {
     void *at = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (at == MAP_FAILED) return false;
     forked_setup = at;
     return true;
 }
 
-uint8_t kova_hosted_read_test_report(void) {
+uint8_t kovac_hosted_read_test_report(void) {
     const uint8_t setup = *forked_setup;
     munmap((void *)forked_setup, 1);
     forked_setup = NULL;
     return setup;
 }
 
-void kova_hosted_ready_test(uint8_t setup) {
+void kovac_hosted_ready_test(uint8_t setup) {
     *forked_setup = setup;
-    kova_hosted_read_test_report();
+    kovac_hosted_read_test_report();
 }
 
-bool kova_hosted_test_streams(const int32_t *streams) {
+bool kovac_hosted_test_streams(const int32_t *streams) {
     return dup2(streams[0], STDOUT_FILENO) >= 0 && dup2(streams[1], STDERR_FILENO) >= 0;
 }

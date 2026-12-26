@@ -183,15 +183,15 @@ class RuntimeLayoutTest(unittest.TestCase):
             for file in ('core/crash.h', 'os/absent/guard.h'):
                 path = directory / file
                 before = path.read_text()
-                path.write_text(before + 'int32_t kova_host_a(void) { return fork(); }\n')
+                path.write_text(before + 'int32_t kovac_host_a(void) { return fork(); }\n')
                 found = layout.compiler_portable(scratch, directory, 'host.c')
                 self.assertEqual(len(found), 2, found)
                 self.assertIn('fork', found[0])
                 self.assertIn('(x86_64-pc-windows-msvc, aarch64-pc-windows-msvc)', found[0])
                 path.write_text(before)
             path = directory / 'host.h'
-            path.write_text(path.read_text() + 'int32_t kova_host_a(int32_t fd);\n')
-            self.assertRegex(layout.compiler_portable(scratch, directory, 'host.c')[0], 'os/windows/ lacks `kova_host_a`')
+            path.write_text(path.read_text() + 'int32_t kovac_host_a(int32_t fd);\n')
+            self.assertRegex(layout.compiler_portable(scratch, directory, 'host.c')[0], 'os/windows/ lacks `kovac_host_a`')
             path = directory / 'core/crash.h'
             path.write_text(path.read_text() + 'static void a(void);\nvoid b(void);\nvoid b(void) { a(); }\n')
             self.assertIn("'a' has internal linkage but is not defined", layout.compiler_portable(scratch, directory, 'host.c')[0])

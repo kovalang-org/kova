@@ -1,4 +1,4 @@
-static bool kova_hosted_find_code(uint64_t address) {
+static bool kovac_hosted_find_code(uint64_t address) {
     // dladdr supplies the Mach-O header; __TEXT's preferred address gives the slide,
     // including for an image from the shared cache.
     Dl_info info;
@@ -23,7 +23,7 @@ static bool kova_hosted_find_code(uint64_t address) {
         at += cmd->cmdsize;
     }
     if (!found_text) return false;
-    const bool keep = kova_hosted_room(count);
+    const bool keep = kovac_hosted_room(count);
     bool holds = false;
     at = commands;
     for (uint32_t i = 0; i < header->ncmds; i++) {
@@ -34,8 +34,8 @@ static bool kova_hosted_find_code(uint64_t address) {
                 const uint64_t start = slide + seg->vmaddr;
                 holds = holds || address - start < seg->vmsize;
                 if (keep) {
-                    kova_hosted_code[kova_hosted_code_len][0] = start;
-                    kova_hosted_code[kova_hosted_code_len++][1] = seg->vmsize;
+                    kovac_hosted_code[kovac_hosted_code_len][0] = start;
+                    kovac_hosted_code[kovac_hosted_code_len++][1] = seg->vmsize;
                 }
             }
         }

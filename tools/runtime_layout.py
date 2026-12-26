@@ -275,7 +275,7 @@ def compiler_portable(scratch, directory, lists):
         windows = build_windows.unpack(scratch)
     absent = sorted(p.name for p in (ROOT / directory / 'os/absent').glob('*.h'))
     alone = ''.join(f'#include "{file}"\n' for file in (lists, *(f'os/absent/{name}' for name in absent)))
-    declared = re.findall(r'^\w[^(/]*\b(kova_host\w*)\(', (ROOT / directory / lists).with_suffix('.h').read_text(), re.M)
+    declared = re.findall(r'^\w[^(/]*\b(kovac_host\w*)\(', (ROOT / directory / lists).with_suffix('.h').read_text(), re.M)
     refused = {}
     for triple, (source, how) in itertools.product(build_windows.TRIPLES, (
             (alone, ['-DKOVA_INTERFACE_ONLY', '-fsyntax-only']), (f'#include "{lists}"\n', ['-S', '-emit-llvm', '-o', '-']))):

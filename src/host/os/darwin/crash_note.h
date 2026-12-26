@@ -145,7 +145,7 @@ static void *receive(void *arg) {
 // and the processes a task starts inherit its ports, through `exec` too. The thread runs before
 // the port is set and never blocks on anything else: a crashing process waits until its message
 // is read, for good while the port lives and no one reads it.
-bool kova_host_note_crashes(void) {
+bool kovac_host_note_crashes(void) {
     const mach_port_t task = mach_task_self();
     mach_port_t port = MACH_PORT_NULL;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
@@ -157,14 +157,14 @@ bool kova_host_note_crashes(void) {
                                     (exception_behavior_t)(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES), THREAD_STATE_NONE) == KERN_SUCCESS;
 }
 
-uint64_t kova_host_crash_mark(void) {
+uint64_t kovac_host_crash_mark(void) {
     pthread_mutex_lock(&notes.lock);
     const uint64_t count = notes.count;
     pthread_mutex_unlock(&notes.lock);
     return count;
 }
 
-size_t kova_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
+size_t kovac_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
     size_t len = 0;
     pthread_mutex_lock(&notes.lock);
     if (notes.count > KEPT && *from < notes.count - KEPT) *from = notes.count - KEPT;
@@ -178,7 +178,7 @@ size_t kova_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t ou
     return len;
 }
 
-size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
+size_t kovac_host_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
     size_t size = 0;
     const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&size);
     Dl_info info;

@@ -1,6 +1,6 @@
 // The faults a bug in the compiler ends it by, and `abort()`. The runtime's handler comes first: a stack overflow is a panic. This one
 // is asked last, for what nobody handled, and leaves the end to Windows.
-static LONG WINAPI kova_host_unhandled(EXCEPTION_POINTERS *caught) {
+static LONG WINAPI kovac_host_unhandled(EXCEPTION_POINTERS *caught) {
     const EXCEPTION_RECORD *const e = caught->ExceptionRecord;
     const char *what = NULL, *hint = NULL;
     const void *addr = e->ExceptionAddress;
@@ -34,16 +34,16 @@ static LONG WINAPI kova_host_unhandled(EXCEPTION_POINTERS *caught) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static void kova_host_on_abort(int sig) {
+static void kovac_host_on_abort(int sig) {
     (void)sig;
     crash_tell("Aborted", NULL, NULL);
 }
 
-static void kova_host_catch_crashes(void) {
-    (void)SetUnhandledExceptionFilter(kova_host_unhandled);
-    (void)signal(SIGABRT, kova_host_on_abort);
+static void kovac_host_catch_crashes(void) {
+    (void)SetUnhandledExceptionFilter(kovac_host_unhandled);
+    (void)signal(SIGABRT, kovac_host_on_abort);
 }
 
-static void kova_host_crash_pause(void) {
+static void kovac_host_crash_pause(void) {
     Sleep(10);
 }

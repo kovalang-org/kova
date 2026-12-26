@@ -1,10 +1,10 @@
 // Children awaited, asked and ended, and the pipes and descriptors they are heard through.
 
-void kova_host_stop_guard(int32_t fd) {
+void kovac_host_stop_guard(int32_t fd) {
     while (write(fd, "x", 1) < 0 && errno == EINTR) {}
 }
 
-int32_t kova_host_wait(int32_t pid, int32_t *status) {
+int32_t kovac_host_wait(int32_t pid, int32_t *status) {
     int s;
     for (;;) {
         if (waitpid(pid, &s, 0) > 0) {
@@ -15,12 +15,12 @@ int32_t kova_host_wait(int32_t pid, int32_t *status) {
     }
 }
 
-bool kova_host_exited(int32_t pid) {
+bool kovac_host_exited(int32_t pid) {
     siginfo_t info = {0};
     return waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | WNOHANG) == 0 && info.si_pid != 0;
 }
 
-int32_t kova_host_wait_exited(int32_t pid) {
+int32_t kovac_host_wait_exited(int32_t pid) {
     siginfo_t info;
     while (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT) != 0) {
         if (errno != EINTR) return errno;
@@ -28,13 +28,13 @@ int32_t kova_host_wait_exited(int32_t pid) {
     return 0;
 }
 
-int32_t kova_host_fork(void) {
-    kova_host_set_launch_signal(2, false);
+int32_t kovac_host_fork(void) {
+    kovac_host_set_launch_signal(2, false);
     errno = 0;
     return fork();
 }
 
-int32_t kova_host_status_kind(int32_t status, int32_t *value) {
+int32_t kovac_host_status_kind(int32_t status, int32_t *value) {
     if (WIFEXITED(status)) {
         *value = WEXITSTATUS(status);
         return 0;
@@ -47,15 +47,15 @@ int32_t kova_host_status_kind(int32_t status, int32_t *value) {
     return 2;
 }
 
-void kova_host_kill(int32_t pid) {
+void kovac_host_kill(int32_t pid) {
     kill(pid, SIGKILL);
 }
 
-void kova_host_ask_to_end(int32_t pid) {
+void kovac_host_ask_to_end(int32_t pid) {
     kill(pid, SIGTERM);
 }
 
-int64_t kova_host_read(int32_t fd, uint8_t *out, size_t out_len) {
+int64_t kovac_host_read(int32_t fd, uint8_t *out, size_t out_len) {
     for (;;) {
         const ssize_t n = read(fd, out, out_len);
         if (n >= 0) return n;
@@ -63,7 +63,7 @@ int64_t kova_host_read(int32_t fd, uint8_t *out, size_t out_len) {
     }
 }
 
-int64_t kova_host_ready(const int32_t *fds, size_t fds_len, int32_t exit_watch, int32_t timeout_ms) {
+int64_t kovac_host_ready(const int32_t *fds, size_t fds_len, int32_t exit_watch, int32_t timeout_ms) {
     if (fds_len > 30) return -EINVAL;
     struct pollfd p[32];
     size_t n = 0;

@@ -2,22 +2,22 @@
 // program from raising its core limit, and the C heap needs no pinning.
 #include <errno.h>
 
-void kova_host_core_limit_filter(void) {}
+void kovac_host_core_limit_filter(void) {}
 
-void kova_host_pin_malloc(void) {}
+void kovac_host_pin_malloc(void) {}
 
-int32_t kova_host_memory_file(const char *name) {
+int32_t kovac_host_memory_file(const char *name) {
     (void)name;
     return -ENOSYS;
 }
 
-int32_t kova_host_close_range(int32_t first, int32_t last) {
+int32_t kovac_host_close_range(int32_t first, int32_t last) {
     (void)first;
     (void)last;
     return 1;
 }
 
-bool kova_host_usage(bool children, int64_t *times, size_t times_len) {
+bool kovac_host_usage(bool children, int64_t *times, size_t times_len) {
     (void)children;
     (void)times;
     (void)times_len;

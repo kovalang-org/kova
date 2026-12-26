@@ -1,6 +1,6 @@
 // A thread of its own for a deep check.
 
-int32_t kova_host_fresh_stack(kova_host_resume resume, void *state, const void *options, void *result) {
+int32_t kovac_host_fresh_stack(kovac_host_resume resume, void *state, const void *options, void *result) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return EINVAL;
     struct stack_call call = {resume, state, options, result, (size_t)page, 0};

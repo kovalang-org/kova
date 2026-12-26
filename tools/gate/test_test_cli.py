@@ -761,7 +761,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'playground', 'mixed-fuzz', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'playground', 'mixed-fuzz', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1100,6 +1100,7 @@ class Fast(unittest.TestCase):
             'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: code generation or std, compiler package, compiler implementation, lowering, optimiser or native)',
             '  step private-refs: tools/private_refs.py --strict (1 changed file)',
             '  step doc-links: tools/doc_links.py --check (reads src/opt/a.kova)',
+            '  step compiler-c-names: tools/compiler_c_names.py (reads src/opt/a.kova)',
             "  step facts-witnesses: tools/facts_check.py witnesses '<scratch>/bootstrap/dev/bin/kova' '<scratch>/facts-witnesses' (compiler package (src/opt/a.kova))",
             f"  step compiler-build: '<scratch>/bootstrap/dev/bin/kova' build --out-dir={t.ROOT}/kova-out/fast-compiler/compiler-out {t.ROOT}/kova-out/fast-compiler/compiler/cmd/kova_format (development build of the formatter)",
             "  step compiler-tests: tools/selfhost/routing.py '<scratch>/bootstrap/dev/bin/kova' kova-out/fast-compiler/compiler src/opt (compiler package (src/opt/a.kova))",
@@ -1171,8 +1172,9 @@ class Lints(unittest.TestCase):
                     self.assertEqual([path for path in read if not t.LINT_PATHS[name].match(path)], [])
 
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
-        for path, lints in (('src/core/plan.kova', ['doc-links']),
-                            ('src/host/core/crash.h', ['doc-links', 'runtime-layout']),
+        for path, lints in (('src/core/plan.kova', ['doc-links', 'compiler-c-names']),
+                            ('src/new.inc', ['doc-links', 'compiler-c-names']),
+                            ('src/host/core/crash.h', ['doc-links', 'compiler-c-names', 'runtime-layout']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout', 'windows-c']),
                             ('lib/std/kova.toml', ['doc-links', 'std-c-names', 'windows-c']),
                             # Added, moved or deleted: a C file or header of std must be in a module.

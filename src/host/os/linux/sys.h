@@ -1,6 +1,6 @@
 // The rest of what the system supplies, a few lines a subject.
 
-void kova_host_core_limit_filter(void) {
+void kovac_host_core_limit_filter(void) {
 #if defined(__x86_64__)
     const uint32_t arch = 0xc000003e;
 #else
@@ -37,15 +37,15 @@ void kova_host_core_limit_filter(void) {
 #define KOVA_HOST_IMAGE_SEALS (F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define KOVA_HOST_REPORT_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 
-bool kova_host_report_valid(int32_t fd) {
+bool kovac_host_report_valid(int32_t fd) {
     return fcntl(fd, F_GET_SEALS) == KOVA_HOST_REPORT_SEALS && lseek(fd, 0, SEEK_END) == 1;
 }
 
-void kova_host_report_loaded(uint64_t base) {
+void kovac_host_report_loaded(uint64_t base) {
     (void)base;
 }
 
-int64_t kova_host_image_size(int32_t fd) {
+int64_t kovac_host_image_size(int32_t fd) {
     const int seals = fcntl(fd, F_GET_SEALS);
     if (seals < 0 || (seals & KOVA_HOST_IMAGE_SEALS) != KOVA_HOST_IMAGE_SEALS) return -1;
     const off_t size = lseek(fd, 0, SEEK_END);
@@ -56,19 +56,19 @@ int64_t kova_host_image_size(int32_t fd) {
 // and its trim threshold with it: a build's peak memory would then depend on the order it
 // allocated in. Pinned, a block of 512 KiB or more is mapped on its own, and a heap gives back
 // its top once 1 MiB of it is free.
-void kova_host_pin_malloc(void) {
+void kovac_host_pin_malloc(void) {
 #ifdef __GLIBC__
     mallopt(M_MMAP_THRESHOLD, 512 * 1024);
     mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
 #endif
 }
 
-int32_t kova_host_memory_file(const char *name) {
+int32_t kovac_host_memory_file(const char *name) {
     const int fd = memfd_create(name, MFD_CLOEXEC);
     return fd < 0 ? -errno : fd;
 }
 
-bool kova_host_usage(bool children, int64_t *times, size_t times_len) {
+bool kovac_host_usage(bool children, int64_t *times, size_t times_len) {
     struct rusage usage;
     if (times_len != 4 || getrusage(children ? RUSAGE_CHILDREN : RUSAGE_SELF, &usage) != 0) return false;
     times[0] = usage.ru_utime.tv_sec;
@@ -78,7 +78,7 @@ bool kova_host_usage(bool children, int64_t *times, size_t times_len) {
     return true;
 }
 
-int32_t kova_host_machine(void) {
+int32_t kovac_host_machine(void) {
 #if defined(__aarch64__)
     return 1;
 #else
@@ -91,7 +91,7 @@ static bool local_volume(const struct statfs *fs) {
            fs->f_type == XFS_SUPER_MAGIC || fs->f_type == TMPFS_MAGIC;
 }
 
-static bool kova_host_boot_id(uint8_t *id, size_t len) {
+static bool kovac_host_boot_id(uint8_t *id, size_t len) {
     const int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, id, len);
@@ -104,11 +104,11 @@ static bool kova_host_boot_id(uint8_t *id, size_t len) {
 extern const struct stack_hooks stack_hooks __asm("__start_kova_stack");
 extern const char stack_hooks_end[] __asm("__stop_kova_stack") __attribute__((weak));
 
-static const struct stack_hooks *kova_host_hooks(void) {
+static const struct stack_hooks *kovac_host_hooks(void) {
     return &stack_hooks;
 }
 
-static const char *kova_host_hooks_end(void) {
+static const char *kovac_host_hooks_end(void) {
     return stack_hooks_end;
 }
 

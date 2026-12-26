@@ -14,32 +14,32 @@ static struct {
     uint8_t mask;
     int32_t *fds;
     size_t count;
-} kova_host_launch = {KOVA_HOST_LAUNCH_AT_FIRST, 0, NULL, 0};
+} kovac_host_launch = {KOVA_HOST_LAUNCH_AT_FIRST, 0, NULL, 0};
 
-static bool kova_host_starts_programs(const char *command) {
+static bool kovac_host_starts_programs(const char *command) {
     return strcmp(command, "run") == 0 || strcmp(command, "test") == 0 ||
            strcmp(command, "--internal-llvm-tests") == 0;
 }
 
-static bool kova_host_helper(const char *command) {
+static bool kovac_host_helper(const char *command) {
     return strcmp(command, "--internal-exec-file") == 0 || strcmp(command, "--internal-exec-qemu") == 0 ||
            strcmp(command, NATIVE_HELPER) == 0 || strcmp(command, "--internal-parent-guard") == 0;
 }
 
-int32_t kova_host_launch_status(void) {
-    return kova_host_launch.status;
+int32_t kovac_host_launch_status(void) {
+    return kovac_host_launch.status;
 }
 
-uint8_t kova_host_launch_mask(void) {
-    return kova_host_launch.mask;
+uint8_t kovac_host_launch_mask(void) {
+    return kovac_host_launch.mask;
 }
 
-size_t kova_host_launch_fd_count(void) {
-    return kova_host_launch.count;
+size_t kovac_host_launch_fd_count(void) {
+    return kovac_host_launch.count;
 }
 
-int32_t kova_host_launch_fd(size_t i) {
-    return i < kova_host_launch.count ? kova_host_launch.fds[i] : -1;
+int32_t kovac_host_launch_fd(size_t i) {
+    return i < kovac_host_launch.count ? kovac_host_launch.fds[i] : -1;
 }
 
 // The system linker copies this reservation verbatim. Volatile keeps C
@@ -50,7 +50,7 @@ static const volatile struct {
     uint8_t tag[32], id[64];
 } compiler_slot __attribute__((aligned(4096))) = {"Kova:compiler:v1Kova:content-id:", {0}};
 
-void kova_host_compiler_slot(uint8_t *out) {
+void kovac_host_compiler_slot(uint8_t *out) {
     const volatile uint8_t *slot = (const volatile uint8_t *)&compiler_slot;
     for (size_t i = 0; i < sizeof compiler_slot; i++) out[i] = slot[i];
 }

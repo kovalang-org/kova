@@ -162,14 +162,14 @@ def asked(kova, work):
         }}
     }}
 ''')
-    follow(root, 'src/cells/notes.h', 'void kova_notes_said(void);\n', 'int32_t kova_notes_planted(void);\n')
-    follow(root, 'src/cells/notes.c', 'void kova_notes_lost(void) {\n', '''int32_t kova_notes_planted(void) {
+    follow(root, 'src/cells/notes.h', 'void kovac_notes_said(void);\n', 'int32_t kovac_notes_planted(void);\n')
+    follow(root, 'src/cells/notes.c', 'void kovac_notes_lost(void) {\n', '''int32_t kovac_notes_planted(void) {
     const char *which = getenv("KOVA_PLANTED");
     return which ? atoi(which) : 0;
 }
 
 ''', before=True)
-    follow(root, 'src/cells/recording.kova', '#c(never_blocks)\npub fn says(', '#c(never_blocks)\npub fn planted() i32 {\n    return c::kova_notes_planted()\n}\n\n', before=True)
+    follow(root, 'src/cells/recording.kova', '#c(never_blocks)\npub fn says(', '#c(never_blocks)\npub fn planted() i32 {\n    return c::kovac_notes_planted()\n}\n\n', before=True)
     built = run(kova, 'build', f'--out-dir={work / "bin"}', 'cmd/kova', cwd=root, **with_reader())
     if built.returncode:
         return ['the compiler with the questions is not built:\n' + (built.stderr + built.stdout)[-3000:]]

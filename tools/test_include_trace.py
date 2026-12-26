@@ -34,11 +34,11 @@ static void *launches(void *arg) {
     for (int i = 0; i < 8; i++) {
         const char *tool = tools[i % 4];
         int32_t pid, error, streams[] = {-3, -3, -3};
-        struct trace *t = kova_host_trace_start(0, i >= 4);
+        struct trace *t = kovac_host_trace_start(0, i >= 4);
         assert(t);
-        assert(!kova_host_spawn((const uint8_t *)tool, strlen(tool) + 1, 1, NULL, 0, -1, NULL, 0,
-                                streams, 3, NULL, 0, NULL, 0, t, false, &pid, &error));
-        size_t count = kova_host_trace_join(t);
+        assert(!kovac_host_spawn((const uint8_t *)tool, strlen(tool) + 1, 1, NULL, 0, -1, NULL, 0,
+                                 streams, 3, NULL, 0, NULL, 0, t, false, &pid, &error));
+        size_t count = kovac_host_trace_join(t);
         int status;
         assert(waitpid(pid, &status, 0) == pid);
         assert(error == (i % 4 == 0 ? ENOENT : 0));
@@ -48,7 +48,7 @@ static void *launches(void *arg) {
             case 2: assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL); break;
             case 3: assert(count && status == 0); break;
         }
-        kova_host_trace_free(t);
+        kovac_host_trace_free(t);
     }
     return NULL;
 }
@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     int mode = atoi(argv[1]);
-    if (mode == 2) kova_host_core_limit_filter();
+    if (mode == 2) kovac_host_core_limit_filter();
     int32_t pid, report;
     uint8_t words[4096];
     size_t len = 0;
@@ -86,12 +86,12 @@ int main(int argc, char **argv) {
         memcpy(words + len, argv[i], n);
         len += n;
     }
-    struct trace *t = kova_host_trace_start(0, mode != 0);
+    struct trace *t = kovac_host_trace_start(0, mode != 0);
     assert(t);
-    assert(kova_host_spawn(words, len, argc - 2, NULL, 0, -1, NULL, 0,
-                           NULL, 0, NULL, 0, NULL, 0, t, false, &pid, &report) == 0);
+    assert(kovac_host_spawn(words, len, argc - 2, NULL, 0, -1, NULL, 0,
+                            NULL, 0, NULL, 0, NULL, 0, t, false, &pid, &report) == 0);
     assert(report == 0);
-    size_t count = kova_host_trace_join(t);
+    size_t count = kovac_host_trace_join(t);
     int status;
     assert(waitpid(pid, &status, 0) == pid && status == 0);
     assert(t->filtered == (mode == 1 || mode == 3));
@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
         for (int j = 1; j < 8; j++) printf(" %lld", (long long)e->words[j]);
         puts("");
     }
-    kova_host_trace_free(t);
+    kovac_host_trace_free(t);
 }
 '''
 

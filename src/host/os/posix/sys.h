@@ -6,12 +6,12 @@
 // ---- the launch ----
 // Takes the launch state for the command word `command`. The system's constructor calls it, as each
 // C library has its own way to the program's arguments there.
-static void kova_host_take_launch(const char *command);
+static void kovac_host_take_launch(const char *command);
 // Keeps what names this executable, where the path may name another later; false without memory.
-static bool kova_host_keep_self(void);
+static bool kovac_host_keep_self(void);
 
 // ---- starting a process ----
-// What a tool under observation is started with: an `argv`, streams and descriptors as `kova_host_spawn`'s.
+// What a tool under observation is started with: an `argv`, streams and descriptors as `kovac_host_spawn`'s.
 struct launcher {
     const char *exe, *cwd;
     char **argv, **envp;
@@ -24,15 +24,15 @@ struct launcher {
 // Starts it stopped, its observer `trace` to let it go on: errno, the launcher's own in `error`.
 static int launch_stopped(struct launcher *l, int32_t *pid);
 // Adds what else the child is to inherit, and the flags for it.
-static int kova_host_inherit(posix_spawn_file_actions_t *actions, const int32_t *stdio, size_t stdio_len, short *spawn_flags);
+static int kovac_host_inherit(posix_spawn_file_actions_t *actions, const int32_t *stdio, size_t stdio_len, short *spawn_flags);
 // Leaves descriptor `fd` open in the child, at its number.
-static int kova_host_keep_open(posix_spawn_file_actions_t *actions, int fd);
+static int kovac_host_keep_open(posix_spawn_file_actions_t *actions, int fd);
 
 // ---- files ----
 // Whether the file system is on a disk of this machine, or its memory, and has the timestamps of one.
 static bool local_volume(const struct statfs *fs);
 // The boot's 36-character UUID and a NUL.
-static bool kova_host_boot_id(uint8_t *id, size_t len);
+static bool kovac_host_boot_id(uint8_t *id, size_t len);
 
 // ---- a crash ----
 // Whether the signal is known to be sent (`raise()` too), not a fault: it has no address then.

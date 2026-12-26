@@ -1,6 +1,6 @@
 // ---- the compiler's own crash ----
 
-// What it says, once a process. What catches a crash is the system's (`kova_host_catch_crashes`).
+// What it says, once a process. What catches a crash is the system's (`kovac_host_catch_crashes`).
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -27,7 +27,7 @@ static void crash_tell(const char *what, const void *addr, const char *hint) {
     if (!atomic_compare_exchange_strong(&crash_told, &none, 1)) {
         // Another thread's crash must not end the process before the line is out. Bounded, as
         // the line may be stuck on a full pipe.
-        for (int i = 0; i < 100 && atomic_load(&crash_told) == 1; i++) kova_host_crash_pause();
+        for (int i = 0; i < 100 && atomic_load(&crash_told) == 1; i++) kovac_host_crash_pause();
         return;
     }
     char out[sizeof crash_line + 64 + sizeof changed_install];
@@ -46,7 +46,7 @@ static void crash_tell(const char *what, const void *addr, const char *hint) {
         at = crash_put(out, at, sizeof out, "\n");
         if (hint != NULL) at = crash_put(out, at, sizeof out, hint);
     }
-    kova_host_write_stderr((const uint8_t *)out, at);
+    kovac_host_write_stderr((const uint8_t *)out, at);
     atomic_store(&crash_told, 2);
 }
 
@@ -57,16 +57,16 @@ static void crash_panic(void) {
 }
 
 static void (**panic_hook(void))(void) {
-    const struct stack_hooks *hooks = kova_host_hooks();
-    const uintptr_t start = (uintptr_t)hooks, end = (uintptr_t)kova_host_hooks_end();
+    const struct stack_hooks *hooks = kovac_host_hooks();
+    const uintptr_t start = (uintptr_t)hooks, end = (uintptr_t)kovac_host_hooks_end();
     return end >= start + sizeof *hooks ? hooks->panic_first : NULL;
 }
 
-void kova_host_tell_crashes(const uint8_t *line, size_t line_len) {
+void kovac_host_tell_crashes(const uint8_t *line, size_t line_len) {
     if (line_len > sizeof crash_line) line_len = sizeof crash_line;
     memcpy(crash_line, line, line_len);
     crash_line_len = line_len;
     void (**first)(void) = panic_hook();
     if (first != NULL) *first = crash_panic;
-    kova_host_catch_crashes();
+    kovac_host_catch_crashes();
 }

@@ -1,13 +1,13 @@
 // ---- files ----
 
-static atomic_flag kova_host_batch_active = ATOMIC_FLAG_INIT;
+static atomic_flag kovac_host_batch_active = ATOMIC_FLAG_INIT;
 
-int32_t kova_host_batch_enter(const uint8_t *path, size_t path_len) {
+int32_t kovac_host_batch_enter(const uint8_t *path, size_t path_len) {
     if (path_len == 0) return -ENOENT;
     if (memchr(path, 0, path_len) != NULL) return -EINVAL;
     char *name = strndup((const char *)path, path_len);
     if (name == NULL) return -ENOMEM;
-    if (atomic_flag_test_and_set(&kova_host_batch_active)) {
+    if (atomic_flag_test_and_set(&kovac_host_batch_active)) {
         free(name);
         return -EBUSY;
     }
@@ -21,18 +21,18 @@ int32_t kova_host_batch_enter(const uint8_t *path, size_t path_len) {
     }
     free(name);
     if (err == 0) return fd;
-    atomic_flag_clear(&kova_host_batch_active);
+    atomic_flag_clear(&kovac_host_batch_active);
     return -err;
 }
 
-int32_t kova_host_batch_restore(int32_t saved) {
+int32_t kovac_host_batch_restore(int32_t saved) {
     const int err = fchdir(saved) == 0 ? 0 : errno;
     close(saved);
-    if (err == 0) atomic_flag_clear(&kova_host_batch_active);
+    if (err == 0) atomic_flag_clear(&kovac_host_batch_active);
     return err;
 }
 
-int64_t kova_host_read_at(int32_t fd, uint8_t *out, size_t out_len, uint64_t offset) {
+int64_t kovac_host_read_at(int32_t fd, uint8_t *out, size_t out_len, uint64_t offset) {
     size_t done = 0;
     while (done < out_len) {
         const ssize_t n = pread(fd, out + done, out_len - done, (off_t)(offset + done));
@@ -46,7 +46,7 @@ int64_t kova_host_read_at(int32_t fd, uint8_t *out, size_t out_len, uint64_t off
     return (int64_t)done;
 }
 
-int32_t kova_host_write_at(int32_t fd, const uint8_t *data, size_t data_len, uint64_t offset) {
+int32_t kovac_host_write_at(int32_t fd, const uint8_t *data, size_t data_len, uint64_t offset) {
     size_t done = 0;
     while (done < data_len) {
         const ssize_t n = pwrite(fd, data + done, data_len - done, (off_t)(offset + done));
@@ -59,7 +59,7 @@ int32_t kova_host_write_at(int32_t fd, const uint8_t *data, size_t data_len, uin
     return 0;
 }
 
-bool kova_host_executable(const uint8_t *path, size_t path_len) {
+bool kovac_host_executable(const uint8_t *path, size_t path_len) {
     char *z = strndup((const char *)path, path_len);
     if (z == NULL) return false;
     const bool ok = access(z, X_OK) == 0;
@@ -67,47 +67,47 @@ bool kova_host_executable(const uint8_t *path, size_t path_len) {
     return ok;
 }
 
-int32_t kova_host_open_dir(int32_t parent, const char *name) {
+int32_t kovac_host_open_dir(int32_t parent, const char *name) {
     const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
     int fd = parent < 0 ? open(name, flags) : openat(parent, name, flags | O_NOFOLLOW);
     return fd < 0 ? -errno : fd;
 }
 
-int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode) {
+int32_t kovac_host_mkdir_at(int32_t dir, const char *name, uint32_t mode) {
     return mkdirat(dir, name, (mode_t)mode) == 0 ? 0 : errno;
 }
 
-int32_t kova_host_dir_lock(int32_t dir) {
-    const int32_t fd = kova_host_open_dir(dir, ".");
+int32_t kovac_host_dir_lock(int32_t dir) {
+    const int32_t fd = kovac_host_open_dir(dir, ".");
     if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
     const int err = errno;
     close(fd);
     return err == EWOULDBLOCK || err == EINTR ? -EAGAIN : -err;
 }
 
-bool kova_host_same_file(int32_t fd, const char *path) {
+bool kovac_host_same_file(int32_t fd, const char *path) {
     struct stat opened, named;
     return fstat(fd, &opened) == 0 && stat(path, &named) == 0 &&
            opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
 }
 
-bool kova_host_is_dir_at(int32_t fd, const char *name) {
+bool kovac_host_is_dir_at(int32_t fd, const char *name) {
     struct stat st;
     return fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
 }
 
-int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
+int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
     int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
     return rc == 0 ? 0 : errno;
 }
 
-int32_t kova_host_unlink_at(int32_t fd, const char *name, bool dir) {
+int32_t kovac_host_unlink_at(int32_t fd, const char *name, bool dir) {
     return unlinkat(fd, name, dir ? AT_REMOVEDIR : 0) == 0 ? 0 : errno;
 }
 
 // Empty a private staging tree using only opened directories. Never descend into a link.
-void kova_host_clear_dir(int32_t fd) {
-    int scan = kova_host_open_dir(fd, ".");
+void kovac_host_clear_dir(int32_t fd) {
+    int scan = kovac_host_open_dir(fd, ".");
     if (scan < 0) return;
     DIR *dir = fdopendir(scan);
     if (dir == NULL) {
@@ -119,16 +119,16 @@ void kova_host_clear_dir(int32_t fd) {
         const char *name = entry->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         if (unlinkat(fd, name, 0) == 0) continue;
-        int child = kova_host_open_dir(fd, name);
+        int child = kovac_host_open_dir(fd, name);
         if (child < 0) continue;
-        kova_host_clear_dir(child);
+        kovac_host_clear_dir(child);
         close(child);
         unlinkat(fd, name, AT_REMOVEDIR);
     }
     closedir(dir);
 }
 
-int32_t kova_host_open_rewrite(int32_t dir, const char *source, const char *staged) {
+int32_t kovac_host_open_rewrite(int32_t dir, const char *source, const char *staged) {
     if (dir < 0) dir = AT_FDCWD;
     struct stat st;
     if (fstatat(dir, source, &st, AT_SYMLINK_NOFOLLOW) != 0) return -errno;
@@ -145,14 +145,14 @@ int32_t kova_host_open_rewrite(int32_t dir, const char *source, const char *stag
     return -err;
 }
 
-int32_t kova_host_sync_file(int32_t fd) {
+int32_t kovac_host_sync_file(int32_t fd) {
     int result;
     do result = fsync(fd);
     while (result != 0 && errno == EINTR);
     return result == 0 ? 0 : errno;
 }
 
-int32_t kova_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
+int32_t kovac_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
     int fd;
     do fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     while (fd < 0 && errno == EINTR);
@@ -167,18 +167,18 @@ int32_t kova_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
     return -err;
 }
 
-int32_t kova_host_create_product(int32_t dir, const char *name, uint32_t mode) {
+int32_t kovac_host_create_product(int32_t dir, const char *name, uint32_t mode) {
     int fd;
     do fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
     while (fd < 0 && errno == EINTR);
     return fd < 0 ? -errno : fd;
 }
 
-int32_t kova_host_set_file_mode(int32_t fd, uint32_t mode) {
+int32_t kovac_host_set_file_mode(int32_t fd, uint32_t mode) {
     return fchmod(fd, mode) == 0 ? 0 : errno;
 }
 
-int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {
+int32_t kovac_host_open_read(const uint8_t *path, size_t path_len) {
     char *z = strndup((const char *)path, path_len);
     if (z == NULL) return -ENOMEM;
     int fd;
@@ -191,9 +191,9 @@ int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {
 
 // Machine stamps are meaningful only within one boot. Sample the boot-relative
 // clock too so a wall clock step can invalidate earlier observations.
-bool kova_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count) {
+bool kovac_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count) {
     if (len != 37 || count != 2) return false;
-    if (!kova_host_boot_id(id, len)) return false;
+    if (!kovac_host_boot_id(id, len)) return false;
     struct timespec wall, up;
     if (clock_gettime(CLOCK_REALTIME, &wall) || clock_gettime(KOVA_HOST_SINCE_BOOT, &up)) return false;
     times[0] = wall.tv_sec * 1000000000LL + wall.tv_nsec;
@@ -218,7 +218,7 @@ static int local_stat(const char *path, struct stat *st) {
     return err;
 }
 
-int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len) {
+int32_t kovac_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len) {
     if (out_len < 7) return EINVAL;
     struct stat st;
     if (fd >= 0) {

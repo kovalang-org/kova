@@ -6,7 +6,7 @@
 #define KOVA_HOST_ERRNO(name) \
     case E##name: text = #name; break;
 
-size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len) {
+size_t kovac_host_errno_name(int32_t err, uint8_t *out, size_t out_len) {
     const char *text = NULL;
     switch (err) {
         KOVA_HOST_ERRNO(PERM)
@@ -75,6 +75,6 @@ size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len) {
     return n;
 }
 
-int32_t kova_host_errno_code(int32_t which) {
+int32_t kovac_host_errno_code(int32_t which) {
     return which == 0 ? ENOENT : which == 1 ? EACCES : which == 2 ? ENOTDIR : EAGAIN;
 }

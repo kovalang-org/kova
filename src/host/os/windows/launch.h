@@ -3,7 +3,7 @@
 
 // The file this process runs, opened: its image's, wherever that is now. The path it was started by may be a junction's,
 // which an update turns to another version, and a running executable can be renamed.
-static HANDLE kova_host_image(void) {
+static HANDLE kovac_host_image(void) {
     static const wchar_t device[] = L"\\Device\\";
     wchar_t *name;
     DWORD n;
@@ -21,8 +21,8 @@ static HANDLE kova_host_image(void) {
     return h;
 }
 
-size_t kova_host_self(uint8_t *out, size_t out_len) {
-    const HANDLE h = kova_host_image();
+size_t kovac_host_self(uint8_t *out, size_t out_len) {
+    const HANDLE h = kovac_host_image();
     if (h == NULL) return 0;
     uint8_t failure = 0;
     struct kova_path *const p = kova_final_path(h, &failure, "kova");
@@ -37,36 +37,36 @@ size_t kova_host_self(uint8_t *out, size_t out_len) {
     return n;
 }
 
-bool kova_host_is_self(int32_t fd) {
+bool kovac_host_is_self(int32_t fd) {
     struct kova_identity image, opened;
-    const HANDLE h = kova_host_image();
+    const HANDLE h = kovac_host_image();
     if (h == NULL) return false;
     const bool same = kova_identity(h, &image) == 0 && kova_identity(kova_handle(fd), &opened) == 0 && kova_identity_same(&image, &opened);
     CloseHandle(h);
     return same;
 }
 
-bool kova_host_closes_on_exec(int32_t fd) {
+bool kovac_host_closes_on_exec(int32_t fd) {
     DWORD flags;
     return GetHandleInformation(kova_handle(fd), &flags) && (flags & HANDLE_FLAG_INHERIT) == 0;
 }
 
 // Nothing lists a process's own.
-int64_t kova_host_open_fds(int32_t *out, size_t out_len) {
+int64_t kovac_host_open_fds(int32_t *out, size_t out_len) {
     (void)out;
     (void)out_len;
     return -1;
 }
 
 // No process becomes another program here.
-int32_t kova_host_exec(const uint8_t *words, size_t words_len, size_t count) {
+int32_t kovac_host_exec(const uint8_t *words, size_t words_len, size_t count) {
     (void)words;
     (void)words_len;
     (void)count;
     return ENOSYS;
 }
 
-void kova_host_write_stderr(const uint8_t *text, size_t text_len) {
+void kovac_host_write_stderr(const uint8_t *text, size_t text_len) {
     const HANDLE to = GetStdHandle(STD_ERROR_HANDLE);
     DWORD mode;
     if (GetConsoleMode(to, &mode)) {
@@ -81,29 +81,29 @@ void kova_host_write_stderr(const uint8_t *text, size_t text_len) {
     }
 }
 
-_Noreturn void kova_host_exit(int32_t status) {
+_Noreturn void kovac_host_exit(int32_t status) {
     (void)TerminateProcess(GetCurrentProcess(), (UINT)status);
     __builtin_unreachable();
 }
 
-static _Atomic uint64_t kova_host_program; // its exit code, with bit 32 set once there is one
+static _Atomic uint64_t kovac_host_program; // its exit code, with bit 32 set once there is one
 
-static void kova_host_program_ended(int32_t status) {
-    atomic_store(&kova_host_program, UINT64_C(1) << 32 | (uint32_t)status);
+static void kovac_host_program_ended(int32_t status) {
+    atomic_store(&kovac_host_program, UINT64_C(1) << 32 | (uint32_t)status);
 }
 
-void kova_host_end_as_program(void) {
-    const uint64_t kept = atomic_load(&kova_host_program);
-    if (kept != 0) kova_host_exit((int32_t)(uint32_t)kept);
+void kovac_host_end_as_program(void) {
+    const uint64_t kept = atomic_load(&kovac_host_program);
+    if (kept != 0) kovac_host_exit((int32_t)(uint32_t)kept);
 }
 
-int32_t kova_host_pid(void) {
+int32_t kovac_host_pid(void) {
     return (int32_t)GetCurrentProcessId();
 }
 
 // The environment as bytes, each entry with a NUL behind it, and one more after the last. Read once: nothing here changes
 // it while anyone asks.
-static const uint8_t *kova_host_environment(void) {
+static const uint8_t *kovac_host_environment(void) {
     static uint8_t *_Atomic kept;
     uint8_t *text = atomic_load(&kept);
     if (text != NULL) return text;
@@ -123,14 +123,14 @@ static const uint8_t *kova_host_environment(void) {
     return text;
 }
 
-size_t kova_host_environ_count(void) {
+size_t kovac_host_environ_count(void) {
     size_t n = 0;
-    for (const char *e = (const char *)kova_host_environment(); *e != 0; e += strlen(e) + 1) n++;
+    for (const char *e = (const char *)kovac_host_environment(); *e != 0; e += strlen(e) + 1) n++;
     return n;
 }
 
-size_t kova_host_environ_entry(size_t i, uint8_t *out, size_t out_len) {
-    const char *e = (const char *)kova_host_environment();
+size_t kovac_host_environ_entry(size_t i, uint8_t *out, size_t out_len) {
+    const char *e = (const char *)kovac_host_environment();
     for (; i > 0; i--) e += strlen(e) + 1;
     const size_t n = strlen(e);
     if (n <= out_len) memcpy(out, e, n);

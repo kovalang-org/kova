@@ -79,7 +79,7 @@ static _Thread_local struct {
 // Code of the image couldn't be made: a unit with other code that was isn't whole.
 static _Thread_local bool failed;
 
-// What the readers of an image's units asked, for `kova_notes_kept`.
+// What the readers of an image's units asked, for `kovac_notes_kept`.
 static _Thread_local struct {
     uint64_t *words;
     size_t count, room;
@@ -95,13 +95,13 @@ static bool asked_for(_Atomic int *known, const char *name) {
 static _Atomic int wanted = -1, keeping = -1, units_backwards = -1, plan_backwards = -1,
                     types_checked = -1, declares = -1;
 
-bool kova_notes_keeping(void) { return asked_for(&keeping, "KOVA_INTERNAL_UNIT_READS"); }
-bool kova_notes_types_checked(void) { return asked_for(&types_checked, "KOVA_INTERNAL_RECORD_TYPES"); }
-bool kova_notes_types(void) { return kova_notes_types_checked() || kova_notes_keeping(); }
-bool kova_notes_units_backwards(void) { return asked_for(&units_backwards, "KOVA_INTERNAL_UNITS_BACKWARDS"); }
-bool kova_notes_plan_backwards(void) { return asked_for(&plan_backwards, "KOVA_INTERNAL_PLAN_BACKWARDS"); }
-bool kova_notes_wanted(void) {
-    return asked_for(&wanted, "KOVA_INTERNAL_RECORD_READS") || kova_notes_keeping();
+bool kovac_notes_keeping(void) { return asked_for(&keeping, "KOVA_INTERNAL_UNIT_READS"); }
+bool kovac_notes_types_checked(void) { return asked_for(&types_checked, "KOVA_INTERNAL_RECORD_TYPES"); }
+bool kovac_notes_types(void) { return kovac_notes_types_checked() || kovac_notes_keeping(); }
+bool kovac_notes_units_backwards(void) { return asked_for(&units_backwards, "KOVA_INTERNAL_UNITS_BACKWARDS"); }
+bool kovac_notes_plan_backwards(void) { return asked_for(&plan_backwards, "KOVA_INTERNAL_PLAN_BACKWARDS"); }
+bool kovac_notes_wanted(void) {
+    return asked_for(&wanted, "KOVA_INTERNAL_RECORD_READS") || kovac_notes_keeping();
 }
 
 // A slice of a program is checked: its notes say whether what it says is the program's. A read without a reader
@@ -124,8 +124,8 @@ static _Thread_local struct {
 // After each change to what `now` rests on.
 static void settle(void) { notes.now = notes.on && notes.reading ? notes.mine : NOBODY; }
 
-void kova_notes_record(bool on) {
-    if (on && !kova_notes_keeping() && wanted == 0) stop("recording begins after a table was made that notes nothing");
+void kovac_notes_record(bool on) {
+    if (on && !kovac_notes_keeping() && wanted == 0) stop("recording begins after a table was made that notes nothing");
     if (on) wanted = 1;
     if (inside.depth) stop("recording begins while a declaration is read");
     notes.on = on;
@@ -134,23 +134,23 @@ void kova_notes_record(bool on) {
     settle();
 }
 
-void kova_notes_close(bool closed) {
-    if (closed && kova_notes_wanted()) kova_notes_record(true);
+void kovac_notes_close(bool closed) {
+    if (closed && kovac_notes_wanted()) kovac_notes_record(true);
     notes.closed = closed;
     settle();
 }
 
-void kova_notes_slice(bool on) {
+void kovac_notes_slice(bool on) {
     slicing.depth += on ? 1 : -1;
     if (!on && slicing.depth) return;
     if (on && slicing.on) {
-        kova_notes_forget();
+        kovac_notes_forget();
     } else if (on) {
-        kova_notes_wanted();
+        kovac_notes_wanted();
         slicing.wanted = wanted;
         slicing.declares = asked_for(&declares, "KOVA_INTERNAL_RECORD_READS");
         wanted = declares = 1;
-        kova_notes_forget();
+        kovac_notes_forget();
     } else {
         wanted = slicing.wanted;
         declares = slicing.declares;
@@ -164,12 +164,12 @@ void kova_notes_slice(bool on) {
     slicing.sought_len = 0;
 }
 
-void kova_notes_seek_none(void) {
-    if (!slicing.on) kova_notes_lost();
+void kovac_notes_seek_none(void) {
+    if (!slicing.on) kovac_notes_lost();
 }
 
-void kova_notes_seek(const uint8_t *name, size_t len) {
-    if (!slicing.on) return kova_notes_lost();
+void kovac_notes_seek(const uint8_t *name, size_t len) {
+    if (!slicing.on) return kovac_notes_lost();
     uint8_t *all = realloc(slicing.sought, slicing.sought_len + len + 1);
     if (!all) stop("out of memory");
     if (len) memcpy(all + slicing.sought_len, name, len);
@@ -200,29 +200,29 @@ static void keep_name(uint32_t number, const uint8_t *name, size_t len) {
 }
 
 // How long the name in a question of a slice is, 0 if it isn't known. Copied if there is room.
-size_t kova_notes_text(uint32_t number, size_t room, uint8_t *out) {
+size_t kovac_notes_text(uint32_t number, size_t room, uint8_t *out) {
     if (number >= slicing.name_at_room) return 0;
     size_t from = slicing.name_at[number].from, len = slicing.name_at[number].end - from;
     if (len && len <= room) memcpy(out, slicing.names + from, len);
     return len;
 }
 
-size_t kova_notes_sought(size_t room, uint8_t *out) {
+size_t kovac_notes_sought(size_t room, uint8_t *out) {
     if (slicing.sought_len && slicing.sought_len <= room) memcpy(out, slicing.sought, slicing.sought_len);
     return slicing.sought_len;
 }
 
-bool kova_notes_unread(void) { return slicing.unread; }
+bool kovac_notes_unread(void) { return slicing.unread; }
 
-void kova_notes_record_declarations(void) {
-    kova_notes_record(true);
+void kovac_notes_record_declarations(void) {
+    kovac_notes_record(true);
     declares = 1;
 }
 
-void kova_notes_declare(bool declaring) {
+void kovac_notes_declare(bool declaring) {
     // A store of answers has none of a declaration, and doesn't pay for the notes.
     if (!asked_for(&declares, "KOVA_INTERNAL_RECORD_READS")) return;
-    if (declaring) kova_notes_record(true);
+    if (declaring) kovac_notes_record(true);
     if (inside.depth) stop("the declarations end while one is read");
     notes.declaring = declaring;
 }
@@ -237,9 +237,9 @@ static bool grown(void *list, uint32_t *room, uint32_t least, size_t size) {
     return true;
 }
 
-void kova_notes_begin(void) {
+void kovac_notes_begin(void) {
     // A thread that read no declarations hasn't begun to record.
-    if (!kova_notes_wanted()) return;
+    if (!kovac_notes_wanted()) return;
     notes.on = true;
     if (notes.reading) stop("a reader begins inside another");
     if (++notes.readers == NOBODY) stop("too many readers");
@@ -250,9 +250,9 @@ void kova_notes_begin(void) {
     settle();
 }
 
-bool kova_notes_declaring(void) { return notes.declaring; }
+bool kovac_notes_declaring(void) { return notes.declaring; }
 
-bool kova_notes_begin_for(uint32_t part, uint64_t at) {
+bool kovac_notes_begin_for(uint32_t part, uint64_t at) {
     if (!notes.declaring) return false;
     if (inside.depth == inside.room && !grown(&inside.turns, &inside.room, 16, sizeof *inside.turns))
         stop("out of memory");
@@ -288,7 +288,7 @@ static void keep(uint64_t word) {
     kept.words[kept.count++] = word;
 }
 
-void kova_notes_product(uint32_t index) {
+void kovac_notes_product(uint32_t index) {
     // The roots of a program that runs in its compiler replace start-up at the very end.
     if (kept.written) return;
     if (!unit.open) stop("code is made for no unit");
@@ -296,10 +296,10 @@ void kova_notes_product(uint32_t index) {
     keep(index);
 }
 
-size_t kova_notes_kept_count(void) { return kept.count; }
-uint64_t kova_notes_kept(size_t i) { return kept.words[i]; }
+size_t kovac_notes_kept_count(void) { return kept.count; }
+uint64_t kovac_notes_kept(size_t i) { return kept.words[i]; }
 
-void kova_notes_write(const uint8_t *text, size_t len) {
+void kovac_notes_write(const uint8_t *text, size_t len) {
     const char *path = getenv("KOVA_INTERNAL_UNIT_READS");
     FILE *file = path ? fopen(path, "ab") : NULL;
     if (!file || fwrite(text, 1, len, file) != len || fclose(file) != 0)
@@ -307,7 +307,7 @@ void kova_notes_write(const uint8_t *text, size_t len) {
     kept.written = true;
 }
 
-void kova_notes_units(void) {
+void kovac_notes_units(void) {
     failed = false;
     kept.count = 0;
     kept.written = false;
@@ -319,7 +319,7 @@ void kova_notes_units(void) {
 }
 
 // A unit planned in one span and made in another is one unit: what either read counts for both.
-void kova_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making) {
+void kovac_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making) {
     if (!notes.on) return;
     if (!notes.reading) stop("a unit is read for with no reader");
     if (making && planned && !(*spans_of(kind, number) & PLANNED))
@@ -330,21 +330,21 @@ void kova_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making) 
     unit.open = true;
 }
 
-void kova_notes_unit_failed(void) { failed = true; }
+void kovac_notes_unit_failed(void) { failed = true; }
 
-bool kova_notes_unit_known(uint32_t kind, uint32_t number) {
+bool kovac_notes_unit_known(uint32_t kind, uint32_t number) {
     return !failed && (*spans_of(kind, number) & (MADE | UNKNOWN)) == MADE;
 }
 
 static void end_turn(void);
 
-void kova_notes_end(void) {
+void kovac_notes_end(void) {
     if (!notes.on) return;
     if (inside.depth) return end_turn();
     if (unit.open) {
         *spans_of(unit.kind, unit.number) |=
             (unit.making ? MADE : PLANNED) | (notes.lost ? UNKNOWN : 0);
-        if (kova_notes_keeping()) {
+        if (kovac_notes_keeping()) {
             keep(unit.kind);
             keep(unit.number);
             keep(notes.lost);
@@ -363,29 +363,29 @@ void kova_notes_end(void) {
     settle();
 }
 
-void kova_notes_lost(void) {
+void kovac_notes_lost(void) {
     if (notes.reading) notes.lost = true;
 }
 
 // All that had a message is in a slice: there it is noted who speaks.
-void kova_notes_said(void) {
-    if (!slicing.on) notes.excused = true, kova_notes_lost();
+void kovac_notes_said(void) {
+    if (!slicing.on) notes.excused = true, kovac_notes_lost();
     else if (inside.depth) inside.turns[inside.depth - 1].said = true;
 }
 
 // Whether something is said by nobody that is known: no reader, and no pass that has said which it is.
 static _Thread_local bool watched;
 static _Thread_local uint32_t speaking;
-void kova_notes_watch(bool open) { watched = open && kova_notes_types_checked(); }
-void kova_notes_speak(bool open) { speaking += open ? 1 : -1u; }
-bool kova_notes_unheard(void) { return watched && !notes.reading && !speaking; }
+void kovac_notes_watch(bool open) { watched = open && kovac_notes_types_checked(); }
+void kovac_notes_speak(bool open) { speaking += open ? 1 : -1u; }
+bool kovac_notes_unheard(void) { return watched && !notes.reading && !speaking; }
 
 // By such a number no question asks, but for that of a type itself.
-void kova_notes_withdrawn(void) {
-    if (!slicing.on) notes.excused = true, kova_notes_lost();
+void kovac_notes_withdrawn(void) {
+    if (!slicing.on) notes.excused = true, kovac_notes_lost();
 }
 
-void kova_notes_work(void) {
+void kovac_notes_work(void) {
     if (notes.closed) stop("a row is worked on after the declarations are closed");
 }
 
@@ -473,13 +473,13 @@ static bool named(Slot *s, uint64_t kind, uint64_t a, uint64_t b) {
 // Without room for it, what the reader asked isn't known, and the build goes on.
 static void note(uint64_t kind, uint64_t a, uint64_t b) {
     Slot *s = slot_of(kind, a, b);
-    if (!s) return kova_notes_lost();
+    if (!s) return kovac_notes_lost();
     if (s->last == notes.now) return;
-    if (!named(s, kind, a, b)) return kova_notes_lost();
+    if (!named(s, kind, a, b)) return kovac_notes_lost();
     if (notes.count == notes.asked_room) {
         size_t to = notes.asked_room ? notes.asked_room * 2 : 4096;
         uint32_t *made = realloc(notes.asked, to * sizeof *made);
-        if (!made) return kova_notes_lost();
+        if (!made) return kovac_notes_lost();
         notes.asked = made;
         notes.asked_room = to;
     }
@@ -494,7 +494,7 @@ static void __attribute__((noinline)) note_row(uint32_t kind, uint64_t a) {
     note(kind, a, 0);
 }
 
-void kova_notes_row(uint32_t kind, uint64_t a) {
+void kovac_notes_row(uint32_t kind, uint64_t a) {
     Rows *r = &notes.rows[kind % QUESTIONS];
     if (a < r->room && r->slots[a].last == notes.now) return;
     note_row(kind, a);
@@ -512,7 +512,7 @@ static uint32_t half(const uint8_t *p) {
     return w;
 }
 
-uint64_t kova_notes_hash(const uint8_t *name, size_t len) {
+uint64_t kovac_notes_hash(const uint8_t *name, size_t len) {
     uint64_t h = len;
     size_t left = len;
     for (; left > 8; left -= 8, name += 8) h = mixed(h, word(name));
@@ -523,27 +523,27 @@ uint64_t kova_notes_hash(const uint8_t *name, size_t len) {
     return mixed(h, last) | 1;
 }
 
-void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len) {
+void kovac_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len) {
     if (notes.now == NOBODY) return unread();
     if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
     uint32_t had = notes.known;
-    note(kind, a, kova_notes_hash(name, len));
-    if ((slicing.on || kova_notes_types_checked()) && notes.known != had) keep_name(had, name, len);
+    note(kind, a, kovac_notes_hash(name, len));
+    if ((slicing.on || kovac_notes_types_checked()) && notes.known != had) keep_name(had, name, len);
 }
 
-void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b) {
+void kovac_notes_pair(uint32_t kind, uint64_t a, uint64_t b) {
     if (notes.now == NOBODY) return unread();
     if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
     note(kind, a, b);
 }
 
-void kova_notes_answered(size_t from) {
+void kovac_notes_answered(size_t from) {
     if (notes.now == NOBODY) return;
     while (notes.count > notes.first + from) {
         Question q = notes.questions[notes.asked[--notes.count]];
         // The reader may ask it again for itself.
         Slot *s = slot_of(q.kind, q.a, q.b);
-        if (!s) return kova_notes_lost();
+        if (!s) return kovac_notes_lost();
         s->last = 0;
     }
 }
@@ -573,44 +573,44 @@ static void end_turn(void) {
     }
 }
 
-size_t kova_notes_turns(void) { return owned.turns; }
-uint64_t kova_notes_turn_at(size_t i) { return owned.ended[i].at; }
-uint32_t kova_notes_turn_part(size_t i) { return owned.ended[i].part; }
-uint32_t kova_notes_turn_count(size_t i) { return owned.ended[i].count; }
-bool kova_notes_turn_lost(size_t i) { return owned.ended[i].lost; }
-bool kova_notes_turn_said(size_t i) { return owned.ended[i].said; }
-uint32_t kova_notes_turn_asked(size_t i) { return owned.asked[i]; }
+size_t kovac_notes_turns(void) { return owned.turns; }
+uint64_t kovac_notes_turn_at(size_t i) { return owned.ended[i].at; }
+uint32_t kovac_notes_turn_part(size_t i) { return owned.ended[i].part; }
+uint32_t kovac_notes_turn_count(size_t i) { return owned.ended[i].count; }
+bool kovac_notes_turn_lost(size_t i) { return owned.ended[i].lost; }
+bool kovac_notes_turn_said(size_t i) { return owned.ended[i].said; }
+uint32_t kovac_notes_turn_asked(size_t i) { return owned.asked[i]; }
 
-bool kova_notes_asker(uint32_t *part, uint64_t *at) {
+bool kovac_notes_asker(uint32_t *part, uint64_t *at) {
     if (!inside.depth) return false;
     *part = inside.turns[inside.depth - 1].part;
     *at = inside.turns[inside.depth - 1].at;
     return true;
 }
 
-size_t kova_notes_count(void) { return notes.count - notes.first; }
+size_t kovac_notes_count(void) { return notes.count - notes.first; }
 
-uint32_t kova_notes_asked(size_t i) { return notes.asked[notes.first + i]; }
+uint32_t kovac_notes_asked(size_t i) { return notes.asked[notes.first + i]; }
 
-size_t kova_notes_keep(void) { return notes.first = notes.count; }
+size_t kovac_notes_keep(void) { return notes.first = notes.count; }
 
-void kova_notes_copy(size_t from, size_t count, uint32_t *out) {
+void kovac_notes_copy(size_t from, size_t count, uint32_t *out) {
     if (count) memcpy(out, notes.asked + from, count * sizeof *out);
 }
 
-uint32_t kova_notes_known(void) { return notes.known; }
+uint32_t kovac_notes_known(void) { return notes.known; }
 
-uint32_t kova_notes_number(uint32_t kind, uint64_t a, uint64_t b) {
+uint32_t kovac_notes_number(uint32_t kind, uint64_t a, uint64_t b) {
     Slot *s = kind < QUESTIONS ? slot_of(kind, a, b) : NULL;
     if (!s || !named(s, kind, a, b)) stop("out of memory");
     return s->number - 1;
 }
 
-uint32_t kova_notes_kind(uint32_t number) { return notes.questions[number].kind; }
-uint64_t kova_notes_of(uint32_t number) { return notes.questions[number].a; }
-uint64_t kova_notes_named(uint32_t number) { return notes.questions[number].b; }
+uint32_t kovac_notes_kind(uint32_t number) { return notes.questions[number].kind; }
+uint64_t kovac_notes_of(uint32_t number) { return notes.questions[number].a; }
+uint64_t kovac_notes_named(uint32_t number) { return notes.questions[number].b; }
 
-void kova_notes_forget(void) {
+void kovac_notes_forget(void) {
     for (int k = 0; k < QUESTIONS; k++) free(notes.rows[k].slots);
     memset(notes.rows, 0, sizeof notes.rows);
     free(notes.hashed);
@@ -631,5 +631,5 @@ void kova_notes_forget(void) {
     slicing.names_len = slicing.names_room = slicing.name_at_room = 0;
 }
 
-bool kova_notes_storable(void) { return !notes.lost; }
-bool kova_notes_strayed(void) { return notes.lost && !notes.excused; }
+bool kovac_notes_storable(void) { return !notes.lost; }
+bool kovac_notes_strayed(void) { return notes.lost && !notes.excused; }

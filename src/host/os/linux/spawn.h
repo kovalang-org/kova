@@ -52,8 +52,8 @@ static int launch_tool(void *arg) {
         if (l->stdio[i] == -3 && from != (int)i) syscall(SYS_close, from);
         if (err != 0) goto failed;
     }
-    if (sigprocmask(SIG_SETMASK, &kova_host_start_mask, NULL) == 0) {
-        err = kova_host_trace_stop(l->trace);
+    if (sigprocmask(SIG_SETMASK, &kovac_host_start_mask, NULL) == 0) {
+        err = kovac_host_trace_stop(l->trace);
         if (err != 0) goto failed;
         execve(l->exe, l->argv, l->envp);
     }
@@ -87,7 +87,7 @@ static int launch_stopped(struct launcher *l, int32_t *pid) {
     return err;
 }
 
-static int kova_host_inherit(posix_spawn_file_actions_t *actions, const int32_t *stdio, size_t stdio_len, short *spawn_flags) {
+static int kovac_host_inherit(posix_spawn_file_actions_t *actions, const int32_t *stdio, size_t stdio_len, short *spawn_flags) {
     // Nothing: Linux opens a descriptor close-on-exec in one step, so no child gets one by chance.
     (void)actions;
     (void)stdio;
@@ -96,7 +96,7 @@ static int kova_host_inherit(posix_spawn_file_actions_t *actions, const int32_t 
     return 0;
 }
 
-static int kova_host_keep_open(posix_spawn_file_actions_t *actions, int fd) {
+static int kovac_host_keep_open(posix_spawn_file_actions_t *actions, int fd) {
     // Even dup2(fd, fd) here clears FD_CLOEXEC (a POSIX spawn file action).
     return posix_spawn_file_actions_adddup2(actions, fd, fd);
 }

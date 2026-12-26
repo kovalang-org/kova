@@ -69,10 +69,13 @@ def main(scratch: Path, compiler: Path):
     shutil.copytree(ROOT / 'src/c_table', package / 'src/c_table',
                     ignore=shutil.ignore_patterns('*.test.kova'))
     include = library = cread.verified(ROOT, target)
-    shutil.copyfile(include / 'kova_cread.h', package / 'c.h')
+    (package / 'src/host').mkdir()
+    shutil.copyfile(include / 'kova_cread.h', package / 'src/host/kova_cread.h')
+    (package / 'c.h').write_text('#include "src/c_table/reader.h"\n')
     # The fixture links only the reader, independently of other compiler modules.
     (package / 'kova.toml').write_text('name = "kova_compiler"\nversion = "0.1.0"\n'
-                                      'public = ["c_table"]\n\n[c]\nlibs = ["kova_cread"]\n')
+                                      'public = ["c_table"]\n\n[c]\nlibs = ["kova_cread"]\n'
+                                      'sources = ["src/c_table/reader.c"]\n')
     command = package / 'cmd/table_parity'
     command.mkdir(parents=True)
     shutil.copyfile(FIXTURE / 'main.kova', command / 'main.kova')

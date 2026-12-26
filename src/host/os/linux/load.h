@@ -69,12 +69,12 @@ static bool host_quota(uint64_t *limit) {
     return true;
 }
 
-size_t kova_host_load_size(void) {
+size_t kovac_host_load_size(void) {
     long n = sysconf(_SC_NPROCESSORS_CONF);
     return n > 0 ? 3 + (size_t)n : 0;
 }
 
-bool kova_host_load(uint64_t *out, size_t len) {
+bool kovac_host_load(uint64_t *out, size_t len) {
     long hz = sysconf(_SC_CLK_TCK);
     if (hz <= 0 || len <= 3) return false;
     size_t n = len - 3, bytes = CPU_ALLOC_SIZE(n);

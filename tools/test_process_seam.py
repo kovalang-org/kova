@@ -5,7 +5,7 @@ import re
 import unittest
 
 SRC = Path(__file__).resolve().parents[1] / 'src'
-KOVA = re.compile(r'c::kova_host_(?:spawn|fork|wait|exit_|exited|kill|ask_to|status|track|raise|pid|adopt|sub'
+KOVA = re.compile(r'c::kovac_host_(?:spawn|fork|wait|exit_|exited|kill|ask_to|status|track|raise|pid|adopt|sub'
                   r'reaper|hold|guard|scope|signal|crash)\w*|\bpid\b|\bwaitpid\b')
 C = re.compile(r'\b(?:v?fork|kill|killpg|wait(?:pid|id|3|4)?|posix_spawnp?|exec[lv]\w*|setpgid|setsid|getppid)\(')
 

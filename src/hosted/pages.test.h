@@ -7,7 +7,7 @@
 #endif
 
 // Read = 1, write = 2, execute = 4 (Mach's VM_PROT bits).
-static inline int32_t kova_test_protection(uint64_t address) {
+static inline int32_t kovac_test_protection(uint64_t address) {
 #ifdef __APPLE__
     mach_vm_address_t at = address;
     mach_vm_size_t size;
@@ -35,11 +35,11 @@ static inline int32_t kova_test_protection(uint64_t address) {
 #endif
 }
 
-static inline uint8_t kova_test_read_byte(uint64_t entry) {
+static inline uint8_t kovac_test_read_byte(uint64_t entry) {
     return ((uint8_t (*)(void))(uintptr_t)entry)();
 }
 
-static inline bool kova_test_zero_fill(uint64_t address) {
+static inline bool kovac_test_zero_fill(uint64_t address) {
     volatile uint8_t *data = (volatile uint8_t *)(uintptr_t)address;
     for (int i = 0; i < 16; i++) if (data[i] != 0) return false;
     data[0] = 7;

@@ -9,7 +9,7 @@ static const struct {
 #define CRASHES (sizeof crashes / sizeof crashes[0])
 static struct sigaction crash_before[CRASHES];
 
-static void kova_host_raise_default(int32_t sig) {
+static void kovac_host_raise_default(int32_t sig) {
     struct sigaction dfl;
     memset(&dfl, 0, sizeof dfl);
     dfl.sa_handler = SIG_DFL;
@@ -33,11 +33,11 @@ static void crash_caught(int sig, siginfo_t *info, void *context) {
     const struct sigaction *before = &crash_before[i];
     if ((sig == SIGSEGV || sig == SIGBUS) && addr != NULL && (before->sa_flags & SA_SIGINFO) != 0)
         before->sa_sigaction(sig, info, context);
-    kova_host_raise_default(sig);
+    kovac_host_raise_default(sig);
     errno = saved;
 }
 
-static void kova_host_catch_crashes(void) {
+static void kovac_host_catch_crashes(void) {
     struct sigaction caught;
     memset(&caught, 0, sizeof caught);
     caught.sa_sigaction = crash_caught;
@@ -46,6 +46,6 @@ static void kova_host_catch_crashes(void) {
     for (size_t i = 0; i < CRASHES; i++) sigaction(crashes[i].sig, &caught, &crash_before[i]);
 }
 
-static void kova_host_crash_pause(void) {
+static void kovac_host_crash_pause(void) {
     poll(NULL, 0, 10);
 }

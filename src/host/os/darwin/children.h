@@ -1,6 +1,6 @@
 // A pipe, and a child's exit as a descriptor.
 
-int32_t kova_host_pipe(int32_t *fds, size_t fds_len) {
+int32_t kovac_host_pipe(int32_t *fds, size_t fds_len) {
     if (fds_len < 2) return EINVAL;
     int p[2];
     if (pipe(p) != 0) return errno;
@@ -11,7 +11,7 @@ int32_t kova_host_pipe(int32_t *fds, size_t fds_len) {
     return 0;
 }
 
-int32_t kova_host_exit_watch(int32_t pid) {
+int32_t kovac_host_exit_watch(int32_t pid) {
     const int kq = kqueue();
     if (kq < 0) return -2;
     fcntl(kq, F_SETFD, FD_CLOEXEC);

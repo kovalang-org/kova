@@ -1,20 +1,20 @@
 // The rest of what the system supplies, a few lines a subject.
 
-bool kova_host_report_valid(int32_t fd) {
-    return kova_host_image_size(fd) == KOVA_HOST_REPORT_SIZE;
+bool kovac_host_report_valid(int32_t fd) {
+    return kovac_host_image_size(fd) == KOVA_HOST_REPORT_SIZE;
 }
 
-void kova_host_report_loaded(uint64_t base) {
-    if (kova_host_report != NULL) *(volatile uint64_t *)(kova_host_report + 8) = base;
+void kovac_host_report_loaded(uint64_t base) {
+    if (kovac_host_report != NULL) *(volatile uint64_t *)(kovac_host_report + 8) = base;
 }
 
-int64_t kova_host_image_size(int32_t fd) {
+int64_t kovac_host_image_size(int32_t fd) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return -1;
     return (int64_t)st.st_size;
 }
 
-int32_t kova_host_machine(void) {
+int32_t kovac_host_machine(void) {
 #if defined(__aarch64__)
     return 3;
 #else
@@ -26,7 +26,7 @@ static bool local_volume(const struct statfs *fs) {
     return (fs->f_flags & MNT_LOCAL) && !strcmp(fs->f_fstypename, "apfs");
 }
 
-static bool kova_host_boot_id(uint8_t *id, size_t len) {
+static bool kovac_host_boot_id(uint8_t *id, size_t len) {
     return sysctlbyname("kern.bootsessionuuid", id, &len, NULL, 0) == 0 && len == 37;
 }
 
@@ -34,11 +34,11 @@ static bool kova_host_boot_id(uint8_t *id, size_t len) {
 extern const struct stack_hooks stack_hooks __asm("section$start$__DATA_CONST$__kova_stack");
 extern const char stack_hooks_end[] __asm("section$end$__DATA_CONST$__kova_stack");
 
-static const struct stack_hooks *kova_host_hooks(void) {
+static const struct stack_hooks *kovac_host_hooks(void) {
     return &stack_hooks;
 }
 
-static const char *kova_host_hooks_end(void) {
+static const char *kovac_host_hooks_end(void) {
     return stack_hooks_end;
 }
 

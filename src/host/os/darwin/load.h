@@ -6,17 +6,17 @@ static int host_cpu_count(const char *name) {
     return sysctlbyname(name, &value, &size, NULL, 0) == 0 && size == sizeof value ? value : 0;
 }
 
-size_t kova_host_load_size(void) {
+size_t kovac_host_load_size(void) {
     int n = host_cpu_count("hw.logicalcpu");
     return n > 0 ? 3 + (size_t)n : 0;
 }
 
-bool kova_host_load(uint64_t *out, size_t len) {
+bool kovac_host_load(uint64_t *out, size_t len) {
     int cores = host_cpu_count("hw.perflevel0.physicalcpu");
     long hz = sysconf(_SC_CLK_TCK);
     // Mach lists processors, not necessarily just the ones still enabled.
     if (cores <= 0 || hz <= 0 || len <= 3 || (size_t)cores > len - 3 ||
-        len != kova_host_load_size()) return false;
+        len != kovac_host_load_size()) return false;
     natural_t n;
     processor_info_array_t info;
     mach_msg_type_number_t count;

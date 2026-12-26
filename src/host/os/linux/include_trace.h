@@ -77,7 +77,7 @@ static bool append_event(struct trace *t, const char *path, int64_t flags, const
     struct event event = {0};
     event.words[0] = flags;
     if (stat_path != NULL) {
-        if (kova_host_stat((const uint8_t *)stat_path, strlen(stat_path), -1, event.words + 1, 7) != 0) return false;
+        if (kovac_host_stat((const uint8_t *)stat_path, strlen(stat_path), -1, event.words + 1, 7) != 0) return false;
         int64_t kind = event.words[1];
         if (flags & LISTING) {
             if (kind != 2) return false;
@@ -165,7 +165,7 @@ static void install_filter(void) {
 
 // The launching thread sleeps in clone until exec or exit. Its observer
 // must therefore already be running when the child stops before exec.
-int32_t kova_host_trace_stop(void *trace) {
+int32_t kovac_host_trace_stop(void *trace) {
     struct trace *t = trace;
     t->root = getpid();
     sem_post(&t->ready);
@@ -460,9 +460,9 @@ static void *observe(void *opaque) {
     return NULL;
 }
 
-bool kova_host_trace_supported(void) { return true; }
+bool kovac_host_trace_supported(void) { return true; }
 
-void *kova_host_trace_start(int32_t pid, bool filter_driver) {
+void *kovac_host_trace_start(int32_t pid, bool filter_driver) {
     struct trace *t = calloc(1, sizeof *t);
     if (t == NULL) return NULL;
     t->root = pid;
@@ -482,7 +482,7 @@ void *kova_host_trace_start(int32_t pid, bool filter_driver) {
     return t;
 }
 
-size_t kova_host_trace_join(void *trace) {
+size_t kovac_host_trace_join(void *trace) {
     struct trace *t = trace;
     // Also release the observer if the launch failed before the stop.
     sem_post(&t->ready);
@@ -491,7 +491,7 @@ size_t kova_host_trace_join(void *trace) {
     return t->complete ? t->count : 0;
 }
 
-size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count) {
+size_t kovac_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count) {
     const struct trace *t = trace;
     if (at >= t->count || count != 8) return 0;
     const struct event *e = t->events + at;
@@ -502,7 +502,7 @@ size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t
     return len;
 }
 
-void kova_host_trace_free(void *trace) {
+void kovac_host_trace_free(void *trace) {
     struct trace *t = trace;
     for (size_t i = 0; i < t->count; i++) free(t->events[i].path);
     for (size_t i = 0; i < TRACE_THREADS; i++) free(t->tasks[i].path);
