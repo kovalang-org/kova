@@ -87,8 +87,15 @@ pub fn Index.new() Index {
     return Index{ .. }
 }
 
-// Work rows are plain. Refill only the active prefix; grow in one allocation
-// when it doesn't fit. Retain high-water lengths so reset sees reservations.
+// A scratch column is written before it is read. Keep its high-water
+// length so reset sees the reservation, without clearing it on reuse.
+fn scratch_column<T: std::Clone>(rows: mut List<T>, count: usize, fill: T) {
+    if rows.len() < count {
+        rows.* = List<T>.filled(count, fill)
+    }
+}
+
+// Other columns need a known initial value throughout the active prefix.
 fn prepare<T: std::Clone>(rows: mut List<T>, count: usize, fill: T) {
     if rows.len() < count {
         rows.* = List<T>.filled(count, fill)
@@ -272,9 +279,9 @@ fn (ix: mut Index)->build(g: Graph, p: Payloads, inputs: u32) ?Fault {
         }
         ix.starts[i] += prior
     }
-    prepare(mut ix.incoming, usize(ix.starts[count]), ENTRY)
+    scratch_column(mut ix.incoming, usize(ix.starts[count]), ENTRY)
     // Reuse rank storage as per-target write cursors until the DFS.
-    prepare(mut ix.ranks, count, UNSET)
+    scratch_column(mut ix.ranks, count, UNSET)
     ix.ranks[0..<count] = ix.starts[0..<count]
     for i, b in g.block_rows() {
         let term: ?Term = b.term
@@ -296,10 +303,12 @@ fn (ix: mut Index)->build(g: Graph, p: Payloads, inputs: u32) ?Fault {
 
 fn (ix: mut Index)->walk(g: Graph, p: Payloads, count: usize) {
     prepare(mut ix.ranks, count, UNSET)
-    prepare(mut ix.post, count, ENTRY)
+    scratch_column(mut ix.post, count, ENTRY)
     ix.first = count
     ix.ranks[0] = 0
-    prepare(mut ix.stack, count, Frame{ block: ENTRY, .. })
+    let root = Frame{ block: ENTRY, .. }
+    scratch_column(mut ix.stack, count, root)
+    ix.stack[0] = root
     var depth: usize = 1
     for depth != 0 {
         let at: usize = depth - 1
@@ -330,13 +339,25 @@ fn (ix: mut Index)->walk(g: Graph, p: Payloads, count: usize) {
 fn (ix: mut Index)->dominators(count: usize) {
     prepare(mut ix.parents, count, NO_BLOCK)
     ix.parents[0] = ENTRY
-    for {
-        var changed = false
-        for pos in (ix.first + 1)..<count {
+    // The first sweep misses only predecessors later in reverse postorder.
+    // Recheck the span of their targets. If a parent changes, propagate
+    // through the whole suffix: a later predecessor may change again.
+    var start: usize = ix.first + 1
+    var end: usize = count
+    for start < end {
+        var revisit: usize = count
+        var limit: usize = 0
+        for pos in start..<end {
             let block: Id<BlockKey> = ix.post[pos]
             var above: BlockId = NO_BLOCK
             for pred in ix.preds(block) {
                 if ix.parents[usize(pred.index)] == NO_BLOCK {
+                    if ix.reachable(pred) {
+                        if revisit == count {
+                            revisit = pos
+                        }
+                        limit = pos + 1
+                    }
                     continue
                 }
                 if above == NO_BLOCK {
@@ -347,13 +368,15 @@ fn (ix: mut Index)->dominators(count: usize) {
             }
             let at = usize(block.index)
             if above != ix.parents[at] {
+                if ix.parents[at] != NO_BLOCK {
+                    revisit = start
+                    limit = count
+                }
                 ix.parents[at] = above
-                changed = true
             }
         }
-        if !changed {
-            break
-        }
+        start = revisit
+        end = limit
     }
     prepare(mut ix.dom, count, Interval{ .. })
     var pos: usize = count
