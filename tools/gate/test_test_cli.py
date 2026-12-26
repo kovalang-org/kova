@@ -334,7 +334,7 @@ class Fast(unittest.TestCase):
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         # Both compilers named: which one `fast` picks turns on how many test files src/mir has.
-        checks = {'compiler-build', 'compiler-tests', 'orders', 'test-passes', 'facts-witnesses', 'core'}
+        checks = {'compiler-build', 'compiler-tests', 'playground', 'orders', 'test-passes', 'facts-witnesses', 'core'}
         planned, notes = steps(changed, compiler_mode='release')
         self.assertEqual(set(planned) - set(t.LINTS), checks | {'record-cost'})
         planned, notes = steps(changed, compiler_mode='development')
@@ -761,7 +761,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'mixed-fuzz', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'playground', 'mixed-fuzz', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1107,6 +1107,7 @@ class Fast(unittest.TestCase):
             "  step linux-arm64: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 '--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.kova): hello)",
             "  step orders: tools/incremental/orders.py '<scratch>/bootstrap/dev/bin/kova' written programs=4 --seed=1 (compiler package (src/opt/a.kova))",
             "  step test-passes: tools/incremental/test_passes.py '<scratch>/bootstrap/dev/bin/kova' (compiler package (src/opt/a.kova))",
+            "  step playground: tools/playground/stage.py '<scratch>/bootstrap/dev/bin/kova' (playground compiler (src/opt/a.kova))",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
@@ -1805,7 +1806,7 @@ class FastSelection(FastCheckout):
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests', 'orders', 'record-cost', 'test-passes', 'facts-witnesses'}
+        package = {'compiler-build', 'compiler-tests', 'playground', 'orders', 'record-cost', 'test-passes', 'facts-witnesses'}
         for path, extra, dev in (
             ('checker/rules_moves.kova', ['cases', 'mixed-fuzz'], ['cases', 'mixed-fuzz']),
             ('parser/new.kova', ['cases', 'mixed-fuzz', 'selfhost'], ['cases', 'mixed-fuzz']),
@@ -1815,7 +1816,8 @@ class FastSelection(FastCheckout):
         ):
             with self.subTest(path=path):
                 file = self.write('src/' + path)
-                dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
+                shared = package if '/' in path else package - {'playground'}
+                dry = self.check_run(shared.union(extra), ['compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 if 'core' in extra:
                     self.assertIn('--own-llvm', self.commands['core'])

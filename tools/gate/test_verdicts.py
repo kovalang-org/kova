@@ -159,6 +159,7 @@ class Verdicts(unittest.TestCase):
         rest = ['difftest: 128 seeds (0..127), fast native = recorded results; 0 mismatches; for browser-wasm',
                 'browser programs: 14 in chrome and firefox, 0 unlike native',
                 'browser pages: 2 in chrome and firefox, 0 wrong',
+                'playground compiler: ok in chrome and firefox, within size limit',
                 'runtime conformance: 30 passed, 0 built only, 0 failed, 0 not run']
 
         def green(sampled, lines):

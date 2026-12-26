@@ -6,7 +6,7 @@
 It runs every case's programs in node, or with `--sample` those of a fixed sample (`pass_sample`), whose rows go to
 REPORT and are judged by tests/targets/browser-wasm.txt (target_cases.py), difftest's seeds, seven programs of bench/, development and release, in headless Chrome and
 Firefox, whose output must be that of the native program, a page that waits for JavaScript (`tests/probes/page-promises`)
-there too, and the runtime's own suite in all three
+there too, the playground compiler in a Worker, and the runtime's own suite in all three
 (runtime_conformance.py). It fails on a machine that lacks one of the browsers, node or Emscripten's `emcc`, which the
 cases with C need."""
 
@@ -113,6 +113,7 @@ def main(kova, report, sampled):
                              f'--seeds={target_cases.DIFFTEST_SEEDS}'], cwd=ROOT).returncode == 0,
              programs(kova),
              pages(kova),
+             subprocess.run([sys.executable, '-B', 'tools/playground/smoke.py', kova], cwd=ROOT).returncode == 0,
              subprocess.run([sys.executable, '-B', 'tools/runtime_conformance.py', TARGET], cwd=ROOT).returncode == 0]
     return int(not all(parts))
 

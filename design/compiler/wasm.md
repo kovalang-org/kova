@@ -154,3 +154,11 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 ## Limits
 
 What browsers refuse in one function (7,654,321 bytes of code, 50,000 locals) and a frame that can't fit the stack are `target-limit` errors that name the function.
+
+## Running the compiler in a page
+
+The [playground kit](../../tools/playground/README.md) builds a JavaScript library with a local dependency, not a browser port of the command. [Staging](../../tools/playground/stage.py) copies whole compiler modules and selected root files without editing them. The dependency uses bounded stack turns, plain table reads and no native host adapters. A dependency may contain a function that needs files; the target check rejects a call to it from the library. The exports are synchronous, so they use the main stack and need no JSPI.
+
+A [session](../../src/session.kova) owns the target prefix and, for the page, the runtime, standard library objects and header tables. Check and Run each take a fresh ordered snapshot of named sources. Only the prefix moves back from the checked package, even after ordinary source errors. Losing it invalidates the session. Run publishes the required bodies and headers and uses the command's development settings, image writer and linker. Format only parses and verifies the rewrite. The command keeps its own lazy bodies, reuse and file I/O. The session skips type insertion and withholds fixes that need a second check of edited files. The small library includes vector methods because they need no explicit import.
+
+Both links cap linear memory at 2,048 pages. This doesn't bound the browser's call stack: a trap retires the Worker. The adapter limits input to 64 KiB of UTF-8. Before copying out, the library limits messages and formatted text together to 256 KiB and a program to 4 MiB.

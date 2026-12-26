@@ -1,0 +1,156 @@
+import kova_compiler
+import kova_compiler::diag
+import kova_compiler::tables
+
+export js fn open(
+    prefix: own List<u8>,
+    stamp: []u8,
+    paths: []String,
+    modules: []String,
+    runtime: own List<u8>,
+    stdlib: own List<u8>,
+) ?kova_compiler::Session {
+    return kova_compiler::Session.browser(
+        own prefix,
+        stamp,
+        paths,
+        modules,
+        own runtime,
+        own stdlib,
+    )
+}
+
+export js fn header(
+    session: mut kova_compiler::Session,
+    path: own String,
+    file: usize,
+    line: u32,
+    col: u32,
+    text: own String,
+    bytes: own List<u8>,
+) {
+    session->header(own path, file, line, col, own text, own bytes)
+}
+
+fn input(text: own String) List<diag::Source> {
+    var files = List<diag::Source>.new()
+    files->push(diag::Source.init("main.kova", own text))
+    return files
+}
+
+export js fn check(session: mut kova_compiler::Session, text: own String) Reply {
+    return reply(session->snapshot(input(own text), false))
+}
+
+export js fn compile(session: mut kova_compiler::Session, text: own String) Reply {
+    return reply(session->snapshot(input(own text), true))
+}
+
+export js fn format(text: own String) Reply {
+    return reply(kova_compiler::format_snapshot(diag::Source.init("main.kova", own text)))
+}
+
+struct Reply {
+    status: String,
+    truncated: bool = false,
+    discard: bool,
+    left: usize = 262144,
+    messages: List<String> = List<String>.new(),
+    text: String = "",
+    bytes: List<u8> = List<u8>.new(),
+}
+
+// Each group is severity, line, byte column and message. Keep whole records only.
+fn (r: mut Reply)->add(warning: bool, line: u32, column: u32, message: own String) {
+    let size: usize = message.len() + 32
+    if size > r.left {
+        r.truncated = true
+        return
+    }
+    r.left -= size
+    if warning {
+        r.messages->push("warning")
+    } else {
+        r.messages->push("error")
+    }
+    r.messages->push("${line}")
+    r.messages->push("${column}")
+    r.messages->push(own message)
+}
+
+fn reply(result: own kova_compiler::SessionResult) Reply {
+    var r = Reply{ status: "ok", discard: result.discard, .. }
+    match result.status {
+        kova_compiler::SessionStatus.Source => r.status = "error"
+        kova_compiler::SessionStatus.Unsupported => r.status = "unsupported"
+        kova_compiler::SessionStatus.Gap => r.status = "gap"
+        kova_compiler::SessionStatus.Internal => r.status = "internal"
+        kova_compiler::SessionStatus.Ok => {}
+    }
+    for d in result.reports.items {
+        var message: String = d.message.clone()
+        if d.fix != null {
+            message->append("\nfix: ${d.fix}")
+        }
+        if d.detail != null {
+            message->append("\n${d.detail}")
+        }
+        let note: ?String = d.warning_note()
+        if note != null {
+            message->append("\nnote: ${note}")
+        }
+        if d.file == "main.kova" {
+            r->add(d.warning, d.line, d.col, own message)
+        } else {
+            r->add(d.warning, 0, 0, own message)
+        }
+        if r.truncated {
+            break
+        }
+    }
+    let gap: ?tables::CheckGap = result.gap
+    if gap != null {
+        if gap.file == "main.kova" {
+            r->add(false, gap.at.line, gap.at.col, gap.reason.clone())
+        } else {
+            r->add(false, 0, 0, gap.reason.clone())
+        }
+    }
+    if r.status != "ok" {
+        if result.text != "" {
+            r->add(false, 0, 0, own result.text)
+        }
+    } else if result.text.len() > r.left {
+        r.status = "text-limit"
+    } else if result.bytes.len() > 4194304 {
+        r.status = "program-limit"
+    } else {
+        r.text = own result.text
+        r.bytes = own result.bytes
+    }
+    return r
+}
+
+export js fn status(r: Reply) String {
+    return r.status.clone()
+}
+
+export js fn truncated(r: Reply) bool {
+    return r.truncated
+}
+
+export js fn discard(r: Reply) bool {
+    return r.discard
+}
+
+export js fn diagnostics(r: Reply) List<String> {
+    return r.messages.clone()
+}
+
+export js fn formatted(r: Reply) String {
+    return r.text.clone()
+}
+
+export js fn program(r: Reply) List<u8> {
+    return r.bytes.clone()
+}

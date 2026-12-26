@@ -156,6 +156,7 @@ ROUTES = (
     Route('programs for a browser', r'(?:src/(?:link/)?wasm/|lib/runtime/(?:os/browser|arch/wasm)/|tests/targets/browser'
           r'|tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$)',
           fast=frozenset({'browser-wasm'}), hand=frozenset({'browser-wasm corpus'})),
+    Route('playground compiler', r'tools/playground/(?:stage\.py|root/|.*\.kova$)', fast=frozenset({'playground'})),
     Route('browser std', r'src/(?:browser_(?:std|headers)|std_headers|std_templates|std_suggestions|release_std|source_std)\.kova$'
           r'|tools/playground/std\.mjs$',
           probes=('page-std',), gate=frozenset({'native-probes'})),
@@ -356,7 +357,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'mixed-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL,
+             'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL,
              'linux-arm64', 'browser-wasm')  # the target lanes (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
@@ -415,6 +416,7 @@ from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import DIFFTEST, MIXED, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
 import compiler_package  # noqa: E402
+from playground import stage as playground  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -729,6 +731,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             extra.setdefault(check, reason(route, hits))
         for check in route.hand:  # in the plan with --only of its step
             (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
+    for path in changed.paths:
+        if path.startswith('src/') and playground.shared(path[4:]):
+            extra.setdefault('playground', f'playground compiler ({path})')
+            break
     routed_filters = [c for c in cases if c]
     # In the ordinary pass alone: `check` would compare only their error counts.
     errors = {'err_'} if 'error cases' in extra else set()
@@ -1037,6 +1043,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if selected('test-passes'):
         add('test-passes', extra.get('test-passes', '--only=test-passes'), [*heavy, sys.executable, '-B', str(TEST_PASSES), dev],
             validate=lambda lines: [error] if (error := require(lines, 'test-passes: passed')) else [])
+    if selected('playground'):
+        add('playground', extra.get('playground', '--only=playground'),
+            [*heavy, sys.executable, '-B', str(ROOT / 'tools/playground/stage.py'), dev])
     if 'api' in extra:
         add('api', extra['api'], run=partial(check_api, Path(dev)))
     if core_sections:
@@ -1609,7 +1618,7 @@ def fast_base(ref, tree):
     return git('merge-base', '--', ref, 'HEAD').strip()
 
 
-NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
                 'core', 'probes', 'std-check', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 

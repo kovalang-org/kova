@@ -335,6 +335,7 @@ def browser(sampled):
                                            + (r'; a sample: \d+ of the \d+ cases .+' if sampled else ' not run'),
             'difftest:': r'difftest: 128 seeds .+; 0 mismatches; for browser-wasm',
             'browser programs:': r'browser programs: 14 in chrome and firefox, 0 unlike native',
+            'playground compiler:': r'playground compiler: ok in chrome and firefox, within size limit',
             'browser pages:': r'browser pages: 2 in chrome and firefox, 0 wrong',
             'runtime conformance:': r'runtime conformance: \d+ passed, 0 built only, 0 failed, 0 not run'}
 

@@ -1,0 +1,321 @@
+//! Check an ordered set of named sources. The caller resolves packages and supplies
+//! the corresponding request. Only the installed library survives between checks.
+import std
+import std::mem
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::link::wasm as link_wasm
+import kova_compiler::target
+import kova_compiler::wasm
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+
+pub struct Session {
+    library: ?tables::Prefix,
+    request: tables::Request,
+    objects: List<link_wasm::Object> = List<link_wasm::Object>.new(),
+    headers: List<BrowserTable> = List<BrowserTable>.new(),
+    omitted: List<String> = List<String>.new(),
+}
+
+pub enum SessionStatus implements std::Equality {
+    Ok,
+    Source,
+    Unsupported,
+    Gap,
+    Internal,
+}
+
+pub struct SessionResult {
+    pub status: SessionStatus = SessionStatus.Ok,
+    pub reports: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    pub gap: ?tables::CheckGap = null,
+    pub text: String = "",
+    pub bytes: List<u8> = List<u8>.new(),
+    pub discard: bool = false,
+}
+
+pub fn Session.new(library: own tables::Prefix, request: own tables::Request) Session {
+    var asked: tables::Request = own request
+    asked.std_modules = library.std_files().modules().clone()
+    return Session{ library: own library, request: own asked, .. }
+}
+
+pub fn Session.browser(
+    bytes: own List<u8>,
+    expected: []u8,
+    paths: []String,
+    modules: []String,
+    runtime: own List<u8>,
+    stdlib: own List<u8>,
+) ?Session {
+    if expected.len() != 32 {
+        return null
+    }
+    var stamp = [32]u8.filled(0)
+    stamp[..] = expected
+    let library: tables::Prefix!tables::RowError = tables::Prefix.read(
+        String.from(own bytes),
+        stamp,
+        paths,
+    )
+    let rt: link_wasm::Object!link_wasm::Refusal = link_wasm::Object.read("runtime", own runtime)
+    let lib: link_wasm::Object!link_wasm::Refusal = link_wasm::Object.read("std", own stdlib)
+    if library.error != null || rt.error != null || lib.error != null {
+        return null
+    }
+    var s = Session.new(own library, tables::Request{ build_for: target::BROWSER_WASM, .. })
+    s.objects->push(own rt)
+    s.objects->push(own lib)
+    for name in modules {
+        if !s.request.std_modules.contains(name) {
+            s.omitted->push(name.clone())
+        }
+    }
+    return s
+}
+
+pub fn (s: mut Session)->header(
+    path: own String,
+    file: usize,
+    line: u32,
+    col: u32,
+    text: own String,
+    bytes: own List<u8>,
+) {
+    s.headers->push(
+        BrowserTable{
+            path: own path,
+            file: file,
+            line: line,
+            col: col,
+            text: own text,
+            bytes: own bytes,
+        },
+    )
+}
+
+fn (answer: mut SessionResult)->unsupported(src: diag::Source, at: u32, name: String) {
+    answer.reports->add(
+        src,
+        at,
+        "unsupported-import",
+        "This playground doesn't include `${name}`. Run it locally.",
+        null,
+    )
+    answer.status = SessionStatus.Unsupported
+}
+
+pub fn (s: mut Session)->snapshot(sources: own List<diag::Source>, emit: bool) SessionResult {
+    if s.library == null {
+        return SessionResult{ status: SessionStatus.Internal, discard: true, .. }
+    }
+    var answer = SessionResult{ .. }
+    var input: List<diag::Source> = own sources
+    for i in 0..<input.len() {
+        input[i].source_index = i
+    }
+    var units: List<tables::Unit>!parser::Error = checker::read_units(mut input, mut answer.reports)
+    if units.error != null {
+        answer.status = SessionStatus.Source
+        return answer
+    }
+    for u in units {
+        var bound = Set<String>.new()
+        for imp in u.file.imports {
+            bound->add(imp.binds(u.src).clone())
+            if imp.path == "c" || imp.path == "js" || s.omitted.contains(imp.path) {
+                answer->unsupported(u.src, imp.start, imp.path)
+            }
+        }
+        // A missing import of an omitted module can't be fixed by adding the import here.
+        for q in u.file.qualified {
+            if bound.contains(q.module) {
+                continue
+            }
+            let path: String = q.module.trim_prefix("std::")
+            let name = "std::${path}"
+            if s.omitted.contains(name) {
+                answer->unsupported(u.src, q.at, name)
+                bound->add(q.module.clone())
+            }
+        }
+    }
+    if answer.status != SessionStatus.Ok {
+        return answer
+    }
+    let library: ?tables::Prefix = mem::replace(mut s.library, null)
+    s.request->output(emit, emit, false)
+    var inventory = checker::CheckInventory{ .. }
+    var program = checker::PackageImage.new(emit, false)
+    var templates = PrefixTemplates{ .. }
+    var typed = checker::Typed.new()
+    let gap: ?tables::CheckGap!tables::RowError = checker::check_package(
+        mut units,
+        s.request,
+        List<?tables::ForeignHeader>.new(),
+        false,
+        own library,
+        mut answer.reports,
+        mut inventory,
+        mut program,
+        mut templates,
+        mut typed,
+    )
+    if gap.error != null {
+        return SessionResult{ status: SessionStatus.Internal, discard: true, .. }
+    }
+    s.library = mem::replace(mut program.library, null)
+    answer.discard = s.library == null
+    if gap != null && !keep_reached_errors(mut answer.reports) {
+        answer.gap = own gap
+        answer.status = SessionStatus.Gap
+        return answer
+    }
+    answer.reports->finish()
+    // The command checks tentative edits on isolated overlays. Never recommend an untried edit.
+    for d in mut answer.reports.items {
+        if d.verify_edit != diag::VerifyEdit.None {
+            d.fix = null
+            d.detail = null
+            d.edit->clear()
+        }
+    }
+    if s.library != null {
+        suggest_installed(mut answer.reports.items, s.library, s.request.build_for.is_browser())
+    }
+    if checker::has_error(answer.reports.items) {
+        answer.status = SessionStatus.Source
+    } else if s.library == null {
+        answer.status = SessionStatus.Internal
+    } else if emit {
+        answer.gap = program_gap(units)
+        if answer.gap != null {
+            answer.status = SessionStatus.Gap
+        } else if program.main == null {
+            answer.status = SessionStatus.Source
+            answer.text = "There is no `fn main` in `main.kova`: a program starts at it."
+        } else {
+            let made: !tables::RowError = s->emit_program(own program, mut templates, mut answer)
+            if made.error != null {
+                s.library = null
+                answer.discard = true
+                answer.status = SessionStatus.Internal
+            }
+        }
+    }
+    return answer
+}
+
+fn (s: mut Session)->emit_program(
+    image_in: own checker::PackageImage,
+    templates: mut PrefixTemplates,
+    answer: mut SessionResult,
+) !tables::RowError {
+    if s.library == null || s.objects.len() != 2 {
+        return tables::RowError.Malformed
+    }
+    var program: checker::PackageImage = own image_in
+    try publish_executable_library(mut program, s.library, null, mut templates)
+    try templates.publish_browser_headers(mut program, s.library, s.headers)
+    let published: List<c_table::Table> = mem::replace(
+        mut program.c_tables,
+        List<c_table::Table>.new(),
+    )
+    let m: ?checked::Module = (own program).finish()
+    if m == null {
+        return tables::RowError.Malformed
+    }
+    let settings: NativeSettings = NativeSettings.development(s.request.build_for)
+    var pipeline = NativePipeline.new(settings.build_for.width())
+    let packet: image::Packet<image::Image>!NativeFault = pipeline->written(
+        m,
+        settings,
+        null,
+        published,
+    )
+    if packet.error != null {
+        answer.status = SessionStatus.Internal
+        answer.text = "Cannot generate this program: ${packet.error}"
+        return
+    }
+    s.objects->push(wasm::image_object("main", packet, link::ObjectNames.new(), s.objects, false))
+    let linked: List<u8>!link_wasm::Refusal = link_wasm::link_objects(
+        s.objects,
+        link_wasm::Options{ maximum_pages: 2048, names: true, .. },
+    )
+    s.objects->remove_at(2)
+    if linked.error != null {
+        answer.status = SessionStatus.Internal
+        answer.text = "Cannot link this program: ${linked.error}"
+        return
+    }
+    answer.bytes = own linked
+}
+
+pub fn format_snapshot(source: own diag::Source) SessionResult {
+    var src: diag::Source = own source
+    var answer = SessionResult{ .. }
+    var tokens: lexer::Lexed = lexer::tokenize(src.text)
+    let habits: parser::Habits = parser::declared_habits(src.text, tokens.tokens)
+    let tree: ast::File!parser::Error = parser::parse_in(
+        mut src,
+        mut tokens.tokens,
+        mut answer.reports,
+        habits,
+    )
+    answer.reports->finish()
+    if tree.error != null || checker::has_error(answer.reports.items) {
+        answer.status = SessionStatus.Source
+        return answer
+    }
+    var workspace = parser::FormatWorkspace.new()
+    let formatted: parser::Outcome = workspace->checked(mut src, tree, mut tokens)
+    match formatted {
+        parser::Outcome.Changed => answer.text = own formatted.src.text
+        parser::Outcome.Unchanged => answer.text = own src.text
+        parser::Outcome.Bug => answer.status = SessionStatus.Internal
+    }
+    return answer
+}
+
+fn program_gap(units: []tables::Unit) ?tables::CheckGap {
+    for unit in units {
+        for decl in unit.file.decls {
+            match decl {
+                ast::Decl.Test,
+                ast::Decl.Func,
+                ast::Decl.Struct,
+                ast::Decl.Enum,
+                ast::Decl.Interface,
+                ast::Decl.Const,
+                ast::Decl.Alias => {}
+                _ => return tables::CheckGap.of(unit.src, 0, "executable non-function declaration")
+            }
+        }
+    }
+    return null
+}
+
+fn keep_reached_errors(reports: mut diag::DiagnosticList) bool {
+    if !checker::has_reached_error(reports.items) {
+        return false
+    }
+    // The program has an error, and the check stopped later, at a state
+    // that error may have led to. The error is what its writer needs.
+    // Warnings need the whole check.
+    var found = List<diag::Diagnostic>.new()
+    for d in reports.items {
+        if !d.warning && d.unreached == null {
+            found->push(d.clone())
+        }
+    }
+    reports.items = own found
+    return true
+}

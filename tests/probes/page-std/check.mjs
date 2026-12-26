@@ -13,7 +13,7 @@ assert(manifest.modules.includes('std::http'));
 const directories = new Set(manifest.paths.map(p => p.slice(0, p.lastIndexOf('/') + 1)));
 assert.deepEqual([...directories], [
     '', 'ascii/', 'base64/', 'fs/', 'hex/', 'json/', 'math/', 'mem/', 'os/', 'path/',
-    'ptr/', 'radix/', 'random/', 'serde/', 'stderr/', 'stdout/', 'time/', 'utf8/',
+    'ptr/', 'radix/', 'random/', 'serde/', 'stderr/', 'stdout/', 'time/', 'utf8/', 'vectors/',
 ]);
 assert(manifest.paths.includes('math/c.h'));
 assert.deepEqual(manifest.paths, manifest.paths.toSorted());
