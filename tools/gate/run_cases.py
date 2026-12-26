@@ -130,6 +130,7 @@ class NativeDecline(ValueError):
 class Case:
     target_flags = ()
     emulated = False
+    windows = False
 
     def __init__(self, kova, case, work, env, actions, mode='ordinary', *, verify_lowered=False):
         self.verify_lowered = verify_lowered

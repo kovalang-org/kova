@@ -180,7 +180,7 @@ def judge(kova, store, results, words, record, sampled):
                               scope=rows.keys() if words else None, sampled=sampled, out=sys.stdout) or int(bool(problems))
 
 
-def on_vm(command, folder, results):
+def on_vm(command, folder, results, *, script='windows_run.py'):
     """Run what is in `folder` on the VM of `command`, and bring back the results."""
     def vm(*words, **options):
         return subprocess.run([*shlex.split(command), *words], check=True, **options)
@@ -203,7 +203,7 @@ def on_vm(command, folder, results):
     try:
         unpack(python, 'python')
         unpack(archive, 'cases')
-        vm('sh', 'python\\python.exe cases\\windows_run.py cases results.jsonl')
+        vm('sh', f'python\\python.exe cases\\{script} cases results.jsonl')
         with open(results, 'wb') as out:
             vm('sh', 'type results.jsonl', stdout=out)
     finally:
@@ -224,7 +224,11 @@ def main():
         which = command.add_mutually_exclusive_group()
         which.add_argument('--filter', help='the cases, as the case runner takes them')
         which.add_argument('--sample', action='store_true', help='a few passing cases of each subject (target_cases.py)')
+        which.add_argument('--shard', type=int, choices=range(1, 5), help='one of four slices of the sorted case names')
     args = parser.parse_args()
+    if args.shard:
+        names = sorted(target_cases.case_paths())[args.shard - 1::4]
+        args.filter = ','.join(f'={name}' for name in names)
     if args.sample:
         names = target_cases.pass_sample(target_cases.RATCHETS[TARGET], target_cases.case_paths())
         args.filter = ','.join(f'={name}' for name in sorted(names))

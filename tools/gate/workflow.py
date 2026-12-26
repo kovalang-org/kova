@@ -313,6 +313,36 @@ def artifact_output(tier, sha):
     return 'name=' + artifact(tier, sha)
 
 
+def windows(out):
+    """The Windows jobs run outside test.py. Require every selected job, even one skipped after a failed build."""
+    tier, only = os.environ['TIER'], os.environ.get('ONLY')
+    jobs = json.loads(os.environ['WINDOWS_JOBS'])
+    required = {'windows-runtime': ['windows-runtime'], 'windows-cases': ['windows-cases'],
+                'windows-compiler': ['windows-compiler', 'windows-check'],
+                'windows-bootstrap': ['windows-compiler', 'windows-bootstrap']}
+    if only:
+        selected = ['windows-runtime', 'windows-cases'] if only == 'windows-x86_64' else [only]
+        required = {lane: required[lane] for lane in selected}
+    folder = ROOT / '.git/kova-test' / tier / f'{tested_commit()}-windows-x86_64'
+    folder.mkdir(parents=True)
+    lanes, sections = {}, []
+    for lane, names in required.items():
+        results = {name: jobs.get(name, {}).get('result', 'missing') for name in names}
+        verdict = 'pass' if all(value == 'success' for value in results.values()) else 'FAIL'
+        lanes[lane] = [verdict, None]
+        sections.append(f'### {lane}: {verdict}\n' + ''.join(f'- {k}: {v}\n' for k, v in results.items()))
+    table = ''.join(f'| {lane} | {verdict} |\n' for lane, (verdict, _) in lanes.items())
+    (folder / 'REPORT.md').write_text('# Windows\n\n| Lane | Verdict |\n|---|---|\n' + table
+                                      + '\n## Verdict lines\n\n' + '\n'.join(sections))
+    (folder / 'plan.json').write_text(json.dumps(required))
+    verdicts = dict(lanes=lanes, receipts='logs')
+    (folder / 'verdicts.json').write_text(json.dumps(verdicts))
+    failed = bool(red_lanes(verdicts))
+    (folder / 'result').write_text('fail\n' if failed else 'pass\n')
+    report(out)
+    return int(failed)
+
+
 def report(out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -345,6 +375,8 @@ def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_
     None if unknown, then for none), then its own. At the end its verdict, from the receipt folder's `result` (None if
     it wrote none), the lanes that didn't pass, `job.status` and the Host tools step's outcome."""
     contexts = {target: f'{tier} / {name}' for target, name in JOBS.items()}
+    if tier == 'full':
+        contexts['windows'] = 'full / x86-64 Windows'
     if os.environ.get('NO_MAC') == 'true':  # tests.yml starts no macOS job: nothing would end its mark
         del contexts['macos-arm64']
     if os.environ.get('SPLIT') == 'true':
@@ -426,8 +458,10 @@ def status(phase):
                 red = red_lanes(json.loads((folders[0] / 'verdicts.json').read_text()))
         server, repository = os.environ['GITHUB_SERVER_URL'], os.environ['GITHUB_REPOSITORY']
         run = f'{server}/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+        windows_job = os.environ.get('GITHUB_JOB') in ('windows-source', 'windows-report')
         for context, state, description in commit_statuses(
-                end, tier=tier, platform=host_target(), posted=() if end else posted_contexts(sha), result=result,
+                end, tier=tier, platform='windows' if windows_job else host_target(),
+                posted=() if end else posted_contexts(sha), result=result,
                 red=red, job_status=os.environ.get('JOB_STATUS', ''), setup=os.environ.get('SETUP', '')):
             github(f'statuses/{sha}', {'state': state, 'context': context, 'description': description,
                                        'target_url': run})
@@ -442,8 +476,8 @@ def main(argv):
         return install_seed()
     if argv[:1] == ['archive-setup'] and len(argv) == 2:
         return setup(argv[1], archive=True)
-    if argv[:1] in (['setup'], ['seed'], ['zig'], ['report'], ['status']) and len(argv) == 2:
-        return {'setup': setup, 'seed': install_seed, 'zig': zig, 'report': report, 'status': status}[argv[0]](argv[1])
+    if argv[:1] in (['setup'], ['seed'], ['zig'], ['report'], ['windows'], ['status']) and len(argv) == 2:
+        return {'setup': setup, 'seed': install_seed, 'zig': zig, 'report': report, 'windows': windows, 'status': status}[argv[0]](argv[1])
     raise SystemExit(__doc__)
 
 

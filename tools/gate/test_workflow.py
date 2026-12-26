@@ -350,20 +350,41 @@ class Matrix(unittest.TestCase):
                     self.assertTrue(started)
         self.assertTrue(self.started('no-such-lane'))  # where test.py refuses it
 
-    def test_the_windows_lanes_start_only_their_own_jobs_and_only_on_demand(self):
+    def test_windows_in_full_or_by_name(self):
         jobs = re.split(r'^  ([\w-]+):\n', (WORKFLOWS / 'tests.yml').read_text().split('\njobs:\n', 1)[1], flags=re.M)
         jobs = dict(zip(jobs[1::2], jobs[2::2]))
-        self.assertIn("    if: inputs.only == 'windows-x86_64'\n", jobs['windows-programs'])
-        self.assertIn('    needs: windows-programs\n', jobs['windows-run'])
-        self.assertIn('    needs: windows-run\n', jobs['windows-verdict'])
-        condition = "inputs.only == 'windows-compiler' || inputs.only == 'windows-bootstrap'"
-        self.assertIn(f"    if: {condition}\n", jobs['windows-compiler'])
-        for lane, job in [('windows-compiler', 'windows-check'), ('windows-bootstrap', 'windows-bootstrap')]:
-            self.assertIn(f"    if: inputs.only == '{lane}'\n", jobs[job])
-            self.assertIn('    needs: windows-compiler\n', jobs[job])
+        for name in ['windows-runtime', 'windows-cases', 'windows-compiler', 'windows-bootstrap']:
+            self.assertIn("    if: (!inputs.only && inputs.tier == 'full') || ", jobs[name])
+            self.assertIn(f"inputs.only == '{name}'", jobs[name])
+        self.assertIn("inputs.only == 'windows-bootstrap'", jobs['windows-compiler'])
+        self.assertIn("(!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-compiler'", jobs['windows-check'])
+        self.assertIn('    needs: windows-compiler\n', jobs['windows-check'])
+        self.assertIn('    needs: [windows-source, windows-compiler]', jobs['windows-bootstrap'])
+        self.assertIn('always() &&', jobs['windows-report'])
+        self.assertIn('kova-out/C/kova.exe "$env:RUNNER_TEMP" --sample', jobs['windows-bootstrap'])
+        self.assertIn('    needs: [windows-runtime, windows-cases, windows-compiler, windows-check, windows-bootstrap]', jobs['windows-report'])
+        self.assertIn('fail-fast: false', jobs['windows-cases'])
+        self.assertIn('["1","2","3","4"]', jobs['windows-cases'])
 
 
 class Summary(unittest.TestCase):
+    def test_windows_requires_each_selected_job_even_if_its_build_failed(self):
+        jobs = {'windows-runtime': 'success', 'windows-cases': 'failure',
+                'windows-compiler': 'success', 'windows-check': 'cancelled'}
+        for only, red in [('', ['windows-bootstrap', 'windows-cases', 'windows-compiler']),
+                          ('windows-bootstrap', ['windows-bootstrap']), ('windows-runtime', []),
+                          ('windows-x86_64', ['windows-cases'])]:
+            with self.subTest(only=only), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                subprocess.run(['git', 'init', '-q', tmp], check=True)
+                env = dict(TIER='full', ONLY=only, GITHUB_SHA='a' * 40, AT='', GITHUB_OUTPUT=str(root / 'output'),
+                           GITHUB_STEP_SUMMARY=str(root / 'summary'),
+                           WINDOWS_JOBS=json.dumps({key: dict(result=value) for key, value in jobs.items()}))
+                with patch.object(workflow, 'ROOT', root), patch.dict('os.environ', env):
+                    self.assertEqual(workflow.windows(root / 'report'), int(bool(red)))
+                self.assertEqual(red_lanes(json.loads((root / 'report/verdicts.json').read_text())), red)
+                self.assertEqual((root / 'report/result').read_text().strip(), 'fail' if red else 'pass')
+
     def test_the_lane_table_and_the_sections_of_the_lanes_that_did_not_pass(self):
         report = ('# Native test report\n\n| Lane | Verdict |\n| cases | FAIL |\n\n## Verdict lines\n\n'
                   '### bench: skip\n- not triggered\n\n### cases: FAIL\n- exit 1\n\n### core: incomplete\n- stopped\n\n'
@@ -431,7 +452,7 @@ class CommitStatus(unittest.TestCase):
         self.assertEqual(start({self.MAC, *self.OTHERS}), [running])
         self.assertEqual(start(None), [running])  # statuses past one page: none read as missing
         self.assertEqual([context for context, _, _ in commit_statuses(False, tier='full', platform='linux-x86_64')],
-                         ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Linux'])
+                         ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Windows', 'full / x86-64 Linux'])
 
     def test_a_scheduled_main_has_no_macos_job_and_marks_none(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
@@ -479,12 +500,12 @@ class CommitStatus(unittest.TestCase):
                 with patch.dict('os.environ', {'AT': 'no-such-commit'}), self.assertRaises(ValueError):
                     workflow.tested_commit()
 
-    def post(self, phase, only='', fails=False, combined=None):
+    def post(self, phase, only='', fails=False, combined=None, **extra):
         """`workflow.py status PHASE` in a macOS job whose receipt folder says FAIL, with the commit's statuses
         `combined`: the requests made, its output."""
         env = {'TIER': 'main', 'ONLY': only, 'AT': '', 'GITHUB_SHA': 'abc123', 'GITHUB_API_URL': 'https://api',
                'GITHUB_SERVER_URL': 'https://server', 'GITHUB_REPOSITORY': 'o/r', 'GITHUB_RUN_ID': '7',
-               'GITHUB_TOKEN': 'token', 'JOB_STATUS': 'failure', 'SETUP': 'success'}
+               'GITHUB_TOKEN': 'token', 'JOB_STATUS': 'failure', 'SETUP': 'success', **extra}
         combined = combined or {'total_count': 0, 'statuses': []}
         requests = []
 
@@ -510,6 +531,12 @@ class CommitStatus(unittest.TestCase):
         self.assertEqual(json.loads(request.data), {'state': 'failure', 'context': self.MAC,
                                                     'description': 'failed: macos-arm64',
                                                     'target_url': 'https://server/o/r/actions/runs/7'})
+
+    def test_windows_starts_and_ends_one_status_even_though_two_jobs_post_it(self):
+        for phase, job, state in [('start', 'windows-source', 'pending'), ('end', 'windows-report', 'failure')]:
+            requests, _ = self.post(phase, TIER='full', GITHUB_JOB=job)
+            posted = json.loads(requests[-1].data)
+            self.assertEqual((posted['context'], posted['state']), ('full / x86-64 Windows', state))
 
     def test_a_start_reads_the_commits_statuses_once_then_posts(self):
         read, *posts = self.post('start', combined={'total_count': 1, 'statuses': [

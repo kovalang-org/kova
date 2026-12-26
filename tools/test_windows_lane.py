@@ -99,6 +99,28 @@ class Judge(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
+    def run_pipe(self, pipe, **wanted):
+        child = mock.Mock(_handle=1, stdout=pipe, stderr=io.BytesIO())
+        child.wait.return_value = 0
+        with (mock.patch.object(windows_run, 'Job') as job, mock.patch.object(windows_run, 'function') as function,
+              mock.patch('subprocess.Popen', return_value=child), mock.patch('subprocess.CREATE_NEW_CONSOLE', 16, create=True)):
+            job.return_value.others.return_value = 0
+            function.return_value.return_value = 0
+            return windows_run.run('a.exe', ['a.exe'], 1, {}, '.', None, 'a', wanted)
+
+    def test_head_closes_after_complete_lines_only(self):
+        pipe = io.BytesIO(b'first\nsecond\nthird\n')
+        self.assertEqual(self.run_pipe(pipe, head=2), (0, b'first\nsecond\n', b'', []))
+        self.assertTrue(pipe.closed)
+        self.assertEqual(self.run_pipe(io.BytesIO(b'first\npartial'), head=2)[1], b'first\n')
+
+    def test_matching_bytes_and_exit_are_not_enough_if_a_read_or_interrupt_failed(self):
+        pipe = mock.Mock()
+        pipe.read.side_effect = [b'ready', OSError('lost pipe')]
+        self.assertEqual(self.run_pipe(pipe), (0, b'ready', b'', ['cannot read output: lost pipe']))
+        self.assertEqual(self.run_pipe(io.BytesIO(b'ready'), events=['SIGINT']),
+                         (0, b'ready', b'', ['sent 0 of 1 console events']))
+
     def test_a_program_windows_refuses_to_start_fails_alone(self):
         def start(command, **_):
             error = OSError('refused')

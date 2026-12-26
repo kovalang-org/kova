@@ -144,8 +144,8 @@ def pack(out, scratch, sampled=False):
     (out / 'cases').mkdir(parents=True)
     plan, out_of = {}, Counter()
     paths = target_cases.case_paths()
+    names = target_cases.sample(paths, paths, target_cases.TARGET_SAMPLE_PER_SUBJECT)
     if sampled:
-        names = target_cases.sample(paths, paths, target_cases.TARGET_SAMPLE_PER_SUBJECT)
         paths = {name: paths[name] for name in names}
     for name, case in sorted(paths.items()):
         if why := left_out(case):
@@ -162,6 +162,8 @@ def pack(out, scratch, sampled=False):
             continue
         plan[f'run {name}'] = [(words, cwd, shared | env, *(stdin or [None]))
                                for words, cwd, env, *stdin in program_commands(case, out_of)]
+    sample = [key for key in plan if key.removeprefix('run ') in names]
+    (out / 'sample.json').write_text(json.dumps(sample), encoding='utf-8')
     (out / 'commands.json').write_text(json.dumps(plan, indent=1), encoding='utf-8')
     for tool in ('compiler_run.py', 'llvm_mingw.py', 'pinned.py'):
         shutil.copy(TOOLS / tool, out)

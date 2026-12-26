@@ -148,7 +148,6 @@ os.execvp(file, argv)
 
 class Written(run_cases.Case):
     unjudged = False  # Build and run everything, whatever comes of it: the runs are judged another time.
-    windows = False
     developed = False  # A development build is held to a release build's snapshot.
 
     @cached_property

@@ -135,6 +135,24 @@ class WrittenCases(unittest.TestCase):
             row, _, message = written.run('unused', self.case, self.work, self.root)
         self.assertEqual(row['status'], 'pass', message)
 
+    def test_windows_redirects_go_to_the_program_not_the_relay(self):
+        self.fixture(('main & kill -INT & kill -TERM', 'exit: 0\n'), ('main | head -n 2', 'exit: 0\n'),
+                     ('main < $TMPDIR/out', 'exit: 0\n'))
+        with (patch.object(written.Written, 'build_program', return_value=['main']),
+              patch('case_program.command', return_value=(0, b'', b'')) as ran):
+            row, _, message = written.run('unused', self.case, self.work, self.root, 'windows-x86_64')
+        self.assertEqual(row['status'], 'pass', message)
+        self.assertEqual([json.loads(call.args[2]['KOVA_INTERNAL_REDIRECTS']) for call in ran.call_args_list],
+                         [{'events': ['SIGINT', 'SIGTERM']}, {'head': 2}, {'input_file': 'out'}])
+        self.assertFalse(any(call.kwargs for call in ran.call_args_list))
+
+    def test_a_windows_abort_after_a_prompt_is_not_the_scripted_interrupt(self):
+        self.fixture(('main & kill -INT', 'stdout:\n| ready\nexit: SIGINT\n'))
+        with (patch.object(written.Written, 'build_program', return_value=['main']),
+              patch('case_program.command', return_value=(-signal.SIGABRT, b'ready\n', b''))):
+            row, _, message = written.run('unused', self.case, self.work, self.root, 'windows-x86_64')
+        self.assertEqual(row['status'], 'fail', message)
+
     def test_unmarked_125_is_a_failed_build(self):
         self.fixture(('main', 'exit: 125\n'))
         with patch('case_program.command', return_value=(125, b'', b'native build blocked: \n')):

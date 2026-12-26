@@ -1,6 +1,7 @@
 """Run a compiler over the commands that compiler_cases.py wrote down, and compare what it does with what another did.
 
   python compiler_run.py KOVA CASES [NAME...]      compare with CASES/answers.json, and print the verdict
+  python compiler_run.py KOVA CASES --sample       compare just the commands in sample.json
   python compiler_run.py KOVA CASES --record       write that file
 
 It runs on the machine of the compiler, Windows or not, with nothing but Python and, from the same folder,
@@ -208,6 +209,10 @@ def main():
     cases = Path(cases).resolve()
     read = lambda name: json.loads((cases / name).read_text(encoding='utf-8'))
     sys.stdout.reconfigure(encoding='utf-8')
+    if names == ['--sample']:
+        names = read('sample.json')
+        if not names:
+            sys.exit('empty compiler sample')
     plan = {name: commands for name, commands in read('commands.json').items() if not names or name in names}
     mingw = Path(llvm_mingw.programs())
     # The real path: Windows may give the temporary directory by a short name.

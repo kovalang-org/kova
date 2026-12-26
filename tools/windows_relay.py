@@ -8,8 +8,8 @@ bytes, and ends well with no output. Windows then runs them all. In the second p
 with the same arguments and environment finds the result of its run, and this writes and ends as it did, so the case is judged
 as on any other target.
 
-A run starts in a copy of the folder it is started in here, with an empty `$TMPDIR`. What an earlier run of the case or its shell
-wrote isn't there.
+A run starts in a copy of the folder it is started in here, with its own `$TMPDIR` unless commands of the same
+program meet or read a file from there. `head` closes a pipe, and scripted interrupts become console events.
 
 In STORE: `programs/HASH.exe`, `folders/HASH/` (what a run starts in), `noted/KEY` (a run as windows_run.py takes it) and
 `results/KEY` (as it gives it).
@@ -82,7 +82,16 @@ def given():
 
 def folder(store):
     """Keeps the working directory's files, and gives the name they are kept by."""
-    files = sorted(path for path in Path().rglob('*') if path.parts[0] != 'kova-out' and not path.is_symlink() and path.is_file())
+    files = []
+    links = {}
+    for path in sorted(Path().rglob('*')):
+        if path.parts[0] == 'kova-out':
+            continue
+        if path.is_symlink():
+            if 'testdata' in path.parts and not os.path.isabs(os.readlink(path)) and path.resolve().is_relative_to(Path.cwd()):
+                links[str(path)] = [os.readlink(path), path.is_dir()]
+        elif path.is_file():
+            files.append(path)
     found = hashlib.sha256()
     for path in files:
         found.update(f'{path}\0{path.stat().st_size}\0'.encode() + path.read_bytes())
@@ -99,7 +108,7 @@ def folder(store):
             if not (Path(store) / 'folders' / name).is_dir():
                 raise
             shutil.rmtree(made)  # another case was first
-    return name
+    return name, links
 
 
 def here(text):
@@ -110,7 +119,10 @@ def here(text):
 def main(what, store, program, *arguments):
     with open(f'{store}/environment', encoding='utf-8') as f:
         run, note = taken(program, arguments, json.load(f))
-    run['folder'] = folder(store if what == 'note' else None)
+    run.update(json.loads(os.environ.get('KOVA_INTERNAL_REDIRECTS', '{}')))
+    run['folder'], links = folder(store if what == 'note' else None)
+    if links:
+        run['links'] = links
     noted = json.dumps(run, sort_keys=True).encode()
     key = hashlib.sha256(noted).hexdigest()[:40]
     if what == 'note':
@@ -132,6 +144,10 @@ def main(what, store, program, *arguments):
         with open(note, 'wb') as f:
             f.write(here(result['note']))
     code = result['exit']
+    if code == 0xc000013a and run.get('events') and not result['notes']:  # STATUS_CONTROL_C_EXIT
+        event = getattr(signal, run['events'][0])
+        signal.signal(event, signal.SIG_DFL)
+        os.kill(os.getpid(), event)
     if result['notes'] or code not in SIGNALS and code > 255:
         print(f'on Windows: {"; ".join(result["notes"]) or f"exit 0x{code:08x}"}', file=sys.stderr)
         return 70

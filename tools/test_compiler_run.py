@@ -75,6 +75,13 @@ class Compare(unittest.TestCase):
         self.assertEqual(self.run_with(SAME), 0)
         self.assertIn('1 of 1 cases the same, of them 1 of the 1 that `check` refuses', self.out.getvalue())
 
+    def test_bootstrap_runs_only_the_sample_not_the_cross_built_unit_tests(self):
+        (self.root / 'sample.json').write_text('["one"]')
+        (self.root / 'tests.json').write_text('not selected')
+        with mock.patch.object(compiler_run, 'tests', side_effect=AssertionError):
+            self.assertEqual(self.run_with(SAME, '--sample'), 0)
+            self.assertEqual(self.run_with(SAME.replace('1 error', 'no'), '--sample'), 1)
+
     def test_each_difference_fails(self):
         for a, b in (('1 error', '1 Error'), ("'checked'", "'checked '"), ('exit(1)', 'exit(2)'), ('fn a() {}', 'fn a() { }'),
                      ("'a.kova'", "'b.kova'"), ('sys.exit', "os.makedirs('left', exist_ok=True); sys.exit"),

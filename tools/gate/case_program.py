@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -264,6 +265,8 @@ def program(case, cwd, line, flags, args, *, build=None):
     steps = None
     signals = []
     redirects = {}
+    windows = build and case.windows
+    relay = {}
     with ExitStack() as files:
         if args[-3:-1] == ['&', 'tty']:
             steps = list(tty_steps(cwd / args[-1]))
@@ -272,16 +275,24 @@ def program(case, cwd, line, flags, args, *, build=None):
             while args[-3:-1] == ['&', 'kill']:
                 signals.insert(0, {'-INT': signal.SIGINT, '-TERM': signal.SIGTERM, '-HUP': signal.SIGHUP}[args[-1]])
                 del args[-3:]
-            redirects['signals'] = signals
+            if windows:
+                relay['events'] = [sig.name for sig in signals]
+            else:
+                redirects['signals'] = signals
         elif args[-4:-1] == ['|', 'head', '-n'] and args[-1].isdecimal():
-            redirects['head'] = int(args[-1])
+            (relay if windows else redirects)['head'] = int(args[-1])
             del args[-4:]
         elif args[-2:-1] == ['>']:
             redirects['stdout'] = files.enter_context(open(args[-1], 'wb', opener=lambda p, f: os.open(p, f & ~os.O_TRUNC)))
             del args[-2:]
         if steps is None and args[-2:-1] == ['<']:
             try:
-                redirects['stdin'] = files.enter_context((cwd / args[-1]).open('rb'))
+                source = cwd / args[-1]
+                if windows and source.parent == Path(env['TMPDIR']):
+                    # The producer and reader run there. Neither Linux pass has the file.
+                    relay['input_file'] = source.name
+                else:
+                    redirects['stdin'] = files.enter_context(source.open('rb'))
             except FileNotFoundError as exc:
                 raise MissingInput(exc.errno, exc.strerror, exc.filename) from exc
             del args[-2:]
@@ -290,6 +301,8 @@ def program(case, cwd, line, flags, args, *, build=None):
         runtime = [] if build else case.runtime(flags)
         if build:
             argv = [*build(flags, env), *args[1:]]
+            if relay:
+                env['KOVA_INTERNAL_REDIRECTS'] = json.dumps(relay)
         else:
             argv = case.compiler_argv([case.kova, 'run', *case.release(flags), *runtime,
                                        '--internal-report-run-fault', *flags, case.target])
@@ -312,7 +325,12 @@ def program(case, cwd, line, flags, args, *, build=None):
         if code < 0:
             # A supervisor re-raises the first scripted signal on abnormal exit.
             # A signal from the program itself instead becomes a shell status.
-            code = -signals[0] if signals and b'\n' in out else 128 - code
+            if windows:
+                # The relay raises the scripted signal only for a console exit, never for a crash.
+                if -code not in signals:
+                    code = 128 - code
+            else:
+                code = -signals[0] if signals and b'\n' in out else 128 - code
         if case.verify_lowered:
             case.actions[-1]['exit'] = code
     else:

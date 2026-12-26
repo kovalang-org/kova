@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import windows_cases
+import windows_run
 import target_cases  # puts tools/gate on the path
 import case_snapshot
 
@@ -91,6 +92,19 @@ class Relay(unittest.TestCase):
         (run,) = self.noted().values()
         self.assertEqual((run['arguments'], run['note']), (['4', '99', '', ''], False))
 
+    def test_testdata_links_and_redirects_are_part_of_the_run(self):
+        link = self.store / 'one/case/testdata/alias'
+        link.symlink_to('list')
+        self.relay('note', 'greet.exe', KOVA_INTERNAL_REDIRECTS='{"head": 2}')
+        (run,) = self.noted().values()
+        self.assertEqual(run['links'], {'testdata/alias': ['list', False]})
+        self.assertEqual(run['head'], 2)
+        self.assertEqual(run['environment'], {})
+        self.ran()
+        self.assertEqual(self.relay('answer', 'greet.exe').returncode, 70)
+        link.unlink()
+        self.assertEqual(self.relay('answer', 'greet.exe', KOVA_INTERNAL_REDIRECTS='{"head": 2}').returncode, 70)
+
     def test_a_file_for_standard_input_goes_with_the_run(self):
         with open(self.store / 'environment', 'rb') as f:
             self.relay('note', 'greet.exe', stdin=f)
@@ -111,6 +125,26 @@ class Relay(unittest.TestCase):
 
 
 class Rows(unittest.TestCase):
+    def test_an_input_waits_for_its_writer_without_sharing_unrelated_workspaces(self):
+        def run(program, command, seconds, environment, folder, stdin, case, wanted):
+            temp = Path(environment['TMPDIR'])
+            if stdin:
+                self.assertEqual(stdin.read(), b'written')
+            else:
+                with (temp / 'out').open('xb') as file:
+                    file.write(b'written')
+            return 0, b'', b'', []
+
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / 'folders/work').mkdir(parents=True)
+            base = dict(program='one.exe', arguments=[], seconds=5, case='one', folder='work', started_in='one')
+            runs = dict(reader=dict(base, input_file='out'), writer=base, a=dict(base, case='two'), b=dict(base, case='two'))
+            (root / 'runs.json').write_text(json.dumps(dict(runs=runs, at_once=2)))
+            with patch.object(windows_run, 'function'), patch.object(windows_run, 'run', run):
+                windows_run.main(root, root / 'results')
+            self.assertEqual(len((root / 'results').read_text().splitlines()), 4)
+
     def test_a_case_is_as_its_worst_mode(self):
         rows = [dict(case='a', status=status) for status in ('pass', 'fail', 'decline', 'not-run')]
         self.assertEqual(windows_cases.worse(rows)['status'], 'fail')

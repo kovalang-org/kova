@@ -1,0 +1,75 @@
+# Keep build, execution and judgement together: a failed or slow shard does not block another's verdict.
+name: Windows programs
+on:
+  workflow_call:
+    inputs:
+      at:
+        type: string
+      shard:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PROGRAMS: windows-${{ inputs.shard }}
+  SCRIPT: tools/windows_${{ inputs.shard == 'runtime' && 'lane' || 'cases' }}.py
+  SELECTION: ${{ inputs.shard == 'sample' && '--sample' || inputs.shard != 'runtime' && format('--shard={0}', inputs.shard) || '' }}
+  ONLY: windows-x86_64
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: &source
+          ref: ${{ inputs.at }}
+          persist-credentials: false
+      - run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
+      - run: python3 tools/dev_compiler.py
+      - run: KOVA=kova-out/compiler/bin/kova python3 "$SCRIPT" build "$RUNNER_TEMP/programs" $SELECTION
+      - run: tar --zstd -cf programs.tar.zst -C "$RUNNER_TEMP/programs" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ env.PROGRAMS }}
+          path: programs.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  run:
+    needs: build
+    permissions: {}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ env.PROGRAMS }}
+      - run: mkdir programs; tar -xf programs.tar.zst -C programs
+      - run: python programs/windows_run.py programs results.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ env.PROGRAMS }}-results
+          path: results.jsonl
+          if-no-files-found: error
+          overwrite: true
+
+  judge:
+    needs: run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ env.PROGRAMS }}-results
+          path: ${{ runner.temp }}
+      - if: inputs.shard != 'runtime'
+        run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
+      - if: inputs.shard != 'runtime'
+        run: python3 tools/dev_compiler.py
+      - run: python3 "$SCRIPT" judge "$RUNNER_TEMP/results.jsonl" $SELECTION

@@ -87,21 +87,74 @@ class Job:
         check(function('kernel32', 'CloseHandle', wintypes.BOOL, wintypes.HANDLE)(self.handle))
 
 
-def run(program, command, seconds, environment, folder, stdin, case):
+def interrupt(pid, event):
+    # CTRL_C_EVENT cannot target a process group. Join just the child's new console from a detached helper.
+    check(ctypes.windll.kernel32.AttachConsole(int(pid)))
+    # Windows calls the handler asynchronously. Keep it alive until it has run.
+    seen = threading.Event()
+    ignore = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(lambda event: seen.set() or True)
+    check(ctypes.windll.kernel32.SetConsoleCtrlHandler(ignore, True))
+    check(ctypes.windll.kernel32.GenerateConsoleCtrlEvent({'SIGINT': 0, 'SIGTERM': 1}[event], 0))
+    if not seen.wait(3):
+        raise RuntimeError('console event not delivered')
+    check(ctypes.windll.kernel32.FreeConsole())
+
+
+def run(program, command, seconds, environment, folder, stdin, case, wanted):
     with closing(Job()) as job:  # an error here ends the program too, and with it the readers
         streams, over = (bytearray(), bytearray()), threading.Event()
 
+        events = wanted.get('events', [])
+        head = wanted.get('head')
+        notes = []
+
         def read(pipe, kept):
+            try:
+                collect(pipe, kept)
+            except Exception as exc:
+                # Thread.join does not raise a reader's exception. Never judge a partial stream.
+                notes.append(f'cannot read output: {exc}')
+                job.end()
+
+        def collect(pipe, kept):
+            if pipe is child.stdout and head is not None:
+                # Match case_program.command: complete lines, each at most 4 KiB including LF.
+                with pipe:
+                    for _ in range(head):
+                        line = pipe.readline(4096)
+                        if not line.endswith(b'\n'):
+                            break
+                        if len(kept) + len(line) > OUTPUT_BYTES:
+                            over.set()
+                            job.end()
+                            break
+                        kept += line
+                return
+            sent = 0
             while block := pipe.read(65536):
                 kept += block
+                if pipe is child.stdout:
+                    while sent < len(events) and kept.count(b'\n') > sent:
+                        try:
+                            subprocess.run([sys.executable, __file__, 'interrupt', str(child.pid), events[sent]],
+                                           creationflags=subprocess.DETACHED_PROCESS, timeout=5, check=True)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            notes.append(f'console event failed: {exc}')
+                            job.end()
+                            return
+                        sent += 1
                 if len(kept) > OUTPUT_BYTES:
                     del kept[OUTPUT_BYTES:]
                     over.set()
                     job.end()
 
+            if pipe is child.stdout and sent != len(events):
+                notes.append(f'sent {sent} of {len(events)} console events')
+
         try:
             child = subprocess.Popen(command, executable=program, cwd=folder, env=environment, stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, bufsize=0, creationflags=CREATE_SUSPENDED)
+                                     stderr=subprocess.PIPE, bufsize=0,
+                                     creationflags=CREATE_SUSPENDED | (subprocess.CREATE_NEW_CONSOLE if events else 0))
         except OSError as refused:  # a bad image, or a policy against it; a missing DLL is an exit code
             if refused.winerror == 225:  # ERROR_VIRUS_INFECTED; a missing file alone is not evidence
                 return None, *streams, [f'taken by Defender: {case}']
@@ -118,9 +171,13 @@ def run(program, command, seconds, environment, folder, stdin, case):
         # Popen closes the thread's handle, which ResumeThread takes; this takes the process's.
         if failed := function('ntdll', 'NtResumeProcess', ctypes.c_long, wintypes.HANDLE)(process):
             raise OSError(f'NtResumeProcess: 0x{failed & 0xffffffff:08x}')
-        notes = []
         try:
             child.wait(seconds)
+            # Windows starts a console host in the job. It exits when the sender too has detached.
+            if events:
+                until = time.monotonic() + 1
+                while job.others(child.pid) and time.monotonic() < until:
+                    time.sleep(0.01)
             if left := job.others(child.pid):
                 notes = [f'left running: {left}']
         except subprocess.TimeoutExpired:
@@ -143,6 +200,15 @@ def main(programs, results):
     Path(results).parent.mkdir(exist_ok=True)
     plan = json.loads((folder / 'runs.json').read_text(encoding='utf-8'))
 
+    # Only commands tied by a file or a rendezvous should see each other's temporary files.
+    runs = list(plan['runs'].items())
+
+    def group(run):
+        return run.get('case'), run.get('folder'), run['program']
+
+    shared = {group(run): i for i, (_, run) in enumerate(runs)
+              if 'input_file' in run or run.get('case') == 'tests_at_once'}
+
     def one(item, scratch):
         name, wanted = item
         started = time.monotonic()
@@ -153,9 +219,19 @@ def main(programs, results):
         program, start, environment = folder / wanted['program'], Path(scratch), wanted.get('environment', {})
         if 'folder' in wanted:
             own = start / name[:16]  # short, for the paths in it
-            start, temporary = own / wanted['started_in'], (own / 'tmp').as_posix()
+            start = own / wanted['started_in']
+            temp = own / 'tmp'
+            if group(wanted) in shared:
+                temp = Path(scratch) / f'shared-{shared[group(wanted)]}'
+            temporary = temp.as_posix()
             shutil.copytree(folder / 'folders' / wanted['folder'], start)
-            os.mkdir(temporary)
+            for link, (target, directory) in wanted.get('links', {}).items():
+                try:
+                    os.symlink(target, start / link, target_is_directory=directory)
+                except OSError as exc:
+                    if exc.winerror != 1314:  # An ordinary user may lack the privilege. Let the case see the missing link.
+                        raise
+            os.makedirs(temporary, exist_ok=True)
             arguments = [a.replace('$TMPDIR', temporary) for a in arguments]
             environment = {k: v.replace('$TMPDIR', temporary) for k, v in environment.items()} | {'TMPDIR': temporary}
         stdin = None
@@ -163,8 +239,17 @@ def main(programs, results):
             stdin = tempfile.TemporaryFile()
             stdin.write(base64.b64decode(wanted['stdin']))
             stdin.seek(0)
+        if 'input_file' in wanted:
+            try:
+                stdin = open(temp / wanted['input_file'], 'rb')
+            except OSError as exc:
+                return time.monotonic() - started, dict(name=name, case=wanted['case'], program=wanted['program'],
+                                                        count=len(runs), exit=None, stdout='', stderr='', note=None,
+                                                        notes=[f'cannot open input: Windows error {exc.winerror}'])
         code, stdout, stderr, notes = run(program, [wanted.get('name', str(program)), *arguments], wanted['seconds'],
-                                          os.environ | environment, start, stdin, wanted.get('case', name))
+                                          os.environ | environment, start, stdin, wanted.get('case', name), wanted)
+        if stdin:
+            stdin.close()
         panic = note.read_bytes() if note and note.exists() else None
         if 'folder' in wanted:
             stdout, stderr = (text.replace(temporary.encode(), b'$TMPDIR') for text in (stdout, stderr))
@@ -177,14 +262,23 @@ def main(programs, results):
     # Those with no folder start in an empty one.
     with (open(results, 'w', encoding='utf-8', newline='\n') as out, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch,
           ThreadPoolExecutor(plan['at_once'] or os.cpu_count()) as pool):
-        for took, result in pool.map(lambda item: one(item, os.path.realpath(scratch)), plan['runs'].items()):
-            if plan['at_once'] == 1 or result['notes']:
-                ended = 'no exit' if result['exit'] is None else f'exit 0x{result["exit"]:08x}'
-                print(f'{result["case"]} {result["name"]}: {ended}, {took:.2f} s {"; ".join(result["notes"])}', flush=True)
-            out.write(json.dumps(result) + '\n')
-            out.flush()
+        # Schedule the tests that meet first, in pairs, before other programs can occupy the workers.
+        if shared:
+            runs.sort(key=lambda item: (group(item[1]) not in shared, group(item[1])))
+        # Finish all producers before starting the runs that read their output.
+        for reads in (False, True):
+            items = (item for item in runs if ('input_file' in item[1]) == reads)
+            for took, result in pool.map(lambda item: one(item, os.path.realpath(scratch)), items):
+                if plan['at_once'] == 1 or result['notes']:
+                    ended = 'no exit' if result['exit'] is None else f'exit 0x{result["exit"]:08x}'
+                    print(f'{result["case"]} {result["name"]}: {ended}, {took:.2f} s {"; ".join(result["notes"])}', flush=True)
+                out.write(json.dumps(result) + '\n')
+                out.flush()
         print(f'{len(plan["runs"])} runs', flush=True)
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:])
+    if sys.argv[1] == 'interrupt':
+        interrupt(*sys.argv[2:])
+    else:
+        main(*sys.argv[1:])
