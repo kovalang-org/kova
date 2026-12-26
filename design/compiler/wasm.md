@@ -35,6 +35,8 @@ The alternative was one local for each value, which is simpler. A browser's opti
 
 A slot, a local whose address is taken, lies in the function's frame on a stack in linear memory, of 4 MiB. The stack comes first and grows down: one that overflows traps. It is as large as it is because slots don't share bytes, so that deep recursion ends at the browser's own limit in most programs, where the error says what happened; what no call reaches takes no memory.
 
+The built-in linker normally declares only an initial memory. For an embedded program, `build --internal-wasm-maximum-pages=2048` also sets a maximum (128 MiB). It must fit the stack and data rounded up to 64 KiB pages and cannot exceed 65,536 pages. This limits linear memory, not browser memory. The maximum belongs to the link, not to reusable code: browser builds always link anew, and the memory section distinguishes outputs with different limits.
+
 ## Tasks
 
 The transport for [tasks that suspend](build.md#implementation) is `os/browser/tasks.h`, with `tasks.mjs` for what only JavaScript can do: hold a promise, set a timer, ask for a turn.
