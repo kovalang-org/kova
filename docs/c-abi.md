@@ -41,12 +41,14 @@ The compiler doesn't check what happens inside C or behind a raw pointer. Run `k
 
 | C parameter | You pass | C gets |
 |---|---|---|
+| struct by value | the struct, as in `c::ClearBackground(c::GetColor(0x122342ff))` | a copy, without `mut` |
 | `const T*` | `x` | address of `x` for the call |
 | `T*` | `mut x` | address of `x`, writable, for the call |
 | pointer to items | `xs` or `mut xs` (array, slice, `List`) | address of the first item, non-null even for an empty run; pass the length yourself |
 | `const char*` | a NUL-free literal or string `const`, a null-checked `ptr::CString`, or a byte buffer | the bytes; a buffer must hold its own NUL |
 | any pointer | a `Ptr<T>` / `?Ptr<T>` you hold, or `null` | the pointer as is |
 
+- Test an optional buffer first: `if pixels != null { c::show(mut pixels) }`. C can write the items, not replace the buffer.
 - Any other `String` for a `const char*` is `c-string`: convert with `ptr::CString.from(own s) ?ptr::CString`, null when `s` holds a NUL byte. It doesn't copy.
 - Variadic arguments (`c::printf`) take typed numbers, C strings, pointers and `null`. A bare integer literal or `c::` constant needs its C type written: `c::fcntl(fd, c::F_SETFD, i32(c::FD_CLOEXEC))` (else `untyped-literal`). A float literal passes as a `double`.
 - `c::` types stay inside the package: a `pub` signature or field in a module other packages import can't name one (`c-in-pub`). A `pub const` may take its value from a `c::` number.
@@ -61,7 +63,7 @@ The compiler doesn't check what happens inside C or behind a raw pointer. Run `k
 A struct or enum of yours with a raw pointer field, or a field whose type names a `c::` type, is a **handle**:
 
 - It moves and has no automatic clone (`no-clone`).
-- Its pointer field is used where it lies: compared, assigned, or passed to a `c::` or `ptr::` call. Copying it into a local, literal, return or helper is `handle-pointer`. To take it out, `mem::replace(mut h.raw, null)`.
+- Its pointer field is used where it lies: compared, assigned, or passed to a `c::` or `ptr::` call. Pass a C struct field that holds pointers directly too, as in `c::IsAudioStreamProcessed(p.stream)`. Copying it into a local, literal, return or helper is `handle-pointer`. To take it out, `mem::replace(mut h.raw, null)`.
 - Passing the pointer to a C parameter without `const`, or to `ptr::write`, changes the handle: the function takes it `mut` and is called with `->` (`c-changes`).
 - If it owns a C resource, implement `std::Cleanup` and free it there (`kova doc ownership#cleanup`).
 - It stays in the task that made it. Add `std::AnyThread` only if the C library allows the object on other threads, one at a time. Without it, a `spawn` that takes it, or a `#c(blocks)` function that takes or returns it, is `thread-bound`.

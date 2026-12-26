@@ -81,12 +81,18 @@ fn (s: mut Walk)->c_misused(
             }
             let t: String = b.table_type_name(param.item, src)
             let name: String = s.fresh_name(b, src, "items") ?? "items"
+            let fix: String
+            if param.read_only {
+                fix = "bind the array first, as in `let ${name} = ${x}`, and pass `${name}`"
+            } else {
+                fix = "bind the array first, as in `var ${name}: [_]${t} = ${x}`, and pass `mut ${name}`"
+            }
             s.reports->add(
                 src,
                 node.start,
                 "type-mismatch",
                 "expected ${diag::an(t)}, found an array literal, `${x}`",
-                "bind the array first, as in `let ${name} = ${x}`, and pass `${name}`",
+                own fix,
             )
             return true
         }
@@ -137,6 +143,11 @@ fn (s: mut Walk)->c_misused(
         return true
     }
     if param.pointer && param.read_only {
+        let t: checked::Type = s.declared_type(b, src, a, place)
+        let got: checked::Type = s.narrow(s.path_of(src, a, place), t)
+        if s->optional_buffer(b, src, a, place, param, got, true) {
+            return true
+        }
         s.reports->add(
             src,
             node.start,
@@ -343,6 +354,39 @@ fn (s: mut Walk)->c_context(
     return true
 }
 
+// An optional buffer isn't a nullable C pointer. Asking only for `mut`
+// would leave the same problem at the next check.
+fn (s: mut Walk)->optional_buffer(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    param: WalkCparam,
+    t: checked::Type,
+    marked: bool,
+) bool {
+    if !t.is_optional() || !param.takes_items(b, b.run_item(t.item())) {
+        return false
+    }
+    let change: bool = !param.read_only && (marked || param.pointer)
+    let fix: String
+    if change {
+        fix = "test the buffer for null first, then pass it with `mut` inside the non-null branch; hold it in a `var` or take it as a `mut` parameter"
+    } else if marked {
+        fix = "test the buffer for null first, then pass it without `mut` inside the non-null branch"
+    } else {
+        fix = "test the buffer for null first, then pass it inside the non-null branch"
+    }
+    s.reports->add(
+        src,
+        a.expr(arg).start,
+        "optional-value",
+        "`${source_of(src, a, arg)}` is ${diag::an(b.table_type_name(t, src))}, which may be null, so C can't borrow its items",
+        own fix,
+    )
+    return true
+}
+
 // Why a value of type `got` can't be passed without `mut`. False where C takes
 // it, or where the types don't say.
 fn (s: mut Walk)->c_unfit(
@@ -392,6 +436,9 @@ fn (s: mut Walk)->c_unfit(
         && s.tested_earlier(src, a, inner, s.path_of(src, a, inner))
     ) {
         return false
+    }
+    if s->optional_buffer(b, src, a, arg, param, got, false) {
+        return true
     }
     if !extra && !param.read_only {
         s->c_unmarked(b, src, a, w, arg, got, x)
@@ -881,6 +928,9 @@ fn (s: mut Walk)->c_unlent(
     // Below, the place itself must be one that can change.
     if s.reason != 0 {
         return false
+    }
+    if !sliced && s->optional_buffer(b, src, a, inner, param, s.narrow(path, t), true) {
+        return true
     }
     let root: u32 = s.path_of(src, a, lent_root(a, whole))
     if root == 0 || !s.locals[s.root(root) - 1].writable || t.is_union() {

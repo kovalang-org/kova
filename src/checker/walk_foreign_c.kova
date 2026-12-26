@@ -244,6 +244,17 @@ struct WalkCparam {
     chars: bool = false,
 }
 
+// With no pointee type in the prototype, the item still needs C layout.
+fn (p: WalkCparam).takes_items(b: BodyInput, item: checked::Type) bool {
+    return (
+        item != checked::ERR
+        && (
+            item == p.item
+            || ((p.item == checked::VOID || p.item == checked::ERR) && b.types.c_readable(item))
+        )
+    )
+}
+
 fn (b: mut BodyInput)->c_param(src: diag::Source, params: c_table::TypeRun, i: usize) ?WalkCparam {
     let h: tables::ForeignHeader = b.headers.c()
     let id: c_table::TypeId = h.table.parameters(params)[i]
@@ -278,8 +289,10 @@ fn (b: mut BodyInput)->c_param(src: diag::Source, params: c_table::TypeRun, i: u
             return WalkCparam{ item: item, pointer: true, read_only: p.const_, chars: chars, .. }
         }
         _ => {
-            let t: ?checked::Type = b.c_value(h, id)
-            if t == null || t == checked::VOID {
+            // The formal can be the first use of a record, before even
+            // the call that produces its argument. Demand its layout here.
+            let t: ?checked::Type = b->c_result(id, false)
+            if t == null || t == checked::VOID || b.types.held_only(t) {
                 return null
             }
             return WalkCparam{ item: t, .. }
@@ -348,7 +361,27 @@ fn (s: mut Walk)->foreign_place(
     let k: checked::ExprKind = s.out.expr(s.value).kind
     var copied = false
     var mode = WalkWrite.Borrow
-    if !s.fixed_address(s.path) {
+    let items: bool = !address && b.run_item(got) != checked::ERR
+    if items {
+        // The items expression already carries the path and its indices.
+        // It must reach the original storage, not an aligned copy. A
+        // subscript on the way to a payload could end its proof.
+        if s.reads_copy(b, s.value) {
+            return null
+        }
+        if !s.fixed_address(s.path) {
+            for step in s.steps[first..] {
+                match step {
+                    checked::PathStep.Payload => mode = WalkWrite.Payload
+                    checked::PathStep.Field => {}
+                    _ => return null
+                }
+            }
+            if mode != WalkWrite.Payload {
+                return null
+            }
+        }
+    } else if !s.fixed_address(s.path) {
         // Borrowing a field inside a proven payload cannot replace its
         // wrapper. No subscript may invalidate the proof on the way in.
         if !address || s.steps.len() <= first {
@@ -455,6 +488,7 @@ fn (s: mut Walk)->foreign_place(
         checked::ExprKind.ListIndex => {
             if (
                 !address
+                && !items
                 && !got.is_number()
                 && !b.types.sized_record(got)
                 && !b.types.foreign_pointer(got)
@@ -462,7 +496,8 @@ fn (s: mut Walk)->foreign_place(
                 return null
             }
             if (
-                s.steps.len() > first + 1
+                !items
+                && s.steps.len() > first + 1
                 && (
                     !(got.is_number() || b.types.sized_record(got))
                     || b.copy_path(s.locals[s.root(s.path) - 1].type, s.steps[first..]) != false
@@ -486,7 +521,6 @@ fn (s: mut Walk)->foreign_place(
     if s.reason != 0 {
         return null
     }
-    let items: bool = !address && b.run_item(got) != checked::ERR
     if s.locals[s.root(s.path) - 1].writable {
         let held: usize = s.loans.len()
         s->reserve_path(s.path, s.origin(s.path), true, s.depth, items)
@@ -507,20 +541,6 @@ fn (s: mut Walk)->foreign_place(
     ) {
         s->reference_value(first, got, copied)
         return s.value
-    }
-    // An item's own index would be evaluated between the place and its items.
-    for i in first..<s.steps.len() {
-        match s.steps[i] {
-            checked::PathStep.Field => {}
-            _ => {
-                if !src.in_std {
-                    return null
-                }
-            }
-        }
-    }
-    if s.reason != 0 {
-        return null
     }
     return s->foreign_items(mut b, got, true)
 }
@@ -598,18 +618,34 @@ fn (b: BodyInput).checked_text(t: checked::Type) bool {
     return row.name == "ptr::CString" && b.types.module_of(row.src) == "std::ptr"
 }
 
-fn (s: Walk).c_string_operand(b: BodyInput, src: diag::Source, kind: ast::ExprKind) bool {
-    match kind {
-        ast::ExprKind.Name => {
-            let slot: usize = s.slot(src.spelling(kind.text))
-            return slot != 0 && b.checked_text(s.locals[slot - 1].type)
-        }
-        ast::ExprKind.Call => {
-            let f: ?tables::Callee = b.types.callee(kind.callee.text(src))
-            return f != null && b.checked_text(f.types.ret ?? checked::ERR)
-        }
-        _ => return false
+// Only the checked type tells us to project a CString's bytes. Add the
+// field outside any projections (including narrowing) of the operand.
+fn (s: mut Walk)->c_string(b: BodyInput, value: checked::ExprId) ?checked::ForeignArg {
+    s->pending_argument(false)
+    s->fact_input(b, value)
+    s->reserve(s.path, false, s.depth)
+    s->emit(checked::STRING, checked::ExprKind.Field{ object: value, index: 0, arm: null })
+    let text: ?checked::ExprId = s.value
+    if text == null {
+        return null
     }
+    let f: mut WalkEvents = mut s.events
+    let site: u32 = f.completed
+    if f.enabled && site != 0 && s.reason == 0 && s.pending == 0 {
+        let field = checked::ValueRow{
+            source: checked::STRING,
+            mode: checked::Mode.ReadView,
+            place: checked::PlaceId{ index: u32(f.projections.len()) },
+            backing: checked::Backing.Place,
+        }
+        f->inject(site, field, null)
+        let depth: u32 = f.depth_of(f.uses[usize(site - 1)].injection)
+        f.projections->push(
+            WalkProjection{ site: site, step: checked::Step.Field{ field: 0 }, depth: depth, .. },
+        )
+        f.uses[usize(site - 1)].expr = text
+    }
+    return checked::ForeignArg.String{ value: text }
 }
 
 fn (s: mut Walk)->c_argument(
@@ -631,29 +667,6 @@ fn (s: mut Walk)->c_argument(
             return null
         }
         ast::ExprKind.BorrowMut => return null
-        ast::ExprKind.Name, ast::ExprKind.Call => {
-            if (extra || (param.chars && param.read_only)) && s.c_string_operand(b, src, kind) {
-                let site: u32 = s.events->reserve()
-                let t: checked::Type = s->expr(mut b, src, a, arg, checked::ERR)
-                let v: ?checked::ExprId = s.value
-                if v == null {
-                    return null
-                }
-                if t.is_optional() || !b.checked_text(t) {
-                    return s->c_unpassed(mut b, src, a, w, arg, param, t, v)
-                }
-                s->pending_argument(false)
-                s->fact_input(b, v)
-                s->reserve(s.path, false, s.depth)
-                s->emit(checked::STRING, checked::ExprKind.Field{ object: v, index: 0, arm: null })
-                let text: ?checked::ExprId = s.value
-                if text == null {
-                    return null
-                }
-                s->expression_fact(b, site, text)
-                return checked::ForeignArg.String{ value: text }
-            }
-        }
         ast::ExprKind.String, ast::ExprKind.Float => {}
         _ => {
             if extra && parser::needs_context(inner, a) {
@@ -663,9 +676,14 @@ fn (s: mut Walk)->c_argument(
     }
     let outer: ?u32 = s.pointer_input
     let changing: bool = s.pointer_write
+    // Only the direct operand goes to C. A record is read by value;
+    // a pointer without const can change the handle it came from.
+    let observed: ?u32 = s.observed_field
     if param.pointer || extra {
         s.pointer_input = inner.index
         s.pointer_write = !param.read_only
+    } else if b.types.sized_record(param.item) {
+        s.observed_field = inner.index
     }
     let want: checked::Type
     if extra {
@@ -683,6 +701,7 @@ fn (s: mut Walk)->c_argument(
         want = param.item
     }
     let got: checked::Type = s->expr(mut b, src, a, arg, want)
+    s.observed_field = observed
     s.pointer_input = outer
     s.pointer_write = changing
     let value: ?checked::ExprId = s.value
@@ -703,6 +722,12 @@ fn (s: mut Walk)->c_argument(
     }
     if !param.pointer && !extra {
         return null
+    }
+    if (extra || (param.chars && param.read_only)) && b.checked_text(got) {
+        if got.is_optional() {
+            return s->c_unpassed(mut b, src, a, w, arg, param, got, value)
+        }
+        return s->c_string(b, value)
     }
     let pointer: ?u32 = got.base().named_index()
     if (
@@ -778,11 +803,7 @@ fn (s: mut Walk)->c_argument(
         }
         let run: checked::Type = s.out.expr(items).type
         let item: checked::Type = s->item(b, run)
-        // Pointers go only where C wants just these.
-        if (
-            item == param.item
-            || ((extra || param.item == checked::VOID) && b.types.c_readable(item))
-        ) {
+        if param.takes_items(b, item) {
             return checked::ForeignArg.Items{ value: items }
         }
         return s->c_unpassed(mut b, src, a, w, arg, param, got, value)
@@ -1122,13 +1143,7 @@ fn (s: mut Walk)->native_call(
                 }
                 s->turns_changed(b, s.events.turns.len(), true)
                 let t: checked::Type = s.out.expr(ref).type
-                if (
-                    b.is_loaded_slice(t)
-                    && (
-                        s->item(b, t) == param.item
-                        || (param.item == checked::VOID && b.types.c_readable(s->item(b, t)))
-                    )
-                ) {
+                if b.is_loaded_slice(t) && param.takes_items(b, s->item(b, t)) {
                     value = checked::ForeignArg.Items{ value: ref }
                 } else if (
                     !param.chars
