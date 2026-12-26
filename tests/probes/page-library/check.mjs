@@ -58,7 +58,17 @@ export async function run(library, { development, log = () => {} }) {
         is(table.text_kept(text), `${text}!`, "own text");
         is(table.maybe_text(text), text, "?String");
     }
-    is(table.text_back("\uD800"), "\uFFFD");
+    // At either end of the short copy, including the most bytes that fit and a non-ASCII last character.
+    for (const n of [1, 63, 64, 65]) {
+        is(table.text_back("€".repeat(n)), "€".repeat(n));
+        const prefix = "x".repeat(n - 1);
+        for (const last of ["z", "ä", "€", "😀", "\uD800", "\uDC00"]) {
+            const text = prefix + last;
+            const encoded = new TextEncoder().encode(text);
+            is(table.text_back(text), new TextDecoder().decode(encoded));
+            is(table.maybe_length(text), BigInt(encoded.length));
+        }
+    }
     throws(() => table.text_back(5), "TypeError", "`x`");
     throws(() => table.text_back(null), "TypeError", "`x`");
 
