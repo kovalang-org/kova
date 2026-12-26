@@ -1,0 +1,126 @@
+//! Once the package's type names are known, each file owns its tree and its diagnostics.
+//! Publish both in source order. Only the command knows which format results to report.
+import std
+import std::mem
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::javascript
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+
+// Amortise a worker and its formatter over at least this many files.
+const FILES_PER_WORKER: usize = 32
+
+struct ParsedFile {
+    unit: tables::Unit,
+    reports: diag::DiagnosticList,
+    format: ?String,
+}
+
+struct FileQueue {
+    budget: host::Budget,
+    next: usize = 0,
+    sources: List<diag::Source>,
+    lexed: List<lexer::Lexed>,
+    done: List<?ParsedFile>,
+}
+
+fn release_files(
+    sources: mut List<diag::Source>,
+    lexed: mut List<lexer::Lexed>,
+    declared: parser::Habits,
+    reports: mut diag::DiagnosticList,
+    formats: mut List<?String>,
+    budget: own host::Budget,
+    cpu: std::Cpu,
+) List<tables::Unit>!parser::Error {
+    let workers: usize = budget.workers
+    let n: usize = sources.len()
+    let queue = std::Mutex<FileQueue>.new(
+        FileQueue{
+            budget: own budget,
+            sources: mem::replace(mut sources, List<diag::Source>.new()),
+            lexed: mem::replace(mut lexed, List<lexer::Lexed>.new()),
+            done: List<?ParsedFile>.filled(n, null),
+            ..
+        },
+    )
+    taskgroup (cpu) {
+        for rank in 1..<workers {
+            spawn parse_files(queue, declared, rank)
+        }
+        parse_files(queue, declared, 0)
+    }
+    var units = List<tables::Unit>.new()
+    units->reserve(n)
+    formats->reserve(n)
+    lock mut queue {
+        mem::swap(mut lexed, mut queue.lexed)
+        mem::swap(mut sources, mut queue.sources)
+        for slot in mut queue.done {
+            let row: ?ParsedFile = mem::replace(mut slot, null)
+            if row == null {
+                return parser::Error.Syntax
+            }
+            units->push(own row.unit)
+            reports.items->append(own row.reports.items)
+            formats->push(own row.format)
+        }
+    }
+    return units
+}
+
+fn parse_files(queue: std::Mutex<FileQueue>, declared: parser::Habits, rank: usize) {
+    var reader = parser::ParseWorkspace.new()
+    var writer = parser::FormatWorkspace.new()
+    for {
+        let i: usize
+        var src = diag::Source.empty()
+        var run = lexer::Lexed.empty()
+        lock mut queue {
+            queue.budget->lower()
+            i = queue.next
+            if i == queue.sources.len() || rank >= queue.budget.workers {
+                return
+            }
+            queue.next += 1
+            mem::swap(mut src, mut queue.sources[i])
+            mem::swap(mut run, mut queue.lexed[i])
+        }
+        var reports = diag::DiagnosticList{ .. }
+        let file: ast::File!parser::Error = reader->parse(
+            mut src,
+            mut run.tokens,
+            mut reports,
+            false,
+            declared,
+        )
+        if file.error != null {
+            return
+        }
+        var format: ?String = null
+        if (
+            reports.items.len() == 0
+            && !src.in_dependency()
+            && !javascript::is_module_path(src.module)
+        ) {
+            // Release builds only report differences. Don't keep a second tree and
+            // token list for every unformatted file until the workers join.
+            let checked: parser::Outcome = writer->checked(mut src, file, mut run)
+            match checked {
+                parser::Outcome.Changed => format = own checked.src.text
+                _ => {}
+            }
+        }
+        lock mut queue {
+            queue.lexed[i] = own run
+            queue.done[i] = ParsedFile{
+                unit: tables::Unit{ src: own src, file: own file, .. },
+                reports: own reports,
+                format: own format,
+            }
+        }
+    }
+}

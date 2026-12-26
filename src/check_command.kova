@@ -935,6 +935,17 @@ fn (input: CheckInput).attempt(
     inputs.lines_later = (
         assets.later.known != null || assets.later.plan != null || assets.later.stored.len() != 0
     )
+    // Sample across source discovery and lexing, before asking for any file workers.
+    var budget: ?host::Budget = null
+    if (
+        input.release
+        && input.written_only
+        && input.report_format
+        && !input.skip_format
+        && input.local.files.len() >= 2 * FILES_PER_WORKER
+    ) {
+        budget = host::Budget.begin()
+    }
     let read: Read!std::IoError
     var layout: package::Layout = input.layout.clone() ?? package::Layout.new()
     if prepared != null && !prepared.needs_deps {
@@ -1081,13 +1092,35 @@ fn (input: CheckInput).attempt(
     if plan != null {
         declared = plan.declared()
     }
-    let parsed: List<tables::Unit>!parser::Error = checker::read_units_declared(
-        mut sources,
-        mut shapes,
-        mut lexed,
-        mut declared,
-        mut reports,
-    )
+    var formats = List<?String>.new()
+    let parsed: List<tables::Unit>!parser::Error
+    if budget != null && shapes.len() == 0 && sources.len() >= 2 * FILES_PER_WORKER {
+        // Either reading or lexing can outlast a sample. The name scan gives
+        // even a very large package a fresh interval before the first worker.
+        budget->refresh()
+        checker::lex_units(sources, shapes, mut lexed)
+        budget->refresh()
+        checker::declare_units(sources, lexed, mut declared)
+        budget->start(sources.len() / FILES_PER_WORKER)
+        let cpu = io.cpu()
+        parsed = release_files(
+            mut sources,
+            mut lexed,
+            declared,
+            mut reports,
+            mut formats,
+            own budget,
+            cpu,
+        )
+    } else {
+        parsed = checker::read_units_declared(
+            mut sources,
+            mut shapes,
+            mut lexed,
+            mut declared,
+            mut reports,
+        )
+    }
     if parsed.error != null {
         return check_refusal(input.dir, "front end could not retain a source tree")
     }
@@ -1126,12 +1159,22 @@ fn (input: CheckInput).attempt(
         ) {
             continue
         }
-        let formatted: parser::Outcome
-        if i < shapes.len() && shapes[i] != null {
-            formatted = parser::Outcome.Unchanged
-        } else {
-            formatted = formatter->checked(mut u.src, u.file, mut lexed[i])
+        let replaced: ?ReplacedSource = input.inputs.replacement(u.src.name)
+        if input.inputs.replaced.len() == 0 || (replaced != null && replaced.edit.len() != 0) {
+            u.typed = true
         }
+        if i < shapes.len() && shapes[i] != null {
+            formatted_so[i] = true
+            continue
+        }
+        if i < formats.len() {
+            let text: ?String = mem::replace(mut formats[i], null)
+            if text != null {
+                report_unformatted(u.src, text, mut reports)
+            }
+            continue
+        }
+        let formatted: parser::Outcome = formatter->checked(mut u.src, u.file, mut lexed[i])
         match formatted {
             parser::Outcome.Unchanged => formatted_so[i] = true
             // A layout that fails its own check is the formatter's mistake, never a reason
@@ -1157,10 +1200,6 @@ fn (input: CheckInput).attempt(
                     u.file = own formatted.file
                 }
             }
-        }
-        let replaced: ?ReplacedSource = input.inputs.replacement(u.src.name)
-        if input.inputs.replaced.len() == 0 || (replaced != null && replaced.edit.len() != 0) {
-            u.typed = true
         }
     }
     // A rewrite uses the full tree. Only the projected parse supplies
