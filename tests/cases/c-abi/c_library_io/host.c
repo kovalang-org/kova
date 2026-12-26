@@ -38,7 +38,7 @@ const char *__tsan_default_options(void) {
 
 static unsigned thread_count(void) {
 #ifdef _WIN32
-    return windows_threads();
+    return windows_threads(L"stash.dll");
 #elif defined(__APPLE__)
     thread_act_array_t threads;
     mach_msg_type_number_t count;

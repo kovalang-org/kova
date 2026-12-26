@@ -426,7 +426,7 @@ def main():
     parser.add_argument('--filter')
     parser.add_argument('--update', action='store_true')
     parser.add_argument('--verify-lowered', action='store_true')
-    parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64', 'browser-wasm', 'windows-x86_64'])
+    parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64', 'browser-wasm', 'windows-x86_64', 'windows-arm64'])
     parser.add_argument('--unjudged', action='store_true')
     parser.add_argument('--development', action='store_true')
     parser.add_argument('--heap', action='store_true')

@@ -7,13 +7,13 @@ The Kova compiler links a PIC static reader with the host C driver. Choose by **
 - `macos-arm64`: macOS release input, baseline arm64, deployment target 15.0. Verify with `python3 tools/cread.py macos-arm64`. The archive check inspects the architecture and deployment target of both the reader and compiler support; the final executable's load commands alone cannot prove those.
 - `linux-arm64`: Linux release input, ARMv8-A baseline, GNU libc 2.34. Verify with `python3 tools/cread.py linux-arm64`. Like the x86-64 baseline, this is a reader floor, not qualification of the whole compiler.
 - `linux-x86_64`: the ordinary compiler build, baseline CPU, GNU libc 2.34. This is a floor for the reader alone, not a claim about the rest of the executable.
-- `windows-x86_64`: baseline CPU, for the GNU ABI (llvm-mingw's libraries), linked by `tools/windows_compiler.py`. Verify with `python3 tools/cread.py windows-x86_64`.
+- `windows-x86_64` and `windows-arm64`: baseline CPU, for the GNU ABI (llvm-mingw's libraries), linked by `tools/windows_compiler.py`. Verify with `python3 tools/cread.py windows-x86_64` or `python3 tools/cread.py windows-arm64`.
 
 ## Source and update
 
 [Source](source) contains the shim and its transitive imports from the same revision ([Apache-2.0 WITH LLVM-exception](../../LICENSE)). It uses [Aro](../aro/README.md) from Zig 0.17.1 with the listed patches (`vendor/aro` Git tree `f98da989d5a18e4f5403598692e2d983ed1a73db`); retain the [Zig licence](../aro/LICENSE) for Aro, the standard library and compiler support. When redistributing the archives or linked binaries, also retain the notices for compiler support ported from LLVM and musl (`compiler-rt/`, `COPYRIGHT` and `musl-NOTICES` under `x86_64-linux-musl/` in the [runtime bundle](../runtime/VENDOR.md)).
 
-The producer uses the Linux x86-64 Zig 0.17.1 distribution including its matching `lib` (executable SHA-256 `58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b`). `source/build.sh` generates the binding from the public header with `zig translate-c` (baseline SHA-256: macOS arm64 `31da4f3a04d89ed030cd149a43bef28b2376d47cea4c4706717bf93beb4f3493`, Linux arm64 `e42d7642708b9eb9d0dbc976079a36e493b08da5dad7c6d6911cb559db07222b`, x86-64 `89d6ee9d7810ae3e4bf77eab15baff87eedb114820ac86673f6ee9cb3fbb5747`, Windows x86-64 `e11bee7b08125e62fd1b1e2fc8149d153ccc4441d7ae7ffd3435eac50721d5ef`), builds the stripped archive with compiler support and, for Linux, runs `pack.sh` with GNU binutils 2.45.1 for x86-64 or Fedora 43 `binutils-aarch64-linux-gnu` 2.45-1 for arm64. The packer numbers local anonymous symbols and read-only data sections in compiler support by table order instead of the worker-dependent Zig suffixes. It uses deterministic `ar` metadata and basename-only member names.
+The producer uses the Linux x86-64 Zig 0.17.1 distribution including its matching `lib` (executable SHA-256 `58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b`). `source/build.sh` generates the binding from the public header with `zig translate-c` (baseline SHA-256: macOS arm64 `31da4f3a04d89ed030cd149a43bef28b2376d47cea4c4706717bf93beb4f3493`, Linux arm64 `e42d7642708b9eb9d0dbc976079a36e493b08da5dad7c6d6911cb559db07222b`, x86-64 `89d6ee9d7810ae3e4bf77eab15baff87eedb114820ac86673f6ee9cb3fbb5747`, Windows x86-64 `e11bee7b08125e62fd1b1e2fc8149d153ccc4441d7ae7ffd3435eac50721d5ef`, Windows arm64 `ac876b39e1af704a69da6ebdf3af12826c366c41f277747f461d179667d0152a`), builds the stripped archive with compiler support and, for Linux, runs `pack.sh` with GNU binutils 2.45.1 for x86-64 or Fedora 43 `binutils-aarch64-linux-gnu` 2.45-1 for arm64. The packer numbers local anonymous symbols and read-only data sections in compiler support by table order instead of the worker-dependent Zig suffixes. It uses deterministic `ar` metadata and basename-only member names.
 
 From the repository root, on x86-64 Linux:
 
@@ -32,11 +32,11 @@ python3 tools/check_cread_archive.py "$work" --rebuild macos-arm64
 
 Zig produces the Darwin archive directly with basename-only members and zero timestamps. One worker (`-j1`) fixes the numbering of local symbols. The rebuild cross-links the probe for macOS 15.0. On an arm64 Mac run `python3 tools/check_cread_archive.py "$(mktemp -d)"` to link and execute the probe with the system C driver. Running on a newer Mac does not establish compatibility with macOS 15.
 
-For Windows x86-64, on the same producer:
+For Windows x86-64 or arm64, on the same producer:
 
 ```sh
 work=$(mktemp -d)
-python3 tools/check_cread_archive.py "$work" --rebuild windows-x86_64
+python3 tools/check_cread_archive.py "$work" --rebuild windows-x86_64  # or windows-arm64
 ```
 
 Zig builds it with one worker too, and `build.sh` renames the members, whose names hold the cache's path. No probe is linked: `kova.exe` on Windows is what tries it.

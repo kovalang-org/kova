@@ -13,6 +13,7 @@ case "$1" in
     macos-arm64) archive=libkova_cread.a; set -- -target aarch64-macos.15.0 -mcpu baseline -j1 ;;
     # The object is the same under either Windows ABI; Zig brings MinGW's headers.
     windows-x86_64) set -- -target x86_64-windows-gnu -mcpu baseline -j1 ;;
+    windows-arm64) set -- -target aarch64-windows-gnu -mcpu baseline -j1 ;;
     *) exit 2 ;;
 esac
 zig translate-c "$@" -lc -Ofast kova_cread.h > binding.zig

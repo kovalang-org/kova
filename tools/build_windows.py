@@ -4,7 +4,7 @@ check them.
 
   tools/build_windows.py OUT               # a new directory: OUT/<triple>/libkova-*.a, and OUT/check.exe
   tools/build_windows.py --check           # the same in a scratch directory
-  tools/build_windows.py --install KOVA    # the same, and x86-64's put beside the runtimes of the compiler KOVA
+  tools/build_windows.py --install KOVA    # the same, and the selected archives put beside KOVA
   tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
 
 The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. Linux and macOS releases
@@ -16,8 +16,9 @@ which it was, and the checks are of what that one wrote. For a release that is t
 Four things break in such a build with no message from the compiler or the linker, so `check_archives` and
 `check_image` look for each: a function without unwind tables, or whose tables a link drops; mimalloc's thread
 callbacks lost or out of order; a name of mimalloc's or a vendored library's left visible; a call that only
-Microsoft's `vcruntime` or a newer Windows answers. The x86-64 archives are linked into `windows_check.c`'s program by
-`lld-link`, and that image is checked here. OUT/check.exe also runs on Windows, where it exits 0 if all works.
+Microsoft's `vcruntime` or a newer Windows answers. The selected archives (`--target=windows-arm64` or the default
+`windows-x86_64`) are linked into `windows_check.c`'s program by `lld-link`, and that image is checked here.
+OUT/check.exe also runs on Windows, where it exits 0 if all works.
 """
 
 import argparse
@@ -37,7 +38,21 @@ from build_runtime import C_ENV, ROOT
 import runtime_conformance
 import runtime_entries
 
-X64, ARM64 = TRIPLES = ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
+
+class Target:
+    """One Windows processor as Clang, MinGW, LLD and the installed compiler name it."""
+
+    def __init__(self, name, arch, machine):
+        self.name = name
+        self.triple = f'{arch}-pc-windows-msvc'
+        self.mingw = f'{arch}-w64-mingw32'
+        self.machine = f'/machine:{machine}'
+        self.runtime = f'{arch}-windows'
+
+
+DEFAULT = Target('windows-x86_64', 'x86_64', 'x64')
+TARGETS = {t.name: t for t in (DEFAULT, Target('windows-arm64', 'aarch64', 'arm64'))}
+X64, ARM64 = TRIPLES = tuple(t.triple for t in TARGETS.values())
 KIT = Path('vendor/runtime/windows-headers.tar.xz')
 KIT_SHA256 = '6bf0460f02d91b89799c4ba71ad9655e7b53128086d4e41bf9368f5c8fac1808'
 CHECK, TLS = Path('tools/windows_check.c'), Path('tools/windows_tls.c')
@@ -362,15 +377,16 @@ def suite_flags(name, mode):
 
 
 def read_suites(built, headers):
-    """Has Clang read the suites for both processors: only the Windows lane builds them whole, and nothing yet for arm64."""
+    """Has Clang read the suites for both processors: only the Windows lane builds them whole, for each target."""
     entries = runtime_entries.flag(built / 'obj')
     build_runtime.parallel([
         partial(run, [*cc(headers, triple), *suite_flags(name, 'development'), entries, '-fsyntax-only', f'lib/runtime/os/{name}_test.c'],
                 cwd=ROOT) for triple in TRIPLES for name in SUITES])
 
 
-def link_suites(built, headers, out):
-    """The suites as OUT/<suite>_<mode>.exe, x86-64, from the archives and the start-up file that `link_check` left in BUILT."""
+def link_suites(built, headers, out, target):
+    """The suites as OUT/<suite>_<mode>.exe, from the archives and the start-up file that `link_check` left in BUILT."""
+    triple = target.triple
     scratch = built / 'obj/suites'
     scratch.mkdir()
     entries = runtime_entries.flag(built / 'obj')
@@ -382,13 +398,13 @@ def link_suites(built, headers, out):
     for mode in SUITE_MODES:
         for name in SUITES:
             first = [f'-I{absent}'] if name == 'absent' else []
-            jobs.append(partial(run, [*cc(headers, X64), *first, *suite_flags(name, mode), entries, '-c',
+            jobs.append(partial(run, [*cc(headers, triple), *first, *suite_flags(name, mode), entries, '-c',
                                       f'lib/runtime/os/{name}_test.c', '-o', scratch / f'{name}_{mode}.o'], cwd=ROOT))
-        jobs.append(partial(run, [*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', f'-DLIBRARY=L"library_{mode}.dll"',
+        jobs.append(partial(run, [*cc(headers, triple), '-O2', '-Wall', '-Wextra', '-Werror', f'-DLIBRARY=L"library_{mode}.dll"',
                                   '-c', LIBRARY_HOST, '-o', scratch / f'host_{mode}.o'], cwd=ROOT))
     build_runtime.parallel(jobs)
-    libraries = import_libraries(built, scratch, SUITE_IMPORTS)
-    archives = [built / X64 / f'libkova-{a}.a' for a in CHECKED]
+    libraries = import_libraries(built, scratch, SUITE_IMPORTS, target)
+    archives = [built / triple / f'libkova-{a}.a' for a in CHECKED]
     common = ['/nologo', '/nodefaultlib', '/opt:ref', '/opt:noicf', '/stack:8388608']
     tls = built / 'obj' / f'{TLS.stem}.o'
     for mode in SUITE_MODES:
@@ -400,7 +416,7 @@ def link_suites(built, headers, out):
                  *libraries, cwd=scratch)
 
 
-def import_libraries(out, folder, more, *, lld=None):
+def import_libraries(out, folder, more, target=DEFAULT, *, lld=None):
     """An import library in FOLDER for each DLL, of the functions in IMPORTS and in `more`."""
     libraries = []
     for dll, names in IMPORTS.items():
@@ -408,19 +424,22 @@ def import_libraries(out, folder, more, *, lld=None):
         exports = '\n'.join(dict.fromkeys([*names, *more.get(dll, '').split()]))
         definition.write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
         libraries.append(definition.with_suffix('.lib'))
-        lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out, lld=lld)
+        lld_link('/lib', target.machine, f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out, lld=lld)
     return libraries
 
 
-def link_check(out, headers):
-    """OUT/check.exe and its map, by lld-link, from the x86-64 archives and import libraries made of IMPORTS."""
+def link_check(out, headers, target):
+    """OUT/check.exe and its map, by lld-link, from the archives and import libraries made of IMPORTS."""
     scratch = out / 'obj'
+    triple = target.triple
     for source in (CHECK, TLS):
-        run([*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', '-c', source, '-o', scratch / f'{source.stem}.o'], cwd=ROOT)
-    libraries = import_libraries(out, scratch, CHECK_IMPORTS)
+        # CaptureStackBackTrace follows the frame chain on arm64.
+        run([*cc(headers, triple), '-O2', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',
+             '-c', source, '-o', scratch / f'{source.stem}.o'], cwd=ROOT)
+    libraries = import_libraries(out, scratch, CHECK_IMPORTS, target)
     lld_link('/nologo', '/nodefaultlib', '/entry:kova_entry', '/subsystem:console', '/opt:ref', '/opt:noicf',
              '/out:check.exe', '/map:obj/check.map', *(f'obj/{source.stem}.o' for source in (CHECK, TLS)),
-             *(f'{X64}/libkova-{a}.a' for a in CHECKED), *libraries, cwd=out)
+             *(f'{triple}/libkova-{a}.a' for a in CHECKED), *libraries, cwd=out)
     return (out / 'check.exe').read_bytes(), (scratch / 'check.map').read_text()
 
 
@@ -429,7 +448,7 @@ class Image:
 
     def __init__(self, data):
         pe, = struct.unpack_from('<I', data, 0x3c)
-        count, = struct.unpack_from('<H', data, pe + 6)
+        machine, count = struct.unpack_from('<HH', data, pe + 4)
         optional_size, = struct.unpack_from('<H', data, pe + 20)
         optional = pe + 24
         self.base, = struct.unpack_from('<Q', data, optional + 24)
@@ -446,7 +465,8 @@ class Image:
             self.dlls.add(data[start:data.index(b'\0', start)].decode())
             entry += 20
         rva, size = directory[3]
-        self.unwound = {struct.unpack_from('<I', data, at(rva) + k)[0] for k in range(0, size, 12)} if size else set()
+        row = 12 if machine == 0x8664 else 8
+        self.unwound = {struct.unpack_from('<I', data, at(rva) + k)[0] for k in range(0, size, row)} if size else set()
         self.callbacks = []
         if directory[9][0]:
             table, = struct.unpack_from('<Q', data, at(directory[9][0]) + 24)
@@ -498,12 +518,12 @@ def release(assets):
 INSTALL = ('runtime-dev', 'runtime-release', 'runtime-library', 'std', 'heap', 'support')
 
 
-def install(built, kova):
+def install(built, kova, target=DEFAULT):
     """The archives `host::windows_inputs` names, beside this compiler's own."""
-    place = Path(kova).resolve(strict=True).parent / 'kova-runtime/x86_64-windows'
+    place = Path(kova).resolve(strict=True).parent / 'kova-runtime' / target.runtime
     place.mkdir(parents=True, exist_ok=True)
     for name in INSTALL:
-        shutil.copyfile(built / X64 / f'libkova-{name}.a', place / f'libkova-{name}.a')
+        shutil.copyfile(built / target.triple / f'libkova-{name}.a', place / f'libkova-{name}.a')
 
 
 def collect_headers(lib, out):
@@ -535,7 +555,9 @@ def main():
     what.add_argument('--check', action='store_true')
     what.add_argument('--install', type=Path, metavar='KOVA')
     what.add_argument('--headers', type=Path, nargs=2, metavar=('LIB', 'OUT'))
+    parser.add_argument('--target', choices=TARGETS, default=DEFAULT.name)
     args = parser.parse_args()
+    target = TARGETS[args.target]
     clang = shutil.which('clang')
     if not clang or not shutil.which(linker()):
         tool = 'lld-link' if clang else 'clang'
@@ -552,11 +574,11 @@ def main():
         built = build(out, headers)
         wrong = [w for archives in built.values() for w in check_archives(archives)]
         if not wrong:
-            image, map_text = link_check(out, headers)
-            wrong = list(check_image(Image(image), map_text, built[X64]))
+            image, map_text = link_check(out, headers, target)
+            wrong = list(check_image(Image(image), map_text, built[target.triple]))
             read_suites(out, headers)
         if args.install and not wrong:
-            install(out, args.install)
+            install(out, args.install, target)
         shutil.rmtree(out / 'obj')
     if wrong:
         print('the C built for Windows is wrong:', *wrong, sep='\n  ', file=sys.stderr)

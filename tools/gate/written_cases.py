@@ -289,7 +289,7 @@ class Written(run_cases.Case):
     def execute(self, lane, text, target, tests):
         native = target == case_files.HOST
         self.emulated = bool(target and not native)
-        self.windows = target == 'windows-x86_64'
+        self.windows = bool(target) and target.startswith('windows-')
         self.counts = counts = lane['actions']
         if target:
             self.target_flags = [f'--target={target}']
@@ -453,7 +453,7 @@ def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
         excluded += len(tests) - len(selected)
         active = selected + active
         if has_hosts(case, text):
-            if target == 'windows-x86_64':
+            if target.startswith('windows-'):
                 active.append(('host', None))
             elif native:
                 host_variants = [('host', None if flag == '--sanitize' else flag) for flag in run_cases.hosts(case)]

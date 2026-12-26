@@ -10,9 +10,11 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import build_windows
 import windows_cases
 import windows_run
 import target_cases  # puts tools/gate on the path
@@ -179,10 +181,11 @@ class Rows(unittest.TestCase):
             with TemporaryDirectory() as tmp, patch.object(windows_cases, 'passes', return_value=modes), redirect_stdout(io.StringIO()):
                 path = Path(tmp) / 'batch'
                 path.write_text(json.dumps(dict(name='a' * 40, case=name, program='tests.exe', count=1, notes=notes)) + '\n')
-                self.assertEqual(windows_cases.judge(None, Path(tmp), path, name, False, False), expected)
+                self.assertEqual(windows_cases.judge(SimpleNamespace(target=build_windows.DEFAULT), Path(tmp), path, name, False, False), expected)
 
     def test_the_ratchet_names_cases_that_exist(self):
-        self.assertFalse(target_cases.read_ratchet(windows_cases.TARGET).names() - target_cases.corpus())
+        for target in ('windows-x86_64', 'windows-arm64'):
+            self.assertFalse(target_cases.read_ratchet(target).names() - target_cases.corpus())
 
 
 class Traces(unittest.TestCase):

@@ -43,7 +43,7 @@ for mode in windows_lane.MODES:
         for suffix, where, lines in (('deep', 'main', windows_lane.DEEP), ('deep_task', 'a task', windows_lane.DEEP_TASK)):
             RESULTS[f'tasks_{mode}_{linker}_{suffix}'] = (
                 0xc0000409, b'', lines.replace(b' N\n', b' 1309\n') if mode == 'development' else windows_lane.deep(where), [])
-        RESULTS[f'records_{mode}_{linker}'] = 0, windows_lane.RECORDS, b'', []
+        RESULTS[f'records_{mode}_{linker}'] = 0, windows_lane.RECORDS % 32, b'', []
         RESULTS[f'headers_{mode}_{linker}'] = 0, windows_lane.HEADERS, b'', []
         RESULTS[f'tasks_{mode}_{linker}_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
     for linker in ('lld', 'own'):
@@ -51,19 +51,25 @@ for mode in windows_lane.MODES:
 
 
 class Judge(unittest.TestCase):
-    def judge(self, results):
+    def judge(self, results, target='windows-x86_64'):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
             path = Path(tmp) / 'results.jsonl'
             path.write_text(''.join(json.dumps(
                 {'name': name, 'exit': code, 'stdout': base64.b64encode(stdout).decode(),
                  'stderr': base64.b64encode(stderr).decode(), 'notes': notes}) + '\n'
                 for name, (code, stdout, stderr, notes) in results.items()))
-            return windows_lane.judge(path), out.getvalue()
+            return windows_lane.judge(path, target), out.getvalue()
 
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
         self.assertIn('71 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+
+    def test_mingw_long_double_changes_the_record_on_arm64(self):
+        arm = {name: (0, windows_lane.RECORDS % 16, b'', []) for name in RESULTS if name.startswith('records_')}
+        status, text = self.judge(RESULTS | arm, 'windows-arm64')
+        self.assertEqual(status, 0, text)
+        self.assertEqual(self.judge(RESULTS, 'windows-arm64')[0], 1)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)

@@ -5,17 +5,19 @@
   tools/windows_cases.py judge RESULTS [the same] [--record]       judge what windows_run.py wrote
   tools/windows_cases.py vm VM [the same] [--record]               all of it, with a Windows VM of this machine
 
+Use `--target=windows-arm64` on both build and judge for arm64 instead of x86-64.
+
 VM is a command with four of its own: `VM start` boots a clean Windows, or fails while someone else uses it, `VM stop` ends
 it, `VM put FILE` copies a file to its user's folder, and `VM sh COMMAND` runs a line of cmd.exe there. That user should be an
 ordinary one, not an administrator.
 
 Every case is built three times: for release, with the checking heap, and as a development build, whose panics are held to
-the same text but for the traces it adds. A case passes if all three do, by the ratchet tests/targets/windows-x86_64.txt
+the same text but for the traces it adds. A case passes if all three do, by the ratchet tests/targets/<target>.txt
 (target_cases.py). Its programs run by way of windows_relay.py, so the case runner goes over the cases once to collect
 them all and once more to judge what they did.
 
 The compiler is kova-out/compiler's (dev_compiler.py) or `$KOVA`; what build_windows.py makes is put beside its runtimes.
-`gh workflow run tests.yml -f only=windows-x86_64` does the three steps on GitHub's machines (tools/gate/README.md "Windows"),
+`gh workflow run tests.yml -f only=windows-arm64` (or `-f only=windows-x86_64`) does the three steps on GitHub's machines (tools/gate/README.md "Windows"),
 with `-f tier=full` over every case, else over a sample (`--sample`).
 """
 
@@ -35,11 +37,11 @@ import zipfile
 
 import pinned
 from gzip_fuzz import fuzz as zlib_source
+import build_windows
 import windows_lane
 import target_cases  # also puts tools/gate on the path
 from chunks import case_filter, case_rows, select, stage_cases
 
-TARGET = 'windows-x86_64'
 TOOLS = Path(__file__).resolve().parent
 MODES = {'release': [], 'development': ['--development'], 'checking heap': ['--heap']}
 SECONDS = 60  # that one run has there: enough for a slow machine that runs others beside it
@@ -74,7 +76,7 @@ def libraries(store, env):
 def passes(compiler, what, store, words):
     """The case runner's rows for each mode, its programs run by windows_relay.py's `what`."""
     # What the runner itself is given is no part of a program's run.
-    kova, env = compiler
+    kova, env, target = compiler.kova, compiler.env, compiler.target.name
     (store / 'environment').write_text(json.dumps(env))
     env = dict(env, KOVA_INTERNAL_RUNNER=f'{sys.executable} {TOOLS / "windows_relay.py"} {what} {store}')
     with tempfile.TemporaryDirectory(prefix='kova-windows-') as scratch:
@@ -85,9 +87,9 @@ def passes(compiler, what, store, words):
         for mode, flags in MODES.items():
             report = Path(scratch) / 'report.jsonl'
             report.unlink(missing_ok=True)
-            print(f'{TARGET}: {what}: {mode}', flush=True)
+            print(f'{target}: {what}: {mode}', flush=True)
             ran = subprocess.run([*target_cases.DELEGATED, sys.executable, '-B', TOOLS / 'gate/check_cases.py', kova, cases,
-                                  '--mode=written-static', f'--target={TARGET}', *flags, *(['--unjudged'] if what == 'note' else []),
+                                  '--mode=written-static', f'--target={target}', *flags, *(['--unjudged'] if what == 'note' else []),
                                   f'--jobs={os.cpu_count()}', f'--report={report}'], env=env)
             if ran.returncode not in (0, 1) or not report.is_file():
                 sys.exit(f'the case runner stopped (exit {ran.returncode})')
@@ -144,10 +146,11 @@ def answers(results, store):
 
 
 def judge(kova, store, results, words, record, sampled):
+    target = kova.target.name
     notes = answers(results, store)
     modes = list(passes(kova, 'answer', store, words))
     rows = {name: worse([mode[name] for mode in modes]) for name in modes[0]}
-    ratchet = target_cases.read_ratchet(TARGET)
+    ratchet = target_cases.read_ratchet(target)
     failing = ratchet.failing
     problems = [f'{path.read_text()}: no Windows result for {path.name}' for path in (store / 'missing').iterdir()]
     for name, row in rows.items():
@@ -176,7 +179,7 @@ def judge(kova, store, results, words, record, sampled):
     report.write_text(''.join(json.dumps(row) + '\n' for row in rows.values()))
     # An administrator may make links, so on GitHub's machines some cases pass that an ordinary user's can't: a note.
     known = {name for name, row in rows.items() if row['status'] == 'pass'} <= ratchet.names()
-    return target_cases.check(TARGET, report, record=record and not problems, new_ok=known,
+    return target_cases.check(target, report, record=record and not problems, new_ok=known,
                               scope=rows.keys() if words else None, sampled=sampled, out=sys.stdout) or int(bool(problems))
 
 
@@ -216,9 +219,11 @@ def main():
     for name in ('build', 'judge', 'vm'):
         command = commands.add_parser(name)
         if name == 'vm':
+            command.set_defaults(target=build_windows.DEFAULT.name)
             command.add_argument('command_of_vm', metavar='VM', help='what its commands start with')
         else:
             command.add_argument('path', type=Path)
+            command.add_argument('--target', choices=build_windows.TARGETS, default=build_windows.DEFAULT.name)
         if name != 'build':
             command.add_argument('--record', action='store_true', help='add the cases that pass beyond the ratchet')
         which = command.add_mutually_exclusive_group()
@@ -230,14 +235,13 @@ def main():
         names = sorted(target_cases.case_paths())[args.shard - 1::4]
         args.filter = ','.join(f'={name}' for name in names)
     if args.sample:
-        names = target_cases.pass_sample(target_cases.RATCHETS[TARGET], target_cases.case_paths())
+        names = target_cases.pass_sample(target_cases.RATCHETS[args.target], target_cases.case_paths())
         args.filter = ','.join(f'={name}' for name in sorted(names))
     with tempfile.TemporaryDirectory(prefix='kova-windows-') as store:
         store = Path(store)
         # A private copy: neither overwrite an installed runtime nor change another lane's target list.
-        built = windows_lane.Kova(store, target_cases.DEV_COMPILER)
-        libraries(store, built.env)
-        kova = built.kova, built.env
+        kova = windows_lane.Kova(store, target_cases.DEV_COMPILER, target=build_windows.TARGETS[args.target])
+        libraries(store, kova.env)
         if args.command == 'build':
             return note(kova, store, args.path, args.filter)
         results = args.path if args.command == 'judge' else store / 'results.jsonl'

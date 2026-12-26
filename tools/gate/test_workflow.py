@@ -351,16 +351,29 @@ class Matrix(unittest.TestCase):
         self.assertTrue(self.started('no-such-lane'))  # where test.py refuses it
 
     def test_windows_in_full_or_by_name(self):
-        jobs = re.split(r'^  ([\w-]+):\n', (WORKFLOWS / 'tests.yml').read_text().split('\njobs:\n', 1)[1], flags=re.M)
+        caller = (WORKFLOWS / 'tests.yml').read_text().split('\n  windows:\n')[1]
+        self.assertIn("(!inputs.only && inputs.tier == 'full') || startsWith(inputs.only, 'windows-')", caller)
+        self.assertIn('fail-fast: false', caller)
+        self.assertIn('["windows-x86_64","windows-arm64"]', caller)
+        self.assertIn('target: ${{ matrix.target }}', caller)
+        windows = (WORKFLOWS / 'windows.yml').read_text()
+        jobs = re.split(r'^  ([\w-]+):\n', windows.split('\njobs:\n', 1)[1], flags=re.M)
         jobs = dict(zip(jobs[1::2], jobs[2::2]))
         for name in ['windows-runtime', 'windows-cases', 'windows-compiler', 'windows-bootstrap']:
-            self.assertIn("    if: (!inputs.only && inputs.tier == 'full') || ", jobs[name])
+            self.assertIn('!inputs.only', jobs[name])
             self.assertIn(f"inputs.only == '{name}'", jobs[name])
+        for name in ('windows-runtime', 'windows-cases'):
+            self.assertIn('inputs.only == inputs.target', jobs[name])
+            self.assertIn('target: ${{ inputs.target }}', jobs[name])
+        programs = (WORKFLOWS / 'windows-programs.yml').read_text()
+        self.assertIn("inputs.target == 'windows-arm64' && 'windows-11-arm' || 'windows-2025'", programs)
+        self.assertIn('PROGRAMS: ${{ inputs.target }}-${{ inputs.shard }}', programs)
+        self.assertEqual(programs.count('--target="$ONLY"'), 2)
         self.assertIn("inputs.only == 'windows-bootstrap'", jobs['windows-compiler'])
-        self.assertIn("(!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-compiler'", jobs['windows-check'])
+        self.assertIn("inputs.only == 'windows-compiler'", jobs['windows-check'])
         self.assertIn('    needs: windows-compiler\n', jobs['windows-check'])
         self.assertIn('    needs: [windows-source, windows-compiler]', jobs['windows-bootstrap'])
-        self.assertIn('always() &&', jobs['windows-report'])
+        self.assertIn('if: always()', jobs['windows-report'])
         self.assertIn('kova-out/C/kova.exe "$env:RUNNER_TEMP" --sample', jobs['windows-bootstrap'])
         self.assertIn('    needs: [windows-runtime, windows-cases, windows-compiler, windows-check, windows-bootstrap]', jobs['windows-report'])
         self.assertIn('fail-fast: false', jobs['windows-cases'])
@@ -371,14 +384,21 @@ class Summary(unittest.TestCase):
     def test_windows_requires_each_selected_job_even_if_its_build_failed(self):
         jobs = {'windows-runtime': 'success', 'windows-cases': 'failure',
                 'windows-compiler': 'success', 'windows-check': 'cancelled'}
-        for only, red in [('', ['windows-bootstrap', 'windows-cases', 'windows-compiler']),
-                          ('windows-bootstrap', ['windows-bootstrap']), ('windows-runtime', []),
-                          ('windows-x86_64', ['windows-cases'])]:
-            with self.subTest(only=only), TemporaryDirectory() as tmp:
+        x64, arm = 'windows-x86_64', 'windows-arm64'
+        for target, only, red in [
+                (x64, '', ['windows-bootstrap', 'windows-cases', 'windows-compiler']),
+                (arm, '', ['windows-cases']),
+                (x64, 'windows-bootstrap', ['windows-bootstrap']),
+                (x64, 'windows-compiler', ['windows-compiler']),
+                (x64, 'windows-runtime', []), (arm, 'windows-runtime', []),
+                (x64, 'windows-cases', ['windows-cases']), (arm, 'windows-cases', ['windows-cases']),
+                (x64, x64, ['windows-cases']), (arm, arm, ['windows-cases'])]:
+            with self.subTest(target=target, only=only), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 subprocess.run(['git', 'init', '-q', tmp], check=True)
                 env = dict(TIER='full', ONLY=only, GITHUB_SHA='a' * 40, AT='', GITHUB_OUTPUT=str(root / 'output'),
                            GITHUB_STEP_SUMMARY=str(root / 'summary'),
+                           WINDOWS_TARGET=target,
                            WINDOWS_JOBS=json.dumps({key: dict(result=value) for key, value in jobs.items()}))
                 with patch.object(workflow, 'ROOT', root), patch.dict('os.environ', env):
                     self.assertEqual(workflow.windows(root / 'report'), int(bool(red)))
@@ -452,7 +472,8 @@ class CommitStatus(unittest.TestCase):
         self.assertEqual(start({self.MAC, *self.OTHERS}), [running])
         self.assertEqual(start(None), [running])  # statuses past one page: none read as missing
         self.assertEqual([context for context, _, _ in commit_statuses(False, tier='full', platform='linux-x86_64')],
-                         ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Windows', 'full / x86-64 Linux'])
+                         ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Windows',
+                          'full / arm64 Windows', 'full / x86-64 Linux'])
 
     def test_a_scheduled_main_has_no_macos_job_and_marks_none(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
@@ -532,11 +553,12 @@ class CommitStatus(unittest.TestCase):
                                                     'description': 'failed: macos-arm64',
                                                     'target_url': 'https://server/o/r/actions/runs/7'})
 
-    def test_windows_starts_and_ends_one_status_even_though_two_jobs_post_it(self):
-        for phase, job, state in [('start', 'windows-source', 'pending'), ('end', 'windows-report', 'failure')]:
-            requests, _ = self.post(phase, TIER='full', GITHUB_JOB=job)
-            posted = json.loads(requests[-1].data)
-            self.assertEqual((posted['context'], posted['state']), ('full / x86-64 Windows', state))
+    def test_each_windows_target_starts_and_ends_its_own_status(self):
+        for target, name in workflow.WINDOWS.items():
+            for phase, state in [('start', 'pending'), ('end', 'failure')]:
+                requests, _ = self.post(phase, TIER='full', WINDOWS_TARGET=target)
+                posted = json.loads(requests[-1].data)
+                self.assertEqual((posted['context'], posted['state']), (f'full / {name}', state))
 
     def test_a_start_reads_the_commits_statuses_once_then_posts(self):
         read, *posts = self.post('start', combined={'total_count': 1, 'statuses': [
@@ -612,16 +634,23 @@ class Permissions(unittest.TestCase):
         self.assertEqual(publish.count('uses: actions/download-artifact@'), 1)
         self.assertIn('pattern: archive-*\n', publish)
 
-    def test_release_yml_grants_the_call_of_tests_yml_what_tests_yml_asks(self):
-        """A called workflow gets no more than its caller's job grants: asking more fails the release at its start."""
+    def test_nested_workflows_grant_only_what_the_next_one_asks(self):
+        """A called workflow asking for more than its caller grants fails the release at its start."""
         def scopes(block):
             return dict(re.findall(r'^ +([a-z-]+): ([a-z]+)', block, re.M))
-        asked = scopes(re.search(r'^permissions:\n((?: +.*\n)+)', (WORKFLOWS / 'tests.yml').read_text(), re.M)[1])
-        call = re.search(r'^    uses: \./\.github/workflows/tests\.yml\n    permissions:\n((?:      .*\n)+)',
-                         (WORKFLOWS / 'release.yml').read_text(), re.M)
-        self.assertTrue(call, 'release.yml: its call of tests.yml grants no permissions')
-        self.assertEqual(asked['statuses'], 'write')
-        self.assertEqual(scopes(call[1]), asked)
+
+        for caller, called in [('release', 'tests'), ('tests', 'windows'), ('windows', 'windows-programs')]:
+            text = (WORKFLOWS / f'{called}.yml').read_text()
+            asked = scopes(re.search(r'^permissions:\n((?: +.*\n)+)', text, re.M)[1])
+            expected = {'contents': 'read'}
+            if called != 'windows-programs':
+                expected['statuses'] = 'write'
+            self.assertEqual(asked, expected)
+            jobs = re.split(r'^  [\w-]+:\n', (WORKFLOWS / f'{caller}.yml').read_text().split('\njobs:\n')[1], flags=re.M)
+            calls = [job for job in jobs if f'uses: ./.github/workflows/{called}.yml' in job]
+            self.assertTrue(calls, caller)
+            for call in calls:
+                self.assertEqual(scopes(re.search(r'^    permissions:\n((?:      .*\n)+)', call, re.M)[1]), asked)
 
 
 if __name__ == '__main__':

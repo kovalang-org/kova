@@ -313,17 +313,21 @@ def artifact_output(tier, sha):
     return 'name=' + artifact(tier, sha)
 
 
+WINDOWS = {'windows-x86_64': 'x86-64 Windows', 'windows-arm64': 'arm64 Windows'}
+
+
 def windows(out):
     """The Windows jobs run outside test.py. Require every selected job, even one skipped after a failed build."""
     tier, only = os.environ['TIER'], os.environ.get('ONLY')
+    target = os.environ['WINDOWS_TARGET']
     jobs = json.loads(os.environ['WINDOWS_JOBS'])
     required = {'windows-runtime': ['windows-runtime'], 'windows-cases': ['windows-cases'],
                 'windows-compiler': ['windows-compiler', 'windows-check'],
                 'windows-bootstrap': ['windows-compiler', 'windows-bootstrap']}
-    if only:
-        selected = ['windows-runtime', 'windows-cases'] if only == 'windows-x86_64' else [only]
+    if only or target == 'windows-arm64':
+        selected = ['windows-runtime', 'windows-cases'] if not only or only == target else [only]
         required = {lane: required[lane] for lane in selected}
-    folder = ROOT / '.git/kova-test' / tier / f'{tested_commit()}-windows-x86_64'
+    folder = ROOT / '.git/kova-test' / tier / f'{tested_commit()}-{target}'
     folder.mkdir(parents=True)
     lanes, sections = {}, []
     for lane, names in required.items():
@@ -376,7 +380,7 @@ def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_
     it wrote none), the lanes that didn't pass, `job.status` and the Host tools step's outcome."""
     contexts = {target: f'{tier} / {name}' for target, name in JOBS.items()}
     if tier == 'full':
-        contexts['windows'] = 'full / x86-64 Windows'
+        contexts.update({target: f'{tier} / {name}' for target, name in WINDOWS.items()})
     if os.environ.get('NO_MAC') == 'true':  # tests.yml starts no macOS job: nothing would end its mark
         del contexts['macos-arm64']
     if os.environ.get('SPLIT') == 'true':
@@ -458,9 +462,8 @@ def status(phase):
                 red = red_lanes(json.loads((folders[0] / 'verdicts.json').read_text()))
         server, repository = os.environ['GITHUB_SERVER_URL'], os.environ['GITHUB_REPOSITORY']
         run = f'{server}/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
-        windows_job = os.environ.get('GITHUB_JOB') in ('windows-source', 'windows-report')
         for context, state, description in commit_statuses(
-                end, tier=tier, platform='windows' if windows_job else host_target(),
+                end, tier=tier, platform=os.environ.get('WINDOWS_TARGET') or host_target(),
                 posted=() if end else posted_contexts(sha), result=result,
                 red=red, job_status=os.environ.get('JOB_STATUS', ''), setup=os.environ.get('SETUP', '')):
             github(f'statuses/{sha}', {'state': state, 'context': context, 'description': description,

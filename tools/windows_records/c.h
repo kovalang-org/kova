@@ -10,7 +10,7 @@ struct tight { char tag; int a : 3; int : 4; long long n; };
 #pragma pack(pop)
 union shared { float value; long long : 7; int low : 9; };
 struct far { char tag; _Alignas(32) int32_t n; };
-// A `long double` has 16 bytes, of which 10 count.
+// MinGW has 16 bytes for `long double` on x86-64, 8 on arm64.
 struct exact { char tag; long double value; };
 
 struct one { int8_t a; };

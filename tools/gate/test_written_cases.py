@@ -231,10 +231,11 @@ class WrittenCases(unittest.TestCase):
 
     def test_windows_build_failure_is_not_an_absent_case(self):
         self.fixture(('main', 'exit: 0\n'))
-        for code, error in [(1, b'error[manifest]: bad input'), (0, b'error: build failed'), (0, b'')]:
-            with TemporaryDirectory() as work, patch('case_program.command', return_value=(code, b'', error)):
-                row, _, message = written.run('kova', self.case, Path(work), self.root, 'windows-x86_64')
-                self.assertEqual(row['status'], 'fail', message)
+        for target in ('windows-x86_64', 'windows-arm64'):
+            for code, error in [(1, b'error[manifest]: bad input'), (0, b'error: build failed'), (0, b'')]:
+                with TemporaryDirectory() as work, patch('case_program.command', return_value=(code, b'', error)):
+                    row, _, message = written.run('kova', self.case, Path(work), self.root, target)
+                    self.assertEqual(row['status'], 'fail', message)
 
     def test_target_program_strips_only_a_matching_final_emulator_note(self):
         note = b'qemu: uncaught target signal 6 (Aborted) - core dumped\n'

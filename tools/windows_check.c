@@ -22,7 +22,9 @@ size_t kova___mi_current_thread_count(void);
 double kova_math_sin(double), kova_math_cos(double), kova_math_pow(double, double);
 void kova_crypto_sha256(const uint8_t *, size_t, uint8_t *);
 size_t kova_checksum_crc32c(uint32_t *, const uint8_t *, size_t);
+#ifdef __x86_64__
 bool kova__crypto_aes_gcm_cpu(void);
+#endif
 void kova_crypto_aes128gcm_expand(const uint8_t *, uint8_t *);
 int32_t kova_crypto_aes128gcm_seal(const uint8_t *, const uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t,
                                    uint8_t *);
@@ -93,6 +95,12 @@ static void check_heap(void) {
     CHECK(wrong == 0);
 }
 
+#ifdef __aarch64__
+#define FP "+w"
+#else
+#define FP "+x"
+#endif
+
 static void check_std(int argc) {
     CHECK(kova_math_sin(1) == 0.8414709848078965 && kova_math_cos(1) == 0.5403023058681398);
     CHECK(kova_math_pow(2, 0.5) == 1.4142135623730951);
@@ -101,16 +109,24 @@ static void check_std(int argc) {
     CHECK(memcmp(digest, "\xba\x78\x16\xbf\x8f\x01\xcf\xea", 8) == 0);
     uint32_t crc = 0xffffffff;
     size_t done = kova_checksum_crc32c(&crc, (const uint8_t *)"123456789", 9);
-    CHECK(done == 9 && ~crc == 0xe3069283); // 9: by the CPU's instruction, not left to the caller's tables
+#ifdef __aarch64__
+    // The caller's tables handle all the bytes on arm64 Windows.
+    bool checksum = done == 0 && crc == 0xffffffff;
+#else
+    bool checksum = done == 9 && ~crc == 0xe3069283;
+#endif
+    CHECK(checksum);
 
-    // GCM's test case 2, a zero key, nonce and block, in the assembly: a CPU of any runner has its instructions.
+    // GCM's test case 2, a zero key, nonce and block, in assembly on x86-64, portable C on arm64.
     // The six values live across it, in registers a function must leave alone on Windows but not elsewhere.
     static uint8_t key[1024], zero[1000], sealed[1016], opened[1000];
     double a = argc * 1.5, b = argc * 2.5, c = argc * 3.5, d = argc * 4.5, e = argc * 5.5, f = argc * 6.5;
-    __asm__("" : "+x"(a), "+x"(b), "+x"(c), "+x"(d), "+x"(e), "+x"(f));
+    __asm__("" : FP(a), FP(b), FP(c), FP(d), FP(e), FP(f));
     kova_crypto_aes128gcm_expand(zero, key);
     int32_t status = kova_crypto_aes128gcm_seal(key, zero, zero, 0, zero, 16, sealed);
-    CHECK(kova__crypto_aes_gcm_cpu());
+#ifdef __x86_64__
+    if (!kova__crypto_aes_gcm_cpu()) status = -1; // the register check must exercise the assembly
+#endif
     CHECK(status == 0 && memcmp(sealed, "\x03\x88\xda\xce", 4) == 0 && memcmp(sealed + 16, "\xab\x6e\x47\xd4", 4) == 0);
     status = kova_crypto_aes128gcm_seal(key, zero, zero, 20, zero, sizeof zero, sealed);
     memset(opened, 1, sizeof opened);
@@ -118,7 +134,7 @@ static void check_std(int argc) {
     CHECK(status == 0 && memcmp(opened, zero, sizeof zero) == 0);
     sealed[500] ^= 1;
     CHECK(kova_crypto_aes128gcm_open(key, zero, zero, 20, sealed, sizeof sealed, opened) != 0);
-    __asm__("" : "+x"(a), "+x"(b), "+x"(c), "+x"(d), "+x"(e), "+x"(f));
+    __asm__("" : FP(a), FP(b), FP(c), FP(d), FP(e), FP(f));
     CHECK(a + b + c + d + e + f == argc * 24.0);
 }
 
@@ -137,7 +153,11 @@ __attribute__((noinline)) static int depth(int n, void **frames) {
 
 static LONG CALLBACK skip_fault(EXCEPTION_POINTERS *fault) {
     if (fault->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef __aarch64__
+    fault->ContextRecord->Pc += 4; // one instruction
+#else
     fault->ContextRecord->Rip += 2; // the size of `movl (%rax), %ecx`
+#endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -150,7 +170,11 @@ static void check_image(void) {
     CHECK(RtlLookupFunctionEntry((uintptr_t)kova_crypto_sha256, &base, NULL) != NULL);
     CHECK(base == (uintptr_t)GetModuleHandleW(NULL));
     AddVectoredExceptionHandler(1, skip_fault);
+#ifdef __aarch64__
+    __asm__ volatile("mov x0, #0\n ldr w1, [x0]" ::: "x0", "x1");
+#else
     __asm__ volatile("xorl %%eax, %%eax\n movl (%%rax), %%ecx" ::: "rax", "rcx");
+#endif
     CHECK(true); // back from a fault
     CHECK(getenv("SystemRoot") != NULL);
 }

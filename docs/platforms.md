@@ -39,7 +39,7 @@ Without `--target`, a command builds for the machine it runs on, unless the pack
 
 On Linux or a Mac, `kova build --target=windows-x86_64` writes an `.exe` in `kova-out/windows-x86_64/dev/`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
 
-Windows on arm64 is for `kova check` only. If a compiler lacks `kova-runtime/x86_64-windows/`, you can check for x86-64 too, but need a distribution with that runtime to build.
+Releases support `kova check` for `windows-arm64`. To build for it, use a compiler with the arm64 Windows runtime installed. If a compiler lacks `kova-runtime/x86_64-windows/`, you can check for x86-64 too, but need a distribution with that runtime to build.
 
 Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
 
@@ -68,7 +68,7 @@ scp kova-out/macos-arm64/release/app mac:
 
 - `kova build --target=OS-ARCH` writes into `kova-out/OS-ARCH/<mode>/`, so a build for another platform never replaces this machine's `kova-out/<mode>/`. `--out-dir=DIR` writes into `DIR`, as for any build.
 - A program of pure Kova needs nothing but `kova`: Kova's own linker writes it. A Linux program is a static executable that runs on any Linux of its architecture. A macOS program links only the system library every Mac has and is signed as Apple silicon requires, so a copy runs as it is.
-- A C library for Linux or macOS (`lib<name>.a` and `lib<name>.so`, or `lib<name>.dylib` on macOS) and `--sanitize` builds are made on a machine of their target, which has their C compiler, C library and sanitizer runtimes; for another target they are an error that says so. For `windows-x86_64`, an install with the Windows runtime and llvm-mingw can [build a DLL](c-abi.md#linking) on Linux, macOS or Windows.
+- A C library for Linux or macOS (`lib<name>.a` and `lib<name>.so`, or `lib<name>.dylib` on macOS) and `--sanitize` builds are made on a machine of their target, which has their C compiler, C library and sanitizer runtimes; for another target they are an error that says so. For `windows-x86_64` or `windows-arm64`, an install with the Windows runtime and llvm-mingw can [build a DLL](c-abi.md#linking) on Linux, macOS or Windows.
 
 ## Programs with C
 

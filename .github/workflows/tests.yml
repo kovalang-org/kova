@@ -418,146 +418,22 @@ jobs:
           python3 tests/probes/watchdog.py "$timeout" --verbose --kill-after=5 150 \
             python3 tests/probes/zig_interop.py check "$RUNNER_TEMP/interop" "$MANIFEST"
 
-  # Resolve at once, including abbreviated commit IDs. Every build and judge must use the same tree.
-  windows-source:
-    if: ${{ (!inputs.only && inputs.tier == 'full') || startsWith(inputs.only, 'windows-') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      sha: ${{ steps.source.outputs.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: source
-        run: |
-          sha=$(git rev-parse --verify --end-of-options "${AT:-$GITHUB_SHA}^{commit}")
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - name: Commit status
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/gate/workflow.py status start
-
-  # The compiler on Windows, in full: Linux builds it and does the cases, then Windows does them.
-  windows-compiler:
-    needs: windows-source
-    if: (!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-compiler' || inputs.only == 'windows-bootstrap'
-    name: Compiler for Windows
-    env:
-      ONLY: windows-compiler
-      GREEN: ''
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ needs.windows-source.outputs.sha }}
-          persist-credentials: false
-      - run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
-      - run: python3 tools/dev_compiler.py
-      - run: KOVA=kova-out/compiler/bin/kova python3 tools/windows_compiler.py ${{ inputs.only != 'windows-bootstrap' && '--tests' || '' }} "$RUNNER_TEMP/compiler"
-      - run: python3 tools/compiler_cases.py ${{ inputs.only == 'windows-bootstrap' && '--sample' || '' }} "$RUNNER_TEMP/compiler"
-      - run: tar --zstd -cf compiler.tar.zst -C "$RUNNER_TEMP/compiler" .  # thousands of small files
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: windows-compiler
-          path: compiler.tar.zst
-          if-no-files-found: error
-          overwrite: true
-
-  windows-check:
-    if: (!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-compiler'
-    needs: windows-compiler
-    name: Compiler on x86-64 Windows
-    permissions: {}  # it needs no checkout: the runner's script comes with the cases
-    runs-on: windows-2025
-    timeout-minutes: 45
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: windows-compiler
-      - run: tar -xf compiler.tar.zst
-      - run: python compiler_run.py kova.exe .
-
-  windows-bootstrap:
-    if: (!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-bootstrap'
-    needs: [windows-source, windows-compiler]
-    name: Bootstrap on x86-64 Windows
-    permissions:
-      contents: read
-    runs-on: windows-2025
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: &windows-checkout Build from source in a checkout whose name includes spaces and many characters
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ needs.windows-source.outputs.sha }}
-          persist-credentials: false
-          path: *windows-checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: windows-compiler
-      - run: tar -xf ../compiler.tar.zst -C "$env:RUNNER_TEMP"
-      - run: |
-          $env:KOVA = "$env:RUNNER_TEMP\kova.exe"
-          python tools/windows_compiler.py --bootstrap kova-out
-      - run: python "$env:RUNNER_TEMP/compiler_run.py" kova-out/C/kova.exe "$env:RUNNER_TEMP" --sample
-
-  windows-runtime:
-    needs: windows-source
-    if: (!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-x86_64' || inputs.only == 'windows-runtime'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/windows-programs.yml
-    with:
-      at: ${{ needs.windows-source.outputs.sha }}
-      shard: runtime
-
-  windows-cases:
-    needs: windows-source
-    if: (!inputs.only && inputs.tier == 'full') || inputs.only == 'windows-x86_64' || inputs.only == 'windows-cases'
-    permissions:
-      contents: read
+  # Keep each target's dependencies and verdict together: a matrix alone exposes only a combined result.
+  windows:
+    if: (!inputs.only && inputs.tier == 'full') || startsWith(inputs.only, 'windows-')
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.tier == 'full' && '["1","2","3","4"]' || '["sample"]') }}
-    uses: ./.github/workflows/windows-programs.yml
+        target: >-
+          ${{ fromJSON(inputs.only == 'windows-arm64' && '["windows-arm64"]' ||
+              (!inputs.only || inputs.only == 'windows-runtime' || inputs.only == 'windows-cases') &&
+              '["windows-x86_64","windows-arm64"]' || '["windows-x86_64"]') }}
+    uses: ./.github/workflows/windows.yml
+    permissions:
+      contents: read
+      statuses: write
     with:
-      at: ${{ needs.windows-source.outputs.sha }}
-      shard: ${{ matrix.shard }}
-
-  windows-report:
-    if: ${{ always() && ((!inputs.only && inputs.tier == 'full') || startsWith(inputs.only, 'windows-')) }}
-    needs: [windows-runtime, windows-cases, windows-compiler, windows-check, windows-bootstrap]
-    name: x86-64 Windows
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Windows verdicts
-        id: report
-        env:
-          WINDOWS_JOBS: ${{ toJSON(needs) }}
-        run: python3 tools/gate/workflow.py windows "$RUNNER_TEMP/report"
-      - if: always() && steps.report.outputs.name
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: ${{ steps.report.outputs.name }}
-          path: ${{ runner.temp }}/report
-          if-no-files-found: error
-          overwrite: true
-      - name: Commit status
-        if: always()
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          JOB_STATUS: ${{ job.status }}
-        run: python3 tools/gate/workflow.py status end
+      target: ${{ matrix.target }}
+      tier: ${{ inputs.tier }}
+      only: ${{ inputs.only }}
+      at: ${{ inputs.at }}

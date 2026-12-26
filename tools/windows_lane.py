@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""The Windows lane: programs built on Linux, run on a Windows x86-64 machine, judged on Linux.
+"""The Windows lane: programs built on Linux, run on a Windows machine, judged on Linux.
 
   tools/windows_lane.py build DIR       the executables, and windows_run.py, which runs them there, in the new folder DIR
   tools/windows_lane.py judge RESULTS   judge what windows_run.py wrote
 
-`gh workflow run tests.yml -f only=windows-x86_64` runs the three steps (tools/gate/README.md "Windows").
+`gh workflow run tests.yml -f only=windows-arm64` (or `-f only=windows-x86_64`) runs the three steps (tools/gate/README.md "Windows").
 
 Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Six are
 Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/), one of tasks and waits
@@ -42,7 +42,7 @@ from case_program import streams
 import seed_build
 import workflow
 
-LANE = 'windows-x86_64'
+DEFAULT = build_windows.DEFAULT
 TOOLS = Path(__file__).resolve().parent
 
 
@@ -95,7 +95,8 @@ two tokens differ: true
 TASKS_PANIC = b'panic: division by zero at src/main.kova:176:18\n'
 TASKS_TRACE = b'  in share src/main.kova:176:18\n'
 # The first line has sizes and offsets of Windows' own, by Clang.
-RECORDS = b'''layouts 32 28 12 1 8 14 6 8 4 64 32 8 4
+# A char followed by MinGW's long double: 16-byte alignment on x86-64, 8 on arm64.
+RECORDS = b'''layouts 32 28 12 1 8 14 6 8 4 64 %d 8 4
 bits -8589932577, -8589931591, -8589931565
 zeros 2 9 6, tight 1 2199023255552
 shared 2.5, far 42, exact 0.5
@@ -270,32 +271,30 @@ CALLED = {
 # `kova` reads a header for Windows as Clang does for MinGW, whose `long double` and packed records the archives' triple
 # lacks. With a section for each function that Clang makes unwind tables in COMDATs that name no symbol: Kova's linker
 # refuses them, and lld-link drops them.
-RECORDS_ABI = ['--target=x86_64-w64-mingw32', '-mms-bitfields', '-fno-function-sections', '-fno-data-sections']
+RECORDS_ABI = ['-mms-bitfields', '-fno-function-sections', '-fno-data-sections']
 
 
 class Kova:
     """The compiler, and the archives that its programs are linked with."""
 
-    def __init__(self, scratch, default=None):
+    def __init__(self, scratch, default=None, *, target=DEFAULT):
+        self.target = target
         self.scratch = scratch
         self.kova, self.env = compiler(scratch, default)
         # A case can override CC. Leave the prefixed driver where `kova` looks next.
         tools = llvm_mingw.programs()
-        self.env['CC'] = str(tools / 'x86_64-w64-mingw32-clang')
+        self.env['CC'] = str(tools / f'{self.target.mingw}-clang')
         self.env['PATH'] = os.pathsep.join((self.env['PATH'], str(tools)))
         self.headers = headers = build_windows.unpack(scratch)
-        self.cc = [*build_windows.cc(headers, build_windows.X64), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
+        self.cc = [*build_windows.cc(headers, target.triple), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
         self.built = scratch / 'built'
         self.built.mkdir()
-        build_windows.build(self.built, headers, [build_windows.X64])
-        self.archives_image, _ = build_windows.link_check(self.built, headers)
-        build_windows.install(self.built, self.kova)
-        self.imports = sorted((self.built / 'obj').glob('*.lib'))  # as link_check leaves them
-        self.tls = self.built / 'obj' / f'{build_windows.TLS.stem}.o'
+        build_windows.build(self.built, headers, [target.triple])
+        build_windows.install(self.built, self.kova, target)
 
     def archives(self, runtime):
         """The archives to link, in the order they are looked through."""
-        return [self.built / build_windows.X64 / f'libkova-{name}.a' for name in (f'runtime-{runtime}', 'std', 'heap', 'support')]
+        return [self.built / self.target.triple / f'libkova-{name}.a' for name in (f'runtime-{runtime}', 'std', 'heap', 'support')]
 
     def compile(self, source, *flags):
         made = self.scratch / f'{source.stem}.obj'
@@ -309,11 +308,11 @@ class Kova:
         program = TOOLS / 'windows_program'
         missing = self.env | dict(CC='', PATH='')
         for package, env, flags, expected in [
-            (program, missing, [], ('error[not-supported]', 'llvm-mingw', '$CC', 'x86_64-w64-mingw32-clang', 'PATH')),
-            (program, missing, ['--sanitize'], ('error[not-supported]', 'sanitizers', 'windows-x86_64')),
+            (program, missing, [], ('error[not-supported]', 'llvm-mingw', '$CC', f'{self.target.mingw}-clang', 'PATH')),
+            (program, missing, ['--sanitize'], ('error[not-supported]', 'sanitizers', self.target.name)),
             (library, self.env, ['--static'], ('static library', '.lib', '.dll')),
         ]:
-            ran = subprocess.run([self.kova, 'build', '--target=windows-x86_64', *flags, '.'],
+            ran = subprocess.run([self.kova, 'build', f'--target={self.target.name}', *flags, '.'],
                                  cwd=package, env=env, capture_output=True, text=True)
             if not ran.returncode or not all(word in ran.stderr for word in expected):
                 raise SystemExit(f'{ran.args}: expected refusal naming {expected}, got {ran.stderr!r}')
@@ -322,7 +321,7 @@ class Kova:
         with (library / 'src/cbs.kova').open('a') as source:
             source.write('\nexport c fn data() {}\n\nexport c fn exports() {}\n\nexport c fn library() {}\n')
         products = self.scratch / 'products'
-        command = [self.kova, 'build', '--target=windows-x86_64', f'--out-dir={products}', '.']
+        command = [self.kova, 'build', f'--target={self.target.name}', f'--out-dir={products}', '.']
         subprocess.run(command, cwd=library, env=self.env, check=True)
 
         def contents():
@@ -349,7 +348,7 @@ class Kova:
     def build(self, program, mode, **env):
         folder, source, _ = PACKAGES[program]
         out = self.scratch / f'{program}_{mode}'
-        subprocess.run([self.kova, 'build', '--target=windows-x86_64', f'--out-dir={out}',
+        subprocess.run([self.kova, 'build', f'--target={self.target.name}', f'--out-dir={out}',
                         *(['--release'] if mode == 'release' else []), source], cwd=TOOLS / folder, env=self.env | env, check=True)
         return out
 
@@ -358,28 +357,32 @@ def link(entry, to, *inputs):
     subprocess.run([build_windows.linker(), '/nologo', '/nodefaultlib', '/subsystem:console', f'/entry:{entry}', f'/out:{to}', *inputs], check=True)
 
 
-def link_pairs(out, scratch):
+def link_pairs(out, scratch, target=DEFAULT):
     """The Kova programs, each by lld-link and by `kova build`."""
-    kova = Kova(scratch)
+    kova = Kova(scratch, target=target)
     kova.check_refusals()
+    image, _ = build_windows.link_check(kova.built, kova.headers, target)
+    imports = sorted((kova.built / 'obj').glob('*.lib'))  # as link_check leaves them
+    tls = kova.built / 'obj' / f'{build_windows.TLS.stem}.o'
     called = []
     for dll, names in CALLED.items():
         definition = (scratch / f'called-{dll}').with_suffix('.def')
         definition.write_text(f'LIBRARY {dll}\nEXPORTS\n' + '\n'.join(names.split()) + '\n')
         called.append(definition.with_suffix('.lib'))
-        build_windows.lld_link('/lib', '/nologo', '/machine:x64', f'/def:{definition}', f'/out:{called[-1]}', cwd=scratch)
+        build_windows.lld_link('/lib', '/nologo', target.machine, f'/def:{definition}', f'/out:{called[-1]}', cwd=scratch)
     for program, (folder, _, c) in PACKAGES.items():
-        own = [kova.compile(TOOLS / folder / c, *(RECORDS_ABI if program == 'records' else []))] if c else []
+        flags = [f'--target={target.mingw}', *RECORDS_ABI] if program == 'records' else []
+        own = [kova.compile(TOOLS / folder / c, *flags)] if c else []
         for mode in MODES:
             made = scratch / f'{program}_{mode}.obj'
             kova.build(program, mode, KOVA_INTERNAL_OBJECT=str(made))
             # As Kova's linker does: 8 MiB for the first thread's stack, and no two functions made one.
             link('kova_entry', out / f'{program}_{mode}_lld.exe', '/stack:0x800000', '/opt:ref,noicf', made, *own,
-                 kova.tls, *kova.archives('dev' if mode == 'development' else 'release'), *kova.imports,
+                 tls, *kova.archives('dev' if mode == 'development' else 'release'), *imports,
                  *(called if program == 'headers' else []))
             driver = LINKERS[program][1]
             shutil.copy(kova.build(program, mode) / f'{program}.exe', out / f'{program}_{mode}_{driver}.exe')
-    (out / 'archives.exe').write_bytes(kova.archives_image)
+    (out / 'archives.exe').write_bytes(image)
     return kova
 
 
@@ -388,13 +391,13 @@ def dll_hosts(kova, out):
     cases = TOOLS.parent / 'tests/cases/c-abi'
     host = TOOLS / 'windows_dll_host'
     for package in (cases / 'c_library_dlclose', cases / 'c_callbacks', host):
-        subprocess.run([kova.kova, 'build', '--target=windows-x86_64', f'--out-dir={out}', '.'],
+        subprocess.run([kova.kova, 'build', f'--target={kova.target.name}', f'--out-dir={out}', '.'],
                        cwd=package, env=kova.env, check=True)
     subprocess.run([kova.env['CC'], '-Wall', '-Wextra', '-Werror', '-static', '-DC_HOST', 'host.c',
                     '-o', out / 'c_host.exe'], cwd=host, check=True)
 
 
-def build(out):
+def build(out, target):
     out.mkdir(parents=True)
     out = out.absolute()
     lld = build_windows.linker()
@@ -405,12 +408,12 @@ def build(out):
         scratch = Path(scratch)
         for dll in ('kernel32', 'absent'):  # Windows has no absent.dll
             (scratch / f'{dll}.def').write_text(f'LIBRARY "{dll}.dll"\nEXPORTS\n' + '\n'.join(KERNEL32.split()) + '\n')
-            subprocess.run([lld, '/lib', '/machine:x64', f'/def:{scratch}/{dll}.def', f'/out:{scratch}/{dll}.lib'],
+            subprocess.run([lld, '/lib', target.machine, f'/def:{scratch}/{dll}.def', f'/out:{scratch}/{dll}.lib'],
                            check=True)
-        subprocess.run(['clang', '--no-default-config', '--target=x86_64-pc-windows-msvc', '-ffreestanding', '-O1',
+        subprocess.run(['clang', '--no-default-config', f'--target={target.triple}', '-ffreestanding', '-O1',
                         '-Wall', '-Wextra', '-Werror', '-c', TOOLS / 'windows_fixtures.c', '-o', scratch / 'fixtures.obj'], check=True)
-        kova = link_pairs(out, scratch)
-        build_windows.link_suites(kova.built, kova.headers, out)
+        kova = link_pairs(out, scratch, target)
+        build_windows.link_suites(kova.built, kova.headers, out, target)
         dll_hosts(kova, out)
         for program in sorted({program for program, _, _ in RUNS.values()}):
             if not (out / f'{program}.exe').exists():
@@ -426,12 +429,14 @@ def build(out):
     return 0
 
 
-def judge(results):
+def judge(results, target=DEFAULT.name):
     rows = {}
     for line in results.read_text().splitlines():
         result = json.loads(line)
         name = result['name']
         wanted = RUNS[name][2]
+        if name.startswith('records_'):
+            wanted = wanted % (16 if target == 'windows-arm64' else 32)
         stdout, stderr = (base64.b64decode(result[s], validate=True) for s in ('stdout', 'stderr'))
         if counted(name):
             print(f'{name}:\n' + (stdout + stderr[:4000]).decode(errors='replace'))
@@ -446,11 +451,11 @@ def judge(results):
             except ValueError as difference:
                 print(str(difference)[:2000])
     ratchet = target_cases.Ratchet(RUNS.keys() - FAILING.keys(), FAILING)
-    problems, new, _ = target_cases.judge(LANE, rows, ratchet, RUNS.keys())
+    problems, new, _ = target_cases.judge(target, rows, ratchet, RUNS.keys())
     problems += [f'FAIL {name}: passes, but {FAILING[name]}' for name in new]
     # A known failure that never ran shows nothing.
     problems += [f'FAIL {name}: no result' for name in FAILING.keys() - rows.keys()]
-    print(target_cases.tally(LANE, rows, ratchet))
+    print(target_cases.tally(target, rows, ratchet))
     print(''.join(line + '\n' for line in problems), end='')
     return int(bool(problems))
 
@@ -459,8 +464,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('build', 'judge'))
     parser.add_argument('path', type=Path)
+    parser.add_argument('--target', choices=build_windows.TARGETS, default=DEFAULT.name)
     args = parser.parse_args()
-    return {'build': build, 'judge': judge}[args.command](args.path)
+    if args.command == 'build':
+        return build(args.path, build_windows.TARGETS[args.target])
+    return judge(args.path, args.target)
 
 
 if __name__ == '__main__':
