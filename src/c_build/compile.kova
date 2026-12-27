@@ -571,6 +571,22 @@ fn (batch: Objects).compile_c(
         let result: host::RunResult = try host::run_c_compile(argv, options, io)
         return CompileRun{ result: own result, trace: null }
     }
+    if host::is_clang_driver(words[0]) && words[words.len() - 1].ends_with(".c") {
+        let poison: String = poison_file(out)
+        if write_side_file(poison, clock_poison_text(null), io).error == null {
+            var timeless = List<String>.from([argv[0].clone(), "-imacros", own poison])
+            target::append_c_flags(mut timeless, argv[1..])
+            let run: host::ObservedRun = try host::run_observed(timeless, options, io)
+            if run.result.term != host::Term.Exited{ code: 0 } {
+                // It uses the clock, or is wrong: the plain compile says which, and nothing is kept.
+                let result: host::RunResult = try host::run_c_compile(argv, options, io)
+                return CompileRun{ result: own result, trace: null }
+            }
+            if plain_configuration(run.trace, io) {
+                return CompileRun{ result: own run.result, trace: own run.trace }
+            }
+        }
+    }
     let run: host::ObservedRun = try host::run_observed(argv, options, io)
     if (
         run.result.term == host::Term.Exited{ code: 0 }
@@ -580,6 +596,48 @@ fn (batch: Objects).compile_c(
         return CompileRun{ result: own run.result, trace: own run.trace }
     }
     return CompileRun{ result: own run.result, trace: null }
+}
+
+// Beside the object, in a directory with a random name: the trace leaves it out, and no source can
+// name it, as it could `/dev/stdin`. Only Clang reads it. GCC looks for a precompiled header only at
+// the first file included, so with this one before it would miss the source's own.
+fn poison_file(out: String) String {
+    return "${out}.clock"
+}
+
+// Whether Clang's configuration files, which can add any option, have none that could put the
+// poison file in the object, as `-fdebug-macro` and `-frecord-command-line` do.
+fn plain_configuration(trace: host::IncludeTrace, io: std::Io) bool {
+    var buf = List<u8>.filled(host::TRACE_PATH_ROOM, 0)
+    for i in 0..<trace.count {
+        let event: host::LookupEvent = trace.event(i, mut buf)
+        let path = String.over(buf[..<event.path_len])
+        if !event.present || !path.ends_with(".cfg") {
+            continue
+        }
+        let text: String!std::IoError = package::read_file(path, io)
+        if text.error != null || !names_only_gcc(text) {
+            return false
+        }
+    }
+    return trace.count != 0
+}
+
+fn names_only_gcc(configuration: String) bool {
+    for line in configuration.split("\n") {
+        let option: String = line.trim()
+        if (
+            option != ""
+            && (
+                !option.starts_with("--gcc-triple=")
+                || option.contains(" ")
+                || option.contains("\t")
+            )
+        ) {
+            return false
+        }
+    }
+    return true
 }
 
 // A default Clang configuration can record even unused macros in debug
@@ -670,15 +728,19 @@ fn without_clock(
     return result.stdout
 }
 
-// What `poisoned_words` reads: a use of a clock macro, or of `define`, is an error.
+// Makes a use of a clock macro, or of `define`, an error.
+fn clock_poison_text(define: ?String) String {
+    return "#pragma GCC poison __DATE__ __TIME__ __TIMESTAMP__ ${define.clone() ?? ""}\n"
+}
+
+// What `poisoned_words` reads.
 fn clock_poison(define: ?String) ?host::MemoryFile {
     let opened: ?host::MemoryFile!host::SystemError = host::MemoryFile.create("kova-clock-check")
     if opened.error != null || opened == null {
         return null
     }
     let input: host::MemoryFile = own opened
-    let poison = "#pragma GCC poison __DATE__ __TIME__ __TIMESTAMP__ ${define.clone() ?? ""}\n"
-    if input.write_at(poison, 0).error != null {
+    if input.write_at(clock_poison_text(define), 0).error != null {
         return null
     }
     return input
@@ -734,7 +796,12 @@ fn (source: SourceJob).read_inputs(
     }
     var file: fs::FileReader = own input
     let text: String = try file->read_all(usize.MAX, io)
-    var names: List<String> = dep_names(text, out)
+    var names = List<String>.new()
+    for name in dep_names(text, out) {
+        if name != poison_file(out) {
+            names->push(name.clone())
+        }
+    }
     for entry in mut names {
         if host::this_names() == host::Names.Windows {
             entry.* = host::Names.Windows.slashed(entry)

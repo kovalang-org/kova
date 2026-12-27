@@ -30,6 +30,46 @@ class Checkout:
         return done.stdout.splitlines(), len(self.objects() - before)
 
 
+def products(root, cc, sources, *flags, release=False):
+    """What a build of C sources in a new directory gives: its status, its output, its files."""
+    pkg = root / 'plain'
+    shutil.rmtree(pkg, ignore_errors=True)
+    (pkg / 'src').mkdir(parents=True)
+    (pkg / 'c').mkdir()
+    (pkg / 'kova.toml').write_text('name = "plain"\nversion = "0.1.0"\n\n[c]\nsources = ["c/a.c"]\n')
+    (pkg / 'c.h').write_text('int value(void);\n')
+    (pkg / 'src/main.kova').write_text(MAIN)
+    for name, text in sources.items():
+        (pkg / 'c' / name).write_text(text)
+    if 'old.h' in sources:
+        subprocess.run([cc, '-O2' if release else '-O0', *GCH_FLAGS, 'old.h', '-o', 'v.h.gch'], cwd=pkg / 'c', check=True)
+    env = dict(os.environ, CC=cc, XDG_CACHE_HOME=str(root / 'plain-cache'))
+    tier = ['--release'] if release else []
+    done = subprocess.run([kova, 'build', *tier, *flags, pkg], env=env, capture_output=True, text=True)
+    files = {p.name: p.read_bytes() for p in (pkg / 'kova-out').rglob('*') if p.is_file()}
+    return done.returncode, done.stdout + done.stderr, files
+
+
+MAIN = """import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("${c::value()}\\n", io)
+}
+"""
+GCH_FLAGS = ['-fstack-clash-protection', '-ffp-contract=off', '-fPIC', '-pthread', '-w']
+# The run that proves an object timeless must leave no mark in it, nor in what a user sees.
+SAME = {
+    'macros': {'a.c': '#define V 1\n#include <stdio.h>\nint value(void) { return V + __LINE__ + __COUNTER__; }\n'},
+    'stdin': {'a.c': '__asm__(".section .rodata\\n.incbin \\"/dev/stdin\\"\\n.previous");\nint value(void) { return 1; }\n'},
+    'error': {'a.c': '#warning seen\nint value(void) { int unused; return missing; }\n'},
+    'clock error': {'a.c': 'int value(void) { return __TIME__ + missing; }\n'},
+    # GCC takes the precompiled header in place of the one beside it.
+    'precompiled': {'old.h': '#define V 1\n', 'v.h': '#define V 2\n', 'a.c': '#include "v.h"\nint value(void) { return V; }\n'},
+}
+
 for cc in drivers:
     root = scratch / Path(cc).name
     root.mkdir()
@@ -74,4 +114,18 @@ for cc in drivers:
     clock = one.run()[0][1]
     time.sleep(1.1)
     assert one.run()[0][1] not in (clock, 'none'), (cc, "a wrapper's compilation was reused")
+
+    for name, sources in SAME.items():
+        for release in (False, True):
+            plain = products(root, cc, sources, '--no-cache', release=release)
+            if name != 'stdin':  # Not every assembler reads a device.
+                assert (plain[0] != 0) == ('error' in name), (cc, name, plain[1])
+            if name == 'precompiled':
+                program = root / 'plain/kova-out' / ('release' if release else 'dev') / 'plain'
+                value = subprocess.run([program], capture_output=True, text=True).stdout
+                assert value == ('1\n' if Path(cc).name == 'gcc' else '2\n'), (cc, release, value)
+            # Twice: what is kept is the same too.
+            for _ in range(2):
+                kept = products(root, cc, sources, release=release)
+                assert kept == plain, (cc, name, release, kept[:2], plain[:2])
     print(f'PASS {cc}')
