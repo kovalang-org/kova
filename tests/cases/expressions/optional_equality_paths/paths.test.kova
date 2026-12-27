@@ -1,0 +1,125 @@
+// `==` and `!=` of two optionals leave by four ways, one for each presence of
+// the sides. Every way makes each operand once, left before right, drops what
+// was made, and reaches the type's own `==` only with both sides present.
+import std
+import std::ptr
+import std::testing
+
+// What happened, as decimal digits: 1 and 2 make the left and the right side,
+// 3 and 4 drop them, and 8 drops a left side whose `==` ran once.
+struct Key implements std::Equality, std::Cleanup {
+    log: Ptr<u32>,
+    drop: u32,
+    value: u32,
+    calls: std::Mutex<u32>,
+}
+
+fn (a: Key) == (b: Key) bool {
+    lock mut a.calls {
+        a.calls.* += 1
+    }
+    return a.value == b.value
+}
+
+fn (k: mut Key)->cleanup() {
+    let calls: u32
+    lock k.calls {
+        calls = k.calls
+    }
+    ptr::write(k.log, ptr::read(k.log) * 10 + k.drop + 5 * calls)
+}
+
+// Side 1 or 2, absent without a value.
+fn side(log: Ptr<u32>, at: u32, value: ?u32) ?Key {
+    ptr::write(log, ptr::read(log) * 10 + at)
+    if value == null {
+        return null
+    }
+    return Key{ log: log, drop: at + 2, value: value, calls: std::Mutex<u32>.new(0) }
+}
+
+fn equal(log: Ptr<u32>, a: ?u32, b: ?u32) bool {
+    return side(log, 1, a) == side(log, 2, b)
+}
+
+fn unequal(log: Ptr<u32>, a: ?u32, b: ?u32) bool {
+    return side(log, 1, a) != side(log, 2, b)
+}
+
+// The same as conditions, which release builds thread to the arms.
+fn equal_arm(log: Ptr<u32>, a: ?u32, b: ?u32) bool {
+    if side(log, 1, a) == side(log, 2, b) {
+        return true
+    }
+    return false
+}
+
+fn unequal_arm(log: Ptr<u32>, a: ?u32, b: ?u32) bool {
+    if side(log, 1, a) != side(log, 2, b) {
+        return true
+    }
+    return false
+}
+
+// Both operators, as values and as conditions, on `a` and `b`.
+fn expect_paths(a: ?u32, b: ?u32, same: bool, steps: u32) {
+    var log: u32 = 0
+    let at: Ptr<u32> = ptr::of(mut log)
+    testing::expect(equal(at, a, b) == same)
+    testing::expect(log == steps)
+    log = 0
+    testing::expect(unequal(at, a, b) == !same)
+    testing::expect(log == steps)
+    log = 0
+    testing::expect(equal_arm(at, a, b) == same)
+    testing::expect(log == steps)
+    log = 0
+    testing::expect(unequal_arm(at, a, b) == !same)
+    testing::expect(log == steps)
+}
+
+test "both sides present compare their values" {
+    expect_paths(7, 7, true, 1248)
+    expect_paths(7, 8, false, 1248)
+}
+
+test "only the left side present differs" {
+    expect_paths(7, null, false, 123)
+}
+
+test "only the right side present differs" {
+    expect_paths(null, 7, false, 124)
+}
+
+test "both sides absent are equal" {
+    expect_paths(null, null, true, 12)
+}
+
+// Its `==` never returns.
+struct Refusing implements std::Equality {
+    value: u32,
+}
+
+fn (a: Refusing) == (b: Refusing) bool {
+    panic("compared ${a.value} and ${b.value}")
+}
+
+fn refusing(value: ?u32) ?Refusing {
+    if value == null {
+        return null
+    }
+    return Refusing{ value: value }
+}
+
+test "an absent side never reaches the type's equality" {
+    testing::expect(!(refusing(1) == refusing(null)))
+    testing::expect(refusing(1) != refusing(null))
+    testing::expect(!(refusing(null) == refusing(2)))
+    testing::expect(refusing(null) != refusing(2))
+    testing::expect(refusing(null) == refusing(null))
+    testing::expect(!(refusing(null) != refusing(null)))
+}
+
+test "two present sides do" panics "compared 1 and 2" {
+    testing::expect(refusing(1) == refusing(2))
+}
