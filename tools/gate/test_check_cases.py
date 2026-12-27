@@ -38,6 +38,17 @@ class CheckCases(unittest.TestCase):
             self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         return check_cases.validate(self.report, {'example': self.case}, self.lines)
 
+    def test_census_expects_the_files_a_tests_line_names(self):
+        case = self.root / 'named'
+        case.mkdir()
+        (case / 'internals.txt').write_text('std\n')
+        (case / 'main.kova').touch()
+        flags = ['--internal-verify-lowered', '--internals=std', '--name=own lines']
+        for line, target in [("--name='own lines' src/a.test.kova", 'src/a.test.kova'), ("--name='own lines'", 'main.kova')]:
+            action = dict(kind='test_variant', variant=line, compiler_flags=flags)
+            self.assertEqual(batch.facts_check.case_command(case, 'ordinary', action),
+                             (['test', *flags, target], 1, 1))
+
     def test_census_requires_checks_and_exact_internal_actions(self):
         facts = batch.facts_check
         kova = self.root / 'kova'

@@ -220,6 +220,7 @@ def inventory(folder, expected):
 
 def case_command(case, mode, action):
     import case_files
+    import run_cases
 
     name = case.name
     dev = name.startswith('dev_')
@@ -239,7 +240,9 @@ def case_command(case, mode, action):
         flag = '--internals=' + (case / 'internals.txt').read_text().strip()
         if flag not in action['compiler_flags']:
             raise ValueError(f'{name}: missing {flag}')
-        argv = ['test', *action['compiler_flags'], target]
+        # A tests.txt line can name files, which then replace the case itself.
+        flags = run_cases.variant(action['variant'])[1] if action['kind'] == 'test_variant' else []
+        argv = ['test', *action['compiler_flags'], *([f for f in flags if not f.startswith('-')] or [target])]
     return argv, repeats, count
 
 
