@@ -208,7 +208,8 @@ struct WordKinds {
 }
 
 fn (k: mut WordKinds)->other(at: u32, bytes: u32, word: u32) {
-    for i in 0..<((bytes + word - 1) / word) {
+    // A narrow read cannot carry a word, even when padding follows it.
+    for i in 0..<(bytes / word) {
         k.others->push(at + i * word)
     }
 }
@@ -250,20 +251,21 @@ fn (w: mut BodyLowering)->note_words(
     out: mut WordKinds,
 ) {
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    let bytes: u32
+    let extent: Extent
+    let word: u32 = w.graph.word_bytes()
     match layout {
         Layout.Address, Layout.Nullable => {
             out.addresses->push(at)
             return
         }
-        Layout.Object => bytes = layout.extent.size
+        Layout.Object => extent = layout.extent
         Layout.Lane => {
-            out->other(at, layout.lane.bytes(w.graph.width), w.graph.word_bytes())
+            out->other(at, layout.lane.bytes(w.graph.width), word)
             return
         }
         null, _ => return
     }
-    if bytes > MOST_VIEW_BYTES {
+    if extent.size > MOST_VIEW_BYTES {
         return
     }
     if ty.source.is_optional() {
@@ -281,20 +283,19 @@ fn (w: mut BodyLowering)->note_words(
         let value = checked::ValueType{ source: ty.source.union_value(), mode: ty.mode }
         w->note_words(m, plan, value, at, mut out)
         let failed: ?Extent = w.types->extent(m, ty.source.union_error())
-        // An error's tag alone is never read as a word.
-        if failed != null && failed.size > 4 {
-            out->other(at, failed.size, w.graph.word_bytes())
+        if failed != null {
+            out->other(at, failed.size, word)
         }
         return
     }
     let decl: ?checked::TypeDecl = m.declaration(ty.source)
     if ty.source == checked::STRING || (decl != null && decl.slice != null) {
         out.addresses->push(at)
-        out->other(at + w.graph.word_bytes(), w.graph.word_bytes(), w.graph.word_bytes())
+        out->other(at + word, extent.size - word, word)
         return
     }
     if decl == null || decl.array != null || decl.interface_ != null || decl.list != null {
-        out->other(at, bytes, w.graph.word_bytes())
+        out->other(at, extent.size, word)
         return
     }
     let variants: ?checked::Run<checked::Variant> = decl.variants
@@ -302,6 +303,7 @@ fn (w: mut BodyLowering)->note_words(
         w->note_fields(m, plan, ty.source, null, decl.fields.count, at, mut out)
         return
     }
+    out->other(at + extent.tag_offset(), ENUM_TAG.bytes(w.graph.width), word)
     for arm, variant in m.variant_run(variants) {
         w->note_fields(m, plan, ty.source, u32(arm), variant.fields.count, at, mut out)
     }
@@ -325,9 +327,8 @@ fn (w: mut BodyLowering)->note_fields(
             out->other(at + member.offset, member.end - member.offset, w.graph.word_bytes())
             continue
         }
-        let held: ?Extent = w.types->extent(m, member.type)
-        // A field narrower than a word is read as narrow as it is.
-        if held != null && held.size >= w.graph.word_bytes() {
+        // The span includes padding. Only the field's layout can add an address.
+        if member.end - member.offset >= w.graph.word_bytes() {
             w->note_words(
                 m,
                 plan,

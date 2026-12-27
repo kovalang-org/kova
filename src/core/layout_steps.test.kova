@@ -1,5 +1,6 @@
 import std::testing
 import kova_compiler::checked
+import kova_compiler::target
 
 test "an inline optional holds its array but a place only holds its address" {
     var m: checked::Module = callable_image()
@@ -175,6 +176,60 @@ fn add_pair_instance(m: mut checked::Module, item: checked::Type) checked::Type 
     ])
     m->add_type(checked::TypeDecl{ name: name, fields: fields, variants: null, .. })
     return ty
+}
+
+fn view_enum(m: mut checked::Module, arms: []checked::Variant) checked::Type {
+    let ty = checked::Type.of_named(u32(m.type_rows().len()))
+    let variants: checked::Run<checked::Variant> = m->add_variants(arms)
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: checked::Run<checked::Field>{ .. },
+            variants: variants,
+            copies_view: true,
+            ..
+        },
+    )
+    return ty
+}
+
+test "a view word shared with a number in another arm is not always an address" {
+    var m: checked::Module = callable_image()
+    let pair: checked::Type = add_pair_instance(mut m, checked::STRING.optional())
+    let text = checked::Field{ name: checked::EMPTY_TEXT, type: checked::STRING, .. }
+    let payload: checked::Run<checked::Field> = m->add_fields([text])
+    let inner: checked::Type = view_enum(
+        mut m,
+        [checked::Variant{ name: checked::EMPTY_TEXT, fields: payload }],
+    )
+    let a: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: pair, .. },
+        text,
+    ])
+    let b: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: checked::TYPE_U8, .. },
+        checked::Field{ name: checked::EMPTY_TEXT, type: inner, .. },
+    ])
+    let outer: checked::Type = view_enum(
+        mut m,
+        [
+            checked::Variant{ name: checked::EMPTY_TEXT, fields: a },
+            checked::Variant{ name: checked::EMPTY_TEXT, fields: b },
+        ],
+    )
+    let ty = checked::ValueType{ source: outer, mode: checked::Mode.ReadView }
+    for width in [NATIVE, target::Width.Bits32] {
+        var w = BodyLowering.new(width)
+        let words: Run<u32> = w->address_words(m, recipe_plan(), ty)
+        // Arm A: address, length, capacity, byte, address. Arm B: byte,
+        // address, length, capacity, tag. Only on wasm32 is the tag a word.
+        if width == NATIVE {
+            testing::expect(words.count == 2 && w.views.offsets[1] == 32)
+        } else {
+            testing::expect(words.count == 1)
+        }
+        testing::expect(w.views.offsets[0] == 0)
+    }
 }
 
 test "member offsets follow concrete substitutions and the target image after an unfinished scan" {
