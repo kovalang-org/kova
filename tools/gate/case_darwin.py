@@ -74,6 +74,7 @@ def remaining_tasks(parked, case):
     # limits still apply until we publish exit. A slow report isn't a PID.
     group = kernel.coalition(parked)
     start = time.monotonic()
+    first_seen = None
     while True:
         active, _ = kernel.usage(group)
         if active <= 1:
@@ -82,11 +83,17 @@ def remaining_tasks(parked, case):
                 print(f'{case}: coalition {group} settled after {elapsed:.3f}s', file=sys.stderr)
             return active
         members = kernel.members(group)
-        if members != [parked]:
-            # Capture the deciding scan: a survivor may exit before the dump.
-            print(f'coalition {group} after {time.monotonic() - start:.3f}s: '
-                  f'{active} tasks, leader {parked}, members {members}', file=sys.stderr)
-            return active
+        if members == [parked]:
+            first_seen = None
+        else:
+            # A child still exiting can appear in the first scan.
+            now = time.monotonic()
+            if first_seen is None:
+                first_seen = now
+            elif now - first_seen >= 1:
+                print(f'coalition {group} after {now - start:.3f}s: '
+                      f'{active} tasks, leader {parked}, members {members}', file=sys.stderr)
+                return active
         time.sleep(.05)
 
 

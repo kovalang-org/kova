@@ -354,7 +354,7 @@ def run_file(runs, payload, name, args):
     folder.mkdir(exist_ok=True)
     path = folder / (hashlib.sha256(payload).hexdigest()[:16] + '-' + name)
     if not path.exists():
-        temp = path.with_suffix('.part')
+        temp = path.with_suffix(f'.{os.getpid()}.part')
         temp.write_bytes(payload)
         temp.chmod(0o755)
         temp.rename(path)

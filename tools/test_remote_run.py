@@ -1,4 +1,5 @@
 import fcntl
+import multiprocessing
 from pathlib import Path
 import subprocess
 import sys
@@ -8,6 +9,30 @@ import unittest
 from unittest.mock import patch
 
 import remote_run as rr
+
+
+def publish(runs, ready):
+    rename = Path.rename
+
+    def together(path, target):
+        ready.wait(timeout=10)  # Every publisher has written its file before any rename.
+        return rename(path, target)
+
+    with patch.object(Path, 'rename', together), patch.object(rr, 'say'):
+        sys.exit(rr.run_file(runs, b'#!/bin/sh\nexit 42\n', 'program', []))
+
+
+class RunFile(unittest.TestCase):
+    def test_concurrent_publishers_all_run_the_program(self):
+        ctx = multiprocessing.get_context('spawn')
+        ready = ctx.Barrier(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            publishers = [ctx.Process(target=publish, args=(Path(tmp), ready)) for _ in range(ready.parties)]
+            for process in publishers:
+                process.start()
+            for process in publishers:
+                process.join()
+            self.assertEqual([p.exitcode for p in publishers], [42] * len(publishers))
 
 
 class HeavyQueue(unittest.TestCase):

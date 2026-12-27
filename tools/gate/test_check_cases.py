@@ -241,17 +241,26 @@ class CheckCases(unittest.TestCase):
 
     def test_reaped_crash_tasks_must_retire_without_live_descendants(self):
         with (patch('case_coalition.coalition', return_value=7), patch('case_coalition.usage') as sample,
-              patch('case_coalition.members', return_value=[8]) as members, patch('time.sleep')):
+              patch('case_coalition.members', return_value=[8]), patch('time.sleep')):
             # Even after 15s the case budget, not a second timer, governs retirement.
             sample.side_effect = [(6, 5), (2, 6), (1, 7)]
             with patch('time.monotonic', side_effect=[0, 16]), patch('sys.stderr', new_callable=io.StringIO) as log:
                 self.assertEqual(case_darwin.remaining_tasks(8, 'panic'), 1)
                 self.assertIn('settled after 16.000s', log.getvalue())
-            members.side_effect = [[8], [8, 9]]
+
+    def test_only_a_descendant_that_stays_counts_as_a_survivor(self):
+        with (patch('case_coalition.coalition', return_value=7), patch('case_coalition.usage') as sample,
+              patch('case_coalition.members') as members, patch('time.sleep'), redirect_stderr(io.StringIO()) as log):
+            members.side_effect = [[8, 9], [8]]
             sample.side_effect = [(3, 5), (2, 6), (1, 7)]
-            with patch('sys.stderr', new_callable=io.StringIO) as log:
-                self.assertEqual(case_darwin.remaining_tasks(8, 'panic'), 2)
-                self.assertIn('2 tasks, leader 8, members [8, 9]', log.getvalue())
+            self.assertEqual(case_darwin.remaining_tasks(8, 'cleanup'), 1)
+            self.assertEqual(log.getvalue(), '')
+
+            members.side_effect = [[8, 9], [8, 9]]
+            sample.side_effect = [(3, 5), (2, 6)]
+            with patch('time.monotonic', side_effect=[0, 0, 1]):
+                self.assertEqual(case_darwin.remaining_tasks(8, 'cleanup'), 2)
+            self.assertIn('2 tasks, leader 8, members [8, 9]', log.getvalue())
 
     def test_watchdog_requires_a_complete_meter(self):
         for cost in (None, {}, {'cpu_us': 0}, self.cost | {'extra': 1}, self.cost | {'wall_us': True},
