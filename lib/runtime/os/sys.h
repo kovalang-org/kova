@@ -277,7 +277,7 @@ struct kova_sys_part {
 KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *until);
 // Makes `text` what the file `path` holds, as far as it can, from a fault handler too: the file a
 // test's panic leaves its message in. Nothing where there are no files.
-KOVA_SYS void kova_sys_note(const char *path, const char *text);
+KOVA_SYS void kova_sys_note(const char *path, struct kova_sys_part text);
 // Ends the process by `SIGABRT`, as a panic does, the same on every OS: no stdio stream is
 // flushed and no `atexit` work runs, so output C buffered is dropped, and no stdio lock is
 // taken by a thread that may hold one or have faulted. Linux: `abort()`, which glibc and musl

@@ -54,11 +54,11 @@ KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *u
     }
 }
 
-KOVA_SYS void kova_sys_note(const char *path, const char *text) {
+KOVA_SYS void kova_sys_note(const char *path, struct kova_sys_part text) {
     const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return;
-    for (size_t done = 0, n = strlen(text); done < n;) {
-        const ssize_t k = write(fd, text + done, n - done);
+    for (size_t done = 0; done < text.n;) {
+        const ssize_t k = write(fd, (const char *)text.p + done, text.n - done);
         if (k <= 0) break;
         done += (size_t)k;
     }

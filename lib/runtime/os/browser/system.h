@@ -77,8 +77,8 @@ static double kova_js_wall(void) {
 }
 
 // Such a script writes a panic's message itself, in node, and only a test that expects one has what does.
-extern void kova_js_note(const char *path, const char *text);
-static void (*kova_note)(const char *path, const char *text);
+extern void kova_js_note(const char *path, const void *text, size_t count);
+static void (*kova_note)(const char *path, const void *text, size_t count);
 #define KOVA_SYS_NOTE_AT(path) (kova_note = kova_js_note)
 #define KOVA_JS(name) extern
 #else

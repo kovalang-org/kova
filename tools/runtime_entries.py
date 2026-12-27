@@ -24,8 +24,8 @@ TYPES = {'p': 'kova_entry_p', 'w': 'size_t', 'z': 'ptrdiff_t', 'b': 'uint8_t', '
          's': 'int16_t', 'u': 'uint32_t', 'i': 'int32_t', 'q': 'uint64_t', 'l': 'int64_t', 't': 'bool', 'f': 'float',
          'd': 'double', '-': 'void'}
 # The checks' failures, which the emitters call by name.
-CHECKS = {'kova_panic': 'pp', 'kova_inline_panic': 'pppp', 'kova_index_fail': 'wwp', 'kova_native_slice_fail': 'wwwwp',
-          'kova_endian_length': 'wwp'}
+CHECKS = {'kova_panic': 'pp', 'kova_panic_string': 'pp', 'kova_inline_panic': 'pppp', 'kova_index_fail': 'wwp',
+          'kova_native_slice_fail': 'wwwwp', 'kova_endian_length': 'wwp'}
 # What an entry takes an address of. A pointer to a function is one to generated code: it is written out here, with the
 # convention, so that an entry whose own type for it lacks that is refused. A `c fn` of `std`'s has C's convention instead:
 # `os::sim_set_program` takes one. A record that has one belongs in FIELDS too.

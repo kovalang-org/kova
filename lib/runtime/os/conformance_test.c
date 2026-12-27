@@ -1891,9 +1891,9 @@ static void test_panics(void) {
     snprintf(note, sizeof note, "%s/note", root);
     snprintf(none, sizeof none, "%s/none/note", root);
     // The note takes the place of what the file held; one that can't be made is no failure.
-    kova_sys_note(note, "a longer note");
-    kova_sys_note(note, "a note");
-    kova_sys_note(none, "a note");
+    kova_sys_note(note, kova_diag_text("a longer note"));
+    kova_sys_note(note, kova_diag_bytes("a note!", 6));
+    kova_sys_note(none, kova_diag_text("a note"));
     CHECK(file_holds(note, got, sizeof got) && strcmp(got, "a note") == 0);
     CHECK(!file_holds(none, got, sizeof got));
 

@@ -50,7 +50,7 @@ KOVA_FN void kova_panic_begin(void) {
 // printed: one met near the end of the stack may overflow it as it prints, and `kova_on_fault`
 // then prints the rest on the alternate stack, as `kova_panic` can't be entered twice.
 KOVA_STATE _Thread_local const char *kova_panic_at;
-KOVA_STATE _Thread_local const char *kova_panic_reason;
+KOVA_STATE _Thread_local struct kova_sys_part kova_panic_reason;
 KOVA_STATE _Thread_local struct kova_diag kova_panic_diag;
 
 // Where a test's panic writes its message (`test "…" panics "…"`), separate from standard
@@ -59,7 +59,7 @@ KOVA_EXPORT const char *kova_panic_path;
 
 // Writes the message of a panic to `kova_panic_path`, if it is set, in place of what it held,
 // as a signal handler may.
-__attribute__((unused)) static void kova_panic_note(const char *reason) {
+__attribute__((unused)) static void kova_panic_note(struct kova_sys_part reason) {
     if (kova_panic_path != NULL) kova_sys_note(kova_panic_path, reason);
 }
 
@@ -120,29 +120,33 @@ KOVA_COLD kova_invariant_trap(void) {
 // a panic of its own is a bug in it; NULL in every other program.
 KOVA_STATE void (*kova_panic_first)(void);
 
-KOVA_FN void kova_panic_line(const char *reason, const char *at) {
+KOVA_FN void kova_panic_line(struct kova_sys_part reason, const char *at) {
     if (kova_panic_first != NULL) kova_panic_first();
     struct kova_diag *d = &kova_panic_diag;
     if (d->failed) return;
-    KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), kova_diag_text(reason),
+    KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), reason,
                      kova_diag_text(at != NULL ? " at " : ""),
                      kova_diag_text(at != NULL ? at : ""), kova_diag_text("\n"));
 }
 
 // Stops the program: a check that failed, or `panic("reason")`, the panic a writer asks for.
 // A development build prints the stack trace after the panic's line.
-KOVA_COLD kova_panic_here(const char *reason, const char *at) {
+KOVA_COLD kova_panic_parts(struct kova_sys_part reason, const char *at) {
     kova_panic_begin();
     kova_panic_reason = reason;
     kova_panic_at = at;
     kova_panic_note(reason);
     kova_tty_put_back();
     kova_panic_line(reason, at);
-    kova_panic_reason = NULL;
+    kova_panic_reason.p = NULL;
 #ifdef KOVA_TRACE
     kova_trace(&kova_panic_diag, at);
 #endif
     kova_sys_abort();
+}
+
+KOVA_COLD kova_panic_here(const char *reason, const char *at) {
+    kova_panic_parts(kova_diag_text(reason), at);
 }
 
 KOVA_RT_COLD kova_panic(const char *reason, const char *at) { kova_panic_here(reason, at); }
@@ -420,6 +424,10 @@ typedef struct {
     size_t cap;
 } kova_string;
 
+KOVA_RT_COLD kova_panic_string(const kova_string *reason, const char *at) {
+    kova_panic_parts(kova_diag_bytes(reason->ptr, reason->len), at);
+}
+
 _Static_assert(offsetof(kova_string, cap) == 2 * sizeof(size_t) && sizeof(kova_string) == 3 * sizeof(size_t),
     "native String descriptor ABI");
 
@@ -599,9 +607,10 @@ __attribute__((noreturn, unused)) static void kova_panic_overflow(void) {
                          : kova_task_now != NULL ? "stack overflow in a task (a development build names the line)"
                          : kova_testing          ? "stack overflow in the test (a development build names the line)"
                                                  : "stack overflow in main (a development build names the line)";
-    kova_panic_note(reason);
+    const struct kova_sys_part text = kova_diag_text(reason);
+    kova_panic_note(text);
     kova_tty_put_back();
-    kova_panic_line(reason, NULL);
+    kova_panic_line(text, NULL);
     kova_sys_abort();
 }
 
@@ -760,7 +769,7 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
 #endif
         if (kova_panic_at == NULL) kova_panic_overflow();
         kova_tty_put_back();
-        if (kova_panic_reason != NULL) {
+        if (kova_panic_reason.p != NULL) {
             // The note may be what overflowed: it is written again, whole.
             kova_panic_note(kova_panic_reason);
             kova_panic_line(kova_panic_reason, kova_panic_at);

@@ -102,11 +102,11 @@ KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *u
     return done;
 }
 
-KOVA_SYS void kova_sys_note(const char *path, const char *text) {
+KOVA_SYS void kova_sys_note(const char *path, struct kova_sys_part text) {
     wchar_t wide[MAX_PATH];
     if (!kova_wide(path, wide, MAX_PATH)) return;
     const HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return;
-    (void)kova_stderr_write(file, false, (const uint8_t *)text, strlen(text));
+    (void)kova_stderr_write(file, false, text.p, text.n);
     CloseHandle(file);
 }

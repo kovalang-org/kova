@@ -163,9 +163,9 @@ KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *u
 }
 
 // Without C JavaScript has the message, which it was given to write.
-KOVA_SYS void kova_sys_note(const char *path, const char *text) {
+KOVA_SYS void kova_sys_note(const char *path, struct kova_sys_part text) {
 #ifdef __EMSCRIPTEN__
-    if (kova_note != NULL) kova_note(path, text);
+    if (kova_note != NULL) kova_note(path, text.p, text.n);
 #endif
     (void)path;
     (void)text;
