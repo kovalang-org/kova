@@ -1836,8 +1836,9 @@ class FastSelection(FastCheckout):
             ('checker/rules_moves.kova', ['mixed-fuzz'], ['mixed-fuzz']),
             ('parser/new.kova', ['mixed-fuzz', 'selfhost'], ['mixed-fuzz']),
             ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', ['cases'], ['cases']),
-            ('native_link.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
-            ('check_report.kova', ['core', 'cli-smoke', 'mixed-fuzz'], ['core', 'cli-smoke', 'mixed-fuzz']),
+            ('native_link.kova', ['core', 'cli-smoke', 'playground'], ['core', 'cli-smoke', 'playground']),
+            ('check_report.kova', ['core', 'cli-smoke', 'mixed-fuzz', 'playground'],
+             ['core', 'cli-smoke', 'mixed-fuzz', 'playground']),
         ):
             with self.subTest(path=path):
                 file = self.write('src/' + path)
@@ -1854,9 +1855,9 @@ class FastSelection(FastCheckout):
         (self.root / 'src/add.kova').rename(self.root / 'src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
         dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm', 'mixed-fuzz', 'selfhost',
-                                        'selfhost-units'},
+                                        'selfhost-units', 'playground'},
                              ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm',
-                              'mixed-fuzz'])
+                              'mixed-fuzz', 'playground'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
         self.assertIn('Git dependencies', dry)

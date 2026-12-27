@@ -155,7 +155,7 @@ ROUTES = (
     Route('programs for a browser', r'(?:src/(?:link/)?wasm/|lib/runtime/(?:os/browser|arch/wasm)/|tests/targets/browser'
           r'|tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$)',
           fast=frozenset({'browser-wasm'}), hand=frozenset({'browser-wasm corpus'})),
-    Route('playground compiler', r'tools/playground/(?:stage\.py|root/|.*\.kova$)', fast=frozenset({'playground'})),
+    Route('playground compiler', r'(?:tools/playground/(?:stage\.py|root/|.*\.kova$)|src/(?!.*\.test\.kova$)[^/]+\.kova$)', fast=frozenset({'playground'})),
     Route('browser std', r'src/(?:browser_(?:std|headers)|std_headers|std_templates|std_suggestions|release_std|source_std)\.kova$'
           r'|tools/playground/std\.mjs$',
           probes=('page-std',), gate=frozenset({'native-probes'})),

@@ -15,7 +15,7 @@ MODULES = '''abi ast c_table cells checked checker code_store core diag doc iden
 index javascript js lexer link link/wasm llvm mir opt package parser reach reuse seam slice std_assets
 store stored_code tables target wasm work'''.split()
 FILES = '''browser_headers doc_search std_suggestions graph_recorder native_blocks native_callable native_cleanup native_groups native_keys native_makers
-native_order native_packed native_pass native_pipeline native_recipes native_release native_task
+native_order native_packed native_pass native_pipeline native_recipes native_release native_sites native_task
 native_test native_verify native_witness native_workers opt_report release_std session std_headers std_templates
 stored_image variant_size host/io_failure host/lifeline_words host/names host/precompiled'''.split()
 DESKTOP = '''c_table/reader cells/recording checker/facts_output checker/native_stack checker/recording
