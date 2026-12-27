@@ -916,3 +916,105 @@ pub fn (l: mut Layout)->cold_last(hot: []BlockRange) {
         l.order[kept + k] = l.work[k]
     }
 }
+
+struct WeightedEdge {
+    from: u32,
+    to: u32,
+    weight: u64,
+    position: usize,
+}
+
+// Only the hot part competes for fallthrough. Leave the cold suffix and the
+// order of independent chain heads alone. The ordinary layout has already
+// found preheaders and forwarded empty jumps.
+pub fn (l: mut Layout)->weighted_chains(g: core::Graph, hot: []BlockRange) {
+    if l.hot < 3 {
+        return
+    }
+    let n: usize = l.forward.len()
+    var count = List<u64>.filled(n, 0)
+    for r in hot {
+        for b in usize(r.first)..<(usize(r.last) + 1) {
+            count[b] = r.count
+        }
+    }
+    var degree = List<u32>.filled(n, 0)
+    for to in l.succ {
+        degree[usize(to)] += 1
+    }
+    var edges = List<WeightedEdge>.new()
+    for i in 0..<l.hot {
+        let b: u32 = l.order[i]
+        let visits: u64 = count[usize(b)]
+        let t: core::Term = last_term(g, usize(l.last[usize(b)]))
+        match t {
+            core::Term.Jump => {
+                edges->push(WeightedEdge{ from: b, to: l.to(t.to), weight: visits, position: i })
+            }
+            core::Term.Branch => {
+                let arms: [_]u32 = [l.to(t.yes), l.to(t.no)]
+                for k in 0..<2 {
+                    let j = usize(arms[k])
+                    let other = usize(arms[1 - k])
+                    var weight: u64 = math::min(visits, count[j])
+                    // A single-entry arm gives the other arm by subtraction.
+                    if degree[j] > 1 && degree[other] == 1 {
+                        weight = visits - math::min(count[other], visits)
+                    }
+                    edges->push(WeightedEdge{ from: b, to: arms[k], weight: weight, position: i })
+                }
+            }
+            _ => {}
+        }
+    }
+    edges->sort_by(fn(x: WeightedEdge, y: WeightedEdge) bool {
+        if x.weight != y.weight {
+            return x.weight > y.weight
+        }
+        if x.position != y.position {
+            return x.position < y.position
+        }
+        return x.to < y.to
+    })
+    // Only a tail needs its head and only a head needs its tail. Linking
+    // two chains thus changes just the endpoints, never all their members.
+    fill(mut l.next, n, NONE)
+    fill(mut l.chain, n, NONE)
+    fill(mut l.tail, n, NONE)
+    for id in l.order[0..<l.hot] {
+        l.chain[usize(id)] = id
+        l.tail[usize(id)] = id
+    }
+    for edge in edges {
+        let a = usize(edge.from)
+        let b = usize(edge.to)
+        if (
+            edge.weight == 0
+            || b == 0
+            || l.next[a] != NONE
+            || l.tail[b] == NONE
+            || l.chain[a] == edge.to
+        ) {
+            continue
+        }
+        let head: u32 = l.chain[a]
+        let tail: u32 = l.tail[b]
+        l.next[a] = edge.to
+        l.tail[b] = NONE
+        l.tail[usize(head)] = tail
+        l.chain[usize(tail)] = head
+    }
+    l.work->clear()
+    for id in l.order[0..<l.hot] {
+        if l.tail[usize(id)] != NONE {
+            var at: u32 = id
+            for at != NONE {
+                l.work->push(at)
+                at = l.next[usize(at)]
+            }
+        }
+    }
+    for i in 0..<l.hot {
+        l.order[i] = l.work[i]
+    }
+}
