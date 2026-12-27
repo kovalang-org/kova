@@ -13,7 +13,7 @@ from kova_output import test_counts  # noqa: E402
 
 kova = Path(sys.argv[1]).resolve()
 probe = Path(__file__).resolve().with_suffix('.c')
-signals = (signal.SIGPIPE, signal.SIGIO, signal.SIGCHLD)
+signals = (signal.SIGPIPE, signal.SIGIO, signal.SIGCHLD, signal.SIGXFSZ)
 
 with tempfile.TemporaryDirectory(prefix='launch-state-', dir=os.getenv('TMPDIR', '/var/tmp')) as tmp:
     root = Path(tmp)
@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix='launch-state-', dir=os.getenv('TMPDIR',
                     assert not p.stderr, p
 
             for cmd in ('run', 'test'):
-                for mask in (0, 1, 2, 4):
+                for mask in (0, 1, 2, 4, 8):
                     run(cmd, mask)
                 run(cmd, 7, fd_probe=True, child_status=37)
                 run(cmd, 4, caught=3, blocked=True, child_status=37)

@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import resource
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -15,8 +14,6 @@ STD = Path(__file__).resolve().parents[2] / 'lib/std'
 
 
 def limit_file():
-    # Exercise the write error rather than killing the child with SIGXFSZ.
-    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
 
 
@@ -127,8 +124,10 @@ class Commands(unittest.TestCase):
         main = self.root / 'main.kova'
         original = 'fn  main() {\n' + '    // padding\n' * 400 + '}\n'
         main.write_text(original)
+        before = set(self.root.iterdir())
         self.check(main, limit=True, status=1, err=self.too_big('main.kova'))
-        self.assertEqual(main.read_text(), original)
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.assertEqual(main.read_bytes(), original.encode())
         self.check(main, out='formatted  main.kova\n')
         self.assertEqual(main.read_text(), original.replace('fn  main', 'fn main'))
 
@@ -142,8 +141,8 @@ class Commands(unittest.TestCase):
         test.write_text(calls)
         args = '--release', '--apply=attach', self.pkg
         self.check(*args, limit=True, status=1, err=self.banner + self.too_big('src/main.test.kova'))
-        self.assertEqual(main.read_text(), source)
-        self.assertEqual(test.read_text(), calls)
+        self.assertEqual(main.read_bytes(), source.encode())
+        self.assertEqual(test.read_bytes(), calls.encode())
         self.assertEqual(set(self.src.iterdir()), {main, test})
         self.check(*args, err=self.banner, out='applied 1 src/main.kova\napplied 1 src/main.test.kova\n'
                    'passes 2, applied 1, left 0\n')

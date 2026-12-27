@@ -73,8 +73,8 @@ int sigaction(int sig, const struct sigaction *restrict act, struct sigaction *r
     if (!next) next = dlsym(RTLD_NEXT, "sigaction");
     const char *mask = getenv("PROBE_SIGNALS");
     if (sig == SIGPIPE && act == NULL && mask && is_user_program()) {
-        const int signals[] = {SIGPIPE, SIGIO, SIGCHLD};
-        const char *const names[] = {"SIGPIPE", "SIGIO", "SIGCHLD"};
+        const int signals[] = {SIGPIPE, SIGIO, SIGCHLD, SIGXFSZ};
+        const char *const names[] = {"SIGPIPE", "SIGIO", "SIGCHLD", "SIGXFSZ"};
         for (unsigned i = 0; i < sizeof signals / sizeof *signals; i++) {
             struct sigaction action;
             check(next(signals[i], NULL, &action) == 0, names[i]);

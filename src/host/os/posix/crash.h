@@ -37,6 +37,12 @@ static void crash_caught(int sig, siginfo_t *info, void *context) {
     errno = saved;
 }
 
+// Return to the failed write so the compiler can report EFBIG and remove staged files.
+// Unlike SIG_IGN, a handler resets to the default on exec, including for `run` and `test`.
+static void file_size_limit(int sig) {
+    (void)sig;
+}
+
 static void kovac_host_catch_crashes(void) {
     struct sigaction caught;
     memset(&caught, 0, sizeof caught);
@@ -44,6 +50,13 @@ static void kovac_host_catch_crashes(void) {
     caught.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&caught.sa_mask);
     for (size_t i = 0; i < CRASHES; i++) sigaction(crashes[i].sig, &caught, &crash_before[i]);
+
+    struct sigaction before;
+    if (sigaction(SIGXFSZ, NULL, &before) == 0 && before.sa_handler == SIG_DFL) {
+        caught.sa_handler = file_size_limit;
+        caught.sa_flags = SA_RESTART;
+        sigaction(SIGXFSZ, &caught, NULL);
+    }
 }
 
 static void kovac_host_crash_pause(void) {
