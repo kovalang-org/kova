@@ -58,12 +58,17 @@ def prepare(folder, profile, layouts, base):
         print(f'built {way}-{seed}', flush=True)
 
 
-def products(bench):
-    """A digest of what a command wrote for its user."""
+def products(bench, command=None):
+    """Digest the programs and libraries the command wrote, not the output directory's .gitignore."""
+    root = bench.output / command if command in ('dev', 'release') else bench.output
     digest = hashlib.sha256()
-    for path in sorted((bench.work / 'kova-out').rglob('*')):
-        if path.is_file() and not path.is_symlink() and os.access(path, os.X_OK):
-            digest.update(path.name.encode() + path.read_bytes())
+    found = False
+    for path in sorted(root.rglob('*')):
+        if path.is_file() and not path.is_symlink() and path.name != '.gitignore':
+            found |= os.access(path, os.X_OK) or path.suffix == '.a'
+            digest.update(str(path.relative_to(root)).encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    if command in ('dev', 'release') and not found:
+        raise SystemExit(f'{bench.program.name}: no build product in {root}')
     return digest.hexdigest()
 
 
@@ -86,7 +91,7 @@ def measure(folder, programs, layouts, rounds, only):
                             stat = work / 'stat'
                             bench.run(command, ['perf', 'stat', '-i', '-x,', '-o', str(stat), '-e', ','.join(EVENTS), '--'])
                             total.update(read(stat))
-                        made.add(products(bench))
+                        made.add(products(bench, command))
                         log.write(json.dumps(dict(program=program.name, command=command, state=state, way=way, seed=seed,
                                                   load=os.getloadavg()[0], **total)) + '\n')
                 log.flush()

@@ -83,6 +83,8 @@ class Bench:
 
     def __init__(self, program, kova, work, cache):
         self.program, self.kova, self.work, self.at = program, kova, work, work / 'program'
+        # Even a command selected under cmd/ writes at the package root.
+        self.output = self.at / 'kova-out'
         work.mkdir(parents=True)
         source = program.source
         if source == '.':
@@ -112,7 +114,9 @@ class Bench:
 
     def clear(self):
         """Leaves nothing of any run before."""
-        for name in ('home', 'tmp', 'cache', 'kova-out'):
+        if self.output.exists():
+            shutil.rmtree(self.output)
+        for name in ('home', 'tmp', 'cache'):
             shutil.rmtree(self.work / name, ignore_errors=True)
             (self.work / name).mkdir()
 

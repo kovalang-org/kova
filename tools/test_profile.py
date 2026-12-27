@@ -7,9 +7,28 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'profile'))
 import judge  # noqa: E402
 import record  # noqa: E402
+import workloads  # noqa: E402
 
 
 class Profile(unittest.TestCase):
+    def test_build_products(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bench = workloads.Bench(workloads.RECORD[0], None, root / 'work', root)
+        product = bench.at / 'kova-out/dev/hello'
+        product.parent.mkdir(parents=True)
+        product.write_bytes(b'first')
+        product.chmod(0o755)
+        first = judge.products(bench, 'dev')
+        product.write_bytes(b'second')
+        self.assertNotEqual(first, judge.products(bench, 'dev'))
+        with self.assertRaisesRegex(SystemExit, 'no build product'):
+            judge.products(bench, 'release')
+        bench.clear()
+        self.assertFalse(product.exists())
+        with self.assertRaisesRegex(SystemExit, 'no build product'):
+            judge.products(bench, 'dev')
+        judge.products(bench, 'check')
+
     def test_runs(self):
         self.assertEqual(record.runs([31, 31, 31, 5, 0, 0, 7, 7, 0]), '0-2:31,3:5,6-7:7')
 
