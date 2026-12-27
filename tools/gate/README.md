@@ -182,13 +182,15 @@ The development compiler builds a copy of its package. Its new `kova` must repro
 
 Aim for **100 CPU-s and 40 s wall** for a typical compiler edit, less for a tools-only edit. Above 150 CPU-s the summary flags the cost, without failing the run. Use `-v` to see where it went. An edit spanning several areas or selecting many cases can cost more; a busy host can add wall time, especially in bootstrap.
 
-One-line edits on the same x86-64 Linux host under load (one run each, seconds, including bootstrap with a fresh compiler source key for each compiler edit):
+One-line edits, seconds, one run per cell on the same host within each pair. Build stores were warm, with a fresh compiler source key for each compiler edit. The x86-64 Linux optimiser edit with a cold seed cache but warm C assets took 34.8 CPU-s and 27.6 s wall.
 
 | Edit | Before: CPU / wall | Now: CPU / wall |
 | --- | ---: | ---: |
-| `src/checker/body.kova` | 660 / 180 | 60 / 40 |
-| `src/opt/inline.kova` | 727 / 235 | 98 / 82 (60 wall in bootstrap) |
-| `tools/test.py` | — | 45 / 29 |
+| `src/checker/body.kova` (x86-64 Linux) | 54.3 / 34.5 | 48.5 / 31.7 |
+| `src/opt/inline.kova` (x86-64 Linux) | 42.6 / 30.2 | 27.8 / 21.2 |
+| `tools/test.py` (x86-64 Linux) | 34.5 / 21.2 | 12.6 / 12.3 |
+| `tools/doc_links.py` (x86-64 Linux) | 64.0 / 38.5 | 1.1 / 0.8 |
+| `src/opt/inline.kova` (arm64 macOS) | 82.3 / 69.3 | 22.1 / 17.1 |
 
 A broader change moving a C header and updating tools took 1,190 CPU-s and 246 s wall. Replaying its 14 changed paths with the current compiler took 208 CPU-s and 79 s wall, including 122 CPU-s in the two largest Python suites. This is a replay of the selection, not the same compiler revision.
 
