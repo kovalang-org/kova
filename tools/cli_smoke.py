@@ -164,8 +164,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
 
 
 def layout_profile(kova, work, env):
-    """A layout profile moves code and changes nothing else, whatever it says: which blocks it calls hot, or that it is
-    damaged. Kova's linker and the system's both take the parts."""
+    """Counts can change how a program is compiled, never its behaviour. Kova's linker and the system's both take the parts."""
     work.mkdir()
     exported = '\npub export c fn smoke_exported() u32 {\n    return step(3, 99)\n}\n'
     # A development install on a Mac links for the Mac alone.
@@ -191,19 +190,24 @@ def layout_profile(kova, work, env):
             behaviour = None if target else ran()
             blocks = work / 'blocks'
             assert build(KOVA_INTERNAL_BLOCK_MAP=str(blocks)) == (plain, quiet), 'the block map changed the build'
-            rows = [row for row in (line.split('\t') for line in blocks.read_text().splitlines()) if not row[0].isdigit()]
+            rows = [line.split('\t') for line in blocks.read_text().splitlines()]
             assert any(row[0].endswith('::main') for row in rows), rows
-            head = 'kova layout profile 1\n'
+            head = 'kova count profile 1\n'
 
             def profiled(text):
                 (work / 'profile').write_bytes(text if isinstance(text, bytes) else text.encode())
                 return build(KOVA_INTERNAL_LAYOUT_PROFILE=str(work / 'profile'))
 
             # Nothing but each entry is hot, then blocks taken at random.
-            for hot in [lambda _: '0', *[lambda draw: ','.join(str(b) for b in range(300) if draw.random() < 0.5) or '0'] * 2]:
-                draw = random.Random(len(rows))
+            for seed in range(3):
+                draw = random.Random(seed)
                 draw.shuffle(rows)
-                text = head + ''.join(f'{row[0]}\t{row[1]}\t{hot(draw)}\n' for row in rows)
+
+                def hot(blocks):
+                    return '0:10' + ''.join(f',{b}:{draw.randint(1, 40)}' for b in range(1, blocks)
+                                             if seed and draw.random() < 0.5)
+
+                text = head + ''.join(f'{row[0]}\t{row[1]}\t{hot(int(row[2]))}\n' for row in rows)
                 moved, said = profiled(text)
                 assert moved != plain and f'{len(rows)} of {len(rows)} functions' in said, said
                 assert profiled(text)[0] == moved, 'one profile made two programs'
@@ -213,12 +217,13 @@ def layout_profile(kova, work, env):
                         behaviour.returncode, behaviour.stdout, behaviour.stderr), after
             # No profile, a damaged one, one of a later form and one of another program.
             for text in ['', b'\xff\xfe\x00', text[1:], text.replace('profile 1', 'profile 2'), head,
-                         head + 'gone::f\t00000000000000aa\t0-9\n', head + text.replace('\t', ' ')]:
+                         head + 'gone::f\t00000000000000aa\t0-9:1\n', head + text.replace('\t', ' ')]:
                 assert profiled(text)[0] == plain, text[:100]
             assert build(KOVA_INTERNAL_LAYOUT_PROFILE=str(work / 'none'))[0] == plain
-            # Blocks that changed: the function keeps its place in the order and stays whole.
-            stale = head + ''.join(f'{row[0]}\t0000000000000000\t0\n' for row in rows)
-            assert f'0 of {len(rows)} functions' in profiled(stale)[1]
+            # With every row stale, the output must be the unprofiled bytes.
+            stale = head + ''.join(f'{row[0]}\t0000000000000000\t0:1\n' for row in rows)
+            product, said = profiled(stale)
+            assert product == plain and f'0 of {len(rows)} functions' in said, said
             if not target:
                 assert ran().stdout == behaviour.stdout
 
