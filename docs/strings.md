@@ -143,7 +143,8 @@ An earlier interpolation hole cannot borrow a value that a later hole changes (`
 
 Every type formats as its literal form. For your own text, name `std::Format` and write `fn (x: Self).format(out: mut String)`, which appends bytes and takes no `io`.
 
-- It changes `${x}`, `x.format(mut out)` and `xs.join(sep)`. The literal form stays the compiler's: `${x:?}`, values inside a `List` or struct, and the sides a failed `testing::expect(a == b)` shows.
+- It changes `${x}` and `xs.join(sep)`. The literal form stays the compiler's: `${x:?}`, values inside a `List` or struct, and the sides a failed `testing::expect(a == b)` shows.
+- A direct call to `x.format(mut out)` needs a visible method. For `dt: time::DateTime`, use `out->append("${dt}")`: interpolation can use its private formatter.
 - A `x: std::Format` parameter takes any type. `<T: std::Format>` is `format-constraint`: every `T` formats.
 - Append a `String` with `out->append(s)`; `s.format(mut out)` is `string-format`.
 

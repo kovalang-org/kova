@@ -263,7 +263,7 @@ Why: a reviewer reads one line of a diff. In a trial with two models, readers wh
 - **Its parameter modes say what C passes** (table below). C sees one of our types only as a pointer to an opaque struct. A borrow is `const T*`, and `mut` is `T*`. `own` is a `T*` that C gives up: the value is dropped when the function returns, unless the body moves it on.
 - **Returning one of our types hands C a new handle.** The value moves to the heap and C gets the pointer, which it gives back later through an `own` parameter.
 - **A `String` or slice parameter is a pointer and a length in C.** The length is named after the parameter, with `_len` added.
-- **NULL where a value is expected panics at the entry point.** A `?T` parameter or result takes NULL as `null`. NULL with a length of 0 is empty.
+- **NULL where a value is required panics at entry.** For a string or slice, `(NULL, 0)` means empty, not absent. To distinguish the two, take `src: ?Ptr<u8>, src_len: usize`, not `?[]u8`. Raw pointers have no read-only qualifier: C sees `uint8_t *` instead of `const uint8_t *`.
 - **`c struct` gives a struct C's layout, and `export c struct` writes its fields into the header too.** Its fields are numbers, `bool` and other `c struct`s, at least one; it crosses by value, so it has no type parameters and no `std::Cleanup`. An exported signature, or a field of an `export c struct`, that names a `c struct` without `export` is an error (`export-type`): C's callers would not have its fields. A type C holds only as a handle has no mark; the header declares it from the signatures that name it.
 - **An `export c fn` can't return `T!E`.** It turns the error into what its C API promises, such as a status code with the result in a `mut` parameter.
 - **An `export c fn` doesn't return a `String` or a slice.** It fills the caller's buffer, `out: mut []u8`, and returns the length needed, which leaves no pointer into our memory in C's hands.
@@ -285,7 +285,7 @@ Why: a reviewer reads one line of a diff. In a trial with two models, readers wh
 - **A name the header can't hold is an error:** one C or C++ reserves (`int`, `delete`), one ending in `_t`, a macro of C's standard headers (`errno`), a parameter that clashes with a generated `_len`, and `main`. An `export c fn` can't take a POSIX or C23 library function's name, or the prefix `posix_` or `pthread_` (`export-name`): an exported symbol can replace the C library's in the host and the runtime.
 - **A handle is a struct or an enum the package declares, with no type parameters.** `std`'s types and a generic type's instances are errors, whose fix holds the value in a struct of the package.
 - **`own` on a handle at an `export c fn` is allowed whether or not the type is plain data**: C gives up the allocation, which the entry frees. `own` on anything else there is an error. `mut ?T` is an error: C keeps the pointer the function borrows, so the body can't make it null.
-- **A raw `Ptr<T>` parameter is still allowed**, for what the modes can't describe: a pointer the function keeps, or a context it only hands back, `ctx: ?AnyPtr`. Nothing is checked on what it points to; one that isn't optional panics on NULL at the entry point, as any parameter does. Code here that calls the function gives it `ptr::of(x)`: a borrow, `x` or `mut x`, is an error, since a borrow ends with the call ([Memory](memory.md), Raw pointers).
+- **A raw `Ptr<T>` parameter is still allowed**, for what the modes can't describe: a pointer the function keeps, or a context it only hands back, `ctx: ?AnyPtr`. Nothing is checked on what it points to; one that isn't optional panics on NULL at the entry point. Code here that calls the function gives it `ptr::of(x)`: a borrow, `x` or `mut x`, is an error, since a borrow ends with the call ([Memory](memory.md), Raw pointers).
 - **A package with no `main` and an `export c fn` builds a C library:** `kova build` writes `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`, named after the package, where it writes a program's executable. On Windows it writes `<name>.lib`, `<name>.dll` and `<name>.h` there. No key in the manifest says so and no flag picks one of the two: the `export c fn`s say it, and a key could only disagree with them.
 
 | In an `export c fn` | In the header | Meaning |
@@ -296,7 +296,7 @@ Why: a reviewer reads one line of a diff. In a trial with two models, readers wh
 | `x: own T` | `T *x` | C gives the handle up |
 | `s: String`, `xs: mut []u8` | `const char *s, size_t s_len`, `uint8_t *xs, size_t xs_len` | A pointer and a length |
 | Returns `T` | Returns `T *` | A new handle, which C owns |
-| `?T` in any of these | The same pointer | NULL is `null` |
+| `x: ?T`, `x: own ?T`, returns `?T` (handles) | The corresponding handle pointer | NULL is `null` |
 | `ctx: ?AnyPtr` | `void *ctx` | A pointer the library only keeps and hands back |
 | `f: ?c fn(?AnyPtr, []u8)` | `void (*f)(void *, const uint8_t *, size_t)` | A function of the host's, or NULL |
 | `io: std::Io` | Nothing | The entry point gives the real one |

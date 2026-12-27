@@ -73,6 +73,7 @@ The case `tests/cases/concurrency/spawn_borrows_gallery` exercises `fetch_all`, 
 
 ```rust
 import std::math
+import std::utf8
 
 struct Row {
     name: String,
@@ -86,7 +87,7 @@ fn table(rows: []Row) String {
     var name_w: usize = name_head.len()  // each width starts at its header's and grows to the widest cell
     var qty_w: usize = qty_head.len()
     for row in rows {
-        name_w = math::max(name_w, row.name.len())
+        name_w = math::max(name_w, utf8::count(row.name))
         qty_w = math::max(qty_w, "${row.qty}".len())
     }
     var out = ""
@@ -98,4 +99,4 @@ fn table(rows: []Row) String {
 }
 ```
 
-The case `tests/cases/tooling/report` holds `table` as written, with its tests. Padding a string by hand, a loop that appends spaces, compiles, though the case shows the call that does it.
+Like interpolation, `utf8::count` counts code points, not bytes or terminal columns. The headers and decimal digits are ASCII, so their byte counts suffice. See `tests/cases/tooling/report`.

@@ -31,7 +31,7 @@ At the package root, `kova test` runs every test, including those under `cmd/`. 
 
 Use `kova test src/cache --name='a cache hit'` to keep only tests with the exact name. The same name in different eligible modules runs in each of them. Names aren't patterns. Use several paths in one package or repeat `--name` to select more tests. `kova test src/cache src/net --name=hit --name=miss` runs each test named `hit` or `miss` under either path once. If any path or name matches none of the selected tests, the command exits 1; a whole package with no tests succeeds. The summary shows how many tests were selected out of those eligible by path.
 
-Add `--list` to see what a selection would run without building or running it. Each line is `file: name`. Paths are relative to the package root, or just the file name for a standalone test file. Split at the first `: `, even if the test name contains another. Lines are ordered by file, then by declaration order; only line breaks in names are escaped (`\r` or `\n`).
+Add `--list` to list tests without building or running them. It checks the manifest and selected directory layout but skips imports. Each line is `file: name`. Paths are relative to the package root, or just the file name for a standalone test file. Split at the first `: `, even if the test name contains another. Lines are ordered by file, then by declaration order; only line breaks in names are escaped (`\r` or `\n`).
 
 A failed test prints a `replay:` command. Run it from the same working directory to rerun just that test. It keeps the release and sanitizer flags, and includes the seed for a test that takes `testing::World`, or for every test when the run was given `--seed=N`.
 

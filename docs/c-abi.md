@@ -191,13 +191,13 @@ Every named function, method, `export c fn`, `c fn`, `cleanup` or `test` whose o
 | `x: mut T`, `out: mut u64` | `T *x`, `uint64_t *out` | borrowed, writable |
 | `x: own T` | `T *x` | C gives it up; it is dropped unless the body moves it on |
 | returns `T` | `T *` | a new object that C owns and later passes to an `own` parameter |
-| `x: ?T`, returns `?T` (your type) | same pointer | NULL is `null`; `mut ?T` is rejected |
+| `x: ?T`, `x: own ?T`, returns `?T` (opaque handles) | same pointer | NULL is `null`; `mut ?T` is rejected |
 | `s: String`, `xs: []u64`, `buf: mut []u8` | pointer plus `s_len`, `xs_len`, `buf_len` | slices of numbers or `bool` |
 | `buf: ?Ptr<u8>`, `len: usize` | `uint8_t *buf`, `size_t len` | nullable buffer; the pointer type does not express `const` |
 | `ctx: ?AnyPtr`, `f: c fn(?AnyPtr, []u8)` | `void *ctx`, `void (*f)(void *, const uint8_t *, size_t)` | raw pointer, C function pointer |
 | `io: std::Io`, last | nothing | C's call gives the real `io` ([Exports with io](#exports-with-io)) |
 
-- NULL for a parameter without `?` panics at the entry, naming the parameter. For a nullable input buffer, pass `?Ptr<u8>` and an explicit length, not `?[]u8`. Define what NULL means in your API and check it before reading. Use `[]u8` if the caller can always pass a non-null pointer and you want `const` in the header.
+- `src: []u8` gives C `const uint8_t *src, size_t src_len`. For strings and slices, `(NULL, 0)` means empty. NULL with a nonzero length or for a required pointer panics at entry. To distinguish absent from empty, use `?Ptr<u8>` and a length, not `?[]u8`. Check for `null` before reading.
 - An `export c fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`. A number, `bool` or `export c struct` is returned as a copy, also when written `in` a parameter; no other result can be `in` one. To give C a new object or NULL, as a constructor that may fail does, return `?T`: `return null` gives NULL.
 - A type C holds only as an opaque pointer has no mark: the header declares it from the signatures that name it. `c struct` and `export c struct` have C layout and are copied: fields are numbers, `bool` or other `c struct`s, at least one. An exported signature or an `export c struct`'s field that names a plain `c struct` is `export-type`: C's callers need its fields, so write `export c struct`.
 - `export c const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. Fixed-width integers only; the name starts with the package name in capitals (`export-name`).

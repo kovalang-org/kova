@@ -126,7 +126,7 @@ kova version
 | Path | `check` | `test` | `run` | `build` |
 |---|---|---|---|---|
 | the package's folder, or a folder in it outside `src/` and `cmd/` | the package: `src/` and every program in `cmd/` | every test of the package and of its programs | the package's program; with none, an error that lists those in `cmd/` | every program and library the package produces |
-| a folder or `.kova` file under `src/` | the package | that module and those below it; a `.test.kova` file, its tests alone | the package's program | as for the package |
+| a folder or `.kova` file under `src/` | the file's module or the folder's subtree, and their imports | that module and those below it; a `.test.kova` file, its tests alone | the package's program | as for the package |
 | `cmd/<name>/`, or a file in it | that program and what it imports | that program's tests | that program | that program |
 | `cmd/` | every program in it | their tests | an error that lists them | every program in it |
 | a `.kova` file elsewhere in a package, or with no package above it | the standalone file | its `.test.kova` file's tests | it | it |
@@ -134,7 +134,8 @@ kova version
 - **Every other path is an error.** A folder with no package above it gives one that names a file, as `kova run hello.kova`, or `kova init`; a path in a `testdata/` folder, or a file that isn't `.kova`, gives one too.
 
 - **A standalone file is `x.kova`, `x.test.kova`, or both, with a package root module's rules, named `x`.** It imports `std` alone: no dependencies, no other file, and no `import c`, whose error names `kova init`. A program that needs a second file is a package, and `kova init` makes one from loose files. A folder of `.kova` files with no manifest is no target: it would be a second way to write a package, without dependencies, `public` or `cmd/`, and a folder of scripts would put every script's `main` in one module.
-- **A command checks what its target holds, and no more.** `check` of the package checks every module and every program, each `main` a root of what is [reached](build.md#compilation); `test` of the package runs every test and no program; `run` and `build` of one program check what that program reaches, so a broken example doesn't stop `kova run cmd/server`, and neither reads [test files](#tests). A development rewrite touches only the files the command checked, and lists each.
+- **A focused check validates the selected directories and follows imports**, so an unrelated malformed directory needn't block work. The package manifest still applies, including `public`. A development rewrite touches only files the command checked and lists each. `test --list` checks the selected layout but doesn't follow imports.
+- **`build` under `src/` still produces the package's outputs.** Besides the selection it includes the root, public modules, modules with C or JavaScript exports and all programs in `cmd/`, with their imports. `build cmd/server` selects only that program and its imports. Neither `build` nor `run` reads [test files](#tests).
 
 ### Build outputs
 

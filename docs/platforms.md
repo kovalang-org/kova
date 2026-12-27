@@ -90,7 +90,9 @@ A program that imports `c`, or has `[c]` sources, compiles that C for its target
 
 ## A Page
 
-`kova build --target=browser-wasm` builds for a page. Only a program with C needs Emscripten. For each example, start in an empty folder, make a `src/` directory and write this `kova.toml`, changing `hello` to the example's name:
+`kova build --target=browser-wasm` builds for a page. If the package also has a command-line program, build just the page: `kova build --target=browser-wasm cmd/game`. A root build checks both and rejects `main(args: []String)` in the browser. Read page query parameters in JavaScript instead.
+
+Only a program with C needs Emscripten. For each example, start in an empty folder, make a `src/` directory and write this `kova.toml`, changing `hello` to the example's name:
 
 ```toml
 name = "hello"

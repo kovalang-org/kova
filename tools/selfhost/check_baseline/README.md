@@ -42,7 +42,9 @@ Retired `c-abi/c_asm`, `c-abi/c_call_mark_callbacks`, `c-abi/c_call_mark_handoff
 
 Retired `regex/regex_conformance`, `regex/regex_conformance_go_1`, `regex/regex_conformance_go_2`, `regex/regex_dfa_differential_1`, `regex/regex_dfa_differential_2`, `regex/regex_dfa_differential_3`, `regex/regex_dfa_differential_4`, `regex/regex_dfa_differential_5`, `regex/regex_dfa_differential_6`, `regex/regex_dfa_differential_7`, `regex/regex_dfa_differential_8`, `regex/regex_groups`: they name the largest `usize` as `usize.MAX`, not by its 64-bit value, so that they build where one has 32 bits.
 
-The retained checks cover 464 cases.
+Retired `tooling/report`: the sample now counts code points for padding and tests a multibyte name.
+
+The retained checks cover 463 cases.
 
 ## Reading the index
 
@@ -50,12 +52,12 @@ The retained checks cover 464 cases.
 
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
-| Explicit `tests.txt` check | 3 | 16 |
-| Default release check | 38 | 404 |
+| Explicit `tests.txt` check | 3 | 15 |
+| Default release check | 38 | 403 |
 | Formatter writes | 16 | 0 |
-| Format probe | 455 | 0 |
+| Format probe | 454 | 0 |
 
-All 512 equality results and 419 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 511 equality results and 418 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -68,9 +70,9 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 
 ## Cross-checks
 
-- All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 442 default checks, 247 succeed silently. The other 195 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
-- Only `tooling/err_format_first_line` reports a format diagnostic. The other 454 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- All 18 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
+- Of 441 default checks, 246 succeed silently. The other 195 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
+- Only `tooling/err_format_first_line` reports a format diagnostic. The other 453 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 
