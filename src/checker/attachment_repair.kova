@@ -22,6 +22,32 @@ fn attach_header_span(src: diag::Source, f: ast::Fn) ?[2]u32 {
     return [f.start, f.start + u32(header.len())]
 }
 
+// Signatures are still being collected. A later declaration can take the name too.
+fn attachment_taken(units: []tables::Unit, src: diag::Source, f: ast::Fn, bare: String) bool {
+    for u in units {
+        if !tables::same_module(u.src, src) {
+            continue
+        }
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Func => {
+                    let owner: ?ast::Name = d.value.owner
+                    if (
+                        owner != null
+                        && ast::attachment_base(owner.text(u.src)) == bare
+                        && d.value.name.text(u.src) == f.name.text(src)
+                        && !(u.src.name == src.name && d.value.name.start == f.name.start)
+                    ) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
 fn must_attach(
     units: []tables::Unit,
     src: diag::Source,
@@ -31,6 +57,25 @@ fn must_attach(
     result: ?String,
     diags: mut diag::DiagnosticList,
 ) {
+    let bare: String = ast::attachment_base(name)
+    let member: String = f.name.text(src)
+    let owner: ?ast::Name = f.owner
+    let message: String
+    if owner == null {
+        message = "`${member}` takes ${diag::an(name)} first, so it is declared on that value and called on it"
+    } else {
+        message = "`${owner.text(src)}.${member}` takes ${diag::an(name)} first, so it is declared on that value and called on it, not on the type"
+    }
+    if attachment_taken(units, src, f, bare) {
+        diags->add(
+            src,
+            f.name.start,
+            "attach",
+            own message,
+            "`${bare}.${member}` already exists; rename one of them, or remove one",
+        )
+        return
+    }
     var spelling: diag::Source = src.clone()
     var value: ast::Param = f.params[0]
     value.type_name.spelling = spelling->save_spelling(value.type_name.start, receiver)
@@ -47,8 +92,6 @@ fn must_attach(
     }
     var lines = ""
     var values = ""
-    let bare: String = name[..<(name.index_of("<") ?? name.len())]
-    let member: String = f.name.text(src)
     let generic: String
     if f.type_params.len() > 0 {
         generic = "<…>"
@@ -115,13 +158,6 @@ fn must_attach(
         lines->append(
             "  or, where it builds the `${result}`, declare it on that type, `${public}${on_type.render(src)}`, called `${short}${args}.${member}(…)`\n",
         )
-    }
-    let owner: ?ast::Name = f.owner
-    let message: String
-    if owner == null {
-        message = "`${member}` takes ${diag::an(name)} first, so it is declared on that value and called on it"
-    } else {
-        message = "`${owner.text(src)}.${member}` takes ${diag::an(name)} first, so it is declared on that value and called on it, not on the type"
     }
     let next_text: String
     if has_calls && has_values {
