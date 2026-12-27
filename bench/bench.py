@@ -247,7 +247,7 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
     product = Path(action['product']) if 'product' in action else None
     if product:
         product.unlink(missing_ok=True)
-    if timed and 'cwd' in action:
+    if timed and action.get('process_log'):
         env['SCORE_PROCESS_LOG'] = str(log.with_suffix('.cpu'))
     p = sp.run(full, env=env, cwd=action.get('cwd', out), stdin=sp.DEVNULL, capture_output=True, timeout=RUN_TIMEOUT)
     if action['kind'] != 'compare':
@@ -275,7 +275,7 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
         rec['stdout'] = output.decode()
     if timed:
         rec.update(usage_counts(evidence), **(counts(log.with_suffix('.perf'), EVENTS) if counted else {}))
-        if 'cwd' in action:
+        if action.get('process_log'):
             usage = map(int, log.with_suffix('.cpu').read_text().split())
             rec.update(zip(('process_us', 'minflt', 'majflt', 'nvcsw', 'nivcsw'), usage, strict=True))
     else:

@@ -47,15 +47,26 @@ class Comparison(unittest.TestCase):
                     layouts=[{'self': dict(lanes=dict(before={}, change={}, shadow={}))} for _ in range(3)],
                     fixtures='.')
         args = SimpleNamespace(step='self', seed=1, smoke=False, reps=1, out=Path('out'))
+        result = dict(errors={}, excluded={}, samples=[])
         with patch.object(codegen, 'verify'), patch.object(codegen.bench, 'measure') as measure, \
-                patch.object(codegen.bench, 'EVENTS', ()), patch.object(codegen.bench, 'read',
-                side_effect=[prep, dict(errors={}, excluded={}), dict(errors={}, excluded={})]):
+                patch.object(codegen, 'disable_thp') as disable, patch.object(codegen, 'page_usage'), \
+                patch.object(codegen.bench, 'EVENTS', ()), \
+                patch.object(codegen.bench, 'read', side_effect=[prep, result, result]):
             codegen.run(args)
+        disable.assert_called_once()
         self.assertEqual(measure.call_count, 2)
         for call in measure.call_args_list:
             self.assertEqual(call.args[0], Path('out/1'))
             self.assertEqual(call.args[2]['reps'], 6)
+            self.assertTrue(call.args[3]['rows'][call.args[1]]['process_log'])
             self.assertEqual(list(call.args[3]['packages']['self']['lanes']), ['change', 'shadow', 'before'])
+
+    def test_page_usage_shows_changes_within_a_lane(self):
+        samples = [dict(lane=lane, minflt=n, majflt=0, sys_us=n * 2)
+                   for lane in ('before', 'change', 'shadow') for n in (16000, 160000)]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            codegen.page_usage('self/check', 2, samples)
+        self.assertIn('shadow 16000..160000/0..0 32..320', output.getvalue())
 
     def test_substituted_input_is_refused(self):
         with TemporaryDirectory() as directory:

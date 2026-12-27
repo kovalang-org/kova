@@ -8,6 +8,7 @@ DIR for --apps contains kmark, kjq and kvt packages. --fixtures holds progit.md,
 Pass --llvm-self PREFIX for a generated LLVM compiler instead of the second native self.
 """
 import argparse
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -173,15 +174,38 @@ def controls(out, layouts):
                 lanes[label] = dict(item, exe=str(dest), bytes=dest.stat().st_size)
 
 
+def disable_thp():
+    # Inherited across fork and exec. Only this Linux measurement subprocess
+    # and its descendants, not preparation, normal scoreboard runs or the host.
+    pr_set_thp_disable = 41
+    if ctypes.CDLL(None, use_errno=True).prctl(pr_set_thp_disable, 1, 0, 0, 0):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    print('Transparent huge pages disabled for this timing process and descendants.', flush=True)
+
+
+def page_usage(key, seed, samples):
+    def span(lane, metric, scale=1):
+        values = [s[metric] / scale for s in samples if s['lane'] == lane]
+        return f'{min(values):g}..{max(values):g}'
+
+    print(f'{key} layout {seed}, tree min..max minor/major faults and system ms:', flush=True)
+    for lane in ('before', 'change', 'shadow'):
+        print(f"  {lane} {span(lane, 'minflt')}/{span(lane, 'majflt')} {span(lane, 'sys_us', 1000)}", flush=True)
+
+
 def run(args):
     out = args.out
     prep = bench.read(out / 'plan.json')
     verify(Path(prep['fixtures']))
+    if not args.smoke:
+        disable_thp()
     bench.EVENTS = (*bench.EVENTS, 'cache-misses:u')
     for key, action in prep['rows'].items():
         part = action['package'] if action['package'] in ('self', 'cost') else 'apps'
         if args.step not in ('run', part):
             continue
+        action['process_log'] = True
         for seed, packages in enumerate(prep['layouts']):
             if seed and part == 'cost':
                 break
@@ -198,6 +222,8 @@ def run(args):
             result = bench.read(here / 'runs' / key / 'result.json')
             if result['errors'] or result['excluded']:
                 raise SystemExit(f"{key}: {result['errors']} {result['excluded']}")
+            if not args.smoke:
+                page_usage(key, seed, result['samples'])
 
 
 def summarize(out):
