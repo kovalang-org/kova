@@ -42,7 +42,7 @@ pub fn encode_fragment_rows(
 
 pub fn encode_request(p: Packet<Request>) List<u8>!WireError {
     let im: Image = p.rows.image
-    var w = try RequestWriter.of(p.data, im, p.rows.order, null)
+    var w: RequestWriter = try begin_request(p.data, im, p.rows.order, null, false)
     for i in 0..<im.fragments().len() {
         try w->fragment(p.data, im, u32(i))
     }
@@ -53,6 +53,7 @@ pub fn encode_request(p: Packet<Request>) List<u8>!WireError {
 // takes the bytes as they come (`bytes`, `taken`), so an image isn't held a second time.
 pub struct RequestWriter {
     out: Writer,
+    pub store_fd: ?i32,
 }
 
 // `selection` numbers the fragments of `im` to follow, or null for every one.
@@ -62,21 +63,71 @@ pub fn RequestWriter.of(
     order: Order,
     selection: ?[]u32,
 ) RequestWriter!WireError {
+    return try begin_request(data, im, order, selection, true)
+}
+
+fn begin_request(
+    data: []u8,
+    im: Image,
+    order: Order,
+    selection: ?[]u32,
+    helper: bool,
+) RequestWriter!WireError {
     try im.validate_order(order, selection)
     var out = Writer{ limit: MAX_REQUEST, .. }
-    out.bytes->append(MAGIC)
-    out.bytes->push(u8(order.mode == RuntimeMode.Release))
-    out.bytes->push(u8(order.checked_heap))
-    try out->entry(data, order.entry)
-    out->put_ref(order.root)
     let count: usize
     if selection != null {
         count = selection.len()
     } else {
         count = im.fragments().len()
     }
+    var store_fd: ?i32 = null
+    if helper && im.view.pin != null {
+        var saved: usize = 0
+        var room = [4]usize.filled(0)
+        for i in 0..<count {
+            var at: usize = i
+            if selection != null {
+                at = usize(selection[i])
+            }
+            if at >= im.fragments_.len() {
+                return WireError.BadWire
+            }
+            let f: Fragment = im.fragments_[at]
+            room[0] += f.sections.len
+            room[1] += f.symbols.len
+            room[2] += f.fixups.len
+            if f.saved != 0 {
+                let size = usize(im.saved[usize(f.saved - 1)].size)
+                if size < 12 || size > MAX_REQUEST - room[3] {
+                    return WireError.TooLarge
+                }
+                room[3] += size
+                saved += size - 12
+            }
+        }
+        // Charge the ordinary wire size, and never send a larger file.
+        if saved >= SHARED_HEADER {
+            store_fd = im.view.pin.descriptor()
+            out.limit += SHARED_HEADER
+            out.bytes->append(SHARED)
+            put_word(mut out.bytes, u32(im.view.pin.descriptor()))
+            put_word(mut out.bytes, im.view.start)
+            put_word(mut out.bytes, im.view.names)
+            put_word(mut out.bytes, im.view.end)
+            put_word(mut out.bytes, im.view.sum)
+            for n in room {
+                try out->put_count(n)
+            }
+        }
+    }
+    out.bytes->append(MAGIC)
+    out.bytes->push(u8(order.mode == RuntimeMode.Release))
+    out.bytes->push(u8(order.checked_heap))
+    try out->entry(data, order.entry)
+    out->put_ref(order.root)
     try out->records(count, FRAGMENT_ROW)
-    return RequestWriter{ out: own out }
+    return RequestWriter{ out: own out, store_fd: store_fd }
 }
 
 pub fn (w: mut RequestWriter)->fragment(data: []u8, im: Image, fragment: u32) !WireError {
@@ -84,7 +135,23 @@ pub fn (w: mut RequestWriter)->fragment(data: []u8, im: Image, fragment: u32) !W
     if usize(fragment) >= fragments.len() {
         return WireError.BadWire
     }
-    try w.out->fragment(data, im, fragments[usize(fragment)])
+    let f: Fragment = fragments[usize(fragment)]
+    if w.store_fd != null && f.saved != 0 {
+        let entry: Saved = im.saved[usize(f.saved - 1)]
+        let size = usize(entry.size)
+        let cost: usize = row_charge(f.sections.len, f.symbols.len, f.fixups.len)
+        if size < 12 || cost > w.out.budget {
+            return WireError.TooLarge
+        }
+        try w.out.room(size)
+        w.out.taken += size - 12
+        w.out.budget -= cost
+        put_word(mut w.out.bytes, u32.MAX)
+        put_word(mut w.out.bytes, entry.start - im.view.start)
+        put_word(mut w.out.bytes, entry.length)
+        return
+    }
+    try w.out->fragment(data, im, f)
     try w.out.room(0)
 }
 

@@ -153,16 +153,89 @@ pub fn decode_fragment_run(bytes: own List<u8>, header: usize) Packet<Image>!Wir
     return Packet<Image>{ rows: own image, data: own bytes }
 }
 
-pub fn decode_request(bytes: own List<u8>) Packet<Request>!WireError {
-    if bytes.len() > MAX_REQUEST {
-        return WireError.TooLarge
-    }
-    let request: Request = try read_request(bytes)
-    return Packet<Request>{ rows: own request, data: own bytes }
+// Magic, descriptor, code/names/end offsets, CRC-32C and four allocation hints.
+pub const SHARED_HEADER: usize = 44
+pub const SHARED: String = "KOVAREF1"
+
+fn row_charge(ns: usize, ny: usize, nf: usize) usize {
+    return ns * SECTION_ROW.charge + ny * SYMBOL_ROW.charge + nf * FIXUP_ROW.charge
 }
 
-fn read_request(data: []u8) Request!WireError {
+pub fn reserve_request(p: mut Packet<Image>, room: [4]usize) !WireError {
+    if row_charge(room[0], room[1], room[2]) > MAX_TABLES || room[3] > MAX_REQUEST {
+        return WireError.TooLarge
+    }
+    p.rows.sections_->reserve(room[0])
+    p.rows.symbols_->reserve(room[1])
+    p.rows.fixups_->reserve(room[2])
+    p.data->reserve(room[3])
+}
+
+pub fn decode_request(bytes: own List<u8>) Packet<Request>!WireError {
+    let size: usize = bytes.len()
+    let p: Packet<Image> = try Packet<Image>.over(Image.new(), own bytes)
+    return try decode_launch(own p, size, [], [])
+}
+
+// Only a launched helper can supply a store. The original request occupies
+// the first `size` bytes, before any names or section data appended to it.
+pub fn decode_launch(
+    packet: own Packet<Image>,
+    size: usize,
+    stored: []u8,
+    names: []Name,
+) Packet<Request>!WireError {
+    if size > MAX_REQUEST || size > packet.data.len() {
+        return WireError.TooLarge
+    }
+    var p: Packet<Image> = own packet
     var r = Reader{ .. }
+    let order: Order = try r->order(p.data[..<size])
+    let count: usize = try r->count(p.data[..<size], FRAGMENT_ROW)
+    p.rows.fragments_->reserve(count)
+    var left: usize = MAX_REQUEST - size
+    for _ in 0..<count {
+        if (
+            stored.len() != 0
+            && size - r.at >= 12
+            && u32.from_little_endian(p.data[r.at..<(r.at + 4)]) == u32.MAX
+        ) {
+            r.at += 4
+            let start = usize(try r->dword(p.data))
+            let len = usize(try r->dword(p.data))
+            if start > stored.len() || len > stored.len() - start || len < 48 {
+                return WireError.BadWire
+            }
+            let record: []u8 = stored[start..<(start + len)]
+            let wire = usize(u32.from_little_endian(record[32..<36]))
+            let cost: usize = row_charge(
+                usize(u32.from_little_endian(record[36..<40])),
+                usize(u32.from_little_endian(record[40..<44])),
+                usize(u32.from_little_endian(record[44..<48])),
+            )
+            if wire < 12 || wire - 12 > left || cost > r.budget {
+                return WireError.TooLarge
+            }
+            left -= wire - 12
+            r.budget -= cost
+            // A bogus wire size must not let repeated references grow the pool unbounded.
+            let before: usize = p.data.len()
+            if (
+                try read_stored(mut p, record[36..], names) != len - 36
+                || p.data.len() - before > wire
+            ) {
+                return WireError.BadWire
+            }
+        } else {
+            try r->fragment(p.data[..<size], mut p.rows, false)
+        }
+    }
+    try r.finish(p.data[..<size])
+    try p.rows.validate_order(order, null)
+    return Packet<Request>{ rows: Request{ image: own p.rows, order: own order }, data: own p.data }
+}
+
+fn (r: mut Reader)->order(data: []u8) Order!WireError {
     let magic: Span = try r->take(data, MAGIC.len())
     if String.over(magic.view(data)) != MAGIC {
         return WireError.BadWire
@@ -176,16 +249,7 @@ fn read_request(data: []u8) Request!WireError {
     let checked_heap: bool = try r->flag(data)
     let entry: Entry = try r->entry(data)
     let root: Ref = try r->ref(data)
-    let count: usize = try r->count(data, FRAGMENT_ROW)
-    var image = Image.new()
-    image.fragments_->reserve(count)
-    for _ in 0..<count {
-        try r->fragment(data, mut image, false)
-    }
-    try r.finish(data)
-    let order = Order{ root: root, mode: mode, checked_heap: checked_heap, entry: own entry }
-    try image.validate_order(order, null)
-    return Request{ image: own image, order: own order }
+    return Order{ root: root, mode: mode, checked_heap: checked_heap, entry: own entry }
 }
 
 pub fn decode_forked_test(bytes: own List<u8>) Packet<ForkedTest>!WireError {

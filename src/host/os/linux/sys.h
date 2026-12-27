@@ -45,6 +45,15 @@ void kovac_host_report_loaded(uint64_t base) {
     (void)base;
 }
 
+void kovac_host_borrow(int32_t fd, size_t start, size_t end, kovac_store_reader read, void *state) {
+    struct stat st;
+    if (start >= end || fstat(fd, &st) || !S_ISREG(st.st_mode) || end > (size_t)st.st_size) return;
+    void *base = mmap(NULL, end, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) return;
+    read(state, (const uint8_t *)base + start, end - start);
+    munmap(base, end);
+}
+
 int64_t kovac_host_image_size(int32_t fd) {
     const int seals = fcntl(fd, F_GET_SEALS);
     if (seals < 0 || (seals & KOVA_HOST_IMAGE_SEALS) != KOVA_HOST_IMAGE_SEALS) return -1;

@@ -29,3 +29,7 @@ bool kovac_host_usage(bool children, int64_t *times, size_t times_len) {
     (void)times_len;
     return false;
 }
+
+void kovac_host_borrow(int32_t fd, size_t start, size_t end, kovac_store_reader read, void *state) {
+    (void)fd; (void)start; (void)end; (void)read; (void)state;
+}

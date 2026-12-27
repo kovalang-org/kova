@@ -8,6 +8,7 @@
 
 import c
 import std
+import std::checksum
 import std::hex
 import std::path
 import std::ptr
@@ -15,6 +16,7 @@ import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
 import kova_compiler::store
+import kova_compiler::stored_code
 import kova_compiler::target
 
 pub const HELPER_FLAG: String = "--internal-native-helper"
@@ -157,7 +159,7 @@ fn execute(fd: i32, spec: String, runtime: ?i32, server: mut ?TestServer) Setup 
         close_runtime(runtime)
         return Setup.Invalid
     }
-    let packet: image::Packet<image::Request>!image::WireError = image::decode_request(own bytes)
+    let packet: image::Packet<image::Request>!image::WireError = decode_image(own bytes)
     if packet.error != null {
         close_runtime(runtime)
         return Setup.Invalid
@@ -509,6 +511,78 @@ fn pins_nothing(entry: image::Entry) bool {
         image::Entry.Tests => return false
         image::Entry.Program => return true
     }
+}
+
+// Only a sealed launch request may refer to an inherited file. The compiler
+// has verified the complete immutable items. Read before closing the pin;
+// neither the named file nor a mapping is needed while tests run.
+#c(blocks)
+fn decode_image(bytes: own List<u8>) image::Packet<image::Request>!image::WireError {
+    if bytes.len() < image::SHARED_HEADER || String.over(bytes[..<8]) != image::SHARED {
+        return try image::decode_request(own bytes)
+    }
+    let fd: ?i32 = i32.checked(u32.from_little_endian(bytes[8..<12]))
+    let start = usize(u32.from_little_endian(bytes[12..<16]))
+    let names = usize(u32.from_little_endian(bytes[16..<20]))
+    let end = usize(u32.from_little_endian(bytes[20..<24]))
+    if (
+        !host::runs_on_linux()
+        || fd == null
+        || fd < 3
+        || start >= names
+        || names >= end
+        || end - start > image::MAX_REQUEST
+    ) {
+        return image::WireError.BadWire
+    }
+    var decode = Decode{ bytes: own bytes, names: names - start, result: null }
+    c::kovac_host_borrow(fd, start, end, read_view, mut decode)
+    c::kovac_host_close(fd)
+    if decode.result == null {
+        return image::WireError.BadWire
+    }
+    return decode.result
+}
+
+struct Decode {
+    bytes: List<u8>,
+    names: usize,
+    result: ?image::Packet<image::Request>,
+}
+
+c fn read_view(decode: mut Decode, stored: []u8) {
+    let result: image::Packet<image::Request>!image::WireError = decode_shared(
+        decode.bytes,
+        stored,
+        decode.names,
+    )
+    if result.error == null {
+        decode.result = own result
+    }
+}
+
+fn decode_shared(
+    bytes: []u8,
+    stored: []u8,
+    names: usize,
+) image::Packet<image::Request>!image::WireError {
+    if checksum::crc32c(stored) != u32.from_little_endian(bytes[24..<28]) {
+        return image::WireError.BadWire
+    }
+    let size: usize = bytes.len() - image::SHARED_HEADER
+    var p: image::Packet<image::Image> = try image::Packet<image::Image>.over(
+        image::Image.new(),
+        List<u8>.from(bytes[image::SHARED_HEADER..]),
+    )
+    var room = [4]usize.filled(0)
+    for i in 0..<4 {
+        let at: usize = 28 + i * 4
+        room[i] = usize(u32.from_little_endian(bytes[at..<(at + 4)]))
+    }
+    try image::reserve_request(mut p, room)
+    var reader = stored_code::Reader.new()
+    try reader->add_names(stored[names..], mut p)
+    return try image::decode_launch(own p, size, stored[..<names], reader.names)
 }
 
 // The request's bytes, read from the image file, which is closed after; null where it isn't

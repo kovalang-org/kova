@@ -2,6 +2,7 @@ import std
 import std::crypto
 import std::fs
 import std::testing
+import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::reuse
 
@@ -193,6 +194,10 @@ test "saved keys follow fragments across eviction but never a changed import" (i
     var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
     var loader: Loader = try Loader.new(s, file, mut out)
     file.remove(io)
+    if host::runs_on_linux() {
+        testing::expect(out.rows.view_file() != null)
+        testing::expect(file.pin() == null)
+    }
     for i in [u32(4), 0, 3, 1, 2] {
         try loader->append(s, file, i, mut out)
         let last: usize = out.rows.fragments().len() - 1
@@ -205,6 +210,32 @@ test "saved keys follow fragments across eviction but never a changed import" (i
     let scope: image::Span = try out->append_bytes("changed")
     out.rows->rescope(0, 1, scope)
     testing::expect(out.rows.saved_digest(0) == null && out.rows.saved_digest(1) != null)
+    // The same pinned image can launch a selection with no references.
+    let order = image::Order{
+        root: image::Ref{ fragment: 0, symbol: 0 },
+        mode: image::RuntimeMode.Dev,
+        entry: image::Entry.Program{
+            program: image::Program{
+                status: image::ExitStatus.Zero,
+                argv: List<image::Span>.new(),
+                ..
+            },
+        },
+        ..
+    }
+    let plain = try image::RequestWriter.of(out.pool(), out.rows, order, [u32(0)])
+    testing::expect(plain.store_fd == null)
+    let shared = try image::RequestWriter.of(out.pool(), out.rows, order, [u32(1)])
+    testing::expect(shared.store_fd == out.rows.view_file())
+    if shared.store_fd != null {
+        // Charge the saved wire size, not the reference or its header.
+        let limit = u32(image::MAX_REQUEST + image::SHARED_HEADER - shared.bytes().len())
+        for size in [limit - 1, limit, limit + 1] {
+            out.rows->remember([32]u8.filled(0), size, u32.MAX, 0)
+            var w = try image::RequestWriter.of(out.pool(), out.rows, order, [u32(1)])
+            testing::expect((w->fragment(out.pool(), out.rows, 1).error == null) == (size <= limit))
+        }
+    }
 }
 
 test "code comes back as it was" (io: std::Io) {

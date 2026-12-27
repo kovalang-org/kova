@@ -179,6 +179,9 @@ void kovac_host_report_loaded(uint64_t base);
 void kovac_host_report_close(void);
 // The image file's size; -1 where it isn't one (unsealed on Linux, not a regular file on macOS).
 int64_t kovac_host_image_size(int32_t fd);
+// Lend a stable file range to the reader only for this call.
+typedef void (*kovac_store_reader)(void *, const uint8_t *, size_t);
+void kovac_host_borrow(int32_t fd, size_t start, size_t end, kovac_store_reader read, void *state);
 // pread(2) of `out_len` bytes at `offset`: bytes read, -errno.
 int64_t kovac_host_read_at(int32_t fd, uint8_t *out, size_t out_len, uint64_t offset);
 // Linux: the children of this process's main thread, as a subreaper adopts orphans there, but
