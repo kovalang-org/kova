@@ -37,8 +37,8 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
    `long double` its 10 bytes of value, not its 16, so a struct that held one was laid out short.
 
 7. `aro/Compilation.zig` and `aro/Preprocessor.zig`: optional Kova input trace for the shared `c.h` table.
-   It observes original file bytes and failed include candidates. Pathname macros, aliases, external embed
-   reads and unpinned time expansions tell Kova not to persist the result.
+   It observes original file bytes and failed include candidates. Pathname macros, aliases and unpinned
+   time expansions tell Kova not to persist the result.
 8. `include/stddef.h`: on Apple targets `max_align_t` is `long double` (8 bytes, aligned to 8), as Apple's Clang
    has it. Aro's struct of a `long long` and a `long double` gave it 16 bytes there.
 9. `aro/TypeStore.zig`, `Type.Record.Layout`, and `aro/record_layout.zig`, `compute`: a record's layout keeps
@@ -88,6 +88,10 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
 24. `aro/Compilation.zig`, `normalizePath`: on a Windows host a file's path is written with `/`, as elsewhere.
 25. `aro/TypeStore.zig`, `signedness`: an enum has the sign of its integer. Aro took each as signed, so a cast to one
     without negative values, as `(SHSTOCKICONID)-1` of `<shellapi.h>`, was -1, not 4294967295.
+26. `aro/Compilation.zig`, `findEmbed` and `getFileContents`: the input trace records failed searches and the
+    whole file for `#embed` and `__has_embed`, even when the preprocessor takes only a prefix. A prefix
+    of a file larger than the 64 MiB digest budget is read as requested, without a reusable trace.
+    Embedded data need not be C source and does not enter the table of headers.
 
 Three builtin headers are Kova's: `include/immintrin.h`, under each name a program may include for some of the intrinsics,
 `include/mm_malloc.h` and `include/cpuid.h`. They stand for the C compiler's own: a new Clang's are written with built-ins that Aro doesn't know.

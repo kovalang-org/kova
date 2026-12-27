@@ -2151,10 +2151,7 @@ fn addSourceFromPathExtra(comp: *Compilation, path: []const u8, kind: Source.Kin
 }
 
 pub fn addSourceFromFile(comp: *Compilation, file: std.Io.File, path: []const u8, kind: Source.Kind) !Source {
-    const trace = comp.input_trace;
-    const before = if (trace != null) file.stat(comp.io) catch null else null;
-    const contents = try comp.getFileContents(file, .unlimited);
-    if (trace) |t| t.file(t.context, path, contents, before, file.stat(comp.io) catch null);
+    const contents = try comp.getFileContents(file, path, .unlimited);
     errdefer comp.gpa.free(contents);
     return comp.addSourceFromOwnedBuffer(path, contents, kind);
 }
@@ -2514,39 +2511,80 @@ pub const IncludeType = enum {
     cli,
 };
 
-fn getPathContents(comp: *Compilation, path: []const u8, limit: Io.Limit) ![:0]u8 {
-    comp.uncacheable(); // #embed reads bytes outside the source table.
-    if (mem.findScalar(u8, path, 0) != null) {
-        return error.FileNotFound;
-    }
+// kova: an embed searches different directories than an include, but observes
+// the same candidates. Only a failed open can establish a missing file.
+fn embedCandidate(comp: *Compilation, base: ?[]const u8, filename: []const u8, limit: Io.Limit) !?[:0]u8 {
+    var bfa_buf: [path_buf_stack_limit]u8 = undefined;
+    var bfa_state: std.heap.BufferFirstAllocator = .init(&bfa_buf, comp.gpa);
+    const bfa = bfa_state.allocator();
+    const path = if (base) |dir| try std.fs.path.join(bfa, &.{ dir, filename }) else try bfa.dupe(u8, filename);
+    defer bfa.free(path);
+    comp.normalizePath(path);
 
-    const file = try comp.cwd.openFile(comp.io, path, .{});
+    if (comp.input_trace) |t| t.candidate(t.context, path, base orelse path, filename, base == null);
+    if (mem.findScalar(u8, path, 0) != null) {
+        comp.uncacheable();
+        return null;
+    }
+    const file = comp.cwd.openFile(comp.io, path, .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            if (comp.input_trace) |t| t.missing(t.context, path, err);
+        } else comp.uncacheable();
+        return null;
+    };
     defer file.close(comp.io);
-    return comp.getFileContents(file, limit);
+    return comp.getFileContents(file, path, limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            comp.uncacheable();
+            return null;
+        },
+    };
 }
 
-fn getFileContents(comp: *Compilation, file: std.Io.File, limit: Io.Limit) ![:0]u8 {
+fn getFileContents(comp: *Compilation, file: std.Io.File, path: []const u8, limit: Io.Limit) ![:0]u8 {
+    // kova: trace the original bytes before source normalization or #embed's
+    // limit (one byte for __has_embed). Never extend a read of a device or
+    // a file beyond the digest budget in src/c_build/stamp.kova.
+    const trace = comp.input_trace;
+    const before = if (trace != null) file.stat(comp.io) catch null else null;
+    var read_limit = limit;
+    if (before) |st| {
+        if (limit != .unlimited and st.kind == .file and st.size <= 64 << 20) {
+            read_limit = limit.max(.limited64(st.size + 1));
+        }
+    }
     var file_buf: [4096]u8 = undefined;
     var file_reader = file.reader(comp.io, &file_buf);
 
     var allocating: Io.Writer.Allocating = .init(comp.gpa);
     defer allocating.deinit();
     if (file_reader.getSize()) |size| {
-        const limited_size = limit.minInt64(size);
+        const limited_size = read_limit.minInt64(size);
         if (limited_size > std.math.maxInt(u32)) return error.FileTooBig;
         try allocating.ensureUnusedCapacity(limited_size);
     } else |_| {}
 
-    var remaining = limit.min(.limited(std.math.maxInt(u32)));
+    var remaining = read_limit.min(.limited(std.math.maxInt(u32)));
     while (remaining.nonzero()) {
         const n = file_reader.interface.stream(&allocating.writer, remaining) catch |err| switch (err) {
-            error.EndOfStream => return allocating.toOwnedSliceSentinel(0),
+            error.EndOfStream => break,
             error.WriteFailed => return error.OutOfMemory,
-            error.ReadFailed => return file_reader.err.?,
+            error.ReadFailed => {
+                // A failure past the requested prefix costs the trace, not the embed.
+                if (limit.toInt()) |wanted| if (allocating.written().len >= wanted) {
+                    comp.uncacheable();
+                    break;
+                };
+                return file_reader.err.?;
+            },
         };
         remaining = remaining.subtract(n).?;
+    } else if (limit == .unlimited) return error.FileTooBig;
+    if (trace) |t| {
+        t.file(t.context, path, allocating.written(), before, file.stat(comp.io) catch null);
+        allocating.shrinkRetainingCapacity(limit.minInt(allocating.written().len));
     }
-    if (limit == .unlimited) return error.FileTooBig;
     return allocating.toOwnedSliceSentinel(0);
 }
 
@@ -2566,52 +2604,22 @@ pub fn findEmbed(
     limit: Io.Limit,
     opt_dep_file: ?*DepFile,
 ) !?[:0]u8 {
-    if (std.fs.path.isAbsolute(filename)) {
-        if (comp.getPathContents(filename, limit)) |some| {
-            errdefer comp.gpa.free(some);
-            if (opt_dep_file) |dep_file| try dep_file.addDependencyDupe(comp.gpa, comp.arena, filename);
-            return some;
-        } else |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            else => return null,
+    const contents = found: {
+        if (std.fs.path.isAbsolute(filename)) {
+            break :found try comp.embedCandidate(null, filename, limit) orelse return null;
         }
-    }
-
-    var bfa_buf: [path_buf_stack_limit]u8 = undefined;
-    var bfa_state: std.heap.BufferFirstAllocator = .init(&bfa_buf, comp.gpa);
-    const bfa = bfa_state.allocator();
-
-    switch (include_type) {
-        .quotes, .cli => {
+        if (include_type != .angle_brackets) {
             const dir = std.fs.path.dirname(comp.getSource(includer_token_source).path) orelse ".";
-            const path = try std.fs.path.join(bfa, &.{ dir, filename });
-            defer bfa.free(path);
-            comp.normalizePath(path);
-            if (comp.getPathContents(path, limit)) |some| {
-                errdefer comp.gpa.free(some);
-                if (opt_dep_file) |dep_file| try dep_file.addDependencyDupe(comp.gpa, comp.arena, filename);
-                return some;
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            }
-        },
-        .angle_brackets => {},
-    }
-    for (comp.embed_dirs.items) |embed_dir| {
-        const path = try std.fs.path.join(bfa, &.{ embed_dir, filename });
-        defer bfa.free(path);
-        comp.normalizePath(path);
-        if (comp.getPathContents(path, limit)) |some| {
-            errdefer comp.gpa.free(some);
-            if (opt_dep_file) |dep_file| try dep_file.addDependencyDupe(comp.gpa, comp.arena, filename);
-            return some;
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {},
+            if (try comp.embedCandidate(dir, filename, limit)) |some| break :found some;
         }
-    }
-    return null;
+        for (comp.embed_dirs.items) |dir| {
+            if (try comp.embedCandidate(dir, filename, limit)) |some| break :found some;
+        }
+        return null;
+    };
+    errdefer comp.gpa.free(contents);
+    if (opt_dep_file) |dep_file| try dep_file.addDependencyDupe(comp.gpa, comp.arena, filename);
+    return contents;
 }
 
 pub fn findInclude(

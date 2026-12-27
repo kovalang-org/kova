@@ -2,6 +2,7 @@ import c
 import std
 import std::fs
 import std::testing
+import kova_compiler::store
 
 fn (t: Table).named<T>(rows: []Named<T>, name: String) T in rows {
     for row in rows {
@@ -755,4 +756,90 @@ test "a mistake on a continued line has that line's column and text" {
     let e: Diagnostic = t.errors()[0]
     testing::expect(e.at.line == 3 && e.at.col == 3)
     testing::expect(String.over(t.bytes(e.at.text)) == "  foo_t c;")
+}
+
+test "an embed observes whole files and misses without adding source headers" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let data = "/* bytes */\r\n"
+    for name in ["both.h", "data"] {
+        var file: fs::FileWriter = try dir.create_file(name, io)
+        try file->write(data, io)
+    }
+    let text = r"""
+        #include "both.h"
+        #if __has_embed("absent") || !__has_embed("both.h")
+        #error wrong result
+        #endif
+        static const unsigned char bytes[] = {
+        #embed "data" limit(2)
+        };
+        #define COUNT sizeof(bytes)
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "${root}/c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["COUNT"]),
+        trace: true,
+        ..
+    }.read()
+    t.expect_int("COUNT", 2, 0)
+    testing::expect(t.files().len() == 2)
+    let receipt: ?Receipt = t.receipt()
+    if receipt == null || receipt.trace == null {
+        panic("missing trace")
+    }
+    testing::expect(receipt.trace.portable && receipt.trace.observations.len() == 3)
+    for i, name in ["both.h", "absent", "data"] {
+        let o: Observation = receipt.trace.observations[i]
+        testing::expect(o.path.local && t.bytes(o.path.name) == name.bytes())
+        if name == "absent" {
+            testing::expect(o.source == null)
+        } else {
+            testing::expect(o.source != null && o.source.size == u64(data.len()))
+            testing::expect(o.source != null && o.source.digest == store::blake3(data))
+        }
+    }
+    // An absolute lookup into this checkout cannot be rebased onto another one.
+    let fixed: Table = try Request{
+        target: fixture_target(),
+        path: "${root}/c.h",
+        text: List<u8>.from("#if __has_embed(\"${root}/absent\")\n#error unexpected\n#endif\n"),
+        trace: true,
+        ..
+    }.read()
+    let local: ?Receipt = fixed.receipt()
+    testing::expect(local != null && local.trace != null && !local.trace.portable)
+    try fs::remove_tree(root, io)
+}
+
+fn large_embed(path: String, io: std::Io) !std::IoError {
+    var file = try fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)
+    try file->set_size((64 << 20) + 1, io)
+}
+
+test "a prefix of a file over the digest budget still works without a trace" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    try large_embed("${root}/large", io)
+    let text = r"""
+        #if __has_embed("large")
+        static const unsigned char bytes[] = {
+        #embed "large" limit(1)
+        };
+        #define COUNT sizeof(bytes)
+        #endif
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "${root}/c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["COUNT"]),
+        trace: true,
+        ..
+    }.read()
+    t.expect_int("COUNT", 1, 0)
+    let receipt: ?Receipt = t.receipt()
+    testing::expect(receipt != null && receipt.trace == null)
+    try fs::remove_tree(root, io)
 }

@@ -375,6 +375,43 @@ class Commands(Same):
         fresh()
 
 
+def embeds():
+    """Only the embedded byte changes; it supplies a constant and can make the header invalid."""
+    app = package(work / 'embed', c=True)
+    data = app / 'bytes'
+    write(data, 'ABC')
+    write(app / 'c.h', '''typedef struct pair { int a; int b; } pair;
+enum { FIRST =
+#embed "bytes" limit(1)
+};
+#define LIMIT (FIRST)
+_Static_assert(FIRST != 67, "bad byte");
+''')
+    write(app / 'src/limit/limit.test.kova', 'import std::testing\n\ntest "first byte" {\n    testing::expect(limit() == 65)\n}\n')
+    run(app, 'check')
+    report = run(app, 'check', env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
+    assert 'reuse: slice:' in report and 'reuse: full:' not in report, report
+    time.sleep(.15)
+    run(app, 'build')
+    product = app / 'kova-out/dev/big'
+    before = product.stat().st_mtime_ns
+    time.sleep(.15)
+    run(app, 'build')
+    if sys.platform == 'linux':
+        assert product.stat().st_mtime_ns == before, 'rebuilt unchanged embed'
+    first = run(app, 'run')[0]
+    run(app, 'test')
+    write(data, 'BBC')
+    run(app, 'build')
+    assert product.stat().st_mtime_ns != before
+    assert int(run(app, 'run')[0]) == int(first) + 1
+    run(app, 'test', code=1)
+    write(data, 'CBC')
+    for command in ('check', 'build', 'run', 'test'):
+        said = run(app, command, code=1)
+        assert 'bad byte' in ''.join(said), (command, said)
+
+
 def changed_files():
     """After each change to what the program rests on, the one before it undone."""
     same = Commands()
@@ -842,7 +879,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (large_file, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
-         'linker': (linker,), 'c-side': (c_side,),
+         'embed': (embeds,), 'linker': (linker,), 'c-side': (c_side,),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()
