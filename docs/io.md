@@ -6,6 +6,7 @@ summary: std::Io and std::Cpu, main signatures, deadlines, stdout and stderr, st
 aliases: [effects, capability, capabilities, std::Io, std::Cpu, io, cpu, main, argv, exit, deadline, timeout, stdout, stderr, print, println, time, clock, now, duration, instant, timestamp, sleep, random, ioerror]
 section_aliases:
   ioerror: ["io#errors"]
+  main: ["exit"]
 ---
 
 # Capabilities, Main, and Time

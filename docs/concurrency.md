@@ -4,12 +4,17 @@ title: Concurrency, Channels, and Mutexes
 section: language
 summary: taskgroup and spawn, what a task may borrow, channels, mutexes, cancellation and signals, std::AnyThread
 aliases: [async, await, goroutine, thread, threads, spawn, taskgroup, waitgroup, errgroup, parallel, channel, select, mutex, rwmutex, lock, stop, signal, sigint, shutdown, cancel, cancellation, anythread, send, sync]
+section_aliases:
+  chunks: ["[]T.chunks"]
+  task-groups: ["async", "await"]
+  channels: ["select"]
 ---
 
 # Concurrency, Channels, and Mutexes
 
 - [Task Groups](#task-groups): Run bounded child work in `taskgroup`; its tasks join at the end.
 - [Spawn Rules](#spawn-rules): `spawn` must be in the group; borrowed arguments stay borrowed until it ends.
+- [Chunks](#chunks): Give each task a writable slice of one buffer.
 - [Channels](#channels): Move values between tasks through channels.
 - [Mutexes](#mutexes): Use `lock` or `lock mut` to access shared data; every exit unlocks.
 - [Concurrent Streams](#concurrent-streams): Drain independent streams in separate I/O tasks.
@@ -17,9 +22,9 @@ aliases: [async, await, goroutine, thread, threads, spawn, taskgroup, waitgroup,
 - [Signals](#signals): Turn OS signals into a stop you can pass to tasks.
 - [Thread Safety](#thread-safety): Check what may move to another thread or be shared.
 
-Plain blocking code: no `async`/`await`, no detached tasks, no group object. Every task runs inside a `taskgroup` block, and the block's `}` waits for all of them.
-
 ## Task Groups
+
+Plain blocking code: no `async`/`await`, no detached tasks, no group object. Every task runs inside a `taskgroup` block, and the block's `}` waits for all of them.
 
 `taskgroup (cap) { ... }` or `taskgroup (cap, limit: n) { ... }`. The header names a capability local, not an expression: `taskgroup (io.cpu())` is `taskgroup-header`.
 
@@ -94,6 +99,34 @@ pub fn race(xs: mut List<u64>, cpu: std::Cpu) usize {
         xs->push(4)
     }
     return n
+}
+```
+
+## Chunks
+
+To fill one buffer in parallel, `for band in mut pixels.chunks(n)` gives each task a separate mutable slice. The last may be shorter. Count the bands yourself: `chunks` takes no index name.
+
+```kova
+import std
+import std::testing
+
+fn fill(band: mut []usize, index: usize) {
+    for pixel in mut band {
+        pixel.* = index
+    }
+}
+
+test "fill bands" (io: std::Io) {
+    var pixels = [5]usize.filled(0)
+    let cpu: std::Cpu = io.cpu()
+    var index: usize = 0
+    taskgroup (cpu) {
+        for band in mut pixels.chunks(2) {
+            spawn fill(mut band, index)
+            index += 1
+        }
+    }
+    testing::expect(pixels == [0, 0, 1, 1, 2])
 }
 ```
 

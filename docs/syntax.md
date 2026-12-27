@@ -4,6 +4,11 @@ title: Syntax and Formatting
 section: language
 summary: Layout and newlines, naming and shadowing, let/var/const, literals, operators and required parentheses, comments, the formatter
 aliases: [grammar, keywords, reserved, literals, operators, precedence, parentheses, comments, formatting, fmt, let, var, const, naming, casing, shadowing, semicolon]
+section_aliases:
+  operators: ["increment", "power"]
+  naming: ["shadowing"]
+  bindings: ["discard", "unassigned"]
+  formatting: ["format"]
 ---
 
 # Syntax and Formatting
@@ -38,7 +43,7 @@ Casing is enforced (`naming`, with the renamed spelling as the fix):
 
 - A constant named like a type, such as `X` or `A1`, is rejected. Module directories and file suffixes: `kova doc modules#file-names`.
 - No type is named `String`, `List`, `Map`, `Set` (`builtin-name`), `Option`, `Result` or `Box` (`reserved-name`).
-- `::` follows a module (`fs::FileReader`); `.` follows a type or a value (`List<u8>.new()`, `xs.len()`); `->` replaces `.` for a call that may change the value (`xs->push(x)`).
+- `::` follows a module (`fs::FileReader`); `.` follows a type or a value (`List<u8>.new()`, `xs.len()`); `->` replaces `.` for a call that may change the value (`xs->push(x)`, else `missing-arrow`). Use `.` for fields and constants (`arrow-field`), even on a `mut` value.
 - `io`, `io_*`, `cpu` and `cpu_*` are reserved for capability bindings (`reserved-name`); `io_buffer` is not a name for an ordinary buffer. See `kova doc io#capabilities`.
 - **No shadowing** (`shadowing`): a local, parameter or `for` binding can't reuse the name of a visible local or parameter, or of a function of its module. A local may share an imported module's name: `let path: String = path::clean(raw)`.
 

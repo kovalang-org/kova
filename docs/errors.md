@@ -6,6 +6,9 @@ summary: Error unions T!E, try, checking r.error, optionals ?T with null narrowi
 aliases: [error, errors, result, try, catch, throw, exception, error-handling, optional, option, null, nil, nullable, maybe, unwrap, narrowing, default, panic, abort, crash, stack overflow, recursion, stack size]
 section_aliases:
   propagation: ["errors#try"]
+  checking-results: ["catch"]
+  optionals: ["unwrap"]
+  panics: ["panic"]
 ---
 
 # Errors, Optionals and Panics

@@ -205,6 +205,7 @@ A closed tagged union with at least one variant. A variant has no payload, or na
 - `[N]T` is a fixed-length value holding its items inline; `N` is a literal or a constant. Build it with a literal or `[N]T.filled(x)`. `[_]T` takes a literal's length, in a `let`, `var`, `const` or conversion only.
 - An array of plain data copies (`.clone()` on it is `copy-word`); an array of owners moves.
 - `[]T` is a read-only view of items another value holds; `mut []T` is a writable one. A `[N]T` or a `List<T>` passes as a slice with no conversion (with `mut` for `mut []T`), and a `String` as a `[]u8`.
+- `for part in xs.chunks(n)` walks slices of `n` items, the last possibly shorter. To fill them in parallel, use `for part in mut xs.chunks(n)` (`kova doc concurrency#chunks`).
 - Ranges: `xs[a..<b]`, `xs[a..=b]`, `xs[..<b]`, `xs[a..]`. Indexing and slicing panic out of bounds.
 - `dst[a..<b] = src` copies plain-data items over the run, `dst[..] = src` over all of `dst` (elsewhere `xs[..]` is `whole-slice`: write `xs`). The lengths must match (`run-length` when both are known, else a panic).
 - A slice can't be a field (`view-field`) or a `var` (`view-var`). A function returns one only as a view into a parameter, `fn tail(xs: []T) []T in xs` (`slice-return` without `in`); a writable slice can't be returned.

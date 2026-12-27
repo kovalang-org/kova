@@ -5,8 +5,10 @@ section: language
 summary: Blocks, if, exhaustive match with variant narrowing, the shapes of for, iterators, break and continue
 aliases: [if, else, ternary, match, switch, case, pattern, for, while, while let, loop, range, reversed, chunks, break, continue, iterator, yield, generator]
 section_aliases:
-  loops: ["control-flow#for"]
+  loops: ["control-flow#for", "[]T.reversed"]
   iterators: ["std::Iterator", "Iterator"]
+  blocks: ["ternary", "unreachable"]
+  match: ["fallthrough"]
 ---
 
 # Control Flow

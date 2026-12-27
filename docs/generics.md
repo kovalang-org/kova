@@ -9,6 +9,8 @@ section_aliases:
   order: ["std::Order", "Order"]
   hash: ["std::Hash", "Hash"]
   constraints: ["std::Number", "Number", "std::Integer", "Integer", "std::Signed", "Signed", "std::Float", "Float"]
+  generic-code: ["specialisation"]
+  function-values: ["variadic"]
 ---
 
 # Interfaces and Generics

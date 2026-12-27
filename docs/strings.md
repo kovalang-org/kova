@@ -5,6 +5,7 @@ section: language
 summary: Growing strings, views and bytes, multiline and raw literals, interpolation and format options, std::Format, searching, std::ascii, std::unicode and std::utf8
 aliases: [string, str, text, char, bytes, utf8, unicode, ascii, format, printf, interpolation, f-string, multiline, raw string, heredoc, split, cut, trim, lines, words, join, replace, lower, upper]
 section_aliases:
+  interpolation: ["strings#formatting"]
   strings-and-bytes: ["strings#bytes"]
 ---
 
@@ -112,11 +113,13 @@ test "raw text keeps its backslashes" {
 
 ## Interpolation
 
+For number formatting, `"${x}"` turns a float into the shortest text that reads back (`1.0`, `1e-5`, `nan`). To format it with two decimal places, write `"${x:.2}"`.
+
 `+` doesn't join strings (`string-join`). Use interpolation to combine pieces, or `xs.join(sep)` to join a collection with a separator.
 
 `"${expr}"` builds a new owned `String` unless passed directly to `String.append`. The expression stays on one line and may hold strings, characters and braces: `"${"name":>w$}"`.
 
-`${x}` with no options writes integers in decimal, `bool` as `true`/`false`, a `String` as its bytes, floats as the shortest form that reads back (`1.0`, `1e-5`, `nan`), an optional as its value or `null`, and anything else as a literal (`Point{ x: 1, y: -2 }`, `Shape.Empty`, `[1, 2]`, `["ann": 31]`) with inner strings quoted.
+`${x}` with no options writes integers in decimal, `bool` as `true`/`false`, a `String` as its bytes, an optional as its value or `null`, and anything else as a literal (`Point{ x: 1, y: -2 }`, `Shape.Empty`, `[1, 2]`, `["ann": 31]`) with inner strings quoted.
 
 Options follow a colon: `[[fill]align][sign][#][0][width][.places][type]`, or `no_dot_zero`.
 

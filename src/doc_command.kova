@@ -1052,10 +1052,10 @@ fn parse_doc_target(raw: String) DocTarget {
     if scope == DocScope.Any || scope == DocScope.TopicOnly {
         let hash: ?usize = body.index_of("#")
         if hash != null {
-            let id: String = body[..<hash]
+            let id: String = body[..<hash].trim_suffix(".md")
             return DocTarget{
                 scope: DocScope.TopicOnly,
-                body: body.clone(),
+                body: "${id}${body[hash..]}",
                 topic_id: id.clone(),
                 section_slug: body[(hash + 1)..].clone(),
                 symbol: SymbolPath{ name: id.clone(), .. },
@@ -1257,18 +1257,37 @@ fn (ws: DocWorkspace).recover_section(q: DocTarget) List<DocMatch> {
     }
     for t in ws.topics {
         for s in t.sections {
-            if s.aliases.contains(q.body) {
+            for alias in s.aliases {
+                if ascii::equal_ignore_case(alias, q.body) {
+                    matches->push(DocMatch.Section{ id: t.id.clone(), section: s.clone() })
+                }
+            }
+        }
+    }
+    if matches.len() != 0 || q.scope != DocScope.Any {
+        return matches
+    }
+    for t in ws.topics {
+        for s in t.sections {
+            if s.matches_heading(q.body) {
                 matches->push(DocMatch.Section{ id: t.id.clone(), section: s.clone() })
             }
         }
     }
-    if matches.len() != 0 || q.scope != DocScope.Any || !is_diagnostic_spelling(q.body) {
+    if matches.len() != 0 || !is_diagnostic_spelling(q.body) {
         return matches
     }
     let span = "`${q.body}`"
+    let example = "error[${q.body}]"
+    var best: u8 = 0
     for t in ws.topics {
         for s in t.sections {
-            if s.mentions_diagnostic(span) {
+            let rank: u8 = s.diagnostic_rank(span, example)
+            if rank > best {
+                matches->clear()
+                best = rank
+            }
+            if rank != 0 && rank == best {
                 matches->push(DocMatch.Section{ id: t.id.clone(), section: s.clone() })
             }
         }
@@ -1277,7 +1296,7 @@ fn (ws: DocWorkspace).recover_section(q: DocTarget) List<DocMatch> {
 }
 
 fn is_diagnostic_spelling(text: String) bool {
-    if text.len() == 0 || text[0] < 'a' || text[0] > 'z' || !text.contains("-") {
+    if text.len() == 0 || text[0] < 'a' || text[0] > 'z' {
         return false
     }
     for c in text.bytes() {
@@ -1353,17 +1372,21 @@ fn (ws: DocWorkspace).finish_lookup(
 ) u8!std::IoError {
     var matches: List<DocMatch> = own exact
     if matches.len() == 0 {
-        matches = ws.recover_symbol(q)
-    }
-    if matches.len() == 0 {
-        matches = ws.recover_section(q)
-    }
-    if matches.len() == 0 {
         let missing: ?package::Missing = ws.matching_uncached_dep(q)
         if missing != null {
             report_uncached_dep(mut err, "error", missing)
             return 1
         }
+        matches = ws.recover_symbol(q)
+        // A bare name can belong to several methods and still name a guide section.
+        if matches.len() == 0 || (matches.len() > 1 && !show_src) {
+            let sections: List<DocMatch> = ws.recover_section(q)
+            if sections.len() != 0 {
+                matches = own sections
+            }
+        }
+    }
+    if matches.len() == 0 {
         try ws.report_miss(assets, mut err, raw, q, io)
         return 1
     }
@@ -2039,7 +2062,7 @@ fn (ws: DocWorkspace).disambiguated_command(m: DocMatch, show_src: bool) String 
     let text: String
     match m {
         DocMatch.Topic => text = "topic:${m.topic.id}"
-        DocMatch.Section => text = "topic:${m.id}#${m.section.slug}"
+        DocMatch.Section => return "${m.section.heading}: kova doc ${m.id}#${m.section.slug}"
         DocMatch.Module => text = ws.canonical_module_target(ws.modules[m.mod])
         DocMatch.Entry => {
             let mod: ModuleDoc = ws.modules[m.mod]

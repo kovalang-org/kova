@@ -5,7 +5,7 @@ section: recipes
 summary: std::fs, std::gzip, std::zlib, std::raw_deflate, std::zstd, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
 aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, compress, decompress, inflate, deflate, zlib, zstd, unzstd, zst, zstandard, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
-  reading-files: ["files-and-os#files"]
+  reading-files: ["files-and-os#files", "close"]
 ---
 
 # Files, Paths, Flags, Env, and Processes

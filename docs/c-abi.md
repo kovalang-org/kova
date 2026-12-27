@@ -4,6 +4,8 @@ title: C Interop and Raw Pointers
 section: language
 summary: Calling C through c.h, C structs and handles, raw pointers with std::ptr, #c marks, exporting a C library, and linking C
 aliases: [c, ffi, abi, extern, cgo, bindings, pointer, ptr, unsafe, export, callback, cstring, handle, link, libs, sources, header, malloc, free]
+section_aliases:
+  raw-pointers: ["unsafe"]
 ---
 
 # C Interop and Raw Pointers
@@ -29,6 +31,27 @@ The compiler doesn't check what happens inside C or behind a raw pointer. Run `k
 - A numeric `#define` or enum constant is an untyped number that takes the type of its place: `let x = c::EINVAL` is `untyped-literal`, `let x: i32 = c::EINVAL` compiles. A string `#define` is a string literal.
 - Function-like macros, `errno` and C globals aren't reachable (`c-macro`, `c-global`): wrap each in a `static inline` function in `c.h`.
 - A C call takes no `io`, so no deadline or cancellation reaches inside it.
+
+For the size of a C type, use `sizeof` in `c.h`. A macro with a cast can go behind a `static inline` function too:
+
+```c c.h
+#include <stdint.h>
+#include <stddef.h>
+#define NO_INDEX ((size_t)-1)
+static inline size_t word_size(void) { return sizeof(uint32_t); }
+static inline size_t no_index(void) { return NO_INDEX; }
+```
+
+```kova
+import c
+import std::testing
+
+#c(never_blocks)
+test "C sizes and constants" {
+    testing::expect(c::word_size() == 4)
+    testing::expect(c::no_index() == usize.MAX)
+}
+```
 
 | C type | Kova type |
 |---|---|
