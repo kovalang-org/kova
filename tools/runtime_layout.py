@@ -194,12 +194,8 @@ def absent(files):
     return found + [f'{rel}: no system defines {name}: delete it' for name, (rel, _) in answers.items() if name not in names]
 
 
-def portable(scratch, source=PORTABLE):
-    """What Clang says against `source`, which reads `core/` on each system that isn't POSIX."""
-    given = [name for names in GIVEN.findall(code((ROOT / source).read_text(encoding='utf-8'))) for name in names if name]
-    if foreign := [name for name in given if not name.lower().startswith('kova_')]:
-        return [f'{source}: gives `core/` the name `{name}`, which isn\'t the runtime\'s: put what it is for behind os/sys.h'
-                for name in foreign]
+def portable_commands(scratch):
+    """Unpack the kits once for all readings of the runtime in this directory."""
     # The C standard's headers: the Windows kit's, and for WebAssembly musl's, whose integer types
     # are x86-64's, so Clang's own `stdint.h` and `limits.h` come first and alone (`-ffreestanding`).
     # `__STRICT_ANSI__` keeps musl's from declaring POSIX's names too.
@@ -212,7 +208,16 @@ def portable(scratch, source=PORTABLE):
         commands[triple] = ['clang', '--no-default-config', f'--target={triple}', '-msimd128', '-ffreestanding', '-nostdinc',
                             '-D__STRICT_ANSI__', '-isystem', build_windows.resource_headers(),
                             *(a for d in musl for a in ('-isystem', Path(scratch) / d))]
+    return commands
 
+
+def portable(scratch, source=PORTABLE):
+    """What Clang says against `source`, which reads `core/` on each system that isn't POSIX."""
+    given = [name for names in GIVEN.findall(code((ROOT / source).read_text(encoding='utf-8'))) for name in names if name]
+    if foreign := [name for name in given if not name.lower().startswith('kova_')]:
+        return [f'{source}: gives `core/` the name `{name}`, which isn\'t the runtime\'s: put what it is for behind os/sys.h'
+                for name in foreign]
+    commands = portable_commands(scratch)
     entries, table = runtime_entries.flag(scratch), Path(scratch).resolve() / runtime_entries.HEADER
 
     def read(job):

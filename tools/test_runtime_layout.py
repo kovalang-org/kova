@@ -103,6 +103,11 @@ class RuntimeLayoutTest(unittest.TestCase):
     def test_core_names_nothing_of_a_system(self):
         read = (layout.ROOT / layout.PORTABLE).read_text()
         with tempfile.TemporaryDirectory() as tmp:
+            # The mutations are independent of the heap and tracing. The clean
+            # layout test below still checks every configuration.
+            self.enterContext(mock.patch.object(layout, 'READINGS', layout.READINGS[:1]))
+            commands = layout.portable_commands(tmp)
+            self.enterContext(mock.patch.object(layout, 'portable_commands', return_value=commands))
             broken = Path(tmp) / 'portable.c'
 
             def said(text):

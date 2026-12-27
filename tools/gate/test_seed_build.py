@@ -673,6 +673,14 @@ class NativeBuild(unittest.TestCase):
         (assets / 'commit').write_text('source\n')
         package = self.root / 'kova.toml'
         package.write_text('version = "1.2.3"\n' + package.read_text())
+        # Publication seals the archives, not how their object files were built.
+        archive = 'x86_64-windows/libkova-runtime-dev.a'
+
+        def windows(assets):
+            (assets / archive).parent.mkdir()
+            (assets / archive).write_bytes(b'Windows archive')
+
+        self.enterContext(patch('build_windows.release', windows))
         checked = self.enterContext(patch.object(release_seed.version, 'check_install'))
         self.enterContext(patch('platform.machine', return_value='x86_64'))
         self.enterContext(patch('sys.platform', 'linux'))
@@ -727,6 +735,7 @@ class NativeBuild(unittest.TestCase):
                 self.assertFalse(Path(name).is_absolute())
                 self.assertEqual(pin, 'sha256:' + seed.digest(root / name))
         std_objects.verify(installed)
+        self.assertIn(archive, (snapshot / 'runtime').read_text())
         self.assertIn('std-pie/aarch64-linux-musl/math/sin.c.o', (snapshot / 'manifest').read_text())
         self.assertNotIn('std-pie/', (snapshot / 'runtime').read_text())
         # A second publication has different inodes and must still archive identically.
