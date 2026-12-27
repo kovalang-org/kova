@@ -956,7 +956,8 @@ def made_in_heads():
              ('a cleanup inside', [('pub struct Item {', 'import std\n\npub struct Item implements std::Cleanup {'),
                                    (name + '}\n', name + '}\n\npub fn (i: mut Item)->cleanup() {\n    i.n = 0\n}\n')], 'constant-type'))
     for what, decl, type_, value in (('nested literals', holder, 'Holder', 'Holder{ .. }'), ('a payload', kind, 'Holder', 'Holder.Some{ item: SOME_ITEM }'),
-                                     ('a list of them', holder, '[2]Holder', '[Holder{ .. }, Holder{ .. }]')):
+                                     ('a list of them', holder, '[2]Holder', '[Holder{ .. }, Holder{ .. }]'),
+                                     ('an absent field', item + 'struct Holder {\n    item: ?Item = null,\n}\n\n', 'Holder', 'Holder{ .. }')):
         yield trap(f'{what} in a constant', f'const TOP_ALL: {type_} = {value}\n', decl, *edits)
 
 
