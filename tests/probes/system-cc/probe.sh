@@ -193,7 +193,12 @@ for tier in dev release; do
     "$kova" build --out-dir=. ${mode[@]+"${mode[@]}"} "$scratch/raw-copy" 2>stderr
     readelf -d libraw_copy.so >dynamic
     if grep TEXTREL dynamic; then exit 1; fi
-    "${cc[@]}" host.c -L. -lraw_copy '-Wl,-rpath,$ORIGIN' -o host
-    ./host
+    # Linking by path must not tie the host to the build directory.
+    "${cc[@]}" host.c ./libraw_copy.so -o host
+    readelf -d host >dynamic
+    grep -F '(NEEDED)' dynamic | grep -Fq '[libraw_copy.so]'
+    mkdir "$tier"
+    mv host libraw_copy.so "$tier/"
+    LD_LIBRARY_PATH="$PWD/$tier" "$tier/host"
     echo "system cc $tier: shared-library raw copy passed"
 done
