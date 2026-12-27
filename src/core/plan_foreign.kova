@@ -465,6 +465,7 @@ pub enum ForeignProblem implements std::Equality {
     StdBridge,
     Prototype,
     Disputed,
+    EmptyArray,
     Adapter,
     Callback,
     MissingTarget,
@@ -480,6 +481,7 @@ pub fn (problem: ForeignProblem).text() String {
         ForeignProblem.StdBridge => return "inline std C import bridge"
         ForeignProblem.Prototype => return "C import prototype"
         ForeignProblem.Disputed => return "C record its compilers pass differently"
+        ForeignProblem.EmptyArray => return "C record holding an array with no items"
         ForeignProblem.Adapter => return "C import adapter"
         ForeignProblem.Callback => return "C callback prototype"
         ForeignProblem.MissingTarget => return "C function address has no checked target"
@@ -524,13 +526,46 @@ fn (p: Plan).c_reason(
     typed: ForeignTypes,
     passed: ?u32,
 ) GapReason!PlanFault {
-    var record: ?checked::Type = try p.refused(m, typed, true)
-    let problem: ForeignProblem
-    if record != null {
-        problem = ForeignProblem.Disputed
-    } else {
-        problem = reason
-        record = try p.refused(m, typed, false)
+    // Prefer a record refused by value to one not built yet.
+    var record: ?checked::Type = null
+    var problem: ForeignProblem = reason
+    for i in 0..<(typed.params.len() + 1) {
+        let t: ?checked::Type
+        if i == 0 {
+            t = typed.result
+        } else {
+            t = typed.params[i - 1]
+        }
+        if t == null {
+            continue
+        }
+        let named: ?u32 = t.named_index()
+        if t.is_optional() || named == null {
+            continue
+        }
+        let id: ?checked::ForeignRecordId = (try p.type_row(m, named)).c_record
+        if id == null {
+            continue
+        }
+        if m.record(id).empty_array {
+            record = t
+            problem = ForeignProblem.EmptyArray
+            break
+        }
+        var sig = abi::Signature.new()
+        let v: ?abi::Value = try p.leaves_of(m, t, mut sig)
+        var why: ?abi::PlaceError = abi::PlaceError.Unsupported
+        if v != null {
+            why = p.classify_record(mut sig, v)
+        }
+        if why == abi::PlaceError.Disputed {
+            record = t
+            problem = ForeignProblem.Disputed
+            break
+        }
+        if why != null && record == null {
+            record = t
+        }
     }
     return GapReason.Foreign{
         problem: problem,
@@ -1778,6 +1813,10 @@ fn (p: Plan).classify_record(sig: mut abi::Signature, v: abi::Value) ?abi::Place
 }
 
 fn (p: mut Plan)->record_value(m: checked::Module, source: checked::Type) ?abi::Value!PlanFault {
+    let decl: ?checked::TypeDecl = m.declaration(source)
+    if decl != null && decl.c_record != null && m.record(decl.c_record).empty_array {
+        return null
+    }
     var sig = abi::Signature.new()
     let v: ?abi::Value = try p.leaves_of(m, source, mut sig)
     if v == null || p.classify_record(mut sig, v) != null {
@@ -1787,39 +1826,6 @@ fn (p: mut Plan)->record_value(m: checked::Module, source: checked::Type) ?abi::
     out.leaves.start = u32(p.shapes.leaves.len())
     p.shapes.leaves->append(sig.leaves[0..])
     return out
-}
-
-// The first C record that can't cross by value: one C's compilers pass differently, or one not built yet.
-fn (p: Plan).refused(
-    m: checked::Module,
-    typed: ForeignTypes,
-    disputed: bool,
-) ?checked::Type!PlanFault {
-    for i in 0..<(typed.params.len() + 1) {
-        let t: ?checked::Type
-        if i == 0 {
-            t = typed.result
-        } else {
-            t = typed.params[i - 1]
-        }
-        if t == null {
-            continue
-        }
-        let named: ?u32 = t.named_index()
-        if t.is_optional() || named == null || (try p.type_row(m, named)).c_record == null {
-            continue
-        }
-        var sig = abi::Signature.new()
-        let v: ?abi::Value = try p.leaves_of(m, t, mut sig)
-        var why: ?abi::PlaceError = abi::PlaceError.Unsupported
-        if v != null {
-            why = p.classify_record(mut sig, v)
-        }
-        if why != null && (why == abi::PlaceError.Disputed) == disputed {
-            return t
-        }
-    }
-    return null
 }
 
 // The callee expression precedes the operands. Keep the indirect prototype

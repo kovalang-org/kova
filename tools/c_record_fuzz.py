@@ -43,7 +43,11 @@ static uint64_t bits(uint32_t seed) {
             self.head.append(f'{c} make_{c}(uint32_t s);')
             self.c.append(f'{c} make_{c}(uint32_t s) {{ return value_{c}(s); }}')
         self.kova, self.calls = [], []
-        self.records = [self.record(i) for i in range(self.r.randint(6, 10))]
+        self.records, self.leaves = [], []
+        self.empty = set()
+        self.refused = set()
+        for i in range(self.r.randint(6, 10)):
+            self.records.append(self.record(i))
         self.shapes = [self.shape(i) for i in range(self.r.randint(4, 7))]
         for i in range(12):
             self.function(i)
@@ -66,8 +70,10 @@ static uint64_t bits(uint32_t seed) {
             array = f'[{count}]' if count else ''
             if i and r.random() < 0.4:
                 nested = r.randrange(i)
-                fields.append(f'struct r{nested} {field}{array};' if not self.records_union[nested]
-                              else f'union r{nested} {field}{array};')
+                other, kind, _ = self.records[nested]
+                fields.append(f'{kind} {field}{array};')
+                if other in self.empty:
+                    self.empty.add(name)
                 inner = self.leaves[nested]
             else:
                 # `kova` doesn't build a record with an array of `bool` yet, for any target.
@@ -82,9 +88,16 @@ static uint64_t bits(uint32_t seed) {
                 leaves = these or leaves
             else:
                 leaves += these
+        # A flexible array must end a struct; a zero-length one can go anywhere.
+        if r.random() < 0.1:
+            item = r.choice(self.records)[1] if i and r.choice([True, False]) else r.choice(SCALARS[1:])[0]
+            if not union and r.choice([True, False]):
+                fields.append(f'{item} tail[];')
+            else:
+                fields.insert(r.randrange(len(fields) + 1), f'{item} empty[0];')
+            self.empty.add(name)
         kind = 'union' if union else 'struct'
-        self.records_union = getattr(self, 'records_union', []) + [union]
-        self.leaves = getattr(self, 'leaves', []) + [leaves]
+        self.leaves.append(leaves)
         packed = '__attribute__((packed)) ' if r.random() < 0.1 else ''
         self.head.append(f'{kind} {packed}{name} {{ {" ".join(fields)} }};')
         self.head.append(f'void fill_{name}({kind} {name} *p, uint32_t s);')
@@ -140,6 +153,8 @@ static uint64_t bits(uint32_t seed) {
                                                        for n, (path, of) in enumerate(leaves)))
         if not exported and r.random() < 0.6:
             name, c, kova = r.choice(self.records)
+            if name in self.empty:
+                self.refused.add(kova)
             return dict(c=c, kova=kova, check=lambda x: f'check_{name}(&{x}, {s});',
                         c_make=(f'{c} {tag}; fill_{name}(&{tag}, {s});', tag),
                         k_make=([f'var {tag} = {kova}.zero()', f'c::fill_{name}(mut {tag}, {s})'], tag),
@@ -249,26 +264,33 @@ def main():
     parser.add_argument('--keep', type=Path, help='where a package that fails is kept')
     args = parser.parse_args()
     first, last = map(int, args.seeds.split('..'))
-    failed, declined = [], []
+    failed, declined, refused = [], [], 0
     for seed in range(first, last + 1):
         with tempfile.TemporaryDirectory(prefix='kova-records-') as tmp:
             at = Path(tmp) / 'records'
-            Program(seed).write(at, args.target)
+            program = Program(seed)
+            program.write(at, args.target)
             target = [] if args.target == 'linux-x86_64' else [f'--target={args.target}']
             if args.release:  # Which takes only a formatted file.
                 subprocess.run([args.kova, 'check', *target], cwd=at, capture_output=True)
             command = [args.kova, 'run', *(['--release'] if args.release else []), *target]
             ran = subprocess.run(command, cwd=at, text=True, capture_output=True, env=os.environ)
-            if "in a form the compiler doesn't build yet" in ran.stderr or 'error[not-built]' in ran.stderr:
+            if program.refused:
+                if (ran.returncode == 1 and 'error[c-by-value]' in ran.stderr
+                        and any(f'`{ty}` holds an array with no items' in ran.stderr for ty in program.refused)):
+                    refused += 1
+                    continue
+            elif "in a form the compiler doesn't build yet" in ran.stderr or 'error[not-built]' in ran.stderr:
                 declined.append(seed)
                 continue
-            if ran.returncode != 0 or not ran.stdout.endswith('0 wrong\n') or ran.stdout.count('\n') != 1:
+            if program.refused or ran.returncode != 0 or not ran.stdout.endswith('0 wrong\n') or ran.stdout.count('\n') != 1:
                 failed.append(seed)
                 print(f'seed {seed}: exit {ran.returncode}\n{(ran.stdout + ran.stderr)[-3000:]}', flush=True)
                 if args.keep:
                     shutil.rmtree(args.keep / str(seed), ignore_errors=True)
                     shutil.copytree(at, args.keep / str(seed))
-    print(f'{last - first + 1} seeds, {len(failed)} failed {failed or ""}, {len(declined)} not built {declined or ""}')
+    print(f'{last - first + 1} seeds, {len(failed)} failed {failed or ""}, {refused} refused, '
+          f'{len(declined)} not built {declined or ""}')
     return 1 if failed else 0
 
 

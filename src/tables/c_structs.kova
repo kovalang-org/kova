@@ -561,32 +561,34 @@ fn (types: TypeStore).anonymous_fields(slot: usize, t: checked::Type, fields: mu
     }
 }
 
-// What a struct or union holds. `pointer` is a pointer's size.
-fn (h: ForeignHeader).record_content(r: c_table::Record, pointer: u8) abi::Content {
-    var one: ?abi::Content = null
+// What a struct or union holds, or null if it contains an array with no items. `pointer` is a pointer's size.
+fn (h: ForeignHeader).record_content(r: c_table::Record, pointer: u8) ?abi::Content {
+    var content: abi::Content = abi::Content.Nothing
     for j, f in r.fields {
         if h.is_flexible(f, j + 1 == r.fields.len()) {
-            return abi::Content.More
+            return null
         }
         if f.bits != null && f.name.len == 0 {
             continue
         }
-        let held: abi::Content = h.content_of(f.type_, pointer)
+        let held: ?abi::Content = h.content_of(f.type_, pointer)
         match held {
+            null => return null
             abi::Content.Nothing => {}
             abi::Content.One => {
-                if one != null || u64(held.bytes) != r.size {
-                    return abi::Content.More
+                if content != abi::Content.Nothing || u64(held.bytes) != r.size {
+                    content = abi::Content.More
+                } else {
+                    content = held
                 }
-                one = held
             }
-            abi::Content.More => return held
+            abi::Content.More => content = held
         }
     }
-    return one ?? abi::Content.Nothing
+    return content
 }
 
-fn (h: ForeignHeader).content_of(type_: c_table::TypeId, pointer: u8) abi::Content {
+fn (h: ForeignHeader).content_of(type_: c_table::TypeId, pointer: u8) ?abi::Content {
     let ct: c_table::Ctype = h.table.type_at(type_)
     match ct {
         c_table::Ctype.Bool => return abi::Content.One{ kind: abi::SoleKind.Bool, bytes: 1 }
@@ -599,10 +601,10 @@ fn (h: ForeignHeader).content_of(type_: c_table::TypeId, pointer: u8) abi::Conte
         c_table::Ctype.Pointer => return abi::Content.One{ kind: abi::SoleKind.Int, bytes: pointer }
         c_table::Ctype.Array => {
             if ct.len == 0 {
-                return abi::Content.Nothing
+                return null
             }
-            let item: abi::Content = h.content_of(ct.item, pointer)
-            if ct.len == 1 || item == abi::Content.Nothing {
+            let item: ?abi::Content = h.content_of(ct.item, pointer)
+            if item == null || ct.len == 1 || item == abi::Content.Nothing {
                 return item
             }
             return abi::Content.More
@@ -757,6 +759,7 @@ pub fn (s: TypeStore).c_layout_row(
     } else {
         pointer_shown = null
     }
+    let content: ?abi::Content = h.record_content(r, u8(s.build_for.width().bytes()))
     let record = checked::ForeignRecord{
         spelling: m->intern(data.spelling),
         header: m->intern(h.path),
@@ -766,7 +769,8 @@ pub fn (s: TypeStore).c_layout_row(
         members: m->add_members(members[0..]),
         pointer_shown: pointer_shown,
         union_: r.union_,
-        content: h.record_content(r, u8(s.build_for.width().bytes())),
+        empty_array: content == null,
+        content: content ?? abi::Content.More,
         ..
     }
     return checked::TypeDecl{

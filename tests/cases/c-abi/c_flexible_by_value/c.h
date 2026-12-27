@@ -1,0 +1,31 @@
+struct flex { int n; unsigned char tail[]; };
+struct wrapped { int tag; struct flex value; };
+union choice { int tag; struct flex value; };
+struct large { long long a, b, c; unsigned char tail[]; };
+struct zero { int n; unsigned char tail[0]; };
+struct one { int n; unsigned char tail[1]; };
+struct empty { float n; unsigned char tail[0]; };
+
+struct E { int a[0]; };
+struct R { float n; struct E a; };
+struct I { int i; };
+struct items { float n; struct I a[0]; };
+struct matrix { float n; int a[0][2]; };
+struct packed_tail { float n; void *a[0] __attribute__((packed)); };
+struct group { int x, y; struct zero items[2]; };
+
+void increment(struct flex *p);
+struct large large_step(struct large v);
+struct zero zero_step(struct zero v);
+struct one one_step(struct one v);
+struct empty empty_step(struct empty v);
+int read_flex(struct flex v);
+struct wrapped make_wrapped(void);
+int read_with(int (*read)(union choice));
+typedef int (*reader)(struct flex);
+reader get_reader(void);
+int read_R(struct R v);
+int read_items(struct items v);
+int read_matrix(struct matrix v);
+int read_packed_tail(struct packed_tail v);
+int read_group(struct group v);
