@@ -1,0 +1,44 @@
+import contextlib
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import codegen
+
+
+class Comparison(unittest.TestCase):
+    def result(self, ratios, shadows):
+        programs = dict(self=['self/dev', 'self/check'], other=['other'])
+        packages = {name: dict(lanes={lane: dict(bytes=100) for lane in ('before', 'change', 'shadow')})
+                    for name in programs}
+        rows = {}
+        for key, values in ratios.items():
+            rows[key] = [[dict(lane=lane, cpu_us=100 if key.startswith('self/') else cpu, process_us=cpu,
+                               **{'cycles:u': cpu, 'instructions:u': 100})
+                          for lane, cpu in [('change', value), ('shadow', shadow), ('before', 100)]]
+                         for value, shadow in zip(values, shadows, strict=True)]
+        with patch.object(codegen, 'PROGRAMS', programs), contextlib.redirect_stdout(io.StringIO()) as output:
+            codegen.report(rows, packages)
+        return output.getvalue()
+
+    def test_median_then_one_vote_each_and_driver_only(self):
+        text = self.result({'self/dev': [80, 1, 80], 'self/check': [80, 80, 80], 'other': [125, 125, 125]},
+                           [100, 100, 100])
+        self.assertRegex(text, r'self +-20\.00 .*clear')
+        self.assertRegex(text, r'equal programs +\+0\.00 ')
+        self.assertRegex(text, r'worst CPU: other +\+25\.00 ')
+
+    def test_no_clear_gain_when_a_control_or_a_position_can_explain_it(self):
+        text = self.result({'self/dev': [95, 95, 95], 'self/check': [95, 95, 95], 'other': [65, 65, 110]},
+                           [100, 115, 100])
+        self.assertRegex(text, r'self/dev .*±15\.00')
+        self.assertNotRegex(text, r'(self/dev|other) .*clear')
+
+    def test_substituted_input_is_refused(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'dense_cells.bin').write_bytes(b'not the recording')
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                codegen.verify(root)
