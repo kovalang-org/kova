@@ -594,7 +594,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
-                                         'selfhost-units', 'std-check', 'cases', 'checked-heap',
+                                         'selfhost-units', 'facts-witnesses', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'browser-wasm', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
@@ -1735,7 +1735,7 @@ class FastSelection(FastCheckout):
             ('guide.md', [], []), ('tools/helper.py', ['py-tools'], []),
             ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
              ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
-            ('lib/std/new.kova', ['cases', 'api', 'std-check'], ['cases', 'std-check']),
+            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'facts-witnesses'], ['cases', 'std-check', 'facts-witnesses']),
             ('lib/runtime/object.c', ['cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
             with self.subTest(path=path):

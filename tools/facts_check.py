@@ -98,7 +98,7 @@ def census_env(scratch, environ=os.environ):
 # case, command, checked, specialized, occurrences, actions, edges, transitions
 WITNESSES = (
     ('memory/dev_facts_cleanup_agreement', 'check', 4, 0, 48, 11, 22, 6),
-    ('concurrency/dev_facts_task_list', 'build', 2, 21, 43, 33, 18, 16),
+    ('concurrency/dev_facts_task_list', 'build', 2, 22, 43, 33, 18, 16),
 )
 
 

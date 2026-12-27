@@ -170,7 +170,7 @@ ROUTES = (
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64', 'browser-wasm'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)',
-          fast=frozenset({'compiler-tests', 'reuse', 'record-cost'})),
+          fast=frozenset({'compiler-tests', 'facts-witnesses', 'reuse', 'record-cost'})),
     Route('test passes', r'tools/incremental/(?:test_passes\.py$|roads/)', fast=frozenset({'test-passes'}), python=('tools',)),
     Route('reuse lanes', r'tools/incremental/(?:reuse|\w+_programs|planted|mutate|kit/)', fast=frozenset({'reuse'}), python=('tools',)),
     Route('record cost', r'(?:tools/incremental/record_cost\.py$|bench/ape/kova/|bench/build_scale/gen\.py$|bench/common\.py$)',
@@ -271,7 +271,7 @@ ROUTES = (
           ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
-    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
+    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api', 'facts-witnesses'})),
     # A message that suggests names of std shows them as `std: `. The search ranks a word by how many of std's
     # declarations and their docs hold it, so any of those lines can change which names it finds.
     Route('std names', r'(?:lib/std/.*|src/(?:doc_search|std_suggestions))\.kova$', case_text=('  std: `',)),
@@ -886,8 +886,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
     kova_steps = package_tests or compare
-    if only == 'facts-witnesses' or (only is None and 'compiler-tests' in extra):
-        add('facts-witnesses', extra.get('compiler-tests', '--only=facts-witnesses'),
+    if selected('facts-witnesses'):
+        add('facts-witnesses', extra.get('facts-witnesses', '--only=facts-witnesses'),
             [sys.executable, '-B', 'tools/facts_check.py', 'witnesses', dev, str(scratch / 'facts-witnesses')])
     c_table = selected('c-table-parity')
     cross_probes = {name for name in probes if darwin_probe(name)}
