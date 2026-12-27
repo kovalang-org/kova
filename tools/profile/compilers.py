@@ -1,4 +1,4 @@
-"""Release builds of this checkout's compiler that differ only in how its code is laid out."""
+"""Build recording compilers and compare the resulting profiles."""
 from pathlib import Path
 import shutil
 import subprocess

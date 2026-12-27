@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares this checkout's release compiler with and without a layout profile.
+"""Compares this checkout's release compiler with and without the count profile.
 
     tools/profile/judge.py DIR [--profile FILE] [--rounds N] [--all] [--only REGEX]
 

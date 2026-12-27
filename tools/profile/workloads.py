@@ -1,7 +1,7 @@
 """The work that the compiler's profile is recorded from, and the work that judges the result.
 
 A cell is one command on one program in one state: `first` (nothing kept), `again` (nothing changed) or `edit` (a
-line added to one body). The programs are this repository's own, generated, or fetched at a pinned commit. JUDGE's
+line added to one body). The programs are this repository's own, or fetched at a pinned commit. JUDGE's
 are never recorded, so what they gain is what a program of someone else gains.
 """
 import os
@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / d) for d in ('tools', 'tools/gate', 'tools/incremental', 'bench')]
 import cread  # noqa: E402
 import planted  # noqa: E402
-from build_scale import gen  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 GITHUB = 'https://github.com/kovalang-org/'
@@ -29,7 +28,7 @@ CELLS = [(command, state) for command in COMMANDS for state in (STATES[:1] if co
 
 class Program(NamedTuple):
     name: str
-    source: str  # a directory of the repository, `lines=N` for a generated one, or REPO@COMMIT of GITHUB
+    source: str  # a directory of the repository, or REPO@COMMIT of GITHUB
     commands: str = 'check dev release'
     parts: dict = {}  # by command, the path in the program that it is given
     errors: int = 0  # so many mistakes planted, each in a file of its own
@@ -39,13 +38,8 @@ RECORD = (
     Program('hello', 'tests/cases/programs/hello', 'check dev test release'),
     Program('lox', 'bench/lox/kova', 'check dev test release'),
     Program('llm_server', 'bench/llm_server/kova', 'check dev test release'),  # much of std: HTTP, TLS, JSON
-    Program('swarm', 'kovageddon@2676ffd65eaeecce1deed719bb27933c19947409'),  # a C library
-    Program('board', 'bench/ape/kova'),
-    Program('raft', 'raft@0ab684fd432ce66ea0dac60a1981f303691b6c6f', 'check test'),
-    Program('100k', 'lines=100000', 'check dev test release'),
     Program('compiler', '.', 'check dev test release',  # large, and it reads C
             dict(dev='cmd/kova', release='cmd/kova', test='src/lexer')),
-    Program('board-errors', 'bench/ape/kova', 'check', errors=15),
 )
 JUDGE = (
     Program('json', 'bench/json/kova'),
@@ -96,8 +90,6 @@ class Bench:
                 shutil.copytree(ROOT / name, self.at / name)
             for name in ('kova.toml', 'c.h'):
                 shutil.copy2(ROOT / name, self.at)
-        elif source.startswith('lines='):
-            gen.write_package(self.at, int(source.removeprefix('lines=')), 964)
         else:
             shutil.copytree(fetch(source, cache) if '@' in source else ROOT / source, self.at,
                             ignore=shutil.ignore_patterns('kova-out'))

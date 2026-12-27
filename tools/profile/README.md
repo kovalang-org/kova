@@ -1,33 +1,18 @@
-# The compiler's layout profile
+# Counts for the compiler's release build
 
-The release build of `kova` puts the code that runs together and moves the rest away, by [layout.profile](../bootstrap/layout.profile): the functions that ran in recorded work, in order, and the blocks of each that ran. A profile only places code. A wrong or an old one costs speed, never correctness; and each release build reads the same file, so builds stay repeatable.
-
-## Renew it
-
-On x86-64 Linux with a processor that records branches (Intel, or AMD from Zen 4) and `perf`, from a clean checkout:
+Before tagging a release, from a clean checkout on x86-64 Linux:
 
 ```sh
 python3 tools/profile/record.py
-python3 tools/profile/judge.py DIR --rounds 2
 ```
 
-The first writes the file. The second must end without a `SLOWER` row (its exit status says so); then commit the file. One recording serves every target, since functions are known by a hash of their blocks taken before a target is chosen.
+Commit [layout.profile](../bootstrap/layout.profile). Recording takes minutes, uses the normal bootstrap and C tools, LLD and `taskset`, not hardware sampling. It needs the same permission to disable ASLR as the benchmark tools. A second recording by the same user must wait: the work directory `/var/tmp/kova-counts-UID` is exclusive to keep compiler inputs at fixed paths. After an interrupted run remove that directory only if it belongs to you and no recording is running.
 
-`record.py` needs `/proc/sys/kernel/perf_event_paranoid` at 2 or less, no root. It says so when the machine can't record: most virtual machines can't, hosted CI runners among them. There is no fallback on purpose. Plain samples (`perf record` without `-j`) say where the cycles went but not what ran in between, so blocks that run fast look cold, and nothing says who called whom. Record on another machine instead.
+The checkout's compiler builds two meters and an ordinary compiler. Only the meters link [counters.c](counters.c), which maps the counters and pins the runtime's hash seed using its test initializer. They run each command once, from empty caches and on one CPU, on `hello`, `lox`, `llm_server` and the compiler ([workloads.py](workloads.py)). A recording measures real executions, including host-dependent work such as waits. The same inputs and counts always produce the same file, but new measurements need not be bit-identical. **A release never trains.** It builds the last two generations from the same committed bytes, verifies equal products and reports the number of final graphs still matching. Publication requires 90%: in a replay after about 145 commits, 96% matched and nearly nine tenths of the instruction savings remained. At 85% after about 300 commits the development build had lost half the savings. This is a release check, not a gate on day-to-day work.
 
-**When:** when a release build notes that fewer than nine tenths of the listed functions still have their blocks, or a kind of work that [workloads.py](workloads.py) doesn't have becomes common. Not at each release.
-
-## What is recorded
-
-[workloads.py](workloads.py) lists the programs and the commands. A *cell* is one command on one program in one state: `first` (nothing kept from before), `again` (nothing changed), `edit` (a line more in one body).
-
-- Every block that three programs run (`EXACT` in [record.py](record.py)) is noted, by breakpoints. A block that runs once gets no sample, but in the cold part it would cost a small command the pages around it: from samples alone, small commands took 4 MiB more memory than without a profile, now they take 1-4 MiB less.
-- Code that wasn't recorded counts as cold, so all kinds of work must be there: `check`, development build, test and release build; small, middle and large programs; with C, with much of `std`, with many errors.
-- Each command weighs the same, in it each state, in that each program. By raw samples the release build of the compiler would drown everything else.
-- Each cell is run until it has some 3,000 samples, or 40 times.
-- The programs in `JUDGE` are never recorded: they show what programs gain that the recording doesn't know. Keep it so when you add one.
-
-[samples.py](samples.py) reads the samples, [layout.py](layout.py) turns them into blocks by the map that the compiler writes of itself, and orders the functions. A function goes with the first command that runs it: those of the traced programs, the smallest first, then the sampled ones. Within that each is behind the one that calls it most, in clusters of up to 64 KiB, the clusters with the most weight per byte first.
+1. The first meter counts blocks immediately before inlining. The ordinary build records static admissions, rejected direct calls, and emitted sizes. Among calls refused for placement or budget, choose the most executions per byte first. Don't spend those bytes in callers already copied elsewhere; allow 150,000 estimated extra bytes in all and at most 4,096 copied instructions per caller. The optimiser still checks each splice.
+2. The second meter applies that plan, then counts the blocks that reach selection. A line names a symbol, its final control-flow hash and runs of nonzero counts, optionally followed by its pre-inline hash and `instruction:callee` pairs. Plan-only lines use `-` for the final hash and runs. Omit specialisations named by build-local ordinals. Order by first command to run the function, then decreasing block visits per byte, breaking ties by symbol. Plan-only lines follow in symbol order.
+3. Each platform checks [the hashes](../../design/compiler/build.md#run-paths) before using the hints. A missing graph retains static costs and placement; a missing call retains normal admission. Only the compiler's own release build supplies the file.
 
 ## Judge it
 
