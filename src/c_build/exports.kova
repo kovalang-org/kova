@@ -143,35 +143,42 @@ fn type_name(m: checked::Module, t: checked::Type) String {
     return primitive_c_type(t)
 }
 
-fn pointee(m: checked::Module, t: checked::Type) ?checked::Type {
-    let row: ?checked::TypeDecl = m.declaration(t.base())
-    if row == null {
-        return null
-    }
-    return row.pointee
+struct RawType {
+    base: checked::Type,
+    depth: usize = 0,
+    callback: ?checked::ExportFn = null,
 }
 
-// The checked callback behind this raw pointer, if there is one.
-pub fn export_fn_of(m: checked::Module, t: checked::Type) ?checked::ExportFn {
-    let to: ?checked::Type = pointee(m, t)
-    if to == null {
-        return null
+// A callback contributes one pointer itself. Keep all the stars together,
+// whether they belong before a name or inside a function declarator.
+fn raw_type(m: checked::Module, t: checked::Type) RawType {
+    var raw = RawType{ base: t.base(), .. }
+    for let row = m.declaration(raw.base) {
+        let next: ?checked::Type = row.pointee
+        if next == null {
+            let id: ?checked::ExportFnId = row.export_fn
+            if id != null {
+                raw.callback = m.export_fn(id)
+            }
+            break
+        }
+        raw.depth += 1
+        raw.base = next.base()
     }
-    let row: ?checked::TypeDecl = m.declaration(to)
-    if row == null || row.export_fn == null {
-        return null
-    }
-    let id: checked::ExportFnId = row.export_fn
-    return m.export_fn(id)
+    return raw
 }
 
-fn prototype(out: mut String, m: checked::Module, f: checked::Function, x: checked::Export) {
-    let ret: checked::Type = f.ret ?? checked::VOID
-    if x.ret == checked::ExportRet.Value {
+fn write_result(out: mut String, m: checked::Module, t: ?checked::Type, kind: checked::ExportRet) {
+    let ret: checked::Type = t ?? checked::VOID
+    if kind == checked::ExportRet.Value {
         out->append("${type_name(m, ret)} ")
     } else {
         out->append("${type_name(m, ret.base())} *")
     }
+}
+
+fn prototype(out: mut String, m: checked::Module, f: checked::Function, x: checked::Export) {
+    write_result(mut out, m, f.ret, x.ret)
     out->append("${String.over(m.text(f.name))}(")
     let params: []checked::ExportParam = m.export_param_run(x.params)
     let body: checked::Body = m.bodies.body(f.body)
@@ -258,34 +265,33 @@ fn write_param(
 }
 
 fn write_raw(out: mut String, m: checked::Module, t: checked::Type, name: String) {
-    let callback: ?checked::ExportFn = export_fn_of(m, t)
-    if callback != null {
-        let spelled = String.over(m.text(callback.header))
-        let slot: ?usize = spelled.index_of("(*)")
-        if slot == null {
-            panic("missing C callback declarator")
-        }
-        out->append(spelled[..<slot])
-        out->append("(*")
-        if name != "_" {
-            out->append(name)
-        }
-        out->append(")")
-        out->append(spelled[(slot + 3)..])
-        return
+    let raw: RawType = raw_type(m, t)
+    let cb: ?checked::ExportFn = raw.callback
+    if cb != null {
+        write_result(mut out, m, cb.ret, cb.ret_kind)
+        out->append("(")
+    } else {
+        out->append("${type_name(m, raw.base)} ")
     }
-    var count: usize = 0
-    var inner: checked::Type = t
-    for let next = pointee(m, inner) {
-        count += 1
-        inner = next
-    }
-    out->append("${type_name(m, inner)} ")
-    for _ in 0..<count {
+    for _ in 0..<raw.depth {
         out->append("*")
     }
     if name != "_" {
         out->append(name)
+    }
+    if cb != null {
+        out->append(")(")
+        let params: []checked::FuncParam = m.func_param_run(cb.params)
+        if params.len() == 0 {
+            out->append("void")
+        }
+        for i, p in m.export_param_run(cb.kinds) {
+            if i != 0 {
+                out->append(", ")
+            }
+            write_param(mut out, m, p, params[i].type, "_")
+        }
+        out->append(")")
     }
 }
 
@@ -368,7 +374,7 @@ fn (h: mut HeaderTypes)->use_type(
                 }
             }
             checked::ExportKind.Raw => {
-                let cb: ?checked::ExportFn = export_fn_of(m, use.type)
+                let cb: ?checked::ExportFn = raw_type(m, use.type).callback
                 if cb != null {
                     if cb.ret != null {
                         h.uses->push(TypeUse{ type: cb.ret, kind: return_kind(cb.ret_kind) })
