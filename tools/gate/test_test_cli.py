@@ -2022,8 +2022,11 @@ class GatePlan(unittest.TestCase):
                 self.assertIn('every executable case', rows[lane][1])
 
     def test_shards_cover_the_routed_plan_and_partition_each_mode(self):
-        for lanes in ({}, {key: ['changed'] for key in t.GATE_TRIGGERED}):
-            cfg = self.config(lanes=lanes, compiler='development')
+        self.enterContext(patch.dict(os.environ, KOVA_REMOTE_HOST=''))
+        self.enterContext(patch.multiple(target_cases(), host_target=lambda: 'linux-x86_64', IN_PLACE_LANE=None))
+        for full, lanes in ((False, {}), (False, {key: ['changed'] for key in t.GATE_TRIGGERED}),
+                            (True, t.gate_lanes(None, full=True))):
+            cfg = self.config(full=full, lanes=lanes, compiler='development')
             def selected(options):
                 return {name for name, (run, _) in plan(options).items() if run}
             for options in (cfg, dict(cfg, shard='package')):
@@ -2031,13 +2034,28 @@ class GatePlan(unittest.TestCase):
                 self.assertTrue(run)
                 self.assertIn('candidate facts census', reason)
             parts = [selected(dict(cfg, shard=shard)) for shard in t.batch.SHARDS]
+            if full:
+                self.assertEqual(selected(cfg), set(t.batch.ORDER) - set(target_cases().REMOTE_LANES))
             self.assertEqual(set.union(*parts), selected(cfg))
+            for part in parts:
+                for lane in part:
+                    self.assertLessEqual(t.batch.needs(lane, cfg=cfg), part)
             for lane in selected(cfg):
-                repeated = lane in (*t.batch.CASE_LANES, 'case-classes', 'case-containment')
-                self.assertEqual(sum(lane in part for part in parts), len(t.batch.CASE_SHARDS) if repeated else 1, lane)
+                repeated = lane in (*t.batch.CASE_LANES, 'case-classes', 'case-containment', 'build-pairs')
+                expected = len(t.batch.CASE_SHARDS) if repeated else 1
+                if full and lane == 'case-containment':
+                    expected += 1  # probes
+                self.assertEqual(sum(lane in part for part in parts), expected, lane)
         for size in (0, 1, 21):
             names = {f'case-{i}' for i in range(size)}
             self.assertCountEqual([name for shard in t.batch.CASE_SHARDS for name in t.batch.case_slice(names, shard)], names)
+
+    def test_build_pairs_partitions_whole_commands(self):
+        parts = [t.batch.pair_commands(t.ROOT, shard) for shard in t.batch.CASE_SHARDS]
+        self.assertCountEqual([command for part in parts for command in part], t.batch.pair_commands(t.ROOT, None))
+        for part in parts:
+            self.assertTrue(part)
+            self.assertLessEqual(len({'reuse-pairs', 'reuse-varied'} & {cmd[0] for cmd in part}), 1)
 
     def test_only_selects_the_lane_and_its_prerequisites(self):
         for tier, only, wanted in (
@@ -2782,13 +2800,14 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(engine.call_count, 2)
 
     def test_a_shard_never_publishes_a_whole_pass(self):
-        self.outcomes = ['pass', 'FAIL']
-        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
-            self.assertEqual(t.main(['main', '--shard', 'cases-1']), 0)
-            self.assertEqual(t.main(['main', '--shard', 'cases-2']), 1)
-            self.assertEqual([c.args[0].name for c in engine.call_args_list], ['tip-cases-1', 'tip-cases-2'])
-            self.assertEqual(engine.call_args.args[1]['shard'], 'cases-2')
-            self.git.assert_not_called()
+        for tier in ('main', 'full'):
+            self.outcomes = ['pass', 'FAIL']
+            with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+                self.assertEqual(t.main([tier, '--shard', 'cases-1']), 0)
+                self.assertEqual(t.main([tier, '--shard', 'cases-2']), 1)
+                self.assertEqual([c.args[0].name for c in engine.call_args_list], ['tip-cases-1', 'tip-cases-2'])
+                self.assertEqual(engine.call_args.args[1]['shard'], 'cases-2')
+                self.git.assert_not_called()
 
     def test_the_package_lane_needs_the_development_bootstrap(self):
         args = ['main', '--only', 'compiler-package']

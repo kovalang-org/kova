@@ -824,13 +824,13 @@ SHARDS = ('bootstrap', *WORKERS)
 
 
 def lane_shards(lane):
-    if lane in (*CASE_LANES, 'case-classes', 'case-containment'):
+    if lane in (*CASE_LANES, 'case-classes', 'case-containment', 'build-pairs'):
         return CASE_SHARDS
-    if lane == 'compiler-package':
+    if lane in ('compiler-package', 'matrix', 'facts-matrix'):
         return ('package',)
-    if lane in ('python-tests', 'kova-check'):
+    if lane in ('python-tests', 'kova-check', *STD_CASES):
         return ('checks',)
-    if lane in ('native-probes', 'browser-wasm', 'difftest', 'c-table-parity'):
+    if lane in ('native-probes', 'browser-wasm', 'difftest', 'c-table-parity', 'facts', 'facts-probes'):
         return ('probes',)
     return ('suites',)
 
@@ -952,7 +952,10 @@ def plan(cfg):
                 else (False, '--only ' + only) for lane, (run, why) in rows.items()}
     rows.update((lane, (False, why)) for lane, (run, _) in rows.items() if run and (why := not_here(lane)))
     if shard := cfg.get('shard'):
-        rows = {lane: (run, why) if shard in lane_shards(lane) else (False, 'other shard')
+        # A prerequisite runs on the same machine as its users, including the facts probes.
+        needed = {part for lane, (run, _) in rows.items() if run and shard in lane_shards(lane)
+                  for part in required(lane)}
+        rows = {lane: (run, why) if lane in needed else (False, 'other shard')
                 for lane, (run, why) in rows.items()}
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
@@ -1641,14 +1644,24 @@ def std_case_pass(g, scope, lane):
     return failures
 
 
+def pair_commands(root, shard):
+    tc = target_cases()
+    commands = [*tc.build_pairs(root), *tc.reuse_lanes(long=True), *tc.order_lanes()]
+    if not shard:
+        return commands
+    # Keep each sequence of edits intact. The two longest (pairs and varied)
+    # fall on different workers in label order.
+    labels = case_slice([command[0] for command in commands], shard)
+    return [command for command in commands if command[0] in labels]
+
+
 def build_pairs(g, kova):
     """A development build that can reuse a whole executable agrees with a fresh one, after each edit to what the
     receipt covers, with the installed std and with a live source tree. Units made in another order read the same."""
     lane = 'build-pairs'
     g.start(lane)
     failures = []
-    for label, script, args, env, verdict in (*target_cases().build_pairs(g.root), *target_cases().reuse_lanes(long=True),
-                                               *target_cases().order_lanes()):
+    for label, script, args, env, verdict in pair_commands(g.root, g.config.get('shard')):
         step = g.run(lane, label, [sys.executable, '-B', script, kova, *args], suite_cap=True, cap=SUITE_WALL_CAPS.get(label), env=env)
         errors = step.errors() + [e for e in [verdicts.require(step.summary, verdict, candidates=verdict.partition(':')[0] + ':')] if e]
         if errors:

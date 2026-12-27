@@ -31,7 +31,7 @@ ALONE = TARGET_CHECKS | EVERY_MACHINE
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
-# The jobs of a hosted `main` on x86-64 Linux after `bootstrap`, whose install each of them imports.
+# The jobs of a hosted run on x86-64 Linux after `bootstrap`, whose install each of them imports.
 WORKERS = ('package', 'checks', 'probes', 'suites', *CASE_SHARDS)
 
 

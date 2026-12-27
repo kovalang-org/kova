@@ -1841,7 +1841,7 @@ def integrated(args):
     root = receipt_root()
     shard = getattr(args, 'shard', None)
     if shard and (not X86_LINUX or only or args.branch or args.candidate or os.environ.get('GITHUB_ACTIONS') != 'true'):
-        raise ValueError('--shard needs a whole hosted x86-64 main run')
+        raise ValueError('--shard needs a whole hosted x86-64 run')
     suffix = f'-{shard}' if shard else f'-{only}' if only else '-branch' if args.branch else ''
     if args.candidate:
         if only and only not in batch.CANDIDATE_LANES:
@@ -1957,9 +1957,9 @@ def main(argv=None):
                              help='regenerate snapshots for the explicit --filter with --only cases; with --only '
                                   'TARGET, record the cases that pass there')
     main_parser = sub.add_parser('main', help='whole-corpus and diff-routed checks on a commit of main')
-    main_parser.add_argument('--shard', choices=batch.SHARDS, help='one part of a hosted x86-64 run')
     full_parser = sub.add_parser('full', help='every lane on a commit of main')
     for tier, parser in [('main', main_parser), ('full', full_parser)]:
+        parser.add_argument('--shard', choices=batch.SHARDS, help='one part of a hosted x86-64 run')
         source = parser.add_mutually_exclusive_group()
         source.add_argument('--at', metavar='SHA', help='commit to check (default: tip of main)')
         source.add_argument('--branch', metavar='REF', help='run every lane on this commit, which need not be on main')
