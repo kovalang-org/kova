@@ -342,17 +342,17 @@ DLL_HEAP = '_aligned_malloc _aligned_realloc _aligned_recalloc _aligned_free'
 SUITE_IMPORTS = {
     'ucrtbase.dll': DLL_HEAP + '''
         __C_specific_handler _beginthreadex atof feclearexcept fegetround fesetround fflush fputc frexp ldexp nextafter
-        _strnicmp remove setlocale strncmp strrchr strtoll''',
+        _strnicmp remove setlocale setvbuf strncmp strrchr strtoll''',
     'ws2_32.dll': 'gethostname htonl inet_pton socket',
     'kernel32.dll': '''
         AllocConsole AssignProcessToJobObject ClosePseudoConsole CopyFileW CreateDirectoryA CreateFileA CreateJobObjectW CreateNamedPipeA
-        CreatePipe CreateProcessW CreatePseudoConsole DeviceIoControl ExitProcess FlsAlloc FlsSetValue FreeConsole
+        CreatePipe CreateProcessW CreatePseudoConsole DeviceIoControl ExitProcess FlsAlloc FlsFree FlsSetValue FreeConsole
         GetActiveProcessorCount GetConsoleOutputCP GetCurrentProcessId GetExitCodeProcess GetFileAttributesA
-        GetHandleInformation GetModuleFileNameA GetModuleFileNameW GetModuleHandleW GetProcAddress GetProcessHandleCount
+        GetHandleInformation GetModuleFileNameA GetModuleFileNameW GetModuleHandleExA GetModuleHandleW GetProcAddress GetProcessHandleCount
         GetTempPathA GetTickCount64 InitializeProcThreadAttributeList K32GetPerformanceInfo K32GetProcessMemoryInfo
         LoadLibraryW OpenProcess PeekConsoleInputW PeekNamedPipe RaiseException RemoveDirectoryA ResizePseudoConsole
         RtlCaptureStackBackTrace RtlVirtualUnwind SetConsoleCtrlHandler SetCurrentDirectoryW SetEnvironmentVariableW
-        SetHandleInformation SetInformationJobObject SetNamedPipeHandleState SetStdHandle UpdateProcThreadAttribute''',
+        SetHandleInformation SetInformationJobObject SetNamedPipeHandleState SetStdHandle SetUnhandledExceptionFilter UpdateProcThreadAttribute''',
 }
 
 

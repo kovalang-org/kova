@@ -187,6 +187,8 @@ static void test_late_calls(void) {
         CHECK(late == 2 * JOBS);
         CHECK(kova_export_scope.running == 0 && kova_export_scope.finished == NULL);
     }
+    // All threads that set the key have exited. The destructor must not stay registered past unload.
+    CHECK(pthread_key_delete(late_key) == 0);
 }
 
 // ── The network ─────────────────────────────────────────────────────────────────────────────

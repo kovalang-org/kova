@@ -36,6 +36,10 @@ static int pthread_key_create(pthread_key_t *key, void (*last)(void *)) {
     return *key == FLS_OUT_OF_INDEXES;
 }
 
+static int pthread_key_delete(pthread_key_t key) {
+    return !FlsFree(key);
+}
+
 static int pthread_setspecific(pthread_key_t key, void *value) {
     return !FlsSetValue(key, value);
 }
