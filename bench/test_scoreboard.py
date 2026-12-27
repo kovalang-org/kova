@@ -191,8 +191,13 @@ class ScoreboardTest(unittest.TestCase):
         for lane in ('clang', 'matched', 'base'):
             self.assertEqual(inputs.oracle(row, lane, b''), 9_000_000)
         set_row = dict(kind='quiet', graph='set-main', checksum=2000000)
-        for lane in ('native', inputs.UNCHECKED_LANE, 'llvm-o2-release'):
+        json_row = dict(kind='quiet', graph='json-main', checksum=111208837418525)
+        for lane in ('base', 'new', 'native', inputs.UNCHECKED_LANE, 'llvm-o2-release'):
             self.assertEqual(inputs.oracle(set_row, lane, b''), 9_000_000)
+            self.assertEqual(inputs.oracle(json_row, lane, b''), 45_000)
+            for quiet in (set_row, json_row):
+                with self.assertRaisesRegex(ValueError, 'failed quiet oracle'):
+                    inputs.oracle(quiet, lane, b'1\n')
         self.assertEqual(inputs.oracle(row, 'go', b'25154809613445\n'), 9_000_000)
         self.assertEqual(inputs.oracle(row, 'c-handwritten', b'25154809613445\n'), 9_000_000)
         with self.assertRaisesRegex(inputs.NotComparable, 'differs from scoreboard'):
@@ -758,6 +763,8 @@ class ScoreboardTest(unittest.TestCase):
                                 frozen={'manifest': 'xyz', 'archive': 'abc'}, tools={'cpu': 'example CPU'}),
                    results={'r': dict(samples=samples, spread=[{}], errors={})})
         new = deepcopy(old)
+        old['prepare']['tools']['cpu'] += '\nBogoMIPS: 4800.00'
+        self.assertEqual(board.diff(old, new, 'r', ['native']), [('r', 'native', '+0.00%', '+0.00%', '+0.00%')])
         new['prepare']['rows']['r']['argv'] = ['new/path']
         new['results']['r']['samples'][0].update({'cycles:u': 105, 'cpu_us': 81, 'max_rss_kib': 500})
         # The in-tree copy of the same capture reads the same fixture.

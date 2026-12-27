@@ -625,9 +625,13 @@ def provenance(out, m):
             'toolchains': m.get('toolchains'), 'seed': m['hash_entropy']['bytes'], 'in_tree': in_tree(m)}
 
 
+def cpu_config(text):
+    # Exclude live frequency and per-boot calibration, including when comparing older receipts.
+    return '\n'.join(line for line in text.splitlines() if not line.startswith(('CPU(s) scaling MHz:', 'BogoMIPS:')))
+
+
 def tools(timing_cpu=TIMING_CPU):
-    cpu = [line for line in capture('lscpu').splitlines() if not line.startswith('CPU(s) scaling MHz:')]
-    result = {'kernel': capture('uname', '-srvmo'), 'cpu': '\n'.join(cpu),
+    result = {'kernel': capture('uname', '-srvmo'), 'cpu': cpu_config(capture('lscpu')),
               'build_affinity': sorted(os.sched_getaffinity(0)), 'measurement_cpu': timing_cpu}
     policy = Path(f'/sys/devices/system/cpu/cpu{timing_cpu}/cpufreq')
     result['cpu_policy'] = {name: p.read_text().strip() for name in
@@ -1002,7 +1006,7 @@ def oracle(a, lane, output):
         # nothing: the captured build's, a base revision's from before its main printed, and today's json and set.
         want = f"{a['checksum']}\n"
         checks_itself = lane in ('base', *C_LANES) or (
-            a['graph'] in QUIET_MAINS and lane in ('native', UNCHECKED_LANE, 'llvm-o2-release'))
+            a['graph'] in QUIET_MAINS and lane in ('native', 'new', UNCHECKED_LANE, 'llvm-o2-release'))
         if text == want or (text == '' and checks_itself):
             return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
         if lane == 'c-handwritten':

@@ -437,8 +437,8 @@ def comparable(data, name, lane):
     prep = data['prepare']
     tools = prep['tools']
     spec = prep['build_rows'][name]['lanes'][lane]
-    return (data['mode'], data['build_method'], *(tools.get(k) for k in
-            ('cpu', 'cpu_policy', 'measurement_cpu', 'kernel')), spec['hashes'], spec['edit'],
+    return (data['mode'], data['build_method'], inputs.cpu_config(tools.get('cpu', '')), tools.get('cpu_policy'),
+            tools.get('measurement_cpu'), tools.get('kernel'), spec['hashes'], spec['edit'],
             spec.get('cold_sha'), spec.get('variant'), tools.get({'go': 'go', 'rust': 'rustc', 'clang': 'clang'}.get(lane)),
             tools.get('cargo') if lane == 'rust' else None)
 

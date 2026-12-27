@@ -427,7 +427,7 @@ def diff(previous, data, key, lanes):
             del a['argv']  # Same digest, different extraction directory.
         # The capture, by the archive's digest: the archive's manifest and its in-tree copy define the same rows.
         capture = None if key in inputs.STANDALONE_OUTPUTS else (prep['frozen'] or {}).get('archive')
-        return receipt['mode'], a, capture, prep['tools']['cpu'], prep['tools'].get('cpu_policy')
+        return receipt['mode'], a, capture, inputs.cpu_config(prep['tools']['cpu']), prep['tools'].get('cpu_policy')
 
     if comparable(previous) != comparable(data):
         return [(key, '—', 'different mode, fixture or CPU configuration', '—', '—')]

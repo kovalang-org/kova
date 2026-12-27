@@ -255,6 +255,8 @@ class BuildCostTest(unittest.TestCase):
         data = dict(mode='quiet', config=dict(smoke=False, build_reps=1), build_method={}, build_results=results,
                     prepare=dict(tools={}, build_rows=rows))
         past = deepcopy(data)
+        past['prepare']['tools']['cpu'] = 'Model: X\nBogoMIPS: 4800.00'
+        data['prepare']['tools']['cpu'] = 'Model: X\nBogoMIPS: 4800.01'
         past['build_results']['map']['release']['1'][0]['samples'][0]['cpu_us'] = 750
         tables, notes = cost.report(data, past)
         self.assertIn('0.150×', tables['map'][1])
