@@ -221,10 +221,15 @@ answer.write_text(answer.read_text().replace('6 * 7', '43'))
 for _ in range(2):
     verdicts(run(status=1), **(warm | {'plain': 'FAIL'}))
 
-# A test sent a function of `std`'s C always runs; one beside it that isn't sent one is cached.
+# A test that reaches `std`'s C always runs, but for the libraries whose bytes are in its key, as maths is.
 put('stdc/kova.toml', 'name = "stdc"\nversion = "0.1.0"\n')
-put('stdc/src/stdc.test.kova', '''import std::math
+put('stdc/src/stdc.test.kova', '''import std::crypto
+import std::math
 import std::testing
+
+test "digest" {
+    testing::expect(crypto::sha512("abc")[0] == 0xdd)
+}
 
 test "sine" {
     testing::expect(math::sin(0.0) == 0.0)
@@ -232,8 +237,8 @@ test "sine" {
 
 test "beside" {}
 ''')
-verdicts(run(cwd='stdc'), sine='pass', beside='pass')
-verdicts(run(cwd='stdc'), sine='pass', beside='cached')
+verdicts(run(cwd='stdc'), digest='pass', sine='pass', beside='pass')
+verdicts(run(cwd='stdc'), digest='pass', sine='cached', beside='cached')
 
 # Local dependencies are read in place; their emitted code must invalidate a pass.
 put('consumer/kova.toml', 'name = "consumer"\nversion = "0.1.0"\n\n[deps]\nsupplier = { path = "../supplier" }\n')

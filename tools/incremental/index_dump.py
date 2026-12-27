@@ -16,6 +16,7 @@ KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test',
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
          11: 'main', 12: 'fixed', 13: 'live'}
 NONE = 0xffffffff
+FILE = 'QQIIIIIIQ'
 DECLARATION = 'QQQIIIIIIII'
 
 
@@ -51,7 +52,7 @@ def bits(value, names):
 def dump(p):
     a, b, biggest, flags, _ = struct.unpack('<QQIIQ', p['program'])
     yield f'program {a:016x}{b:016x} biggest {biggest} flags {flags}'
-    files, modules = rows('QQIIIIII', p['files']), rows('QII', p['modules'])
+    files, modules = rows(FILE, p['files']), rows('QII', p['modules'])
     decls, types = rows(DECLARATION, p['decls']), rows('IQIII', p['types'])
     flat = {k: [x[0] for x in rows('I', p[k])] for k in ('module_imports', 'methods', 'holds', 'uses', 'file_uses', 'held')}
     members, imports = rows('IQ', p['members']), rows('QQ', p['file_imports'])

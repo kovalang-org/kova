@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools/incremental'))
-from index_dump import NONE, dump, parts, rows  # noqa: E402
+from index_dump import DECLARATION, FILE, NONE, dump, parts, rows  # noqa: E402
 
 LOW = """import std
 
@@ -148,7 +148,7 @@ def main(kova, top):
     assert b'let s = low::Square.new(3)\n    let two: low::Pair<low::Square> = low::pair(s)' in texts[1], texts[1]
     # Beside the files on the disk stands the module that the compiler makes of `kova.toml`.
     texts.append(b'// The `version` in `kova.toml`.\npub const VERSION: String = "0.1.0"\n')
-    files, decls = rows('QQIIIIII', index['files']), rows('QQQIIIIIIQ', index['decls'])
+    files, decls = rows(FILE, index['files']), rows(DECLARATION, index['decls'])
     assert [f[2] for f in files[:-1]] == [len(text) for text in texts]
     for i, text in enumerate(texts):
         at = 0
@@ -158,7 +158,7 @@ def main(kova, top):
             assert digest(text[start:brace]) == head and (digest(text[brace:end]) if brace < end else 0) == body
             rest = digest(text[at:start], rest)
             at = end
-        assert digest(text[at:], rest) == files[i][1]
+        assert digest(text[at:], rest) == files[i][1] and digest(text) == files[i][8]
     assert index['headers']
 
     # What each says of the others.
