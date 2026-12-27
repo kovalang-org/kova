@@ -107,6 +107,7 @@ pub fn write_prefix_rows(
     declaring: cells::Declarations,
     library: mut tables::Prefix,
     m: mut checked::Module,
+    demands: fn(checked::Bodies, checked::BodyId) ?List<u8>,
 ) List<String>!tables::RowError {
     var declarations = checked::Module.new()
     let values: tables::PrefixValues = try library->prepare_prefix(mut declarations)
@@ -133,14 +134,59 @@ pub fn write_prefix_rows(
         let stub: checked::Function = try library.source_stub(u32(i), mut m)
         let body: checked::BodyId = library.source_function(u32(i)).body
         let t: ?tables::LiveTemplate = library.source_template(u32(i))
+        let start: usize = w.objects.len()
         w->function(m, stub)
-        stubs->add(w->close_row(m))
+        let head: List<u8> = w->close_row(m)
+        stubs->add(head)
         w->template_row(mut m, t, body)
-        templates->add(w->close_row(m))
+        let bytes: List<u8> = w->close_row(m)
+        // The body reader records headers and callbacks for later publication.
+        // Skip it in diagnostics only when neither effect exists. Emission
+        // still loads the full body and its own expression IDs for defaults.
+        if stub.generic && t != null && t.header == null && t.entries.len() == 0 {
+            let summary: ?List<u8>!WireError = template_summary(
+                w.objects,
+                start,
+                head,
+                bytes,
+                demands,
+            )
+            if summary.error != null {
+                return tables::RowError.Malformed
+            }
+            if summary != null {
+                templates->add(summary)
+                continue
+            }
+        }
+        templates->add(bytes)
     }
     sections->push((own layouts).finish())
     sections->push((own stubs).finish())
     sections->push(String.from(own w.objects))
     sections->push((own templates).finish())
     return sections
+}
+
+// Index only a self-contained run. An object shared with an earlier row
+// would fall outside the bytes covered by the check.
+fn template_summary(
+    objects: []u8,
+    start: usize,
+    stub: []u8,
+    template: []u8,
+    demands: fn(checked::Bodies, checked::BodyId) ?List<u8>,
+) ?List<u8>!WireError {
+    var m = checked::Module.new()
+    let decoded: PrefixRead = try read_prefix_function(mut m, objects, stub, template, [])
+    let edges: ?List<u8> = demands(m.bodies, decoded.function.body)
+    if edges == null {
+        return null
+    }
+    for entry in decoded.expressions.ordinals.entries() {
+        if usize(entry.key) < start {
+            return null
+        }
+    }
+    return tables::indexed_template(stub, template, objects, start, edges)
 }

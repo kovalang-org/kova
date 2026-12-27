@@ -1,0 +1,74 @@
+//! A checked template (0 absent / 1 present) may have a diagnostic index
+//! before it. Its row check covers both. Bind the index also to the stub
+//! and the object bytes the full reader validated when collecting it.
+import kova_compiler::image
+import kova_compiler::std_assets
+
+const INDEXED_TEMPLATE: u8 = 2
+
+fn template_check(stub: []u8, body: []u8, objects: []u8, demands: []u8) u64 {
+    let key: u64 = image::wyhash(image::wyhash(0, stub), body)
+    return image::wyhash(image::wyhash(key, objects), demands)
+}
+
+pub fn indexed_template(
+    stub: []u8,
+    body: []u8,
+    objects: []u8,
+    start: usize,
+    demands: []u8,
+) List<u8> {
+    var out = Out{ .. }
+    out.bytes->push(INDEXED_TEMPLATE)
+    out->word(u32(start))
+    out->word(u32(objects.len()))
+    out->wide(template_check(stub, body, objects[start..], demands))
+    out->text(demands)
+    out.bytes->append(body)
+    return out.bytes
+}
+
+pub fn template_body(row: []u8) []u8!RowError in row {
+    if row.len() == 0 || row[0] != INDEXED_TEMPLATE {
+        return row
+    }
+    if row.len() < 17 {
+        return RowError.Malformed
+    }
+    var c = In{ at: 17, .. }
+    try c->bytes(row)
+    return row[c.at..]
+}
+
+pub fn (p: Prefix).template_demands(slot: u32) ?[]u8!RowError in p {
+    let row: []u8 = try p.row(
+        std_assets::PrefixSection.Templates,
+        usize(slot),
+        row_kind("?checker.std_prefix.Template"),
+    )
+    if row.len() == 0 || row[0] != INDEXED_TEMPLATE {
+        return null
+    }
+    let stub: []u8 = try p.row(
+        std_assets::PrefixSection.Stubs,
+        usize(slot),
+        row_kind("checked.Function"),
+    )
+    return try checked_demands(row, stub, p.section(std_assets::PrefixSection.Objects))
+}
+
+fn checked_demands(row: []u8, stub: []u8, objects: []u8) []u8!RowError in row {
+    var c = In{ at: 1, .. }
+    let from = usize(try c->word(row))
+    let end = usize(try c->word(row))
+    let check: u64 = try c->wide(row)
+    let demands: []u8 = try c->bytes(row)
+    if (
+        end < from
+        || end > objects.len()
+        || check != template_check(stub, row[c.at..], objects[from..<end], demands)
+    ) {
+        return RowError.Malformed
+    }
+    return demands
+}

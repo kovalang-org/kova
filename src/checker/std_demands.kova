@@ -1,0 +1,81 @@
+//! An installed generic body is private to the reader. Diagnostic specialization
+//! takes only its ordered demands, never its body-local locations or sites.
+import kova_compiler::checked
+import kova_compiler::tables
+
+pub fn std_demands(b: checked::Bodies, id: checked::BodyId) ?List<u8> {
+    // A C address can resolve differently for each program.
+    for i in 0..<b.expr_count() {
+        match b.expr(checked::ExprId{ index: i }).kind {
+            checked::ExprKind.Prototype => return null
+            _ => {}
+        }
+    }
+    var w = WitnessReplay.new(0, 0)
+    let run: checked::Range = w->collect_demands(b, id, false)
+    return w.encode_demands(run)
+}
+
+fn (w: WitnessReplay).encode_demands(run: checked::Range) ?List<u8> {
+    var out = tables::Out{ .. }
+    for d in w.demands[usize(run.start)..<usize(run.start + run.len)] {
+        match d {
+            WitnessDemand.Hash => out.bytes->push(0)
+            WitnessDemand.Held => {
+                out.bytes->push(1)
+                out->type(d.type)
+            }
+            WitnessDemand.Format => {
+                out.bytes->push(2)
+                out->type(d.type)
+            }
+            WitnessDemand.Borrow => return null
+            WitnessDemand.Call => {
+                if d.value_type != null || d.site != null {
+                    return null
+                }
+                out.bytes->push(3)
+                out->word(d.call.slot)
+                out->word(d.call.type_args.len)
+                for t in w.arguments(d.call.type_args) {
+                    out->type(t)
+                }
+            }
+        }
+    }
+    return out.bytes
+}
+
+fn (w: mut WitnessReplay)->read_demands(
+    library: tables::Prefix,
+    slot: u32,
+    signature: usize,
+) bool!tables::RowError {
+    let row: ?[]u8 = try library.template_demands(slot)
+    if row == null {
+        return false
+    }
+    var r = tables::In{ .. }
+    let start = u32(w.demands.len())
+    for r.at < row.len() {
+        match try r->byte(row) {
+            0 => w.demands->push(WitnessDemand.Hash)
+            1 => w.demands->push(WitnessDemand.Held{ type: try r->type(row) })
+            2 => w.demands->push(WitnessDemand.Format{ type: try r->type(row) })
+            3 => {
+                let target: u32 = try r->word(row)
+                let first = u32(w.type_words.len())
+                let n: usize = try r->count(row)
+                for _ in 0..<n {
+                    w.type_words->push(try r->type(row))
+                }
+                let args = checked::Range{ start: first, len: u32(n) }
+                let call = WitnessCall{ slot: target, type_args: args, loc: null, operands: 0 }
+                w.demands->push(WitnessDemand.Call{ call: call, value_type: null, site: null })
+            }
+            _ => return tables::RowError.Malformed
+        }
+    }
+    w.rows[signature].demands = checked::Range{ start: start, len: u32(w.demands.len()) - start }
+    return true
+}
