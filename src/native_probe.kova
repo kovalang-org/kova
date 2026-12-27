@@ -836,7 +836,25 @@ struct LowerQueue {
     budget: host::Budget,
     faults: Map<u32, NativeFault> = Map<u32, NativeFault>.new(),
     jobs: List<?LoweredBody> = List<?LoweredBody>.new(),
+    room: [4]usize = [0, 0, 0, 0],
     next: usize = 0,
+}
+
+// Count each finished packet while it is still hot. The ordered merge can
+// then grow the final image once, without walking the packets a second time.
+fn (q: mut LowerQueue)->publish(row: u32, body: own LoweredBody) {
+    match body {
+        LoweredBody.Code => {
+            let code: image::Packet<image::Image> = body.packet.code
+            let f: image::Fragment = code.rows.fragments()[0]
+            q.room[0] += code.rows.sections(f).len()
+            q.room[1] += code.rows.symbols(f).len()
+            q.room[2] += code.rows.fixups(f).len()
+            q.room[3] += code.pool().len()
+        }
+        LoweredBody.Graph => {}
+    }
+    q.jobs[usize(row)] = own body
 }
 
 // The caller (rank zero) always drains the queue, including after a drop to one.
@@ -920,6 +938,9 @@ fn (w: mut NativePipeline)->lower_entries(
         mem::swap(mut made, mut queue)
     }
     mem::swap(mut out.budget, mut made.budget)
+    if !out.release {
+        image::reserve_stored(mut out.out, made.room)
+    }
     for row in rows {
         let body: ?LoweredBody = mem::replace(mut made.jobs[usize(row)], null)
         if body != null {
@@ -1026,10 +1047,11 @@ fn (w: mut NativePipeline)->lower_batch(
                 if compiled.error != null {
                     queue.faults->put(row, compiled.error.clone())
                 } else {
-                    if out.lowered == null {
+                    let body: ?LoweredBody = mem::replace(mut out.lowered, null)
+                    if body == null {
                         panic("a lowered private entry has no result")
                     }
-                    queue.jobs[usize(row)] = mem::replace(mut out.lowered, null)
+                    queue->publish(row, own body)
                 }
             }
         }
