@@ -102,14 +102,14 @@ WITH_C = re.compile(r'\bc::|\bpairs\b|\btwice\b|\bTwin\b|\bClosing\b|native_answ
 SELECTIONS = [('--name=own body',), ('--name=import',)]
 REPORT = re.compile(r'^reuse: .*\n', re.M)
 WRONG = []  # what the compiler says is wrong with the code that it kept
-LINKED = []  # how much each run of all tests linked of kept code
+LINKED = []  # how much each run linked of kept code
 SMALL = []  # the runs that left their worktree a small file
 KEPT_CODE = {}  # the variables that have code kept
 
 
-def tests(kova, root, cache, extra, *flags):
+def tests(kova, root, cache, extra, *flags, paths=('.',)):
     env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {'XDG_CACHE_HOME': str(cache)} | KEPT_CODE | extra
-    ran = subprocess.run([str(kova), 'test', *flags, '.'], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    ran = subprocess.run([str(kova), 'test', *flags, *paths], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True)
     said = REPORT.sub('', ran.stdout)
     WRONG.extend(re.findall(r'^reuse: (?:fault|wrong): .*', ran.stdout, re.M))
@@ -164,6 +164,54 @@ def without_c(root):
     for path in (TESTS, 'local/dep/src/dep.kova'):
         kept = [block for block in (root / path).read_text().replace('import c\n', '').split('\n\n') if not WITH_C.search(block)]
         (root / path).write_text('\n\n'.join(kept).strip() + '\n')
+
+
+def selections(kova):
+    """Discovery must still run, even when two projections read exactly the same bytes."""
+    faults = []
+    with tempfile.TemporaryDirectory(prefix='test-selections.') as work:
+        root, cache = Path(work) / 'roads', Path(work) / 'cache'
+        shutil.copytree(Path(__file__).with_name('roads'), root, ignore=shutil.ignore_patterns('kova-out'))
+        KEPT_CODE['KOVA_INTERNAL_INDEX_DIR'] = str(Path(work) / 'code')
+
+        def compare(*paths, reuse=False, status=0):
+            clean = tests(kova, root, cache, {}, '--no-cache', paths=paths)
+            first = len(LINKED)
+            warm = tests(kova, root, cache, {}, paths=paths)
+            faults.extend(judge(str(paths), clean, warm))
+            if clean[0] != status or reuse and not any(LINKED[first:]):
+                faults.append(f'{paths}: expected exit {status} and reuse={reuse}\n{warm[2]}')
+
+        folder = 'src/low'
+        a, b = (f'{folder}/{name}.test.kova' for name in ('one', 'two'))
+        (root / a).write_text('import std::testing\n\ntest "first" {\n    testing::expect(answer() == 3)\n}\n')
+        (root / b).write_text('fn answer() i32 {\n    return BASE\n}\n\ntest "second" {}\n')
+        compare('.')
+        compare(folder)
+        compare(a)
+        compare(b)
+        compare(a, reuse=True)
+        compare(folder, reuse=True)
+        compare('--name=first', folder)
+        helper = (root / b).read_text()
+        (root / b).write_text(helper.replace('return BASE', 'return missing'))
+        compare(a, status=1)
+        (root / b).write_text(helper)
+        compare('.', reuse=True)
+        other = root / 'src/left/new.test.kova'
+        other.write_text('test "new" {}\n')
+        compare(folder, 'src/left')
+        compare('src')
+        other.rename(root / folder / 'renamed.test.kova')
+        compare('src')
+        compare(folder)
+        (root / folder / 'renamed.test.kova').unlink()
+        compare(folder)
+        compare('.', reuse=True)
+        (root / 'single.test.kova').write_text('test "outside" {}\n')
+        compare('single.test.kova')
+        compare('single.test.kova')
+    return faults
 
 
 def lane(kova, only, has_c, beside=False):
@@ -244,6 +292,8 @@ def main(argv=None):
                     faults.append(f'{name}no worktree left a small file')
             if without or edits and len(LINKED) < 2:
                 faults.append(f'{name}{without} of {len(LINKED)} runs linked none')
+    if not args.only:
+        faults += selections(args.kova.resolve()) + WRONG
     for fault in faults:
         print(f'test-passes: {fault}')
     print(f'test-passes: {done} edits')
