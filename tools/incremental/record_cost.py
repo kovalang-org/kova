@@ -32,11 +32,11 @@ from common import counts, perf  # noqa: E402
 EVENT = 'instructions:u'
 # Millions of instructions.
 LIMITS = {
-    'record': {'bench/ape': 36, '100k': 283},
-    'index': {'bench/ape': 8, '100k': 57},
+    'record': {'bench/ape': 34, '100k': 270},
+    'index': {'bench/ape': 8, '100k': 55},
 }
 # The whole check, with both off.
-CHECK = {'bench/ape': 364, '100k': 3450}
+CHECK = {'bench/ape': 310, '100k': 3315}
 STORES = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
 # Another build of the same compiler, or another processor, is within this.
 MARGIN = 0.03
