@@ -15,14 +15,13 @@ bundle = Path('kova-runtime', f'{os.uname().machine}-linux-musl')
 copy_bin = scratch / 'copy'
 # copytree copies bytes, not fs-verity state. Keep the real install untouched.
 shutil.copytree(kova.parent / bundle, copy_bin / bundle)
-# Keep the install's source binding so a restored index is eligible again.
+# Only the mutable copy reads live sources. Keep the install's binding so
+# a restored index is eligible again, even without a development launcher.
 binding = kova.parent / 'kova-runtime/std.inputs'
-copy_env = os.environ.copy()
-if 'KOVA_SELFHOST_STD_SNAPSHOT' in copy_env:
-    # The deliberately incomplete copy exercises a mutable sibling bundle.
-    copy_env['KOVA_SELFHOST_STD_SOURCE'] = str(binding.parent / 'snapshot/lib/std')
-if binding.is_file():
-    shutil.copy2(binding, copy_bin / 'kova-runtime')
+shutil.copy2(binding, copy_bin / 'kova-runtime')
+copy_env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_SELFHOST_')}
+copy_env.update(KOVA_SELFHOST_STD_SOURCE=str(binding.parent / 'snapshot/lib/std'),
+                KOVA_SELFHOST_RUNTIME_ID=binding.read_bytes()[:32].hex())
 copy_kova = copy_bin / kova.name
 copy_executable(kova, copy_kova)
 package = scratch / 'program'
