@@ -465,6 +465,7 @@ pub enum ForeignProblem implements std::Equality {
     StdBridge,
     Prototype,
     Disputed,
+    UnalignedRecord,
     EmptyArray,
     Adapter,
     Callback,
@@ -480,7 +481,9 @@ pub fn (problem: ForeignProblem).text() String {
         ForeignProblem.SystemLink => return "C import requires a system-linked image"
         ForeignProblem.StdBridge => return "inline std C import bridge"
         ForeignProblem.Prototype => return "C import prototype"
-        ForeignProblem.Disputed => return "C record its compilers pass differently"
+        ForeignProblem.Disputed, ForeignProblem.UnalignedRecord => {
+            return "C record its compilers pass differently"
+        }
         ForeignProblem.EmptyArray => return "C record holding an array with no items"
         ForeignProblem.Adapter => return "C import adapter"
         ForeignProblem.Callback => return "C callback prototype"
@@ -557,6 +560,11 @@ fn (p: Plan).c_reason(
         var why: ?abi::PlaceError = abi::PlaceError.Unsupported
         if v != null {
             why = p.classify_record(mut sig, v)
+        }
+        if why == abi::PlaceError.UnalignedRecord {
+            record = t
+            problem = ForeignProblem.UnalignedRecord
+            break
         }
         if why == abi::PlaceError.Disputed {
             record = t
@@ -1599,12 +1607,13 @@ fn (lane: Lane).c_scalar_value(sig: mut abi::Signature, width: target::Width) ab
 }
 
 fn add_leaf(sig: mut abi::Signature, offset: u64, size: u32, kind: abi::LeafKind) {
-    sig.leaves->push(abi::Leaf{ offset: u32(offset), size: u8(size), kind: kind })
+    sig.leaves->push(abi::Leaf{ offset: u32(offset), size: u8(size), kind: kind, .. })
 }
 
 fn (p: Plan).walk_leaves(
     m: checked::Module,
     sig: mut abi::Signature,
+    unaligned: mut bool,
     t: checked::Type,
     offset: u64,
     depth: u32,
@@ -1632,6 +1641,9 @@ fn (p: Plan).walk_leaves(
     let foreign: ?checked::ForeignRecordId = d.c_record
     if foreign != null {
         let record: checked::ForeignRecord = m.record(foreign)
+        if offset % record.alignment != 0 {
+            unaligned.* = true
+        }
         for member in m.member_run(record.members) {
             let at: u64 = offset + member.offset
             let bits: ?u32 = member.bits
@@ -1666,10 +1678,11 @@ fn (p: Plan).walk_leaves(
                 continue
             }
             let field: ?u32 = member.field
-            if (
-                field == null
-                || !try p.walk_leaves(m, mut sig, fields[usize(field)].type, at, depth + 1)
-            ) {
+            if field == null {
+                return false
+            }
+            let child: checked::Type = fields[usize(field)].type
+            if !try p.walk_leaves(m, mut sig, mut unaligned, child, at, depth + 1) {
                 return false
             }
         }
@@ -1684,8 +1697,14 @@ fn (p: Plan).walk_leaves(
         }
         let stride: u64 = layout.extent(p.width).size
         for i in 0..<count {
-            if !try p.walk_leaves(m, mut sig, item, offset + i * stride, depth + 1) {
+            let start: usize = sig.leaves.len()
+            if !try p.walk_leaves(m, mut sig, mut unaligned, item, offset + i * stride, depth + 1) {
                 return false
+            }
+            if i != 0 {
+                for j in start..<sig.leaves.len() {
+                    sig.leaves[j].repeated = true
+                }
             }
             if offset + (i + 1) * stride >= 64 {
                 break
@@ -1701,7 +1720,7 @@ fn (p: Plan).walk_leaves(
             return false
         }
         let at: u64 = offset + u64(try p.member_offset(m, t, null, u32(i)))
-        if !try p.walk_leaves(m, mut sig, field.type, at, depth + 1) {
+        if !try p.walk_leaves(m, mut sig, mut unaligned, field.type, at, depth + 1) {
             return false
         }
     }
@@ -1778,7 +1797,8 @@ fn (p: Plan).leaves_of(
         return null
     }
     let extent: checked::Layout = layout.extent(p.width)
-    if extent.size == 0 || !try p.walk_leaves(m, mut sig, source, 0, 0) {
+    var unaligned = false
+    if extent.size == 0 || !try p.walk_leaves(m, mut sig, mut unaligned, source, 0, 0) {
         return null
     }
     var natural: ?u32 = null
@@ -1794,6 +1814,7 @@ fn (p: Plan).leaves_of(
         size: u32(extent.size),
         alignment: u32(extent.align),
         record: true,
+        unaligned_record: unaligned,
         natural_alignment: natural,
         content: try p.content_of(m, source),
     }

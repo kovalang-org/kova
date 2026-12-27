@@ -2,7 +2,7 @@
 """Random C records by value and random variadic calls, between a Kova program and C that the target's C compiler
 makes: Kova calls C, C calls a Kova `export c fn`, and C calls a `c fn` by its pointer.
 
-    python3 tools/c_record_fuzz.py KOVA --seeds=1..20 [--target=browser-wasm] [--release]
+    python3 tools/c_record_fuzz.py KOVA --seeds=1..20 [--target=browser-wasm] [--release] [--packed]
 
 C fills each record with values that differ in every byte, and C checks each that arrives, so a field that is swapped,
 cut or left out shows. KOVA_INTERNAL_RUNNER runs a program of another target. A seed that fails keeps its package."""
@@ -10,6 +10,7 @@ import argparse
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,9 @@ EXTRAS = [('int32_t', 'i32'), ('uint32_t', 'u32'), ('int64_t', 'i64'), ('uint64_
 
 
 class Program:
-    def __init__(self, seed):
+    def __init__(self, seed, packed=False):
+        self.packed = packed
+        self.members = {}
         self.r = random.Random(seed)
         self.head = ['#include <stdarg.h>', '#include <stdbool.h>', '#include <stdint.h>', '#include <string.h>']
         self.c = ['#include "c.h"', '''
@@ -58,11 +61,12 @@ static uint64_t bits(uint32_t seed) {
     def record(self, i):
         r, name = self.r, f'r{i}'
         union, fields, leaves = r.random() < 0.2, [], []
+        members = self.members[name] = []
         # Many of one field, which are the ones that travel as a number.
         for f in range(r.choice([1, 1, 1, 2, 2, 3, 4, 6])):
             field = f'f{f}'
             count = r.choice([0, 0, 0, 0, 1, 1, 2, 3])
-            if r.random() < 0.12 and not union:
+            if r.random() < (0.35 if self.packed else 0.12) and not union:
                 width = r.randint(1, 31)
                 fields.append(f'uint32_t {field} : {width};')
                 leaves.append((f'.{field}', width))
@@ -75,11 +79,16 @@ static uint64_t bits(uint32_t seed) {
                 if other in self.empty:
                     self.empty.add(name)
                 inner = self.leaves[nested]
+                members.append((field, kind))
+                for n in range(count or 1):
+                    prefix = f'{field}[{n}]' if count else field
+                    members.extend((f'{prefix}.{path}', ty) for path, ty in self.members[other])
             else:
                 # `kova` doesn't build a record with an array of `bool` yet, for any target.
                 scalar = r.choice(SCALARS[1:] if count else SCALARS)[0]
                 aligned = f'_Alignas({r.choice([8, 16])}) ' if r.random() < 0.06 else ''
                 fields.append(f'{aligned}{scalar} {field}{array};')
+                members.append((field, scalar))
                 inner = [('', scalar)]
             these = [(f'.{field}{at}{path}', scalar) for at in ([f'[{n}]' for n in range(count)] or [''])
                      for path, scalar in inner]
@@ -98,7 +107,7 @@ static uint64_t bits(uint32_t seed) {
             self.empty.add(name)
         kind = 'union' if union else 'struct'
         self.leaves.append(leaves)
-        packed = '__attribute__((packed)) ' if r.random() < 0.1 else ''
+        packed = '__attribute__((packed)) ' if r.random() < (0.5 if self.packed else 0.1) else ''
         self.head.append(f'{kind} {packed}{name} {{ {" ".join(fields)} }};')
         self.head.append(f'void fill_{name}({kind} {name} *p, uint32_t s);')
         fill = [f'memset(p, 0, sizeof *p);']
@@ -230,6 +239,26 @@ static uint64_t bits(uint32_t seed) {
         values = [a['k_make'][1] for a in fixed] + [str(len(extras))] + [f'c::make_{c}({s})' for c, _, s in extras]
         self.calls.append((f'v{i}', [*body, f'c::expect(c::v{i}({", ".join(values)}) == {len(extras)})']))
 
+    def unaligned(self, at, error):
+        # Ask C about offsets, including inactive union members. A misaligned scalar
+        # outside a repeated element already puts the value in memory for both compilers.
+        for name, c, kova in self.records:
+            if not any(f'`{kova}` by value' in line and 'a nested record or array element is off alignment' in line
+                       for line in error.splitlines()):
+                continue
+            disputed, scalars = [], []
+            for path, ty in self.members[name]:
+                repeated = re.search(r'\[[1-9]', path)
+                tests = disputed if repeated or ty.startswith(('struct ', 'union ')) else scalars
+                tests.append(f'__builtin_offsetof({c}, {path}) % _Alignof({ty})')
+            extra = ' | '.join(disputed) or '0'
+            scalar = ' | '.join(scalars) or '0'
+            check = f'sizeof({c}) <= 16 && ({extra}) != 0 && ({scalar}) == 0'
+            source = f'#include "c.h"\n_Static_assert({check}, "unexpected refusal");\n'
+            cc = shlex.split(os.environ.get('CC', 'cc'))
+            return subprocess.run([*cc, '-xc', '-fsyntax-only', '-'], cwd=at, input=source, text=True).returncode == 0
+        return False
+
     def write(self, at, target):
         (at / 'src').mkdir(parents=True)
         self.head.append('void expect(bool ok);\nint failures(void);')
@@ -260,6 +289,7 @@ def main():
     parser.add_argument('kova')
     parser.add_argument('--seeds', default='1..20')
     parser.add_argument('--target', default='linux-x86_64')
+    parser.add_argument('--packed', action='store_true', help='make more packed records and bit-fields')
     parser.add_argument('--release', action='store_true')
     parser.add_argument('--keep', type=Path, help='where a package that fails is kept')
     args = parser.parse_args()
@@ -268,19 +298,20 @@ def main():
     for seed in range(first, last + 1):
         with tempfile.TemporaryDirectory(prefix='kova-records-') as tmp:
             at = Path(tmp) / 'records'
-            program = Program(seed)
+            program = Program(seed, args.packed)
             program.write(at, args.target)
             target = [] if args.target == 'linux-x86_64' else [f'--target={args.target}']
             if args.release:  # Which takes only a formatted file.
                 subprocess.run([args.kova, 'check', *target], cwd=at, capture_output=True)
             command = [args.kova, 'run', *(['--release'] if args.release else []), *target]
             ran = subprocess.run(command, cwd=at, text=True, capture_output=True, env=os.environ)
-            if program.refused:
-                if (ran.returncode == 1 and 'error[c-by-value]' in ran.stderr
-                        and any(f'`{ty}` holds an array with no items' in ran.stderr for ty in program.refused)):
+            if ran.returncode == 1 and 'error[c-by-value]' in ran.stderr:
+                if (any(f'`{ty}` holds an array with no items' in ran.stderr for ty in program.refused)
+                        or (args.target == 'linux-x86_64' and program.unaligned(at, ran.stderr))):
                     refused += 1
                     continue
-            elif "in a form the compiler doesn't build yet" in ran.stderr or 'error[not-built]' in ran.stderr:
+            elif not program.refused and ("in a form the compiler doesn't build yet" in ran.stderr
+                                          or 'error[not-built]' in ran.stderr):
                 declined.append(seed)
                 continue
             if program.refused or ran.returncode != 0 or not ran.stdout.endswith('0 wrong\n') or ran.stdout.count('\n') != 1:

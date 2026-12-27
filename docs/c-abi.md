@@ -106,6 +106,8 @@ After `.` on a C value, C field names include keywords, fields promoted from ano
 
 Read or assign a packed field normally. An argument that only reads an off-alignment field, or a slice of it, is an aligned copy. A `mut` argument for an off-alignment field uses a temporary copy and writes it back; taking its address with `ptr::of` is `off-alignment`. Bit-fields and fields without a Kova type can be carried in a whole C value, but need a C accessor to read or change them individually. A struct or union with an unnamed bit-field that GCC and Clang pass differently on the target, as `union { float value; unsigned : 0; }` on Linux, can't cross by value to or from C (`c-by-value`): pass its address, `mut` in Kova and a pointer in C.
 
+On x86-64 Linux, GCC and Clang can disagree on how to pass a packed struct or union (`c-by-value`). A byte followed by a struct of `unsigned` bit-fields puts that struct off alignment. In an array of five-byte packed structs starting with a four-byte integer, the second integer is off alignment. In both cases pass the whole value by address. This restriction doesn't apply to plain packed structs of integers or to values larger than 16 bytes.
+
 A C struct or union that holds an array with no items (`[]` or `[0]`), even inside another struct, union or array, can't cross by value (`c-by-value`). You can hold, copy and borrow it. Pass its address instead: `mut` in Kova and a pointer in C. A one-item array (`[1]`) is an ordinary array.
 
 ## Raw Pointers
