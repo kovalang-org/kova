@@ -1,0 +1,174 @@
+// A result or an optional may own data that the value put in it does not have.
+// What the value itself owns decides whether it is copied or moved, so a plain
+// value is read again after each store.
+import std
+import std::testing
+
+enum Kept implements std::Error {
+    All {
+        all: List<u64>,
+    },
+}
+
+enum Code implements std::Error, std::Equality {
+    Bad,
+}
+
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+struct Slots {
+    point: ?Point,
+    names: ?List<u64>,
+}
+
+fn failed() u64!Kept {
+    return Kept.All{ all: List<u64>.from([4]) }
+}
+
+fn (p: Point).result() Point!Kept {
+    return p
+}
+
+fn maybe_of(n: u64) ?u64!Kept {
+    return n
+}
+
+fn list_of(xs: own List<u64>) ?List<u64>!Kept {
+    return xs
+}
+
+fn (p: Point).slots(xs: own List<u64>) ?Slots!Kept {
+    return Slots{ point: p, names: own xs }
+}
+
+fn boxed<T>(x: own ?T) List<?T> {
+    return List<?T>.from([own x])
+}
+
+fn take_list(xs: own ?List<u64>) usize {
+    if xs == null {
+        return 0
+    }
+    return xs.len()
+}
+
+test "a plain value is copied into a result whose error owns data" {
+    var n: u64 = 4
+    var r: u64!Kept = failed()
+    r = n
+    n += 1
+    testing::expect(r == 4 && n == 5)
+    let bound: u64!Kept = n
+    var changed: u64!Kept = n
+    n += 1
+    testing::expect(bound == 5)
+    testing::expect(changed == 5)
+    changed = failed()
+    testing::expect(changed.error != null && n == 6)
+}
+
+test "a plain struct is copied into a result, a field too" {
+    var p = Point{ x: 1, y: 2 }
+    var r: Point!Kept = p
+    p.x = 7
+    testing::expect(r.x == 1 && p.x == 7)
+    r = p
+    p.x = 8
+    testing::expect(r.x == 7 && p.x == 8)
+    var m: ?u64!Kept = p.x
+    p.x = 9
+    testing::expect(m == 8)
+    m = p.y
+    testing::expect(m == 2 && p.y == 2 && p.x == 9)
+}
+
+test "a plain error is copied into a result whose value owns data" {
+    let code = Code.Bad
+    var r: List<u64>!Code = List<u64>.from([1, 2])
+    r = code
+    testing::expect(r.error == code)
+    let bound: ?List<u64>!Code = code
+    testing::expect(bound.error == code)
+}
+
+test "a default is copied into a result" {
+    let none: ?u64 = null
+    var n: u64 = 3
+    var r: u64!Kept = failed()
+    r = none ?? n
+    n += 1
+    testing::expect(r == 3 && n == 4)
+    let bound: u64!Kept = none ?? n
+    n += 1
+    testing::expect(bound == 4 && n == 5)
+}
+
+test "return, field, argument and push copy a plain value" {
+    var p = Point{ x: 1, y: 2 }
+    let r: Point!Kept = p.result()
+    let m: ?u64!Kept = maybe_of(p.x)
+    let s: ?Slots!Kept = p.slots(List<u64>.from([1]))
+    var ps = List<?Point>.new()
+    ps->push(p)
+    let given: List<?Point> = boxed(p)
+    p.x = 5
+    testing::expect(r.error == null && r.x == 1)
+    testing::expect(m.error == null && m == 1)
+    testing::expect(s.error == null && s != null && s.point != null && s.point.x == 1)
+    let first: ?Point = ps[0]
+    testing::expect(first != null && first.x == 1 && p.x == 5)
+    let taken: ?Point = given[0]
+    testing::expect(taken != null && taken.x == 1)
+}
+
+test "an owner moves into the same wrappers once" {
+    let a = List<u64>.from([1, 2])
+    var r: ?List<u64>!Kept = own a
+    testing::expect(r.len() == 2)
+    let b = List<u64>.from([3])
+    r = own b
+    testing::expect(r.len() == 1)
+    let why = Kept.All{ all: List<u64>.from([4]) }
+    var n: u64!Kept = 1
+    n = own why
+    match n.error {
+        Kept.All => testing::expect(n.error.all.len() == 1)
+    }
+    let c = List<u64>.from([5])
+    var all = List<?List<u64>>.new()
+    all->push(own c)
+    let d = List<u64>.from([6, 7])
+    testing::expect(all.len() == 1 && take_list(own d) == 2)
+    let e: ?List<u64>!Kept = list_of(List<u64>.from([8]))
+    testing::expect(e.error == null && e != null && e[0] == 8)
+}
+
+fn into_result<T>(first: own T, second: own T) T!Kept {
+    var r: T!Kept = own first
+    r = own second
+    return r
+}
+
+fn into_optional<T>(xs: mut List<?T>, x: own T) {
+    xs->push(own x)
+}
+
+test "a type parameter goes in with `own`, whatever it stands for" {
+    var n: u64 = 2
+    let r: u64!Kept = into_result(1, n)
+    n += 1
+    testing::expect(r.error == null && r == 2 && n == 3)
+    let text: String!Kept = into_result("a first string on the heap".clone(), "second".clone())
+    testing::expect(text.error == null && text == "second")
+    var ns = List<?u64>.new()
+    into_optional(mut ns, n)
+    n += 1
+    let first: ?u64 = ns[0]
+    testing::expect(first != null && first == 3 && n == 4)
+    var texts = List<?String>.new()
+    into_optional(mut texts, "third".clone())
+    testing::expect(texts.len() == 1)
+}
