@@ -32,4 +32,35 @@ case "$archive-$target" in
         zig ar rcsD libkova_cread.a kova_cread_zcu.obj compiler_rt.obj ;;
     raw.a-*) sh pack.sh "$prefix" ;;
 esac
+
+# The reader needs compiler support, but its libc definitions would supply
+# byte loops to the whole executable. Keep the support object's own calls
+# together and let the host resolve the program's, including fortified calls.
+member=compiler_rt.o
+prefix=
+case "$target" in
+    macos-arm64) prefix=_ ;;
+    windows-*) member=compiler_rt.obj ;;
+esac
+for name in bcmp memcmp memcpy memmove memset strlen \
+    __memcpy_chk __memmove_chk __memset_chk __strcat_chk __strcpy_chk __strncat_chk __strncpy_chk
+do
+    echo "$prefix$name"
+done > libc.names
+zig ar p libkova_cread.a "$member" > support.raw
+case "$target" in
+    windows-*)
+        # COFF has weak externals, not ELF's local binding. Rename their
+        # fallback definitions as well so that two archives cannot share one.
+        awk '{print $1, "kova_cread_rt_" $1; print ".weak." $1 ".default", ".weak.kova_cread_rt_" $1 ".default"}' \
+            libc.names > libc.map
+        llvm-objcopy --redefine-syms=libc.map support.raw "$member" ;;
+    *) llvm-objcopy --localize-symbols=libc.names support.raw "$member" ;;
+esac
+zig ar rD libkova_cread.a "$member"
+llvm-nm -gj --defined-only libkova_cread.a > exports
+if grep -Fxf libc.names exports; then
+    echo 'C reader archive still supplies libc routines' >&2
+    exit 1
+fi
 sha256sum binding.zig libkova_cread.a kova_cread.h

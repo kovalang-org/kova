@@ -15,6 +15,8 @@ The Kova compiler links a PIC static reader with the host C driver. Choose by **
 
 The producer uses the Linux x86-64 Zig 0.17.1 distribution including its matching `lib` (executable SHA-256 `58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b`). `source/build.sh` generates the binding from the public header with `zig translate-c` (baseline SHA-256: macOS arm64 `31da4f3a04d89ed030cd149a43bef28b2376d47cea4c4706717bf93beb4f3493`, Linux arm64 `e42d7642708b9eb9d0dbc976079a36e493b08da5dad7c6d6911cb559db07222b`, x86-64 `89d6ee9d7810ae3e4bf77eab15baff87eedb114820ac86673f6ee9cb3fbb5747`, Windows x86-64 `e11bee7b08125e62fd1b1e2fc8149d153ccc4441d7ae7ffd3435eac50721d5ef`, Windows arm64 `ac876b39e1af704a69da6ebdf3af12826c366c41f277747f461d179667d0152a`), builds the stripped archive with compiler support and, for Linux, runs `pack.sh` with GNU binutils 2.45.1 for x86-64 or Fedora 43 `binutils-aarch64-linux-gnu` 2.45-1 for arm64. The packer numbers local anonymous symbols and read-only data sections in compiler support by table order instead of the worker-dependent Zig suffixes. It uses deterministic `ar` metadata and basename-only member names.
 
+The producer also needs `llvm-objcopy` and `llvm-nm` on `PATH` (LLVM 23.1.6). Only the compiler-support member is rewritten: it must not supply the host's byte routines to the program linking the reader. Its definitions become local on ELF and Mach-O; on COFF, which lacks that operation, its weak aliases and fallbacks take private names. The build checks the finished archive for the original definitions. Math and compiler helpers keep their names.
+
 From the repository root, on x86-64 Linux:
 
 ```sh
