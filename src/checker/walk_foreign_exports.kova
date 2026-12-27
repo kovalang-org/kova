@@ -83,21 +83,59 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
     ) {
         return null
     }
+    if b.adapter_mismatch(signature, f.types.params, f.types.ret) != null {
+        return null
+    }
+    let entry: ?checked::Export = b.types.export_entry(f.slot)
+    if entry == null || entry.io {
+        return null
+    }
+    return f.slot
+}
+
+enum AdapterMismatch {
+    Variadic,
+    Convention,
+    More,
+    Fewer {
+        count: usize,
+    },
+    Parameter {
+        index: usize,
+        at: usize,
+    },
+    Length {
+        index: usize,
+        at: usize,
+    },
+    Result,
+}
+
+// Both the entry and its diagnostic use the types C imports, not just
+// their widths. A slice consumes two C arguments but one formal.
+fn (b: BodyInput).adapter_mismatch(
+    signature: u32,
+    formals: []tables::ParamType,
+    result: ?checked::Type,
+) ?AdapterMismatch {
     let h: tables::ForeignHeader = b.headers.c()
     let sig: c_table::Signature = h.table.signature(signature)
-    if (
-        sig.variadic
-        || sig.convention
-        || sig.params.len < f.types.params.len()
-        || b.c_value(h, sig.result) != (f.types.ret ?? checked::VOID)
-    ) {
-        return null
+    if sig.variadic {
+        return AdapterMismatch.Variadic
+    }
+    if sig.convention {
+        return AdapterMismatch.Convention
     }
     var i: usize = 0
     let params: []c_table::TypeId = h.table.parameters(sig.params)
-    for p in f.types.params {
-        if p.owned || i >= params.len() {
-            return null
+    for index, p in formals {
+        let wide: bool = p.type == checked::STRING || b.is_loaded_slice(p.type)
+        if i >= params.len() || (wide && i + 1 >= params.len()) {
+            return AdapterMismatch.More
+        }
+        let wrong = AdapterMismatch.Parameter{ index: index, at: i }
+        if p.owned {
+            return wrong
         }
         let id: c_table::TypeId = params[i]
         i += 1
@@ -107,14 +145,12 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
                 // A raw data pointer passes unchanged. The adapter can
                 // convert integer ranks by value, never through a pointer.
                 let element: ?checked::Type
-                if p.type == checked::STRING || b.is_loaded_slice(p.type) {
-                    // A buffer consumes two adjacent C arguments.
-                    if (
-                        i >= params.len()
-                        || !h.is_length(params[i], b.types.width())
-                        || (arg.const_ && p.writable)
-                    ) {
-                        return null
+                if wide {
+                    if arg.const_ && p.writable {
+                        return wrong
+                    }
+                    if !h.is_length(params[i], b.types.width()) {
+                        return AdapterMismatch.Length{ index: index, at: i }
                     }
                     i += 1
                     element = b.types.slice_item(p.type) ?? checked::TYPE_U8
@@ -122,7 +158,7 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
                     element = b.types.pointee(p.type.base())
                 } else if (
                     p.writable
-                    && p.type.is_number()
+                    && (p.type.is_number() || b.types.sized_record(p.type))
                     && !arg.const_
                     && h.type_of(arg.to) != checked::VOID
                 ) {
@@ -147,11 +183,11 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
                                     || item.depth() != 1
                                     || !b.types.is_known_type(item)
                                 ) {
-                                    return null
+                                    return wrong
                                 }
                                 let next: ?checked::Type = b.types.pointee(item.item())
                                 if next == null {
-                                    return null
+                                    return wrong
                                 }
                                 item = next
                                 to = layer.to
@@ -160,23 +196,13 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
                         }
                     }
                     if b.c_pointee(h, to) != item {
-                        return null
+                        return wrong
                     }
                     let inner: c_table::Ctype = h.table.type_at(to)
                     match inner {
                         c_table::Ctype.Int => {
-                            let n: c_table::IntType = inner.value
-                            match n.bits {
-                                8, 16, 32, 64 => {}
-                                _ => return null
-                            }
-                            let rank: c_table::Rank = tables::callback_abi_rank(
-                                n.bits,
-                                n.size,
-                                b.types.build_for.c_data_model(),
-                            )
-                            if tables::abi_rank(n.rank) != tables::abi_rank(rank) {
-                                return null
+                            if non_abi_rank(inner.value, b.types.build_for.c_data_model()) {
+                                return wrong
                             }
                         }
                         _ => {}
@@ -198,24 +224,23 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
                         )
                     )
                 ) {
-                    return null
+                    return wrong
                 }
             }
             _ => {
                 if p.writable || p.type == checked::VOID || b.c_value(h, id) != p.type {
-                    return null
+                    return wrong
                 }
             }
         }
     }
     if i != params.len() {
-        return null
+        return AdapterMismatch.Fewer{ count: i }
     }
-    let entry: ?checked::Export = b.types.export_entry(f.slot)
-    if entry == null || entry.io {
-        return null
+    if b.c_value(h, sig.result) != (result ?? checked::VOID) {
+        return AdapterMismatch.Result
     }
-    return f.slot
+    return null
 }
 
 fn (b: mut BodyInput)->native_pointee(src: diag::Source, signature: u32) checked::Type {

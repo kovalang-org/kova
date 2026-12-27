@@ -9,11 +9,13 @@ import kova_compiler::target
 pub fn (c: mut Rules)->callback_value(
     e: ast::ExprRef,
     want: checked::Type,
+    signature: u32,
 ) ?checked::ExprId!tables::BodyError {
-    let ft: ?RulesFnTypeKey = try c->c_function(want)
-    if ft == null {
+    let key: ?RulesFnTypeKey = try c->c_function(want)
+    if key == null {
         return null
     }
+    let ft = RulesFnTypeKey{ record: key.record, declared: signature }
     let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     let k: ast::ExprKind = c.file.arena.expr(x).kind
     let start: u32 = c.file.arena.expr(e).start
@@ -224,11 +226,8 @@ fn (c: mut Rules)->callback_text(want: checked::Type, ft: RulesFnTypeKey) String
     if try c->ours_of(ft) != null {
         return try c->type_text(want)
     }
-    let layout: ?tables::ForeignLayout = c.input.types.record_layout(ft.record)
-    if layout == null {
-        panic("missing callback record")
-    }
-    return layout.spelling.clone()
+    let h: tables::ForeignHeader = c.input.headers.c()
+    return h.text(h.table.signature(c.native_callback(ft).signature).spelling).clone()
 }
 
 fn (c: mut Rules)->mismatch(
@@ -237,11 +236,9 @@ fn (c: mut Rules)->mismatch(
 ) ?String!tables::BodyError {
     let h: tables::ForeignHeader = c.input.headers.c()
     let ft: c_table::Signature = h.table.signature(key.signature)
-    if ft.variadic {
-        return "C passes more arguments after `...`, which a `c fn` doesn't take"
-    }
-    if ft.convention {
-        return "C calls it by another calling convention"
+    let why: ?AdapterMismatch = c.input.adapter_mismatch(key.signature, sig.params, sig.ret)
+    if why == null {
+        return null
     }
     let n: usize = ft.c_params.len()
     let plural: String
@@ -251,118 +248,57 @@ fn (c: mut Rules)->mismatch(
         plural = "s"
     }
     let short: String = sig.short
-    var k: usize = 0
-    for p in sig.params {
-        if p.type == checked::ERR {
-            return null
+    match why {
+        AdapterMismatch.Variadic => {
+            return "C passes more arguments after `...`, which a `c fn` doesn't take"
         }
-        let wide: bool = try c->takes_length(p.type)
-        let count: usize
-        if wide {
-            count = 2
-        } else {
-            count = 1
+        AdapterMismatch.Convention => return "C calls it by another calling convention"
+        AdapterMismatch.More => return "C passes ${n} argument${plural}, and `${short}` takes more"
+        AdapterMismatch.Fewer => {
+            return "C passes ${n} argument${plural}, and `${short}` takes ${why.count}"
         }
-        if k + count > n {
-            return "C passes ${n} argument${plural}, and `${short}` takes more"
-        }
-        let head: tables::ForeignHeader = c.input.headers.c()
-        let row: c_table::Signature = head.table.signature(key.signature)
-        let id: c_table::TypeId = head.table.parameters(row.params)[k]
-        let text: String = head.text(row.c_params[k])
-        let why: ?String = try c->param_mismatch(p, id, text)
-        if why != null {
-            return why
-        }
-        if wide {
-            let header: tables::ForeignHeader = c.input.headers.c()
-            let f: c_table::Signature = header.table.signature(key.signature)
-            if !header.is_length(header.table.parameters(f.params)[k + 1], c.width()) {
-                let next: String = header.text(f.c_params[k + 1]).clone()
-                return "`${p.name}` takes `${try c->type_text(p.type)}` as a pointer and its length, and C passes `${next}` after it, which is no `size_t`"
+        AdapterMismatch.Parameter => {
+            let p: tables::ParamType = sig.params[why.index]
+            if p.type == checked::ERR {
+                return null
             }
+            let id: c_table::TypeId = h.table.parameters(ft.params)[why.at]
+            return try c->param_mismatch(p, id, h.text(ft.c_params[why.at]))
         }
-        k += count
-    }
-    if k < n {
-        return "C passes ${n} argument${plural}, and `${short}` takes ${k}"
-    }
-    let table: tables::ForeignHeader = c.input.headers.c()
-    let f: c_table::Signature = table.table.signature(key.signature)
-    let r: ?checked::Type = sig.ret
-    let empty: bool
-    match table.table.type_at(f.result) {
-        c_table::Ctype.Void => empty = true
-        _ => empty = false
-    }
-    if r == null {
-        if empty {
-            return null
+        AdapterMismatch.Length => {
+            let p: tables::ParamType = sig.params[why.index]
+            let next: String = h.text(ft.c_params[why.at]).clone()
+            return "`${p.name}` takes `${try c->type_text(p.type)}` as a pointer and its length, and C passes `${next}` after it, which is no `size_t`"
         }
-        return "C reads a result, `${table.text(f.c_result)}`, and `${short}` returns none"
+        AdapterMismatch.Result => {
+            let r: ?checked::Type = sig.ret
+            if r == null {
+                return "C reads a result, `${h.text(ft.c_result)}`, and `${short}` returns none"
+            }
+            if r == checked::ERR {
+                return null
+            }
+            match h.table.type_at(ft.result) {
+                c_table::Ctype.Void => {
+                    return "C reads no result, and `${short}` returns ${diag::an(try c->type_text(r))}"
+                }
+                _ => {}
+            }
+            let result: String = h.text(ft.c_result).clone()
+            return "C reads `${result}`, and `${short}` returns ${diag::an(try c->type_text(r))}"
+        }
     }
-    if r == checked::ERR {
-        return null
-    }
-    if empty {
-        return "C reads no result, and `${short}` returns ${diag::an(try c->type_text(r))}"
-    }
-    let result_id: c_table::TypeId = f.result
-    let shown: c_table::Span = f.c_result
-    if !try c->value_matches(r, result_id) {
-        let final_header: tables::ForeignHeader = c.input.headers.c()
-        return "C reads `${final_header.text(shown)}`, and `${short}` returns ${diag::an(try c->type_text(r))}"
-    }
-    return null
 }
 
 fn (c: mut Rules)->takes_length(t: checked::Type) bool!tables::BodyError {
     return t == checked::STRING || try c->slice_item(t) != null
 }
 
-fn (c: mut Rules)->value_matches(t: checked::Type, id: c_table::TypeId) bool!tables::BodyError {
-    let h: tables::ForeignHeader = c.input.headers.c()
-    let ct: c_table::Ctype = h.table.type_at(id)
-    match ct {
-        c_table::Ctype.Bool => return t == checked::BOOL
-        c_table::Ctype.Int => {
-            if !t.is_int() {
-                return false
-            }
-            if ct.value.char {
-                return t == checked::TYPE_U8
-            }
-            return u16(t.bits(c.width())) == ct.value.bits && t.is_signed() == ct.value.signed
-        }
-        c_table::Ctype.Float => {
-            return (
-                (ct.bits == 32 && t == checked::TYPE_F32)
-                || (ct.bits == 64 && t == checked::TYPE_F64)
-            )
-        }
-        c_table::Ctype.Record => {
-            let i: ?u32 = t.named_index()
-            if i == null {
-                return false
-            }
-            let spelling: String = h.text(ct.name)
-            let k: ?u32 = marked_type(spelling)
-            if k != null {
-                return k == i
-            }
-            try c->table_type_at(i)
-            let r: ?tables::ForeignLayout = c.input.types.record_layout(t)
-            return r != null && r.signature == null && r.callback == null && r.spelling == spelling
-        }
-        _ => return false
-    }
-}
-
 fn (c: mut Rules)->param_mismatch(
     p: tables::ParamType,
     id: c_table::TypeId,
     c_type: String,
-) ?String!tables::BodyError {
+) String!tables::BodyError {
     let t: checked::Type = p.type
     let mode: String
     if p.owned {
@@ -392,33 +328,17 @@ fn (c: mut Rules)->param_mismatch(
     if c.non_abi_integer_pointee(RulesCallbackType.Native{ id: id }, c.model()) {
         return "C passes `${c_type}` to ${shown}: the callback entry can convert an integer of another C rank only by value, not through a pointer"
     }
-    let handle: ?u32 = try c->optional_handle(t)
-    if handle != null {
-        var ours = false
-        if to != null {
-            let header: tables::ForeignHeader = c.input.headers.c()
-            let inner: c_table::Ctype = header.table.type_at(to)
-            match inner {
-                c_table::Ctype.Record => ours = marked_type(header.text(inner.name)) == handle
-                _ => {}
-            }
-        }
+    if try c->optional_handle(t) != null {
         if p.owned {
-            if ours && !read_only {
-                return null
-            }
             if to_void {
                 return "${shown} gives C's pointer up, and C's `void *` may hold any address: the entry would free one no function of ours returned"
             }
             return "${shown} gives C's pointer up, and C passes `${c_type}`"
         }
-        if !to_void && !ours {
-            return "${shown} is a handle, a `void *` in C, and C passes `${c_type}`"
-        }
-        if p.writable && read_only {
+        if to_void && p.writable && read_only {
             return "${shown} changes what C passes, and C passes `${c_type}`, which says it doesn't"
         }
-        return null
+        return "${shown} is a handle, a `void *` in C, and C passes `${c_type}`"
     }
     let mine: ?checked::Type
     if t.is_optional() && t.depth() == 1 {
@@ -430,15 +350,9 @@ fn (c: mut Rules)->param_mismatch(
         if to == null {
             return "${shown} is a pointer, and C passes `${c_type}`"
         }
-        if to_void {
-            return null
-        }
         let here: ?checked::Type = try c->pointee(RulesCallbackTarget.Native{ to: to })
         if here == null {
             return "C passes `${c_type}`, which has no form here"
-        }
-        if mine == try c->types_pointee(here.item()) {
-            return null
         }
         return "${shown} points to ${diag::an(try c->type_text(mine))}, and C passes `${c_type}`, ${diag::an(try c->type_text(here))}"
     }
@@ -447,19 +361,10 @@ fn (c: mut Rules)->param_mismatch(
             return "${shown} is a pointer and a length in C, and C passes `${c_type}`"
         }
         let item: checked::Type = try c->slice_item(t) ?? checked::TYPE_U8
-        var bytes = false
-        let inner: c_table::Ctype = c.input.headers.c().table.type_at(to)
-        match inner {
-            c_table::Ctype.Int => bytes = t == checked::STRING && inner.value.bits == 8
-            _ => {}
-        }
-        if !to_void && !bytes && !try c->value_matches(item, to) {
-            return "${shown} is a pointer to `${try c->type_text(item)}`s and a length in C, and C passes `${c_type}`"
-        }
         if p.writable && read_only {
             return "${shown} changes the items, and C passes `${c_type}`, which says it doesn't"
         }
-        return null
+        return "${shown} is a pointer to `${try c->type_text(item)}`s and a length in C, and C passes `${c_type}`"
     }
     if p.writable {
         if to == null {
@@ -468,13 +373,7 @@ fn (c: mut Rules)->param_mismatch(
         if read_only {
             return "${shown} changes what C passes, and C passes `${c_type}`, which says it doesn't"
         }
-        if to_void || try c->value_matches(t, to) {
-            return null
-        }
         return "${shown} is a pointer to ${diag::an(try c->type_text(t))} in C, and C passes `${c_type}`"
-    }
-    if try c->value_matches(t, id) {
-        return null
     }
     return "${shown} is C's `${try c->c_text(t, false, false)}`, and C passes `${c_type}`"
 }
@@ -541,43 +440,16 @@ fn (c: Rules).non_abi_integer_pointee(ct: RulesCallbackType, model: target::Cdat
             }
         }
     }
+    return non_abi_rank(n, model)
+}
+
+fn non_abi_rank(n: c_table::IntType, model: target::CdataModel) bool {
     match n.bits {
         8, 16, 32, 64 => {}
         _ => return true
     }
     let rank: c_table::Rank = tables::callback_abi_rank(n.bits, n.size, model)
-    match n.rank {
-        c_table::Rank.Byte => {
-            match rank {
-                c_table::Rank.Byte => return false
-                _ => return true
-            }
-        }
-        c_table::Rank.Short => {
-            match rank {
-                c_table::Rank.Short => return false
-                _ => return true
-            }
-        }
-        c_table::Rank.Int => {
-            match rank {
-                c_table::Rank.Int => return false
-                _ => return true
-            }
-        }
-        c_table::Rank.Long => {
-            match rank {
-                c_table::Rank.Long => return false
-                _ => return true
-            }
-        }
-        c_table::Rank.LongLong => {
-            match rank {
-                c_table::Rank.LongLong => return false
-                _ => return true
-            }
-        }
-    }
+    return tables::abi_rank(n.rank) != tables::abi_rank(rank)
 }
 
 fn (c: Rules).pointee_rank_fix(ft: RulesFnTypeKey, model: target::CdataModel) ?String {
