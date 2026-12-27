@@ -579,6 +579,13 @@ class Fast(unittest.TestCase):
                 planned, _ = steps(Diff((path,)))
                 self.assertNotIn('cli-smoke', planned)
 
+    def test_std_comment_lints_the_local_docs_without_compiler_tests(self):
+        path = 'lib/std/path/path.kova'
+        planned, _ = steps(Diff((path,), {path: ['// `NUL.txt`']}))
+        self.assertNotIn('compiler-tests', planned)
+        self.assertEqual(planned['std-docs'].cwd, t.ROOT / 'lib/std')
+        self.assertEqual(planned['std-docs'].argv[-3:], ['<scratch>/bootstrap/dev/bin/kova', 'doc', '--lint'])
+
     def test_std_sources_check_in_report_mode_with_only_the_compiler(self):
         diff = Diff(('lib/std/ascii/ascii.kova', 'lib/std/flags/flags.kova'))
         planned, _ = steps(diff, only='std-check')
@@ -594,7 +601,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
-                                         'selfhost-units', 'facts-witnesses', 'std-check', 'cases', 'checked-heap',
+                                         'selfhost-units', 'facts-witnesses', 'std-check', 'std-docs', 'cases', 'checked-heap',
                                          'linux-arm64', 'browser-wasm', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
@@ -1735,7 +1742,8 @@ class FastSelection(FastCheckout):
             ('guide.md', [], []), ('tools/helper.py', ['py-tools'], []),
             ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
              ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
-            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'facts-witnesses'], ['cases', 'std-check', 'facts-witnesses']),
+            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'facts-witnesses'],
+             ['cases', 'std-check', 'std-docs', 'facts-witnesses']),
             ('lib/runtime/object.c', ['cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
             with self.subTest(path=path):

@@ -63,7 +63,7 @@ import uuid
 #           case source it builds), to the source a probe reads, to the compiler's C, which little else tests, or to
 #           how a page is made or C objects are reused, whose probes take seconds; other changes route main's
 #           native-probes instead
-#   fast    `fast`: extra checks: 'api' (std/API.txt),
+#   fast    `fast`: extra checks: 'api' (std/API.txt), 'std-docs' (std doc coverage and links),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
 #           'mixed-fuzz' (soundness/mixed.py, a few functions of each area with a fixed seed: a change of the language
@@ -271,7 +271,7 @@ ROUTES = (
           ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
-    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api', 'facts-witnesses'})),
+    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api', 'std-docs', 'facts-witnesses'})),
     # A message that suggests names of std shows them as `std: `. The search ranks a word by how many of std's
     # declarations and their docs hold it, so any of those lines can change which names it finds.
     Route('std names', r'(?:lib/std/.*|src/(?:doc_search|std_suggestions))\.kova$', case_text=('  std: `',)),
@@ -358,7 +358,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'mixed-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
-             'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
+             'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'std-docs', 'core', 'cli-smoke', 'selfhost',
              'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL,
              'linux-arm64', 'browser-wasm')  # the target lanes (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
@@ -971,6 +971,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
             [*heavy, dev, 'check', '--release', '--std=lib/std', 'lib/std'])
+    if selected('std-docs'):
+        add('std-docs', extra.get('std-docs', '--only=std-docs'),
+            [*heavy, dev, 'doc', '--lint'], cwd=ROOT / 'lib/std')
     if ordinary_cases:
         import check_cases
         ordinary_dir = scratch / 'ordinary-cases'
@@ -1662,7 +1665,7 @@ def fast_base(ref, tree):
 
 
 NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
-                'core', 'probes', 'std-check', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
+                'core', 'probes', 'std-check', 'std-docs', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
 def fast(args):

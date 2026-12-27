@@ -766,7 +766,7 @@ class FastCandidate(FastCheckout):
             binary, env = bootstrap(*args, **kwargs)
             self.addCleanup(shutil.rmtree, binary.parents[3], ignore_errors=True)
             marker = self.write('kova-out/invoked')
-            binary.write_text(f'#!/bin/sh\n[ "$1" = doc ] || exit 0\necho "$@" > "{marker}"\nexit 42\n')
+            binary.write_text(f'#!/bin/sh\n[ "$1 $2" = "doc --list" ] || exit 0\necho "$@" > "{marker}"\nexit 42\n')
             return binary, env
 
         with patch.object(batch.routing().verify_switch, 'bootstrap', refusing):
