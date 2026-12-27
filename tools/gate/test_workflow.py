@@ -615,9 +615,8 @@ class Permissions(unittest.TestCase):
         self.assertIn('strategy: &windows', build)
         self.assertIn('strategy: *windows', install)
         self.assertIn('runs-on: ${{ matrix.runner }}', install)
-        self.assertIn('EXPECTED: ${{ needs.windows-zip.outputs[matrix.target] }}', install)
+        self.assertIn('name: archive-${{ matrix.target }}', build)
         for job in (build, install):
-            self.assertIn('name: release-${{ matrix.target }}', job)
             self.assertIn('--target="$TARGET"', job)
 
     def test_a_platform_without_an_archive_stops_the_release_but_no_other_check(self):
@@ -625,12 +624,17 @@ class Permissions(unittest.TestCase):
         check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')
         self.assertIn("    if: ${{ !cancelled() && needs.build.result != 'skipped' }}\n", check)
         # No status function here: a job it needs, or one those need, that didn't succeed skips it.
-        self.assertTrue(publish.startswith('    needs: [version, tests, build, check]\n'
+        self.assertTrue(publish.startswith('    needs: [version, tests, build, check, windows-zip, windows-install]\n'
                                            "    if: ${{ !inputs.archives_only && github.repository == 'kovalang-org/kova' "
                                            "&& github.ref == 'refs/heads/main' }}\n"))
         platforms = sorted(re.findall(r'\{ platform: ([\w-]+),', release))
         self.assertEqual(len(platforms), 3)
-        self.assertIn('archive-{' + ','.join(platforms) + '}/SHA256SUMS', publish)
+        for platform in platforms + ['windows-arm64', 'windows-x86_64']:
+            job, ext = ('windows-zip', 'zip') if platform.startswith('windows') else ('build', 'tar.gz')
+            self.assertIn(f'needs.{job}.outputs.{platform}', check)
+            self.assertIn(f'archive {platform} {ext} ', check)
+        self.assertIn('sha256sum --strict --check SHA256SUMS', check)
+        self.assertIn('python3 tools/release/publish.py "$VERSION" release/*', publish)
 
     def test_release_reports_are_kept_separately_from_published_archives(self):
         release = (WORKFLOWS / 'release.yml').read_text()
@@ -646,8 +650,8 @@ class Permissions(unittest.TestCase):
         self.assertIn('if-no-files-found: error', upload)
         self.assertIn('retention-days: 7', upload)
         self.assertIn("if: runner.os == 'macOS' && !cancelled()\n        run: python3 tools/runtime_conformance.py host", check)
-        self.assertEqual(publish.count('uses: actions/download-artifact@'), 1)
-        self.assertIn('pattern: archive-*\n', publish)
+        self.assertIn('pattern: archive-*\n', check)
+        self.assertIn('      - *downloads\n      - *stage\n', publish)
 
     def test_nested_workflows_grant_only_what_the_next_one_asks(self):
         """A called workflow asking for more than its caller grants fails the release at its start."""

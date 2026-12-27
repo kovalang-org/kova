@@ -63,7 +63,7 @@ class Create(unittest.TestCase):
         return release.create_args(version, ['dist/a.tar.gz', 'dist/SHA256SUMS'], 'o/r', 'abc', publish, tags)
 
     def flags(self, args):
-        return [a for a in args if a.startswith('--') and a not in {'--repo', '--target', '--title', '--notes'}]
+        return [a for a in args if a.startswith('--') and a not in {'--repo', '--target', '--title', '--notes-file'}]
 
     def test_a_draft(self):
         args = self.args('0.3.0', False)
@@ -98,7 +98,7 @@ class Drafts(unittest.TestCase):
 class FromOrigin(unittest.TestCase):
     """The script as the workflow runs it: in a clone, against origin's tags, with a stand-in gh."""
 
-    def run_script(self, tags, version, lose_origin=False, publish=True, drafts='', fail=None):
+    def run_script(self, tags, version, lose_origin=False, publish=True, drafts='', fail=None, notes='Release text'):
         with tempfile.TemporaryDirectory() as scratch:
             bin_dir, log = Path(scratch, 'bin'), Path(scratch, 'gh.log')
             bin_dir.mkdir()
@@ -114,6 +114,11 @@ class FromOrigin(unittest.TestCase):
             for tag in tags:  # an annotated tag too, whose peeled `^{}` line ls-remote prints without --refs
                 subprocess.run([*git, '-C', str(origin), 'tag', '-a', '-m', tag, tag], check=True)
             subprocess.run([*git, 'clone', '-q', str(origin), str(clone)], check=True)
+            folder = clone / 'tools/release/notes'
+            folder.mkdir(parents=True)
+            (folder / 'v0.1.0.md').write_text('Older release')
+            if notes is not None:
+                (folder / f'v{version}.md').write_text(notes)
             if lose_origin:
                 shutil.rmtree(origin)
             run = subprocess.run([sys.executable, '-B', str(SCRIPT), version, 'dist/a.tar.gz'], cwd=clone,
@@ -143,6 +148,15 @@ class FromOrigin(unittest.TestCase):
                 self.assertEqual(calls[3][:3], ['release', 'create', 'v0.2.0'])
                 self.assertIn('--draft' if not publish else '--latest=true', calls[3])
                 self.assertIn('releases/tag/v0.2.0', run.stdout)
+                self.assertEqual(calls[3][-2:], ['--notes-file', 'tools/release/notes/v0.2.0.md'])
+
+    def test_stale_or_empty_notes_leave_existing_drafts_alone(self):
+        for notes in (None, '  \n'):
+            with self.subTest(notes=notes):
+                run, calls = self.run_script([], '0.2.0', drafts='7\tv0.2.0\n', notes=notes)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('tools/release/notes/v0.2.0.md', run.stderr)
+                self.assertEqual(calls, [])
 
     def test_a_failed_listing_or_deletion_creates_nothing(self):
         for fail in ('--paginate', 'DELETE'):

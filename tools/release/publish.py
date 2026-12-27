@@ -2,7 +2,8 @@
 
     python3 tools/release/publish.py VERSION FILE...
 
-Run from a clone, with `gh` signed in (GH_TOKEN) and the workflow's GITHUB_REPOSITORY and GITHUB_SHA. PUBLISH=true
+Write the release text in tools/release/notes/v<VERSION>.md. Run from a clone with `gh` signed in (GH_TOKEN)
+and the workflow’s GITHUB_REPOSITORY and GITHUB_SHA. PUBLISH=true
 publishes; anything else makes a draft, which makes no tag. First it deletes every draft of tag v<VERSION>: a draft
 makes no tag, so nothing else stops each run by hand adding another beside the release, and one of them published
 from the web page would publish that run's commit. So a draft replaces the earlier ones, and publishing leaves none.
@@ -16,14 +17,12 @@ versions are too. An error of git or gh exits non-zero, and one before the relea
 """
 
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 
 SEMVER = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
-NOTES = ('Install or update with `curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | sh`, '
-         'or unpack the archive of your platform and run `kova` from the directory it makes (keep `kova-runtime/` '
-         'beside it). SHA256SUMS lists each archive\'s SHA-256.')
 
 
 def parse(version):
@@ -50,6 +49,10 @@ def is_latest(version, tags):
     return mine is not None and all(mine >= v for v in released)
 
 
+def notes_file(version):
+    return f'tools/release/notes/v{version}.md'
+
+
 def create_args(version, files, repo, sha, publish, tags):
     """`gh release create`'s arguments. gh uploads to a draft and publishes it, which makes the tag, only once every
     file is up; a failed upload deletes the draft."""
@@ -57,7 +60,7 @@ def create_args(version, files, repo, sha, publish, tags):
     if is_prerelease(version):
         flags.append('--prerelease')
     return ['release', 'create', f'v{version}', *files, '--repo', repo, '--target', sha, *flags,
-            '--title', f'Kova {version}', '--notes', NOTES]
+            '--title', f'Kova {version}', '--notes-file', notes_file(version)]
 
 
 def drafts(listing, tag):
@@ -81,6 +84,9 @@ def main():
     version, files = sys.argv[1], sys.argv[2:]
     repo, sha, publish = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], os.environ.get('PUBLISH') == 'true'
     args = create_args(version, files, repo, sha, publish, remote_tags() if publish else [])
+    notes = Path(notes_file(version))
+    if not notes.is_file() or not notes.read_text(encoding='utf-8').strip():
+        sys.exit(f'missing or empty release notes: {notes}')
     # A draft on GitHub has no tag yet, only the name it will make: it is found by listing.
     listing = gh('api', '--paginate', f'repos/{repo}/releases?per_page=100',
                  '--jq', '.[] | select(.draft) | "\\(.id)\\t\\(.tag_name)"')
