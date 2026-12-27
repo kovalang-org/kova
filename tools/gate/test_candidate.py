@@ -185,7 +185,7 @@ class Candidate(unittest.TestCase):
             expected = {only}
             if only in batch.CASE_LANES:
                 expected = {'case-containment', 'case lanes'}
-                if only in (*batch.ORDINARY, 'sanitized-runtime'):
+                if only in batch.ORDINARY:
                     expected.add('case-classes')
                 self.assertIn(chunks.PYTHON_RUNNER, jobs['case-containment'].args[1])
             if only == 'facts':

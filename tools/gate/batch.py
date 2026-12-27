@@ -126,15 +126,6 @@ def changed_cases(base, names):
     return names & case_names(paths)
 
 
-def sanitized_cases(executable, filters, changed, classes=None):
-    # The ordinary pass runs the explicit sanitizer and host actions, and the runner leaves
-    # them to it; this lane sanitizes the default tests and the other plain actions. `full`
-    # (`classes`) adds the host-only and sanitizer-only cases: the lane's whole scope before
-    # `main`. Every executable case under the sanitizers has never run green.
-    special = {name for name, row in (classes or {}).items() if row.get('class') in ('host-only', 'sanitizer-only')}
-    return (select(executable, filters) | changed | special) & executable
-
-
 def kill_tree(pid, sig=signal.SIGTERM):
     """Signal a process and its descendants: `timeout` and a token's command run in groups
     of their own, which a signal to ours wouldn't reach."""
@@ -871,13 +862,14 @@ def plan(cfg):
             return False, 'not triggered'
         return True, f'{what}; ' + '; '.join(lanes[lane])
 
-    sanitized = ', '.join(cfg.get('sanitized_filter', ()))
-    rows['sanitized-runtime'] = triggered('sanitized-runtime', f'deduplicated, cases matching {sanitized}' + (
-        ', host-only, sanitizer-only and executable cases' if full else ' and executable cases')
-        + ' changed since ' + cfg['base'][:12])
+    if full or cfg.get('all_cases'):
+        sanitized = 'every executable case'
+    else:
+        filters = ', '.join(cfg.get('sanitized_filter', ()))
+        sanitized = f'cases matching {filters} and executable cases changed since ' + cfg['base'][:12]
+    rows['sanitized-runtime'] = triggered('sanitized-runtime', sanitized)
     if cfg.get('all_cases'):
         rows['checking-heap'] = (True, 'every executable case')
-        rows['sanitized-runtime'] = triggered('sanitized-runtime', 'every executable case')
     rows['written-static'] = triggered('written-static', 'program actions of executable cases')
     for lane in CASE_LANES:
         if lane in rows:
@@ -940,9 +932,8 @@ def plan(cfg):
     if cfg.get('compiler') == 'development':
         rows['compiler-package'] = (True, 'development bootstrap: build and test the compiler package, verify'
                                     ' candidate facts census, formatter, command ratchet and check inventories')
-    required = partial(prerequisites, cfg=cfg)
     if only := cfg.get('only'):
-        needed = required(only)
+        needed = prerequisites(only)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
             needed |= EVERY_MACHINE
         rows = {lane: (run, why) if lane in needed
@@ -951,7 +942,7 @@ def plan(cfg):
     if shard := cfg.get('shard'):
         # A prerequisite runs on the same machine as its users, including the facts probes.
         needed = {part for lane, (run, _) in rows.items() if run and shard in lane_shards(lane)
-                  for part in required(lane)}
+                  for part in prerequisites(lane)}
         rows = {lane: (run, why) if lane in needed else (False, 'other shard')
                 for lane, (run, why) in rows.items()}
     if taken := cfg.get('reuse'):
@@ -1138,19 +1129,19 @@ def target_lane(g, lane, tls=False, sample=False):
     return not failures
 
 
-def prerequisites(lane, *, cfg):
+def prerequisites(lane):
     needed = {lane}
     if lane in (*CASE_LANES, 'facts', 'facts-probes'):
         needed.add('case-containment')
-    if lane == 'sanitized-runtime' and cfg.get('full') or lane in ORDINARY:
+    if lane in ORDINARY:
         needed.add('case-classes')
     return needed
 
 
-def needs(lane, *, cfg):
+def needs(lane):
     """The lanes `lane` waits for: the containment check and inventory it reads (prerequisites)."""
     lane = group(lane)
-    return prerequisites(lane, cfg=cfg) - {lane}
+    return prerequisites(lane) - {lane}
 
 
 def available_lanes(tier):
@@ -1198,7 +1189,7 @@ def reuse(cfg, main):
         runs = {lane for lane, (run, _) in ours.items() if run} - reused
         if runs & set(ORDINARY):
             runs.update(ORDINARY)
-        needed = set().union(runs, *(prerequisites(lane, cfg=cfg) for lane in runs))
+        needed = set().union(runs, *(prerequisites(lane) for lane in runs))
         if not needed & reused:
             break
         reused -= needed
@@ -1292,7 +1283,7 @@ def print_plan(cfg, changed, *, sha, verbose=False):
                 cpu = reused[lane]
                 print(f'  reuse {lane:<19} {why}' + ('' if cpu is None else f' ({cpu:.0f} CPU-s)'))
             elif run or verbose:
-                after = sorted(needs(lane, cfg=cfg) & runs, key=rank)
+                after = sorted(needs(lane) & runs, key=rank)
                 print(f'  {"run " if run else "skip"}  {lane:<19} {why}' + (f' · after {", ".join(after)}' if run and after else ''))
             else:
                 skipped.append(lane)
@@ -1358,8 +1349,6 @@ def batch(g):
 
     def inventory():
         classes.update(case_classes(g, scope))
-        # A misclassified case could disappear from a standalone sanitizer
-        # selection before the chunk validator ever sees its receipt.
         for name in scope:
             if classes[name]['class'] != case_files.case_class(check_paths[name]):
                 raise ValueError(f'{name}: wrong case class in inventory')
@@ -1372,13 +1361,12 @@ def batch(g):
     probe_timings = g.artifacts / 'native-probes/probes.tsv'
     executable = scope - diag
     unlinkable = unlinked_cases(check_paths) if runs & {'cases', 'std-pack'} else set()
-    full = cfg.get('full')
 
     def case_lanes():
         lanes = [Lane('cases', executable - unlinkable, 18)]
         if 'sanitized-runtime' in runs:
-            lanes.append(Lane('sanitized-runtime', sanitized_cases(executable, cfg['sanitized_filter'], changed,
-                                                                   classes if full else None), 9, 'sanitized-runtime'))
+            sanitized = executable if cfg.get('full') else (select(scope, cfg['sanitized_filter']) | changed) - diag
+            lanes.append(Lane('sanitized-runtime', sanitized, 9, 'sanitized-runtime'))
         lanes += [Lane('cases-diagnostics', diag, 42, env={'CC': 'gcc'}),
                   Lane('checking-heap', (select(scope, cfg['heap_filter']) | changed) - diag,
                        size=24, route='checked-heap'),
@@ -1492,7 +1480,7 @@ def batch(g):
             checks[lane] = partial(target_lane, g, lane, tls=bool(cfg.get('tls_suites')), sample=sampled(cfg, lane))
 
     jobs = {lane: job for lane, job in jobs.items() if lane in runs}
-    graph = {lane: needs(lane, cfg=cfg) for lane in [*jobs, *checks]}
+    graph = {lane: needs(lane) for lane in [*jobs, *checks]}
     if case := [lane for lane in CASE_LANES if lane in runs]:
         cases = cache(case_lanes)
 
@@ -1509,7 +1497,7 @@ def batch(g):
             return True
 
         checks['case lanes'] = ordinary_pass
-        graph['case lanes'] = set().union(*(needs(lane, cfg=cfg) for lane in case))
+        graph['case lanes'] = set().union(*(needs(lane) for lane in case))
     # On a resumed run, what was red runs first, one at a time, and the rest only once it passes.
     retried = {lane: checks.pop(lane) for lane in sorted(checks, key=g.rank) if g.failed(lane)}
     if retried or any(any((g.directory / lane / 'failed-cases').glob('*')) for lane in case):

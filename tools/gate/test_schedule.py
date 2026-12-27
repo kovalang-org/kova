@@ -99,6 +99,6 @@ class Schedule(unittest.TestCase):
         self.assertEqual(slots.free, 4)
 
     def test_case_lanes_wait_for_containment_and_the_inventory(self):
-        self.assertEqual(needs('cases', cfg={}), {'case-containment', 'case-classes'})
-        self.assertEqual(needs('written-static', cfg={}), {'case-containment'})
-        self.assertEqual(needs('core', cfg={}), set())
+        self.assertEqual(needs('cases'), {'case-containment', 'case-classes'})
+        self.assertEqual(needs('written-static'), {'case-containment'})
+        self.assertEqual(needs('core'), set())

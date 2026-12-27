@@ -10,7 +10,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
-from batch import Gate, RetryFailed, Step, batch, case_names, case_seconds, lane_rank, ordinary_rows, routing, sanitized_cases
+from batch import Gate, RetryFailed, Step, batch, case_names, case_seconds, lane_rank, ordinary_rows, routing
 from chunks import (PYTHON_RUNNER, CaseLanes, Lane, case_filter, case_paths, case_rows, check_rows,
                     chunks, class_counts, run_chunk, select)
 from test_verdicts import sequential
@@ -160,16 +160,20 @@ class Chunks(unittest.TestCase):
     def test_full_covers_executable_cases_bench_and_native_accept(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             root = Path(tmp)
-            expected = {'hello': 'pass  main.test.kova "test"\n', 'err_hello': 'error[x]\n', 'unrelated': 'pass  main.test.kova "test"\n'}
+            passed = 'pass  main.test.kova "test"\n'
+            expected = {'hello': passed, 'err_hello': 'error[x]\n', 'unrelated': passed, 'plain': passed}
             for case, oracle in expected.items():
                 (root / 'tests/cases/programs' / case).mkdir(parents=True)
                 (root / 'tests/cases/programs' / case / 'expected.txt').write_text(oracle)
             (root / 'tests/cases/programs/unrelated/host.c').touch()
-            scope = {'hello', 'unrelated'}
+            scope = {'hello', 'unrelated', 'plain'}
             gate, full = self.run_batch(root, full=True)
             self.assertEqual(gate.targets, ['linux-arm64', 'linux-arm64-16k', 'macos-arm64'])
             self.assertFalse(any(c.kwargs['sample'] for c in gate.target_calls))  # full: every case
             self.assertEqual((full['sanitized-runtime'].names, full['sanitized-runtime'].size), (scope, 9))
+            with patch('batch.changed_cases', return_value={'plain', 'err_hello'}):
+                _, main = self.run_batch(root, lanes={'sanitized-runtime': ['runtime']})
+            self.assertEqual(main['sanitized-runtime'].names, {'hello', 'plain'})
             self.assertEqual((full['written-static'].names, full['written-static'].size), (scope, 48))
             self.assertEqual(full['checking-heap'].size, 24)
             self.assertEqual((full['cases'].names, full['cases'].size), (scope, 18))
@@ -232,16 +236,6 @@ class Chunks(unittest.TestCase):
         self.assertEqual(class_counts(rows), {'eligible': 1, 'host-only': 1, 'sanitizer-only': 0})
         with self.assertRaisesRegex(ValueError, 'invalid case class'):
             class_counts([{'class': 'unknown'}])
-
-    def test_sanitized_cases_are_the_filter_and_changed_executable_cases(self):
-        # Host and explicit-sanitizer fixtures ran in the ordinary pass; the runner leaves
-        # those actions to it, so their cases no longer join this lane by class.
-        executable = {'hello', 'tasks', 'changed', 'cabi', 'mixed'}
-        self.assertEqual(sanitized_cases(executable, ['tasks'], {'changed', 'diagnostic'}), {'tasks', 'changed'})
-        # The full tier adds them back by class, not every case.
-        classes = {'cabi': {'class': 'host-only'}, 'mixed': {'class': 'sanitizer-only'},
-                   'hello': {'class': 'eligible'}, 'gone': {'class': 'host-only'}}
-        self.assertEqual(sanitized_cases(executable, ['tasks'], set(), classes), {'tasks', 'cabi', 'mixed'})
 
     def test_only_supplemental_modes_accept_not_run(self):
         for status in (None, 'fail', 'decline'):

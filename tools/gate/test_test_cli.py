@@ -2105,7 +2105,7 @@ class GatePlan(unittest.TestCase):
             self.assertEqual(set.union(*parts), selected(cfg))
             for part in parts:
                 for lane in part:
-                    self.assertLessEqual(t.batch.needs(lane, cfg=cfg), part)
+                    self.assertLessEqual(t.batch.needs(lane), part)
             for lane in selected(cfg):
                 repeated = lane in (*t.batch.CASE_LANES, 'case-classes', 'case-containment', 'build-pairs')
                 expected = len(t.batch.CASE_SHARDS) if repeated else 1
@@ -2131,6 +2131,7 @@ class GatePlan(unittest.TestCase):
                 ('main', 'checking-heap', {'case-containment', 'checking-heap'}),
                 ('main', 'native-probes', {'native-probes'}),
                 ('full', 'build-pairs', {'build-pairs'}),
+                ('full', 'sanitized-runtime', {'case-containment', 'sanitized-runtime'}),
                 ('full', 'release-compile', {'case-containment', 'release-compile'}),
                 ('full', 'facts-matrix', {'facts-matrix'})):
             cfg = configure(tier, only, Diff(()), Path('/missing.jsonl'))
@@ -2148,7 +2149,8 @@ class GatePlan(unittest.TestCase):
         self.assertNotIn('cabi', configure('main', None, Diff(('src/opt/a.kova',)), Path('/missing.jsonl'))['heap_filter'])
         # full runs them whatever changed: its lanes don't wait for a runtime change in their range.
         cfg = configure('full', None, Diff(('src/opt/a.kova',)), Path('/missing.jsonl'))
-        self.assertEqual((cfg['heap_filter'][-3:], cfg['sanitized_filter'][-3:]), (sorted(t.C_ABI), sorted(t.C_ABI)))
+        self.assertEqual(cfg['heap_filter'][-3:], sorted(t.C_ABI))
+        self.assertIn('every executable case', plan(cfg)['sanitized-runtime'][1])
 
     def test_python_tests_add_the_routed_bench_suite(self):
         bench = Diff(('bench/bench.py',))
