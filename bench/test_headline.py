@@ -409,7 +409,8 @@ class HeadlineRunTest(unittest.TestCase):
     def run_main(self, out, *opts, env=None):
         argv = ['bench.py', str(out), '--kova', sys.executable, *opts]
         with mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), \
-                redirect_stderr(io.StringIO()) as stderr, mock.patch.dict(board.os.environ, env or {}), \
+                redirect_stderr(io.StringIO()) as stderr, \
+                mock.patch.dict(board.os.environ, {'KOVA_REMOTE_HOST': '', **(env or {})}), \
                 mock.patch.object(board.sp, 'run', return_value=mock.Mock(returncode=0)) as run, \
                 mock.patch.object(board, 'wait_for', return_value=0) as timing, \
                 mock.patch.object(common, 'PROC', Path('/nonexistent')), \
