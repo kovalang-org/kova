@@ -14,22 +14,33 @@
 JSON filtering with `kjq` (Kova), `jq` (C), `jaq` (Rust), `gojq` (Go) and `bjq` (Blood). Speed relative to `jq`, using cold release builds. See [Benchmarks](#benchmarks) for Markdown and terminal emulation.
 
 > [!IMPORTANT]
-> Kova is experimental. The syntax and standard library may change without notice. Currently, only Linux (x86-64, arm64) and macOS (Apple silicon) are supported. See [Status](#status).
+> Kova is experimental. The syntax and standard library may change without notice. Kova runs on Linux, macOS and Windows and can also build for the browser. See [Status](#status).
 
 ## Quick Start
 
-Install the latest release:
+Install the latest release on **Linux** (x86-64, arm64) or **macOS** (Apple silicon):
 
 ```sh
 curl -fsSL https://kovalang.org/install.sh | sh
 ```
 
-Run it again to update: running commands keep the version they started with. To uninstall, delete `~/.local/bin/kova`, then `~/.kova`.
+To uninstall, delete `~/.local/bin/kova`, then `~/.kova`.
 
-Then, write and run a program:
+On **Windows 11** (x86-64, arm64) or **Windows Server 2025** (x86-64), run this in PowerShell:
+
+```powershell
+irm https://github.com/kovalang-org/kova/releases/latest/download/install.ps1 | iex
+```
+
+To uninstall, remove Kova's entry from your user `Path`, then delete `%LOCALAPPDATA%\Programs\kova`.
+
+On any platform, run the install command again to update. Running commands keep the version they started with.
+
+Write and run a program:
 
 ```sh
-kova init hello && cd hello
+kova init hello
+cd hello
 kova run    # Hello, Kova!
 kova test
 ```
@@ -196,7 +207,7 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 ## Status
 
 - **Experimental**: breaking changes are expected before v1.
-- **Platforms**: Linux (x86-64, arm64) and macOS (Apple silicon). [Windows builds](docs/platforms.md#windows) for x86-64 and arm64 are available from source, not in v0.2.0.
+- **Platforms**: Linux and [Windows](docs/platforms.md#windows) on x86-64 and arm64, and macOS on Apple silicon. All three can build for the [browser](docs/platforms.md#a-page).
 - **Not security-audited**: `std::tls` is Kova's own implementation, on top of vendored C crypto primitives: formally verified HACL\*, fiat-crypto, Vale, and mlkem-native, plus C that isn't verified: SHA-Intrinsics' SHA-256 in the CPU's instructions and, off x86-64 Linux, constant-time BearSSL AES-GCM.
 - **Issues only, no PRs for now**: bug reports are the most helpful, especially valid programs that fail to build and compiler errors that suggest a wrong fix. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
