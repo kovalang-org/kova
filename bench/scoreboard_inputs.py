@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 from statistics import geometric_mean, median
 import subprocess as sp
 
@@ -662,9 +663,23 @@ def libstdcxx():
     return f'libstdc++ {release[1]} ({date[1]})' if release and date else None
 
 
+def session(cmd, *, timeout, **kw):
+    """A timeout or interruption must stop the launcher's descendants too."""
+    with sp.Popen(cmd, start_new_session=True, **kw) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return sp.CompletedProcess(cmd, child.returncode, stdout, stderr)
+
+
 def logged(cmd, out, **kw):
     with out.open('w') as log:
-        code = sp.run(cmd, stdout=log, stderr=sp.STDOUT, timeout=180, **kw).returncode
+        code = session(cmd, stdout=log, stderr=sp.STDOUT, timeout=180, **kw).returncode
     if code:
         raise sp.SubprocessError(logged_failure(cmd, code, out))
 

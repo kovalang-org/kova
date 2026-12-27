@@ -249,7 +249,9 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
         product.unlink(missing_ok=True)
     if timed and action.get('process_log'):
         env['SCORE_PROCESS_LOG'] = str(log.with_suffix('.cpu'))
-    p = sp.run(full, env=env, cwd=action.get('cwd', out), stdin=sp.DEVNULL, capture_output=True, timeout=RUN_TIMEOUT)
+    run = inputs.session if action.get('process_log') else sp.run
+    p = run(full, env=env, cwd=action.get('cwd', out), stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+            timeout=RUN_TIMEOUT)
     if action['kind'] != 'compare':
         log.with_suffix('.stdout').write_bytes(p.stdout)
     log.with_suffix('.stderr').write_bytes(p.stderr)
@@ -258,10 +260,10 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
     if action['kind'] == 'compare':
         actual = [hashlib.sha256(p.stdout).hexdigest(), digest(product) if product else None,
                   hashlib.sha256(p.stderr).hexdigest()]
-        reference = action.setdefault('reference', {})
-        if (actual != reference.setdefault(lane if action.get('per_lane') else 'all', actual)
-                or actual[1] != action.get('expected_product', actual[1])):
+        if actual[1] != action.get('expected_product', actual[1]):
             raise ValueError(f'output differs: {log}: {actual}')
+        if lane == 'change' and action.get('keep_product'):
+            shutil.copy2(product, product.with_suffix('.candidate'))
     seed_reads = inputs.verify_seed(binary, log)
     output = p.stdout
     work = 1 if action['kind'] == 'compare' else inputs.oracle(action, lane, output)
@@ -344,7 +346,12 @@ def measure(out, key, conf, prep, series):
         start = list(prep['rows']).index(key) * conf['reps']
         for round_ in range(result['reps']):
             # Keep the original rotation even when a lane fails mid-series.
-            for lane in pair(valid, start + round_) if valid else ():
+            # For triples, the three reverse rotations complete all six orders.
+            turn = round_ + (series * result['reps'] if conf.get('counterbalance') else 0)
+            order = pair(valid, start + turn) if valid else []
+            if conf.get('counterbalance') and turn // 3 % 2:
+                order.reverse()
+            for lane in order:
                 if lane in result['errors'] or lane in result['excluded']:
                     continue
                 try:

@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Paired code generation experiment on Linux x86-64. Run from a fixed source checkout.
 
-    python3 bench/codegen.py OUT BASE_PREFIX NEW_PREFIX --apps DIR --fixtures DIR
+    python3 bench/codegen.py OUT BASE_PREFIX NEW_PREFIX --inputs DIR
 
-DIR for --apps contains kmark, kjq and kvt packages. --fixtures holds progit.md,
-{nvim,scrolling,dense_cells}.bin, events.ndjson, openapi.json and dickens.deflate.
+Prepare DIR with python3 bench/codegen_inputs.py DIR.
 Pass --llvm-self PREFIX for a generated LLVM compiler instead of the second native self,
 or --new-profile PATH to change the profile used to generate only the second native self.
 """
 import argparse
 import ctypes
 import hashlib
+import math
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import statistics
 import subprocess as sp
 import sys
@@ -31,17 +33,24 @@ import verify_switch
 
 PROGRAMS = {
     'self': ('self/dev', 'self/check'), 'kmark': ('kmark/progit',),
-    'kvt': ('kvt/nvim', 'kvt/dense_cells', 'kvt/scrolling'),
+    'kvt': ('kvt/cursor_motion', 'kvt/dense_cells', 'kvt/scrolling'),
     'kjq': ('kjq/group', 'kjq/select', 'kjq/regex'),
     'sort': ('sort-main',), 'raytrace': ('raytrace-main',),
     'index_loops': ('index_loops/bfs', 'index_loops/edit'), 'compression': ('compression/dickens',),
 }
+APPS = {  # v0.2.0
+    'kjq': 'b1b6c7a372fe1db983377f1563d92520aab245d1',
+    'kmark': '105db2ba554359de6d6745a85f469433123b7209',
+    'kvt': '1977ec4358d210a1f0241211a3a98cef202bb196',
+}
 FIXTURES = {
+    'cursor_motion.bin': '3a5bc3b9b1759b338fa1dd9b9ee98787d1ce5fae4d62a688fb21d2d16f3b7fc3',
     'dense_cells.bin': '4674fc616e795f8d7477c5f70a7999a09b574a4d532407fdc1cb6a2c5bb993c6',
-    'dickens.deflate': '1d3dd4e7fe9a1b06d39d5dd893ed1df0de16325b48d18f2cfcbc1a8075770138',
+    'dickens.deflate': 'f498ac2b4e766ae55182a51640b3f7dd83729e3b024b18b0db78c0ea200cab2d',
+    'group.jq': 'e58dab5a74e80453428bf6035a04c632e6b48b798d7278b43ec873fc69900bb2',
+    'regex.jq': '746e8cfb710ee28d05be755801285862e277af014ff165c63fd2471118315b9a',
+    'select.jq': 'b2fd80b5fb7b189bb4529d146b0438c717c200e456b808d465c202e724e22450',
     'events.ndjson': '472b030e957bccc9f322e1191f0e877636fb2cf22decce39bfd9ee30b89e080f',
-    'nvim.bin': 'c171140e9fd08b9d2fb484c81c2aff8faf6113fc7e52f18e2423713b023d699e',
-    'openapi.json': '1114dd55015af36db136e57fccb0fdf57d1969872ed419fd37200a7a0b3d3cb0',
     'progit.md': '8dc1cbfdefa64a971da544cad03b510a507673faa0b12792fcad95057fd12635',
     'scrolling.bin': '7a7b91354ec35d8ce85967ff85b92c109dbd13277f0cd826e6f6d0c5db6bcfe7',
 }
@@ -60,35 +69,31 @@ def copy_package(src, dst):
 
 
 def compiler_env(source):
-    return dict(XDG_CACHE_HOME=str(source.parent / 'cache'), **cread.release_env(ROOT, 'linux-x86_64'),
+    return dict(XDG_CACHE_HOME=str(source.parent / 'cache'), **cread.release_env(source.parent, 'linux-x86_64'),
                 KOVA_CACHE='0', ZERO_AR_DATE='1')
 
 
-def generated(producer, runtime, source, settings, profile=None):
-    """Build identical compiler sources with each producer; bind both to the same runtime."""
-    tree = sp.check_output(['git', 'ls-tree', 'HEAD', '--', *SOURCES, 'tools/bootstrap/layout.profile'], cwd=ROOT)
-    profile_hash = inputs.digest(profile) if profile else ''  # Default profile is already in tree.
-    key = hashlib.sha256(tree + inputs.digest(producer).encode() + repr(settings).encode()
-                         + (runtime / 'snapshot/seal').read_bytes() + profile_hash.encode()).hexdigest()
-    cache = producer.parents[2] / 'codegen-self'
-    cache.mkdir(exist_ok=True)
-    dest = cache / key
-    if not dest.exists():
-        with tempfile.TemporaryDirectory(dir=cache) as tmp:
-            stage = Path(tmp) / 'bin'
-            stage.mkdir()
-            env = dict(bench.ENV, **compiler_env(source), **settings,
-                       KOVA_INTERNAL_LAYOUT_PROFILE=str(profile or ROOT / 'tools/bootstrap/layout.profile'))
-            inputs.logged([producer, 'build', '--release', '--no-cache', f'--out-dir={stage}', 'cmd/kova'],
-                          source / 'self.log', cwd=source, env=env)
-            assets = stage / 'kova-runtime'
-            shutil.copytree(runtime, assets)
-            snapshot = assets / 'snapshot'
-            (snapshot / 'driver').unlink()
-            verify_switch.bind_driver(stage / 'kova', assets)
-            (snapshot / 'seal').write_text(verify_switch.seal(assets, snapshot, distribution=True))
-            stage.rename(dest)
-    return dest / 'kova'
+def bind(compiler, runtime):
+    assets = compiler.with_name('kova-runtime')
+    shutil.copytree(runtime, assets)
+    snapshot = assets / 'snapshot'
+    (snapshot / 'driver').unlink()
+    verify_switch.bind_driver(compiler, assets)
+    (snapshot / 'seal').write_text(verify_switch.seal(assets, snapshot, distribution=True))
+
+
+def generated(work, producer, runtime, source, settings, profile):
+    """Always build the copied sources with the producer's own installation."""
+    log = work / 'self.log'
+    env = dict(bench.ENV, **compiler_env(source), **settings, KOVA_INTERNAL_LAYOUT_PROFILE=str(profile))
+    inputs.logged([producer, 'build', '--release', '--no-cache', f'--out-dir={work}', 'cmd/kova'],
+                  log, cwd=source, env=env)
+    match = re.search(r'^note: layout profile: (\d+) of (\d+) functions', log.read_text(), re.M)
+    if not match or not 0 < int(match[1]) <= int(match[2]):
+        raise ValueError(f'{profile}: profile unreadable or no functions matched; see {log}')
+    compiler = work / 'kova'
+    bind(compiler, runtime)
+    return inputs.binary(compiler, profile=f'{match[1]}/{match[2]}')
 
 
 def verify(fixtures):
@@ -97,15 +102,24 @@ def verify(fixtures):
 
 
 def prepare(args):
-    out, fixtures = args.out, args.fixtures
-    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:4])
-    verify(fixtures)
+    out, fixtures = args.out, args.out / 'fixtures'
     out.mkdir(parents=True)
-    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', *SOURCES, 'tools/bootstrap/layout.profile'], cwd=ROOT, check=True)
+    fixtures.mkdir()
+    for name in FIXTURES:
+        shutil.copyfile(args.inputs / 'fixtures' / name, fixtures / name)
+    verify(fixtures)
     source = copy_package(ROOT, out / 'compiler')
+    vendor = Path('vendor/cread/linux-x86_64')
+    shutil.copytree(ROOT / vendor, out / vendor)
     producers = {'before': measured(args.base / 'bin/kova'), 'after': measured(args.new / 'bin/kova')}
     runtime = args.base / 'bin/kova-runtime'
-    apps = {name: copy_package(args.apps / name, out / name) for name in ('kmark', 'kjq', 'kvt')}
+    apps = {}
+    for name, rev in APPS.items():
+        # Export only the pinned tree, never the (possibly dirty) checkout.
+        apps[name] = out / name
+        apps[name].mkdir()
+        archive = sp.check_output(['git', 'archive', rev, 'src', 'cmd', 'kova.toml'], cwd=args.inputs / 'apps' / name)
+        sp.run(['tar', '-xf', '-'], cwd=apps[name], input=archive, check=True)
     scores = [*PROGRAMS['sort'], *PROGRAMS['raytrace'], *PROGRAMS['index_loops']]
     actions, launcher = paired_runs.plan_actions(out, scores)
     rows = {key: dict(package=name, **actions.get(key, {}).get('action', {}))
@@ -125,14 +139,16 @@ def prepare(args):
     for key in PROGRAMS['kjq']:
         name = key.split('/')[1]
         flag = '-s' if name == 'group' else '-r'
-        compare(key, [flag, '-f', args.apps / 'kjq/tools/filters' / (name + '.jq'), fixtures / 'events.ndjson'])
+        compare(key, [flag, '-f', fixtures / (name + '.jq'), fixtures / 'events.ndjson'])
     raw = fixtures / 'dickens.deflate'
     compare('compression/dickens', ['decode-raw', 'fresh', '0', '8', products, raw], product=str(products / '0'),
             expected_product=hashlib.sha256(zlib.decompress(raw.read_bytes(), -15)).hexdigest())
     sources = {**{name: path / 'cmd' / name for name, path in apps.items()},
                **{name: src for src, name, _ in paired_runs.packages(out, scores)},
                'compression': ROOT / 'bench/compression/kova'}
-    profile = None
+    default = out / 'layout.profile'
+    shutil.copyfile(ROOT / 'tools/bootstrap/layout.profile', default)
+    profile = default
     profile_hash = None
     if args.new_profile:
         profile = out / 'new.profile'
@@ -145,11 +161,11 @@ def prepare(args):
         for lane, producer in producers.items():
             oracle = bool(args.llvm_self and lane == 'after')
             settings = {'KOVA_INTERNAL_LAYOUT_SEED': str(seed)} if seed else {}
-            compiler = (args.llvm_self / 'bin/kova' if oracle else
-                        generated(producer, runtime, source, settings, profile if lane == 'after' else None))
-            packages['self']['lanes'][lane] = inputs.binary(compiler)
             work = out / str(seed) / lane
             work.mkdir(parents=True)
+            selected = profile if lane == 'after' else default
+            packages['self']['lanes'][lane] = (inputs.binary(args.llvm_self / 'bin/kova') if oracle else
+                                               generated(work, producer, runtime, source, settings, selected))
             for name, src in sources.items():
                 binary = core_llvm.core_binary(work / name, src, name, producer, oracle=oracle,
                                                release=True, extra_env=settings)
@@ -161,10 +177,11 @@ def prepare(args):
             key = 'cost/' + name
             rows[key] = dict(package='cost')
             compare(key, [*build, '--release', 'cmd/' + name], cwd=str(src), env=compiler_env(source),
-                    product=str(products / name), per_lane=True)
+                    product=str(products / name), keep_product=True)
     controls(out, layouts)
     bench.save(out / 'plan.json', dict(rows=rows, layouts=layouts, launcher=inputs.binary(launcher),
-                                      fixtures=str(fixtures), hashes=FIXTURES, new_profile_sha256=profile_hash))
+                                      fixtures=str(fixtures), hashes=FIXTURES, apps=APPS, reps=args.reps,
+                                      new_profile_sha256=profile_hash))
 
 
 def controls(out, layouts):
@@ -204,154 +221,256 @@ def page_usage(key, seed, samples):
         print(f"  {lane} {span(lane, 'minflt')}/{span(lane, 'majflt')} {span(lane, 'sys_us', 1000)}", flush=True)
 
 
+LANES = ('before', 'change', 'shadow')
+
+
+def batches(key):
+    # Split dev at the half rotation; check fits all six triples in a single job.
+    return {'self/dev': (2, 3), 'self/check': (1, 6), 'kmark/progit': (1, 25)}.get(key, (1, 1))
+
+
+def validate(key, result, series, reps, smoke=False):
+    samples = list(result['checks'].values()) if smoke else result['samples']
+    expected = [(i, j, lane) for i in range(series) for j in range(reps) for lane in LANES]
+    actual = [(s.get('series', 0), s.get('round', 0), s['lane']) for s in samples]
+    if result['errors'] or result['excluded'] or sorted(actual) != sorted(expected):
+        raise ValueError(f"{key}: incomplete or failed lanes: {result['errors']} {result['excluded']}")
+    return sorted(samples, key=lambda s: (s.get('series', 0), s.get('round', 0)))
+
+
+def check_outputs(key, samples):
+    # Different producers need not emit the same release binary. The two copies must.
+    groups = (('before', 'shadow'), ('change',)) if key.startswith('cost/') else (LANES,)
+    for group in groups:
+        outputs = {(s['stdout_sha256'], s['stderr_sha256'], s['product_sha256'])
+                   for s in samples if s['lane'] in group}
+        if len(outputs) != 1:
+            raise ValueError(f'{key}: output differs across lanes, rounds or layouts')
+
+
 def run(args):
     out = args.out
     prep = bench.read(out / 'plan.json')
-    verify(Path(prep['fixtures']))
     if not args.smoke:
         disable_thp()
+        if not bench.SHARED_HOST:
+            os.sched_setaffinity(0, {bench.timing_cpu()})
     bench.EVENTS = (*bench.EVENTS, 'cache-misses:u')
+    if args.step == 'apps' or args.smoke:
+        verify(Path(prep['fixtures']))
+    seed = args.seed
+    here = out / str(seed)
     for key, action in prep['rows'].items():
-        part = action['package'] if action['package'] in ('self', 'cost') else 'apps'
-        if args.step not in ('run', part):
+        part = {'self': key, 'cost': 'cost'}.get(action['package'], 'apps')
+        if not args.smoke and part != args.step:
             continue
         action['process_log'] = True
-        for seed, packages in enumerate(prep['layouts']):
-            if seed and part == 'cost':
-                break
-            if args.step == 'self' and seed != args.seed:
-                continue
-            here = out / str(seed)
-            # Latin square: each of the three lanes leads once across three layouts.
-            package = packages[action['package']]
-            lanes = dict(bench.pair(list(package['lanes'].items()), seed))
-            rotated = {action['package']: dict(package, lanes=lanes)}
-            repeats = 6 if part == 'self' else 25 if key == 'kmark/progit' else 1
-            conf = dict(full=False, pair=False, smoke=args.smoke, reps=args.reps * repeats)
-            bench.measure(here, key, conf, dict(prep, packages=rotated), 0)
-            result = bench.read(here / 'runs' / key / 'result.json')
-            if result['errors'] or result['excluded']:
-                raise SystemExit(f"{key}: {result['errors']} {result['excluded']}")
-            if not args.smoke:
-                page_usage(key, seed, result['samples'])
+        package = prep['layouts'][seed][action['package']]
+        lanes = dict(bench.pair(list(package['lanes'].items()), seed))
+        rotated = {action['package']: dict(package, lanes=lanes)}
+        reps = 1 if args.smoke else batches(key)[1]
+        conf = dict(full=False, pair=False, smoke=args.smoke, reps=reps, counterbalance=True)
+        bench.measure(here, key, conf, dict(prep, packages=rotated), args.series)
+        result = bench.read(here / 'runs' / key / 'result.json')
+        samples = validate(key, result, args.series + 1, reps, args.smoke)
+        if action['kind'] == 'compare':
+            check_outputs(key, samples)
+        if not args.smoke:
+            page_usage(key, seed, samples[-3 * reps:])
 
 
-def summarize(out):
+def check_products(out, readings):
+    """Run both release products outside the timed jobs, not just their producers."""
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        work = Path(tmp)
+        for name in ('kova', 'kmark'):
+            product = out / 'products' / (name + '.candidate')
+            candidate = next(s for s in readings['cost/' + name][0] if s['lane'] == 'change')
+            inputs.verify(product, candidate['product_sha256'])
+        driver = work / 'kova'
+        shutil.copy2(out / 'products/kova.candidate', driver)
+        bind(driver, out / '0/run/change/cost/kova-runtime')
+        inputs.logged([driver, 'build', '--release', '--no-cache', f'--out-dir={work}', 'cmd/kmark'],
+                      out / 'product.log', cwd=out / 'kmark', env=bench.ENV)
+        expected = readings['kmark/progit'][0][0]['stdout_sha256']
+        for program in (out / 'products/kmark.candidate', work / 'kmark'):
+            result = inputs.session([program, out / 'fixtures/progit.md'], env=bench.ENV,
+                                    stdout=sp.PIPE, stderr=sp.PIPE, timeout=60)
+            if result.returncode or result.stderr or hashlib.sha256(result.stdout).hexdigest() != expected:
+                raise ValueError(f'{program}: candidate product failed Pro Git')
+
+
+def summarize(out, smoke=False):
     prep = bench.read(out / 'plan.json')
     if prep.get('new_profile_sha256'):
         print(f"Candidate generated self profile SHA-256: {prep['new_profile_sha256']}")
+    for seed, layout in enumerate(prep['layouts']):
+        lanes = layout['self']['lanes']
+        print(f"Layout {seed} profile matched/total: base {lanes['before']['profile']}, "
+              f"candidate {lanes['change'].get('profile', 'n/a')}")
     readings = {}
-    for key in prep['rows']:
+    for key, action in prep['rows'].items():
         count = 1 if key.startswith('cost/') else len(prep['layouts'])
         readings[key] = []
-        outputs = set()
+        jobs, reps = batches(key)
         for seed in range(count):
             result = bench.read(out / str(seed) / 'runs' / key / 'result.json')
-            if len(result['samples']) != 3 * result['reps']:
-                raise SystemExit(f'incomplete samples: layout {seed}, {key}')
-            readings[key].append(result['samples'])
-            if prep['rows'][key]['package'] == 'self':
-                outputs.update((s['stdout_sha256'], s['stderr_sha256'], s['product_sha256']) for s in result['samples'])
-        if len(outputs) > 1:
-            raise SystemExit(f'output differs across layouts: {key}')
-    report(readings, prep['layouts'][0])
+            samples = validate(key, result, 1 if smoke else jobs * prep['reps'], 1 if smoke else reps, smoke)
+            readings[key].append(samples)
+        if action['kind'] == 'compare':
+            check_outputs(key, [s for layout in readings[key] for s in layout])
+    if 'cost/kova' in readings:
+        check_products(out, readings)
+    if not smoke:
+        report(readings, prep['layouts'][0])
+
+
+def interval(ratios, controls):
+    """Central sign-test order statistics, widened to cover typical A/A disagreement.
+
+    At six independent fair signs the chance of all six agreeing is 2/64.
+    Placements and neighbouring rounds need not be independent: this is a
+    screening envelope, not a confidence level for the experiment.
+    """
+    n = len(ratios)
+    # Drop an extreme only while each tail still carries at most 2.5%.
+    tail = rank = 0
+    while 40 * (tail + math.comb(n, rank)) <= 2 ** n:
+        tail += math.comb(n, rank)
+        rank += 1
+    if not rank:
+        return None
+    ordered = sorted(ratios)
+    center = statistics.median(ordered)
+    noise = statistics.median(max(c, 1 / c) for c in controls)
+    return min(ordered[rank - 1], center / noise), max(ordered[-rank], center * noise)
+
+
+def placement(key, samples):
+    metrics = ('process_us' if key.startswith(('self/', 'cost/')) else 'cpu_us', 'cycles:u', 'instructions:u')
+    groups = [[s for s in samples if s['lane'] == lane] for lane in LANES]
+    triples = list(zip(*groups, strict=True))
+    point, bounds = [], []
+    for metric in metrics:
+        ratios = [b[metric] / (a[metric] * c[metric]) ** .5 for a, b, c in triples]
+        point.append(statistics.median(ratios))
+        if metric != 'instructions:u':
+            bounds.append(interval(ratios, [c[metric] / a[metric] for a, _, c in triples]))
+    return point, bounds
+
+
+def geo(values):
+    return [statistics.geometric_mean(v) for v in zip(*values, strict=True)]
 
 
 def report(readings, packages):
-    def geo(values):
-        return [statistics.geometric_mean(v) for v in zip(*values, strict=True)]
+    rows, layouts, limits = {}, {}, {}
+    for key, samples in readings.items():
+        points, bounds = zip(*(placement(key, s) for s in samples))
+        layouts[key] = points
+        rows[key] = list(map(statistics.median, zip(*points)))
+        # Carry the whole envelope through aggregation, not signed control errors.
+        if all(all(pair) for pair in bounds):
+            limits[key] = [v for axis in zip(*bounds) for v in (min(a for a, _ in axis), max(b for _, b in axis))]
 
-    def ratios(key, samples):
-        # The two identical controls bracket the comparison in the unrotated order.
-        metrics = ('process_us' if key.startswith(('self/', 'cost/')) else 'cpu_us', 'cycles:u', 'instructions:u')
-        groups = [[s for s in samples if s['lane'] == lane] for lane in ('before', 'change', 'shadow')]
-        pairs = [[b[m] / (a[m] * c[m]) ** .5 for m in metrics] + [c[m] / a[m] for m in metrics[:2]]
-                 for a, b, c in zip(*groups, strict=True)]
-        return list(map(statistics.median, zip(*pairs)))
+    def describe(keys):
+        point = geo([rows[k] for k in keys])
+        positions = [geo(group) for group in zip(*(layouts[k] for k in keys), strict=True)]
+        band = geo([limits[k] for k in keys]) if all(k in limits for k in keys) else None
+        return point, positions, band
 
-    def show(name, values, placements, size=None):
-        bands, signs = [], []
+    def show(name, point, positions, band, size=None):
+        def pct(x):
+            return f'{100 * (x - 1):+7.2f}'
+
+        fields = []
         for i in (0, 1):
-            delta = 100 * (values[i] - 1)
-            shifts = [100 * (p[i] - 1) for p in placements]
-            noise = 100 * (max(max(p[3 + i], 1 / p[3 + i]) for p in placements) - 1)
-            # How far could this result move back toward zero on the least favourable layout?
-            movement = max(shifts) - delta if delta < 0 else delta - min(shifts)
-            floor = noise + max(movement, 0)
-            bands.append(f'{delta:+7.2f} [{min(shifts):+6.2f},{max(shifts):+6.2f}] ±{noise:5.2f} {floor:6.2f}')
-            signs.append(1 if delta > floor else -1 if delta < -floor else 0)
-        verdict = 'clear gain' if signs == [-1, -1] else 'clear loss' if signs == [1, 1] else 'no result'
-        print(f'{name:30} {bands[0]} {bands[1]} {100 * (values[2] - 1):+8.2f}',
-              '        ' if size is None else f'{100 * (size - 1):+8.2f}', verdict)
+            values = [position[i] for position in positions]
+            span = f'{pct(band[2*i])}..{pct(band[2*i+1])}' if band else '       —        '
+            fields.append(f'{pct(point[i])} [{pct(min(values))},{pct(max(values))}] {span}')
+        verdict = ''
+        if band:
+            if max(band[1::2]) < 1:
+                verdict = 'clear gain'
+            elif min(band[::2]) > 1:
+                verdict = 'clear loss'
+        print(f'{name:30}', *fields, pct(point[2]), pct(size) if size else '       ', verdict)
 
-    print('change / controls, %              CPU [layout range] ±A/A  floor      cycles [layout range] ±A/A  floor   instr    bytes')
-    by_seed = {k: [ratios(k, s) for s in samples] for k, samples in readings.items()}
-    rows = {k: list(map(statistics.median, zip(*v))) for k, v in by_seed.items()}
-    votes, bands = [], []
+    print('Compiler rows: driver CPU time; whole-tree counters. No verdict without six triples per layout and input.')
+    print('change / controls, %           CPU [layout range] paired envelope        '
+          'cycles [layout range] paired envelope     instr   bytes')
+    votes = {}
     for program, keys in PROGRAMS.items():
         lanes = packages[program]['lanes']
-        vote = geo([rows[k] for k in keys])
-        placements = [geo(group) for group in zip(*(by_seed[k] for k in keys), strict=True)]
-        show(program, vote, placements, lanes['change']['bytes'] / lanes['before']['bytes'])
-        votes.append(vote)
-        bands.append(placements)
+        votes[program] = describe(keys)
+        show(program, *votes[program], lanes['change']['bytes'] / lanes['before']['bytes'])
         if len(keys) > 1:
             for key in keys:
-                show('  ' + key, rows[key], by_seed[key])
-    show('equal programs', geo(votes), [geo(group) for group in zip(*bands, strict=True)])
+                show('  ' + key, *describe([key]))
+    points, positions, bands = zip(*votes.values())
+    show('equal programs', geo(points), [geo(group) for group in zip(*positions, strict=True)],
+         geo(bands) if all(bands) else None)
     for key in rows:
         if key.startswith('cost/'):
-            show(key, rows[key], by_seed[key])
+            show(key, *describe([key]))
     worst = max((k for k in rows if not k.startswith('cost/')), key=lambda k: rows[k][0])
-    show('worst CPU: ' + worst, rows[worst], by_seed[worst])
-    if votes[0][0] > 1:
-        print('Self slower: do not accept without resolving this.')
+    show('worst CPU: ' + worst, *describe([worst]))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('out', 'base', 'new'):
         parser.add_argument(name, type=lambda p: Path(p).resolve())
-    for name in ('apps', 'fixtures'):
-        parser.add_argument('--' + name, type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument('--inputs', type=lambda p: Path(p).resolve(), required=True)
     alternative = parser.add_mutually_exclusive_group()
     for name in ('llvm-self', 'new-profile'):
         alternative.add_argument('--' + name, type=lambda p: Path(p).resolve())
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--reps', type=int, default=1)
     parser.add_argument('--layouts', type=int, default=3)
-    parser.add_argument('--step', choices=['prepare', 'run', 'self', 'apps', 'cost', 'report'])
-    parser.add_argument('--seed', type=int)
+    parser.add_argument('--step', choices=['prepare', *PROGRAMS['self'], 'apps', 'cost', 'report', 'smoke'])
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--series', type=int, default=0)
     args = parser.parse_args()
     if min(args.reps, args.layouts) < 1:
         parser.error('positive layout and repetition counts required')
-    if args.step == 'self' and args.seed not in range(args.layouts):
-        parser.error('self step requires --seed in range')
-    if args.step == 'prepare':
-        prepare(args)
-    elif args.step == 'report':
-        summarize(args.out)
-    elif args.step:
-        run(args)
-        if args.step == 'run' and not args.smoke:
-            summarize(args.out)
+    if args.step:
+        if args.step in ('prepare', 'report'):
+            os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:4])
+
+        def stop(sig, frame):
+            raise SystemExit(128 + sig)
+
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+            signal.signal(sig, stop)
+        if args.step == 'prepare':
+            prepare(args)
+        elif args.step == 'report':
+            summarize(args.out, args.smoke)
+        else:
+            if not args.smoke and bench.SHARED_HOST:
+                signal.alarm(175)  # Leave time to kill the session before three minutes.
+            run(args)
     else:
-        def dispatch(step, token='measure', *extra):
-            command = [sys.executable, *sys.argv, '--step', step, *extra]
-            if token.startswith('measure'):
-                command = ['setarch', '-R', *command]
-            if bench.SHARED_HOST:
-                print(step, *extra, f': heavy.sh {token}', flush=True)
-                command = [bench.HEAVY, token, '--', *command]
-            sp.run(command, check=True)
+        def dispatch(step, token='measure', seed=0, series=0):
+            command = [*bench.queued(token)]
+            if token == 'measure':
+                command += ['setarch', '-R']
+            print(step, seed, series, flush=True)
+            code = bench.wait_for([*command, sys.executable, *sys.argv, '--step', step,
+                                   '--seed', str(seed), '--series', str(series)])
+            if code:
+                raise SystemExit(code)
 
         dispatch('prepare', 'build' if args.llvm_self else 'candidate')
         if args.smoke:
-            dispatch('run', 'test')
+            dispatch('smoke', 'test')
         else:
             for seed in range(args.layouts):
-                dispatch('self', 'measure', '--seed', str(seed))
-            dispatch('apps')
+                for step in (*PROGRAMS['self'], 'apps'):
+                    for series in range(args.reps * batches(step)[0]):
+                        dispatch(step, 'measure', seed, series)
             if not args.llvm_self:
-                dispatch('cost')
-            summarize(args.out)
+                for series in range(args.reps):
+                    dispatch('cost', 'measure', 0, series)
+        dispatch('report', 'candidate')

@@ -174,6 +174,21 @@ The [development runtime results](dev-parity.md) pair the core route with the co
 base=$(tools/kova_at.py --release-exact main) new=$(tools/kova_at.py --release-exact HEAD)
 ```
 
+## Generated programs and self
+
+On Linux x86-64 with `perf stat` and `setarch -R`, use the two release prefixes above and fresh directories:
+
+```sh
+python3 bench/codegen_inputs.py "$scratch/inputs"  # once; downloads the public sources and fixtures
+python3 bench/codegen.py "$scratch/run" "$base" "$new" --inputs "$scratch/inputs"
+```
+
+The runner queues its own jobs. `--smoke` checks one layout without timing. `--new-profile FILE` changes only the profile used to build the candidate copy of the compiler; check matched/total. Keep the checkout fixed. `plan.json` records the inputs, binaries and commands; `<layout>/runs/<row>/result.json` holds each triple of base, candidate and a byte-identical second base.
+
+Negative is faster. Ratios use the geometric mean of both controls, medians within and across layouts, then geometric means within and across programs. Brackets show layout range. The envelope spans the paired order statistics and typical absolute control disagreement in every layout. A direction needs six or more triples per layout for every input and both CPU and cycles outside zero. A blank verdict is inconclusive. Use `--reps 6` for that many triples on ordinary rows (it multiplies self and kmark too). Release build costs are separate, not votes.
+
+To add a program, give it one `PROGRAMS` entry in `codegen.py`, pin its source and inputs in the preparation command, then register the build source and each row's arguments in `prepare`. Reuse a scoreboard oracle where possible; otherwise use `compare` on deterministic output. Check with the same prefix twice first.
+
 ## Baseline pair
 
 `baseline_pair.py` compares a candidate compiler with the pinned baseline `4f6f273d7` on every development and release stat: compile CPU and RSS (cold and after the one-line edit of `build_cost.py`) and runtime CPU and RSS. Each compiler builds its own revision's benchmark sources, taken with `git archive`; the tool accepts known spelling changes and explicitly listed source rewrites. Generated build-scale packages come from each revision's `gen.py`. For n-body and the ray tracer, the baseline compiler builds the original sources (`016c0fc13` and `fbcd8d9c4`), which predate declared operators and `math::Vector3<f64>`, respectively. Both lanes must pass the same output checks. A package the base revision lacks (spectral norm, Mandelbrot, regex logs and byte hash at the pinned baseline) uses the candidate revision's sources in both lanes. Regex logs needs `std::regex` with groups by name (`d733de947`). Byte hash needs `!E` returns and branch-initialized `let`, number text needs `String.append`, string keys needs growable `String` and `sort_by`, and output volume needs `BufferedWriter` and formatting options (use `--base-rev f1f1e9f73` or later for these four). For the front end, use `--base-rev 8847a3f42` or later; Unicode text needs `std::unicode` with `case_fold` (`aeb4b9747` or later). With an older base, including the pinned baseline, the affected runtime and build rows are listed under **Not paired** in `REPORT.md` and left out, not failed; pair them with `--base-rev`.
