@@ -1,0 +1,112 @@
+import std
+import std::testing
+
+fn bump_first<T: std::Number>(items: mut []T) T {
+    items[0] += items[0]
+    return items[0]
+}
+
+test "generic slice worker" (io: std::Io) {
+    var one: [_]u64 = [4, 1]
+    var two: [_]u64 = [7, 1]
+    let a: u64
+    let b: u64
+    taskgroup (io) {
+        a = spawn bump_first(mut one)
+        b = spawn bump_first(own two)
+        two[0] = 0
+    }
+    testing::expect(a == 8 && b == 14)
+    testing::expect(one[0] == 8 && two[0] == 0)
+}
+
+struct Receipt implements std::Cleanup {
+    closed: std::Stop,
+}
+
+fn (r: mut Receipt)->cleanup() {
+    if r.closed.requested() {
+        panic("receipt dropped twice")
+    }
+    r.closed.request()
+}
+
+fn receipts(closed: own std::Stop) List<Receipt> {
+    return List<Receipt>.from([Receipt{ closed: own closed }])
+}
+
+fn any<T>(xs: []T) usize {
+    return xs.len()
+}
+
+test "a list to a task's generic slice" (io: std::Io) {
+    let xs = List<u32>.from([1, 2])
+    let closed = std::Stop.new()
+    let watch: std::Stop = closed.after(0s)
+    let given: List<Receipt> = receipts(own closed)
+    let m: usize
+    let n: usize
+    taskgroup (io) {
+        n = spawn any(xs)
+        m = spawn any(own given)
+    }
+    testing::expect(n == 2 && m == 1 && watch.requested())
+}
+
+fn fail<T>(items: []T) !std::IoError {
+    if items.len() == 1 {
+        return std::IoError.Other
+    }
+}
+
+fn parked<T>(items: []T, closed: std::Stop, started: std::Stop, cpu: std::Cpu) {
+    started.request()
+    for !cpu.cancelled() {}
+    if items.len() != 1 || closed.requested() {
+        panic("the backing was dropped before the task ended")
+    }
+}
+
+fn never<T>(items: []T) {
+    panic("a skipped task ran with ${items.len()} items")
+}
+
+fn cancel(a: own std::Stop, b: own std::Stop, c: own std::Stop, cpu: std::Cpu) !std::IoError {
+    let watch: std::Stop = a.after(0s)
+    let started = std::Stop.new()
+    let waiting: List<Receipt> = receipts(own a)
+    let failing: [1]Receipt = [Receipt{ closed: own b }]
+    let skipped: List<Receipt> = receipts(own c)
+    taskgroup (cpu, limit: 2) {
+        spawn parked(own waiting, watch, started, cpu)
+        for !started.requested() {}
+        try spawn fail(own failing)
+        spawn never(own skipped)
+    }
+}
+
+test "a failed, a cancelled and a skipped task drop their backing" (io: std::Io) {
+    let a = std::Stop.new()
+    let b = std::Stop.new()
+    let c = std::Stop.new()
+    let cpu = io.cpu()
+    let cancelled: std::Stop = a.after(0s)
+    let failed: std::Stop = b.after(0s)
+    let skipped: std::Stop = c.after(0s)
+    testing::expect(cancel(own a, own b, own c, cpu).error == std::IoError.Other)
+    testing::expect(cancelled.requested() && failed.requested() && skipped.requested())
+}
+
+fn first<T: std::Number>(rows: []List<T>, extra: T) T {
+    return rows[0][0] + extra
+}
+
+test "a nested list binds the same item type with and without spawn" (io: std::Io) {
+    let rows = List<List<u32>>.from([List<u32>.from([41])])
+    let direct: u32 = first(rows, 1)
+    let result: u32
+    taskgroup (io) {
+        result = spawn first(rows, 1)
+    }
+    testing::expect(result == direct && direct == 42)
+}
