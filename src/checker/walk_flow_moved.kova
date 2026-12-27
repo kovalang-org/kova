@@ -472,6 +472,13 @@ fn (s: mut Walk)->report_move(
     return true
 }
 
+fn (s: mut Walk)->copy_instead(row: usize, x: String) {
+    s.reports.items[row].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
+    for i in 0..<s.reports.items[row].edit.len() {
+        s.reports.items[row].edit[i].text = "${x}.clone()"
+    }
+}
+
 // What is given away without `own` at report `row` is used later on, so the
 // report asks for a copy, or for a later move of what has none.
 fn (s: mut Walk)->used_after(
@@ -496,12 +503,10 @@ fn (s: mut Walk)->used_after(
     } else if b.channel_kind(t, "std::Sender") || b.channel_kind(t, "std::Receiver") {
         return false
     } else if copies {
-        s.reports.items[row].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
-        s.reports.items[row].edit[0].text = "${x}.clone()"
+        s->copy_instead(row, x)
         return true
     } else {
-        let src: diag::Source = diag::Source.empty()
-        let ty: String = b.table_type_name(t, src)
+        let ty: String = b.table_type_name(t, diag::Source.empty())
         repair = "${diag::an(ty)} has no copy, and `${x}` is used after this: give it away at its last use or after it, with `own ${x}` there"
     }
     s.reports.items[row].fix = own repair
@@ -523,10 +528,8 @@ fn (s: mut Walk)->unmarked_each_pass(src: diag::Source, slot: usize, since: usiz
         if (x != name && !x.starts_with("${name}.")) || d.edit[0].text == "${x}.clone()" {
             continue
         }
-        let fix: String = d.fix ?? ""
-        if fix.contains("give a copy: `${x}.clone()`") {
-            s.reports.items[i].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
-            s.reports.items[i].edit[0].text = "${x}.clone()"
+        if (d.fix ?? "").contains("give a copy: `${x}.clone()`") {
+            s->copy_instead(i, x)
         } else {
             s.reports.items[i].fix = null
             s.reports.items[i].edit->clear()
@@ -658,29 +661,34 @@ fn (s: mut Walk)->missing_mark(
     }
     let x: String = source_of(src, a, inner)
     let message = "`${x}` is given away ${into} here, and can't be used after: a value is taken only where `own` stands before it"
-    let mark: String
-    if receiver {
-        mark = "(own ${x})"
-    } else {
-        mark = "own ${x}"
+    // Moving the error consumes the whole result, not a field of its lender.
+    let slot: usize = s.root(s.path)
+    let later: bool = s.locals[slot - 1].owned_error == s.path && s.used_later(src, a, slot, e)
+    let before: usize = s.changes.len()
+    if !later {
+        s->take(b, t, true)
     }
+    var mark = "own ${x}"
+    if receiver {
+        mark = "(${mark})"
+    }
+    var pieces = List<diag::Piece>.new()
     var fix = "write `${mark}`, which gives up `${x}`; this does not copy it"
+    let ended: usize = s.changes.len() - before
+    if ended > 1 || (ended == 1 && s.changes[before].local != s.locals[slot - 1].index) {
+        fix = "write `${mark}` only if no view of `${x}` is used after this"
+    } else {
+        pieces->push(diag::Piece{ start: node.start, end: node.end, text: own mark, .. })
+    }
     if into == "into `String.from`" {
         fix->append("; to keep `${x}`, ${string_over_alternatives(x)}")
     } else if copy {
         fix->append("; to keep `${x}`, give a copy: `${x}.clone()`")
     }
-    var pieces = List<diag::Piece>.new()
-    pieces->push(diag::Piece{ start: node.start, end: node.end, text: own mark, .. })
     s.reports->add_edit(src, node.start, "own-missing", own message, own fix, own pieces)
-    // Moving the error consumes the whole result, not a field of its lender.
-    let slot: usize = s.root(s.path)
-    if s.locals[slot - 1].owned_error == s.path && s.used_later(src, a, slot, e) {
-        let row: usize = s.reports.items.len() - 1
-        s->used_after(b, row, x, into, "", t, copy)
-        return
+    if later {
+        s->used_after(b, s.reports.items.len() - 1, x, into, "", t, copy)
     }
-    s->take(b, t, true)
 }
 
 fn (s: mut Walk)->later_argument(
@@ -732,14 +740,11 @@ fn (s: mut Walk)->later_argument(
     let at: u32 = a.expr(e).start
     let cause: u32 = edit.start
     let line: u32 = src.line_col(edit.start).line
-    let where: String
-    if line == src.line_col(at).line {
-        where = "on this line"
-    } else {
+    var where = "on this line"
+    if line != src.line_col(at).line {
         where = "on line ${line}"
     }
-    s.reports.items[0].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
-    s.reports.items[0].edit[0].text = "${x}.clone()"
+    s->copy_instead(0, x)
     let message = "`${x}` was moved into ${into} ${where}, so it can't be used here"
     let fix = "to keep `${x}`, move a copy: `${before}${x}.clone()${after}`"
     s.reports->add(src, at, "moved", own message, own fix)
