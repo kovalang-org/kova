@@ -1962,12 +1962,8 @@ pub fn (p: mut Parser)->parse_fn_head(iface: ?String) ast::Fn!Error {
         name = try p->parse_decl_name("function", "`.`")
     } else {
         let self_token: Token = p->peek()
-        let self_owner: bool = (
-            p.is_keyword(self_token, "Self")
-            && (p->peek_next().tag == Tag.Dot || p->peek_next().tag == Tag.Arrow)
-        )
-        let on_self: bool = iface != null && self_owner
-        if on_self && p->peek_next().tag == Tag.Arrow {
+        let on_self: bool = p.is_keyword(self_token, "Self")
+        if on_self && iface != null && p->peek_next().tag == Tag.Arrow {
             let arrow: Token = p->peek_next()
             p->report(
                 arrow.start,
@@ -1977,13 +1973,14 @@ pub fn (p: mut Parser)->parse_fn_head(iface: ?String) ast::Fn!Error {
             )
             return Error.Syntax
         }
-        if on_self || (self_owner && p->peek_next().tag == Tag.Dot) {
+        let self_path: bool = on_self && iface != null && p->peek_next().tag == Tag.ColonColon
+        if self_path || (on_self && p->peek_next().tag == Tag.Dot) {
             let t: Token = p->advance()
             name = ast::Name.span(t.start, t.end)
         } else {
             name = try p->parse_decl_name("function", "`fn`")
         }
-        for p->peek().tag == Tag.ColonColon {
+        for !on_self && p->peek().tag == Tag.ColonColon {
             let next: Token = p->peek_next()
             if next.tag != Tag.Ident || !ascii_upper_byte(p.text(next)[0]) {
                 break
@@ -1995,27 +1992,17 @@ pub fn (p: mut Parser)->parse_fn_head(iface: ?String) ast::Fn!Error {
         if p->peek().tag == Tag.Less {
             type_params = try p->parse_type_params()
         }
-        if p->peek().tag == Tag.Dot {
+        let join: Token = p->peek()
+        let wrong: bool = join.tag == Tag.ColonColon || join.tag == Tag.Arrow
+        if join.tag == Tag.Dot || (wrong && p->peek_next().tag == Tag.Ident) {
             p->advance()
             var spelled: String = name.text(p.src).clone()
-            for k, t in type_params {
-                if k == 0 {
-                    spelled->append("<")
-                } else {
-                    spelled->append(", ")
-                }
-                spelled->append(t.name.text(p.src))
-                for n, c in t.constraints {
-                    if n == 0 {
-                        spelled->append(": ")
-                    } else {
-                        spelled->append(" & ")
-                    }
-                    spelled->append(c.text)
-                }
-            }
-            if type_params.len() > 0 {
-                spelled->append(">")
+            ast::write_type_params(mut spelled, p.src, type_params)
+            if wrong {
+                let next: Token = p->peek()
+                let message = "expected `(` after the function's name, found ${p.describe(join)}"
+                let fix = "write `fn ${spelled}.${p.text(next)}(…)`"
+                p->report_piece(join.start, "syntax", message, fix, [join.start, join.end], ".")
             }
             owner = p->save_name(name.start, spelled)
             type_params = List<ast::TypeParam>.new()
@@ -2438,7 +2425,7 @@ fn (p: Parser).name_after() String in p {
     }
     let sep: lexer::Tag = p.tokens[i + 1].tag
     let n: Token
-    if sep == Tag.Dot || sep == Tag.Arrow {
+    if sep == Tag.Dot || sep == Tag.Arrow || sep == Tag.ColonColon {
         n = p.tokens[i + 2]
     } else {
         n = p.tokens[i + 1]
@@ -2456,44 +2443,37 @@ fn (p: mut Parser)->parse_name_after_value(
 ) ast::Name!Error {
     let t: Token = p->peek()
     sep.start = t.start
-    match t.tag {
-        Tag.Dot => p->advance()
-        Tag.Arrow => {
+    if t.tag == Tag.Dot || t.tag == Tag.Arrow {
+        sep.arrow = p->advance().tag == Tag.Arrow
+    } else {
+        sep.arrow = value.is_mut()
+        let s: String
+        let what: String
+        if sep.arrow {
+            s = "->"
+            what = "a function declared on a `mut` value has a `->`"
+        } else {
+            s = "."
+            what = "a function declared on a value has a `.`"
+        }
+        if t.tag == Tag.ColonColon && p->peek_next().tag == Tag.Ident {
             p->advance()
-            sep.arrow = true
-        }
-        Tag.Ident => {
-            sep.arrow = value.is_mut()
-            let s: String
-            let what: String
-            if sep.arrow {
-                s = "->"
-                what = "a function declared on a `mut` value has a `->`"
-            } else {
-                s = "."
-                what = "a function declared on a value has a `.`"
-            }
-            if !reported {
-                p->report(
-                    t.start,
-                    "syntax",
-                    "${what} before its name, as its call does",
-                    "write `fn (${value.render(p.src)})${s}${p.text(t)}(…)`",
-                )
-            }
-        }
-        _ => {
-            let s: String
-            if value.is_mut() {
-                s = "->"
-            } else {
-                s = "."
-            }
+        } else if t.tag != Tag.Ident {
             return p->fail(
                 t.start,
                 "expected `${s}` and the function's name after the value it is declared on, found ${p.describe(t)}",
                 "write `fn (${value.render(p.src)})${s}name(…)`",
             )
+        }
+        if !reported {
+            let message = "${what} before its name, as its call does"
+            let next: Token = p->peek()
+            let fix = "write `fn (${value.render(p.src)})${s}${p.text(next)}(…)`"
+            if t.tag == Tag.ColonColon {
+                p->report_piece(t.start, "syntax", message, fix, [t.start, t.end], s)
+            } else {
+                p->report(t.start, "syntax", message, fix)
+            }
         }
     }
     let after: String
