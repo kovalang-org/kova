@@ -122,8 +122,6 @@ class Route:
 
 # The Python unit-test folders the batch python-tests lane runs; `fast` runs each for changes in its own area.
 GATE_PYTHON = ('tools/gate', 'tools')
-PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in (*GATE_PYTHON, 'tests/probes')}
-PYTHON_ONLY['selfhost-units'] = 'tools/selfhost'
 
 # Kova modules split several former files (notably the driver, instruction
 # encoders and checker). Match their contracts, including tests and generated inputs.
@@ -359,10 +357,6 @@ FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'mixed-fuz
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
-FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'mixed-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
-             'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'std-docs', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL,
-             'linux-arm64', 'browser-wasm')  # the target lanes (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -629,6 +623,22 @@ def python_suites(changed, *, full=False):
 
 # ── fast ─────────────────────────────────────────────────────────────────────────────
 
+def python_step(folder):
+    return 'selfhost-units' if folder == 'tools/selfhost' else 'py-' + Path(folder).name
+
+
+PYTHON_ONLY = {python_step(folder): folder for folder in python_suites(None, full=True)}
+NATIVE_STEPS = {
+    'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes',
+    'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+    'core', 'probes', 'std-check', 'std-docs', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS,
+}
+FAST_ONLY = sorted({
+    *NATIVE_STEPS, *PYTHON_ONLY, *LINTS, 'private-refs', 'probe-c', 'cread-archive', 'runtime-conformance',
+    'heavy-queue', 'selfhost',
+})
+
+
 @dataclass
 class Step:
     name: str
@@ -789,6 +799,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         if (only in (None, name) or name == 'compiler-build'
                 or (only == 'cases' and not update and name == 'selfhost-units')
                 or (only == 'selfhost' and name in ('selfhost-units', 'compiler-tests'))):
+            assert name in FAST_ONLY, f"fast --only cannot select {name}"
             steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env, threaded=threaded))
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
@@ -849,12 +860,12 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         wanted = (('core', 'core', core_sections), ('cli-smoke', 'cli-smoke', wants_cli),
                   ('heavy-queue', 'heavy-queue', 'heavy-queue' in extra or only == 'heavy-queue'),
                   ('probes', 'probes', probes),
-                  (', '.join('py-' + Path(folder).name for folder in suites), 'python', suites))
+                  (', '.join(python_step(folder) for folder in suites), 'python', suites))
         notes += [f'not run: {names}: {X86_LINUX_STEPS[key]}; main checks it' for names, key, on in wanted if on]
         core_sections, wants_cli, suites = (), False, {}
     for folder, whys in suites.items():
         modules = [] if only else paired_tests(folder, routes)
-        add('py-' + Path(folder).name, whys[0], [*batch.UNITTESTS, *modules], cwd=ROOT / folder,
+        add(python_step(folder), whys[0], [*batch.UNITTESTS, *modules], cwd=ROOT / folder,
             env={HEAVY_QUEUE_TEST: 'routed'})
     supplemental = [mode for mode in SUPPLEMENTAL if (only is None and mode in extra) or only == mode]
     if HOST_PASSES and (lacking := [mode for mode in supplemental if mode not in HOST_PASSES]):
@@ -887,7 +898,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     ordinary_cases = cases and only in (None, 'cases')
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
-    kova_steps = package_tests or compare
+    kova_steps = package_tests or compare or only == 'compiler-build'
     if selected('facts-witnesses'):
         add('facts-witnesses', extra.get('facts-witnesses', '--only=facts-witnesses'),
             [sys.executable, '-B', 'tools/facts_check.py', 'witnesses', dev, str(scratch / 'facts-witnesses')])
@@ -1075,8 +1086,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if selected('playground'):
         add('playground', extra.get('playground', '--only=playground'),
             [*heavy, sys.executable, '-B', str(ROOT / 'tools/playground/stage.py'), dev])
-    if 'api' in extra:
-        add('api', extra['api'], run=partial(check_api, Path(dev)))
+    if selected('api'):
+        add('api', extra.get('api', '--only=api'), run=partial(check_api, Path(dev)))
     if core_sections:
         add('core', 'sections: ' + ', '.join(core_sections),
             [*heavy, sys.executable, '-B', 'tools/core_check.py', dev, str(scratch / 'core'), '--own-llvm',
@@ -1664,10 +1675,6 @@ def fast_base(ref, tree):
             print('fast: clean tree at main; comparing against HEAD~1')
             return base
     return git('merge-base', '--', ref, 'HEAD').strip()
-
-
-NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
-                'core', 'probes', 'std-check', 'std-docs', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
 @contextmanager

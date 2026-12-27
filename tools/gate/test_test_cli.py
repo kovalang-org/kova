@@ -1481,6 +1481,25 @@ class FastScope(unittest.TestCase):
         changes.assert_called_once_with('c' * 40, worktree=True, end='tree', env=None)
         return out.getvalue()
 
+    def test_every_fast_step_can_be_retried_by_name(self):
+        # Give the checks scoped to changed files something to run on.
+        paths = ('README.md', 'lib/std/ascii/ascii.kova', 'src/parser/parser.kova', 'bench/README.md',
+                 'tools/soundness/fuzz.py', 'tests/probes/static-io/probe.sh', 'tests/cases/programs/hello/runs.txt')
+
+        def names(changed, *flags):
+            return set(re.findall(r'^  step (\S+):', self.dry_run(changed, *flags), re.M))
+
+        with patch.multiple(t, X86_LINUX=True, HOST_PASSES={}), patch.object(t, 'reuse_lanes', return_value=['a lane']):
+            printed = names(paths)
+            for name in t.FAST_ONLY:
+                with self.subTest(name=name):
+                    retry = names(paths, '--only', name)
+                    self.assertIn(name, retry)
+                    printed.update(retry)
+            self.assertEqual(printed, set(t.FAST_ONLY))
+        for name in ('api', 'compiler-build'):
+            self.assertEqual(names((), '--only', name), {name})
+
     def test_fast_compiler_mode_tracks_the_work_that_reaches_the_compiler(self):
         with patch.object(t, 'X86_LINUX', True):
             for path, flags, mode in [
