@@ -1,6 +1,7 @@
 //! Bind the profile's call sites once, before release workers start. The inverse
 //! operation, writing the baseline decisions for training, runs single-threaded.
 
+import std::mem
 import kova_compiler::core
 import kova_compiler::image
 import kova_compiler::mir
@@ -13,7 +14,6 @@ struct BoundSites {
 
 struct SiteLog {
     names: List<String> = List<String>.new(),
-    calls: List<opt::Admission> = List<opt::Admission>.new(),
     text: String = "",
 }
 
@@ -51,52 +51,89 @@ fn (d: mut ReleaseDemand)->bind_sites(
                 plan.sites->put(site.key, callee)
             }
         }
-        d.plans->put(caller, own plan)
+        if plan.sites.len() != 0 {
+            d.plans->put(caller, own plan)
+        }
     }
 }
 
-// Only a top-level direct call can be added to the plan. A splice into any
-// body, even inside another splice, rules the callee out as a root.
-fn (s: mut SiteLog)->record(caller: opt::Code, store: opt::Store) {
-    for call in s.calls {
-        let target: opt::Code = call.target
-        let variant: ?opt::VariantId = call.variant
-        let target_id: usize
-        match target {
-            opt::Code.Entry => target_id = usize(target.id)
-            _ => continue
-        }
-        if variant == null || target_id >= s.names.len() {
-            continue
-        }
-        let name: String = s.names[target_id]
-        let v: opt::Variant = store.variant(variant)
-        let at: opt::Where = call.at
-        if call.reason == opt::Reason.Admitted {
-            s.text->append("+\t${name}\n")
-        }
-        let caller_id: usize
-        match caller {
-            opt::Code.Entry => caller_id = usize(caller.id)
-            _ => continue
-        }
-        let pos: String
-        match at {
-            opt::Where.Call => pos = "${at.block.index}\t${at.inst}"
-            _ => continue
-        }
-        if caller_id >= s.names.len() {
-            continue
-        }
-        let from: String = s.names[caller_id]
-        if call.reason == opt::Reason.Admitted {
-            s.text->append("=\t${from}\t${v.insts()}\n")
-        } else if (
-            (call.reason == opt::Reason.Placement || call.reason == opt::Reason.Budget)
-            && store.within_large(v.g)
-        ) {
-            s.text->append("?\t${from}\t${pos}\t${name}\t${v.insts()}\n")
+// Freeze only the callees the plan asks for. Calls exposed by ordinary
+// inlining can now be chosen independently in each outer caller.
+fn (d: mut ReleaseDemand)->splice_frozen(layout: mut mir::LayoutProfile) !NativeFault {
+    var targets = Set<opt::Code>.new()
+    for row in d.plans.entries() {
+        for site in row.value.sites.entries() {
+            targets->add(site.value)
         }
     }
-    s.calls->clear()
+    var store = opt::Store.new()
+    d.variants->clear()
+    var jobs: List<QueuedBody> = mem::replace(mut d.built, List<QueuedBody>.new())
+    for body in jobs {
+        let job: ReleaseJob = body.job
+        let code: opt::Code = job.target()
+        if !targets.contains(code) || job.no_splice || !store.within_large(job.graph) {
+            continue
+        }
+        let shape: core::Shape = job.calls.shapes.shape(0)
+        let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+        var ix = core::Index.new()
+        try job.index(sig.inputs, mut ix)
+        let kept: ?opt::VariantId = store->keep_for_call(
+            job.graph,
+            job.payloads,
+            ix,
+            sig,
+            job.calls.shapes.result_lanes(shape),
+            shape,
+            job.calls,
+            false,
+            d.links.count(code),
+        )
+        if kept != null {
+            d.variants->put(code, kept)
+        }
+    }
+    for i in 0..<jobs.len() {
+        let job: mut ReleaseJob = mut jobs[i].job
+        d.current = job.target()
+        let plan: ?BoundSites = d.plans.get(d.current)
+        if plan == null || plan.hash != mir::blocks_hash(job.graph, job.payloads) {
+            continue
+        }
+        layout.matched_callers += 1
+        d.producer = job.producer
+        d.frozen = job.remaining
+        try d->run_passes(mut job, mut store, true, ReleaseStage.Frozen)
+    }
+    layout.spliced += d.spliced
+    d.built = own jobs
+}
+
+fn (s: mut SiteLog)->final_sites(job: ReleaseJob, store: opt::Store) {
+    if job.space != core::BindingSpace.Private || usize(job.row) >= s.names.len() {
+        return
+    }
+    let name: String = s.names[usize(job.row)]
+    let spent: u64 = opt::Budget{ .. }.insts - job.remaining.insts
+    if spent != 0 {
+        s.text->append("=\t${name}\t${spent}\n")
+    }
+    if !job.no_splice && store.within_large(job.graph) {
+        s.text->append("v\t${name}\t${job.graph.admission_size()}\n")
+    }
+    for b, block in job.graph.block_rows() {
+        for at in usize(block.insts.start)..<block.insts.end() {
+            let op: core::Op = job.graph.inst_rows()[at].op
+            match op {
+                core::Op.Call => {
+                    let id = usize(job.payloads.call(op.call).callee)
+                    if id < s.names.len() {
+                        s.text->append("f\t${name}\t${b}\t${at}\t${s.names[id]}\n")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }

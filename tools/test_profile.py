@@ -23,17 +23,17 @@ class Profile(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'counter map'):
                 record.read_map(path)
 
-    def test_plan_prefers_density_excludes_copies_and_charges_baseline(self):
+    def test_plan_prefers_density_includes_copies_and_charges_baseline(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'map'
-        path.write_text('a\taa\t10\t10\nb\tbb\t30\t30\n'
-                        '+\tcopy\n=\troot\t4000\n?\tcopy\t0\t1\ta\t50\n'
-                        '?\troot\t0\t2\tb\t50\n?\troot\t1\t3\ta\t50\n')
+        path.write_text('a\taa\t10\t10\nb\tbb\t30\t30\nroot\tcc\t3\t60\ncopy\tdd\t2\t10\n'
+                        'v\ta\t50\nv\tb\t50\n=\troot\t4000\nf\tcopy\t0\t1\ta\n'
+                        'f\troot\t0\t2\tb\nf\troot\t1\t3\ta\nf\tmissing\t1\t2\ta\n')
         _, sites = record.choose(path, {'root': [20, 10], 'copy': [30]})
-        self.assertEqual(sites, {'root': [(3, 'a')]})
+        self.assertEqual(sites, {'root': [(3, 'a')], 'copy': [(1, 'a')]})
 
     def test_hot_call_in_a_check_continuation_needs_a_count(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'plan'
-        path.write_text('put\taa\t10\t10\n?\tadd\t5\t25\tput\t168\n')
+        path.write_text('put\taa\t10\t10\nadd\tbb\t6\t10\nv\tput\t168\nf\tadd\t5\t25\tput\n')
         for counts in [{}, {'add': [170]}]:
             with self.assertRaisesRegex(ValueError, 'no counter for add block 5'):
                 record.choose(path, counts)

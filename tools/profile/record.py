@@ -14,7 +14,7 @@ import compilers
 import workloads
 
 ROOT = workloads.ROOT
-HEADER = 'kova count profile 1\n'
+HEADER = 'kova count profile 2\n'
 
 
 def read_map(path):
@@ -54,25 +54,31 @@ def train(kova, work, stage):
 
 def choose(path, counts):
     """Spend a bounded extra text budget, most calls per byte first. No transitive copies."""
-    copied, debit, sizes, candidates = set(), Counter(), {}, []
+    costs, debit, sizes, candidates = {}, Counter(), {}, []
     with path.open() as file:
         for line in file:
             fields = line.rstrip('\n').split('\t')
             tag = fields[0]
-            if tag == '+':
-                copied.add(fields[1])
+            if tag == 'v':
+                costs[fields[1]] = int(fields[2])
             elif tag == '=':
                 debit[fields[1]] += int(fields[2])
-            elif tag == '?':
-                _, caller, block, inst, target, cost = fields
-                if caller not in counts or not 0 <= int(block) < len(counts[caller]):
-                    raise ValueError(f'no counter for {caller} block {block}')
-                if n := counts[caller][int(block)]:
-                    candidates.append((caller, int(inst), target, int(cost), n))
+            elif tag == 'f':
+                _, caller, block, inst, target = fields
+                candidates.append((caller, int(block), int(inst), target))
             elif len(fields) == 4:
                 sizes[tag] = int(fields[3])
-    offers = [(-Fraction(n, sizes[t]), f, i, t, cost) for f, i, t, cost, n in candidates
-              if f not in copied and sizes.get(t)]
+    offers = []
+    for caller, block, inst, target in candidates:
+        # Only emitted bodies have an out-of-line context to edit. Their
+        # direct calls include those inherited from an ordinary splice.
+        if caller not in sizes:
+            continue
+        if caller not in counts or not 0 <= block < len(counts[caller]):
+            raise ValueError(f'no counter for {caller} block {block}')
+        n = counts[caller][block]
+        if n and caller != target and target in costs and sizes.get(target):
+            offers.append((-Fraction(n, sizes[target]), caller, inst, target, costs[target]))
     remaining, plan = 150_000, defaultdict(list)
     for _, caller, inst, target, cost in sorted(offers):
         if sizes[target] <= remaining and debit[caller] + cost <= 4096:
@@ -105,7 +111,8 @@ def record(base, work):
     def build(stage, **env):
         if stage != 'plan':
             env['CC'] = compilers.environment(work)['CC'] + f' -Wl,--wrap=kova_start_hash,{support}'
-        return compilers.build(base, work / ('build-' + stage), KOVA_INTERNAL_COUNT_BLOCKS=stage,
+        mode = 'plan' if stage == 'plan' else 'after'
+        return compilers.build(base, work / ('build-' + stage), KOVA_INTERNAL_COUNT_BLOCKS=mode,
                                KOVA_INTERNAL_BLOCK_MAP=str(work / stage), **env)
 
     before, _, pre = train(build('before'), work, 'before')

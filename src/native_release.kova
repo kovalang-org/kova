@@ -89,6 +89,7 @@ struct ReleaseJob {
     producer: bool = false,
     no_splice: bool = false,
     held: bool = false,
+    remaining: opt::Budget = opt::Budget{ .. },
     // Its callers may splice it or its first tests.
     splices: bool = false,
     // Whether promotion edited the graph, once it ran (`prepare`).
@@ -113,8 +114,9 @@ const IMAGE_CAP: usize = 128
 const PACK_CAP: usize = 4096
 
 struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
-    // The first counting build keeps calls and their containing blocks intact.
-    before_inline: bool = false,
+    // During replay only the frozen store may answer splice requests.
+    spliced: usize = 0,
+    frozen: ?opt::Budget = null,
     site_log: ?SiteLog = null,
     plans: Map<opt::Code, BoundSites> = Map<opt::Code, BoundSites>.new(),
     // The entries a pack in the making may offer; null in a program.
@@ -307,9 +309,6 @@ fn (d: mut ReleaseDemand)->find_lanes(job: mut ReleaseJob, store: mut opt::Store
 }
 
 fn (d: mut ReleaseDemand)->admission(a: opt::Admission) {
-    if d.site_log != null && a.variant != null {
-        d.site_log.calls->push(a)
-    }
     if d.recorder != null {
         d.recorder->event("inline-admission", "(${d.recorder.caller},${a.text()})")
     }
@@ -345,6 +344,9 @@ fn (d: mut ReleaseDemand)->resolve(
 ) ?opt::VariantId {
     if d.recorder != null {
         d.recorder->event("resolve", "(${d.current.text()},${callee.text()},${once})")
+    }
+    if d.frozen != null {
+        return d.variants.get(callee)
     }
     var kept: ?opt::VariantId = d.cut_guards.get(callee)
     if d.links.known(callee) {
@@ -405,6 +407,7 @@ enum ReleaseStage implements std::Equality {
     Promoted,
     Copies,
     Finish,
+    Frozen,
 }
 
 fn (d: mut ReleaseDemand)->optimise(
@@ -424,6 +427,7 @@ fn (d: mut ReleaseDemand)->run_passes(
     stage: ReleaseStage,
 ) !NativeFault {
     let prepare: bool = stage == ReleaseStage.Promoted
+    let original_blocks: usize = job.graph.block_rows().len()
     let shape: core::Shape = job.calls.shapes.shape(0)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     // Owned: a splice appends to the prototype rows it is read from.
@@ -459,8 +463,17 @@ fn (d: mut ReleaseDemand)->run_passes(
                 job.promoted = promoted
                 return
             }
-            if d.before_inline && pass == core::Pass.Inline {
-                break
+            if stage == ReleaseStage.Frozen && pass != core::Pass.Inline {
+                if (
+                    !spliced
+                    || (
+                        pass != core::Pass.PromoteAfterInline
+                        && pass != core::Pass.Memory
+                        && pass != core::Pass.SimplifyAfterPromote
+                    )
+                ) {
+                    continue
+                }
             }
             if pass == core::Pass.ForwardSnapshots {
                 snapshots = demanded && opt::has_snapshot(job.graph)
@@ -553,6 +566,11 @@ fn (d: mut ReleaseDemand)->run_passes(
                 promoted = edited
             } else if pass == core::Pass.Inline {
                 spliced = edited
+                if stage == ReleaseStage.Frozen {
+                    d.spliced += usize(counts.inline.spliced)
+                }
+                job.remaining.insts -= counts.inline.insts_added
+                job.remaining.slots -= counts.inline.slot_bytes
             } else if pass == core::Pass.Memory {
                 forwarded = edited
             }
@@ -577,9 +595,7 @@ fn (d: mut ReleaseDemand)->run_passes(
         job.promoted = false
         return
     }
-    let unroll: bool = (
-        !d.before_inline && config.unroll && opt::unroll_candidate(job.graph, job.payloads)
-    )
+    let unroll: bool = config.unroll && opt::unroll_candidate(job.graph, job.payloads)
     if !indexed && (demanded || unroll) {
         try job.index(sig.inputs, mut ix)
     }
@@ -644,9 +660,7 @@ fn (d: mut ReleaseDemand)->run_passes(
             && (job.row >= d.base || d.called.contains(job.row))
         )
         job.splices = leading_guard || store.within_large(job.graph)
-        // The pre-inline meter needs a counter even for candidates in a
-        // body whose callers all use specialised copies.
-        job.held = !d.before_inline && config.drop_spliced && (whole || only_called)
+        job.held = config.drop_spliced && (whole || only_called)
         if d.recorder != null {
             let kept: ?opt::VariantId = d.variants.get(d.current)
             d.recorder->kept(store, kept)
@@ -676,6 +690,20 @@ fn (d: mut ReleaseDemand)->run_passes(
             }
             unrolled = true
         }
+    }
+    // The ordinary pass budgets every copied block, even a continuation
+    // immediately folded away. Only surviving growth competes with replay.
+    let blocks: usize = job.graph.block_rows().len()
+    if blocks > original_blocks {
+        let growth = u64(blocks - original_blocks)
+        if growth < job.remaining.blocks {
+            job.remaining.blocks -= growth
+        } else {
+            job.remaining.blocks = 0
+        }
+    }
+    if d.site_log != null {
+        d.site_log->final_sites(job, store)
     }
     if d.recorder != null {
         if job.held {
@@ -837,9 +865,10 @@ fn (d: mut ReleaseDemand)->pass(
         }
         core::Pass.Inline => {
             var work = opt::Inline.new()
-            if d.plans.len() != 0 {
+            if d.frozen != null {
                 let plan: ?BoundSites = d.plans.get(d.current)
-                if plan != null && plan.hash == mir::blocks_hash(g, p) {
+                work.budget = d.frozen
+                if plan != null {
                     work.planned = plan.sites.clone()
                 }
             }
@@ -862,9 +891,6 @@ fn (d: mut ReleaseDemand)->pass(
                 mut next,
                 mut totals.inline,
             )
-            if d.site_log != null {
-                d.site_log->record(d.current, store)
-            }
             for k in 0..<work.imported.rows.len() {
                 calls.prototypes->push(calls.shapes->copy_shape(work.imported, u32(k)))
             }

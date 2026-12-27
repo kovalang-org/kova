@@ -192,7 +192,7 @@ def layout_profile(kova, work, env):
             assert build(KOVA_INTERNAL_BLOCK_MAP=str(blocks)) == (plain, quiet), 'the block map changed the build'
             rows = [line.split('\t') for line in blocks.read_text().splitlines()]
             assert any(row[0].endswith('::main') for row in rows), rows
-            head = 'kova count profile 1\n'
+            head = 'kova count profile 2\n'
 
             def profiled(text):
                 (work / 'profile').write_bytes(text if isinstance(text, bytes) else text.encode())
@@ -216,7 +216,8 @@ def layout_profile(kova, work, env):
                     assert (after.returncode, after.stdout, after.stderr) == (
                         behaviour.returncode, behaviour.stdout, behaviour.stderr), after
             # No profile, a damaged one, one of a later form and one of another program.
-            for text in ['', b'\xff\xfe\x00', text[1:], text.replace('profile 1', 'profile 2'), head,
+            for text in ['', b'\xff\xfe\x00', text[1:], text.replace('profile 2', 'profile 1'),
+                         text.replace('profile 2', 'profile 3'), head,
                          head + 'gone::f\t00000000000000aa\t0-9:1\n', head + text.replace('\t', ' ')]:
                 assert profiled(text)[0] == plain, text[:100]
             assert build(KOVA_INTERNAL_LAYOUT_PROFILE=str(work / 'none'))[0] == plain
