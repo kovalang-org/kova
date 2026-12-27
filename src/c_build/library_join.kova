@@ -1,4 +1,4 @@
-//! The system Clang driver's job for an ELF library's relocatable links.
+//! Checked jobs of the system Clang driver for ELF links.
 import std
 import std::fs
 import kova_compiler::host
@@ -7,52 +7,67 @@ import kova_compiler::target
 // A bare `ld -r` need not give the same bytes: Clang can add a build ID.
 // Ask once, accepting only the system linker and a plain object-only join.
 fn (batch: Objects).library_join(flags: Flags, io: std::Io) ?List<String> {
-    let cache: ?fs::Dir = batch.cache
+    var proof = Evidence{ .. }
+    return proof->link_job(batch.cache, flags, batch.env, target::C_JOIN, false, io)
+}
+
+fn (e: mut Evidence)->link_job(
+    cache: ?fs::Dir,
+    flags: Flags,
+    env: List<String>,
+    options: []String,
+    pie: bool,
+    io: std::Io,
+) ?List<String> {
     if (
         cache == null
         || host::running_target() != target::LINUX_X86_64
         || flags.cc != ["clang"]
         || flags.machine.len() != 0
-        || host::env_value(batch.env, "CC") != null
+        || host::env_value(env, "CC") != null
     ) {
         return null
     }
-    let exe: ?String = host::find_program(batch.env, "clang", io)
+    let exe: ?String = host::find_program(env, "clang", io)
     if exe == null || !trusted_driver(exe, io) {
         return null
     }
-    let tools: ?List<String> = host::system_tools(exe, batch.env, false, io)
+    let tools: ?List<String> = host::system_tools(exe, env, false, io)
     let root: String!std::IoError = fs::cwd(io)
     if tools == null || root.error != null {
         return null
     }
     var argv = List<String>.from([exe.clone(), "-###"])
-    target::append_c_flags(mut argv, target::C_JOIN)
+    target::append_c_flags(mut argv, options)
     argv->append(["-o", "/dev/null", "/dev/null"])
-    let key: ?String = probe_key(argv, batch.env, "", io)
+    if pie {
+        target::append_c_flags(mut argv, PIE_TAIL)
+    }
+    let key: ?String = probe_key(argv, env, "", io)
     if key == null {
         return null
     }
     var proof = Evidence{ enabled: true, .. }
-    let hit: ?List<u8> = proof->probe_result(cache, key, io)
+    let hit: ?List<u8> = e->probe_result(cache, key, io)
     if hit != null {
-        return join_command(String.over(hit), tools[2])
+        return link_command(String.over(hit), tools[2], pie)
     }
-    let options = host::RunOptions{ env: batch.env.clone(), .. }
-    let run: host::ObservedRun!host::RunError = host::run_observed(argv, options, io)
+    let settings = host::RunOptions{ env: env.clone(), .. }
+    let run: host::ObservedRun!host::RunError = host::run_observed(argv, settings, io)
     if run.error != null || run.result.term != host::Term.Exited{ code: 0 } {
         return null
     }
     proof->observe(run.trace, root, null, [])
-    if !proof.enabled || probe_key(argv, batch.env, "", io) != key {
+    if !proof.enabled || probe_key(argv, env, "", io) != key {
         return null
     }
     // Remember a refusal too: don't pay for a dry run on every edit
     // when the system has additional driver options.
     let text = String.over(run.result.stderr)
     if plain_configuration(run.trace, io) {
-        let command: ?List<String> = join_command(text, tools[2])
+        let command: ?List<String> = link_command(text, tools[2], pie)
         if command != null {
+            e->append_proof(proof.bytes)
             (own proof).keep_probe(cache, key, text, io)
             return command
         }
@@ -61,7 +76,7 @@ fn (batch: Objects).library_join(flags: Flags, io: std::Io) ?List<String> {
     return null
 }
 
-fn join_command(text: String, linker: String) ?List<String> {
+fn link_command(text: String, linker: String, pie: bool) ?List<String> {
     let job: ?std::Cut = text.cut("\n \"")
     if job == null || !job.after.ends_with("\"\n") {
         return null
@@ -73,6 +88,9 @@ fn join_command(text: String, linker: String) ?List<String> {
             return null
         }
         words->push(word.clone())
+    }
+    if pie {
+        return pie_command(own words, linker)
     }
     if (
         words.len() < 10

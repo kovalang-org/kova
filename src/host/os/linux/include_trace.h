@@ -403,7 +403,8 @@ static void *observe(void *opaque) {
     const unsigned opts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
                           PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT |
                           PTRACE_O_EXITKILL | (t->filter_driver ? PTRACE_O_TRACESECCOMP : 0);
-    bool linking = t->mode == KOVAC_TRACE_LINK || t->mode == KOVAC_TRACE_LLD;
+    bool direct = t->mode == KOVAC_TRACE_DIRECT;
+    bool linking = direct || t->mode == KOVAC_TRACE_LINK || t->mode == KOVAC_TRACE_LLD;
     if (ptrace(PTRACE_SEIZE, t->root, 0, opts) < 0) {
         t->retry = linking;
         kill(t->root, linking ? SIGKILL : SIGCONT);
@@ -473,7 +474,7 @@ static void *observe(void *opaque) {
                 forget_task(t, (pid_t)related);
                 lost = slot(t, pid, true) == NULL;
             }
-            if (linking && (!ordinary_exec(pid) || (execed && !link_helper(t, pid)))) {
+            if (linking && (!ordinary_exec(pid) || ((direct || execed) && !link_helper(t, pid)))) {
                 // Detach cannot undo a credential decision, RET_TRACE or the
                 // private TMPDIR. Let the driver reap the helper, then retry.
                 t->retry = true;

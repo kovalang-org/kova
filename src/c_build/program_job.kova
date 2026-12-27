@@ -1,0 +1,122 @@
+//! The system driver's PIE job with one placeholder for the ordered link inputs.
+import std
+import kova_compiler::core
+import kova_compiler::host
+import kova_compiler::target
+
+const PIE_TAIL: [3]String = ["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"]
+
+// Recognise one complete job, including the driver's startup files, hardening
+// and library ordering. Other distributions and configurations use the driver.
+fn pie_command(words: own List<String>, linker: String) ?List<String> {
+    let n: usize = words.len()
+    if (
+        n < 37
+        || words[0] != linker
+        || words[1..<11]
+            != [
+                "--hash-style=gnu",
+                "--build-id",
+                "--eh-frame-hdr",
+                "-m",
+                "elf_x86_64",
+                "-pie",
+                "-dynamic-linker",
+                "/lib64/ld-linux-x86-64.so.2",
+                "-o",
+                "/dev/null",
+            ]
+        || words[(n - 23)..<(n - 2)]
+            != [
+                "--gc-sections",
+                "-z",
+                "nostart-stop-gc",
+                "-z",
+                "text",
+                "-z",
+                "relro",
+                "/dev/null",
+                "--as-needed",
+                "-lm",
+                "--no-as-needed",
+                "-lgcc",
+                "--as-needed",
+                "-lgcc_s",
+                "--no-as-needed",
+                "-lpthread",
+                "-lc",
+                "-lgcc",
+                "--as-needed",
+                "-lgcc_s",
+                "--no-as-needed",
+            ]
+    ) {
+        return null
+    }
+    for i, ending in ["/Scrt1.o", "/crti.o", "/crtbeginS.o", "/crtendS.o", "/crtn.o"] {
+        let at: usize = [11, 12, 13, n - 2, n - 1][i]
+        if !words[at].starts_with("/") || !words[at].ends_with(ending) {
+            return null
+        }
+    }
+    for path in words[14..<(n - 23)] {
+        if !path.starts_with("-L/") {
+            return null
+        }
+    }
+    return words
+}
+
+fn (e: mut Evidence)->pie_link(
+    argv: []String,
+    flags: Flags,
+    env: List<String>,
+    scratch: String,
+    io: std::Io,
+) ?host::RunResult!host::RunError {
+    let at: ?usize = argv.index_of("-o")
+    if (
+        flags.cross != null
+        || flags.sanitizer != core::Sanitizer.None
+        || flags.cc != ["clang"]
+        || at == null
+        || at + 4 + PIE_TAIL.len() > argv.len()
+        || argv[at - 1] != "-pie"
+        || argv[(argv.len() - PIE_TAIL.len())..] != PIE_TAIL
+    ) {
+        return null
+    }
+    let inputs: []String = argv[(at + 2)..<(argv.len() - PIE_TAIL.len())]
+    for word in inputs {
+        if (
+            !word.starts_with("-l")
+            && !(word.starts_with("/") && (word.ends_with(".o") || word.ends_with(".a")))
+        ) {
+            return null
+        }
+    }
+    let job: ?List<String> = e->link_job(object_cache(io), flags, env, argv[1..<at], true, io)
+    if job == null {
+        return null
+    }
+    var command: List<String> = job[..<(job.len() - 16)].clone()
+    command[10] = argv[at + 1].clone()
+    target::append_c_flags(mut command, inputs)
+    target::append_c_flags(mut command, job[(job.len() - 15)..])
+    let run: host::ObservedRun!host::RunError = host::run_observed_link(
+        command,
+        env,
+        scratch,
+        true,
+        io,
+    )
+    if run.error == host::RunError.Interrupted {
+        return host::RunError.Interrupted
+    }
+    // The driver's own diagnostic is part of a failed link's report.
+    if run.error != null || run.result.term != host::Term.Exited{ code: 0 } {
+        return null
+    }
+    e->observe(run.trace, scratch, null, [scratch.clone()])
+    return run.result
+}

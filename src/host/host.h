@@ -259,7 +259,7 @@ int32_t kovac_host_trace_stop(void *trace);
 // An observer on a thread of its own: of process `pid`, or with 0 of the one `kovac_host_spawn` then starts
 // with it. A driver can use a filter for just the calls that name a file. Links also check the
 // executable at each exec stop.
-enum { KOVAC_TRACE_ALL, KOVAC_TRACE_FILTER, KOVAC_TRACE_LINK, KOVAC_TRACE_LLD };
+enum { KOVAC_TRACE_ALL, KOVAC_TRACE_FILTER, KOVAC_TRACE_LINK, KOVAC_TRACE_LLD, KOVAC_TRACE_DIRECT };
 void *kovac_host_trace_start(int32_t pid, int32_t mode);
 // Waits for the tool's end: how many events there are, 0 where some may be missing,
 // SIZE_MAX to retry a link without the observer.
