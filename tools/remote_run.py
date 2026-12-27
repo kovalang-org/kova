@@ -28,7 +28,9 @@ it at the end, as Virtualization.framework never gives back memory the guest tou
 
 --exec runs FILE, a program built here for the host (as `kova build --target=linux-arm64` writes), with
 the ARGs: the file goes over the connection, under ~/kova-runs/exec/ there; no commit is pushed and nothing is
-built. Its standard input is empty. As a prefix, KOVA_INTERNAL_RUNNER="tools/remote_run.py --exec" makes
+built. Its standard input is empty. Absolute arguments naming absent files beside FILE are outputs:
+the program gets fresh paths there, and files it writes come back even on a nonzero exit.
+As a prefix, KOVA_INTERNAL_RUNNER="tools/remote_run.py --exec" makes
 `kova run --target=linux-arm64` run the program there.
 
 linux-arm64 and linux-arm64-16k are one VM (remote_run_vm.yaml next to this file) that boots Fedora's 4 KiB
@@ -125,10 +127,14 @@ def caller(argv):
     if subprocess.run(SSH + [dest, 'true'], stdin=subprocess.DEVNULL).returncode != 0:
         raise NotRun(f'Mac unreachable (ssh {dest} failed)')
     here = Path(__file__).resolve()
+    outputs = ()
     if argv == ['setup']:
         args = ['@setup', (here.parent / 'remote_run_vm.yaml').read_text()]
     elif payload is not None:
-        args = ['@mac-exec', host, os.path.basename(argv[1]), *argv[2:]]
+        program = Path(argv[1]).absolute()
+        outputs = [arg for arg in dict.fromkeys(argv[2:])
+                   if Path(arg).parent == program.parent and not os.path.lexists(arg)]
+        args = ['@mac-exec', host, program.name, str(len(outputs)), *outputs, *argv[2:]]
     else:
         if ref is None and git('status', '--porcelain', '--untracked-files=no'):
             say('uncommitted changes are not included')
@@ -152,7 +158,7 @@ def caller(argv):
     login = f'{LOGIN_ENV}=$(/usr/bin/env -0 | /usr/bin/base64) exec python3 "$@"'
     source = here.with_name('executable.py').read_text() + '\n' + here.read_text()
     command = 'exec "${SHELL:-/bin/sh}" -l -c ' + shlex.join([login, 'python3', '-c', BOOT, source, *args])
-    return relay(SSH + [dest, command], dest, payload)
+    return relay(SSH + [dest, command], dest, payload, outputs)
 
 
 def git(*args):
@@ -169,15 +175,23 @@ def pushed(porcelain, ref):
     return False
 
 
-def relay(argv, where, payload=None):
+def relay(argv, where, payload=None, outputs=()):
     """Run ssh with a stdin pipe held open until it ends: its EOF tells the far side the caller is gone.
 
     A payload goes first on the pipe (`framed`)."""
-    child = subprocess.Popen(argv, stdin=subprocess.PIPE)
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE if outputs else None)
     if payload is not None:
         child.stdin.write(framed(payload))
         child.stdin.flush()
     try:
+        if outputs:
+            # The host sends one frame per requested path, then the program's raw stdout.
+            for path in outputs:
+                data = unframe(child.stdout.fileno())
+                if data is not None:
+                    with open(path, 'xb') as file:
+                        file.write(data)
+            shutil.copyfileobj(child.stdout, sys.stdout.buffer)
         code = child.wait()
     except KeyboardInterrupt:
         child.terminate()
@@ -192,19 +206,23 @@ def framed(payload):
     return str(len(payload)).encode() + b'\n' + payload
 
 
-def unframe():
-    """The payload at the head of standard input, read unbuffered so the watch on it starts after."""
+def unframe(fd=0):
+    """Read one frame without consuming any of the bytes that follow it."""
     header = b''
     while not header.endswith(b'\n'):
-        byte = os.read(0, 1)
+        byte = os.read(fd, 1)
         if not byte:
-            raise NotRun('the caller is gone')
+            raise NotRun('missing frame header')
         header += byte
+    if header == b'-1\n':  # The program did not create this output.
+        return None
+    if not header[:-1].isdigit():
+        raise NotRun('invalid frame header')
     left, chunks = int(header), []
     while left:
-        chunk = os.read(0, min(left, 1 << 20))
+        chunk = os.read(fd, min(left, 1 << 20))
         if not chunk:
-            raise NotRun('the caller is gone')
+            raise NotRun('incomplete frame')
         chunks.append(chunk)
         left -= len(chunk)
     return b''.join(chunks)
@@ -251,7 +269,7 @@ def spawn(argv, quiet=False, feed=None, **kw):
 
     A stdin pipe stays open until the child ends, for a child that watches it as this side does; feed goes
     first on it, framed."""
-    out = subprocess.PIPE if quiet else None
+    out = subprocess.PIPE if quiet else kw.pop('stdout', None)
     with guard:
         if gone.is_set():
             raise NotRun('the caller is gone')
@@ -334,7 +352,7 @@ def mac_exec(host, name, *args):
     runs = mac_env(home)
     watch_caller()
     if host == 'macos':
-        return run_file(runs, payload, name, args)
+        return run_file(runs, payload, name, *args)
     with lock(runs / 'linux.lock', 'the VM', f'{host}: {name}'):
         boot_vm(home, PAGE_SIZES[host])
         code, _ = spawn(vm_ssh(home, shlex.join(['python3', '-c', BOOT, globals()['S'], '@vm-exec', name, *args])),
@@ -349,11 +367,12 @@ def vm_exec(name, *args):
     runs = Path.home() / 'kova-runs'
     runs.mkdir(exist_ok=True)
     watch_caller()
-    return run_file(runs, payload, name, args)
+    return run_file(runs, payload, name, *args)
 
 
-def run_file(runs, payload, name, args):
-    """Write the program under runs/exec, one file per content, and run it with args."""
+def run_file(runs, payload, name, count, *args):
+    """Run the cached program. The first count arguments list outputs; the rest are its argv."""
+    count = int(count)
     folder = runs / 'exec'
     folder.mkdir(exist_ok=True)
     path = folder / (hashlib.sha256(payload).hexdigest()[:16] + '-' + name)
@@ -361,7 +380,18 @@ def run_file(runs, payload, name, args):
         temp = path.with_suffix(f'.{os.getpid()}.part')
         copy_executable(payload, temp)
         temp.rename(path)
-    return timed(name, [str(path), *args])
+    if not count:
+        return timed(name, [str(path), *args])
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as stdout:
+        outputs = {arg: Path(tmp, Path(arg).name) for arg in args[:count]}
+        command = [str(path)] + [outputs.get(arg, arg) for arg in args[count:]]
+        code = timed(name, command, stdout=stdout)
+        for output in outputs.values():
+            written = not output.is_symlink() and output.is_file()
+            sys.stdout.buffer.write(framed(output.read_bytes()) if written else b'-1\n')
+        stdout.seek(0)
+        shutil.copyfileobj(stdout, sys.stdout.buffer)
+        return code
 
 
 def mac_env(home):

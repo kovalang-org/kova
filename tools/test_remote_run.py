@@ -1,5 +1,6 @@
 import fcntl
 import multiprocessing
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -19,10 +20,45 @@ def publish(runs, ready):
         return rename(path, target)
 
     with patch.object(Path, 'rename', together), patch.object(rr, 'say'):
-        sys.exit(rr.run_file(runs, b'#!/bin/sh\nexit 42\n', 'program', []))
+        sys.exit(rr.run_file(runs, b'#!/bin/sh\nexit 42\n', 'program', '0'))
 
 
 class RunFile(unittest.TestCase):
+    def test_exec_returns_only_written_outputs_even_on_failure(self):
+        # Run the ssh command locally, with separate caller and host directories.
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp, 'local')
+            local.mkdir()
+            program = local / 'program'
+            program.write_bytes(b'''#!/bin/sh
+case "$1" in */local/*) exit 1;; esac
+[ "$1" = "$4" ] && [ "$5" = unchanged ] || exit 2
+printf 'stdout\\000'
+printf 'stderr' >&2
+printf 'result\\000' > "$1"
+: > "$2"
+exit 42
+''')
+            ssh = Path(tmp, 'ssh')
+            ssh.write_text(f'''#!{sys.executable}
+import os, shlex, sys
+if sys.argv[-1] != 'true':
+    # Skip the login shell and invoke its Python command directly.
+    os.execv(sys.executable, shlex.split(sys.argv[-1])[5:])
+''')
+            ssh.chmod(0o755)
+            outputs = [local / name for name in ('result file', 'empty', 'absent')]
+            command = [sys.executable, rr.__file__, '--host', 'macos', '--exec', program]
+            result = subprocess.run([*command, *outputs, outputs[0], 'unchanged'], capture_output=True,
+                                    env=dict(os.environ, HOME=tmp, KOVA_REMOTE_HOST='local',
+                                             PATH=tmp + os.pathsep + os.environ['PATH']))
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertEqual(result.stdout, b'stdout\0')
+            self.assertIn(b'stderr', result.stderr)
+            self.assertEqual(outputs[0].read_bytes(), b'result\0')
+            self.assertEqual(outputs[1].read_bytes(), b'')
+            self.assertFalse(outputs[2].exists())
+
     def test_concurrent_publishers_all_run_the_program(self):
         ctx = multiprocessing.get_context('spawn')
         ready = ctx.Barrier(4)
