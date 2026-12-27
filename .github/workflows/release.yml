@@ -14,8 +14,8 @@
 # run only on the newer one.
 # On x86-64 Linux it also counts the instructions of a check of correct programs against the last release's
 # (tools/release/speed.py): over 1% more, or no comparison, stops here, but not a run by hand with `allow_slower`.
-# `publish` requires the main tier and the Linux and macOS archives and checks. Windows failures show in
-# the run but do not prevent a release. `archives_only` builds and checks even a tagged
+# `publish` requires the main tier and all five archives and their checks, including both Windows installs.
+# `archives_only` builds and checks even a tagged
 # version, skipping the tier, draft and publication. Otherwise a run by hand publishes only on main with `publish`
 # ticked; on main without it, the run replaces the version's earlier drafts. Other branches and forks
 # only check the code, never creating even a draft. Publishing deletes the version's drafts,
@@ -129,7 +129,9 @@ jobs:
   build:
     needs: [version, darwin, linux-kits]
     outputs:
-      linux_x64: ${{ steps.linux_x64.outputs.sha256 }}
+      linux-x86_64: ${{ steps.digest.outputs.linux-x86_64 }}
+      linux-arm64: ${{ steps.digest.outputs.linux-arm64 }}
+      macos-arm64: ${{ steps.digest.outputs.macos-arm64 }}
     strategy: &platforms
       fail-fast: false
       matrix:
@@ -156,9 +158,6 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/release"
           bash tools/release/linux.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/cross" "$DARWIN_MANIFEST"
-      - id: linux_x64
-        if: matrix.platform == 'linux-x86_64'
-        run: echo "sha256=$(cut -d' ' -f1 "$RUNNER_TEMP/release/SHA256SUMS")" >> "$GITHUB_OUTPUT"
       - name: Build the archive twice and check it on macOS 15
         if: runner.os == 'macOS'
         env:
@@ -167,6 +166,8 @@ jobs:
           test "$(uname -m)" = arm64
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
           python3 -B tools/release/macos.py "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256" "$RUNNER_TEMP/release"
+      - id: digest
+        run: echo "${{ matrix.platform }}=$(cut -d' ' -f1 "$RUNNER_TEMP/release/SHA256SUMS")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.platform }}
@@ -253,7 +254,6 @@ jobs:
         if: runner.os == 'macOS' && !cancelled()
         run: python3 tools/runtime_conformance.py host
 
-  # Keep both Windows zips for testing only. Neither is one of publish's archive-* artifacts.
   windows-zip:
     needs: build
     strategy: &windows
@@ -280,7 +280,7 @@ jobs:
           path: ${{ runner.temp }}/linux
       - id: zip
         env:
-          EXPECTED: ${{ needs.build.outputs.linux_x64 }}
+          EXPECTED: ${{ needs.build.outputs.linux-x86_64 }}
         run: |
           linux="$RUNNER_TEMP/linux/kova-linux-x86_64.tar.gz"
           echo "$EXPECTED  $linux" | sha256sum -c -
@@ -289,14 +289,14 @@ jobs:
           echo "$TARGET=$(cut -d' ' -f1 "$RUNNER_TEMP/release/SHA256SUMS")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.target }}
+          name: archive-${{ matrix.target }}
           path: ${{ runner.temp }}/release
           if-no-files-found: error
           retention-days: 7
           overwrite: true
 
   windows-install:
-    needs: windows-zip
+    needs: [build, windows-zip]
     strategy: *windows
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -315,19 +315,42 @@ jobs:
             /tools/gate/windows_host.h
             /tests/cases/c-abi/c_callbacks/
             /tests/cases/programs/hello/
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &downloads
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-${{ matrix.target }}
-          path: release
+          pattern: archive-*
+          path: dist
+      # Stage only the named files. An expired artifact or a missing job output must fail the check.
+      - &stage
+        name: Check all five archives against the builds and include the PowerShell installer
+        env:
+          LINUX_ARM: ${{ needs.build.outputs.linux-arm64 }}
+          LINUX_X64: ${{ needs.build.outputs.linux-x86_64 }}
+          MAC_ARM: ${{ needs.build.outputs.macos-arm64 }}
+          WINDOWS_ARM: ${{ needs.windows-zip.outputs.windows-arm64 }}
+          WINDOWS_X64: ${{ needs.windows-zip.outputs.windows-x86_64 }}
+        run: |
+          mkdir release
+          cp install.ps1 release/
+          cd release
+          sha256sum install.ps1 > SHA256SUMS
+          archive() {
+            local file="kova-$1.$2"
+            mv "../dist/archive-$1/$file" .
+            echo "$3  $file" >> SHA256SUMS
+          }
+          archive linux-arm64 tar.gz "$LINUX_ARM"
+          archive linux-x86_64 tar.gz "$LINUX_X64"
+          archive macos-arm64 tar.gz "$MAC_ARM"
+          archive windows-arm64 zip "$WINDOWS_ARM"
+          archive windows-x86_64 zip "$WINDOWS_X64"
+          sha256sum --strict --check SHA256SUMS
       - env:
           TARGET: ${{ matrix.target }}
-          EXPECTED: ${{ needs.windows-zip.outputs[matrix.target] }}
-        run: |
-          echo "$EXPECTED  release/kova-$TARGET.zip" | sha256sum -c -
-          python tools/release/check_windows.py --target="$TARGET" release "$GITHUB_SHA"
+        run: python tools/release/check_windows.py --target="$TARGET" release "$GITHUB_SHA"
 
   publish:
-    needs: [version, tests, build, check]
+    needs: [version, tests, build, check, windows-zip, windows-install]
     if: ${{ !inputs.archives_only && github.repository == 'kovalang-org/kova' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -337,15 +360,10 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: tools/release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: archive-*
-          path: dist  # dist/archive-<platform>/: the archive and a SHA256SUMS of it alone
-      # Each platform by name: one whose artifact has expired by a late rerun fails here, before a release lacks it.
-      - name: One SHA256SUMS of every archive, sorted by name
-        run: sort -k2 dist/archive-{linux-arm64,linux-x86_64,macos-arm64}/SHA256SUMS > SHA256SUMS
+      - *downloads
+      - *stage
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
           PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish) }}
-        run: python3 tools/release/publish.py "$VERSION" dist/archive-*/kova-*.tar.gz SHA256SUMS
+        run: python3 tools/release/publish.py "$VERSION" release/*

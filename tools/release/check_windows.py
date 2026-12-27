@@ -81,8 +81,9 @@ def check(shell, release, commit, url, key, tmp, target):
     print(shell, flush=True)
     root = tmp / 'Kova for 李'
     mirror = tmp / 'downloads'
-    shutil.copytree(release, mirror)
+    mirror.mkdir()
     archive = mirror / f'kova-{target.name}.zip'
+    shutil.copy(release / archive.name, archive)
     # Two different distributions of the same version: even a rebuild must leave a running command alone.
     with zipfile.ZipFile(archive, 'a') as z:
         z.comment = b'first build'
@@ -155,7 +156,7 @@ def check(shell, release, commit, url, key, tmp, target):
         if running.stdout.readline().strip() != b'ready':
             raise ValueError('kova run failed to start')
         with ThreadPoolExecutor(2) as pool:
-            a, b = pool.submit(install), pool.submit(install)
+            a, b = pool.submit(install, command, KOVA_DOWNLOAD_URL=str(release)), pool.submit(install)
             new = a.result()
             if new != b.result() or new == first:
                 raise ValueError('simultaneous installs did not select one new version')

@@ -164,7 +164,7 @@ To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On
 
 On x86-64 Linux with Clang and LLD, run `python3 tools/release/windows.py --target=windows-arm64 LINUX_INSTALL OUT` with the extracted x86-64 Linux archive of this commit. Its compiler builds `kova.exe` twice, and its cross targets, including the Mac's archives, go into the zip. [windows.py](../release/windows.py) compares both zips byte for byte. On a disposable Windows machine, `python tools/release/check_windows.py --target=windows-arm64 OUT COMMIT` tests both PowerShell versions and the installed compiler. It temporarily changes the user's Path. For x86-64 use `--target=windows-x86_64` in both commands. The check runs a program with C, links a C host against a DLL, and on arm64 also reinstalls from an emulated x86-64 PowerShell.
 
-The workflow keeps the zips and their checksums as `release-windows-x86_64` and `release-windows-arm64`, not release assets. A failed or missing Windows runner does not hold up the Linux and Mac release.
+Both Windows runners install from the same five archives, `install.ps1` and `SHA256SUMS` that the workflow publishes. A missing archive or a failed install stops the release.
 
 ### Rehearsing a release
 
