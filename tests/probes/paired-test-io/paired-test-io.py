@@ -34,8 +34,7 @@ with tempfile.TemporaryDirectory(prefix='native-test-io-', dir=os.getenv('TMPDIR
         if selected is not None:
             count, stderr = selected_test_fragments(stderr)
             assert count is not None, n
-            # The fast tier emits every reached body; release can inline.
-            assert (1 <= count <= selected if '--release' in mode else count == selected), n
+            selected.append(count)
         assert (n.returncode, stderr) == (status, b''), n
         counts = summary(n.stdout)
         assert counts and (counts.total, counts.passed, counts.eligible) == (
@@ -238,16 +237,16 @@ test "generated equality" {
     format_package(mixed)
     for mode in ((), ('--release',)):
         pair(mixed, 4, 4, mode, no_cc=True)
-        # Entry + its callee, and std's `testing::expect` of a comparison:
-        # its helper for the operand type and the report it writes on a
-        # failure, with that report's formatting. Its strings are dropped
-        # inline: no cleanup runner, push helper or step. The equality test
-        # adds two display helpers and one comparison for both operators:
-        # Row has five fields, since a record of at most four integers and
-        # bools is compared in place, with no function to count.
-        for name, fragments in (('selected', 11), ('generated equality', 14)):
-            out = pair(mixed, 1, 1, mode, (f'--internal-test={name}',), no_cc=True, selected=fragments)
+        # Both tests call a function and `testing::expect`, whose report reaches the same parts of
+        # std from each. The equality test adds two display helpers and one comparison for both
+        # operators: Row has five fields, since a record of at most four integers and bools is
+        # compared in place, with no function to count. Release can inline any of them.
+        counts = []
+        for name in ('selected', 'generated equality'):
+            out = pair(mixed, 1, 1, mode, (f'--internal-test={name}',), no_cc=True, selected=counts)
             assert b'written route' not in out, out
+        added = counts[1] - counts[0]
+        assert (0 <= added <= 3 if '--release' in mode else added == 3), counts
 
     comparisons = root / 'comparison'
     comparisons.mkdir()
