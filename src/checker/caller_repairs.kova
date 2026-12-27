@@ -9,6 +9,7 @@ import kova_compiler::ast
 import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::parser
 import kova_compiler::tables
 
 // The function, test or anonymous function a repair is written in.
@@ -824,7 +825,11 @@ fn (p: PassedCapability).held() bool {
 fn (p: PassedCapability).in_turn() String {
     var out: String = ""
     if p.callers.len() > 0 {
-        out->append("; so does each caller that lacks it, in turn: ")
+        if p.unsure || p.partial {
+            out->append("; so does each caller that lacks it, including ")
+        } else {
+            out->append("; so does each caller that lacks it, in turn: ")
+        }
     }
     for k, x in p.callers {
         if k > 0 {
@@ -899,6 +904,8 @@ struct RepairCallee {
     cap: bool = false,
     fails: bool = false,
     calls: ?FoundCallers = null,
+    // The name alone cannot identify the method.
+    shared: bool = false,
 }
 
 struct RepairTurn {
@@ -931,6 +938,7 @@ fn (b: mut BodyInput)->chain_visit(up: mut RepairChain, i: usize) !tables::RowEr
             // Without the receiver's type, a name that two types share proves nothing.
             if try b.shares_method_name(b.types.loaded_declaration(slot).callee) {
                 up.unsure = true
+                up.callees[i].shared = true
             }
         }
         let sig: tables::Callee = b.types.loaded_declaration(slot).callee.clone()
@@ -976,6 +984,9 @@ fn (b: mut BodyInput)->chain_visit(up: mut RepairChain, i: usize) !tables::RowEr
             panic("missing call list")
         }
         let call: CallerCall = current.calls[j]
+        if up.callees[i].shared && !b.is_called_on(slot, call) {
+            continue
+        }
         if call.anon {
             let short: String = b.types.loaded_declaration(slot).callee.short
             if needs_cap {
@@ -998,6 +1009,42 @@ fn (b: mut BodyInput)->chain_visit(up: mut RepairChain, i: usize) !tables::RowEr
             try b->chain_cant(mut up, call, RepairNeed.Fails)
         }
     }
+}
+
+// The caller may not have been checked yet. Its signature gives us the
+// types of its parameters, including its receiver, but not its locals.
+fn (b: BodyInput).is_called_on(slot: u32, call: CallerCall) bool {
+    let owner: ?u32 = b.types.loaded_declaration(slot).callee.owner
+    let unit: tables::Unit = b.files.unit(call.file)
+    let arena: ast::Arena = unit.file.arena
+    let made: ast::ExprKind = arena.expr(call.e).kind
+    let value: ast::ExprKind
+    match made {
+        ast::ExprKind.MethodCall => {
+            value = arena.expr(parser::strip_parens(made.object, arena)).kind
+        }
+        _ => return false
+    }
+    let name: String
+    match value {
+        ast::ExprKind.Name => name = unit.src.spelling(value.text)
+        _ => return false
+    }
+    match unit.file.decls[call.decl] {
+        ast::Decl.Func => {}
+        _ => return false
+    }
+    let caller: ?u32 = b.chain_sig_of(call)
+    if caller == null {
+        return false
+    }
+    for p in b.types.loaded_declaration(caller).callee.types.params {
+        if p.name == name {
+            let of: ?u32 = p.type.named_index()
+            return of != null && b.types.row(of).decl(of) == owner
+        }
+    }
+    return false
 }
 
 fn (b: mut BodyInput)->chain_cant(
