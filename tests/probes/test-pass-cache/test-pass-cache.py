@@ -401,7 +401,8 @@ for n in range(3):
         verdicts(run(cwd=side, **together), **dict.fromkeys(names[side], 'cached'))
 
 # Change an installation without touching the compiler binary or emitted test image.
-install = work / 'install/kova'
+# macOS saves a pass only if no directory up to the one that holds `bin` changed, so that isn't `work`.
+install = work / 'install/bin/kova'
 rel_runtime = Path('kova-runtime/libkova-runtime-dev.so' if LINUX else 'kova-runtime/libkova-runtime-dev-threads.dylib')
 runtime = install.parent / rel_runtime
 runtime.parent.mkdir(parents=True)
