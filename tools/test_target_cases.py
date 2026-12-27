@@ -26,47 +26,19 @@ def setUpModule():
     reuse.USED_BY = ()
 
 
-class Ratchet(unittest.TestCase):
-    def test_parses_passes_and_known_failures_and_writes_them_back(self):
-        text = '# header\nb\na\n\n# known\nfail c: no traces yet\n'
-        ratchet = tc.parse_ratchet(text)
-        self.assertEqual(ratchet.passing, {'a', 'b'})
-        self.assertEqual(ratchet.failing, {'c': 'no traces yet'})
-        self.assertEqual(tc.parse_ratchet(tc.format_ratchet('linux-arm64', ratchet)), ratchet)
-        with self.assertRaises(ValueError):
-            tc.parse_ratchet('fail c\n')  # a known failure says why
-        with self.assertRaises(ValueError):
-            tc.parse_ratchet('c\nfail c: why\n')
-        with self.assertRaises(ValueError):
-            tc.parse_ratchet('qemu c: why\nfail c: why\n')
+class Exceptions(unittest.TestCase):
+    def test_only_exceptions_with_reasons(self):
+        exceptions = tc.parse_exceptions('# header\nfail c: no traces yet\neither d: depends on permissions\n')
+        self.assertEqual(exceptions.names(), {'c', 'd'})
+        for bad in ('fail c', 'c', 'qemu c: why\nfail c: why', 'decline', 'either : why'):
+            with self.assertRaises(ValueError, msg=bad):
+                tc.parse_exceptions(bad)
 
-    def test_a_page_has_a_ratchet_and_no_lane_on_a_machine(self):
-        self.assertIn('browser-wasm', tc.RATCHETS)
+    def test_a_page_has_exceptions_and_no_lane_on_a_machine(self):
+        self.assertIn('browser-wasm', tc.PASSES)
         self.assertNotIn('browser-wasm', {**tc.NATIVE, **tc.REMOTE_LANES})
         *_, script = tc.TARGETS['browser-wasm'].split()
         self.assertTrue(Path(script).is_file())
-
-    def test_a_qemu_line_is_a_pass_natively_and_a_known_failure_under_qemu(self):
-        ratchet = tc.parse_ratchet('a\nqemu b: no library for qemu-user\nfail c: why\n')
-        self.assertEqual(ratchet.qemu, {'b': 'no library for qemu-user'})
-        self.assertEqual(tc.parse_ratchet(tc.format_ratchet('linux-arm64', ratchet)), ratchet)
-        self.assertEqual(ratchet.on(qemu=False), tc.Ratchet({'a', 'b'}, {'c': 'why'}))
-        self.assertEqual(ratchet.on(qemu=True), tc.Ratchet({'a'}, {'b': 'no library for qemu-user', 'c': 'why'}))
-
-    def test_judge_fails_regressions_and_unknown_failures_and_finds_new_passes(self):
-        ratchet = tc.Ratchet({'kept', 'lost', 'gone'}, {'known': 'why'})
-        report = rows(kept='pass', lost='decline', known='fail', wrong='fail', fresh='pass', later='decline')
-        problems, new, stale = tc.judge('linux-arm64', report, ratchet, existing=set(report))
-        self.assertEqual(problems, ['FAIL lost: passed on linux-arm64 before, now decline: error[not-supported]: x',
-                                    'FAIL wrong: wrong result on linux-arm64'])
-        self.assertEqual((new, stale), (['fresh'], ['gone']))
-
-    def test_judge_fails_a_passing_case_the_report_lacks_where_the_lane_ran_it(self):
-        ratchet = tc.Ratchet({'kept', 'unrun'})
-        report = rows(kept='pass')
-        self.assertEqual(tc.judge('linux-arm64', report, ratchet, existing={'kept', 'unrun'})[0],
-                         ["FAIL unrun: passed on linux-arm64 before, now missing from the lane's report"])
-        self.assertEqual(tc.judge('linux-arm64', report, ratchet, existing={'kept', 'unrun'}, scope=['kept'])[0], [])
 
 
 class Sample(unittest.TestCase):
@@ -108,105 +80,109 @@ class Check(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.addCleanup(patch.stopall)
         patch.object(tc, 'ROOT', self.root).start()
-        patch.object(tc, 'corpus', return_value={'a', 'b', 'c'}).start()
+        self.paths = {name: self.root / name for name in 'abc'}
+        for case in self.paths.values():
+            case.mkdir()
+            (case / 'runs.txt').write_text('main\n')
+            (case / 'expected.txt').write_text('exit: 0\n\nrun: main\nexit: 0\n')
+        patch.object(tc, 'case_paths', return_value=self.paths).start()
         (self.root / 'tests/targets').mkdir(parents=True)
         self.path = self.root / 'tests/targets/linux-arm64.txt'
-        self.path.write_text(tc.format_ratchet('linux-arm64', tc.Ratchet({'a', 'old'}, {'c': 'why'})))
+        self.path.write_text('fail c: why\n')
         self.report = self.root / 'report.jsonl'
 
-    def check(self, report, **kwargs):
+    def check(self, report, target='linux-arm64', **kwargs):
         self.report.write_text(''.join(json.dumps(row) + '\n' for row in report.values()))
         out = io.StringIO()
-        return tc.check('linux-arm64', self.report, out=out, **kwargs), out.getvalue()
+        return tc.check(target, self.report, out=out, **kwargs), out.getvalue()
 
-    def test_new_passes_fail_until_recorded_and_record_drops_removed_cases(self):
-        report = rows(a='pass', b='pass', c='pass')
-        status, text = self.check(report)
-        self.assertEqual(status, 1)
-        self.assertIn("FAIL: 2 case(s) pass on linux-arm64 that tests/targets/linux-arm64.txt doesn't name as passing: b, c", text)
-        self.assertIn('--only linux-arm64 --filter==b,=c -Dupdate=true', text)
-        self.assertEqual(self.check(report, new_ok=True)[0], 1)  # `old` no longer exists
-        status, text = self.check(report, qemu=True, record=True)
-        self.assertEqual(status, 0, text)
-        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a', 'b', 'c'}))
-        self.assertEqual(self.check(report), (0, 'target cases: linux-arm64: 3 passed (0 beyond the ratchet), '
-                                                 '0 not yet, 0 failed (0 known), 0 not run\n'))
+    def test_unlisted_passes_need_no_edit_and_stale_exceptions_fail(self):
+        self.assertEqual(self.check(rows(a='pass', b='pass', c='fail'))[0], 0)
+        self.assertIn('delete', self.check(rows(a='pass', b='pass', c='pass'))[1])
+        del self.paths['c']
+        self.assertIn('delete', self.check(rows(a='pass'), scope={'a'})[1])
 
-    def test_removed_cases_alone_fail_naming_a_command_that_drops_them_from_every_ratchet(self):
-        macos = self.root / 'tests/targets/macos-arm64.txt'
-        macos.write_text(tc.format_ratchet('macos-arm64', tc.Ratchet({'b', 'old'}, {'gone': 'why'}, {'c': 'why'})))
-        status, text = self.check(rows(a='pass', c='fail'), qemu=True)
-        self.assertEqual(status, 1)
-        # No --filter: one that names only removed cases selects nothing, so `fast` records nothing.
-        self.assertIn('names case(s) that no longer exist: old; drop them: python3 tools/target_cases.py drop-removed',
-                      text)
-        out = io.StringIO()
-        with patch('sys.stdout', out):
-            self.assertEqual(tc.main(['drop-removed']), 0)
-        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a'}, {'c': 'why'}))
-        self.assertEqual(tc.read_ratchet('macos-arm64'), tc.Ratchet({'b'}, {}, {'c': 'why'}))
-        self.assertEqual(self.check(rows(a='pass', c='fail'), qemu=True), (
-            0, 'target cases: linux-arm64: 1 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known), 0 not run\n'))
-        self.assertIn('target ratchet: linux-arm64: dropped 1 removed case(s)\n  - old\n'
-                      'target ratchet: macos-arm64: dropped 2 removed case(s)\n  - gone\n  - old\n', out.getvalue())
-        self.assertNotIn('macos-arm64-written', out.getvalue())
-        self.assertFalse((self.root / 'tests/targets/macos-arm64-written.txt').exists())  # nothing to drop: untouched
-        out = io.StringIO()
-        tc.drop_removed(out)
-        self.assertEqual(out.getvalue(), 'target ratchet: no ratchet names a removed case\n')
+    def test_a_shard_cannot_lose_a_row_or_skip_a_program(self):
+        self.assertEqual(self.check(rows(unknown='pass'), scope={'unknown'})[0], 1)
+        for report in (rows(a='pass'), rows(a='pass', b='not-run'), rows(a='pass', b='fail'),
+                       rows(a='pass', b='invalid'), rows(a='pass', b='pass', c='fail')):
+            self.assertEqual(self.check(report, scope={'a', 'b'})[0], 1)
+        (self.paths['b'] / 'needs.txt').write_text('targets: macos-arm64\n')
+        self.assertEqual(self.check(rows(a='pass', b='not-run'), scope={'a', 'b'}, sampled=True)[0], 0)
+        (self.paths['b'] / 'needs.txt').write_text('tools: missing\n')
+        self.assertEqual(self.check(rows(a='pass', b='not-run'), scope={'a', 'b'})[0], 1)
+
+    def test_the_plan_uses_the_remote_hosts_snapshot_and_devices(self):
+        case = self.paths['a']
+        mac = tc.PASSES['macos-arm64-written']
+        (case / 'expected-macos.txt').write_text('# no execution here\nexit: 0\n')
+        self.assertFalse(tc.runnable(mac, case))
+        (case / 'expected-macos.txt').unlink()
+        self.assertTrue(tc.runnable(mac, case))
+        (case / 'runs.txt').write_text('main > /dev/full\n')
+        (case / 'expected.txt').write_text('exit: 0\n\nrun: main > /dev/full\nexit: 1\n')
+        self.assertFalse(tc.runnable(mac, case))
+        self.assertFalse(tc.runnable(tc.PASSES['windows-x86_64'], case))
+        self.assertTrue(tc.runnable(tc.PASSES['linux-arm64'], case))
+
+    def test_duplicate_or_unterminated_row(self):
+        row = json.dumps(rows(a='pass')['a'])
+        for text in (row, (row + '\n') * 2):
+            self.report.write_text(text)
+            self.assertEqual(tc.check('linux-arm64', self.report, scope={'a'}, out=io.StringIO()), 1)
 
     def test_a_report_cut_off_mid_row_fails_in_one_line(self):
         whole = ''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='pass').values())
         for cut in (whole[:-10], whole + '{"case": "c"}\n', whole + '[1]\n'):
             self.report.write_text(cut)
             out = io.StringIO()
-            self.assertEqual(tc.check('linux-arm64', self.report, record=True, qemu=True, out=out), 1)
+            self.assertEqual(tc.check('linux-arm64', self.report, qemu=True, out=out), 1)
             self.assertEqual(out.getvalue().count('\n'), 1, out.getvalue())
             self.assertIn(f'FAIL: linux-arm64: {self.report} is cut off: line ', out.getvalue())
-        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a', 'old'}, {'c': 'why'}))  # nothing recorded
 
-    def test_a_sample_is_judged_on_its_cases_alone_and_says_so(self):
-        self.path.write_text(tc.format_ratchet('linux-arm64', tc.Ratchet({'a', 'b'})))
-        # `b` passes but is outside the sample: neither run nor missing.
-        self.assertEqual(self.check(rows(a='pass'), scope={'a'}, sampled=True, new_ok=True), (
-            0, 'target cases: linux-arm64: 1 passed (0 beyond the ratchet), 0 not yet, 0 failed (0 known), 0 not run; '
-               'a sample: 1 of the 2 cases the ratchet names as passing, 3 a subject\n'))
-        status, text = self.check(rows(a='decline'), scope={'a'}, sampled=True, new_ok=True)
-        self.assertEqual(status, 1)
-        self.assertIn('FAIL a: passed on linux-arm64 before, now decline', text)
+    def test_qemu_exceptions_must_pass_natively_and_either_still_has_to_run(self):
+        self.path.write_text('qemu a: library missing\neither b: depends on permissions\n')
+        for status in ('pass', 'fail'):
+            self.assertEqual(self.check(rows(a='pass', b=status), scope='ab')[0], 0)
+            self.assertEqual(self.check(rows(a='fail', b=status), scope='ab', qemu=True)[0], 0)
+        self.assertEqual(self.check(rows(a='fail'), scope='a')[0], 1)
+        self.assertIn('delete', self.check(rows(a='pass'), scope='a', qemu=True)[1])
+        for status in ('not-run', 'decline'):
+            self.assertEqual(self.check(rows(b=status), scope='b')[0], 1)
 
-    def test_record_keeps_a_regression_failing(self):
-        status, text = self.check(rows(a='decline', b='not-run', c='fail'), qemu=True, record=True)
-        self.assertEqual(status, 1)
-        self.assertIn('FAIL a: passed on linux-arm64 before, now decline', text)
-        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a'}, {'c': 'why'}))
+    def test_declines_on_linux_need_both_a_qemu_exception_and_a_cause(self):
+        self.path.write_text('qemu a: library missing\ndecline error[not-supported]: x\n')
+        self.assertEqual(self.check(rows(a='decline'), scope='a', qemu=True)[0], 0)
+        self.assertEqual(self.check(rows(a='decline'), scope='a')[0], 1)
+        self.assertEqual(self.check(rows(b='decline'), scope='b', qemu=True)[0], 1)
+        self.path.write_text('qemu a: library missing\n')
+        self.assertIn('decline error[not-supported]: x', self.check(rows(a='decline'), scope='a', qemu=True)[1])
 
+    def test_declines_match_the_stated_limit_not_the_case_or_caller(self):
+        self.path.with_name('browser-wasm.txt').write_text('decline a page has no files\n')
+        report = rows(a='decline')
+        report['a']['first_blocker'] = "x:1:1: error[target-lacks]: `fs::stat` isn't available on `browser-wasm`: a page has no files"
+        self.assertEqual(self.check(report, 'browser-wasm', scope='a')[0], 0)
+        report['a']['blockers'] = [report['a']['first_blocker'], "c.h:1:1: error[c-header]: 'other.h' not found"]
+        self.assertIn("FAIL a: decline error[c-header]: 'other.h' not found", self.check(report, 'browser-wasm', scope='a')[1])
 
-    def test_a_qemu_line_holds_natively_and_is_excused_under_qemu(self):
-        self.path.write_text(tc.format_ratchet('linux-arm64', tc.Ratchet({'a'}, {}, {'b': 'qemu remaps signals'})))
-        status, text = self.check(rows(a='pass', b='fail'))
-        self.assertEqual(status, 1)
-        self.assertIn('FAIL b: passed on linux-arm64 before, now fail', text)
-        self.assertEqual(self.check(rows(a='pass', b='pass'))[0], 0)
-        self.assertEqual(self.check(rows(a='pass', b='fail'), qemu=True)[0], 0)
-        self.assertEqual(self.check(rows(a='pass', b='decline'), qemu=True)[0], 0)
-        # Under qemu-user a pass of it is new, and moves up when recorded.
-        status, text = self.check(rows(a='pass', b='pass'), qemu=True)
-        self.assertEqual(status, 1)
-        self.assertIn("FAIL: 1 case(s) pass on linux-arm64 that tests/targets/linux-arm64.txt doesn't name as passing: b", text)
-        self.assertEqual(self.check(rows(a='pass', b='pass'), qemu=True, record=True)[0], 0)
-        self.assertEqual(tc.read_ratchet('linux-arm64'), tc.Ratchet({'a', 'b'}))
+    def test_a_browser_sample_or_full_run_cannot_decline_every_build(self):
+        self.path.with_name('browser-wasm.txt').write_text('decline error[not-supported]: x\n')
+        report = rows(a='decline', b='decline', c='decline')
+        for options in ({}, dict(scope={'a', 'b', 'c'}, sampled=True)):
+            status, text = self.check(report, 'browser-wasm', **options)
+            self.assertEqual(status, 1)
+            self.assertIn('0 passed, 3 declined', text)
+            self.assertIn('must pass more cases', text)
+        self.assertEqual(self.check(rows(a='pass', b='pass', c='decline'), 'browser-wasm')[0], 0)
 
     def test_a_case_refused_for_a_tool_this_host_lacks_is_not_run_not_failed(self):
         refused = 'error[not-supported]: a program with C for linux-arm64 builds with Clang, and there is no `clang` on the PATH: install Clang'
         report = {'a': {'case': 'a', 'status': 'decline', 'first_blocker': refused}, 'c': {'case': 'c', 'status': 'fail'}}
-        status, text = self.check(report, new_ok=True, missing=['clang'])
-        self.assertEqual(status, 1, text)  # `old` no longer exists, nothing else
-        self.assertNotIn('FAIL a', text)
-        self.assertIn('0 not yet, 1 failed (1 known), 1 not run', text)
+        status, text = self.check(report, scope='ac', missing=['clang'])
+        self.assertEqual(status, 0, text)
         self.assertIn("not run: 1 case(s) build with `clang`, which isn't on the PATH here: a", text)
-        # Where the tool is on the PATH, the same refusal is a regression.
-        self.assertIn('FAIL a: passed on linux-arm64 before, now decline', self.check(report, missing=['ld.lld'])[1])
+        self.assertIn('FAIL a:', self.check(report, scope='ac', missing=['ld.lld'])[1])
 
     def test_the_cross_c_tools_follow_cc_as_kova_does(self):
         self.assertEqual(tc.cross_c_tools({}), ['clang', 'ld.lld'])
@@ -217,36 +193,6 @@ class Check(unittest.TestCase):
         header = {'status': 'decline', 'first_blocker': "c.h:1:1: error[c-header]: 'stdio.h' not found"}
         self.assertEqual(tc.unbuilt({'a': header}, ['emcc']), {'a': 'emcc'})
         self.assertEqual(tc.unbuilt({'a': header}, ['clang']), {})
-
-
-    def test_a_target_with_no_qemu_lane_records_on_its_machine_and_notes_removed_cases(self):
-        path = self.root / 'tests/targets/macos-arm64.txt'
-        path.write_text(tc.format_ratchet('macos-arm64', tc.Ratchet({'a', 'old'}, {'c': 'why'})))
-        self.assertIn('Written by `python3 tools/target_cases.py remote macos-arm64 REPORT --record`', path.read_text())
-        self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='pass', c='fail').values()))
-        out = io.StringIO()
-        self.assertEqual(tc.check('macos-arm64', self.report, new_ok=True, out=out), 0)
-        self.assertIn('note: tests/targets/macos-arm64.txt names case(s) that no longer exist: old', out.getvalue())
-        self.assertIn('record them: python3 tools/target_cases.py remote macos-arm64 REPORT --record', out.getvalue())
-        self.assertEqual(tc.check('macos-arm64', self.report, out=io.StringIO()), 1)
-        self.assertEqual(tc.check('macos-arm64', self.report, record=True, out=io.StringIO()), 0)
-        self.assertEqual(tc.read_ratchet('macos-arm64'), tc.Ratchet({'a', 'b'}, {'c': 'why'}))
-        with self.assertRaises(SystemExit), patch('sys.stderr', io.StringIO()):
-            tc.main(['check', 'linux-arm64', str(self.report), '--record'])  # it records under qemu-user
-
-    def test_the_macos_written_pass_has_a_ratchet_of_its_own_recorded_from_the_mac(self):
-        self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows(a='pass', b='fail').values()))
-        out = io.StringIO()
-        self.assertEqual(tc.check('macos-arm64-written', self.report, record=True, out=out), 1)  # b failed
-        path = self.root / 'tests/targets/macos-arm64-written.txt'
-        self.assertEqual(tc.read_ratchet('macos-arm64-written'), tc.Ratchet({'a'}))
-        self.assertIn("pass on macos-arm64-written (written executables, linked by kova's own Mach-O linker)",
-                      path.read_text())
-        self.assertIn('Written by `python3 tools/target_cases.py remote macos-arm64 REPORT --record`', path.read_text())
-        self.assertFalse((self.root / 'tests/targets/macos-arm64.txt').exists())
-        with patch.object(tc, 'check', return_value=0) as check:
-            self.assertEqual(tc.main(['check', 'macos-arm64-written', str(self.report)]), 0)
-        self.assertEqual(check.call_args.args, ('macos-arm64-written', str(self.report)))
 
 
 class NativeProbes(unittest.TestCase):
@@ -341,7 +287,7 @@ class Remote(unittest.TestCase):
         self.assertIn('FAIL: the lane on linux-arm64-16k ran on no kernel with 16384-byte pages', out.getvalue())
 
 
-    def test_the_mac_lane_checks_no_page_size_judges_each_pass_apart_and_records_when_asked(self):
+    def test_the_mac_lane_checks_no_page_size_judges_each_pass_apart(self):
         a, b = (json.dumps({'case': name, 'status': 'pass'}) for name in 'ab')
         ran = lane_output(returncode=0, stdout='target host: mac, Darwin 27.2.0 arm64, 16384-byte pages\n'
                                  f'{tc.ROW}macos-arm64 {a}\n{tc.ROW}macos-arm64-written {b}\n'
@@ -351,7 +297,7 @@ class Remote(unittest.TestCase):
                 patch.object(tc, 'run_streamed', ran) as run, \
                 patch.object(tc, 'check', return_value=0) as check, patch('sys.stdout', out):
             report = Path(tmp) / 'cases.jsonl'
-            self.assertEqual(tc.remote('macos-arm64', report, tls=True, record=True, first=True), 0)
+            self.assertEqual(tc.remote('macos-arm64', report, tls=True, first=True), 0)
             self.assertEqual(report.read_text(), a + '\n')
             self.assertEqual((Path(tmp) / 'cases-written.jsonl').read_text(), b + '\n')
             self.assertEqual((Path(tmp) / 'cases-checked-heap.jsonl').read_text(), a + '\n')
@@ -361,7 +307,7 @@ class Remote(unittest.TestCase):
         self.assertEqual([c.args for c in check.call_args_list],
                          [('macos-arm64', report), ('macos-arm64-written', Path(tmp) / 'cases-written.jsonl'),
                           ('macos-arm64-checked-heap', Path(tmp) / 'cases-checked-heap.jsonl')])
-        self.assertEqual(check.call_args.kwargs, {'record': True, 'new_ok': False, 'scope': None, 'sampled': False})
+        self.assertEqual(check.call_args.kwargs, {'scope': None, 'sampled': False})
         self.assertNotIn(tc.ROW, out.getvalue())
         # A pass that wrote no rows fails the lane.
         ran.stdout = f'{tc.ROW}macos-arm64 {a}\n'
@@ -379,8 +325,8 @@ class Remote(unittest.TestCase):
                                'cases: the run stopped before its last case: Interrupted\n')
         out = io.StringIO()
 
-        def check(ratchet, path, **_):
-            print(f'judged {ratchet}: {path.read_text().strip()}', file=out)
+        def check(exceptions, path, **_):
+            print(f'judged {exceptions}: {path.read_text().strip()}', file=out)
             return 0
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc, 'run_streamed', ran), \
                 patch.object(tc, 'check', check), patch('sys.stdout', out):
@@ -425,7 +371,7 @@ class Filter(unittest.TestCase):
 
     def test_a_filtered_remote_run_passes_its_words_and_judges_only_the_selected_cases(self):
         a = json.dumps({'case': 'a', 'status': 'pass'})
-        ran = lane_output(returncode=0, stdout=''.join(f'{tc.ROW}{p.ratchet} {a}\n'
+        ran = lane_output(returncode=0, stdout=''.join(f'{tc.ROW}{p.name} {a}\n'
                                                               for p in tc.NATIVE['macos-arm64'].passes))
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, \
                 patch.object(tc, 'run_streamed', ran) as run, \
@@ -441,7 +387,7 @@ class Filter(unittest.TestCase):
 
     def test_a_sampled_remote_run_asks_native_for_it_and_judges_each_pass_on_its_sample(self):
         a = json.dumps({'case': 'a', 'status': 'pass'})
-        ran = lane_output(returncode=0, stdout=''.join(f'{tc.ROW}{p.ratchet} {a}\n'
+        ran = lane_output(returncode=0, stdout=''.join(f'{tc.ROW}{p.name} {a}\n'
                                                        for p in tc.NATIVE['macos-arm64'].passes))
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, \
                 patch.object(tc, 'run_streamed', ran) as run, patch.object(tc, 'case_paths', return_value={}), \
@@ -476,7 +422,7 @@ class Filter(unittest.TestCase):
         with patch.object(tc, 'main_checkout', return_value=False), patch.object(tc, 'remote') as remote, \
                 patch('sys.stderr', io.StringIO()) as err:
             with self.assertRaises(SystemExit):
-                tc.main(['remote', 'macos-arm64', 'r.jsonl', '--record'])
+                tc.main(['remote', 'macos-arm64', 'r.jsonl'])
             self.assertIn('the whole lane runs only from the main checkout', err.getvalue())
             with self.assertRaises(SystemExit):
                 tc.main(['native', 'macos-arm64'])

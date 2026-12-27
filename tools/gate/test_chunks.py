@@ -319,8 +319,8 @@ class Chunks(unittest.TestCase):
     def test_exact_receipt_coverage(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             path = Path(tmp) / 'cases.jsonl'
-            path.write_text(json.dumps({'case': 'hello'}) + '\n')
-            self.assertEqual(case_rows(path, ['hello']), {'hello': {'case': 'hello'}})
+            path.write_text(json.dumps({'case': 'hello', 'status': 'pass'}) + '\n')
+            self.assertEqual(case_rows(path, ['hello']), {'hello': {'case': 'hello', 'status': 'pass'}})
             with self.assertRaisesRegex(ValueError, 'missing.*hellos.*unexpected.*hello'):
                 case_rows(path, ['hellos'])
             path.write_text(path.read_text() * 2)

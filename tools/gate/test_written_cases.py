@@ -116,6 +116,7 @@ class WrittenCases(unittest.TestCase):
         self.assertEqual(message, '')
         self.assertEqual(row['status'], 'decline')
         self.assertEqual(row['first_blocker'], 'first')
+        self.assertEqual(row['blockers'], ['first', 'second'])
         self.assertEqual(len(actions), 3)
         counts = row['written_static']['actions']
         self.assertEqual((counts['declined'], counts['skipped']), (2, 1))
@@ -153,6 +154,16 @@ class WrittenCases(unittest.TestCase):
             row, _, message = written.run('unused', self.case, self.work, self.root, 'windows-x86_64')
         self.assertEqual(row['status'], 'fail', message)
 
+    def test_a_crash_or_wrong_result_is_not_a_decline(self):
+        self.fixture(('main', 'exit: 0\n'))
+        for code, output in ((-signal.SIGSEGV, b''), (0, b'wrong\n')):
+            work = self.root / str(code)
+            work.mkdir()
+            with (patch.object(written.Written, 'build_program', return_value=['main']),
+                  patch('case_program.command', return_value=(code, output, b''))):
+                row, _, message = written.run('unused', self.case, work, self.root, 'browser-wasm')
+            self.assertEqual(row['status'], 'fail', message)
+
     def test_unmarked_125_is_a_failed_build(self):
         self.fixture(('main', 'exit: 125\n'))
         with patch('case_program.command', return_value=(125, b'', b'native build blocked: \n')):
@@ -172,7 +183,7 @@ class WrittenCases(unittest.TestCase):
         self.assertEqual(ran('linux-arm64'), [None, *lines])
         self.assertEqual(ran('browser-wasm'), [None, 'dev CC=gcc', 'dev CC=clang --seed=7'])
 
-    def test_target_tests_and_skips_are_accounted_for_before_the_ratchet(self):
+    def test_target_tests_and_skips_are_accounted_for_before_the_verdict(self):
         output = b'1 test: 1 passed, 0 failed\n'
         section = output + b'exit: 0\n'
         lines = ['check', 'build', 'dev --seed=7', '--sanitize', 'dev --seed=7']
@@ -202,31 +213,14 @@ class WrittenCases(unittest.TestCase):
         actions.pop()
         self.assertTrue(errors())
 
-    def test_native_only_still_needs_a_complete_not_run_row(self):
-        self.fixture(('main', 'exit: 0\n'))
-        target = 'linux-arm64'
-        (self.case / 'needs.txt').write_text('missing.h\n')
-        notice = 'not run: example (checked on native linux-arm64): needs a target library'
-        row, actions, message = written.run('unused', self.case, self.work, self.root, target, notice)
-        self.assertEqual(message, notice)
-        self.assertEqual(actions, [])
-        row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
-        report = self.root / 'report'
-        report.write_text(json.dumps(row) + '\n')
-        lines = ['linux-arm64 cases: 1 cases, 0 failed', *written.summary([row['written_static']], target)]
-        args = report, {'example': self.case}, lines, 'written-static', target
-        self.assertEqual(check_cases.validate(*args, native_only={'example'}), [])
-        self.assertTrue(check_cases.validate(*args))
-        row['status'] = 'pass'
-        report.write_text(json.dumps(row) + '\n')
-        self.assertTrue(check_cases.validate(*args, native_only={'example'}))
-
     def test_only_the_first_error_can_excuse_a_target_refusal(self):
         gap = b"c.h:1:1: error[c-header]: 'header.h' not found\n"
         for error in gap, b'x.kova:1:1: error[target-lacks]: x\n', b'x.kova:1:1: error[not-built]: x\n':
             with self.assertRaises(written.Decline):
                 written.target_refusal(1, b'warning: x\n' + error)
         written.target_refusal(1, b'error[type-mismatch]: x\n' + gap)
+        written.target_refusal(1, b'error[type-mismatch]: see ' + gap)
+        written.target_refusal(1, b'error: invalid build\n' + gap)
         written.target_refusal(134, gap)
 
     def test_windows_build_failure_is_not_an_absent_case(self):

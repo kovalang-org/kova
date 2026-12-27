@@ -292,16 +292,16 @@ def verified_flags(name, mode, action):
             and all(f in flags for f in required if f.startswith('--')))
 
 
-def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), pack_compiler=None,
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), pack_compiler=None,
              verify_lowered=False):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
-        if not paths or not report.read_bytes().endswith(b'\n'):
-            return ['empty selection or truncated case report']
+        if not paths:
+            return ['empty selection']
         rows = chunks.case_rows(report, paths)
         route = '' if mode == 'ordinary' else target or mode
         skips = verdicts.target_skips(lines)
-        # Only the target ratchet can decide whether a decline or failure is a regression.
+        # Only the target lane can decide whether a decline or failure is a regression.
         failed = sum(row['status'] == 'fail' for row in rows.values()) if target else len(retry)
         failures = verdicts.cases(lines, route, len(paths), failed)
         if not target and not retry:
@@ -334,7 +334,7 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if not case_watch.within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
             if mode == 'written-static':
-                written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions],
+                written_cases.validate(case, row, skipped, [action_key(a) for a in actions],
                                        target, verify_lowered=verify_lowered)
             else:
                 if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
@@ -405,7 +405,6 @@ class Run:
     mode: str
     packs: bool
     target: str | None
-    native_only: dict
     update: bool
     verify_lowered: bool = False
     unjudged: bool = False
@@ -416,7 +415,7 @@ class Run:
         if self.mode == 'check':
             return check(self.kova, case, work, self.shared, self.packs)
         if self.mode == 'written-static':
-            return written_cases.run(self.kova, case, work, self.shared, self.target, self.native_only.get(case.name),
+            return written_cases.run(self.kova, case, work, self.shared, self.target,
                                      verify_lowered=self.verify_lowered, unjudged=self.unjudged,
                                      development=self.development, heap=self.heap)
         return run_cases.execute(self.kova, case, work, self.shared, self.mode, self.update,
@@ -462,23 +461,19 @@ def main():
     parser.add_argument('--unjudged', action='store_true')
     parser.add_argument('--development', action='store_true')
     parser.add_argument('--heap', action='store_true')
-    parser.add_argument('--native-only', nargs=2, action='append', default=[], metavar=('CASE', 'REASON'))
     args = parser.parse_args()
     if args.verify_lowered and (args.mode == 'check' or args.target):
         parser.error('--verify-lowered requires a native code-producing mode')
     if (args.unjudged or args.development or args.heap) and not args.target:
         parser.error('--unjudged, --development and --heap require --target')
-    if args.native_only and not args.target:
-        parser.error('--native-only requires --target')
-    native_only = dict(args.native_only)
     if args.update and args.mode != 'ordinary':
         parser.error('--update requires ordinary mode')
     if args.target:
         if args.mode != 'written-static':
             parser.error('--target needs written-static')
         if args.target == case_files.HOST:
-            if args.native_only or 'KOVA_INTERNAL_RUNNER' in os.environ:
-                parser.error('native target does not take a runner or exclusions')
+            if 'KOVA_INTERNAL_RUNNER' in os.environ:
+                parser.error('native target does not take a runner')
         elif not os.environ.get('KOVA_INTERNAL_RUNNER'):
             parser.error('cross target needs KOVA_INTERNAL_RUNNER')
     if args.jobs < 1:
@@ -506,6 +501,7 @@ def main():
     if not darwin and (hard == resource.RLIM_INFINITY or hard >= 8 << 20):
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = declined = 0
+    worker_failed = False
     missing_runtimes = []
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
         if args.update:
@@ -527,10 +523,11 @@ def main():
         warm_mode = 'ordinary' if args.target == case_files.HOST else args.mode
         shared = case_cache.warm(kova, cases, Path(scratch), warm_mode)
 
-        run = Run(kova, shared, args.mode, packs, args.target, native_only, args.update, args.verify_lowered, args.unjudged,
+        run = Run(kova, shared, args.mode, packs, args.target, args.update, args.verify_lowered, args.unjudged,
                   args.development, args.heap)
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
+                worker_failed = True
                 row = {'case': case.name, 'status': 'fail', 'class': 'eligible'}
                 message = f'FAIL {case.name}: case worker failed'
             else:
@@ -563,6 +560,9 @@ def main():
     print(f'{prefix}cases: {scope}, {failed + declined} failed')
     if written and not args.unjudged:
         print(*written_cases.summary(details, args.target), sep='\n')
+    # A target exception can admit a failing program, never a lost worker.
+    if args.target and worker_failed:
+        return 2
     return 125 if declined else int(bool(failed))
 
 

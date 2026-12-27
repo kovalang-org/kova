@@ -218,7 +218,7 @@ class CheckCases(unittest.TestCase):
         compiler = self.root / 'compiler'
         compiler.write_text('#!/bin/sh\n[ "$1" = check ] || [ "$1" = build -a "$MARK" = warm ]\n')
         compiler.chmod(0o700)
-        run = check_cases.Run(compiler, self.root, 'check', None, None, {}, False)
+        run = check_cases.Run(compiler, self.root, 'check', None, None, False)
         build = case_cache.Build(compiler, 'warm', ['--release'], 0, dict(os.environ, MARK='warm'))
 
         def execute(entry, path):
@@ -609,12 +609,10 @@ class CheckCases(unittest.TestCase):
               patch('case_watch.guarded', return_value=[(self.case, None)]) as watch):
             with patch.dict('os.environ', KOVA_INTERNAL_RUNNER='qemu'), self.assertRaises(SystemExit):
                 check_cases.main()
-            with patch('sys.argv', argv + ['--native-only', 'example', 'exclude']), self.assertRaises(SystemExit):
-                check_cases.main()
             with patch.object(case_files, 'HOST', 'linux-x86_64'), self.assertRaises(SystemExit):
                 check_cases.main()
             watch.assert_not_called()
-            self.assertEqual(check_cases.main(), 1)
+            self.assertEqual(check_cases.main(), 2)
             watch.assert_called_once()
         # A hung worker or one leaving a child behind returns no timing receipt.
         self.assertTrue(check_cases.validate(self.report, {'example': self.case},

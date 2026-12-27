@@ -154,8 +154,8 @@ class Verdicts(unittest.TestCase):
                 self.assertTrue(verdicts.qualified_checks(report, keys))
 
     def test_the_browser_lane_says_what_each_part_gave_and_whether_it_ran_a_sample(self):
-        cases = 'target cases: browser-wasm: 61 passed (0 beyond the ratchet), 0 not yet, 0 failed (0 known), 0 not run'
-        sample = cases + '; a sample: 61 of the 866 cases the ratchet names as passing, 3 a subject'
+        cases = 'target cases: browser-wasm: 61 passed, 0 declined, 0 excepted, 0 failed, 0 not run'
+        sample = cases + '; a sample: 61 cases, 4 a subject'
         rest = ['difftest: 128 seeds (0..127), fast native = recorded results; 0 mismatches; for browser-wasm',
                 'browser programs: 14 in chrome and firefox, 0 unlike native',
                 'browser pages: 2 in chrome and firefox, 0 wrong',
@@ -564,11 +564,8 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(pack_cases(g, {'example': case}, 'std-pack'), fault is None, g.verdicts)
                 self.assertEqual(invoke.call_count, 1 if fault == 'verify' else 5 if fault in ('missing', 'reordered', None) else 3)
 
-    def test_arm_pack_pass_preserves_written_target_and_ratchet(self):
+    def test_arm_pack_pass_preserves_written_target_and_exceptions(self):
         from batch import std_case_pass
-        ratchet = self.root / 'tests/targets/linux-arm64.txt'
-        ratchet.parent.mkdir(parents=True)
-        ratchet.write_text('example\n')
         for rc, status in [(0, 'pass'), (1, 'pass'), (125, 'pass'), (2, 'pass'), (0, 'fail')]:
             g = self.pack_driver()
             g.root = self.root
@@ -585,9 +582,6 @@ class Receipts(unittest.TestCase):
 
     def test_mac_pack_pass_is_its_lane_s_first_pass_on_the_candidate(self):
         from batch import CASE_JOBS, std_case_pass
-        ratchet = self.root / 'tests/targets/macos-arm64.txt'
-        ratchet.parent.mkdir(parents=True)
-        ratchet.write_text('example\n')
         g = self.pack_driver()
         g.root, g.config = self.root, {}
         report = g.artifacts / 'std-pack/cases.jsonl'

@@ -14,7 +14,7 @@ lanes do; tools/gate/workflow.py's archive-setup prepares the runner):
 - x86-64 Linux: the Python runner's ordinary pass of every case, judged as `main`'s case lanes judge it: each
   case passes, or doesn't run because its `needs.txt` names other targets.
 - arm64: run the first pass of the platform's target lane with Python
-  (tools/target_cases.py's NATIVE), judged against its ratchet; new passes are noted, not failed.
+  (tools/target_cases.py's NATIVE), judged against its exceptions.
 
 Then it prints the pass's wall and CPU time. `--filter` runs only the cases whose name contains one of its words.
 """
@@ -94,14 +94,14 @@ def check(archive, kova, scratch, paths, jobs, report, platform):
     status, lines = run([*target_cases.DELEGATED, sys.executable, chunks.PYTHON_RUNNER, kova, cases,
                          *flags, f'--jobs={jobs}', f'--report={report}'], env=env)
     mode = 'written-static' if '--mode=written-static' in flags else 'ordinary'
-    ratchet = case_pass.ratchet if case_pass else None
-    problems = check_cases.validate(report, paths, lines, mode=mode, target=ratchet)
-    if status not in ((0, 1, 125) if ratchet else (0,)):
+    target = case_pass.name if case_pass else None
+    problems = check_cases.validate(report, paths, lines, mode=mode, target=target)
+    if status not in ((0, 1, 125) if target else (0,)):
         problems.append(f'the case runner exited {status}')
     if identity(archive, kova, platform) != before:
         problems.append('archive, compiler or runtime changed during cases')
-    if not problems and ratchet and target_cases.check(ratchet, report, new_ok=True, scope=paths):
-        problems.append('native target ratchet failed')
+    if not problems and target and target_cases.check(target, report, scope=paths):
+        problems.append('native target cases failed')
     return problems
 
 

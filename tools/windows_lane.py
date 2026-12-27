@@ -451,12 +451,9 @@ def judge(results, target=DEFAULT.name):
                 case_snapshot.compare(name, wanted, actual)
             except ValueError as difference:
                 print(str(difference)[:2000])
-    ratchet = target_cases.Ratchet(RUNS.keys() - FAILING.keys(), FAILING)
-    problems, new, _ = target_cases.judge(target, rows, ratchet, RUNS.keys())
-    problems += [f'FAIL {name}: passes, but {FAILING[name]}' for name in new]
-    # A known failure that never ran shows nothing.
-    problems += [f'FAIL {name}: no result' for name in FAILING.keys() - rows.keys()]
-    print(target_cases.tally(target, rows, ratchet))
+    exceptions = target_cases.Exceptions(failing=FAILING)
+    problems = target_cases.judge(target, rows, exceptions, RUNS.keys())
+    print(target_cases.tally(target, rows, exceptions))
     print(''.join(line + '\n' for line in problems), end='')
     return int(bool(problems))
 

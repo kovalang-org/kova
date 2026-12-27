@@ -161,11 +161,11 @@ class Mac(Archive):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.object(cases.target_cases, 'DELEGATED', []))
-        self.enterContext(patch.object(cases.target_cases, 'corpus', return_value={'alpha', 'beta', 'ignored'}))
-        self.ratchet = cases.target_cases.Ratchet({'alpha', 'ignored'})
-        self.enterContext(patch.object(cases.target_cases, 'read_ratchet', return_value=self.ratchet))
+        self.enterContext(patch.object(cases.target_cases, 'ROOT', self.beta.parents[3]))
+        self.exceptions = cases.target_cases.Exceptions()
+        self.enterContext(patch.object(cases.target_cases, 'read_exceptions', return_value=self.exceptions))
 
-    def test_ordinary_report_and_native_ratchet(self):
+    def test_ordinary_report_and_native_exceptions(self):
         output = self.archive.with_name('native.jsonl')
         sys.argv.extend(['--report', str(output)])
         for status in (0, 1, 125, -9):
@@ -173,11 +173,7 @@ class Mac(Archive):
             self.assertEqual(output.read_bytes(), self.data)
             output.unlink()
         self.assertIn('runner=python archive sha256=', self.log.getvalue())
-        self.assertNotIn('beta', self.ratchet.passing)
         self.rows[1].update(status='decline', first_blocker='not supported')
-        self.assertEqual(self.judge(status=125), 0, self.log.getvalue())
-        output.unlink()
-        self.ratchet.passing.add('beta')
         self.assertEqual(self.judge(status=125), 1)
         self.assertEqual(output.read_bytes(), self.data)
 
@@ -185,10 +181,10 @@ class Mac(Archive):
         self.rows[1]['status'] = 'fail'
         self.lines = ['cases: 2 cases, 1 failed']
         self.assertEqual(self.judge(status=1), 1)
-        self.ratchet.failing['beta'] = 'known failure'
+        self.exceptions.failing['beta'] = 'known failure'
         self.assertEqual(self.judge(status=1), 0, self.log.getvalue())
 
-    def test_exact_actions_and_identity_before_ratchet(self):
+    def test_exact_actions_and_identity_before_verdict(self):
         with patch.object(cases.target_cases, 'check') as check:
             self.assertEqual(self.judge(replace=self.runtime), 1)
             self.assertEqual(self.judge(truncate=True), 1)
@@ -212,9 +208,9 @@ class Native(Archive):
         super().setUp()
         import written_cases
 
-        self.enterContext(patch.object(cases.target_cases, 'corpus', return_value={'alpha', 'beta', 'ignored'}))
-        self.ratchet = cases.target_cases.Ratchet({'ignored'}, qemu={'alpha': 'requires native execution'})
-        self.enterContext(patch.object(cases.target_cases, 'read_ratchet', return_value=self.ratchet))
+        self.enterContext(patch.object(cases.target_cases, 'ROOT', self.beta.parents[3]))
+        self.exceptions = cases.target_cases.Exceptions(qemu={'alpha': 'requires native execution'})
+        self.enterContext(patch.object(cases.target_cases, 'read_exceptions', return_value=self.exceptions))
         for item in self.rows:
             case = self.beta.with_name(item['case'])
             (case / 'runs.txt').write_text('--sanitize main\n')
@@ -238,23 +234,20 @@ class Native(Archive):
         self.assertIn('linux-arm64 revision=', self.log.getvalue())
         self.assertIn('runner=python', self.log.getvalue())
 
-    def test_native_ratchet_notes_new_pass_but_holds_qemu_exceptions(self):
+    def test_native_requires_qemu_exceptions_to_pass(self):
         for status in (0, 1, 125):
             self.assertEqual(self.judge(status=status), 0, self.log.getvalue())
-        self.assertNotIn('beta', self.ratchet.passing)
         self.assertEqual(self.judge(status=-9), 1)
         item = self.rows[0]
         item['status'] = 'decline'
         lane = item['written_static']
         lane['status'] = 'declined'
         lane['actions'].update(passed=0, declined=1)
-        item['first_blocker'] = lane['first_blocker'] = 'not supported'
+        item.update(first_blocker='not supported', blockers=['not supported'])
         self.lines[1:] = [line.replace('2 passed, 0 not yet', '1 passed, 1 not yet') for line in self.lines[1:]]
         self.assertEqual(self.judge(status=125), 1)
-        self.ratchet.qemu.clear()
-        self.assertEqual(self.judge(status=125), 0, self.log.getvalue())
 
-    def test_reject_before_ratchet(self):
+    def test_reject_before_verdict(self):
         with patch.object(cases.target_cases, 'check') as check:
             self.assertEqual(self.judge(replace=self.runtime), 1)
             self.assertEqual(self.judge(truncate=True), 1)

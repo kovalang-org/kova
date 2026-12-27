@@ -30,13 +30,12 @@ SECONDS = 900  # for all of them in one browser
 
 
 def cases(kova, report, sampled):
-    names = target_cases.pass_sample(target_cases.RATCHETS[TARGET], target_cases.case_paths()) if sampled else None
+    names = target_cases.pass_sample(target_cases.PASSES[TARGET], target_cases.case_paths()) if sampled else None
     only = ['--filter=' + ','.join(f'={name}' for name in sorted(names))] if sampled else []
     ran = subprocess.run([*target_cases.DELEGATED, sys.executable, '-B', 'tools/gate/check_cases.py', kova, 'tests/cases',
-                          *target_cases.RATCHETS[TARGET].flags, *only, f'--jobs={target_cases.CASE_JOBS}', f'--report={report}'],
+                          *target_cases.PASSES[TARGET].flags, *only, f'--jobs={target_cases.CASE_JOBS}', f'--report={report}'],
                          cwd=ROOT, env=os.environ | target_cases.run_env(TARGET))
-    # A case that failed or declined is the ratchet's to judge.
-    judged = target_cases.check(TARGET, report, qemu=True, new_ok=True, scope=names, sampled=sampled)
+    judged = target_cases.check(TARGET, report, scope=names, sampled=sampled)
     sys.stdout.flush()  # Before what the next command writes.
     return judged == 0 and ran.returncode in (0, 1, 125)
 

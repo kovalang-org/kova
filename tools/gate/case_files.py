@@ -146,11 +146,12 @@ def environment(case, tmp, cc):
                 GIT_CONFIG_VALUE_0='https://git.example/', GIT_CONFIG_VALUE_1='file://git.example/')
 
 
-def snapshot_file(case, mode='ordinary'):
+def snapshot_file(case, mode='ordinary', *, host=None):
     """Return the selected file, its preserved prefix and the comparison bytes."""
     base = case / 'expected.txt'
     text = base.read_bytes()
-    overrides = ['expected-macos.txt' if sys.platform == 'darwin' else 'expected-epoll.txt']
+    mac = sys.platform == 'darwin' if host is None else host.startswith('macos-')
+    overrides = ['expected-macos.txt' if mac else 'expected-epoll.txt']
     if mode == 'sanitized-runtime':
         overrides.insert(0, 'expected-sanitized-runtime.txt')
     for name in overrides:

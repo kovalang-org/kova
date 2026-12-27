@@ -68,7 +68,7 @@ def link(path):
         return 'musl'
 
 
-def runs(text, lines, native=False):
+def runs(text, lines, native=False, *, host=None):
     """Consume the oracle in order. Repeated identical commands can have different results."""
     _, sep, rest = text.partition(b'\nrun: ')
     if not sep:
@@ -82,16 +82,18 @@ def runs(text, lines, native=False):
         section, remaining = (remaining, b'') if end < 0 else (remaining[:end], remaining[end:])
         flags, args = program.run_args(line)
         sanitized = not native and any(flag.startswith('--sanitize') for flag in flags)
-        missing = list(map(program.plain, args[-2:])) == ['>', '/dev/full'] and not Path('/dev/full').exists()
+        missing = (list(map(program.plain, args[-2:])) == ['>', '/dev/full']
+                   and not (Path('/dev/full').exists() if host is None else host.startswith('linux-')))
         yield line, flags, args, None if sanitized or missing or snapshot.rejected_run(section) else section[len(header):]
     if remaining:
         raise ValueError('unconsumed run snapshot')
 
 
-def target_tests(case, text, target):
+def target_tests(case, text, target, *, native=None):
     """Only tests whose snapshot shows execution, in fixture order (including repeats). `emcc` compiles a page's C
     whatever `$CC` names: a line that differs from an earlier one by its `CC=` alone is skipped there."""
-    native = target == case_files.HOST
+    if native is None:
+        native = target == case_files.HOST
     ran = [('test', [], {})]
     default, *sections = re.split(rb'(?=\ntest: )', re.split(rb'\n(?:run|library): ', text, maxsplit=1)[0])
     if snapshot.ran_tests(default.rpartition(b'\nexit: ')[0]):
@@ -118,10 +120,10 @@ def target_tests(case, text, target):
 def target_refusal(code, output):
     if code != 1:
         return
-    first = next((line for line in output.splitlines() if b'error[' in line), b'')
-    if (re.search(rb'error\[(?:not-supported|target-limit|target-lacks|not-built)\]: ', first)
-            or b"error[c-header]: '" in first and first.endswith(b"' not found")):
-        raise Decline(first.decode(errors='replace'))
+    first = re.search(rb'^(?:[^:\n]+:\d+:\d+: )?(error(?:\[[-\w]+\])?: [^\n]*)', output, re.M)
+    if first and re.fullmatch(rb"error\[(?:not-supported|target-limit|target-lacks|not-built)\]: .*"
+                              rb"|error\[c-header\]: '.+' not found", first[1]):
+        raise Decline(first[0].decode(errors='replace'))
 
 
 def has_hosts(case, text):
@@ -144,6 +146,10 @@ for sig in (signal.SIGPIPE, signal.SIGXFSZ):
     signal.signal(sig, signal.SIG_DFL)
 os.execvp(file, argv)
 '''
+
+
+def sets_release(case):
+    return any(b'\n[release]' in path.read_bytes() for path in case.rglob('kova.toml'))
 
 
 class Written(run_cases.Case):
@@ -197,7 +203,7 @@ class Written(run_cases.Case):
 
     @cached_property
     def sets_release(self):
-        return any(b'\n[release]' in path.read_bytes() for path in self.case.rglob('kova.toml'))
+        return sets_release(self.case)
 
     def leaves(self, line):
         """Whether the line of the case isn't for this pass: it is of what the case sets for a release build alone, or gives
@@ -225,7 +231,7 @@ class Written(run_cases.Case):
                     target_refusal(code, shown)
                 except Decline as exc:
                     self.counts['declined'] += 1
-                    lane.setdefault('first_blocker', str(exc))
+                    lane.setdefault('blockers', []).append(str(exc))
                 else:
                     actual = shown + program.status(code)
                     if self.developed:
@@ -315,7 +321,7 @@ class Written(run_cases.Case):
                 except Decline as exc:
                     declined_run = True
                     counts['declined'] += 1
-                    lane.setdefault('first_blocker', str(exc))
+                    lane.setdefault('blockers', []).append(str(exc))
                 except program.MissingInput as exc:
                     # A declined producer, or one that hasn't run, cannot supply its scratch input to a later action.
                     if not (declined_run or self.unjudged) or not Path(exc.filename).is_relative_to(self.env['TMPDIR']):
@@ -344,10 +350,10 @@ class Written(run_cases.Case):
                     actual = self.run_hosts()
             except Decline as exc:
                 counts['declined'] += 1
-                lane.setdefault('first_blocker', str(exc))
+                lane.setdefault('blockers', []).append(str(exc))
             except run_cases.NativeDecline as exc:
                 counts['declined'] += 1
-                lane.setdefault('first_blocker', exc.blocker)
+                lane.setdefault('blockers', []).append(exc.blocker)
             else:
                 if not self.unjudged and not snapshot.matches(wanted, actual):
                     snapshot.compare('C hosts', wanted, actual)
@@ -355,10 +361,10 @@ class Written(run_cases.Case):
             counts['failed'] -= 1
 
 
-def oracle(case, target=None):
+def oracle(case, target=None, *, host=None):
     # An override is of the system the cases run on, which a program for Windows never is.
     windows = bool(target) and target.startswith('windows-')
-    text = (case / 'expected.txt').read_bytes() if windows else case_files.snapshot(case)
+    text = (case / 'expected.txt').read_bytes() if windows else case_files.snapshot_file(case, host=host)[2]
     if (target or case_files.HOST).startswith(('macos-', 'browser-', 'windows-')) and (case / 'io-note.txt').is_file():
         # A threads-only target never announces a choice of I/O backend.
         text = snapshot.without_io_notes(text)
@@ -369,13 +375,11 @@ def detail(status='not-run'):
     return dict(status=status, actions=dict(passed=0, declined=0, failed=0, skipped=0, musl=0, glibc_linked=0))
 
 
-def run(kova, case, work, shared, target=None, native_notice=None, *, verify_lowered=False, unjudged=False,
+def run(kova, case, work, shared, target=None, *, verify_lowered=False, unjudged=False,
         development=False, heap=False):
     lane = detail()
     row = {'case': case.name, 'class': case_files.case_class(case), 'status': 'not-run', 'written_static': lane}
     actions = []
-    if native_notice:
-        return row, actions, native_notice
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -400,12 +404,13 @@ def run(kova, case, work, shared, target=None, native_notice=None, *, verify_low
         message = f'FAIL {case.name}: {exc}'
     else:
         message = ''
-        if 'first_blocker' in lane:
+        if 'blockers' in lane:
             row['status'], lane['status'] = 'decline', 'declined'
         elif lane['actions']['passed']:
             row['status'], lane['status'] = 'pass', 'passed'
-    if 'first_blocker' in lane:
-        row['first_blocker'] = lane['first_blocker']
+    if 'blockers' in lane:
+        row['blockers'] = lane.pop('blockers')
+        row['first_blocker'] = row['blockers'][0]
     return row, actions, message
 
 
@@ -439,15 +444,15 @@ def system_link(case):
     return False
 
 
-def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
-    text = b'' if skipped else oracle(case, target)
-    native = target == case_files.HOST
-    expected = list(runs(text, program.lines(case / 'runs.txt'), native))
+def plan(case, target, skipped, native):
+    host = target if native else None
+    text = b'' if skipped else oracle(case, target, host=host)
+    expected = list(runs(text, program.lines(case / 'runs.txt'), native, host=host))
     active = [('run', line) for line, _, _, wanted in expected if wanted is not None]
     excluded = len(expected) - len(active)
     host_variants = []
     if target and not skipped:
-        tests = list(target_tests(case, text, target))
+        tests = list(target_tests(case, text, target, native=native))
         selected = [('test_variant' if line else 'test_default', line)
                     for line, _, _, _, wanted in tests if wanted is not None]
         excluded += len(tests) - len(selected)
@@ -459,6 +464,23 @@ def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
                 host_variants = [('host', None if flag == '--sanitize' else flag) for flag in run_cases.hosts(case)]
             else:
                 excluded += 1
+    return expected, active, excluded, host_variants
+
+
+def runnable(case, target, *, native, development=False):
+    _, active, _, hosts = plan(case, target, False, native)
+    if hosts or ('host', None) in active:
+        return True
+    if target.startswith('windows-'):
+        active = [(kind, line) for kind, line in active if not (line or '').endswith('> /dev/full')]
+    if development and not case.name.startswith('dev_'):
+        return any('KOVA_INTERNAL_OPT=' not in (line or '') for _, line in active) and not sets_release(case)
+    return bool(active)
+
+
+def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
+    native = target == case_files.HOST
+    expected, active, excluded, host_variants = plan(case, target, skipped, native)
     lane = row['written_static']
     counts = lane['actions']
     if (not isinstance(counts, dict) or counts.keys() != detail()['actions'].keys()
@@ -483,10 +505,11 @@ def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
     blocked = counts['declined']
     if target and blocked:
         status, result = 'decline', 'declined'
-        why = row.get('first_blocker')
-        if not isinstance(why, str) or not why or why != lane.get('first_blocker'):
+        reasons = row.get('blockers', [])
+        if (len(reasons) != blocked or not all(isinstance(r, str) and r for r in reasons)
+                or row.get('first_blocker') != reasons[0]):
             raise ValueError(f'{case.name}: missing or inconsistent target refusal')
-    elif blocked or 'first_blocker' in row or 'first_blocker' in lane:
+    elif blocked or 'first_blocker' in row or 'blockers' in row:
         raise ValueError(f'{case.name}: unexpected refusal')
     # A failed action can stop the case early, but must still appear in order.
     failed = counts['failed']

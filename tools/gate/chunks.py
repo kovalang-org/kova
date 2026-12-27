@@ -83,10 +83,17 @@ def chunks(names, size):
 
 def case_rows(path, targets):
     rows = {}
-    for line in path.read_text().splitlines():
-        row = json.loads(line)
-        if not isinstance(row, dict) or not isinstance(row.get('case'), str):
-            raise ValueError(f'{path}: invalid case row')
+    text = path.read_text()
+    if not text.endswith('\n'):
+        number = text.count('\n') + 1
+        raise ValueError(f'{path} is cut off: line {number} is truncated (missing newline)')
+    for number, line in enumerate(text.splitlines(), 1):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ('case', 'status')):
+            raise ValueError(f'{path} is cut off: line {number} is no whole row (`{line[:60]}`)')
         name = row['case']
         if name in rows:
             raise ValueError(f'{path}: duplicate case {name}')

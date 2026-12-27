@@ -686,8 +686,8 @@ def scope_line(cfg):
 def sample_lines(cfg, lanes):
     """What REPORT.md's head says of the `lanes` that ran a sample of their cases (MAIN_SAMPLE), a paragraph each."""
     return [line for lane in sorted(lanes) if sampled(cfg, lane) for line in (
-        '', f'Sample: `{lane}` ran each pass over a sample of its cases, 3 a subject of those its ratchet names as '
-            'passing, judged on those alone (its `target cases:` lines say how many of how many); `full` runs every '
+        '', f'Sample: `{lane}` ran each pass over a sample of its cases, up to {target_cases().PASSES[lane].per_subject} per subject, '
+            'judged on those alone; `full` runs every '
             'case.')]
 
 
@@ -858,7 +858,7 @@ def plan(cfg):
         'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
         'checking-heap': (True, f'cases matching {", ".join(cfg.get("heap_filter", ()))} and executable cases changed since '
                           + cfg['base'][:12]),
-        'browser-wasm': (True, 'the programs of ' + ('a sample of the cases (3 a subject; full: every case)' if sampled(
+        'browser-wasm': (True, 'the programs of ' + ('a sample of the cases (4 a subject; full: every case)' if sampled(
                          cfg, 'browser-wasm') else 'every case') + ' built for a browser and run in node, against '
                          'tests/targets/browser-wasm.txt, then difftest seeds 0..127, and seven programs and the '
                          "runtime's C suite in node, Chrome and Firefox"),
@@ -918,13 +918,9 @@ def plan(cfg):
                   else '; an unreachable Mac skips it as not run'))
         rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)
     rows['macos-arm64'] = (True, 'the ordinary pass of ' + (
-                               'a sample of the cases (each pass over 3 a subject of those its ratchet names as '
-                               'passing; full: every case)' if sampled(cfg, 'macos-arm64') else 'every case') + ' '
+                               'a sample of the cases (3 runnable cases a subject; full: every case)' if sampled(cfg, 'macos-arm64') else 'every case') + ' '
                            + ('on this machine' if here == 'macos-arm64' else 'on the Mac through tools/remote_run.py')
-                           + ', against '
-                           'tests/targets/macos-arm64.txt, and its written pass (`--mode=written-static`, kova\'s own '
-                           'Mach-O linker), against tests/targets/macos-arm64-written.txt, and its checking-heap pass '
-                           '(`--mode=checked-heap`), against tests/targets/macos-arm64-checked-heap.txt, then the native '
+                           + ', its written and checking-heap passes, then the native '
                            'probes but those tools/target_cases.py skips '
                            'there, difftest seeds 0..127 and the compiler\'s own tests' + (
                                ', and the TLS suites that run on macOS' if cfg.get('tls_suites') else '')
@@ -1052,8 +1048,8 @@ REMOTE_TARGET_LANES = {'linux-arm64': '4 KiB', 'linux-arm64-16k': '16 KiB'}
 # that can't reach it (the Mac or its VM unreachable) is never passed: one named here fails, so main can't pass
 # without it; another (linux-arm64 is no supported target yet) is skipped as "not run".
 REMOTE_REQUIRED = {'macos-arm64'}
-# The target lanes `main` runs over a sample of their cases (`pass_sample` in tools/target_cases.py: each pass over 3 cases a
-# subject of those its ratchet names as passing, the probes, difftest and unit tests whole), judged on those cases
+# The target lanes `main` runs over a sample of their cases (`pass_sample` in tools/target_cases.py: each pass over a sample of
+# runnable cases, the probes, difftest and unit tests whole), judged on those cases
 # alone; `full` runs them whole. The macOS lane: every case of its three passes takes about an hour of a hosted
 # macOS runner (3 cores), and `main` runs every 30 minutes; the sample's three passes take about 2 minutes there, the
 # whole job about 16. browser-wasm: every case takes 64 CPU-minutes, the sample 2 to 3.
@@ -1094,8 +1090,7 @@ def left_to_others(cfg):
 
 
 def target_lane(g, lane, tls=False, sample=False):
-    """A target lane on the target's machine: tools/target_cases.py runs it there and judges it against the
-    ratchet; `tls`: the TLS suites run too, where the target has them; `sample`: each pass over its sample."""
+    """A target lane on the target's machine: tools/target_cases.py runs it there and judges each pass; `tls`: the TLS suites run too, where the target has them; `sample`: each pass over its sample."""
     g.start(lane)
     report = g.artifacts / lane / 'cases.jsonl'
     tc = target_cases()
@@ -1113,8 +1108,8 @@ def target_lane(g, lane, tls=False, sample=False):
         return True
     name = re.escape(target)
     required = [('target host:', r'target host: .+'),
-                *((f'target cases: {p.ratchet}:', rf'target cases: {re.escape(p.ratchet)}: \d+ passed .+'
-                   + (r'; a sample: \d+ of the \d+ cases .+' if sample else ''))
+                *((f'target cases: {p.name}:', rf'target cases: {re.escape(p.name)}: \d+ passed, .+'
+                   + (r'; a sample: \d+ cases, .+' if sample else ''))
                   for p in native.passes),
                 ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
     # Elsewhere the target's machine builds the commit's compiler itself (tools/remote_run.py).
@@ -1622,7 +1617,7 @@ def std_case_pass(g, scope, lane):
                  prepare=lambda: stage_cases(case_paths(g.root), cases, sorted(scope)))
     failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
     mode = 'check' if diff else 'written-static' if '--mode=written-static' in flags else 'ordinary'
-    failures += check_cases.validate(report, scope, step.summary, mode, case_pass.ratchet if case_pass else None,
+    failures += check_cases.validate(report, scope, step.summary, mode, case_pass.name if case_pass else None,
                                      pack_compiler=g.candidate if diff else None)
     if case_pass or diff:
         try:
@@ -1634,11 +1629,10 @@ def std_case_pass(g, scope, lane):
                 with report.with_name('run.log').open(errors='replace') as lines:
                     failures += verdicts.pack_diff(lines, rows, step.summary)
             else:
-                target = case_pass.ratchet
-                ratchet = g.root / 'tests/targets' / f'{target}.txt'
-                held = target_cases().parse_ratchet(ratchet.read_text()).on(qemu=False)
-                problems, _, _ = target_cases().judge(target, rows, held, set(scope))
-                failures += problems
+                target = case_pass.name
+                held = target_cases().read_exceptions(target, g.root)
+                skipped = {n for n in scope if rows[n]['status'] == 'not-run'}  # validated against the plan above
+                failures += target_cases().judge(target, rows, held, set(scope), skipped=skipped)
                 step.summary.append(target_cases().tally(target, rows, held))
     if failures:
         g.alarm(lane, 'run', failures)

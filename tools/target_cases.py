@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""The cases whose programs pass on each other target, and the lanes that run them.
+"""Run and judge cases on other targets.
 
-  tools/target_cases.py check RATCHET REPORT [--qemu] [--record] [--new-ok]
-  tools/target_cases.py remote LANE REPORT [--filter=A,B | --sample] [--tls] [--record] [--first]
+  tools/target_cases.py check PASS REPORT [--qemu]
+  tools/target_cases.py remote LANE REPORT [--filter=A,B | --sample] [--tls] [--first]
   tools/target_cases.py native TARGET [--filter=A,B | --sample] [--jobs N] [--tls]
-  tools/target_cases.py drop-removed
 
 A target lane runs every case for TARGET in each of its passes, the case runner's flags NATIVE
 gives it. For linux-arm64, `--mode=written-static --target=TARGET`: each case's programs (its
@@ -22,30 +21,15 @@ A case passes, is "not yet" (a limit of the compiler for TARGET, exactly as test
 "Other targets" bounds it), fails (a crash, a wrong result, any other refusal), or doesn't run
 (none of those sections, or `needs.txt` names other targets).
 
-Each pass has its ratchet, tests/targets/RATCHET.txt, named for the target (macos-arm64's others,
-macos-arm64-written and macos-arm64-checked-heap): the cases that pass there; below them, as
-`qemu NAME: why`, those that pass on the target's own machine but not under qemu-user; and, as
-`fail NAME: why`, those known to give a wrong result there, written by hand. `check` reads a
-lane's report (the case runner's `--report` rows) and fails when a case it names as passing
-doesn't pass, when a case it doesn't name as failing fails, or when a case passes that it doesn't
-name as passing; a report cut off mid-row (its writer stopped) fails it in one line. A `qemu`
-line is a pass on the target's machine and, for a report whose programs ran under qemu-user
-(`--qemu`), a known failure. The local Python runner reports these cases as not run with their
-reasons, except on an update, which tries them too. `--record` adds new passes (a known failure that
-passes moves up) and drops names of cases that no longer exist; `drop-removed` drops those alone, from every
-ratchet, with no lane run (the tree says which they are); nothing else removes a name, so a
-case that stops passing is fixed or taken out by an edit a reviewer sees. A target with a lane
-under qemu-user (TARGETS) records only there, where a pass holds on both runners, and a case that
-passes only on its machine gets its `qemu` line by hand; `test.py fast` runs that lane over a
-fixed sample of the passing cases (`sample`) after a change to code generation or std, and over every case
-after a change to the target's back end; `--only TARGET -Dupdate=true` records with `--record`. Another (macos-arm64) records from the lane on its machine,
-`remote LANE REPORT --record`. `--new-ok` reports new passes without failing, for a lane that
-can't write the file (`main`, `full`).
+Each pass requires every runnable case to pass unless tests/targets/PASS.txt says otherwise.
+`fail NAME: why` expects failure; `either NAME: why` accepts a pass or failure; `qemu NAME: why`
+requires a native pass but a failure or refusal under qemu-user. `decline CAUSE` admits a compiler
+refusal for that reason. Every selected case needs a report row, even when it has nothing to run.
 
 `remote` runs LANE (REMOTE_LANES) on its target's machine through remote_run.py, the arm64 Linux
 VM (`linux-arm64`, `linux-arm64-16k`) or the Mac (`macos-arm64`), on HEAD's commit, writes each
 pass's rows to its report (the first to REPORT, each other to REPORT's name with its suffix after
-its stem, as `-written`) and checks them apart, with `--new-ok` unless `--record`; `--first` queues it on the Mac
+its stem, as `-written`) and checks them apart; `--first` queues it on the Mac
 ahead of runs without it, as the committed tiers' lanes do (remote_run.py). It exits 75 with "not run: ..."
 when the Mac or the VM is out of reach. On LANE's own machine (IN_PLACE_LANE: `linux-arm64` on arm64 Linux with
 4 KiB pages, `linux-arm64-16k` with 16 KiB pages, `macos-arm64` on an Apple-silicon Mac, as GitHub's hosted runners
@@ -56,7 +40,7 @@ what each finished part cost and the verdicts of the finished passes. With `--ko
 only in place, the lane tests that installed compiler and its `kova-threads` (a hosted run's bootstrap, batch.py)
 instead of kova-out/compiler's. `native` is its other side: in the checkout there, with
 the development compiler and threaded fixture remote_run.py built (tools/dev_compiler.py), it runs each pass of
-the cases with the Python runner, tools/gate/check_cases.py (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
+the cases with the Python runner, tools/gate/check_cases.py (on Linux in a delegated cgroup scope) and prints the rows, each after its pass name; then the native probes
 (tests/probes/run.py, paired-c-abi among them) but those whose header says `# x86-64-only`, and on macOS
 `# linux-only`, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
 so the Kova compiler's own package tests, and with `--tls` the TLS suites the target runs
@@ -71,26 +55,20 @@ cut off mid-row (it stopped before finishing, whatever its exit status): none of
 --filter does (those whose name contains it; with `=NAME`, the case of that name alone; a path, SUBJECT/NAME or
 tests/cases/SUBJECT/NAME, the case there), and the native probes whose name starts with it, as tests/probes/run.py's
 does; a word that selects neither is refused before the run. Each pass runs only the
-selected cases, the probes only the selected probes, and difftest and the package tests don't run; `check` judges only
-the selected cases, so a ratchet's other passes fail nothing, and `--record` adds only their new passes. A filtered
-run on the Mac holds its lock for the build and the selected work alone, about a minute for one case, where the whole
-lane holds it about ten. The whole lane (no `--filter`, `--record` included) runs only from the repository's main
+selected cases, the probes only the selected probes, and difftest and the package tests don't run. A filtered run on the Mac holds its lock for the build and the selected work alone, about a minute for one case, where the whole
+lane holds it about ten. The whole lane (no `--filter`) runs only from the repository's main
 checkout or the checkout a `test.py` main or full run made of its commit (RUN_CHECKOUT), as `test.py`'s main and
 full do: from another linked worktree, `remote` and `native` refuse to run without `--filter`.
 
-`--sample` runs each pass over a fixed sample of its cases (`pass_sample`): `sample`'s pick of those the pass's
-ratchet names as passing, 3 a subject, the rule `test.py fast` samples linux-arm64's ratchet by, and the rest of the
-lane (probes, difftest, package tests, TLS suites) whole. It reads the cases alone, so a run of a commit picks the same
-cases every time, and a case recorded as passing can enter the sample. Each pass is judged on its sample's cases
-alone, as `--filter`'s are: a passing case outside it fails nothing and is never "missing", and the verdict line says
-it ran a sample, how many of how many. `main` runs the macOS lane this way (batch.py MAIN_SAMPLE); `full` runs it whole.
+`--sample` runs each pass over a fixed sample of runnable cases (`pass_sample`), three a subject,
+and the rest of the lane whole. `main` runs the macOS lane this way; `full` runs it whole.
 """
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import importlib.util
-import json
 import os
 from pathlib import Path
 import platform
@@ -106,10 +84,10 @@ from remote_run import PAGE_SIZES
 
 sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
 from verdicts import compiler, verify_compilers  # noqa: E402
+import chunks  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, select, stage_cases  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ROOT / 'tests/cases'
 PROBES = ROOT / 'tests/probes'
 # Each target whose programs a lane runs on x86-64 Linux, and the command that does, for RUNNER: words between blanks.
 # Node with four times its own stack, for `main` and for what waits: how much a call takes there changes as the engine
@@ -127,24 +105,11 @@ TIMES = 'target times: '
 DIFFTEST_SEEDS = '0..127'
 # The cases `test.py fast` takes at most per subject (`sample`), each step's set by its cost per case against fast's
 # budget: its check step from every case after a front-end or checker change (`kova check`, about 0.3 CPU-s a case),
-# its linux-arm64 step from the ratchet after a change to code generation or std (an arm64 build and its run under
-# qemu, about 0.85 CPU-s a case: 3 a subject cost 46 CPU-s, 5 cost 79). `--sample` takes as many from each pass's
-# ratchet: `main`'s macOS lane.
+# its linux-arm64 step after a change to code generation or std (an arm64 build and its run under
+# qemu, about 0.85 CPU-s a case: 3 a subject cost 46 CPU-s, 5 cost 79). `--sample` takes as many from each pass: `main`'s macOS lane.
 CHECK_SAMPLE_PER_SUBJECT = 5
 TARGET_SAMPLE_PER_SUBJECT = 3
 WORD = re.compile(rb'[A-Za-z_][A-Za-z0-9_]*')
-HEADER = '''# The cases whose programs pass on {target}{what}: its lane fails when one of them doesn't.
-# Written by `{record}`
-# (tools/target_cases.py); take a name out only by hand, with the reason in the commit.
-'''
-QEMU = '''
-# Pass natively on {target} but not under qemu-user, each with why, written by hand: the native
-# lane holds them as passes, the one under qemu-user as known failures.
-'''
-FAILING = '''
-# Wrong on {target} today, each with why, written by hand: its lane fails on any other wrong
-# result. A case here that passes moves up when its pass is recorded.
-'''
 
 
 def run_env(target):
@@ -163,24 +128,14 @@ def node():
 
 
 @dataclass
-class Ratchet:
-    passing: set = field(default_factory=set)
-    failing: dict = field(default_factory=dict)  # name → why
-    qemu: dict = field(default_factory=dict)  # name → why it doesn't pass under qemu-user
+class Exceptions:
+    failing: dict = field(default_factory=dict)
+    either: dict = field(default_factory=dict)
+    qemu: dict = field(default_factory=dict)
+    declines: set = field(default_factory=set)
 
     def names(self):
-        return self.passing | self.failing.keys() | self.qemu.keys()
-
-    def within(self, names):
-        """Its lines for the cases of `names` alone."""
-        return Ratchet(self.passing & names, {n: why for n, why in self.failing.items() if n in names},
-                       {n: why for n, why in self.qemu.items() if n in names})
-
-    def on(self, qemu):
-        """What a lane holds: under qemu-user a `qemu` line is a known failure, on the target's machine a pass."""
-        if qemu:
-            return Ratchet(set(self.passing), {**self.failing, **self.qemu})
-        return Ratchet(self.passing | self.qemu.keys(), dict(self.failing))
+        return self.failing.keys() | self.either.keys() | self.qemu.keys()
 
 
 # The file `test.py` writes into the git folder of the checkout it makes for a main or full run: that checkout
@@ -263,101 +218,83 @@ def missing_cross_c_tools(target='linux-arm64', env=os.environ):
     return [tool for tool in tools if shutil.which(tool, path=env.get('PATH')) is None]
 
 
+def blockers(row):
+    return row.get('blockers') or [row.get('first_blocker') or '']
+
+
 def unbuilt(rows, missing):
     """The cases of `rows` not built for want of a tool of `missing` this host lacks, each with the tool: `kova`
     refuses them ("not yet") naming it, as "there is no `clang` on the PATH". They count as not run, never as a
     pass or a failure: on a host with the tool they build."""
     found = {}
     for name, row in rows.items():
-        why = row.get('first_blocker') or ''
         # Emscripten brings a page's C headers too, and `kova` then says which one it didn't find.
-        tool = next((t for t in missing if f'no `{t}` on the PATH' in why or t == 'emcc' and 'error[c-header]' in why), None)
+        tool = next((t for t in missing if all(f'no `{t}` on the PATH' in why or t == 'emcc' and 'error[c-header]' in why
+                                                for why in blockers(row))), None)
         if row['status'] == 'decline' and tool:
             found[name] = tool
     return found
 
 
 def partial(target):
-    """Whether the compiler's code for `target` is still partial: a lane tracks what passes there, so a limit the
-    compiler names for it is "not yet" (`kova_output.target_refusal`), not a failure."""
+    """Whether the documentation checks allow target refusals."""
     return target in TARGETS
 
 
-def recordable(target, qemu):
-    """Whether a lane may record its passes: one under qemu-user, where a pass holds on both runners, or, for a
-    target with no lane under qemu-user, the one on its machine."""
-    return bool(qemu) or target not in TARGETS
-
-
-def record_command(ratchet, names=()):
-    cases = ','.join('=' + name for name in names)  # whole names: not a longer one that contains one
-    if ratchet == 'windows-arm64':
-        return 'python3 tools/windows_cases.py judge RESULTS --target=windows-arm64 --record' + (f' --filter={cases}' if cases else '')
-    if ratchet == 'windows-x86_64':
-        return 'python3 tools/windows_cases.py vm VM --record' + (f' --filter={cases}' if cases else '')
-    if ratchet in TARGETS:
-        return f'python3 tools/test.py fast --only {ratchet} --filter={cases or "CASE,..."} -Dupdate=true'
-    return f'python3 tools/target_cases.py remote {RATCHETS[ratchet].target} REPORT --record'
-
-
-def ratchet_path(ratchet):
-    return ROOT / 'tests/targets' / f'{ratchet}.txt'
-
-
-def parse_ratchet(text):
-    ratchet = Ratchet()
+def parse_exceptions(text):
+    exceptions = Exceptions()
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith('#'):
             continue
         word, _, rest = line.partition(' ')
-        if word in ('fail', 'qemu'):
-            name, _, why = rest.partition(':')
-            if not why.strip():
-                raise ValueError(f'`{line}`: a `{word}` line says why, as `{word} NAME: why`')
-            kind = ratchet.failing if word == 'fail' else ratchet.qemu
-            if name.strip() in ratchet.names():
-                raise ValueError(f'{name.strip()} is named twice')
-            kind[name.strip()] = why.strip()
-        else:
-            if line in ratchet.names():
-                raise ValueError(f'{line} is named twice')
-            ratchet.passing.add(line)
-    return ratchet
+        if word == 'decline' and rest.strip():
+            exceptions.declines.add(rest.strip())
+            continue
+        kind = {'fail': exceptions.failing, 'either': exceptions.either, 'qemu': exceptions.qemu}.get(word)
+        name, _, why = rest.partition(':')
+        name = name.strip()
+        if kind is None or not name or not why.strip():
+            raise ValueError(f'`{line}`: expected fail/either/qemu NAME: why or decline CAUSE')
+        if name in exceptions.names():
+            raise ValueError(f'{name} is named twice')
+        kind[name] = why.strip()
+    return exceptions
 
 
-def read_ratchet(target):
-    path = ratchet_path(target)
-    return parse_ratchet(path.read_text()) if path.is_file() else Ratchet()
-
-
-def format_ratchet(target, ratchet):
-    what = RATCHETS[target].what if target in RATCHETS else ''
-    text = HEADER.format(target=target, what=what and f' ({what})', record=record_command(target))
-    text += ''.join(f'{name}\n' for name in sorted(ratchet.passing))
-    if ratchet.qemu:
-        text += QEMU.format(target=target) + ''.join(
-            f'qemu {name}: {why}\n' for name, why in sorted(ratchet.qemu.items()))
-    if ratchet.failing:
-        text += FAILING.format(target=target) + ''.join(
-            f'fail {name}: {why}\n' for name, why in sorted(ratchet.failing.items()))
-    return text
-
-
-def corpus():
-    return set(case_paths())
+def read_exceptions(target, root=None):
+    path = (root or ROOT) / 'tests/targets' / f'{target}.txt'
+    return parse_exceptions(path.read_text()) if path.is_file() else Exceptions()
 
 
 def case_paths():
     """Each case's directory, by its name."""
-    return {p.parent.name: p.parent for p in CASES.glob('*/*/expected.txt')}
+    return chunks.case_paths(ROOT)
 
 
-def pass_sample(case_pass, paths):
-    """The cases a sampled run of `case_pass` (`--sample`) runs: `sample`'s pick of those its ratchet names as
-    passing on the target's machine, TARGET_SAMPLE_PER_SUBJECT a subject, as `test.py fast`'s linux-arm64 step picks
-    from its ratchet. `paths`: `case_paths()`."""
-    return sample(read_ratchet(case_pass.ratchet).on(False).passing & paths.keys(), paths, TARGET_SAMPLE_PER_SUBJECT)
+def runnable(case_pass, case, qemu=False):
+    """Decide from the fixture, not the runner's outcome. Only target exclusions excuse a missing prerequisite."""
+    import case_files
+    import case_snapshot
+    import written_cases
+    target = case_pass.target
+    if any(case_files.target_skip(line, target) for line in case_files.needs(case) if line.startswith('targets:')):
+        return False
+    if '--mode=ordinary' in case_pass.flags:
+        return True
+    if '--mode=checked-heap' in case_pass.flags:
+        return case_snapshot.executable(case)
+    return written_cases.runnable(case, target, native=target in NATIVE and not qemu)
+
+
+def pass_sample(case_pass, paths, *, qemu=False):
+    """The same selection on both sides of a remote run, independent of past results."""
+    exceptions = read_exceptions(case_pass.name)
+    candidates = paths.keys() - exceptions.failing.keys() - exceptions.either.keys()
+    if qemu:
+        candidates -= exceptions.qemu.keys()
+    names = {n for n in candidates if runnable(case_pass, paths[n], qemu)}
+    return sample(names, paths, case_pass.per_subject)
 
 
 def sample(names, paths, per_subject):
@@ -408,131 +345,86 @@ def case_shape(path):
     return words, (size + 2000) * builds
 
 
-class CutReport(Exception):
-    """A report with a line that is no whole row: what wrote it stopped mid-row."""
+def cause(why):
+    """Drop the source location and, for a missing facility, the particular caller of it."""
+    diagnostic = re.sub(r'^[^:\n]+:\d+:\d+: (?=error\[)', '', why)
+    return re.sub(r"^error\[target-lacks\]: .* isn't available on `browser-wasm`: ", '', diagnostic)
 
 
-def read_rows(report):
-    rows = {}
-    for number, line in enumerate(Path(report).read_text().splitlines(), 1):
-        try:
-            row = json.loads(line)
-        except ValueError:
-            row = None
-        if not isinstance(row, dict) or not {'case', 'status'} <= row.keys():
-            raise CutReport(f'{report} is cut off: line {number} is no whole row (`{line[:60]}`); what wrote it '
-                            'stopped mid-row, as a case runner that aborts or is killed (its error is above)')
-        rows[row['case']] = row
-    return rows
-
-
-def judge(target, rows, ratchet, existing, scope=None, excused=()):
-    """The lines that fail the lane, the cases that pass beyond the ratchet's passes, and the
-    names it holds of cases that no longer exist. `scope` names the cases the lane ran (default:
-    every case); a passing case among them that the report lacks fails too. `excused`: cases that
-    didn't run here for want of a tool (`unbuilt`), which fail nothing."""
+def judge(target, rows, exceptions, expected, *, skipped=(), qemu=False):
     problems = []
-    for name in sorted(ratchet.passing & existing & (existing if scope is None else set(scope))):
-        row = rows.get(name)
-        if row is None:
-            problems.append(f'FAIL {name}: passed on {target} before, now missing from the lane\'s report')
-        elif name in excused:
+    if not expected:
+        problems.append(f'FAIL: no cases selected for {target}')
+    for name in sorted(expected - rows.keys()):
+        problems.append(f'FAIL {name}: missing from the lane report')
+    for name in sorted(rows.keys() - expected):
+        problems.append(f'FAIL {name}: unexpected case in the lane report')
+    named = exceptions.names()
+    for name, row in sorted(rows.items()):
+        status = row['status']
+        emulated = qemu and name in exceptions.qemu
+        if name in skipped:
+            if status != 'not-run':
+                problems.append(f'FAIL {name}: expected not-run, got {status}')
+        elif status == 'pass':
+            if name in exceptions.failing or emulated:
+                problems.append(f'FAIL {name}: passes on {target}; delete its exception line')
+        elif status == 'fail' and (name in exceptions.failing or name in exceptions.either or emulated):
             continue
-        elif row['status'] != 'pass':
-            why = row.get('first_blocker') or row['status']
-            problems.append(f'FAIL {name}: passed on {target} before, now {row["status"]}: {why}')
-    problems += [f'FAIL {name}: wrong result on {target}' for name, row in sorted(rows.items())
-                 if row['status'] == 'fail' and name not in ratchet.names()]
-    stale = sorted(ratchet.names() - existing)
-    new = sorted(name for name, row in rows.items() if row['status'] == 'pass' and name not in ratchet.passing)
-    return problems, new, stale
+        elif status == 'decline':
+            # On a native target only its qemu exceptions may decline, and only under emulation.
+            eligible = emulated if PASSES[target].target in NATIVE else name not in named
+            for reason in sorted(set(map(cause, blockers(row)))):
+                if not eligible or reason not in exceptions.declines:
+                    problems.append(f'FAIL {name}: decline {reason or "without a reason"}')
+        else:
+            problems.append(f'FAIL {name}: expected a pass on {target}, got {status}')
+    return problems
 
 
-def tally(target, rows, ratchet, sampled=None):
-    """The verdict line; `sampled`: (the cases a sample ran, those it was drawn from), if a sample ran."""
-    counts = {status: sum(row['status'] == status for row in rows.values())
-              for status in ('pass', 'decline', 'fail', 'not-run')}
-    beyond = sum(row['status'] == 'pass' and name not in ratchet.passing for name, row in rows.items())
-    known = sum(row['status'] == 'fail' and name in ratchet.failing for name, row in rows.items())
-    return (f'target cases: {target}: {counts["pass"]} passed ({beyond} beyond the ratchet), '
-            f'{counts["decline"]} not yet, {counts["fail"]} failed ({known} known), {counts["not-run"]} not run'
-            + ('' if sampled is None else f'; a sample: {sampled[0]} of the {sampled[1]} cases the ratchet names as '
-                                          f'passing, {TARGET_SAMPLE_PER_SUBJECT} a subject'))
+def tally(target, rows, exceptions, sampled=False, *, qemu=False):
+    counts = Counter(row['status'] for row in rows.values())
+    allowed = exceptions.failing.keys() | exceptions.either.keys()
+    if qemu:
+        allowed.update(exceptions.qemu)
+    known = sum(row['status'] == 'fail' and name in allowed for name, row in rows.items())
+    return (f'target cases: {target}: {counts["pass"]} passed, {counts["decline"]} declined, '
+            f'{known} excepted, {counts["fail"] - known} failed, {counts["not-run"]} not run'
+            + (f'; a sample: {len(rows)} cases, {PASSES[target].per_subject} a subject' if sampled else ''))
 
 
-def check(target, report, *, qemu=False, record=False, new_ok=False, scope=None, sampled=False, missing=(),
-          out=sys.stdout):
-    """Judge the lane's `report` against the ratchet named `target` (a pass's, RATCHETS); with `record`, add its
-    new passes.
-    `qemu`: the report's programs ran under qemu-user, not on the target's machine (`record` needs
-    it); `scope`: the cases the lane ran, if not every case; `sampled`: `scope` is the pass's sample (`pass_sample`),
-    which the verdict line says; `missing`: the tools this host lacks
-    (`missing_cross_c_tools`). The exit status: 1 when the lane fails."""
-    assert not record or recordable(target, qemu)
+def check(target, report, *, qemu=False, scope=None, sampled=False, missing=(), out=sys.stdout):
+    paths = case_paths()
+    expected = set(paths if scope is None else scope)
     try:
-        rows = read_rows(report)
-    except CutReport as e:
+        rows = chunks.case_rows(Path(report), expected)
+    except (OSError, ValueError) as e:
         print(f'FAIL: {target}: {e}', file=out)
         return 1
+    exceptions = read_exceptions(target)
     excused = unbuilt(rows, missing)
     for name in excused:
-        rows[name] = {**rows[name], 'status': 'not-run'}
-    ratchet = read_ratchet(target)
-    held = ratchet.on(qemu)
-    existing = corpus()
-    problems, new, stale = judge(target, rows, held, existing, scope, excused)
-    print(tally(target, rows, held, (len(scope), len(held.passing & existing)) if sampled else None), file=out)
+        rows[name]['status'] = 'not-run'
+    skipped = {n for n in expected & paths.keys() if not runnable(PASSES[target], paths[n], qemu)}
+    problems = judge(target, rows, exceptions, expected, skipped=skipped | excused.keys(), qemu=qemu)
+    if target == 'browser-wasm' and (sampled or scope is None):
+        counts = Counter(row['status'] for row in rows.values())
+        if counts['pass'] <= counts['decline']:
+            problems.append('FAIL: browser-wasm must pass more cases than it declines')
+    for name in sorted(expected - paths.keys()):
+        problems.append(f'FAIL {name}: not in the case list')
+    for name in sorted(exceptions.names() & skipped):
+        problems.append(f'FAIL {name}: nothing to run on {target}; delete its exception line')
+    for name in sorted(exceptions.names() - paths.keys()):
+        problems.append(f'FAIL {name}: case no longer exists; delete its line from tests/targets/{target}.txt')
+    print(tally(target, rows, exceptions, sampled, qemu=qemu), file=out)
     for tool in sorted(set(excused.values())):
         names = sorted(name for name, t in excused.items() if t == tool)
-        print(f'not run: {len(names)} case(s) build with `{tool}`, which isn\'t on the PATH here: {", ".join(names)}',
+        print(f"not run: {len(names)} case(s) build with `{tool}`, which isn't on the PATH here: {', '.join(names)}",
               file=out)
     for line in problems:
         print(line, file=out)
-    path = ratchet_path(target).relative_to(ROOT)
-    if record:
-        if new or stale:
-            kept = Ratchet(ratchet.passing | set(new), {n: why for n, why in ratchet.failing.items() if n not in new},
-                           {n: why for n, why in ratchet.qemu.items() if n not in new}).within(existing)
-            path = ratchet_path(target)
-            path.parent.mkdir(exist_ok=True)
-            path.write_text(format_ratchet(target, kept))
-        print(f'target ratchet: {target}: recorded {len(new)} case(s), dropped {len(stale)} removed case(s)'
-              + ''.join(f'\n  + {name}' for name in new) + ''.join(f'\n  - {name}' for name in stale), file=out)
-        return int(bool(problems))
-    if new:
-        verb = 'note' if new_ok else 'FAIL'
-        native = '' if qemu or target not in TARGETS else (
-            ', or as `qemu NAME: why` by hand those that don\'t pass under qemu-user')
-        print(f'{verb}: {len(new)} case(s) pass on {target} that {path} doesn\'t name as passing: '
-              f'{", ".join(new)}; record them: {record_command(target, new)}{native}', file=out)
-    # A target with no lane under qemu-user records only on its machine, which `fast` doesn't reach: a case removed
-    # or renamed there is noted, not failed (it can't hide a regression), until its lane records or `drop-removed` runs.
-    stale_ok = new_ok and target not in TARGETS
-    if stale:
-        print(f'{"note" if stale_ok else "FAIL"}: {path} names case(s) that no longer exist: {", ".join(stale)}; '
-              f'drop them: {DROP_COMMAND}', file=out)
-    return int(bool(problems or (stale and not stale_ok) or (new and not new_ok)))
-
-
-# Which names are stale is a fact of the tree, not of a run: no lane, and no filter that would have to select a case
-# that is gone.
-DROP_COMMAND = 'python3 tools/target_cases.py drop-removed'
-
-
-def drop_removed(out=None):
-    """Take the names of cases that no longer exist out of every ratchet, saying which."""
-    existing = corpus()
-    dropped = False
-    for target in RATCHETS:
-        ratchet = read_ratchet(target)
-        if stale := sorted(ratchet.names() - existing):
-            ratchet_path(target).write_text(format_ratchet(target, ratchet.within(existing)))
-            print(f'target ratchet: {target}: dropped {len(stale)} removed case(s)'
-                  + ''.join(f'\n  - {name}' for name in stale), file=out)
-            dropped = True
-    if not dropped:
-        print('target ratchet: no ratchet names a removed case', file=out)
-    return 0
+    return int(bool(problems))
 
 
 # The lanes on a target's own machine, through remote_run.py.
@@ -553,15 +445,15 @@ REMOTE_LANES = {
 @dataclass(frozen=True)
 class Pass:
     """A pass of a target's lane over the cases: the case runner's flags (beside `--report`) and, for a pass beside
-    the target's first, what follows the target in its ratchet's name (tests/targets/RATCHET.txt, named in its
-    verdict line) and its report's stem, and what it runs, as its ratchet's header says."""
+    the target's first, what follows the target in its pass name (tests/targets/PASS.txt, named in its
+    verdict line) and its report's stem."""
     target: str
     flags: tuple
     suffix: str = ''
-    what: str = ''
+    per_subject: int = TARGET_SAMPLE_PER_SUBJECT
 
     @property
-    def ratchet(self):
+    def name(self):
         return self.target + self.suffix
 
     @property
@@ -603,10 +495,8 @@ NATIVE = {
     # checking-heap pass runs the ordinary one's programs and tests under the checking heap, every case where
     # x86-64 Linux's lane takes a few. Half the Mac's CPUs: it runs the VM, and other runs, beside.
     'macos-arm64': Native((Pass('macos-arm64', ('--mode=ordinary',)),
-                           Pass('macos-arm64', ('--mode=written-static', '--target=macos-arm64'), '-written',
-                                "written executables, linked by kova's own Mach-O linker"),
-                           Pass('macos-arm64', ('--mode=checked-heap',), '-checked-heap',
-                                'under the checking heap')),
+                           Pass('macos-arm64', ('--mode=written-static', '--target=macos-arm64'), '-written'),
+                           Pass('macos-arm64', ('--mode=checked-heap',), '-checked-heap')),
                           share=0.5, known_probe_failures=MACOS_PROBE_FAILURES,
                           units=True, tls=('wycheproof', 'x509', 'limbo', 'openssl', 'bogo', 'fuzz'),
                           # The suites judge std against Go's crypto/x509 and OpenSSL, whose answers differ between
@@ -616,19 +506,20 @@ NATIVE = {
                           # OpenSSL 3 is Homebrew's openssl@3.
                           tls_env={'GOTOOLCHAIN': 'go1.26.10'}, tls_path=('/opt/homebrew/opt/openssl@3/bin',)),
 }
-# Each pass of every lane, by its ratchet's name.
-RATCHETS = {p.ratchet: p for native in NATIVE.values() for p in native.passes}
+# Each pass of every lane, by its pass name.
+PASSES = {p.name: p for native in NATIVE.values() for p in native.passes}
 # A page's modules run in node wherever they were built: this target has no machine, and no lane on one.
-RATCHETS['browser-wasm'] = Pass('browser-wasm', ('--mode=written-static', '--target=browser-wasm'))
+# A page lacks many desktop facilities. Four picks give about as many executions as three native picks.
+PASSES['browser-wasm'] = Pass('browser-wasm', ('--mode=written-static', '--target=browser-wasm'), per_subject=4)
 # tools/windows_cases.py's, which runs the programs on another machine than it judges them on.
 for target in ('windows-x86_64', 'windows-arm64'):
-    RATCHETS[target] = Pass(target, ('--mode=written-static', f'--target={target}'))
+    PASSES[target] = Pass(target, ('--mode=written-static', f'--target={target}'))
 
 
 def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candidate=None):
     """On the target's machine, in its checkout, after remote_run.py built the development compiler: run the lane,
     print the host, the case rows and the verdict of each other part. The exit status: 0 when every part but the
-    cases passed (the ratchet judges those, on the other side). `selected`: --filter's `split_filter`, if any;
+    cases passed (the caller judges those). `selected`: --filter's `split_filter`, if any;
     `sampled`: each pass runs its sample (`pass_sample`) alone, the rest whole. `candidate`: the installed `kova` to
     test, with its `kova-threads`, instead of kova-out/compiler's."""
     native = NATIVE[target]
@@ -687,13 +578,13 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
                 # A report that ends mid-row is from a runner that stopped before it finished, even with the exit status of a run whose cases failed. None of it is
                 # judged.
                 if text and not text.endswith('\n'):
-                    print(f'target cases: {case_pass.ratchet}: FAIL: the case runner stopped mid-report (exit '
+                    print(f'target cases: {case_pass.name}: FAIL: the case runner stopped mid-report (exit '
                           f'{ran.returncode}; its error is above): its last row is cut off', flush=True)
                     ok = False
                     continue
                 for line in text.splitlines():
-                    print(f'{ROW}{case_pass.ratchet} {line}')
-                # A case that failed (exit 1) or declined (exit 125) is the ratchet's to judge; anything else is the
+                    print(f'{ROW}{case_pass.name} {line}')
+                # A case that failed (exit 1) or declined (exit 125) is the caller's to judge; anything else is the
                 # runner's.
                 ok &= ran.returncode in (0, 1, 125)
         if probe_words or not filtered:
@@ -867,9 +758,9 @@ def native_tls(target, native, kova):
     return not failed
 
 
-def remote(lane, report, *, tls=False, record=False, first=False, selected=None, sampled=False, candidate=None):
-    """Run the lane on the target's machine on HEAD's commit; write its rows to `report` and check them (with
-    `record`, for a target with no lane under qemu-user, add its new passes). `selected`: --filter's `split_filter`,
+def remote(lane, report, *, tls=False, first=False, selected=None, sampled=False, candidate=None):
+    """Run the lane on the target's machine on HEAD's commit; write its rows to `report` and check them.
+    `selected`: --filter's `split_filter`,
     if any; `sampled`: each pass over its sample (`pass_sample`), judged on those cases alone;
     `candidate`: the installed `kova` to test, in place."""
     remote = REMOTE_LANES[lane]
@@ -883,22 +774,21 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None,
                [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
                 *(['--first'] if first else []), '--', 'python3', *native])
     passes = NATIVE[remote.target].passes if case_words or not selected else ()
-    rows = {p.ratchet: [] for p in passes}
+    rows = {p.name: [] for p in passes}
     paths = case_paths() if sampled else {}
     # The cases each pass runs: the same sample `native` picks from the same commit.
-    scopes = {p.ratchet: pass_sample(p, paths) if sampled else scope for p in passes}
-    judged = {}  # ratchet → its exit status
+    scopes = {p.name: pass_sample(p, paths) if sampled else scope for p in passes}
+    judged = {}  # pass name → exit status
 
     def judge_pass(case_pass, rc=None):
-        if not rows[case_pass.ratchet]:
-            print(f'FAIL: the lane on {lane} wrote no case rows for {case_pass.ratchet}'
+        if not rows[case_pass.name]:
+            print(f'FAIL: the lane on {lane} wrote no case rows for {case_pass.name}'
                   + ('' if rc is None else f' (exit {rc})'), flush=True)
-            judged[case_pass.ratchet] = 1
+            judged[case_pass.name] = 1
             return
         path = case_pass.report(report)
-        path.write_text(''.join(row + '\n' for row in rows[case_pass.ratchet]))
-        judged[case_pass.ratchet] = check(case_pass.ratchet, path, record=record, new_ok=not record,
-                                          scope=scopes[case_pass.ratchet], sampled=sampled)
+        path.write_text(''.join(row + '\n' for row in rows[case_pass.name]))
+        judged[case_pass.name] = check(case_pass.name, path, scope=scopes[case_pass.name], sampled=sampled)
         sys.stdout.flush()
 
     # Each line as it comes, so that a run cut short shows how far it got: a pass is judged as soon as its time
@@ -906,15 +796,15 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None,
     hosts = []
 
     def take(line):
-        ratchet, _, row = line[len(ROW):].partition(' ') if line.startswith(ROW) else ('', '', '')
-        if ratchet in rows:
-            rows[ratchet].append(row)
+        name, _, row = line[len(ROW):].partition(' ') if line.startswith(ROW) else ('', '', '')
+        if name in rows:
+            rows[name].append(row)
             return
         print(line, flush=True)
         if line.startswith('target host: '):
             hosts.append(line)
         ended = next((p for p in passes if line.startswith(f'{TIMES}{remote.target}: {p.part}: ')), None)
-        if ended and ended.ratchet not in judged:
+        if ended and ended.name not in judged:
             judge_pass(ended)
 
     rc = run_streamed(command, take)
@@ -929,7 +819,7 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None,
                   '(see `target host:` above)')
             return 1
     for case_pass in passes:
-        if case_pass.ratchet not in judged:
+        if case_pass.name not in judged:
             judge_pass(case_pass, rc)
     return int(any(judged.values()) or rc != 0)
 
@@ -952,22 +842,17 @@ def filter_words(text):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='command', required=True)
-    c = sub.add_parser('check', help="judge a target lane's report against the ratchet")
-    c.add_argument('target', metavar='RATCHET', choices=RATCHETS)
+    c = sub.add_parser('check', help="judge a target lane's report against its exceptions")
+    c.add_argument('target', metavar='PASS', choices=PASSES)
     c.add_argument('report')
     c.add_argument('--qemu', action='store_true', help="the report's programs ran under qemu-user")
-    c.add_argument('--record', action='store_true', help='add cases that pass beyond the ratchet')
-    c.add_argument('--new-ok', action='store_true', help='report cases beyond the ratchet without failing')
     r = sub.add_parser('remote', help="run the lane on the target's machine")
     r.add_argument('lane', choices=REMOTE_LANES)
     r.add_argument('report')
     r.add_argument('--tls', action='store_true', help='run the TLS suites too, where the target has them')
-    r.add_argument('--record', action='store_true', help='add cases that pass beyond the ratchet (a target with no '
-                                                         'lane under qemu-user)')
     r.add_argument('--filter', type=filter_words, metavar='A,B', help='the cases and probes to run: ' + FILTER_HELP)
     r.add_argument('--first', action='store_true', help="queue on the Mac ahead of runs without it (the committed "
                                                         "tiers' lanes)")
-    sub.add_parser('drop-removed', help='take the names of cases that no longer exist out of every ratchet')
     n = sub.add_parser('native', help="the lane's side on the target's machine")
     n.add_argument('target', choices=NATIVE)
     n.add_argument('--filter', type=filter_words, metavar='A,B')
@@ -976,21 +861,14 @@ def main(argv=None):
     for command in (r, n):
         command.add_argument('--kova', type=Path, help="test this installed compiler, on the target's own machine, "
                                                        'instead of kova-out/compiler\'s')
-        command.add_argument('--sample', action='store_true', help='each pass over a fixed sample of its passing '
+        command.add_argument('--sample', action='store_true', help='each pass over a fixed sample of its runnable '
                                                                    f'cases, {TARGET_SAMPLE_PER_SUBJECT} a subject; '
                                                                    'the rest whole')
     args = p.parse_args(argv)
-    if args.command == 'drop-removed':
-        return drop_removed()
     if args.command != 'check' and args.sample and args.filter:
         p.error('--sample and --filter: one or the other')
-    if args.command != 'native' and args.record and not recordable(RATCHETS[args.target].target if args.command == 'check'
-                                                                    else REMOTE_LANES[args.lane].target,
-                                                                    args.__dict__.get('qemu')):
-        p.error('a target with a lane under qemu-user records there (`--qemu`), where a pass holds on both runners; '
-                'one that holds only on its machine is a `qemu NAME: why` line')
     if args.command == 'check':
-        return check(args.target, args.report, qemu=args.qemu, record=args.record, new_ok=args.new_ok)
+        return check(args.target, args.report, qemu=args.qemu)
     if not args.filter and not main_checkout():
         p.error(REFUSED)
     try:
@@ -1000,7 +878,7 @@ def main(argv=None):
     if args.command == 'remote':
         if args.kova and args.lane != IN_PLACE_LANE:
             p.error("--kova: only on the lane's own machine")
-        return remote(args.lane, args.report, tls=args.tls, record=args.record, first=args.first, selected=selected,
+        return remote(args.lane, args.report, tls=args.tls, first=args.first, selected=selected,
                       sampled=args.sample, candidate=args.kova)
     if not args.kova and DEV_COMPILER.is_file():
         # Name the install to every check, as the gate does with `--kova`: a check that runs a copy of `kova` then

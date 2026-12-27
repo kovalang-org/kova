@@ -63,7 +63,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('71 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('71 passed, 0 declined, 1 excepted, 0 failed', text)
 
     def test_mingw_long_double_changes_the_record_on_arm64(self):
         arm = {name: (0, windows_lane.RECORDS % 16, b'', []) for name in RESULTS if name.startswith('records_')}

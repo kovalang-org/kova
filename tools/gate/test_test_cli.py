@@ -29,7 +29,7 @@ from batch import (STAGES, Gate, RetryFailed, Slots, Step, configure, dispatch, 
 
 t = routing()
 import verdicts  # noqa: E402
-from target_cases import NATIVE, REUSE, Ratchet  # noqa: E402 (on the path routing() sets)
+from target_cases import NATIVE, REUSE  # noqa: E402 (on the path routing() sets)
 
 sys.path.append(str(REUSE.parent))
 import reuse  # noqa: E402
@@ -700,7 +700,7 @@ class Fast(unittest.TestCase):
         planned, _ = steps(changed, only='cases')
         self.assertNotIn('--update', planned['cases'].argv)
 
-    def test_arm64_lane_runs_the_touched_cases_under_qemu_its_ratchet_by_hand_or_says_not_run(self):
+    def test_arm64_lane_runs_the_touched_cases_under_qemu_a_sample_by_hand_or_says_not_run(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
             paths = {name: root / name for name in ('main_plain', 'known', 'touched', 'other')}
@@ -708,7 +708,7 @@ class Fast(unittest.TestCase):
                 path.mkdir()
                 (path / 'expected.txt').write_text('run: main\nexit: 0\n')
             with patch.object(t, 'case_paths', return_value=paths), \
-                    patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'}, {'known': 'why'}, {'other': 'native C'})), \
+                    patch.object(t, 'pass_sample', return_value={'main_plain'}), \
                     patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
                 codegen = Diff(('src/core/a.kova', 'tests/cases/programs/touched/main.kova'))
                 planned, notes = steps(codegen, filters=['oth'], scratch=root)
@@ -721,7 +721,7 @@ class Fast(unittest.TestCase):
                         'arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how '
                         'arm64 programs are built or judged) here')
                 self.assertIn(note, notes)
-                # By hand: the ratchet's passes, sampled, not its known failures.
+                # By hand: the fixed sample plus changed cases.
                 sampled, notes = steps(codegen, only='linux-arm64', scratch=root)
                 self.assertTrue(sampled['linux-arm64'].why.endswith(': main_plain, touched'), sampled['linux-arm64'].why)
                 self.assertNotIn(note, notes)
@@ -749,19 +749,6 @@ class Fast(unittest.TestCase):
                         corpus, _ = steps(Diff((path,)), only='linux-arm64', scratch=root)
                         self.assertIn('tests/cases', corpus['linux-arm64'].argv)
                         self.assertTrue(corpus['linux-arm64'].why.endswith(': every case'))
-                recorded, _ = steps(Diff(('docs/x.md',)), only='linux-arm64', update=True, filters=['oth'], scratch=root)
-                self.assertEqual(list(recorded), ['linux-arm64'])
-                self.assertTrue(recorded['linux-arm64'].why.endswith(': other'))
-                local, _ = steps(Diff(()), only='linux-arm64', filters=['oth'])
-                argv = local['linux-arm64'].argv
-                i = argv.index('--native-only')
-                self.assertEqual(argv[i + 1:i + 3], ['other', 'not run: other (checked on native linux-arm64): native C'])
-                native, _ = steps(Diff(()), only='linux-arm64', update=True, filters=['oth'])
-                self.assertEqual(list(native), ['linux-arm64'])
-                self.assertEqual(native['linux-arm64'].argv, [
-                    *t.queued('cases'), sys.executable, '-B', t.CHECK_RUNNER, '<scratch>/bootstrap/dev/bin/kova',
-                    '<scratch>/linux-arm64-cases', '--mode=written-static', '--target=linux-arm64',
-                    f'--jobs={t.CASE_JOBS}', '--report=<scratch>/linux-arm64.jsonl'])
                 self.assertNotIn('linux-arm64', steps(Diff(('src/checker/views.kova',)), filters=['oth'])[0])
                 # A case change alone: no other case's outcome can change.
                 alone, _ = steps(Diff(('tests/cases/programs/touched/main.kova',)), scratch=root)
@@ -1122,7 +1109,7 @@ class Fast(unittest.TestCase):
               patch.object(t, 'worktree_tree', return_value=('tree', None)),
               patch.object(t, 'changes', return_value=Diff(('src/opt/a.kova',))),
               patch.object(t, 'target', return_value='worktree'),
-              patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'})),
+              patch.object(t, 'pass_sample', return_value={'main_plain'}),
               patch.object(t, 'case_paths', return_value={'hello': Path('hello'), 'main_plain': Path('main_plain')}),
               patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'), redirect_stdout(out)):
             self.assertEqual(t.fast(args), 0)
@@ -1245,8 +1232,7 @@ class Shapes(unittest.TestCase):
         self.assertFalse(t.needs_bootstrap(planned.values()))
 
     def test_the_arm64_lane_s_own_tooling_runs_its_tests_and_a_sample_not_the_lane(self):
-        with patch.object(t, 'read_ratchet', return_value=Ratchet(set(t.case_paths(t.ROOT)))), \
-                patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
+        with patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
             planned, notes = steps(Diff(('tools/target_cases.py',)))
         self.assertEqual(list(planned), ['doc-links', 'py-tools', 'linux-arm64', 'browser-wasm'])
         names = planned['linux-arm64'].why.split(': ', 1)[1].split(', ')
@@ -1255,8 +1241,7 @@ class Shapes(unittest.TestCase):
         self.assertTrue(any(note.startswith('not run: linux-arm64 over every case') for note in notes))
 
     def test_the_case_runner_checks_a_sample_in_check_mode(self):
-        with patch.object(t, 'read_ratchet', return_value=Ratchet(set())), \
-                patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
+        with patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
             planned, notes = steps(Diff(('tools/gate/case_program.py',)))
         self.assertIn('--mode=check', planned['check'].argv)
         self.assertTrue(planned['check'].why.startswith('case runner (tools/gate/case_program.py): a sample of each subject'),
@@ -1314,7 +1299,7 @@ class MacPlan(unittest.TestCase):
         mac.start()
         self.addCleanup(mac.stop)
 
-    def test_cases_run_as_the_lane_s_passes_judged_by_their_ratchets(self):
+    def test_cases_run_as_the_lane_s_passes_judged_by_their_exceptions(self):
         diff = Diff(('tests/cases/programs/hello/runs.txt', 'lib/runtime/io.c', 'tools/heavy.sh',
                      'src/core/graph.kova', 'tools/cli_smoke.py'))
         planned, notes = steps(diff)
@@ -1339,7 +1324,7 @@ class MacPlan(unittest.TestCase):
         self.assertIn('hello', stage.call_args.args[2])
         self.assertEqual((cases.after, cases.passing), ((), (0, 1, 125)))
         self.assertEqual(cases.validate.args[0], 'macos-arm64')
-        self.assertIn('hello', cases.validate.args[3])
+        self.assertIn('hello', cases.validate.args[2])
         written = steps(diff, only='written-static')[0]['written-static']
         self.assertEqual(written.argv, [sys.executable, '-B', t.CHECK_RUNNER, kova, '<scratch>/supplemental-cases',
                                         '--mode=written-static', '--target=macos-arm64', f'--jobs={t.CASE_JOBS}',
@@ -1540,7 +1525,7 @@ class FastScope(unittest.TestCase):
         # Every --only, an update too: a step over no case would pass having checked nothing.
         for flags, unmatched in [(['--filter=c-abi/cabix'], 'c-abi/cabix'),
                                  (['--only=cases', '--filter=hello,no_such_case'], 'no_such_case'),
-                                 (['--only=linux-arm64', '-Dupdate=true', '--filter==no_such_case'], '=no_such_case'),
+                                 (['--only=cases', '-Dupdate=true', '--filter==no_such_case'], '=no_such_case'),
                                  (['--only=check', '--filter=modules/cabi'], 'modules/cabi')]:
             with (self.subTest(flags=flags), redirect_stderr(io.StringIO()) as err,
                   self.assertRaises(SystemExit) as exc):
@@ -2247,7 +2232,7 @@ class GatePlan(unittest.TestCase):
         rows = plan(main)
         self.assertFalse(any(run for lane, (run, _) in rows.items() if lane.startswith('std-')))
         self.assertRegex(rows['macos-arm64'][1],
-                         r'^the ordinary pass of a sample of the cases \(each pass over 3 a subject')
+                         r'^the ordinary pass of a sample of the cases \(3 runnable cases a subject')
         self.assertEqual(sample_lines(main, ['macos-arm64', 'runtime-conformance'])[0], '')
         self.assertIn('Sample: `macos-arm64` ran each pass over a sample', sample_lines(main, ['macos-arm64'])[1])
         self.assertEqual(sample_lines(main, ['runtime-conformance']), [])
@@ -2626,7 +2611,7 @@ class TargetLane(unittest.TestCase):
     def test_a_hosted_lane_needs_the_staged_pair_on_its_own_receipts(self):
         lane = 'linux-arm64'
         summary = ['target host: runner, Linux 7.0 aarch64, 4096-byte pages',
-                   f'target cases: {lane}: 2 passed (0 beyond the ratchet), 0 not yet, 0 failed (0 known), 0 not run',
+                   f'target cases: {lane}: 2 passed, 0 declined, 0 excepted, 0 failed, 0 not run',
                    f'target probes: {lane}: 150 passed, 0 failed (0 known), 9 skipped', self.difftest,
                    f'target pairs: {lane}: passed']
         pair = [f'compiler: candidate kova sha256={1:064x} version=kova',
@@ -2649,7 +2634,7 @@ class TargetLane(unittest.TestCase):
 
     def test_passes_on_the_vm_verdict_and_skips_an_unreachable_mac(self):
         host = 'target host: lima-kova-arm64, Linux 7.3.8 aarch64, 4096-byte pages'
-        cases = 'target cases: linux-arm64: 2 passed (0 beyond the ratchet), 139 not yet, 1 failed (1 known), 1384 not run'
+        cases = 'target cases: linux-arm64: 2 passed, 139 declined, 1 excepted, 0 failed, 1384 not run'
         probes = ('target probes: linux-arm64: 150 passed, 0 failed (0 known), 9 skipped by the table, '
                   '0 skipped for a missing tool; paired-c-abi: passed')
         difftest, pairs = self.difftest, 'target pairs: linux-arm64: passed'
@@ -2668,16 +2653,16 @@ class TargetLane(unittest.TestCase):
 
     def test_the_mac_lane_needs_every_pass_its_units_and_suites_and_fails_unreachable(self):
         lines = ['target host: mac, Darwin 27.2.0 arm64, 16384-byte pages',
-                 'target cases: macos-arm64: 1400 passed (0 beyond the ratchet), 3 not yet, 2 failed (2 known), 90 not run',
+                 'target cases: macos-arm64: 1400 passed, 3 declined, 2 excepted, 0 failed, 90 not run',
                  'target probes: macos-arm64: 40 passed, 1 failed (1 known), 60 skipped by the table, '
                  '0 skipped for a missing tool; paired-c-abi: passed', self.difftest,
                  'target units: macos-arm64: passed']
         self.assertEqual(self.verdict(0, lines, 'macos-arm64')[0], 'FAIL')  # no written pass
-        lines.insert(2, 'target cases: macos-arm64-written: 900 passed (0 beyond the ratchet), 3 not yet, '
-                        '1 failed (1 known), 600 not run')
+        lines.insert(2, 'target cases: macos-arm64-written: 900 passed, 3 declined, '
+                        '1 excepted, 0 failed, 600 not run')
         self.assertEqual(self.verdict(0, lines, 'macos-arm64')[0], 'FAIL')  # no checking-heap pass
-        lines.insert(3, 'target cases: macos-arm64-checked-heap: 660 passed (0 beyond the ratchet), 0 not yet, '
-                        '0 failed (0 known), 890 not run')
+        lines.insert(3, 'target cases: macos-arm64-checked-heap: 660 passed, 0 declined, '
+                        '0 excepted, 0 failed, 890 not run')
         self.assertEqual(self.verdict(0, lines[:-1], 'macos-arm64')[0], 'FAIL')  # no units
         self.assertEqual(self.verdict(0, lines, 'macos-arm64'), ('pass', []))
         self.assertEqual(self.verdict(0, lines, 'macos-arm64', tls=True)[0], 'FAIL')  # no suites
@@ -2694,7 +2679,7 @@ class TargetLane(unittest.TestCase):
         self.assertEqual(self.verdict(75, [not_run], 'macos-arm64')[0], 'FAIL')
         # A sampled run: each pass's line says it ran a sample, or the lane fails.
         self.assertEqual(self.verdict(0, lines, 'macos-arm64', sample=True)[0], 'FAIL')
-        sampled = [line + ('; a sample: 54 of the 1500 cases the ratchet names as passing, 3 a subject'
+        sampled = [line + ('; a sample: 54 cases, 3 a subject'
                            if line.startswith('target cases:') else '') for line in lines]
         self.assertEqual(self.verdict(0, sampled, 'macos-arm64', sample=True), ('pass', []))
         self.assertEqual(self.verdict(0, sampled[:1] + sampled[2:], 'macos-arm64', sample=True)[0], 'FAIL')

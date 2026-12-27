@@ -85,9 +85,9 @@ import uuid
 #           'test-passes' (incremental/test_passes.py: edits that each change a test's outcome, with kept passes and none),
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
 #           'linux-arm64 cases' (the target lane under qemu-user over the cases the diff touches or --filter adds),
-#           'linux-arm64' (the same, and a fixed sample of the cases its ratchet names as passing,
+#           'linux-arm64' (the same, and a fixed sample of runnable cases,
 #           target_cases.sample, 3 a subject), 'browser-wasm cases' and 'browser-wasm' (the same of a page's
-#           programs, in node)
+#           programs, 4 a subject in node)
 #   hand    `fast`: checks the route would add that `fast` leaves to the scheduled main run, which covers them
 #           (HAND says where); fast notes each, and runs it with --only STEP: 'docs' (check_docs.py: every
 #           documentation example, with the changed compiler), 'check sample' (kova check of
@@ -144,7 +144,7 @@ ROUTES = (
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + r'|lib/std/(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
-    # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
+    # How a program for arm64 Linux is built: by hand, every case.
     Route('arm64 code', r'src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
     # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
@@ -422,8 +422,8 @@ import batch  # noqa: E402
 import dev_compiler  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
                           run_env, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
-                          main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
-                          TARGET_SAMPLE_PER_SUBJECT, REUSE, REUSE_QUICK, reuse_lanes, ORDERS, ORDERS_QUICK, RECORD_COST, TEST_PASSES)
+                          main_checkout, pass_sample, PASSES, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
+                          REUSE, REUSE_QUICK, reuse_lanes, ORDERS, ORDERS_QUICK, RECORD_COST, TEST_PASSES)
 from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 from selfhost.routing import CHECK_KEYS, command_ratchet, test_modules  # noqa: E402
@@ -452,9 +452,7 @@ def lane_passes(lane):
                                         for flag in p.flags if flag.startswith('--mode=')}}
 
 
-# Where this machine is another target's (the Mac), its lane's passes: each judged against its ratchet over the cases
-# it ran, as the lane judges it, since cases there pass as their ratchet says, not all of them; a supplemental mode
-# the lane has no pass in doesn't run there. Empty on x86-64 Linux.
+# The native passes available on this machine. Empty on x86-64 Linux.
 HOST_PASSES = lane_passes(NATIVE[host_target()]) if host_target() in NATIVE else {}
 
 # `fast`'s fixed self-checking programs: a regression set, the same seeds each run. Known declines pass.
@@ -803,12 +801,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env, threaded=threaded))
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
-        """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
+        """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged against its exceptions."""
         add(name, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(where), *case_pass.flags, *flags,
                         f'--jobs={CASE_JOBS}', f'--report={report}'],
-            passing=(0, 1, 125), prepare=prepare,  # a failed or declined case is its ratchet's to judge
-            validate=partial(target_verdict, case_pass.ratchet, report, update and recordable(case_pass.ratchet, False),
-                             names, (), qemu=False))
+            passing=(0, 1, 125), prepare=prepare,  # a failed or declined case is the target lane's to judge
+            validate=partial(target_verdict, case_pass.name, report, names, (), qemu=False))
 
     if snapshot_checks and changed.paths:
         # The changed files; main's python-tests lane scans every file. A change to the rules scans every file here too.
@@ -882,14 +879,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     for target in TARGETS:
         if only not in (None, target):
             continue
-        if update and filters:
-            targets[target] = sorted(select(catalogue(), filters))
-        elif update or f'{target} corpus' in extra:
+        if f'{target} corpus' in extra:
             targets[target] = None
         elif target in extra or only == target:
             paths = catalogue()
-            ratchet = read_ratchet(target).passing & paths.keys()
-            picked = target_sample(ratchet, paths, TARGET_SAMPLE_PER_SUBJECT)
+            picked = pass_sample(PASSES[target], paths, qemu=target == 'linux-arm64')
             targets[target] = sorted((picked | touched | select(paths, routed_filters)) & paths.keys())
         elif f'{target} cases' in extra and (touched or filters):
             paths = catalogue()
@@ -1053,19 +1047,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if names is not None and not where.exists():
                 stage_cases(catalogue(), where, names)
 
-        # An update probes native-only cases too: a new pass promotes the case in the ratchet.
-        native_only = {}
-        if not update:
-            for name, why_not in read_ratchet(target).qemu.items():
-                if names is None or name in names:
-                    native_only[name] = f'not run: {name} (checked on native {target}): {why_not}'
         add(target, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER,
-                          *(arg for name, notice in native_only.items() for arg in ('--native-only', name, notice)),
                           dev, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage, env=target_env,
-            validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(target),
-                             python_runner=True, native_only=native_only))
+            validate=partial(target_verdict, target, report, names, missing_cross_c_tools(target),
+                             python_runner=True, qemu=target == 'linux-arm64',
+                             sampled=names is not None and (target in extra or only == target)))
     if selected('reuse'):
         if reuse_lanes():
             # The native target lanes and --only run the full three-command matrix.
@@ -1220,28 +1208,20 @@ def queued(token):
     return [HEAVY, token, '--'] if SHARED_HOST else DELEGATED
 
 
-def target_verdict(target, report, record, names, missing, lines, qemu=True, python_runner=False, native_only=()):
-    """A target lane's verdict, under qemu-user (else on the target's machine, `qemu` false), against its ratchet
-    (target_cases.py) over the cases it ran, `names` (None: every case); with `record`, its new passes are written
-    down. `missing`: the tools to build a program with C for the target this host lacks; a case refused for one is
-    not run, and says so. The judgement's lines go to the step's log; its failures fail the step."""
+def target_verdict(target, report, names, missing, lines, qemu=True, python_runner=False, sampled=False):
+    """Judge the selected cases, including the cross runner's action counts and prerequisites."""
     if not report.is_file():
         return [f'{target}: the case runner wrote no report']
     if python_runner:
         import check_cases
         paths = case_paths(ROOT)
         selected = paths if names is None else {name: paths[name] for name in names}
-        if errors := check_cases.validate(report, selected, lines, 'written-static', target, native_only=native_only):
+        if errors := check_cases.validate(report, selected, lines, 'written-static', target):
             return errors
-        for name in native_only:
-            print('  ' + native_only[name], flush=True)
     judged = io.StringIO()
-    failed = target_check(target, report, qemu=qemu, record=record, scope=names, missing=missing, out=judged)
+    failed = target_check(target, report, qemu=qemu, scope=names, sampled=sampled, missing=missing, out=judged)
     lines = judged.getvalue().splitlines()
-    if record:
-        print(judged.getvalue(), end='', flush=True)
-    else:
-        print(''.join(f'  {line}\n' for line in lines if line.startswith('not run: ')), end='', flush=True)
+    print(''.join(f'  {line}\n' for line in lines if not line.startswith('FAIL')), end='', flush=True)
     return [line for line in lines if failed and line.startswith('FAIL')] or (['FAIL ' + lines[0]] if failed else [])
 
 
@@ -2021,8 +2001,7 @@ def main(argv=None):
                                   'says this tree passed')
     # A single-dash multi-letter option would let argparse accept even bare -D.
     fast_parser.add_argument('-D', dest='update', choices=['update=true'], metavar='update=true',
-                             help='regenerate snapshots for the explicit --filter with --only cases; with --only '
-                                  'TARGET, record the cases that pass there')
+                             help='regenerate snapshots for the explicit --filter with --only cases')
     main_parser = sub.add_parser('main', help='whole-corpus and diff-routed checks on a commit of main')
     full_parser = sub.add_parser('full', help='every lane on a commit of main')
     for tier, parser in [('main', main_parser), ('full', full_parser)]:
@@ -2039,9 +2018,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.command == 'fast':
         args.update = args.update is not None
-        if args.update and not ((args.only == 'cases' and args.filter) or args.only in TARGETS):
-            fast_parser.error('-Dupdate=true requires --only cases and --filter CASE[,CASE...], '
-                              'or --only TARGET (its passing cases, those --filter selects or every case)')
+        if args.update and not (args.only == 'cases' and args.filter):
+            fast_parser.error('-Dupdate=true requires --only cases and --filter CASE[,CASE...]')
         if args.filter:
             try:
                 args.filter = case_filter(args.filter, case_paths(ROOT))

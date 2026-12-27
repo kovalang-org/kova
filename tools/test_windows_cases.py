@@ -152,6 +152,26 @@ class Rows(unittest.TestCase):
         self.assertEqual(windows_cases.worse(rows)['status'], 'fail')
         self.assertEqual(windows_cases.worse(rows[:1] + rows[2:])['status'], 'decline')
         self.assertEqual(windows_cases.worse(rows[:1] + rows[3:])['status'], 'pass')
+        refused = [dict(rows[2], first_blocker=why) for why in ('listed', 'new')]
+        self.assertEqual(windows_cases.worse(refused)['blockers'], ['listed', 'new'])
+
+    def test_a_pass_cannot_cover_a_missing_run_in_another_mode(self):
+        name = 'streams'
+        for missed in windows_cases.MODES:
+            modes = [{name: dict(case=name, status='not-run' if label == missed else 'pass')} for label in windows_cases.MODES]
+            with TemporaryDirectory() as tmp, patch.object(windows_cases, 'passes', return_value=modes), redirect_stdout(io.StringIO()) as log:
+                path = Path(tmp) / 'batch'
+                path.write_text(json.dumps(dict(name='a' * 40, case=name, count=1, notes=[])) + '\n')
+                self.assertEqual(windows_cases.judge(SimpleNamespace(target=build_windows.DEFAULT), Path(tmp), path, {name}, False), 1)
+                self.assertIn(f'nothing ran in {missed}', log.getvalue())
+
+    def test_a_whole_mode_cannot_disappear(self):
+        mode = {'streams': dict(case='streams', status='pass')}
+        with TemporaryDirectory() as tmp, patch.object(windows_cases, 'passes', return_value=[mode, mode]):
+            path = Path(tmp) / 'batch'
+            path.write_text(json.dumps(dict(name='a' * 40, case='streams', count=1, notes=[])) + '\n')
+            with self.assertRaisesRegex(SystemExit, 'expected 3 case reports'):
+                windows_cases.judge(SimpleNamespace(target=build_windows.DEFAULT), Path(tmp), path, {'streams'}, False)
 
     def test_a_batch_must_be_whole(self):
         line = json.dumps(dict(name='a' * 40, case='one', count=2, notes=[])) + '\n'
@@ -181,11 +201,11 @@ class Rows(unittest.TestCase):
             with TemporaryDirectory() as tmp, patch.object(windows_cases, 'passes', return_value=modes), redirect_stdout(io.StringIO()):
                 path = Path(tmp) / 'batch'
                 path.write_text(json.dumps(dict(name='a' * 40, case=name, program='tests.exe', count=1, notes=notes)) + '\n')
-                self.assertEqual(windows_cases.judge(SimpleNamespace(target=build_windows.DEFAULT), Path(tmp), path, name, False, False), expected)
+                self.assertEqual(windows_cases.judge(SimpleNamespace(target=build_windows.DEFAULT), Path(tmp), path, {name}, False), expected)
 
-    def test_the_ratchet_names_cases_that_exist(self):
+    def test_the_exceptions_name_cases_that_exist(self):
         for target in ('windows-x86_64', 'windows-arm64'):
-            self.assertFalse(target_cases.read_ratchet(target).names() - target_cases.corpus())
+            self.assertFalse(target_cases.read_exceptions(target).names() - target_cases.case_paths().keys())
 
 
 class Traces(unittest.TestCase):
