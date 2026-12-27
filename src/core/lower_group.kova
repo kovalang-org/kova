@@ -42,7 +42,23 @@ fn (w: BodyLowering).group_home(binding: u32) ValueId!LowerFault {
     return row.address
 }
 
-fn (w: mut BodyLowering)->group_cleanup(action: checked::Action) !LowerFault {
+// Waiting and closing can drop task records. Name the exit that runs
+// cleanup in the parent's trace, without passing a site to the runtime.
+fn (w: mut BodyLowering)->group_exit(
+    b: checked::Bodies,
+    handle: ValueId,
+    result: ?Lane,
+    callee: u32,
+) {
+    let at: ?checked::Loc = w.drop_site
+    var site: ?SiteId = null
+    if w.types.plan.settings.trace && at != null {
+        site = w->source_site(b, at, true)
+    }
+    w->runtime_value_at(result, callee, [handle], site)
+}
+
+fn (w: mut BodyLowering)->group_cleanup(b: checked::Bodies, action: checked::Action) !LowerFault {
     let target: checked::Target = action.target
     match target {
         checked::Target.Binding => {
@@ -50,7 +66,7 @@ fn (w: mut BodyLowering)->group_cleanup(action: checked::Action) !LowerFault {
             let handle: ValueId = w->read(Lane.Ptr, addr)
             match action.kind {
                 checked::ActionKind.Wait => {
-                    w->runtime_value(Lane.Ptr, runtime("group_wait"), [handle])
+                    w->group_exit(b, handle, Lane.Ptr, runtime("group_wait"))
                 }
                 checked::ActionKind.Cancel => {
                     w->runtime_value(null, runtime("group_cancel"), [handle])
@@ -58,9 +74,7 @@ fn (w: mut BodyLowering)->group_cleanup(action: checked::Action) !LowerFault {
                 checked::ActionKind.Publish => {
                     w->runtime_value(null, runtime("group_publish"), [handle])
                 }
-                checked::ActionKind.Close => {
-                    w->runtime_value(null, runtime("group_close"), [handle])
-                }
+                checked::ActionKind.Close => w->group_exit(b, handle, null, runtime("group_close"))
                 _ => return LowerFault.BadFacts
             }
         }
@@ -341,7 +355,7 @@ fn (w: mut BodyLowering)->finish_group(
             DropPoint{ site: site, role: checked::PointRole.GroupSuccess, .. },
         )
     }
-    w->runtime_value(Lane.Ptr, runtime("group_wait"), [handle])
+    w->group_exit(m.bodies, handle, Lane.Ptr, runtime("group_wait"))
     if w.audit != null {
         try w.audit->observe(
             ActionEffect.Runtime{ callee: runtime("group_wait") },
@@ -489,7 +503,7 @@ fn (w: mut BodyLowering)->group_outcome(
                     let handle: ValueId = w->read(Lane.Ptr, try w.group_home(group.local))
                     failure = try w->take_group_error(m, plan, site, group, handle)
                 }
-                checked::ActionKind.Publish => try w->group_cleanup(action)
+                checked::ActionKind.Publish => try w->group_cleanup(m.bodies, action)
                 _ => return LowerFault.BadFacts
             }
             if w.audit != null && action.kind != checked::ActionKind.Wait {
