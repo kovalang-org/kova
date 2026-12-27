@@ -329,14 +329,20 @@ class Matrix(unittest.TestCase):
         self.assertTrue(workers.startswith('    needs: [prepare, darwin-cached, darwin]\n'))
         self.assertIn("    if: ${{ !cancelled() && needs.prepare.result == 'success' }}\n", workers)
         self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin-cached.outputs.manifest || needs.darwin.outputs.manifest }}', text)
-        for shard in batch.SHARDS:
-            with patch.dict('os.environ', SHARD=shard, SPLIT='true'):
-                rows = commit_statuses(True, tier='main', platform='linux-x86_64', result='pass')
-                self.assertEqual(rows[0][0], 'main / x86-64 Linux / ' + shard)
-                self.assertEqual(workflow.artifact_output('main', 'sha'), 'name=main-sha-' + shard)
-                started = commit_statuses(False, tier='main', platform='linux-x86_64')
-                self.assertEqual(len(started), len(batch.SHARDS) + 2)
-                self.assertEqual(started[-1][0], rows[0][0])
+        split = "inputs.tier != '' && !inputs.only"  # no tier input on release.yml's call
+        self.assertIn('SPLIT: ${{ ' + split + ' }}', text)
+        self.assertIn("runner: ${{ " + split + " && 'ubuntu-24.04' || 'none' }}", text)
+        self.assertIn('  prepare:\n    if: ' + split + '\n', text)
+        self.assertIn('SPLIT: ${{ !inputs.only }}', (WORKFLOWS / 'windows.yml').read_text())
+        for tier in ('main', 'full'):
+            for shard in batch.SHARDS:
+                with patch.dict('os.environ', SHARD=shard, SPLIT='true'):
+                    rows = commit_statuses(True, tier=tier, platform='linux-x86_64', result='pass')
+                    self.assertEqual(rows[0][0], f'{tier} / x86-64 Linux / {shard}')
+                    self.assertEqual(workflow.artifact_output(tier, 'sha'), f'name={tier}-sha-{shard}')
+                    started = commit_statuses(False, tier=tier, platform='linux-x86_64')
+                    self.assertEqual(len(started), len(batch.SHARDS) + (4 if tier == 'full' else 2))
+                    self.assertEqual(started[-1][0], rows[0][0])
 
     def test_a_lane_starts_the_jobs_whose_machines_run_it(self):
         for lane in dict.fromkeys(batch.available_lanes('main') + batch.available_lanes('full')):
@@ -472,9 +478,12 @@ class CommitStatus(unittest.TestCase):
         # its own old verdict (a rerun of the job) is replaced
         self.assertEqual(start({self.MAC, *self.OTHERS}), [running])
         self.assertEqual(start(None), [running])  # statuses past one page: none read as missing
-        self.assertEqual([context for context, _, _ in commit_statuses(False, tier='full', platform='linux-x86_64')],
-                         ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Windows',
-                          'full / arm64 Windows', 'full / x86-64 Linux'])
+        # A Windows job may start first. No job will finish an unsharded Linux status.
+        with patch.dict('os.environ', SPLIT='true'):
+            started = commit_statuses(False, tier='full', platform='windows-arm64')
+            self.assertCountEqual([context for context, _, _ in started],
+                                  ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Windows',
+                                   'full / arm64 Windows', *(f'full / x86-64 Linux / {s}' for s in batch.SHARDS)])
 
     def test_a_scheduled_main_has_no_macos_job_and_marks_none(self):
         text = (WORKFLOWS / 'tests.yml').read_text()

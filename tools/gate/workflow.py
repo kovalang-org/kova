@@ -439,7 +439,7 @@ def github(path, body=None):
 
 def posted_contexts(sha):
     """The contexts with a status on the commit, from its combined status (each context's newest, up to 100 a page),
-    or None if one page doesn't hold them all (a tier posts at most twelve)."""
+    or None if one page doesn't hold them all (a tier posts at most thirteen)."""
     combined = github(f'commits/{sha}/status?per_page=100')
     if combined['total_count'] > len(combined['statuses']):
         return None
