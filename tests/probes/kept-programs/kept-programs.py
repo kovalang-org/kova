@@ -491,10 +491,13 @@ def linker():
         build(False)
         # A successful link can leave no receipt if a worker exits during
         # observation. Require a hit immediately after a recorded link, not
-        # after a sleep: waiting cannot complete a discarded trace.
-        if reuse and not receipts() - old:
+        # after a sleep: waiting cannot complete a discarded trace. Hosted
+        # arm64 has lost two in a row.
+        for _ in range(4):
+            if not reuse or receipts() - old:
+                break
             build(False)
-            assert receipts() - old, (cc, 'no link receipt')
+        assert not reuse or receipts() - old, (cc, 'no link receipt')
         build(reuse)
         return want
 
