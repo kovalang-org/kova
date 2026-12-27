@@ -2,10 +2,13 @@
 //! functions out in: read from a file, for the compiler's own release build. A function is known by
 //! its symbol and a hash of its blocks, taken before a target is chosen, so one recording serves
 //! every target. A line that can't be read, or that no longer fits its function, is passed over:
-//! the file only places code and never decides what it does.
+//! the file prices code and never decides what it does.
 //!
 //!     kova layout profile 1
 //!     <symbol> TAB <hash, 16 hex digits> TAB <blocks: `0-4,7,9-12`>
+//!
+//!     kova count profile 1
+//!     <symbol> TAB <hash> TAB <runs: `0-4:31,7:3`> [TAB <pre-inline hash> TAB <instruction>:<callee> ...]
 
 import std
 import kova_compiler::core
@@ -19,16 +22,25 @@ pub const LAYOUT_PROFILE_HEAD: String = "kova layout profile 1"
 pub struct BlockRange implements std::Equality {
     pub first: u32,
     pub last: u32,
+    pub count: u64 = 0,
 }
 
 pub struct LayoutProfile {
     // By symbol, in the file's order.
     rows: Map<String, ProfileRow> = Map<String, ProfileRow>.new(),
-    // How many bodies had the blocks their row lists.
-    pub matched: usize = 0,
+    pub plans: Map<String, SitePlan> = Map<String, SitePlan>.new(),
+    // Row positions, not just a total: a stale entry must not move a function.
+    pub matched: List<usize> = List<usize>.new(),
+    counted: bool = false,
+}
+
+pub struct SitePlan {
+    pub hash: u64,
+    pub sites: Map<u32, String> = Map<u32, String>.new(),
 }
 
 struct ProfileRow {
+    position: usize,
     hash: u64,
     hot: List<BlockRange>,
 }
@@ -43,7 +55,8 @@ pub fn LayoutProfile.read(text: String) LayoutProfile {
     var first = true
     for line in text.split("\n") {
         if first {
-            if line != LAYOUT_PROFILE_HEAD {
+            made.counted = line == "kova count profile 1"
+            if !made.counted && line != LAYOUT_PROFILE_HEAD {
                 break
             }
             first = false
@@ -57,28 +70,105 @@ pub fn LayoutProfile.read(text: String) LayoutProfile {
         if rest == null {
             continue
         }
-        let hash: ?u64 = lexer::parse_unsigned(rest.before, 16)
-        let hot: ?List<BlockRange> = blocks_listed(rest.after)
-        if hash == null || hot == null || made.rows.contains(name.before) {
+        if made.rows.contains(name.before) || made.plans.contains(name.before) {
             continue
         }
-        made.rows->put(name.before.clone(), ProfileRow{ hash: hash, hot: own hot })
+        let plan: ?std::Cut = rest.after.cut("\t")
+        let runs: String
+        if plan == null {
+            runs = rest.after
+        } else {
+            if !made.counted {
+                continue
+            }
+            runs = plan.before
+            let sites: ?SitePlan = parse_sites(plan.after)
+            if sites == null {
+                continue
+            }
+            // The intermediate plan used to record the final graph has no counts yet.
+            if rest.before == "-" && runs == "-" {
+                made.plans->put(name.before.clone(), own sites)
+                continue
+            }
+            made.plans->put(name.before.clone(), own sites)
+        }
+        let hash: ?u64 = profile_number(rest.before, 16)
+        let hot: ?List<BlockRange> = blocks_listed(runs, made.counted)
+        if hash == null || hot == null {
+            made.plans->remove(name.before)
+            continue
+        }
+        let position: usize = made.rows.len()
+        made.rows->put(
+            name.before.clone(),
+            ProfileRow{ position: position, hash: hash, hot: own hot },
+        )
     }
     return made
 }
 
-fn blocks_listed(text: String) ?List<BlockRange> {
+// Unlike source literals, fields have no signs or digit separators.
+fn profile_number(text: String, radix: u8) ?u64 {
+    if text.starts_with("-") || text.starts_with("+") || text.contains("_") {
+        return null
+    }
+    return lexer::parse_unsigned(text, radix)
+}
+
+fn parse_sites(text: String) ?SitePlan {
+    let cut: ?std::Cut = text.cut("\t")
+    if cut == null {
+        return null
+    }
+    let hash: ?u64 = profile_number(cut.before, 16)
+    if hash == null {
+        return null
+    }
+    var plan = SitePlan{ hash: hash, .. }
+    for word in cut.after.split("\t") {
+        let pair: ?std::Cut = word.cut(":")
+        if pair == null || pair.after.len() == 0 {
+            return null
+        }
+        let at: ?u64 = profile_number(pair.before, 10)
+        if at == null || at > u64(u32.MAX) || plan.sites.contains(u32(at)) {
+            return null
+        }
+        plan.sites->put(u32(at), pair.after.clone())
+    }
+    return plan
+}
+
+fn blocks_listed(text: String, counted: bool) ?List<BlockRange> {
     var hot = List<BlockRange>.new()
-    for word in text.split(",") {
+    for run in text.split(",") {
+        let word: String
+        var count: u64 = 0
+        if counted {
+            let pair: ?std::Cut = run.cut(":")
+            if pair == null {
+                return null
+            }
+            let hits: ?u64 = profile_number(pair.after, 10)
+            // Leave room for scaling by 64 and rounding, even for corrupt input.
+            if hits == null || hits == 0 || hits > (u64.MAX >> 7) {
+                return null
+            }
+            word = pair.before
+            count = hits
+        } else {
+            word = run
+        }
         let from: ?u64
         let to: ?u64
         let ends: ?std::Cut = word.cut("-")
         if ends == null {
-            from = lexer::parse_unsigned(word, 10)
+            from = profile_number(word, 10)
             to = from
         } else {
-            from = lexer::parse_unsigned(ends.before, 10)
-            to = lexer::parse_unsigned(ends.after, 10)
+            from = profile_number(ends.before, 10)
+            to = profile_number(ends.after, 10)
         }
         if from == null || to == null || from > to || to > u64(u32.MAX) {
             return null
@@ -87,7 +177,10 @@ fn blocks_listed(text: String) ?List<BlockRange> {
         if hot.len() != 0 && from <= u64(hot[hot.len() - 1].last) {
             return null
         }
-        hot->push(BlockRange{ first: u32(from), last: u32(to) })
+        if counted && hot.len() == 0 && from != 0 {
+            return null
+        }
+        hot->push(BlockRange{ first: u32(from), last: u32(to), count: count })
     }
     return hot
 }
@@ -97,28 +190,34 @@ pub fn (l: LayoutProfile).len() usize {
 }
 
 pub fn (l: LayoutProfile).is_empty() bool {
-    return l.rows.len() == 0
+    return l.rows.len() == 0 && l.plans.len() == 0
 }
 
 // The symbols listed, in order.
 pub fn (l: LayoutProfile).symbols() List<String> {
     var names = List<String>.new()
+    var seen = List<bool>.filled(l.rows.len(), !l.counted)
+    for i in l.matched {
+        seen[i] = true
+    }
     for row in l.rows.entries() {
-        names->push(row.key.clone())
+        if seen[row.value.position] {
+            names->push(row.key.clone())
+        }
     }
     return names
 }
 
 // The blocks of the body with this symbol and hash that ran; none if the profile doesn't have it as it is now.
-pub fn (l: mut LayoutProfile)->hot(symbol: String, hash: u64) []BlockRange in l {
+pub fn (l: mut LayoutProfile)->hot(symbol: String, hash: u64, blocks: usize) []BlockRange in l {
     let row: ?ProfileRow = l.rows.get(symbol)
     if row == null {
         return []
     }
-    if row.hash != hash {
+    if row.hash != hash || (l.counted && usize(row.hot[row.hot.len() - 1].last) >= blocks) {
         return []
     }
-    l.matched += 1
+    l.matched->push(row.position)
     return row.hot
 }
 
