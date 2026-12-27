@@ -1,4 +1,4 @@
-"""Build native runtime and std assets. Linux tests share C builds, not generated images."""
+"""Build native runtime and std assets. Local tests share C builds, not generated images."""
 import fcntl
 import os
 from pathlib import Path
@@ -110,6 +110,12 @@ NOT_C = ('.kova', '.md')
 KEEP_C = 24
 
 
+def c_sources(root, compiled):
+    return {name: {path: digest for path, digest in runtime.tree(root / name).items()
+                   if not (compiled and path.endswith(NOT_C))}
+            for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
+
+
 def c_inputs(root, linker, *, compiled=False):
     """What the runtimes' C and std's is built from, for an install's identity: every file of their directories. With
     COMPILED, for reuse of the objects: without the files that no C can include."""
@@ -117,9 +123,7 @@ def c_inputs(root, linker, *, compiled=False):
         bundle = runtime.bundle(triple)
         if runtime.digest(root / bundle) != pin:
             raise ValueError(f'wrong SHA-256: {bundle}')
-    sources = {name: {path: digest for path, digest in runtime.tree(root / name).items()
-                      if not (compiled and path.endswith(NOT_C))}
-               for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
+    sources = c_sources(root, compiled)
     tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar', 'wasm-ld')}
     tools['linker'] = runtime.digest(Path(linker))
     return baseline.digest(dict(host=runtime.host_arch(), targets=runtime.PINS, tools=tools,
@@ -214,8 +218,17 @@ def darwin_stamp(sdk):
                                 recipes=[runtime.digest(Path(p)) for p in (__file__, runtime.__file__, runtime.WRITER)]))
 
 
-def install_darwin(prefix, binary, builder):
-    """Cold native assets from the checkout. Leave binding and cross kits to the installer."""
+def darwin_c_inputs(sdk):
+    # The browser also ships scripts and compiles against the generated entry table.
+    sources = c_sources(Path.cwd(), compiled=True)
+    tools = [runtime.digest(Path(shutil.which(tool))) for tool in ('clang', runtime.browser_linker())]
+    return dict(native=sdk.record, sources=sources, tools=tools, headers=runtime.tree(headers()),
+                entries=runtime.runtime_entries.header(), recipe=runtime.digest(Path(runtime.__file__)),
+                driver=runtime.digest(Path(__file__)))
+
+
+def install_darwin(prefix, binary, builder, *, fast=False):
+    """Native assets from the checkout. Leave binding and cross kits to the installer."""
     if prefix.exists() or prefix.is_symlink():
         raise ValueError(f'expected a new Darwin prefix: {prefix}')
     pin = seed_build.PUBLIC['macos-arm64'].manifest
@@ -226,7 +239,18 @@ def install_darwin(prefix, binary, builder):
         work = Path(tmp)
         stage = work / 'install'
         assets = stage / 'bin/kova-runtime'
-        build_darwin.build(work / 'c', assets, native_sdk=sdk)
+        if fast:
+            # Both local targets need the same C snapshot across compiler edits.
+            # Index and bind a private copy, never the shared archives.
+            def build(dest, record):
+                build_darwin.build(work / 'c', dest, native_sdk=sdk)
+                runtime.build_browser(dest / runtime.BROWSER, work / 'browser', headers())
+                if build_darwin.sdk_inputs().record != record['native']:
+                    raise ValueError('Darwin inputs changed during C build')
+
+            cached('darwin-native', Path.cwd(), assets, lambda: darwin_c_inputs(sdk), build)
+        else:
+            build_darwin.build(work / 'c', assets, native_sdk=sdk)
         # Only the index writer builds against the seed kit.
         seed_env = seed_build.seed.environment(builder, pin, work)
         runtime.build_index_writer(work, seed_env['KOVA'], seed_env)

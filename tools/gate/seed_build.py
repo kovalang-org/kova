@@ -1,4 +1,5 @@
 """One compiler build per mode and set of seed, source and native tool inputs."""
+from contextlib import contextmanager
 import fcntl
 import os
 import platform
@@ -102,7 +103,47 @@ def compiler_digest(key, binary):
     return baseline.digest([key, seed.digest(binary)])
 
 
-def candidate(root, out, build, deps, compiler_mode, pin):
+@contextmanager
+def incremental_environment(out, env):
+    # Each private copy is another checkout of one project to the seed. Give
+    # it a common identity without pointing it into the actual repository.
+    baseline.private_store(STORE)
+    (out / '.git').write_text(f'gitdir: {STORE}\n')
+    # A failure may require discarding the seed cache. Never remove it under a builder.
+    with shared_build.flock(STORE / '.lock', fcntl.LOCK_SH, wait='waiting for seed cache'):
+        yield dict(env, XDG_CACHE_HOME=str(STORE), KOVA_CACHE_MIB='1024')
+
+
+def stage_compiler(key, binary):
+    stage = STORE / f'stage-{key}'
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir()
+    shared_build.clone(binary, stage / 'kova')
+    (stage / 'kova').chmod(0o555)
+    (stage / 'sha256').write_text(compiler_digest(key, binary))
+    return stage
+
+
+def recheck(binary, clean, metadata=None):
+    if seed.digest(binary) == seed.digest(clean):
+        return 'Incremental compiler matches a clean build; the failure stands.'
+    # Only Linux keeps whole compilers. Replace the suspect entry while no
+    # reader can see the gap. The clean compiler also stays in the failure log.
+    key = baseline.digest(['incremental', metadata])
+    with shared_build.flock(shared_build.bucket(STORE, key), fcntl.LOCK_EX, wait='waiting for compiler'), \
+            shared_build.flock(STORE / '.lock', fcntl.LOCK_EX, wait='waiting for seed builds'):
+        if (STORE / 'kova').exists():
+            shutil.rmtree(STORE / 'kova')
+        if metadata is not None:
+            stage = stage_compiler(key, clean)
+            if (STORE / key).exists():
+                shutil.rmtree(STORE / key)
+            baseline.publish(stage, STORE / key, metadata)
+    return f'Incremental compiler DIFFERS from a clean build; cleared the seed cache. Retry fast. Clean compiler: {clean}'
+
+
+def candidate(root, out, build, deps, compiler_mode, pin, *, fast):
     start = time.monotonic()
     builder = location(pin)
     work = out / 'work'
@@ -113,9 +154,12 @@ def candidate(root, out, build, deps, compiler_mode, pin):
     env.update(deps)
     metadata = inputs(root, builder, compiler_mode, pin)
     seed.require(compiler_sources(out / 'compiler') == metadata['compiler'], 'compiler inputs changed while copying')
-    key = baseline.digest(metadata)
+    # A clean build must never take the product of an incremental build.
+    incremental = fast and compiler_mode == 'development'
+    fast_key = baseline.digest(['incremental', metadata])
+    key = fast_key if incremental else baseline.digest(metadata)
     binary = out / 'dev/bin/kova'
-    entry, stage = STORE / key, STORE / f'stage-{key}'
+    entry = STORE / key
     baseline.private_store(STORE)
     with shared_build.flock(shared_build.bucket(STORE, key), fcntl.LOCK_EX, wait=f'waiting for compiler {key[:12]}'):
         with shared_build.flock(STORE / '.lock', fcntl.LOCK_SH, wait='waiting for compiler store'):
@@ -129,17 +173,19 @@ def candidate(root, out, build, deps, compiler_mode, pin):
                              'stored compiler digest mismatch')
                 os.utime(entry)
         if not hit:
-            build(Path(env['KOVA']), 'dev', env)
+            if incremental:
+                with incremental_environment(out, env) as cached:
+                    build(Path(env['KOVA']), 'dev', cached)
+            else:
+                build(Path(env['KOVA']), 'dev', env)
         seed.verify(builder, pin)
         seed.require(inputs(root, builder, compiler_mode, pin) == metadata, 'compiler build inputs changed')
         if not hit:
-            if stage.exists():
-                shutil.rmtree(stage)
-            stage.mkdir()
-            shared_build.clone(binary, stage / 'kova')
-            (stage / 'kova').chmod(0o555)
-            (stage / 'sha256').write_text(compiler_digest(key, binary))
+            stage = stage_compiler(key, binary)
             with shared_build.flock(STORE / '.lock', fcntl.LOCK_SH, wait='waiting for compiler store'):
+                if not fast and baseline.stored(STORE / fast_key, metadata):
+                    seed.require(seed.digest(STORE / fast_key / 'kova') == seed.digest(binary),
+                                 'incremental compiler differs from clean build')
                 baseline.publish(stage, entry, metadata)
     shared_build.prune(STORE, key)
     identity = (f'builder: seed sha256={seed.digest(builder / "bin/kova")} manifest={pin} '

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build, bind and transfer development installs. Never change source or the default compiler."""
 import argparse
-from contextlib import chdir
+from contextlib import chdir, nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -311,9 +311,10 @@ def import_install(root, dest, sha):
     return binary, cross_install(root, dest / 'linux', dest / 'dev', darwin)
 
 
-def mac_bootstrap(root, out, source, *, kits, threaded=False):
-    """The Mac's compiler and install from the public seed: the release recipe, with development builds. With `kits`,
+def mac_bootstrap(root, out, source, *, mode, threaded=False, on_failure=None):
+    """The Mac's compiler and install from the public seed: the release recipe, with development builds. When hosted,
     the install links for the Linux targets too."""
+    kits = mode == 'hosted'
     host = 'macos-arm64'
     pin = seed_build.PUBLIC[host].manifest
     builder = seed_build.location(pin)
@@ -329,28 +330,43 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
         env = seed.environment(builder, pin, work)
         env.pop('LIBRARY_PATH')
         env.update(deps)
-        if name != 'A':
+        if name not in ('A', 'clean'):
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(runtime(root, native), KOVA=str(driver))
-        run(out, driver, 'build', '--no-cache', f'--out-dir={dest}', f'compiler/cmd/{command}', env=env)
+        reuse = mode == 'fast' and name == 'A'
+        flags = [] if reuse else ['--no-cache']
+        with seed_build.incremental_environment(out, env) if reuse else nullcontext(env) as build_env:
+            run(out, driver, 'build', *flags, f'--out-dir={dest}', f'compiler/cmd/{command}', env=build_env)
         binary = dest / command
-        if name == 'A':  # The seed leaves the ID reservation empty.
+        if name in ('A', 'clean'):  # The seed leaves the ID reservation empty.
             run(out, binary, '--internal-finish-compiler', dest / 'identified', env=env)
             (dest / 'identified').replace(binary)
         return binary
 
     first = build('A', builder / 'bin/kova')
+    if mode == 'fast' and on_failure is not None:
+        def confirm():
+            clean = build('clean', builder / 'bin/kova')
+            seed.verify(builder, pin)
+            require(sources == seed_build.compiler_sources(out / 'compiler') == seed_build.compiler_sources(root),
+                    'compiler inputs changed during clean build')
+            return seed_build.recheck(first, clean)
+        on_failure.append(confirm)
     with chdir(root):
-        native_assets.install_darwin(native, first, builder)
-        if not kits:  # Otherwise the browser runtime comes with the Linux targets.
+        native_assets.install_darwin(native, first, builder, fast=mode == 'fast')
+        if mode == 'install':  # In fast it comes with the native C build, on hosted with the Linux targets.
             with tempfile.TemporaryDirectory(dir=out) as obj:
                 build_runtime.build_browser(native / seed.ASSETS / build_runtime.BROWSER, Path(obj), native_assets.headers())
     assets = native / seed.ASSETS
     (assets / 'commit').write_text(source + '\n')
     bind_std(assets, inputs)
-    second = build('B', first)
-    binary = build('C', second)
-    require(digest(second) == digest(binary), 'macOS compiler fixpoint mismatch')
+    binary = first
+    generations = f'A={digest(first)}'
+    if mode != 'fast':
+        second = build('B', first)
+        binary = build('C', second)
+        require(digest(second) == digest(binary), 'macOS compiler fixpoint mismatch')
+        generations += f' B={digest(second)} C={digest(binary)}'
     if kits:
         # The Linux targets need Linux's C tools. Another job builds them from this commit.
         archive = Path(os.environ['RUNNER_TEMP']) / 'kits.tar.gz'
@@ -367,19 +383,19 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
     seed.verify(builder, pin)
     require(sources == seed_build.compiler_sources(out / 'compiler') == seed_build.compiler_sources(root)
             and inputs == std_inputs(root), 'sources changed during bootstrap')
-    (out / 'builder.txt').write_text(f'builder: seed manifest={pin} A={digest(first)} B={digest(second)} '
-                                     f'C={digest(binary)}\n')
+    (out / 'builder.txt').write_text(f'builder: seed manifest={pin} {generations}\n')
     return binary, env
 
 
-def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_mode='development', threaded=False):
+def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_mode='development', threaded=False,
+              on_failure=None):
     """Keep all inputs fixed across the system-linked development builds."""
     require(mode in ('fast', 'main', 'hosted', 'install'), f'unknown bootstrap mode: {mode}')
     require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
             'only fast can request a release compiler')
     if platform.system() == 'Darwin':
-        require(mode in ('hosted', 'install'), 'the Mac bootstrap builds a whole install')
-        return mac_bootstrap(root, out, source, kits=mode == 'hosted', threaded=threaded)
+        require(mode in ('fast', 'hosted', 'install'), 'the Mac bootstrap builds a whole install')
+        return mac_bootstrap(root, out, source, mode=mode, threaded=threaded, on_failure=on_failure)
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
     prefix = out / 'reference'
@@ -425,6 +441,8 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
             # Queue as the caller, then enter the isolated build environment.
             isolate = ['/usr/bin/env', '-i', *(f'{k}={v}' for k, v in env.items())]
             flags = ['--release'] if compiler_mode == 'release' else []
+            if name == 'clean':
+                flags.append('--no-cache')
             check(name, *queue('candidate'), *isolate, driver, 'build', *flags, f'--out-dir={dest}',
                   f'compiler/cmd/{command}', env=environment, stdout=log, stderr=subprocess.STDOUT)
             binary = dest / command
@@ -432,7 +450,7 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
                 raise BootstrapFailure(f'missing product: {binary}')
             # Older builders leave the ID reservation empty. Use the
             # newly linked driver's own post-link operation before storage.
-            if name == 'dev':
+            if name in ('dev', 'clean'):
                 staged = dest / 'identified'
                 check(name, *queue('candidate'), *isolate, binary, '--internal-finish-compiler', staged,
                       env=environment, stdout=log, stderr=subprocess.STDOUT)
@@ -444,7 +462,17 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
         return binary
 
     pin = seed_build.PUBLIC[seed_build.linux_host()].manifest
-    binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode, pin)
+    binary, builder, metadata, seed_env = seed_build.candidate(
+        root, out, build, deps, compiler_mode, pin, fast=mode == 'fast')
+    if mode == 'fast' and compiler_mode == 'development' and on_failure is not None:
+        def confirm():
+            driver = Path(seed_env['KOVA'])
+            clean = build(driver, 'clean', seed_env)
+            seed.verify(driver.parents[1], pin)
+            require(seed_build.inputs(root, driver.parents[1], compiler_mode, pin) == metadata,
+                    'compiler inputs changed during clean build')
+            return seed_build.recheck(binary, clean, metadata)
+        on_failure.append(confirm)
     print(builder, flush=True)
     snapshot = std_inputs(root)
     native_assets.install(root, prefix, binary, metadata, seed_env, queue('candidate'), environment)

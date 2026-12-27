@@ -697,6 +697,28 @@ def darwin_case(path):
     return False
 
 
+def paired_tests(folder, routes):
+    """Narrow a tools suite only when every input that selected it has its own test module."""
+    if folder not in GATE_PYTHON:
+        return []
+    tests = set()
+    for route, hits in routes:
+        if folder not in route.python:
+            continue
+        for hit in hits:
+            path = Path(hit.string)
+            if hit.string == 'tools/test.py':
+                name = 'test_test_cli.py'
+            elif path.parent == Path(folder) and path.suffix == '.py':
+                name = path.name if path.name.startswith('test_') else 'test_' + path.name
+            else:
+                return []
+            if not (ROOT / folder / name).is_file():
+                return []
+            tests.add(name)
+    return sorted(tests)
+
+
 def fast_compiler(modules, cases):
     # Estimate routing.run_tests before we have a compiler to list tests. Missing
     # module tests mean a whole-package run. Never narrow the actual selection.
@@ -829,7 +851,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         notes += [f'not run: {names}: {X86_LINUX_STEPS[key]}; main checks it' for names, key, on in wanted if on]
         core_sections, wants_cli, suites = (), False, {}
     for folder, whys in suites.items():
-        add('py-' + Path(folder).name, whys[0], batch.UNITTESTS, cwd=ROOT / folder, env={HEAVY_QUEUE_TEST: 'routed'})
+        modules = [] if only else paired_tests(folder, routes)
+        add('py-' + Path(folder).name, whys[0], [*batch.UNITTESTS, *modules], cwd=ROOT / folder,
+            env={HEAVY_QUEUE_TEST: 'routed'})
     supplemental = [mode for mode in SUPPLEMENTAL if (only is None and mode in extra) or only == mode]
     if HOST_PASSES and (lacking := [mode for mode in supplemental if mode not in HOST_PASSES]):
         notes.append(f'not run: {", ".join(lacking)}: {HOST_PASSES["cases"].target}\'s lane has no such pass; '
@@ -1422,6 +1446,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         print(headline(title, changed, routes, target(changed)), flush=True)
     queue_log = scratch / 'queue.log'
     bootstrap = needs_bootstrap(steps)
+    on_failure = []
     if bootstrap:
         out = scratch / 'bootstrap'
         head = commit('HEAD')
@@ -1429,12 +1454,9 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         before = time.monotonic()
         threaded = any(step.threaded for step in steps)
         dev_compiler.provision()
-        if X86_LINUX:
-            mode = 'fast'
-        else:  # Its bootstrap makes a whole install.
-            mode = 'hosted' if sys.platform == 'linux' else 'install'
+        mode = 'hosted' if sys.platform == 'linux' and not X86_LINUX else 'fast'
         binary, env = verify_switch.bootstrap(ROOT, out, identity, mode=mode, queue_log=queue_log,
-                                              compiler_mode=compiler_mode, threaded=threaded)
+                                              compiler_mode=compiler_mode, threaded=threaded, on_failure=on_failure)
         prefix = Path(env['KOVA_SELFHOST_RUNTIME_BIN']).parent
         if not X86_LINUX:
             (out / 'bin').symlink_to(os.path.relpath(binary.parent, out))
@@ -1520,6 +1542,15 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
                 raise ValueError('threaded compiler changed during fast')
         if target_digest and (not target_binary.samefile(binary) or verify_switch.assets(target_binary) != target_digest):
             raise ValueError('target compiler or runtime changed during fast')
+    if failed and failed.name in NATIVE_STEPS:
+        for confirm in on_failure:
+            try:
+                note = confirm()
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                note = f'Could not confirm the incremental compiler: {exc}'
+            notes.append(note)
+            if not verbose:
+                print(note)
     elapsed = cost(start, scratch)
     if failed:
         log = scratch / f'{failed.name}.log'
@@ -1597,9 +1628,20 @@ def worktree_tree(scratch):
     alternate = git('rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
     env = dict(os.environ, GIT_INDEX_FILE=str(scratch / 'index'), GIT_OBJECT_DIRECTORY=str(objects),
                GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate)
-    (scratch / 'index').unlink(missing_ok=True)
-    tracked = subprocess.check_output(['git', 'ls-files', '--stage', '-z'], cwd=ROOT)
-    subprocess.run(['git', 'update-index', '-z', '--index-info'], cwd=ROOT, env=env, input=tracked, check=True)
+    # Preserve Git's stat data so add needn't hash every unchanged file. Never
+    # carry over flags that can hide edits, or depend on a shared index file.
+    index = scratch / 'index'
+    source, *shared = git('rev-parse', '--path-format=absolute', '--git-path', 'index', '--shared-index-path').splitlines()
+    if not shared and Path(source).is_file():
+        shutil.copy2(source, index)
+        flags = subprocess.check_output(['git', 'ls-files', '-v', '-f', '-z'], cwd=ROOT, env=env)
+        if any(entry and not entry.startswith(b'H ') for entry in flags.split(b'\0')):
+            index.unlink()
+    else:
+        index.unlink(missing_ok=True)
+    if not index.exists():
+        tracked = subprocess.check_output(['git', 'ls-files', '--stage', '-z'], cwd=ROOT)
+        subprocess.run(['git', 'update-index', '-z', '--index-info'], cwd=ROOT, env=env, input=tracked, check=True)
     git('add', '-A', env=env)
     return git('write-tree', env=env).strip(), env
 

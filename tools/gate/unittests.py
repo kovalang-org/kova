@@ -71,7 +71,8 @@ def outcome(future, log):
 def main():
     folder = Path.cwd()
     sys.path[0] = str(folder)  # as under `python3 -m unittest`: the folder's modules, not this one's
-    modules = sorted(folder.glob('test_*.py'), key=lambda path: (-path.stat().st_size, path.name))
+    selected = [folder / name for name in sys.argv[1:]] or folder.glob('test_*.py')
+    modules = sorted(selected, key=lambda path: (-path.stat().st_size, path.name))
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
     started = time.monotonic()
     # Forked or spawned, the workers are this process's children, so their CPU counts as this command's; under

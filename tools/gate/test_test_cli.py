@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 import fcntl
-from functools import partial
+from functools import cache, partial
 import io
 import os
 from pathlib import Path
@@ -71,6 +71,12 @@ def setUpModule():
     """No command reuses a store, whatever reuse.USED_BY names: the plans expected here don't change with it."""
     unittest.addModuleCleanup(setattr, reuse, 'USED_BY', reuse.USED_BY)
     reuse.USED_BY = ()
+    # These plans all read the same corpus. Keep temporary checkouts live.
+    root, catalogue = t.ROOT, t.case_paths
+    paths = catalogue(root)
+    unittest.enterModuleContext(patch.object(t, 'case_paths', lambda r: paths if r == root else catalogue(r)))
+    targets = target_cases()
+    unittest.enterModuleContext(patch.object(targets, 'case_shape', cache(targets.case_shape)))
 
 
 class Routing(unittest.TestCase):
@@ -996,6 +1002,17 @@ class Fast(unittest.TestCase):
         self.assertEqual(list(plan), ['probe-c'])
         self.assertEqual(plan['probe-c'].passing, (0, 125))
 
+    @patch.object(t, 'X86_LINUX', True)
+    def test_fast_runs_paired_tools_tests_or_the_whole_suite(self):
+        diff = Diff(('tools/test.py', 'tools/doc_links.py', 'tools/test_doc_links.py', 'tools/private_refs.py'))
+        planned, _ = steps(diff)
+        self.assertEqual(planned['py-gate'].argv, [*t.batch.UNITTESTS, 'test_test_cli.py'])
+        self.assertEqual(planned['py-tools'].argv, [*t.batch.UNITTESTS, 'test_doc_links.py', 'test_private_refs.py'])
+        self.assertEqual(steps(diff, only='py-tools')[0]['py-tools'].argv, t.batch.UNITTESTS)
+        unknown = Diff((*diff.paths, 'tools/new.py', 'tools/gate/test_removed.py'))
+        for name in ('py-gate', 'py-tools'):
+            self.assertEqual(steps(unknown)[0][name].argv, t.batch.UNITTESTS)
+
     def test_a_tools_change_runs_the_python_tests_alone(self):
         planned, notes = steps(Diff(('tools/gate/batch.py', 'tools/difftest.py')))
         self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools'])
@@ -1892,7 +1909,16 @@ class FastReceipts(unittest.TestCase):
                 self.assertEqual(git('show', f'{tree}:tracked', env=env), 'unstaged')
                 (root / 'untracked').write_text('changed')
                 self.assertNotEqual(t.worktree_tree(scratch)[0], tree)
-            self.assertEqual(index.read_bytes(), before)
+                (root / 'untracked').unlink()
+                absent = t.worktree_tree(scratch)[0]
+                self.assertNotIn('untracked', git('ls-tree', '--name-only', absent, env=env).splitlines())
+                self.assertEqual(index.read_bytes(), before)
+                for flag in ('--assume-unchanged', '--skip-worktree'):
+                    git('update-index', flag, 'tracked')
+                    (root / 'tracked').write_text(flag)
+                    tree, env = t.worktree_tree(scratch)
+                    self.assertEqual(git('show', f'{tree}:tracked', env=env), flag)
+                    git('update-index', flag.replace('--', '--no-'), 'tracked')
 
     def test_linked_checkout_reads_a_receipt_written_by_concurrent_calls(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp, redirect_stdout(io.StringIO()) as out:
@@ -2147,7 +2173,7 @@ class GateSummary(unittest.TestCase):
     def test_bootstrap_build_and_comparison_failures_have_a_red_lane(self):
         from workflow import red_lanes
 
-        def candidate(root, out, build, deps, compiler_mode, pin):
+        def candidate(root, out, build, deps, compiler_mode, pin, *, fast):
             return build(Path('driver'), 'dev', {}), 'builder', {}, {}
 
         def install(root, prefix, *_):

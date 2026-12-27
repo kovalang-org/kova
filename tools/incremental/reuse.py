@@ -1606,9 +1606,20 @@ def dispatch():
     ], must_build=True, chained=True)
 
 
-def kit(kova):
+def kit(kova, *, directed=False):
+    # Select before formatting: every description edit builds a fresh source tree.
+    def select(edits, *names):
+        if not directed:
+            return edits
+        by_name = dict(edits)
+        return [(name, by_name[name]) for name in names]
+
     description = reuse_programs.described()
-    for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
+    plain = select(text_edits(), 'a constant three away', 'a String added, two structs deep',
+                   'a function moves to another file, same line', 'a generic function changes')
+    interfaces = select(described_edits(), 'an interface gains a first method')
+    headers = select(c_edits(), "a C macro's value")
+    for name, c, texts, changes in (('kit', False, plain, interfaces), ('kit with C', True, headers, [])):
         base = {path: text.decode() for path, text in formatted(kova, reuse_programs.sources(description, c=c)).items()}
         edits = [Edit(what, edited(base, change)) for what, change in texts]
         edits += [Edit(what, formatted(kova, reuse_programs.sources(change(description), c=c))) for what, change in changes]
@@ -1619,7 +1630,7 @@ def directed(kova, **_):
     # Fill once per program. In particular, try both ways of silently changing
     # a generated method: an import takes a local name, or a written method
     # replaces it without changing a word of the type declaration.
-    yield from kit(kova)
+    yield from kit(kova, directed=True)
     files = wire_programs.sources(set())
     edits = [Edit(key, wire_programs.sources({key})) for key in ('import4', 'read5', 'write0', 'alias', 'module', 'field', 'key2')]
     edits.append(Edit('a default', replaced(files, ('src/leaf/leaf.kova', 'a: u32 = 1', 'a: u32 = 9'))))

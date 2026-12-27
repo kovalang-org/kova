@@ -261,7 +261,10 @@ class NativeBuild(unittest.TestCase):
                 self.assertEqual(driver.read_text(), 'unfilled')
                 args[0].write_text('A')
                 return
-            self.assertEqual((action, args[0]), ('build', '--no-cache'))
+            self.assertEqual(action, 'build')
+            reuse = cwd.name == 'fast' and Path(env['HOME']).name == 'A'
+            self.assertEqual('--no-cache' in args, not reuse)
+            self.assertEqual(env.get('XDG_CACHE_HOME'), str(self.store) if reuse else None)
             self.assertNotIn(env['HOME'], homes)  # no generation reads another's cache
             homes.add(env['HOME'])
             self.assertEqual(env['CPATH'], str(self.root / 'vendor/cread' / mac))
@@ -273,11 +276,12 @@ class NativeBuild(unittest.TestCase):
             drivers.append(driver.read_text())
             command = args[-1].rpartition('/')[2]
             products = {'builder': 'unfilled', 'A': 'B', 'B': final}
-            binary = Path(args[1].removeprefix('--out-dir=')) / command
+            binary = Path(args[-2].removeprefix('--out-dir=')) / command
             binary.write_text(command if command == 'kova_threads' else products[driver.read_text()])
             binary.chmod(0o755)
 
-        def install_darwin(prefix, binary, builder):
+        def install_darwin(prefix, binary, builder, *, fast):
+            self.assertEqual(fast, prefix.parent.name == 'fast')
             self.assertEqual((Path.cwd(), binary.read_text(), builder), (self.root, 'A', self.builder))
             (prefix / seed.MUSL).mkdir(parents=True)
             (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
@@ -301,6 +305,14 @@ class NativeBuild(unittest.TestCase):
             self.assertEqual(verify_switch.threaded_digest(binary), seed.digest(binary.with_name('kova-threads')))
             self.assertIn(f'manifest={self.pin} A=', (self.root / 'mac/builder.txt').read_text())
             self.assertIn(f'sha256={seed.digest(binary)} source=source', (self.root / 'mac/compiler.txt').read_text())
+            drivers.clear()
+            checks = []
+            binary, env = self.request('fast', on_failure=checks)
+            self.assertEqual(drivers, ['builder'])
+            self.assertIn('failure stands', checks[0]())
+            self.assertEqual(binary.read_text(), 'A')
+            self.assertEqual(env, verify_switch.runtime(self.root, self.root / 'fast/reference'))
+            self.assertNotIn(' B=', (self.root / 'fast/builder.txt').read_text())
             final = 'C'
             with self.assertRaisesRegex(ValueError, 'fixpoint mismatch'):
                 self.request('drift', 'hosted', cross=True)
@@ -602,6 +614,21 @@ class NativeBuild(unittest.TestCase):
                 # A library can be unloaded, so its heap gives its memory back at exit.
                 self.assertEqual(purges[stem + suffix + '.a'], suffix == '-library')
         self.assertFalse(shared)
+
+    def test_darwin_c_key_tracks_browser_scripts_and_runtime_declarations(self):
+        self.enterContext(chdir(self.root))
+        sdk = build_darwin.SDK({}, 'sdk', {})
+        with (patch.object(native_assets, 'headers', return_value=self.input.parent),
+              patch.object(shutil, 'which', return_value=str(self.builder / 'bin/kova')),
+              patch.object(native_assets.runtime.runtime_entries, 'header', return_value='one') as header):
+            original = native_assets.darwin_c_inputs(sdk)
+            Path('lib/std/main.kova').write_text('ignored')
+            self.assertEqual(native_assets.darwin_c_inputs(sdk), original)
+            header.return_value = 'two'
+            self.assertNotEqual(native_assets.darwin_c_inputs(sdk), original)
+            header.return_value = 'one'
+            Path('lib/runtime/browser.mjs').touch()
+            self.assertNotEqual(native_assets.darwin_c_inputs(sdk), original)
 
     def test_darwin_install_rechecks_pack_roots_before_publishing(self):
         self.enterContext(chdir(self.root))
@@ -945,10 +972,14 @@ class NativeBuild(unittest.TestCase):
         self.assertEqual(binary.read_text(), 'A')
         binary, env = self.request('whole', 'main')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
-        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+        self.assertEqual(self.drivers, ['builder', 'builder', 'A', 'B'])
         self.assertEqual(binary.read_text(), 'A')
         self.assertIn(' C=', (self.root / 'whole/builder.txt').read_text())
-        seed_env, first, last = self.build_envs
+        local, seed_env, first, last = self.build_envs
+        self.assertEqual(local['XDG_CACHE_HOME'], str(self.store))
+        self.assertEqual(local['KOVA_CACHE_MIB'], '1024')
+        self.assertEqual((self.root / 'local/.git').read_text(), f'gitdir: {self.store}\n')
+        self.assertNotIn('XDG_CACHE_HOME', seed_env)
         shared = 'KOVA_INTERNAL_BOOTSTRAP_STD_C'
         self.assertNotIn(shared, seed_env)
         self.assertNotIn(shared, env)
@@ -960,6 +991,28 @@ class NativeBuild(unittest.TestCase):
         self.deterministic = False
         with self.assertRaisesRegex(verify_switch.BootstrapFailure, 'fixpoint'):
             self.request('different', 'main')
+
+    def test_failure_checks_a_cached_compiler_and_replaces_only_a_mismatch(self):
+        checks = []
+        self.request('local', on_failure=checks)
+        cache = self.store / 'kova'
+        cache.mkdir()
+        self.assertIn('failure stands', checks.pop()())
+        self.assertTrue(cache.exists())
+        self.request('hit', on_failure=checks)
+        self.product = 'correct'
+        self.assertIn('DIFFERS', checks.pop()())
+        self.assertFalse(cache.exists())
+        binary, _ = self.request('retry')
+        self.assertEqual(binary.read_text(), 'correct')
+        self.assertEqual(self.drivers, ['builder'] * 3)
+        self.assertNotIn('XDG_CACHE_HOME', self.build_envs[-1])
+
+    def test_clean_build_detects_a_wrong_incremental_compiler(self):
+        self.request('local')
+        self.product = 'different'
+        with self.assertRaisesRegex(ValueError, 'differs from clean'):
+            self.request('clean', 'main')
 
     def test_compiler_store_separates_fast_modes(self):
         self.request('initial')

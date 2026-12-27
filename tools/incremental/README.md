@@ -39,7 +39,7 @@ A check by the index leaves out a body on the ground that an edit can reach it o
 
 [replay_commits.py](replay_commits.py) measures how often that is enough for real edits: it replays the last commits of a repository, one or more at a time or file by file, and says how many checks were of a part, what each cost against a clean one, and what sent the others to a check of everything.
 
-`fast` compares the products of 46 edits in five programs. `fast --only reuse` runs the broader comparisons, including `check` and `test`, as do the native lanes on `main`.
+`fast` compares the products of 17 edits in five programs. `fast --only reuse` runs the broader comparisons, including `check` and `test`, as do the native lanes on `main`.
 
 `check`, `build` and `test` reuse a store, and `run` that of `build`. Those in `USED_BY` in [reuse.py](reuse.py) have their lanes on. `run` isn't there, as it makes the image that `build` makes and `test` starts one the same way: `--commands=run` runs it. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
