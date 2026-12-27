@@ -473,8 +473,8 @@ def linker():
         return {(p, p.stat().st_ino) for p in (CACHE / 'kova/store-v1').glob('??/*')
                 if b'libweight.' in p.read_bytes()}
 
-    def state(cc, release=False, reuse=True, path=base['PATH']):
-        env = ON | {'CC': cc, 'PATH': path}
+    def state(cc, release=False, reuse=True, path=base['PATH'], more={}):
+        env = ON | {'CC': cc, 'PATH': path} | more
         args = ('build', '--release') if release else ('build',)
         product = app / ('kova-out/release/big' if release else 'kova-out/dev/big')
         clean = tried(app, *args, '--no-cache', '--out-dir=clean', env=env)
@@ -535,6 +535,25 @@ int main(int argc, char **argv) {
             env['OLDPWD'] = '/reject'
             clean = tried(app, 'build', '--no-cache', env=env)
             assert clean[0] != 0 and tried(app, 'build', env=env) == clean, clean
+    # A program whose library is outside the system's directories runs with this set, and is built so too. The last,
+    # empty entry is the working directory. The linker's own loader looks there: a library that appears is seen.
+    aside = work / 'aside'
+    aside.mkdir()
+    private = {'LD_LIBRARY_PATH': f'{aside}:'}
+    for cc in (f'gcc -L{late}', f'gcc {words}'):
+        state(cc, more=private)
+    needed = subprocess.check_output(['ldd', shutil.which('ld', path=base['PATH'])], env=base, text=True)
+    name, found = re.search(r'(libz\S*|libbfd\S*) => (\S+)', needed).groups()
+    local = aside / name
+    shutil.copy(found, local)
+    state(f'gcc -L{late}', more=private)
+    # Change the file without changing what the loader maps.
+    with local.open('ab') as file:
+        file.write(b'padding')
+    state(f'gcc -L{late}', more=private)
+    local.unlink()
+    state(f'gcc -L{late}', more=private)
+    state(f'gcc -L{late}', more={'LD_PRELOAD': found}, reuse=False)
     both = f'gcc -fuse-ld=lld -L{early} -L{late}'
     one = state(both)
     early.mkdir()
