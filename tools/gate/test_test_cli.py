@@ -327,8 +327,8 @@ class Fast(unittest.TestCase):
         self.assertEqual(planned, {})
         self.assertIn('not run: reuse: no command reuses a store yet (USED_BY in tools/incremental/reuse.py)', notes)
 
-    def test_the_order_lane_runs_with_the_compiler_and_its_own_tooling(self):
-        for path in ('src/opt/a.kova', 'tools/incremental/kit/src/low/low.kova', 'tools/incremental/orders.py'):
+    def test_the_order_lane_runs_with_its_own_tooling(self):
+        for path in ('tools/incremental/kit/src/low/low.kova', 'tools/incremental/orders.py'):
             planned = steps(Diff((path,)))[0]
             self.assertEqual(planned['orders'].argv[-len(t.ORDERS_QUICK):], list(t.ORDERS_QUICK))
             self.assertTrue(t.needs_bootstrap([planned['orders']]))
@@ -337,7 +337,7 @@ class Fast(unittest.TestCase):
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         # Both compilers named: which one `fast` picks turns on how many test files src/mir has.
-        checks = {'compiler-build', 'compiler-tests', 'playground', 'orders', 'test-passes', 'facts-witnesses', 'core'}
+        checks = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core'}
         planned, notes = steps(changed, compiler_mode='release')
         self.assertEqual(set(planned) - set(t.LINTS), checks | {'record-cost'})
         planned, notes = steps(changed, compiler_mode='development')
@@ -446,8 +446,7 @@ class Fast(unittest.TestCase):
                      'src/check_report.kova', 'src/fixes.kova'):
             with self.subTest(path=path):
                 planned, notes = steps(Diff((path,)))
-                # Every error case, in the ordinary pass alone.
-                self.assertEqual(planned['cases'].why, 'cases: err_')
+                self.assertNotIn('cases', planned)
                 self.assertTrue({'check', 'difftest', 'value-fuzz'}.isdisjoint(planned))
                 self.assertIn(note, notes)
         self.assertNotIn('cases', steps(Diff(('src/native/emit.kova',)))[0])
@@ -456,7 +455,7 @@ class Fast(unittest.TestCase):
         command = planned['check'].argv
         self.assertEqual(command[:3], [t.HEAVY, 'cases', '--'])
         self.assertEqual(command[7:9], ['<scratch>/check-cases', '--mode=check'])
-        self.assertEqual(planned['cases'].why, 'cases: =hello, err_, wordfreq')
+        self.assertEqual(planned['cases'].why, 'cases: =hello, wordfreq')
         paths = t.case_paths(t.ROOT)
         self.assertEqual(staged(planned['check']), sorted({'hello'} | t.select(paths, ['wordfreq'])))
         self.assertIn(note, notes)
@@ -493,7 +492,7 @@ class Fast(unittest.TestCase):
                     self.assertEqual(t.select(paths, sorted(expected)), selected)
 
     def test_doc_search_ignores_other_text(self):
-        self.assertEqual(steps(Diff(('src/doc/doc.kova',)))[0]['cases'].why, 'cases: err_')
+        self.assertNotIn('cases', steps(Diff(('src/doc/doc.kova',)))[0])
         for path in ('docs/nested/ownership.md', 'docs/notes.txt', 'design/doc.md'):
             with self.subTest(path=path):
                 self.assertNotIn('cases', steps(Diff((path,)))[0])
@@ -764,7 +763,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'playground', 'mixed-fuzz', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'record-cost', 'mixed-fuzz', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1117,9 +1116,6 @@ class Fast(unittest.TestCase):
             "  step compiler-tests: tools/selfhost/routing.py '<scratch>/bootstrap/dev/bin/kova' kova-out/fast-compiler/compiler src/opt (compiler package (src/opt/a.kova))",
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 '--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.kova): hello)",
-            "  step orders: tools/incremental/orders.py '<scratch>/bootstrap/dev/bin/kova' written programs=4 --seed=1 (compiler package (src/opt/a.kova))",
-            "  step test-passes: tools/incremental/test_passes.py '<scratch>/bootstrap/dev/bin/kova' (compiler package (src/opt/a.kova))",
-            "  step playground: tools/playground/stage.py '<scratch>/bootstrap/dev/bin/kova' (playground compiler (src/opt/a.kova))",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
@@ -1466,7 +1462,7 @@ class FastScope(unittest.TestCase):
                 ('kova.toml', [], 'release'),
                 ('src/untested/file.kova', [], 'release'),
                 ('src/checker/checker.kova', [], 'release'),
-                ('src/lexer/lexer.kova', [], 'release'),  # every error case
+                ('src/lexer/lexer.kova', [], 'development'),
                 ('src/target/target.kova', [], 'development'),
                 ('src/lexer/lexer.kova', ['--only=compiler-tests'], 'release'),
                 ('kova.toml', ['--compiler-mode=development'], 'development'),
@@ -1819,18 +1815,17 @@ class FastSelection(FastCheckout):
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests', 'playground', 'orders', 'record-cost', 'test-passes', 'facts-witnesses'}
+        package = {'compiler-build', 'compiler-tests', 'record-cost', 'facts-witnesses'}
         for path, extra, dev in (
-            ('checker/rules_moves.kova', ['cases', 'mixed-fuzz'], ['cases', 'mixed-fuzz']),
-            ('parser/new.kova', ['cases', 'mixed-fuzz', 'selfhost'], ['cases', 'mixed-fuzz']),
+            ('checker/rules_moves.kova', ['mixed-fuzz'], ['mixed-fuzz']),
+            ('parser/new.kova', ['mixed-fuzz', 'selfhost'], ['mixed-fuzz']),
             ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', ['cases'], ['cases']),
             ('native_link.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
-            ('check_report.kova', ['cases', 'core', 'cli-smoke', 'mixed-fuzz'], ['cases', 'core', 'cli-smoke', 'mixed-fuzz']),
+            ('check_report.kova', ['core', 'cli-smoke', 'mixed-fuzz'], ['core', 'cli-smoke', 'mixed-fuzz']),
         ):
             with self.subTest(path=path):
                 file = self.write('src/' + path)
-                shared = package if '/' in path else package - {'playground'}
-                dry = self.check_run(shared.union(extra), ['compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
+                dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 if 'core' in extra:
                     self.assertIn('--own-llvm', self.commands['core'])

@@ -637,6 +637,11 @@ if fault == 'crash':
     print('FAIL example: check crashed')
     sys.exit(1)
 """.replace('CHECK_KEYS', str(CHECK_KEYS)))
+        for path, label in [('incremental/test_passes.py', 'test-passes'), ('incremental/orders.py', 'orders'),
+                            ('playground/stage.py', 'playground')]:
+            script = root / 'tools' / path
+            script.parent.mkdir(exist_ok=True)
+            script.write_text(f'import os\nif os.environ["FAULT"] != "{label}": print("{label}: passed")\n')
         smoke.write_text('import os, sys\n'
                          'assert sys.argv[1::2] == ["--formatter", "--scratch"]\n'
                          'assert sys.argv[2].endswith("/compiler-package/build/kova_format")\n'
@@ -675,6 +680,7 @@ if fault == 'crash':
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
                                ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
                                ('extra-skip', '14 compared'), ('floor', f'at least {CHECK_KEYS}'), ('short', 'command ratchet:'), ('io-short', 'command I/O:'),
+                               ('orders', 'orders: passed'), ('test-passes', 'test-passes: passed'),
                                ('inventory', 'check inventory:'), ('skip', 'check inventory:'), ('crash', 'exit 1')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']

@@ -70,7 +70,6 @@ import uuid
 #           that its programs or kits don't follow, or of the generator),
 #           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of the changed and routed
 #           cases; main's kova-check checks every case),
-#           'error cases' (every err_ case: what a refused program prints is all the checker's and diag's),
 #           'docs' (check_docs.py), 'std-check' (std's own source),
 #           'check sample' (the 'check' step over target_cases.sample of every subject too),
 #           'probe-c' (tests/probes/compile_c.py: every probe C host of the runtime still compiles, x86-64 and
@@ -171,7 +170,7 @@ ROUTES = (
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64', 'browser-wasm'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)',
-          fast=frozenset({'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes'})),
+          fast=frozenset({'compiler-tests', 'reuse', 'record-cost'})),
     Route('test passes', r'tools/incremental/(?:test_passes\.py$|roads/)', fast=frozenset({'test-passes'}), python=('tools',)),
     Route('reuse lanes', r'tools/incremental/(?:reuse|\w+_programs|planted|mutate|kit/)', fast=frozenset({'reuse'}), python=('tools',)),
     Route('record cost', r'(?:tools/incremental/record_cost\.py$|bench/ape/kova/|bench/build_scale/gen\.py$|bench/common\.py$)',
@@ -296,9 +295,9 @@ ROUTES = (
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
-          fast=frozenset({'check', 'error cases', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
+          fast=frozenset({'check', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
     Route('checker', r'src/(?:cells|checker|checked|seam|tables)/',
-          fast=frozenset({'check', 'error cases', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
+          fast=frozenset({'check', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
     Route('move, view or spawn rules', r'src/(?:cells|checker|tables)/',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
@@ -418,7 +417,6 @@ from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import DIFFTEST, MIXED, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
 import compiler_package  # noqa: E402
-from playground import stage as playground  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -733,14 +731,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             extra.setdefault(check, reason(route, hits))
         for check in route.hand:  # in the plan with --only of its step
             (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
-    for path in changed.paths:
-        if path.startswith('src/') and playground.shared(path[4:]):
-            extra.setdefault('playground', f'playground compiler ({path})')
-            break
     routed_filters = [c for c in cases if c]
-    # In the ordinary pass alone: `check` would compare only their error counts.
-    errors = {'err_'} if 'error cases' in extra else set()
-    cases = sorted(set(filters) if update else set(routed_filters) | errors | {'=' + name for name in touched})
+    cases = sorted(set(filters) if update else set(routed_filters) | {'=' + name for name in touched})
     probes = sorted(p for p in set(probes) if routable_probe(p)) if only in (None, 'probes') else []
     heavy = queued('test')
     steps = []

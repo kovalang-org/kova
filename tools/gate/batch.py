@@ -496,6 +496,11 @@ class Gate:
             for line in verdicts.excerpt(log, 15 - len(lines)):
                 if line.startswith('STALE ') or line not in lines:
                     lines.append(line)
+        if base := self.config.get('base'):
+            commits = subprocess.run(['git', 'log', '--oneline', f'{base}..{self.sha}', '--', 'src', 'cmd', 'lib',
+                                      'tools', 'tests'], cwd=self.root, capture_output=True, text=True)
+            lines.append(f'Candidate commits ({base[:12]}..{self.sha[:12]}):')
+            lines.extend(commits.stdout.splitlines() or [self.sha])
         with self.lock:
             print(f'FAIL {lane}/{label}{"" if rc is None else f" (exit {rc})"}  log: {log}',
                   *(f'  {line[:200]}' for line in lines), sep='\n', flush=True)
@@ -1838,6 +1843,18 @@ def compiler_package(g, candidate):
                         env=env, suite_cap=True, cpus=4)
         errors = release.errors() or routing().rewritten(g.root, package) or verdicts.package_results(
             verdicts.file_listing(rows, focus), verdicts.command_output(out / f'{label}.log'), selector=target)
+        if errors:
+            g.alarm(lane, label, errors)
+            failures += errors
+
+    for label, script, args in (
+            ('orders', 'incremental/orders.py', routing().ORDERS_QUICK),
+            ('test-passes', 'incremental/test_passes.py', ()),
+            ('playground', 'playground/stage.py', ())):
+        step = g.run(lane, label, [sys.executable, '-B', g.root / 'tools' / script, candidate, *args], suite_cap=True)
+        errors = step.errors()
+        if label != 'playground' and (error := verdicts.require(step.summary, f'{label}: passed')):
+            errors.append(error)
         if errors:
             g.alarm(lane, label, errors)
             failures += errors

@@ -49,7 +49,7 @@ A check notes what each unit read and writes it out for the next one. The first 
 
 ## Passes that `kova test` keeps
 
-A kept pass must never stand for a test that would fail now. `python3 tools/incremental/test_passes.py KOVA` runs a program ([roads](roads)) whose tests each rest on something else: a constant, a default, an operator, a generic body, an interface, a cleanup, a dependency, C, a macro of its header, a file, the environment. Each edit changes one of those and must fail the tests named beside it, with the passes kept from before the edit and with none; and the tests it doesn't reach must keep theirs. What is said of the tests must be the same too: their names, order and count, also where an edit renames, moves or removes one. All of it runs again with each run linking the code that the one before left, for that program and for it without its C. `fast` runs it as `test-passes` when the compiler changes. A new road to a test's outcome gets a test there and an edit.
+A kept pass must never stand for a test that would fail now. `python3 tools/incremental/test_passes.py KOVA` runs a program ([roads](roads)) whose tests each rest on something else: a constant, a default, an operator, a generic body, an interface, a cleanup, a dependency, C, a macro of its header, a file, the environment. Each edit changes one of those and must fail the tests named beside it, with the passes kept from before the edit and with none; and the tests it doesn't reach must keep theirs. What is said of the tests must be the same too: their names, order and count, also where an edit renames, moves or removes one. All of it runs again with each run linking the code that the one before left, for that program and for it without its C. `main` runs it in `compiler-package`; `fast` runs `test-passes` for its own tools and fixtures. A new road to a test's outcome gets a test there and an edit.
 
 ## Units made in another order
 
@@ -64,12 +64,12 @@ One more build checks the function bodies last to first (`KOVA_INTERNAL_CHECK_BA
 
 | Mode | What it compares | Run by |
 |---|---|---|
-| `written` | The program with every kind of generated code, and it with C | `fast` (step `orders`) |
+| `written` | The program with every kind of generated code, and it with C | `main` and `fast --only orders` |
 | `programs=N` | N generated programs | the same with 4 programs from seed 1; `build-pairs` with 150 |
 | `packages` | The Kova programs under `bench/` | `build-pairs` |
 | `cases` | Every test case | `build-pairs` |
 
-`fast`'s part takes 3 to 5 seconds and 11 CPU-seconds on an idle machine; every case, 10 CPU-minutes, or 2.5 minutes on 14 cores. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
+The short run takes 3 to 5 seconds and 11 CPU-seconds on an idle machine; every case, 10 CPU-minutes, or 2.5 minutes on 14 cores. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
 
 ## Cached against uncached commands
 
