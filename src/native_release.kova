@@ -121,7 +121,7 @@ struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayou
     config: core::Config = core::Config{ .. },
     browser: bool = false,
     report: OptReport = OptReport{ .. },
-    pending: Map<opt::Code, ReleaseJob> = Map<opt::Code, ReleaseJob>.new(),
+    pending: Map<opt::Code, QueuedBody> = Map<opt::Code, QueuedBody>.new(),
     base: u32 = 0,
     outlines: u32 = 0,
     first_body: usize = 0,
@@ -129,7 +129,7 @@ struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayou
     links: ReleaseLinks = ReleaseLinks{ .. },
     copies: List<opt::CopyKey> = List<opt::CopyKey>.new(),
     originals: Map<u32, ReleaseJob> = Map<u32, ReleaseJob>.new(),
-    built: List<ReleaseJob> = List<ReleaseJob>.new(),
+    built: List<QueuedBody> = List<QueuedBody>.new(),
     variants: Map<opt::Code, opt::VariantId> = Map<opt::Code, opt::VariantId>.new(),
     guards: Map<opt::Code, opt::VariantId> = Map<opt::Code, opt::VariantId>.new(),
     // Of bodies with a cut call to them, from before their own passes.
@@ -261,7 +261,7 @@ fn (d: mut ReleaseDemand)->specialise(key: opt::CopyKey, store: mut opt::Store) 
         if job.result_home {
             d.homes->add(id)
         }
-        d.pending->put(opt::Code.Entry{ id: id }, own job)
+        d.pending->put(opt::Code.Entry{ id: id }, QueuedBody{ job: own job })
     } else if d.recorder != null {
         d.recorder->event("copy-reused", "(${d.current.text()},${key.text()},${id},${ordinal})")
     }
@@ -378,20 +378,20 @@ fn (d: mut ReleaseDemand)->prepare(target: opt::Code, store: mut opt::Store) {
     if d.fault != null || !d.code.contains(row) || d.originals.contains(row) {
         return
     }
-    let pending: ?ReleaseJob = d.pending->remove(target)
+    let pending: ?QueuedBody = d.pending->remove(target)
     if pending == null {
         return
     }
-    var job: ReleaseJob = own pending
+    var body: QueuedBody = own pending
     let caller: opt::Code = d.current
     d.current = target
-    let done: !NativeFault = d->find_lanes(mut job, mut store)
+    let done: !NativeFault = d->find_lanes(mut body.job, mut store)
     d.current = caller
     if done.error != null {
         d.fault = done.error.clone()
     }
-    d.originals->put(row, job.clone())
-    d.pending->put(target, own job)
+    d.originals->put(row, body.job.clone())
+    d.pending->put(target, own body)
 }
 
 enum ReleaseStage implements std::Equality {
@@ -1026,15 +1026,16 @@ fn pack_offers(plan: core::Plan, m: checked::Module) Set<u32> {
     return offers
 }
 
-fn (out: mut ImageBuild)->queue_release(job: own ReleaseJob) {
+fn (out: mut ImageBuild)->queue_release(queued: own QueuedBody) {
     out.budget->refresh()
-    var work: ReleaseJob = own job
+    var body: QueuedBody = own queued
+    let work: mut ReleaseJob = mut body.job
     let row: u32 = work.row
     work.result_home = out.demand.homes.contains(row)
     work.producer = out.producers.contains(row)
     work.no_splice = out.no_splice.contains(row)
     work.guard_formals = out.demand.guard_formals->remove(row)
-    out.demand.pending->put(opt::Code.Entry{ id: row }, own work)
+    out.demand.pending->put(opt::Code.Entry{ id: row }, own body)
 }
 
 fn (b: mut NativeBackend)->release_recipe(
@@ -1059,7 +1060,7 @@ fn (b: mut NativeBackend)->release_recipe(
         )
         work.space = space
         let target: opt::Code = work.target()
-        out.demand.pending->put(target, own work)
+        out.demand.pending->put(target, QueuedBody{ job: own work })
         return
     }
     var d = ReleaseDemand.new()
@@ -1135,7 +1136,7 @@ fn (b: NativeBackend).fact_rows(d: ReleaseDemand) List<String> {
 // and the operators whose bodies it used, without keeping the graph alive.
 enum LoweredBody {
     Graph {
-        job: indirect ReleaseJob,
+        job: QueuedBody,
     },
     Code {
         packet: indirect BodyPacket,
@@ -1192,7 +1193,7 @@ fn (made: BodyPacket).merge(layout: mut mir::LayoutProfile, out: mut ImageBuild)
 struct ReleaseBodies {
     packets: List<?BodyPacket> = List<?BodyPacket>.new(),
     // Null once emitted.
-    jobs: List<?ReleaseJob> = List<?ReleaseJob>.new(),
+    jobs: List<?QueuedBody> = List<?QueuedBody>.new(),
     layouts: core::SlotArrayLayouts,
     // The fragment of each job emitted.
     fragments: List<?usize> = List<?usize>.new(),
@@ -1216,12 +1217,11 @@ fn (b: mut NativeBackend)->emit_body(
             return try made.merge(mut b.layout, mut out)
         }
     }
-    let pending: ?ReleaseJob = mem::replace(mut bodies.jobs[i], null)
+    let pending: ?QueuedBody = mem::replace(mut bodies.jobs[i], null)
     if pending == null {
         panic("release body emitted twice")
     }
-    let job: ReleaseJob = own pending
-    try b->write_job(job, bodies.layouts, mut out)
+    try b->write_job(pending.job, bodies.layouts, mut out)
 }
 
 // Direct and speculative emission use the same verifier, selector and writer.

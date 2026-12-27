@@ -69,10 +69,10 @@ fn (b: mut NativeBackend)->finish_release(
     } else {
         for row in 0..<out.release_entries {
             budget->refresh()
-            let pending: ?ReleaseJob = out.demand.pending->remove(opt::Code.Entry{ id: row })
+            let pending: ?QueuedBody = out.demand.pending->remove(opt::Code.Entry{ id: row })
             if pending != null {
-                var work: ReleaseJob = own pending
-                try out.demand->optimise(mut work, mut store, false)
+                var work: QueuedBody = own pending
+                try out.demand->optimise(mut work.job, mut store, false)
                 out.demand.built->push(own work)
             }
         }
@@ -90,7 +90,8 @@ fn (b: mut NativeBackend)->finish_release(
     bodies.layouts = own spent.layouts
     var roots = List<usize>.new()
     // Collecting the roots alone can outlast a load sample on large images.
-    for i, job in spent.built {
+    for i, body in spent.built {
+        let job: ReleaseJob = body.job
         budget->refresh()
         bodies.fragments->push(null)
         bodies.jobs->push(null)
@@ -139,7 +140,7 @@ fn (b: mut NativeBackend)->finish_release(
         }
     }
     for spent.built.len() != 0 {
-        let job: ?ReleaseJob = spent.built->pop()
+        let job: ?QueuedBody = spent.built->pop()
         bodies.jobs[spent.built.len()] = own job
     }
     if budget.workers > 1 {
@@ -155,25 +156,25 @@ fn (b: mut NativeBackend)->finish_release(
 // Include imports from code already written (startup, recipes and witnesses).
 // Cleanup steps don't have graphs yet; a body only they need is made on demand.
 fn (bodies: ReleaseBodies).predict(
-    jobs: []ReleaseJob,
+    jobs: []QueuedBody,
     roots: List<usize>,
     packet: image::Packet<image::Image>,
     order: PacketOrder,
 ) List<usize> {
     var index = Map<opt::Code, usize>.new()
-    for i, job in jobs {
-        index->put(job.target(), i)
+    for i, body in jobs {
+        index->put(body.job.target(), i)
     }
     var work: List<usize> = roots.clone()
     for i in roots {
-        index->remove(jobs[i].target())
+        index->remove(jobs[i].job.target())
     }
     for f in packet.rows.fragments() {
         for symbol in packet.rows.symbols(f) {
             match symbol.linkage {
                 image::Linkage.Imported => {
                     let i: ?usize = bodies.held.get(release_name(packet, symbol.linkage.name))
-                    if i != null && index->remove(jobs[i].target()) != null {
+                    if i != null && index->remove(jobs[i].job.target()) != null {
                         work->push(i)
                     }
                 }
@@ -183,7 +184,7 @@ fn (bodies: ReleaseBodies).predict(
     }
     var at: usize = 0
     for at < work.len() && index.len() != 0 {
-        let job: ReleaseJob = jobs[work[at]]
+        let job: ReleaseJob = jobs[work[at]].job
         at += 1
         for inst in job.graph.inst_rows() {
             let op: core::Op = inst.op
@@ -219,7 +220,7 @@ fn (order: PacketOrder).arrange(work: mut List<usize>) {
 struct PacketQueue {
     budget: host::Budget,
     next: usize = 0,
-    jobs: List<?ReleaseJob>,
+    jobs: List<?QueuedBody>,
     packets: List<?BodyPacket>,
 }
 
@@ -235,7 +236,7 @@ fn (b: NativeBackend).prepare_packets(
     let queue = std::Mutex<PacketQueue>.new(
         PacketQueue{
             budget: own budget,
-            jobs: mem::replace(mut bodies.jobs, List<?ReleaseJob>.new()),
+            jobs: mem::replace(mut bodies.jobs, List<?QueuedBody>.new()),
             packets: List<?BodyPacket>.filled(bodies.fragments.len(), null),
             ..
         },
@@ -293,7 +294,7 @@ fn make_packets(
     var out: ImageBuild = settings.new_image()
     out.direct_code = direct_code
     let pointer: u16 = out.pool.pointer
-    var batch = List<ReleaseJob>.new()
+    var batch = List<QueuedBody>.new()
     for {
         let first: usize
         lock mut queue {
@@ -304,7 +305,7 @@ fn make_packets(
             }
             for queue.next < work.len() && batch.len() < 8 {
                 let i: usize = work[queue.next]
-                let job: ?ReleaseJob = mem::replace(mut queue.jobs[i], null)
+                let job: ?QueuedBody = mem::replace(mut queue.jobs[i], null)
                 if job == null {
                     panic("duplicate release packet")
                 }
@@ -313,18 +314,18 @@ fn make_packets(
             }
         }
         for batch.len() != 0 {
-            let job: ?ReleaseJob = batch->pop()
-            if job == null {
+            let body: ?QueuedBody = batch->pop()
+            if body == null {
                 panic("empty release batch")
             }
             let i: usize = work[first + batch.len()]
             out.pool = mir::Constants.body_pool(pointer)
             worker.layout.matched = 0
-            let written: !NativeFault = worker->write_job(job, layouts, mut out)
+            let written: !NativeFault = worker->write_job(body.job, layouts, mut out)
             var packet: BodyPacket = out->take_packet(worker.layout.matched, written.error)
             // Only a static needs its source bytes again at the merge.
             if packet.statics.len() != 0 {
-                packet.payloads = own job.payloads
+                packet.payloads = own body.job.payloads
             }
             lock mut queue {
                 queue.packets[i] = own packet
