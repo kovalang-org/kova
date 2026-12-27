@@ -351,16 +351,25 @@ def javascript():
     """`import js` is a module of its own in each package, though all write it the same."""
     manifest = MANIFEST + 'targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "browser-wasm"]\n\n[deps]\nlib = { path = "lib" }\n'
     count = '/** @returns {number} */\nexport function count() { return 3; }\n'
-    # What is wrong in a dependency is said where a program gets to it.
-    main = 'import js\nimport lib\n\nfn main() u8 {\n    let count: f64 = js::count()\n    if count < lib::made() {\n        return 1\n    }\n    return 0\n}\n'
-    for whose, path, missing in (("a dependency's", 'lib/js.js', 'js-missing'), ("the package's", 'js.js', 'unknown-module')):
-        yield Trap(f'{whose} js.js', {'kova.toml': manifest, 'js.js': count, 'src/main.kova': main, DECL: 'pub fn other() u32 {\n    return 1\n}\n',
-                                      'lib/kova.toml': 'name = "lib"\nversion = "0.1.0"\n', 'lib/js.js': count,
-                                      'lib/src/lib.kova': 'import js\n\npub fn made() f64 {\n    return js::count()\n}\n'}, [
+    # The ordinary module app::js and the indirect dependency's js.js must not satisfy `import js` in app.
+    made = 'import js\n\npub fn made() f64 {\n    return js::count()\n}\n'
+    files = {
+        'kova.toml': manifest, 'js.js': count, DECL: 'pub fn other() u32 {\n    return 1\n}\n',
+        'src/main.kova': 'import app::js\nimport lib\n\nfn main() u8 {\n    if js::made() < lib::made() {\n        return 1\n    }\n    return 0\n}\n',
+        'src/js/made.kova': made,
+        'lib/kova.toml': 'name = "lib"\nversion = "0.1.0"\n\n[deps]\nleaf = { path = "../leaf" }\n',
+        'lib/src/lib.kova': 'import leaf\n\npub fn made() f64 {\n    return leaf::made()\n}\n',
+        'leaf/kova.toml': 'name = "leaf"\nversion = "0.1.0"\n', 'leaf/js.js': count, 'leaf/src/leaf.kova': made,
+    }
+    for whose, path in (("a dependency's", 'leaf/js.js'), ("the package's", 'js.js')):
+        yield Trap(f'{whose} js.js', files, [
             Try('a body elsewhere', [(DECL, '1', '2')]),
             Try('its function gives another type', [(path, '{number}', '{string}')], ('type-mismatch',)),
             Try('its function goes', [(path, 'function count', 'function counted')], ('unknown-function',)),
-            Try('it goes', [(path, None, None)], (missing,))])
+            Try('it moves', [(path, None, None), (path + '.old', None, count)], ('js-missing',)),
+            Try('it goes', [(path, None, None)], ('js-missing',))])
+        missing = {k: v for k, v in files.items() if k != path}
+        yield Trap(f'adding {whose} js.js', missing, [Try('it appears', [(path, None, count)])], quiet=False)
 
 
 def passes():
