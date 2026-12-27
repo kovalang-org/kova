@@ -222,6 +222,28 @@ fn (e: mut Evidence)->append_proof(bytes: []u8) {
     }
 }
 
+// A driver query and the input checks for its answer share one record.
+fn (e: mut Evidence)->probe_result(cache: fs::Dir, key: String, io: std::Io) ?List<u8> {
+    let hit: ?RecordBytes = load_record_bytes(cache, key, io)
+    if hit == null {
+        return null
+    }
+    var c = Cursor{ .. }
+    let result: c_table::Span = c->counted_span(hit.bytes)
+    if c.bad || c.at == hit.bytes.len() || !e.digests->valid_evidence(hit.bytes[c.at..]) {
+        return null
+    }
+    e->append_proof(hit.bytes[c.at..])
+    return List<u8>.from(span_bytes(hit.bytes, result))
+}
+
+fn (proof: own Evidence).keep_probe(cache: fs::Dir, key: String, result: []u8, io: std::Io) {
+    var bytes = List<u8>.from(u32.to_little_endian(u32(result.len())))
+    bytes->append(result)
+    bytes->append(own proof.bytes)
+    if write_object_record(cache, key, own bytes, [32]u8.filled(0), io).error != null {}
+}
+
 // These are separate jobs from the side compile. Even the file spelling can
 // differ, so keep their own lookups, not the compile's or a depfile's.
 fn (batch: mut Objects)->preprocess(
@@ -237,21 +259,12 @@ fn (batch: mut Objects)->preprocess(
     if cache != null && !batch.by_text && options.env != null && trusted_driver(argv[0], io) {
         key = probe_key(argv, options.env, prologue, io)
         if key != null {
-            let hit: ?RecordBytes = load_record_bytes(cache, key, io)
+            let hit: ?List<u8> = batch.evidence->probe_result(cache, key, io)
             if hit != null {
-                var c = Cursor{ .. }
-                let result: c_table::Span = c->counted_span(hit.bytes)
-                if (
-                    !c.bad
-                    && c.at < hit.bytes.len()
-                    && batch.evidence.digests->valid_evidence(hit.bytes[c.at..])
-                ) {
-                    batch.evidence->append_proof(hit.bytes[c.at..])
-                    var ran = host::RunResult.empty()
-                    ran.term = host::Term.Exited{ code: 0 }
-                    ran.stdout = List<u8>.from(span_bytes(hit.bytes, result))
-                    return ran
-                }
+                var ran = host::RunResult.empty()
+                ran.term = host::Term.Exited{ code: 0 }
+                ran.stdout = own hit
+                return ran
             }
         }
     }
@@ -302,10 +315,7 @@ fn (batch: mut Objects)->preprocess(
                 result->push('\n')
             }
         }
-        var bytes = List<u8>.from(u32.to_little_endian(u32(result.len())))
-        bytes->append(result.clone())
-        bytes->append(own proof.bytes)
-        if write_object_record(cache, key, own bytes, [32]u8.filled(0), io).error != null {}
+        (own proof).keep_probe(cache, key, result, io)
         // A checked side or an installed member may need no further compile.
         batch.missed = true
         batch->sweep_misses(io)

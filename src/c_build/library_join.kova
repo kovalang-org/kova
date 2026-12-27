@@ -1,0 +1,136 @@
+//! The system Clang driver's job for an ELF library's relocatable links.
+import std
+import std::fs
+import kova_compiler::host
+import kova_compiler::target
+
+// A bare `ld -r` need not give the same bytes: Clang can add a build ID.
+// Ask once, accepting only the system linker and a plain object-only join.
+fn (batch: Objects).library_join(flags: Flags, io: std::Io) ?List<String> {
+    let cache: ?fs::Dir = batch.cache
+    if (
+        cache == null
+        || host::running_target() != target::LINUX_X86_64
+        || flags.cc != ["clang"]
+        || flags.machine.len() != 0
+        || host::env_value(batch.env, "CC") != null
+    ) {
+        return null
+    }
+    let exe: ?String = host::find_program(batch.env, "clang", io)
+    if exe == null || !trusted_driver(exe, io) {
+        return null
+    }
+    let tools: ?List<String> = host::system_tools(exe, batch.env, false, io)
+    let root: String!std::IoError = fs::cwd(io)
+    if tools == null || root.error != null {
+        return null
+    }
+    var argv = List<String>.from([exe.clone(), "-###"])
+    target::append_c_flags(mut argv, target::C_JOIN)
+    argv->append(["-o", "/dev/null", "/dev/null"])
+    let key: ?String = probe_key(argv, batch.env, "", io)
+    if key == null {
+        return null
+    }
+    var proof = Evidence{ enabled: true, .. }
+    let hit: ?List<u8> = proof->probe_result(cache, key, io)
+    if hit != null {
+        return join_command(String.over(hit), tools[2])
+    }
+    let options = host::RunOptions{ env: batch.env.clone(), .. }
+    let run: host::ObservedRun!host::RunError = host::run_observed(argv, options, io)
+    if run.error != null || run.result.term != host::Term.Exited{ code: 0 } {
+        return null
+    }
+    proof->observe(run.trace, root, null, [])
+    if !proof.enabled || probe_key(argv, batch.env, "", io) != key {
+        return null
+    }
+    // Remember a refusal too: don't pay for a dry run on every edit
+    // when the system has additional driver options.
+    let text = String.over(run.result.stderr)
+    if plain_configuration(run.trace, io) {
+        let command: ?List<String> = join_command(text, tools[2])
+        if command != null {
+            (own proof).keep_probe(cache, key, text, io)
+            return command
+        }
+    }
+    (own proof).keep_probe(cache, key, [], io)
+    return null
+}
+
+fn join_command(text: String, linker: String) ?List<String> {
+    let job: ?std::Cut = text.cut("\n \"")
+    if job == null || !job.after.ends_with("\"\n") {
+        return null
+    }
+    // Never run an arbitrary command from diagnostic text or a disk record.
+    var words = List<String>.new()
+    for word in job.after.trim_suffix("\"\n").split("\" \"") {
+        if word.contains("\"") || word.contains("\\") || word.contains("\n") {
+            return null
+        }
+        words->push(word.clone())
+    }
+    if (
+        words.len() < 10
+        || words[0] != linker
+        || words[1..<8]
+            != [
+                "--hash-style=gnu",
+                "--build-id",
+                "--eh-frame-hdr",
+                "-m",
+                "elf_x86_64",
+                "-o",
+                "/dev/null",
+            ]
+        || words[(words.len() - 2)..] != ["-r", "/dev/null"]
+    ) {
+        return null
+    }
+    for path in words[8..<(words.len() - 2)] {
+        if !path.starts_with("-L/") {
+            return null
+        }
+    }
+    return words
+}
+
+// Preserve object order and every linker option. On failure let the driver
+// report it, including its own diagnostic after the linker's.
+pub fn run_join(
+    plan: ?List<String>,
+    argv: []String,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!host::RunError {
+    let options = host::RunOptions{ env: env.clone(), .. }
+    if plan != null {
+        var command: List<String> = plan[..<(plan.len() - 1)].clone()
+        var at: usize = 1 + target::C_JOIN.len()
+        for at < argv.len() && argv[at].starts_with("-Wl,") {
+            let word: String = argv[at].trim_prefix("-Wl,")
+            if word.contains(",") {
+                break
+            }
+            command->push(word.clone())
+            at += 1
+        }
+        if at + 2 >= argv.len() || argv[at] != "-o" {
+            return try host::run_tool(argv, options, io)
+        }
+        command[7] = argv[at + 1].clone()
+        target::append_c_flags(mut command, argv[(at + 2)..])
+        let run: host::RunResult!host::RunError = host::run_tool(command, options, io)
+        if run.error == host::RunError.Interrupted {
+            return host::RunError.Interrupted
+        }
+        if run.error == null && run.term == host::Term.Exited{ code: 0 } {
+            return run
+        }
+    }
+    return try host::run_tool(argv, options, io)
+}
