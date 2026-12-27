@@ -497,8 +497,7 @@ fn (h: Header).report_errors(
     }
 }
 
-// Reports each file of the package being built that `c.h` includes and its dependents won't
-// have: at the `#include` of it by a name in quotes, else at `c.h`'s first line.
+// Report a missing input at its quoted #include, else at the start of c.h.
 fn (h: Header).report_left_out(
     t: c_table::Table,
     p: package::Package,
@@ -514,9 +513,10 @@ fn (h: Header).report_left_out(
     for s in p.c.sources {
         sources->push(s.value.clone())
     }
+    var seen = Set<String>.new()
     for i in 1..<files.len() {
         let left: ?LeftOut = left_out(sources, dir, files[i], io)
-        if left == null {
+        if left == null || !left.first_in(mut seen) {
             continue
         }
         let at: ?Where = include_of(files, dir, files[i], io)
@@ -568,6 +568,25 @@ fn (h: Header).report_left_out(
 pub struct LeftOut {
     pub rel: String,
     pub link: ?String = null,
+}
+
+// A fetch omits a whole top-level directory or link at once. Report one example,
+// not every header in an SDK, but keep separate fixes for individual test fixtures.
+fn (left: LeftOut).first_in(seen: mut Set<String>) bool {
+    let slash: ?usize = left.rel.index_of("/")
+    let key: String
+    if left.link != null {
+        key = left.link
+    } else if slash != null && !package::module_fixture_path(left.rel) {
+        key = left.rel[..<slash]
+    } else {
+        return true
+    }
+    if seen.contains(key) {
+        return false
+    }
+    seen->add(key.clone())
+    return true
 }
 
 // Whether `read`, a file the package in `dir` reads, is left out of the package as a
@@ -622,13 +641,13 @@ pub fn left_out_error(who: String, source: ?String, left: LeftOut) LeftOutError 
             fix: "move `${left.rel}` out of `testdata/` and include it by its new path: a dependency holds no test fixtures",
         }
     }
-    let holds: String = "as a dependency, a package holds `kova.toml`, `c.h`, `src/`, and each source of `[c]` with the directory it is in at the top, or alone at the top"
-    if source == null {
+    if source == null || left.rel.contains("/") {
         return LeftOutError{
             message: own message,
-            fix: "write its declarations in `c.h`, or move it below the directory of a source `[c]` lists, and include it by its new path: ${holds}",
+            fix: "put package headers under `src/` as files, not links, and update the `#include` paths; for an external SDK, keep it outside the package and add its header directory to the C include path (e.g. `CPATH`)",
         }
     }
+    let holds: String = "as a dependency, a package holds `kova.toml`, `c.h`, `src/`, and each source of `[c]` with the directory it is in at the top, or alone at the top"
     let b: String = source
     let slash: ?usize = b.index_of("/")
     if slash != null {

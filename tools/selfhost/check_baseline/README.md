@@ -44,7 +44,9 @@ Retired `regex/regex_conformance`, `regex/regex_conformance_go_1`, `regex/regex_
 
 Retired `tooling/report`: the sample now counts code points for padding and tests a multibyte name.
 
-The retained checks cover 463 cases.
+Retired `c-abi/err_c_left_out_header` and `c-abi/err_c_left_out_nested`: the fix now covers header-only packages and external SDKs.
+
+The retained checks cover 461 cases.
 
 ## Reading the index
 
@@ -53,11 +55,11 @@ The retained checks cover 463 cases.
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 15 |
-| Default release check | 38 | 403 |
+| Default release check | 37 | 402 |
 | Formatter writes | 16 | 0 |
-| Format probe | 454 | 0 |
+| Format probe | 452 | 0 |
 
-All 511 equality results and 418 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 508 equality results and 417 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -71,8 +73,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 18 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 441 default checks, 246 succeed silently. The other 195 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
-- Only `tooling/err_format_first_line` reports a format diagnostic. The other 453 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 439 default checks, 246 succeed silently. The other 193 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
+- Only `tooling/err_format_first_line` reports a format diagnostic. The other 451 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 
