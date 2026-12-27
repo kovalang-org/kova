@@ -1963,6 +1963,54 @@ fn moved(gone: []usize, off: usize) usize {
     return off - 4 * gone_before(gone, off)
 }
 
+// `cmp x, #low; b.lo out; cmp x, #high; b.hs out` tests one unsigned
+// interval. The last branch can instead be `b.lo in`, falling into out.
+// Keep it and compare x - low with high - low: values below low wrap above
+// the interval. Only ordinary branches leave the scratch x16 free here.
+fn (w: mut ArmEmitter)->range_test(m: Func, a: ArmJump, b: ArmJump, landed: mut bool) bool {
+    if b.at != a.at + 8 || a.at < 4 || (a.inst < w.cold) != (b.inst < w.cold) {
+        return false
+    }
+    if (word_at(w.e.code, a.at) & 0xff00_001f) != 0x5400_0003 {
+        return false
+    }
+    match m.insts[usize(a.inst)].op {
+        Op.Branch => {}
+        _ => return false
+    }
+    match m.insts[usize(b.inst)].op {
+        Op.Branch => {}
+        _ => return false
+    }
+    let last: u32 = word_at(w.e.code, b.at) & 0xff00_001f
+    if a.to == b.to {
+        if last != 0x5400_0002 {
+            return false
+        }
+    } else if last != 0x5400_0003 || w.block_address(m, a.to) != b.at + 4 {
+        return false
+    }
+    // Two unshifted cmp-immediates with the same source register.
+    let lo: u32 = word_at(w.e.code, a.at - 4)
+    let hi: u32 = word_at(w.e.code, b.at - 4)
+    if (lo & 0xffc0_001f) != 0xf100_001f || (hi & 0xffc0_03ff) != (lo & 0xffc0_03ff) || hi <= lo {
+        return false
+    }
+    if !landed {
+        w->find_landings(m)
+        landed.* = true
+    }
+    for i in (a.at / 4)..=(b.at / 4) {
+        if w.landings[i] {
+            return false
+        }
+    }
+    // sub x16, x, #low; cmp x16, #(high - low). Only the immediate fields differ.
+    put_at(mut w.e.code, a.at - 4, 0xd100_0010 | (lo & 0x003f_ffe0))
+    put_at(mut w.e.code, b.at - 4, 0xf100_021f | (hi - lo))
+    return true
+}
+
 // Jumps rewritten once the body's code is written, as x86-64's are: a jump
 // to a block that only jumps on, with no edits, goes where that one goes;
 // then a branch or switch's `b.cc L; b M; L:` is `b.!cc M` (`cbz` as
@@ -1988,6 +2036,11 @@ fn (w: mut ArmEmitter)->fuse_jumps(m: Func, x: Allocator) {
     for k + 1 < w.jumps.len() {
         let first: ArmJump = w.jumps[k]
         let second: ArmJump = w.jumps[k + 1]
+        if w->range_test(m, first, second, mut landed) {
+            w.gone->push(first.at)
+            k += 2
+            continue
+        }
         let inverted: ?u32 = w->fused(m, first, second, mut landed)
         if inverted == null {
             k += 1

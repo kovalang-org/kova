@@ -591,6 +591,57 @@ fn bit_branch(insts: usize, bytes: u32, back: bool) BitBranch {
     panic("nothing tests the bit")
 }
 
+test "arm64 combines unsigned interval branches to the same exit or over the upper test" {
+    for signed in [false, true] {
+        for over in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            let p = core::Payloads.new()
+            let lane = Lane.Int{ bits: 64, signed: signed }
+            g->start([lane])
+            let test_high: BlockId = g->block([])
+            let next: BlockId = g->block([])
+            let last: BlockId = g->block([])
+            let low: ValueId = g->emit(lane, core::Op.Iconst{ bits: 64 })
+            let below: ValueId = compared(mut g, LT, value_at(0), low)
+            if over {
+                g->end(branch(below, next, test_high))
+            } else {
+                g->end(branch(below, last, test_high))
+            }
+            g->begin(test_high)
+            let high: ValueId = g->emit(lane, core::Op.Iconst{ bits: 127 })
+            let less: ValueId = compared(mut g, LT, value_at(0), high)
+            if over {
+                g->end(branch(less, last, next))
+            } else {
+                g->end(branch(less, next, last))
+            }
+            g->begin(next)
+            let zero: ValueId = word(mut g, 0)
+            g->end(core::Term.Ret{ value: zero })
+            g->begin(last)
+            let one: ValueId = word(mut g, 1)
+            g->end(core::Term.Ret{ value: one })
+            let options = Options{ matcher: true, .. }
+            let m: Func = select_graph(g, p, [lane], WORD, Isa.Arm64, options)
+            let code: List<u32> = arm_words(emitted(g, p, m, Mode.Full))
+            var branches: usize = 0
+            for k in 0..<code.len() {
+                if (code[k] & 0xff00_0010) != 0x5400_0000 {
+                    continue
+                }
+                branches += 1
+                if !signed {
+                    testing::expect((code[k - 2] & 0xffff_fc1f) == 0xd101_0010)
+                    testing::expect(code[k - 1] == 0xf100_fe1f)
+                    testing::expect((code[k] & 15) == 2 + u32(over))
+                }
+            }
+            testing::expect(branches == 1 + usize(signed))
+        }
+    }
+}
+
 test "a branch on one bit is a `tbz` only where that reaches, on and back" {
     for back in [false, true] {
         // Few instructions; more than it is tried over, yet in reach of `b.cond`; few of many
