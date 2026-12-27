@@ -222,6 +222,7 @@ class Program:
     harm: int = 0  # so many times, the last edit again with a store damaged in another place
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
     limits: bool = False  # a slice may be too large, as for users
+    keep_cache: bool = False  # exercise reuse of a previous edit, not just the original index
     chained: bool = False  # each edit from what the one before left, as with --chain
     together: bool = False  # the first two commands start at once, in two directories
     led: dict = field(default_factory=dict)  # a `main` and a test for it, but for a check: without them no code is made
@@ -357,7 +358,10 @@ class Runner:
             if not self.program.run_tests:
                 env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
         self.dump.unlink(missing_ok=True)
-        shutil.rmtree(self.cache, ignore_errors=True)  # whole products are kept there too
+        if reuse and self.program.keep_cache:
+            env['XDG_CACHE_HOME'] = str(self.cache.with_name('edits'))
+        else:
+            shutil.rmtree(self.cache, ignore_errors=True)  # whole products are kept there too
         command = FILLED_BY.get(command, command) if fill else command
         argv = [self.kova, command, *(() if reuse else CLEAN[command]), edit.target or self.target]
         code, out, err = bounded(argv, self.timeout, cwd=cwd, env=env)
@@ -1428,10 +1432,25 @@ def large_file():
         return f'pub fn {name}(n: u32) u32 {{\n{lines}    return n\n}}\n'
     one, names = 'src/large.kova', [f'part{i}' for i in range(12)]
     files = {'kova.toml': 'name = "large"\nversion = "0.1.0"\n', one: '\n'.join(body(name, 10 * i) for i, name in enumerate(names)),
-             **{f'src/small{k}.kova': '\n'.join(body(f'small{k}_{i}', 100 * k + i) for i in range(3)) for k in range(4)},
+             **{f'src/small{k}.kova': '\n'.join(body(f'small{k}_{i}', 100 * k + i) for i in range(3)) for k in range(7)},
              'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${' + ' + '.join(f'{name}(1)' for name in names[:4]) + '}\\n", io)\n}\n',
              'src/main.test.kova': 'import std::testing\n\ntest "a part" {\n    testing::expect(part1(9) == 9)\n}\n'}
-    return Program('large file', files, [Edit('one body of a large file', replaced(files, (one, 'return n + 32\n', 'return n + 33\n')), one_body=True)], limits=True)
+    first = replaced(files, (one, 'return n + 32\n', 'return n + 33\n'))
+    # The same text stays edited across the next commands. A name in a skipped body must still
+    # bring it back, at its new line, even when the error comes from a different file.
+    small = 'src/small0.kova'
+    call = replaced(first, (one, 'return n + 31\n', '// }\n        return small0_0(n)\n'),
+                    ('src/main.kova', 'fn main(', '// Print the first four parts.\nfn main('))
+    moved = replaced(call, (one, 'pub fn part3', '// Includes the closing brace in a comment.\npub fn part3'))
+    wrong = replaced(moved, (small, 'small0_0(n: u32)', 'small0_0(n: u32, extra: u32)'))
+    edits = [Edit('one body of a large file', first, one_body=True),
+             Edit('a new call in that body', call), Edit('a line above the call', moved),
+             Edit('the callee needs another argument', wrong, says=('argument-count',), sliced=True),
+             Edit('a fix outside the large file', replaced(moved, (small, 'return n + 0\n', 'return n + 9\n'))),
+             Edit('syntax in that body breaks', replaced(moved, (one, 'small0_0(n)', 'small0_0(')), says=('syntax',)),
+             Edit('a nested declaration', replaced(moved, (one, '// }', 'fn inside() {}')), says=('local-function',)),
+             Edit('the file needs formatting', replaced(moved, (one, 'small0_0(n)', 'small0_0( n )')))]
+    return Program('large file', files, edits, limits=True, keep_cache=True)
 
 
 def marked_for_code():

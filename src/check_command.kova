@@ -502,7 +502,7 @@ fn (t: CheckTarget).check(
         place = t.index_place(resolved, trial.input, library, io)
         if place != null {
             trial.assets.later.stored = place.variants(io)
-            trial.assets.later.may_leave = true
+            trial.assets.later.compiler = place.compiler
             if trial.assets.later.stored.len() == 0 {
                 index_filler = place.fill(io)
                 SliceRun{ .. }.show("none", io)
@@ -1032,7 +1032,7 @@ fn (input: CheckInput).attempt(
         plan.before = mem::replace(mut assets.later.found, null)
         plan.more = assets.later.more.clone()
         plan.types = !input.skip_format && input.inputs.replaced.len() == 0
-        plan.may_leave = assets.later.may_leave
+        plan.may_leave = assets.later.compiler != null
         plan.code = own code
         plan.passed = assets.later.passed
     }
@@ -1091,6 +1091,51 @@ fn (input: CheckInput).attempt(
     if plan != null {
         declared = plan.declared()
     }
+    // Even a file edited many commands ago differs from the index. Keep its body boundaries
+    // only after a clean parse and format check. A hit still reads every token and declaration.
+    var edits = List<List<[2]u32>>.new()
+    var keys = List<?store::Key>.new()
+    var blobs: ?store::Blobs = null
+    if (
+        plan != null
+        && plan.types
+        && assets.later.compiler != null
+        && shapes.len() == 0
+        && declared.is_empty()
+        && sources.len() > 1
+    ) {
+        // A lone edit has no earlier files to carry. Stop at the first slow lookup;
+        // the remaining files go through the ordinary parser.
+        for src in sources {
+            var key: ?store::Key = null
+            var spans = List<[2]u32>.new()
+            if (
+                src.text.len() >= 4096
+                && !target::is_test(src.name)
+                && !src.in_dependency()
+                && !javascript::is_module_path(src.module)
+            ) {
+                let io_lookup: std::Io = io.within(1ms)
+                if blobs == null {
+                    blobs = store::Blobs.for_build(io_lookup)
+                }
+                if blobs == null || io_lookup.timed_out() {
+                    break
+                }
+                var b = store::KeyBuilder.new(assets.later.compiler, "formatted edit", "1")
+                b->add(src.text)
+                key = b.finish()
+                let bytes: ?List<u8> = blobs.get(key, src.text.len(), 0s, io_lookup)
+                if bytes != null {
+                    spans = checker::edited_bodies(bytes, src.text)
+                } else if io_lookup.timed_out() {
+                    break
+                }
+            }
+            keys->push(key)
+            edits->push(own spans)
+        }
+    }
     var formats = List<FileFormat>.new()
     let parsed: List<tables::Unit>!parser::Error
     if budget != null && shapes.len() == 0 && sources.len() >= 2 * FILES_PER_WORKER {
@@ -1117,6 +1162,7 @@ fn (input: CheckInput).attempt(
             mut shapes,
             mut lexed,
             mut declared,
+            edits,
             mut reports,
         )
     }
@@ -1162,7 +1208,7 @@ fn (input: CheckInput).attempt(
         if input.inputs.replaced.len() == 0 || (replaced != null && replaced.edit.len() != 0) {
             u.typed = true
         }
-        if i < shapes.len() && shapes[i] != null {
+        if (i < shapes.len() && shapes[i] != null) || (i < edits.len() && u.has_unread()) {
             formatted_so[i] = true
             continue
         }
@@ -1202,6 +1248,18 @@ fn (input: CheckInput).attempt(
                     lexed[i] = own formatted.lexed
                     u.src->take_text(own formatted.src)
                     u.file = own formatted.file
+                }
+            }
+        }
+    }
+    if blobs != null && declared.is_empty() {
+        // Opening a full shard's thousand files can cost more than reading the bodies.
+        blobs.scan_limit = 32
+        for i, key in keys {
+            if key != null && formatted_so[i] && edits[i].len() == 0 {
+                let spans: ?List<u8> = checker::edit_spans(units[i].file)
+                if spans != null && !blobs.put(key, spans, 0s, io) {
+                    break
                 }
             }
         }
