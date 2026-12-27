@@ -1061,13 +1061,10 @@ pub fn (p: mut Parser)->scan_names() {
 }
 
 fn (p: mut Parser)->refuse_top_level() {
-    if p.tokens.len() <= 2 {
-        return
-    }
     var depth: usize = 0
-    for i in 0..<(p.tokens.len() - 2) {
-        let t: lexer::Token = p.tokens[i]
-        match t.tag {
+    for i in 0..<p.tokens.len() {
+        let tag: Tag = p.tokens[i].tag
+        match tag {
             Tag.Lbrace => depth += 1
             Tag.Rbrace => {
                 if depth != 0 {
@@ -1075,7 +1072,7 @@ fn (p: mut Parser)->refuse_top_level() {
                 }
             }
             Tag.KwFn, Tag.KwLet, Tag.KwVar, Tag.Keyword => {
-                if depth != 0 {
+                if depth != 0 || i + 2 >= p.tokens.len() {
                     continue
                 }
                 let name: lexer::Token = p.tokens[i + 1]
@@ -1084,11 +1081,11 @@ fn (p: mut Parser)->refuse_top_level() {
                 }
                 let after: lexer::Tag = p.tokens[i + 2].tag
                 let named: bool
-                if t.tag == Tag.KwFn {
+                if tag == Tag.KwFn {
                     named = after == Tag.Lparen || after == Tag.Less
                 } else {
                     named = (
-                        (t.tag == Tag.KwLet || t.tag == Tag.KwVar || p.is_keyword(t, "const"))
+                        (tag == Tag.KwLet || tag == Tag.KwVar || p.is_keyword(p.tokens[i], "const"))
                         && (after == Tag.Colon || after == Tag.Equal)
                     )
                 }
@@ -1099,6 +1096,64 @@ fn (p: mut Parser)->refuse_top_level() {
             }
             _ => {}
         }
+    }
+    if depth != 0 {
+        p->split_unclosed_declarations()
+    }
+}
+
+// Looking backwards skips balanced bodies, including genuine nested declarations.
+// Let the normal end-of-file recovery diagnose each unmatched opener, then resume
+// at the first declaration on a new line after it.
+fn (p: mut Parser)->split_unclosed_declarations() {
+    var depth: usize = 0
+    var boundary: ?usize = null
+    var i: usize = p.tokens.len() - 1
+    for i > 0 {
+        i -= 1
+        match p.tokens[i].tag {
+            Tag.Rbrace => depth += 1
+            Tag.Lbrace => {
+                if depth > 0 {
+                    depth -= 1
+                } else if boundary != null {
+                    p.tokens[boundary].tag = Tag.Eof
+                    boundary = null
+                }
+            }
+            Tag.Newline => {
+                if depth == 0 && p.declaration_at(i + 1) {
+                    boundary = i
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (p: Parser).declaration_at(i: usize) bool {
+    let t: Token = p.tokens[i]
+    match t.tag {
+        Tag.KwStruct, Tag.KwEnum, Tag.KwTest, Tag.Hash => return true
+        Tag.KwFn => {
+            if p.tokens[i + 1].tag != Tag.Lparen {
+                // An indented function may really be local, even if its enclosing
+                // body is missing a brace. Keep it and its calls in that body.
+                return t.start == p.tokens[i - 1].end
+            }
+            let close: ?usize = p.closing_paren(i + 1)
+            return (
+                close != null
+                && (p.tokens[close + 1].tag == Tag.Dot || p.tokens[close + 1].tag == Tag.Arrow)
+            )
+        }
+        Tag.Keyword => {
+            return is_one_of(p.text(t), ["pub", "export", "const", "iterator", "interface"])
+        }
+        Tag.Ident => {
+            return p.begins_for_c(i) || (p.is_word(t, "type") && p.tokens[i + 1].tag == Tag.Ident)
+        }
+        _ => return false
     }
 }
 
@@ -1307,7 +1362,13 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
             tag = Tag.KwFn
         }
         match tag {
-            Tag.Eof => break
+            Tag.Eof => {
+                if p.pos + 1 == p.tokens.len() {
+                    break
+                }
+                p.tokens[p.pos].tag = Tag.Newline
+                p.pos += 1
+            }
             Tag.KwImport => {
                 if seen_decl {
                     p->report(
