@@ -45,7 +45,7 @@ JUDGE = (
     Program('json', 'bench/json/kova'),
     Program('regex_logs', 'bench/regex_logs/kova'),
     Program('kvserver', 'tests/cases/programs/kvserver', 'check dev test release'),
-    Program('kstash', 'kstash@cc1fed5362d0adebdb9e1ddef7c95eec00a9e06a', 'check dev test release',  # C and tests
+    Program('kstash', 'kstash@835ceb170efd3c05b48ffdee8681b747e4e6a415', 'check dev test release',  # C and tests
             dict(test='src/osdisk')),
     Program('frontend', 'bench/frontend/kova'),
     Program('frontend-errors', 'bench/frontend/kova', 'check', errors=15),
