@@ -211,10 +211,13 @@ fn (c: mut Rules)->number_type_miss(e: ast::ExprRef, t: checked::Type) !tables::
         ast::ExprKind.MethodCall => {
             let name: String = call.name.text(c.src).clone()
             let one: bool = call.args.len() == 1
-            var given_type: checked::Type = checked::ERR
+            var types = List<checked::Type>.new()
+            var same: bool = t.is_number() && call.type_args == null
             for i in 0..<call.args.len() {
                 let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
-                given_type = try c->arg_alone_type(a)
+                types->push(try c->arg_alone_type(a))
+                let plain: ast::ExprRef = a.strip_parens(c.file.arena)
+                same = same && types[i] == t && borrowed_value(c.file.arena, plain) == plain
             }
             let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
             let given: String
@@ -233,7 +236,7 @@ fn (c: mut Rules)->number_type_miss(e: ast::ExprRef, t: checked::Type) !tables::
             // A text argument alone doesn't justify changing the operation
             // to decimal parsing: that would silently change the radix.
             if (
-                ((name == "from" || name == "try_from") && one && given_type == checked::STRING)
+                ((name == "from" || name == "try_from") && one && types[0] == checked::STRING)
                 || parser::is_one_of(name, ["from_str", "from_string", "parse_int", "parse_float"])
                 || name == "parse_${ty}"
             ) {
@@ -352,20 +355,23 @@ fn (c: mut Rules)->number_type_miss(e: ast::ExprRef, t: checked::Type) !tables::
                 )
                 return
             }
-            let has: String = scalar_functions(t)
-            let orders: String = byte_order_advice(t)
-            var args: String = ""
-            for i, a in c.file.arena.operands.get(call.args) {
-                if i > 0 {
-                    args->append(", ")
+            let message = "`${ty}` has no function `${name}`: ${scalar_functions(t)}${byte_order_advice(t)}"
+            let m: ?u32 = c.input.types.find_module("std::math")
+            if m != null && same {
+                let sig: ?RulesSignature = try c->visible_function(m, name)
+                if sig != null && try c->prefer_function(m, sig, c.out->add_types(types)) {
+                    var edit = tables::RulesEdit.of(node, "math::${name}")
+                    edit.keep = [try c.name_end(e), node.end]
+                    edit.import_ = "std::math"
+                    try c->report_edit(at, "unknown-function", own message, own edit)
+                    return
                 }
-                args->append(c.source(a))
             }
             c->report(
                 at,
                 "unknown-function",
-                "`${ty}` has no function `${name}`: ${has}${orders}",
-                "declare it in the module, as in `fn ${name}(…) …`, and call it `${name}(${args})`",
+                own message,
+                "declare it in the module, as in `fn ${name}(…) …`, and call it `${name}(${c.args_text(call.args)})`",
             )
             c.diags->suggest_std(ty, name)
             return
