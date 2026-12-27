@@ -9,12 +9,18 @@ import kova_compiler::host
 import kova_compiler::store
 
 pub struct Evidence {
+    pub digests: Digests = Digests{ .. },
     pub enabled: bool = false,
     pub profile: ?store::Key = null,
     pub bytes: List<u8> = List<u8>.new(),
 }
 
-fn (e: mut Evidence)->record(root: String, names: []u8, rows: []c_table::Observation) {
+fn (e: mut Evidence)->record(
+    root: String,
+    names: []u8,
+    rows: []c_table::Observation,
+    header: bool,
+) {
     if !e.enabled {
         return
     }
@@ -22,6 +28,7 @@ fn (e: mut Evidence)->record(root: String, names: []u8, rows: []c_table::Observa
         e.enabled = false
         return
     }
+    e.bytes->push(u8(header))
     e.bytes->append(u32.to_little_endian(u32(root.len())))
     e.bytes->append(root)
     write_observations(mut e.bytes, names, rows)
@@ -46,7 +53,7 @@ fn (e: mut Evidence)->object(
     } else if source.shown != null {
         alias = source.shown.clone()
     } else {
-        e->record(root, names, observations)
+        e->record(root, names, observations, false)
         return
     }
     let dir: ?String!std::IoError = fs::readlink("${root}/${alias}", io)
@@ -79,7 +86,7 @@ fn (e: mut Evidence)->object(
         }
         rows->push(item)
     }
-    e->record(dir, names, rows)
+    e->record(dir, names, rows, false)
 }
 
 pub fn (e: mut Evidence)->header(file: String, table: c_table::Table) {
@@ -92,12 +99,12 @@ pub fn (e: mut Evidence)->header(file: String, table: c_table::Table) {
         e.enabled = false
         return
     }
-    e->record(path::dirname(file), table.wire_bytes(), receipt.trace.observations)
+    e->record(path::dirname(file), table.wire_bytes(), receipt.trace.observations, true)
 }
 
 // The same of a header that an earlier build read, and which is as it was.
 pub fn (e: mut Evidence)->header_before(file: String, names: []u8, places: []c_table::Observation) {
-    e->record(path::dirname(file), names, places)
+    e->record(path::dirname(file), names, places, true)
 }
 
 pub fn header_profile(io: std::Io) ?store::Key {
@@ -120,9 +127,13 @@ pub fn header_profile(io: std::Io) ?store::Key {
     return crypto::sha256(table.profile_bytes())
 }
 
-pub fn valid_evidence(bytes: []u8) bool {
+pub fn (seen: mut Digests)->valid_evidence(bytes: []u8) bool {
     var c = Cursor{ .. }
     for c.at < bytes.len() {
+        var hash = InputHash.Object
+        if c->flag(bytes) {
+            hash = InputHash.Header
+        }
         let len = usize(c->dword(bytes))
         let root: []u8 = c->take(bytes, len)
         var rows: ?List<c_table::Observation> = c->observations(bytes)
@@ -130,7 +141,7 @@ pub fn valid_evidence(bytes: []u8) bool {
             c.bad
             || rows == null
             || rows.len() == 0
-            || validate_object(root, bytes, mut rows, false) == ObjectCheck.Stale
+            || seen->validate_object(root, bytes, mut rows, false, hash) == ObjectCheck.Stale
         ) {
             return false
         }
@@ -147,12 +158,12 @@ fn (e: mut Evidence)->observe(
     if !e.enabled {
         return
     }
-    let closure: ?ObjectClosure = object_closure(trace, root, primary, [], scratch)
-    if closure == null {
+    var closure: ?ObjectClosure = object_closure(trace, root, primary, [], scratch)
+    if closure == null || !closure->digest(root, mut e.digests) {
         e.enabled = false
         return
     }
-    e->record(root, closure.names, closure.observations)
+    e->record(root, closure.names, closure.observations, false)
 }
 
 // Resolve the driver again on lookup. The observer starts at its exec,

@@ -3,6 +3,7 @@
 
 import c
 import std
+import std::crypto
 import std::math
 import kova_compiler::c_table
 import kova_compiler::store
@@ -19,7 +20,7 @@ pub const KIND_FILE: u8 = 5
 
 const ENOENT: i32 = 2
 
-// A stat of one path: equal stamps mean the file was not replaced or changed. Times are
+// A stat of one path. Writes through a shared mapping can leave it unchanged. Times are
 // nanoseconds since the epoch in the receipt's 96-bit form.
 pub struct Stamp implements std::Equality {
     pub kind: u8,
@@ -117,19 +118,20 @@ pub enum StatError implements std::Error, std::Equality {
 }
 
 #c(blocks)
-fn stat_of(path: []u8, fd: i32) Stamp!StatError {
-    var out = [7]i64.filled(0)
-    let err: i32 = c::kovac_host_stat(path, path.len(), fd, mut out, 7)
+fn stat_of(path: []u8, fd: i32, device: mut u64) Stamp!StatError {
+    var out = [8]i64.filled(0)
+    let err: i32 = c::kovac_host_stat(path, path.len(), fd, mut out, 8)
     if err == ENOENT {
         return StatError.Missing
     }
     if err != 0 {
         return StatError.Failed
     }
+    device.* = u64.wrap(out[7])
     return Stamp.native(out)
 }
 
-fn Stamp.native(out: [7]i64) Stamp {
+fn Stamp.native(out: []i64) Stamp {
     return Stamp{
         kind: u8(out[0]),
         inode: u64.wrap(out[1]),
@@ -141,7 +143,8 @@ fn Stamp.native(out: [7]i64) Stamp {
 
 // The full stamp of what `path` names, through links.
 pub fn stat_path(path: []u8) Stamp!StatError {
-    return try stat_of(path, -1)
+    var device: u64 = 0
+    return try stat_of(path, -1, mut device)
 }
 
 // The bytes of a file changed or could not be read while they were digested.
@@ -176,12 +179,36 @@ fn (f: OpenFile).read_at(out: mut []u8, offset: u64) i64 {
 // a file it read. Its stamp before and after must agree, and with `expected` where given:
 // bytes changed while they were read are no digest of either version.
 pub fn file_digest(path: []u8, expected: ?Stamp) store::Key!DigestError {
+    var seen = Digests{ .. }
+    return try seen->read(path, expected, InputHash.Reader)
+}
+
+// Only this command's reads. Check each spelling independently, but share the bytes
+// across primary keys, object closures and a missed program receipt, even through links.
+pub struct Digests {
+    files: Map<[2]u64, FileDigest> = Map<[2]u64, FileDigest>.new(),
+}
+
+struct FileDigest {
+    stamp: Stamp,
+    object: store::Key,
+    header: ?store::Key,
+}
+
+enum InputHash implements std::Equality {
+    Reader,  // The embedded reader's BLAKE3, outside object lookup.
+    Object,  // SHA-256, accelerated on CPUs with SHA instructions.
+    Header,  // Reader evidence in a program receipt, before its objects.
+}
+
+fn (seen: mut Digests)->read(path: []u8, expected: ?Stamp, hash: InputHash) store::Key!DigestError {
     let opened: ?OpenFile = open_read(path)
     if opened == null {
         return DigestError.Changed
     }
     let file: OpenFile = own opened
-    let before_read: Stamp!StatError = stat_of(path, file.fd)
+    var device: u64 = 0
+    let before_read: Stamp!StatError = stat_of(path, file.fd, mut device)
     if before_read.error != null {
         return DigestError.Changed
     }
@@ -193,8 +220,21 @@ pub fn file_digest(path: []u8, expected: ?Stamp) store::Key!DigestError {
     ) {
         return DigestError.Changed
     }
+    let id: [2]u64 = [device, before.inode]
+    let saved: ?FileDigest = seen.files.get(id)
+    if saved != null && saved.stamp == before {
+        if hash == InputHash.Object {
+            return saved.object
+        }
+        if saved.header != null {
+            return saved.header
+        }
+    }
+    // Header tables carry the embedded reader's BLAKE3. Their evidence comes first;
+    // compute the object's SHA-256 in the same pass in case it includes the header too.
     var h = store::Blake3.new()
-    var buf = List<u8>.filled(CHUNK, 0)
+    var sha = crypto::Sha256.new()
+    var buf = List<u8>.filled(usize(math::min(before.size, u64(CHUNK))), 0)
     var offset: u64 = 0
     for offset < before.size {
         let n = usize(math::min(u64(CHUNK), before.size - offset))
@@ -202,12 +242,26 @@ pub fn file_digest(path: []u8, expected: ?Stamp) store::Key!DigestError {
         if got != i64(n) {
             return DigestError.Changed
         }
-        h->update(buf[..<n])
+        if hash != InputHash.Reader {
+            sha->update(buf[..<n])
+        }
+        if hash != InputHash.Object {
+            h->update(buf[..<n])
+        }
         offset += u64(n)
     }
-    let after: Stamp!StatError = stat_of(path, file.fd)
-    if after.error != null || after != before {
+    var current: u64 = 0
+    let after: Stamp!StatError = stat_of(path, -1, mut current)
+    if after.error != null || after != before || current != device {
         return DigestError.Changed
     }
-    return h.digest()
+    if hash == InputHash.Reader {
+        return h.digest()
+    }
+    var entry = FileDigest{ stamp: before, object: sha.digest(), header: null }
+    if hash == InputHash.Header {
+        entry.header = h.digest()
+    }
+    seen.files->put(id, entry)
+    return entry.header ?? entry.object
 }

@@ -152,15 +152,16 @@ struct StampRefresh {
     source: c_table::SourceStamp,
 }
 
-// Whether the recorded lookups still hold in `root`. A relocated local file always proves
-// its bytes; same-checkout local files need to do so only after a stamp change. A directory
+// Whether the recorded lookups still hold in `root`. A local file always proves its bytes,
+// even in the same checkout and under an unchanged stamp. A directory
 // used for search need not keep its inode, but the same files (and directories) must still
 // alias one another for include deduplication. External paths and directory listings use stamps.
-pub fn validate_object(
+fn (seen: mut Digests)->validate_object(
     root: []u8,
     names: []u8,
     observations: mut []c_table::Observation,
     moved: bool,
+    hash: InputHash,
 ) ObjectCheck {
     var forward = Map<u64, u64>.new()
     var backward = Map<u64, u64>.new()
@@ -190,24 +191,22 @@ pub fn validate_object(
         }
         let old: Stamp = Stamp.recorded(old_source)
         let stamp: Stamp = current.observed_stamp(o.directory_listing)
-        if moved || stamp != old {
-            if stamp.kind != old.kind {
+        if stamp.kind != old.kind {
+            return ObjectCheck.Stale
+        }
+        if o.path.local && stamp.kind == KIND_FILE {
+            let want: ?store::Key = old_source.digest
+            if want == null {
                 return ObjectCheck.Stale
             }
-            if !o.path.local || o.directory_listing {
-                if stamp != old {
-                    return ObjectCheck.Stale
-                }
-            } else if stamp.kind != KIND_DIRECTORY {
-                let want: ?store::Key = old_source.digest
-                if want == null {
-                    return ObjectCheck.Stale
-                }
-                let got: store::Key!DigestError = file_digest(path, stamp)
-                if got.error != null || got != want {
-                    return ObjectCheck.Stale
-                }
+            let got: store::Key!DigestError = seen->read(path, stamp, hash)
+            if got.error != null || got != want {
+                return ObjectCheck.Stale
             }
+        } else if (
+            stamp != old && (!o.path.local || o.directory_listing || stamp.kind != KIND_DIRECTORY)
+        ) {
+            return ObjectCheck.Stale
         }
         if (
             !same_alias(mut forward, old.inode, stamp.inode)

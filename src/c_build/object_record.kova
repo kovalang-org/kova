@@ -31,10 +31,10 @@ pub fn (r: ObjectRecord).recorded_root() []u8 in r {
     return span_bytes(r.names(), r.root)
 }
 
-pub fn (r: mut ObjectRecord)->check(root: []u8) ObjectCheck {
+fn (r: mut ObjectRecord)->check_with(root: []u8, seen: mut Digests) ObjectCheck {
     let names: []u8 = r.bytes
     let moved: bool = span_bytes(names, r.root) != root
-    return validate_object(root, names, mut r.observations, moved)
+    return seen->validate_object(root, names, mut r.observations, moved, InputHash.Object)
 }
 
 // Bind the closure and object digest to the lookup key. Check this envelope
@@ -234,7 +234,7 @@ fn lookup(
         }
         let digest: store::Key = loaded.digest
         var m: ObjectRecord = own loaded.record
-        let check: ObjectCheck = m->check(root)
+        let check: ObjectCheck = m->check_with(root, mut evidence.digests)
         if check == ObjectCheck.Stale {
             return null
         }
@@ -300,6 +300,28 @@ fn (input: ObjectInput).keep(
     try input.publish(dir, cwd, own traced, read, out, source, mut evidence, io)
 }
 
+fn (closure: mut ObjectClosure)->digest(cwd: String, seen: mut Digests) bool {
+    for obs in mut closure.observations {
+        if !obs.path.local || obs.source == null || obs.source.kind != KIND_FILE {
+            continue
+        }
+        let path: ?List<u8> = expand(cwd, true, path_name(closure.names, obs.path))
+        if path == null {
+            return false
+        }
+        let digest: store::Key!DigestError = seen->read(
+            path,
+            Stamp.recorded(obs.source),
+            InputHash.Object,
+        )
+        if digest.error != null {
+            return false
+        }
+        obs.source.digest = digest
+    }
+    return true
+}
+
 fn (input: ObjectInput).publish(
     dir: fs::Dir,
     cwd: String,
@@ -352,19 +374,8 @@ fn (input: ObjectInput).publish(
             return
         }
     }
-    for obs in mut closure.observations {
-        if !obs.path.local || obs.source == null || obs.source.kind != KIND_FILE {
-            continue
-        }
-        let path: ?List<u8> = expand(cwd, true, path_name(closure.names, obs.path))
-        if path == null {
-            return
-        }
-        let digest: store::Key!DigestError = file_digest(path, Stamp.recorded(obs.source))
-        if digest.error != null {
-            return
-        }
-        obs.source.digest = digest
+    if !closure->digest(cwd, mut evidence.digests) {
+        return
     }
     let now: Stamp!StatError = stat_path(input.primary.path)
     if now.error != null || now != input.primary.stamp {
