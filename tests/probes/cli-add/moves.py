@@ -28,11 +28,11 @@ def app(name, code, *lines):
 
 
 def note(folder, *want):
-    """Every command shows the note `want` once, also when it runs again; the commands it names."""
+    """Every command shows the note `want` once, also when it runs again, beside one for a package's author; the commands it names."""
     text = '\n'.join(want) + '\n'
     for args in (['check'], ['check'], ['check', '--release'], ['test'], ['test'], ['build'], ['build'], ['run']):
         shown = ''.join(invoke(folder, *args, code=1))
-        assert shown.count('  note: ') == text.count('  note: ') and text in shown, (args, shown)
+        assert shown.count('  note: `') == text.count('  note: `') and text in shown, (args, shown)
     return re.findall(r'`kova add ([^`]*)`', text)
 
 
