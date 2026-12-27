@@ -1019,7 +1019,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
                 continue
             import check_cases
-            add(mode, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(scoped_dir),
+            add(mode, why, [*heavy, sys.executable, '-B', CHECK_RUNNER, dev, str(scoped_dir),
                             f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
                 prepare=stage, validate=partial(check_cases.validate, report, scoped_paths, mode=mode))
     for target, names in targets.items():

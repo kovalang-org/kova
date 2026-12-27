@@ -2,6 +2,7 @@
 """Linux host-gate integration checks using a disposable, private queue."""
 
 from contextlib import ExitStack
+import fcntl
 import os
 from pathlib import Path
 import shlex
@@ -135,6 +136,51 @@ def check(root, children):
         (procfs / 'pressure/memory').write_text(f'some avg10=10.00\nfull avg10={stalls} avg60=1.00\n')
 
     previous = env.get('KOVA_HEAVY_PREVIOUS', HEAVY)
+    # The quiet waiter needs the outer candidate to finish. Neither a child
+    # nor an exec with a clean environment can wait behind it for another slot.
+    outer = start('candidate', WAIT + r'''
+        "$2" candidate -- env -i PATH="$PATH" KOVA_HEAVY_DIR="$KOVA_HEAVY_DIR" true
+        exec env -i PATH="$PATH" KOVA_HEAVY_DIR="$KOVA_HEAVY_DIR" "$2" candidate -- \
+            bash -ec '[[ $KOVA_HEAVY_TOKEN == "$1" ]]' probe "$KOVA_HEAVY_TOKEN"
+    ''', 'start-nested', HEAVY, gate=previous)
+    see('holding', 'candidate', outer)
+    quiet = start('measure-quiet', 'true', gate=previous)
+    see('waiting', 'measure-quiet', quiet)
+    (root / 'start-nested').touch()
+    assert outer.wait(timeout=PATIENCE) == 0
+    assert quiet.wait(timeout=PATIENCE) == 0
+    eventually(lambda: not status())
+
+    # A second child waits for the first even if it starts a new session.
+    # The second then outlives the parent: an older caller must still wait.
+    with TemporaryFile(dir=root) as log:
+        outer = start('build', '''
+            "$1" build -- bash -ec "$2" probe end-first first-running &
+            first=$!
+            while [[ ! -e first-running ]]; do sleep .02; done
+            setsid "$1" build -- bash -ec "$2" probe end-second second-running &
+            wait "$first"
+            while [[ ! -e second-running ]]; do sleep .02; done
+        ''', HEAVY, 'touch "$2"; ' + WAIT, stderr=log)
+        eventually(lambda: b'waiting for nested build' in os.pread(log.fileno(), 4096, 0))
+        assert not (root / 'second-running').exists()
+        (root / 'end-first').touch()
+        assert outer.wait(timeout=PATIENCE) == 0
+        waiter = start('build', 'true', gate=previous)
+        see('waiting', 'build', waiter)
+        (root / 'end-second').touch()
+        assert waiter.wait(timeout=PATIENCE) == 0
+        eventually(lambda: not status())
+
+    # A locked ticket bearing an ancestor's PID alone is not proof of nesting.
+    stale = root / 'queue' / f'0000000000000900.build.{os.getpid()}.holding'
+    with stale.open('w') as ticket:
+        fcntl.flock(ticket, fcntl.LOCK_EX)
+        waiter = start('build', 'true')
+        see('waiting', 'build', waiter)
+    assert waiter.wait(timeout=PATIENCE) == 0
+    eventually(lambda: not status())
+
     readings()
     if previous != HEAVY and '|receipts|' in Path(previous).read_text():
         # Even with headroom and no build, a legacy pool leaves just one slot.
@@ -199,7 +245,11 @@ def check(root, children):
     eventually(lambda: not status())
     print('candidate headroom respects pressure, outstanding allocations, ceiling and build drain: OK')
 
-    running = start('measure', WAIT, 'drain-measure')
+    # A nested measurement runs under the existing timer, not behind itself.
+    running = start('measure', WAIT + '''
+        if setsid --wait "$2" measure -- true; then exit 47; fi
+        exec "$2" measure -- true
+    ''', 'drain-measure', HEAVY)
     see('holding', 'measure', running)
     # An older caller and a new one must share the same queue.
     cases = start('corpus', WAIT, 'drain-cases')
@@ -361,7 +411,8 @@ def check(root, children):
     ''' + WAIT + clean_session + '"$2" test -- touch plain-child', 'drain-plain', HEAVY)
     see('holding', 'measure-quiet', plain)
 
-    # The child keeps the shared lock even after the top-level test dies.
+    # Scoped tests may start alongside plain quiet timing. The child keeps
+    # the shared lock even after the top-level test dies.
     other_test = start('test', '(' + WAIT + 'touch test-child-done) & touch child-started; wait', 'drain-test')
     eventually((root / 'child-started').exists)
     other_test.kill()
@@ -497,6 +548,14 @@ def check(root, children):
     short_gate.write_text(script.replace(caps, 'cap_seconds = 3 if hold_tests else 1')
                           .replace('${uptime%.*} + 60', '${uptime%.*} + 4'))
     short_gate.chmod(0o700)
+    # The nested command uses the normal script, but must die under the
+    # enclosing shortened timer, without leaving a second holder behind.
+    capped = start('measure', 'exec "$1" measure -- bash -ec "$2"', HEAVY, HANG, gate=short_gate, stderr=sp.PIPE)
+    leader, child = child_pids()
+    _, err = capped.communicate(timeout=PATIENCE)
+    assert capped.returncode == 124 and b'10-minute' in err
+    eventually(lambda: stopped(leader) and stopped(child))
+    eventually(lambda: not status())
     for hold_tests in (False, True):
         capped = start('measure-quiet', HANG, gate=short_gate, hold_tests=hold_tests, stderr=sp.PIPE)
         leader, child = child_pids()

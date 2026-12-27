@@ -1099,6 +1099,7 @@ class Fast(unittest.TestCase):
                 self.assertEqual([mode for mode in t.SUPPLEMENTAL if mode in planned], ['checked-heap'])
                 for mode in t.SUPPLEMENTAL:
                     planned, _ = steps(diff, filters=['routed', 'err_'], only=mode, scratch=root)
+                    self.assertEqual(planned[mode].argv[:3], t.queued('test'))
                     self.assertIn(f'--mode={mode}', planned[mode].argv)
                     planned[mode].prepare()
                     self.assertEqual({p.name for p in (root / 'supplemental-cases').iterdir()},

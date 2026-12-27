@@ -26,6 +26,8 @@
 # Timing uses the installed bench-mode helper if available. Set KOVA_BENCH_MODE=0
 # to use affinity alone, =1 to require isolation, or =tight for the tighter split.
 # Without a reachable user manager, only nice, affinity and the token limits apply.
+# Nested commands of the same class share a slot, one at a time. A timing
+# command must stay in the group covered by the enclosing timer.
 # Ordinary tokens use python3 and Linux pidfds to keep ticket locks out of commands.
 # Tests and --hold-tests inherit a shared or exclusive flock. Do not leave
 # detached processes holding these fds after the command exits.
@@ -112,6 +114,39 @@ candidate_headroom() {
     ' "$fs/proc/loadavg" "$fs/proc/meminfo" "$fs/proc/pressure/memory" "$slice/memory.max" "$slice/memory.current"
 }
 
+# Subprocesses can lose both environment and fds. Record each ancestor's
+# process group, including our own PID across exec.
+lineage() {
+    local pid=$$ stat parent group
+    groups=()
+    while (( pid > 1 )); do
+        stat=$(<"/proc/$pid/stat") || break
+        # The parenthesized name can itself contain spaces and ')'.
+        read -r _ parent group _ <<< "${stat##*) }"
+        groups[$pid]=$group
+        pid=$parent
+    done
+}
+
+# A PID can be reused before the watcher releases its lock. Check that
+# the watcher with this exact ticket is still a child of the holder.
+inside_holder() {
+    local child current=${groups[$$]}
+    [[ ${groups[$pid]-} ]] || return 1
+    for child in $(<"/proc/$pid/task/$pid/children"); do
+        [[ /proc/$child/fd/8 -ef $file ]] || continue
+        # The timing group belongs to timeout (older callers) or is
+        # started by the monitor. A detached caller has left its timer.
+        if [[ $class == measure && $current != "${groups[$pid]}" &&
+              " $(<"/proc/$child/task/$child/children") " != *" $current "* ]]; then
+            echo 'heavy.sh: nested measurement left the timing process group' >&2
+            exit 1
+        fi
+        return 0
+    done
+    return 1
+}
+
 # The short-lived queue mutex (fd 9) serializes ticket allocation and admission.
 # A waiter holds its own ticket flock (fd 8). A holder hands it to a watcher.
 # The next scan reaps any ticket whose flock is gone.
@@ -132,8 +167,11 @@ queue() {
         read -r uptime _ </proc/uptime
         deadline=$((${uptime%.*} + 60))
     fi
+    local -A groups sibling
     shopt -s nullglob
     while :; do
+        nested= sibling=()
+        if [[ -z $mine && $class != status && $class != measure-quiet ]]; then lineage; fi
         exec 9>>"$dir/queue.lock"
         if (( hold_tests )); then
             read -r uptime _ </proc/uptime
@@ -160,12 +198,23 @@ queue() {
                 measure) kind=measure-quiet ;;
                 measure-shared) kind=measure ;;
             esac
+            if [[ $class == status ]]; then
+                listing+="$state $kind pid=$pid"$'\n'
+                continue
+            fi
+            if [[ -z $mine && $state == holding && $kind == "$class" && $class != measure-quiet ]]; then
+                if inside_holder; then
+                    nested=$ticket
+                else
+                    sibling[$ticket]=1
+                fi
+            fi
+            # Count a slot once regardless of how many commands are on its stack.
+            if [[ $ticket == "$last" ]]; then continue; fi
             last=$ticket
             # Drain extra slots for a pending optimized build. A legacy
             # four-worker pool also keeps the original five-slot budget.
-            if [[ $class == status ]]; then
-                listing+="$state $kind pid=$pid"$'\n'
-            elif [[ $class == candidate && $kind == build ]]; then
+            if [[ $class == candidate && $kind == build ]]; then
                 reserved=1
             elif [[ $class == build && $kind == candidate && $state == holding ]]; then
                 candidates=$((candidates + 1))
@@ -211,6 +260,22 @@ queue() {
                 fi
             fi
         done
+        # Never queue behind a request that needs this slot to drain.
+        # A sibling waits here, without a queue position. Each borrower
+        # keeps the number alive with its own pidfd even if the parent exits.
+        # Older readers count both tickets conservatively.
+        if [[ -n $nested && ! ${sibling[$nested]-} ]]; then
+            holding_ticket=$dir/$nested.$ticket_kind.$$.holding
+            if [[ -e $holding_ticket ]]; then
+                exec 9>&-  # Same PID across exec: the watcher is already running.
+            else
+                exec 8>"$holding_ticket"
+                flock 8
+                exec 9>&-
+                watch_holder
+            fi
+            return
+        fi
         # Older callers can admit or reap a marked waiter without removing its mark.
         for marker in "$dir"/mark-*.candidate.*.waiting; do
             [[ -e $dir/${marker##*/mark-} ]] || rm -- "$marker"
@@ -222,7 +287,7 @@ queue() {
         fi
         # Every extra holder is an ordinary empty ticket. Older callers
         # count it too and cannot admit anything until below five again.
-        if (( held >= limit || candidates > candidate_base )); then blocked=1; fi
+        if [[ -n $nested ]] || (( held >= limit || candidates > candidate_base )); then blocked=1; fi
         if [[ $class == candidate ]] && (( !blocked && held >= candidate_base )); then
             if (( reserved )) || ! candidate_headroom "$((held + 1))"; then blocked=1; fi
         fi
@@ -233,7 +298,7 @@ queue() {
             # Waiting with either held could block work the other is draining.
             flock -xn -E 75 "$quiet_fd" || { [[ $? == 75 ]] || exit 1; blocked=1; }
         fi
-        if [[ -z $mine ]] && (( !hold_tests || !blocked )); then
+        if [[ -z $mine && -z $nested ]] && (( !hold_tests || !blocked )); then
             printf -v mine '%016d' "$((10#$last + 1))"
             exec 8>"$dir/$mine.$ticket_kind.$$.waiting"
             flock 8
@@ -255,6 +320,8 @@ queue() {
             queue_event 1
             if (( hold_tests )); then
                 echo 'waiting for measure-quiet --hold-tests admission' >&2
+            elif [[ -n $nested ]]; then
+                echo "waiting for nested $class token" >&2
             else
                 printf 'waiting for %s token\n' "$class" >&2
             fi
@@ -348,7 +415,7 @@ signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 # Preserve caller fds. Ordinary quiet commands do not inherit their ticket.
 os.set_inheritable(8, hold_tests)
 argv = sys.argv[6:]
-if hold_tests or (helper and not quiet):
+if hold_tests or not quiet:
     # The timer is the timing group leader, even if the monitor dies.
     argv = ["timeout", "--signal=KILL", str(cap_seconds), *argv]
 if quiet:
@@ -585,18 +652,16 @@ if [[ $class != test ]]; then
 fi
 if (( waiting )); then queue_event -1; fi
 if [[ $class != test ]]; then
+    if [[ $class != measure-quiet ]]; then export KOVA_HEAVY_TOKEN=$holding_ticket; fi
+    if [[ -n $nested ]]; then exec "$@"; fi
     if [[ $class == measure || $class == measure-quiet ]]; then
+        # Retire the group even without isolation: a nested measurement
+        # must not outlive the command that started its timer.
         bench_probe
-        if [[ -n $bench || $class == measure-quiet ]]; then
-            timing_session "$@"
-            exit
-        fi
+        timing_session "$@"
+        exit
     fi
-    export KOVA_HEAVY_TOKEN=$holding_ticket
     watch_holder
-fi
-if [[ $class == measure ]]; then
-    exec taskset -c -- 5 timeout --verbose --signal=KILL 10m "$@"
 fi
 
 slice=kova-heavy.slice

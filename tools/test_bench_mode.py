@@ -677,13 +677,13 @@ def apply_late_requests():
         self.assert_sudo('status on')
         self.assert_restored()
 
-    def test_nested_quiet_timing_restores_on_command_failure(self):
+    def test_nested_timing_restores_on_command_failure(self):
         self.sudo()
         self.env['KOVA_BENCH_MODE'] = 'tight'
-        for opt in ([], ['--hold-tests']):
+        for opt in (['measure'], ['measure-quiet'], ['measure-quiet', '--hold-tests']):
             with self.subTest(opt=opt):
                 (self.root / 'sudo.log').unlink(missing_ok=True)
-                result = self.heavy('measure-quiet', *opt, '--', TOOLS / 'heavy.sh', 'measure', '--',
+                result = self.heavy(*opt, '--', TOOLS / 'heavy.sh', 'measure', '--',
                                     'sh', '-c', 'cat "$KOVA_BENCH_ROOT/sys/fs/resctrl/schemata"; exit 9', code=9)
                 self.assertEqual(result.stdout, 'L3:0=000f\nMB:0=100\n')
                 self.assert_restored()
