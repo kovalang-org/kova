@@ -189,6 +189,26 @@ def suspends(target):
     return target in build_runtime.PINS or target == 'host' and sys.platform == 'linux'
 
 
+def run_suite(command, suite, scratch, timeout):
+    # The first race ends the run: a broken lock can report races for longer than the timeout.
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, cwd=scratch, env={'TSAN_OPTIONS': 'halt_on_error=1', **os.environ}) as child:
+        # The OS suite forks one child per test, each with its own 100 s alarm. On a busy Mac their
+        # sum can exceed the watchdog. Renew it only for completed tests, not arbitrary output.
+        finished = set()
+        while True:
+            try:
+                out, err = child.communicate(timeout=timeout)
+                return subprocess.CompletedProcess(command, child.returncode, out, err)
+            except subprocess.TimeoutExpired as late:
+                # communicate retains all output across retries, as bytes even in text mode.
+                now = set(re.findall(rb'^(\w+): \d+ checks\n', late.stdout or b'', re.M))
+                if suite != SUITE or not now - finished:
+                    child.kill()
+                    raise
+                finished = now
+
+
 def main(args):
     seconds = None
     if '--remote' in args:
@@ -272,14 +292,12 @@ def main(args):
             command = [*prefix, exe, *argv]
             print('$', shlex.join(command), flush=True)
             try:
-                # The first race ends the run: a broken lock has so many that reporting them all outlasts the timeout.
-                ran = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=scratch,
-                                     timeout=timeout, env={'TSAN_OPTIONS': 'halt_on_error=1', **os.environ})
+                ran = run_suite(command, suite, scratch, timeout)
             except subprocess.TimeoutExpired as late:
                 # What it wrote before it was stopped (its stdout as far as it flushed), which says where.
                 wrote = ''.join(out if isinstance(out, str) else out.decode(errors='replace')
                                 for out in (late.stdout, late.stderr) if out).rstrip()
-                print(f'{name}: {suite.name} ran past {timeout:g} s' + (f'; it wrote:\n{wrote}' if wrote else ''))
+                print(f'{name}: {suite.name} ran {timeout:g} s without finishing a test' + (f'; it wrote:\n{wrote}' if wrote else ''))
                 failed += 1
                 continue
             print(f'{name}: {ran.stdout}{ran.stderr}', end='')

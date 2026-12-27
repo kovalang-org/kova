@@ -62,6 +62,8 @@ static int in_child(child_main *run, const char *arg, char *got, size_t size);
 #ifdef KOVA_TEST_SYSTEM
 #include KOVA_TEST_SYSTEM
 #else
+enum { TEST_SECONDS = 100 };
+
 // Whether `fd` is readable within `ms` milliseconds.
 static bool readable(int fd, int ms) {
     struct pollfd p = {fd, POLLIN, 0};
@@ -1776,8 +1778,10 @@ static void *slow_reader_main(void *p) {
     struct slow_reader *r = p;
     static char buf[1 << 16];
     pause_ms(50);
-    for (size_t n; (n = pipe_read(r->fd, buf, sizeof buf)) != 0;)
-        for (size_t i = 0; i < n; i++) r->same = r->same && r->got < LONG_TEXT && buf[i] == long_text[r->got++];
+    for (size_t n; (n = pipe_read(r->fd, buf, sizeof buf)) != 0;) {
+        r->same = r->same && n <= LONG_TEXT - r->got && memcmp(buf, long_text + r->got, n) == 0;
+        r->got += n;
+    }
     return NULL;
 }
 
@@ -1828,6 +1832,12 @@ static void test_last_words(void) {
     pthread_t id;
     CHECK(pthread_create(&id, NULL, slow_reader_main, &reader) == 0);
     struct kova_sys_part parts[] = {{long_text, LONG_TEXT / 3}, {NULL, 0}, {long_text + LONG_TEXT / 3, LONG_TEXT - LONG_TEXT / 3}};
+#ifndef KOVA_TEST_SYSTEM
+    // This checks resuming partial writes, not whether two threads can move a megabyte in a
+    // second. Let the child's alarm bound it. last_words_unread checks the actual message budget.
+    kova_stderr_left(&until);
+    until += TEST_SECONDS * 1000;
+#endif
     saved = stderr_to(ends[1]);
     said = kova_sys_stderr(parts, 3, &until);
     stderr_back(saved);
@@ -2481,7 +2491,7 @@ static bool in_process(size_t i, void (*run)(size_t i)) {
     const pid_t pid = fork();
     if (pid == 0) {
         // One that hangs ends, by SIGALRM, before the suite's own time is up.
-        alarm(100);
+        alarm(TEST_SECONDS);
         run(i);
         // Through `exit`, where LeakSanitizer looks.
         exit(failures != 0);

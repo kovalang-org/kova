@@ -221,7 +221,6 @@ class Program:
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
     limits: bool = False  # a slice may be too large, as for users
     chained: bool = False  # each edit from what the one before left, as with --chain
-    keeps_nothing: tuple = ()  # the commands that are to be clean each time, as design/compiler/later-checks.md says of such a program: one that isn't is a fault
     together: bool = False  # the first two commands start at once, in two directories
     led: dict = field(default_factory=dict)  # a `main` and a test for it, but for a check: without them no code is made
 
@@ -543,11 +542,12 @@ class Lanes:
         with self.lock:
             print(*lines, sep='\n', flush=True)
 
-    def fail(self, program, edit, command, wrong):
+    def fail(self, program, edit, command, wrong, *, stale=False):
         with self.lock:
             self.failed += 1
             name = edit.name or program.name
-            print(f'STALE {name}: {command}', *(['  after: ' + edit.what] if edit.what else []), *('  ' + line for line in wrong),
+            label = 'STALE' if stale else 'FAIL'
+            print(f'{label} {name}: {command}', *(['  after: ' + edit.what] if edit.what else []), *('  ' + line for line in wrong),
                   '  again: ' + self.repeat(name, command), sep='\n', flush=True)
 
     def compare(self, program, command):
@@ -568,17 +568,18 @@ class Lanes:
             wrong = unusable(clean)
             if program.quiet and (clean.parts['exit'] != 0 or codes(clean)):
                 wrong.append('it says something before any edit: ' + clean.parts['output'] + clean.parts['diagnostics'])
+            changed = []
             for way in self.ways:
                 if program.together:
                     alone = [clean, runner.run(base)]  # the second may be another command
                     with ThreadPoolExecutor(2) as both:
                         runs = [both.submit(runner.run, base, way=way, fill=fill) for fill in (True, False)]
-                        wrong += [line for want, run in zip(alone, runs) for line in differences(want, run.result())]
+                        changed += [line for want, run in zip(alone, runs) for line in differences(want, run.result())]
                 else:
-                    wrong += differences(clean, runner.run(base, way=way, fill=True))
+                    changed += differences(clean, runner.run(base, way=way, fill=True))
             runner.left = tree(runner.first)  # it may have written types
-            if wrong:
-                self.fail(program, base, command, ['while filling', *wrong])
+            if wrong or changed:
+                self.fail(program, base, command, ['while filling', *wrong, *changed], stale=bool(changed))
             of = command
             for edit in program.edits:
                 command = edit.by or of
@@ -614,10 +615,6 @@ class Lanes:
         # After several edits in turn, or a damaged store, the store isn't of the program's first text.
         before = None if what or self.chain or program.chained or program.together or edit.cwd != program.cwd else runner.left
         wrong, counts = judge(command, clean, reused, least, way, edit, before)
-        if way == 'index' and command in program.keeps_nothing:
-            counts['nothing kept'] = 1
-            if FULL.findall(reused.report) != ['none']:
-                wrong.append('of such a program nothing is to be kept, yet something was looked for in a file: ' + reused.report.strip())
         merged = way == 'index' and 'reuse: index: written' in reused.report and not FULL.search(reused.report)
         if merged:
             wrong += index_unlike(runner, edit)
@@ -625,12 +622,17 @@ class Lanes:
         # Such a build is a clean one, so nothing else shows it. Where that has no image either, the program is why.
         if clean.parts['exit'] == 0:
             wrong += re.findall(r'^reuse: fault: .*', reused.report, re.M)
-        if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
+        stale = clean.parts != reused.parts
+        if stale:  # reuse isn't to blame if a clean run doesn't repeat itself
             again = differences(clean, runner.run(edit))
-            wrong += ['two clean runs differ too:', *again] if again else []
+            if again:
+                stale = False
+                wrong += ['two clean runs differ too:', *again]
         if way == 'index' and clean.parts['exit'] != 0:  # what fails must not be kept as good
-            wrong += [f'once more: {line}' for line in differences(clean, runner.run(edit, way=way))]
-        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files) and not counts['nothing kept']:
+            again = differences(clean, runner.run(edit, way=way))
+            stale |= bool(again)
+            wrong += [f'once more: {line}' for line in again]
+        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files):
             counts.update(made=1, linking=counts['linked'] != 0)
             if counts['sliced']:
                 counts.update(made_sliced=1, linking_sliced=counts['linked'] != 0)
@@ -638,7 +640,7 @@ class Lanes:
                 counts.update(made_c=1, linking_c=counts['linked'] != 0)
         if wrong:
             told = [f'  {line}' for line in reused.report.splitlines() if FULL.match(line) or SLICE.match(line) or line.startswith('reuse: round')]
-            self.fail(program, edit, command, [f'by the {way}{what}', *told, *wrong])
+            self.fail(program, edit, command, [f'by the {way}{what}', *told, *wrong], stale=stale)
         elif self.verbose:
             self.say(f'ok {edit.name}: {command} by the {way}{what}: ' + ('' if clean.parts['exit'] == 0 else 'refused; ')
                      + ', '.join(f'{n} {what}' for what, n in counts.items() if n),
@@ -696,20 +698,18 @@ class Lanes:
                 if of['past half']:
                     self.say(f'  looks read over half of the text, as they may once one has passed, {of["past half"]} times: {of["past half, linked"]} link kept code, '
                              f'{of["past half, marked"]} have C behind the type')
-                if of['nothing kept'] and of['nothing kept'] == n['runs']:
-                    self.say('  nothing is kept of such a program, so each is a clean build')
-                elif way == 'index':
+                if way == 'index':
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
                     if of['made']:
                         self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made; {of["small"]} small files left')
                         self.say(f'  of programs that link C, in {of["linking_c"]} of {of["made_c"]}')
                     linking, made = of['linking'], of['made']
-                    if name == 'commits' and command == 'test':
+                    if name == 'commits' and command in ('build', 'test'):
                         # Several commits can require a whole check for the same change, as for a C mark
                         # the slice can't prove. Only a successful slice can link kept code.
                         linking, made = of['linking_sliced'], of['made_sliced']
-                        self.say(f'  of test images built by a slice, in {linking} of {made}')
+                        self.say(f'  of images built by a slice, in {linking} of {made}')
                     if least is not None and command != 'check' and linking <= made * LINKING:
                         wrong.append(f'kept code is linked in {linking} of {made}: it says too little of that')
                     elif command != 'check' and n['shown'] and not of['linking'] and not part:
@@ -720,7 +720,7 @@ class Lanes:
                     wrong += too_little(command, of, least)
             for line in wrong:
                 self.failed += 1
-                self.say(f'STALE {name}: {command}: {line}')
+                self.say(f'FAIL {name}: {command}: {line}')
 
 
 # ── Bodies alone ─────────────────────────────────────────────────────────────────────────────
@@ -828,7 +828,7 @@ def alone(lanes, kova, only, work):
               f'{totals["had"]} of {totals["spoke"]} with a message in the others, {totals["missed"]} messages missed; {totals["needless"]} speak alone in a program that says nothing')
     if not totals['asked'] or totals['had'] * 2 < totals['spoke'] or totals['silent'] * 4 > totals['programs']:
         lanes.failed += 1
-        lanes.say('STALE alone: too few of the bodies with a message were asked alone')
+        lanes.say('FAIL alone: too few of the bodies with a message were asked alone')
 
 
 def turned(files, rng):
@@ -895,7 +895,7 @@ def orders(lanes, kova, seed, n, only, work):
     lanes.say(f'orders: {totals["edits"]} edits, each in two orders; {totals["again"]} bodies checked again')
     if not totals['edits'] or not only and not totals['again']:
         lanes.failed += 1
-        lanes.say('STALE orders: nothing was compared')
+        lanes.say('FAIL orders: nothing was compared')
 
 
 # ── The modes ────────────────────────────────────────────────────────────────────────────────
@@ -1807,12 +1807,12 @@ def commits(kova, n, only, work, **_):
                 break
         else:
             raise RuntimeError(f'no compiler sources accepted in {n}')
-        if not edits:
-            path = 'src/lexer/lexer.kova'
-            edits = [Edit(f'{base}, a line more', files | {path: b'// A line more.\n' + files[path]}, what=f'{path}: a line more')]
-    # The compiler exports functions to C, and names of its `c.h` begin with `kova_`: for either a build keeps nothing.
-    # Its test image can reuse code, even alongside C.
-    yield Program(base, files, [edit for edit in edits if only in (None, base, edit.name)], waits=True, proves=False, keeps_nothing=('build',),
+    # A relative include with `..` ties the compiler's header to one checkout. Keep comparing across
+    # checkouts, but also require reuse after a small edit where the store was filled, even if every
+    # commit in the range changed a header. Do this last so it cannot replace the original store.
+    path = 'src/lexer/lexer.kova'
+    edits.append(Edit(f'{base}-local', files | {path: b'// A line more.\n' + files[path]}, what=f'{path}: a line more', here=True, sliced=True))
+    yield Program(base, files, [edit for edit in edits if only in (None, base, edit.name)], waits=True, proves=False,
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 
@@ -1853,7 +1853,7 @@ def itself(kova, work):
     done = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           errors='replace', env=os.environ | switches(root, on=False) | PROVE_READS)
     if done.returncode:
-        print(f'STALE the compiler itself: exit {done.returncode}\n' + (done.stdout + done.stderr)[-6000:])
+        print(f'FAIL the compiler itself: exit {done.returncode}\n' + (done.stdout + done.stderr)[-6000:])
     return int(done.returncode != 0)
 
 

@@ -83,7 +83,7 @@ class ReuseLanesTest(unittest.TestCase):
             lanes = reuse.Lanes(kova, [command], folder, 1, ways=ways, repeat=lambda name, command: f'repeat {name} {command}')
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 lanes.mode('mode', [program], 0)
-            self.assertEqual(lanes.failed != 0, 'STALE' in printed.getvalue())
+            self.assertEqual(lanes.failed != 0, any(line.startswith(('STALE ', 'FAIL ')) for line in printed.getvalue().splitlines()))
             return printed.getvalue() if lanes.failed else ''
 
     def test_a_right_compiler_passes(self):
@@ -104,6 +104,7 @@ class ReuseLanesTest(unittest.TestCase):
             with self.subTest(plant):
                 printed = self.failures(plant, command)
                 self.assertIn(said, printed)
+                self.assertIn('STALE ', printed)
                 self.assertIn(f'again: repeat {"p" if plant.startswith("fill") else "an edit"} {command}', printed)
 
     def test_reuse_that_does_not_help_is_found(self):
@@ -114,7 +115,7 @@ class ReuseLanesTest(unittest.TestCase):
             with self.subTest(plant, command=command):
                 self.assertIn(said, self.failures(plant, command))
                 if plant != 'restarts':  # one edit may reuse nothing, but not all of them
-                    self.assertIn('STALE mode: ', self.failures(plant, command, least=None))
+                    self.assertIn('FAIL mode: ', self.failures(plant, command, least=None))
 
     def test_a_mode_in_which_nothing_builds_fails(self):
         self.assertIn('no program builds', self.failures('always exit', 'check'))
@@ -126,9 +127,9 @@ class ReuseLanesTest(unittest.TestCase):
             with self.subTest(plant, command=command):
                 printed = self.failures(plant, command)
                 self.assertIn(said, printed)
-                self.assertIn('STALE an edit: ', printed)
+                self.assertIn('FAIL an edit: ', printed)
         for command, said in (('build', 'products'), ('test', 'functions')):
-            self.assertIn(f'STALE mode: {command}: no program builds with {said} to compare', self.failures('always empty', command))
+            self.assertIn(f'FAIL mode: {command}: no program builds with {said} to compare', self.failures('always empty', command))
         with patch.object(reuse, 'TIMEOUT', 0.1):
             self.assertIn('never ended: exit none after 0.1 s', self.failures('always hang', 'check'))
 
@@ -137,22 +138,15 @@ class ReuseLanesTest(unittest.TestCase):
         self.assertIn('must say gone, and says unused', self.failures('', 'check', says=('gone',)))
         self.assertIn('says something before any edit', self.failures('', 'check', quiet=True))
 
-    def test_a_program_of_which_nothing_is_kept_must_be_built_clean(self):
-        none, part = 'says reuse: full: none', 'says reuse: slice: 1 of 9 files, 2 of 30 declarations; 7% of the text'
-        self.assertEqual(self.failures(none, 'build', ways=('index',), keeps_nothing=('build',)), '')
-        self.assertIn('no edit was checked by a slice', self.failures(none, 'build', ways=('index',)))
-        self.assertIn('nothing is to be kept, yet', self.failures(part, 'build', ways=('index',), keeps_nothing=('build',)))
-        self.assertIn('nothing is to be kept, yet', self.failures('', 'build', ways=('index',), keeps_nothing=('build',)))
-
-    def test_compiler_commits_must_link_kept_code_in_most_sliced_test_images(self):
+    def test_compiler_commits_must_link_kept_code_in_most_sliced_images(self):
         whole = 'reuse: full: other: a C mark'
         sliced = 'reuse: slice: 1 of 9 files, 2 of 30 declarations; 7% of the text'
         files = {'kova.toml': ''}
-        parts = {'exit': 0, 'functions': {'f': 1}, 'products': {}}
+        parts = {'exit': 0, 'functions': {'f': 1}, 'products': {'bin': 1}}
 
         def failures(mode, edits):
-            lanes = reuse.Lanes(None, ['test'], None, 1, ways=('index',))
-            program = reuse.Program('compiler', files, [reuse.Edit(str(i), files) for i in range(len(edits))], targets={'test': '.'})
+            lanes = reuse.Lanes(None, [command], None, 1, ways=('index',))
+            program = reuse.Program('compiler', files, [reuse.Edit(str(i), files) for i in range(len(edits))], targets={command: '.'})
             clean = reuse.Result(parts, '')
             with patch.object(reuse, 'Runner') as runner, contextlib.redirect_stdout(io.StringIO()):
                 runner.return_value.stored.return_value = []
@@ -164,11 +158,12 @@ class ReuseLanesTest(unittest.TestCase):
             return lanes.failed
 
         sample = [(sliced, 8), (whole, 0), (whole, 0)]
-        self.assertFalse(failures('commits', sample))
-        self.assertTrue(failures('commits', sample + [(sliced, 0)]))
-        self.assertTrue(failures('commits', [(whole, 0)]))
-        self.assertTrue(failures('commits', [(sliced, 0)]))
-        self.assertTrue(failures('written', sample))
+        for command in ('test', 'build'):
+            self.assertFalse(failures('commits', sample))
+            self.assertTrue(failures('commits', sample + [(sliced, 0)]))
+            self.assertTrue(failures('commits', [(whole, 0)]))
+            self.assertTrue(failures('commits', [(sliced, 0)]))
+            self.assertTrue(failures('written', sample))
 
     def test_a_linkers_error_is_the_same_wherever_the_objects_are(self):
         said = '/usr/bin/ld: /tmp/kova-objects-{}/p-all.o: in function `f\':\n/usr/bin/ld: /tmp/kova-objects-{}/.work-{}/x.o: no\n'

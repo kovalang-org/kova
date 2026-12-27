@@ -38,6 +38,17 @@ class RuntimeConformance(unittest.TestCase):
                   self.assertRaisesRegex(SystemExit, f'wrong SHA-256: .*{target}')):
                 suite.musl(Path(tmp), 'aarch64-linux-musl', [])
 
+    def test_only_new_completed_os_tests_renew_the_watchdog(self):
+        done = b'faults: 18 checks\n'
+        with patch('subprocess.Popen') as start:
+            child = start.return_value.__enter__.return_value
+            child.communicate.side_effect = [subprocess.TimeoutExpired([], 120, output=out)
+                                             for out in (done, done + b'still running\n')]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                suite.run_suite([], suite.SUITE, '.', 120)
+            self.assertEqual(child.communicate.call_count, 2)
+            child.kill.assert_called_once()
+
     def test_only_the_main_thread_writes_the_log(self):
         # A build's output from another thread could land inside a verdict line.
         writers = set()
