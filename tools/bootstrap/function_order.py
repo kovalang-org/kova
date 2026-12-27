@@ -10,7 +10,9 @@ lifted when it is first hit. It needs Linux on x86-64 or arm64, and no privilege
 
 A process seeds its hashes at random, and some functions run only when two hashes collide. So the recorder gives each
 command one fixed seed, written into its memory: otherwise two recordings of one compiler can differ, and so do the
-compilers built from them. The release build records twice to prove that nothing else is left to chance.
+compilers built from them. The compiler also starts more or fewer threads by how busy the machine is, and some
+functions run only on a second thread. So each command gets one CPU. The release build records twice to prove that
+nothing else is left to chance.
 """
 import ctypes
 import os
@@ -79,6 +81,7 @@ def run(kova, args, rows, hashes, cwd, env):
             os.dup2(log, 1)
             os.dup2(log, 2)
             os.chdir(cwd)
+            os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
             ptrace(TRACEME, 0)
             os.execve(kova, [str(kova), *args], env)
         finally:
