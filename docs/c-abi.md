@@ -244,6 +244,19 @@ int32_t tally_first(uint8_t *buf, size_t len); /* buf may be NULL */
 void tally_free(Tally *t); /* t may be NULL */
 ```
 
+Include the generated header by its quoted path. With `-Ikova-out/dev`, a package named `time` can hide the system `<time.h>`. If that package defines `export c fn tick() u32 { return 1 }`, put `host.c` beside `kova.toml`:
+
+```text
+#include <time.h>
+#include "kova-out/dev/time.h"
+
+int main(void) {
+    return tick() != 1 || time(NULL) == (time_t)-1;
+}
+```
+
+On Linux, run `kova build` then `cc host.c kova-out/dev/libtime.a -o host && ./host`.
+
 An `export c const` appears in the generated C header as a typed macro. Its name starts with the uppercased package name and `_`, and cannot collide with a standard C or POSIX macro (`export-name`).
 
 An `export c fn` name cannot be `main`, a C or C++ keyword, end in `_t`, collide with a standard header macro, take a reserved library symbol or begin with `posix_` or `pthread_`. A `c fn`, whose name C never sees, only can't be `main`.
