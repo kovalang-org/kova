@@ -1,6 +1,7 @@
 """Fresh release builds. Only the last command in build() is measured."""
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -168,6 +169,14 @@ def prepare(work, name):
     else:
         shutil.copytree(source(name.split('+')[0]), project / 'upstream' if driver.exists() else project,
                         ignore=shutil.ignore_patterns('.git'))
+    if name in SUITES:
+        # The pinned apps use the pre-0.3 spellings of C exports and callback types.
+        for path in (project / 'src').rglob('*.kova'):
+            text = path.read_text()
+            updated = re.sub(r'^export (fn|const|struct) ', r'export c \1 ', text, flags=re.M)
+            updated = updated.replace(': export fn(', ': c fn(')
+            if updated != text:
+                path.write_text(updated)
     if name == 'foot':
         foot_libs(work / 'prefix')
         (project / 'prefix').symlink_to(work / 'prefix')

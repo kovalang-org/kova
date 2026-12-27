@@ -1,6 +1,6 @@
 # Build speed against run speed
 
-How fast do real programs compile, and how fast do they run? `run.py` measures the CPU time of a clean release build and of the program it makes, for three programs written in Kova and their peers in C, Rust, Go, Zig and Blood:
+How fast do real programs compile, and how fast do they run? `run.py` measures the wall time of a clean release build and of the program it makes, for three programs written in Kova and their peers in C, Rust, Go, Zig and Blood:
 
 | Program | Workload | Implementations |
 | --- | --- | --- |
@@ -8,33 +8,33 @@ How fast do real programs compile, and how fast do they run? `run.py` measures t
 | JSON filtering | 38 filters from jaq, zq and Blood | jq, jaq, gojq, bjq, kjq |
 | Terminal core | 12 vtebench workloads | foot, libvterm, alacritty_terminal, cvt, libghostty-vt, Blood vt, kvt |
 
-Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: a point at (4, 0.5) builds in a quarter of the CPU time and takes twice as long to run. There is no combined ranking.
+Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: a point at (4, 0.5) builds in a quarter of the wall time and takes twice as long to run. There is no combined ranking.
 
 ## Results
 
-Kova 0.2.0 on 24 December 2026: an AMD Ryzen 5 8600G with Fedora 43, the median of three repeats. C is 1×, higher is faster. ≤ marks a program that was stopped at the CPU limit in at least one test: its real run speed is that or lower.
+Kova 0.3.0 on 27 December 2026: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
 
-| Program | Language | Implementation | Build CPU | Build speed | Run CPU | Run speed | Correct |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Markdown to HTML | Kova | kmark | 0.104 s | 18.9× | 0.333 s | 1.97× | 1 / 1 |
-| Markdown to HTML | C | md4c | 1.96 s | 1× | 0.657 s | 1× | 1 / 1 |
-| Markdown to HTML | Go | goldmark | 1.19 s | 1.65× | 1.5 s | 0.439× | 1 / 1 |
-| Markdown to HTML | Rust | pulldown-cmark+simd | 5.46 s | 0.36× | 0.717 s | 0.916× | 1 / 1 |
-| Markdown to HTML | Blood | bmd | 10.6 s | 0.185× | 0.427 s | 1.54× | 1 / 1 |
-| Markdown to HTML | Zig | md4x | 8.59 s | 0.229× | 0.828 s | 0.793× | 1 / 1 |
-| JSON filtering | Kova | kjq | 0.308 s | 39.5× | 0.0503 s | 7.25× | 38 / 38 |
-| JSON filtering | Go | gojq | 3.33 s | 3.66× | 0.368 s | ≤ 0.992× | 37 / 38 |
-| JSON filtering | C | jq | 12.2 s | 1× | 0.365 s | 1× | 37 / 38 |
-| JSON filtering | Blood | bjq | 34.4 s | 0.354× | 0.176 s | ≤ 2.07× | 32 / 38 |
-| JSON filtering | Rust | jaq | 53 s | 0.23× | 0.172 s | 2.12× | 38 / 38 |
-| Terminal core | Kova | kvt | 0.0755 s | 35.4× | 0.0805 s | 2.98× | 12 / 12 |
-| Terminal core | C | foot | 2.68 s | 1× | 0.24 s | 1× | 12 / 12 |
-| Terminal core | Blood | blood-vt | 9.54 s | 0.281× | 0.104 s | 2.32× | 12 / 12 |
-| Terminal core | Go | cvt | 3.35 s | 0.798× | 0.991 s | 0.242× | 11 / 12 |
-| Terminal core | Rust | alacritty_terminal | 23 s | 0.117× | 0.284 s | 0.847× | 12 / 12 |
-| Terminal core | Zig | libghostty-vt | 53.5 s | 0.05× | 0.134 s | 1.8× | 12 / 12 |
+| Program | Language | Implementation | Build wall | Build CPU | CPU/wall | Build speed | Run wall | Run CPU | Run speed | Correct |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Markdown to HTML | Kova | kmark | 0.07964 | 0.1035 | 1.30 | 25.2× | 0.3355 | 0.3304 | 2× | 1 / 1 |
+| Markdown to HTML | Blood | bmd | 5.381 | 10.72 | 1.99 | 0.373× | 0.4324 | 0.4278 | 1.55× | 1 / 1 |
+| Markdown to HTML | C | md4c | 2.006 | 1.978 | 0.99 | 1× | 0.6723 | 0.6663 | 1× | 1 / 1 |
+| Markdown to HTML | Rust | pulldown-cmark+simd | 4.817 | 5.498 | 1.14 | 0.416× | 0.7308 | 0.7243 | 0.92× | 1 / 1 |
+| Markdown to HTML | Zig | md4x | 7.744 | 8.645 | 1.12 | 0.259× | 0.847 | 0.8404 | 0.794× | 1 / 1 |
+| Markdown to HTML | Go | goldmark | 0.5673 | 1.207 | 2.13 | 3.54× | 1.53 | 1.517 | 0.44× | 1 / 1 |
+| JSON filtering | Kova | kjq | 0.1846 | 0.316 | 1.71 | 65.8× | 0.04959 | 0.04869 | 7.44× | 38 / 38 |
+| JSON filtering | Rust | jaq | 23.72 | 52.87 | 2.23 | 0.512× | 0.174 | 0.1726 | 2.12× | 38 / 38 |
+| JSON filtering | Blood | bjq | 16.08 | 34.47 | 2.14 | 0.756× | 0.1796 | 0.1777 | ≤ 2.06× | 32 / 38 |
+| JSON filtering | C | jq | 12.15 | 12.29 | 1.01 | 1× | 0.3691 | 0.367 | 1× | 37 / 38 |
+| JSON filtering | Go | gojq | 1.058 | 3.24 | 3.06 | 11.5× | 0.3719 | 0.3688 | ≤ 0.993× | 37 / 38 |
+| Terminal emulation | Kova | kvt | 0.06376 | 0.07808 | 1.22 | 34.8× | 0.0787 | 0.07834 | 3.08× | 12 / 12 |
+| Terminal emulation | Blood | blood-vt | 4.731 | 9.6 | 2.03 | 0.469× | 0.106 | 0.1055 | 2.29× | 12 / 12 |
+| Terminal emulation | Zig | libghostty-vt | 34.87 | 52.8 | 1.51 | 0.0636× | 0.1334 | 0.1328 | 1.81× | 12 / 12 |
+| Terminal emulation | C | foot | 2.217 | 2.689 | 1.21 | 1× | 0.2421 | 0.2412 | 1× | 12 / 12 |
+| Terminal emulation | Rust | alacritty_terminal | 7.116 | 22.96 | 3.23 | 0.311× | 0.2841 | 0.2831 | 0.852× | 12 / 12 |
+| Terminal emulation | Go | cvt | 1.362 | 3.374 | 2.48 | 1.63× | 1.012 | 1.009 | 0.239× | 11 / 12 |
 
-[bench/results/build-vs-run/](../results/build-vs-run/) holds the whole run: the figures, the machine and commands, and every check and sample. It ran before kmark, kjq and kvt were published, so `machine.json` names commits that aren't in their repositories; the programs' source is the same at the commits in [sources.json](sources.json). It names commits of kmark, kjq and kvt from before they were published; [sources.json](sources.json) has the public ones, with the same code.
+Builds had four CPUs available (0–3), runs one (0). The [results](../results/build-vs-run/) include the commands, toolchains, checks and samples.
 
 ## Run
 
@@ -66,7 +66,7 @@ The output directory must not exist. A timed run writes `release.json` (the char
 
 ## From checkout to executable
 
-[The source list](sources.json) gives the URL and commit of each implementation. Three use release archives with generated or bundled sources: jq 1.8.2, libvterm 0.3.3 and libghostty-vt 1.1.0. Those rows include the archive SHA-256 as well as the commit. For the two packaged build dependencies, Meson and utf8proc, the second field is the SHA-256. Other projects come from Git. No implementation is patched.
+[The source list](sources.json) gives the URL and commit of each implementation. Three use release archives with generated or bundled sources: jq 1.8.2, libvterm 0.3.3 and libghostty-vt 1.1.0. Those rows include the archive SHA-256 as well as the commit. For the two packaged build dependencies, Meson and utf8proc, the second field is the SHA-256. Other projects come from Git. The pinned Kova sources predate 0.3.0. In the temporary copies only, we update C export and callback syntax (`export c` and `c fn`) before building. No algorithm changes.
 
 [builds.py](builds.py) lists the actual commands. We use the projects' release settings, not a common optimisation level. Examples:
 
@@ -90,7 +90,7 @@ The container pins the base image and C compilers; the other system packages are
 
 All 652 examples and the benchmark HTML must match after normalisation. A literal double quote and `&quot;` in text are equivalent. md4x has a fixed dialect: it links bare addresses (examples 608, 611 and 612) and interprets dollar signs as equations. We allow only those example failures. On Pro Git we undo only links and equations that line up with the corresponding plain text from cmark. md4x still does that extra work.
 
-A run converts the same document in 25 separate processes. We sum their CPU time. After 20 CPU seconds we finish the current conversion and scale the mean to 25. Concatenating 25 copies would instead test one unusually large document.
+A run converts the same document in 25 separate processes. We sum the times of the processes separately for each clock. After 20 CPU seconds we finish the current conversion and scale the mean to 25. Concatenating 25 copies would instead test one unusually large document.
 
 ### JSON filtering
 
@@ -110,8 +110,8 @@ We compare visible text at eight cuts in the first unit and at the end of the fu
 
 ## From samples to a point
 
-[measure.py](measure.py) uses Linux `wait4`: user plus system CPU seconds, including child processes waited for, not elapsed time. A fresh process ([build_job.py](../build_job.py), as in the other build benchmarks) launches each measured build so the input generator’s memory peak cannot leak into the measurement. Build memory is the largest process's peak resident set, in decimal MB, not the sum of concurrent peaks. Builds have the first four CPUs the harness may use (`taskset` chooses others); what they print goes to a file. make and CMake run one job at a time, which costs C nothing: we count CPU time, not waiting. Runs use one CPU, output discarded. Programs take turns on each input. Normal runs take three repeats and use the median for each measurement. `--rough` takes one and labels it.
+[measure.py](measure.py) records elapsed wall time and Linux `wait4` CPU time (user plus system, including child processes waited for). A fresh process ([build_job.py](../build_job.py), as in the other build benchmarks) launches each measured build so the input generator’s memory peak cannot leak into the measurement. Build memory is the largest process's peak resident set, in decimal MB, not the sum of concurrent peaks. Builds have the first four CPUs the harness may use (`taskset` chooses others); what they print goes to a file. make and CMake run one job at a time. Runs use one CPU, output discarded. Programs take turns on each input. Normal runs take three repeats and use the median for each measurement. `--rough` takes one and labels it.
 
-The CPU limit for each test is 120 seconds. The jq and terminal checks allow twice as much to distinguish a slow answer from a wrong one. A stopped test counts as 120 seconds, and `run_limited` in `release.json` marks that program. A wrong answer, error or crash costs the larger of its own time and the slowest right answer on that input. This applies to C too. Nobody gets a speedup by skipping work. Without a correct answer there is no figure.
+The CPU limit for each test is 120 seconds. The jq and terminal checks allow twice as much to distinguish a slow answer from a wrong one. A stopped test counts as 120 seconds, and `run_limited` in `release.json` marks that program. A wrong answer, error or crash costs the larger of its own time and the slowest right answer on that input. Without a correct answer there is no figure.
 
-Each test has equal weight. `run_s` is the geometric mean of the test times after penalties (for Markdown, just the 25-conversion time). Within a language the implementation with the smallest product of build and run time supplies **both** coordinates. All alternatives stay in the raw file. Divide the selected C implementation's build time by each build time, and its run time by each run time. This gives `build_x` and `run_x`; rounding to four digits comes last.
+Each test has equal weight. `run_s` is the wall time, `run_cpu_s` the CPU time. Each is the geometric mean of the test times after penalties (for Markdown, just the 25-conversion time). Within a language the implementation with the smallest product of build and run wall time supplies **both** coordinates. All alternatives stay in the raw file. Divide the selected C implementation's build time by each build time, and its run time by each run time. This gives `build_x` and `run_x`; rounding to four digits comes last.

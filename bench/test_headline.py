@@ -52,7 +52,8 @@ def receipt():
                 'go': dict(build=['go', 'build'], build_env=env)}
 
     def result(key):
-        samples = [dict(lane=lane, series=0, round=i, cpu_us=cpu, sys_us=cpu // 5 if lane == 'native' else 0,
+        samples = [dict(lane=lane, series=0, round=i, cpu_us=cpu, wall_ns=cpu * 1000,
+                        sys_us=cpu // 5 if lane == 'native' else 0,
                         user_us=cpu - (cpu // 5 if lane == 'native' else 0), max_rss_kib=RSS[key][lane])
                    for lane, rounds in CPU[key].items() for i, cpu in enumerate(r * 1000 for r in rounds)]
         series = [dict(series=0, load_start='up 1 day, load average: 1.00', memory_start=snapshot(100),
@@ -105,7 +106,7 @@ class HeadlineTest(unittest.TestCase):
         text = headline.render(receipt())
         self.assertIn('on all 2 single-input workloads with a hand-written C port: `nbody-main`, `sort-main`. '
                       'Every table uses this set, chosen by which ports exist, not by any result.', text)
-        self.assertIn('CPU time (user plus system, not wall time)', text)
+        self.assertIn('Wall time, CPU time (user plus system)', text)
         # Each cell: the median and its ratio to Kova's, Kova 1×; the lowest value of a row bold, ties included; the
         # last row the geometric mean of each lane's ratios, the lowest bold. Go's 1.80× and 0.90× give 1.27×.
         self.assertIn('| Workload | Kova | C | Rust | Go |\n| --- | --- | --- | --- | --- |\n'
@@ -122,12 +123,12 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('| `nbody` | 0.89–0.91×<br>Kova slower | 0.98–1.02×<br>too close to call | 1.78–1.82×<br>Kova faster |',
                       text)
         # Every figure counts the rows Kova wins and loses.
-        self.assertIn("- C: 0.95× Kova's CPU time, the geometric mean of 2 workloads (rounds 0.94–0.96×); Kova is faster "
+        self.assertIn("- C: 0.95× Kova's wall time, the geometric mean of 2 workloads (rounds 0.94–0.96×); Kova is faster "
                       "on 0 of 2, slower on 1 and too close to call on 1.", text)
         # Rounds straddling 1.0× make the figure too close to call, not a bare ratio.
-        self.assertIn("- Rust: 1.00× Kova's CPU time, the geometric mean of 2 workloads (rounds 0.98–1.02×), too close "
+        self.assertIn("- Rust: 1.00× Kova's wall time, the geometric mean of 2 workloads (rounds 0.98–1.02×), too close "
                       "to call; Kova is faster on 0 of 2, slower on 0 and too close to call on 2.", text)
-        self.assertIn("- Go: 1.27× Kova's CPU time, the geometric mean of 2 workloads (rounds 1.26–1.29×); Kova is "
+        self.assertIn("- Go: 1.27× Kova's wall time, the geometric mean of 2 workloads (rounds 1.26–1.29×); Kova is "
                       "faster on 1 of 2, slower on 1 and too close to call on 0.", text)
         # One C command builds every row.
         self.assertIn('- C: `clang --no-default-config -march=x86-64 -std=gnu11 -O2 -ffp-contract=off -lm`\n', text)
@@ -156,6 +157,17 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('| `nbody-main` | Kova | 888.0 | 222.0 | 20.0% | 15.0%–19.0% |', text)
         self.assertIn("**Warning:** System time above the full run's highest round on `sort-main` Kova.", text)
 
+    def test_wall_time_leads_even_when_cpu_time_differs(self):
+        data = receipt()
+        for result in data['results'].values():
+            for sample in result['samples']:
+                if sample['lane'] == 'go':
+                    sample['wall_ns'] *= 2
+        self.assertIn('2.55x', headline.readme_summary(data))
+        wall, cpu = headline.render(data).split('## CPU time')
+        self.assertIn('2.55×', wall)
+        self.assertIn('1.27×', cpu)
+
     def test_six_lanes_render_from_the_receipts_own_list(self):
         # A receipt without `lanes` is one of the first four-lane runs (the published one renders unchanged); a newer
         # one lists its lanes, and every table, figure and paragraph follows them.
@@ -165,7 +177,8 @@ class HeadlineTest(unittest.TestCase):
         for key, factor in (('nbody-main', 1), ('sort-main', 100)):
             result = data['results'][key]
             for lane, cpu in (('cpp', 1000), ('zig-port', 1200)):
-                result['samples'] += [dict(lane=lane, series=0, round=i, cpu_us=cpu * 1000, sys_us=0, user_us=cpu * 1000,
+                result['samples'] += [dict(lane=lane, series=0, round=i, cpu_us=cpu * 1000, wall_ns=cpu * 1_000_000,
+                                           sys_us=0, user_us=cpu * 1000,
                                            max_rss_kib=2000 * factor) for i in range(3)]
         for package in data['prepare']['packages'].values():
             package['lanes'].update({
@@ -179,10 +192,10 @@ class HeadlineTest(unittest.TestCase):
         self.assertEqual(headline.readme_summary(data),
                          '| | Kova | C | C++ | Rust | Zig | Go |\n'
                          '| --- | --- | --- | --- | --- | --- | --- |\n'
-                         '| CPU time | 1x | **0.95x** | **0.95x** | 1.00x | 1.14x | 1.27x |\n'
+                         '| Wall time | 1x | **0.95x** | **0.95x** | 1.00x | 1.14x | 1.27x |\n'
                          '| Peak memory | 1x | **0.93x** | 1.19x | 0.98x | 1.19x | 1.66x |')
-        self.assertIn("- C++: 0.95× Kova's CPU time, the geometric mean of 2 workloads", text)
-        self.assertIn("- Zig: 1.14× Kova's CPU time, the geometric mean of 2 workloads (rounds 1.12–1.15×); Kova is "
+        self.assertIn("- C++: 0.95× Kova's wall time, the geometric mean of 2 workloads", text)
+        self.assertIn("- Zig: 1.14× Kova's wall time, the geometric mean of 2 workloads (rounds 1.12–1.15×); Kova is "
                       "faster on 2 of 2, slower on 0 and too close to call on 0.", text)
         self.assertIn('| Workload | C / Kova | C++ / Kova | Rust / Kova | Zig / Kova | Go / Kova |', text)
         self.assertIn('in Kova and in hand-written C, C++, Rust, Zig and Go, on all 2', text)
@@ -367,7 +380,7 @@ class HeadlineTest(unittest.TestCase):
     def test_figure_lies_within_its_range_on_a_noisy_run(self):
         def data(rows):
             """A receipt of C / Kova round ratios per row, Kova at 100 ms every round."""
-            samples = lambda ratios: [dict(lane=lane, series=0, round=i, cpu_us=cpu) for i, r in enumerate(ratios)
+            samples = lambda ratios: [dict(lane=lane, series=0, round=i, wall_ns=cpu) for i, r in enumerate(ratios)
                                       for lane, cpu in (('native', 100_000), ('c-handwritten', round(r * 100_000)))]
             return dict(config=dict(reps=len(rows[0])), prepare=dict(rows={f'r{i}': {} for i in range(len(rows))}),
                         results={f'r{i}': dict(samples=samples(r), errors={}, spread=[{}]) for i, r in enumerate(rows)})
@@ -378,14 +391,14 @@ class HeadlineTest(unittest.TestCase):
         c = headline.comparison(data(noisy), 'c-handwritten')
         self.assertEqual((round(c['mean'], 6), *(round(v, 6) for v in c['spread'])),
                          (round(.88 ** .6, 6), round(.88 ** .6, 6), 1))
-        self.assertEqual(headline.figure(c, 'C'), "C: 0.93× Kova's CPU time, the geometric mean of 5 workloads "
+        self.assertEqual(headline.figure(c, 'C'), "C: 0.93× Kova's wall time, the geometric mean of 5 workloads "
                                                   "(rounds 0.92–1.00×), too close to call; Kova is faster on 0 of 5, "
                                                   "slower on 0 and too close to call on 5.")
         rng = random.Random(1)
         for _ in range(500):
             reps, n = rng.randint(3, 5), rng.randint(1, 9)
             receipt_ = data([[rng.uniform(.7, 1.3) for _ in range(reps)] for _ in range(n)])
-            receipt_['results'] = {k: dict(r, samples=[dict(s, cpu_us=round(s['cpu_us'] * rng.uniform(.8, 1.2)))
+            receipt_['results'] = {k: dict(r, samples=[dict(s, wall_ns=round(s['wall_ns'] * rng.uniform(.8, 1.2)))
                                                        for s in r['samples']]) for k, r in receipt_['results'].items()}
             c = headline.comparison(receipt_, 'c-handwritten')
             self.assertLessEqual(c['spread'][0], c['mean'] + 1e-12)

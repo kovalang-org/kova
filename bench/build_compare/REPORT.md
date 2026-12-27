@@ -83,21 +83,21 @@ The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of 
 
 ## Worktree-swarm lifecycle: results
 
-From the [headline run](README.md#headline-run), in four runs on the same host: Go and Rust, stored as [`swarm-headline.json.gz`](../results/swarm-headline.json.gz), and Zig and C++, stored as [`swarm-headline-zig-cpp.json.gz`](../results/swarm-headline-zig-cpp.json.gz), both on 2026-12-15; then Kova, measured again on 2026-12-24 with a later compiler, stored as [`swarm-headline-kova.json.gz`](../results/swarm-headline-kova.json.gz), and Blood, measured alone the same day, stored as [`swarm-headline-blood.json.gz`](../results/swarm-headline-blood.json.gz). The first receipt also has Kova's cells of 2026-12-15, which the later ones replace. Rendered together by `swarm_report.py ../results/swarm-headline.json.gz --with ../results/swarm-headline-zig-cpp.json.gz --later ../results/swarm-headline-kova.json.gz --later ../results/swarm-headline-blood.json.gz`. Its page for readers, [SWARM-HEADLINE.md](../results/SWARM-HEADLINE.md), gives the same numbers to three significant figures, with each step of a task and disk after the development loop at K=16, and the notes on the Zig, C++ and Blood lanes. The cells, three rounds of each: the test loop (each lane's test command alone after each edit) with 10 tests per unit, on the 50k program with Kova, Go, Rust, Zig, C++ and Blood at K=1 and 16, and with Kova alone at K=1 on `hello`, 1k and 10k, which gives the Kova floor per task at the end. K=4, the tuned lanes and ape are the full run's; an earlier headline run measured them, [below](#worktree-swarm-lifecycle-an-earlier-headline-run). Ratios are lane / Kova at the same width.
+[Headline run](README.md#headline-run) · [Summary](../results/SWARM-HEADLINE.md). Ratios compare each language with Kova at the same width.
 
-The lanes ran in 4 runs on the same host, not all on the same day or from the same checkout of this repository: run 1, Go and Rust (and Kova with the earlier compiler `4a37c1496` (ReleaseFast): run 3's cells replace those), started 2026-12-15 11:40 at checkout `4a37c1496865`, 37 minutes; run 2, Zig and C++, started 2026-12-15 12:19 at checkout `4a37c1496865`, 47 minutes; run 3, Kova, started 2026-12-24 15:32 at checkout `f82522efa366`, 1.3 minutes; run 4, Blood, started 2026-12-24 16:59 at checkout `1168fe08dbe3`, 6.8 minutes; headline runs (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `1b049660b` (release), built from its bootstrap seed, at benchmark checkout `f82522efa366`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; c++ (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1); cmake version 3.31.11; Ninja 1.13.1; Blood 0.0.19 with clang version 21.1.8 (Fedora 21.1.8-6.fc43); git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 2.4% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
+The lanes ran in 4 runs on the same host, not all on the same day or from the same checkout of this repository: run 1, Go and Rust (and Kova with the earlier compiler `4a37c1496` (ReleaseFast): run 3's cells replace those), started 2026-12-15 11:40 at checkout `4a37c1496865`, 37 minutes; run 2, Zig and C++, started 2026-12-15 12:19 at checkout `4a37c1496865`, 47 minutes; run 3, Kova, started 2026-12-27 19:03 at checkout `4f25da9230a7`, 1.1 minutes; run 4, Blood, started 2026-12-24 16:59 at checkout `1168fe08dbe3`, 6.8 minutes; headline runs (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `2b89aba2d` (release), built from its bootstrap seed, at benchmark checkout `4f25da9230a7`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; c++ (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1); cmake version 3.31.11; Ninja 1.13.1; Blood 0.0.19 with clang version 21.1.8 (Fedora 21.1.8-6.fc43); git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 3.8% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
 
 ### 1k: development loop
 
 | Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.455 | 0.456 | 0.455 [0.449, 0.456] | 0.760 [0.757, 0.761] | 61.199 [59.223, 62.137] | 52.367 [51.875, 57.945] | 7,911 | 0.016 | 0.021 |
+| Kova | 1 | 0.531 | 0.532 | 0.531 [0.469, 0.532] | 0.778 [0.718, 0.786] | 46.402 [46.000, 58.637] | 41.922 [41.898, 51.910] | 6,784 | 0.018 | 0.024 |
 
 ### 1k: release build at the end
 
 | Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.034 [0.034, 0.036] | 0.029 [0.029, 0.029] | 33.594 [33.348, 33.746] | 32.457 [32.438, 32.461] | 0.033 |
+| Kova | 1 | 0.034 [0.031, 0.035] | 0.029 [0.027, 0.031] | 28.641 [28.285, 33.250] | 26.621 [26.504, 31.348] | 0.033 |
 
 ### 1k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -105,7 +105,7 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 
 | Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.078 | 0.250 | 0.328 | 0.118 | 0.012 | 0.014 | 0.301 |
+| Kova | 1 | 0.078 | 0.238 | 0.316 | 0.122 | 0.016 | 0.014 | 0.348 |
 
 ### 1k: tests run per test command (median [min, max] of all)
 
@@ -119,13 +119,13 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.697 | 0.712 | 0.697 [0.689, 0.712] | 1.217 [1.217, 1.238] | 80.133 [80.000, 86.520] | 75.992 [75.504, 81.156] | 5,163 | 0.011 | 0.031 |
+| Kova | 1 | 0.699 | 0.737 | 0.699 [0.637, 0.737] | 1.047 [0.989, 1.072] | 58.090 [57.648, 73.609] | 51.391 [49.516, 67.668] | 5,150 | 0.013 | 0.030 |
 
 ### 10k: release build at the end
 
 | Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.127 [0.127, 0.136] | 0.122 [0.122, 0.124] | 65.875 [65.598, 66.059] | 64.219 [64.207, 64.238] | 0.126 |
+| Kova | 1 | 0.093 [0.088, 0.094] | 0.125 [0.123, 0.126] | 57.871 [56.789, 83.004] | 55.969 [55.312, 80.477] | 0.092 |
 
 ### 10k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -133,7 +133,7 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 
 | Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.441 | 0.562 | 1.004 | 0.190 | 0.074 | 0.043 | 0.883 |
+| Kova | 1 | 0.441 | 0.516 | 0.957 | 0.178 | 0.176 | 0.046 | 0.961 |
 
 ### 10k: tests run per test command (median [min, max] of all)
 
@@ -147,20 +147,18 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 1.736 | 1.869 | 1.736 [1.701, 1.869] | 3.271 [3.255, 3.438] | 137.680 [136.676, 142.246] | 125.750 [122.922, 127.164] | 2,073 | 0.034 | 0.081 |
-| C++ | 1 | 43.802 · 25.225× | 43.927 | 43.802 [43.587, 43.927] | 149.930 [148.936, 151.730] · 45.839× | 917.992 [915.516, 919.410] · 6.668× | 846.828 [842.676, 850.867] · 6.734× | 82 | 3.545 | 1.653 |
-| Rust | 1 | 18.649 · 10.740× | 18.750 | 18.649 [18.575, 18.750] | 34.666 [34.597, 34.853] · 10.599× | 390.746 [388.613, 398.594] · 2.838× | 336.477 [333.562, 337.344] · 2.676× | 193 | 3.012 | 0.767 |
-| Zig | 1 | 25.729 · 14.817× | 25.788 | 25.729 [25.729, 25.788] | 47.186 [46.828, 47.304] · 14.426× | 912.523 [911.812, 914.066] · 6.628× | 178.730 [178.305, 185.801] · 1.421× | 140 | 1.906 | 1.188 |
-| Go | 1 | 25.976 · 14.960× | 26.368 | 25.976 [25.808, 26.368] | 263.969 [261.967, 268.773] · 80.704× | 816.957 [767.324, 819.918] · 5.934× | 358.469 [346.457, 359.605] · 2.851× | 139 | 2.163 | 0.673 |
-| Blood | 1 | 12.103 · 6.970× | 12.471 | 12.103 [12.064, 12.471] | 24.303 [24.295, 24.830] · 7.430× | 387.750 [384.824, 389.570] · 2.816× | 333.750 [331.195, 335.125] · 2.654× | 297 | 1.093 | 0.537 |
-| Kova | 16 | 7.606 | 7.905 | 7.787 [7.728, 7.934] | 85.543 [85.267, 86.455] | 1,112.195 [1,072.359, 1,165.742] | 974.262 [927.562, 1,044.922] | 7,397 | 0.095 | 0.348 |
-| C++ | 16 | 251.269 · 33.038× | 253.029 | 251.556 [249.378, 253.293] | 2,857.830 [2,841.925, 2,865.634] · 33.408× | 12,372.883 [11,307.477, 12,568.172] · 11.125× | 12,208.973 [11,140.457, 12,453.672] · 12.532× | 229 | 38.333 | 10.055 |
-| Rust | 16 | 67.981 · 8.938× | 68.733 | 68.637 [68.630, 68.849] | 778.120 [776.967, 780.190] · 9.096× | 5,457.176 [5,079.715, 5,508.098] · 4.907× | 4,766.695 [4,503.527, 4,772.340] · 4.893× | 839 | 12.280 | 2.783 |
-| Zig | 16 | 100.200 · 13.175× | 101.825 | 100.546 [99.937, 101.882] | 1,125.248 [1,122.071, 1,137.287] · 13.154× | 13,649.160 [13,474.145, 13,796.727] · 12.272× | 2,426.816 [2,420.758, 2,513.219] · 2.491× | 573 | 7.930 | 4.618 |
-| Go | 16 | 409.042 · 53.782× | 413.507 | 411.042 [410.284, 414.226] | 4,635.052 [4,623.378, 4,678.405] · 54.184× | 9,666.125 [9,554.457, 10,548.199] · 8.691× | 5,103.859 [4,843.430, 5,195.332] · 5.239× | 140 | 38.073 | 15.487 |
-| Blood | 16 | 42.071 · 5.532× | 42.958 | 42.978 [42.510, 43.018] | 483.253 [480.224, 486.422] · 5.649× | 5,403.812 [5,087.406, 5,570.098] · 4.859× | 4,523.535 [4,382.605, 4,739.289] · 4.643× | 1,340 | 8.193 | 1.554 |
-
-Kova at K=16: 2 of 48 worktree adds retried (2 retries), on the task's clock.
+| Kova | 1 | 1.562 | 1.636 | 1.562 [1.246, 1.636] | 2.146 [1.842, 2.213] | 75.406 [73.945, 98.465] | 70.156 [68.117, 91.996] | 2,305 | 0.034 | 0.070 |
+| C++ | 1 | 43.802 · 28.043× | 43.927 | 43.802 [43.587, 43.927] | 149.930 [148.936, 151.730] · 69.849× | 917.992 [915.516, 919.410] · 12.174× | 846.828 [842.676, 850.867] · 12.071× | 82 | 3.545 | 1.653 |
+| Rust | 1 | 18.649 · 11.940× | 18.750 | 18.649 [18.575, 18.750] | 34.666 [34.597, 34.853] · 16.150× | 390.746 [388.613, 398.594] · 5.182× | 336.477 [333.562, 337.344] · 4.796× | 193 | 3.012 | 0.767 |
+| Zig | 1 | 25.729 · 16.473× | 25.788 | 25.729 [25.729, 25.788] | 47.186 [46.828, 47.304] · 21.983× | 912.523 [911.812, 914.066] · 12.101× | 178.730 [178.305, 185.801] · 2.548× | 140 | 1.906 | 1.188 |
+| Go | 1 | 25.976 · 16.631× | 26.368 | 25.976 [25.808, 26.368] | 263.969 [261.967, 268.773] · 122.977× | 816.957 [767.324, 819.918] · 10.834× | 358.469 [346.457, 359.605] · 5.110× | 139 | 2.163 | 0.673 |
+| Blood | 1 | 12.103 · 7.749× | 12.471 | 12.103 [12.064, 12.471] | 24.303 [24.295, 24.830] · 11.322× | 387.750 [384.824, 389.570] · 5.142× | 333.750 [331.195, 335.125] · 4.757× | 297 | 1.093 | 0.537 |
+| Kova | 16 | 4.679 | 5.020 | 4.920 [4.734, 5.084] | 49.186 [48.390, 49.377] | 660.809 [639.184, 694.523] | 605.719 [581.668, 636.852] | 11,707 | 0.071 | 0.221 |
+| C++ | 16 | 251.269 · 53.697× | 253.029 | 251.556 [249.378, 253.293] | 2,857.830 [2,841.925, 2,865.634] · 58.103× | 12,372.883 [11,307.477, 12,568.172] · 18.724× | 12,208.973 [11,140.457, 12,453.672] · 20.156× | 229 | 38.333 | 10.055 |
+| Rust | 16 | 67.981 · 14.528× | 68.733 | 68.637 [68.630, 68.849] | 778.120 [776.967, 780.190] · 15.820× | 5,457.176 [5,079.715, 5,508.098] · 8.258× | 4,766.695 [4,503.527, 4,772.340] · 7.869× | 839 | 12.280 | 2.783 |
+| Zig | 16 | 100.200 · 21.413× | 101.825 | 100.546 [99.937, 101.882] | 1,125.248 [1,122.071, 1,137.287] · 22.878× | 13,649.160 [13,474.145, 13,796.727] · 20.655× | 2,426.816 [2,420.758, 2,513.219] · 4.007× | 573 | 7.930 | 4.618 |
+| Go | 16 | 409.042 · 87.414× | 413.507 | 411.042 [410.284, 414.226] | 4,635.052 [4,623.378, 4,678.405] · 94.236× | 9,666.125 [9,554.457, 10,548.199] · 14.628× | 5,103.859 [4,843.430, 5,195.332] · 8.426× | 140 | 38.073 | 15.487 |
+| Blood | 16 | 42.071 · 8.991× | 42.958 | 42.978 [42.510, 43.018] | 483.253 [480.224, 486.422] · 9.825× | 5,403.812 [5,087.406, 5,570.098] · 8.178× | 4,523.535 [4,382.605, 4,739.289] · 7.468× | 1,340 | 8.193 | 1.554 |
 
 C++ at K=16: 2 of 48 worktree adds retried (2 retries), on the task's clock.
 
@@ -174,18 +172,18 @@ Blood at K=16: 4 of 48 worktree adds retried (4 retries), on the task's clock.
 
 | Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.526 [0.525, 0.526] | 0.519 [0.519, 0.519] | 180.203 [173.191, 181.844] | 170.738 [159.566, 170.816] | 0.524 |
-| C++ | 1 | 5.905 [5.868, 6.124] | 62.844 [62.363, 63.606] · 121.086× | 1,101.734 [1,092.988, 1,117.426] · 6.114× | 1,095.707 [1,086.016, 1,109.406] · 6.417× | 5.902 |
-| Rust | 1 | 11.756 [11.678, 11.821] | 82.423 [82.115, 82.547] · 158.811× | 974.969 [974.875, 978.973] · 5.410× | 972.508 [972.496, 974.539] · 5.696× | 11.753 |
-| Zig | 1 | 120.547 [119.464, 122.322] | 119.949 [118.833, 121.629] · 231.115× | 2,759.320 [2,729.656, 2,769.688] · 15.312× | 2,747.203 [2,717.551, 2,756.922] · 16.090× | 120.542 |
-| Go | 1 | 0.133 [0.133, 0.139] | 0.238 [0.233, 0.248] · 0.458× | 64.059 [63.336, 64.383] · 0.355× | 56.645 [56.488, 57.469] · 0.332× | 0.129 |
-| Blood | 1 | 4.581 [4.578, 4.589] | 23.241 [23.119, 23.317] · 44.780× | 462.328 [456.078, 462.379] · 2.566× | 405.188 [398.773, 405.344] · 2.373× | 4.578 |
-| Kova | 16 | 1.592 [1.515, 1.599] | 16.534 [16.382, 16.766] | 2,443.125 [2,387.395, 2,456.746] | 2,044.559 [2,021.957, 2,055.992] | 1.386 |
-| C++ | 16 | 100.105 [98.866, 100.786] | 1,155.666 [1,155.363, 1,161.654] · 69.896× | 15,509.223 [15,228.582, 16,085.953] · 6.348× | 15,417.867 [15,155.262, 16,027.926] · 7.541× | 99.853 |
-| Rust | 16 | 140.236 [140.149, 140.360] | 1,634.478 [1,633.699, 1,634.703] · 98.854× | 10,556.074 [10,491.082, 10,666.613] · 4.321× | 10,537.461 [10,468.652, 10,646.031] · 5.154× | 139.488 |
+| Kova | 1 | 0.322 [0.271, 0.322] | 0.571 [0.509, 0.573] | 175.930 [171.637, 220.996] | 173.883 [169.980, 211.887] | 0.320 |
+| C++ | 1 | 5.905 [5.868, 6.124] | 62.844 [62.363, 63.606] · 110.069× | 1,101.734 [1,092.988, 1,117.426] · 6.262× | 1,095.707 [1,086.016, 1,109.406] · 6.301× | 5.902 |
+| Rust | 1 | 11.756 [11.678, 11.821] | 82.423 [82.115, 82.547] · 144.362× | 974.969 [974.875, 978.973] · 5.542× | 972.508 [972.496, 974.539] · 5.593× | 11.753 |
+| Zig | 1 | 120.547 [119.464, 122.322] | 119.949 [118.833, 121.629] · 210.087× | 2,759.320 [2,729.656, 2,769.688] · 15.684× | 2,747.203 [2,717.551, 2,756.922] · 15.799× | 120.542 |
+| Go | 1 | 0.133 [0.133, 0.139] | 0.238 [0.233, 0.248] · 0.416× | 64.059 [63.336, 64.383] · 0.364× | 56.645 [56.488, 57.469] · 0.326× | 0.129 |
+| Blood | 1 | 4.581 [4.578, 4.589] | 23.241 [23.119, 23.317] · 40.706× | 462.328 [456.078, 462.379] · 2.628× | 405.188 [398.773, 405.344] · 2.330× | 4.578 |
+| Kova | 16 | 1.449 [1.446, 1.507] | 16.062 [16.060, 16.067] | 1,741.582 [1,736.113, 1,785.402] | 1,732.891 [1,727.109, 1,776.797] | 1.346 |
+| C++ | 16 | 100.105 [98.866, 100.786] | 1,155.666 [1,155.363, 1,161.654] · 71.952× | 15,509.223 [15,228.582, 16,085.953] · 8.905× | 15,417.867 [15,155.262, 16,027.926] · 8.897× | 99.853 |
+| Rust | 16 | 140.236 [140.149, 140.360] | 1,634.478 [1,633.699, 1,634.703] · 101.763× | 10,556.074 [10,491.082, 10,666.613] · 6.061× | 10,537.461 [10,468.652, 10,646.031] · 6.081× | 139.488 |
 | Zig (killed, out of memory, in 3 of 3 rounds) | 16 | — | — | — | — | — |
-| Go | 16 | 0.481 [0.478, 0.487] | 5.037 [4.975, 5.061] · 0.305× | 666.051 [658.020, 674.738] · 0.273× | 632.305 [622.918, 645.012] · 0.309× | 0.437 |
-| Blood | 16 | 49.669 [49.468, 49.737] | 570.402 [568.902, 571.111] · 34.498× | 6,665.066 [6,392.031, 6,669.078] · 2.728× | 5,780.633 [5,505.684, 5,815.867] · 2.827× | 48.911 |
+| Go | 16 | 0.481 [0.478, 0.487] | 5.037 [4.975, 5.061] · 0.314× | 666.051 [658.020, 674.738] · 0.382× | 632.305 [622.918, 645.012] · 0.365× | 0.437 |
+| Blood | 16 | 49.669 [49.468, 49.737] | 570.402 [568.902, 571.111] · 35.513× | 6,665.066 [6,392.031, 6,669.078] · 3.827× | 5,780.633 [5,505.684, 5,815.867] · 3.336× | 48.911 |
 
 ### 50k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -193,18 +191,18 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 
 | Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 2.160 | 1.906 | 4.066 | 0.536 | 0.055 | 0.055 | 3.457 |
-| C++ | 1 | 2.219 | 66.430 | 68.648 · 16.882× | 12.928 · 24.106× | — | — | 65.391 |
-| Rust | 1 | 1.773 | 136.293 | 138.066 · 33.953× | 62.074 · 115.747× | — | — | 145.797 |
-| Zig | 1 | 2.164 | 766.941 | 769.105 · 189.136× | 932.317 · 1738.447× | 0.000 · 0.000× | 0.000 · 0.000× | 121.090 |
-| Go | 1 | 1.969 | 5.008 | 6.977 · 1.716× | 5.222 · 9.738× | 403.652 · 7381.071× | 55.388 · 1012.814× | 5.008 |
-| Blood | 1 | 2.156 | 218.961 | 221.117 · 54.377× | 113.435 · 211.518× | 14.805 · 270.714× | 2.132 · 38.993× | 203.059 |
-| Kova | 16 | 2.160 | 1.906 | 4.066 | 0.532 | 0.781 | 0.781 | 3.457 |
-| C++ | 16 | 2.219 | 66.434 | 68.652 · 16.883× | 12.963 · 24.349× | — | — | 65.395 |
-| Rust | 16 | 1.773 | 136.289 | 138.062 · 33.952× | 62.328 · 117.073× | — | — | 145.797 |
+| Kova | 1 | 2.160 | 1.863 | 4.023 | 0.454 | 0.215 | 0.060 | 3.727 |
+| C++ | 1 | 2.219 | 66.430 | 68.648 · 17.062× | 12.928 · 28.459× | — | — | 65.391 |
+| Rust | 1 | 1.773 | 136.293 | 138.066 · 34.316× | 62.074 · 136.648× | — | — | 145.797 |
+| Zig | 1 | 2.164 | 766.941 | 769.105 · 191.156× | 932.317 · 2052.379× | 0.000 · 0.000× | 0.000 · 0.000× | 121.090 |
+| Go | 1 | 1.969 | 5.008 | 6.977 · 1.734× | 5.222 · 11.496× | 403.652 · 1878.818× | 55.388 · 920.017× | 5.008 |
+| Blood | 1 | 2.156 | 218.961 | 221.117 · 54.957× | 113.435 · 249.714× | 14.805 · 68.909× | 2.132 · 35.421× | 203.059 |
+| Kova | 16 | 2.160 | 1.863 | 4.023 | 0.454 | 2.812 | 0.724 | 3.727 |
+| C++ | 16 | 2.219 | 66.434 | 68.652 · 17.063× | 12.963 · 28.537× | — | — | 65.395 |
+| Rust | 16 | 1.773 | 136.289 | 138.062 · 34.315× | 62.328 · 137.207× | — | — | 145.797 |
 | Zig | 16 | — | — | — | — | — | — | — |
-| Go | 16 | 1.969 | 5.008 | 6.977 · 1.716× | 5.222 · 9.809× | 6,459.770 · 8268.505× | 887.441 · 1135.925× | 5.008 |
-| Blood | 16 | 2.156 | 218.982 | 221.139 · 54.382× | 112.949 · 212.156× | 222.598 · 284.925× | 29.452 · 37.699× | 203.051 |
+| Go | 16 | 1.969 | 5.008 | 6.977 · 1.734× | 5.222 · 11.496× | 6,459.770 · 2296.807× | 887.441 · 1226.292× | 5.008 |
+| Blood | 16 | 2.156 | 218.982 | 221.139 · 54.963× | 112.949 · 248.643× | 222.598 · 79.146× | 29.452 · 40.698× | 203.051 |
 
 ### 50k: tests run per test command (median [min, max] of all)
 
@@ -229,10 +227,10 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Lane | Size | First test run | Leaf body edit | Core body edit | Core signature edit |
 | --- | --- | --- | --- | --- | --- |
-| Kova | hello | 0.005 / 0.005 | 0.005 / 0.004 | 0.005 / 0.005 | 0.005 / 0.005 |
-| Kova | 1k | 0.016 / 0.016 | 0.021 / 0.033 | 0.021 / 0.043 | 0.021 / 0.041 |
-| Kova | 10k | 0.011 / 0.011 | 0.030 / 0.046 | 0.034 / 0.083 | 0.032 / 0.065 |
-| Kova | 50k | 0.034 / 0.033 | 0.077 / 0.096 | 0.106 / 0.335 | 0.085 / 0.184 |
+| Kova | hello | 0.006 / 0.005 | 0.005 / 0.005 | 0.005 / 0.005 | 0.005 / 0.005 |
+| Kova | 1k | 0.018 / 0.018 | 0.024 / 0.037 | 0.024 / 0.036 | 0.024 / 0.038 |
+| Kova | 10k | 0.013 / 0.013 | 0.030 / 0.045 | 0.030 / 0.051 | 0.031 / 0.050 |
+| Kova | 50k | 0.034 / 0.033 | 0.071 / 0.089 | 0.068 / 0.136 | 0.073 / 0.107 |
 | C++ | 50k | 3.545 / 24.731 | 1.645 / 1.667 | 1.653 / 1.675 | 3.449 / 24.648 |
 | Rust | 50k | 3.012 / 5.718 | 0.764 / 1.372 | 0.766 / 1.368 | 0.839 / 1.758 |
 | Zig | 50k | 1.906 / 3.716 | 1.187 / 2.153 | 1.198 / 2.195 | 1.188 / 2.180 |
@@ -243,10 +241,9 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Size | K | Hello task CPU s | Task CPU s | Floor share | Grows with the program s |
 | --- | --- | --- | --- | --- | --- |
-| 1k | 1 | 0.098 | 0.760 | 13% | 0.662 |
-| 10k | 1 | 0.098 | 1.217 | 8% | 1.119 |
-| 50k | 1 | 0.098 | 3.271 | 3% | 3.173 |
-
+| 1k | 1 | 0.109 | 0.778 | 14% | 0.669 |
+| 10k | 1 | 0.109 | 1.047 | 10% | 0.938 |
+| 50k | 1 | 0.109 | 2.146 | 5% | 2.038 |
 
 ## Worktree-swarm lifecycle: an earlier headline run
 

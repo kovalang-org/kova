@@ -1,4 +1,4 @@
-"""CPU time from Linux wait4, user plus system, including children the command waited for; and the chart's figures."""
+"""Elapsed time and Linux wait4 CPU time, including children the command waited for."""
 import json
 import math
 import os
@@ -8,6 +8,7 @@ import signal
 from statistics import geometric_mean, median
 import subprocess as sp
 import sys
+import time
 
 import build_job
 from common import memory
@@ -47,6 +48,7 @@ def once(cmd, case, remaining, memory):
     actions = [(os.POSIX_SPAWN_DUP2, fd, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
                (os.POSIX_SPAWN_DUP2, 1, 2)]
     try:
+        start = time.monotonic_ns()
         pid = os.posix_spawn(cmd[0], [*cmd, *case.args], ENV, file_actions=actions)
     finally:
         os.close(fd)
@@ -55,26 +57,30 @@ def once(cmd, case, remaining, memory):
     resource.prlimit(pid, resource.RLIMIT_CPU, (seconds, seconds + 1))
     resource.prlimit(pid, resource.RLIMIT_DATA, (memory, memory))
     _, status, usage = os.wait4(pid, 0)
+    wall = time.monotonic_ns() - start
     user, system = round(usage.ru_utime * 1e6), round(usage.ru_stime * 1e6)
-    return dict(user_us=user, sys_us=system, cpu_us=user + system, exit=os.waitstatus_to_exitcode(status))
+    return dict(user_us=user, sys_us=system, cpu_us=user + system, wall_ns=wall,
+                exit=os.waitstatus_to_exitcode(status))
 
 
 def timed_run(suite, cmd, case, wrong):
     samples = []
     total = 0
     if wrong == 'stopped':
-        return dict(seconds=LIMIT, limited=True, samples=[])
+        return dict(seconds=LIMIT, wall_seconds=LIMIT, limited=True, samples=[])
     for _ in range(case.count):
         sample = once(cmd, case, LIMIT - total, (8 if suite == 'kvt' else 16) << 30)
         samples.append(sample)
         total += cpu(sample)
         if total >= LIMIT or sample['exit'] == -signal.SIGXCPU:
-            return dict(seconds=LIMIT, limited=True, samples=samples)
+            return dict(seconds=LIMIT, wall_seconds=LIMIT, limited=True, samples=samples)
         if not wrong and sample['exit']:
             raise ValueError(f"checked program exited {sample['exit']}: {cmd} {case.args}")
         if suite == 'kmark' and total >= 20:
             break
-    return dict(seconds=total * case.count / len(samples), limited=False, samples=samples)
+    scale = case.count / len(samples)
+    wall = sum(s['wall_ns'] for s in samples) / 1e9
+    return dict(seconds=total * scale, wall_seconds=wall * scale, limited=False, samples=samples)
 
 
 def host():
@@ -104,9 +110,9 @@ def measure(work, suite, programs, cases, checks, repeats):
         yield rows, states
 
 
-def costs(rows, key):
+def costs(rows, key, field='seconds'):
     """Wrong answers cannot buy speed; capped tests always count as the limit."""
-    times = {n: median(s['seconds'] for s in r['runs'][key]) for n, r in rows.items()}
+    times = {n: median(s[field] for s in r['runs'][key]) for n, r in rows.items()}
     right = [times[n] for n, r in rows.items() if key not in r['check']['wrong']]
     if not right:
         raise ValueError(f'no correct answer to {key}')
@@ -118,10 +124,21 @@ def figure(x):
     return float(f'{x:.4g}')
 
 
+def timings(rows, field):
+    times = [costs(rows, key, field) for key in next(iter(rows.values()))['runs']]
+    return {n: geometric_mean(t[n] for t in times) for n in rows}
+
+
 def chart(suite, rows):
-    times = [costs(rows, key) for key in next(iter(rows.values()))['runs']]
-    builds = {n: median(map(cpu, r['builds'])) for n, r in rows.items()}
-    runs = {n: geometric_mean(t[n] for t in times) for n in rows}
+    # Older receipts have only CPU time for runs. Never combine the two clocks in a point.
+    wall = 'wall_seconds' in next(iter(next(iter(rows.values()))['runs'].values()))[0]
+    cpu_builds = {n: median(map(cpu, r['builds'])) for n, r in rows.items()}
+    cpu_runs = timings(rows, 'seconds')
+    if wall:
+        builds = {n: median(s['wall_ns'] for s in r['builds']) / 1e9 for n, r in rows.items()}
+        runs = timings(rows, 'wall_seconds')
+    else:
+        builds, runs = cpu_builds, cpu_runs
     chosen = {}
     for n in rows:
         language = LANGUAGE[LANES[n][0]]
@@ -136,4 +153,6 @@ def chart(suite, rows):
         points.append(dict(language=language, program=n, build_s=figure(builds[n]),
                            build_x=figure(builds[c] / builds[n]), run_s=figure(runs[n]),
                            run_x=figure(runs[c] / runs[n]), run_limited=limited, build_memory_mb=round(mb, 1)))
+        if wall:
+            points[-1].update(build_cpu_s=figure(cpu_builds[n]), run_cpu_s=figure(cpu_runs[n]))
     return dict(title=TITLES[suite], baseline=c, rows=points)

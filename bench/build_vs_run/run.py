@@ -68,7 +68,7 @@ def label(data):
     toolchains = ', '.join(f'{LANGUAGE[tool]} {TOOLS[tool][0]}' if tool in TOOLS else lines[0]
                            for tool, lines in data['versions'].items())
     return (f"{data['started'][:10]}, {'rough, one repeat' if data['rough'] else 'median of three repeats'}. "
-            f'{toolchains}. Cold release build and release runs. x = C CPU time / program CPU time. '
+            f'{toolchains}. Cold release build and release runs. x = C wall time / program wall time. '
             'run_limited marks a 120 s cap.')
 
 

@@ -160,7 +160,7 @@ def provenance(kova):
 
 def comparison(data, lane):
     """Per row: the lane's time against Kova's (median and per round). Over complete rows: the geometric mean of the
-    rows' ratios, the figure (the CPU table's last row), and its range, the same mean of the rows' lowest and of their
+    rows' ratios, the figure (the wall time table's last row), and its range, the same mean of the rows' lowest and of their
     highest round. A row's ratio of medians lies within its rounds' range, and a geometric mean never falls as its
     inputs rise, so the figure always lies within its range; the mean of each round alone need not contain it."""
     reps = data['config']['reps']
@@ -171,9 +171,9 @@ def comparison(data, lane):
         if not (kova and other):
             missing.append(key)
             continue
-        cpu = [median(s['cpu_us'] for s in samples) for samples in (kova, other)]
-        rounds = [b['cpu_us'] / a['cpu_us'] for a, b in zip(kova, other, strict=True)]
-        rows.append(dict(key=key, ratio=cpu[1] / cpu[0], rounds=rounds))
+        wall = [median(s['wall_ns'] for s in samples) for samples in (kova, other)]
+        rounds = [b['wall_ns'] / a['wall_ns'] for a, b in zip(kova, other, strict=True)]
+        rows.append(dict(key=key, ratio=wall[1] / wall[0], rounds=rounds))
     if not rows:
         return dict(rows=rows, missing=missing)
     return dict(rows=rows, missing=missing, mean=geometric_mean(r['ratio'] for r in rows),
@@ -243,23 +243,23 @@ def head(lanes, first='Workload'):
         '\n| --- |' + ' --- |' * len(lanes)
 
 
-def cpu_table(data):
-    """CPU time per workload and lane, ratios to Kova, and the geometric mean row."""
-    lanes, table = receipt_lanes(data), medians(data, 'cpu_us')
-    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda us: f'{us / 1000:,.0f} ms', lanes)) + ' |'
+def time_table(data, field, per_ms):
+    """Time per workload and lane, ratios to Kova, and the geometric mean row."""
+    lanes, table = receipt_lanes(data), medians(data, field)
+    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda t: f'{t / per_ms:,.0f} ms', lanes)) + ' |'
              for key, v in table.items()]
     return '\n'.join([head(lanes), *lines, '| Geometric mean | ' + ' | '.join(mean_cells(table, lanes)) + ' |'])
 
 
 def readme_summary(data):
-    """Geometric mean CPU time and peak memory ratios to Kova across all workloads: the table the project README
+    """Geometric mean wall time and peak memory ratios to Kova across all workloads: the table the project README
     quotes."""
     lanes = receipt_lanes(data)
-    cpu = mean_cells(medians(data, 'cpu_us'), lanes)
+    wall = mean_cells(medians(data, 'wall_ns'), lanes)
     mem = mean_cells(medians(data, 'max_rss_kib'), lanes)
     return '\n'.join([
         head(lanes, ''),
-        '| CPU time | ' + ' | '.join(cpu) + ' |',
+        '| Wall time | ' + ' | '.join(wall) + ' |',
         '| Peak memory | ' + ' | '.join(mem) + ' |',
     ]).replace('×', 'x')  # as the README and the website write it
 
@@ -298,23 +298,23 @@ def between_rounds(data):
         lines.append(f'| {name(key)} | ' + ' | '.join('—' if r is None else f'{span(min(r), max(r))}<br>'
                                                       f'{verdict(min(r), max(r))}' for r in rounds) + ' |')
     return ['## Between rounds',
-            'Each language\'s time relative to Kova\'s, computed from each round alone: the lowest and highest of the '
+            'Each language\'s wall time relative to Kova\'s, computed from each round alone: the lowest and highest of the '
             f'{data["config"]["reps"]} rounds, rounded outwards, and what they say. Where they span 1.0×, the '
             'difference is too close to call.', '\n'.join(lines)]
 
 
 def ratios(data):
-    """The lead section: each language's geometric mean CPU time ratio to Kova's, with its range over the rounds and
+    """The lead section: each language's geometric mean wall time ratio to Kova's, with its range over the rounds and
     its wins and losses."""
     comps = {lane: comparison(data, lane) for lane in receipt_lanes(data)[1:]}
     notes = [figure(c, NAMES[lane]) for lane, c in comps.items()]
     notes += [f'Not in the {NAMES[lane]} figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.'
               for lane, c in comps.items() if c['missing']]
     return ['## Ratios',
-            'The figures to compare between machines are these: each language\'s CPU time relative to Kova\'s, all '
+            'The figures to compare between machines are these: each language\'s wall time relative to Kova\'s, all '
             f'{WORDS[len(comps) + 1]} '
             'measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each '
-            'figure is the geometric mean of the workloads\' ratios, the last row of [CPU time](#cpu-time), so a '
+            'figure is the geometric mean of the workloads\' ratios, the last row of [Wall time](#wall-time), so a '
             'workload at 2× Kova\'s time and one at 0.5× cancel out. Its range is the same mean of their lowest and of '
             'their highest round, from [Between rounds](#between-rounds). The counts say on how many workloads Kova is '
             'faster or slower in every round.',
@@ -328,7 +328,7 @@ def figure(c, other):
         return f'{other}: no figure, no workload has complete Kova and {other} measurements.'
     low, high = c['spread']
     n = len(c['rows'])
-    text = (f'{other}: {x(c["mean"])} Kova\'s CPU time, the geometric mean of {n} workload{"s" * (n != 1)} '
+    text = (f'{other}: {x(c["mean"])} Kova\'s wall time, the geometric mean of {n} workload{"s" * (n != 1)} '
             f'(rounds {span(low, high)})')
     if verdict(low, high) == 'too close to call':
         text += ', too close to call'
@@ -414,7 +414,7 @@ def system_table(data):
 
 
 def render(data):
-    """HEADLINE.md for a headline receipt: CPU time and peak memory per workload and lane, how it was built and run,
+    """HEADLINE.md for a headline receipt: wall time, CPU time and peak memory per workload and lane, how it was built and run,
     the spread between rounds."""
     if data.get('schema') != 3 or not data['config'].get('headline'):
         raise ValueError('not a --headline receipt')
@@ -431,14 +431,14 @@ def render(data):
     parts = ['# Kova runtime headline',
              f'**Date:** {data["date"][:10]} · **Benchmark checkout:** `{prep["git"]}` · **Compiler:** {compiler} · '
              f'**Host:** {cpu_model(tools)} ({kernel[0]} {kernel[1]}), {machine}.',
-             f'CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in '
+             f'Wall time, CPU time (user plus system) and peak memory of the same programs in Kova and in '
              f'hand-written {listed(others)}, on all {len(every)} single-input workloads with a hand-written C port: '
              f'{rows_text(every, None)}. Every table uses this set, chosen by which ports exist, not by any result. '
              'The full results (`bench/RESULTS.md`) '
              'also compare Kova with Rust and Go on workloads that have no C port.',
              'Every program was built '
              + ('and its output checked once in this session, without timing.' if smoke else
-                'and timed in this session, on one CPU. Each workload ran one untimed output check per program, then '
+                'in this session and timed on one CPU. Each workload ran one untimed output check per program, then '
                 f'{conf["reps"]} rounds back to back; a round runs the {WORDS[len(lanes)]} programs once, in an order '
                 'that rotates from round to round, and checks each output.')]
     host = data.get('host') or {}
@@ -464,11 +464,14 @@ def render(data):
         parts += ['**Untimed check (`--smoke`): no figures.** Output checks per lane:', '\n'.join(lines)]
     else:
         memory, small = memory_table(data)
-        parts += [*ratios(data), '## CPU time',
-                  f'Each program\'s CPU time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
+        parts += [*ratios(data), '## Wall time',
+                  f'Each program\'s elapsed time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
                   'to Kova\'s. Lower is better; the lowest in each row is bold. The last row is the geometric mean of '
-                  'each language\'s ratios over the workloads.', cpu_table(data),
+                  'each language\'s ratios over the workloads.', time_table(data, 'wall_ns', 1_000_000),
                   'Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).',
+                  '## CPU time',
+                  'Median user plus system time, including all threads. Ratios here use Kova’s CPU time.',
+                  time_table(data, 'cpu_us', 1000),
                   '## Peak memory',
                   f'Each program\'s peak resident memory (max RSS), the median of the {conf["reps"]} rounds; in '
                   'brackets, relative to Kova\'s. Lower is better; the lowest in each row is bold. '

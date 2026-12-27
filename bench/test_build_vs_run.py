@@ -7,8 +7,8 @@ import tempfile
 import unittest
 
 from build_vs_run.builds import CONFIGURE, LANES, PACKAGES, SOURCES, SUITES, TOOLS
-from build_vs_run.checks import KNOWN, check_regressions, examples, own_tests, stopped, values, without_dialect
-from build_vs_run.measure import LANGUAGE, chart, compile_time, costs
+from build_vs_run.checks import Case, KNOWN, check_regressions, examples, own_tests, stopped, values, without_dialect
+from build_vs_run.measure import LANGUAGE, chart, compile_time, costs, timed_run
 from build_vs_run.run import label, select
 
 
@@ -28,6 +28,15 @@ class Arithmetic(unittest.TestCase):
         self.assertEqual((c['run_x'], c['build_x']), (1, 1))
         self.assertEqual((kova['run_x'], kova['build_x']), (4, 2))
         self.assertEqual(kova['build_memory_mb'], 1.0)
+
+    def test_wall_selects_the_point_and_preserves_cpu(self):
+        data = {'md4c': row([4], {'a': [3]}), 'kmark': row([2], {'a': [1]})}
+        for r in data.values():
+            r['builds'][0]['wall_ns'] = 2_000_000_000
+            r['runs']['a'][0]['wall_seconds'] = 3
+        kova = chart('kmark', data)['rows'][1]
+        self.assertEqual((kova['build_x'], kova['run_x']), (1, 1))
+        self.assertEqual((kova['build_cpu_s'], kova['run_cpu_s']), (2, 1))
 
     def test_wrong_slow_and_stopped(self):
         data = {'jq': row([1], {'a': [0.1]}, ['a']), 'kjq': row([1], {'a': [2]}),
@@ -75,6 +84,12 @@ class Launch(unittest.TestCase):
         reading = self.build('echo noise; echo noise >&2; echo > exe; chmod +x exe')
         self.assertEqual(reading['cpu_us'], reading['user_us'] + reading['sys_us'])
         self.assertGreater(reading['max_rss_kib'], 0)
+        self.assertGreater(reading['wall_ns'], 0)
+
+    def test_run_sums_elapsed_time_across_processes(self):
+        run = timed_run('kjq', ['/bin/true'], Case(count=2), False)
+        self.assertGreater(run['wall_seconds'], 0)
+        self.assertEqual(run['wall_seconds'], sum(s['wall_ns'] for s in run['samples']) / 1e9)
 
     def test_a_failed_build_stops_the_run_with_its_output(self):
         with self.assertRaisesRegex(ValueError, '(?s)exited 3.*the reason'):

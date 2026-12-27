@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What it costs to build the Kova compiler itself: v0.1.0's, written in Zig, and v0.2.0's, written in Kova.
+"""What it costs to build the Kova compiler itself: v0.1.0's, written in Zig, and v0.3.0's, written in Kova.
 
     python3 -B bench/build_compare/compiler.py OUT [--side zig|kova] [--zig PATH] [--kova PATH] [--repeats N]
 
@@ -29,10 +29,10 @@ from swarm import compression, processes_us, usage, warm_zig
 
 ZIG_VERSION = '0.17.1'  # v0.1.0's build.zig.zon
 ZIG_COMMIT = '4a37c149686522e5671fa9883149cfcd32652129'  # the tag v0.1.0
-KOVA_TAG = 'v0.2.0'  # what the Kova side builds, and with, unless --kova names a compiler
-VERSION = {'zig': 'kova 0.1.0', 'kova': 'kova 0.2.0'}  # what each side's compiler, once built, says it is
-TITLE = {'zig': 'v0.1.0, in Zig', 'kova': 'v0.2.0, in Kova'}
-REPEATS = {'zig': 1, 'kova': 3}
+KOVA_TAG = 'v0.3.0'  # what the Kova side builds, and with, unless --kova names a compiler
+VERSION = {'zig': 'kova 0.1.0', 'kova': 'kova 0.3.0'}  # what each side's compiler, once built, says it is
+TITLE = {'zig': 'v0.1.0, in Zig', 'kova': 'v0.3.0, in Kova'}
+REPEATS = {'zig': 1, 'kova': 5}
 EDITS = 10
 LIMIT_S = 3600  # for one build
 FREE_GIB = {'zig': 12, 'kova': 4}  # what a side's largest build needs, with room
@@ -155,6 +155,7 @@ def machine(out):
 
 class Side:
     def __init__(self, side, args):
+        self.expected = VERSION[side]
         self.side, self.out = side, args.out / side
         if self.out.exists():
             raise SystemExit(f'{self.out} is left from a run that failed: read its logs, then remove it')
@@ -177,8 +178,11 @@ class Side:
             if not kova_at.complete(prefix, self.commit):
                 raise SystemExit(f'{tool} is not a commit\'s released form: tools/kova_at.py --release-exact makes it')
             found = sp.check_output([tool, 'version'], cwd=self.out, text=True).partition(' (commit')[0]
-            if found != VERSION['kova']:
-                raise SystemExit(f'{tool} is {found}, not {VERSION["kova"]}')
+            # The release candidate predates the version bump. Check its exact source and version.
+            if self.commit == '2b89aba2dca52657f1e4dfb6af0b45cd2e30b241':
+                self.expected = 'kova 0.2.0'
+            if found != self.expected:
+                raise SystemExit(f'{tool} is {found}, not {self.expected}')
             self.tools = dict(kova=f'{self.commit[:9]}, release',
                               **{name: capture(name, '--version').splitlines()[0] for name in ('cc', 'ld.lld')})
         self.tool = tool
@@ -288,8 +292,8 @@ class Side:
             env.update(KOVA_SELFHOST_STD_PREFIX=str(self.tool.parent / 'kova-runtime/std-prefix.image'),
                        KOVA_SELFHOST_STD_SOURCE=str(root / 'src/lib/std'))
         found = sp.check_output([exe, 'version'], cwd=root, env=env, text=True).splitlines()[0]
-        if found != VERSION[self.side]:
-            raise SystemExit(f'{exe} is {found}, not {VERSION[self.side]}')
+        if found != self.expected:
+            raise SystemExit(f'{exe} is {found}, not {self.expected}')
         return found
 
     def repeat(self, n):
@@ -406,7 +410,7 @@ def main():
     p.add_argument('--zig', default='zig', help=f'the zig of an unpacked Zig {ZIG_VERSION} (default: the PATH\'s)')
     p.add_argument('--kova', type=Path, help='bin/kova of an install by tools/kova_at.py, '
                    f'whose commit is the source built (default: the tag {KOVA_TAG}\'s, made or found by it)')
-    p.add_argument('--repeats', type=int, help='instead of once for Zig, three times for Kova')
+    p.add_argument('--repeats', type=int, help='instead of once for Zig, five times for Kova')
     args = p.parse_args()
     if (platform.system(), platform.machine()) != ('Linux', 'x86_64'):
         p.error('needs x86-64 Linux')
