@@ -11,12 +11,6 @@ import kova_compiler::abi
 import kova_compiler::core
 import kova_compiler::image
 
-pub const SMALL_OPS: usize = 80
-pub const SMALL_BLOCKS: usize = 24
-// Core spells out address arithmetic, loads and stores. Calibrate the
-// large instruction limit against the final lookup variants.
-pub const LARGE_OPS: usize = 256
-pub const LARGE_BLOCKS: usize = 40
 // A caller's growth caps: what one caller may splice in all.
 pub const SPLICE_INSTS: usize = 4096
 pub const SPLICE_BLOCKS: usize = 512
@@ -26,30 +20,22 @@ const ONCE_LIMIT: u64 = 1024 * 1024
 const MAX_TESTS: usize = 16
 const NONE: u32 = u32.MAX
 
-enum Size implements std::Equality {
-    Small,
-    Large,
-    Outside,
+// The same limits decide which bodies to retain and where their estimated
+// growth fits. Growth can be negative when splicing removes argument moves.
+fn (s: Store).small(ops: i64, blocks: usize) bool {
+    return ops <= s.small_ops && blocks <= 24
 }
 
-fn size_of(insts: usize, blocks: usize) Size {
-    if blocks <= SMALL_BLOCKS && insts <= SMALL_OPS {
-        return Size.Small
-    }
-    if blocks <= LARGE_BLOCKS && insts <= LARGE_OPS {
-        return Size.Large
-    }
-    return Size.Outside
+fn (s: Store).large(ops: i64, blocks: usize) bool {
+    return ops <= s.large_ops && blocks <= 40
 }
 
-// Within the small size: a callee spliced anywhere, a caller kept small.
-pub fn within_small(g: core::Graph) bool {
-    return size_of(g.admission_size(), g.block_rows().len()) == Size.Small
+fn (s: Store).within_small(g: core::Graph) bool {
+    return s.small(i64(g.admission_size()), g.block_rows().len())
 }
 
-// Within the large size.
-pub fn within_large(g: core::Graph) bool {
-    return size_of(g.admission_size(), g.block_rows().len()) != Size.Outside
+pub fn (s: Store).within_large(g: core::Graph) bool {
+    return s.large(i64(g.admission_size()), g.block_rows().len())
 }
 
 // The frame bytes a slot may take, its alignment padding included.
@@ -190,6 +176,8 @@ pub struct MovedVariant {
 }
 
 pub struct Store {
+    pub small_ops: i64 = 80,
+    pub large_ops: i64 = 256,
     variants: List<?MovedVariant> = List<?MovedVariant>.new(),
     free: List<u32> = List<u32>.new(),
     // Cumulative costs for graph receipts, not inputs to admission.
@@ -259,13 +247,13 @@ pub fn (s: mut Store)->keep_for_call(
     }
     let insts: usize = g.admission_size()
     let blocks: usize = g.block_rows().len()
-    if !within_large(g) && !(called_once && insts <= SPLICE_INSTS && blocks < SPLICE_BLOCKS) {
+    if !s.within_large(g) && !(called_once && insts <= SPLICE_INSTS && blocks < SPLICE_BLOCKS) {
         return null
     }
-    if within_small(g) {
+    if s.within_small(g) {
         return s->keep_graph(g, p, ix, sig, results, shape, calls, sites, u64.MAX, Account.Small)
     }
-    if !within_large(g) {
+    if !s.within_large(g) {
         return s->keep_graph(g, p, ix, sig, results, shape, calls, sites, ONCE_LIMIT, Account.Once)
     }
     return s->keep_graph(g, p, ix, sig, results, shape, calls, sites, VARIANT_LIMIT, Account.Budget)
@@ -325,7 +313,7 @@ pub fn (s: mut Store)->keep_operator(
         }
         _ => return null
     }
-    if !within_small(g) || g.sanitizer != core::Sanitizer.None {
+    if !s.within_small(g) || g.sanitizer != core::Sanitizer.None {
         return null
     }
     for b in ix.rpo() {

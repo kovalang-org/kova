@@ -604,7 +604,7 @@ pub fn (s: mut Inline)->run(
     s.frames->push(Frame{ variant: VariantId{ index: UNSET, .. }, args: core::Run<ValueId>{ .. } })
     s.ranks->push(LoopRank{ .. })
     let loops: List<bool> = loop_blocks(g, p, ix)
-    let wrapper: bool = within_small(g)
+    let wrapper: bool = store.within_small(g)
     var recursion = Recursion{ on: rules.recursive, .. }
     // A body spliced at its only call grows its caller without bound: only
     // into a caller no other call splices (one past the large size, or one
@@ -615,12 +615,12 @@ pub fn (s: mut Inline)->run(
         Code.Entry => own_once = resolver.called_once(me.id)
         _ => {}
     }
-    let single: bool = rules.once && (!within_large(g) || own_once)
+    let single: bool = rules.once && (!store.within_large(g) || own_once)
     // An iterator's producer between the small and large sizes keeps its
     // size for a large splice on a loop's rare side: its consumers splice
     // it so its loop and their body run as one, and past the large size it
     // would stay a call.
-    let keeps: bool = within_large(g) && !wrapper && resolver.own_producer()
+    let keeps: bool = store.within_large(g) && !wrapper && resolver.own_producer()
     s->find_homes(g, p, ix)
     for b in ix.rpo() {
         let hot: bool = loops.len() != 0 && loops[usize(b.index)]
@@ -657,8 +657,8 @@ pub fn (s: mut Inline)->run(
             }
             let price: i64 = s.price(call, g, ix, store, callee, true)
             let v: Variant = store.variant(callee)
-            let is_small: bool = priced_small(price, v)
-            let spliced_once: bool = single && hot && call.splices_once(v, resolver)
+            let is_small: bool = store.small(price, v.blocks())
+            let spliced_once: bool = single && hot && call.splices_once(v, store, resolver)
             let class: Class
             if price <= 0 && v.slot_bytes == 0 {
                 class = Class.Shrinks
@@ -671,7 +671,7 @@ pub fn (s: mut Inline)->run(
                 !is_small
                 && !spliced_once
                 && !(
-                    priced_large(price, v)
+                    store.large(price, v.blocks())
                     && (
                         hot
                         || (wrapper && b == core::ENTRY)
@@ -740,11 +740,10 @@ pub fn (s: mut Inline)->run(
         // give up on the producer by adding a large rare splice first.
         // A cold large splice in a wrapper should leave the wrapper
         // spliceable too, not expand a chain of calls into one huge body.
-        let wraps: bool = wrapper && site.class == Class.Cold && !priced_small(site.growth, v)
-        if (
-            (site.class == Class.Keep || wraps)
-            && (insts + site.growth > i64(LARGE_OPS) || grown > LARGE_BLOCKS)
-        ) {
+        let wraps: bool = (
+            wrapper && site.class == Class.Cold && !store.small(site.growth, v.blocks())
+        )
+        if (site.class == Class.Keep || wraps) && !store.large(insts + site.growth, grown) {
             counts.placement += 1
             resolver->admission(
                 Admission{
@@ -1028,19 +1027,11 @@ fn (s: Inline).fits_arguments(
     return true
 }
 
-fn priced_small(price: i64, v: Variant) bool {
-    return price <= i64(SMALL_OPS) && v.blocks() <= SMALL_BLOCKS
-}
-
-fn priced_large(price: i64, v: Variant) bool {
-    return price <= i64(LARGE_OPS) && v.blocks() <= LARGE_BLOCKS
-}
-
 // A direct call to a body past the large size that the program calls
 // nowhere else: splicing it leaves the program's code the same size, and
 // closes its homes.
-fn (call: Call).splices_once(v: Variant, resolver: Resolver) bool {
-    if call.shape != null || within_large(v.g) {
+fn (call: Call).splices_once(v: Variant, store: Store, resolver: Resolver) bool {
+    if call.shape != null || store.within_large(v.g) {
         return false
     }
     let target: Code = call.target
@@ -1337,7 +1328,7 @@ fn (s: mut Inline)->claim(
 ) bool {
     let v: Variant = store.variant(callee)
     let ops: usize = v.insts()
-    let repeats: bool = !within_small(v.g) && within_large(v.g)
+    let repeats: bool = !store.within_small(v.g) && store.within_large(v.g)
     if repeats && growth > 0 {
         var credit: u32 = 0
         if heat.hot {
@@ -1715,7 +1706,7 @@ fn (s: mut Inline)->reconsider(
     for s.indexes.len() < inner {
         s.indexes->push(core::Index.new())
     }
-    let wrapper: bool = within_small(store.variant(cut.variant).g)
+    let wrapper: bool = store.within_small(store.variant(cut.variant).g)
     var pending = List<Pending>.new()
     let v: Variant = store.variant(cut.variant)
     let bad: ?core::Fault = s.indexes[inner - 1]->index(v.g, v.p, v.formals() + 1)
@@ -1875,7 +1866,7 @@ fn (s: mut Inline)->admit(
     let callee: VariantId = found
     let price: i64 = s.price(call, g, ix, store, callee, false)
     let v: Variant = store.variant(callee)
-    if !priced_small(price, v) && !(large && priced_large(price, v)) {
+    if !store.small(price, v.blocks()) && !(large && store.large(price, v.blocks())) {
         resolver->admission(
             Admission{
                 at: here,

@@ -22,6 +22,7 @@ def build(kova, out):
         kit.mkdir()
         subprocess.run([kova, '--internal-browser-std', kit], check=True)
         subprocess.run([kova, 'build', '--release', '--target=browser-wasm', '--internal-wasm-maximum-pages=2048',
+                        '--internal-wasm-compact',
                         f'--out-dir={kit}', root], check=True)
         (kit / 'app.d.ts').unlink()
         inputs = Path(kova).resolve().parent / 'kova-runtime/std.inputs'
