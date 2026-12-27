@@ -151,18 +151,32 @@ def prepare(args):
             rows[key] = dict(package='cost')
             compare(key, [*build, '--release', 'cmd/' + name], cwd=str(src), env=compiler_env(source),
                     product=str(products / name), per_lane=True)
-    for package in layouts[0].values():
-        for binary in package['lanes'].values():
-            binary['bytes'] = Path(binary['exe']).stat().st_size
+    controls(out, layouts)
     bench.save(out / 'plan.json', dict(rows=rows, layouts=layouts, launcher=inputs.binary(launcher),
                                       fixtures=str(fixtures), hashes=FIXTURES))
+
+
+def controls(out, layouts):
+    # Different inodes and equal-length paths. Keep the runtime beside each driver.
+    for seed, programs in enumerate(layouts):
+        for name, package in programs.items():
+            lanes = package['lanes']
+            lanes['change'] = lanes.pop('after')
+            lanes['shadow'] = lanes['before']
+            for label, item in lanes.items():
+                source = Path(item['exe'])
+                dest = out / str(seed) / 'run' / label / name / source.name
+                dest.parent.mkdir(parents=True)
+                shutil.copy2(source, dest)
+                if name in ('self', 'cost'):
+                    shutil.copytree(source.with_name('kova-runtime'), dest.with_name('kova-runtime'))
+                lanes[label] = dict(item, exe=str(dest), bytes=dest.stat().st_size)
 
 
 def run(args):
     out = args.out
     prep = bench.read(out / 'plan.json')
     verify(Path(prep['fixtures']))
-    conf = dict(full=False, pair=False, smoke=args.smoke, reps=args.reps)
     bench.EVENTS = (*bench.EVENTS, 'cache-misses:u')
     readings = {}
     for key in prep['rows']:
@@ -171,9 +185,13 @@ def run(args):
             if seed and key.startswith('cost/'):
                 break
             here = out / str(seed)
-            if seed % 2:
-                # Keep round order alternating across layout boundaries too.
-                packages = {name: dict(p, lanes=dict(reversed(p['lanes'].items()))) for name, p in packages.items()}
+            # Latin square: each of the three lanes leads once across three layouts.
+            package = packages[prep['rows'][key]['package']]
+            lanes = package['lanes']
+            package['lanes'] = dict(bench.pair(list(lanes.items()), seed))
+            repeats = {'kmark/progit': 25, 'self/check': 2}.get(key, 1)
+            conf = dict(full=key == 'self/check' and seed == 0, pair=False,
+                        smoke=args.smoke, reps=args.reps * repeats)
             bench.measure(here, key, conf, dict(prep, packages=packages), 0)
             result = bench.read(here / 'runs' / key / 'result.json')
             if result['errors'] or result['excluded']:
@@ -184,22 +202,28 @@ def run(args):
 
 
 def report(readings, packages):
-    def ratios(key, samples):
-        lanes = [[s for s in samples if s['lane'] == lane] for lane in ('before', 'after')]
-        return [statistics.median(b[m] / a[m] for a, b in zip(*lanes, strict=True))
-                for m in ('process_us' if key.startswith(('self/', 'cost/')) else 'cpu_us', 'cycles:u', 'instructions:u')]
-
     def geo(values):
         return [statistics.geometric_mean(v) for v in zip(*values, strict=True)]
+
+    def ratios(key, samples):
+        # The two identical controls bracket the comparison in the unrotated order.
+        metrics = ('process_us' if key.startswith(('self/', 'cost/')) else 'cpu_us', 'cycles:u', 'instructions:u')
+        groups = [[s for s in samples if s['lane'] == lane] for lane in ('before', 'change', 'shadow')]
+        pairs = [[b[m] / (a[m] * c[m]) ** .5 for m in metrics] + [c[m] / a[m] for m in metrics[:2]]
+                 for a, b, c in zip(*groups, strict=True)]
+        return list(map(statistics.median, zip(*pairs)))
 
     def show(name, values, placements, size=None):
         def band(i):
             v = [100 * (p[i] - 1) for p in placements]
-            return f'{100 * (values[i] - 1):+7.2f} [{min(v):+6.2f},{max(v):+6.2f}]'
+            noise = 100 * (max(max(p[3 + i], 1 / p[3 + i]) for p in placements) - 1)
+            return f'{100 * (values[i] - 1):+7.2f} [{min(v):+6.2f},{max(v):+6.2f}] ±{noise:5.2f}'
+        faster = all(max(p[i] for p in placements) < min(min(p[3 + i], 1 / p[3 + i]) for p in placements)
+                     for i in (0, 1))
         print(f'{name:30} {band(0)} {band(1)} {100 * (values[2] - 1):+8.2f}',
-              '' if size is None else f'{100 * (size - 1):+8.2f}')
+              '        ' if size is None else f'{100 * (size - 1):+8.2f}', 'clear' if faster else '')
 
-    print('after / before, %                 CPU [layout range]         cycles [layout range]    instr    bytes')
+    print('change / controls, %              CPU [layout range] ±A/A        cycles [layout range] ±A/A   instr    bytes')
     by_seed = {k: [ratios(k, s) for s in samples] for k, samples in readings.items()}
     rows = {k: list(map(statistics.median, zip(*v))) for k, v in by_seed.items()}
     votes, bands = [], []
@@ -207,7 +231,7 @@ def report(readings, packages):
         lanes = packages[program]['lanes']
         vote = geo([rows[k] for k in keys])
         placements = [geo(group) for group in zip(*(by_seed[k] for k in keys), strict=True)]
-        show(program, vote, placements, lanes['after']['bytes'] / lanes['before']['bytes'])
+        show(program, vote, placements, lanes['change']['bytes'] / lanes['before']['bytes'])
         votes.append(vote)
         bands.append(placements)
         if len(keys) > 1:
@@ -241,6 +265,8 @@ if __name__ == '__main__':
     else:
         for step, token in [('prepare', 'build' if args.llvm_self else 'candidate'), ('run', 'test' if args.smoke else 'measure')]:
             command = [sys.executable, *sys.argv, '--step', step]
+            if step == 'run' and not args.smoke:
+                command = ['setarch', '-R', *command]
             if bench.SHARED_HOST:
                 command = [bench.HEAVY, token, '--', *command]
             sp.run(command, check=True)

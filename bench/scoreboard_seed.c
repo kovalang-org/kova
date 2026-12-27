@@ -191,6 +191,12 @@ int main(int argc, char **argv) {
     }
     struct rusage usage;
     while (wait4(child, &status, 0, &usage) < 0) if (errno != EINTR) die("seed launcher wait4");
+    if (cpu_log) {
+        int fd = open(cpu_log, O_WRONLY | O_APPEND | O_CLOEXEC);
+        if (fd < 0 || dprintf(fd, "%ld %ld %ld %ld\n", usage.ru_minflt, usage.ru_majflt,
+                              usage.ru_nvcsw, usage.ru_nivcsw) < 0 || close(fd))
+            die("seed launcher process counters");
+    }
     int result = outcome(status);
     if (!result && usage_log) {
         uint64_t wall = monotonic_ns() - start;

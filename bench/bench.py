@@ -250,7 +250,8 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
     if timed and 'cwd' in action:
         env['SCORE_PROCESS_LOG'] = str(log.with_suffix('.cpu'))
     p = sp.run(full, env=env, cwd=action.get('cwd', out), stdin=sp.DEVNULL, capture_output=True, timeout=RUN_TIMEOUT)
-    log.with_suffix('.stdout').write_bytes(p.stdout)
+    if action['kind'] != 'compare':
+        log.with_suffix('.stdout').write_bytes(p.stdout)
     log.with_suffix('.stderr').write_bytes(p.stderr)
     if p.returncode or (p.stderr and 'cwd' not in action):
         raise ValueError(f'exit {p.returncode} or unexpected stderr: {log}.stderr')
@@ -275,7 +276,8 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
     if timed:
         rec.update(usage_counts(evidence), **(counts(log.with_suffix('.perf'), EVENTS) if counted else {}))
         if 'cwd' in action:
-            rec['process_us'] = int(log.with_suffix('.cpu').read_text())
+            usage = map(int, log.with_suffix('.cpu').read_text().split())
+            rec.update(zip(('process_us', 'minflt', 'majflt', 'nvcsw', 'nivcsw'), usage, strict=True))
     else:
         peak = int(evidence.read_text())
         if peak <= 0:
