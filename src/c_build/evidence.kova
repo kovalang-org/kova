@@ -127,7 +127,11 @@ pub fn header_profile(io: std::Io) ?store::Key {
     return crypto::sha256(table.profile_bytes())
 }
 
-pub fn (seen: mut Digests)->valid_evidence(bytes: []u8) bool {
+// A successful package build saw no link on the way to its C inputs. The
+// digest checks follow links, so check the names themselves once per build.
+// A dependency or a tool probe need not obey the package's rule.
+pub fn (seen: mut Digests)->valid_evidence(bytes: []u8, home: ?String, io: std::Io) bool {
+    var checked = Set<String>.new()
     var c = Cursor{ .. }
     for c.at < bytes.len() {
         var hash = InputHash.Object
@@ -144,6 +148,26 @@ pub fn (seen: mut Digests)->valid_evidence(bytes: []u8) bool {
             || seen->validate_object(root, bytes, mut rows, false, hash) == ObjectCheck.Stale
         ) {
             return false
+        }
+        if home != null && root == home.bytes() {
+            for row in rows {
+                if !row.path.local || row.source == null || row.source.kind != KIND_FILE {
+                    continue
+                }
+                let file: String = path::clean(
+                    joined(home, String.over(path_name(bytes, row.path))),
+                )
+                for name in path::ancestors(file) {
+                    if name == home || !is_within(home, name) || checked.contains(name) {
+                        break
+                    }
+                    let st: ?fs::Stat!std::IoError = fs::lstat(name, io)
+                    if st.error != null || st == null || st.kind == fs::Kind.Symlink {
+                        return false
+                    }
+                    checked->add(name.clone())
+                }
+            }
         }
     }
     return true
@@ -230,7 +254,7 @@ fn (e: mut Evidence)->probe_result(cache: fs::Dir, key: String, io: std::Io) ?Li
     }
     var c = Cursor{ .. }
     let result: c_table::Span = c->counted_span(hit.bytes)
-    if c.bad || c.at == hit.bytes.len() || !e.digests->valid_evidence(hit.bytes[c.at..]) {
+    if c.bad || c.at == hit.bytes.len() || !e.digests->valid_evidence(hit.bytes[c.at..], null, io) {
         return null
     }
     e->append_proof(hit.bytes[c.at..])

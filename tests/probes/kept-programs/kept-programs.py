@@ -455,6 +455,46 @@ def changed_files():
     same.end()
 
 
+def linked_inputs():
+    """The compiler still opens the same files, but a package fetch drops the link."""
+    if sys.platform != 'linux':
+        return
+    for cc in ('gcc', 'clang'):
+        if not shutil.which(cc, path=base['PATH']):
+            continue
+        env = ON | {'CC': cc}
+        for name, message in [('v', 'is below the link `v`'), ('v/p.h', 'includes `v/p.h`, a link')]:
+            app = work / cc / Path(name).name
+            write(app / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n\n[c]\nsources = ["v/a.c"]\n')
+            write(app / 'src/big.kova', 'import c\n\n#c(never_blocks)\nfn main() u8 {\n    return u8(c::part())\n}\n')
+            write(app / 'c.h', 'unsigned part(void);\n')
+            write(app / 'v/a.c', '#include "p.h"\nunsigned part(void) { return VALUE; }\n')
+            write(app / 'v/p.h', '#define VALUE 0\n')
+            (app / 'r').mkdir()  # Moving the header must not change the package root.
+            product = app / 'kova-out/dev/big'
+            run(app, 'build', env=env)
+            for _ in range(4):  # A discarded trace can leave no receipt.
+                before = product.stat().st_ino
+                run(app, 'build', env=env)
+                if product.stat().st_ino == before:
+                    break
+            else:
+                raise AssertionError((cc, name, 'no receipt hit'))
+            # A change beside an input does not change the input's name.
+            for parent in (app, app / 'v'):
+                swap = parent / '.swap'
+                swap.touch()
+                swap.unlink()
+            run(app, 'build', env=env)
+            assert product.stat().st_ino == before, (cc, name, 'unrelated change')
+            path = app / name
+            path.symlink_to(path.rename(app / 'r' / path.name))
+            cached = tried(app, 'build', env=env)
+            clean = tried(app, 'build', '--no-cache', env=env)
+            assert clean[0] == 1 and 'error[c-left-out]' in clean[2] and message in clean[2], clean
+            assert cached == clean, (cc, name, cached, clean)
+
+
 def changed_program():
     """What the program is made of, the environment, and what lies at the output's place."""
     same = Commands()
@@ -970,7 +1010,7 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (large_file, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
+parts = {'places': (places, projects, budget), 'edits': (large_file, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
          'embed': (embeds,), 'linker': (linker,), 'c-side': (edited_side, changed_checks, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
