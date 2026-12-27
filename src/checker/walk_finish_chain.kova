@@ -433,8 +433,10 @@ fn early_input(a: ast::Arena, e: ast::ExprRef) bool {
         match k {
             ast::ExprKind.Binary => input = k.lhs
             ast::ExprKind.Unary => input = k.operand
+            ast::ExprKind.PathCall => return !k.value
             ast::ExprKind.Name,
             ast::ExprKind.Field,
+            ast::ExprKind.Index,
             ast::ExprKind.Give,
             ast::ExprKind.ArrayLit,
             ast::ExprKind.Interp,
@@ -561,7 +563,7 @@ fn (s: mut Walk)->place_store(
                 if !s->plain(b, got) {
                     match rhs {
                         ast::ExprKind.Give => {}
-                        ast::ExprKind.Field, ast::ExprKind.StructLit => {
+                        ast::ExprKind.Field, ast::ExprKind.StructLit, ast::ExprKind.Index => {
                             var made: checked::ExprKind = s.out.expr(early).kind
                             match made {
                                 checked::ExprKind.Wrap => made = s.out.expr(made.operand).kind
@@ -569,6 +571,13 @@ fn (s: mut Walk)->place_store(
                             }
                             match made {
                                 checked::ExprKind.Variant, checked::ExprKind.StructLit => {}
+                                checked::ExprKind.ListIndex => {
+                                    // An item still belongs to its collection.
+                                    if write.op != null || s.path == 0 {
+                                        s->stop(1909)
+                                        return
+                                    }
+                                }
                                 _ => {
                                     s->stop(1909)
                                     return
@@ -585,6 +594,7 @@ fn (s: mut Walk)->place_store(
                         ast::ExprKind.ArrayLit,
                         ast::ExprKind.Interp,
                         ast::ExprKind.Call,
+                        ast::ExprKind.PathCall,
                         ast::ExprKind.MethodCall,
                         ast::ExprKind.Try => {
                             if s.view || s.path != 0 {
@@ -661,10 +671,7 @@ fn (s: mut Walk)->place_store(
         _ => absent = false
     }
     let custom: bool = (
-        op != null
-        && early == null
-        && !b.time_value(target)
-        && !b.builtin_compound_assignment(target, op)
+        op != null && !b.time_value(target) && !b.builtin_compound_assignment(target, op)
     )
     var func: ?u32 = null
     if op != null && early != null && b.time_value(target) {
@@ -685,6 +692,7 @@ fn (s: mut Walk)->place_store(
             )
             || (
                 write.op != null
+                && !target.is_lanes()
                 && (!target.is_number() || (!target.is_int() && write.op.is_integer_only()))
             )
         )
@@ -702,17 +710,25 @@ fn (s: mut Walk)->place_store(
         }
     }
     let value: ?checked::ExprId
-    if early == null {
-        if custom && op != null {
-            let selected: ?WalkOperation = s->assignment_operation(mut b, src, a, write, op, target)
-            if selected == null {
-                return
-            }
-            types = selected.args
-            func = selected.callee.slot
-        } else {
-            s->sink_expr(mut b, src, a, write.value, target, write.op == null)
+    if custom && op != null {
+        let selected: ?WalkOperation = s->assignment_operation(
+            mut b,
+            src,
+            a,
+            write,
+            op,
+            target,
+            early,
+        )
+        if selected == null {
+            return
         }
+        types = selected.args
+        func = selected.callee.slot
+    } else if early == null {
+        s->sink_expr(mut b, src, a, write.value, target, write.op == null)
+    }
+    if early == null {
         s->literal_fact(input)
         value = s.value
     } else if func != null || s.out.expr(early).type == target {
