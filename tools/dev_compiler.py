@@ -9,7 +9,7 @@ The compiler builds itself until two generations agree (verify_switch.py's boots
 lib/ meanwhile. On Linux it links for both Linux targets; on a Mac, for macOS. Both build for browsers
 (on a Mac, install `wasm-ld` with `brew install lld`).
 `tools/test.py fast` keeps a compiler of its own; this one is for running tools and programs by hand, and is what
-remote_run.py builds on another host.
+remote_run.py builds on another host. For --cross it supplies the same archives as the hosted bootstrap.
 """
 
 import os
@@ -35,7 +35,8 @@ def provision():
 
 
 def main():
-    if len(sys.argv) > 1:
+    cross = sys.argv[1:] == ['--cross']
+    if len(sys.argv) > 1 and not cross:
         sys.exit(__doc__)
     sys.path.insert(0, str(ROOT / 'tools/gate'))
     import verify_switch
@@ -52,8 +53,8 @@ def main():
     os.dup2(2, 1)
     try:
         provision()
-        binary, _ = verify_switch.bootstrap(ROOT, stage, source, mode='hosted' if sys.platform == 'linux' else 'install',
-                                            threaded=True)
+        mode = 'hosted' if cross or sys.platform == 'linux' else 'install'
+        binary, _ = verify_switch.bootstrap(ROOT, stage, source, mode=mode, cross=cross, threaded=True)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f'dev_compiler: {error}')
     (stage / 'bin').symlink_to(os.path.relpath(binary.parent, stage))

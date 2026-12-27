@@ -59,6 +59,8 @@ def darwin(root, work):
         if not os.environ.get('DARWIN_MANIFEST'):
             raise remote_run.NotRun('no hosted Mac built the Darwin archives')
         return Path(os.environ['RUNNER_TEMP']) / 'darwin', os.environ['DARWIN_MANIFEST']
+    if bundle := os.environ.get('KOVA_REMOTE_DARWIN'):
+        return Path(bundle), os.environ['DARWIN_MANIFEST']
 
     def inputs():
         return dict(sources=build_darwin.inputs(root), recipe=runtime.digest(Path(build_darwin.__file__)))

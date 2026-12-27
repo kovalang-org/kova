@@ -758,6 +758,13 @@ def native_tls(target, native, kova):
     return not failed
 
 
+def cross_links(host, probe_words):
+    if not probe_words:
+        return False
+    needed = 'links-linux' if host == 'macos' else 'links-macos'
+    return any(needed in p.links for p in load_probe_runner().discover(PROBES, ','.join(probe_words)))
+
+
 def remote(lane, report, *, tls=False, first=False, selected=None, sampled=False, candidate=None):
     """Run the lane on the target's machine on HEAD's commit; write its rows to `report` and check them.
     `selected`: --filter's `split_filter`,
@@ -772,6 +779,7 @@ def remote(lane, report, *, tls=False, first=False, selected=None, sampled=False
     # In place, use all the machine's CPUs (through remote_run.py, the shared Mac's `share`).
     command = ([sys.executable, *native, f'--jobs={os.cpu_count() or 1}'] if lane == IN_PLACE_LANE else
                [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
+                *(['--cross'] if not selected or cross_links(remote.host, probe_words) else []),
                 *(['--first'] if first else []), '--', 'python3', *native])
     passes = NATIVE[remote.target].passes if case_words or not selected else ()
     rows = {p.name: [] for p in passes}

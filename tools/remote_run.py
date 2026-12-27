@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a command on a commit at a remote build host: macOS on an Apple-silicon Mac, or the arm64 Linux VM on it.
 
-  tools/remote_run.py [--host linux-arm64|linux-arm64-16k|macos] [--at REF] [--no-build] [--first] -- COMMAND [ARG...]
+  tools/remote_run.py [--host linux-arm64|linux-arm64-16k|macos] [--at REF] [--no-build|--cross] [--first] -- COMMAND [ARG...]
   tools/remote_run.py [--host ...] --exec FILE [ARG...]
   tools/remote_run.py setup
 
@@ -18,6 +18,9 @@ lanes, keeps it: on the Mac, a ~/opt/zig-* goes last on the PATH. The default ho
 linux-arm64. Pushes don't wait: each run pushes to a ref of its own, so runs from any checkout, of one commit or
 several, never fail each other's. Ending the caller ends the run. Exit 75 with "not run: ..." when
 KOVA_REMOTE_HOST is unset, the Mac is unreachable, the VM won't start or the connection drops: never a pass.
+
+For probes that link for the other system, --cross builds its archives from the same commit in a fresh checkout.
+The Mac receives the Linux kits; the VM receives the Darwin archives. Both check the same artifacts as in CI.
 
 One physical Mac runs both hosts, so a COMMAND run, on either, is heavy: one at a time on the Mac (heavy.lock
 there), whatever its host; a second caller waits and says for whom. A COMMAND is arbitrary and the build before
@@ -46,6 +49,7 @@ The same file runs on the Mac and in the VM, sent over ssh, so it stays Python 3
 """
 
 import base64
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import os
@@ -92,12 +96,39 @@ class NotRun(Exception):
 # The caller's side.
 
 def usage():
-    say('usage: tools/remote_run.py [--host ' + '|'.join(HOSTS) + '] [--at REF] [--no-build] [--first] -- COMMAND [ARG...]'
+    say('usage: tools/remote_run.py [--host ' + '|'.join(HOSTS) + '] [--at REF] [--no-build|--cross] [--first] -- COMMAND [ARG...]'
         ' | tools/remote_run.py [--host HOST] --exec FILE [ARG...] | tools/remote_run.py setup')
     return 2
 
 
+def cross_artifact(repo, sha, darwin=False):
+    """Build on the producing host, with its current toolchain and only committed sources."""
+    with cleanup, tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp, 'src')
+        must(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(repo), str(src)], 'clone for cross build')
+        must(['git', 'checkout', '--quiet', '--detach', sha], 'checkout for cross build', cwd=src)
+        if darwin:
+            output = Path(tmp, 'darwin')
+            command = ['python3', '-B', 'tools/build_darwin.py', output]
+        else:
+            from shared_host import SHARED_HOST
+            queue = [src / 'tools/heavy.sh', 'build', '--'] if SHARED_HOST else []
+            output = Path(tmp, 'kits.tar.gz')
+            command = [*queue, sys.executable, '-B', 'tools/release/linux_kits.py', output]
+        # A failed build fails the lane; exit 75 would mean the host was unreachable.
+        with tempfile.TemporaryFile(mode='w+') as digest:
+            if timed(output.name, command, cwd=src, stdout=digest):
+                raise SystemExit('remote_run: cross build failed')
+            digest.seek(0)
+            expected = digest.read().strip()
+            if len(expected) != 64:
+                raise SystemExit('remote_run: expected the cross build to print its SHA-256')
+        archive = shutil.make_archive(str(output), 'gztar', output) if darwin else output
+        return Path(archive).read_bytes(), expected
+
+
 def caller(argv):
+    cross = False
     host, ref, build, first, payload = 'linux-arm64', None, True, False, None
     if argv != ['setup']:
         while argv and argv[0] not in ('--', '--exec'):
@@ -107,11 +138,13 @@ def caller(argv):
                 ref, argv = argv[1], argv[2:]
             elif argv[0] == '--no-build':
                 build, argv = False, argv[1:]
+            elif argv[0] == '--cross':
+                cross, argv = True, argv[1:]
             elif argv[0] == '--first':
                 first, argv = True, argv[1:]
             else:
                 return usage()
-        if len(argv) < 2:
+        if len(argv) < 2 or (cross and (not build or argv[0] == '--exec')):
             return usage()
         if argv[0] == '--exec':
             with open(argv[1], 'rb') as f:
@@ -136,8 +169,11 @@ def caller(argv):
                    if Path(arg).parent == program.parent and not os.path.lexists(arg)]
         args = ['@mac-exec', host, program.name, str(len(outputs)), *outputs, *argv[2:]]
     else:
-        if ref is None and git('status', '--porcelain', '--untracked-files=no'):
-            say('uncommitted changes are not included')
+        if (ref is None or (cross and ref == 'HEAD')) and git('status', '--porcelain'):
+            say(f'running commit {sha[:12]}; uncommitted changes are not included')
+        digest = 'darwin' if cross else ''
+        if cross and host == 'macos':
+            payload, digest = cross_artifact('.', sha)
         # A ref per run, which nothing else creates or moves: two runs pushing at once, of the same commit or
         # not, never meet on a ref (a shared one fails the push that loses the race to update it).
         run_ref = f'refs/runs/{sha}-{os.urandom(6).hex()}'
@@ -153,7 +189,7 @@ def caller(argv):
         if not pushed(push.stdout, run_ref):
             sys.stderr.write(push.stdout + push.stderr)
             raise NotRun(f'push to {dest}:kova.git failed (missing? tools/remote_run.py setup)')
-        args = ['@mac', host, sha, run_ref, str(int(build)), str(int(first)), *argv[1:]]
+        args = ['@mac', host, sha, run_ref, str(int(build)), str(int(first)), digest, *argv[1:]]
     # The user's login shell, its environment recorded for mac_env before python3 starts.
     login = f'{LOGIN_ENV}=$(/usr/bin/env -0 | /usr/bin/base64) exec python3 "$@"'
     source = here.with_name('executable.py').read_text() + '\n' + here.read_text()
@@ -233,6 +269,7 @@ def unframe(fd=0):
 children = []
 guard = threading.Lock()  # orders starting a child against the caller going away
 gone = threading.Event()
+cleanup = threading.Lock()  # let temporary cross builds unwind before the watcher exits the process
 vm_busy = threading.Lock()  # a VM start or stop, which the caller going away lets finish: cut short, it strands the VM
 
 
@@ -248,7 +285,8 @@ def watch_caller():
         with vm_busy:
             for child in list(children):
                 stop(child)
-            os._exit(NOT_RUN)
+            with cleanup:
+                os._exit(NOT_RUN)
     threading.Thread(target=watch, daemon=True).start()
 
 
@@ -304,7 +342,19 @@ def timed(label, argv, **kw):
     return code
 
 
-def checkout_build_run(repo, runs, sha, build, command):
+def cross_env(work, digest, payload):
+    """Lay out the downloaded artifact as the hosted bootstrap expects it."""
+    if sys.platform == 'darwin':
+        Path(work, 'kits.tar.gz').write_bytes(payload)
+        return dict(os.environ, RUNNER_TEMP=work, LINUX_KITS=digest)
+    archive = Path(work, 'darwin.tar.gz')
+    archive.write_bytes(payload)
+    bundle = Path(work, 'darwin')
+    shutil.unpack_archive(archive, bundle, filter='data')
+    return dict(os.environ, KOVA_REMOTE_DARWIN=str(bundle), DARWIN_MANIFEST=digest)
+
+
+def checkout_build_run(repo, runs, sha, build, command, digest='', payload=None):
     """A fresh worktree at one fixed path per host."""
     src = runs / 'src'
     git = ['git', '--git-dir=' + str(repo)]
@@ -312,34 +362,46 @@ def checkout_build_run(repo, runs, sha, build, command):
     shutil.rmtree(src, ignore_errors=True)
     must(git + ['worktree', 'prune'], 'git worktree prune')
     must(git + ['worktree', 'add', '--detach', '--quiet', str(src), sha], 'git worktree add')
-    if build:
-        if not (src / BUILDER).exists():
-            raise NotRun(f'{sha[:12]} has no {BUILDER} to build its compiler with; pass --no-build')
-        code = timed(BUILDER, ['python3', '-B', BUILDER], cwd=src)
-        if code != 0:
-            say('the build failed; command not run')
-            return code
-    return timed(shlex.join(command), command, cwd=src)
+    with ExitStack() as stack:
+        args, env = [], None
+        if digest:
+            stack.enter_context(cleanup)
+            # Even on disconnect, remove the compiler containing the transferred archives under the host lock.
+            stack.callback(subprocess.run, git + ['worktree', 'remove', '--force', str(src)],
+                           stdin=subprocess.DEVNULL, check=True)
+            env = cross_env(stack.enter_context(tempfile.TemporaryDirectory()), digest, payload)
+            args = ['--cross']
+        if build:
+            if not (src / BUILDER).exists():
+                raise NotRun(f'{sha[:12]} has no {BUILDER} to build its compiler with; pass --no-build')
+            code = timed(BUILDER, ['python3', '-B', BUILDER, *args], cwd=src, env=env)
+            if code != 0:
+                say('the build failed; command not run')
+                return code
+        return timed(shlex.join(command), command, cwd=src)
 
 
-def mac(host, sha, run_ref, build, first, *command):
+def mac(host, sha, run_ref, build, first, digest, *command):
     home = Path.home()
     runs = mac_env(home)
     # The ref only carried the push: the commit's objects outlive it by git's two-week prune grace, and
     # dropping it before anything can be interrupted leaves none behind.
     subprocess.run(['git', '--git-dir=' + str(home / 'kova.git'), 'update-ref', '-d', run_ref],
                    stdin=subprocess.DEVNULL)
+    payload = unframe() if host == 'macos' and digest else None
     watch_caller()
     holder = f'{host} at {sha[:12]}'
     with heavy(runs, holder, first == '1'):
         say(holder)
         if host == 'macos':
-            return checkout_build_run(home / 'kova.git', runs / 'macos', sha, build == '1', list(command))
+            return checkout_build_run(home / 'kova.git', runs / 'macos', sha, build == '1', list(command), digest, payload)
+        if digest:
+            payload, digest = cross_artifact(home / 'kova.git', sha, darwin=True)
         with lock(runs / 'linux.lock', 'the VM', holder):
             boot_vm(home, PAGE_SIZES[host])
             source = globals()['S']
-            code, _ = spawn(vm_ssh(home, shlex.join(['python3', '-c', BOOT, source, '@vm', sha, build, *command])),
-                            stdin=subprocess.PIPE)
+            code, _ = spawn(vm_ssh(home, shlex.join(['python3', '-c', BOOT, source, '@vm', sha, build, digest, *command])),
+                            stdin=subprocess.PIPE, feed=payload)
             stop_vm()
     if code == 255:
         raise NotRun('lost the connection to the VM (or the command exited 255)')
@@ -518,7 +580,8 @@ def page_size_of(home):
     return int(must(vm_ssh(home, probe), 'checking the VM'))
 
 
-def vm(sha, build, *command):
+def vm(sha, build, digest, *command):
+    payload = unframe() if digest else None
     home = Path.home()
     repo = home / 'kova.git'
     watch_caller()
@@ -526,7 +589,7 @@ def vm(sha, build, *command):
         must(['git', 'init', '--bare', '--quiet', str(repo)], 'git init')
         (repo / 'objects' / 'info' / 'alternates').write_text('/mnt/kova.git/objects\n')
     (home / 'kova-runs').mkdir(exist_ok=True)
-    return checkout_build_run(repo, home / 'kova-runs', sha, build == '1', list(command))
+    return checkout_build_run(repo, home / 'kova-runs', sha, build == '1', list(command), digest, payload)
 
 
 def setup(vm_config):

@@ -369,6 +369,19 @@ class Filter(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertEqual(tc.split_filter([word]), ([f'={name}'], [], {name}))
 
+    def test_remote_probes_request_the_other_systems_archives(self):
+        for lane in tc.REMOTE_LANES:
+            with self.subTest(lane=lane), patch.object(tc, 'IN_PLACE_LANE', None), \
+                    patch.object(tc, 'run_streamed', lane_output(returncode=75, stdout='')) as run, \
+                    tempfile.TemporaryDirectory() as tmp, patch('sys.stdout', io.StringIO()):
+                mac = lane == 'macos-arm64'
+                for selected, cross in ((None, True), ((['a'], [], {'a'}), False),
+                                        (([], ['kept-programs-edits'], set()), False),
+                                        (([], ['kept-programs'], set()), mac),
+                                        (([], ['static-macho'], set()), not mac)):
+                    tc.remote(lane, Path(tmp) / 'report.jsonl', selected=selected)
+                    self.assertEqual('--cross' in run.call_args.args[0], cross)
+
     def test_a_filtered_remote_run_passes_its_words_and_judges_only_the_selected_cases(self):
         a = json.dumps({'case': 'a', 'status': 'pass'})
         ran = lane_output(returncode=0, stdout=''.join(f'{tc.ROW}{p.name} {a}\n'

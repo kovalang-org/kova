@@ -32,6 +32,7 @@ class Probe:
     variant: str = ''
     fast: bool = True
     only: tuple = ()  # (kind, why) of each `# linux-only` or `# x86-64-only` line that covers it; (): runs anywhere
+    links: tuple = ()  # systems whose link archives a remote build must supply
     tools: tuple = ()  # mandatory inputs, unlike skippable # needs
     out_of_line: tuple = ()  # `# out-of-line:` names: functions no call splices (KOVA_INTERNAL_OUT_OF_LINE)
 
@@ -100,6 +101,7 @@ class Probe:
             only = tuple((kind, value) for kind, value in found if kind in ONLY)
             tools = tuple(tool for kind, value in found if kind == 'requires' for tool in value.split())
             return cls(script, tuple(needs), serial, opt_in, variant=variant, only=only, tools=tools,
+                       links=tuple(k for k in kinds if k.startswith('links-')),
                        fast=tier is None and (not fast or variant in fast), out_of_line=tuple(out_of_line))
 
         return [covering(v) for v in variants or ['']]
@@ -111,7 +113,7 @@ ONLY = {'linux-only': ('Linux only', lambda: sys.platform == 'linux'),
         'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64')),
         'links-macos': ('no macOS archives', lambda: not no_macos_archives()),
         'emscripten': ('no Emscripten', lambda: shutil.which('emcc') is not None)}
-SCOPED = (*ONLY, 'requires')
+SCOPED = (*ONLY, 'links-linux', 'requires')
 SCOPED_LINE = re.compile(rf'# (?P<kind>{"|".join(SCOPED)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
 
 
