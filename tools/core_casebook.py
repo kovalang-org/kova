@@ -837,7 +837,7 @@ class Places(Images):
 
 # Each fixture checks for itself which owners are dropped, and when, and a snapshot or the source states what the others
 # print. core_computed.py's `owners` computes every drop of its values apart from any compiler.
-OWNERSHIP_DIGEST = '3f085ff13954d085699967367faf814f84a50bf323f38dd9a6316a2b50395560'
+OWNERSHIP_DIGEST = '1b3e288120e2e38f8224477fb40ede724a146c5b939c20dcb9f2439a54febfa4'
 OWNERSHIP_RECEIPT = f'core casebook: ownership source={OWNERSHIP_DIGEST} commands=184 native+LLVM'
 
 

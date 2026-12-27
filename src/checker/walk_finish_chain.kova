@@ -4,10 +4,14 @@ import kova_compiler::diag
 import kova_compiler::tables
 
 fn place_candidate(k: ast::ExprKind) bool {
+    return place_candidate_in(k, false)
+}
+
+fn place_candidate_in(k: ast::ExprKind, twin: bool) bool {
     match k {
         ast::ExprKind.Call => return true
         ast::ExprKind.PathCall => return !k.value
-        ast::ExprKind.MethodCall => return k.arrow
+        ast::ExprKind.MethodCall => return twin || k.arrow
         _ => return false
     }
 }
@@ -118,27 +122,29 @@ struct WalkPlaceHead {
     projections: usize = 0,
 }
 
+// Find the same object when locating a call and when binding the path
+// back from it. Grouping neither adds a projection nor changes its base.
+fn projection_object(a: ast::Arena, k: ast::ExprKind) ?ast::ExprRef {
+    match k {
+        ast::ExprKind.Field => return k.object.strip_parens(a)
+        ast::ExprKind.Index => return k.object.strip_parens(a)
+        _ => return null
+    }
+}
+
 fn place_head(a: ast::Arena, e: ast::ExprRef, twin: bool) WalkPlaceHead {
     var base: ast::ExprRef = e
     var projections: usize = 0
     for {
         let k: ast::ExprKind = a.expr(base).kind
-        match k {
-            ast::ExprKind.Field => base = k.object
-            ast::ExprKind.Index => base = k.object
-            ast::ExprKind.MethodCall => {
-                if twin || k.arrow {
-                    return WalkPlaceHead{ call: base, projections: projections }
-                }
-                return WalkPlaceHead{ .. }
+        let parent: ?ast::ExprRef = projection_object(a, k)
+        if parent == null {
+            if place_candidate_in(k, twin) {
+                return WalkPlaceHead{ call: base, projections: projections }
             }
-            _ => {
-                if place_candidate(k) {
-                    return WalkPlaceHead{ call: base, projections: projections }
-                }
-                return WalkPlaceHead{ .. }
-            }
+            return WalkPlaceHead{ .. }
         }
+        base = parent
         projections += 1
     }
 }
@@ -197,16 +203,14 @@ fn (s: mut Walk)->bound_step(
         return t
     }
     let k: ast::ExprKind = a.expr(e).kind
-    let parent: ast::ExprRef
     match k {
-        ast::ExprKind.Field => parent = k.object
-        ast::ExprKind.Index => parent = k.object
         ast::ExprKind.Slice => {
             if !bound.collection || e != bound.target || s.depth >= 96 || k.colon != null {
                 return s->stop(1909)
             }
             s.depth += 1
-            let source: checked::Type = s->bound_path(mut b, src, a, k.object, bound, t)
+            let object: ast::ExprRef = k.object.strip_parens(a)
+            let source: checked::Type = s->bound_path(mut b, src, a, object, bound, t)
             if s.reason != 0 || b.returned_list(source) == null {
                 s.depth -= 1
                 return s->stop(1909)
@@ -232,9 +236,10 @@ fn (s: mut Walk)->bound_step(
             s.depth -= 1
             return slice
         }
-        _ => return s->stop(1909)
+        _ => {}
     }
-    if s.depth >= 96 {
+    let parent: ?ast::ExprRef = projection_object(a, k)
+    if parent == null || s.depth >= 96 {
         return s->stop(1909)
     }
     s.depth += 1
@@ -794,7 +799,7 @@ fn (b: BodyInput).returned_list(t: checked::Type) ?checked::Type {
 fn collection_base(a: ast::Arena, e: ast::ExprRef, twin: bool) ?ast::ExprRef {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
-        ast::ExprKind.Slice => return place_head(a, k.object, twin).call
+        ast::ExprKind.Slice => return place_head(a, k.object.strip_parens(a), twin).call
         _ => return place_head(a, e, twin).call
     }
 }
@@ -821,7 +826,7 @@ fn (s: mut Walk)->returned_receiver(
 fn returned_range(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
-        ast::ExprKind.Slice => return place_base(a, k.object)
+        ast::ExprKind.Slice => return place_base(a, k.object.strip_parens(a))
         _ => return null
     }
 }

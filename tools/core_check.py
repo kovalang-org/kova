@@ -364,7 +364,7 @@ def projected_take(kova, out, env, report, test_agreement):
 def tagged_owners(kova, out, env, report, test_agreement, llvm_build, execute):
     """Run the corpus oracles, including the intended failed try."""
     variants = (
-        ('memory/mut_result', 'test', [True] * 19),
+        ('memory/mut_result', 'test', [True] * 22),
         ('errors/try_field_move', 'test', [True] * 4),
         ('memory/dev_boxed_drop_chain', 'test', [True] * 3),
         ('memory/dev_boxed_drop_chain', 'build', []),
