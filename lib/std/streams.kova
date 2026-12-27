@@ -57,6 +57,11 @@ fn (input: BufferedReader<R>).drained() bool {
     return input.start == input.end && !input.ended && input.failed == null
 }
 
+// Whether a line scan gave null because the stream ended.
+fn (input: BufferedReader<R>).at_end() bool {
+    return input.ended && !input.has_buffered()
+}
+
 // Whether a read that stopped had already buffered part of the next line.
 fn (input: BufferedReader<R>).has_buffered() bool {
     return input.start < input.end
@@ -91,9 +96,19 @@ pub fn (input: mut BufferedReader<R>)->read_line(
     if longest == 0 {
         panic("input->read_line(0, io), whose longest line is 0 bytes, reads no line: give the longest line a peer may send, as 4096")
     }
-    try input.ready("input->read_line", io)
-    // The bytes after `input.start` searched for a `\n` so far.
     var seen: usize = 0
+    return try input->scan_line(longest, mut seen, true, io)
+}
+
+// With no wait, null also means the buffered line needs more bytes. Resume with
+// the same count of bytes searched, even if a fill moved the line in the buffer.
+fn (input: mut BufferedReader<R>)->scan_line(
+    longest: usize,
+    seen: mut usize,
+    wait: bool,
+    io: std::Io,
+) ?String!std::IoError in input {
+    try input.ready("input->read_line", io)
     for {
         let at: usize = input.start + seen
         let i: usize = at + os::find_byte(input.data[at..<input.end], '\n')
@@ -101,9 +116,10 @@ pub fn (input: mut BufferedReader<R>)->read_line(
             if i - input.start > longest {
                 return input->fail(std::IoError.LineTooLong)
             }
+            seen.* = 0
             return input->take(i, i + 1)
         }
-        seen = input.end - input.start
+        seen.* = input.end - input.start
         if seen > longest {
             return input->fail(std::IoError.LineTooLong)
         }
@@ -111,7 +127,11 @@ pub fn (input: mut BufferedReader<R>)->read_line(
             if seen == 0 {
                 return null
             }
+            seen.* = 0
             return input->take(input.end, input.end)
+        }
+        if !wait {
+            return null
         }
         try input->fill(longest, io)
     }

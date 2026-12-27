@@ -1,0 +1,91 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+// In the simulated network the two ends can take turns in one task. Every write
+// below must get to the peer before it sends another byte of the response.
+test "split interim heads and a partial final head leave the upload and connection usable" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io().within(5s)
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.new(http::Method.Put, "http://peer/a")
+    let first = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Hints\r\nX-Hint: one\r\n\r\nHTTP/1.1 201 X\r\nContent-Length: 6\r\nX-Note: st"
+    var out = try http::ClientStream.open_with_length(client, request, u64(first.len()), io)
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var input = std::BufferedReader<net::ReadHalf>.new(own halves.reader)
+    var output: net::WriteHalf = own halves.writer
+    for {
+        let line: ?String = try input->read_line(65536, io)
+        if line == null || line.len() == 0 {
+            break
+        }
+    }
+    var buf = [1]u8.filled(0)
+    for i in 0..<first.len() {
+        try output->write(first[i..<(i + 1)], io)
+        testing::expect(try out->write("x", io) == http::Upload.Sent)
+        let piece: ?[]u8 = try input->read(mut buf, io)
+        testing::expect(piece != null && piece[0] == 'x')
+    }
+    try output->write("ored\r\n\r\nstored", io)
+    var got: http::ClientResponse = try (own out).finish(io)
+    testing::expect(got.status == 201)
+    testing::expect(got.headers.first("x-hint") == null)
+    testing::expect(got.headers.first("x-note") == "stored")
+    testing::expect(try got.body->read_all(64, io) == "stored")
+
+    let next = try http::ClientStream.open(client, request, io)
+    testing::expect(try input->read_line(65536, io) == "PUT /a HTTP/1.1")
+    (own next).discard()
+}
+
+test "the head budget survives a pause in a field" (sim: testing::World) {
+    let io: std::Io = sim.io().within(5s)
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.new(http::Method.Put, "http://peer/a")
+    let start = "HTTP/1.1 201 X\r\nContent-Length: 0\r\nX-Note: "
+    let fill = String.from(List<u8>.filled(65536 - start.len() - 4, 'x'))
+    for suffix in ["x\r\n\r\n", "xx\r\n\r\n", "xxxxx"] {
+        var out = try http::ClientStream.open_with_length(client, request, 1, io)
+        var peer: net::Connection = try listener->accept(io)
+        try peer->write("${start}${fill}", io)
+        testing::expect(try out->write("x", io) == http::Upload.Sent)
+        try peer->write(suffix, io)
+        let got: http::ClientResponse!std::IoError = (own out).finish(io)
+        if suffix == "x\r\n\r\n" {
+            testing::expect(got.error == null && got.status == 201)
+        } else {
+            testing::expect(got.error == std::IoError.TooLarge)
+        }
+    }
+}
+
+test "a partial response still ends at the deadline or the peer's close" (sim: testing::World) {
+    let io: std::Io = sim.io().within(5s)
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.new(http::Method.Put, "http://peer/a")
+    var out = try http::ClientStream.open(client, request, io)
+    try send_partial(mut listener, io)
+    let wrote: http::Upload!std::IoError = out->write("one", io)
+    testing::expect(wrote.error == std::IoError.BadResponse)
+    let closed: http::ClientResponse!std::IoError = (own out).finish(io)
+    testing::expect(closed.error == std::IoError.BadResponse)
+
+    var second = try http::ClientStream.open(client, request, io)
+    var peer: net::Connection = try listener->accept(io)
+    try peer->write("HTTP/1.1 100 Cont", io)
+    testing::expect(try second->write("one", io) == http::Upload.Sent)
+    let stalled: http::ClientResponse!std::IoError = (own second).finish(io)
+    testing::expect(stalled.error == std::IoError.TimedOut)
+}
+
+fn send_partial(listener: mut net::Listener, io: std::Io) !std::IoError {
+    var peer: net::Connection = try listener->accept(io)
+    try peer->write("HTTP/1.1 201 X\r\nX-Note: partial", io)
+}

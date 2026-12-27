@@ -10,7 +10,6 @@
 import std
 import std::ascii
 import std::json
-import std::mem
 import std::net
 import std::os
 import std::ptr
@@ -538,8 +537,8 @@ fn (wire: Wire).sent() {
 fn (wire: Wire).heard(io: std::Io) bool {
     let link: Link = wire.input.source()
     let functions: ?Secured = link.tls
-    if functions == null || !wire.input.drained() {
-        return true
+    if functions == null {
+        return os::net_stale(io.world(), wire.socket)
     }
     let heard: fn(Ptr<tls::Connection>, std::Io) bool = functions.heard
     return heard(link.secure, io)
@@ -585,8 +584,13 @@ struct Outgoing {
     wire: Wire,
     head_size: usize,
     following: bool,
-    // The head of the answer that came while the body went.
-    answer: ?AnswerHead,
+    // Complete lines are parsed once. The wire keeps the unfinished line.
+    answer: AnswerHead,
+    left: usize,
+    seen: usize,
+    after_location: bool,
+    answered: bool,
+    silent: bool,
     // The sending has ended: the peer refused, with `answer`, or closed, with `closed`.
     refused: bool,
     // What a close with no answer gives: `Reset`, or the write's failure.
@@ -601,7 +605,12 @@ fn Outgoing.on(wire: own Wire, head_size: usize) Outgoing {
         wire: own wire,
         head_size: head_size,
         following: false,
-        answer: null,
+        answer: AnswerHead.new(),
+        left: head_size,
+        seen: 0,
+        after_location: false,
+        answered: false,
+        silent: true,
         refused: false,
         closed: std::IoError.Reset,
         failed: null,
@@ -650,7 +659,7 @@ fn (going: mut Outgoing)->put_raw(bytes: []u8, io: std::Io) !std::IoError {
         if going.refused || from == bytes.len() {
             return
         }
-        if going.answer != null {
+        if going.answered {
             // An answer under 400 came: the body goes on, and only a close ends it.
             let wrote: !std::IoError = std::IoError.of(
                 os::net_write(io.world(), io.stop(), going.wire.socket, bytes[from..]),
@@ -699,46 +708,32 @@ fn (going: mut Outgoing)->closing(e: std::IoError) {
 // TLS peer's records that give no answer, as a NewSessionTicket, are read and the body goes
 // on.
 fn (going: mut Outgoing)->hear(io: std::Io) {
-    if !going.wire.heard(io) {
-        return
+    let read: !std::IoError = going->read_answer(going.refused, io)
+    if read.error != null {
+        let e: std::IoError = read.error
+        // A TLS peer's alert, or a record that doesn't open, is no close: its failure.
+        let stuck: bool = e == std::IoError.Cancelled || e == std::IoError.TimedOut
+        if stuck || e == std::IoError.TlsFailed || !going.silent {
+            going.failed = e
+        } else if !going.refused {
+            going.refused = true
+            going.closed = std::IoError.Reset
+        }
+    } else if going.answered && going.answer.status >= 400 {
+        going.refused = true
     }
-    for {
-        var silent = true
-        let head: AnswerHead!std::IoError = read_head_of_answer(
-            mut going.wire.input,
-            going.head_size,
-            going.following,
-            mut silent,
-            io,
-        )
-        if head.error != null {
-            let e: std::IoError = head.error
-            // A TLS peer's alert, or a record that doesn't open, is no close: its failure.
-            let stuck: bool = e == std::IoError.Cancelled || e == std::IoError.TimedOut
-            if stuck || e == std::IoError.TlsFailed || !silent {
-                going.failed = e
-            } else if !going.refused {
-                going.refused = true
-                going.closed = std::IoError.Reset
-            }
-            return
+}
+
+fn (going: mut Outgoing)->finish_answer(io: std::Io) !std::IoError {
+    let failed: ?std::IoError = going.failed
+    if failed != null {
+        return failed
+    }
+    if !going.answered {
+        if going.refused {
+            return going.closed
         }
-        if head.status == 101 {
-            // A switch of protocol no request asked for: what follows isn't HTTP.
-            going.failed = std::IoError.BadResponse
-            return
-        }
-        if head.status >= 200 {
-            if head.status >= 400 {
-                going.refused = true
-            }
-            going.answer = own head
-            return
-        }
-        if !going.refused && going.wire.drained() {
-            // A `1xx`, and nothing after it yet: the body goes on, watched.
-            return
-        }
+        try going->read_answer(true, io)
     }
 }
 
@@ -755,28 +750,13 @@ fn (going: own Outgoing).response(
     io: std::Io,
 ) ClientResponse!std::IoError {
     var o: Outgoing = own going
-    silent.* = o.answer == null
-    let failed: ?std::IoError = o.failed
-    if failed != null {
-        return failed
+    let read: !std::IoError = o->finish_answer(io)
+    silent.* = o.silent
+    if read.error != null {
+        return read.error
     }
-    let early: ?AnswerHead = mem::replace(mut o.answer, null)
-    if early != null {
-        let keep: bool = !o.refused && !early.close
-        return client.response(own o.wire, own early, head_only, url, key, keep, accepting, io)
-    }
-    if o.refused {
-        return o.closed
-    }
-    let head: AnswerHead = try read_answer(
-        mut o.wire.input,
-        o.head_size,
-        o.following,
-        mut silent,
-        io,
-    )
-    let keep: bool = !head.close
-    return client.response(own o.wire, own head, head_only, url, key, keep, accepting, io)
+    let keep: bool = !o.refused && !o.answer.close
+    return client.response(own o.wire, own o.answer, head_only, url, key, keep, accepting, io)
 }
 
 // The response of `head` on `wire`, its body framed as the head says, which gives the
@@ -969,7 +949,7 @@ fn target_of(url: String) Target!std::IoError {
     }
 }
 
-// A response's head, read whole.
+// A response's head. A zero status means its first line hasn't arrived yet.
 struct AnswerHead {
     status: u16,
     headers: Headers,
@@ -979,57 +959,82 @@ struct AnswerHead {
     close: bool,
 }
 
-// The head of the next answer on `input` that isn't a `1xx`, each at most `size` bytes.
-// `silent`: no byte of an answer came.
-fn read_answer(
-    input: mut std::BufferedReader<Link>,
-    size: usize,
-    following: bool,
-    silent: mut bool,
-    io: std::Io,
-) AnswerHead!std::IoError {
-    silent.* = true
-    for {
-        let head: AnswerHead = try read_head_of_answer(mut input, size, following, mut silent, io)
-        if head.status >= 200 {
-            return head
-        }
-        if head.status == 101 {
-            // A switch of protocol no request asked for: what follows isn't HTTP.
-            return std::IoError.BadResponse
-        }
-    }
-}
-
-// One head on `input`, of at most `size` bytes.
-fn read_head_of_answer(
-    input: mut std::BufferedReader<Link>,
-    size: usize,
-    following: bool,
-    silent: mut bool,
-    io: std::Io,
-) AnswerHead!std::IoError {
-    var head = AnswerHead{
+fn AnswerHead.new() AnswerHead {
+    return AnswerHead{
         status: 0,
         headers: Headers.new(),
         chunked: false,
         length: null,
         close: false,
     }
-    var left: usize = size
-    let first: ?String!std::IoError = input->read_line(left, io)
-    if first.error == std::IoError.LineTooLong {
-        silent.* = false
-        return std::IoError.TooLarge
+}
+
+// During an upload only fill from a ready connection. Once the send ends, wait
+// for the rest of the same line and head, skipping interim heads in either case.
+fn (going: mut Outgoing)->read_answer(wait: bool, io: std::Io) !std::IoError {
+    for {
+        let line: ?String!std::IoError = read_head_line(
+            mut going.wire.input,
+            mut going.left,
+            mut going.seen,
+            wait,
+            io,
+        )
+        if line.error == std::IoError.LineTooLong {
+            going.silent = false
+            return std::IoError.TooLarge
+        }
+        if line.error != null {
+            if going.seen != 0 {
+                going.silent = false
+            }
+            return line.error
+        }
+        if line == null {
+            if going.wire.input.at_end() {
+                return std::IoError.BadResponse
+            }
+            if !going.wire.heard(io) {
+                return
+            }
+            try going.wire.input->fill(going.left, io)
+            if going.wire.input.has_buffered() {
+                going.silent = false
+            }
+            continue
+        }
+        going.silent = false
+        if going.answer.status == 0 {
+            try going.answer->status_line(line)
+        } else if line.len() != 0 {
+            let redirect: bool = going.following && redirect_status(going.answer.status)
+            try going.answer->field(
+                line,
+                redirect,
+                mut going.after_location,
+                going.wire.input.last_line_had_crlf(),
+            )
+        } else {
+            if !going.wire.input.last_line_had_lf() || going.answer.status == 101 {
+                return std::IoError.BadResponse
+            }
+            if going.answer.status >= 200 {
+                if going.answer.chunked && going.answer.length != null {
+                    // RFC 9112 6.3: the chunks frame it, and the connection closes after it.
+                    going.answer.length = null
+                    going.answer.close = true
+                }
+                going.answered = true
+                return
+            }
+            going.answer = AnswerHead.new()
+            going.left = going.head_size
+            going.after_location = false
+        }
     }
-    if first.error != null {
-        return first.error
-    }
-    if first == null {
-        return std::IoError.BadResponse
-    }
-    silent.* = false
-    left = if_room(left, first.len() + 2)
+}
+
+fn (head: mut AnswerHead)->status_line(first: String) !std::IoError {
     // `HTTP/1.1 200 OK`: the version, the status and a reason, which says nothing.
     if (
         first.len() < 12
@@ -1047,68 +1052,53 @@ fn read_head_of_answer(
     }
     head.status = u16(code)
     head.close = first[7] == '0'
-    let redirect: bool = following && redirect_status(head.status)
-    var after_location = false
-    for {
-        let line: ?String!std::IoError = read_field_line(mut input, mut left, io)
-        if line.error == std::IoError.LineTooLong {
-            return std::IoError.TooLarge
-        }
-        if line.error != null {
-            return line.error
-        }
-        if line == null {
-            return std::IoError.BadResponse
-        }
-        if line.len() == 0 {
-            break
-        }
-        if after_location && (line.starts_with(" ") || line.starts_with("\t")) {
-            return std::IoError.RedirectFailed
-        }
-        let field: Header!FieldError = parse_field(line)
-        if field.error != null {
-            match field.error {
-                FieldError.BadName => {}
-                FieldError.BadValue => {
-                    if redirect && field.error.name == "location" {
-                        return std::IoError.RedirectFailed
-                    }
-                }
-            }
-            return std::IoError.BadResponse
-        }
-        let name: String = field.name
-        after_location = redirect && name == "location"
-        if after_location && !input.last_line_had_crlf() {
-            return std::IoError.RedirectFailed
-        }
-        let value: String = field.value
-        if name == "content-length" {
-            let n: ?u64 = decimal(value)
-            if n == null || (head.length != null && head.length != n) {
-                return std::IoError.BadResponse
-            }
-            head.length = n
-        } else if name == "transfer-encoding" {
-            if lower(value) != "chunked" || head.chunked {
-                return std::IoError.BadResponse
-            }
-            head.chunked = true
-        } else if name == "connection" {
-            for option in value.split(",") {
-                if ascii::equal_ignore_case(ascii::trim(option), "close") {
-                    head.close = true
-                    break
+}
+
+fn (head: mut AnswerHead)->field(
+    line: String,
+    redirect: bool,
+    after_location: mut bool,
+    crlf: bool,
+) !std::IoError {
+    if after_location && (line.starts_with(" ") || line.starts_with("\t")) {
+        return std::IoError.RedirectFailed
+    }
+    let field: Header!FieldError = parse_field(line)
+    if field.error != null {
+        match field.error {
+            FieldError.BadName => {}
+            FieldError.BadValue => {
+                if redirect && field.error.name == "location" {
+                    return std::IoError.RedirectFailed
                 }
             }
         }
-        head.headers->append_field(own field)
+        return std::IoError.BadResponse
     }
-    if head.chunked && head.length != null {
-        // RFC 9112 6.3: the chunks frame it, and the connection closes after it.
-        head.length = null
-        head.close = true
+    let name: String = field.name
+    after_location.* = redirect && name == "location"
+    if after_location && !crlf {
+        return std::IoError.RedirectFailed
     }
-    return head
+    let value: String = field.value
+    if name == "content-length" {
+        let n: ?u64 = decimal(value)
+        if n == null || (head.length != null && head.length != n) {
+            return std::IoError.BadResponse
+        }
+        head.length = n
+    } else if name == "transfer-encoding" {
+        if lower(value) != "chunked" || head.chunked {
+            return std::IoError.BadResponse
+        }
+        head.chunked = true
+    } else if name == "connection" {
+        for option in value.split(",") {
+            if ascii::equal_ignore_case(ascii::trim(option), "close") {
+                head.close = true
+                break
+            }
+        }
+    }
+    head.headers->append_field(own field)
 }
