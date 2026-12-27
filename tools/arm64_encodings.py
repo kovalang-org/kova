@@ -19,9 +19,9 @@ SOURCE = ROOT / 'src/abi/arm_encode.test.kova'
 ENCODER = ROOT / 'src/abi/arm_encode.kova'
 METHOD = re.compile(r'^pub fn \(\w+: mut ArmEncoder\)->(\w+)\(', re.M)
 CHOICES = re.compile(r'^pub enum (Arm\w+)[^{\n]*\{\n(.*?)^\}', re.M | re.S)
-# `word` takes the bits as they are. `shift_imm` and `extend` write `bitfield`'s forms.
+# `word` takes the bits as they are, `splice` whole finished code. `shift_imm` and `extend` write `bitfield`'s forms.
 # A condition is one four-bit field, and an error is no operand.
-UNLISTED = {'word', 'bitfield', 'ArmCondition', 'ArmPatchError'}
+UNLISTED = {'word', 'splice', 'bitfield', 'ArmCondition', 'ArmPatchError'}
 ROW = re.compile(r'    e\.expect_word\((0x[0-9a-f]+), "([^"]+)"\)')
 
 
