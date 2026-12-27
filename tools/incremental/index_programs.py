@@ -253,6 +253,10 @@ def written():
     yield trap('alias through another module', 'import app::middle\n\nfn go(n: middle::Value) u32 {\n    return n\n}\n',
                'type Number = u32\n', ('the underlying type changes', [('u32', 'i32')], 'type-mismatch'), low=True,
                more={'src/middle/middle.kova': 'import app::low\n\ntype Value = low::Number\n'})
+    # Only the clean check sees the other call that loads the generic result of Map.new.
+    yield trap('a constructor outside the slice', 'fn go() Value {\n    return Value{ n: 1 }\n}\n',
+               ITEM + 'type Value = Item\n', ('the literal becomes private', [('Value = Item', 'Value = Map<String, u32>')], 'private-field'),
+               more={'src/aside.kova': 'fn aside() Map<String, u32> {\n    return Map<String, u32>.new()\n}\n'})
     point = 'struct Point {\n    x: u32,\n    y: u32,\n}\n'
     first = '    x: u32,\n    y: u32,\n'
     yield trap('literal', 'fn go() u32 {\n    let p = Point{ x: 1, y: 2 }\n    return p.x + p.y\n}\n', point,
