@@ -420,6 +420,12 @@ def linker():
                        text=True, input=f'unsigned weight(void) {{ return {value}; }}')
         subprocess.run(['ar', 'rcs', directory / 'libweight.a', obj], env=base, check=True)
 
+    def receipts():
+        # Only the executable receipt records the linker's library lookups.
+        # A changed library replaces the receipt at the same key by rename.
+        return {(p, p.stat().st_ino) for p in (CACHE / 'kova/store-v1').glob('??/*')
+                if b'libweight.' in p.read_bytes()}
+
     def state(cc, release=False, reuse=True, path=base['PATH']):
         env = ON | {'CC': cc, 'PATH': path}
         args = ('build', '--release') if release else ('build',)
@@ -427,12 +433,22 @@ def linker():
         clean = tried(app, *args, '--no-cache', '--out-dir=clean', env=env)
         assert clean[0] == 0, (cc, clean)
         want = (app / 'clean/big').read_bytes()
-        for hit in (False, reuse):
-            before = product.stat().st_mtime_ns if product.exists() else None
-            time.sleep(.15)
+
+        def build(hit):
+            before = product.stat().st_ino if product.exists() else None
             said = run(app, *args, env=env)
-            assert (product.stat().st_mtime_ns == before) == hit, (cc, path, release, hit, said)
+            assert (product.stat().st_ino == before) == hit, (cc, path, release, hit, said)
             assert product.read_bytes() == want, (cc, 'different from clean')
+
+        old = receipts()
+        build(False)
+        # A successful link can leave no receipt if a worker exits during
+        # observation. Require a hit immediately after a recorded link, not
+        # after a sleep: waiting cannot complete a discarded trace.
+        if reuse and not receipts() - old:
+            build(False)
+            assert receipts() - old, (cc, 'no link receipt')
+        build(reuse)
         return want
 
     library(late, 1)
