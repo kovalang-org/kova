@@ -527,7 +527,7 @@ def judge(command, clean, reused, least, way='record', edit=None, before=None):
 def too_little(command, counts, least):
     if least is None:
         return []
-    if command in ('build', 'run'):  # `main` and the start are always made
+    if command in ('build', 'run'):  # allow for `main` and startup
         counts = counts - Counter(checked=1, compiled=2)
     found = shares(counts)
     if command == 'check':
@@ -1076,7 +1076,7 @@ def elsewhere_with_c():
     other = at('x/y/three')
     other['x/y/three/src/pair.h'] = files['src/pair.h'].replace('int32_t left;', 'int64_t left;')
     yield Program('worktrees with C', at('one'), [Edit('another worktree of a package with C', at('x/y/two'), 'x/y/two')],
-                  cwd='one', must_build=True, least=3 / 4, least_built=False)  # code that calls C is always made
+                  cwd='one', must_build=True, least=3 / 4, least_built=False)  # code that calls the inline wrapper is always made
     yield Program('worktrees with other C', at('one'), [
         Edit('another worktree, where a struct with no name has another member', other, 'x/y/three')], cwd='one')
 
@@ -1455,6 +1455,24 @@ def large_file():
     return Program('large file', files, edits, limits=True, keep_cache=True)
 
 
+def callback():
+    """An external call, not an inline wrapper: keep the adapter, then make it again for a new use."""
+    call = 'src/call.kova'
+    signature = 'int32_t visit(int32_t (*f)(void *), void *ctx)'
+    files = {'kova.toml': 'name = "app"\nversion = "0.1.0"\n\n[c]\nsources = ["visit.c"]\n',
+             'c.h': f'#include <stdint.h>\n{signature};\n', 'visit.c': '#include "c.h"\n' + signature + ' { return f(ctx); }\n',
+             'src/count.kova': 'struct Count {\n    n: i32 = 2,\n}\n\nc fn read(count: Count) i32 {\n    return count.n\n}\n',
+             call: 'import c\n\n#c(blocks)\nfn call() i32 {\n    let count = Count{ .. }\n    return c::visit(read, count)\n}\n',
+             'src/result.kova': 'fn result() i32 {\n    return call() + 1\n}\n',
+             'src/result.test.kova': 'test "result" {\n    debug_print(result())\n}\n',
+             'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${result()}\\n", io)\n}\n'}
+    yield Program('callback', files, [Edit('keep the call', replaced(files, ('src/result.kova', '+ 1', '+ 2')), sliced=True, looks=1),
+                                      Edit('make the call', replaced(files, (call, 'read, count)', 'read, count) + 1')))], must_build=True)
+    # Its function is made again each time, for the note that names it and the I/O it chooses.
+    bound = replaced(files, (call, '#c(blocks)', '#c(thread_bound)'))
+    yield Program('thread-bound callback', bound, [Edit('beside the call', replaced(bound, ('src/result.kova', '+ 1', '+ 2')))], must_build=True)
+
+
 def marked_for_code():
     """Marked functions that reach C only by the cleanup of what they hold, and are there for their code alone: too many for the first look, which can't tell of them."""
     def body(name, n, first='', mark='', last='n'):
@@ -1623,6 +1641,7 @@ def written(kova, commands=('check',), **_):
     yield led_far()
     yield from beside_a_library()
     yield large_file()
+    yield from callback()
     yield marked_for_code()
     yield passes()
     yield from needs()

@@ -224,16 +224,32 @@ fn (c: mut CodeReuse)->take_index(assets: mut CommandStd, why: ?String, io: std:
     }
 }
 
-// Whether function `f` can be linked as an earlier build made it. What C calls, or what calls C, needs
-// more of its image than its code.
-fn can_store(m: checked::Module, f: checked::Function, slot: u32) bool {
-    if m.image == null || m.image.main == slot || f.exported != null {
+// Thread-bound functions supply the sites of the I/O note. Other C marks affect only the
+// function's own code. The store refuses imports of wrappers made in the side file.
+fn can_store(m: checked::Module, f: checked::Function) bool {
+    if m.image == null || (f.exported != null && f.exported.header) {
         return false
     }
-    return f.in_std || (f.c_call_mark == null && !m.bodies.calls_c(f.body))
+    return f.in_std || f.c_call_mark != checked::CallMark.ThreadBound
 }
 
-fn made_of(m: checked::Module, f: checked::Function, slot: u32) code_store::Made {
+// Only a header's callback: its name fixes the C prototype, the target's declaration and
+// place fix the private one and the checks at entry. Only a use can ask for the adapter.
+fn inbound_maker(p: core::Plan, m: checked::Module, row: u32) code_store::Made {
+    if row < p.callback_count() {
+        let callback: core::ForeignCallbackPlan = p.callback_row(row)
+        let entry: ?core::InboundEntry = callback.entry
+        if callback.from_header && entry != null {
+            let f: checked::Function = planned_function(p, m, entry.function)
+            if f.source != null {
+                return code_store::Made{ row: f.source.row, place: f.source.place, .. }
+            }
+        }
+    }
+    return code_store::Made{ source: code_store::Source.Anew, .. }
+}
+
+fn made_of(m: checked::Module, f: checked::Function) code_store::Made {
     var made = code_store::Made{ .. }
     if f.source != null {
         made.row = f.source.row
@@ -241,7 +257,7 @@ fn made_of(m: checked::Module, f: checked::Function, slot: u32) code_store::Made
         // Who calls an operator may have its body.
         made.asked = !f.source.instance && !f.declared_operator
     }
-    if !can_store(m, f, slot) {
+    if !can_store(m, f) {
         made.source = code_store::Source.Anew
     }
     return made
@@ -465,7 +481,7 @@ fn (c: CodeReuse).write_code(
             if f.identity != null && f.source != null {
                 let name: u32 = draft->name("kova", m.text(f.identity))
                 parts->push(name)
-                mentioned->put(name, Mentioned{ made: made_of(m, f, slot), types: List<u32>.new() })
+                mentioned->put(name, Mentioned{ made: made_of(m, f), types: List<u32>.new() })
             }
             next += 1
         }
@@ -474,10 +490,11 @@ fn (c: CodeReuse).write_code(
             // It may lead to code of the program.
             MadeBy.Pack => made = code_store::Made{ source: code_store::Source.Pack, .. }
             MadeBy.Constant, MadeBy.Generated => made = code_store::Made{ .. }
+            MadeBy.Inbound => made = inbound_maker(w.plan, m, by.row)
             MadeBy.Image => made = code_store::Made{ source: code_store::Source.Anew, .. }
             MadeBy.Function => {
                 let f: checked::Function = planned_function(w.plan, m, by.slot)
-                var of: code_store::Made = made_of(m, f, by.slot)
+                var of: code_store::Made = made_of(m, f)
                 of.raw_pointer = (
                     raw == null
                     || (f.identity != null && raw.contains(String.over(m.text(f.identity))))

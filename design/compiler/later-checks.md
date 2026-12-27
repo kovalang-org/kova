@@ -70,7 +70,9 @@ After an edit of a C header all code is made again. The same if headers are look
 
 A relative `#include` through `..` from a local header ties the read to its checkout even if it stays in the package. The reader reports only that the read cannot move, just as for a local `#include_next` whose search may have skipped every directory. The list of files cannot tell the two apart. The compiler keeps `kova_cread.h` beside `reader.h` so its own builds can share code.
 
-What the C side and the link take from a program is the same in both builds, for one of three reasons. A body that calls C, or has an inline C function as a value, is never kept, so it is checked and made each time.
+A body that calls an external C function can be kept. A body that imports a wrapper from a header's side file cannot, even if it only takes the function's address. The store sees the import in the code. The index records direct C calls even in a build, so a later check can prove a `#c` mark without the body. A `#c(thread_bound)` function is made again for the site the I/O note names.
+
+The adapter that lets a C function call back into the program takes its name from the header, the C prototype and the target, not from a slot in the image. Its code goes with the target's declaration and place: these give the private signature and the checks on entry. Only taking the address makes the adapter, so if it goes stale so does the code that takes the address. A new use reads the target whole: the entry checks need parameter names, which the calling convention alone leaves out.
 
 | | A clean build has it from | A build with kept code has it from |
 |---|---|---|
@@ -87,7 +89,7 @@ What the image needs of the runtime for some of its code is asked of the finishe
 
 | | How it is decided |
 |---|---|
-| Whether `main` reads the hash seed at the start | `main` is made first, by what the plan says, and once more if the image says otherwise (`correct_start`) |
+| Whether startup reads the hash seed | startup is made first, by what the plan says, and once more if the image says otherwise (`correct_start`); the body of `main` may be kept, but its declaration still asks for the formatter of any error it returns |
 | The I/O backend, and the note that names the `#c(thread_bound)` functions | after the image is made: by those that it has, and by whether it makes a simulated world (`Eligibility.of`) |
 | Whether a `#c(blocks)` function gets the wrapper that hands it to the pool | it always does with a system link and real I/O: on threads the wrapper calls the body itself |
 | Whether `run` and `test` may do without an executable file, as code asks for the program's own | before there is an image, so it may say yes too often, never too seldom (`KeptCode.reads_own_file`): that decides how the program runs, not what it is |
