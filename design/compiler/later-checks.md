@@ -23,7 +23,7 @@ That a value is compared, hashed, cloned, cleaned up, shown or read from text ha
 
 ## What happens
 
-1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. If more than half of the text is in files that differ, the whole program is checked, and this worktree leaves an index of its own.
+1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. On a tie it prefers more bytes of matching text, hashing only files the indexes disagree on. This choice never replaces checking the text against the chosen index. If more than half of the text is in files that differ in size, the whole program is checked, and this worktree leaves an index of its own.
 2. `slice/program.kova` makes one list of declarations: the index's *rows* for files whose text is the same, then new rows for edited files.
 3. `slice/changes.kova` compares the edited files' declarations with their old rows; `slice/stale.kova` follows the changes to the stale bodies and heads.
 4. `slice/slice.kova` adds what those rest on, name by name. `slice/cut.kova` parses only the declarations taken, at their places in the file, so messages keep their positions.

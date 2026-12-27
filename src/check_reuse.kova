@@ -108,23 +108,56 @@ fn (n: Nearest).is_far(io: std::Io) bool {
     return !costs_nothing(io) && n.far > n.size / NEAR_PARTS
 }
 
-// The index of the earlier program that is nearest to this one, by the sizes of the files. Null if none
-// is whole.
-fn nearest_index(stored: own List<reuse::File>, context: [2]u64, sources: []diag::Source) ?Nearest {
-    let sizes: Map<u64, usize> = checker::sizes_by_file(sources)
-    var size: usize = 0
-    for one in sizes.values() {
-        size += one
+// On a size tie, prefer more bytes of matching text. Only files the candidates disagree on
+// can affect the choice. A receipt can answer an undo without updating either index.
+fn closer(sources: []diag::Source, current: mut List<?u64>, a: []?u64, b: []?u64) bool {
+    var left: usize = 0
+    var right: usize = 0
+    for i, src in sources {
+        if a[i] == b[i] {
+            continue
+        }
+        if current[i] == null {
+            current[i] = index::digest(src.text)
+        }
+        if current[i] == a[i] {
+            left += src.text.len()
+        } else if current[i] == b[i] {
+            right += src.text.len()
+        }
     }
+    return left > right
+}
+
+// The nearest whole index. Keep the worktree's own first on an exact tie.
+fn nearest_index(stored: own List<reuse::File>, context: [2]u64, sources: []diag::Source) ?Nearest {
+    let now: Map<u64, usize> = checker::positions_by_file(sources)
+    var sizes = List<usize>.new()
+    var size: usize = 0
+    for src in sources {
+        sizes->push(src.text.len())
+        size += src.text.len()
+    }
+    var current = List<?u64>.filled(sources.len(), null)
     var left: List<reuse::File> = own stored
     for left.len() != 0 {
         var best: usize = 0
         var least: ?usize = null
+        var matches = List<?u64>.new()
         for i, file in left {
-            let far: ?usize = index::distance(file, context, sizes)
-            if far != null && (least == null || far < least) {
+            var texts = List<?u64>.filled(sources.len(), null)
+            let far: ?usize = index::distance(file, context, now, sizes, mut texts)
+            if (
+                far != null
+                && (
+                    least == null
+                    || far < least
+                    || (far == least && closer(sources, mut current, texts, matches))
+                )
+            ) {
                 best = i
                 least = far
+                matches = own texts
             }
         }
         let file: reuse::File = left->remove_at(best)

@@ -34,7 +34,7 @@ const HELD: usize = 14
 pub const PARTS: usize = 15
 
 // The bytes of a row, by part.
-const WIDTHS: [15]usize = [32, 40, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 16, 1, 4]
+const WIDTHS: [15]usize = [32, 48, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 16, 1, 4]
 
 // No row.
 pub const NONE: u32 = u32.MAX
@@ -170,6 +170,8 @@ pub struct File {
     pub who: u64,
     // Of its text outside its declarations.
     pub rest: u64,
+    // Whole text, for choosing an index only. `text_is` still checks every piece.
+    pub text: u64,
     pub size: u32,
     // The row of its module.
     pub module: u32,
@@ -377,7 +379,7 @@ pub fn (d: mut Draft)->said(file: usize) {
 
 // The files come in the order of the check, each followed by its declarations as they are written.
 // `scope` is its module's.
-pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64) {
+pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64, text: u64) {
     let known: ?u32 = d.by_path.get(scope)
     let module: u32
     if known != null {
@@ -392,6 +394,7 @@ pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64) {
         File{
             who: who,
             rest: rest,
+            text: text,
             size: size,
             module: module,
             first: first,
@@ -769,6 +772,7 @@ fn (d: Draft).files_out(out: mut List<List<u8>>) {
         put_number(mut out[FILES], u32(out[FILE_USES].len() / 4))
         put_number(mut out[FILES], f.flags)
         put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
+        put_word(mut out[FILES], f.text)
         for w in d.file_imports[i] {
             put_word(mut out[FILE_IMPORTS], w[0])
             put_word(mut out[FILE_IMPORTS], w[1])
@@ -786,6 +790,7 @@ fn (d: Draft).files_out(out: mut List<List<u8>>) {
     put_number(mut out[FILES], u32(out[FILE_USES].len() / 4))
     put_number(mut out[FILES], 0)
     put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
+    put_word(mut out[FILES], 0)
 }
 
 fn (d: Draft).modules_out(out: mut List<List<u8>>) {
@@ -907,10 +912,15 @@ pub fn (x: Index).file_read() ?reuse::File in x {
     }
 }
 
-// How far the program that `file` is of is from one with files of the sizes `now`, in bytes of text: that
-// of each file with another size, new or gone. An edit that leaves the size counts for nothing, which only
-// makes a poorer choice. Null if the file is damaged; with another context it's as far as can be.
-pub fn distance(file: reuse::File, context: [2]u64, now: Map<u64, usize>) ?usize {
+// Bytes in files of another size, new or gone. Keep the digests of possible matches for ties.
+// Null for damage; another context is as far as can be.
+pub fn distance(
+    file: reuse::File,
+    context: [2]u64,
+    now: Map<u64, usize>,
+    sizes: []usize,
+    texts: mut List<?u64>,
+) ?usize {
     let program: ?[]u8 = file.item(PROGRAM, 0)
     let files: ?[]u8 = file.item(FILES, 0)
     if (
@@ -925,7 +935,7 @@ pub fn distance(file: reuse::File, context: [2]u64, now: Map<u64, usize>) ?usize
         return usize.MAX
     }
     var far: usize = 0
-    for size in now.values() {
+    for size in sizes {
         far += size
     }
     for i in 0..<(files.len() / WIDTHS[FILES] - 1) {
@@ -934,7 +944,8 @@ pub fn distance(file: reuse::File, context: [2]u64, now: Map<u64, usize>) ?usize
         let today: ?usize = now.get(word_in(row, 0))
         if today == null {
             far += size
-        } else if today == size {
+        } else if sizes[today] == size {
+            texts[today] = word_in(row, 40)
             far -= size
         }
     }
@@ -988,10 +999,11 @@ pub fn (x: Index).file(i: usize) File {
     return File{
         who: word_in(all, 0),
         rest: word_in(all, 8),
+        text: word_in(all, 40),
         size: number_at(all, 4),
         module: number_at(all, 5),
         first: number_at(all, 6),
-        end: number_at(all, 16),
+        end: number_at(all, 18),
         flags: number_at(all, 8),
     }
 }
@@ -999,13 +1011,13 @@ pub fn (x: Index).file(i: usize) File {
 // Rows of the private types and constants of its module that file `i` uses.
 pub fn (x: Index).file_uses(i: usize) []u8 in x {
     let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
-    return x.run(FILE_USES, number_at(all, 7), number_at(all, 17))
+    return x.run(FILE_USES, number_at(all, 7), number_at(all, 19))
 }
 
 // Of each import of file `i`, in the order written, its `import_word` and its module's scope.
 pub fn (x: Index).file_imports(i: usize) List<[2]u64> {
     let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
-    let run: []u8 = x.run(FILE_IMPORTS, number_at(all, 9), number_at(all, 19))
+    let run: []u8 = x.run(FILE_IMPORTS, number_at(all, 9), number_at(all, 21))
     var out = List<[2]u64>.new()
     for k in 0..<(run.len() / WIDTHS[FILE_IMPORTS]) {
         let at: usize = k * WIDTHS[FILE_IMPORTS]
