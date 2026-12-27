@@ -132,7 +132,7 @@ test "the image stamp covers the host, the target, the library's text and the mo
     )
 }
 
-// A fragment defining `kova`'s `name` with one code byte and importing
+// A fragment defining `kova`'s `name` with a slice of code and importing
 // each of `imports` (scope, spelling).
 fn fragment(
     p: mut image::Packet<image::Image>,
@@ -142,7 +142,8 @@ fn fragment(
     let defined: image::Name = try p->name("kova", name)
     let section = image::Section{
         permissions: image::Permissions.Code,
-        bytes: try p->append_bytes("\xc3"),
+        bytes: try p->append_bytes("\x55\x31\xc0\xc3"),
+        splice: [1, 2],
         ..
     }
     var symbols = List<image::Symbol>.new()
@@ -151,7 +152,7 @@ fn fragment(
             linkage: image::Linkage.Global{
                 definition: image::Definition{
                     name: defined,
-                    range: image::Range{ section: 0, size: 1, .. },
+                    range: image::Range{ section: 0, size: 4, .. },
                 },
             },
             ..
@@ -167,7 +168,7 @@ fn fragment(
 }
 
 // A pack stamped `stamp` that defines `names`; only `a` and `b` are offered.
-fn pack_bytes(stamp: store::Key, names: []String) String {
+fn pack_bytes(stamp: store::Key, names: []String, development: bool) String {
     var packet = image::Packet<image::Image>.new(image::Image.new())
     var jobs = List<PackJob>.new()
     for name in names {
@@ -192,6 +193,7 @@ fn pack_bytes(stamp: store::Key, names: []String) String {
                 spelling: name.clone(),
                 threaded: name == "b",
                 offered: name == "a" || name == "b",
+                plain_result: true,
                 modes: List<u8>.from([1, 2]),
                 facts: List<u8>.from([7]),
             },
@@ -202,7 +204,7 @@ fn pack_bytes(stamp: store::Key, names: []String) String {
         slots(),
         [null, null, null],
         jobs,
-        false,
+        development,
         packet,
     )
     if result.error != null {
@@ -212,7 +214,7 @@ fn pack_bytes(stamp: store::Key, names: []String) String {
 }
 
 fn test_pack(stamp: store::Key, names: []String) ?Pack {
-    return Pack.read(pack_bytes(key(3), names), stamp, slots())
+    return Pack.read(pack_bytes(key(3), names, false), stamp, slots())
 }
 
 fn some_pack(names: []String) Pack {
@@ -256,6 +258,18 @@ test "a pack finds records by their name's slot, and refuses a stale or damaged 
     testing::expect(empty != null && !empty.valid_contents())
     let truncated: String = owned(p.bytes()[0..<(p.bytes().len() - 1)])
     testing::expect(Pack.read(own truncated, key(3), m) == null)
+}
+
+test "an offered development leaf carries its instruction slice rather than optimiser facts" {
+    let p: ?Pack = Pack.read(pack_bytes(key(3), ["a", "b", "konst"], true), key(3), slots())
+    if p == null {
+        panic("the development pack does not open")
+    }
+    let r: ?PackRecord = p.offered("kova", "a", image::spelling_hash("a"))
+    testing::expect(r != null && r.flags.splice && p.facts(r).len() == 0)
+    testing::expect(p.splice("a") == [0x31, 0xc0])
+    testing::expect(p.splice("konst").len() == 0)
+    testing::expect(some_pack(["a", "b", "konst"]).splice("a").len() == 0)
 }
 
 fn table_is(found: ?[]u8, want: String) bool {
@@ -309,7 +323,7 @@ test "a build opens the packs it needs, each of this install, or names the first
     }
     for form in [PackForm.Written, PackForm.Hosted, PackForm.Release] {
         var file = try fs::FileWriter.open("${dir}/${form.file()}", fs::IfExists.Fail, io)
-        try file->write(pack_bytes(stamps.of(form), ["a"]), io)
+        try file->write(pack_bytes(stamps.of(form), ["a"], false), io)
         testing::expect(InstalledPacks.open(dir, [form], other, slots(), io).missing == form)
         let packs = InstalledPacks.open(dir, [form], stamps, slots(), io)
         testing::expect(packs.missing == null)

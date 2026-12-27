@@ -1,0 +1,69 @@
+import std::testing
+import kova_compiler::core
+import kova_compiler::image
+
+test "a pack splice excludes frames, calls, exits and control flow" {
+    let return_op = Op.Ret{ record: null }
+    testing::expect(body_of([Op.Parameter, return_op]).spliceable())
+    let home = Memory{ ty: Lane.Ptr, slot: SlotId{ index: 0 }, .. }
+    for rejected in [
+        Op.Load{ mem: home },
+        Op.Store{ mem: home },
+        Op.StackParameter{ offset: 0 },
+        Op.HashSeed,
+        Op.FloatConst{ bits: 1 },
+        Op.EntryAddr{ ordinal: 0 },
+        Op.Call{ code: Code.Entry{ ordinal: 0 } },
+        Op.Panic{ payload: PanicId{ index: 0 } },
+        Op.Jump{ to: to(0) },
+    ] {
+        testing::expect(!body_of([rejected, return_op]).spliceable())
+    }
+}
+
+test "a direct call uses the packed instructions instead of a call relocation" {
+    var leaf = core::Graph.new(NATIVE)
+    var caller = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    leaf->start([WORD])
+    let sum: ValueId = add(mut leaf, value_at(0), 37)
+    leaf->end(core::Term.Ret{ value: sum })
+    caller->start([WORD])
+    let result: ValueId = call_with(mut caller, mut p, value_at(0))
+    caller->end(core::Term.Ret{ value: result })
+    for isa in TEST_ISAS {
+        let m: Func = select_graph(leaf, p, [WORD], WORD, isa, Options{ .. })
+        var b = core::Bindings.new()
+        b.making_pack = true
+        let pack: image::Packet<image::Image> = fragment_with_bindings(
+            leaf,
+            p,
+            m,
+            Mode.Fast,
+            false,
+            b,
+        )
+        let code: image::Section = pack.rows.sections(pack.rows.fragments()[0])[0]
+        let at = usize(code.splice[0])
+        let size = usize(code.splice[1])
+        testing::expect(size != 0)
+        let body: []u8 = pack.bytes(code.bytes)[at..<(at + size)]
+
+        b->clear()
+        b->open(core::BindingSpace.Private)
+        b->add(core::BindingSpace.Private, "test", "add")
+        b->set_splice(1, 0, body)
+        let call: Func = select_graph(caller, p, [WORD], WORD, isa, Options{ .. })
+        let out: image::Packet<image::Image> = fragment_with_bindings(
+            caller,
+            p,
+            call,
+            Mode.Fast,
+            false,
+            b,
+        )
+        let row: image::Fragment = out.rows.fragments()[0]
+        testing::expect(out.rows.fixups(row).len() == 0)
+        testing::expect(find(out.bytes(out.rows.sections(row)[0].bytes), body, 0) != null)
+    }
+}

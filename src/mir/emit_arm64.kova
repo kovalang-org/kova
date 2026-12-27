@@ -266,7 +266,14 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
     } else {
         reserved = 0
     }
-    let outcome: Outcome = x->allocate(m, reserved, mode)
+    let candidate: bool = b.making_pack && m.spliceable()
+    let allocation: Mode
+    if candidate {
+        allocation = Mode.Full
+    } else {
+        allocation = mode
+    }
+    let outcome: Outcome = x->allocate(m, reserved, allocation)
     if w.check {
         x.check_allocation(m, outcome, scope, spelling)
     }
@@ -390,6 +397,25 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
         }
     }
     let name: image::Name = named(mut out, scope, spelling)
+    if (
+        candidate
+        && !frameless
+        && !protected
+        && !realigned
+        && !w.unwind
+        && !m.c_entry()
+        && m.sanitize == core::Sanitizer.None
+        && w.frame.spill_count == 0
+        && outgoing == 0
+        && w.saves.len() == 0
+        && w.cold == NO_START
+        && w.jumps.len() == 0
+        && w.local_jumps.len() == 0
+        && w.nears.len() == 0
+        && w.tail.len() == 0
+    ) {
+        w.s->offer()
+    }
     let pc: ?[16]u8
     if !trace_none(m.trace) {
         pc = w.s->pc_row(p, w.e.code.len(), m.trace, abi::ArmFixup.Prel32.tag())
@@ -528,6 +554,7 @@ fn (w: mut ArmEmitter)->encode(
             at.offset + i64(q.part.offset),
         )
     }
+    w.s.begin = w.e.at()
     var quad: usize = 0
     let ni: usize = m.insts.len()
     fit(mut w.addresses, ni, 0)
@@ -2953,13 +2980,19 @@ fn (w: mut ArmEmitter)->inst(
         Op.Call => {
             match op.code {
                 Code.Entry => {
-                    w->binding_call(
-                        mut out,
-                        b,
-                        mut pool,
-                        core::BindingSpace.Private,
-                        op.code.ordinal,
-                    )
+                    let splice: []u8 = b.splice(op.code.ordinal)
+                    if splice.len() == 0 {
+                        w->binding_call(
+                            mut out,
+                            b,
+                            mut pool,
+                            core::BindingSpace.Private,
+                            op.code.ordinal,
+                        )
+                    } else {
+                        w.e->splice(splice)
+                        w.s.calls->called(w.e.at())
+                    }
                 }
                 Code.Closure => {
                     w->binding_call(
@@ -3494,6 +3527,7 @@ fn (w: mut ArmEmitter)->ret(
         w.e->ret()
         return
     }
+    w.s.end = w.e.at()
     w->saved(abi::ArmAccess.Load)
     if frame.frameless {} else if frame.realigned {
         w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, xr(16), abi::ARM_FP, i64(frame.caller_sp))

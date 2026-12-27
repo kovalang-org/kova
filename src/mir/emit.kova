@@ -398,7 +398,14 @@ pub fn (w: mut Emitter)->x86_fragment(
     } else {
         reserved = 0
     }
-    let outcome: Outcome = x->allocate(m, reserved, mode)
+    let candidate: bool = b.making_pack && m.spliceable()
+    let allocation: Mode
+    if candidate {
+        allocation = Mode.Full
+    } else {
+        allocation = mode
+    }
+    let outcome: Outcome = x->allocate(m, reserved, allocation)
     if w.check {
         x.check_allocation(m, outcome, scope, spelling)
     }
@@ -567,6 +574,7 @@ pub fn (w: mut Emitter)->x86_fragment(
     if w.counter_base != 0 {
         fill_list(mut w.counted, g.block_rows().len(), false)
     }
+    w.s.begin = w.e.code.len()
     w->insts(p, m, x, outcome, frameless, protected, b, mut pool, mut out)
     if w.counter_base != 0 {
         for i, block in g.block_rows() {
@@ -632,6 +640,22 @@ pub fn (w: mut Emitter)->x86_fragment(
     let name: image::Name = named(mut out, scope, spelling)
     if split {
         w.s->part(mut out, cold, w.e.code.len(), exported)
+    }
+    if (
+        candidate
+        && !frameless
+        && !protected
+        && w.prologue.caller_frame == null
+        && !m.c_entry()
+        && m.sanitize == core::Sanitizer.None
+        && w.counter_base == 0
+        && w.frame.spill_count == 0
+        && m.outgoing == 0
+        && w.prologue.saves.len() == 0
+        && !split
+        && w.jumps.len() == 0
+    ) {
+        w.s->offer()
     }
     let pc: ?[16]u8
     if !trace_none(m.trace) {
@@ -2309,8 +2333,10 @@ fn (w: mut Emitter)->insts(
             }
             Op.Call => {
                 let name: image::Name
+                let splice: []u8
                 match op.code {
                     Code.Entry => {
+                        splice = b.splice(op.code.ordinal)
                         name = binding_name(
                             mut out,
                             b,
@@ -2320,6 +2346,7 @@ fn (w: mut Emitter)->insts(
                         )
                     }
                     Code.Closure => {
+                        splice = []
                         name = binding_name(
                             mut out,
                             b,
@@ -2329,6 +2356,7 @@ fn (w: mut Emitter)->insts(
                         )
                     }
                     Code.Outline => {
+                        splice = []
                         name = binding_name(
                             mut out,
                             b,
@@ -2338,7 +2366,12 @@ fn (w: mut Emitter)->insts(
                         )
                     }
                 }
-                w->call_name(name, false, abi::Convention.Private)
+                if splice.len() == 0 {
+                    w->call_name(name, false, abi::Convention.Private)
+                } else {
+                    w.e->splice(splice)
+                    w->called()
+                }
             }
             Op.DataAddr => w->text(dst, p.data(op.bytes))
             // A constant's storage is the image's, laid out once whatever reads it.
@@ -2692,6 +2725,7 @@ fn (w: mut Emitter)->insts(
                     w.e->frame(true, x86_reg(X86_RSP), caller_frame)
                     w.e->bytes([0x5d, 0xc3])
                 } else {
+                    w.s.end = w.e.code.len()
                     w.e->bytes([0xc9, 0xc3])
                 }
             }
