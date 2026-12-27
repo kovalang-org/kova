@@ -331,108 +331,77 @@ fn sibling_import(
     return false
 }
 
-// A declaration an import may name in place of its module, in source order:
-// one of a unit's, or one of the installed library's.
-struct Member {
-    // The unit declaring it; null for one of the installed library's.
-    unit: ?usize,
-    module: ?u32,
-    test_file: bool,
-    in_std: bool,
-    name: String,
-    at: u32,
-    public: bool,
-    kind: String,
-}
-
-// Unit `k`'s declaration `name`.
-fn Member.declared(
-    u: tables::Unit,
-    k: usize,
-    types: tables::TypeStore,
-    name: ast::Name,
-    public: bool,
-    kind: String,
-) Member {
-    return Member{
-        unit: k,
-        module: types.source_module(u.src),
-        test_file: tables::is_test_file(u.src.name),
-        in_std: u.src.in_std,
-        name: name.text(u.src).clone(),
-        at: name.start,
-        public: public,
-        kind: kind.clone(),
-    }
-}
-
-fn members_of(units: []tables::Unit, types: tables::TypeStore) List<Member> {
-    var out = List<Member>.new()
-    for k, u in units {
-        for d in u.file.decls {
-            match d {
-                ast::Decl.Func => {
-                    if d.value.owner == null {
-                        out->push(
-                            Member.declared(u, k, types, d.value.name, d.value.public, "function"),
-                        )
-                    }
-                }
-                ast::Decl.Struct => {
-                    out->push(Member.declared(u, k, types, d.value.name, d.value.public, "type"))
-                }
-                ast::Decl.Enum => {
-                    out->push(Member.declared(u, k, types, d.value.name, d.value.public, "type"))
-                }
-                ast::Decl.Interface => {
-                    out->push(
-                        Member.declared(u, k, types, d.value.name, d.value.public, "interface"),
-                    )
-                }
-                ast::Decl.Alias => {
-                    out->push(Member.declared(u, k, types, d.value.name, d.value.public, "type"))
-                }
-                ast::Decl.Const => {
-                    out->push(
-                        Member.declared(u, k, types, d.value.name, d.value.public, "constant"),
-                    )
-                }
-                _ => {}
-            }
+// A short path can match more than one module. Only the member can
+// distinguish those modules, not the order their files were read in.
+fn import_candidates(src: diag::Source, types: tables::TypeStore, suffix: String) List<u32> {
+    var out = List<u32>.new()
+    let end = "::${suffix}"
+    for i in 0..<types.suggested_modules() {
+        let m = u32(i)
+        let path: String = types.module_path(m)
+        if (
+            (path == suffix || path.ends_with(end))
+            && !types.std_only_module(m)
+            && can_import(src, types, m)
+        ) {
+            out->push(m)
         }
     }
     return out
 }
 
-// The declarations a repair of an import of module `m` may name: for a module of
-// `std` with an installed library, the library's (its files are not units here);
-// else the units'.
+fn member_choices(src: diag::Source, types: tables::TypeStore, ids: []u32, name: String) String {
+    var paths = List<String>.new()
+    for m in ids {
+        if types.source_module(src) != m {
+            paths->push(types.module_path(m).clone())
+        }
+    }
+    let bare: bool = paths.len() != ids.len()
+    var fix: String = tables::import_choices(own paths, null)
+    if bare {
+        fix->append(" or use `${name}` bare in this module")
+    }
+    return fix
+}
+
+struct Member {
+    module: u32,
+    decl: tables::ImportMember,
+}
+
+// Read each declaration list at most once, even with several matching modules.
 fn repair_members(
     units: []tables::Unit,
     types: tables::TypeStore,
-    m: u32,
+    src: diag::Source,
+    modules: []u32,
 ) List<Member>!tables::RowError {
     let library: ?tables::Prefix = types.installed()
-    if m >= types.first_module() || library == null {
-        return members_of(units, types)
-    }
-    let items: List<tables::ImportMember> = try library.import_members()
-    let files: tables::StdFiles = library.std_files()
+    let tests: bool = tables::is_test_file(src.name)
     var out = List<Member>.new()
-    for item in items {
-        let f: tables::StdFile = files.at(usize(item.file))
-        out->push(
-            Member{
-                unit: null,
-                module: types.module_at(f.module, true),
-                test_file: tables::is_test_file(f.name),
-                in_std: true,
-                name: item.name.text.clone(),
-                at: item.name.start.at(),
-                public: item.public,
-                kind: item.kind.clone(),
-            },
-        )
+    if modules.len() == 0 {
+        return out
+    }
+    // The modules are in table order, with std first.
+    if library != null && modules[0] < types.first_module() {
+        let files: tables::StdFiles = library.std_files()
+        for item in try library.import_members() {
+            let f: tables::StdFile = files.at(usize(item.file))
+            let m: ?u32 = types.module_at(f.module, true)
+            if m != null && modules.contains(m) && (tests || !tables::is_test_file(f.name)) {
+                out->push(Member{ module: m, decl: item.clone() })
+            }
+        }
+    }
+    if library == null || modules[modules.len() - 1] >= types.first_module() {
+        for item in import_members(units) {
+            let f: diag::Source = units[usize(item.file)].src
+            let m: ?u32 = types.source_module(f)
+            if m != null && modules.contains(m) && (tests || !tables::is_test_file(f.name)) {
+                out->push(Member{ module: m, decl: item.clone() })
+            }
+        }
     }
     return out
 }
@@ -451,18 +420,9 @@ fn import_member(
     let unit: tables::Unit = units[k]
     let src: diag::Source = unit.src
     let name: String = imp.last.text(src)
-    let whole: bool = imp.path.len() == name.len()
-    let m: u32
-    if !whole {
-        let found: ?u32 = types.find_module(imp.path[..<(imp.path.len() - name.len() - 2)])
-        if found == null {
-            return false
-        }
-        m = found
-    } else {
-        m = tables::ROOT_MODULE
-    }
-    if m == tables::ROOT_MODULE && tables::is_builtin_name(name) {
+    let sep: ?usize = imp.path.last_index_of("::")
+    let prefix: String = imp.path[..<(sep ?? 0)]
+    if (sep == null || prefix == "std") && tables::is_builtin_name(name) {
         tables::report(
             mut diags,
             src,
@@ -473,35 +433,56 @@ fn import_member(
         )
         return true
     }
-    if whole || (m == tables::ROOT_MODULE && name == "Slice") {
+    let first: ?u32 = types.find_module(prefix)
+    if sep == null || first == null || (first == tables::ROOT_MODULE && name == "Slice") {
         return false
     }
-    let own_module: bool = types.source_module(src) == m
+    var m: u32 = first
     var kind: String = ""
     var public: bool = true
-    var at_unit: ?usize = null
+    var at_unit: usize = 0
     var at: u32 = 0
-    if m == tables::ROOT_MODULE && is_std_iface(imp.path) {
+    if is_std_iface(imp.path) {
         kind = "interface"
     } else {
-        var found = false
-        for item in try repair_members(units, types, m) {
-            if item.module != m {
+        let exact: bool = types.module_path(first) == prefix
+        let candidates: List<u32>
+        if exact {
+            if !src.in_std && types.std_only_module(first) {
+                return false
+            }
+            candidates = List<u32>.from([first])
+        } else {
+            candidates = import_candidates(src, types, prefix)
+        }
+        for candidate in candidates {
+            cells::Question.TypeNamed.ask(0, tables::key_of(types.module_prefix(candidate), name))
+        }
+        var choices = List<u32>.new()
+        for member in try repair_members(units, types, src, candidates) {
+            let item: tables::ImportMember = member.decl
+            if item.name.text != name || choices.contains(member.module) {
                 continue
             }
-            // What `std` keeps to itself is no writer's business: the import names no module.
-            if item.name == name && (item.public || own_module || !item.in_std) {
-                kind = item.kind.clone()
-                public = item.public || own_module
-                at_unit = item.unit
-                at = item.at
-                found = true
-                break
+            let visible: bool = item.public || types.source_module(src) == member.module
+            if visible {
+                choices->push(member.module)
+            } else if candidates.len() != 1 || member.module < types.first_module() {
+                continue
             }
+            m = member.module
+            kind = item.kind.clone()
+            public = visible
+            at_unit = usize(item.file)
+            at = item.name.start.at()
         }
-        if !found {
-            // A slice needn't have it: what the module declares by the name, whatever that is.
-            cells::Question.TypeNamed.ask(0, tables::key_of(types.module_prefix(m), name))
+        if choices.len() > 1 {
+            let fix: String = member_choices(src, types, choices, name)
+            let message = "`${name}` is declared by several modules; an import names a module"
+            tables::report(mut diags, src, imp.start, "import-member", own message, own fix)
+            return true
+        }
+        if kind == "" {
             return false
         }
     }
@@ -513,7 +494,7 @@ fn import_member(
         private_note = ""
     }
     let message: String = "`${name}` is ${diag::article(kind)} ${kind} of `${path}`${private_note}; an import names a module"
-    if own_module {
+    if types.source_module(src) == m {
         tables::report(
             mut diags,
             src,
@@ -534,10 +515,7 @@ fn import_member(
             break
         }
     }
-    var q: String = types.module_last(m).clone()
-    if bound != null {
-        q = bound.clone()
-    }
+    let q: String = bound.clone() ?? types.module_last(m).clone()
     let use: String
     if kind == "function" {
         use = "call `${q}::${name}(…)`"
@@ -555,12 +533,12 @@ fn import_member(
     let fix: String
     if public {
         fix = "${head}, and ${use}"
-    } else if units[at_unit ?? 0].src.in_dependency() {
+    } else if units[at_unit].src.in_dependency() {
         // A dependency's code is its author's: the fix is what it gives.
         fix = "${head}, and use what it marks `pub`"
     } else {
         // Only a unit's declaration is found without `pub`.
-        let declared: diag::Source = units[at_unit ?? 0].src
+        let declared: diag::Source = units[at_unit].src
         fix = "${head}, ${use}, and write `pub` before its declaration, at ${declared.name}:${declared.line_col(at).line}"
     }
     tables::report(mut diags, src, imp.start, "import-member", own message, own fix)
@@ -597,14 +575,12 @@ fn unknown_member(
     let own_module: bool = types.source_module(src) == m
     cells::seeks("${path}::")
     var names = List<String>.new()
-    for item in try repair_members(units, types, m) {
-        if item.module != m || (item.test_file && !tables::is_test_file(src.name)) {
-            continue
-        }
+    for member in try repair_members(units, types, src, [m]) {
+        let item: tables::ImportMember = member.decl
         if !item.public && !own_module {
             continue
         }
-        names->push(item.name.clone())
+        names->push(item.name.text.clone())
     }
     let message: String = "`${path}` has no `${last}`"
     let fix: String
@@ -613,26 +589,11 @@ fn unknown_member(
     } else if names.len() == 0 {
         fix = "write `import ${path}`, which marks nothing `pub`"
     } else {
-        fix = "write `import ${path}`, and name what it has through `${types.module_last(m)}::`: ${write_names(names)}"
+        fix = "write `import ${path}`, and name what it has through `${types.module_last(m)}::`: ${names_list(names)}"
     }
     tables::report(mut diags, src, imp.start, "unknown-module", own message, own fix)
     diags->suggest_std(path, last)
     return true
-}
-
-// The names as a fix lists them: `a`, `b` and `c`.
-fn write_names(names: []String) String {
-    var out: String = ""
-    let shown: usize = names.len()
-    for i, n in names {
-        if i == 0 {} else if i + 1 == shown {
-            out->append(" and ")
-        } else {
-            out->append(", ")
-        }
-        out->append("`${n}`")
-    }
-    return out
 }
 
 // Reports imports of `std::stdin`. Returns whether it did.

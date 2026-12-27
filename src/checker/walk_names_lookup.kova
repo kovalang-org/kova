@@ -442,21 +442,20 @@ fn (s: mut Walk)->qualified_receiver(
     }
     if module == tables::ROOT_MODULE {
         let bare: ?String = b.scope.std_builtin(b.types, text)
-        if bare == null || (!tail.ends_with(">") && tail != "String") {
-            return checked::ERR
+        if bare != null && (tail.ends_with(">") || tail == "String") {
+            let t: checked::Type = b->resolve_type_name(src, tail, 0, at + u32(sep + 2), false)
+            if t == checked::ERR {
+                return checked::ERR
+            }
+            s.reports->add(
+                src,
+                at,
+                "builtin-path",
+                "`${bare}` is a built-in container, written bare in every file: there is no `std::${bare}`",
+                "write `${bare}`",
+            )
+            return t
         }
-        let t: checked::Type = b->resolve_type_name(src, tail, 0, at + u32(sep + 2), false)
-        if t == checked::ERR {
-            return checked::ERR
-        }
-        s.reports->add(
-            src,
-            at,
-            "builtin-path",
-            "`${bare}` is a built-in container, written bare in every file: there is no `std::${bare}`",
-            "write `${bare}`",
-        )
-        return t
     }
     if (
         b.scope.imported(module) || tail.contains("<") || tail.contains(":") || module == PTR_MODULE
@@ -490,4 +489,78 @@ fn (s: mut Walk)->qualified_receiver(
     let t: checked::Type = checked::Type.of_named(id)
     b->mark_written_type(t, at)
     return t
+}
+
+// A last name is only a hint until an import binds it. Check the member
+// before recovering a call, so no other module's signature shapes its arguments.
+fn (s: mut Walk)->missing_path(b: mut BodyInput, src: diag::Source, k: ast::ExprKind) ?u32 {
+    match k {
+        ast::ExprKind.PathCall => {
+            let at: u32 = k.module.start
+            let path: String = k.module.text(src)
+            let name: String = k.name.text(src)
+            var choices = List<u32>.new()
+            for m in import_candidates(src, b.types, path) {
+                if b.scope.imported(m) {
+                    continue
+                }
+                let offered: bool!tables::BodyError = b->offers(src, m, name, k.value)
+                if offered.error != null {
+                    return null
+                }
+                if offered {
+                    choices->push(m)
+                }
+            }
+            if choices.len() == 0 {
+                return null
+            }
+            let message = "`${path}` is not imported in this file"
+            let m: u32 = choices[0]
+            if choices.len() > 1 {
+                let fix: String = member_choices(src, b.types, choices, name)
+                s.reports->add(src, at, "missing-import", own message, own fix)
+                s->refuse(27)
+                return null
+            }
+            let full: String = b.types.module_path(m)
+            if b.types.source_module(src) == m {
+                let edit = tables::RulesEdit{
+                    start: at,
+                    end: k.name.start + u32(name.len()),
+                    text: name.clone(),
+                    ..
+                }
+                let here = "this file is in `${full}`, whose names it sees bare"
+                s->lookup_edit(b, src, at, "missing-import", own here, edit)
+            } else {
+                b.scope.suggest_import(src, at, own message, full, true, mut s.reports)
+            }
+            return m
+        }
+        _ => panic("expected a path")
+    }
+}
+
+fn (b: mut BodyInput)->offers(
+    src: diag::Source,
+    m: u32,
+    name: String,
+    value: bool,
+) bool!tables::BodyError {
+    if m == PTR_MODULE && !src.in_std {
+        return !value && (name == "call" || pointer_form(name) != null)
+    }
+    if value {
+        let c: ?u32!tables::RowError = b.types.module_constant(m, name)
+        if c.error == null && c != null {
+            return !b.hides_constant(src, c)
+        }
+    }
+    let slot: ?u32!tables::RowError = b.types.module_function(m, name)
+    if slot.error != null || slot == null {
+        return false
+    }
+    let access: tables::MemberAccess = (try b->signature_access(slot)).access
+    return access.visible_from(src) && (access.public || b.sees_source(src, access.src))
 }
