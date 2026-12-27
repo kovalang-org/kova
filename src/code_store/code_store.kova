@@ -90,6 +90,7 @@ struct Definition {
 }
 
 pub struct Store {
+    lazy: bool = false,
     room: [4]usize = [0, 0, 0, 0],
     keys: bool = false,
     first: usize,
@@ -120,11 +121,11 @@ struct Below {
 fn (s: mut Store)->read_file(file: reuse::File, sizes: mut List<usize>) !image::WireError {
     let from: usize = sizes.len()
     for i in 0..<file.count(s.first + CODE) {
-        let item: ?[]u8 = file.item(s.first + CODE, i)
-        if item == null {
+        let span: [2]usize = file.item_span(s.first + CODE, i)
+        if !s.lazy && file.item(s.first + CODE, i) == null {
             return image::WireError.BadWire
         }
-        sizes->push(item.len())
+        sizes->push(span[1] - span[0])
     }
     let spelled: ?[]u8 = file.item(s.first + NAMES, 0)
     let table: ?[]u8 = file.item(s.first + LINKS, 0)
@@ -333,6 +334,13 @@ fn (s: Store).there(flags: u64, number: u64) ?Definition {
     return s.below.all[usize(number)]
 }
 
+pub fn (s: Store).whole() ?reuse::File in s {
+    if s.below != null {
+        return s.below.file
+    }
+    return null
+}
+
 // Whether the code of definition `at` is in the whole file, be it this one's or that below.
 pub fn (s: Store).is_whole(at: u32) bool {
     return s.below == null || usize(s.definitions[usize(at)].item) < s.below.items
@@ -398,7 +406,7 @@ pub fn (s: Store).fits(rows: usize) bool {
 // Whether there is code of it here. There is none of what is only ever part of other code.
 pub fn (s: Store).has_code(at: u32) bool {
     let d: Definition = s.definitions[usize(at)]
-    return d.from != d.end
+    return d.made.source == Source.Here && d.from != d.end
 }
 
 // The index's rows of the types that a definition is made for or with.
@@ -585,6 +593,7 @@ fn (w: mut Walk)->add(s: Store, good: []bool, at: u32, work: mut List<u32>) {
 
 // Puts code from the file into one image.
 pub struct Loader {
+    verified: Set<u32> = Set<u32>.new(),
     reader: stored_code::Reader,
     // The code that a patch gave last.
     patched: List<u8> = List<u8>.new(),
@@ -629,6 +638,12 @@ pub fn (l: mut Loader)->append(
     }
     let item: []u8
     if s.below == null {
+        if s.lazy && !l.verified.contains(d.item) {
+            if file.item(s.first + CODE, usize(d.item)) == null {
+                return image::WireError.BadWire
+            }
+            l.verified->add(d.item)
+        }
         item = file.checked_item(s.first + CODE, usize(d.item))
     } else if usize(d.item) < s.below.items {
         item = s.below.file.checked_item(s.first + CODE, usize(d.item))
@@ -783,6 +798,7 @@ fn (b: Base).says(at: u32, made: Made, types: []u32, links: []u32) bool {
 pub struct Draft {
     room: [4]usize = [0, 0, 0, 0],
     pub keys: bool = false,
+    pub compare_roots: bool = false,
     first: usize,
     kind: u32,
     // By how a type of the program begins in a name, its row in the index.

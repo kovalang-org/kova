@@ -1,7 +1,9 @@
 //! An exact native build. Re-run selection and validate its reads
 //! before trusting the executable still at the destination.
 import std
+import std::crypto
 import std::fs
+import std::math
 import std::path
 import kova_compiler::c_build
 import kova_compiler::diag
@@ -129,7 +131,7 @@ fn program_head(
     if assets == null {
         return null
     }
-    var key = store::KeyBuilder.new(invocation, "program receipt", "3")
+    var key = store::KeyBuilder.new(invocation, "program receipt", "4")
     // A symlink can select another subtree of the same package without
     // changing argv, the program name or a single catalog entry.
     key->add(resolved.root)
@@ -231,6 +233,7 @@ fn ProgramReceipt.capture(
     head: store::Key,
     input: CheckInput,
     sources: []diag::Source,
+    digests: Map<usize, store::Key>,
     io: std::Io,
 ) ?ProgramReceipt!std::IoError {
     if input.layout != null && !input.layout.clean() {
@@ -243,7 +246,7 @@ fn ProgramReceipt.capture(
     var manifest = List<u8>.new()
     manifest->push(u8(input.local.found.len() != 0))
     manifest->append(catalog)
-    var hash = store::KeyBuilder.new(catalog, "program sources", "1")
+    var hash = store::KeyBuilder.new(catalog, "program sources", "2")
     var at: usize = 0
     for src in sources {
         if src.in_std {
@@ -256,7 +259,12 @@ fn ProgramReceipt.capture(
             return null
         }
         manifest->append(u32.to_little_endian(u32(at)))
-        hash->add(src.text)
+        let digest: ?store::Key = digests.get(at)
+        if digest != null {
+            hash->add(digest)
+        } else {
+            hash->add(crypto::sha256(src.text))
+        }
         at += 1
     }
     manifest->append(u32.to_little_endian(u32.MAX))
@@ -330,12 +338,20 @@ fn foreign_key(profile: ?store::Key, release: bool, io: std::Io) ?store::Key {
     return runtime_key(key, "", tools)
 }
 
+// Keep a receipt miss's inputs for the slice. Only the same catalog can use
+// these indexes; dependencies are resolved afresh on the ordinary path.
+struct SeenSources {
+    texts: Map<usize, String> = Map<usize, String>.new(),
+    keys: Map<usize, store::Key> = Map<usize, store::Key>.new(),
+}
+
 fn reuse_program(
     head: store::Key,
     dir: String,
     opts: BuildOptions,
     chosen: CommandTarget,
     pins: mut package::Pins,
+    seen: mut SeenSources,
     io: std::Io,
 ) ?ReusedProgram!std::IoError {
     let blobs: ?store::Blobs = store::Blobs.for_build(io)
@@ -364,7 +380,7 @@ fn reuse_program(
     if catalog == null || catalog != bytes[1..<33] {
         return null
     }
-    var hash = store::KeyBuilder.new(catalog, "program sources", "1")
+    var hash = store::KeyBuilder.new(catalog, "program sources", "2")
     var pos: usize = 33
     var next: usize = 0
     for {
@@ -380,7 +396,13 @@ fn reuse_program(
             return null
         }
         next = index + 1
-        hash->add(try local.files[index].load(chosen.dir, io))
+        let text: String = try local.files[index].load(chosen.dir, io)
+        let digest: store::Key = crypto::sha256(text)
+        hash->add(digest)
+        if bytes[0] == 0 && !opts.release {
+            seen.texts->put(index, own text)
+            seen.keys->put(index, digest)
+        }
     }
     if hash.finish() != bytes[pos..<(pos + 32)] {
         return null
@@ -423,7 +445,35 @@ struct ProgramDigest {
     size: u32,
 }
 
-fn program_digest(path: String, dest: host::WrittenDir) ?ProgramDigest {
+const PRODUCT_BLOCK: usize = 65536
+
+fn published_digest(file: host::PinnedFile) ?store::Key {
+    var hash = crypto::Sha256.new()
+    var buffer = [65536]u8.filled(0)
+    var offset: usize = 0
+    for offset < usize(file.initial.size()) {
+        let len: usize = math::min(PRODUCT_BLOCK, usize(file.initial.size()) - offset)
+        var used: usize = 0
+        for used < len {
+            let n: usize!host::SystemError = file.read_at(
+                u64(offset + used),
+                mut buffer[used..<len],
+            )
+            if n.error != null || n == 0 {
+                return null
+            }
+            used += n
+        }
+        hash->update(crypto::sha256(buffer[..<len]))
+        offset += len
+    }
+    if !executable_stable(file) {
+        return null
+    }
+    return hash.digest()
+}
+
+fn program_digest(path: String, dest: host::WrittenDir, staged: ?ProgramDigest) ?ProgramDigest {
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
     if (
         file.error != null
@@ -437,12 +487,17 @@ fn program_digest(path: String, dest: host::WrittenDir) ?ProgramDigest {
     if mode < 0 {
         return null
     }
-    let digest: ?store::Key = executable_digest(file)
+    let digest: ?store::Key
+    if staged != null && u64(staged.size) == file.initial.size() {
+        digest = staged.digest
+    } else {
+        digest = published_digest(file)
+    }
     let now: ?host::FileStamp = host::local_stamp(path)
     if digest == null || now == null || now.producer_words() != file.initial.producer_words() {
         return null
     }
-    var key = store::KeyBuilder.new(digest, "published executable", "1")
+    var key = store::KeyBuilder.new(digest, "published executable", "2")
     key->add(i32.to_little_endian(mode))
     return ProgramDigest{ digest: key.finish(), size: u32(file.initial.size()) }
 }
@@ -480,7 +535,7 @@ fn verified_output(
     if stat == null || !stat.regular() || stat.size() != u64(size) {
         return null
     }
-    let product: ?ProgramDigest = program_digest(file, dest)
+    let product: ?ProgramDigest = program_digest(file, dest, null)
     if (
         product == null
         || product.size != size

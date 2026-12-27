@@ -201,6 +201,7 @@ int32_t kovac_host_file_size_set(uint64_t soft, uint64_t hard);
 bool kovac_host_ignore_xfsz(bool ignored);
 
 // Linux: permission bits of the output, -errno if its directory isn't writable or on error.
+bool kovac_host_clone_range(int32_t dest, int32_t source, uint64_t start, uint64_t size);
 int32_t kovac_host_output_mode(int32_t file, int32_t dir);
 // Linux: a close-on-exec memory file: its descriptor, -errno (-ENOSYS elsewhere).
 int32_t kovac_host_memory_file(const char *name);

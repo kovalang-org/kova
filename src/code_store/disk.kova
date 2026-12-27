@@ -8,7 +8,15 @@ import kova_compiler::stored_code
 // `first` is the number of the first part. Null for a damaged file, of which no code is used: every
 // checksum is checked here, once. The one that is damaged is removed, so that no other build tries it.
 pub fn Store.read(file: reuse::File, first: usize, io: std::Io) ?Store {
+    return Store.open(file, first, false, io)
+}
+
+// A linked whole may not need to decode a single saved body. Defer just
+// those checks to Loader and compare_at. Bases, overlays and shared test
+// views still validate all items before exposing their bytes.
+pub fn Store.open(file: reuse::File, first: usize, linked: bool, io: std::Io) ?Store {
     var s = Store{
+        lazy: linked && !file.rests(),
         first: first,
         names: link::Names.new(),
         definitions: List<Definition>.new(),
@@ -18,7 +26,10 @@ pub fn Store.read(file: reuse::File, first: usize, io: std::Io) ?Store {
         types: List<u32>.new(),
         ..
     }
-    file.use_(io)
+    // A linked copy checks ctime after cloning. Touch only afterwards.
+    if !s.lazy {
+        file.use_(io)
+    }
     var sizes = List<usize>.new()
     if file.rests() {
         let whole: ?reuse::File = file.whole(io)
@@ -37,6 +48,9 @@ pub fn Store.read(file: reuse::File, first: usize, io: std::Io) ?Store {
     }
     if s->read_file(file, mut sizes).error != null {
         file.remove(io)
+        return null
+    }
+    if s.lazy && s.keys {
         return null
     }
     return s
@@ -131,7 +145,10 @@ pub fn (d: mut Draft)->add(
     }
     let from: usize = d.item.len()
     var there: ?u32 = d.there(own_name)
-    if kept.source == Source.Here && !(same && there != null) {
+    if (
+        (kept.source == Source.Here && !(same && there != null))
+        || (d.compare_roots && kept.source == Source.Anew)
+    ) {
         if d.keys {
             let wire: List<u8> = try image::encode_fragment(code, fragment)
             d.item->append(crypto::sha256(wire))
@@ -210,4 +227,50 @@ pub fn (d: own Draft).finish(filler: mut reuse::Filler, io: std::Io) {
         }
     }
     filler->add(d.first + BELOW, below, io)
+}
+
+// Encode against this file's name table. No other table's ordinals are
+// comparable, even for two builds of the same program.
+pub fn (s: Store).compare_at(
+    file: reuse::File,
+    at: u32,
+    p: image::Packet<image::Image>,
+    i: u32,
+    text: usize,
+    verified: mut Set<u32>,
+) ?[]u8 in file {
+    if s.below != null || s.keys || s.definitions[usize(at)].from == s.definitions[usize(at)].end {
+        return null
+    }
+    var ids = List<u32>.new()
+    for sym in p.rows.symbols(p.rows.fragments()[usize(i)]) {
+        let n: ?image::Name = sym.name()
+        if n == null {
+            ids->push(0)
+        } else {
+            let id: ?u32 = s.names.find_hashed(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
+            if id == null {
+                return null
+            }
+            ids->push(id)
+        }
+    }
+    let d: Definition = s.definitions[usize(at)]
+    if s.lazy && !verified.contains(d.item) {
+        if file.item(s.first + CODE, usize(d.item)) == null {
+            return null
+        }
+        verified->add(d.item)
+    }
+    let was: []u8 = file.checked_item(s.first + CODE, usize(d.item))[usize(d.from)..<usize(d.end)]
+    var now = List<u8>.new()
+    let start: usize = image::store_at(p, i, ids, mut now)
+    if (
+        was.len() != now.len()
+        || now[..<start] != was[..<start]
+        || now[(start + text)..] != was[(start + text)..]
+    ) {
+        return null
+    }
+    return was[start..<(start + text)]
 }

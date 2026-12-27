@@ -23,6 +23,13 @@ def exercise(root, compiler):
     assets = root / 'kit/kova-runtime' if snapshot else root / 'kova-runtime'
     env.update(KOVA_SELFHOST_RUNTIME_BIN=str(assets.parent), KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'))
     if snapshot:
+        if os.uname().machine == 'x86_64':
+            # Local inode pins do not allow linking from a saved executable.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gate'))
+            import verify_switch
+            import link_edits
+            release = verify_switch.private_release(compiler, runtime, root / 'release')
+            link_edits.smoke(root / 'edits', release)
         # Preserve the development seal's inode pins. Only the optional PIE
         # batch is unsealed and mutable in this private external install.
         assets.mkdir(parents=True)

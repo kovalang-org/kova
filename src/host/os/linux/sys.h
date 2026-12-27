@@ -72,6 +72,11 @@ void kovac_host_pin_malloc(void) {
 #endif
 }
 
+bool kovac_host_clone_range(int32_t dest, int32_t source, uint64_t start, uint64_t size) {
+    struct file_clone_range range = {.src_fd = source, .src_offset = start, .src_length = size};
+    return size && ioctl(dest, FICLONERANGE, &range) == 0;
+}
+
 int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
     struct stat st;
     if (fstat(file, &st) || faccessat(dir, ".", W_OK | X_OK, 0)) return -errno;

@@ -123,6 +123,21 @@ def pin_files(assets, snapshot, inputs, *, distribution=False):
         f.write(seal(assets, snapshot, distribution=distribution))
 
 
+def private_release(kova, runtime, release):
+    """Test a portable install without changing the shared development kit."""
+    assets = release / 'kova-runtime'
+    shutil.copytree(runtime, assets)
+    exe = release / 'kova'
+    shutil.copy2(kova, exe)
+    snapshot = assets / 'snapshot'
+    for name in ('seal', 'headers', 'runtime', 'sources'):
+        (snapshot / name).unlink()
+    (assets / 'commit').unlink(missing_ok=True)
+    (assets / 'commit').write_text('0' * 40)
+    pin_files(assets, snapshot, std_inputs(snapshot), distribution=True)
+    return exe
+
+
 def content_pin(path):
     return 'sha256:' + digest(path)
 

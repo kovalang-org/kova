@@ -175,6 +175,7 @@ pub struct Tls {
 }
 
 pub struct Layout {
+    block_begins: Map<u32, [2]u64> = Map<u32, [2]u64>.new(),
     pub arch: target::Arch,
     pub format: Format,
     // The largest page a kernel of the target runs with.
@@ -914,6 +915,8 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
             }
             for c in classes {
                 let start: u64 = lay.segments[k].size
+                var leaf_start: u64 = start
+                var module_start: u64 = start
                 var cold = List<usize>.new()
                 for fi in 0..<b.objects.len() {
                     let o: ObjectRef = b.objects[fi].object
@@ -936,6 +939,26 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
                             continue
                         }
                         try lay->place(k, pi, u64(1) << u64(p.alignment_log))
+                    }
+                    if (
+                        l.slots
+                        && backed
+                        && (c == Class.Code || c == Class.ReadOnly)
+                        && fi < usize(b.generated)
+                    ) {
+                        let f: image::Fragment = l.fragment(o)
+                        if f.block_end {
+                            var began: [2]u64 = lay.block_begins.get(u32(fi)) ?? [0, 0]
+                            began[k] = leaf_start
+                            lay.block_begins->put(u32(fi), began)
+                            try lay->close_block(k, leaf_start)
+                            leaf_start = lay.segments[k].size
+                            if f.module_end {
+                                try lay->close_block(k, module_start)
+                                leaf_start = lay.segments[k].size
+                                module_start = leaf_start
+                            }
+                        }
                     }
                 }
                 for pi in cold {
@@ -995,6 +1018,13 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
             }
         }
         let seg: mut Segment = mut lay.segments[k]
+        // One more trace row must not slide all of text and change the
+        // displacement of every reference back into read-only data.
+        if l.slots && k == 1 {
+            let step: u64 = table_step(file)
+            file = try align_up(file, step)
+            addr = try align_up(addr, step)
+        }
         let load_alignment: u64 = max(lay.page, seg.alignment)
         if apart != 0 {
             seg.file = try align_up(file, apart)
@@ -1191,6 +1221,17 @@ pub fn (_: mut ArchFixups)->fixup(_: Layout, _: Link, _: Bound, _: Field) FixupA
 // `writer` says where it has its own say, else by the architecture's
 // encoding of the bound address.
 pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !LinkError {
+    var delta = Delta{ .. }
+    try lay->fill_to(l, b, mut writer, [], mut delta)
+}
+
+fn (lay: mut Layout)->fill_to(
+    l: Link,
+    b: Bound,
+    writer: mut FixupWriter,
+    old: []u8,
+    delta: mut Delta,
+) !LinkError {
     for fi in 0..<b.objects.len() {
         let o: ObjectRef = b.objects[fi].object
         let sections: []image::Section = l.sections(o)
@@ -1202,15 +1243,31 @@ pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !Link
             }
             let k: usize = lay.segment_index(p.class) ?? 0
             let bytes: []u8 = l.bytes(o, s.bytes)
-            let at = usize(p.offset)
+            var at = usize(p.offset)
             let pieces: ?Pieces = p.strings
+            let offset: usize = usize(lay.segments[k].file) + at
+            if old.len() != 0 {
+                // With no binding to apply even a changed section can go
+                // straight from the fragment to the comparison.
+                if pieces == null && p.first_fixup == NO_FIXUP && bytes.len() == usize(p.backed) {
+                    delta->section(offset, bytes, old)
+                    continue
+                }
+                at = 0
+                lay.segments[k].bytes->clear()
+                if pieces != null || bytes.len() != usize(p.backed) {
+                    lay.segments[k].bytes = List<u8>.filled(usize(p.backed), 0)
+                } else {
+                    lay.segments[k].bytes->append(bytes)
+                }
+            }
             if pieces != null {
                 copy_pieces(
                     pieces.of(lay.pieces),
                     mut lay.segments[k].bytes[at..<(at + usize(p.backed))],
                     bytes,
                 )
-            } else if bytes.len() != 0 {
+            } else if bytes.len() != 0 && (old.len() == 0 || bytes.len() != usize(p.backed)) {
                 lay.segments[k].bytes[at..<(at + bytes.len())] = bytes
             }
             var ri: u32 = p.first_fixup
@@ -1228,7 +1285,7 @@ pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !Link
                 if image_relative(lay.arch, rel.kind) {
                     place = lay.format.base
                 }
-                let f = usize(field)
+                let f: usize = at + usize(rel.offset)
                 let w = usize(width)
                 let first: u32
                 if w >= 4 {
@@ -1293,6 +1350,9 @@ pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !Link
                     return LinkError.UnsupportedFixup
                 }
             }
+            if old.len() != 0 {
+                delta->section(offset, lay.segments[k].bytes, old)
+            }
         }
     }
 }
@@ -1341,6 +1401,10 @@ const BRANCH_SPAN: u64 = 128 << 20
 // its headers (the file header, a load per present segment, a TLS header
 // where there is a template, and the stack's) and filled.
 pub fn (l: mut Link)->place_elf(rows: mut Placement) Linked!LinkError {
+    return try l->place_from(mut rows, [])
+}
+
+fn (l: mut Link)->place_from(rows: mut Placement, old: []u8) Linked!LinkError {
     var linked: Linked = try l->keep(elf_format(), mut rows)
     let has_rw: bool = linked.layout.segments[2].present
     var phnum: u64 = 3
@@ -1356,9 +1420,38 @@ pub fn (l: mut Link)->place_elf(rows: mut Placement) Linked!LinkError {
     if linked.layout.arch == target::Arch.Arm64 && code > BRANCH_SPAN {
         return LinkError.BranchRange{ size: code }
     }
-    linked.layout->allocate()
+    if old.len() == 0 {
+        linked.layout->allocate()
+    }
     var arch = ArchFixups{}
-    try linked.layout->fill(l, linked.bound, mut arch)
+    try linked.layout->fill_to(l, linked.bound, mut arch, old, mut rows.delta)
     rows->placed(l, linked.bound, linked.layout)
     return linked
+}
+
+fn (lay: mut Layout)->close_block(k: usize, start: u64) !LinkError {
+    let n: u64 = lay.segments[k].size - start
+    if n == 0 {
+        return
+    }
+    let end: u64 = try add(start, try block_size(n))
+    lay.segments[k].size = end
+    lay.segments[k].backed = end
+}
+
+pub fn block_size(n: u64) u64!LinkError {
+    var step: u64 = 4096
+    for n / 8 >= step {
+        step *= 2
+    }
+    return try align_up(n, step)
+}
+
+// Leave room for more rows between tables, not a fixed toll per program.
+fn table_step(size: u64) u64 {
+    var step: u64 = 4096
+    for size / 512 >= step {
+        step *= 2
+    }
+    return step
 }

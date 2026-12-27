@@ -239,6 +239,35 @@ pub fn (p: Place).variants(io: std::Io) List<File> {
     return out
 }
 
+// A content-keyed small file. Its different key keeps it out of the
+// indexes returned by variants; the same quotas and whole lifetime apply.
+pub struct Companion {
+    slot: Slot,
+    whole: String,
+}
+
+pub fn (f: File).companion(key: store::Key) Companion {
+    let name = "${f.slot.name[..<PLACE]}${hex::encode(key[..<8])}"
+    return Companion{
+        slot: Slot{ dir: f.slot.dir.clone(), name: own name, key: key },
+        whole: f.whole_digest(),
+    }
+}
+
+pub fn (c: Companion).read(io: std::Io) ?File {
+    var slot: Slot = c.slot.clone()
+    slot.name->append("-${c.whole}")
+    return slot.read(io)
+}
+
+pub fn (c: Companion).fill(io: std::Io) ?Filler {
+    let draft: ?Draft = claim(c.slot.dir, c.slot.name, 0s, io)
+    if draft == null {
+        return null
+    }
+    return c.slot.fill(own draft, Named.On{ digest: c.whole.clone() }, io)
+}
+
 // The whole file that this one rests on. Null as well if it isn't there any more, or is another.
 pub fn (f: File).whole(io: std::Io) ?File {
     let name: ?String = whole_of(f.slot.name)
@@ -277,10 +306,28 @@ pub fn (p: Place).whole(digest: String, io: std::Io) ?File {
     return file
 }
 
+// Explicit atime updates change ctime too. Every reader, including a
+// small file opening its whole, must leave a recently used inode alone.
+fn observed(input: fs::FileReader, use_: bool, io: std::Io) ?fs::FileSnapshot {
+    if host::runs_on_linux() {
+        let before: fs::FileSnapshot!std::IoError = input.snapshot(io)
+        if before.error == null && (!use_ || before.atime > time::now(io) - 1min) {
+            return before
+        }
+    }
+    if use_ && input.touch_atime(io).error == null && host::runs_on_linux() {
+        let after: fs::FileSnapshot!std::IoError = input.snapshot(io)
+        if after.error == null {
+            return after
+        }
+    }
+    return null
+}
+
 // Marks it as used, which reading it doesn't always do.
 pub fn (f: File).use_(io: std::Io) {
     let input: fs::FileReader!std::IoError = fs::FileReader.open("${f.slot.dir}/${f.slot.name}", io)
-    if input.error == null && input.touch_atime(io).error != null {}
+    if input.error == null && observed(input, true, io) != null {}
 }
 
 // Whether it is a small one.
@@ -308,14 +355,7 @@ fn (s: Slot).open(use_: bool, io: std::Io) ?File {
     if input.error != null {
         return null
     }
-    if use_ && input.touch_atime(io).error != null {}
-    var snap: ?fs::FileSnapshot = null
-    if host::runs_on_linux() {
-        let initial: fs::FileSnapshot!std::IoError = input.snapshot(io)
-        if initial.error == null {
-            snap = initial
-        }
-    }
+    let snap: ?fs::FileSnapshot = observed(input, use_, io)
     let data: image::Backing!std::IoError = image::Backing.read(own input, true, io)
     if data.error != null {
         return null
@@ -400,6 +440,11 @@ fn (s: Slot).fill(draft: own Draft, named: Named, io: std::Io) ?Filler {
     }
 }
 
+// Leave the next item page aligned so a written product can share it.
+pub fn (f: mut Filler)->align_page(part: usize, io: std::Io) {
+    f->add(part, List<u8>.filled((4096 - f.writer.size % 4096) % 4096, 0), io)
+}
+
 // Adds an item at the end of `part`. Parts are written in order; one may be empty.
 pub fn (f: mut Filler)->add(part: usize, bytes: []u8, io: std::Io) {
     f.writer->add(part, bytes, io)
@@ -408,9 +453,23 @@ pub fn (f: mut Filler)->add(part: usize, bytes: []u8, io: std::Io) {
 // Puts the file in place, and lets the waiting builds go. Call it as soon as the last item is
 // known, before any tests run. Not synced: after a power cut the checksums find what is missing.
 pub fn (f: own Filler).publish(io: std::Io) bool {
+    return (own f).install(io) != null
+}
+
+// Eviction or another publisher can win before the open. As for any
+// other cache read, the caller must check the items it uses.
+pub fn (f: own Filler).publish_read(io: std::Io) ?File {
+    let slot: ?Slot = (own f).install(io)
+    if slot == null {
+        return null
+    }
+    return slot.open(false, io)
+}
+
+fn (f: own Filler).install(io: std::Io) ?Slot {
     var filler: Filler = own f
     if !filler.writer->finish(io) {
-        return false
+        return null
     }
     let slot: String = filler.slot.name
     let name: String
@@ -426,7 +485,7 @@ pub fn (f: own Filler).publish(io: std::Io) bool {
     }
     let dir: fs::Dir = filler.draft.dir
     if dir.publish_replace(filler.draft.name, dir, name, io).error != null {
-        return false
+        return null
     }
     filler.draft.published = true
     if before != null {
@@ -444,11 +503,12 @@ pub fn (f: own Filler).publish(io: std::Io) bool {
     if path::basename(filler.slot.dir) == "programs" {
         if remove_unnamed("${path::dirname(filler.slot.dir)}/bodies", now, io).error != null {}
     }
-    return true
+    return Slot{ dir: own filler.slot.dir, name: own name, key: filler.slot.key }
 }
 
 fn budget_of(io: std::Io) u64 {
-    return store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? "")
+    let share: u64 = store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? "")
+    return share + share / 2
 }
 
 // Removes a cache that only version 0.1.0 has, once that wasn't used for a week: nothing else limits it now. It
@@ -661,4 +721,11 @@ fn (f: Used).is_recent(recent: []String, now: std::Timestamp) bool {
         keep = HOUR
     }
     return f.at > now - keep
+}
+
+// Whether to include optional link information. Allow for the padded
+// start of the file item and the complete index, including its tail.
+pub fn (f: Filler).fits_link(part: usize, bytes: usize) bool {
+    let extra: usize = 4095 + 5 * ROW + (part + 1) * 4 + 12
+    return u64(f.writer.size + f.writer.rows.len() + bytes + extra) <= f.writer.most
 }

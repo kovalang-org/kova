@@ -6,6 +6,14 @@ void kovac_host_core_limit_filter(void) {}
 
 void kovac_host_pin_malloc(void) {}
 
+bool kovac_host_clone_range(int32_t dest, int32_t source, uint64_t start, uint64_t size) {
+    (void)dest;
+    (void)source;
+    (void)start;
+    (void)size;
+    return false;
+}
+
 int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
     (void)file;
     (void)dir;

@@ -13,6 +13,8 @@
 //! some), the symbols, their names and the sections'. These describe the
 //! layout; they take no part in placement, reachability or fixups.
 
+import kova_compiler::image
+
 const PROGRAM_HEADER_SIZE: u64 = 56
 const PT_LOAD: u32 = 1
 const PT_TLS: u32 = 7
@@ -54,6 +56,7 @@ struct DebugTable {
     section_names: List<u8> = List<u8>.new(),
     // Where the symbols start: past the loads' file bytes, aligned.
     offset: u64 = 0,
+    strings: u64 = 0,
     shoff: u64 = 0,
     shstrndx: u16 = 0,
     // Each kind of load range's section, by its index.
@@ -117,7 +120,12 @@ fn (d: mut DebugTable)->load_section(
 }
 
 // The table of `l`'s symbols, after file bytes that end at `end`.
-fn (lay: Layout).debug_table(l: Link, b: Bound, end: u64) DebugTable!LinkError {
+fn (lay: Layout).debug_table(
+    l: Link,
+    b: Bound,
+    end: u64,
+    rows: mut Placement,
+) DebugTable!LinkError {
     var d = DebugTable{ offset: align_forward(end, 8), .. }
     d.sections->push(ElfSection{ .. })
     d.locals->push(ElfSymbol{ name: 0, info: 0, section: 0, value: 0, size: 0 })
@@ -177,10 +185,35 @@ fn (lay: Layout).debug_table(l: Link, b: Bound, end: u64) DebugTable!LinkError {
     }
     for sym in try lay.table_symbols(l, b) {
         try d->add_symbol(l, sym)
+        if rows.offsets.len() != 0 && !sym.local && sym.kind == DebugKind.Function {
+            match sym.name {
+                TableName.Named => {
+                    let o: ObjectRef = sym.name.object
+                    if o.fragment < b.generated && b.objects[usize(o.fragment)].object == o {
+                        let at: usize = usize(o.fragment) * SLOT_ROW + 8
+                        rows.offsets[at..<(at + 4)] = u32.to_little_endian(u32(d.globals.len()))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // The ELF size field is 16 bytes into its symbol. Locals precede globals.
+    for i in 0..<(rows.offsets.len() / SLOT_ROW) {
+        let at: usize = i * SLOT_ROW + 8
+        let global: u32 = u32.from_little_endian(rows.offsets[at..<(at + 4)])
+        if global != 0 {
+            let where: u64 = d.offset + (u64(d.locals.len()) + u64(global) - 1) * SYMBOL_SIZE + 16
+            rows.offsets[at..<(at + 4)] = u32.to_little_endian(u32.checked(where) ?? 0)
+        }
     }
     let count = u64(d.locals.len() + d.globals.len())
     let section_end: u64 = d.offset + count * SYMBOL_SIZE
-    let strings_end: u64 = section_end + u64(d.names.len())
+    d.strings = section_end
+    if l.slots {
+        d.strings = try align_up(section_end, table_step(count * SYMBOL_SIZE))
+    }
+    let strings_end: u64 = d.strings + u64(d.names.len())
     let locals: ?u32 = u32.checked(d.locals.len())
     if locals == null {
         return LinkError.InvalidImage
@@ -201,7 +234,7 @@ fn (lay: Layout).debug_table(l: Link, b: Bound, end: u64) DebugTable!LinkError {
     )
     let strtab = ElfSection{
         kind: SHT_STRTAB,
-        offset: section_end,
+        offset: d.strings,
         size: u64(d.names.len()),
         alignment: 1,
         ..
@@ -289,19 +322,20 @@ fn put_symbol(out: mut List<u8>, s: ElfSymbol) {
 }
 
 // The table's bytes, after the loads' file bytes.
-fn (d: DebugTable).write(out: mut List<u8>) {
-    pad_to(mut out, d.offset)
+fn (d: DebugTable).write(out: mut List<u8>, base: u64) {
+    pad_to(mut out, d.offset - base)
     for s in d.locals {
         put_symbol(mut out, s)
     }
     for s in d.globals {
         put_symbol(mut out, s)
     }
+    pad_to(mut out, d.strings - base)
     let names: []u8 = d.names
     out->append(names)
     let section_names: []u8 = d.section_names
     out->append(section_names)
-    pad_to(mut out, d.shoff)
+    pad_to(mut out, d.shoff - base)
     for h in d.sections {
         push32(mut out, u64(h.name))
         push32(mut out, u64(h.kind))
@@ -336,12 +370,114 @@ fn program_header(
     push64(mut out, alignment)
 }
 
+// Text offset and length, ELF symbol size field, trace size field,
+// data offset and length, shape, and the two block origins on the last row.
+pub const SLOT_ROW: usize = 40
+
+fn (lay: Layout).text_offset(i: u32, section: u32) u32 {
+    let p: Placed = lay.placed(i, section)
+    if p.live && p.class == Class.Code && p.strings == null && p.size == p.backed {
+        return u32.checked(lay.segments[1].file + p.offset) ?? 0
+    }
+    return 0
+}
+
+fn (rows: mut Placement)->text_offsets(l: Link, linked: Linked) {
+    for i in 0..<linked.bound.generated {
+        let o: ObjectRef = linked.bound.objects[usize(i)].object
+        var offset: u32 = 0
+        var length: u32 = 0
+        var trace: u32 = 0
+        var data: u32 = 0
+        var bytes: u32 = 0
+        let f: image::Fragment = l.fragment(o)
+        var flags: u32 = u32(f.block_end) | (u32(f.module_end) << 1)
+        let sections: []image::Section = l.sections(o)
+        if (
+            sections.len() == 3
+            && sections[0].permissions == image::Permissions.Code
+            && sections[1].permissions == image::Permissions.ReadOnly
+            && sections[2].pc_table
+        ) {
+            let p: Placed = linked.layout.placed(i, 1)
+            if (
+                p.live
+                && p.class == Class.ReadOnly
+                && p.strings == null
+                && p.size == p.backed
+                && p.size == u64(sections[1].bytes.len)
+            ) {
+                data = u32.checked(linked.layout.segments[0].file + p.offset) ?? 0
+                bytes = sections[1].bytes.len
+                flags |= (
+                    (u32(sections[0].alignment_log) << 8) | (u32(sections[1].alignment_log) << 16)
+                )
+            }
+        }
+        for j, s in l.sections(o) {
+            if s.pc_table {
+                let row: Placed = linked.layout.placed(i, u32(j))
+                if row.live && row.class == Class.ReadOnly && row.backed == 16 {
+                    trace = u32.checked(linked.layout.segments[0].file + row.offset + 4) ?? 0
+                }
+            }
+            if s.permissions != image::Permissions.Code || s.cold {
+                continue
+            }
+            offset = linked.layout.text_offset(i, u32(j))
+            length = s.bytes.len
+        }
+        rows.offsets->append(u32.to_little_endian(offset))
+        rows.offsets->append(u32.to_little_endian(length))
+        rows.offsets->append(u32.to_little_endian(0))
+        rows.offsets->append(u32.to_little_endian(trace))
+        rows.offsets->append(u32.to_little_endian(data))
+        rows.offsets->append(u32.to_little_endian(bytes))
+        rows.offsets->append(u32.to_little_endian(flags))
+        let begins: [2]u64 = linked.layout.block_begins.get(i) ?? [0, 0]
+        for j in [usize(1), usize(0)] {
+            rows.offsets->append(
+                u32.to_little_endian(u32.checked(linked.layout.segments[j].file + begins[j]) ?? 0),
+            )
+        }
+        var imports = List<u32>.new()
+        for j, sym in l.symbols(o) {
+            match sym.linkage {
+                image::Linkage.Imported => {
+                    let id: u32 = linked.bound.symbol_name(i, u32(j))
+                    if !imports.contains(id) {
+                        imports->push(id)
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows.offsets->append(u32.to_little_endian(u32(imports.len())))
+    }
+}
+
 // The static executable of `l`'s program, laid out, bound and filled as
 // every writer's link is (`place_elf`), with a table of its symbols where
 // `symbols` asks for one; or the issue that declines it, or the fault in
 // its inputs.
 pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!LinkError {
-    let linked: Linked = try l->place_elf(mut rows)
+    return try l->write_from(mut rows, symbols, [])
+}
+
+pub fn (l: mut Link)->write_from(rows: mut Placement, symbols: bool, old: []u8) List<u8>!LinkError {
+    l.slots = rows.slots
+    let linked: Linked = try l->place_from(mut rows, old)
+    if rows.save_offsets && rows.slots {
+        rows->text_offsets(l, linked)
+    }
+    // On a relink only the remade bodies need text addresses.
+    for row in mut rows.remade {
+        if row == u32.MAX {
+            row.* = 0
+        } else {
+            row.* = linked.layout.text_offset(row, 0)
+        }
+    }
     let segments: []Segment = linked.layout.segments
     // The segment of writable data is optional; the others are always there.
     let loads: usize
@@ -364,7 +500,7 @@ pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!Lin
     }
     let table: ?DebugTable
     if symbols {
-        table = try linked.layout.debug_table(l, linked.bound, end)
+        table = try linked.layout.debug_table(l, linked.bound, end, mut rows)
     } else {
         table = null
     }
@@ -376,7 +512,9 @@ pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!Lin
         return LinkError.InvalidImage
     }
     var out = List<u8>.new()
-    out->reserve(size)
+    if old.len() == 0 {
+        out->reserve(size)
+    }
     out->append([0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     push16(mut out, 2)  // ET_EXEC
     push16(mut out, u64(elf_machine(linked.layout.arch)))
@@ -433,6 +571,16 @@ pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!Lin
     if u64(out.len()) != headers {
         return LinkError.InvalidImage
     }
+    if old.len() != 0 {
+        rows.delta->section(0, out, old)
+        if table != null {
+            var tail = List<u8>.new()
+            table.write(mut tail, table.offset)
+            rows.delta->section(usize(table.offset), tail, old)
+        }
+        try rows.delta->complete(size, old)
+        return List<u8>.new()
+    }
     for k in 0..<loads {
         let seg: Segment = segments[k]
         if seg.backed == 0 {
@@ -448,7 +596,7 @@ pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!Lin
         out->append(seg.bytes[usize(skip)..])
     }
     if table != null {
-        table.write(mut out)
+        table.write(mut out, 0)
     }
     return out
 }

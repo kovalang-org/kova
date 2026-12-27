@@ -20,6 +20,8 @@ import kova_compiler::target
 import kova_compiler::wasm
 
 pub struct NativeSettings {
+    blocks: bool = false,
+    seed_hint: bool = false,
     pub compact_wasm: bool = false,
     pub llvm: bool = false,
     pub build_for: target::Target,
@@ -365,6 +367,7 @@ pub fn (w: mut NativePipeline)->written(
     var bodies = ReleaseBodies.new()
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
     try w->compile_called_operators(m, settings, targets, pack, mut result)
+    result->add_constants()
     try result->finish(settings, roots, pack, mut w.stored)
     try w.native->correct_start(w.plan, settings, mut result)
     return result.out
@@ -528,7 +531,12 @@ fn (b: NativeBackend).operator_hash(row: u32) u64 {
     return image::spelling_hash(b.bindings.text_of(name.spelling))
 }
 
-// Every body is emitted: add the constants they read, and what is linked from `pack`. A
+fn (result: mut ImageBuild)->add_constants() {
+    result->made_by(MadeBy.Constant)
+    result.pool.fragments(mut result.out)
+}
+
+// Every body and its constants are emitted: add what is linked from `pack`. A
 // development image, whose first `roots` fragments are its own, is put in order; release code
 // stays in its optimiser's. A pack in the making has no root, but a release one holds only what
 // the functions it offers reach.
@@ -538,8 +546,6 @@ fn (result: mut ImageBuild)->finish(
     pack: ?std_assets::Pack,
     stored: mut ?StoredCode,
 ) !NativeFault {
-    result->made_by(MadeBy.Constant)
-    result.pool.fragments(mut result.out)
     let made: []image::Fragment = result.out.rows.fragments()
     var from = List<u32>.new()
     // The ELF object joins functions. A release recipe (a C callback, for
@@ -577,7 +583,7 @@ fn (result: mut ImageBuild)->finish(
         }
     }
     let count = u32(made.len())
-    let ordered: OrderedImage!image::WireError = order_image(
+    var ordered: OrderedImage!image::WireError = order_image(
         mut result.out,
         from,
         pack,
@@ -586,6 +592,17 @@ fn (result: mut ImageBuild)->finish(
     )
     if ordered.error != null {
         return NativeFault.PackWire{ fault: ordered.error }
+    }
+    if settings.blocks && roots == 1 {
+        place_blocks(mut result.out, mut ordered.order)
+        if stored != null && stored.replay != null {
+            for i, was in ordered.order {
+                if was < count && stored.replay.bodies[usize(was)].len() != 0 {
+                    stored.replay.rows[usize(was)] = u32(i)
+                }
+            }
+            stored.replay.needs = ordered.needs
+        }
     }
     if result.makers != null {
         result.makers->arrange(ordered.order, count, stored)
@@ -1056,7 +1073,7 @@ fn (b: mut NativeBackend)->emit_startup(
         result: plan.shapes.shape(logical).result,
         display: display_entry,
         shape: id,
-        seeds: needs_hash_seed(plan, m),
+        seeds: settings.seed_hint || needs_hash_seed(plan, m),
     }
     try b->compile_start(plan, settings, main, adapter_only, mut out)
     out.main = own main

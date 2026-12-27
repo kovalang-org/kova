@@ -1,0 +1,379 @@
+//! A whole code file already holds the live definitions in link order.
+//! If their names, sections, edges and fixups stay the same, that order,
+//! the reachable runtime and all the binding decisions stay the same too.
+
+import std
+import std::mem
+import std::stderr
+import std::math
+import std::crypto
+import kova_compiler::checked
+import kova_compiler::code_store
+import kova_compiler::host
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::reuse
+import kova_compiler::std_assets
+
+const LINK_BASE: usize = SIDES + 1
+
+// A thread-bound site consults the complete image to choose a runtime.
+fn edit_eligible(m: checked::Module) bool {
+    for p in m.prefix_function_rows() {
+        if (
+            p.function.c_call_mark == checked::CallMark.ThreadBound
+            && p.function.c_mark_site != null
+        ) {
+            return false
+        }
+    }
+    for f in m.function_rows() {
+        if f.c_call_mark == checked::CallMark.ThreadBound && f.c_mark_site != null {
+            return false
+        }
+    }
+    return true
+}
+
+// One name per fragment means that the store and the linker number every
+// definition alike. No other export can introduce a root.
+fn edit_name(code: image::Packet<image::Image>, f: image::Fragment) ?image::Name {
+    var found: ?image::Name = null
+    for sym in code.rows.symbols(f) {
+        if sym.local_code != null {
+            return null
+        }
+        match sym.linkage {
+            image::Linkage.Exported => return null
+            image::Linkage.Global => {
+                if found != null {
+                    return null
+                }
+                found = sym.linkage.definition.name
+            }
+            _ => {}
+        }
+    }
+    return found
+}
+
+fn link_base(
+    head: [32]u8,
+    code: image::Packet<image::Image>,
+    needs: std_assets::PackFlags,
+) List<u8> {
+    var base = List<u8>.new()
+    for f in code.rows.fragments() {
+        if edit_name(code, f) == null {
+            return base
+        }
+    }
+    let entry_bytes: List<u8>!image::WireError = image::encode_fragment(code, 0)
+    if entry_bytes.error == null {
+        base->append(head)
+        base->append(u32.to_little_endian(needs.bits()))
+        base->append(own entry_bytes)
+    }
+    return base
+}
+
+fn (c: mut CodeReuse)->save_link(
+    offsets: []u8,
+    product: []u8,
+    saved: mut ?reuse::File,
+    io: std::Io,
+) ?ProgramDigest {
+    var out: ?reuse::Filler = mem::replace(mut c.pending, null)
+    if out != null {
+        var leaves = List<u8>.new()
+        var pos: usize = 0
+        for pos < product.len() {
+            let end: usize = math::min(pos + PRODUCT_BLOCK, product.len())
+            leaves->append(crypto::sha256(product[pos..<end]))
+            pos = end
+        }
+        let digest = ProgramDigest{ digest: crypto::sha256(leaves), size: u32(product.len()) }
+        if (
+            !out.fits_link(
+                LINK_BASE,
+                c.link_base.len() + offsets.len() + product.len() + leaves.len(),
+            )
+        ) {
+            if !(own out).publish(io) {}
+            return digest
+        }
+        out->add(LINK_BASE, c.link_base, io)
+        out->add(LINK_BASE, offsets, io)
+        out->align_page(LINK_BASE, io)
+        out->add(LINK_BASE, product, io)
+        out->add(LINK_BASE, leaves, io)
+        // Share pages on the first build too, but only if the immutable
+        // file we got back contains exactly the image we just linked.
+        let file: ?reuse::File = (own out).publish_read(io)
+        if file != null && file.item(LINK_BASE, 3) == product {
+            saved.* = own file
+        }
+        return digest
+    }
+    return null
+}
+
+// Replay writes in publication order, including overlapping writes and
+// those crossing a block boundary. Only touched blocks need hashing.
+fn edited_digest(file: reuse::File, changes: []link::Change, size: usize) ?ProgramDigest {
+    let old: []u8 = file.checked_item(LINK_BASE, 3)
+    let saved: ?[]u8 = file.item(LINK_BASE, 4)
+    if saved == null || saved.len() != 32 * ((old.len() + PRODUCT_BLOCK - 1) / PRODUCT_BLOCK) {
+        return null
+    }
+    let count: usize = (size + PRODUCT_BLOCK - 1) / PRODUCT_BLOCK
+    var leaves = List<u8>.filled(32 * count, 0)
+    let shared: usize = math::min(saved.len(), leaves.len())
+    leaves[..<shared] = saved[..<shared]
+    var blocks = Map<usize, List<u8>>.new()
+    if size != old.len() {
+        for i in (math::min(size, old.len()) / PRODUCT_BLOCK)..<count {
+            let lo: usize = i * PRODUCT_BLOCK
+            let end: usize = math::min(size, lo + PRODUCT_BLOCK)
+            var part = List<u8>.filled(end - lo, 0)
+            if lo < old.len() {
+                let to: usize = math::min(old.len(), end)
+                part[..<(to - lo)] = old[lo..<to]
+            }
+            blocks->put(i, own part)
+        }
+    }
+    for c in changes {
+        var pos: usize = c.offset
+        for pos < c.offset + c.bytes.len() {
+            let i: usize = pos / PRODUCT_BLOCK
+            let lo: usize = i * PRODUCT_BLOCK
+            let end: usize = math::min(size, lo + PRODUCT_BLOCK)
+            if !blocks.contains(i) {
+                blocks->put(i, List<u8>.from(old[lo..<end]))
+            }
+            let to: usize = math::min(end, c.offset + c.bytes.len())
+            let block: mut List<u8> = mut blocks->at(i)
+            block[(pos - lo)..<(to - lo)] = c.bytes[(pos - c.offset)..<(to - c.offset)]
+            pos = to
+        }
+    }
+    for block in blocks.entries() {
+        let at: usize = block.key * 32
+        leaves[at..<(at + 32)] = crypto::sha256(block.value)
+    }
+    return ProgramDigest{ digest: crypto::sha256(leaves), size: u32(size) }
+}
+
+// Seed the initial startup guess from the previous linked graph. The
+// ordinary correct_start still decides after a miss: start_hash does not
+// itself require the seed, so the guess cannot change reachability.
+fn (s: StoredCode).seed_hint() bool {
+    let file: ?reuse::File = s.index.file_read()
+    if file != null {
+        let base: ?[]u8 = file.item(LINK_BASE, 0)
+        if base != null && base.len() >= 36 {
+            return std_assets::PackFlags.of_bits(u32.from_little_endian(base[32..<36])).seed
+        }
+    }
+    return false
+}
+
+// No preparation changes the fresh image. A declined comparison resumes
+// the usual walk with the same roots, even on a damaged last item.
+fn (s: mut StoredCode)->patch_image(
+    code: image::Packet<image::Image>,
+) ?std_assets::PackFlags!image::WireError {
+    let file: ?reuse::File = s.index.file_read()
+    if file == null || file.rests() || s.edit_head == null {
+        return null
+    }
+    let base: ?[]u8 = file.item(LINK_BASE, 0)
+    let offsets: ?[]u8 = file.item(LINK_BASE, 1)
+    if (
+        base == null
+        || base.len() < 36
+        || base[..<32] != s.edit_head
+        || offsets == null
+        || offsets.len() % link::SLOT_ROW != 0
+    ) {
+        return null
+    }
+    let store: code_store::Store = s.code.store
+    let count: usize = offsets.len() / link::SLOT_ROW
+    if count == 0 || count > store.count() || try image::encode_fragment(code, 0) != base[36..] {
+        return null
+    }
+    var made = List<bool>.filled(count, false)
+    made[0] = true
+    var changes = List<link::Change>.new()
+    var verified = Set<u32>.new()
+    var remade = Map<u32, u32>.new()
+    var redraw = false
+    for i in 1..<code.rows.fragments().len() {
+        let f: image::Fragment = code.rows.fragments()[i]
+        let name: ?image::Name = edit_name(code, f)
+        if name == null {
+            return null
+        }
+        let at: ?u32 = store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
+        if at == null || usize(at) >= count || made[usize(at)] {
+            return null
+        }
+        made[usize(at)] = true
+        var text = image::Span{ .. }
+        var which: u32 = u32.MAX
+        for j, section in code.rows.sections(f) {
+            if section.permissions == image::Permissions.Code {
+                if which != u32.MAX || section.cold {
+                    return null
+                }
+                text = section.bytes
+                which = u32(j)
+            }
+        }
+        let now: []u8 = code.bytes(text)
+        let was: ?[]u8 = store.compare_at(file, at, code, u32(i), now.len(), mut verified)
+        if was != null && was == now {
+            continue
+        }
+        remade->put(at, u32(i))
+        let slot: BodySlot = body_slot(offsets, at)
+        if was == null || slot.size[0] != now.len() {
+            redraw = true
+            continue
+        }
+        if slot.offset[0] == 0 {
+            return null
+        }
+        for fix in code.rows.fixups(f) {
+            if fix.section == which {
+                let width: ?u64 = link::X86_64_LINUX_MUSL.field_width(fix.kind)
+                if width == null || fix.offset + width > u64(now.len()) {
+                    return null
+                }
+                let a = usize(fix.offset)
+                let b = usize(fix.offset + width)
+                if b > was.len() || now[a..<b] != was[a..<b] {
+                    return null
+                }
+            }
+        }
+        changed_instructions(slot.offset[0], now, was, mut changes)
+    }
+    for i in 1..<count {
+        if (
+            !made[i]
+            && (
+                !s.code.good[i]
+                || (!store.has_code(u32(i)) && store.made(u32(i)).source != code_store::Source.Pack)
+            )
+        ) {
+            return null
+        }
+    }
+    let old: ?[]u8 = file.item(LINK_BASE, 3)
+    if old == null {
+        return null
+    }
+    if redraw {
+        changes->clear()
+        if !try redraw_blocks(store, file, offsets, old, code, remade, mut changes) {
+            return null
+        }
+    }
+    for change in changes {
+        if change.offset + change.bytes.len() > old.len() {
+            return null
+        }
+    }
+    s.patched = link::Delta.of(old.len(), own changes)
+    return std_assets::PackFlags.of_bits(u32.from_little_endian(base[32..<36]))
+}
+
+fn (outputs: BuildOutputs).publish_edit(
+    index: usize,
+    file: reuse::File,
+    delta: link::Delta,
+    warnings: String,
+    receipt: mut BackendReceipt,
+    io: std::Io,
+) ?u8 {
+    if receipt.staged == null {
+        receipt.staged = edited_digest(file, delta.changes, delta.size)
+    }
+    let written: bool!host::FileFailure = outputs.write_edit(index, file, delta, io)
+    if written.error == null && !written {
+        return null
+    }
+    stderr::print(warnings, io)
+    if written.error != null {
+        stderr::print(written.error.message("build"), io)
+        return 1
+    }
+    return 0
+}
+
+// The mapping pins the checked immutable file, including across eviction.
+// Never clone from the public executable, even if its name still matches.
+fn (outputs: BuildOutputs).write_edit(
+    index: usize,
+    file: reuse::File,
+    delta: link::Delta,
+    io: std::Io,
+) bool!host::FileFailure {
+    let product: []u8 = file.checked_item(LINK_BASE, 3)
+    let old: []u8 = product[..<math::min(product.len(), delta.size)]
+    let pin: ?host::PinnedFile = file.pin()
+    if pin == null {
+        return false
+    }
+    var stage: ProductStage = try outputs.open_product(index, 0o777, io)
+    let from: usize = stage.file->clone_pages(pin, file.item_span(LINK_BASE, 3)[0], old.len())
+    let written: !std::IoError = stage.file->write(old[from..], io)
+    var issue: ?std::IoError = written.error
+    for change in delta.changes {
+        if issue != null {
+            break
+        }
+        issue = stage.file->patch(change.offset, change.bytes, io).error
+    }
+    // Compare against the observation before validation, not just before
+    // cloning. A write in between invalidates even an otherwise clean copy.
+    let after: host::FileStamp!host::SystemError = pin.stat()
+    let ready: bool = after.error == null && pin.initial.same_file(after)
+    file.use_(io)
+    return try outputs.finish_product(index, own stage, ready, issue, null, io)
+}
+
+fn changed_bytes(at: usize, now: []u8, was: []u8, changes: mut List<link::Change>) {
+    var lo: usize = 0
+    for lo < now.len() && now[lo] == was[lo] {
+        lo += 1
+    }
+    var end: usize = now.len()
+    for end > lo && now[end - 1] == was[end - 1] {
+        end -= 1
+    }
+    if end > lo {
+        changes->push(link::Change{ offset: at + lo, bytes: List<u8>.from(now[lo..<end]) })
+    }
+}
+
+// These are unbound instructions. Never bridge an equal run: between
+// two edited immediates there can be a relocation whose input bytes are
+// identical placeholders but whose linked bytes are not.
+fn changed_instructions(at: usize, now: []u8, was: []u8, changes: mut List<link::Change>) {
+    var pos: usize = 0
+    for pos < now.len() {
+        if now[pos] == was[pos] {
+            pos += 1
+            continue
+        }
+        let lo: usize = pos
+        for pos < now.len() && now[pos] != was[pos] {
+            pos += 1
+        }
+        changes->push(link::Change{ offset: at + lo, bytes: List<u8>.from(now[lo..<pos]) })
+    }
+}

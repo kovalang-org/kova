@@ -9,6 +9,8 @@
 
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sched.h>
 #include <linux/magic.h>
 #include <sys/vfs.h>

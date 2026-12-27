@@ -301,17 +301,13 @@ def standalone_install(kova, work, env):
     # Verify both selected and unused files, without touching the shared kit.
     import verify_switch
     release = work / 'release'
-    assets = release / 'kova-runtime'
-    shutil.copytree(kova.with_name('kova-runtime'), assets)
-    exe = release / 'kova'
-    shutil.copy2(kova, exe)
+    exe = verify_switch.private_release(kova, kova.with_name('kova-runtime'), release)
+    assets = exe.with_name('kova-runtime')
     snapshot = assets / 'snapshot'
-    for name in ('seal', 'headers', 'runtime', 'sources'):
-        (snapshot / name).unlink()
-    (assets / 'commit').unlink(missing_ok=True)
-    (assets / 'commit').write_text('0' * 40)
-    verify_switch.pin_files(assets, snapshot, verify_switch.std_inputs(snapshot), distribution=True)
     launch(exe, 'verify')
+    if sys.platform == 'linux' and os.uname().machine == 'x86_64':
+        from incremental import link_edits
+        link_edits.smoke(work / 'edits', exe)
     # A bare executable may borrow local pins, not a release's trust.
     bare = work / 'bare/kova'
     bare.parent.mkdir()
