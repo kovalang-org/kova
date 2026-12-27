@@ -36,6 +36,27 @@ class Comparison(unittest.TestCase):
         self.assertRegex(text, r'self/dev .*±15\.00')
         self.assertNotRegex(text, r'(self/dev|other) .*clear')
 
+    def test_resolution_includes_movement_toward_zero_and_control(self):
+        text = self.result({'self/dev': [95, 95, 95], 'self/check': [95, 95, 95], 'other': [80, 90, 100]},
+                           [100, 100, 100])
+        self.assertRegex(text, r'other +-10\.00 .*± 0\.00 +10\.00 .*no result')
+
+    def test_self_uses_six_triples_and_only_the_requested_layout(self):
+        from types import SimpleNamespace
+        prep = dict(rows={key: dict(package='self') for key in codegen.PROGRAMS['self']},
+                    layouts=[{'self': dict(lanes=dict(before={}, change={}, shadow={}))} for _ in range(3)],
+                    fixtures='.')
+        args = SimpleNamespace(step='self', seed=1, smoke=False, reps=1, out=Path('out'))
+        with patch.object(codegen, 'verify'), patch.object(codegen.bench, 'measure') as measure, \
+                patch.object(codegen.bench, 'EVENTS', ()), patch.object(codegen.bench, 'read',
+                side_effect=[prep, dict(errors={}, excluded={}), dict(errors={}, excluded={})]):
+            codegen.run(args)
+        self.assertEqual(measure.call_count, 2)
+        for call in measure.call_args_list:
+            self.assertEqual(call.args[0], Path('out/1'))
+            self.assertEqual(call.args[2]['reps'], 6)
+            self.assertEqual(list(call.args[3]['packages']['self']['lanes']), ['change', 'shadow', 'before'])
+
     def test_substituted_input_is_refused(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

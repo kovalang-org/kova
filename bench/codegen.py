@@ -178,27 +178,45 @@ def run(args):
     prep = bench.read(out / 'plan.json')
     verify(Path(prep['fixtures']))
     bench.EVENTS = (*bench.EVENTS, 'cache-misses:u')
-    readings = {}
-    for key in prep['rows']:
-        readings[key] = []
+    for key, action in prep['rows'].items():
+        part = action['package'] if action['package'] in ('self', 'cost') else 'apps'
+        if args.step not in ('run', part):
+            continue
         for seed, packages in enumerate(prep['layouts']):
-            if seed and key.startswith('cost/'):
+            if seed and part == 'cost':
                 break
+            if args.step == 'self' and seed != args.seed:
+                continue
             here = out / str(seed)
             # Latin square: each of the three lanes leads once across three layouts.
-            package = packages[prep['rows'][key]['package']]
-            lanes = package['lanes']
-            package['lanes'] = dict(bench.pair(list(lanes.items()), seed))
-            repeats = {'kmark/progit': 25, 'self/check': 2}.get(key, 1)
-            conf = dict(full=key == 'self/check' and seed == 0, pair=False,
-                        smoke=args.smoke, reps=args.reps * repeats)
-            bench.measure(here, key, conf, dict(prep, packages=packages), 0)
+            package = packages[action['package']]
+            lanes = dict(bench.pair(list(package['lanes'].items()), seed))
+            rotated = {action['package']: dict(package, lanes=lanes)}
+            repeats = 6 if part == 'self' else 25 if key == 'kmark/progit' else 1
+            conf = dict(full=False, pair=False, smoke=args.smoke, reps=args.reps * repeats)
+            bench.measure(here, key, conf, dict(prep, packages=rotated), 0)
             result = bench.read(here / 'runs' / key / 'result.json')
             if result['errors'] or result['excluded']:
                 raise SystemExit(f"{key}: {result['errors']} {result['excluded']}")
+
+
+def summarize(out):
+    prep = bench.read(out / 'plan.json')
+    readings = {}
+    for key in prep['rows']:
+        count = 1 if key.startswith('cost/') else len(prep['layouts'])
+        readings[key] = []
+        outputs = set()
+        for seed in range(count):
+            result = bench.read(out / str(seed) / 'runs' / key / 'result.json')
+            if len(result['samples']) != 3 * result['reps']:
+                raise SystemExit(f'incomplete samples: layout {seed}, {key}')
             readings[key].append(result['samples'])
-    if not args.smoke:
-        report(readings, prep['layouts'][0])
+            if prep['rows'][key]['package'] == 'self':
+                outputs.update((s['stdout_sha256'], s['stderr_sha256'], s['product_sha256']) for s in result['samples'])
+        if len(outputs) > 1:
+            raise SystemExit(f'output differs across layouts: {key}')
+    report(readings, prep['layouts'][0])
 
 
 def report(readings, packages):
@@ -214,16 +232,21 @@ def report(readings, packages):
         return list(map(statistics.median, zip(*pairs)))
 
     def show(name, values, placements, size=None):
-        def band(i):
-            v = [100 * (p[i] - 1) for p in placements]
+        bands, signs = [], []
+        for i in (0, 1):
+            delta = 100 * (values[i] - 1)
+            shifts = [100 * (p[i] - 1) for p in placements]
             noise = 100 * (max(max(p[3 + i], 1 / p[3 + i]) for p in placements) - 1)
-            return f'{100 * (values[i] - 1):+7.2f} [{min(v):+6.2f},{max(v):+6.2f}] ±{noise:5.2f}'
-        faster = all(max(p[i] for p in placements) < min(min(p[3 + i], 1 / p[3 + i]) for p in placements)
-                     for i in (0, 1))
-        print(f'{name:30} {band(0)} {band(1)} {100 * (values[2] - 1):+8.2f}',
-              '        ' if size is None else f'{100 * (size - 1):+8.2f}', 'clear' if faster else '')
+            # How far could this result move back toward zero on the least favourable layout?
+            movement = max(shifts) - delta if delta < 0 else delta - min(shifts)
+            floor = noise + max(movement, 0)
+            bands.append(f'{delta:+7.2f} [{min(shifts):+6.2f},{max(shifts):+6.2f}] ±{noise:5.2f} {floor:6.2f}')
+            signs.append(1 if delta > floor else -1 if delta < -floor else 0)
+        verdict = 'clear gain' if signs == [-1, -1] else 'clear loss' if signs == [1, 1] else 'no result'
+        print(f'{name:30} {bands[0]} {bands[1]} {100 * (values[2] - 1):+8.2f}',
+              '        ' if size is None else f'{100 * (size - 1):+8.2f}', verdict)
 
-    print('change / controls, %              CPU [layout range] ±A/A        cycles [layout range] ±A/A   instr    bytes')
+    print('change / controls, %              CPU [layout range] ±A/A  floor      cycles [layout range] ±A/A  floor   instr    bytes')
     by_seed = {k: [ratios(k, s) for s in samples] for k, samples in readings.items()}
     rows = {k: list(map(statistics.median, zip(*v))) for k, v in by_seed.items()}
     votes, bands = [], []
@@ -256,17 +279,38 @@ if __name__ == '__main__':
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--reps', type=int, default=1)
     parser.add_argument('--layouts', type=int, default=3)
-    parser.add_argument('--step', choices=['prepare', 'run'])
+    parser.add_argument('--step', choices=['prepare', 'run', 'self', 'apps', 'cost', 'report'])
+    parser.add_argument('--seed', type=int)
     args = parser.parse_args()
     if min(args.reps, args.layouts) < 1:
         parser.error('positive layout and repetition counts required')
-    if args.step:
-        (prepare if args.step == 'prepare' else run)(args)
+    if args.step == 'self' and args.seed not in range(args.layouts):
+        parser.error('self step requires --seed in range')
+    if args.step == 'prepare':
+        prepare(args)
+    elif args.step == 'report':
+        summarize(args.out)
+    elif args.step:
+        run(args)
+        if args.step == 'run' and not args.smoke:
+            summarize(args.out)
     else:
-        for step, token in [('prepare', 'build' if args.llvm_self else 'candidate'), ('run', 'test' if args.smoke else 'measure')]:
-            command = [sys.executable, *sys.argv, '--step', step]
-            if step == 'run' and not args.smoke:
+        def dispatch(step, token='measure', *extra):
+            command = [sys.executable, *sys.argv, '--step', step, *extra]
+            if token.startswith('measure'):
                 command = ['setarch', '-R', *command]
             if bench.SHARED_HOST:
+                print(step, *extra, f': heavy.sh {token}', flush=True)
                 command = [bench.HEAVY, token, '--', *command]
             sp.run(command, check=True)
+
+        dispatch('prepare', 'build' if args.llvm_self else 'candidate')
+        if args.smoke:
+            dispatch('run', 'test')
+        else:
+            for seed in range(args.layouts):
+                dispatch('self', 'measure', '--seed', str(seed))
+            dispatch('apps')
+            if not args.llvm_self:
+                dispatch('cost')
+            summarize(args.out)
