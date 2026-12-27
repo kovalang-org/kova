@@ -98,19 +98,23 @@ class Drafts(unittest.TestCase):
 class FromOrigin(unittest.TestCase):
     """The script as the workflow runs it: in a clone, against origin's tags, with a stand-in gh."""
 
-    def run_script(self, tags, version, lose_origin=False, publish=True, drafts='', fail=None, notes='Release text'):
+    def run_script(self, tags, version, lose_origin=False, publish=True, drafts='', fail=None, notes='Release text',
+                   manifest=None):
         with tempfile.TemporaryDirectory() as scratch:
             bin_dir, log = Path(scratch, 'bin'), Path(scratch, 'gh.log')
             bin_dir.mkdir()
             (bin_dir / 'gh').write_text(GH)
             (bin_dir / 'gh').chmod(0o755)
             env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', GH_LOG=str(log),
-                       GITHUB_REPOSITORY='o/r', GITHUB_SHA='abc', PUBLISH=str(publish).lower(), DRAFTS=drafts,
+                       GITHUB_REPOSITORY='o/r', PUBLISH=str(publish).lower(), DRAFTS=drafts,
                        FAIL=fail or '')
             origin, clone = Path(scratch, 'origin'), Path(scratch, 'clone')
             git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'init.defaultBranch=main']
             subprocess.run([*git, 'init', '-q', str(origin)], check=True)
-            subprocess.run([*git, '-C', str(origin), 'commit', '-q', '--allow-empty', '-m', 'x'], check=True)
+            (origin / 'kova.toml').write_text(f'version = "{manifest or version}"\n')
+            subprocess.run([*git, '-C', str(origin), 'add', 'kova.toml'], check=True)
+            subprocess.run([*git, '-C', str(origin), 'commit', '-qm', 'x'], check=True)
+            env['GITHUB_SHA'] = subprocess.check_output([*git, '-C', str(origin), 'rev-parse', 'HEAD'], text=True).strip()
             for tag in tags:  # an annotated tag too, whose peeled `^{}` line ls-remote prints without --refs
                 subprocess.run([*git, '-C', str(origin), 'tag', '-a', '-m', tag, tag], check=True)
             subprocess.run([*git, 'clone', '-q', str(origin), str(clone)], check=True)
@@ -149,6 +153,12 @@ class FromOrigin(unittest.TestCase):
                 self.assertIn('--draft' if not publish else '--latest=true', calls[3])
                 self.assertIn('releases/tag/v0.2.0', run.stdout)
                 self.assertEqual(calls[3][-2:], ['--notes-file', 'tools/release/notes/v0.2.0.md'])
+
+    def test_wrong_tag_leaves_existing_drafts_alone(self):
+        run, calls = self.run_script([], '0.2.0', manifest='0.2.1', drafts='7\tv0.2.0\n')
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('kova.toml', run.stderr)
+        self.assertEqual(calls, [])
 
     def test_stale_or_empty_notes_leave_existing_drafts_alone(self):
         for notes in (None, '  \n'):

@@ -2,8 +2,8 @@
 
     python3 tools/release/publish.py VERSION FILE...
 
-Write the release text in tools/release/notes/v<VERSION>.md. Run from a clone with `gh` signed in (GH_TOKEN)
-and the workflow’s GITHUB_REPOSITORY and GITHUB_SHA. PUBLISH=true
+Write the release text in tools/release/notes/v<VERSION>.md. Run from a clean checkout of GITHUB_SHA with
+`gh` signed in (GH_TOKEN) and the workflow’s GITHUB_REPOSITORY. VERSION must match kova.toml. PUBLISH=true
 publishes; anything else makes a draft, which makes no tag. First it deletes every draft of tag v<VERSION>: a draft
 makes no tag, so nothing else stops each run by hand adding another beside the release, and one of them published
 from the web page would publish that run's commit. So a draft replaces the earlier ones, and publishing leaves none.
@@ -21,6 +21,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from release.version import checkout  # noqa: E402
 
 SEMVER = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
 
@@ -83,6 +86,9 @@ def main():
         sys.exit('usage: python3 tools/release/publish.py VERSION FILE...')
     version, files = sys.argv[1], sys.argv[2:]
     repo, sha, publish = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], os.environ.get('PUBLISH') == 'true'
+    expected, _ = checkout(Path.cwd())
+    if version != expected:
+        sys.exit(f'publish: tag v{version} does not match kova.toml (v{expected})')
     args = create_args(version, files, repo, sha, publish, remote_tags() if publish else [])
     notes = Path(notes_file(version))
     if not notes.is_file() or not notes.read_text(encoding='utf-8').strip():

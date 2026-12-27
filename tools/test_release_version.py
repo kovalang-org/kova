@@ -34,9 +34,7 @@ class ReleaseVersion(unittest.TestCase):
         return self.git('rev-parse', 'HEAD')
 
     def revision(self, number):
-        (self.root / 'src').mkdir(exist_ok=True)
         (self.root / version.PACKAGE).write_text(f'version = "{number}"\n')
-        (self.root / version.DRIVER).write_text(f'const COMPILER_VERSION: String = "{number}"\n')
         return self.commit()
 
     def decide(self, before, expected=None):
@@ -106,12 +104,6 @@ class ReleaseVersion(unittest.TestCase):
         self.git('add', package)
         self.git('restore', '--source', 'HEAD', package)
         self.decide(self.before)  # Only the index differs from HEAD.
-        for path in (package, self.root / version.DRIVER):
-            for content in ('', path.read_text() * 2, path.read_text().replace('1.2.3', '1.2.4')):
-                path.write_text(content)
-                self.commit()
-                self.decide(self.before)
-                self.git('restore', '--source', self.before, path)
 
     def test_complete_stamp_and_exact_display(self):
         stamp = self.root / 'bin/kova-runtime/commit'
@@ -128,6 +120,8 @@ class ReleaseVersion(unittest.TestCase):
                 version.check_install(self.root, number, sha)
         stamp.write_text(sha + '\n')
         version.check_install(self.root, number, sha)
+        with self.assertRaises(ValueError):
+            version.check_install(self.root, '1.2.4', sha)
         script = binary.read_text()
         for wrong in (sha[:13], f'{int(sha[:12], 16) ^ 1:012x}'):
             binary.write_text(script.replace(sha[:12], wrong))

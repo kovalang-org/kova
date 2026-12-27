@@ -470,6 +470,13 @@ class NativeBuild(unittest.TestCase):
             runtime.verify_indexes(self.root, stamp, True)
         runtime.verify_indexes(self.root, stamp, False)
 
+    def test_compiler_key_tracks_a_version_only_change(self):
+        manifest = self.root / 'kova.toml'
+        manifest.write_text('name = "example"\nversion = "1.2.3"\n')
+        before = seed_build.compiler_sources(self.root)
+        manifest.write_text('name = "example"\nversion = "1.2.4"\n')
+        self.assertNotEqual(before, seed_build.compiler_sources(self.root))
+
     def test_asset_key_binds_both_writers_without_embedding_the_compiler_binary(self):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()

@@ -6,9 +6,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-PACKAGE = 'kova.toml'  # the release version: the others must match it
+PACKAGE = 'kova.toml'
 EARLIER = 'compiler/kova.toml'  # the same manifest, before the package moved to the repository root
-DRIVER = 'src/start.kova'
 
 
 def trigger(text):
@@ -34,12 +33,9 @@ def checkout(root):
         raise ValueError(f'expected the full release commit, checked out {sha}')
     if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=root):
         raise ValueError(f'expected clean sources at {sha}')
-    subprocess.run(['git', 'ls-files', '--error-unmatch', '--', PACKAGE, DRIVER],
+    subprocess.run(['git', 'ls-files', '--error-unmatch', '--', PACKAGE],
                    cwd=root, stdout=subprocess.DEVNULL, check=True)
-    version = trigger((root / PACKAGE).read_text())
-    if re.findall(r'^const COMPILER_VERSION: String = "(.*)"$', (root / DRIVER).read_text(), re.M) != [version]:
-        raise ValueError(f'{DRIVER}: expected COMPILER_VERSION {version}')
-    return version, sha
+    return trigger((root / PACKAGE).read_text()), sha
 
 
 def check_install(prefix, version, sha):
