@@ -127,6 +127,11 @@ class ReleaseBuild(unittest.TestCase):
     def test_a_release_must_not_lose_its_profile(self):
         self.assertEqual(release_seed.laid_out('a\nnote: layout profile: 3 of 4 functions still have the blocks it lists\nb\n'),
                          'layout profile: 3 of 4 functions still have the blocks it lists')
+        laid = 'note: layout profile: {} of 100 functions still have the blocks it lists'
+        release_seed.laid_out(laid.format(90), publishing=True)
+        for matched in [0, 89]:
+            with self.assertRaisesRegex(ValueError, 'below 90%'):
+                release_seed.laid_out(laid.format(matched), publishing=True)
         with self.assertRaisesRegex(ValueError, 'took no layout from tools/bootstrap/layout.profile'):
             release_seed.laid_out('note: `layout.profile` holds no layout profile; building without one\n')
 
@@ -688,6 +693,7 @@ class NativeBuild(unittest.TestCase):
         tag = b'Kova:compiler:v1Kova:content-id:'
         identity = hashlib.sha256(b'Kova linked compiler v1' + tag + bytes(64)).digest()
         binary.write_bytes(tag + identity * 2)
+        (proof / 'C.log').write_text('note: layout profile: 18 of 20 functions still have the blocks it lists\n')
         linux = proof / 'reference'
         assets = linux / seed.ASSETS
         stamp = b'x' * 32

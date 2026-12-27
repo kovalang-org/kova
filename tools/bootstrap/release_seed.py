@@ -27,8 +27,8 @@ import verify_switch
 
 TARGET = host_target()
 MAC = 'macos-arm64'
-# Which blocks of the compiler run, and the order of its functions, recorded on x86-64 Linux for every target
-# (src/mir/layout_profile.kova). It is a source of the build: it only places code, and an old one places less.
+# Compiler block counts and inline sites, recorded on x86-64 Linux for every target
+# (src/mir/layout_profile.kova). This is a build input, not something regenerated during bootstrap.
 LAYOUT_PROFILE = 'tools/bootstrap/layout.profile'
 FLOOR_SEED = Path('/opt/seed/kova')  # tools/release/Containerfile.linux-arm64
 
@@ -55,11 +55,15 @@ def linked_id(binary, target=TARGET):
     return digest.hexdigest()
 
 
-def laid_out(log):
+def laid_out(log, *, publishing=False):
     """The compiler's note of how many functions the profile still fits. It builds without a profile it can't read, which
     a release must not do unnoticed."""
-    note = re.search(r'^note: (layout profile: \d+ of \d+ functions .*)$', log, re.M)
+    note = re.search(r'^note: (layout profile: (\d+) of (\d+) functions .*)$', log, re.M)
     seed.require(note, f'the compiler took no layout from {LAYOUT_PROFILE}')
+    if publishing:
+        matched, total = int(note[2]), int(note[3])
+        seed.require(total and 100 * matched >= 90 * total,
+                     f'{note[1]}: below 90%; run python3 tools/profile/record.py before release')
     return note[1]
 
 
@@ -100,6 +104,7 @@ def install(proof, expected, cross, dest, target=TARGET):
     seed.require(final['product'] == 'kova' and final['flags'] == ['--no-cache', '--release'] and
                  final['sha256'] == final['driver'] == builds['B']['sha256'] and
                  final['sha256'] != record['std_writer'], 'expected the release fixpoint')
+    print(laid_out((proof / 'C.log').read_text(), publishing=True), flush=True)
     native = proof / 'reference'
     assets = native / seed.ASSETS
     seed.require(seed.inventory(assets) == record['assets'], 'release assets changed')
