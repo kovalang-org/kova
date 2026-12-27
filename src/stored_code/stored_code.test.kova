@@ -52,7 +52,7 @@ fn fixup(section: u32, offset: u64, symbol: u32, kind: u16, addend: i64) image::
     }
 }
 
-test "links that each bring their symbol take a few bytes" {
+test "short fixups take eight bytes and imports four" {
     var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
     let a: image::Name = try p->name("kova", "a")
     let b: image::Name = try p->name("kova", "b")
@@ -88,13 +88,12 @@ test "links that each bring their symbol take a few bytes" {
     try p.rows->append_fragment([more], [imported(a)], [fixup(0, 0, 0, 0, 0)], [], false)
     let again: image::Packet<image::Image> = try read_back(p)
     testing::expect(again.rows.fragments().len() == 3)
-    var w = Writer.new()
     var bytes = List<u8>.new()
     var names = link::Names.new()
-    w->definition(p, 0, symbol_names(p, 0, mut names), mut bytes)
-    // 32 bytes of sections and 6 of their heads, 3 counts, 5 of the definition, 13 of links and
-    // 16 of their three shapes.
-    testing::expect(bytes.len() == 75)
+    image::store_fragment(p, 0, symbol_names(p, 0, mut names), mut bytes)
+    // Header, section heads, pool, one definition, three locals, two imports, four
+    // short fixups and one wide addend with its escape byte.
+    testing::expect(bytes.len() == 12 + 16 + 32 + 12 + 3 * 8 + 2 * 4 + 4 * 8 + 27)
 }
 
 // Sections, symbols and links of every kind.
@@ -119,7 +118,7 @@ fn unusual() image::Packet<image::Image>!image::WireError {
         linkage: image::Linkage.Exported{ definition: definition(b, 4, 8) },
         ..
     }
-    // Shared, unused and out of order; five shapes.
+    // Shared, unused and out of order; repeated offsets.
     try p.rows->append_fragment(
         [code, zeros, row, frames],
         [defined(a, 9), thread, thread_import, exported, local(0, 4, 0)],
@@ -142,7 +141,7 @@ fn unusual() image::Packet<image::Image>!image::WireError {
         [],
         false,
     )
-    // In order: a symbol brought once and named again, thread-local ones, two definitions.
+    // In order: a repeated symbol, thread-local ones, two definitions.
     try p.rows->append_fragment(
         [code, zeros],
         [defined(same, 8), exported, thread_import, thread],
@@ -168,7 +167,7 @@ fn read_all(names: []u8, bytes: []u8) usize!image::WireError {
     var at: usize = 0
     for at < bytes.len() {
         let before: usize = out.rows.fragments().len()
-        let read: !image::WireError = r->definition(bytes, mut at, mut out)
+        let read: !image::WireError = r.definition(bytes, mut at, mut out)
         if read.error != null {
             testing::expect(out.rows.fragments().len() == before)
             return read.error
@@ -181,12 +180,11 @@ fn read_all(names: []u8, bytes: []u8) usize!image::WireError {
 
 test "damaged bytes are refused or give rows that fit" {
     let p: image::Packet<image::Image> = try unusual()
-    var w = Writer.new()
     var bytes = List<u8>.new()
     var ends = List<usize>.from([0])
     var table = link::Names.new()
     for i in 0..<u32(p.rows.fragments().len()) {
-        w->definition(p, i, symbol_names(p, i, mut table), mut bytes)
+        image::store_fragment(p, i, symbol_names(p, i, mut table), mut bytes)
         ends->push(bytes.len())
     }
     let names: List<u8> = write_names(table, 0)
@@ -220,4 +218,35 @@ fn damaged(whole: []u8, i: usize, b: usize) List<u8> {
     }
     changed->append(whole[(i + 1)..])
     return changed
+}
+
+test "wide offsets, symbols and addends do not truncate" {
+    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    let large = image::Section{
+        permissions: image::Permissions.Code,
+        zero_fill: 1 << 40,
+        cold: true,
+        ..
+    }
+    var ranges = List<image::Symbol>.new()
+    var links = List<image::Fixup>.new()
+    for n in 0..<3 {
+        ranges->push(local(255 + u32(n), (1 << 20) - 1 + u64(n), u64(u32.MAX) - 1 + u64(n)))
+        links->push(fixup(254 + u32(n), 65535 + u64(n), 0, u16.MAX, -129 + i64(n)))
+        links->push(fixup(0, 65535 + u64(n), 0, u16.MAX, 126 + i64(n)))
+    }
+    links->push(fixup(0, 1 << 34, 0, u16.MAX, i64.MIN))
+    try p.rows->append_fragment(List<image::Section>.filled(258, large), ranges, links, [], false)
+    let again: image::Packet<image::Image> = try read_back(p)
+    testing::expect(again.rows.sections(again.rows.fragments()[0])[0].cold)
+}
+
+test "a stored count cannot wrap at bit 64" {
+    var bytes = List<u8>.new()
+    put_number(mut bytes, u64.MAX)
+    var at: usize = 0
+    testing::expect(try number_from(bytes, mut at) == u64.MAX)
+    bytes[9] = 2
+    at = 0
+    testing::expect(number_from(bytes, mut at).error != null)
 }

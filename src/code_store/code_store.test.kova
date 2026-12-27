@@ -1,4 +1,5 @@
 import std
+import std::crypto
 import std::fs
 import std::testing
 import kova_compiler::image
@@ -83,6 +84,10 @@ fn stored(io: std::Io) reuse::File!std::IoError {
 }
 
 fn stored_as(all: []Made, io: std::Io) reuse::File!std::IoError {
+    return try stored_with_keys(all, false, io)
+}
+
+fn stored_with_keys(all: []Made, keys: bool, io: std::Io) reuse::File!std::IoError {
     let place = reuse::Place{
         dir: try fs::mkdtemp(io),
         compiler: [32]u8.filled(1),
@@ -106,6 +111,7 @@ fn stored_as(all: []Made, io: std::Io) reuse::File!std::IoError {
     var rows = Map<String, u32>.new()
     rows->put("NA3:one1:T", 1)
     var draft = Draft.new(0, 0, own rows)
+    draft.keys = keys
     for i, made in all {
         testing::expect(draft->add(code, u32(i), made, [], [], false, mut out, io).error == null)
     }
@@ -178,6 +184,27 @@ test "what is made for a type isn't good when the type isn't, nor is who leads t
     testing::expect(s.types_of(2).len() == 0)
     let good: List<bool> = s.good(NO_TYPES, [false, true, false, false], NONE_GONE)
     testing::expect(good == [false, true, false, false, true, true])
+}
+
+test "saved keys follow fragments across eviction but never a changed import" (io: std::Io) {
+    let file: reuse::File = try stored_with_keys(MADE[0..], true, io)
+    let s: Store = read(file, io)
+    let code: image::Packet<image::Image> = try program(BYTES)
+    var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    var loader: Loader = try Loader.new(s, file, mut out)
+    file.remove(io)
+    for i in [u32(4), 0, 3, 1, 2] {
+        try loader->append(s, file, i, mut out)
+        let last: usize = out.rows.fragments().len() - 1
+        let was: List<u8> = try image::encode_fragment(code, i)
+        testing::expect(try image::encode_fragment(out, u32(last)) == was)
+        testing::expect(out.rows.saved_digest(last) == crypto::sha256(was))
+    }
+    out.rows->arrange([1, 0])
+    testing::expect(out.rows.saved_digest(0) == crypto::sha256(try image::encode_fragment(code, 0)))
+    let scope: image::Span = try out->append_bytes("changed")
+    out.rows->rescope(0, 1, scope)
+    testing::expect(out.rows.saved_digest(0) == null && out.rows.saved_digest(1) != null)
 }
 
 test "code comes back as it was" (io: std::Io) {

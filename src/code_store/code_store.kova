@@ -89,6 +89,8 @@ struct Definition {
 }
 
 pub struct Store {
+    room: [4]usize = [0, 0, 0, 0],
+    keys: bool = false,
     first: usize,
     // As `Draft.new` had it.
     pub kind: u32 = 0,
@@ -221,10 +223,26 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
     var item: usize = first
     var from: usize = 0
     let kind: u64 = try stored_code::number_from(table, mut at)
-    if kind > u64(u32.MAX) {
+    if s.below != null && kind != (u64(s.kind) | (u64(s.keys) << 32)) {
         return image::WireError.BadWire
     }
-    s.kind = u32(kind)
+    s.keys = (kind >> 32) != 0
+    if (kind >> 32) > 1 {
+        return image::WireError.BadWire
+    }
+    s.kind = u32(kind & u64(u32.MAX))
+    var left: usize = 0
+    for size in sizes[first..] {
+        left += size
+    }
+    for i, width in [usize(8), 4, 8, 1] {
+        let n: u64 = try stored_code::number_from(table, mut at)
+        if n > u64(left / width) {
+            return image::WireError.BadWire
+        }
+        s.room[i] += usize(n)
+        left -= usize(n) * width
+    }
     for _ in 0..<try stored_code::number_from(table, mut at) {
         let name: u32 = try s.name_from(table, mut at)
         let flags: u64 = try stored_code::number_from(table, mut at)
@@ -577,6 +595,7 @@ pub fn Loader.new(
     out: mut image::Packet<image::Image>,
 ) Loader!image::WireError {
     var reader = stored_code::Reader.new()
+    image::reserve_stored(mut out, s.room)
     if s.below != null {
         try reader->add_names(s.below.file.checked_item(s.first + NAMES, 0), mut out)
     }
@@ -604,6 +623,7 @@ pub fn (l: mut Loader)->append(
     }
     var from = usize(d.from)
     var end = usize(d.end)
+    var key: ?[32]u8 = null
     if d.over != null && s.below != null {
         let was: Definition = s.below.all[usize(d.over)]
         let there: []u8 = s.below.file.checked_item(s.first + CODE, usize(was.item))
@@ -612,13 +632,33 @@ pub fn (l: mut Loader)->append(
         try patch(mut l.patched, item[from..<end])
         from = 0
         end = l.patched.len()
-        try l.reader->definition(l.patched, mut from, mut out)
+        if s.keys {
+            key = try key_from(l.patched[from..<end])
+            from += 32
+        }
+        try l.reader.definition(l.patched, mut from, mut out)
     } else {
-        try l.reader->definition(item, mut from, mut out)
+        if s.keys {
+            key = try key_from(item[from..<end])
+            from += 32
+        }
+        try l.reader.definition(item, mut from, mut out)
     }
     if from != end {
         return image::WireError.BadWire
     }
+    if key != null {
+        out.rows->remember(key)
+    }
+}
+
+fn key_from(bytes: []u8) [32]u8!image::WireError {
+    if bytes.len() < 32 {
+        return image::WireError.BadWire
+    }
+    var key = [32]u8.filled(0)
+    key[..] = bytes[..<32]
+    return key
 }
 
 // What makes `was` the `now` of the same length: the checksum of `now`, and for each stretch that is other, how
@@ -725,12 +765,13 @@ fn (b: Base).says(at: u32, made: Made, types: []u32, links: []u32) bool {
 
 // Writes the definitions of an image to a file, in any order.
 pub struct Draft {
+    room: [4]usize = [0, 0, 0, 0],
+    pub keys: bool = false,
     first: usize,
     kind: u32,
     // By how a type of the program begins in a name, its row in the index.
     type_rows: Map<String, u32>,
     names: link::Names,
-    writer: stored_code::Writer,
     item: List<u8> = List<u8>.new(),
     count: u64 = 0,
     // By name, whether it has a definition.
@@ -751,14 +792,7 @@ pub struct Draft {
 // `kind` is for the caller: whatever changes all code, as which linker it is for.
 // `type_rows` is of what new code can be made with: each type is spelled in the name of what is made for it.
 pub fn Draft.new(first: usize, kind: u32, type_rows: own Map<String, u32>) Draft {
-    return Draft{
-        first: first,
-        kind: kind,
-        type_rows: own type_rows,
-        names: link::Names.new(),
-        writer: stored_code::Writer.new(),
-        ..
-    }
+    return Draft{ first: first, kind: kind, type_rows: own type_rows, names: link::Names.new(), .. }
 }
 
 // Makes it a small file's, before anything is added. What `base` has already isn't written again.

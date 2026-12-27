@@ -1,54 +1,8 @@
-//! The machine code of definitions in a short form, for later builds to link. A definition is
-//! one fragment of an image: a function, or data with a name. It comes back row for row as it was.
-//!
-//!   sections   their number, then each: head, zeros it ends with if any, size, bytes
-//!   symbols    their number, then each: those no link brings
-//!   links      their number, then each: how far it is after the last one of its section, its
-//!              shape, and the symbol it brings, or the number of one there is
-//!
-//! Most fixups are the only one of their symbol, and the symbols come in the fixups' order. So a
-//! link is both. What links have in common is their shape; a definition has a few, each written
-//! where it is first used. A name is a number in `Names`, which are written once for all.
-//!
-//! A number is seven bits a byte, low ones first. Any bytes can be read: those that aren't of a
-//! whole definition with rows that fit each other are `BadWire`.
+//! Shared names and compact numbers for the program store. The image owns
+//! the definition format used both here and by hosted tests.
 
-import std
 import kova_compiler::image
 import kova_compiler::link
-
-const LOCAL: u64 = 0
-const GLOBAL: u64 = 1
-const EXPORTED: u64 = 2
-const IMPORTED: u64 = 3
-
-const THREAD: u64 = 4
-const PC: u64 = 8
-const ZEROS: u64 = 16
-const ALIGNMENT: u64 = 5
-
-// Shapes numbered below this are in a link's first number.
-const SHORT: usize = 3
-// Offsets are below 1 << 62. A link before the last one is as far as it takes to come round to it.
-const FAR: u64 = (1 << 62) - 1
-
-enum Brings implements std::Equality {
-    // Nothing: the number of a symbol there is.
-    None,
-    Import,
-    // A local symbol: how far it is from the end of the last one in its section, and its size.
-    Range,
-}
-
-struct Shape implements std::Equality {
-    brings: Brings,
-    // Of the symbol it brings.
-    thread: bool = false,
-    target: u32 = 0,
-    section: u32,
-    kind: u16,
-    addend: i64,
-}
 
 pub fn put_number(out: mut List<u8>, n: u64) {
     var left: u64 = n
@@ -65,6 +19,9 @@ pub fn number_from(all: []u8, at: mut usize) u64!image::WireError {
     for at < all.len() && shift < 64 {
         let b: u8 = all[at]
         at.* += 1
+        if shift == 63 && b > 1 {
+            return image::WireError.BadWire
+        }
         n |= u64(b & 127) << shift
         if b < 128 {
             return n
@@ -80,15 +37,6 @@ fn below(limit: usize, all: []u8, at: mut usize) usize!image::WireError {
         return image::WireError.BadWire
     }
     return usize(n)
-}
-
-// A signed number with its sign in the lowest bit.
-fn folded(n: i64) u64 {
-    return u64.wrap((n << 1) ^ (n >> 63))
-}
-
-fn unfolded(n: u64) i64 {
-    return i64.wrap(n >> 1) ^ -i64(n & 1)
 }
 
 fn put_text(out: mut List<u8>, text: []u8) {
@@ -141,238 +89,13 @@ pub fn read_names(all: []u8, names: mut link::Names) !image::WireError {
             return image::WireError.BadWire
         }
     }
-}
-
-// The rows of one definition. Kept between definitions for its room.
-struct Rows {
-    sections: List<image::Section> = List<image::Section>.new(),
-    symbols: List<image::Symbol> = List<image::Symbol>.new(),
-    fixups: List<image::Fixup> = List<image::Fixup>.new(),
-}
-
-// What both ways of a definition's links keep, so that each number is a short one.
-struct Links {
-    shapes: List<Shape> = List<Shape>.new(),
-    // By section: where the last link was, and where the last range ended.
-    last: List<u64> = List<u64>.new(),
-    ends: List<u64> = List<u64>.new(),
-}
-
-fn (l: mut Links)->start(sections: usize) {
-    l.shapes->clear()
-    l.last->clear()
-    l.ends->clear()
-    for _ in 0..<sections {
-        l.last->push(0)
-        l.ends->push(0)
+    if at != all.len() {
+        return image::WireError.BadWire
     }
 }
 
-pub struct Writer {
-    links: Links = Links{ .. },
-}
-
-pub fn Writer.new() Writer {
-    return Writer{ .. }
-}
-
-// Whether a link can bring such a symbol.
-fn is_brought(l: image::Linkage) bool {
-    match l {
-        image::Linkage.Local => return true
-        image::Linkage.Imported => return true
-        _ => return false
-    }
-}
-
-// How many symbols no link brings: the definitions before the first other, or all of them
-// if the links don't bring the rest in order.
-fn listed_symbols(symbols: []image::Symbol, fixups: []image::Fixup) usize {
-    var listed: usize = 0
-    for listed < symbols.len() && !is_brought(symbols[listed].linkage) {
-        listed += 1
-    }
-    var next: usize = listed
-    for x in fixups {
-        let at = usize(x.symbol)
-        if at == next && is_brought(symbols[at].linkage) {
-            next += 1
-        } else if at >= next {
-            return symbols.len()
-        }
-    }
-    if next != symbols.len() {
-        return symbols.len()
-    }
-    return listed
-}
-
-fn linkage_code(l: image::Linkage) u64 {
-    match l {
-        image::Linkage.Local => return LOCAL
-        image::Linkage.Global => return GLOBAL
-        image::Linkage.Exported => return EXPORTED
-        image::Linkage.Imported => return IMPORTED
-    }
-}
-
-// Appends a definition to `out`. `names` has a number for each of its symbols: its name's among
-// those that `write_names` writes, or any for one without.
-pub fn (w: mut Writer)->definition(
-    code: image::Packet<image::Image>,
-    fragment: u32,
-    names: []u32,
-    out: mut List<u8>,
-) {
-    let f: image::Fragment = code.rows.fragments()[usize(fragment)]
-    let sections: []image::Section = code.rows.sections(f)
-    let symbols: []image::Symbol = code.rows.symbols(f)
-    let fixups: []image::Fixup = code.rows.fixups(f)
-    put_number(mut out, u64(sections.len()))
-    for s in sections {
-        put_section(mut out, s, code.bytes(s.bytes))
-    }
-    let listed: usize = listed_symbols(symbols, fixups)
-    put_number(mut out, u64(listed))
-    for i, s in symbols[..<listed] {
-        put_symbol(s, names[i], mut out)
-    }
-    put_number(mut out, u64(fixups.len()))
-    w.links->start(sections.len())
-    var next: usize = listed
-    for x in fixups {
-        let brings: bool = usize(x.symbol) == next
-        next += usize(brings)
-        w->put_link(x, symbols[usize(x.symbol)], names[usize(x.symbol)], brings, mut out)
-    }
-}
-
-fn put_section(out: mut List<u8>, s: image::Section, bytes: []u8) {
-    var head: u64 = u64(s.alignment_log) << ALIGNMENT
-    match s.permissions {
-        image::Permissions.Code => {}
-        image::Permissions.ReadOnly => head |= 1
-        image::Permissions.Writable => head |= 2
-        image::Permissions.Frames => head |= 3
-    }
-    if s.storage == image::Storage.ThreadLocal {
-        head |= THREAD
-    }
-    if s.pc_table {
-        head |= PC
-    }
-    if s.zero_fill != 0 {
-        head |= ZEROS
-    }
-    put_number(mut out, head)
-    if s.zero_fill != 0 {
-        put_number(mut out, s.zero_fill)
-    }
-    put_text(mut out, bytes)
-}
-
-fn put_symbol(s: image::Symbol, name: u32, out: mut List<u8>) {
-    var head: u64 = linkage_code(s.linkage)
-    if s.storage == image::Storage.ThreadLocal {
-        head |= THREAD
-    }
-    put_number(mut out, head)
-    if s.name() != null {
-        put_number(mut out, u64(name))
-    }
-    let range: ?image::Range = s.range()
-    if range != null {
-        put_number(mut out, u64(range.section))
-        put_number(mut out, range.offset)
-        put_number(mut out, range.size)
-    }
-}
-
-fn (w: mut Writer)->put_link(
-    x: image::Fixup,
-    s: image::Symbol,
-    name: u32,
-    brings: bool,
-    out: mut List<u8>,
-) {
-    var shape = Shape{ brings: Brings.None, section: x.section, kind: x.kind, addend: x.addend, .. }
-    let range: ?image::Range = s.range()
-    if brings {
-        shape.thread = s.storage == image::Storage.ThreadLocal
-        if range != null {
-            shape.brings = Brings.Range
-            shape.target = range.section
-        } else {
-            shape.brings = Brings.Import
-        }
-    }
-    var id: usize = 0
-    for id < w.links.shapes.len() && w.links.shapes[id] != shape {
-        id += 1
-    }
-    let far: u64 = (x.offset -% w.links.last[usize(x.section)]) << 2
-    w.links.last[usize(x.section)] = x.offset
-    if id < SHORT {
-        put_number(mut out, far | u64(id))
-    } else {
-        put_number(mut out, far | u64(SHORT))
-        put_number(mut out, u64(id - SHORT))
-    }
-    if id == w.links.shapes.len() {
-        put_shape(mut out, shape)
-        w.links.shapes->push(shape)
-    }
-    if !brings {
-        put_number(mut out, u64(x.symbol))
-    } else if range != null {
-        let end: u64 = w.links.ends[usize(range.section)]
-        put_number(mut out, folded(i64.wrap(range.offset -% end)))
-        put_number(mut out, range.size)
-        w.links.ends[usize(range.section)] = range.offset +% range.size
-    } else {
-        put_number(mut out, u64(name))
-    }
-}
-
-fn put_shape(out: mut List<u8>, s: Shape) {
-    let brings: u64
-    match s.brings {
-        Brings.None => brings = 0
-        Brings.Import => brings = 1
-        Brings.Range => brings = 2
-    }
-    put_number(mut out, brings | (u64(s.thread) << 2))
-    put_number(mut out, u64(s.target))
-    put_number(mut out, u64(s.section))
-    put_number(mut out, u64(s.kind))
-    put_number(mut out, folded(s.addend))
-}
-
-fn shape_from(sections: usize, all: []u8, at: mut usize) Shape!image::WireError {
-    let head: u64 = try number_from(all, mut at)
-    let brings: Brings
-    match head & 3 {
-        0 => brings = Brings.None
-        1 => brings = Brings.Import
-        2 => brings = Brings.Range
-        _ => return image::WireError.BadWire
-    }
-    return Shape{
-        brings: brings,
-        thread: (head & THREAD) != 0,
-        target: u32(try below(sections, all, mut at)),
-        section: u32(try below(sections, all, mut at)),
-        kind: u16(try below(1 << 16, all, mut at)),
-        addend: unfolded(try number_from(all, mut at)),
-    }
-}
-
-// Reads definitions into one image.
 pub struct Reader {
-    // All that are written, in the image's pool.
     names: List<image::Name> = List<image::Name>.new(),
-    rows: Rows = Rows{ .. },
-    links: Links = Links{ .. },
 }
 
 pub fn Reader.new() Reader {
@@ -395,156 +118,24 @@ pub fn (r: mut Reader)->add_names(
         name.scope = scopes[k]
         r.names->push(name)
     }
+    if at != names.len() {
+        return image::WireError.BadWire
+    }
 }
 
-fn (r: Reader).name_from(all: []u8, at: mut usize) image::Name!image::WireError {
-    return r.names[try below(r.names.len(), all, mut at)]
-}
-
-// Appends to the image the definition that starts at `at`, which is then where it ends. The
-// image has no more fragments than before if it fails.
-pub fn (r: mut Reader)->definition(
+pub fn (r: Reader).definition(
     all: []u8,
     at: mut usize,
     out: mut image::Packet<image::Image>,
 ) !image::WireError {
-    r.rows.sections->clear()
-    r.rows.symbols->clear()
-    r.rows.fixups->clear()
-    for _ in 0..<try number_from(all, mut at) {
-        r.rows.sections->push(try section_from(all, mut at, mut out))
-    }
-    for _ in 0..<try number_from(all, mut at) {
-        let head: u64 = try number_from(all, mut at)
-        let name: ?image::Name
-        if (head & 3) == LOCAL {
-            name = null
-        } else {
-            name = try r.name_from(all, mut at)
-        }
-        let range: image::Range
-        if (head & 3) == IMPORTED {
-            range = image::Range{ section: 0, size: 0, .. }
-        } else {
-            range = image::Range{
-                section: u32(try below(r.rows.sections.len(), all, mut at)),
-                offset: try number_from(all, mut at),
-                size: try number_from(all, mut at),
-            }
-        }
-        r.rows.symbols->push(symbol_of(head & 3, name, range, (head & THREAD) != 0))
-    }
-    r.links->start(r.rows.sections.len())
-    for _ in 0..<try number_from(all, mut at) {
-        try r->link_from(all, mut at)
-    }
-    try image::append_checked(mut out, r.rows.sections, r.rows.symbols, r.rows.fixups)
-}
-
-fn section_from(
-    all: []u8,
-    at: mut usize,
-    out: mut image::Packet<image::Image>,
-) image::Section!image::WireError {
-    let head: u64 = try number_from(all, mut at)
-    let permissions: image::Permissions
-    match head & 3 {
-        0 => permissions = image::Permissions.Code
-        1 => permissions = image::Permissions.ReadOnly
-        2 => permissions = image::Permissions.Writable
-        _ => permissions = image::Permissions.Frames
-    }
-    if (head >> ALIGNMENT) > 63 {
+    if at > all.len() {
         return image::WireError.BadWire
     }
-    let zeros: u64
-    if (head & ZEROS) != 0 {
-        zeros = try number_from(all, mut at)
-    } else {
-        zeros = 0
-    }
-    return image::Section{
-        permissions: permissions,
-        alignment_log: u8(head >> ALIGNMENT),
-        bytes: try out->append_bytes(try text_from(all, mut at)),
-        zero_fill: zeros,
-        storage: storage_of((head & THREAD) != 0),
-        pc_table: (head & PC) != 0,
-        ..
-    }
+    let n: usize = try image::read_stored(mut out, all[at..], r.names)
+    at.* += n
 }
 
-fn (r: mut Reader)->link_from(all: []u8, at: mut usize) !image::WireError {
-    let shapes: usize = r.links.shapes.len()
-    let n: u64 = try number_from(all, mut at)
-    var id = usize(n & 3)
-    if id == SHORT {
-        id += try below(shapes + 1, all, mut at)
-    }
-    if id > shapes {
-        return image::WireError.BadWire
-    }
-    if id == shapes {
-        r.links.shapes->push(try shape_from(r.rows.sections.len(), all, mut at))
-    }
-    let s: Shape = r.links.shapes[id]
-    let offset: u64 = (r.links.last[usize(s.section)] +% (n >> 2)) & FAR
-    r.links.last[usize(s.section)] = offset
-    var symbol = u32(r.rows.symbols.len())
-    match s.brings {
-        Brings.None => symbol = u32(try below(r.rows.symbols.len(), all, mut at))
-        Brings.Import => {
-            let name: image::Name = try r.name_from(all, mut at)
-            let none = image::Range{ section: 0, size: 0, .. }
-            r.rows.symbols->push(symbol_of(IMPORTED, name, none, s.thread))
-        }
-        Brings.Range => {
-            let end: u64 = r.links.ends[usize(s.target)]
-            let range = image::Range{
-                section: s.target,
-                offset: end +% u64.wrap(unfolded(try number_from(all, mut at))),
-                size: try number_from(all, mut at),
-            }
-            r.links.ends[usize(s.target)] = range.offset +% range.size
-            r.rows.symbols->push(symbol_of(LOCAL, null, range, s.thread))
-        }
-    }
-    r.rows.fixups->push(
-        image::Fixup{
-            section: s.section,
-            offset: offset,
-            symbol: symbol,
-            kind: s.kind,
-            addend: s.addend,
-        },
-    )
-}
-
-fn symbol_of(code: u64, name: ?image::Name, range: image::Range, thread: bool) image::Symbol {
-    let linkage: image::Linkage
-    if name == null {
-        linkage = image::Linkage.Local{ range: range }
-    } else if code == IMPORTED {
-        linkage = image::Linkage.Imported{ name: name }
-    } else {
-        let definition = image::Definition{ name: name, range: range }
-        if code == GLOBAL {
-            linkage = image::Linkage.Global{ definition: definition }
-        } else {
-            linkage = image::Linkage.Exported{ definition: definition }
-        }
-    }
-    return image::Symbol{ linkage: linkage, storage: storage_of(thread), local_code: null }
-}
-
-fn storage_of(thread: bool) image::Storage {
-    if thread {
-        return image::Storage.ThreadLocal
-    }
-    return image::Storage.Ordinary
-}
-
-// The numbers in `names` of a definition's symbols, for `Writer.definition`.
+// The numbers in `names` of a definition's symbols, for `image::store_fragment`.
 fn symbol_names(
     code: image::Packet<image::Image>,
     fragment: u32,
@@ -566,19 +157,18 @@ fn symbol_names(
 
 // The image from what is written of it. `BadWire` if a definition comes back other than it was.
 pub fn read_back(code: image::Packet<image::Image>) image::Packet<image::Image>!image::WireError {
-    var w = Writer.new()
     var names = link::Names.new()
     var bytes = List<u8>.new()
     let count = u32(code.rows.fragments().len())
     for i in 0..<count {
-        w->definition(code, i, symbol_names(code, i, mut names), mut bytes)
+        image::store_fragment(code, i, symbol_names(code, i, mut names), mut bytes)
     }
     var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
     var r = Reader.new()
     try r->add_names(write_names(names, 0), mut out)
     var at: usize = 0
     for i in 0..<count {
-        try r->definition(bytes, mut at, mut out)
+        try r.definition(bytes, mut at, mut out)
         if try image::encode_fragment(out, i) != try image::encode_fragment(code, i) {
             return image::WireError.BadWire
         }

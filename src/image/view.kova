@@ -1,0 +1,223 @@
+//! Stored definitions. Counts and offsets are little-endian, never compiler
+//! rows. Section contents form one run; symbol names index the file's table.
+//! The uncommon wide ranges and fixups use the launch wire's full fields.
+
+pub fn store_fragment(p: Packet<Image>, index: u32, ids: []u32, out: mut List<u8>) {
+    let f: Fragment = p.rows.fragments()[usize(index)]
+    put_word(mut out, u32(f.sections.len))
+    put_word(mut out, u32(f.symbols.len))
+    put_word(mut out, u32(f.fixups.len))
+    for s in p.rows.sections(f) {
+        let tag: u32
+        match s.permissions {
+            Permissions.Code => tag = 0
+            Permissions.ReadOnly => tag = 1
+            Permissions.Writable => tag = 2
+            Permissions.Frames => tag = 3
+        }
+        let head: u32 = (
+            tag
+            | (u32(s.storage == Storage.ThreadLocal) << 2)
+            | (u32(s.pc_table) << 3)
+            | (u32(s.cold) << 4)
+            | (u32(s.zero_fill != 0) << 5)
+            | (u32(s.alignment_log) << 8)
+        )
+        put_word(mut out, head)
+        put_word(mut out, s.bytes.len)
+        if s.zero_fill != 0 {
+            out->append(u64.to_little_endian(s.zero_fill))
+        }
+    }
+    for s in p.rows.sections(f) {
+        out->append(p.bytes(s.bytes))
+    }
+    for i, s in p.rows.symbols(f) {
+        let tag: u32
+        match s.linkage {
+            Linkage.Local => tag = 0
+            Linkage.Global => tag = 1
+            Linkage.Exported => tag = 2
+            Linkage.Imported => tag = 3
+        }
+        let head: u32 = tag | (u32(s.storage == Storage.ThreadLocal) << 2)
+        if tag == 3 {
+            if ids[i] < (1 << 28) {
+                put_word(mut out, head | (ids[i] << 4))
+            } else {
+                put_word(mut out, head | 8)
+                put_word(mut out, ids[i])
+            }
+            continue
+        }
+        let r: Range = s.range() ?? Range{ section: 0, size: 0, .. }
+        if r.section < 256 && r.offset < (1 << 20) && r.size <= u64(u32.MAX) {
+            put_word(mut out, head | (r.section << 4) | (u32(r.offset) << 12))
+            put_word(mut out, u32(r.size))
+        } else {
+            put_word(mut out, head | 8)
+            put_word(mut out, r.section)
+            out->append(u64.to_little_endian(r.offset))
+            out->append(u64.to_little_endian(r.size))
+        }
+        if tag != 0 {
+            put_word(mut out, ids[i])
+        }
+    }
+    for x in p.rows.fixups(f) {
+        if (
+            x.section < 255
+            && x.symbol < 65536
+            && x.offset < 65536
+            && x.addend >= -128
+            && x.addend <= 127
+        ) {
+            let bits: u64 = (
+                u64(x.section)
+                | (x.offset << 8)
+                | (u64(x.symbol) << 24)
+                | (u64(x.kind) << 40)
+                | (u64.wrap(x.addend) << 56)
+            )
+            out->append(u64.to_little_endian(bits))
+        } else {
+            out->push(255)
+            put_fixup_row(mut out, x)
+        }
+    }
+}
+
+fn stored_storage(head: u32) Storage {
+    if (head & 4) != 0 {
+        return Storage.ThreadLocal
+    }
+    return Storage.Ordinary
+}
+
+fn (r: mut Reader)->stored_symbol(data: []u8, names: []Name) Symbol!WireError {
+    let head: u32 = try r->dword(data)
+    let tag: u32 = head & 3
+    let wide: bool = (head & 8) != 0
+    if wide && (head >> 4) != 0 {
+        return WireError.BadWire
+    }
+    var range = Range{ section: 0, size: 0, .. }
+    if tag != 3 {
+        if wide {
+            range = try r->range(data)
+        } else {
+            range.section = (head >> 4) & 255
+            range.offset = u64(head >> 12)
+            range.size = u64(try r->dword(data))
+        }
+    }
+    let storage: Storage = stored_storage(head)
+    if tag == 0 {
+        return Symbol{ linkage: Linkage.Local{ range: range }, storage: storage, .. }
+    }
+    var id: u32 = head >> 4
+    if tag != 3 || wide {
+        id = try r->dword(data)
+    }
+    if usize(id) >= names.len() {
+        return WireError.BadWire
+    }
+    let name: Name = names[usize(id)]
+    let linkage: Linkage
+    if tag == 3 {
+        linkage = Linkage.Imported{ name: name }
+    } else {
+        let d = Definition{ name: name, range: range }
+        if tag == 1 {
+            linkage = Linkage.Global{ definition: d }
+        } else {
+            linkage = Linkage.Exported{ definition: d }
+        }
+    }
+    return Symbol{ linkage: linkage, storage: storage, .. }
+}
+
+fn (r: mut Reader)->stored_fixup(data: []u8) Fixup!WireError {
+    if r.at < data.len() && data[r.at] == 255 {
+        r.at += 1
+        return try r->fixup(data)
+    }
+    let bits: u64 = try r->qword(data)
+    return Fixup{
+        section: u32(bits & 255),
+        offset: (bits >> 8) & 65535,
+        symbol: u32((bits >> 24) & 65535),
+        kind: u16((bits >> 40) & 65535),
+        addend: i64.wrap(bits) >> 56,
+    }
+}
+
+// Borrow the file for this read only. Spans stay valid after the input goes
+// away, and only checked runs become reachable through the fragment table.
+pub fn read_stored(p: mut Packet<Image>, data: []u8, names: []Name) usize!WireError {
+    var r = Reader{ .. }
+    let ns = usize(try r->dword(data))
+    let ny = usize(try r->dword(data))
+    let nf = usize(try r->dword(data))
+    if data.len() > MAX_PACKET || ns * 8 + ny * 4 + nf * 8 > data.len() - r.at {
+        return WireError.BadWire
+    }
+    let f = Fragment{
+        sections: Run{ start: p.rows.sections_.len(), len: ns },
+        symbols: Run{ start: p.rows.symbols_.len(), len: ny },
+        fixups: Run{ start: p.rows.fixups_.len(), len: nf },
+        inlined: Run{ start: 0, len: 0 },
+        from_pack: false,
+        ..
+    }
+    var size: usize = 0
+    for _ in 0..<ns {
+        let head: u32 = try r->dword(data)
+        let len: u32 = try r->dword(data)
+        if (head & 0xffff_c0c0) != 0 || usize(len) > MAX_PACKET - p.data.len() - size {
+            return WireError.BadWire
+        }
+        let permissions: Permissions
+        match head & 3 {
+            0 => permissions = Permissions.Code
+            1 => permissions = Permissions.ReadOnly
+            2 => permissions = Permissions.Writable
+            _ => permissions = Permissions.Frames
+        }
+        var zeros: u64 = 0
+        if (head & 32) != 0 {
+            zeros = try r->qword(data)
+        }
+        p.rows.sections_->push(
+            Section{
+                permissions: permissions,
+                alignment_log: u8(head >> 8),
+                bytes: Span{ start: u32(p.data.len() + size), len: len },
+                zero_fill: zeros,
+                storage: stored_storage(head),
+                pc_table: (head & 8) != 0,
+                cold: (head & 16) != 0,
+            },
+        )
+        size += usize(len)
+    }
+    let bytes: Span = try r->take(data, size)
+    p.data->append(bytes.view(data))
+    for _ in 0..<ny {
+        p.rows.symbols_->push(try r->stored_symbol(data, names))
+    }
+    for _ in 0..<nf {
+        p.rows.fixups_->push(try r->stored_fixup(data))
+    }
+    try p.rows.validate_fragment(f, p.data.len())
+    p.rows.fragments_->push(f)
+    return r.at
+}
+
+// Size for the whole base; an overlay can add more rows.
+pub fn reserve_stored(p: mut Packet<Image>, room: [4]usize) {
+    p.rows.sections_->reserve(room[0] + room[0] / 8)
+    p.rows.symbols_->reserve(room[1] + room[1] / 8)
+    p.rows.fixups_->reserve(room[2] + room[2] / 8)
+    p.data->reserve(room[3] + room[3] / 8)
+}
