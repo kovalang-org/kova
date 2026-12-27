@@ -2,39 +2,67 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::tables
 
+// List borrows the methods declared on Slice. Looking up the declaration
+// suffices: a diagnostic need not create a slice of the receiver's items.
+fn (b: BodyInput).method_owners(id: u32, on_type: bool) ?RulesOwners {
+    let decl: u32 = b.types.row(id).decl(id)
+    if !b.types.holds(decl) {
+        return null
+    }
+    let t: checked::Type = checked::Type.of_named(id)
+    var slice: ?u32 = null
+    if !on_type && !b.types.is_slice(t) && b.types.run_items_in(t) != null {
+        let i: ?u32!tables::RowError = b.types.std_decl(tables::SLICE_DECL)
+        if i.error != null || i == null {
+            return null
+        }
+        slice = i
+    }
+    return RulesOwners{ own_decl: decl, slice: slice }
+}
+
 // A miss on a nominal receiver can list both its own methods and the
 // methods it inherits from slices. Keep declaration order across both
 // owners; a writable twin must not introduce a second suggestion.
-fn (b: BodyInput).method_list(src: diag::Source, owners: RulesOwners) ?String {
-    if !b.types.holds(owners.own_decl) {
+fn (b: mut BodyInput)->method_list(src: diag::Source, id: u32) ?String {
+    let owners: ?RulesOwners = b.method_owners(id, false)
+    if owners == null {
         return null
     }
     var names = List<String>.new()
-    if owners.own_decl < b.types.frozen_len() || owners.slice != null {
-        let prefix: ?tables::Prefix = b.types.installed()
-        if prefix != null {
-            for i in 0..<b.types.first_signature() {
-                let owner: ?u32!tables::RowError = prefix.signature_owner(i)
-                if owner.error != null {
-                    return null
-                }
-                if !owners.owners_has(owner) {
-                    continue
-                }
-                let sig: tables::SignatureRow!tables::RowError = prefix.signature_row(i)
-                if sig.error != null {
-                    return null
-                }
-                b.offer_method(mut names, src, owners, sig)
-            }
-        }
-    }
     var of = List<u32>.from([owners.own_decl])
     if owners.slice != null {
         of->push(owners.slice)
     }
-    for sig in b.types.sought_signatures(b.types.seeks_functions(of)) {
-        b.offer_method(mut names, src, owners, sig)
+    let end: u32 = b.types.sought_signatures_end(b.types.seeks_functions(of))
+    let first: u32 = b.types.first_signature()
+    var start: u32 = first
+    if owners.own_decl < b.types.frozen_len() || owners.slice != null {
+        start = 0
+    }
+    for i in start..<end {
+        if i < first {
+            let prefix: ?tables::Prefix = b.types.installed()
+            if prefix == null {
+                return null
+            }
+            let owner: ?u32!tables::RowError = prefix.signature_owner(i)
+            if owner.error != null {
+                return null
+            }
+            if !owners.owners_has(owner) {
+                continue
+            }
+        } else if !owners.owners_has(b.types.loaded_declaration(i).callee.owner) {
+            continue
+        }
+        let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(i)
+        if sig.error != null {
+            return null
+        }
+        if b->receiver_bounds(src, id, sig) {
+            b.offer_method(mut names, src, owners, sig)
+        }
     }
     return names_list(names)
 }
@@ -47,8 +75,7 @@ fn (b: BodyInput).offer_method(
 ) {
     let f: tables::Callee = sig.callee
     if (
-        owners.owners_has(f.owner)
-        && !sig.drops()
+        !sig.drops()
         && (b.scope.is_test_file || !f.access.in_test_file)
         && (
             f.access.public
@@ -71,21 +98,23 @@ fn (b: BodyInput).offer_method(
     }
 }
 
-fn (b: BodyInput).attached_methods(
-    src: diag::Source,
-    t: checked::Type,
-    decl: u32,
-    on_type: bool,
-) ?String {
-    let slice: ?u32
-    if !on_type && !b.types.is_slice(t) && b.types.run_items_in(t) != null {
-        let i: ?u32!tables::RowError = b.types.type_named(tables::SLICE_DECL)
-        if i.error != null || i == null {
-            return null
-        }
-        slice = i
-    } else {
-        slice = null
+// A call can still supply the method's own type arguments. Check only the
+// receiver prefix, also shared by a List and its inherited Slice methods.
+fn (b: mut BodyInput)->receiver_bounds(src: diag::Source, id: u32, sig: tables::SignatureRow) bool {
+    if sig.owner_type_params == 0 || !b.types.row(id).is_instance(id) {
+        return true
     }
-    return b.method_list(src, RulesOwners{ own_decl: decl, slice: slice })
+    if sig.owner_type_params != b.types.row(id).args.len() {
+        return false
+    }
+    for i in 0..<sig.owner_type_params {
+        let p: ?u32 = sig.callee.type_params[i].named_index()
+        if p == null || b.types->demand(p) == null {
+            return false
+        }
+        if !b.types.meets_param_bound(src, b.types.row(p), b.types.row(id).args[i]) {
+            return false
+        }
+    }
+    return true
 }
