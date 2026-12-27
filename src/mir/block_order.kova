@@ -52,8 +52,8 @@ pub struct Layout {
     // in the source.
     ways: List<u32> = List<u32>.new(),
     traces: List<u32> = List<u32>.new(),
-    // By block id, while `cold_last` runs.
-    cold: List<bool> = List<bool>.new(),
+    // By block id, for both the partition and the links between hot blocks.
+    visits: List<u64> = List<u64>.new(),
 }
 
 // A natural loop, and the header's successor outside it if its test leaves
@@ -97,7 +97,7 @@ fn (l: mut Layout)->retain(r: mut Retain) {
     keep_pushed(mut l.placed, 4, 0, mut r)
     keep_pushed(mut l.ways, 4, 0, mut r)
     keep_pushed(mut l.traces, 4, 0, mut r)
-    keep_pushed(mut l.cold, 1, 0, mut r)
+    keep_pushed(mut l.visits, 8, 0, mut r)
 }
 
 fn fill<T: std::Clone>(rows: mut List<T>, n: usize, x: T) {
@@ -893,18 +893,18 @@ fn literal_test(g: core::Graph, defs: []u32, cond: ValueId) ?LiteralTest {
 // Move the blocks that aren't in `hot` behind the others, each part in the order it had. An id
 // that isn't laid out counts for nothing, and the entry stays first.
 pub fn (l: mut Layout)->cold_last(hot: []BlockRange) {
-    fill(mut l.cold, l.forward.len(), true)
-    l.cold[0] = false
+    fill(mut l.visits, l.forward.len(), 0)
+    l.visits[0] = 1
     for r in hot {
-        for b in usize(r.first)..<math::min(usize(r.last) + 1, l.cold.len()) {
-            l.cold[b] = false
+        for b in usize(r.first)..<math::min(usize(r.last) + 1, l.visits.len()) {
+            l.visits[b] = r.count
         }
     }
     l.work->clear()
     var kept: usize = 0
     for k in 0..<l.order.len() {
         let b: u32 = l.order[k]
-        if l.cold[usize(b)] {
+        if l.visits[usize(b)] == 0 {
             l.work->push(b)
         } else {
             l.order[kept] = b
@@ -927,25 +927,21 @@ struct WeightedEdge {
 // Only the hot part competes for fallthrough. Leave the cold suffix and the
 // order of independent chain heads alone. The ordinary layout has already
 // found preheaders and forwarded empty jumps.
-pub fn (l: mut Layout)->weighted_chains(g: core::Graph, hot: []BlockRange) {
+pub fn (l: mut Layout)->weighted_chains(g: core::Graph) {
+    // `order_blocks` only needs to build the successor and terminator
+    // columns for bodies with at least three blocks.
     if l.hot < 3 {
         return
     }
     let n: usize = l.forward.len()
-    var count = List<u64>.filled(n, 0)
-    for r in hot {
-        for b in usize(r.first)..<(usize(r.last) + 1) {
-            count[b] = r.count
-        }
-    }
-    var degree = List<u32>.filled(n, 0)
+    fill(mut l.ways, n, 0)
     for to in l.succ {
-        degree[usize(to)] += 1
+        l.ways[usize(to)] += 1
     }
     var edges = List<WeightedEdge>.new()
     for i in 0..<l.hot {
         let b: u32 = l.order[i]
-        let visits: u64 = count[usize(b)]
+        let visits: u64 = l.visits[usize(b)]
         let t: core::Term = last_term(g, usize(l.last[usize(b)]))
         match t {
             core::Term.Jump => {
@@ -956,10 +952,10 @@ pub fn (l: mut Layout)->weighted_chains(g: core::Graph, hot: []BlockRange) {
                 for k in 0..<2 {
                     let j = usize(arms[k])
                     let other = usize(arms[1 - k])
-                    var weight: u64 = math::min(visits, count[j])
+                    var weight: u64 = math::min(visits, l.visits[j])
                     // A single-entry arm gives the other arm by subtraction.
-                    if degree[j] > 1 && degree[other] == 1 {
-                        weight = visits - math::min(count[other], visits)
+                    if l.ways[j] > 1 && l.ways[other] == 1 {
+                        weight = visits - math::min(l.visits[other], visits)
                     }
                     edges->push(WeightedEdge{ from: b, to: arms[k], weight: weight, position: i })
                 }
@@ -967,6 +963,7 @@ pub fn (l: mut Layout)->weighted_chains(g: core::Graph, hot: []BlockRange) {
             _ => {}
         }
     }
+    // Total order independent of worker completion and sort stability.
     edges->sort_by(fn(x: WeightedEdge, y: WeightedEdge) bool {
         if x.weight != y.weight {
             return x.weight > y.weight
