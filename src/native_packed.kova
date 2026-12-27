@@ -1,12 +1,14 @@
 //! The optimised code of the development packs. Development code calls it and is called by it, so
-//! it keeps development's convention, checks and trace: each body takes release's passes alone, as
-//! it is emitted, and nothing is spliced, so each keeps its frame.
+//! it keeps development's convention, checks and trace. Each body takes release's passes alone.
+//! Selection can then splice the same frame-free leaves that a program can use.
 
 import std
 import std::mem
 import kova_compiler::checked
 import kova_compiler::core
+import kova_compiler::image
 import kova_compiler::opt
+import kova_compiler::std_assets
 
 // How much the back end does for a body.
 enum Effort implements std::Equality {
@@ -38,6 +40,9 @@ fn (out: mut ImageBuild)->begin_packed(plan: core::Plan, m: checked::Module) {
     if passes == null {
         return
     }
+    if out.rules != null {
+        out.packed_fragments = List<?u32>.filled(usize(plan.entry_count()), null)
+    }
     out.demand.config = passes
     out.demand->learn_types(m, plan)
     for i, entry in plan.entry_rows() {
@@ -47,14 +52,14 @@ fn (out: mut ImageBuild)->begin_packed(plan: core::Plan, m: checked::Module) {
     }
 }
 
-// Runs the pack's passes over one body and verifies the result. The passes learn nothing of the
+// Runs the pack's passes over one body. The passes learn nothing of the
 // functions it calls (`ReleaseDemand.base` is 0, so no access summary is kept): its code must not
 // depend on which bodies the image made before it.
 fn (b: mut NativeBackend)->optimise_packed(
     job: mut ReleaseJob,
     space: core::BindingSpace,
     out: mut ImageBuild,
-) Effort!NativeFault {
+) !NativeFault {
     job.space = space
     job.no_splice = true
     job.result_home = space == core::BindingSpace.Private && out.demand.homes.contains(job.row)
@@ -70,6 +75,9 @@ fn (b: mut NativeBackend)->optimise_packed(
     if done.error != null {
         return done.error
     }
+}
+
+fn (b: mut NativeBackend)->packed_effort(job: ReleaseJob, out: ImageBuild) Effort!NativeFault {
     let shape: core::Shape = b.inputs.shapes.shape(job.id)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     let previous: bool = b.inputs.rules.after_pass
@@ -94,4 +102,68 @@ fn (b: mut NativeBackend)->optimise_packed(
         return Effort.Select
     }
     return Effort.Full
+}
+
+fn (b: mut NativeBackend)->emit_packed(job: ReleaseJob, out: mut ImageBuild) !NativeFault {
+    let effort: Effort = try b->packed_effort(job, out)
+    try b->emit_selected(
+        job.graph,
+        job.payloads,
+        job.id,
+        job.space,
+        job.row,
+        job.key,
+        effort,
+        mut out,
+    )
+}
+
+// Freeze the set of leaf instructions before emitting any ordinary entry with calls.
+// The differential may have imported a leaf instead of compiling it here.
+fn (b: mut NativeBackend)->emit_pack_callers(
+    plan: core::Plan,
+    m: checked::Module,
+    pack: ?std_assets::Pack,
+    out: mut ImageBuild,
+) !NativeFault {
+    let count: usize = out.packed_fragments.len()
+    for i, entry in plan.entry_rows() {
+        if entry.dev_operator {
+            continue
+        }
+        let f: checked::Function = planned_function(plan, m, entry.function)
+        if f.iterator_ || (f.ret != null && f.ret.is_union()) {
+            continue
+        }
+        let at: ?u32 = out.packed_fragments[i]
+        if at != null {
+            let fragment: image::Fragment = out.out.rows.fragments()[usize(at)]
+            let section: image::Section = out.out.rows.sections(fragment)[0]
+            if section.splice[1] != 0 {
+                let code: []u8 = out.out.bytes(section.bytes)
+                let offset = usize(section.splice[0])
+                b.bindings->set_splice(count, i, code[offset..<(offset + usize(section.splice[1]))])
+            }
+        } else if pack != null && f.identity != null {
+            b.bindings->set_splice(count, i, pack.splice(m.text(f.identity)))
+        }
+    }
+    out.packed_fragments->clear()
+    let callers: List<ReleaseJob> = mem::replace(mut out.packed_callers, List<ReleaseJob>.new())
+    for job in callers {
+        let mark = ShapeMark.at(b.inputs)
+        job.bind_calls(mut b.inputs)
+        try b->emit_packed(job, mut out)
+        mark.restore(mut b.inputs)
+    }
+}
+
+fn (job: ReleaseJob).has_entry_call() bool {
+    for inst in job.graph.inst_rows() {
+        match inst.op {
+            core::Op.Call => return true
+            _ => {}
+        }
+    }
+    return false
 }
