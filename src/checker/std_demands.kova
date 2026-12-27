@@ -12,13 +12,22 @@ pub fn std_demands(b: checked::Bodies, id: checked::BodyId) ?List<u8> {
         }
     }
     var w = WitnessReplay.new(0, 0)
-    let run: checked::Range = w->collect_demands(b, id, false)
-    return w.encode_demands(run)
+    w->collect_demands(b, id, false)
+    let row: ?List<u8> = w.encode_demands()
+    if row != null {
+        var replay = WitnessReplay.new(0, 0)
+        let decoded: checked::Range!tables::RowError = replay->decode_demands(row)
+        if decoded.error != null {
+            panic("unreadable installed template demands")
+        }
+        replay.verify_demands(decoded, 0, w)
+    }
+    return row
 }
 
-fn (w: WitnessReplay).encode_demands(run: checked::Range) ?List<u8> {
+fn (w: WitnessReplay).encode_demands() ?List<u8> {
     var out = tables::Out{ .. }
-    for d in w.demands[usize(run.start)..<usize(run.start + run.len)] {
+    for d in w.demands {
         match d {
             WitnessDemand.Hash => out.bytes->push(0)
             WitnessDemand.Held => {
@@ -55,6 +64,12 @@ fn (w: mut WitnessReplay)->read_demands(
     if row == null {
         return false
     }
+    let run: checked::Range = try w->decode_demands(row)
+    w.rows[signature].demands = run
+    return true
+}
+
+fn (w: mut WitnessReplay)->decode_demands(row: []u8) checked::Range!tables::RowError {
     var r = tables::In{ .. }
     let start = u32(w.demands.len())
     for r.at < row.len() {
@@ -76,6 +91,74 @@ fn (w: mut WitnessReplay)->read_demands(
             _ => return tables::RowError.Malformed
         }
     }
-    w.rows[signature].demands = checked::Range{ start: start, len: u32(w.demands.len()) - start }
-    return true
+    return checked::Range{ start: start, len: u32(w.demands.len()) - start }
+}
+
+// Compare against the raw walk, not its encoding: even dropping an entire
+// kind of demand in the writer must fail this check.
+fn (w: WitnessReplay).verify_demands(run: checked::Range, base: u32, raw: WitnessReplay) {
+    if usize(run.len) != raw.demands.len() || w.type_words[usize(base)..] != raw.type_words[0..] {
+        panic("installed template demand count or type arguments differ")
+    }
+    for i, d in raw.demands {
+        if !w.demands[usize(run.start) + i].same_demand(d, base) {
+            panic("installed template demand differs from checked body")
+        }
+    }
+}
+
+// A non-null base compares a stored diagnostic run. Its type arguments
+// start there, and the walk never reads call locations or operand counts.
+fn (d: WitnessDemand).same_demand(other: WitnessDemand, base: ?u32) bool {
+    match d {
+        WitnessDemand.Hash => {
+            match other {
+                WitnessDemand.Hash => return true
+                _ => {}
+            }
+        }
+        WitnessDemand.Format => {
+            match other {
+                WitnessDemand.Format => return d.type == other.type
+                _ => {}
+            }
+        }
+        WitnessDemand.Held => {
+            match other {
+                WitnessDemand.Held => return d.type == other.type
+                _ => {}
+            }
+        }
+        WitnessDemand.Borrow => {
+            match other {
+                WitnessDemand.Borrow => {
+                    return d.iface == other.iface && d.impl == other.impl && d.site == other.site
+                }
+                _ => {}
+            }
+        }
+        WitnessDemand.Call => {
+            match other {
+                WitnessDemand.Call => {
+                    let x: WitnessCall = d.call
+                    let y: WitnessCall = other.call
+                    let a: ?DirectSite = d.site
+                    let b: ?DirectSite = other.site
+                    return (
+                        x.slot == y.slot
+                        && (base != null || (x.operands == y.operands && x.loc == y.loc))
+                        && d.value_type == other.value_type
+                        && x.type_args.start == (base ?? 0) + y.type_args.start
+                        && x.type_args.len == y.type_args.len
+                        && (
+                            (a == null && b == null)
+                            || (a != null && b != null && a.key() == b.key())
+                        )
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
 }
