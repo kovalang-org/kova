@@ -38,9 +38,17 @@ Without `--target`, a command builds for the machine it runs on, unless the pack
 
 ## Windows
 
+To install or update Kova, run this in PowerShell:
+
+```powershell
+irm https://github.com/kovalang-org/kova/releases/latest/download/install.ps1 | iex
+```
+
+To uninstall, remove Kova's entry from your user `Path`, then delete `%LOCALAPPDATA%\Programs\kova`.
+
 On Linux, macOS or Windows, `kova build --target=windows-arm64` writes an `.exe` in `kova-out/windows-arm64/dev/`. For x86-64 use `--target=windows-x86_64`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
 
-Windows builds do not support static libraries or `--sanitize`. On Windows, `kova test` runs every test each time instead of keeping previous passes. The Windows compiler and installer are not published yet.
+Windows builds do not support static libraries or `--sanitize`. On Windows, `kova test` runs every test each time instead of keeping previous passes.
 
 Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
 
