@@ -176,6 +176,20 @@ def large_file():
     fresh()
 
 
+def edit_beside_a_command():
+    # The receipt of the first build is asked first, and has read the sources by then: they are still the user's.
+    at = package(work / 'command', files=2)
+    write(at / 'src/big.kova', 'import big::part0\n\npub fn sum() u32 {\n    return part0::sum()\n}\n')
+    write(at / 'cmd/tool/main.kova', 'import std\nimport std::stdout\nimport big\n\nfn main(io: std::Io) !std::IoError {\n'
+          '    try stdout::print("${big::sum()}\\n", io)\n}\n')
+    run(at, 'build', 'cmd/tool')
+    part = at / 'src/part0/part0.kova'
+    write(part, part.read_text().replace('    return all\n', '    return   all\n', 1))
+    said = run(at, 'build', 'cmd/tool')
+    assert 'formatted  src/part0/part0.kova' in said[1] and 'return   all' not in part.read_text(), said
+    fresh()
+
+
 def unlinked_calls():
     # A field name brings a callback into the slice, though nothing took its address.
     # Its calls are in the index but not in the code of the first executable.
@@ -1010,7 +1024,7 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (large_file, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
+parts = {'places': (places, projects, budget), 'edits': (large_file, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
          'embed': (embeds,), 'linker': (linker,), 'c-side': (edited_side, changed_checks, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
