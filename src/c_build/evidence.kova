@@ -258,13 +258,24 @@ fn (batch: mut Objects)->preprocess(
     if !batch.evidence.enabled && key == null {
         return try host::run_tool(argv, options, io)
     }
-    let run: host::ObservedRun!host::RunError = host::run_observed(argv, options, io)
-    if run.error != null {
-        batch.evidence.enabled = false
-        return run.error
+    var timeless: ?host::ObservedRun = null
+    if key != null {
+        timeless = run_timeless(argv, options, io)
+    }
+    let clocked: bool = timeless == null
+    let run: host::ObservedRun
+    if timeless != null {
+        run = own timeless
+    } else {
+        let plain: host::ObservedRun!host::RunError = host::run_observed(argv, options, io)
+        if plain.error != null {
+            batch.evidence.enabled = false
+            return plain.error
+        }
+        run = own plain
     }
     var proof = Evidence{ enabled: true, .. }
-    proof->observe(run.trace, root, primary, [])
+    proof->observe(run.trace, root, primary, [POISON_PATH])
     if !proof.enabled || run.result.term != host::Term.Exited{ code: 0 } {
         batch.evidence.enabled = false
         return run.result
@@ -276,7 +287,7 @@ fn (batch: mut Objects)->preprocess(
         && options.env != null
         && probe_key(argv, options.env, prologue, io) == key
     ) {
-        if without_clock(argv, options.clone(), null, io) == null {
+        if clocked {
             batch.evidence.enabled = false
             return run.result
         }
@@ -304,6 +315,22 @@ fn (batch: mut Objects)->preprocess(
         return made
     }
     return run.result
+}
+
+// A run that succeeds with the clock macros poisoned uses none, and says what a plain one does
+// but for the lines that mark the poison. Null: run it plain, to keep nothing.
+fn run_timeless(argv: []String, options: host::RunOptions, io: std::Io) ?host::ObservedRun {
+    let poison: ?host::MemoryFile = clock_poison(null)
+    if poison == null {
+        return null
+    }
+    var probe: host::RunOptions = options.clone()
+    probe.stdin = host::Stream.Fd{ fd: poison.descriptor() }
+    let run: host::ObservedRun!host::RunError = host::run_observed(poisoned_words(argv), probe, io)
+    if run.error != null || run.result.term != host::Term.Exited{ code: 0 } {
+        return null
+    }
+    return run
 }
 
 fn probe_key(argv: []String, env: []String, prologue: String, io: std::Io) ?String {
