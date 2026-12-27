@@ -263,6 +263,12 @@ int32_t kovac_host_sync_file(int32_t fd) {
     return FlushFileBuffers(kova_handle(fd)) ? 0 : kovac_host_errno_last();
 }
 
+// Closing reports nothing here.
+int32_t kovac_host_settle_file(int32_t fd) {
+    (void)fd;
+    return 0;
+}
+
 // Writable too, as Windows writes a file through to the disk for no other handle.
 int32_t kovac_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
     int32_t err;

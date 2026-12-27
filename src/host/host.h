@@ -237,6 +237,7 @@ void kovac_host_clear_dir(int32_t fd);
 int32_t kovac_host_open_rewrite(int32_t dir, const char *source, const char *staged);
 // Writes the file through to the disk: errno.
 int32_t kovac_host_sync_file(int32_t fd);
+int32_t kovac_host_settle_file(int32_t fd);
 // Open only a regular product, without following its last path component.
 int32_t kovac_host_open_product(int32_t dir, const char *name, uint32_t *mode);
 // Create an exclusive product stage under an already opened directory.

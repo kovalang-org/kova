@@ -152,6 +152,13 @@ int32_t kovac_host_sync_file(int32_t fd) {
     return result == 0 ? 0 : errno;
 }
 
+// What closing the file would report, such as a full quota on a network file system.
+int32_t kovac_host_settle_file(int32_t fd) {
+    const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return errno;
+    return close(copy) == 0 || errno == EINTR ? 0 : errno;
+}
+
 int32_t kovac_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
     int fd;
     do fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
