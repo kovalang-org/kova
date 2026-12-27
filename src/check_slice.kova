@@ -10,7 +10,9 @@ import kova_compiler::c_table
 import kova_compiler::checker
 import kova_compiler::code_store
 import kova_compiler::diag
+import kova_compiler::host
 import kova_compiler::index
+import kova_compiler::javascript
 import kova_compiler::lexer
 import kova_compiler::parser
 import kova_compiler::reuse
@@ -34,6 +36,8 @@ struct SlicePlan {
     was: List<?usize>,
     // The program's sources, those of edited files empty.
     sources: List<diag::Source> = List<diag::Source>.new(),
+    // The first slice's limit, if enough files changed to try proving it cannot fit.
+    limit: ?usize = null,
     before: ?slice::Stale = null,
     // Whether an index has a place to go.
     may_leave: bool = false,
@@ -323,9 +327,13 @@ fn (p: mut SlicePlan)->split(sources: mut List<diag::Source>, lexed: mut List<le
     var edited = List<diag::Source>.new()
     var tokens = List<lexer::Lexed>.new()
     var all: List<diag::Source> = mem::replace(mut sources, List<diag::Source>.new())
+    var changed: usize = 0
+    var total: usize = 0
     for i, old in p.same {
+        total += all[i].text.len()
         let src: diag::Source = mem::replace(mut all[i], diag::Source.empty())
         if old == null {
+            changed += src.text.len()
             edited->push(own src)
             p.sources->push(diag::Source.empty())
             if lexed.len() != 0 {
@@ -334,6 +342,9 @@ fn (p: mut SlicePlan)->split(sources: mut List<diag::Source>, lexed: mut List<le
         } else {
             p.sources->push(own src)
         }
+    }
+    if p.spent == 0 && !p.passed && p.types {
+        p.limit = checker::large_edit(changed, total)
     }
     sources.* = own edited
     lexed.* = own tokens
@@ -373,6 +384,72 @@ fn (p: SlicePlan).declared() parser::Habits {
         }
     }
     return found
+}
+
+// Finish a whole check without reading the edited files again. If the other files
+// need a rewrite or change how the parser reads names, take the ordinary retry.
+fn (p: own SlicePlan).complete(
+    edited: own List<tables::Unit>,
+    build: bool,
+    io: std::Io,
+) ?List<tables::Unit> {
+    var plan: SlicePlan = own p
+    var edits: List<tables::Unit> = own edited
+    for u in mut edits {
+        if !checker::restore_whole(mut u) {
+            return null
+        }
+    }
+    var rest = List<diag::Source>.new()
+    for i, old in plan.same {
+        if old != null {
+            plan.sources[i]->find_lines()
+            rest->push(mem::replace(mut plan.sources[i], diag::Source.empty()))
+        }
+    }
+    var said = diag::DiagnosticList{ .. }
+    var declared = parser::Habits.new()
+    var tokens = List<lexer::Lexed>.new()
+    var formats = List<FileFormat>.new()
+    var budget = host::Budget.fixed(1)
+    if build && rest.len() >= 2 * FILES_PER_WORKER {
+        budget = host::Budget.begin()
+    }
+    let read: List<tables::Unit>!parser::Error = formatted_files(
+        mut rest,
+        mut tokens,
+        mut declared,
+        mut said,
+        mut formats,
+        own budget,
+        false,
+        io,
+    )
+    if read.error != null || !declared.is_empty() || said.items.len() != 0 {
+        return null
+    }
+    var others: List<tables::Unit> = own read
+    for i, u in mut others {
+        if formats[i].text != null {
+            return null
+        }
+        u.typed = !u.src.in_dependency() && !javascript::is_module_path(u.src.module)
+    }
+    checker::retain_code(mut others, [], own tokens)
+    var all = List<tables::Unit>.new()
+    for old in plan.same {
+        let next: ?tables::Unit
+        if old == null {
+            next = edits->pop_first()
+        } else {
+            next = others->pop_first()
+        }
+        if next == null {
+            panic("a missing file of the program")
+        }
+        all->push(own next)
+    }
+    return all
 }
 
 // The slice's units, from those of the edited files. `spoke` are the files that got a message as they

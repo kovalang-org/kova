@@ -151,6 +151,53 @@ def budget():
     fresh()
 
 
+def large_file():
+    at = package(work / 'large', files=2)
+    part = at / 'src/part0/part0.kova'
+    body = ''.join(f'pub fn add_{i}(n: u32) u32 {{\n    return n + {i}\n}}\n\n' for i in range(1, 1601))
+    write(part, body + 'pub fn sum() u32 {\n    return add_1(1) + add_2(2)\n}\n')
+    for command in ('check', 'build'):
+        run(at, command)
+    for count, route in [(1, 'slice:'), (-1, 'full: other: size before slicing')]:
+        write(part, part.read_text().replace('n + ', 'n ^ ', count))
+        for command in ('check', 'build'):
+            out, err = run(at, command, env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})
+            assert 'reuse: ' + route in err, (command, err)
+            said = out, re.sub('^reuse: .*\n', '', err, flags=re.M)
+            product = at / 'kova-out/dev/big'
+            if command == 'build':
+                made = product.read_bytes()
+            assert run(at, command, '--no-cache') == said, (command, said)
+            if command == 'build':
+                assert made == product.read_bytes(), route
+    fresh()
+
+
+def cached_diagnostic():
+    # The body cache knows where the functions end, not which names a fix can unqualify.
+    at = work / 'diagnostic'
+    write(at / 'kova.toml', 'name = "app"\nversion = "0.1.0"\n')
+    write(at / 'src/model.kova', 'fn count() u8 {\n    return 0\n}\n')
+    main, more = at / 'src/main.kova', at / 'src/more.kova'
+    functions = [f'pub fn step_{i}(x: u32) u32 {{\n    return x + {i}\n}}\n' for i in range(1520)]
+    first = 'fn main() u8 {\n    return count()\n}\n\n' + '\n'.join(functions[:120])
+    rest = '\n'.join(functions[120:])
+    for command in ('check', 'build'):
+        write(main, first)
+        write(more, rest)
+        run(at, command)
+        write(main, 'import app::model\n\n' + first.replace('count()', 'model::count()'))
+        write(more, rest.replace('x + ', 'x ^ ', 1))
+        run(at, command, code=1)
+        write(more, rest.replace('x + ', 'x ^ '))
+        out, err = run(at, command, code=1, env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})
+        assert 'reuse: full: other: size before slicing' in err, (command, err)
+        clean = run(at, command, '--no-cache', code=1)
+        assert 'sibling-import' in ''.join(clean), clean
+        assert (out, re.sub('^reuse: .*\n', '', err, flags=re.M)) == clean, (command, out, err, clean)
+        fresh()
+
+
 def side_by_side(c, target=''):
     """Each state is built as a user would, and again, and clean. The first two must be the third, whatever was built before."""
     at = package(work / f'edits-{c}{target}', c=c)
@@ -752,7 +799,7 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
+parts = {'places': (places, projects, budget), 'edits': (large_file, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
          'linker': (linker,), 'c-side': (c_side,),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:

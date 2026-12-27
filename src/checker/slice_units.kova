@@ -30,6 +30,62 @@ const LEAST_PARTS_TOGETHER: usize = 2
 // whole one and about what its share is.
 const MOST_CODE: usize = 60
 
+// Only look for a lower bound when the edited files comfortably exceed the first
+// slice's budget. Near the limit the ordinary slice will usually fit.
+pub fn large_edit(edited: usize, total: usize) ?usize {
+    if edited <= total / 4 {
+        return null
+    }
+    return total / LEAST_PARTS
+}
+
+// File sizes alone cannot rule out a slice: only a line might have changed. Count
+// declarations whose head and body cannot match any old row in the file. Each is
+// a root even if the slice leaves no index or omits code-only bodies.
+pub fn roots_too_large(
+    from: index::Index,
+    was: []?usize,
+    edited: []tables::Unit,
+    most: usize,
+) bool {
+    var roots: usize = 0
+    for u in edited {
+        var prior = Set<u64>.new()
+        let old: ?usize = was[u.src.source_index]
+        if old != null {
+            let file: index::File = from.file(old)
+            for row in file.first..<file.end {
+                let d: index::Declaration = from.declaration(row)
+                prior->add(d.head ^ d.body)
+            }
+        }
+        for d in declarations_of(u).declarations {
+            if !prior.contains(d.head ^ d.body) {
+                roots += usize(d.end - d.start)
+                if roots > most {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// A cut parse skips the file's name scan too. Reading just its pending statements
+// would leave out qualified names and vector types used by diagnostics.
+pub fn restore_whole(unit: mut tables::Unit) bool {
+    if !unit.has_unread() {
+        return true
+    }
+    var said = diag::DiagnosticList{ .. }
+    let full: ast::File!parser::Error = parser::parse(mut unit.src, mut said)
+    if full.error != null || said.items.len() != 0 {
+        return false
+    }
+    unit.file = own full
+    return true
+}
+
 pub struct SliceUnits {
     // Why the whole program has to be checked instead; then there is no more here.
     pub full: ?String = null,
@@ -328,7 +384,7 @@ pub fn slice_units(
     }
     var files = List<u32>.new()
     for i in 0..<texts.len() {
-        let unit: ?tables::Unit = mem::replace(mut whole[i], null)
+        var unit: ?tables::Unit = mem::replace(mut whole[i], null)
         let typed: bool
         if unit != null {
             typed = unit.typed
@@ -338,17 +394,10 @@ pub fn slice_units(
         let made: tables::Unit
         if unit != null && !program.files[i].by_declaration {
             // A merge, or changed imports, may need the original whole tree after all.
-            if unit.has_unread() {
-                var src: diag::Source = unit.src.clone()
-                var said = diag::DiagnosticList{ .. }
-                let full: ast::File!parser::Error = parser::parse(mut src, mut said)
-                if full.error != null || said.items.len() != 0 {
-                    return null
-                }
-                made = tables::Unit{ src: own src, file: own full, code: own unit.code, .. }
-            } else {
-                made = own unit
+            if !restore_whole(mut unit) {
+                return null
             }
+            made = own unit
         } else {
             if kept[i].len() == 0 {
                 continue

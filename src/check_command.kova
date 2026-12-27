@@ -1058,7 +1058,6 @@ fn (input: CheckInput).attempt(
             return check_refusal(input.dir, "a C header changed")
         }
     }
-    let sliced: bool = plan != null
     // By file of the program, its package.
     var packages = List<?u32>.new()
     for src in sources {
@@ -1077,6 +1076,9 @@ fn (input: CheckInput).attempt(
         looked_at_before = List<u8>.from(plan.index.headers())
         headers_changed = plan.headers_changed
         plan->split(mut sources, mut lexed)
+        if plan.limit != null && input.written_only && sources.len() >= 2 * FILES_PER_WORKER {
+            budget = host::Budget.begin()
+        }
     } else {
         looked_at_before = List<u8>.new()
         headers_changed = false
@@ -1109,6 +1111,7 @@ fn (input: CheckInput).attempt(
         && assets.later.compiler != null
         && shapes.len() == 0
         && declared.is_empty()
+        && budget == null
         && sources.len() > 1
     ) {
         // A lone edit has no earlier files to carry. Stop at the first slow lookup;
@@ -1146,22 +1149,15 @@ fn (input: CheckInput).attempt(
     var formats = List<FileFormat>.new()
     let parsed: List<tables::Unit>!parser::Error
     if budget != null && shapes.len() == 0 && sources.len() >= 2 * FILES_PER_WORKER {
-        // Either reading or lexing can outlast a sample. The name scan gives
-        // even a very large package a fresh interval before the first worker.
-        budget->refresh()
-        checker::lex_units(sources, shapes, mut lexed)
-        budget->refresh()
-        checker::declare_units(sources, lexed, mut declared)
-        budget->start(worker_limit(input.release, sources.len() / FILES_PER_WORKER))
-        let cpu = io.cpu()
-        parsed = parallel_files(
+        parsed = formatted_files(
             mut sources,
             mut lexed,
-            declared,
+            mut declared,
             mut reports,
             mut formats,
             own budget,
-            cpu,
+            input.release,
+            io,
         )
     } else {
         parsed = checker::read_units_declared(
@@ -1177,7 +1173,7 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "front end could not retain a source tree")
     }
     var units: List<tables::Unit> = own parsed
-    let uses_page: bool = checker::imports_page(units)
+    var uses_page: bool = checker::imports_page(units)
     var unparsed = List<String>.new()
     for d in reports.items {
         if !unparsed.contains(d.file) {
@@ -1185,7 +1181,7 @@ fn (input: CheckInput).attempt(
         }
     }
     var parse_count: usize = reports.items.len()
-    if !sliced {
+    if plan == null {
         let clash: !std::IoError = input.check_mains(units, mut reports, io)
         if clash.error != null {
             assets.prefix = own installed
@@ -1259,7 +1255,19 @@ fn (input: CheckInput).attempt(
             }
         }
     }
-    if blobs != null && declared.is_empty() {
+    let whole: bool = (
+        plan != null
+        && plan.limit != null
+        && !input.tests
+        && !assets.keeps_shapes
+        && assets.earlier == null
+        && shapes.len() == 0
+        && declared.is_empty()
+        && reports.items.len() == 0
+        && rewrites.len() == 0
+        && checker::roots_too_large(plan.index, plan.was, units, plan.limit)
+    )
+    if !whole && blobs != null && declared.is_empty() {
         // Opening a full shard's thousand files can cost more than reading the bodies.
         blobs.scan_limit = 32
         for i, key in keys {
@@ -1314,6 +1322,30 @@ fn (input: CheckInput).attempt(
         project_tests(mut units, selection)
     }
     checker::retain_code(mut units, shapes, own lexed)
+    if whole && plan != null {
+        let completed: ?List<tables::Unit> = (own plan).complete(own units, input.written_only, io)
+        if completed == null {
+            assets.later.run = SliceRun{ full: "other: size", .. }
+            assets.prefix = own installed
+            return check_refusal(input.dir, "an edit asks for a whole check")
+        }
+        units = own completed
+        uses_page = checker::imports_page(units)
+        sources->clear()
+        for _ in units {
+            sources->push(diag::Source.empty())
+        }
+        plan = null
+        assets.later.run = null
+        assets.indexes = true
+        SliceRun{ .. }.show("other: size before slicing", io)
+        let clash: !std::IoError = input.check_mains(units, mut reports, io)
+        if clash.error != null {
+            assets.prefix = own installed
+            return CheckAttempt.ReadFailed{ cause: clash.error }
+        }
+    }
+    let sliced: bool = plan != null
     var texts = List<checker::FileTexts>.new()
     // A second check, of the text with its types written, is the one that counts.
     assets.shapes = List<List<u8>>.new()
