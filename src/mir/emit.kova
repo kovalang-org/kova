@@ -214,6 +214,7 @@ struct Prologue {
 pub struct Emitter {
     // Address of counter zero for just this body in a recording build.
     pub counter_base: u32,
+    counted: List<bool>,
     // Check each body's allocation (`Allocator.check`) before emitting it.
     pub check: bool,
     pub reporting: bool,
@@ -249,6 +250,7 @@ pub struct Emitter {
 pub fn Emitter.new() Emitter {
     return Emitter{
         counter_base: 0,
+        counted: List<bool>.new(),
         check: false,
         reporting: false,
         spills: List<String>.new(),
@@ -562,7 +564,18 @@ pub fn (w: mut Emitter)->x86_fragment(
         w.e->mov(x86_reg(X86_R15), x86_reg(X86_RAX))
         w->save_inputs(true, sse_save_base, m.sse_inputs)
     }
+    if w.counter_base != 0 {
+        fill_list(mut w.counted, g.block_rows().len(), false)
+    }
     w->insts(p, m, x, outcome, frameless, protected, b, mut pool, mut out)
+    if w.counter_base != 0 {
+        for i, block in g.block_rows() {
+            // Removed blocks have no terminator and cannot execute.
+            if block.term != null && !w.counted[i] {
+                panic("missing counter for block ${i}")
+            }
+        }
+    }
     let loops: []LoopAlign = x.inner_loops()
     w->shorten(m, loops)
     let body_alignment: u64 = w->pad_loops(loops, m.insts.len())
@@ -1765,6 +1778,17 @@ fn (mem: Memory).address_regs(src: []u8) []u8 in src {
     return src[(src.len() - address)..<src.len()]
 }
 
+// Lock incq [disp32]. No register, and no flags live across a block
+// entry or the end of a check (including its conditional jump).
+fn (w: mut Emitter)->count_block(id: BlockId) {
+    if w.counted[usize(id.index)] {
+        panic("duplicate block counter")
+    }
+    w.counted[usize(id.index)] = true
+    w.e.code->append([0xf0, 0x48, 0xff, 0x04, 0x25])
+    w.e.code->append(u32.to_little_endian(w.counter_base + 8 * id.index))
+}
+
 // Walk the plan and encode each instruction in place. Keep the body inputs
 // here rather than passing them and a copy of each MIR row through a call.
 fn (w: mut Emitter)->insts(
@@ -1813,9 +1837,7 @@ fn (w: mut Emitter)->insts(
         let point: Point = x.scan.points[n]
         w.addresses[n] = w.e.code.len()
         if w.counter_base != 0 && m.blocks[usize(inst.block.index)] == u32(n) {
-            // lock incq [disp32]. No register, and flags never cross a block edge.
-            w.e.code->append([0xf0, 0x48, 0xff, 0x04, 0x25])
-            w.e.code->append(u32.to_little_endian(w.counter_base + 8 * inst.block.index))
+            w->count_block(inst.block)
         }
         if inst.dst != null && point.def == NO_PREG {
             w->edits(m, x, point.after)
@@ -2009,6 +2031,7 @@ fn (w: mut Emitter)->insts(
                 }
                 w->jump(op.failure, abi::X86Condition.Above)
             }
+            Op.Count => w->count_block(op.success)
             Op.Parameter, Op.CallPart => {}
             Op.Imm, Op.Address => w->materialize(op, dst, m.dst_lane(inst))
             Op.Lifetime => {

@@ -22,7 +22,7 @@ def read_map(path):
     end = 0
     for line in path.read_text().splitlines():
         name, shape, first, blocks = line.split('\t')
-        if int(first) != end or name in rows:
+        if int(first) != end or name in rows or int(blocks) <= 0:
             raise ValueError(f'inconsistent counter map at {name}')
         rows[name] = shape, end, int(blocks)
         end += int(blocks)
@@ -48,7 +48,7 @@ def train(kova, work, stage):
                     first.setdefault(symbol, stage_id)
             stage_id += 1
         print(f'{stage}: {name}, {len(first)} functions reached', flush=True)
-    counts = {name: hits[at:at + n] for name, (_, at, n) in rows.items() if name in first}
+    counts = {name: hits[at:at + n] for name, (_, at, n) in rows.items()}
     return rows, first, counts
 
 
@@ -65,7 +65,9 @@ def choose(path, counts):
                 debit[fields[1]] += int(fields[2])
             elif tag == '?':
                 _, caller, block, inst, target, cost = fields
-                if caller in counts and (n := counts[caller][int(block)]):
+                if caller not in counts or not 0 <= int(block) < len(counts[caller]):
+                    raise ValueError(f'no counter for {caller} block {block}')
+                if n := counts[caller][int(block)]:
                     candidates.append((caller, int(inst), target, int(cost), n))
             elif len(fields) == 4:
                 sizes[tag] = int(fields[3])
@@ -120,11 +122,11 @@ def record(base, work):
     after, first, final = train(build('after', KOVA_INTERNAL_LAYOUT_PROFILE=str(hints)), work, 'after')
     # Small commands first. Within each group rank by block visits per byte.
     # Specialised copies have build-local ordinals rather than stable names.
-    order = sorted((f for f in final if not f.startswith('core_specialisation.')),
+    order = sorted((f for f in first if not f.startswith('core_specialisation.')),
                    key=lambda f: (first[f], -Fraction(sum(final[f]), sizes.get(f) or 1), f))
     rows = ''.join(f'{f}\t{after[f][0]}\t{runs(final[f])}{sites.get(f, "")}\n' for f in order)
     # A caller may itself disappear after inlining. Replay the whole plan.
-    return HEADER + rows + plan_only(plan.keys() - final.keys())
+    return HEADER + rows + plan_only(plan.keys() - first.keys())
 
 
 def main():

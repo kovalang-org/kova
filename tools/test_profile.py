@@ -31,6 +31,15 @@ class Profile(unittest.TestCase):
         _, sites = record.choose(path, {'root': [20, 10], 'copy': [30]})
         self.assertEqual(sites, {'root': [(3, 'a')]})
 
+    def test_hot_call_in_a_check_continuation_needs_a_count(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'plan'
+        path.write_text('put\taa\t10\t10\n?\tadd\t5\t25\tput\t168\n')
+        for counts in [{}, {'add': [170]}]:
+            with self.assertRaisesRegex(ValueError, 'no counter for add block 5'):
+                record.choose(path, counts)
+        _, sites = record.choose(path, {'add': [170, 0, 0, 0, 0, 150]})
+        self.assertEqual(sites, {'add': [(25, 'put')]})
+
     def test_verdict(self):
         self.assertEqual([judge.verdict(*x) for x in ((3, 1), (3, 2), (0.4, 0.1), (-5, 0.5))], ['SLOWER', 'same', 'same', 'faster'])
 
