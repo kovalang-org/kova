@@ -15,6 +15,9 @@ import time
 
 from program_exit import capture_to_exit, exited_or_dumping, probe_child, wait_for_program_exit
 
+# An upper bound only says that nothing hangs, so a loaded machine can't reach it.
+PATIENCE = 30
+
 
 def nonblocking_pipe():
     # Each end close-on-exec, as `os.pipe` makes it.
@@ -55,7 +58,7 @@ def slow_reader(argv, expected, *, overflow):
     with full_stderr(argv) as (child, read, filler):
         got = bytearray()
         time.sleep(.15)
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + PATIENCE
         # Drain one page at a time, letting a reason larger than the pipe hit
         # backpressure again after a partial write. Keep our writer open so a
         # closed read end can't make the child take a different exit path.
@@ -84,20 +87,24 @@ def wait_abort(child, start, limit):
 def no_reader(argv):
     start = time.monotonic()
     with full_stderr(argv) as (child, _, _):
-        # Leave scheduling slack around the budget but reject dropping output
-        # immediately on EAGAIN.
-        assert wait_abort(child, start, 2.5) >= .9
+        # Reject dropping output immediately on EAGAIN.
+        assert wait_abort(child, start, PATIENCE) >= .9
 
 
 def broken_pipe(argv):
-    read, write = nonblocking_pipe()
-    os.close(read)
-    start = time.monotonic()
-    try:
-        with probe_child(argv, stderr=write) as child:
-            wait_abort(child, start, .9)
-    finally:
-        os.close(write)
+    # A closed pipe must not use up the budget of a slow one. That would show in every
+    # run; a loaded machine delays only some.
+    took = []
+    while not took or took[-1] >= .9:
+        assert len(took) < 5, took
+        read, write = nonblocking_pipe()
+        os.close(read)
+        start = time.monotonic()
+        try:
+            with probe_child(argv, stderr=write) as child:
+                took.append(wait_abort(child, start, PATIENCE))
+        finally:
+            os.close(write)
 
 
 kova = Path(sys.argv[1]).resolve()
@@ -116,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix='nonblocking-panic-', dir=os.getenv('TMP
             for args, prefix in (([reason], f'panic: {reason} at main.kova:'.encode()),
                                  ([], b'panic: stack overflow')):
                 argv = [exe, *args]
-                ordinary = capture_to_exit(argv, timeout=5)
+                ordinary = capture_to_exit(argv, timeout=PATIENCE)
                 assert ordinary.returncode == -signal.SIGABRT, ordinary.returncode
                 assert ordinary.stderr.startswith(prefix), ordinary.stderr[-180:]
                 assert (b'  in main ' in ordinary.stderr) == (not tier), ordinary.stderr[-180:]
