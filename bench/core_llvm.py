@@ -35,9 +35,9 @@ def build_command(kova, source, *, oracle, release):
     return [*make, str(source)]
 
 
-def core_binary(out, source, name, kova, *, oracle, release=False):
+def core_binary(out, source, name, kova, *, oracle, release=False, extra_env=None):
     out.mkdir()
-    env = dict(bench.ENV, XDG_CACHE_HOME=str(out / 'cache'), TMPDIR=str(out))
+    env = dict(bench.ENV, XDG_CACHE_HOME=str(out / 'cache'), TMPDIR=str(out), **(extra_env or {}))
     ir = out / 'core.ll'
     if oracle:
         env['KOVA_INTERNAL_LLVM_IR'] = str(ir)

@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Paired code generation experiment on Linux x86-64. Run from a fixed source checkout.
+
+    python3 bench/codegen.py OUT BASE_PREFIX NEW_PREFIX --apps DIR --fixtures DIR
+
+DIR for --apps contains kmark, kjq and kvt packages. --fixtures holds progit.md,
+{nvim,scrolling,dense_cells}.bin, events.ndjson, openapi.json and dickens.deflate.
+Pass --llvm-self PREFIX for a generated LLVM compiler instead of the second native self.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess as sp
+import sys
+import tempfile
+import zlib
+
+import bench
+import core_llvm
+import paired_runs
+from common import ROOT, measured
+import scoreboard_inputs as inputs
+import cread
+sys.path.insert(0, str(ROOT / 'tools/gate'))
+import verify_switch
+
+PROGRAMS = {
+    'self': ('self/dev', 'self/check'), 'kmark': ('kmark/progit',),
+    'kvt': ('kvt/nvim', 'kvt/dense_cells', 'kvt/scrolling'),
+    'kjq': ('kjq/group', 'kjq/select', 'kjq/regex'),
+    'sort': ('sort-main',), 'raytrace': ('raytrace-main',),
+    'index_loops': ('index_loops/bfs', 'index_loops/edit'), 'compression': ('compression/dickens',),
+}
+FIXTURES = {
+    'dense_cells.bin': '4674fc616e795f8d7477c5f70a7999a09b574a4d532407fdc1cb6a2c5bb993c6',
+    'dickens.deflate': '1d3dd4e7fe9a1b06d39d5dd893ed1df0de16325b48d18f2cfcbc1a8075770138',
+    'events.ndjson': '472b030e957bccc9f322e1191f0e877636fb2cf22decce39bfd9ee30b89e080f',
+    'nvim.bin': 'c171140e9fd08b9d2fb484c81c2aff8faf6113fc7e52f18e2423713b023d699e',
+    'openapi.json': '1114dd55015af36db136e57fccb0fdf57d1969872ed419fd37200a7a0b3d3cb0',
+    'progit.md': '8dc1cbfdefa64a971da544cad03b510a507673faa0b12792fcad95057fd12635',
+    'scrolling.bin': '7a7b91354ec35d8ce85967ff85b92c109dbd13277f0cd826e6f6d0c5db6bcfe7',
+}
+SOURCES = ('src', 'cmd', 'kova.toml', 'c.h')
+
+
+def copy_package(src, dst):
+    dst.mkdir(parents=True)
+    for name in SOURCES:
+        source = src / name
+        if source.is_dir():
+            shutil.copytree(source, dst / name)
+        elif source.is_file():
+            shutil.copyfile(source, dst / name)
+    return dst
+
+
+def compiler_env(source):
+    return dict(XDG_CACHE_HOME=str(source.parent / 'cache'), **cread.release_env(ROOT, 'linux-x86_64'),
+                KOVA_CACHE='0', ZERO_AR_DATE='1')
+
+
+def generated(producer, runtime, source, settings):
+    """Build identical compiler sources with each producer; bind both to the same runtime."""
+    tree = sp.check_output(['git', 'ls-tree', 'HEAD', '--', *SOURCES, 'tools/bootstrap/layout.profile'], cwd=ROOT)
+    key = hashlib.sha256(tree + inputs.digest(producer).encode() + repr(settings).encode()
+                         + (runtime / 'snapshot/seal').read_bytes()).hexdigest()
+    cache = producer.parents[2] / 'codegen-self'
+    cache.mkdir(exist_ok=True)
+    dest = cache / key
+    if not dest.exists():
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            stage = Path(tmp) / 'bin'
+            stage.mkdir()
+            env = dict(bench.ENV, **compiler_env(source), **settings,
+                       KOVA_INTERNAL_LAYOUT_PROFILE=str(ROOT / 'tools/bootstrap/layout.profile'))
+            inputs.logged([producer, 'build', '--release', '--no-cache', f'--out-dir={stage}', 'cmd/kova'],
+                          source / 'self.log', cwd=source, env=env)
+            assets = stage / 'kova-runtime'
+            shutil.copytree(runtime, assets)
+            snapshot = assets / 'snapshot'
+            (snapshot / 'driver').unlink()
+            verify_switch.bind_driver(stage / 'kova', assets)
+            (snapshot / 'seal').write_text(verify_switch.seal(assets, snapshot, distribution=True))
+            stage.rename(dest)
+    return dest / 'kova'
+
+
+def verify(fixtures):
+    for name, expected in FIXTURES.items():
+        inputs.verify(fixtures / name, expected)
+
+
+def prepare(args):
+    out, fixtures = args.out, args.fixtures
+    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:4])
+    verify(fixtures)
+    out.mkdir(parents=True)
+    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', *SOURCES, 'tools/bootstrap/layout.profile'], cwd=ROOT, check=True)
+    source = copy_package(ROOT, out / 'compiler')
+    producers = {'before': measured(args.base / 'bin/kova'), 'after': measured(args.new / 'bin/kova')}
+    runtime = args.base / 'bin/kova-runtime'
+    apps = {name: copy_package(args.apps / name, out / name) for name in ('kmark', 'kjq', 'kvt')}
+    scores = [*PROGRAMS['sort'], *PROGRAMS['raytrace'], *PROGRAMS['index_loops']]
+    actions, launcher = paired_runs.plan_actions(out, scores)
+    rows = {key: dict(package=name, **actions.get(key, {}).get('action', {}))
+            for name, keys in PROGRAMS.items() for key in keys}
+    products = out / 'products'
+    products.mkdir()
+
+    def compare(key, argv, **extra):
+        rows[key].update(kind='compare', argv=list(map(str, argv)), **extra)
+
+    build = ['build', '--no-cache', f'--out-dir={products}']
+    compare('self/dev', [*build, 'cmd/kova'], cwd=str(source), env=compiler_env(source), product=str(products / 'kova'))
+    compare('self/check', ['check', '.'], cwd=str(source), env=compiler_env(source))
+    compare('kmark/progit', [fixtures / 'progit.md'])
+    for key in PROGRAMS['kvt']:
+        compare(key, ['80', '24', fixtures / (key.split('/')[1] + '.bin'), '-s'])
+    for key in PROGRAMS['kjq']:
+        name = key.split('/')[1]
+        flag = '-s' if name == 'group' else '-r'
+        compare(key, [flag, '-f', args.apps / 'kjq/tools/filters' / (name + '.jq'), fixtures / 'events.ndjson'])
+    raw = fixtures / 'dickens.deflate'
+    compare('compression/dickens', ['decode-raw', 'fresh', '0', '8', products, raw], product=str(products / '0'),
+            expected_product=hashlib.sha256(zlib.decompress(raw.read_bytes(), -15)).hexdigest())
+    sources = {**{name: path / 'cmd' / name for name, path in apps.items()},
+               **{name: src for src, name, _ in paired_runs.packages(out, scores)},
+               'compression': ROOT / 'bench/compression/kova'}
+    layouts = []
+    for seed in range(1 if args.smoke else args.layouts):
+        packages = {name: dict(lanes={}, errors={}, excluded={}) for name in PROGRAMS}
+        for lane, producer in producers.items():
+            oracle = bool(args.llvm_self and lane == 'after')
+            settings = {'KOVA_INTERNAL_LAYOUT_SEED': str(seed)} if seed else {}
+            compiler = args.llvm_self / 'bin/kova' if oracle else generated(producer, runtime, source, settings)
+            packages['self']['lanes'][lane] = inputs.binary(compiler)
+            work = out / str(seed) / lane
+            work.mkdir(parents=True)
+            for name, src in sources.items():
+                binary = core_llvm.core_binary(work / name, src, name, producer, oracle=oracle,
+                                               release=True, extra_env=settings)
+                packages[name]['lanes'][lane] = binary
+        layouts.append(packages)
+    if not args.llvm_self:
+        layouts[0]['cost'] = dict(lanes={lane: inputs.binary(p) for lane, p in producers.items()}, errors={}, excluded={})
+        for name, src in [('kova', source), ('kmark', apps['kmark'])]:
+            key = 'cost/' + name
+            rows[key] = dict(package='cost')
+            compare(key, [*build, '--release', 'cmd/' + name], cwd=str(src), env=compiler_env(source),
+                    product=str(products / name), per_lane=True)
+    for package in layouts[0].values():
+        for binary in package['lanes'].values():
+            binary['bytes'] = Path(binary['exe']).stat().st_size
+    bench.save(out / 'plan.json', dict(rows=rows, layouts=layouts, launcher=inputs.binary(launcher),
+                                      fixtures=str(fixtures), hashes=FIXTURES))
+
+
+def run(args):
+    out = args.out
+    prep = bench.read(out / 'plan.json')
+    verify(Path(prep['fixtures']))
+    conf = dict(full=False, pair=False, smoke=args.smoke, reps=args.reps)
+    bench.EVENTS = (*bench.EVENTS, 'cache-misses:u')
+    readings = {}
+    for key in prep['rows']:
+        readings[key] = []
+        for seed, packages in enumerate(prep['layouts']):
+            if seed and key.startswith('cost/'):
+                break
+            here = out / str(seed)
+            if seed % 2:
+                # Keep round order alternating across layout boundaries too.
+                packages = {name: dict(p, lanes=dict(reversed(p['lanes'].items()))) for name, p in packages.items()}
+            bench.measure(here, key, conf, dict(prep, packages=packages), 0)
+            result = bench.read(here / 'runs' / key / 'result.json')
+            if result['errors'] or result['excluded']:
+                raise SystemExit(f"{key}: {result['errors']} {result['excluded']}")
+            readings[key].append(result['samples'])
+    if not args.smoke:
+        report(readings, prep['layouts'][0])
+
+
+def report(readings, packages):
+    def ratios(key, samples):
+        lanes = [[s for s in samples if s['lane'] == lane] for lane in ('before', 'after')]
+        return [statistics.median(b[m] / a[m] for a, b in zip(*lanes, strict=True))
+                for m in ('process_us' if key.startswith(('self/', 'cost/')) else 'cpu_us', 'cycles:u', 'instructions:u')]
+
+    def geo(values):
+        return [statistics.geometric_mean(v) for v in zip(*values, strict=True)]
+
+    def show(name, values, placements, size=None):
+        def band(i):
+            v = [100 * (p[i] - 1) for p in placements]
+            return f'{100 * (values[i] - 1):+7.2f} [{min(v):+6.2f},{max(v):+6.2f}]'
+        print(f'{name:30} {band(0)} {band(1)} {100 * (values[2] - 1):+8.2f}',
+              '' if size is None else f'{100 * (size - 1):+8.2f}')
+
+    print('after / before, %                 CPU [layout range]         cycles [layout range]    instr    bytes')
+    by_seed = {k: [ratios(k, s) for s in samples] for k, samples in readings.items()}
+    rows = {k: list(map(statistics.median, zip(*v))) for k, v in by_seed.items()}
+    votes, bands = [], []
+    for program, keys in PROGRAMS.items():
+        lanes = packages[program]['lanes']
+        vote = geo([rows[k] for k in keys])
+        placements = [geo(group) for group in zip(*(by_seed[k] for k in keys), strict=True)]
+        show(program, vote, placements, lanes['after']['bytes'] / lanes['before']['bytes'])
+        votes.append(vote)
+        bands.append(placements)
+        if len(keys) > 1:
+            for key in keys:
+                show('  ' + key, rows[key], by_seed[key])
+    show('equal programs', geo(votes), [geo(group) for group in zip(*bands, strict=True)])
+    for key in rows:
+        if key.startswith('cost/'):
+            show(key, rows[key], by_seed[key])
+    worst = max((k for k in rows if not k.startswith('cost/')), key=lambda k: rows[k][0])
+    show('worst CPU: ' + worst, rows[worst], by_seed[worst])
+    if votes[0][0] > 1:
+        print('Self slower: do not accept without resolving this.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('out', 'base', 'new'):
+        parser.add_argument(name, type=lambda p: Path(p).resolve())
+    for name in ('apps', 'fixtures', 'llvm-self'):
+        parser.add_argument('--' + name, type=lambda p: Path(p).resolve(), required=name != 'llvm-self')
+    parser.add_argument('--smoke', action='store_true')
+    parser.add_argument('--reps', type=int, default=1)
+    parser.add_argument('--layouts', type=int, default=3)
+    parser.add_argument('--step', choices=['prepare', 'run'])
+    args = parser.parse_args()
+    if min(args.reps, args.layouts) < 1:
+        parser.error('positive layout and repetition counts required')
+    if args.step:
+        (prepare if args.step == 'prepare' else run)(args)
+    else:
+        for step, token in [('prepare', 'build' if args.llvm_self else 'candidate'), ('run', 'test' if args.smoke else 'measure')]:
+            command = [sys.executable, *sys.argv, '--step', step]
+            if bench.SHARED_HOST:
+                command = [bench.HEAVY, token, '--', *command]
+            sp.run(command, check=True)

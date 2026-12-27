@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -243,22 +244,38 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
     full = perf(log.with_suffix('.perf'), EVENTS, cmd) if timed and counted else cmd
     evidence = log.with_suffix('.usage' if timed else '.threads')
     env['SCORE_USAGE_LOG' if timed else 'SCORE_THREADS_LOG'] = str(evidence)
-    p = sp.run(full, env=env, cwd=out, stdin=sp.DEVNULL, capture_output=True, timeout=RUN_TIMEOUT)
+    product = Path(action['product']) if 'product' in action else None
+    if product:
+        product.unlink(missing_ok=True)
+    if timed and 'cwd' in action:
+        env['SCORE_PROCESS_LOG'] = str(log.with_suffix('.cpu'))
+    p = sp.run(full, env=env, cwd=action.get('cwd', out), stdin=sp.DEVNULL, capture_output=True, timeout=RUN_TIMEOUT)
     log.with_suffix('.stdout').write_bytes(p.stdout)
     log.with_suffix('.stderr').write_bytes(p.stderr)
-    if p.returncode or p.stderr:
-        raise ValueError(f'exit {p.returncode} or nonempty stderr: {log}.stderr')
+    if p.returncode or (p.stderr and 'cwd' not in action):
+        raise ValueError(f'exit {p.returncode} or unexpected stderr: {log}.stderr')
+    if action['kind'] == 'compare':
+        actual = [hashlib.sha256(p.stdout).hexdigest(), digest(product) if product else None,
+                  hashlib.sha256(p.stderr).hexdigest()]
+        reference = action.setdefault('reference', {})
+        if (actual != reference.setdefault(lane if action.get('per_lane') else 'all', actual)
+                or actual[1] != action.get('expected_product', actual[1])):
+            raise ValueError(f'output differs: {log}: {actual}')
     seed_reads = inputs.verify_seed(binary, log)
     output = p.stdout
-    work = inputs.oracle(action, lane, output)
+    work = 1 if action['kind'] == 'compare' else inputs.oracle(action, lane, output)
     rec = {'lane': lane, 'argv': action['argv'], 'work': work,
            'seed': binary.get('seed'), 'seed_reads': seed_reads, 'uptime': uptime()}
-    if 'expected_sha256' in action:
+    if action['kind'] == 'compare':
+        rec['stdout_sha256'], rec['product_sha256'], rec['stderr_sha256'] = actual
+    elif 'expected_sha256' in action:
         rec['stdout_sha256'] = action['expected_sha256']  # Verified by the oracle above.
     else:
         rec['stdout'] = output.decode()
     if timed:
         rec.update(usage_counts(evidence), **(counts(log.with_suffix('.perf'), EVENTS) if counted else {}))
+        if 'cwd' in action:
+            rec['process_us'] = int(log.with_suffix('.cpu').read_text())
     else:
         peak = int(evidence.read_text())
         if peak <= 0:

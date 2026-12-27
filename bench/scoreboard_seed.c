@@ -176,6 +176,19 @@ int main(int argc, char **argv) {
         if (!result) log_number(threads_log, peak);
         return result;
     }
+    /* wait4 charges reaped descendants (C compiler, linker) to the driver. Read
+       the driver's own process clock before reaping it when requested. */
+    const char *cpu_log = getenv("SCORE_PROCESS_LOG");
+    if (cpu_log) {
+        siginfo_t info;
+        clockid_t clock;
+        struct timespec cpu;
+        if (clock_getcpuclockid(child, &clock)) die("seed launcher process clock");
+        while (waitid(P_PID, child, &info, WEXITED | WNOWAIT) < 0)
+            if (errno != EINTR) die("seed launcher waitid");
+        if (clock_gettime(clock, &cpu)) die("seed launcher process CPU");
+        log_number(cpu_log, (uint64_t)cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000);
+    }
     struct rusage usage;
     while (wait4(child, &status, 0, &usage) < 0) if (errno != EINTR) die("seed launcher wait4");
     int result = outcome(status);
