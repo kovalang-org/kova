@@ -392,6 +392,20 @@ fn (s: mut Walk)->read_path(path: u32, base: bool, used: bool) {
     }
 }
 
+// A whole result and its `.error` consume the same place. On the error
+// path, omissions from the success path cannot belong to the value taken.
+fn (s: Walk).only_error(path: u32, local: WalkLocal) bool {
+    if (path & 1) != 0 || !local.type.is_union() {
+        return false
+    }
+    let field: u32 = s.known_field(path, s.names.find("error").index)
+    return (
+        field != 0
+        && s.narrow(field, local.type.union_error().optional()) == local.type.union_error()
+        && !s.missing_read(local.state.missing, field, false)
+    )
+}
+
 fn (s: mut Walk)->record_read(path: u32, base: bool, used: bool) bool {
     let slot: usize = s.root(path)
     let state: WalkState = s.locals[slot - 1].state
@@ -399,7 +413,11 @@ fn (s: mut Walk)->record_read(path: u32, base: bool, used: bool) bool {
         // No earlier statement leaves dead code without a value to read.
         (!state.live && s.locals[slot - 1].once_issue == 0 && !(s.dead && state.once == 1))
         || state.invalid
-        || (state.missing != 0 && s.missing_read(state.missing, path, base))
+        || (
+            state.missing != 0
+            && s.missing_read(state.missing, path, base)
+            && !(s.given_call != null && s.only_error(path, s.locals[slot - 1]))
+        )
     ) {
         return false
     }
@@ -1278,21 +1296,13 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
         var arm: checked::Expr = s.out.expr(read)
         match arm.kind {
             checked::ExprKind.ErrorOf => {
-                // When the error arm is proven, no part of the success
-                // can be live. A joined omission belongs to the other arm.
-                if (
-                    s.parent(p) != u32(slot) * 2
-                    || (
-                        local.state.missing != 0
-                        && s.narrow(p, local.type.union_error().optional())
-                            != local.type.union_error()
-                    )
-                ) {
+                let root: u32 = u32(slot) * 2
+                if s.parent(p) != root || (local.state.missing != 0 && !s.only_error(root, local)) {
                     s->stop(56)
                     return
                 }
                 owner = arm.kind.operand
-                taken = u32(slot) * 2
+                taken = root
                 arm.intent.take = true
                 s.out->set_expr(read, arm)
             }
