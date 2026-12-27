@@ -44,6 +44,7 @@ import resource
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -339,6 +340,7 @@ LINTS = {
     'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
     'checker-size': Lint('tools/checker_size.py'),  # the checker is at most 5% longer than after its last clean-up
     'compiler-c-names': Lint('tools/compiler_c_names.py'),  # development builds can keep the compiler's code
+    'plain-lists': Lint('tests/probes/private-tables/private-tables.py', ('--plain',)),
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # std's C is in modules, their names headers current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the private heap's names header is current
@@ -1668,12 +1670,67 @@ NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orde
                 'core', 'probes', 'std-check', 'std-docs', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
+@contextmanager
+def scratch_lock(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def prune_fast_logs(root):
+    cutoff = time.time() - 24 * 3600
+    for path in root.glob('kova-fast.*'):
+        try:
+            # Don't compete with a new run taking its lock just after mkdir.
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mtime >= cutoff:
+                continue
+            with scratch_lock(path) as fd:
+                locked = os.fstat(fd)
+                if not os.path.samestat(info, locked) or locked.st_uid != os.getuid() or locked.st_mtime >= cutoff:
+                    continue
+                # Older runs take no lock. They write a failure receipt, then remove the index last.
+                with os.scandir(fd) as entries:
+                    files = {entry.name: entry for entry in entries}
+                receipt = files.pop('receipt.txt', None)
+                if 'index' in files or 'IN-USE' in files or not receipt or not receipt.is_file(follow_symlinks=False):
+                    continue
+                if not os.path.samestat(locked, path.lstat()):
+                    continue
+                # Keep deletion relative to the directory we locked, even if its name is reused.
+                for name, entry in files.items():
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+                os.unlink('receipt.txt', dir_fd=fd)
+                if os.path.samestat(locked, path.lstat()):
+                    path.rmdir()
+        except OSError:  # Busy, inaccessible or already removed by another run.
+            continue
+
+
+@contextmanager
+def fast_scratch(root):
+    prune_fast_logs(root)
+    scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir=root))
+    with scratch_lock(scratch):
+        yield scratch
+
+
 def fast(args):
+    with fast_scratch(Path('/var/tmp')) as scratch:
+        return run_fast(args, scratch)
+
+
+def run_fast(args, scratch):
     start = time.monotonic(), usage()[0]
     plan = dict(filters=args.filter or (), only=args.only,
                 snapshot_checks=True, update=args.update, cold=args.no_cache,
                 compiler_mode=args.compiler_mode)
-    scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
         tree, env = worktree_tree(scratch)

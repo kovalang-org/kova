@@ -6,14 +6,13 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / 'tools'))
-import compiler_package  # noqa: E402
+READS = r'src/(?:core|checked)/(?![^/]*\.test\.kova$)[^/]+\.kova$'
 
 PART = ('fn read_{0}(c: Rules, i: u32) bool {{\n    let parts: ?tables::RowParts = c.input.types.row(i).parts\n'
         '    if parts == null {{\n        return false\n    }}\n    let _ = parts.{0}\n    return true\n}}')
 
 # (the field, a function that reads it)
-READS = [
+FIELD_READS = [
     ('rows', 'fn read_rows(c: Rules) usize {\n    return c.input.types.rows.len()\n}'),
     ('prefix_rows', 'fn read_prefix_rows(c: Rules) usize {\n    return c.input.types.prefix_rows.len()\n}'),
     ('fields', PART.format('fields')),
@@ -131,6 +130,13 @@ CALLED = {'row', 'declare_operators', 'new'}
 
 
 def main():
+    if sys.argv[1:] == ['--plain']:
+        if wrong := plain():
+            sys.exit(f'private-tables: {", ".join(wrong)}')
+        return
+
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import compiler_package
     kova = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         package = Path(folder) / 'compiler'
@@ -143,14 +149,14 @@ def main():
             else:
                 source.write_text(FUNCTION.sub(lambda f: f[0] if f[1] in CALLED else '', source.read_text()))
         added = package / 'src/checker/direct_reads.kova'
-        added.write_text('import kova_compiler::tables\n\n' + '\n\n'.join([text for _, text in READS] + [WRITE]) + '\n')
+        added.write_text('import kova_compiler::tables\n\n' + '\n\n'.join([text for _, text in FIELD_READS] + [WRITE]) + '\n')
         (package / 'src/tables/direct_reads.kova').write_text('\n\n'.join(INSIDE.values()) + '\n')
         for name, imports, functions in CODE:
             (package / name).write_text(imports + '\n\n'.join(functions + [SEEN]) + '\n')
         run = subprocess.run([kova, 'check'], cwd=package, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     said = run.stdout + run.stderr
     refused = re.findall(r'src/checker/direct_reads\.kova:\d+:\d+: (?:error|warning)\[private-field\]: `(\w+)`', said)
-    missing = [field for field, _ in READS if field not in refused]
+    missing = [field for field, _ in FIELD_READS if field not in refused]
     inside = re.findall(r'src/tables/direct_reads\.kova:\d+:\d+: (?:error|warning)\[private-field\]: `items?` is a field of `cells::(\w+)<', said)
     missing += [name for name in KEPT if name not in inside]
     for name, _, functions in CODE:
@@ -173,7 +179,7 @@ def main():
     if run.returncode == 0 or missing:
         print(said[-4000:])
         sys.exit(f'private-tables: a table is open: {", ".join(missing) or "all"}')
-    print(f'private-tables: {len(READS) + len(KEPT) + sum(len(functions) for _, _, functions in CODE)} direct reads and a write refused')
+    print(f'private-tables: {len(FIELD_READS) + len(KEPT) + sum(len(functions) for _, _, functions in CODE)} direct reads and a write refused')
 
 
 main()

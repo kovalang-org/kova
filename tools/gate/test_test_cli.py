@@ -1203,7 +1203,8 @@ class Lints(unittest.TestCase):
                     self.assertEqual([path for path in read if not t.LINT_PATHS[name].match(path)], [])
 
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
-        for path, lints in (('src/core/plan.kova', ['doc-links', 'compiler-c-names']),
+        for path, lints in (('src/core/plan.kova', ['doc-links', 'compiler-c-names', 'plain-lists']),
+                            ('src/checked/module.kova', ['doc-links', 'compiler-c-names', 'plain-lists']),
                             ('src/new.inc', ['doc-links', 'compiler-c-names']),
                             ('src/host/core/crash.h', ['doc-links', 'compiler-c-names', 'runtime-layout']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout', 'windows-c']),
@@ -1874,6 +1875,58 @@ class FastSelection(FastCheckout):
 
 
 class FastReceipts(unittest.TestCase):
+    def test_only_expired_idle_failure_logs_are_removed(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = time.time() - 25 * 3600
+            with t.fast_scratch(root) as live:
+                names = ('failed', 'recent', 'pinned', 'legacy', 'other', 'linked')
+                failed, recent, pinned, legacy, unknown, linked = [root / ('kova-fast.' + name) for name in names]
+                outside = root / 'kova-fast-other'
+                for path in (failed, recent, pinned, legacy, unknown, linked, outside):
+                    path.mkdir()
+                for path in (failed, recent, pinned, live, legacy, outside):
+                    (path / 'receipt.txt').touch()
+                (pinned / 'IN-USE').touch()
+                (legacy / 'index').touch()  # An older run has written its receipt but isn't finished.
+                (linked / 'receipt.txt').symlink_to(outside / 'receipt.txt')
+                (failed / 'build').mkdir()
+                (failed / 'build/link').symlink_to(outside)
+                alias = root / 'kova-fast.alias'
+                alias.symlink_to(outside)
+                for path in (failed, pinned, live, legacy, unknown, linked, outside, alias):
+                    os.utime(path, (old, old), follow_symlinks=False)
+                with patch.object(os, 'getuid', return_value=os.getuid() + 1):
+                    t.prune_fast_logs(root)
+                self.assertTrue(failed.is_dir())
+                with t.fast_scratch(root):
+                    self.assertFalse(failed.exists())
+                    for path in (recent, pinned, live, legacy, unknown, linked, alias):
+                        self.assertTrue(path.is_dir(), path)
+                    self.assertTrue((outside / 'receipt.txt').is_file())
+
+    def test_cleanup_never_deletes_a_replacement_directory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'kova-fast.old'
+            path.mkdir()
+            (path / 'receipt.txt').touch()
+            os.utime(path, (0, 0))
+            lock = t.scratch_lock
+
+            @contextmanager
+            def replace_after_lock(candidate):
+                with lock(candidate) as fd:
+                    candidate.rename(root / 'moved')
+                    candidate.mkdir()
+                    (candidate / 'receipt.txt').touch()
+                    yield fd
+
+            with patch.object(t, 'scratch_lock', replace_after_lock):
+                t.prune_fast_logs(root)
+            self.assertTrue((path / 'receipt.txt').is_file())
+            self.assertTrue((root / 'moved/receipt.txt').is_file())
+
     def test_routing_uses_the_same_snapshot_as_the_receipt(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
