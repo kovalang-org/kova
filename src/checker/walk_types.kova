@@ -9,21 +9,6 @@ fn (b: mut BodyInput)->resolve_written_name(src: diag::Source, name: String) che
     return b->resolve_type_at(src, name, 0, null)
 }
 
-fn (b: mut BodyInput)->local_decl_type(
-    src: diag::Source,
-    a: ast::Arena,
-    decl: ast::Local,
-    name: String,
-) checked::Type {
-    let at: ?u32
-    if decl.type_name != null {
-        at = decl.type_name.start
-    } else {
-        at = null
-    }
-    return b->type_with_value(src, a, name, decl.value, at)
-}
-
 fn (b: mut BodyInput)->type_with_value(
     src: diag::Source,
     a: ast::Arena,
@@ -2070,9 +2055,22 @@ fn (s: mut Walk)->types_expr(
                         return any
                     }
                     if !b->inferred_item(got) {
-                        return s->stop(37)
+                        if s.reason == 0 {
+                            s->stop(37)
+                            s->slice_item(b, src, a.expr(item).start, got, items.len())
+                        }
+                        return any
                     }
-                    if s.reason == 0 && s->capability_item(b, src, a, item, got) {
+                    let cap: ?tables::RulesCapability = b.types.capability_of(got)
+                    if s.reason == 0 && cap != null {
+                        s.reports->add(
+                            src,
+                            a.expr(item).start,
+                            "capability-place",
+                            cap.items_message(b.table_type_name(got, src)),
+                            cap.whole_fix(),
+                        )
+                        s->reported()
                         return any
                     }
                     element = got
@@ -2113,6 +2111,9 @@ fn (s: mut Walk)->types_expr(
                     s->unmarked(b, src, a, item, "into the array")
                 }
                 s->part(b, item, element, borrowed, i + 1 < items.len())
+                if s.reason == 57 && s->slice_item(b, src, a.expr(item).start, got, items.len()) {
+                    return any
+                }
                 s->kept_value(b, src, a, item, element, "into the array", KeptSink.Owner)
                 // Earlier numbers and nulls have no loans or cleanup. Fill their
                 // reserved slots at the first known type, once the item that has
@@ -2393,26 +2394,20 @@ fn (s: mut Walk)->item_index(
     return checked::Index{ index: subscript, of: of, loc: s->location(src, open) }
 }
 
-// Reports an item that makes the array hold a capability.
-fn (s: mut Walk)->capability_item(
+fn (s: mut Walk)->slice_item(
     b: BodyInput,
     src: diag::Source,
-    a: ast::Arena,
-    item: ast::ExprRef,
+    at: u32,
     t: checked::Type,
+    n: usize,
 ) bool {
-    let cap: ?tables::RulesCapability = b.types.capability_of(t)
-    if cap == null {
+    if !b.is_loaded_slice(t.base()) || !b.display_ready(t, 0) {
         return false
     }
-    s.reports->add(
-        src,
-        a.expr(item).start,
-        "capability-place",
-        cap.items_message(b.table_type_name(t, src)),
-        cap.whole_fix(),
-    )
-    s->reported()
+    let shown: String = b.table_type_name(t, src)
+    let of: String = b.table_type_name(b.run_item(t.base()), src)
+    slice_array(mut s.reports, src, at, shown, "${n}", of)
+    s.refusal = s.reason
     return true
 }
 
