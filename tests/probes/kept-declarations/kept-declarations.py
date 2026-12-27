@@ -10,6 +10,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
+
 kova, work = str(Path(sys.argv[1]).absolute()), Path(sys.argv[2])
 
 base = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL_') and name != 'KOVA_CACHE_MIB'}
@@ -171,8 +174,7 @@ def strangers(wants):
         slots = [at for at in range(0, len(program), 4096) if program.startswith(tag, at)]
         assert len(slots) == 1, slots
         program[slots[0] + len(tag):slots[0] + len(tag) + 64] = number * 2
-        twin.write_bytes(program)
-        twin.chmod(0o755)
+        copy_executable(program, twin)
         for _ in range(2):
             assert build(TARGETS[0], compiler=twin)[0] == wants[TARGETS[0]]
         assert len(files()) == 3 and min(files().values()) > IMAGE and browser.read_bytes() == whole

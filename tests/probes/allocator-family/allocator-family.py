@@ -2,11 +2,13 @@
 """Check allocator pairing and clone cleanup under a glibc interposer."""
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
 
 kova = Path(sys.argv[1]).resolve()
 
@@ -30,7 +32,7 @@ def libc_heap_compiler(root):
     try:
         os.link(kova, compiler)
     except OSError:
-        shutil.copy2(kova, compiler)
+        copy_executable(kova, compiler)
     return compiler
 
 

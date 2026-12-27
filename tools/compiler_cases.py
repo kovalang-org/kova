@@ -34,6 +34,7 @@ import case_files
 from case_program import lines, plain, words
 import case_snapshot as snapshot
 import run_cases
+from executable import copy_executable
 from windows_target import DEFAULT, TARGETS
 
 TOOLS = Path(__file__).resolve().parent
@@ -198,7 +199,7 @@ def main():
         # Use the very archives of the install under test, without touching the Linux installation.
         source = Path(os.environ.get('KOVA') or target_cases.DEV_COMPILER).resolve(strict=True)
         kova = Path(scratch) / 'kova'
-        shutil.copy(source, kova)
+        copy_executable(source, kova)
         assets = kova.with_name('kova-runtime')
         assets.mkdir()
         kit = out / 'kova-runtime' / target.runtime

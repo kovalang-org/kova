@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 
+from executable import copy_executable
+
 sys.path.insert(0, str(Path(__file__).with_name('selfhost')))
 import baseline  # noqa: E402
 
@@ -40,6 +42,11 @@ def flock(path, mode, *, wait=None):
 
 
 def clone(source, target):
+    if source.stat().st_mode & 0o111:
+        # Reserve the new name exclusively, as 'xb' does below, without a writer.
+        os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o600))
+        copy_executable(source, target)
+        return
     with source.open('rb') as src, target.open('xb') as dst:
         try:
             fcntl.ioctl(dst, FICLONE, src.fileno())

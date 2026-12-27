@@ -3,12 +3,12 @@
 epoll and threads), after tests that read their own file, in each runtime, on any host."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
 from kova_output import test_counts  # noqa: E402
 
 kova = Path(sys.argv[1]).resolve()
@@ -79,9 +79,9 @@ test "self-file" (io: std::Io) panics "from the written test" {
         for backend, suffix in (('auto', ''), ('threads', '-threads')):
             installed = root / f'{mode}-{backend}'
             (installed / support).mkdir(parents=True)
-            shutil.copy2(kova, installed)
+            copy_executable(kova, installed / kova.name)
             if backend == 'threads':
-                shutil.copy2(threaded, installed)
+                copy_executable(threaded, installed / threaded.name)
             # Keep the compiler/runtime identity for a launch without environment pins.
             snapshot = kova.parent / 'kova-runtime/snapshot'
             if snapshot.is_dir():

@@ -27,6 +27,7 @@ import core_llvm
 import paired_runs
 from common import ROOT, measured
 import scoreboard_inputs as inputs
+from executable import copy_executable
 import cread
 sys.path.insert(0, str(ROOT / 'tools/gate'))
 import verify_switch
@@ -195,7 +196,7 @@ def controls(out, layouts):
                 source = Path(item['exe'])
                 dest = out / str(seed) / 'run' / label / name / source.name
                 dest.parent.mkdir(parents=True)
-                shutil.copy2(source, dest)
+                copy_executable(source, dest)
                 if name in ('self', 'cost'):
                     shutil.copytree(source.with_name('kova-runtime'), dest.with_name('kova-runtime'))
                 lanes[label] = dict(item, exe=str(dest), bytes=dest.stat().st_size)
@@ -288,7 +289,7 @@ def check_products(out, readings):
             candidate = next(s for s in readings['cost/' + name][0] if s['lane'] == 'change')
             inputs.verify(product, candidate['product_sha256'])
         driver = work / 'kova'
-        shutil.copy2(out / 'products/kova.candidate', driver)
+        copy_executable(out / 'products/kova.candidate', driver)
         bind(driver, out / '0/run/change/cost/kova-runtime')
         inputs.logged([driver, 'build', '--release', '--no-cache', f'--out-dir={work}', 'cmd/kmark'],
                       out / 'product.log', cwd=out / 'kmark', env=bench.ENV)

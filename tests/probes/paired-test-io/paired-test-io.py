@@ -3,12 +3,12 @@
 import ctypes as ctype
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
 from kova_output import selected_test_fragments, summary, test_counts  # noqa: E402
 from source_layout import source_target  # noqa: E402
 
@@ -138,7 +138,8 @@ test "a real errno becomes a Kova error" (io: std::Io) {
         # Install only the selected DSOs, so two passing runs cannot use the same backend.
         support = root / 'compilers' / source.name / 'kova-runtime'
         support.mkdir(parents=True)
-        compiler = shutil.copy2(source, support.parent)
+        compiler = support.parent / source.name
+        copy_executable(source, compiler)
         for tier in ('dev', 'release'):
             dso = f'libkova-runtime-{tier}{suffix}.so'
             (support / dso).symlink_to(kova.parent / 'kova-runtime' / dso)

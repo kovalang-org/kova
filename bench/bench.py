@@ -19,6 +19,7 @@ import build_cost
 import build_job
 from common import (ROOT, capture, cell, chosen, counts, executable, measured, memory, memory_report, pair, perf, ratio,
                     refusal, spread, table, uptime, values)
+from executable import copy_executable
 import frontend_row
 import headline_summary
 from kova_output import build_output_flags, executable_path, without_package_banner
@@ -263,7 +264,7 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
         if actual[1] != action.get('expected_product', actual[1]):
             raise ValueError(f'output differs: {log}: {actual}')
         if lane == 'change' and action.get('keep_product'):
-            shutil.copy2(product, product.with_suffix('.candidate'))
+            copy_executable(product, product.with_suffix('.candidate'))
     seed_reads = inputs.verify_seed(binary, log)
     output = p.stdout
     work = 1 if action['kind'] == 'compare' else inputs.oracle(action, lane, output)

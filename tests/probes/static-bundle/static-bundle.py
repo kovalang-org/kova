@@ -7,6 +7,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
+
 kova, scratch = (Path(arg) for arg in sys.argv[1:])
 bundle = Path('kova-runtime', f'{os.uname().machine}-linux-musl')
 copy_bin = scratch / 'copy'
@@ -21,7 +24,7 @@ if 'KOVA_SELFHOST_STD_SNAPSHOT' in copy_env:
 if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
-shutil.copy2(kova, copy_kova)
+copy_executable(kova, copy_kova)
 package = scratch / 'program'
 package.mkdir()
 source = package / 'program.kova'
@@ -55,7 +58,6 @@ def other_driver():
     # Change actual code in the compiler's C support without changing the
     # version, installed assets or result store. Never patch an installation.
     root = Path(__file__).resolve().parents[3]
-    sys.path.insert(0, str(root / 'tools'))
     import cread
     from target_cases import host_target
     deps = cread.release_env(root, host_target())  # the pinned reader: an install carries none
@@ -103,7 +105,7 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
         assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'
         assert product.read_bytes() == expected
         copy_kova.unlink()
-        shutil.copy2(kova, copy_kova)
+        copy_executable(kova, copy_kova)
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
     assert closure.stat().st_atime_ns != untouched, 'expected an exact runtime closure hit'

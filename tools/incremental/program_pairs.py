@@ -10,11 +10,14 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from executable import copy_executable  # noqa: E402
+
 
 def exercise(root, compiler):
     # Mutate private copies, including the executable at the same launch path.
     exe = root / 'kova'
-    shutil.copy2(compiler, exe)
+    copy_executable(compiler, exe)
     # Only the system's own driver is reused: a compiler cache earlier on the PATH would make every build a full one.
     env = dict(os.environ, XDG_CACHE_HOME=str(root / 'cache'), CC='cc', PATH='/usr/bin:/bin')
     runtime = Path(env.get('KOVA_SELFHOST_RUNTIME_BIN', compiler.parent)) / 'kova-runtime'
@@ -280,9 +283,7 @@ def exercise(root, compiler):
             # A new file at the same path: the old one can't be written while anything still holds its last
             # process, as a reader of that process's /proc files does for a moment after it has ended.
             changed = root / 'changed'
-            shutil.copy2(path, changed)
-            with changed.open('ab') as image:
-                image.write(b'new producer')
+            copy_executable(path.read_bytes() + b'new producer', changed)
             changed.replace(path)
         else:
             path.touch()

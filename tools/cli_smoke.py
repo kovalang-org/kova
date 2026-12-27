@@ -15,6 +15,7 @@ import check_docs
 import core_check
 import core_graphs
 import target_cases
+from executable import copy_executable
 from kova_output import Summary, TestRow, build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
 
@@ -256,7 +257,7 @@ def standalone_install(kova, work, env):
     stage = work / 'stage'
     runtime = stage / 'kova-runtime'
     runtime.mkdir(parents=True)
-    shutil.copy2(kova, stage / 'kova')
+    copy_executable(kova, stage / 'kova')
     for item in kova.with_name('kova-runtime').iterdir():
         (runtime / item.name).symlink_to(item)
     moved = stage.rename(work / 'moved')
@@ -317,7 +318,7 @@ def standalone_install(kova, work, env):
     # A bare executable may borrow local pins, not a release's trust.
     bare = work / 'bare/kova'
     bare.parent.mkdir()
-    shutil.copy2(exe, bare)
+    copy_executable(exe, bare)
     external = dict(clean, KOVA_SELFHOST_RUNTIME_BIN=str(release),
                     KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'),
                     KOVA_SELFHOST_STD_SNAPSHOT=(snapshot / 'seal').read_text(),
@@ -448,7 +449,7 @@ def installed_pack(kova, work, env):
     runtime = work / 'kova-runtime'
     runtime.mkdir(parents=True)
     compiler = work / 'kova'
-    shutil.copy2(kova, compiler)
+    copy_executable(kova, compiler)
     pack = runtime / 'std-written.pack'
     assets = kova.with_name('kova-runtime')
     for asset in assets.iterdir():

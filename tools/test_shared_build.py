@@ -3,10 +3,13 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+from executable import copy_executable
 import shared_build
 
 GIT = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false']
@@ -15,6 +18,55 @@ GIT = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign
 class SharedBuildTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='shared-build.')))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux refuses to run a file still open for writing')
+    def test_exec_with_a_fork_beside_the_copy(self):
+        target = self.tmp / 'private copy'
+        read, write = os.pipe()
+        children = []
+
+        def fork():
+            pid = os.fork()
+            if not pid:
+                os.close(write)
+                os.read(read, 1)
+                os._exit(0)
+            children.append(pid)
+
+        # Hold a sibling before exec, exactly when it would inherit a writer.
+        original = open
+
+        def opening(path, mode='r', *args, **kwargs):
+            file = original(path, mode, *args, **kwargs)
+            if path == target and file.writable():
+                fork()
+            return file
+
+        try:
+            fork()
+            with mock.patch('builtins.open', opening), mock.patch('io.open', opening):
+                shared_build.clone(Path('/bin/true'), target)
+                subprocess.run([target], check=True)
+                target.unlink()
+                copy_executable(Path('/bin/true').read_bytes(), target)
+                subprocess.run([target], check=True)
+        finally:
+            os.close(write)
+            os.close(read)
+            for pid in children:
+                os.waitpid(pid, 0)
+
+    def test_clone_follows_a_program_link_but_never_overwrites_one(self):
+        source, link, target = (self.tmp / name for name in ('program', 'link', 'copy'))
+        source.write_bytes(b'program')
+        source.chmod(0o551)
+        link.symlink_to(source)
+        shared_build.clone(link, target)
+        self.assertFalse(target.samefile(source))
+        self.assertEqual(target.stat().st_mode, source.stat().st_mode)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        with self.assertRaises(FileExistsError):
+            shared_build.clone(target, link)
 
     def test_an_install_names_the_checkout_it_is_copied_for(self):
         install, root, into = (self.tmp / name for name in ('install', 'checkout', 'into'))

@@ -10,6 +10,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
+
 kova, work = str(Path(sys.argv[1]).absolute()), Path(sys.argv[2])
 base = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_') and name not in ('XDG_CACHE_HOME', 'CC')}
 # The system's own drivers: with a compiler cache before them on the PATH, no unchanged build of a program with C is reused.
@@ -491,8 +494,7 @@ def tried(at, *args, env):
 
 def replace(path, data):
     path.unlink()
-    path.write_bytes(data)
-    path.chmod(0o755)
+    copy_executable(data, path)
 
 
 def patched(path):
@@ -568,7 +570,7 @@ def linker():
         state(f'clang {words}', path=search)
         triple = subprocess.check_output(['clang', '-dumpmachine'], env=base, text=True).strip()
         earlier = work / f'{triple}-ld.lld'
-        shutil.copy(lld, earlier)
+        copy_executable(lld, earlier)
         chosen = subprocess.check_output(['clang', '-print-prog-name=ld.lld'], env=base | {'PATH': search}, text=True)
         if chosen.strip() == str(earlier):
             state(f'clang {words}', path=search, reuse=False)
@@ -653,7 +655,7 @@ int main(int argc, char **argv) {
     cc = f'/usr/bin/gcc {words}'
     state(cc, path=path)
     shadow = first / 'ld.lld'
-    shutil.copy(lld, shadow)
+    copy_executable(lld, shadow)
     state(cc, path=path, reuse=False)
     # A wrapper can depend on running unobserved. Checking its name after
     # the link would prevent reuse but would still break this build.
@@ -670,7 +672,7 @@ int main(int argc, char **argv) {
     assert log.read_text().splitlines() == [str(work)] * 2
     shadow.unlink()
     selected = last / 'ld.lld'
-    replace(selected, Path(lld).read_bytes())
+    replace(selected, lld)
     state(cc, path=path, reuse=False)
     selected.unlink()
     clean = tried(app, 'build', '--no-cache', '--out-dir=clean', env=env)
@@ -771,8 +773,7 @@ def release_program():
             shutil.copytree(child, runtime / child.name)
         else:
             (runtime / child.name).symlink_to(child)
-    shutil.copyfile(kova, twin)
-    twin.chmod(0o755)
+    copy_executable(kova, twin)
     for hit in (False, True, False):
         before = product.stat().st_mtime_ns
         time.sleep(.15)

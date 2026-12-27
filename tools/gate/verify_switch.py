@@ -23,6 +23,7 @@ import compiler_package  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
 import std_objects  # noqa: E402
+from executable import copy_executable  # noqa: E402
 from macos_target import MACOS_MIN  # noqa: E402
 from remote_run import NotRun  # noqa: E402
 from bootstrap import seed  # noqa: E402
@@ -128,7 +129,7 @@ def private_release(kova, runtime, release):
     assets = release / 'kova-runtime'
     shutil.copytree(runtime, assets)
     exe = release / 'kova'
-    shutil.copy2(kova, exe)
+    copy_executable(kova, exe)
     snapshot = assets / 'snapshot'
     for name in ('seal', 'headers', 'runtime', 'sources'):
         (snapshot / name).unlink()

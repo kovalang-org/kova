@@ -36,6 +36,7 @@ import cread
 import dev_compiler
 import llvm_mingw
 import target_cases  # also puts tools/gate on the path
+from executable import copy_executable
 from bootstrap import seed
 import case_snapshot
 from case_program import streams
@@ -243,7 +244,7 @@ def compiler(scratch, default=None):
     folder = scratch / 'compiler'
     if named := os.environ.get('KOVA') or default:
         folder.mkdir()
-        shutil.copy(named, folder / 'kova')
+        copy_executable(named, folder / 'kova')
     else:
         dev_compiler.provision()
         host = workflow.host_target()

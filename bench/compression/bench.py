@@ -30,6 +30,7 @@ import zlib
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE.parents[1] / 'tools'))
+from executable import copy_executable  # noqa: E402
 import pinned  # noqa: E402
 from common import counts, perf, table  # noqa: E402
 
@@ -231,7 +232,7 @@ def kova_driver(kova):
         made = Path(scratch) / 'out/compression'
         program = CACHE / 'drivers' / f'kova-{digest(made)}'
         program.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(made, program)
+        copy_executable(made, program)
     return program
 
 

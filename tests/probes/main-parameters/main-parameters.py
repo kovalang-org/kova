@@ -2,7 +2,6 @@
 """Exercise the native main adapters, including a normal Kova call to main."""
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
@@ -11,6 +10,7 @@ import tempfile
 from program_exit import capture_to_exit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from executable import copy_executable  # noqa: E402
 from kova_output import executable_path, without_package_banner  # noqa: E402
 
 kova = Path(sys.argv[1]).resolve()
@@ -62,7 +62,9 @@ with tempfile.TemporaryDirectory(prefix='main-parameters-', dir=os.getenv('TMPDI
         bin_dir = root / compiler.name
         support = bin_dir / 'kova-runtime'
         support.mkdir(parents=True)
-        hosted.append(Path(shutil.copy2(compiler, bin_dir)))
+        installed = bin_dir / compiler.name
+        copy_executable(compiler, installed)
+        hosted.append(installed)
         for mode in ('dev', 'release'):
             dso = f'libkova-runtime-{mode}{suffix}.so' if linux else f'libkova-runtime-{mode}-threads.dylib'
             (support / dso).symlink_to(kova.parent / 'kova-runtime' / dso)

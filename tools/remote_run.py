@@ -58,6 +58,9 @@ import tempfile
 import threading
 import time
 
+if 'S' not in globals():  # The remote side receives both files as one script.
+    from executable import copy_executable
+
 LIMA = '2.3.1'
 LIMA_SHA256 = '79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1'
 VM = 'kova-arm64'
@@ -147,7 +150,8 @@ def caller(argv):
         args = ['@mac', host, sha, run_ref, str(int(build)), str(int(first)), *argv[1:]]
     # The user's login shell, its environment recorded for mac_env before python3 starts.
     login = f'{LOGIN_ENV}=$(/usr/bin/env -0 | /usr/bin/base64) exec python3 "$@"'
-    command = 'exec "${SHELL:-/bin/sh}" -l -c ' + shlex.join([login, 'python3', '-c', BOOT, here.read_text(), *args])
+    source = here.with_name('executable.py').read_text() + '\n' + here.read_text()
+    command = 'exec "${SHELL:-/bin/sh}" -l -c ' + shlex.join([login, 'python3', '-c', BOOT, source, *args])
     return relay(SSH + [dest, command], dest, payload)
 
 
@@ -355,8 +359,7 @@ def run_file(runs, payload, name, args):
     path = folder / (hashlib.sha256(payload).hexdigest()[:16] + '-' + name)
     if not path.exists():
         temp = path.with_suffix(f'.{os.getpid()}.part')
-        temp.write_bytes(payload)
-        temp.chmod(0o755)
+        copy_executable(payload, temp)
         temp.rename(path)
     return timed(name, [str(path), *args])
 

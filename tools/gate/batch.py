@@ -35,6 +35,7 @@ from preflight import EVERY_MACHINE, TIME, TIMEOUT, WORKERS, check_tool_capabili
 import case_files
 import verdicts
 import verify_switch
+from executable import copy_executable
 from bootstrap import seed
 import facts_check
 from verdicts import SUMMARY, UNCHECKED
@@ -281,7 +282,7 @@ class Gate:
         # Keep the supplied install intact and pin its bytes once.
         target = self.candidate
         target.parent.mkdir(parents=True)
-        shutil.copy2(source, target)
+        copy_executable(source, target)
         with target.open('rb') as binary:
             if binary.read(4) not in (b'\x7fELF', b'\xcf\xfa\xed\xfe'):
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
@@ -290,7 +291,7 @@ class Gate:
             target.with_name('kova-runtime').symlink_to(runtime)
         if needs_threads(self.config):
             self.threaded = verify_switch.threaded_digest(source)
-            shutil.copy2(source.with_name('kova-threads'), target.with_name('kova-threads'))
+            copy_executable(source.with_name('kova-threads'), target.with_name('kova-threads'))
 
     def record_compiler(self, lane, path):
         with self.lock:
@@ -1806,7 +1807,7 @@ def compiler_package(g, candidate):
             if path.is_symlink() or not path.is_file() or not path.stat().st_size or not os.access(path, os.X_OK):
                 errors.append(f'missing or invalid product: {path}')
             else:
-                saved = Path(shutil.move(path, out / label / name))
+                saved = Path(shutil.move(path, out / label / name, copy_function=copy_executable))
                 products[saved] = verdicts.compiler_digest(saved)
         write(out / 'SHA256SUMS', ''.join(f'{digest}  {path.relative_to(out)}\n' for path, digest in products.items()))
         if errors:

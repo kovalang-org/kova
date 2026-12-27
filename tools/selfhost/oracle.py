@@ -9,6 +9,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+from executable import copy_executable  # noqa: E402
+
 CASES = ROOT / 'tests/cases'
 SIDECARS = ('std-prefix.image', 'std-hosted.pack', 'std-written.pack')
 EPOCH = '946684800'
@@ -67,7 +70,7 @@ def install(compiler, target):
     """A copy of the compiler that finds no std image or packs beside it."""
     target.mkdir()
     exe = target / 'kova'
-    shutil.copy2(compiler, exe)
+    copy_executable(compiler, exe)
     support = target / 'kova-runtime'
     original = compiler.parent / support.name
     if original.is_dir():
