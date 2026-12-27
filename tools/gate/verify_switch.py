@@ -246,7 +246,7 @@ class BootstrapFailure(ValueError):
 
 
 def cross_install(root, native, target, cross, *, distribution=False, macos=False):
-    """Publish a separate generation; never overlay the tested native install. Without `cross`, for Linux alone."""
+    """Publish a separate generation; never overlay the tested native install. Without `cross`, a plain copy."""
     source = native / 'bin/kova-runtime'
     dest = target / 'bin/kova-runtime'
     inputs = std_inputs(root)
@@ -271,7 +271,8 @@ def cross_install(root, native, target, cross, *, distribution=False, macos=Fals
         linux_kits.install(dest, (dest / 'commit').read_text().strip(), *cross)
         run(root, native / 'runtime_index', target / 'bin', stamp, 'full')
     else:
-        require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
+        # An install copied as it is brings its own archives and index.
+        require(cross is None or not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
         if cross is not None:
             if distribution:
                 import build_windows
