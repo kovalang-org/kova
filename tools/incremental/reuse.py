@@ -11,6 +11,7 @@ modes:
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
   programs=N    N generated programs, four random changes each
+  wire=N        N chains of edits to serialized types, their imports, aliases and written methods
   deep=N        N generated programs of types that hold each other two to four levels deep, eight changes each
   random=N      N random edits of this repository's Kova programs
   planted=N     N edits of them that mostly make an error or a warning, in the edited body or in one that uses it
@@ -81,6 +82,7 @@ import planted  # noqa: E402
 import planted_questions  # noqa: E402
 import shared_types  # noqa: E402
 import reuse_programs  # noqa: E402
+import wire_programs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -1328,6 +1330,7 @@ def wire_locals():
         'src/n.kova': 'pub fn n() u32 {\n    return 1\n}\n',
         'src/main.kova': 'import names::money\nimport std\nimport std::json\nimport std::serde\nimport std::stdout\n\nfn used() String {\n'
                          '    let r: money::Price!serde::DocumentError = json::deserialize<money::Price>("{\\"cents\\":5,\\"more\\":[[1]]}")\n    if r.error != null {\n        return "no"\n    }\n'
+                         '    let text: String!serde::SerializeError = json::serialize(r)\n    if text.error != null {\n        return "bad"\n    }\n'
                          '    return "${r.cents}"\n}\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${used()} ${n()}\\n", io)\n}\n',
         'src/main.test.kova': 'test "used" {\n    if used() != "5" || n() == 9 {\n        panic("none")\n    }\n}\n'}
     of = 'src/money/names.kova'
@@ -1336,6 +1339,14 @@ def wire_locals():
         '\npub struct', '\npub fn far() u32 {\n    return index::far()\n}\n\npub struct')}
     function = lambda name: f'pub fn {name}() u32 {{\n    return 1\n}}\n'
     has = {'nothing': files, 'an import': import_}
+    # Each written method replaces a generated one. The other still uses the field marks.
+    for method, text in (
+        ('serialize', 'pub fn (p: Price).serialize(s: mut serde::Serializer) !serde::SerializeError {\n'
+                      '    try s->write_text("${p.cents}")\n}\n'),
+        ('deserialize', 'pub fn Price.deserialize(d: mut serde::Deserializer) Price!serde::DeserializeError {\n'
+                        '    try d->skip()\n    return Price{ cents: 5, more: null }\n}\n'),
+    ):
+        has[f'a written `{method}`'] = files | {'src/money/manual.kova': 'import std::serde\n\n' + text}
     for name in 'index', 'slot_0', 'd', 'seen', 'v', 's', 'd_1', 'slot_1':
         has[f'a function `{name}`'] = files | {of: files[of] + '\n' + function(name)}
     has['the type on another line'] = files | {'src/money/money.kova': price.replace('\n\npub', '\n\n// A price.\npub')}
@@ -1514,6 +1525,48 @@ def unformatted(kova):
     yield Program('formatted', good, [Edit('a formatted file is badly formatted', good | {one: bad[one]})], quiet=True)
 
 
+def dispatch():
+    """Keep the caller's file fixed, even when the slot moves. Both Writers have a write."""
+    def files(*, first=False, owns=False, cleanup=False, printing=False, second=False, use='One', installed=False):
+        slot = '    fn (w: Self).size() usize\n' if first else ''
+        interface = ('import std\n\npub interface Writer {\n' + slot +
+                     '    fn (w: mut Self)->write(bytes: []u8, io: std::Io) !std::IoError\n}\n')
+        caller = ('import std\n\npub fn send(w: mut Writer, io: std::Io) !std::IoError {\n'
+                  '    try w->write("abc".bytes(), io)\n}\n\n'
+                  'pub fn through_std(w: mut std::Writer, io: std::Io) !std::IoError {\n'
+                  '    try w->write("abc".bytes(), io)\n}\n')
+        call = 'through_std' if installed else 'send'
+        main = ('import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n'
+                f'    var w = {use}{{ .. }}\n    try {call}(mut w, io)\n    try stdout::print("${{w.n}}\\n", io)\n}}\n')
+
+        def writer(name, scale):
+            field = '    text: String = "yes",\n' if owns else ''
+            drop = ', std::Cleanup' if cleanup else ''
+            io = 'io' if printing else '_'
+            return ('import std\n' + ('import std::stdout\n' if printing else '') +
+                    f'\nstruct {name} implements Writer, std::Writer{drop} {{\n{field}    n: usize = 0,\n}}\n\n'
+                    f'pub fn (w: {name}).size() usize {{\n    return w.n\n}}\n\n'
+                    f'fn (w: mut {name})->write(bytes: []u8, {io}: std::Io) !std::IoError {{\n'
+                    f'    w.n += bytes.len() * {scale}\n' + ('    try stdout::print("sent", io)\n' if printing else '') + '}\n' +
+                    (f'\nfn (_: mut {name})->cleanup() {{}}\n' if cleanup else ''))
+
+        return {'kova.toml': 'name = "calls"\nversion = "0.1.0"\n', 'src/main.kova': main, 'src/send.kova': caller,
+                'src/slots.kova': interface, 'src/one.kova': writer('One', 1)} | ({'src/two.kova': writer('Two', 2)} if second else {})
+
+    return Program('dispatch', files(), [
+        Edit('another implementation', files(second=True)),
+        Edit('only the new one is reached', files(second=True, use='Two')),
+        Edit('a slot before write', files(second=True, use='Two', first=True)),
+        Edit('remove the slot', files(second=True, use='Two')),
+        Edit('remove the implementation', files()),
+        Edit('the writer owns text', files(owns=True)),
+        Edit('the writer has cleanup', files(owns=True, cleanup=True)),
+        Edit('the method performs I/O', files(printing=True)),
+        Edit('the installed slot instead', files(printing=True, installed=True)),
+        Edit('back to the first program', files()),
+    ], must_build=True, chained=True)
+
+
 def written(kova, commands=('check',), **_):
     description = reuse_programs.described()
     for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
@@ -1521,6 +1574,7 @@ def written(kova, commands=('check',), **_):
         edits = [Edit(what, edited(base, change)) for what, change in texts]
         edits += [Edit(what, formatted(kova, reuse_programs.sources(change(description), c=c))) for what, change in changes]
         yield Program(name, base, edits, run_tests=True, must_build=True, least=1 / 3)
+    yield dispatch()
     yield elsewhere()
     yield from elsewhere_with_c()
     yield from ways_to_headers()
@@ -1561,6 +1615,13 @@ def programs(kova, seed, n, only, **_):
             if only in (None, f'{i}.{j}', str(i)):
                 edits.append(Edit(f'{i}.{j}', formatted(kova, reuse_programs.sources(d)), what=what))
         yield Program(str(i), formatted(kova, reuse_programs.sources(first)), edits, run_tests=True, must_build=True)
+
+
+def wire(kova, seed, n, only, **_):
+    for i in range(n):
+        if only is None or only == str(i):
+            edits = [Edit(str(i), files, what=f'edit {j}: {what}') for j, (what, files) in enumerate(wire_programs.edits(seed, i), 1)]
+            yield Program(str(i), wire_programs.sources(set()), edits, chained=True, must_build=True, run_tests=True)
 
 
 def deep(kova, seed, n, only, **_):
@@ -2078,7 +2139,8 @@ def shared(kova, seed, n, only, **_):
 
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
-MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'deep': (deep, 12, None), 'random': (random_edits, 60, 1 / 5),
+MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'deep': (deep, 12, None),
+         'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
          'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
