@@ -72,19 +72,52 @@ class Commands(unittest.TestCase):
                 self.assertEqual((folder / f'src/{name}.kova').read_text(),
                                  f'pub fn {name}() u32 {{\n    return {value}\n}}\n')
 
+    def make_src_read_only(self):
+        self.src.chmod(0o555)
+        self.addCleanup(self.src.chmod, 0o755)
+        if os.access(self.src, os.W_OK):
+            self.skipTest('process bypasses directory permissions')
+
     def test_read_only(self):
         (self.src / 'main.kova').write_text('pub fn one() i64 {\n    return 1\n}\n')
         test = self.src / 'main.test.kova'
         original = 'import std::testing\n\ntest  "one" {\n    testing::expect(one() == 1)\n}\n'
         test.write_text(original)
-        self.src.chmod(0o555)
-        self.addCleanup(self.src.chmod, 0o755)
-        if os.access(self.src, os.W_OK):
-            self.skipTest('process bypasses directory permissions')
-        self.check(self.pkg, status=1, err=self.banner + "error: can't write `src/main.test.kova`, which is left "
-                   f"as it was: the directory `{self.src}` isn't writable: make it writable, or run "
-                   "`kova check --release`, which skips automatic source rewrites\n")
+        self.make_src_read_only()
+        denied = (self.banner + "error: can't write `src/main.test.kova`, which is left "
+                  f"as it was: the directory `{self.src}` isn't writable: make it writable")
+        self.check(self.pkg, status=1, err=denied + ', or run `kova check --release`, which skips automatic '
+                   'source rewrites\n')
         self.assertEqual(test.read_text(), original)
+        test.write_text('test "one" {\n    println("one")\n}\n')
+        for flags in ([], ['--release']):
+            with self.subTest(flags=flags):
+                self.check(*flags, '--apply=print', self.pkg, status=1, err=denied + '\n')
+
+    def expect_test_error(self, target, expected):
+        for flags in ([], ['--release']):
+            with self.subTest(flags=flags):
+                result = subprocess.run([kova, 'test', *flags, target], env=self.env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(result.stderr, expected)
+
+    def test_unreadable_package(self):
+        self.env.pop('TMPDIR', None)
+        self.pkg.chmod(0)
+        self.addCleanup(self.pkg.chmod, 0o755)
+        if os.access(self.pkg, os.R_OK):
+            self.skipTest('process bypasses directory permissions')
+        self.expect_test_error(self.pkg, f"error: can't read `{self.pkg}`: permission denied: "
+                               "make its directories and files readable\n")
+
+    def test_read_only_temp(self):
+        test = self.root / 'a.test.kova'
+        test.write_text('test "one" {}\n')
+        self.make_src_read_only()
+        for root in (self.src, self.src / 'missing'):
+            self.env['TMPDIR'] = str(root)
+            self.expect_test_error(test, f"error: can't write `{root}`, for a build's temporary files "
+                                   "(`$TMPDIR`): permission denied: set `TMPDIR` to a directory you can write\n")
 
     def too_big(self, name):
         return (f"error: can't write `{name}`, which is left as it was: it would pass the limit on a file's size, "
