@@ -1,6 +1,7 @@
 """Exercise relocations between changed immediates and across changes of the live graph."""
 import os
 import random
+import re
 import subprocess
 
 
@@ -87,6 +88,43 @@ def chain(root, compiler, seed, count):
         assert images[0] == images[1], (seed, j, files['calls/run.kova'])
 
 
+def switch_and_merge(root, compiler):
+    src = root / 'src'
+    src.mkdir(parents=True)
+    (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
+    (src / 'main.kova').write_text('fn main() u8 {\n    return step_0() +% feature()\n}\n\n// ' + 'a' * 70000 + '\n')
+    (src / 'main.test.kova').write_text('import std::testing\n\ntest "combined" {\n    testing::expect(main() != 0)\n}\n')
+    product = root / 'kova-out/dev/demo'
+
+    def run(command, clean):
+        env = dict(HOME=str(root), PATH='/usr/bin:/bin')
+        if clean:
+            env['XDG_CACHE_HOME'] = str(root / 'fresh' / stage / command)
+        elif stage == 'merge' and command == 'build':
+            # Reporting on the switch itself would disable executable patches.
+            env['KOVA_INTERNAL_REUSE_REPORT'] = '1'
+        result = subprocess.run([compiler, command, '.'], cwd=root, env=env, capture_output=True)
+        assert not result.returncode, (stage, command, result.stderr)
+        if 'KOVA_INTERNAL_REUSE_REPORT' in env:
+            assert re.findall(rb'reuse: (\d+) bodies checked', result.stderr) == [b'1'], result.stderr
+        errors = re.sub(rb'^reuse: .*\n', b'', result.stderr, flags=re.M)
+        output = result.stdout
+        if command == 'test':
+            output = output.replace(b'cached  ', b'pass  ').replace(b', 1 cached', b'')
+        return output, errors, product.read_bytes() if command == 'build' else None
+
+    for stage, step, feature in [('base', 1, 1), ('feature', 1, 2), ('switch', 2, 1),
+                                 ('back', 1, 2), ('merge', 2, 2), ('undo', 1, 2)]:
+        (src / 'feature.kova').write_text(f'fn feature() u8 {{\n    return {feature}\n}}\n')
+        for part in range(2):
+            (src / f'steps{part}.kova').write_text('\n'.join(
+                f'fn step_{i}() u8 {{\n    return ' + (f'step_{i + 1}() +% ' if i < 39 else '') + f'{step}\n}}\n'
+                for i in range(part * 20, part * 20 + 20)))
+        for command in ('build', 'check', 'test'):
+            assert run(command, False) == run(command, True), (stage, command)
+
+
 def smoke(root, compiler):
     root.mkdir()
     chain(root, compiler, seed=5012, count=32)
+    switch_and_merge(root / 'branches', compiler)
