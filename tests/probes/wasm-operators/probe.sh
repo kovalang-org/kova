@@ -8,6 +8,9 @@
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 root=$here/../../..
+# The compiler's package links its C reader.
+LIBRARY_PATH=$(python3 "$root/tools/cread.py" "linux-$(uname -m)")${LIBRARY_PATH:+:$LIBRARY_PATH}
+export LIBRARY_PATH
 mkdir "$3/compiler"
 cp -R "$root/kova.toml" "$root/c.h" "$root/src" "$3/compiler"
 mkdir "$3/compiler/src/wasm/testdata"
