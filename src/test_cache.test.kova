@@ -7,6 +7,7 @@ import kova_compiler::hosted
 import kova_compiler::image
 import kova_compiler::store
 import kova_compiler::target
+import kova_compiler::reach
 
 fn pass_fixture<T>(value: own ?T) T {
     if value == null {
@@ -43,8 +44,9 @@ fn open_pass_settings(
             "example",
             code,
             graph,
-            List<bool>.filled(graph.std_c.len(), false),
+            List<bool>.filled(graph.foreign.len(), false),
             host::IoBackend.Auto,
+            dir,
             "${dir}/runtime",
             [1, 2, 3, 4, 5, 6, 7],
             settings,
@@ -226,4 +228,29 @@ test "test pass set retention and damage" {
     for i, key in passes.mine {
         testing::expect(key == stored[i].key)
     }
+}
+
+test "only the callers of a replaced library lose their pass" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/kova-runtime", io)
+    try fs::mkdir("${dir}/kova-runtime/std", io)
+    let path: String = host::std_path(dir, "math", host::running_target().os)
+    try put_product(path, "math", io)
+    var code: image::Packet<image::Image> = try pass_image("a")
+    let other: image::Span = try code->append_bytes("b")
+    let section = image::Section{ permissions: image::Permissions.Code, bytes: other, .. }
+    try code.rows->append_fragment([section], [], [], [], false)
+    var graph: hosted::TestGraph = pass_fixture(hosted::TestGraph.of(code))
+    graph.std_c->push(hosted::StdCall{ fragment: 0, module: "math" })
+    var before = List<TestLibrary>.new()
+    let a: reach::Links = pass_fixture(links_of(code, graph, [false, false], dir, mut before))
+    testing::expect(!a.refused[0] && before.len() == 1)
+    try put_product("${dir}/next", "edit", io)
+    try fs::rename("${dir}/next", path, io)
+    testing::expect(!before[0].file.current(path))
+    var after = List<TestLibrary>.new()
+    let b: reach::Links = pass_fixture(links_of(code, graph, [false, false], dir, mut after))
+    testing::expect(a.digests[0] != b.digests[0])
+    testing::expect(a.digests[1] == b.digests[1])
+    try fs::remove_tree(dir, io)
 }

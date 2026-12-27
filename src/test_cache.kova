@@ -203,12 +203,47 @@ fn host_dependent(name: String) bool {
     return name == "kova_native_debug_ref" || name == "kova_native_fmt_pointer"
 }
 
+struct TestLibrary {
+    module: String,
+    path: String,
+    file: host::PinnedFile,
+    digest: store::Key,
+}
+
+// The helper opens each library by path. Keep its file pinned through the run,
+// and bind CPU-dispatched code to this boot as well as the installed bytes.
+fn test_library(libraries: mut List<TestLibrary>, bin: String, module: String) ?store::Key {
+    for lib in libraries {
+        if lib.module == module {
+            return lib.digest
+        }
+    }
+    let path: String = host::std_path(bin, module, host::running_target().os)
+    let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
+    if file.error != null || !file.initial.regular() {
+        return null
+    }
+    let bytes: ?store::Key = executable_digest(file)
+    let boot: ?host::Boot = host::boot()
+    if bytes == null || boot == null || !file.current(path) {
+        return null
+    }
+    var b = store::KeyBuilder.new(bytes, "test library", "1")
+    b->add(boot.id)
+    let digest: store::Key = b.finish()
+    libraries->push(
+        TestLibrary{ module: module.clone(), path: own path, file: own file, digest: digest },
+    )
+    return digest
+}
+
 struct TestCache {
     blobs: store::Blobs,
     passes: Passes,
     base: store::KeyBuilder,
     // What each fragment leads to.
     reach: reach::Reach,
+    libraries: List<TestLibrary>,
     runtime_path: String,
     runtime_file: host::PinnedFile,
 }
@@ -318,6 +353,7 @@ fn TestCache.open(
         graph,
         raw,
         backend,
+        bin,
         runtime,
         limits,
         malloc_settings(host::environment()),
@@ -336,13 +372,15 @@ fn TestCache.pin(
     // By fragment, whether it does something with a raw pointer.
     raw: []bool,
     backend: host::IoBackend,
+    bin: String,
     runtime: String,
     limits: [7]u64,
     settings: []String,
     published: bool,
     io: std::Io,
 ) ?TestCache {
-    let links: ?reach::Links = links_of(code, graph, raw)
+    var libraries = List<TestLibrary>.new()
+    let links: ?reach::Links = links_of(code, graph, raw, bin, mut libraries)
     if links == null {
         return null
     }
@@ -364,24 +402,11 @@ fn TestCache.pin(
     // The build key already includes the published runtime generation.
     // Live kits can replace the shared library independently of that ID.
     if !published {
-        var bytes = crypto::Sha256.new()
-        var buf = [8192]u8.filled(0)
-        var len: u64 = 0
-        for {
-            let n: usize!host::SystemError = file.read_at(len, mut buf)
-            if n.error != null {
-                return null
-            }
-            if n == 0 {
-                break
-            }
-            bytes->update(buf[..<n])
-            len += u64(n)
-        }
-        if len != file.initial.size() {
+        let digest: ?store::Key = executable_digest(file)
+        if digest == null {
             return null
         }
-        base->add(bytes.digest())
+        base->add(digest)
     }
     let after: host::FileStamp!host::SystemError = file.stat()
     if after.error != null || !file.initial.same_file(after) || !file.current(runtime) {
@@ -393,12 +418,18 @@ fn TestCache.pin(
         passes: own passes,
         base: base,
         reach: reach::Reach.of(links),
+        libraries: own libraries,
         runtime_path: runtime.clone(),
         runtime_file: own file,
     }
 }
 
 fn (cache: TestCache).current() bool {
+    for lib in cache.libraries {
+        if !executable_stable(lib.file) || !lib.file.current(lib.path) {
+            return false
+        }
+    }
     return cache.runtime_file.current(cache.runtime_path)
 }
 
@@ -422,15 +453,17 @@ fn (cache: own TestCache).close(io: std::Io) {
     ) {}
 }
 
-// What a pass rests on, by fragment. A test that leads to `std`'s C, to a runtime function that shows
+// What a pass rests on, by fragment. A test that leads to foreign C, to a runtime function that shows
 // something of the host, or to a raw pointer keeps none.
 fn links_of(
     code: image::Packet<image::Image>,
     graph: hosted::TestGraph,
     raw: []bool,
+    bin: String,
+    libraries: mut List<TestLibrary>,
 ) ?reach::Links {
     var links = reach::Links{ .. }
-    for i, std_c in graph.std_c {
+    for i, foreign in graph.foreign {
         let digest: ?[32]u8 = code.rows.saved_digest(i)
         if digest != null {
             links.digests->push(digest)
@@ -441,7 +474,7 @@ fn links_of(
             }
             links.digests->push(crypto::sha256(bytes))
         }
-        var refused: bool = std_c || raw[i]
+        var refused: bool = foreign || raw[i]
         for symbol in graph.runtime_of(i) {
             refused = refused || host_dependent(String.over(code.bytes(symbol)))
         }
@@ -450,6 +483,18 @@ fn links_of(
             links.names->push(callee)
         }
         links.ends->push(u32(links.names.len()))
+    }
+    // Only callers of this library need its bytes in their reachable code.
+    for call in graph.std_c {
+        let i: usize = call.fragment
+        let digest: ?store::Key = test_library(mut libraries, bin, call.module)
+        if digest == null {
+            links.refused[i] = true
+        } else {
+            var b = store::KeyBuilder.new(links.digests[i], "test import", "1")
+            b->add(digest)
+            links.digests[i] = b.finish()
+        }
     }
     return links
 }

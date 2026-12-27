@@ -9,14 +9,37 @@ import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
 
+// Only these imports compute a result from the arguments alone. A new module or
+// another crypto operation needs the same review before a pass can rest on it.
+fn deterministic(module: String, name: String) bool {
+    if module == "math" || module == "checksum" {
+        return true
+    }
+    if module != "crypto" {
+        return false
+    }
+    match name {
+        "kova_crypto_sha256",
+        "kova_crypto_sha256_init",
+        "kova_crypto_sha256_update",
+        "kova_crypto_sha256_digest" => return true
+        _ => return false
+    }
+}
+
+pub struct StdCall {
+    pub fragment: usize,
+    pub module: String,
+}
+
 pub struct TestGraph {
     starts: List<usize> = List<usize>.new(),
     callees: List<u32> = List<u32>.new(),
     runtime_starts: List<usize> = List<usize>.new(),
     runtime: List<image::Span> = List<image::Span>.new(),
-    pub std_c: List<bool>,
-    // Which name C of the program's own, or of libc past what the runtime has.
-    foreign: List<bool>,
+    pub std_c: List<StdCall> = List<StdCall>.new(),
+    // Imports outside the runtime and the deterministic libraries above.
+    pub foreign: List<bool>,
 }
 
 struct Definitions {
@@ -59,11 +82,7 @@ pub fn TestGraph.of(packet: image::Packet<image::Image>) ?TestGraph {
     if defs.duplicate {
         return null
     }
-    var g = TestGraph{
-        std_c: List<bool>.filled(n, false),
-        foreign: List<bool>.filled(n, false),
-        ..
-    }
+    var g = TestGraph{ foreign: List<bool>.filled(n, false), .. }
     var listed_by = List<u32>.filled(n, u32.MAX)
     for i, f in packet.rows.fragments() {
         g.starts->push(g.callees.len())
@@ -88,7 +107,12 @@ pub fn TestGraph.of(packet: image::Packet<image::Image>) ?TestGraph {
             } else if scope == "runtime" {
                 g.runtime->push(name.spelling)
             } else if scope.starts_with(image::STD_C_PREFIX) {
-                g.std_c[i] = true
+                let module: String = scope[image::STD_C_PREFIX.len()..]
+                if deterministic(module, String.over(packet.bytes(name.spelling))) {
+                    g.std_c->push(StdCall{ fragment: i, module: module.clone() })
+                } else {
+                    g.foreign[i] = true
+                }
             } else if scope == image::FOREIGN_SCOPE || scope == "C bridge" || scope == "C" {
                 if scope != "C" || !image::in_runtime(String.over(packet.bytes(name.spelling))) {
                     g.foreign[i] = true
@@ -111,10 +135,10 @@ pub fn (g: TestGraph).runtime_of(i: usize) []image::Span in g {
     return g.runtime[g.runtime_starts[i]..<g.runtime_starts[i + 1]]
 }
 
-// By fragment, whether it leads to one that takes the program's executable: to C, `std`'s included, or
+// By fragment, whether it leads to one that takes the program's executable: to foreign C or
 // to the function that says where the executable is.
 pub fn (g: TestGraph).take_executable(packet: image::Packet<image::Image>) List<bool> {
-    return g.reaches(packet, needs_executable)
+    return g.reaches(packet, needs_executable, false)
 }
 
 fn needs_executable(name: String) bool {
@@ -125,8 +149,9 @@ fn needs_executable(name: String) bool {
 fn (g: TestGraph).reaches(
     packet: image::Packet<image::Image>,
     takes_entry: fn(String) bool,
+    include_std: bool,
 ) List<bool> {
-    let n: usize = g.std_c.len()
+    let n: usize = g.foreign.len()
     // The callers of `i` are from `starts[i]` to `starts[i + 1]`.
     var starts = List<usize>.filled(n + 1, 0)
     for callee in g.callees {
@@ -138,8 +163,13 @@ fn (g: TestGraph).reaches(
     var filled: List<usize> = starts.clone()
     var callers = List<u32>.filled(g.callees.len(), 0)
     var takes: List<bool> = g.foreign.clone()
+    // A library can run in memory without being safe to share between tests.
+    if include_std {
+        for call in g.std_c {
+            takes[call.fragment] = true
+        }
+    }
     for i in 0..<n {
-        takes[i] = takes[i] || g.std_c[i]
         for callee in g.callees_of(i) {
             callers[filled[usize(callee)]] = u32(i)
             filled[usize(callee)] += 1
@@ -203,7 +233,7 @@ pub struct Shipper {
 }
 
 pub fn Shipper.new(g: TestGraph) Shipper {
-    return Shipper{ reached: List<bool>.filled(g.std_c.len(), false), order: List<u32>.new() }
+    return Shipper{ reached: List<bool>.filled(g.foreign.len(), false), order: List<u32>.new() }
 }
 
 // Breadth-first fixup order, independent of where other roots put shared code in the

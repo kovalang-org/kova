@@ -27,9 +27,10 @@ import sys
 import tempfile
 
 LOW, TESTS, C = 'src/low/low.kova', 'src/roads.test.kova', 'native/roads.c'
-# The tests that lead to nothing but Kova code without a raw pointer: those whose passes are kept.
+# Tests independent of the host, including calls into pinned standard libraries.
 KEPT = {'constant', 'version', 'default', 'callee', 'closure', 'operator', 'format', 'generic', 'interface', 'cleanup', 'import',
-        'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'a list of a C struct', 'values freed', 'simulated', 'layout'}
+        'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'a list of a C struct', 'values freed', 'simulated', 'layout',
+        'checksum', 'sine', 'digest'}
 # Below the other tests, whose lines are in their code.
 NEW_KIND = '''struct Pile {
     names: List<String>,
@@ -44,7 +45,11 @@ test "another kind" {
 test "environment"'''
 OWN = 'test "own body" {\n    testing::expect(i32(1 + 1) == 2)\n}\n\n'
 # What changes, the tests it must fail (None if it is an error to build), and by file what is written for what.
+LIBRARY = 'src/library.test.kova'
 EDITS = [
+    ('a checksum input', {'checksum'}, {LIBRARY: ('123456789', '123456780')}),
+    ('a sine input', {'sine'}, {LIBRARY: ('sin(0.0)', 'sin(1.0)')}),
+    ('a digest input', {'digest'}, {LIBRARY: ('"abc"', '"abd"')}),
     ('a constant that another is made of', {'constant'}, {LOW: ('BASE: i32 = 3', 'BASE: i32 = 4')}),
     ('the version of the package', {'version'}, {'kova.toml': ('"0.1.0"', '"0.2.0"')}),
     ('a default', {'default'}, {LOW: ('size: i32 = 3', 'size: i32 = 5')}),
