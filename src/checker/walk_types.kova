@@ -420,6 +420,26 @@ fn (s: mut Walk)->float_value(t: checked::Type, magnitude: f64, negative: bool) 
     return s->emit(t, checked::ExprKind.Float{ bits: f64.to_bits(x) })
 }
 
+// Only already folded values can go straight into the constant image.
+fn (s: Walk).static_items(values: []checked::ExprId) bool {
+    for v in values {
+        let item: checked::Expr = s.out.expr(v)
+        match item.kind {
+            checked::ExprKind.Int,
+            checked::ExprKind.Float,
+            checked::ExprKind.Bool,
+            checked::ExprKind.String,
+            checked::ExprKind.Null => {}
+            _ => {
+                if !item.constant_array {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
 // A let can retain a place loan and a view result can forward one.
 // local_loan and view_return validate its backing after the conversion.
 fn (s: mut Walk)->view_sink(
@@ -2029,6 +2049,7 @@ fn (s: mut Walk)->types_expr(
             let items: []ast::ExprRef = a.operands.get(k.items)
             let parent: ?u32 = s.bound_part
             let ends: bool = (s.pointer_cast == e.index || parent == e.index) && !s.dead
+            let fixed: bool = s.view_result == e.index && !make_array
             var first: u32 = 0
             var leading: usize = 0
             for i, item in items {
@@ -2043,7 +2064,14 @@ fn (s: mut Walk)->types_expr(
                 if ends && !element.is_optional() {
                     s.bound_part = item.strip_parens(a).index
                 }
+                // An array inside a returned literal lies in the same constant.
+                if fixed {
+                    s.view_result = item.strip_parens(a).index
+                }
                 let got: checked::Type = s->literal_part(mut b, src, a, item, element, borrowed)
+                if fixed {
+                    s.view_result = e.index
+                }
                 s.bound_part = parent
                 s->kept_given(b, src, a, item, "into the array", KeptSink.Owner)
                 if s.reason != 0 {
@@ -2164,7 +2192,7 @@ fn (s: mut Walk)->types_expr(
                 checked::Expr{
                     type: result,
                     kind: checked::ExprKind.ArrayLit{ items: run },
-                    constant_array: values.len() == 0,
+                    constant_array: values.len() == 0 || (fixed && s.static_items(values)),
                     ..
                 },
             )
