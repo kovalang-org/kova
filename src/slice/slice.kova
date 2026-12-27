@@ -85,6 +85,12 @@ struct Wanted {
     state: u8,
 }
 
+// Which rows of the index have code, and which bodies a previous look asked for.
+pub struct CodePlan {
+    pub places: Map<u32, u64>,
+    pub asked: List<u32>,
+}
+
 // `whole` are the rows to be checked with their bodies, `heads` those without. Null if it comes to more than
 // `most` bytes, which is told as soon as can be.
 pub fn Slice.of(
@@ -93,6 +99,7 @@ pub fn Slice.of(
     whole: []u32,
     heads: []u32,
     builds: bool,
+    plan: ?CodePlan,
     most: usize,
 ) ?Slice {
     if p.text_of(whole) > most {
@@ -119,8 +126,17 @@ pub fn Slice.of(
     for row in heads {
         s->want(p, row, HELD)
     }
+    var followed = Set<u32>.new()
+    if plan != null {
+        for row in plan.asked {
+            s->follow_calls(p, plan, row, mut followed)
+        }
+    }
     for {
         for let next = s.work->pop() {
+            if plan != null && p.row(next.row).has(index::EXPORT) {
+                s->follow_calls(p, plan, next.row, mut followed)
+            }
             s->take(p, texts, next)
             if s.size > most {
                 return null
@@ -150,6 +166,31 @@ pub fn Slice.of(
         }
     }
     return s
+}
+
+// The checker starts at callbacks present in the slice, even ones the linker never saw.
+// Follow the index's calls from those and from later requests up to the first kept code.
+// An absent callback, like a test's unused main, needn't bring its call tree into the slice.
+fn (s: mut Slice)->follow_calls(p: Program, plan: CodePlan, row: u32, followed: mut Set<u32>) {
+    var pending = List<u32>.from([row])
+    for let next = pending->pop() {
+        let old: ?u32 = p.row_before(next)
+        if (
+            old == null
+            || plan.places.contains(old)
+            || followed.contains(old)
+            || !is_function(p.row(next))
+        ) {
+            continue
+        }
+        followed->add(old)
+        s->want(p, next, WHOLE)
+        for use in p.uses(old) {
+            if (use[1] & index::REACHED) != 0 {
+                pending->push(use[0])
+            }
+        }
+    }
 }
 
 fn (s: mut Slice)->want(p: Program, row: u32, least: u8) {

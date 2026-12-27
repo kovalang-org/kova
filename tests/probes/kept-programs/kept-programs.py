@@ -173,6 +173,26 @@ def large_file():
     fresh()
 
 
+def unlinked_calls():
+    # A field name brings a callback into the slice, though nothing took its address.
+    # Its calls are in the index but not in the code of the first executable.
+    at = package(work / 'unlinked', c=True)
+    part = at / 'src/limit/limit.kova'
+    # Another callback isn't in the slice. Following it would exceed the size limit.
+    write(at / 'src/limit/idle.kova', 'pub c fn idle(x: u32) u32 {\n    return unused(x)\n}\n\n'
+          'fn unused(x: u32) u32 {\n' + '    // padding\n' * 16000 + '    return x\n}\n')
+    write(at / 'src/limit/callback.kova', 'pub c fn tick(x: u32) u32 {\n    return first(x)\n}\n\n'
+          'fn first(x: u32) u32 {\n    return last(x)\n}\n\nfn last(x: u32) u32 {\n    return x + 1\n}\n')
+    write(part, 'import c\n\nstruct State {\n    tick: u32,\n}\n\npub fn limit() u32 {\n    return State{ tick: c::LIMIT }.tick\n}\n')
+    run(at, 'build')
+    write(part, part.read_text().replace('c::LIMIT', 'c::LIMIT + 1'))
+    _, err = run(at, 'build', env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})
+    assert 'reuse: round' not in err and re.search(r'reuse: linked [1-9]', err), err
+    run(at, 'build', '--no-cache', '--out-dir=clean')
+    assert (at / 'clean/big').read_bytes() == (at / 'kova-out/dev/big').read_bytes()
+    fresh()
+
+
 def cached_diagnostic():
     # The body cache knows where the functions end, not which names a fix can unqualify.
     at = work / 'diagnostic'
@@ -821,7 +841,7 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (large_file, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
+parts = {'places': (places, projects, budget), 'edits': (large_file, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
          'linker': (linker,), 'c-side': (c_side,),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
