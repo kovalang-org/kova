@@ -487,6 +487,10 @@ fn (b: BodyInput).placed_item(at: WalkPlaced) ?WalkPlaced {
 // Whether `arg` is lent to a call whose items are read within the statement:
 // one of them, or each in turn by a loop.
 fn (s: Walk).lends_to_read(a: ast::Arena, arg: u32) bool {
+    // A number travels by value even when the result lies `in` it.
+    if s.borrow_literal == arg && s.borrow_formal.is_number() {
+        return true
+    }
     let calls: [2]?u32 = [s.borrow_wrapper, s.iteration.header]
     for call in calls {
         if call == null {
@@ -507,83 +511,26 @@ fn (s: Walk).lends_to_read(a: ast::Arena, arg: u32) bool {
     return false
 }
 
-// Whether `e` is a whole C struct given to a parameter that only reads it: the
-// call reads an aligned copy, which nothing it gives back lies in.
-fn (s: Walk).lends_copy(b: BodyInput, e: ast::ExprRef, t: checked::Type) bool {
-    return (
-        s.borrow_literal == e.index
-        && s.borrow_formal == t
-        && s.lending_literal != e.index
-        && s.spawn_depth == null
-        && b.types.plain_struct(t)
-    )
-}
-
-// These consumers finish reading a packed array within the statement.
-// A lending parameter or worker could retain the aligned temporary.
-fn (s: Walk).reads_array(
-    b: BodyInput,
-    src: diag::Source,
-    a: ast::Arena,
-    e: ast::ExprRef,
-    t: checked::Type,
-    item: checked::Type,
-) bool {
-    if !item.is_number() {
-        // A plain record item is copied into its own local.
-        if b.types.scalar_record(item) && b.types.is_plain(item) {
-            return (
-                s.pointer_cast != e.index
-                && names_item(a, s.pointer_cast, e)
-                && (s.cast_type == checked::ERR || s.cast_type == item)
-            )
-        }
-        // A subscript can also select a row for a numeric method.
-        let inner: ?checked::Type = b.types.array_item(item)
-        if s.borrow_wrapper != e.index || inner == null || !inner.is_number() {
-            return false
-        }
-    } else if (
-        s.observed_field == e.index
-        || s.read_items == e.index
-        || s.iteration.header == e.index
-        // A binding of the array's own type copies the items out.
-        || (s.pointer_cast == e.index && (s.cast_type == checked::ERR || s.cast_type == t))
-    ) {
-        return true
-    }
-    let arg: ?u32 = s.borrow_literal
+// Reads of plain data use aligned copies. A worker, a returned view or
+// a pointer could keep the copy beyond the statement that made it.
+fn (s: Walk).reads_packed(b: BodyInput, a: ast::Arena, t: checked::Type) bool {
+    // Union members share storage. Keep the restriction on projecting
+    // pointers: a proof about one member must not narrow a different one.
     if (
-        arg == null
-        || s.spawn_depth != null
-        || (s.lending_literal == arg && !s.lends_to_read(a, arg))
+        b.types.array_item(t) == null
+        && !b.types.plain_struct(t)
+        && !b.types.numbers_only(t)
+        && !b.types.scalar_record(t)
+        && !b.types.single_pointer_union(t)
     ) {
         return false
     }
-    var input = ast::ExprRef{ index: arg }
-    let k: ast::ExprKind = a.expr(input).kind
-    match k {
-        ast::ExprKind.MethodCall => {
-            if k.arrow || !reads_numbers(k.name.text(src)) {
-                return false
-            }
-            input = k.object
-            if !item.is_number() {
-                return item_of(a, input, e)
-            }
-        }
-        _ => {
-            if !b.is_loaded_slice(s.borrow_formal) {
-                return false
-            }
-        }
-    }
-    if input == e {
-        return true
-    }
-    let part: ast::ExprKind = a.expr(input).kind
-    match part {
-        ast::ExprKind.Slice => return part.object == e
-        _ => return false
-    }
+    let lender: ?u32 = s.lending_literal
+    return (
+        b.types.is_plain(t)
+        && !(s.returning && b.view != null)
+        && s.spawn_depth == null
+        && s.pointer_input == s.const_input
+        && (lender == null || s.lends_to_read(a, lender))
+    )
 }
