@@ -1,0 +1,120 @@
+//! An unsigned interval tested by two branches in a row. Bias the value in
+//! a word register, so values below the lower bound wrap above the distance.
+
+import kova_compiler::core
+
+// The comparison as a test of the inside of the interval.
+fn (c: IntComparison).range_side(yes: bool) core::Comparison {
+    if yes {
+        return c.op
+    }
+    return negated(c.op)
+}
+
+fn (s: Selector).range_branch(
+    m: mut Func,
+    g: core::Graph,
+    ix: core::Index,
+    first: core::Term,
+    next: BlockId,
+) bool {
+    let low: IntComparison
+    let outside: BlockId
+    let through: bool
+    match first {
+        core::Term.Branch => {
+            if first.yes == first.no || (first.yes != next && first.no != next) {
+                return false
+            }
+            let c: ?IntComparison = s.sunk_comparison(g, first.cond)
+            if c == null {
+                return false
+            }
+            low = c
+            through = first.yes == next
+            if through {
+                outside = first.no
+            } else {
+                outside = first.yes
+            }
+        }
+        _ => return false
+    }
+    let lower: core::Comparison = low.range_side(through)
+    if lower != core::Comparison.Ge && lower != core::Comparison.Gt {
+        return false
+    }
+    let x: ValueId = low.pair[0]
+    let ty: Lane = g.lane(x)
+    match ty {
+        Lane.Int => {
+            if ty.signed {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let a: ?i32 = s.canonical_immediate(g, low.pair[1], ty)
+    if a == null || a < 0 || a == i32.MAX || ix.preds(next).len() != 1 || next == core::ENTRY {
+        return false
+    }
+    // Only the first branch enters the second. Its comparison and optional
+    // literal must have no other users, and no other work can be skipped.
+    let b: core::Basic = g.basic(next)
+    let second: core::Term = g.term_at(next)
+    let upper_test: core::Comparison
+    let end: ?i32
+    let hit: BlockId
+    match second {
+        core::Term.Branch => {
+            if second.yes != outside && second.no != outside {
+                return false
+            }
+            if b.insts.count == 0 || b.insts.count > 2 || s.sole(second.cond) == null {
+                return false
+            }
+            let row: core::Inst = g.inst_rows()[b.insts.end() - 1]
+            let c: ?IntComparison = s.compare_of(g, second.cond)
+            if row.result != second.cond || c == null || c.pair[0] != x {
+                return false
+            }
+            if b.insts.count == 2 {
+                let lit: core::Inst = g.inst_rows()[usize(b.insts.start)]
+                if lit.result != c.pair[1] || s.sole(c.pair[1]) == null {
+                    return false
+                }
+            }
+            end = s.canonical_immediate(g, c.pair[1], ty)
+            upper_test = c.range_side(second.no == outside)
+            if second.no == outside {
+                hit = second.yes
+            } else {
+                hit = second.no
+            }
+        }
+        _ => return false
+    }
+    if end == null || (upper_test != core::Comparison.Lt && upper_test != core::Comparison.Le) {
+        return false
+    }
+    let lo: i32 = a + i32(lower == core::Comparison.Gt)
+    if lo <= 0 || end < lo || (end == lo && upper_test == core::Comparison.Lt) {
+        return false
+    }
+    let distance: i32 = end - lo - i32(upper_test == core::Comparison.Lt)
+    let biased: ValueId = Selector.temp(mut m, word_lane())
+    s.add1(mut m, Op.LeaDisp{ disp: -lo }, in_reg(x), in_reg(biased), 0)
+    let cmp = Compare{ cond: Cond.BelowEqual, imm: distance, .. }
+    s.add1(
+        mut m,
+        Op.Branch{
+            yes: s.forward(hit, true),
+            no: s.forward(outside, true),
+            cmp: BranchCompare.Int{ cmp: cmp },
+        },
+        in_reg(biased),
+        null,
+        0,
+    )
+    return true
+}
