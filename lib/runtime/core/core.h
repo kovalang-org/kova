@@ -371,6 +371,11 @@ KOVA_RT size_t kova_os_find(const uint8_t *items, size_t count, const uint8_t *p
     return kova_find(items, count, part, n);
 }
 
+KOVA_RT size_t kova_os_find_field(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
+    (void)at;
+    return kova_find_field(items, count, part, n);
+}
+
 // `os::find_last(bytes, part)`: where the last match starts, else `count`. For one byte, a loop
 // over up to 16, where it costs no more than the search of `find.h`, and that search over more;
 // for more bytes, Go's `LastIndex`: a rolling hash of the window from the end, compared with

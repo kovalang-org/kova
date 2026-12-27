@@ -94,6 +94,10 @@ static void check(const uint8_t *items, size_t count, uint8_t b, const char *wha
     if (got != first && failures++ < 20)
         fprintf(stderr, "%s: offset %zu count %zu byte %u: got %zu, want %zu\n", what,
                 (size_t)((uintptr_t)items & 63), count, b, got, first);
+    const size_t field = kova_find_field(items, count, &b, 1);
+    if (field != first && failures++ < 20)
+        fprintf(stderr, "%s: field offset %zu count %zu byte %u: got %zu, want %zu\n", what,
+                (size_t)((uintptr_t)items & 63), count, b, field, first);
     check_set(items, count, b | 0x7a7900u, first, last, what);
     check_set(items, count, b * 0x010101u, first, last, what);
     check_set(items, count, (uint32_t)b << 16 | (uint32_t)b << 8 | 0x7a, first, last, what);
@@ -216,6 +220,9 @@ static size_t part_reference(const uint8_t *items, size_t count, const uint8_t *
 
 static void check_part(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *what) {
     const size_t want = part_reference(items, count, part, n), got = kova_find(items, count, part, n);
+    const size_t field = kova_find_field(items, count, part, n);
+    if (field != want && failures++ < 20)
+        fprintf(stderr, "%s: field count %zu part length %zu: got %zu, want %zu\n", what, count, n, field, want);
     if (got == want) return;
     if (failures++ < 20)
         fprintf(stderr, "%s: offset %zu count %zu part %.*s: got %zu, want %zu\n", what,

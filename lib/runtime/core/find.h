@@ -377,6 +377,27 @@ static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items
 #endif
 }
 
+// Split fields often end within 32 bytes. Check two unaligned blocks, both wholly
+// inside the range. Keep this first look out of longer searches such as lines.
+static inline __attribute__((unused)) size_t kova_find_field(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+#ifdef KOVA_FIND_LANE_BITS
+    if (n == 1 && count >= 32) {
+        const kova_find_set w = kova_find_set_of(*part, *part, *part);
+        const uint64_t lo = kova_find_eqs_mask(kova_find_set_eq_any(items, w, 1));
+        const uint64_t hi = kova_find_eqs_mask(kova_find_set_eq_any(items + 16, w, 1));
+#if KOVA_FIND_LANE_BITS == 1
+        const uint64_t mask = lo | (hi << 16);
+        if (mask != 0) return (size_t)__builtin_ctzll(mask);
+#else
+        if (lo != 0) return (size_t)__builtin_ctzll(lo) / KOVA_FIND_LANE_BITS;
+        if (hi != 0) return 16 + (size_t)__builtin_ctzll(hi) / KOVA_FIND_LANE_BITS;
+#endif
+        return 32 + kova_find_byte(items + 32, count - 32, *part);
+    }
+#endif
+    return kova_find(items, count, part, n);
+}
+
 // The index of the first of the `count` bytes at `items` in `set`, or `count` when there is
 // none. `items` may be NULL when `count` is 0.
 static inline __attribute__((unused)) size_t kova_find_any(const uint8_t *items, size_t count, uint32_t set) {
