@@ -103,6 +103,9 @@ int32_t kovac_host_fork(void);
 int32_t kovac_host_wait_exited(int32_t pid);
 // Checks for exit without waiting or reaping, if an exit descriptor is unavailable.
 bool kovac_host_exited(int32_t pid);
+// A compiler leader that has exited but is still waitable. A signal ends its group too.
+bool kovac_host_killed(int32_t pid);
+void kovac_host_end_compiler(int32_t pid, bool interrupted);
 // A wait status read: 0 exited (`*value` the code), 1 signalled (`*value` the signal), 2 other.
 int32_t kovac_host_status_kind(int32_t status, int32_t *value);
 // Sends child `pid`, not reaped yet, SIGKILL; SIGTERM.

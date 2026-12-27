@@ -60,7 +60,9 @@ test "observing a failed C compile preserves the user diagnostic" (io: std::Io) 
     for observe in [false, true] {
         var batch: Objects = try test_objects(root, observe, io)
         // Check before one() sweeps misses: two plain runs would also agree.
-        let result: CompileResult = try batch->object_one(["cc", "-Werror"], source, io)
+        var results = List<CompileResult>.new()
+        try batch->window(["cc", "-Werror"], [source.clone()], mut results, io)
+        let result: CompileResult = results->remove_at(0)
         if trusted_driver("/usr/bin/cc", io) {
             testing::expect(batch.missed == observe)
         }
@@ -161,4 +163,37 @@ test "a direct PIE needs the complete startup and library order" {
     testing::expect(link_command(job, ld, false) == null)
     testing::expect(link_command("${before}\"/lib/crtbegin.o\" ${after}", ld, true) == null)
     testing::expect(link_command("${before}\"/lib/crtbeginS.o\" \"-s\" ${after}", ld, true) == null)
+}
+
+test "several C misses keep their slots around failures and across windows" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    var batch: Objects = try test_objects(root, false, io)
+    var jobs = List<SourceJob>.new()
+    for i in 0..<(WINDOW + 1) {
+        let name = "part${i}.c"
+        var text = "int part${i}(void) { return ${i}; }\n"
+        if i == 1 || i == 3 {
+            text = "#error broken${i}\n"
+        }
+        try cache_write(dir, name, text, io)
+        jobs->push(SourceJob{ dir: root.clone(), path: own name, .. })
+    }
+    var results = List<CompileResult>.new()
+    try batch->slots(["cc"], jobs, mut results, io)
+    testing::expect(results.len() == jobs.len())
+    for i, result in results {
+        match result {
+            CompileResult.Rejected => {
+                testing::expect(i == 1 || i == 3)
+                testing::expect(result.text.contains("broken${i}"))
+            }
+            CompileResult.Made => {
+                testing::expect(i != 1 && i != 3)
+                testing::expect(result.object.path == "${root}/.loose-${i}.o")
+                testing::expect(try fs::stat(result.object.path, io) != null)
+            }
+        }
+    }
+    try fs::remove_tree(root, io)
 }

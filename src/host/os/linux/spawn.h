@@ -31,6 +31,10 @@ static int launch_tool(void *arg) {
             goto failed;
         }
     }
+    if (l->group && setpgid(0, 0) != 0) {
+        err = errno;
+        goto failed;
+    }
     if (l->cwd != NULL && chdir(l->cwd) < 0) {
         err = errno;
         goto failed;

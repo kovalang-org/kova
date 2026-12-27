@@ -158,6 +158,17 @@ bool kovac_host_exited(int32_t pid) {
     return WaitForSingleObject(kova_handle(pid), 0) == WAIT_OBJECT_0;
 }
 
+bool kovac_host_killed(int32_t pid) {
+    DWORD code;
+    return GetExitCodeProcess(kova_handle(pid), &code) && kova_exit_signal(code) != 0;
+}
+
+void kovac_host_end_compiler(int32_t pid, bool interrupted) {
+    // The console sends Ctrl-C to the children too.
+    if (interrupted || kovac_host_interrupted()) WaitForSingleObject(kova_handle(pid), 200);
+    kovac_host_kill(pid);
+}
+
 // With all it started, after its own end too: under a time limit nothing of it is to stay.
 void kovac_host_kill(int32_t pid) {
     const HANDLE job = kovac_host_job_of(pid, false);

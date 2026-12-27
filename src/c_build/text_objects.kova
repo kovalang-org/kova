@@ -55,10 +55,14 @@ fn text_env(env: []String) List<String> {
     return out
 }
 
-// The object of `source` from the cache or into it, or the compiler's errors. Null where this
-// cache can't answer for the source: the caller then compiles it as without a cache, and
-// reports what the preprocessor failed on.
-//
+struct TextMiss {
+    job: TextJob,
+    seen: TextInputs,
+    tool: store::Key,
+    record: String,
+    dirs: List<?Stamp>,
+}
+
 // The caller admits only Kova's own flags (`cacheable_command`). None names a module, a profile
 // or a plugin, or asks for debug information, which would hold the working directory. `std`'s
 // C, compiled on a Mac under a sanitizer or from a live tree, has an `--include`.
@@ -68,8 +72,9 @@ fn (batch: mut Objects)->text_object(
     env: []String,
     cwd: String,
     out: String,
+    miss: mut ?TextMiss,
     io: std::Io,
-) ?CompileResult!CompileError {
+) ?CompiledObject {
     if batch.cache == null || !source.path.ends_with(".c") {
         return null
     }
@@ -88,50 +93,62 @@ fn (batch: mut Objects)->text_object(
     if record == null {
         return null
     }
-    var inputs = List<String>.new()
-    for file in seen.files {
-        inputs->push(source.input_path(cwd, file.name))
-    }
     if batch.cache == null {
         return null
     }
     if pin_text_object(batch.cache, batch.dir, out, record, source.in_std, io) {
-        return CompileResult.Made{
-            object: CompiledObject{ path: out.clone(), inputs: own inputs, cached: true },
-        }
+        return seen.object(source, cwd, out, true)
     }
     batch.missed = true
     let dirs: List<?Stamp> = seen.directories(cwd, batch.dir, io)
+    miss.* = TextMiss{
+        job: own job,
+        seen: own seen,
+        tool: tool,
+        record: own record,
+        dirs: own dirs,
+    }
+    return null
+}
+
+fn (seen: TextInputs).object(
+    source: SourceJob,
+    cwd: String,
+    out: String,
+    cached: bool,
+) CompiledObject {
+    var inputs = List<String>.new()
+    for file in seen.files {
+        inputs->push(source.input_path(cwd, file.name))
+    }
+    return CompiledObject{ path: out.clone(), inputs: own inputs, cached: cached }
+}
+
+fn (miss: TextMiss).finish(
+    cache: fs::Dir,
+    dir: String,
+    source: SourceJob,
+    io: std::Io,
+) CompiledObject {
+    let job: TextJob = miss.job
+    let seen: TextInputs = miss.seen
+    let out: String = job.out
     let deps = "${out}.d"
-    let run: CompileRun!host::RunError = batch.compile_c(
-        words,
-        env.clone(),
-        cwd,
-        out,
-        deps,
-        false,
-        io,
-    )
-    if run.error != null {
-        return CompileError.Tool{ why: run.error }
-    }
-    if run.result.term != host::Term.Exited{ code: 0 } {
-        return rejected(own run.result)
-    }
     // A change undone while the source compiled leaves the same bytes, but a new change time
     // on the file or its directory, or another file in the compile's own list.
     if (
         seen.lists_same(deps, out, io)
         && job.inputs(io) == seen
-        && seen.directories(cwd, batch.dir, io) == dirs
+        && seen.directories(job.cwd, dir, io) == miss.dirs
         && !job.precompiled()
-        && job.identity(io) == tool
-        && object_key(env, words, seen.digest(tool), source.generated, io) == record
+        && job.identity(io) == miss.tool
+        && object_key(job.env, job.words, seen.digest(miss.tool), source.generated, io)
+            == miss.record
     ) {
         let name: String = object_token(io)
         let kept: !std::IoError = keep_object(
-            batch.cache,
-            record,
+            cache,
+            miss.record,
             object_file(name, source.in_std),
             out,
             name.bytes().clone(),
@@ -139,7 +156,7 @@ fn (batch: mut Objects)->text_object(
         )
         if kept.error != null {}
     }
-    return CompileResult.Made{ object: CompiledObject{ path: out.clone(), inputs: own inputs, .. } }
+    return seen.object(source, job.cwd, out, false)
 }
 
 fn pin_text_object(

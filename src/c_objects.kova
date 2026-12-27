@@ -27,8 +27,6 @@ pub fn compile_package_sources(
 // Compile the source slots of a cold native build, including dependencies.
 // Source owners in `build` index `packages` (root row, then dependency rows).
 // The first failing slot is the first in link order, not the first to finish.
-// This cold path runs serially; the order of objects and errors does not
-// depend on the compiler job schedule.
 pub fn compile_c_sources(
     build: package::Cbuild,
     packages: package::Packages,
@@ -38,7 +36,8 @@ pub fn compile_c_sources(
 ) c_build::BatchResult!c_build::CompileError {
     let words: List<String> = flags.object_words(c_build::Flavor.Package)
     var results = List<c_build::CompileResult>.new()
-    for i, source in build.sources {
+    var jobs = List<c_build::SourceJob>.new()
+    for source in build.sources {
         let pkg: ?package::Package = packages.get(u32(source.owner))
         if pkg == null || pkg.c_src == null {
             panic("C source without a package manifest")
@@ -49,18 +48,18 @@ pub fn compile_c_sources(
         if pkg.dep && host::this_names() != host::Names.Windows {
             job.shown = "${pkg.name}@${pkg.version}"
         }
-        let result: c_build::CompileResult!c_build::CompileError = objects->one(words, job, io)
-        if result.error != null {
-            let problem: c_build::CompileError = result.error
-            if problem == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
-                return c_build::BatchResult.Rejected{
-                    source: i,
-                    text: "error: there is no C compiler `${words[0]}`, to build the C sources `[c]` lists: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
-                }
+        jobs->push(own job)
+    }
+    let compiled: !c_build::CompileError = objects->slots(words, jobs, mut results, io)
+    if compiled.error != null {
+        let problem: c_build::CompileError = compiled.error
+        if problem == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
+            return c_build::BatchResult.Rejected{
+                source: results.len(),
+                text: "error: there is no C compiler `${words[0]}`, to build the C sources `[c]` lists: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
             }
-            return problem
         }
-        results->push(own result)
+        return problem
     }
     // Every source has run before diagnostics are selected.
     var made = List<c_build::CompiledObject>.new()

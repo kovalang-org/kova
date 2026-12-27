@@ -1,7 +1,7 @@
 // ---- the signal scope ----
 
 // The signals that end a process by default, caught while a scope is open. The terminal sends
-// SIGINT and SIGQUIT to the whole process group, so the children, all in that group, have them
+// SIGINT and SIGQUIT to the whole process group, so children in that group have them
 // already: only TERM and HUP are forwarded.
 static const int kovac_host_caught[4] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
 static struct sigaction kovac_host_caught_old[4];
@@ -71,6 +71,17 @@ int32_t kovac_host_scope_end(void) {
 bool kovac_host_interrupted(void) {
     const uint32_t sig = atomic_load(&kovac_host_signalled);
     return sig != 0 && sig != KOVA_HOST_FORGOTTEN;
+}
+
+// A private group didn't receive the terminal signal. Give the driver time
+// to remove its temporary files before forcing the whole group down.
+void kovac_host_end_compiler(int32_t pid, bool interrupted) {
+    if (interrupted) {
+        const uint32_t sig = atomic_load(&kovac_host_signalled);
+        kill(-pid, sig && sig != KOVA_HOST_FORGOTTEN ? (int)sig : SIGTERM);
+        poll(NULL, 0, 200);
+    }
+    kill(-pid, SIGKILL);
 }
 
 int32_t kovac_host_track(int32_t pid) {

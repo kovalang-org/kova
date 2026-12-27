@@ -4,6 +4,8 @@ import std
 import std::ascii
 import std::fs
 import std::hex
+import std::math
+import std::mem
 import std::path
 import kova_compiler::core
 import kova_compiler::host
@@ -130,6 +132,9 @@ pub fn (source: SourceJob).words(prefix: []String) List<String> {
 }
 
 pub enum CompileError implements std::Error, std::Equality {
+    Killed {
+        term: host::Term,
+    },
     Unsupported,
     File {
         why: std::IoError,
@@ -194,26 +199,15 @@ pub fn (batch: mut Objects)->compile(
     io: std::Io,
 ) BatchResult!CompileError {
     var objects = List<CompiledObject>.new()
-    var first: ?BatchResult = null
-    for i, source in sources {
-        let made: CompileResult!CompileError = batch->object_one(prefix, source, io)
-        if made.error != null {
-            batch->sweep_misses(io)
-            return made.error
-        }
-        let result: CompileResult = own made
+    var results = List<CompileResult>.new()
+    try batch->slots(prefix, sources, mut results, io)
+    for i, result in results {
         match result {
-            CompileResult.Made => objects->push(own result.object)
+            CompileResult.Made => objects->push(result.object.clone())
             CompileResult.Rejected => {
-                if first == null {
-                    first = BatchResult.Rejected{ source: i, text: own result.text }
-                }
+                return BatchResult.Rejected{ source: i, text: result.text.clone() }
             }
         }
-    }
-    batch->sweep_misses(io)
-    if first != null {
-        return first
     }
     return BatchResult.Made{ objects: own objects }
 }
@@ -223,12 +217,9 @@ pub fn (batch: mut Objects)->one(
     source: SourceJob,
     io: std::Io,
 ) CompileResult!CompileError {
-    let made: CompileResult!CompileError = batch->object_one(prefix, source, io)
-    batch->sweep_misses(io)
-    if made.error != null {
-        return made.error
-    }
-    return made
+    var results = List<CompileResult>.new()
+    try batch->slots(prefix, [source.clone()], mut results, io)
+    return results->remove_at(0)
 }
 
 // The compiler build passes absolute library search paths and selects LLD
@@ -392,11 +383,123 @@ fn (seen: mut Digests)->primary(cwd: String, source: SourceJob) ?Primary {
     return Primary{ path: own path, stamp: stamp, digest: digest }
 }
 
-fn (batch: mut Objects)->object_one(
+// Bound live traces and preprocessor text independently of package size.
+// Keep window boundaries fixed: a lookup must see the same earlier publications
+// with one CPU and many. Only the number of simultaneous children varies.
+const WINDOW: usize = 12
+
+struct ObjectPlan {
+    ready: ?CompileResult = null,
+    proof: List<u8> = List<u8>.new(),
+    words: List<String> = List<String>.new(),
+    env: ?List<String> = null,
+    cwd: String = "",
+    out: String = "",
+    input: ?ObjectInput = null,
+    text: ?TextMiss = null,
+    trace: ?host::IncludeTrace = null,
+    inputs: List<String> = List<String>.new(),
+    cause: ?CompileError = null,
+}
+
+// A rejected source is a result, not a task failure. Publish in source order.
+pub fn (batch: mut Objects)->slots(
+    prefix: []String,
+    sources: []SourceJob,
+    results: mut List<CompileResult>,
+    io: std::Io,
+) !CompileError {
+    var start: usize = 0
+    for start < sources.len() {
+        let end: usize = math::min(start + WINDOW, sources.len())
+        let made: !CompileError = batch->window(prefix, sources[start..<end], mut results, io)
+        batch->sweep_misses(io)
+        if made.error != null {
+            return made.error
+        }
+        start = end
+    }
+}
+
+// Extra CC arguments may request shared side outputs (e.g. -save-temps).
+// A plain driver need not be one we can observe to get independent outputs.
+fn (batch: Objects).independent_commands() bool {
+    let cc: List<String> = host::configured_cc(batch.env)
+    return (
+        (cc.len() <= 1 || cacheable_command(cc))
+        && host::env_value(batch.env, "DEPENDENCIES_OUTPUT") == null
+        && host::env_value(batch.env, "SUNPRO_DEPENDENCIES") == null
+    )
+}
+
+fn (batch: mut Objects)->window(
+    prefix: []String,
+    sources: []SourceJob,
+    results: mut List<CompileResult>,
+    io: std::Io,
+) !CompileError {
+    var plans = List<ObjectPlan>.new()
+    var misses: usize = 0
+    var failed: ?CompileError = null
+    for source in sources {
+        // A hit after a miss belongs after that miss's proof, too.
+        var proof = List<u8>.new()
+        mem::swap(mut proof, mut batch.evidence.bytes)
+        var plan: ObjectPlan!CompileError = batch->prepare(prefix, source, io)
+        mem::swap(mut proof, mut batch.evidence.bytes)
+        if plan.error != null {
+            failed = plan.error
+            break
+        }
+        plan.proof = own proof
+        if plan.ready == null {
+            misses += 1
+        }
+        plans->push(own plan)
+    }
+    var workers: usize = 1
+    if misses > 1 && batch.independent_commands() {
+        let cpu = io.cpu()
+        workers = host::tool_workers(cpu)
+    }
+    if workers > 1 {
+        // Each failure can stop only the suffix after it. Earlier jobs must
+        // finish: one may have the error a serial build would report first.
+        var stops = List<std::Stop>.new()
+        for _ in plans {
+            stops->push(std::Stop.new())
+        }
+        taskgroup (io, limit: workers) {
+            for i, plan in mut plans {
+                if plan.ready == null {
+                    spawn plan->execute(sources[i], batch.env, stops[i], stops[(i + 1)..], io)
+                }
+            }
+        }
+    } else {
+        for i, plan in mut plans {
+            if plan.ready == null {
+                plan->execute(sources[i], batch.env, std::Stop.new(), [], io)
+                if plan.cause != null {
+                    break
+                }
+            }
+        }
+    }
+    for i, plan in mut plans {
+        batch.evidence->append_proof(plan.proof)
+        results->push(try batch->finish_object(sources[i], mut plan, io))
+    }
+    if failed != null {
+        return failed
+    }
+}
+
+fn (batch: mut Objects)->prepare(
     prefix: []String,
     source: SourceJob,
     io: std::Io,
-) CompileResult!CompileError {
+) ObjectPlan!CompileError {
     var words: List<String> = source.words(prefix)
     let prepared: String!std::IoError = source.working_dir(batch.dir, io)
     if prepared.error != null {
@@ -419,11 +522,20 @@ fn (batch: mut Objects)->object_one(
         env = null
     }
     var input: ?ObjectInput = null
+    var text: ?TextMiss = null
     if batch.by_text {
         if env != null {
-            let made: ?CompileResult = try batch->text_object(source, words, env, cwd, out, io)
-            if made != null {
-                return made
+            let hit: ?CompiledObject = batch->text_object(
+                source,
+                words,
+                env,
+                cwd,
+                out,
+                mut text,
+                io,
+            )
+            if hit != null {
+                return ObjectPlan{ ready: CompileResult.Made{ object: own hit }, .. }
             }
         }
     } else {
@@ -441,7 +553,7 @@ fn (batch: mut Objects)->object_one(
             io,
         )
         if hit.error == null && hit != null {
-            return CompileResult.Made{ object: own hit }
+            return ObjectPlan{ ready: CompileResult.Made{ object: own hit }, .. }
         }
         // Never publish an alias. Each fallback must prove the define unused
         // again and validate the ordinary record's complete include trace.
@@ -465,7 +577,7 @@ fn (batch: mut Objects)->object_one(
                     io,
                 )
                 if reused.error == null && reused != null {
-                    return CompileResult.Made{ object: own reused }
+                    return ObjectPlan{ ready: CompileResult.Made{ object: own reused }, .. }
                 }
             }
         }
@@ -480,40 +592,91 @@ fn (batch: mut Objects)->object_one(
             out = "${scratch}/${path::basename(out)}"
         }
     }
-    let deps = "${out}.d"
-    let ran: CompileRun!host::RunError = batch.compile_c(
-        words,
+    return ObjectPlan{
+        words: own words,
+        env: own env,
+        cwd: own cwd,
+        out: own out,
+        input: own input,
+        text: own text,
+        ..
+    }
+}
+
+fn (plan: mut ObjectPlan)->execute(
+    source: SourceJob,
+    env: List<String>,
+    stop: std::Stop,
+    later: []std::Stop,
+    io: std::Io,
+) {
+    let deps = "${plan.out}.d"
+    let ran: CompileRun!host::RunError = compile_c(
         env,
-        cwd,
-        out,
+        plan.words,
+        plan.env,
+        plan.cwd,
+        plan.out,
         deps,
-        input != null,
+        plan.input != null,
+        stop,
         io,
     )
     if ran.error != null {
-        return CompileError.Tool{ why: ran.error }
+        plan.cause = CompileError.Tool{ why: ran.error }
+    } else if ran.result.term.killer() != null {
+        plan.cause = CompileError.Killed{ term: ran.result.term }
+    } else if ran.result.term != host::Term.Exited{ code: 0 } {
+        plan.ready = rejected(own ran.result)
+    } else if plan.text == null {
+        let read: List<String>!std::IoError = source.read_inputs(plan.cwd, deps, plan.out, io)
+        if read.error != null {
+            plan.cause = CompileError.File{ why: read.error }
+        } else {
+            plan.inputs = own read
+            plan.trace = own ran.trace
+        }
     }
-    let run: CompileRun = own ran
-    if run.result.term != host::Term.Exited{ code: 0 } {
-        return rejected(own run.result)
+    if plan.cause != null {
+        for next in later {
+            next.request()
+        }
     }
-    let read: List<String>!std::IoError = source.read_inputs(cwd, deps, out, io)
-    if read.error != null {
-        return CompileError.File{ why: read.error }
+}
+
+fn (batch: mut Objects)->finish_object(
+    source: SourceJob,
+    plan: mut ObjectPlan,
+    io: std::Io,
+) CompileResult!CompileError {
+    let ready: ?CompileResult = mem::replace(mut plan.ready, null)
+    if ready != null {
+        return ready
     }
-    var inputs: List<String> = own read
+    if plan.cause != null {
+        return plan.cause
+    }
+    let cwd: String = plan.cwd
+    let out: String = mem::replace(mut plan.out, "")
+    let input: ?ObjectInput = plan.input
+    let env: ?List<String> = plan.env
+    let words: []String = plan.words
+    if plan.text != null && batch.cache != null {
+        return CompileResult.Made{ object: plan.text.finish(batch.cache, batch.dir, source, io) }
+    }
+    var inputs: List<String> = mem::replace(mut plan.inputs, List<String>.new())
     let before: usize = batch.evidence.bytes.len()
     if (
         input != null
         && batch.cache != null
         && env != null
-        && run.trace != null
+        && plan.trace != null
         && object_key(env, words, input.primary.digest, source.generated, io) == input.record
     ) {
         let kept: !std::IoError = input.keep(
             batch.cache,
             cwd,
-            run.trace,
+            plan.trace,
             inputs,
             out,
             source,
@@ -537,18 +700,20 @@ fn rejected(result: own host::RunResult) CompileResult {
     return CompileResult.Rejected{ text: own text }
 }
 
-fn (batch: Objects).compile_c(
+fn compile_c(
+    inherited: List<String>,
     words: []String,
     settings: ?List<String>,
     cwd: String,
     out: String,
     deps: String,
     observe: bool,
+    stop: std::Stop,
     io: std::Io,
 ) CompileRun!host::RunError {
     var argv = List<String>.new()
     target::append_c_flags(mut argv, words)
-    var env: List<String> = settings.clone() ?? batch.env.clone()
+    var env: List<String> = settings.clone() ?? inherited.clone()
     let here: String
     if virtual_cwd_driver(words[0]) {
         here = host::TRACE_VIRTUAL_CWD
@@ -567,7 +732,8 @@ fn (batch: Objects).compile_c(
         }
     }
     target::append_c_flags(mut argv, ["-o", out.clone(), "-MD", "-MF", deps.clone()])
-    let options = host::RunOptions{ cwd: cwd.clone(), env: own env, .. }
+    var options = host::RunOptions{ cwd: cwd.clone(), env: own env, .. }
+    options.batch_stop = stop.after(0ms)
     if !observe {
         let result: host::RunResult = try host::run_c_compile(argv, options, io)
         return CompileRun{ result: own result, trace: null }
@@ -578,6 +744,9 @@ fn (batch: Objects).compile_c(
             var timeless = List<String>.from([argv[0].clone(), "-imacros", own poison])
             target::append_c_flags(mut timeless, argv[1..])
             let run: host::ObservedRun = try host::run_observed(timeless, options, io)
+            if run.result.term.killer() != null {
+                return CompileRun{ result: own run.result, trace: null }
+            }
             if run.result.term != host::Term.Exited{ code: 0 } {
                 // It uses the clock, or is wrong: the plain compile says which, and nothing is kept.
                 let result: host::RunResult = try host::run_c_compile(argv, options, io)
@@ -678,7 +847,13 @@ fn unused_define(
     if configured == null || configured != clang_job(job, options, io) {
         return false
     }
-    let actual: ?List<u8> = preprocess(words, map, options.clone(), name, io)
+    let actual: ?List<u8> = preprocess(
+        words,
+        map,
+        host::RunOptions{ cwd: cwd.clone(), env: env.clone(), .. },
+        name,
+        io,
+    )
     if actual == null || actual.len() == 0 {
         return false
     }

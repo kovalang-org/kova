@@ -18,6 +18,7 @@ struct launcher {
     const int32_t *stdio, *keep;
     size_t stdio_len, keep_len;
     void *trace;
+    bool group;
     int error;
 };
 

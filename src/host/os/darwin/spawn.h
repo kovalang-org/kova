@@ -12,7 +12,8 @@ static int launch_stopped(struct launcher *l, int32_t *pid) {
 // standard streams and the descriptors `kova` was started with, as far as they are open past
 // exec now, and those the caller keeps.
 static int kovac_host_inherit(posix_spawn_file_actions_t *actions, const int32_t *stdio, size_t stdio_len, short *spawn_flags) {
-    if (kovac_host_launch.status != 0) return 0;
+    // Build and check also launch tools concurrently. With no launch snapshot
+    // only standard streams and explicitly kept descriptors are inherited.
     *spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
     int err = 0;
     for (int i = 0; i < 3 && err == 0; i++) {

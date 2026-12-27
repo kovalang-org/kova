@@ -1,6 +1,7 @@
 //! A rolling sample, never a sleep. The optimiser refreshes the older end
 //! so that a long build doesn't average away a neighbour that just started.
 import c
+import std
 
 struct Load {
     wall: u64 = 0,
@@ -108,6 +109,40 @@ pub fn Budget.begin() Budget {
         b.recent = sample(mut b.counters[0..])
     }
     return b
+}
+
+// External compilers consume the budget themselves. A second sample would
+// count our own children as other builds (process_cpu_ns excludes them).
+pub fn tool_workers(cpu: std::Cpu) usize {
+    let allowed: usize = cpu.parallelism()
+    if allowed == 1 {
+        return allowed
+    }
+    let budget = Budget.begin()
+    var capacity: u64 = u64(allowed)
+    if budget.counters.len() != 0 && budget.recent.quota < capacity {
+        capacity = budget.recent.quota
+    }
+    // Two capture pipes, launch and observation descriptors, and room for
+    // transient opens. Windows uses handles and has no open-file rlimit.
+    let limits: [7]u64!SystemError = inherited_limits()
+    if limits.error != null || limits[6] <= 1 {
+        return 1
+    }
+    if limits[5] != u64.MAX {
+        let open: List<i32>!LaunchError = open_fds()
+        if open.error != null || limits[5] <= u64(open.len()) {
+            return 1
+        }
+        let files: u64 = (limits[5] - u64(open.len())) / 12
+        if files < capacity {
+            capacity = files
+        }
+    }
+    if capacity == 0 {
+        return 1
+    }
+    return usize(capacity)
 }
 
 pub fn (b: mut Budget)->refresh() {

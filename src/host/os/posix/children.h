@@ -20,6 +20,14 @@ bool kovac_host_exited(int32_t pid) {
     return waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | WNOHANG) == 0 && info.si_pid != 0;
 }
 
+bool kovac_host_killed(int32_t pid) {
+    siginfo_t info = {0};
+    while (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT) != 0) {
+        if (errno != EINTR) return false;
+    }
+    return info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED;
+}
+
 int32_t kovac_host_wait_exited(int32_t pid) {
     siginfo_t info;
     while (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT) != 0) {

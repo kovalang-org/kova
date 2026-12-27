@@ -47,6 +47,8 @@ pub struct RunOptions {
     pub test_timeout: ?u32 = null,
     // The file it runs, as `Spawn`'s.
     pub file: String = "",
+    // A compiler in a batch: stop its whole group on a launch or capture failure elsewhere.
+    pub batch_stop: ?std::Stop = null,
 }
 
 // How a child ran: how it ended and all it wrote.
@@ -132,7 +134,10 @@ fn run_process(
     until: own ?std::Stop,
     trace: mut IncludeTrace,
 ) RunResult!RunError {
-    if check_interrupted().error != null {
+    if (
+        check_interrupted().error != null
+        || (options.batch_stop != null && options.batch_stop.requested())
+    ) {
         return RunError.Interrupted
     }
     var how = Spawn{ cwd: options.cwd.clone(), stdin: options.stdin, line: options.line, .. }
@@ -156,6 +161,9 @@ fn run_process(
         }
         capture.until = own until
     }
+    if options.batch_stop != null {
+        how.group = true
+    }
     how.stdout = Stream.Fd{ fd: capture.out.write }
     how.stderr = Stream.Fd{ fd: capture.err.write }
     if observe && !trace->start(0) {
@@ -169,7 +177,12 @@ fn run_process(
         return RunError.System{ errno: started.error.errno }
     }
     var child: Child = own started
-    let ran: RunResult!RunError = capture->watched(mut child, observe, mut trace)
+    let ran: RunResult!RunError = capture->watched(
+        mut child,
+        observe,
+        options.batch_stop,
+        mut trace,
+    )
     if check_interrupted().error != null {
         return RunError.Interrupted
     }
@@ -226,18 +239,22 @@ pub fn (capture: mut Capture)->close_writers() {
 // Without a limit it reads on for as long as any process holds the child's streams open.
 pub fn (capture: mut Capture)->finish(child: mut Child) RunResult!RunError {
     var trace = IncludeTrace{ .. }
-    return try capture->watched(mut child, false, mut trace)
+    return try capture->watched(mut child, false, null, mut trace)
 }
 
 fn (capture: mut Capture)->watched(
     child: mut Child,
     observe: bool,
+    stop: ?std::Stop,
     trace: mut IncludeTrace,
 ) RunResult!RunError {
     capture->close_writers()
     var result = RunResult.empty()
-    let expired: bool!RunError = capture->drain(child.pid, observe, mut result)
-    if expired.error != null && observe {
+    let expired: bool!RunError = capture->drain(child.pid, observe, stop, mut result)
+    if expired.error != null && stop != null {
+        // The leader is still waitable: its process group cannot have been reused.
+        end_compiler(child.pid, expired.error == RunError.Interrupted)
+    } else if expired.error != null && observe {
         child.kill()
     }
     trace->join()
@@ -438,14 +455,36 @@ pub fn abandoned() bool {
     return c::kovac_host_ready(input, 1, -1, 0) == 1 && c::kovac_host_read(0, mut byte, 1) == 0
 }
 
+#c(blocks)
+fn end_compiler(pid: i32, interrupted: bool) {
+    c::kovac_host_end_compiler(pid, interrupted)
+}
+
 // Reads both pipes to their ends, and watches the leader meanwhile; whether its deadline passed.
 #c(blocks)
-fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!RunError {
+fn (s: mut Capture)->drain(
+    pid: i32,
+    observe: bool,
+    stop: ?std::Stop,
+    result: mut RunResult,
+) bool!RunError {
     let tree: bool = s.limit != null || (s.until != null && s.input == null)
-    var watch: Watch = try Watch.start(pid, s.limit, tree, observe)
+    let poll: bool = observe || stop != null
+    var watch: Watch = try Watch.start(pid, s.limit, tree, poll)
     var buffer = List<u8>.filled(65536, 0)
-    for s.out.read != -1 || s.err.read != -1 || watch.active {
-        if observe && check_interrupted().error != null {
+    for {
+        if !watch.active {
+            // A killed driver may leave descendants holding either pipe or neither.
+            // Don't wait for their output, even if they have left the group.
+            if stop != null && c::kovac_host_killed(pid) {
+                c::kovac_host_end_compiler(pid, false)
+                break
+            }
+            if s.out.read == -1 && s.err.read == -1 {
+                break
+            }
+        }
+        if (poll && check_interrupted().error != null) || (stop != null && stop.requested()) {
             return RunError.Interrupted
         }
         if (
@@ -483,7 +522,7 @@ fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!
             timeout = i32(math_min(left, 1 << 30))
         } else if s.until != null && !watch.expired {
             timeout = 10
-        } else if observe {
+        } else if poll {
             // Even with no output left, allow interruption before joining the observer.
             timeout = 100
         } else {

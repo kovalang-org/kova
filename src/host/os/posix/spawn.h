@@ -34,7 +34,7 @@ int32_t kovac_host_spawn(const uint8_t *words, size_t words_len, size_t count, c
     const char *exe = exe_copy != NULL ? exe_copy : argv[0];
     *exec_error = 0;
     if (trace) {
-        struct launcher l = {exe, cwd_copy, argv, envp, stdio, keep, stdio_len, keep_len, trace, 0};
+        struct launcher l = {exe, cwd_copy, argv, envp, stdio, keep, stdio_len, keep_len, trace, group, 0};
         err = launch_stopped(&l, pid);
         *exec_error = l.error;
         goto words;
