@@ -45,36 +45,26 @@ fn (s: mut Walk)->reclaim(b: mut BodyInput, c: mut Rules) {
     mem::swap(mut s.out, mut c.out)
 }
 
-// The operators a numeric bound grants on two operands of its parameter.
-fn (s: Walk).parameter_operator(
+fn parameter_grants(bounds: u8, op: ast::BinOp) bool {
+    let grant: ?tables::RulesGrantKey = binary_grant(op)
+    return grant != null && tables::grant_met(bounds, grant)
+}
+
+fn (s: Walk).valid_parameter_shift(
     a: ast::Arena,
-    bounds: u8,
     op: ast::BinOp,
-    lhs: checked::ExprId,
     rhs: checked::ExprId,
     r: ast::ExprRef,
 ) bool {
-    if bounds == 0 || s.out.expr(lhs).type != s.out.expr(rhs).type {
-        return false
+    if op != ast::BinOp.Shl && op != ast::BinOp.Shr {
+        return true
     }
-    match op {
-        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return true
-        ast::BinOp.Div, ast::BinOp.Rem => {
-            return tables::grant_met(bounds, tables::RulesGrantKey.Divide)
-        }
-        ast::BinOp.Shl, ast::BinOp.Shr => {
-            if !tables::grant_met(bounds, tables::RulesGrantKey.Bits) {
-                return false
-            }
-            // A written amount has to be one the narrowest type shifts by.
-            let k: ast::ExprKind = a.expr(r.strip_parens(a)).kind
-            match k {
-                ast::ExprKind.Int => return !k.negative && k.magnitude < 8
-                ast::ExprKind.Unary => return s.runtime_number(rhs)
-                _ => return true
-            }
-        }
-        _ => return op.is_arithmetic() && tables::grant_met(bounds, tables::RulesGrantKey.Bits)
+    // A written amount has to be one the narrowest type shifts by.
+    let k: ast::ExprKind = a.expr(r.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Int => return !k.negative && k.magnitude < 8
+        ast::ExprKind.Unary => return s.runtime_number(rhs)
+        _ => return true
     }
 }
 
@@ -447,45 +437,43 @@ fn (s: mut Walk)->parameter_shift(
     b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
-    e: ast::ExprRef,
     t: checked::Type,
+    op: ast::BinOp,
+    start: u32,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    suffix: String,
 ) bool {
+    if op != ast::BinOp.Shl && op != ast::BinOp.Shr {
+        return false
+    }
     let bounds: u8 = b.types.param_numeric_bound(t)
     if !tables::grant_met(bounds, tables::RulesGrantKey.Bits) {
         return false
     }
-    let k: ast::ExprKind = a.expr(e).kind
-    match k {
-        ast::ExprKind.Binary => {
-            if k.op != ast::BinOp.Shl && k.op != ast::BinOp.Shr {
+    let amount: ast::ExprKind = a.expr(rhs.strip_parens(a)).kind
+    match amount {
+        ast::ExprKind.Int => {
+            if amount.negative || amount.magnitude < 8 {
                 return false
             }
-            let amount: ast::ExprKind = a.expr(k.rhs.strip_parens(a)).kind
-            match amount {
-                ast::ExprKind.Int => {
-                    if amount.negative || amount.magnitude < 8 {
-                        return false
-                    }
-                    let spelled: String = tables::spelled_in(bounds)
-                    let narrow: String
-                    if (bounds & tables::SIGNED_BOUND) != 0 {
-                        narrow = "i8"
-                    } else {
-                        narrow = "u8"
-                    }
-                    let ty: String = b.table_type_name(t, src)
-                    let symbol: String = k.op.symbol()
-                    s.reports->add(
-                        src,
-                        k.op_start,
-                        "shift-amount",
-                        "`${symbol}` shifts ${diag::an(ty)} by ${amount.magnitude}, and ${diag::an(narrow)}, which `${spelled}` admits, shifts by 0 to 7, so it fails a check every time for one",
-                        "shift by 0 to 7, as every type `${spelled}` admits does; or by an amount the caller passes, as `${source_of(src, a, k.lhs)} ${symbol} k` with `k: ${ty}`",
-                    )
-                    return true
-                }
-                _ => return false
+            let spelled: String = tables::spelled_in(bounds)
+            let narrow: String
+            if (bounds & tables::SIGNED_BOUND) != 0 {
+                narrow = "i8"
+            } else {
+                narrow = "u8"
             }
+            let ty: String = b.table_type_name(t, src)
+            let symbol: String = "${op.symbol()}${suffix}"
+            s.reports->add(
+                src,
+                start,
+                "shift-amount",
+                "`${symbol}` shifts ${diag::an(ty)} by ${amount.magnitude}, and ${diag::an(narrow)}, which `${spelled}` admits, shifts by 0 to 7, so it fails a check every time for one",
+                "shift by 0 to 7, as every type `${spelled}` admits does; or by an amount the caller passes, as `${source_of(src, a, lhs)} ${symbol} k` with `k: ${ty}`",
+            )
+            return true
         }
         _ => return false
     }
@@ -499,6 +487,7 @@ fn (s: mut Walk)->parameter_zero(
     op: ast::BinOp,
     divisor: ast::ExprRef,
     bounds: u8,
+    suffix: String,
 ) bool {
     if (op != ast::BinOp.Div && op != ast::BinOp.Rem) || (bounds & tables::INTEGER_BOUND) == 0 {
         return false
@@ -513,6 +502,6 @@ fn (s: mut Walk)->parameter_zero(
             return false
         }
     }
-    report_zero_divisor(mut s.reports, src, a, op, divisor, op.symbol())
+    report_zero_divisor(mut s.reports, src, a, op, divisor, "${op.symbol()}${suffix}")
     return true
 }
