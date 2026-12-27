@@ -3,6 +3,7 @@ import std::fs
 import std::testing
 import kova_compiler::diag
 import kova_compiler::host
+import kova_compiler::package
 
 struct ApplyFixture implements ApplyPackage {
     path: String,
@@ -103,4 +104,47 @@ fn check_apply_modes(other: bool, status: u8, summary: String, io: std::Io) !std
     )
     testing::expect(p.verified == 3 && p.dev == 2)
     try fs::remove_tree(dir, io)
+}
+
+test "a manifest edit cannot target the generated version module" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/src/main.kova", "fn main() {}\n", io)
+    let first = "name = \"demo\"\n"
+    try put_product("${dir}/kova.toml", "${first}${first}version = \"0.1.0\"\n", io)
+    var layout = package::Layout.new()
+    var reports = diag::DiagnosticList.capturing_lines()
+    let local: package::Local = try package::local_files(
+        dir,
+        package::Programs.None,
+        false,
+        mut layout,
+        mut reports,
+        io,
+    )
+    let loaded: Read = try read_sources(dir, local.files, local, [], false, io)
+    try fs::remove_tree(dir, io)
+    testing::expect(loaded.sources.len() == 2 && loaded.sources[0].editable())
+    let version: diag::Source = loaded.sources[1]
+    testing::expect(version.module == "demo::kova_toml" && version.name != "kova.toml")
+    testing::expect(!version.editable())
+
+    // Only the diagnostic has the manifest's location. Neither edit command has its text.
+    var snapshot = FixSnapshot{
+        diags: selection_diagnostics(own reports),
+        sources: own loaded.sources,
+        ..
+    }
+    testing::expect(snapshot.diags[0].file == "kova.toml")
+    let at = u32(first.len())
+    snapshot.diags[0].edit->push(applied_piece(at, at + at, ""))
+    var check = FixedRecheck{ result: null, .. }
+    let report: String = try snapshot->check_fixes(mut check, FixOptions{ report: true, .. }, io)
+    testing::expect(report == "")
+    var passes = ApplyPasses.new(List<String>.from(["manifest-key"]))
+    let step: ApplyStep = passes->advance(own snapshot.diags, snapshot.sources, List<String>.new())
+    match step {
+        ApplyStep.Done => testing::expect(step.outcome.applied == 0 && step.outcome.left == 1)
+        ApplyStep.Write => panic("unexpected manifest write")
+    }
 }
