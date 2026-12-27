@@ -5,6 +5,7 @@ import std::ascii
 import std::crypto
 import std::env
 import std::math
+import std::path
 import std::process
 import std::time
 import kova_compiler::checked
@@ -204,23 +205,27 @@ fn host_dependent(name: String) bool {
 }
 
 struct TestLibrary {
-    module: String,
+    slot: usize,
     path: String,
     file: host::PinnedFile,
     digest: store::Key,
 }
 
-// The helper opens each library by path. Keep its file pinned through the run,
-// and bind CPU-dispatched code to this boot as well as the installed bytes.
+// A path can name a different library during launch and the original again at close.
+// Linux loads the hashed descriptor. Other hosts also check the enclosing directories.
 fn test_library(libraries: mut List<TestLibrary>, bin: String, module: String) ?store::Key {
+    let slot: ?usize = hosted::library_slot(module)
+    if slot == null {
+        return null
+    }
     for lib in libraries {
-        if lib.module == module {
+        if lib.slot == slot {
             return lib.digest
         }
     }
     let path: String = host::std_path(bin, module, host::running_target().os)
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
-    if file.error != null || !file.initial.regular() {
+    if file.error != null || !file.initial.regular() || file.descriptor() <= 2 {
         return null
     }
     let bytes: ?store::Key = executable_digest(file)
@@ -228,13 +233,40 @@ fn test_library(libraries: mut List<TestLibrary>, bin: String, module: String) ?
     if bytes == null || boot == null || !file.current(path) {
         return null
     }
-    var b = store::KeyBuilder.new(bytes, "test library", "1")
+    var b = store::KeyBuilder.new(bytes, "test library", "2")
     b->add(boot.id)
     let digest: store::Key = b.finish()
-    libraries->push(
-        TestLibrary{ module: module.clone(), path: own path, file: own file, digest: digest },
-    )
+    libraries->push(TestLibrary{ slot: slot, path: own path, file: own file, digest: digest })
     return digest
+}
+
+struct TestDirectory {
+    name: String,
+    stamp: host::FileStamp,
+}
+
+// A path-only loader can see another tree even if the original file is back by the
+// end of the run. Watch every directory through the install root. Swaps above it
+// are outside this check.
+fn test_directories(bin: String, deepest: String) ?List<TestDirectory> {
+    var dirs = List<TestDirectory>.new()
+    let root: String = path::dirname(bin)
+    for name in path::ancestors(path::dirname(deepest)) {
+        let stamp: ?host::FileStamp = host::local_stamp(name)
+        if stamp == null {
+            return null
+        }
+        dirs->push(TestDirectory{ name: name.clone(), stamp: stamp })
+        if name == root {
+            return dirs
+        }
+    }
+    return null
+}
+
+fn (dir: TestDirectory).current() bool {
+    let now: ?host::FileStamp = host::local_stamp(dir.name)
+    return now != null && now.producer_words() == dir.stamp.producer_words()
 }
 
 struct TestCache {
@@ -244,6 +276,7 @@ struct TestCache {
     // What each fragment leads to.
     reach: reach::Reach,
     libraries: List<TestLibrary>,
+    directories: List<TestDirectory>,
     runtime_path: String,
     runtime_file: host::PinnedFile,
 }
@@ -385,7 +418,7 @@ fn TestCache.pin(
         return null
     }
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(runtime)
-    if file.error != null || !file.initial.regular() {
+    if file.error != null || !file.initial.regular() || file.descriptor() <= 2 {
         return null
     }
     var base = store::KeyBuilder.new(build, "test pass", "6")
@@ -413,24 +446,57 @@ fn TestCache.pin(
         return null
     }
     let passes = Passes.open(blobs, build, name, shard, io)
-    return TestCache{
+    var dirs = List<TestDirectory>.new()
+    if !host::runs_on_linux() {
+        let deepest: String
+        if libraries.len() == 0 {
+            deepest = runtime
+        } else {
+            deepest = libraries[0].path
+        }
+        let checked_dirs: ?List<TestDirectory> = test_directories(bin, deepest)
+        if checked_dirs == null {
+            return null
+        }
+        dirs = own checked_dirs
+    }
+    let cache = TestCache{
         blobs: own blobs,
         passes: own passes,
         base: base,
         reach: reach::Reach.of(links),
         libraries: own libraries,
+        directories: own dirs,
         runtime_path: runtime.clone(),
         runtime_file: own file,
     }
+    if !host::runs_on_linux() && !cache.current() {
+        return null
+    }
+    return cache
+}
+
+fn pinned_at(file: host::PinnedFile, name: String) bool {
+    if host::runs_on_linux() {
+        return file.current(name)
+    }
+    // A symlink could switch targets without changing any enclosing directory.
+    let now: ?host::FileStamp = host::local_stamp(name)
+    return now != null && now.producer_words() == file.initial.producer_words()
 }
 
 fn (cache: TestCache).current() bool {
-    for lib in cache.libraries {
-        if !executable_stable(lib.file) || !lib.file.current(lib.path) {
+    for dir in cache.directories {
+        if !dir.current() {
             return false
         }
     }
-    return cache.runtime_file.current(cache.runtime_path)
+    for lib in cache.libraries {
+        if !executable_stable(lib.file) || !pinned_at(lib.file, lib.path) {
+            return false
+        }
+    }
+    return pinned_at(cache.runtime_file, cache.runtime_path)
 }
 
 fn (cache: own TestCache).close(io: std::Io) {

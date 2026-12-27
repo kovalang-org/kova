@@ -1,8 +1,8 @@
 //! The in-memory helper's entry after exec: `kova:exec-helper --internal-native-helper <launch
-//! state> <image fd> <report fd> [<runtime fd>]`. Its launcher sends the request through the
-//! image file and reads how setup went from the report's first byte once the helper ends, which
-//! tells a setup failure (status 125 and a byte) from any exit of the program. The compiler's
-//! command line, caches and workers never start here. Loading the image and entering it are
+//! state> <image fd> <report fd> [<runtime fd> <library fds…>]`. Its launcher sends the request
+//! through the image file. The report's first byte distinguishes setup failure (status 125
+//! and a byte) from any exit of the program. The compiler's command line, caches and workers
+//! never start here. Loading the image and entering it are
 //! the loader's (`link::load_image`) on this process's own pages (`Pages`), bound to the shared
 //! runtime (`Runtime`). A run of forked tests loads once, then starts its servers.
 
@@ -69,10 +69,12 @@ pub fn setup_result(byte: u8) !HelperError {
     }
 }
 
+const PINNED_ARGS: usize = 6 + LIBRARY_SLOTS
+
 // The Linux helper runs before the compiler runtime starts. Its entry has
 // no I/O capability and only accepts the fixed helper protocol.
 export c fn kovac_early_helper(argc: i32, argv: Ptr<Ptr<u8>>) u8 {
-    if argc != 5 && argc != 6 {
+    if argc != 5 && argc != i32(PINNED_ARGS) {
         return 125
     }
     var words = List<String>.new()
@@ -96,29 +98,45 @@ pub fn native_helper(args: []String) u8 {
 // descriptor of the caller's: the flag alone on an ordinary command line must not write to one.
 // No environment variable dispatches here.
 pub fn helper_main(args: []String) u8 {
-    if (args.len() != 5 && args.len() != 6) || args[0] != HELPER_ARGV0 {
+    if (args.len() != 5 && args.len() != PINNED_ARGS) || args[0] != HELPER_ARGV0 {
         return 125
     }
     let fd: ?i32 = helper_fd(args[3])
     let report: ?i32 = helper_fd(args[4])
-    let runtime: ?i32
-    if args.len() == 6 {
-        runtime = helper_fd(args[5])
-        if runtime == null {
+    if fd == null || report == null || fd == report {
+        return 125
+    }
+    var pins: ?TestPins = null
+    if args.len() == PINNED_ARGS {
+        let runtime: ?i32 = helper_fd(args[5])
+        if runtime == null || runtime == fd || runtime == report {
             return 125
         }
-    } else {
-        runtime = null
-    }
-    if fd == null || report == null || runtime == fd || runtime == report || fd == report {
-        return 125
+        var files = TestPins{ runtime: runtime, .. }
+        for i, word in args[6..] {
+            if word == "0" {
+                continue
+            }
+            let lib: ?i32 = helper_fd(word)
+            if (
+                lib == null
+                || lib == fd
+                || lib == report
+                || lib == runtime
+                || files.libraries.contains(lib)
+            ) {
+                return 125
+            }
+            files.libraries[i] = lib
+        }
+        pins = files
     }
     // Kept writable past its descriptor's close.
     if !open_report(report) {
         return 125
     }
     var server: ?TestServer = null
-    let setup: Setup = execute(fd, args[2], runtime, mut server)
+    let setup: Setup = execute(fd, args[2], pins, mut server)
     setup.report()
     if server != null {
         server.serve()
@@ -146,9 +164,13 @@ fn (setup: Setup).report() {
 }
 
 // Checks the request and the process for it (the image and its request, the runtime pin, the
-// lifeline), opens the runtime, restores the launch state, loads the image and enters it. What
+// lifeline), opens the runtime, loads the image, restores the launch state and enters it. What
 // fails says how (`Setup`); an image entered ends the process.
-fn execute(fd: i32, spec: String, runtime: ?i32, server: mut ?TestServer) Setup {
+fn execute(fd: i32, spec: String, pins: ?TestPins, server: mut ?TestServer) Setup {
+    var runtime: ?i32 = null
+    if pins != null {
+        runtime = pins.runtime
+    }
     // The runtime's start puts its own alternate stack in place, as in a written program.
     if !no_alt_stack() {
         close_runtime(runtime)
@@ -213,11 +235,7 @@ fn execute(fd: i32, spec: String, runtime: ?i32, server: mut ?TestServer) Setup 
         return Setup.RuntimeMissing
     }
     var rt: Runtime = own opened
-    // The caller's launch state, before user code.
-    let state: host::LaunchState!host::LaunchError = host::LaunchState.parse(spec)
-    if state.error != null || !restore(state, spec, req.entry) {
-        return Setup.Failed
-    }
+    rt.pins = pins
     if req.checked_heap {
         match heap_check(rt.library()) {
             0 => {}
@@ -242,6 +260,12 @@ fn execute(fd: i32, spec: String, runtime: ?i32, server: mut ?TestServer) Setup 
             return Setup.Oom
         }
         return Setup.Unsupported
+    }
+    // Restoring the caller's descriptors closes the library pins. Do it after
+    // resolving the imports, but before entering a test or starting a server.
+    let state: host::LaunchState!host::LaunchError = host::LaunchState.parse(spec)
+    if state.error != null || !restore(state, spec, req.entry) {
+        return Setup.Failed
     }
     if destination != null {
         write_receipt(destination, packet, loaded.placement)

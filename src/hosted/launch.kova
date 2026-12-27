@@ -4,10 +4,12 @@
 import c
 import std
 import std::ascii
+import std::process
 import std::time
 import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
+import kova_compiler::target
 
 // Only these imports compute a result from the arguments alone. A new module or
 // another crypto operation needs the same review before a pass can rest on it.
@@ -198,11 +200,9 @@ fn (g: TestGraph).reaches(
     return takes
 }
 
-fn external(scope: String) bool {
-    return scope == "runtime" || scope.starts_with(image::STD_C_PREFIX)
-}
-
-pub fn unsent(part: image::Packet<image::Image>) ?image::Name {
+// After the helper fails to load, check the imports of just the image we sent.
+// A missing installed library, unlike a missing definition, is fixed by reinstalling.
+fn missing_import(part: image::Packet<image::Image>, bin: ?String) ?image::Name {
     let defs = Definitions.of(part)
     for f in part.rows.fragments() {
         let symbols: []image::Symbol = part.rows.symbols(f)
@@ -212,11 +212,24 @@ pub fn unsent(part: image::Packet<image::Image>) ?image::Name {
                 image::Linkage.Imported => {
                     let name: image::Name = binding.name
                     let scope: []u8 = part.bytes(name.scope)
+                    let from: String = String.over(scope)
                     if (
-                        !external(String.over(scope))
-                        && defs.names.find_hashed(scope, part.bytes(name.spelling), name.hash)
-                            == null
+                        from == "runtime"
+                        || defs.names.find_hashed(scope, part.bytes(name.spelling), name.hash)
+                            != null
                     ) {
+                        continue
+                    }
+                    if !from.starts_with(image::STD_C_PREFIX) {
+                        return name
+                    }
+                    let module: String = from[image::STD_C_PREFIX.len()..]
+                    if bin == null || !target::stays_below(module) {
+                        continue
+                    }
+                    let path: String = host::std_path(bin, module, host::running_target().os)
+                    let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
+                    if file.error != null || !file.initial.regular() {
                         return name
                     }
                 }
@@ -452,7 +465,7 @@ fn spawn_helper(
     selection: ?[]u32,
     order: image::Order,
     streams: ?[2]i32,
-    runtime_file: ?i32,
+    pins: ?TestPins,
     keep: []i32,
 ) Spawned!LaunchFailure {
     var how = host::Spawn{ line: line_of(order.entry), .. }
@@ -466,9 +479,15 @@ fn spawn_helper(
     words->push(state.spec())
     words->push("${file.fd}")
     words->push("${report.fd}")
-    if runtime_file != null {
-        how.keep->push(runtime_file)
-        words->push("${runtime_file}")
+    if pins != null {
+        how.keep->push(pins.runtime)
+        words->push("${pins.runtime}")
+        for fd in pins.libraries {
+            if fd != 0 {
+                how.keep->push(fd)
+            }
+            words->push("${fd}")
+        }
     }
     how.keep->append(keep)
     if streams != null {
@@ -530,7 +549,7 @@ fn launch_exec(
     order: image::Order,
     capture: bool,
     timeout: ?u32,
-    runtime_file: ?i32,
+    pins: ?TestPins,
     base: mut u64,
 ) host::RunResult!LaunchFailure {
     try interrupted()
@@ -551,7 +570,7 @@ fn launch_exec(
         selection,
         order,
         streams,
-        runtime_file,
+        pins,
         [],
     )
     var result = host::RunResult.empty()
@@ -613,7 +632,7 @@ pub struct TestOptions {
     pub mode: image::RuntimeMode,
     pub checked_heap: bool = false,
     pub timeout: ?u32 = null,
-    pub runtime_file: ?i32 = null,
+    pub pins: ?TestPins = null,
 }
 
 pub fn launch_test(
@@ -674,7 +693,7 @@ fn exec_test(
         order,
         true,
         options.timeout,
-        options.runtime_file,
+        options.pins,
         mut base,
     )
     try interrupted()
@@ -887,7 +906,7 @@ pub enum TestOutcome {
         fragments: usize,
         crash: String,
     },
-    Unsent {
+    MissingImport {
         name: image::Name,
     },
 }
@@ -1021,7 +1040,7 @@ fn (run: TestRun).one(
     }
     var options: TestOptions = run.options
     if !job.keyed {
-        options.runtime_file = null
+        options.pins = null
     }
     let result: host::RunResult!LaunchFailure = launch_test(
         os,
@@ -1037,10 +1056,19 @@ fn (run: TestRun).one(
         if result.error == timeout {
             return TestOutcome.TimedOut
         }
-        if (
-            selection != null
-            && result.error == LaunchFailure.Setup{ reason: HelperError.Unsupported }
-        ) {
+        if result.error == LaunchFailure.Setup{ reason: HelperError.Unsupported } {
+            let exe: String!std::IoError = process::executable(io)
+            var bin: ?String = null
+            if exe.error == null {
+                bin = host::runtime_bin(exe)
+            }
+            if selection == null {
+                let missing: ?image::Name = missing_import(run.code, bin)
+                if missing != null {
+                    return TestOutcome.MissingImport{ name: missing }
+                }
+                return result.error
+            }
             let part: image::Image!image::WireError = select_image(run.code.rows, selection)
             if part.error != null {
                 return LaunchFailure.NativeImageTooLarge
@@ -1052,9 +1080,9 @@ fn (run: TestRun).one(
             if packet.error != null {
                 return LaunchFailure.NativeImageTooLarge
             }
-            let name: ?image::Name = unsent(packet)
+            let name: ?image::Name = missing_import(packet, bin)
             if name != null {
-                return TestOutcome.Unsent{ name: name }
+                return TestOutcome.MissingImport{ name: name }
             }
         }
         return result.error

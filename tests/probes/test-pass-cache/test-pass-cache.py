@@ -417,6 +417,39 @@ if 'KOVA_SELFHOST_STD_SOURCE' not in env:
     # Passes are kept only for a known runtime build, which live sources don't name.
     live['KOVA_SELFHOST_RUNTIME_ID'] = (assets / 'std.inputs').read_bytes()[:32].hex()
 shutil.copyfile(bin_dir / rel_runtime, runtime)
+if LINUX:
+    # A real-I/O test shares the helper with a cacheable one. Neither it nor a
+    # child it starts should inherit the descriptors used to load the image.
+    put('pins/pins.test.kova', '''import std
+import std::math
+import std::process
+import std::testing
+
+test "pinned" {
+    testing::expect(math::sin(0.0) == 0.0)
+}
+
+test "descriptors" (io: std::Io) {
+    let cmd = process::Command.new("sh", ["check"])
+    let result = try cmd.run(process::Stdin.Empty, io)
+    testing::expect(result.exit == process::Exit.Exited{ code: 0 })
+}
+''')
+    put('pins/check', '''for fd in /proc/$$/fd/* /proc/$PPID/fd/*; do
+    case $(readlink "$fd") in */kova-runtime/*.so) exit 1;; esac
+done
+exit 0
+''')
+    pins = dict(cwd='pins', exe=install, **live)
+    for flags in ((), ('--no-cache',)):
+        missing = run('pins.test.kova', '--name=pinned', *flags, status=1, **pins)
+        assert 'kova-runtime/std/math.so' in missing and 'reinstall Kova' in missing, missing
+    math = runtime.parent / 'std/math.so'
+    math.parent.mkdir()
+    shutil.copyfile(bin_dir / 'kova-runtime/std/math.so', math)
+    verdicts(run('pins.test.kova', **pins), pinned='pass', descriptors='pass')
+    verdicts(run('pins.test.kova', **pins), pinned='cached', descriptors='pass')
+
 put('runtime/sequence.test.kova', '''import std
 import std::fs
 import std::time

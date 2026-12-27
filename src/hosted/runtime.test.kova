@@ -116,3 +116,47 @@ test "a full executable segment cache starts over and still excludes runtime dat
     }
     testing::expect(result.term == host::Term.Exited{ code: 0 })
 }
+
+test "a test imports the pinned library even while its directory is replaced" (io: std::Io) {
+    if !host::runs_on_linux() {
+        return
+    }
+    let bin: ?String = host::env_value(host::environment(), "KOVA_SELFHOST_RUNTIME_BIN")
+    if bin == null {
+        panic("missing runtime directory")
+    }
+    let dir: String = try fs::mkdtemp(io)
+    let root = "${dir}/kova-runtime"
+    try fs::mkdir(root, io)
+    try fs::mkdir("${root}/std", io)
+    let path = "${root}/std/math.so"
+    var source = try fs::FileReader.open("${bin}/kova-runtime/std/math.so", io)
+    let bytes: String = try source->read_all(1 << 22, io)
+    try write_all(path, bytes.bytes(), io)
+    let pin: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
+    if pin.error != null {
+        panic("could not pin math")
+    }
+    var rt: Runtime = test_runtime()
+    rt.bin = dir.clone()
+    let slot: ?usize = library_slot("math")
+    if slot == null {
+        panic("missing math slot")
+    }
+    var pins = TestPins{ runtime: 0, .. }
+    pins.libraries[slot] = pin.descriptor()
+    rt.pins = pins
+    try fs::rename("${root}/std", "${root}/saved", io)
+    try fs::mkdir("${root}/std", io)
+    try write_all(path, "not math", io)
+    let got: abi::Binding!link::LoadError = rt->lookup(
+        "std-c:math",
+        "kova_math_sin",
+        image::Storage.Ordinary,
+    )
+    try fs::rename("${root}/std", "${root}/other", io)
+    try fs::rename("${root}/saved", "${root}/std", io)
+    let restored: bool = pin.current(path)
+    try fs::remove_tree(dir, io)
+    testing::expect(restored && got.error == null)
+}
