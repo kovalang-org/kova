@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 import compilers
 import workloads
@@ -132,7 +133,7 @@ def main():
     parser.add_argument('--base', type=Path, help='an install of this checkout')
     args = parser.parse_args()
     # Names of files are compiler inputs too: use the same paths on each run.
-    work = Path(f'/var/tmp/kova-counts-{os.getuid()}')
+    work = Path(tempfile.gettempdir()) / f'kova-counts-{os.getuid()}'
     work.mkdir(mode=0o700)
     try:
         text = record(args.base.resolve() if args.base else compilers.installed(), work)
