@@ -1631,6 +1631,14 @@ def directed(kova, **_):
     # a generated method: an import takes a local name, or a written method
     # replaces it without changing a word of the type declaration.
     yield from kit(kova, directed=True)
+    # Import discovery may have deferred the line index. Compare the errors
+    # after a successful build to the same errors with an empty store.
+    main = 'cmd/run/main.kova'
+    body = '\n\nfn main() {\n    app::go()\n}\n'
+    files = {'kova.toml': 'name = "app"\nversion = "0.1.0"\n', 'src/lib.kova': 'pub fn go() {}\n', main: 'import app' + body}
+    edits = [Edit(text, files | {main: text + body}, says=(code,)) for text, code in (
+        ('import app as\nx', 'syntax'), ('import\napp', 'syntax'), ('import app::{\n    go,\n}', 'import-names'))]
+    yield Program('unfinished imports', files, edits, targets={'build': 'cmd/run', 'check': 'cmd/run'}, must_build=True)
     files = wire_programs.sources(set())
     edits = [Edit(key, wire_programs.sources({key})) for key in ('import4', 'read5', 'write0', 'alias', 'module', 'field', 'key2')]
     edits.append(Edit('a default', replaced(files, ('src/leaf/leaf.kova', 'a: u32 = 1', 'a: u32 = 9'))))
