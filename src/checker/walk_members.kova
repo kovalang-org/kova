@@ -312,13 +312,28 @@ fn (b: BodyInput).function_list(src: diag::Source, id: u32) ?String {
     return "the functions of `${ty}` are ${list}"
 }
 
-fn (b: BodyInput).field_line(origin: tables::SourceRef, f: tables::Field) ?u32 {
+fn (b: BodyInput).public_fields_fix(id: u32, maker: ?String) String {
+    let origin: tables::SourceRef = b.types.row(id).src
+    let src: diag::Source
     match origin {
-        tables::SourceRef.File => {
-            return b.files.source(usize(origin.index)).line_col(f.start.at()).line
-        }
-        _ => return null
+        tables::SourceRef.File => src = b.files.source(usize(origin.index))
+        _ => panic("expected an editable declaration")
     }
+    var fix = ""
+    for f in b.types.fields(id) {
+        if !f.public {
+            if fix.len() == 0 {
+                fix->append("write `pub` before ")
+            } else {
+                fix->append(" and before ")
+            }
+            fix->append("`${f.name}`, at ${src.name}:${src.line_col(f.start.at()).line}")
+        }
+    }
+    if maker != null {
+        return "make it with `${maker}`; or ${fix}"
+    }
+    return fix
 }
 
 // A literal of a type whose fields this module can't see.
@@ -341,15 +356,15 @@ fn (s: mut Walk)->private_literal(
     let t: checked::Type = checked::Type.of_named(id)
     let ty: String = b.table_type_name(t, src)
     let made: ?u32 = s->direct_method(b, t, "new")
-    let makes: bool
+    var maker: ?String = null
     if made != null {
         let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(made)
         if sig.error != null {
             return s->stop(41)
         }
-        makes = b.can_call(src, sig.callee)
-    } else {
-        makes = false
+        if b.can_call(src, sig.callee) && b.makes_type(sig.callee, id) {
+            maker = new_call(ty, sig.callee)
+        }
     }
     var hidden: ?tables::Field = null
     for f in b.types.fields(id) {
@@ -361,7 +376,6 @@ fn (s: mut Walk)->private_literal(
         return s->stop(41)
     }
     let message: String
-    let fix: String
     if b.is_from_std(row.src) {
         if (
             b.channel_kind(t, "std::Handle")
@@ -371,44 +385,31 @@ fn (s: mut Walk)->private_literal(
         ) {
             return s->stop(41)
         }
-        message = "`${ty}` is a type of `std`, whose fields have no `pub`, so only `std` sees them, and it has no literal here: it is made by a function of its own"
-        if b.mutex_info(t) != null {
-            fix = "write `${ty}.new(value)`, which moves the value in"
-        } else if makes {
-            fix = "write `${ty}.new()`"
-        } else {
-            let list: ?String = b.function_list(src, id)
-            if list == null {
-                return s->stop(41)
-            }
-            fix = own list
-        }
+        message = "`${ty}` is a type of `std`, whose fields have no `pub`, so only `std` sees them, and it has no literal here"
     } else if javascript::is_module_path(place.module) {
         message = "`${ty}` is an object of JavaScript's, which Kova can't make"
-        fix = "call an `export function` of `js.js` that returns one"
     } else if place.external {
-        message = "`${ty}` has a field with no `pub`, which only its own module, `${place.module}`, sees, so a literal of it compiles only there: it is made by a function of its own"
-        if makes {
-            fix = "make it with `${ty}.new(…)`"
-        } else {
-            let list: ?String = b.function_list(src, id)
-            if list == null {
-                return s->stop(41)
-            }
-            fix = own list
-        }
+        message = "`${ty}` has a field with no `pub`, which only its own module, `${place.module}`, sees, so a literal of it compiles only there"
     } else {
-        let line: ?u32 = b.field_line(row.src, hidden)
-        if line == null {
+        message = "`${ty}` has a field with no `pub`, `${hidden.name}`, which only its own module, `${place.module}`, sees, so a literal of it compiles only there"
+    }
+    let fix: String
+    if javascript::is_module_path(place.module) {
+        fix = "call an `export function` of `js.js` that returns one"
+    } else if b.mutex_info(t) != null {
+        fix = "write `${ty}.new(value)`, which moves the value in"
+    } else if s.constant && maker != null && !place.external {
+        fix = "make it in a function with `${maker}` instead of a constant; or ${b.public_fields_fix(id, null)}"
+    } else if !place.external {
+        fix = b.public_fields_fix(id, maker)
+    } else if maker != null {
+        fix = "make it with `${maker}`"
+    } else {
+        let list: ?String = b.function_list(src, id)
+        if list == null {
             return s->stop(41)
         }
-        message = "`${ty}` has a field with no `pub`, `${hidden.name}`, which only its own module, `${place.module}`, sees, so a literal of it compiles only there"
-        let shown = "write `pub` before `${hidden.name}`, at ${place.file}:${line}"
-        if makes {
-            fix = "make it with `${ty}.new(…)`; or ${shown}"
-        } else {
-            fix = "${shown}; or make it with a function of `${ty}`"
-        }
+        fix = own list
     }
     s.reports->add(src, at, "private-field", own message, own fix)
     return s->proven_part(b, src, a, e, 2203)

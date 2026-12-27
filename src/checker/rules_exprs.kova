@@ -305,8 +305,14 @@ fn (c: mut Rules)->unknown_value(
             let example: String = try c->literal_example(ty)
             fix = "a value of an enum is one of its variants, as in `${example}`"
         } else if try c->array_of(ty) != null || try c->has_hidden_field(id) {
-            let example: String = try c->literal_example(ty)
-            fix = "make a value with a call, as in `${example}`"
+            let example: ?String = try c->value_of(ty)
+            if example != null {
+                fix = "give a value, as in `${example}`"
+            } else if c.input.types.editable(c.input.types.row(id).src) {
+                fix = "use a value of `${name}` from its declaring module, or pass one in as a parameter"
+            } else {
+                fix = try c->attached_list(id, "", true)
+            }
         } else {
             let example: String = try c->literal_example(ty)
             fix = "make a value with a literal, as in `${example}`"
@@ -535,13 +541,13 @@ pub fn (c: mut Rules)->struct_call(
             tables::SourceRef.File => {
                 let src: diag::Source = c.declaration_source(usize(origin.index))
                 if src.in_std {
-                    message = "`${name}` is a type of `std`, which is not called: it is made by a function of its own"
+                    message = "`${name}` is a type of `std`, which is not called"
                 } else {
                     message = "`${name}` is a struct, which is not called, and a field of it has no `pub`, so a literal of it compiles only in its own module, `${module_name(src)}`"
                 }
             }
             tables::SourceRef.Std, tables::SourceRef.Object => {
-                message = "`${name}` is a type of `std`, which is not called: it is made by a function of its own"
+                message = "`${name}` is a type of `std`, which is not called"
             }
         }
         var named = false
@@ -554,37 +560,31 @@ pub fn (c: mut Rules)->struct_call(
                 _ => {}
             }
         }
-        let i: ?u32 = try c->find_attached(s, "new")
-        if i != null && !named {
-            let sig: RulesSignature = c.signature_scan_key(i)
-            if try c->reaches(sig) {
-                if (
-                    !(try c->signature_row(sig)).callee.on_value
-                    && (try c->signature_row(sig)).callee.types.params.len() == args.len()
-                ) {
-                    let ret: checked::Type = (
-                        (try c->signature_row(sig)).callee.types.ret ?? checked::VOID
-                    )
-                    let written: String
-                    if args.len() == 0 {
-                        written = ""
-                    } else {
-                        let values: []ast::ExprRef = c.file.arena.operands.get(args)
-                        let start: u32 = c.file.arena.expr(values[0]).start
-                        let end: u32 = c.file.arena.expr(values[args.len() - 1]).end
-                        written = c.src.text[usize(start)..<usize(end)].clone()
-                    }
-                    let edit = tables::RulesEdit.of(
-                        c.file.arena.expr(e),
-                        "${callee.text(c.src)}.new(${written})",
-                    )
-                    let fix: RulesFix = try c->call_fix(edit, ret)
-                    c->report_fix(callee.start, "struct-call", own message, own fix)
-                    return c->err_expr()
-                }
+        let sig: ?RulesSignature = try c->constructor(s)
+        if (
+            sig != null
+            && !named
+            && (try c->signature_row(sig)).callee.types.params.len() == args.len()
+        ) {
+            let ret: checked::Type = (try c->signature_row(sig)).callee.types.ret ?? checked::VOID
+            let written: String
+            if args.len() == 0 {
+                written = ""
+            } else {
+                let values: []ast::ExprRef = c.file.arena.operands.get(args)
+                let start: u32 = c.file.arena.expr(values[0]).start
+                let end: u32 = c.file.arena.expr(values[args.len() - 1]).end
+                written = c.src.text[usize(start)..<usize(end)].clone()
             }
+            let edit = tables::RulesEdit.of(
+                c.file.arena.expr(e),
+                "${callee.text(c.src)}.new(${written})",
+            )
+            let fix: RulesFix = try c->call_fix(edit, ret)
+            c->report_fix(callee.start, "struct-call", own message, own fix)
+            return c->err_expr()
         }
-        let fix: String = try c->made_by_fix(s)
+        let fix: String = try c->made_by_fix(s, sig)
         c->report(callee.start, "struct-call", own message, own fix)
         return c->err_expr()
     }
@@ -1082,15 +1082,6 @@ pub fn (c: Rules).starts_variable(e: ast::ExprRef) bool {
 }
 
 pub fn (c: mut Rules)->value_of(t: checked::Type) ?String!tables::BodyError {
-    let i: ?u32 = t.named_index()
-    if (
-        i != null
-        && try c->has_hidden_field(i)
-        && try c->array_of(t) == null
-        && !try c->types_is_slice(t)
-    ) {
-        return try c->maker_of(t)
-    }
     let v: String = try c->value_example(t)
     if v == "…" {
         return null
