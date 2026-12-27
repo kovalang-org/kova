@@ -5,7 +5,8 @@
 
 DIR for --apps contains kmark, kjq and kvt packages. --fixtures holds progit.md,
 {nvim,scrolling,dense_cells}.bin, events.ndjson, openapi.json and dickens.deflate.
-Pass --llvm-self PREFIX for a generated LLVM compiler instead of the second native self.
+Pass --llvm-self PREFIX for a generated LLVM compiler instead of the second native self,
+or --new-profile PATH to change the profile used to generate only the second native self.
 """
 import argparse
 import ctypes
@@ -63,11 +64,12 @@ def compiler_env(source):
                 KOVA_CACHE='0', ZERO_AR_DATE='1')
 
 
-def generated(producer, runtime, source, settings):
+def generated(producer, runtime, source, settings, profile=None):
     """Build identical compiler sources with each producer; bind both to the same runtime."""
     tree = sp.check_output(['git', 'ls-tree', 'HEAD', '--', *SOURCES, 'tools/bootstrap/layout.profile'], cwd=ROOT)
+    profile_hash = inputs.digest(profile) if profile else ''  # Default profile is already in tree.
     key = hashlib.sha256(tree + inputs.digest(producer).encode() + repr(settings).encode()
-                         + (runtime / 'snapshot/seal').read_bytes()).hexdigest()
+                         + (runtime / 'snapshot/seal').read_bytes() + profile_hash.encode()).hexdigest()
     cache = producer.parents[2] / 'codegen-self'
     cache.mkdir(exist_ok=True)
     dest = cache / key
@@ -76,7 +78,7 @@ def generated(producer, runtime, source, settings):
             stage = Path(tmp) / 'bin'
             stage.mkdir()
             env = dict(bench.ENV, **compiler_env(source), **settings,
-                       KOVA_INTERNAL_LAYOUT_PROFILE=str(ROOT / 'tools/bootstrap/layout.profile'))
+                       KOVA_INTERNAL_LAYOUT_PROFILE=str(profile or ROOT / 'tools/bootstrap/layout.profile'))
             inputs.logged([producer, 'build', '--release', '--no-cache', f'--out-dir={stage}', 'cmd/kova'],
                           source / 'self.log', cwd=source, env=env)
             assets = stage / 'kova-runtime'
@@ -130,13 +132,21 @@ def prepare(args):
     sources = {**{name: path / 'cmd' / name for name, path in apps.items()},
                **{name: src for src, name, _ in paired_runs.packages(out, scores)},
                'compression': ROOT / 'bench/compression/kova'}
+    profile = None
+    profile_hash = None
+    if args.new_profile:
+        profile = out / 'new.profile'
+        shutil.copyfile(args.new_profile, profile)
+        profile_hash = inputs.digest(profile)
+        print(f'Candidate generated self profile SHA-256: {profile_hash}', flush=True)
     layouts = []
     for seed in range(1 if args.smoke else args.layouts):
         packages = {name: dict(lanes={}, errors={}, excluded={}) for name in PROGRAMS}
         for lane, producer in producers.items():
             oracle = bool(args.llvm_self and lane == 'after')
             settings = {'KOVA_INTERNAL_LAYOUT_SEED': str(seed)} if seed else {}
-            compiler = args.llvm_self / 'bin/kova' if oracle else generated(producer, runtime, source, settings)
+            compiler = (args.llvm_self / 'bin/kova' if oracle else
+                        generated(producer, runtime, source, settings, profile if lane == 'after' else None))
             packages['self']['lanes'][lane] = inputs.binary(compiler)
             work = out / str(seed) / lane
             work.mkdir(parents=True)
@@ -154,7 +164,7 @@ def prepare(args):
                     product=str(products / name), per_lane=True)
     controls(out, layouts)
     bench.save(out / 'plan.json', dict(rows=rows, layouts=layouts, launcher=inputs.binary(launcher),
-                                      fixtures=str(fixtures), hashes=FIXTURES))
+                                      fixtures=str(fixtures), hashes=FIXTURES, new_profile_sha256=profile_hash))
 
 
 def controls(out, layouts):
@@ -228,6 +238,8 @@ def run(args):
 
 def summarize(out):
     prep = bench.read(out / 'plan.json')
+    if prep.get('new_profile_sha256'):
+        print(f"Candidate generated self profile SHA-256: {prep['new_profile_sha256']}")
     readings = {}
     for key in prep['rows']:
         count = 1 if key.startswith('cost/') else len(prep['layouts'])
@@ -300,8 +312,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('out', 'base', 'new'):
         parser.add_argument(name, type=lambda p: Path(p).resolve())
-    for name in ('apps', 'fixtures', 'llvm-self'):
-        parser.add_argument('--' + name, type=lambda p: Path(p).resolve(), required=name != 'llvm-self')
+    for name in ('apps', 'fixtures'):
+        parser.add_argument('--' + name, type=lambda p: Path(p).resolve(), required=True)
+    alternative = parser.add_mutually_exclusive_group()
+    for name in ('llvm-self', 'new-profile'):
+        alternative.add_argument('--' + name, type=lambda p: Path(p).resolve())
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--reps', type=int, default=1)
     parser.add_argument('--layouts', type=int, default=3)

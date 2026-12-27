@@ -68,6 +68,30 @@ class Comparison(unittest.TestCase):
             codegen.page_usage('self/check', 2, samples)
         self.assertIn('shadow 16000..160000/0..0 32..320', output.getvalue())
 
+    def test_generated_self_cache_keys_profile_contents(self):
+        with TemporaryDirectory() as directory, patch.object(codegen.inputs, 'logged') as build, \
+                patch.object(codegen.verify_switch, 'bind_driver'), \
+                patch.object(codegen.verify_switch, 'seal', return_value='seal'):
+            root = Path(directory)
+            producer = root / 'install/bin/kova'
+            producer.parent.mkdir(parents=True)
+            producer.touch()
+            runtime = root / 'runtime'
+            (runtime / 'snapshot').mkdir(parents=True)
+            for name in ('driver', 'seal'):
+                (runtime / 'snapshot' / name).touch()
+            profile = root / 'new.profile'
+            profile.write_text('first')
+            args = producer, runtime, root, {}
+            base = codegen.generated(*args)
+            first = codegen.generated(*args, profile)
+            self.assertNotEqual(base, first)
+            self.assertEqual(build.call_args.kwargs['env']['KOVA_INTERNAL_LAYOUT_PROFILE'], str(profile))
+            self.assertEqual(codegen.generated(*args, profile), first)
+            profile.write_text('second')
+            self.assertNotEqual(codegen.generated(*args, profile), first)
+            self.assertEqual(build.call_count, 3)
+
     def test_substituted_input_is_refused(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
