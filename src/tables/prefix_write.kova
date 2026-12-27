@@ -237,8 +237,11 @@ pub fn (p: LivePrefix).signature_rows() String {
     return (own rows).finish()
 }
 
-pub fn (p: LivePrefix).index_rows() String {
-    var rows = PrefixRows.new(1, row_kind("checker.std_prefix_rows.Indexes"))
+// Read every signature once at publication. Bind the dispatch index to the
+// exact validated section, including its row boundaries and checks. Even a
+// damaged non-dispatch row must invalidate the index.
+pub fn (p: LivePrefix).index_rows(signatures: []u8) String!RowError {
+    var rows = PrefixRows.new(2, row_kind("checker.std_prefix_rows.Indexes"))
     var r = Out{ form: RefForm.Image, .. }
     for end in [p.written, p.nominal] {
         r->word(0)
@@ -310,6 +313,21 @@ pub fn (p: LivePrefix).index_rows() String {
     r->word(0)
     r->word(0)
     rows->add(r.bytes)
+    let n: usize = try row_section(signatures)
+    var dispatch = Out{ form: RefForm.Image, .. }
+    dispatch->wide(image::wyhash(SIGNATURE_KEY, signatures))
+    var start: usize = 4 + 4 * n
+    for i in 0..<n {
+        let end: usize = try le(signatures, 4 + 4 * i)
+        let body: []u8 = signatures[(start + 8)..<end]
+        try verify_checksum(signatures, start, i, SIGNATURE_KEY, body)
+        let sig: SignatureRow = try decode_signature(body, u32(i))
+        if sig.callee.kind == SignatureKind.Dispatch {
+            dispatch->word(u32(i))
+        }
+        start = end
+    }
+    rows->add(dispatch.bytes)
     return (own rows).finish()
 }
 
@@ -389,7 +407,8 @@ pub fn (library: Prefix).declaration_sections(
     var sections = List<String>.new()
     sections->push(p.scope_rows())
     sections->push(p.link_rows())
-    sections->push(p.index_rows())
+    let signatures: String = p.signature_rows()
+    sections->push(try p.index_rows(signatures))
     sections->push(p.import_rows())
     sections->push(name_rows(p.function_names))
     sections->push(name_rows(p.type_names))
@@ -401,7 +420,7 @@ pub fn (library: Prefix).declaration_sections(
     sections->push(slot_rows(p.methods.context_methods.all(declaring)))
     sections->push(p.made_rows(mut objects))
     sections->push(try p.type_rows(declaring, mut objects, values, offsets))
-    sections->push(p.signature_rows())
+    sections->push(own signatures)
     sections->push(try p.constant_section(offsets))
     return sections
 }
