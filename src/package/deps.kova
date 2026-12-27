@@ -1670,22 +1670,37 @@ fn (rs: Resolver).copy_notes(w: Walk) List<String> {
     return copies
 }
 
-// The versions, prereleases too, with a tag in the repository at `url`; null
-// where it doesn't answer.
-pub fn versions_at(url: String, io: std::Io) ?List<String>!std::IoError {
+fn file_transport_hint(stderr: String) String {
+    // Git can quote a path in another error. Match the final diagnostic, not part of a path.
+    let message: String = stderr.trim()
+    let refusal = "fatal: transport 'file' not allowed"
+    if message == refusal || message.ends_with("\n${refusal}") {
+        return "for a trusted local Git repository, rerun with `GIT_ALLOW_PROTOCOL=file`; "
+    }
+    return ""
+}
+
+pub struct VersionListing {
+    pub versions: ?List<String> = null,
+    pub file_hint: String = "",
+}
+
+// The versions, prereleases too, with a tag in the repository at `url`;
+// versions is null where it doesn't answer.
+pub fn versions_at(url: String, io: std::Io) VersionListing!std::IoError {
     let listed: process::Output!std::IoError = run_git(
         ["ls-remote", "--tags", "--refs", "--", url],
         io,
     )
     if listed.error == std::IoError.UnknownProgram {
-        return null
+        return VersionListing{ .. }
     }
     if listed.error != null {
         return listed.error
     }
     let out: process::Output = listed
     if !succeeded(out) {
-        return null
+        return VersionListing{ file_hint: file_transport_hint(out.stderr), .. }
     }
     var versions = List<String>.new()
     let prefix = "refs/tags/v"
@@ -1699,7 +1714,7 @@ pub fn versions_at(url: String, io: std::Io) ?List<String>!std::IoError {
             versions->push(ref[prefix.len()..].clone())
         }
     }
-    return versions
+    return VersionListing{ versions: own versions, .. }
 }
 
 // The contents for `kova add`'s Git request `r`, written in `src`. An
@@ -2330,11 +2345,7 @@ fn (rs: mut Resolver)->fetch(
         let local_fix = "${FILE_URL_FIX}; otherwise use an HTTPS or SSH Git URL; git says:"
         let fix: String
         if rs.own_file_url(a) {
-            if outcome.stderr.contains("fatal: transport 'file' not allowed") {
-                fix = "for a trusted local Git repository, rerun with `GIT_ALLOW_PROTOCOL=file`; ${local_fix}"
-            } else {
-                fix = local_fix.clone()
-            }
+            fix = "${file_transport_hint(outcome.stderr)}${local_fix}"
         } else if rs.author(a).len() == 0 && refused {
             fix = "a dependency is fetched over https or ssh: write its URL as `https://…` or `git@host:path`; git says:"
         } else if rs.author(a).len() == 0 && outcome.stderr.contains("error: invalid path '") {

@@ -79,6 +79,17 @@ no_git = local_run(file_url_app, 'add', file_url, code=1, env=dict(local_env, PA
 assert 'use `kova add ../dir`' in no_git.stderr, no_git.stderr
 assert manifest(file_url_app) == original
 
+# Git quotes the missing path in its error. Its name isn't a transport refusal.
+missing = (repos / "fatal: transport 'file' not allowed").as_uri()
+reject(file_url_app, missing, f'could not check `{missing}` for versions; for local development, use `kova add ../dir`')
+
+# Without a version, git needs permission to list tags before it can fetch one.
+tagged = repos / 'tagged'
+release(tagged, 'tagged', '0.1.0', body % 1)
+reject(file_url_app, tagged.as_uri(), 'for a trusted local Git repository, rerun with `GIT_ALLOW_PROTOCOL=file`',
+       offline_mode=True)
+assert invoke(file_url_app, 'add', tagged.as_uri()) == ('tagged@0.1.0\n', '')
+
 # A symlink to a local directory is valid; a link back to the root is still a cycle.
 (work / 'local_link').symlink_to(local, target_is_directory=True)
 assert local_run(app, 'add', str(work / 'local_link')).stdout == 'local_dev: ../local_dev\n'
@@ -188,7 +199,7 @@ assert invoke(app, 'add', 'tools_lib@1.9.0', offline_mode=True) == (
 assert invoke(app, 'run', code=10, offline_mode=True) == ('', '')
 
 fresh = project('fresh')
-reject(fresh, lib_url, f'could not check `{lib_url}` for versions', offline_mode=True)
+reject(fresh, lib_url, f'could not check `{lib_url}` for versions; check the URL and connection', offline_mode=True)
 reject(fresh, lib_url + '@99.0.0', 'refs/tags/v99.0.0')  # Only a branch has this name.
 reject(fresh, lib_url + '@8.0.0', 'at the tag `v8.0.0`', offline_mode=True)
 release(repos / 'program', 'program', '1.0.0', 'fn main() {}\n')
