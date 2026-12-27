@@ -1400,8 +1400,10 @@ def queue_seconds(path):
 def cost(start, scratch):
     started, initial_cpu = start
     cpu, rss = usage()
-    return (f'{time.monotonic() - started:.1f}s (cpu {cpu - initial_cpu:.1f}s, peak RSS {rss:.0f} MiB, '
-            f'queue {queue_seconds(scratch / "queue.log"):.2f}s)')
+    used = cpu - initial_cpu
+    warning = ' · over 1.5× the usual 100 CPU-s budget' if used > 150 else ''
+    return (f'{time.monotonic() - started:.1f}s (cpu {used:.1f}s, peak RSS {rss:.0f} MiB, '
+            f'queue {queue_seconds(scratch / "queue.log"):.2f}s){warning}')
 
 
 def needs_bootstrap(steps):

@@ -174,6 +174,20 @@ The development compiler builds a copy of its package. Its new `kova` must repro
 
 ### Working-tree checks
 
+Aim for **100 CPU-s and 40 s wall** for a typical compiler edit, less for a tools-only edit. Above 150 CPU-s the summary flags the cost, without failing the run. Use `-v` to see where it went. An edit spanning several areas or selecting many cases can cost more; a busy host can add wall time, especially in bootstrap.
+
+One-line edits on the same x86-64 Linux host under load (one run each, seconds, including bootstrap with a fresh compiler source key for each compiler edit):
+
+| Edit | Before: CPU / wall | Now: CPU / wall |
+| --- | ---: | ---: |
+| `src/checker/body.kova` | 660 / 180 | 60 / 40 |
+| `src/opt/inline.kova` | 727 / 235 | 98 / 82 (60 wall in bootstrap) |
+| `tools/test.py` | — | 45 / 29 |
+
+A broader change moving a C header and updating tools took 1,190 CPU-s and 246 s wall. Replaying its 14 changed paths with the current compiler took 208 CPU-s and 79 s wall, including 122 CPU-s in the two largest Python suites. This is a replay of the selection, not the same compiler revision.
+
+On the checker edit, comparing [edited builds with clean builds](../incremental/README.md) fell from 430 CPU-s to 8. `fast` shares five starting programs across 46 directed edits. `main` checks the larger matrix including check and test modes on its native arm64 lanes. The full error snapshot sweep cost 79 CPU-s; changed and routed cases stay local. The order, kept-pass and playground checks together cost 94 CPU-s; `main` runs them in the package shard, and `fast` still runs them for changes to their own tools and fixtures.
+
 Before narrowing the compiler checks, a one-line checker edit on a busy x86-64 Linux host took **2,029 s wall, 2,310 CPU-s, 1,701 MiB peak RSS**, including 156 s queued. The command comparison and inventory sweep together took 785 s wall and tests of the checker and its importers 1,891 s. These steps overlapped. A one-line edit to `tools/test.py` took **40.1 s wall, 51.4 CPU-s, 79 MiB**; repeating it took **0.9 s wall, 0.8 CPU-s, 38 MiB** with the saved pass. The first tool run used `--no-cache`, not an empty shared build store. These are individual readings under load, not limits. A commit adding or widening a check should state its measured cost and what it catches that the scheduled runs would catch too late.
 
 `fast` tests the compiler it bootstraps from the working tree: A on x86-64 Linux, and on every other machine the install that [dev_compiler.py](../dev_compiler.py) would build there. [shared_build.py](../shared_build.py) keeps the per-user store of installs.
