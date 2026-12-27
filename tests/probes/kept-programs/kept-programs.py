@@ -383,10 +383,11 @@ def embeds():
     """Only the embedded byte changes; it supplies a constant and can make the header invalid."""
     cc = shutil.which('clang', path=base['PATH']) or 'cc'
     macros = subprocess.run([cc, '-E', '-'], input='#ifndef __has_embed\nno_embed\n#endif\n', env=base, capture_output=True, text=True, check=True)
-    if 'no_embed' in macros.stdout:
-        print(f'not run: {cc} has no #embed, which clang has from 19 and gcc from 15')
-        return
+    supported = 'no_embed' not in macros.stdout
     app = package(work / 'embed', c=True)
+    if not supported:
+        run(app, 'build')  # keep a successful build before introducing #embed
+        assert kept()
     data = app / 'bytes'
     write(data, 'ABC')
     write(app / 'c.h', '''typedef struct pair { int a; int b; } pair;
@@ -400,21 +401,28 @@ _Static_assert(FIRST != 67, "bad byte");
     run(app, 'check')
     report = run(app, 'check', env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
     assert 'reuse: slice:' in report and 'reuse: full:' not in report, report
-    time.sleep(.15)
-    run(app, 'build')
-    product = app / 'kova-out/dev/big'
-    before = product.stat().st_mtime_ns
-    time.sleep(.15)
-    run(app, 'build')
-    if sys.platform == 'linux':
-        assert product.stat().st_mtime_ns == before, 'rebuilt unchanged embed'
-    first = run(app, 'run')[0]
-    run(app, 'test')
-    write(data, 'BBC')
-    run(app, 'build')
-    assert product.stat().st_mtime_ns != before
-    assert int(run(app, 'run')[0]) == int(first) + 1
-    run(app, 'test', code=1)
+    if not supported:
+        for flags in (('--no-cache',), (), ()):
+            err = run(app, 'build', *flags, code=1)[1]
+            assert 'c.h:3:' in err and 'invalid preprocessing directive' in err and '#embed' in err, err
+            assert 'Clang 19' in err and 'GCC 15' in err, err
+            assert 'c-disagree' not in err and 'bug in kova' not in err, err
+    else:
+        time.sleep(.15)
+        run(app, 'build')
+        product = app / 'kova-out/dev/big'
+        before = product.stat().st_mtime_ns
+        time.sleep(.15)
+        run(app, 'build')
+        if sys.platform == 'linux':
+            assert product.stat().st_mtime_ns == before, 'rebuilt unchanged embed'
+        first = run(app, 'run')[0]
+        run(app, 'test')
+        write(data, 'BBC')
+        run(app, 'build')
+        assert product.stat().st_mtime_ns != before
+        assert int(run(app, 'run')[0]) == int(first) + 1
+        run(app, 'test', code=1)
     write(data, 'CBC')
     for command in ('check', 'build', 'run', 'test'):
         said = run(app, command, code=1)
