@@ -107,19 +107,43 @@ fn result_leaf(ty: checked::ValueType, failed: bool) checked::ValueType {
     return checked::ValueType{ source: ty.source.union_value(), mode: ty.mode }
 }
 
-// The private ABI's output is disjoint from the inputs. It can be written
-// early only when neither the expression nor the return edge needs work.
+// Above the native inline move limit a staged return also costs a library call.
+const WIDE_RETURN: u32 = 256
+
+fn literal_arm(b: checked::Bodies, operand: checked::ExprId) bool {
+    let expr: checked::Expr = b.expr(operand)
+    if !expr.constant_array {
+        match expr.kind {
+            checked::ExprKind.StructLit, checked::ExprKind.Variant => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Between the first store and return no operand, cleanup, panic report,
+// other task or C caller can observe the private output. call_result_home
+// gives each activation (including recursion and closure calls) fresh storage,
+// never an assignment target, even for fields and items. Exact try forwarding
+// passes on that same isolation. C entries stage a private home; workers have
+// separate result bytes published only after completion. Require the literal
+// itself at the return boundary, after all operands, with no expression work;
+// Returned actions already run after installation in deliver.
 fn (w: BodyLowering).result_target(
     b: checked::Bodies,
     body: Lowered,
     plan: BodyPlan,
     ty: checked::ValueType,
     at: checked::OccId,
+    literal: bool,
 ) ?ValueId {
     let dest: ?checked::ValueType = plan.result_home
     // Freeing loop text is work on the return edge.
     if (
-        !plan.builds_tagged_home()
+        (!literal && !plan.builds_tagged_home())
+        || plan.sanitizer != Sanitizer.None
+        || w.in_pass != null
+        || w.producer != null
         || w.reader_buffer != null
         || w.loop_text_open()
         || ty.mode != checked::Mode.Value
@@ -138,7 +162,10 @@ fn (w: BodyLowering).result_target(
                 Output.Return => {
                     if (
                         result_forwardable(b, body, at)
-                        && !has_result_work(b, body, next.site, checked::PointRole.Returned)
+                        && (
+                            literal
+                            || !has_result_work(b, body, next.site, checked::PointRole.Returned)
+                        )
                     ) {
                         return w.result_output()
                     }
@@ -245,7 +272,8 @@ fn (w: mut BodyLowering)->result_turn(
             _ => {}
         }
     }
-    if !ty.source.is_union() || w->value_layout(m, plan, ty.source, ty.mode) == null {
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if !ty.source.is_union() || layout == null {
         return LowerFault.BadFacts
     }
     let operand: ?checked::ExprId
@@ -263,7 +291,14 @@ fn (w: mut BodyLowering)->result_turn(
     }
     let b: checked::Bodies = m.bodies
     var turn = ResultTurn{ occurrence: at, type: ty, failed: failed, .. }
-    let target: ?ValueId = w.result_target(b, body, plan, ty, at)
+    let literal: bool = (
+        requested
+        && operand != null
+        && !failed
+        && layout.extent(w.graph.width).size > WIDE_RETURN
+        && literal_arm(b, operand)
+    )
+    let target: ?ValueId = w.result_target(b, body, plan, ty, at, literal)
     if operand == null {
         turn.output = target
         return try w->finish_result(m, body, mut cursor, plan, turn, Repr.Unit)

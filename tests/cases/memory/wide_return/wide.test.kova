@@ -1,0 +1,154 @@
+import std
+import std::ptr
+import std::testing
+
+struct Wide {
+    first: u64,
+    words: [40]u64,
+    last: u64,
+}
+
+fn start(n: u64) Wide {
+    return Wide{ first: n, words: [40]u64.filled(n), last: n + 1 }
+}
+
+fn (x: Wide).reverse() Wide {
+    return Wide{ first: x.last, words: x.words, last: x.first }
+}
+
+struct Crate {
+    value: Wide,
+}
+
+test "assignments do not offer the old value as output" {
+    var x: Wide = start(4)
+    x = x.reverse()
+    testing::expect(x.first == 5 && x.last == 4)
+    var box = Crate{ value: x }
+    box.value = box.value.reverse()
+    testing::expect(box.value.first == 4 && box.value.last == 5)
+    var list = List<Wide>.from([box.value])
+    list[0] = list[0].reverse()
+    testing::expect(list[0].first == 5 && list[0].last == 4)
+}
+
+fn apply(f: fn(Wide) Wide, x: Wide) Wide {
+    return f(x)
+}
+
+fn (x: Wide).descend(n: u32) Wide {
+    if n == 0 {
+        return x.reverse()
+    }
+    return Wide{ first: x.last, words: x.descend(n - 1).words, last: x.first }
+}
+
+test "closure and recursive calls have separate results" {
+    var x: Wide = start(7)
+    let extra: u64 = 3
+    x = apply(
+        fn(v: Wide) Wide {
+            return Wide{ first: v.last + extra, words: v.words, last: v.first }
+        },
+        x,
+    )
+    x = x.descend(4)
+    testing::expect(x.first == 7 && x.words[39] == 7 && x.last == 11)
+}
+
+struct Mark implements std::Cleanup {
+    at: Ptr<u64>,
+}
+
+fn (m: mut Mark)->cleanup() {
+    ptr::write(m.at, 99)
+}
+
+fn marked(at: Ptr<u64>) Wide {
+    let mark = Mark{ at: at }
+    return Wide{ first: ptr::read(mark.at), words: [40]u64.filled(0), last: ptr::read(at) }
+}
+
+test "return cleanup follows operand reads" {
+    var n: u64 = 5
+    let x: Wide = marked(ptr::of(mut n))
+    testing::expect(n == 99 && x.first == 5 && x.last == 5)
+}
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+fn step(n: mut u64, fail: bool) u64!Fail {
+    n.* += 1
+    if fail {
+        return Fail.Bad
+    }
+    return n
+}
+
+fn wrapped(n: mut u64, fail: bool) Wide!Fail {
+    return Wide{ first: n, words: [40]u64.filled(3), last: try step(mut n, fail) }
+}
+
+fn (x: Wide).present() ?Wide {
+    return Wide{ first: x.last, words: x.words, last: x.first }
+}
+
+test "try in the last field can still leave with an error" {
+    var n: u64 = 5
+    let bad: Wide!Fail = wrapped(mut n, true)
+    testing::expect(bad.error != null && n == 6)
+    let x: Wide = try wrapped(mut n, false)
+    let y: ?Wide = x.present()
+    testing::expect(y != null && y.first == 7 && y.last == 6 && y.words[39] == 3)
+}
+
+test "worker publishes only the finished value" (io: std::Io) {
+    let x: Wide
+    taskgroup (io) {
+        x = spawn start(20)
+    }
+    testing::expect(x.first == 20 && x.words[39] == 20 && x.last == 21)
+}
+
+struct Watch implements std::Cleanup {
+    at: Ptr<u64>,
+    old: u64,
+}
+
+fn (w: mut Watch)->cleanup() {
+    testing::expect(ptr::read(w.at) == w.old)
+}
+
+fn (x: Wide).watch(at: Ptr<u64>) Wide {
+    let watch = Watch{ at: at, old: x.first }
+    return Wide{ first: x.last, words: x.words, last: watch.old }
+}
+
+test "the caller assignment is invisible to callee cleanup" {
+    var x: Wide = start(4)
+    let at: Ptr<u64> = ptr::of(mut x.first)
+    x = x.watch(at)
+    testing::expect(x.first == 5 && x.last == 4)
+}
+
+enum Parcel {
+    Full {
+        record: Wide,
+        items: List<u64>,
+    },
+    Empty,
+}
+
+fn parcel() Parcel!Fail {
+    return Parcel.Full{ record: start(8), items: List<u64>.from([11, 12]) }
+}
+
+test "a wrapped wide variant carries its owner" {
+    let p: Parcel = try parcel()
+    match p {
+        Parcel.Full => testing::expect(p.record.last == 9 && p.items[1] == 12)
+        Parcel.Empty => testing::expect(false)
+    }
+}
