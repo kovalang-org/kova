@@ -55,16 +55,24 @@ def linked_id(binary, target=TARGET):
     return digest.hexdigest()
 
 
-def laid_out(log, *, publishing=False):
-    """The compiler's note of how many functions the profile still fits. It builds without a profile it can't read, which
-    a release must not do unnoticed."""
-    note = re.search(r'^note: (layout profile: (\d+) of (\d+) functions .*)$', log, re.M)
+def laid_out(log, profile):
+    """Count input rows independently: the ordinary reader skips bad and duplicate rows."""
+    note = re.search(r'^note: layout profile: (\d+) of (\d+) functions still have the blocks it lists; '
+                     r'(\d+) plan-only rows$', log, re.M)
     seed.require(note, f'the compiler took no layout from {LAYOUT_PROFILE}')
-    if publishing:
-        matched, total = int(note[2]), int(note[3])
-        seed.require(total and 100 * matched >= 90 * total,
-                     f'{note[1]}: below 90%; run python3 tools/profile/record.py before release')
-    return note[1]
+    matched, total, plans = map(int, note.groups())
+    print(note[0], flush=True)
+    return dict(matched=matched, total=total, plans=plans, rows=len(profile.splitlines()) - 1)
+
+
+def require_coverage(coverage):
+    seed.require(coverage and coverage['total'] + coverage['plans'] == coverage['rows'],
+                 f'missing, malformed or duplicate rows in {LAYOUT_PROFILE}')
+    matched, total = coverage['matched'], coverage['total']
+    seed.require(matched <= total, 'more profile matches than rows')
+    seed.require(total and 90 * total <= 100 * matched,
+                 f'layout profile: {matched} of {total} functions: below 90%; '
+                 'run python3 tools/profile/record.py before release')
 
 
 def shadow(source, proof, target=TARGET):
@@ -104,7 +112,7 @@ def install(proof, expected, cross, dest, target=TARGET):
     seed.require(final['product'] == 'kova' and final['flags'] == ['--no-cache', '--release'] and
                  final['sha256'] == final['driver'] == builds['B']['sha256'] and
                  final['sha256'] != record['std_writer'], 'expected the release fixpoint')
-    print(laid_out((proof / 'C.log').read_text(), publishing=True), flush=True)
+    require_coverage(final.get('coverage'))
     native = proof / 'reference'
     assets = native / seed.ASSETS
     seed.require(seed.inventory(assets) == record['assets'], 'release assets changed')
@@ -245,8 +253,6 @@ def generate(source, proof, *, target=TARGET, ancestor=None, only_first=False):
             if (root / LAYOUT_PROFILE).exists():
                 env['KOVA_INTERNAL_LAYOUT_PROFILE'] = str(root / LAYOUT_PROFILE)
         run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'cmd/{command}'], env)
-        if 'KOVA_INTERNAL_LAYOUT_PROFILE' in env:
-            print(laid_out((proof / f'{name}.log').read_text()), flush=True)
         product = work / command
         if not driver and command == 'kova':
             staged = work / 'identified'
@@ -256,6 +262,9 @@ def generate(source, proof, *, target=TARGET, ancestor=None, only_first=False):
                      os.access(product, os.X_OK), f'{name} did not produce an executable')
         products[product] = seed.digest(product)
         results[name] = dict(driver=products[builder], flags=flags, product=command, sha256=products[product])
+        if 'KOVA_INTERNAL_LAYOUT_PROFILE' in env:
+            log = (proof / f'{name}.log').read_text()
+            results[name]['coverage'] = laid_out(log, (root / LAYOUT_PROFILE).read_bytes())
         if command == 'kova':
             results[name]['linked_id'] = linked_id(product, target)
         print(name, results[name]['sha256'], flush=True)

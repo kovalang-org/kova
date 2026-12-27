@@ -125,15 +125,20 @@ class ReleaseBuild(unittest.TestCase):
                 release_seed.qualify(build, bridge, fmt, None)
 
     def test_a_release_must_not_lose_its_profile(self):
-        self.assertEqual(release_seed.laid_out('a\nnote: layout profile: 3 of 4 functions still have the blocks it lists\nb\n'),
-                         'layout profile: 3 of 4 functions still have the blocks it lists')
-        laid = 'note: layout profile: {} of 100 functions still have the blocks it lists'
-        release_seed.laid_out(laid.format(90), publishing=True)
+        profile = b'kova count profile 1\n' + b''.join(f'f{i}\t1\t0:1\n'.encode() for i in range(100))
+        profile += b'g\t-\t-\t1\t0:f0\n'
+        laid = 'note: layout profile: {} of 100 functions still have the blocks it lists; 1 plan-only rows'
+        release_seed.require_coverage(release_seed.laid_out(laid.format(90), profile))
+        with self.assertRaisesRegex(ValueError, 'more profile matches'):
+            release_seed.require_coverage(release_seed.laid_out(laid.format(101), profile))
         for matched in [0, 89]:
             with self.assertRaisesRegex(ValueError, 'below 90%'):
-                release_seed.laid_out(laid.format(matched), publishing=True)
+                release_seed.require_coverage(release_seed.laid_out(laid.format(matched), profile))
+        for extra in [b'bad\t1\t0:0\n', b'f0\t1\t0:1\n']:
+            with self.assertRaisesRegex(ValueError, 'malformed or duplicate'):
+                release_seed.require_coverage(release_seed.laid_out(laid.format(100), profile + extra))
         with self.assertRaisesRegex(ValueError, 'took no layout from tools/bootstrap/layout.profile'):
-            release_seed.laid_out('note: `layout.profile` holds no layout profile; building without one\n')
+            release_seed.laid_out('note: `layout.profile` holds no layout profile; building without one\n', profile)
 
     def test_function_order_needs_the_whole_hash_seed(self):
         code = '10 T kova_start\n20 4 t std::Map.get\n30 4 t core_key.equal\n40 4 t main::main\n'
@@ -693,7 +698,6 @@ class NativeBuild(unittest.TestCase):
         tag = b'Kova:compiler:v1Kova:content-id:'
         identity = hashlib.sha256(b'Kova linked compiler v1' + tag + bytes(64)).digest()
         binary.write_bytes(tag + identity * 2)
-        (proof / 'C.log').write_text('note: layout profile: 18 of 20 functions still have the blocks it lists\n')
         linux = proof / 'reference'
         assets = linux / seed.ASSETS
         stamp = b'x' * 32
@@ -728,7 +732,8 @@ class NativeBuild(unittest.TestCase):
         writer = linux / 'runtime_index'
         writer.write_text('writer')
         product = dict(product='kova', flags=['--no-cache', '--release'], sha256=seed.digest(binary),
-                       driver=seed.digest(binary), linked_id=identity.hex())
+                       driver=seed.digest(binary), linked_id=identity.hex(),
+                       coverage=dict(matched=18, total=20, plans=1, rows=21))
         target = 'linux-arm64'
         receipt = proof / 'release.json'
         receipt.write_text(json.dumps(dict(source='source', target=target, checks=True,
