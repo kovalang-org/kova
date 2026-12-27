@@ -260,7 +260,8 @@ def lane(kova, only, has_c, beside=False):
                 if at.parent.name == 'testdata':
                     at.parent.rmdir()
             faults += judge(f'{what}, taken back', first, tests(kova, root, cache, {}))
-            if edit.keys() & {'c.h', 'kova.toml'}:  # nothing is linked after that
+            # An edit of these, or of a file that imports C, builds the whole program: nothing is linked.
+            if edit.keys() & {'c.h', 'kova.toml'} or any('import c\n' in text for text in before.values() if text):
                 LINKED[at_first:] = [n for n in LINKED[at_first:] if n]
             done += 1
     return faults, done
