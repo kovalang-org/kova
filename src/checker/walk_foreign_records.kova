@@ -519,7 +519,7 @@ fn (s: Walk).lends_copy(b: BodyInput, e: ast::ExprRef, t: checked::Type) bool {
     )
 }
 
-// These consumers finish reading a numeric array within the statement.
+// These consumers finish reading a packed array within the statement.
 // A lending parameter or worker could retain the aligned temporary.
 fn (s: Walk).reads_array(
     b: BodyInput,
@@ -527,11 +527,28 @@ fn (s: Walk).reads_array(
     a: ast::Arena,
     e: ast::ExprRef,
     t: checked::Type,
+    item: checked::Type,
 ) bool {
-    if (
-        s.iteration.header == e.index
-        // A `var` copies the items out; a `let` would name them in place.
-        || (s.pointer_cast == e.index && s.cast_type == t && s.let_value != e.index)
+    if !item.is_number() {
+        // A plain record item is copied into its own local.
+        if b.types.scalar_record(item) && b.types.is_plain(item) {
+            return (
+                s.pointer_cast != e.index
+                && names_item(a, s.pointer_cast, e)
+                && (s.cast_type == checked::ERR || s.cast_type == item)
+            )
+        }
+        // A subscript can also select a row for a numeric method.
+        let inner: ?checked::Type = b.types.array_item(item)
+        if s.borrow_wrapper != e.index || inner == null || !inner.is_number() {
+            return false
+        }
+    } else if (
+        s.observed_field == e.index
+        || s.read_items == e.index
+        || s.iteration.header == e.index
+        // A binding of the array's own type copies the items out.
+        || (s.pointer_cast == e.index && (s.cast_type == checked::ERR || s.cast_type == t))
     ) {
         return true
     }
@@ -547,10 +564,13 @@ fn (s: Walk).reads_array(
     let k: ast::ExprKind = a.expr(input).kind
     match k {
         ast::ExprKind.MethodCall => {
-            if k.arrow || k.name.text(src) != "sum" || k.args.len() != 0 {
+            if k.arrow || !reads_numbers(k.name.text(src)) {
                 return false
             }
             input = k.object
+            if !item.is_number() {
+                return item_of(a, input, e)
+            }
         }
         _ => {
             if !b.is_loaded_slice(s.borrow_formal) {
