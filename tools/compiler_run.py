@@ -233,8 +233,9 @@ def main():
         except (OSError, ValueError) as error:
             sys.exit(str(error))
     mingw = Path(llvm_mingw.programs())
-    # The real path: Windows may give the temporary directory by a short name.
-    with tempfile.TemporaryDirectory(prefix='kova-cases-') as scratch, ThreadPoolExecutor(os.cpu_count()) as pool:
+    # The real path: Windows may give the temporary directory by a short name. It also keeps the
+    # folder of a program that is still ending, which mustn't cost the verdict.
+    with tempfile.TemporaryDirectory(prefix='kova-cases-', ignore_cleanup_errors=True) as scratch, ThreadPoolExecutor(os.cpu_count()) as pool:
         scratch = Path(os.path.realpath(scratch))
         jobs = {name: pool.submit(run, str(Path(kova).resolve()), cases, scratch, mingw, name, commands)
                 for name, commands in plan.items()}

@@ -381,6 +381,11 @@ class Commands(Same):
 
 def embeds():
     """Only the embedded byte changes; it supplies a constant and can make the header invalid."""
+    cc = shutil.which('clang', path=base['PATH']) or 'cc'
+    macros = subprocess.run([cc, '-E', '-'], input='#ifndef __has_embed\nno_embed\n#endif\n', env=base, capture_output=True, text=True, check=True)
+    if 'no_embed' in macros.stdout:
+        print(f'not run: {cc} has no #embed, which clang has from 19 and gcc from 15')
+        return
     app = package(work / 'embed', c=True)
     data = app / 'bytes'
     write(data, 'ABC')
