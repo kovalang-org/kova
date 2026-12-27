@@ -249,6 +249,10 @@ def halves():
 
 def written():
     """Literals, patterns, and what a name leads to by way of an alias, a constant or an import."""
+    # The first search needn't read the caller, which doesn't import low. The next must.
+    yield trap('alias through another module', 'import app::middle\n\nfn go(n: middle::Value) u32 {\n    return n\n}\n',
+               'type Number = u32\n', ('the underlying type changes', [('u32', 'i32')], 'type-mismatch'), low=True,
+               more={'src/middle/middle.kova': 'import app::low\n\ntype Value = low::Number\n'})
     point = 'struct Point {\n    x: u32,\n    y: u32,\n}\n'
     first = '    x: u32,\n    y: u32,\n'
     yield trap('literal', 'fn go() u32 {\n    let p = Point{ x: 1, y: 2 }\n    return p.x + p.y\n}\n', point,
