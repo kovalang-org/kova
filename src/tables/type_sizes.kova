@@ -120,6 +120,9 @@ pub struct Layouts {
     pub width: target::Width,
     pointer: checked::Layout,
     string: checked::Layout,
+    // When the installed prefix has unread rows, map them all to one
+    // empty layout. Stack and cycle indices still name the original types.
+    slots: List<u32>,
     pub types: List<NamedType>,
     pub layouts: List<checked::Layout>,
     pub turns: List<LayoutTurn>,
@@ -142,6 +145,7 @@ pub fn Layouts.new(types: own List<NamedType>, width: target::Width) Layouts {
         width: width,
         pointer: pointer,
         string: string_layout(pointer),
+        slots: List<u32>.new(),
         types: own types,
         layouts: own layouts,
         turns: own turns,
@@ -150,8 +154,15 @@ pub fn Layouts.new(types: own List<NamedType>, width: target::Width) Layouts {
     }
 }
 
+fn (l: Layouts).slot(i: u32) usize {
+    if l.slots.len() == 0 {
+        return usize(i)
+    }
+    return usize(l.slots[usize(i)])
+}
+
 pub fn (l: Layouts).named(i: u32) checked::Layout {
-    return l.layouts[usize(i)]
+    return l.layouts[l.slot(i)]
 }
 
 // The shape of a Kova type as layout reads it, directly from the store.
@@ -198,11 +209,22 @@ pub fn layout_fields(fields: []Field) List<FieldLayout> {
 // has its dependencies decoded. Unread rows cannot occur in a body.
 pub fn (s: TypeStore).layouts() Layouts {
     var named = List<NamedType>.new()
-    named->reserve(usize(s.len()))
-    for i in 0..<s.len() {
-        if !s.holds(i) {
-            named->push(NamedType{ shape: Shape.Known{ layout: EMPTY }, .. })
-            continue
+    let n: u32 = s.len()
+    let holes: usize = usize(s.frozen_len()) - s.prefix_rows.len()
+    var slots = List<u32>.new()
+    if holes != 0 {
+        slots = List<u32>.filled(usize(n), 0)
+        named->reserve(usize(n) - holes + 1)
+        named->push(NamedType{ shape: Shape.Known{ layout: EMPTY }, .. })
+    } else {
+        named->reserve(usize(n))
+    }
+    for i in 0..<n {
+        if holes != 0 {
+            if !s.holds(i) {
+                continue
+            }
+            slots[usize(i)] = u32(named.len())
         }
         let r: TypeRow = s.row(i)
         // Function values are pointer-sized but their optionals still have a tag.
@@ -211,14 +233,23 @@ pub fn (s: TypeStore).layouts() Layouts {
         named->push(NamedType{ shape: s.layout_shape(i), flagless: raw || handle })
     }
     var out = Layouts.new(own named, s.width())
+    out.slots = own slots
     out->lay_out(0)
     return out
 }
 
 // Lays out each type from `first`, in index order.
 pub fn (l: mut Layouts)->lay_out(first: u32) {
-    for i in usize(first)..<l.types.len() {
-        l->visit(u32(i))
+    if l.slots.len() == 0 {
+        for i in usize(first)..<l.types.len() {
+            l->visit(u32(i))
+        }
+        return
+    }
+    for i in usize(first)..<l.slots.len() {
+        if l.slots[i] != 0 {
+            l->visit(u32(i))
+        }
     }
 }
 
@@ -247,7 +278,7 @@ pub fn (l: Layouts).held(t: checked::Type, out: mut List<u32>) {
 }
 
 pub fn (l: mut Layouts)->visit(root: u32) {
-    if l.turns[usize(root)] != LayoutTurn.Unknown {
+    if l.turns[l.slot(root)] != LayoutTurn.Unknown {
         return
     }
     l.stack->clear()
@@ -255,14 +286,15 @@ pub fn (l: mut Layouts)->visit(root: u32) {
     var deps = List<u32>.new()
     for l.stack.len() > 0 {
         let i: u32 = l.stack[l.stack.len() - 1]
-        if l.turns[usize(i)] == LayoutTurn.Done {
+        let at: usize = l.slot(i)
+        if l.turns[at] == LayoutTurn.Done {
             l.stack->pop()
             continue
         }
-        l.turns[usize(i)] = LayoutTurn.Walking
+        l.turns[at] = LayoutTurn.Walking
         // Lay out what it holds in place first; one on the cycle reads empty.
         deps->clear()
-        let shape: Shape = l.types[usize(i)].shape
+        let shape: Shape = l.types[at].shape
         match shape {
             Shape.Fields => {
                 for f in shape.fields {
@@ -287,7 +319,7 @@ pub fn (l: mut Layouts)->visit(root: u32) {
         for k in 0..<deps.len() {
             // In reverse, so the first field's is laid out first.
             let d: u32 = deps[deps.len() - 1 - k]
-            match l.turns[usize(d)] {
+            match l.turns[l.slot(d)] {
                 LayoutTurn.Unknown => {
                     l.stack->push(d)
                     pushed = true
@@ -305,8 +337,8 @@ pub fn (l: mut Layouts)->visit(root: u32) {
         }
         l.stack->pop()
         let done: checked::Layout = l.compute(i)
-        l.layouts[usize(i)] = done
-        l.turns[usize(i)] = LayoutTurn.Done
+        l.layouts[at] = done
+        l.turns[at] = LayoutTurn.Done
     }
 }
 
@@ -323,7 +355,7 @@ fn (l: Layouts).fields_layout(fields: []FieldLayout) checked::Layout {
 }
 
 pub fn (l: Layouts).compute(i: u32) checked::Layout {
-    let shape: Shape = l.types[usize(i)].shape
+    let shape: Shape = l.types[l.slot(i)].shape
     match shape {
         Shape.Known => return shape.layout
         Shape.Pointer => return l.pointer
@@ -367,7 +399,7 @@ pub fn (l: Layouts).flagless(t: checked::Type) bool {
         return true
     }
     let i: ?u32 = item.named_index()
-    return i != null && l.types[usize(i)].flagless
+    return i != null && l.types[l.slot(i)].flagless
 }
 
 // The layout of a number or a `bool`; null for any other type.
@@ -434,7 +466,7 @@ pub fn (l: Layouts).of(t: checked::Type) checked::Layout {
         let lane: checked::Layout = l.of(t.lane())
         return capped(lane.size * u64(t.lane_count()), lane.align)
     }
-    return l.layouts[usize(t.named_index() ?? 0)]
+    return l.named(t.named_index() ?? 0)
 }
 
 // A large aggregate goes by address. Primitive and error-union arguments
