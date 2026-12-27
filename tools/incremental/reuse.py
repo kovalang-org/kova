@@ -476,7 +476,7 @@ IMPORTS_C = re.compile(rb'^\s*import\s+c\s*$', re.M)
 def edits_c(before, after):
     """Whether a file that imports C, before or after the edit, isn't as it was."""
     after = {path: text.encode() if isinstance(text, str) else text for path, text in after.items()}
-    return any(path.endswith('.kova') and IMPORTS_C.search(text or b'')
+    return any(path.endswith('.kova') and isinstance(text, bytes) and IMPORTS_C.search(text)
                for path in before.keys() | after.keys() if before.get(path) != after.get(path)
                for text in (before.get(path), after.get(path)))
 
