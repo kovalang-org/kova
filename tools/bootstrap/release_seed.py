@@ -58,11 +58,12 @@ def linked_id(binary, target=TARGET):
 def laid_out(log, profile):
     """Count input rows independently: the ordinary reader skips bad and duplicate rows."""
     note = re.search(r'^note: layout profile: (\d+) of (\d+) functions still have the blocks it lists; '
-                     r'(\d+) plan-only rows$', log, re.M)
+                     r'(\d+) plan-only rows; (\d+) of (\d+) callers matched; (\d+) of (\d+) sites spliced$', log, re.M)
     seed.require(note, f'the compiler took no layout from {LAYOUT_PROFILE}')
-    matched, total, plans = map(int, note.groups())
+    matched, total, plans, replayed, callers, spliced, sites = map(int, note.groups())
     print(note[0], flush=True)
-    return dict(matched=matched, total=total, plans=plans, rows=len(profile.splitlines()) - 1)
+    return dict(matched=matched, total=total, plans=plans, rows=len(profile.splitlines()) - 1,
+                replayed=replayed, callers=callers, spliced=spliced, sites=sites)
 
 
 def require_coverage(coverage):
@@ -73,6 +74,12 @@ def require_coverage(coverage):
     seed.require(total and 90 * total <= 100 * matched,
                  f'layout profile: {matched} of {total} functions: below 90%; '
                  'run python3 tools/profile/record.py before release')
+    # A stale call plan can still leave nearly all final block hashes intact.
+    replayed, callers = coverage.get('replayed', 0), coverage.get('callers', 0)
+    seed.require(callers and 80 * callers <= 100 * replayed <= 100 * callers,
+                 f'layout profile: {replayed} of {callers} callers: expected at least 80%; '
+                 'run python3 tools/profile/record.py before release')
+    seed.require(0 < coverage['spliced'] <= coverage['sites'], 'expected planned sites to splice')
 
 
 def shadow(source, proof, target=TARGET):

@@ -125,9 +125,10 @@ class ReleaseBuild(unittest.TestCase):
                 release_seed.qualify(build, bridge, fmt, None)
 
     def test_a_release_must_not_lose_its_profile(self):
-        profile = b'kova count profile 1\n' + b''.join(f'f{i}\t1\t0:1\n'.encode() for i in range(100))
+        profile = b'kova count profile 2\n' + b''.join(f'f{i}\t1\t0:1\n'.encode() for i in range(100))
         profile += b'g\t-\t-\t1\t0:f0\n'
-        laid = 'note: layout profile: {} of 100 functions still have the blocks it lists; 1 plan-only rows'
+        laid = ('note: layout profile: {} of 100 functions still have the blocks it lists; 1 plan-only rows; '
+                '1 of 1 callers matched; 1 of 1 sites spliced')
         release_seed.require_coverage(release_seed.laid_out(laid.format(90), profile))
         with self.assertRaisesRegex(ValueError, 'more profile matches'):
             release_seed.require_coverage(release_seed.laid_out(laid.format(101), profile))
@@ -137,6 +138,13 @@ class ReleaseBuild(unittest.TestCase):
         for extra in [b'bad\t1\t0:0\n', b'f0\t1\t0:1\n']:
             with self.assertRaisesRegex(ValueError, 'malformed or duplicate'):
                 release_seed.require_coverage(release_seed.laid_out(laid.format(100), profile + extra))
+        coverage = release_seed.laid_out(laid.format(100), profile)
+        release_seed.require_coverage(dict(coverage, replayed=8, callers=10))
+        for replayed, callers in [(0, 0), (3, 159), (79, 100), (11, 10)]:
+            with self.assertRaisesRegex(ValueError, 'callers'):
+                release_seed.require_coverage(dict(coverage, replayed=replayed, callers=callers))
+        with self.assertRaisesRegex(ValueError, 'planned sites'):
+            release_seed.require_coverage(dict(coverage, spliced=0))
         with self.assertRaisesRegex(ValueError, 'took no layout from tools/bootstrap/layout.profile'):
             release_seed.laid_out('note: `layout.profile` holds no layout profile; building without one\n', profile)
 
@@ -733,7 +741,8 @@ class NativeBuild(unittest.TestCase):
         writer.write_text('writer')
         product = dict(product='kova', flags=['--no-cache', '--release'], sha256=seed.digest(binary),
                        driver=seed.digest(binary), linked_id=identity.hex(),
-                       coverage=dict(matched=18, total=20, plans=1, rows=21))
+                       coverage=dict(matched=18, total=20, plans=1, rows=21,
+                                     replayed=4, callers=5, spliced=6, sites=7))
         target = 'linux-arm64'
         receipt = proof / 'release.json'
         receipt.write_text(json.dumps(dict(source='source', target=target, checks=True,
