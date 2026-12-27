@@ -83,9 +83,11 @@ The adapter that lets a C function call back into the program takes its name fro
 | What a header defines, a clash of two, names it takes from generated code | the headers' tables | no such program keeps code; if an edit brings one, a clean build tells |
 | Which header's object is linked | whether the image imports a wrapper of it, or it defines something | the first alone, of the same image: the body that calls the wrapper is in the slice |
 | The wrappers in that object | those that the image imports; others are `static inline`, so in no object | the same |
-| Whether the C compiler agrees with the reader: assertions, and wrappers that compile | the side file | the side file of the slice, and that of the earlier builds, kept in the file as text and compiled again; it may ask too much, never too little |
+| Whether the C compiler agrees with the reader: assertions, and wrappers that compile | the side file | the earlier side file, checked against today’s inputs, if it includes every check the slice asks for and emits the same wrappers in order; otherwise a whole build |
 | `std`'s C and the runtime | what the image imports, and the package's C objects | the same |
 | Errors and their places | all of the above | a clean build: whatever the C compiler or the link refuses with kept code in the image is thrown away, unprinted |
+
+If a file importing `c` changes, appears or disappears, the whole program is built, and that is decided before any work on a slice. A missing assertion might be gone from the program, not just absent from the slice, and an extra one can change `__LINE__` in a wrapper or `__COUNTER__` in a later assertion. The same holds for any edit of a program that checks a field macro: even a file without `import c` can use one through a value. That build still has the [C caches](build.md#machine-caches), so an edit that leaves the checks as they were compiles no C.
 
 What the image needs of the runtime for some of its code is asked of the finished image, in a clean build too, since only that is the same in both: the plan of a build with kept code lacks what that code does, and the checker's reach has functions that nothing links, as the copy of a type that nobody copies. `order_image` notes it where it finds that no definition has a name, so it costs no look of its own.
 

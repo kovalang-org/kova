@@ -180,15 +180,16 @@ def unlinked_calls():
     # A field name brings a callback into the slice, though nothing took its address.
     # Its calls are in the index but not in the code of the first executable.
     at = package(work / 'unlinked', c=True)
-    part = at / 'src/limit/limit.kova'
+    part = at / 'src/limit/state.kova'  # which doesn't import C, or the whole program is built
     # Another callback isn't in the slice. Following it would exceed the size limit.
     write(at / 'src/limit/idle.kova', 'pub c fn idle(x: u32) u32 {\n    return unused(x)\n}\n\n'
           'fn unused(x: u32) u32 {\n' + '    // padding\n' * 16000 + '    return x\n}\n')
     write(at / 'src/limit/callback.kova', 'pub c fn tick(x: u32) u32 {\n    return first(x)\n}\n\n'
           'fn first(x: u32) u32 {\n    return last(x)\n}\n\nfn last(x: u32) u32 {\n    return x + 1\n}\n')
-    write(part, 'import c\n\nstruct State {\n    tick: u32,\n}\n\npub fn limit() u32 {\n    return State{ tick: c::LIMIT }.tick\n}\n')
+    write(at / 'src/limit/limit.kova', 'import c\n\npub fn limit() u32 {\n    return state() + c::LIMIT\n}\n')
+    write(part, 'struct State {\n    tick: u32,\n}\n\nfn state() u32 {\n    return State{ tick: 7 }.tick\n}\n')
     run(at, 'build')
-    write(part, part.read_text().replace('c::LIMIT', 'c::LIMIT + 1'))
+    write(part, part.read_text().replace('7', '8'))
     _, err = run(at, 'build', env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})
     assert 'reuse: round' not in err and re.search(r'reuse: linked [1-9]', err), err
     run(at, 'build', '--no-cache', '--out-dir=clean')
@@ -794,6 +795,83 @@ def release_program():
     assert tried(app, *args, env=ON) == failed
 
 
+def edited_side():
+    """The first body edit after a whole build needs just the system link."""
+    tracer = shutil.which('strace')
+    if not tracer or sys.platform != 'linux':
+        return
+    app = package(work / 'edited-side', c=True)
+    on = {'XDG_CACHE_HOME': str(work / 'edited-cache')}
+    header = app / 'c.h'
+    body = app / 'src/limit/limit.kova'
+    write(header, header.read_text() + 'static inline int extra(void) { return 1; }\n')
+    write(body, body.read_text().replace('import c', 'import c\nimport std::math').replace('pub fn limit', '#c(thread_bound)\npub fn limit')
+          .replace('u32(p.b)', 'u32(p.b + c::extra()) + u32(math::sin(0.0))'))
+    run(app, 'check', env=on)
+    # A traced compiler can't publish objects. Prime without strace, then trace only the edit.
+    run(app, 'build', env=on)
+    trace = work / 'commands'
+    part = app / 'src/part3/part3.kova'
+    # The file that imports C is built with the whole program, from the same C objects, and leaves code for the next.
+    for path, text in ((part, module(3, 5)), (part, module(3, 6)), (body, body.read_text().replace('0.0', '1.0')), (part, module(3))):
+        write(path, text)
+        ran = subprocess.run([tracer, '-f', '-e', 'trace=execve', '-o', trace, kova, 'build'],
+                             cwd=app, env=base | on, capture_output=True, text=True, timeout=120)
+        assert ran.returncode == 0, ran
+        commands = [line for line in trace.read_text().splitlines() if 'execve(' in line]
+        assert not any(re.search(r'"-(?:c|E|r)"', line) for line in commands), commands
+        assert any('"-o"' in line for line in commands), commands
+        clean = run(app, 'build', '--no-cache', '--out-dir=clean', env=on)
+        assert ran.stderr == clean[1], (ran, clean)
+        assert (app / 'kova-out/dev/big').read_bytes() == (app / 'clean/big').read_bytes()
+
+
+def changed_checks():
+    """Removing an assertion can change a wrapper or make a later assertion fail."""
+    app = package(work / 'checks', c=True)
+    on = {'XDG_CACHE_HOME': str(work / 'checks-cache')}
+    header, body = app / 'c.h', app / 'src/limit/limit.kova'
+    same = Same(app, ('build',))
+    write(header, header.read_text() + '#define other_b b\nstatic inline int extra(void) { return 1; }\n'
+          '#ifndef __ARO_EMULATE__\n#define extra() __LINE__\n#endif\n')
+    write(body, 'import c\n\nfn make() c::pair {\n    var p = c::pair.zero()\n    p.b = c::LIMIT\n    return p\n}\n\n'
+          '#c(thread_bound)\nfn extra() i32 {\n    return c::extra()\n}\n')
+    use = body.with_name('use.kova')
+    write(use, 'pub fn limit() u32 {\n    let p = make()\n    return u32(p.other_b + extra())\n}\n')
+    same.state('line', on)
+    write(use, use.read_text().replace('other_b', 'b'))
+    same.state('drop field macro without importing c', on)
+    write(body, body.read_text().replace('c::LIMIT', '7'))
+    same.state('drop constant', on)
+
+    # Each integer check expands its name twice. Without A, B reads as zero.
+    write(header, '#ifdef __ARO_EMULATE__\n#define A 0\n#define B 1\n#else\n'
+          '#define A (__COUNTER__ / 2)\n#define B (__COUNTER__ / 2)\n#endif\n')
+    use.unlink()
+    write(body, 'import c\n\npub fn limit() u32 {\n    return c::A + c::B\n}\n')
+    same.state('both constants', on)
+    write(body, body.read_text().replace('c::A + ', ''))
+    same.state('second constant alone', on, fails=True)
+    part = app / 'src/part3/part3.kova'
+    write(part, 'import c\n\n' + module(3).replace('return all', 'return all + c::A', 1))
+    same.state('one use in each file', on)
+    write(part, module(3))
+    same.state('last use removed from one file', on, fails=True)
+    write(use, 'import c\n\npub fn first() u32 {\n    return c::A\n}\n')
+    same.state('new file', on)
+    renamed = use.with_name('renamed.kova')
+    use.rename(renamed)
+    same.state('renamed file', on)
+    write(body, body.read_text().replace('return c::B', 'return c::A + c::B'))
+    write(renamed, renamed.read_text().replace('import c\n\n', '').replace('c::A', '0'))
+    same.state('use moved between files', on)
+    write(renamed, body.read_text().replace('limit', 'first').replace(' + c::B', ''))
+    write(body, body.read_text().replace('c::A + ', ''))
+    same.state('use moved back', on)
+    renamed.unlink()
+    same.state('whole file deleted', on, fails=True)
+
+
 def c_side():
     """What only the C compiler or the link says of a program's C, where no body that uses it is checked again."""
     c, dep, body, fine = 'c.h', '../dep/c.h', 'src/part3/part3.kova', '#define LIMIT 7\n'
@@ -880,7 +958,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (large_file, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,), 'release': (release_program,),
-         'embed': (embeds,), 'linker': (linker,), 'c-side': (c_side,),
+         'embed': (embeds,), 'linker': (linker,), 'c-side': (edited_side, changed_checks, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()

@@ -1,9 +1,10 @@
-//! The side files that a build's kept code rests on. A later build has in its module only the C names that
-//! it checked itself, so it compiles these beside its own: the C compiler, its flags or what it finds may be
-//! others today. Whatever they don't settle is left to a clean build, whose word is the program's.
+//! Keep the actual C checks and wrappers with the code they check. A slice can
+//! omit uses in unchanged files; it must not add a check or change what is linked.
+//! Validate the earlier translation unit with today's compiler and inputs.
 
 import std
 import std::fs
+import std::mem
 import std::path
 import kova_compiler::host
 import kova_compiler::package
@@ -17,6 +18,10 @@ pub struct KeptSide {
     // Where a header of `std` is; one of a package is found by its package.
     pub path: String,
     pub text: String,
+    // A field macro can be used through a value in a file that doesn't import C.
+    pub field_macros: bool = false,
+    // The checked object, until the matching side of this build takes it.
+    object: ?CompiledObject = null,
 }
 
 // Of one build.
@@ -33,30 +38,51 @@ pub struct Sides {
     pub whole: bool = false,
 }
 
-// What `text` asserts or wraps that this one doesn't is added.
-fn (s: mut KeptSide)->add(text: String) {
-    var has: Set<String> = Set<String>.new()
+// The generated prologue and each externally visible wrapper must agree, in order.
+// Only assertions and static inline wrappers may be extra in the earlier check.
+fn emitted(text: String) String {
+    var out = ""
+    for line in text.split("\n") {
+        if !line.starts_with("_Static_assert(") && !line.starts_with(UNREACHED) {
+            out->append(line)
+            out->push('\n')
+        }
+    }
+    return out
+}
+
+// Never splice two translation units: if the slice adds a check or changes
+// what gets emitted, let a whole build decide the new side and its order.
+fn (s: KeptSide).covers(text: String) bool {
+    if s.text == text {
+        return true
+    }
+    if emitted(s.text) != emitted(text) {
+        return false
+    }
+    var has = Set<String>.new()
     for line in s.text.split("\n") {
         has->add(line.clone())
     }
     for line in text.split("\n") {
-        if (
-            (line.starts_with("_Static_assert(") || line.starts_with(UNREACHED))
-            && !has.contains(line)
-        ) {
-            s.text->append("${line}\n")
+        if !has.contains(line) {
+            return false
         }
     }
+    return true
 }
 
-fn (s: mut Sides)->use_side(side: own KeptSide) {
+fn (s: mut Sides)->use_side(side: own KeptSide) ?CompiledObject!SystemLinkError {
     for old in mut s.now {
         if old.dep == side.dep && old.shown == side.shown {
-            old->add(side.text)
-            return
+            if !old.covers(side.text) {
+                return SystemLinkError.Unsupported
+            }
+            return mem::replace(mut old.object, null)
         }
     }
     s.now->push(own side)
+    return null
 }
 
 // Where the side file at `name` finds its header, `file`.
@@ -73,11 +99,11 @@ fn (batch: Objects).link_directory(name: String, file: String, io: std::Io) !Sys
 // Whether the C compiler takes what the kept code rests on.
 fn (batch: mut Objects)->takes_kept(
     words: []String,
-    sides: []KeptSide,
+    sides: mut []KeptSide,
     origins: LinkOrigins,
     io: std::Io,
 ) bool!SystemLinkError {
-    for s in sides {
+    for s in mut sides {
         let file: String
         if s.in_std {
             file = s.path.clone()
@@ -111,7 +137,7 @@ fn (batch: mut Objects)->takes_kept(
             return false
         }
         match made {
-            CompileResult.Made => {}
+            CompileResult.Made => s.object = own made.object
             CompileResult.Rejected => return false
         }
     }
@@ -121,7 +147,7 @@ fn (batch: mut Objects)->takes_kept(
 // The bytes that `KeptSide.read` reads.
 pub fn (s: KeptSide).bytes() List<u8> {
     var out = List<u8>.from(u32.to_little_endian(s.dep ?? u32.MAX))
-    out->push(u8(s.in_std))
+    out->push(u8(s.in_std) | (u8(s.field_macros) << 1))
     out->append("${s.shown}\0${s.path}\0${s.text}")
     return out
 }
@@ -141,10 +167,12 @@ pub fn KeptSide.read(bytes: []u8) ?KeptSide {
     }
     var side = KeptSide{
         dep: null,
-        in_std: bytes[4] != 0,
+        in_std: (bytes[4] & 1) != 0,
         shown: shown.before.clone(),
         path: place.before.clone(),
         text: place.after.clone(),
+        field_macros: (bytes[4] & 2) != 0,
+        ..
     }
     if dep != u32.MAX {
         side.dep = dep

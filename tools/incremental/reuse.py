@@ -470,6 +470,17 @@ def has_package(files):
     return any(Path(path).name == 'kova.toml' for path in files)
 
 
+IMPORTS_C = re.compile(rb'^\s*import\s+c\s*$', re.M)
+
+
+def edits_c(before, after):
+    """Whether a file that imports C, before or after the edit, isn't as it was."""
+    after = {path: text.encode() if isinstance(text, str) else text for path, text in after.items()}
+    return any(path.endswith('.kova') and IMPORTS_C.search(text or b'')
+               for path in before.keys() | after.keys() if before.get(path) != after.get(path)
+               for text in (before.get(path), after.get(path)))
+
+
 def index_faults(command, clean, reused, counts, edit, before=None):
     """What a check that rests on an index must say of itself."""
     wrong = []
@@ -488,6 +499,9 @@ def index_faults(command, clean, reused, counts, edit, before=None):
         everything -= FULL.findall(reused.report).count('none')  # what has no `main` makes no code, so it leaves no file
     if command != 'check':
         everything -= FULL.findall(reused.report).count('context')  # it reads no package that its program doesn't import
+        # A slice can't tell which checks of its C are gone. Where the store's text isn't known, any file may have changed.
+        if edits_c(before or {}, edit.files):
+            everything -= FULL.findall(reused.report).count('other: a file that imports C changed')
     # In a small program one file is more than what a slice is tried for.
     a_builds = edit.looks and command == 'test'  # the edit is measured for a build: the image of the tests reaches other code
     if edit.sliced and not a_builds and everything and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
@@ -1481,8 +1495,10 @@ def marked_for_code():
     item, holders, others = 'src/low/item.kova', [f'holder{i}' for i in range(5)], [f'other{i}' for i in range(10)]
     files = {'kova.toml': 'name = "marked"\nversion = "0.1.0"\n',
              'c.h': '#include <stdint.h>\nstatic inline int32_t noted(int32_t n) { return n; }\n',
-             item: 'import std\nimport c\n\npub struct Item implements std::Cleanup {\n    pub n: i32 = 1,\n}\n\npub fn Item.new() Item {\n    return Item{ .. }\n}\n\n'
-             '#c(never_blocks)\nfn (item: mut Item)->cleanup() {\n    item.n = c::noted(item.n)\n}\n',
+             # Of its own: an edit of a file that imports C is a whole build.
+             'src/low/calls.kova': 'import c\n\n#c(never_blocks)\nfn call(n: i32) i32 {\n    return c::noted(n)\n}\n',
+             item: 'import std\n\npub struct Item implements std::Cleanup {\n    pub n: i32 = 1,\n}\n\npub fn Item.new() Item {\n    return Item{ .. }\n}\n\n'
+             '#c(never_blocks)\nfn (item: mut Item)->cleanup() {\n    item.n = call(item.n)\n}\n',
              'src/main.kova': 'import std\nimport std::stdout\nimport marked::low\n\n'
              + '\n'.join([body(name, 10 * i, '    let item = low::Item.new()\n', '#c(never_blocks)\n', 'n + item.n') for i, name in enumerate(holders)]
                          + [body(name, 100 * i) for i, name in enumerate(others)])

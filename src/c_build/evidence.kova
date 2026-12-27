@@ -159,9 +159,20 @@ fn (e: mut Evidence)->observe(
         return
     }
     var closure: ?ObjectClosure = object_closure(trace, root, primary, [], scratch)
-    if closure == null || !closure->digest(root, mut e.digests) {
+    if closure == null || closure.has_pch() || !closure->digest(root, mut e.digests) {
         e.enabled = false
         return
+    }
+    if primary != null {
+        // The generated input and its private cwd are accounted for. No other
+        // lookup there (even a miss) can be replayed from a later build.
+        for row in closure.observations {
+            let name: []u8 = path_name(closure.names, row.path)
+            if !row.path.local && is_within(path::dirname(primary), name) {
+                e.enabled = false
+                return
+            }
+        }
     }
     e->record(root, closure.names, closure.observations, false)
 }
@@ -201,23 +212,114 @@ pub fn link_tools(
     return host::system_tools(exe, entries, words.contains("-fuse-ld=lld"), io)
 }
 
-fn (e: mut Evidence)->preprocess(
+fn (e: mut Evidence)->append_proof(bytes: []u8) {
+    if e.enabled {
+        if bytes.len() > store::MAX_PAYLOAD - e.bytes.len() {
+            e.enabled = false
+            return
+        }
+        e.bytes->append(bytes)
+    }
+}
+
+// These are separate jobs from the side compile. Even the file spelling can
+// differ, so keep their own lookups, not the compile's or a depfile's.
+fn (batch: mut Objects)->preprocess(
     argv: []String,
     options: host::RunOptions,
     root: String,
+    prologue: String,
     primary: ?String,
     io: std::Io,
 ) host::RunResult!host::RunError {
-    if !e.enabled {
+    let cache: ?fs::Dir = batch.cache
+    var key: ?String = null
+    if cache != null && !batch.by_text && options.env != null && trusted_driver(argv[0], io) {
+        key = probe_key(argv, options.env, prologue, io)
+        if key != null {
+            let hit: ?RecordBytes = load_record_bytes(cache, key, io)
+            if hit != null {
+                var c = Cursor{ .. }
+                let result: c_table::Span = c->counted_span(hit.bytes)
+                if (
+                    !c.bad
+                    && c.at < hit.bytes.len()
+                    && batch.evidence.digests->valid_evidence(hit.bytes[c.at..])
+                ) {
+                    batch.evidence->append_proof(hit.bytes[c.at..])
+                    var ran = host::RunResult.empty()
+                    ran.term = host::Term.Exited{ code: 0 }
+                    ran.stdout = List<u8>.from(span_bytes(hit.bytes, result))
+                    return ran
+                }
+            }
+        }
+    }
+    if !batch.evidence.enabled && key == null {
         return try host::run_tool(argv, options, io)
     }
     let run: host::ObservedRun!host::RunError = host::run_observed(argv, options, io)
     if run.error != null {
-        e.enabled = false
+        batch.evidence.enabled = false
         return run.error
     }
-    e->observe(run.trace, root, primary, [])
+    var proof = Evidence{ enabled: true, .. }
+    proof->observe(run.trace, root, primary, [])
+    if !proof.enabled || run.result.term != host::Term.Exited{ code: 0 } {
+        batch.evidence.enabled = false
+        return run.result
+    }
+    batch.evidence->append_proof(proof.bytes)
+    if (
+        cache != null
+        && key != null
+        && options.env != null
+        && probe_key(argv, options.env, prologue, io) == key
+    ) {
+        if without_clock(argv, options.clone(), null, io) == null {
+            batch.evidence.enabled = false
+            return run.result
+        }
+        var result: List<u8> = own run.result.stdout
+        if primary != null {
+            // Only identifiers, never the entire preprocessed header, go on disk.
+            var reserved = Reserved{ .. }
+            reserved->add_preprocessed(result)
+            result->clear()
+            for name in reserved.names.items() {
+                result->append(name)
+                result->push('\n')
+            }
+        }
+        var bytes = List<u8>.from(u32.to_little_endian(u32(result.len())))
+        bytes->append(result.clone())
+        bytes->append(own proof.bytes)
+        if write_object_record(cache, key, own bytes, [32]u8.filled(0), io).error != null {}
+        // A checked side or an installed member may need no further compile.
+        batch.missed = true
+        batch->sweep_misses(io)
+        var made = host::RunResult.empty()
+        made.term = host::Term.Exited{ code: 0 }
+        made.stdout = own result
+        return made
+    }
     return run.result
+}
+
+fn probe_key(argv: []String, env: []String, prologue: String, io: std::Io) ?String {
+    var b = store::KeyBuilder.new(store::blake3(prologue), "C preprocessor", "1")
+    // The glibc probe inherits the caller's working directory.
+    if prologue == "" {
+        let cwd: String!std::IoError = fs::cwd(io)
+        if cwd.error != null {
+            return null
+        }
+        b->add(cwd)
+    }
+    for word in argv {
+        b->add(word)
+    }
+    return object_key(env, argv, b.finish(), true, io)
 }
 
 fn (e: mut Evidence)->link(

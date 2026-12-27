@@ -14,7 +14,7 @@ import kova_compiler::package
 import kova_compiler::std_assets
 import kova_compiler::target
 
-// One reached module's C: its joined object, or the archive that holds every module's.
+// One member of a reached module, its joined object, or the archive that holds every module.
 pub struct StdObject {
     pub module: String,
     pub path: String,
@@ -136,32 +136,29 @@ fn std_subset(manifest: String, inputs: []String, roots: []String) List<String> 
 // All non-system definitions in std's C are in the kova_ namespace. Verify
 // the actual driver output too: conditional compilation or a live std tree
 // may have a different graph from the one used to generate the manifest.
-fn std_closed(output: String, roots: []String, io: std::Io) bool {
-    let bytes: String!std::IoError = package::read_file(output, io)
-    if bytes.error != null {
-        return false
-    }
-    let symbols: List<link::ExternalSymbol>!link::LinkError = external_symbols(bytes)
-    if symbols.error != null {
-        return false
-    }
-    for symbol in symbols {
-        if (
-            symbol.kind == link::ExternalSymbolKind.Undefined
-            && String.over(symbol.name(bytes)).starts_with("kova_")
-        ) {
+fn std_closed(members: []String, roots: []String, io: std::Io) bool {
+    var defined = Set<String>.new()
+    var needed: List<String> = roots.clone()
+    for member in members {
+        let bytes: String!std::IoError = package::read_file(member, io)
+        if bytes.error != null {
             return false
         }
-    }
-    for root in roots {
-        var found = false
+        let symbols: List<link::ExternalSymbol>!link::LinkError = external_symbols(bytes)
+        if symbols.error != null {
+            return false
+        }
         for symbol in symbols {
-            if String.over(symbol.name(bytes)) == root {
-                found = true
-                break
+            let name = String.over(symbol.name(bytes))
+            if symbol.kind != link::ExternalSymbolKind.Undefined {
+                defined->add(name.clone())
+            } else if name.starts_with("kova_") {
+                needed->push(name.clone())
             }
         }
-        if !found {
+    }
+    for name in needed {
+        if !defined.contains(name) {
             return false
         }
     }
@@ -294,6 +291,23 @@ pub fn (batch: mut Objects)->std_c(
                     members->push(object.path.clone())
                 }
                 offset += count
+                // The native Linux executable link already takes individual objects.
+                // Only library callers require a single relocatable per module.
+                if (
+                    host::runs_on_linux()
+                    && !flags.library
+                    && flags.cross == null
+                    && flags.windows == null
+                ) {
+                    if count < by_module[i].len() && !std_closed(members, roots[i], io) {
+                        let all = StdImports{ modules: modules.clone(), .. }
+                        return try batch->std_c(root, all, flags, io)
+                    }
+                    for member in members {
+                        products->push(StdObject{ module: module.clone(), path: member.clone() })
+                    }
+                    continue
+                }
                 let output = "${batch.dir}/.joined-${batch.next}.o"
                 batch.next += 1
                 let argv: List<String> = flags.std_join_words(output, members)
@@ -311,7 +325,7 @@ pub fn (batch: mut Objects)->std_c(
                     text->append(String.over(run.stderr))
                     return StdBuild.Rejected{ at: module.clone(), text: own text }
                 }
-                if count < by_module[i].len() && !std_closed(output, roots[i], io) {
+                if count < by_module[i].len() && !std_closed([output.clone()], roots[i], io) {
                     let all = StdImports{ modules: modules.clone(), .. }
                     return try batch->std_c(root, all, flags, io)
                 }
