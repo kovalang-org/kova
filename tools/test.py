@@ -37,7 +37,7 @@ import io
 import json
 import os
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 import re
 import resource
@@ -119,7 +119,7 @@ class Route:
     gate: frozenset = frozenset()
 
 
-# The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
+# The Python unit-test folders the batch python-tests lane runs; `fast` runs each for changes in its own area.
 GATE_PYTHON = ('tools/gate', 'tools')
 PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in (*GATE_PYTHON, 'tests/probes')}
 PYTHON_ONLY['selfhost-units'] = 'tools/selfhost'
@@ -209,7 +209,8 @@ ROUTES = (
           gate=frozenset({'runtime-conformance'})),
     # The tables two of the tools' tests check: the arm64 encoder's and the C ABI's, whose test also reads Clang's.
     Route('arm64 instruction vectors and C ABI tables', r'src/abi/(?:arm_encode\.test\.kova$|testdata/)', python=('tools',)),
-    Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
+    Route('gate tools', r'tools/(?:gate/.*|test)\.py$', python=('tools/gate',)),
+    Route('tools', r'tools/(?!gate/|selfhost/|soundness/|test\.py$).*\.py$', python=('tools',)),
     # Git hooks are Python scripts without the suffix; tools/test_private_refs.py runs them.
     Route('git hooks', r'tools/hooks/', python=('tools',)),
     # What tools/release/archive.py checks before it packs an archive.
@@ -715,13 +716,15 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
               cold=False, compiler_mode=None, no_darwin=None):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs the compiler's tests without the
     pass cache."""
+    # The same snapshot serves every pass, and most plans need no case catalogue at all.
+    catalogue = cache(partial(case_paths, ROOT))
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
     for route, hits in routes:
         if route.why == 'case':
             # A case removed whole has nothing left to run; one whose directory is left, its snapshot gone, is still
             # selected, and the runner fails on a name that selects nothing.
-            live = [m for m in hits if (ROOT / m[0]).is_dir() or m[1] in case_paths(ROOT)]
+            live = [m for m in hits if (ROOT / m[0]).is_dir() or m[1] in catalogue()]
             touched.update(routed_cases(route, live))
         else:
             cases.extend(routed_cases(route, hits))
@@ -803,8 +806,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # every subject too.
     sample_check = only == 'check' or (only is None and 'check sample' in extra)
     check_names = set()
-    if 'check' in extra and only is None:
-        paths = case_paths(ROOT)
+    if cases and 'check' in extra and only is None:
+        paths = catalogue()
         check_names = (touched | select(paths, routed_filters)) & paths.keys()
     wants_check = bool(check_names) or sample_check
     wants_docs = 'docs' in extra or only == 'docs'
@@ -834,7 +837,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         supplemental = [mode for mode in supplemental if mode in HOST_PASSES]
     scoped_paths = {}
     if cases and supplemental:
-        paths = case_paths(ROOT)
+        paths = catalogue()
         scoped_paths = {name: paths[name] for name in (touched | select(paths, routed_filters)) & paths.keys()
                         if not diagnostic_only(paths[name])}
     # Each target lane that runs: its cases' names, or None for every case.
@@ -842,16 +845,17 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     for target in TARGETS:
         if only not in (None, target):
             continue
-        paths = case_paths(ROOT)
         if update and filters:
-            targets[target] = sorted(select(paths, filters))
+            targets[target] = sorted(select(catalogue(), filters))
         elif update or f'{target} corpus' in extra:
             targets[target] = None
         elif target in extra or only == target:
+            paths = catalogue()
             ratchet = read_ratchet(target).passing & paths.keys()
             picked = target_sample(ratchet, paths, TARGET_SAMPLE_PER_SUBJECT)
             targets[target] = sorted((picked | touched | select(paths, routed_filters)) & paths.keys())
-        elif f'{target} cases' in extra:
+        elif f'{target} cases' in extra and (touched or filters):
+            paths = catalogue()
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     ordinary_cases = cases and only in (None, 'cases')
@@ -884,7 +888,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     case_count = len(scoped_paths) * len(supplemental)
     if ordinary_cases and X86_LINUX:
         # Supplemental passes leave explicit cross builds to the ordinary pass.
-        paths = case_paths(ROOT)
+        paths = catalogue()
         selected_cases = select(paths, cases)
         cross_cases = {name for name in selected_cases if darwin_case(paths[name])}
         if no_darwin and cross_cases:
@@ -947,7 +951,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         import check_cases
         ordinary_dir = scratch / 'ordinary-cases'
         ordinary_report = scratch / 'cases.jsonl'
-        paths = case_paths(ROOT)
+        paths = catalogue()
         ordinary = {name: paths[name] for name in select(paths, cases)}
         missing = touched - paths.keys()
         flags = []
@@ -1001,13 +1005,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 return True, f'not run: no {emulator} on the PATH'
             add(target, why, run=not_run)
             continue
-        case_count += len(names) if names is not None else len(case_paths(ROOT))
+        case_count += len(names) if names is not None else len(catalogue())
         report = scratch / (target + '.jsonl')
         where = Path('tests/cases') if names is None else scratch / (target + '-cases')
 
         def stage(names=names, where=where):
             if names is not None and not where.exists():
-                stage_cases(case_paths(ROOT), where, names)
+                stage_cases(catalogue(), where, names)
 
         # An update probes native-only cases too: a new pass promotes the case in the ratchet.
         native_only = {}
@@ -1081,7 +1085,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if wants_check:
         # main's kova-check lane checks every case.
         # A sample is picked when the step starts: reading every case's sources takes about a second.
-        paths = case_paths(ROOT)
+        paths = catalogue()
         where = scratch / 'check-cases'
         report = scratch / 'check.jsonl'
         selected = {}

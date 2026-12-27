@@ -129,7 +129,7 @@ class Routing(unittest.TestCase):
             'lib/std/regex/regex.kova': {'std', 'regex'},
             'lib/runtime/core.c': {'runtime'},
             'tests/probes/static-runtime/layout.h': {'native probe', 'probe tools and fixtures', 'probe C hosts'},
-            'tests/probes/compile_c.py': {'tools', 'probe tools and fixtures', 'probe C hosts'},
+            'tests/probes/compile_c.py': {'probe tools and fixtures', 'probe C hosts'},
             'src/native/static_link.kova': {'code generation or std', 'lowering, optimiser or native',
                                                      'link or std I/O'},
             'src/host/temp.kova': {'lowering, optimiser or native'},
@@ -147,7 +147,7 @@ class Routing(unittest.TestCase):
             'tools/runtime_layout.py': {'tools'},
             'bench/lox/kova/src/main.kova': {'bench'},
             'tools/gate/README.md': set(),
-            'tools/gate/batch.py': {'tools'},
+            'tools/gate/batch.py': {'gate tools'},
             'tools/collect_musl.zig': set(),
             'lib/std/API.txt': {'std'},
             'vendor/aro/README.md': set(),
@@ -159,7 +159,7 @@ class Routing(unittest.TestCase):
             'tools/check_docs_integration.py': {'docs', 'tools'},
             'tools/test_check_docs.py': {'docs', 'tools'},
             'src/mir/emit_arm64.kova': {'code generation or std', 'lowering, optimiser or native', 'arm64 code'},
-            'tools/gate/check_cases.py': {'case runner', 'tools'},
+            'tools/gate/check_cases.py': {'case runner', 'gate tools'},
             'tests/targets/linux-arm64.txt': {'arm64 case lane'},
             'tools/target_cases.py': {'arm64 case lane', 'programs for a browser', 'tools'},
             'tests/targets/browser-wasm.txt': {'programs for a browser'},
@@ -235,8 +235,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(t.python_suites(Diff(('.github/workflows/tests.yml',))),
                          {'tools/gate': ['CI workflow (.github/workflows/tests.yml)']})
         self.assertEqual(t.python_suites(Diff(('tools/soundness/fuzz.py',))),
-                         {'tools/soundness': ['soundness tools (tools/soundness/fuzz.py)'],
-                          **{f: ['tools (tools/soundness/fuzz.py)'] for f in t.GATE_PYTHON}})
+                         {'tools/soundness': ['soundness tools (tools/soundness/fuzz.py)']})
         self.assertIn('tools/selfhost', t.python_suites(Diff(('tools/selfhost/oracle.py',))))
         self.assertEqual(set(t.python_suites(None, full=True)),
                          {*t.GATE_PYTHON, 'tools/soundness', 'tools/selfhost', 'tests/probes', 'bench'})
@@ -1223,7 +1222,7 @@ class Shapes(unittest.TestCase):
         with patch.object(t, 'read_ratchet', return_value=Ratchet(set(t.case_paths(t.ROOT)))), \
                 patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
             planned, notes = steps(Diff(('tools/target_cases.py',)))
-        self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools', 'linux-arm64', 'browser-wasm'])
+        self.assertEqual(list(planned), ['doc-links', 'py-tools', 'linux-arm64', 'browser-wasm'])
         names = planned['linux-arm64'].why.split(': ', 1)[1].split(', ')
         self.assertLess(len(names), 100)
         self.assertNotIn('tests/cases', planned['linux-arm64'].argv)
@@ -1301,7 +1300,7 @@ class MacPlan(unittest.TestCase):
                       "macos-arm64's lane has no such pass", notes)
         for name in ('core', 'cli-smoke', 'heavy-queue'):
             self.assertIn(f'not run: {name}: {t.X86_LINUX_STEPS[name]}; main checks it', notes)
-        self.assertIn(f'not run: py-gate, py-tools: {t.X86_LINUX_STEPS["python"]}; main checks it', notes)
+        self.assertIn(f'not run: py-tools: {t.X86_LINUX_STEPS["python"]}; main checks it', notes)
         self.assertFalse([name for name in planned if name.startswith('py-')])
         self.assertTrue(all(t.HEAVY not in step.argv for step in planned.values() if step.argv))
         cases = planned['cases']
@@ -1379,7 +1378,7 @@ class FastRun(unittest.TestCase):
               patch.object(t, 'receipt_root', return_value=Path(tmp)),
               patch.object(t, 'worktree_tree', return_value=('tree', None)),
               patch.object(t, 'git', return_value='c' * 40),
-              patch.object(t, 'changes', return_value=Diff(('tools/gate/batch.py',))),
+              patch.object(t, 'changes', return_value=Diff(('tools/gate/batch.py', 'tools/difftest.py'))),
               patch.object(t.Commands, 'call', side_effect=call), patch.object(t.Commands, 'stop', stopping),
               patch.object(t, 'target', return_value='c' * 12),
               redirect_stdout(out)):
@@ -1393,7 +1392,7 @@ class FastRun(unittest.TestCase):
         status, text = self.run_fast([('Ran 12 tests in 0.1s\nOK\n', 0), ('Ran 3 tests in 0.1s\nOK\n', 0)])
         self.assertEqual(status, 0)
         header, result = text.splitlines()
-        self.assertEqual(header, 'fast  bbbbbbbbbbbb→cccccccccccc (1 file: tools)')
+        self.assertEqual(header, 'fast  bbbbbbbbbbbb→cccccccccccc (2 files: gate tools, tools)')
         self.assertRegex(result, r'^PASS \d+\.\ds \(cpu \d+\.\ds, peak RSS \d+ MiB, queue \d+\.\d\ds\) · private-refs \d+\.\ds · doc-links \d+\.\ds · py-gate \d+\.\ds \(12 tests\) · py-tools \d+\.\ds \(3 tests\)$')
 
     def test_private_references_fail_fast(self):
@@ -1423,7 +1422,7 @@ class FastRun(unittest.TestCase):
     def test_verbose_prints_commands_and_the_receipt(self):
         status, text = self.run_fast([('Ran 12 tests in 0.1s\nOK\n', 0), ('Ran 3 tests in 0.1s\nOK\n', 0)], verbose=True)
         self.assertEqual(status, 0)
-        self.assertIn('fast: 1 changed path(s) since bbbbbbbbbbbb\n  tools/gate/batch.py\n', text)
+        self.assertIn('fast: 2 changed path(s) since bbbbbbbbbbbb\n  tools/gate/batch.py\n', text)
         self.assertIn(f'fast: py-gate: {sys.executable} -B {t.ROOT}/tools/gate/unittests.py', text)
         self.assertRegex(text, r'py-tools  pass +\d+\.\d s +1\.0 cpu-s  OK')
         self.assertIn('  result: pass', text)
@@ -1716,7 +1715,7 @@ class FastSelection(FastCheckout):
 
     def test_doc_tools_cases_std_and_runtime(self):
         for path, steps, dev in (
-            ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
+            ('guide.md', [], []), ('tools/helper.py', ['py-tools'], []),
             ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
              ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
             ('lib/std/new.kova', ['cases', 'api', 'std-check'], ['cases', 'std-check']),
