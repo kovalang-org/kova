@@ -17,17 +17,40 @@ test "echo on the real network, at a port the system picks" (io: std::Io) {
     testing::expect(got == "|hello|world")
 }
 
-// A host that is a name is looked up, on a thread of its own: `localhost` is on every
-// machine, with no network beyond it.
-test "localhost is looked up" (io: std::Io) {
-    var listener = try net::Listener.open("127.0.0.1:0", io)
-    let address = "localhost:${listener.port()}"
-    let got: String
-    taskgroup (io) {
-        try spawn echo(mut listener, io)
-        got = try spawn client(address, "hi\n", io)
+// A lookup may give either loopback address first. Keep the port on both so a dial
+// cannot reach another program listening on the same port in the other family.
+struct Loopback {
+    v4: net::Listener,
+    v6: ?net::Listener,
+}
+
+fn loopback(io: std::Io) Loopback!std::IoError {
+    for {
+        let v6: net::Listener!std::IoError = net::Listener.open("[::1]:0", io)
+        if v6.error == std::IoError.Other || v6.error == std::IoError.UnknownHost {
+            return Loopback{ v4: try net::Listener.open("127.0.0.1:0", io), v6: null }
+        }
+        if v6.error != null {
+            return v6.error
+        }
+        let v4: net::Listener!std::IoError = net::Listener.open("127.0.0.1:${v6.port()}", io)
+        if v4.error == std::IoError.AddressInUse {
+            continue
+        }
+        if v4.error != null {
+            return v4.error
+        }
+        return Loopback{ v4: own v4, v6: own v6 }
     }
-    testing::expect(got == "|hi")
+}
+
+test "localhost is looked up" (io: std::Io) {
+    let listeners: Loopback = try loopback(io)
+    let conn: net::Connection!std::IoError = net::Connection.open(
+        "localhost:${listeners.v4.port()}",
+        io,
+    )
+    testing::expect(conn.error == null)
 }
 
 // A listener at `localhost` listens at `127.0.0.1`, as on a simulated world, though the
@@ -58,8 +81,8 @@ fn closed_port(io: std::Io) u16!std::IoError {
 // outlasts it. The sleep lets the abandoned lookups end before the test does, so
 // LeakSanitizer sees what they left.
 test "a lookup a time limit abandons frees itself" (io: std::Io) {
-    let listener = try net::Listener.open("127.0.0.1:0", io)
-    let address = "localhost:${listener.port()}"
+    let listeners: Loopback = try loopback(io)
+    let address = "localhost:${listeners.v4.port()}"
     var limit: std::Duration = 1us
     var timed_out: u32 = 0
     for {

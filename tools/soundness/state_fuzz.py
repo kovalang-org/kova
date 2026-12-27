@@ -963,7 +963,8 @@ def printed(func, name):
     return [l for l in out[:at] if 'sink' not in l] + ['    var got: u64 = 0'] + out[at:call + 1] + left + ['    }', '    panic("got ${got}")', '}']
 
 
-PLACE = r'[a-z]{1,2}\d+(?:\.\w+|\[\w+\])*'
+PROJECTIONS = r'(?:\.\w+|\[\w+\])*'
+PLACE = r'[a-z]{1,2}\d+' + PROJECTIONS
 
 
 def copy_of(kind, text):
@@ -1124,16 +1125,16 @@ NAMED = re.compile(rf'let (\w+): (mut )?(?!mut |\?mut |\[\]|fn\(|Tracked|guard::
 FORM = {'type-mismatch', 'not-optional', 'never-null', 'optional-value', 'type-arguments', 'not-a-path', 'nan-test', 'hold-empty'}
 
 
-def lends_a_field(name, nodes):
-    """Whether a field of a struct literal is given `name`, or a field of it. With a read-only name the struct is then a view, but
-    the place itself would be given away: the one thing a name changes (`view_structs`)."""
-    use = re.compile(rf'(?<![\w.])[A-Z]\w*\{{ (?:[^{{}}]*, )?\w+: {name}(?:\.[a-z]\w*)*(?:, | \}})')
-    return any(use.search(n.text) or lends_a_field(name, n.kids or []) or lends_a_field(name, n.other or []) for n in nodes)
+def lends_view(name, nodes):
+    """A struct field or the left side of `??` can borrow through a read-only name
+    where using the place itself would give the value away."""
+    view = rf'{name}{PROJECTIONS}'
+    use = re.compile(rf'(?<![\w.])[A-Z]\w*\{{ (?:[^{{}}]*, )?\w+: {view}(?:, | \}})|\b{view} \?\? ')
+    return any(use.search(n.text) or lends_view(name, n.kids or []) or lends_view(name, n.other or []) for n in nodes)
 
 
 def nameless(func):
-    """`func` with the place itself wherever it uses a `let` name for one, or None if there is no such name. A read-only name that
-    lends a field to a struct stays."""
+    """Replace names with their places where that preserves borrowing. None if nothing changes."""
     f, some = func.copy(), False
     written = {p for p, mode in func.params if mode == 'mut'}  # an assignment through one keeps its `.*`
     written |= {m[1] for kids, _ in state_gen.blocks(func) for n in kids if (m := re.match(r'for (?:\w+, )?(\w+) in mut ', n.text))}
@@ -1147,7 +1148,7 @@ def nameless(func):
         for n in list(kids):
             if m := NAMED.fullmatch(n.text):
                 at = next(i for i, k in enumerate(kids) if k is n)
-                if not m[2] and lends_a_field(m[1], kids[at + 1:]):
+                if not m[2] and lends_view(m[1], kids[at + 1:]):
                     continue
                 put(kids[at + 1:], m[1], m[4])
                 del kids[at]
@@ -1159,6 +1160,7 @@ def view_structs():
     """(what, whether it is valid, function): what a struct whose field is given a read-only `let` view may do. It is a view too."""
     N = state_gen.Node
     forms = {'a view of an item': ('let s2: String = g1.kids[0].name', 's2', 'g1.kids[0].name'),
+             'an item through a view': ('let g2: Nest = g1', 'g2.kids[0].name', 'g1.kids[0].name'),
              'a field of a view': ('let g2: Nest = g1', 'g2.duo.b', 'g1.duo.b')}
     out = []
     for form, (let, field, place) in forms.items():
@@ -1173,8 +1175,7 @@ def view_structs():
                 ('pushed to a list', False, 'n', [make, N(let), N('var l4: List<Duo> = List<Duo>.new()'), N(f'l4->push({struct})'), N('return n')]),
                 ('outlives its owner', False, 'n', [N('let d3: Duo'), N('if n > 2 {', inner, [N('d3 = Duo{ a: "a", b: "b" }')]), N('return rd_s(d3.a)')])):
             out.append((f'{form}: {what}', valid, state_gen.Func([], result, body).copy()))  # no two share a node
-    item = [N('var g1: Nest = mk_g(n)'), N('let g2: Nest = g1'), N('let d3: Duo = Duo{ a: g2.kids[0].name, b: "b" }'), N('return rd_s(d3.a)')]
-    return out + [('an item through a view', False, state_gen.Func([], 'n', item))]
+    return out
 
 
 def check_view_structs(kova, package):

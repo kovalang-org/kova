@@ -230,6 +230,7 @@ class Candidate(unittest.TestCase):
                 run.assert_called_once()
 
     def test_workers_dispatch_with_only_their_own_installs(self):
+        self.enterContext(patch.dict(os.environ, KOVA_REMOTE_HOST=''))
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
 
         def which(name, **_):

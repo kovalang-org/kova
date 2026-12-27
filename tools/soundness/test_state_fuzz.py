@@ -52,7 +52,7 @@ class StateFuzzTest(unittest.TestCase):
         f.params, f.body = [('d2', 'mut')], [N('let d9: mut Duo = mut d2'), N('d9.* = mk_d(1)'), N('return d9.a.len()')]
         self.assertEqual([n.text for n in sf.nameless(f).body], ['d2.* = mk_d(1)', 'return d2.a.len()'])
 
-    def test_a_copy_keeps_only_a_read_only_name_that_lends_a_field_to_a_struct(self):
+    def test_a_copy_keeps_read_only_names_that_change_borrowing(self):
         N = sg.Node
 
         def left(let, use):
@@ -61,10 +61,14 @@ class StateFuzzTest(unittest.TestCase):
             g = sf.nameless(f)
             return g is None or g.body[0].text == let
         item, whole = 'let s2: String = g1.kids[0].name', 'let g2: Nest = g1'
-        for let, use in ((item, 'd3 = Duo{ a: s2, b: s2 }'), (item, 'd3 = Duo{ a: "a", b: s2 }'), (whole, 'd3 = Duo{ a: g2.duo.b, b: "b" }')):
+        for let, use in ((item, 'd3 = Duo{ a: s2, b: s2 }'), (item, 'd3 = Duo{ a: "a", b: s2 }'),
+                         (whole, 'd3 = Duo{ a: g2.duo.b, b: "b" }'), (whole, 'd3 = Duo{ a: g2.kids[0].name, b: "b" }'),
+                         (whole, 'd3 = Duo{ a: g2.items[0], b: "b" }'), ('let q2: ?String = g1.deep.text', 't += rd_s(q2 ?? s1)')):
             self.assertTrue(left(let, use), use)
         for let, use in ((item, 't += rd_s(s2)'), (item, 'd3 = Duo{ a: s2.clone(), b: "b" }'), (item, 'd3 = Duo{ a: own s2, b: "b" }'),
-                         (whole, 'd3 = Duo{ a: g2.kids[0].name, b: "b" }'), (item, 'y3 = Cell.Pair{ who: s2, at: 1 }'),
+                         (item, 'y3 = Cell.Pair{ who: s2, at: 1 }'), (item, 't += rd_s(q3 ?? s2)'),
+                         (whole, 'd3 = Duo{ a: g2.items[0].clone(), b: "b" }'),
+                         ('let q2: mut ?String = mut g1.deep.text', 't += rd_s(q2 ?? s1)'),
                          ('let s2: mut String = mut g1.kids[0].name', 'd3 = Duo{ a: s2, b: "b" }'), (item, 'l4->push(s2)')):
             self.assertFalse(left(let, use), use)
 

@@ -373,7 +373,8 @@ class Receipts(unittest.TestCase):
         return g
 
     def run_batch(self, g, checks):
-        with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),
+        with (patch.dict('os.environ', KOVA_REMOTE_HOST=''),
+              patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
               patch('batch.pack_cases', return_value=True), patch('batch.build_pairs', return_value=True),
