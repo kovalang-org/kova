@@ -75,7 +75,7 @@ def setUpModule():
 
 class Routing(unittest.TestCase):
     def test_reader_archive_fast_check_tracks_its_sources_and_archives(self):
-        for path in ('vendor/aro/aro.zig', 'src/host/kova_cread.h', 'tools/check_cread_archive.py',
+        for path in ('vendor/aro/aro.zig', 'src/c_table/kova_cread.h', 'tools/check_cread_archive.py',
                      'tools/cread.py', 'vendor/cread/linux-x86_64/libkova_cread.a'):
             with self.subTest(path=path):
                 self.assertIn('cread-archive', steps(Diff((path,)))[0])
@@ -99,7 +99,7 @@ class Routing(unittest.TestCase):
                     load()
                 shutil.copyfile(source / name, reader / name)
             # The compiler's `c.h` includes the header's source, which must be the pinned one.
-            self.assertEqual((t.ROOT / 'src/host/kova_cread.h').read_bytes(), (source / 'kova_cread.h').read_bytes())
+            self.assertEqual((t.ROOT / 'src/c_table/kova_cread.h').read_bytes(), (source / 'kova_cread.h').read_bytes())
             env = load()
             self.assertEqual(env['CPATH'], str(reader))
             self.assertEqual(env['CC'], f'cc -L{reader}')

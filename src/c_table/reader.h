@@ -6,7 +6,7 @@
 #define kova_cread_free kovac_cread_free
 #define kova_cread_request kovac_cread_request
 #define kova_cread_span kovac_cread_span
-#include "../host/kova_cread.h"
+#include "kova_cread.h"
 #undef kova_cread
 #undef kova_cread_buffer
 #undef kova_cread_env

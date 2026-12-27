@@ -68,6 +68,8 @@ A build of these keeps nothing, and is a clean one each time:
 
 After an edit of a C header all code is made again. The same if headers are looked for elsewhere: a directory in `CPATH`, `C_INCLUDE_PATH` or `SDKROOT` counts by its place below that of `c.h`, so that each worktree may name its own, and by its whole path if it lies outside or the way to it has a link or `..`.
 
+A relative `#include` through `..` from a local header ties the read to its checkout even if it stays in the package. The reader reports only that the read cannot move, just as for a local `#include_next` whose search may have skipped every directory. The list of files cannot tell the two apart. The compiler keeps `kova_cread.h` beside `reader.h` so its own builds can share code.
+
 What the C side and the link take from a program is the same in both builds, for one of three reasons. A body that calls C, or has an inline C function as a value, is never kept, so it is checked and made each time.
 
 | | A clean build has it from | A build with kept code has it from |

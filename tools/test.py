@@ -139,9 +139,9 @@ KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|di
 ROUTES = (
     Route('library, runtime or vendored source', r'(?:lib|vendor)/(?!.*\.md$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|src/host/kova_cread\.h$|tools/(?:cread|check_cread_archive)\.py$)',
+    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|src/c_table/kova_cread\.h$|tools/(?:cread|check_cread_archive)\.py$)',
           fast=frozenset({'cread-archive'})),
-    Route('C table parity', r'(?:src/c_table/|src/host/kova_cread\.h$|c\.h$|vendor/(?:aro|cread)/(?!.*\.md$)'
+    Route('C table parity', r'(?:src/c_table/|c\.h$|vendor/(?:aro|cread)/(?!.*\.md$)'
           r'|tools/selfhost/c_table(?:/(?!.*\.md$)|_parity\.py$))', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + r'|lib/std/(?!.*\.md$)',

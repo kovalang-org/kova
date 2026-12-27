@@ -25,10 +25,10 @@ def main():
         text = re.sub(r'//[^\n]*|/\*.*?\*/', lambda m: ' ' + '\n' * m[0].count('\n'), path.read_text(), flags=re.S)
         if path == ROOT / 'src/c_table/reader.h':
             # The reader's names are macros only for the duration of its include.
-            header = (ROOT / 'src/host/kova_cread.h').read_text()
+            header = (ROOT / 'src/c_table/kova_cread.h').read_text()
             names = sorted(set(re.findall(r'\bkova_\w+', header)))
             expected = [*(f'#define {name} kovac_{name.removeprefix("kova_")}' for name in names),
-                        '#include "../host/kova_cread.h"', *(f'#undef {name}' for name in names)]
+                        '#include "kova_cread.h"', *(f'#undef {name}' for name in names)]
             if text.strip().splitlines() != expected:
                 raise SystemExit('src/c_table/reader.h: map the reader names only around its include:\n'
                                  + '\n'.join(expected))

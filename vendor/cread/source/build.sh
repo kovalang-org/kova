@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run inside an isolated source copy with vendor/aro and src/host/kova_cread.h alongside src.
+# Run inside an isolated source copy with vendor/aro and src/c_table/kova_cread.h alongside src.
 set -eu
 export ZIG_LOCAL_CACHE_DIR=$PWD/local-cache ZIG_GLOBAL_CACHE_DIR=$PWD/global-cache
 test "$(zig version)" = 0.17.1

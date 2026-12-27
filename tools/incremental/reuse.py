@@ -1887,11 +1887,12 @@ def commits(kova, n, only, work, **_):
                 break
         else:
             raise RuntimeError(f'no compiler sources accepted in {n}')
-    # A relative include with `..` ties the compiler's header to one checkout. Keep comparing across
-    # checkouts, but also require reuse after a small edit where the store was filled, even if every
-    # commit in the range changed a header. Do this last so it cannot replace the original store.
+    # Require a slice in another checkout even if every real commit changed a header. Older
+    # sources included the reader through `..` and could share only within one checkout.
+    # Do this last so it cannot replace the original store.
     path = 'src/lexer/lexer.kova'
-    edits.append(Edit(f'{base}-local', files | {path: b'// A line more.\n' + files[path]}, what=f'{path}: a line more', here=True, sliced=True))
+    edits.append(Edit(f'{base}-line', files | {path: b'// A line more.\n' + files[path]}, what=f'{path}: a line more',
+                      here='src/host/kova_cread.h' in files, sliced=True))
     yield Program(base, files, [edit for edit in edits if only in (None, base, edit.name)], waits=True, proves=False,
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
