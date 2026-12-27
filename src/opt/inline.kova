@@ -302,6 +302,7 @@ struct Cut {
 }
 
 struct Site {
+    planned: bool,
     cut: Cut,
     class: Class,
     growth: i64,
@@ -350,6 +351,7 @@ struct Homes {
 
 // A splice in a loop and the block its claim is made in.
 struct Heat {
+    planned: bool = false,
     level: usize,
     block: BlockId,
     hot: bool,
@@ -398,6 +400,8 @@ fn (m: SpliceMap).block(b: BlockId) BlockId {
 }
 
 pub struct Inline {
+    // A frozen choice for this caller only. Match the call and its target.
+    pub planned: Map<u32, Code> = Map<u32, Code>.new(),
     // Keep a loop body separate at calls inside a loop, including nested splices.
     pub keep_hot_loops: bool = false,
     args: List<ValueId> = List<ValueId>.new(),
@@ -657,12 +661,18 @@ pub fn (s: mut Inline)->run(
             }
             let price: i64 = s.price(call, g, ix, store, callee, true)
             let v: Variant = store.variant(callee)
-            let is_small: bool = store.small(price, v.blocks())
+            let planned: bool = (
+                s.planned.len() != 0
+                && s.planned.get(u32(at)) == call.target
+                && store.within_large(v.g)
+                && store.large(price, v.blocks())
+            )
+            let is_small: bool = planned || store.small(price, v.blocks())
             let spliced_once: bool = single && hot && call.splices_once(v, store, resolver)
             let class: Class
             if price <= 0 && v.slot_bytes == 0 {
                 class = Class.Shrinks
-            } else if hot {
+            } else if hot || planned {
                 class = Class.Hot
             } else {
                 class = Class.Cold
@@ -696,6 +706,7 @@ pub fn (s: mut Inline)->run(
             }
             s.sites->push(
                 Site{
+                    planned: planned,
                     cut: Cut{ block: b, inst: u32(at), variant: callee, call: call, hot: hot, .. },
                     class: class,
                     growth: price,
@@ -757,6 +768,7 @@ pub fn (s: mut Inline)->run(
             continue
         }
         let heat = Heat{
+            planned: site.planned,
             level: 0,
             block: site.cut.block,
             hot: site.cut.hot && site.class != Class.Keep,
@@ -1329,7 +1341,7 @@ fn (s: mut Inline)->claim(
     let v: Variant = store.variant(callee)
     let ops: usize = v.insts()
     let repeats: bool = !store.within_small(v.g) && store.within_large(v.g)
-    if repeats && growth > 0 {
+    if repeats && growth > 0 && !heat.planned {
         var credit: u32 = 0
         if heat.hot {
             credit += 1
@@ -1739,7 +1751,7 @@ fn (s: mut Inline)->reconsider(
         }
         let call: Call = found
         let here = Where.Nested{ cut: cut.inst, depth: depth, block: item.block, inst: item.inst }
-        let heat = Heat{ level: inner, block: item.block, hot: item.hot }
+        let heat = Heat{ level: inner, block: item.block, hot: item.hot, .. }
         let large: bool = item.hot || (wrapper && item.block == core::ENTRY)
         let callee: ?VariantId = s->admit(
             call,

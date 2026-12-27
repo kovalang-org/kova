@@ -1,0 +1,102 @@
+//! Bind the profile's call sites once, before release workers start. The inverse
+//! operation, writing the baseline decisions for training, runs single-threaded.
+
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::mir
+import kova_compiler::opt
+
+struct BoundSites {
+    hash: u64,
+    sites: Map<u32, opt::Code> = Map<u32, opt::Code>.new(),
+}
+
+struct SiteLog {
+    names: List<String> = List<String>.new(),
+    calls: List<opt::Admission> = List<opt::Admission>.new(),
+    text: String = "",
+}
+
+fn (d: mut ReleaseDemand)->bind_sites(
+    bindings: core::Bindings,
+    layout: mir::LayoutProfile,
+    log: bool,
+) {
+    var ids = Map<String, opt::Code>.new()
+    if log {
+        d.site_log = SiteLog{ .. }
+    }
+    let space = core::BindingSpace.Private
+    for i in 0..<bindings.count(space) {
+        let name: core::BindingName = bindings.name(space, u32(i))
+        let scope: []u8 = bindings.text_of(name.scope)
+        let spelling: []u8 = bindings.text_of(name.spelling)
+        let bytes: List<u8> = image::display_name(scope, spelling, image::spelling_hash(spelling))
+        let symbol: String = String.over(bytes).clone()
+        if d.site_log != null {
+            d.site_log.names->push(own symbol)
+        } else {
+            ids->put(own symbol, opt::Code.Entry{ id: u32(i) })
+        }
+    }
+    for row in layout.plans.entries() {
+        let caller: ?opt::Code = ids.get(row.key)
+        if caller == null {
+            continue
+        }
+        var plan = BoundSites{ hash: row.value.hash, .. }
+        for site in row.value.sites.entries() {
+            let callee: ?opt::Code = ids.get(site.value)
+            if callee != null {
+                plan.sites->put(site.key, callee)
+            }
+        }
+        d.plans->put(caller, own plan)
+    }
+}
+
+// Only a top-level direct call can be added to the plan. A splice into any
+// body, even inside another splice, rules the callee out as a root.
+fn (s: mut SiteLog)->record(caller: opt::Code, store: opt::Store) {
+    for call in s.calls {
+        let target: opt::Code = call.target
+        let variant: ?opt::VariantId = call.variant
+        let target_id: usize
+        match target {
+            opt::Code.Entry => target_id = usize(target.id)
+            _ => continue
+        }
+        if variant == null || target_id >= s.names.len() {
+            continue
+        }
+        let name: String = s.names[target_id]
+        let v: opt::Variant = store.variant(variant)
+        let at: opt::Where = call.at
+        if call.reason == opt::Reason.Admitted {
+            s.text->append("+\t${name}\n")
+        }
+        let caller_id: usize
+        match caller {
+            opt::Code.Entry => caller_id = usize(caller.id)
+            _ => continue
+        }
+        let pos: String
+        match at {
+            opt::Where.Call => pos = "${at.block.index}\t${at.inst}"
+            _ => continue
+        }
+        if caller_id >= s.names.len() {
+            continue
+        }
+        let from: String = s.names[caller_id]
+        if call.reason == opt::Reason.Admitted {
+            s.text->append("=\t${from}\t${v.insts()}\n")
+        } else if (
+            (call.reason == opt::Reason.Placement || call.reason == opt::Reason.Budget)
+            && store.within_large(v.g)
+        ) {
+            s.text->append("?\t${from}\t${pos}\t${name}\t${v.insts()}\n")
+        }
+    }
+    s.calls->clear()
+}
