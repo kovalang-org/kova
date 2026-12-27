@@ -830,7 +830,7 @@ REUSE_QUICK = ('written', 'questions', 'programs=4', 'wire=3', 'planted=18', 'ai
 
 
 def reuse_lanes(*, long=False):
-    """The comparisons of what reuses a store with clean commands, as `build_pairs` gives them: what `fast` runs, or the
+    """The comparisons of what reuses a store with clean commands, as `build_pairs` gives them: the native lanes or the
     long modes. None while no command reuses."""
     sys.path.append(str(REUSE.parent))
     import reuse

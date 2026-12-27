@@ -78,8 +78,8 @@ import uuid
 #           'runtime-conformance' (runtime_conformance.py: the runtime's C suite on this host; with
 #           --only runtime-conformance also for aarch64 Linux under qemu-user where it is installed, and for
 #           aarch64 macOS built only with an SDK),
-#           'reuse' (incremental/reuse.py: commands that reuse a store against clean ones, over the written edits and a
-#           few generated programs; nothing while no command reuses),
+#           'reuse' (incremental/reuse.py: commands that reuse a store against clean ones, over fixed edits with build;
+#           --only runs the native lanes’ matrix of commands and programs),
 #           'orders' (incremental/orders.py: what each unit of code read, with the units made in another order),
 #           'record-cost' (incremental/record_cost.py: what a check spends, and a first one on recording, against their limits),
 #           'test-passes' (incremental/test_passes.py: edits that each change a test's outcome, with kept passes and none),
@@ -1032,7 +1032,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                              python_runner=True, native_only=native_only))
     if selected('reuse'):
         if reuse_lanes():
-            add('reuse', extra.get('reuse', '--only=reuse'), [*heavy, sys.executable, '-B', str(REUSE), dev, *REUSE_QUICK],
+            # The native target lanes and --only run the full three-command matrix.
+            modes = REUSE_QUICK if only else ('directed', '--commands=build')
+            add('reuse', extra.get('reuse', '--only=reuse'), [*heavy, sys.executable, '-B', str(REUSE), dev, *modes],
                 validate=lambda lines: [error] if (error := require(lines, 'reuse: passed')) else [])
         elif only == 'reuse':
             notes.append('not run: reuse: no command reuses a store yet (USED_BY in tools/incremental/reuse.py)')

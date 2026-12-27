@@ -8,6 +8,7 @@ must end alike: exit code, output, rewritten sources, verdicts, products byte fo
 function. Reuse must also be real: a command that starts over, or a mode that reuses too little, fails.
 
 modes:
+  directed      fixed build regressions for edits to dependencies and generated code
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
   programs=N    N generated programs, four random changes each
@@ -556,7 +557,7 @@ class Lanes:
             print(f'{label} {name}: {command}', *(['  after: ' + edit.what] if edit.what else []), *('  ' + line for line in wrong),
                   '  again: ' + self.repeat(name, command), sep='\n', flush=True)
 
-    def compare(self, program, command):
+    def compare(self, program, command, *, again):
         """One program under one command: fill, then the edits from that store. What the reusing commands did."""
         totals = Counter()
         if command != 'check':
@@ -607,7 +608,8 @@ class Lanes:
                                 path.unlink(missing_ok=True)
                         continue
                     if left and there and not program.together:
-                        self.reused(runner, program, edit, command, way, clean, ', by its own')
+                        if again:
+                            self.reused(runner, program, edit, command, way, clean, ', by its own')
                         for path in left:
                             path.unlink()
             if program.harm:
@@ -680,7 +682,7 @@ class Lanes:
         programs = list(programs)
         commands = [command for command in self.commands if command != 'run' or any(not p.waits for p in programs)] or self.commands
         with ThreadPoolExecutor(self.jobs) as pool:
-            work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in commands
+            work = [(command, pool.submit(self.compare, program, command, again=name != 'directed')) for program in programs for command in commands
                     if not (command == 'run' and program.waits)
                     # An edit that another command builds isn't of the tests.
                     and not (command == 'test' and any(edit.by for edit in program.edits))]
@@ -1586,13 +1588,30 @@ def dispatch():
     ], must_build=True, chained=True)
 
 
-def written(kova, commands=('check',), **_):
+def kit(kova):
     description = reuse_programs.described()
     for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
         base = {path: text.decode() for path, text in formatted(kova, reuse_programs.sources(description, c=c)).items()}
         edits = [Edit(what, edited(base, change)) for what, change in texts]
         edits += [Edit(what, formatted(kova, reuse_programs.sources(change(description), c=c))) for what, change in changes]
         yield Program(name, base, edits, run_tests=True, must_build=True, least=1 / 3)
+
+
+def directed(kova, **_):
+    # Fill once per program. In particular, try both ways of silently changing
+    # a generated method: an import takes a local name, or a written method
+    # replaces it without changing a word of the type declaration.
+    yield from kit(kova)
+    files = wire_programs.sources(set())
+    edits = [Edit(key, wire_programs.sources({key})) for key in ('import4', 'read5', 'write0', 'alias', 'module', 'field', 'key2')]
+    edits.append(Edit('a default', replaced(files, ('src/leaf/leaf.kova', 'a: u32 = 1', 'a: u32 = 9'))))
+    yield Program('wire', files, edits, must_build=True)
+    yield marked_for_code()
+    yield dropped_hash()
+
+
+def written(kova, commands=('check',), **_):
+    yield from kit(kova)
     yield dispatch()
     yield elsewhere()
     yield from elsewhere_with_c()
@@ -2159,7 +2178,7 @@ def shared(kova, seed, n, only, **_):
 
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
-MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'deep': (deep, 12, None),
+MODES = {'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'deep': (deep, 12, None),
          'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
@@ -2218,7 +2237,7 @@ def main(argv=None):
                 failed += lanes.failed
                 continue
             chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways, commands=commands, verbose=args.verbose)
-            if args.only and name == 'written':
+            if args.only and name in ('directed', 'written'):
                 chosen = [p for p in chosen if picked(p, args.only)]
             lanes.mode(name, chosen, None if args.only else least, part=bool(args.only))
             failed += lanes.failed
