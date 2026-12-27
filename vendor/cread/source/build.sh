@@ -17,7 +17,10 @@ case "$1" in
     *) exit 2 ;;
 esac
 zig translate-c "$@" -lc -Ofast kova_cread.h > binding.zig
-zig build-lib "$@" -fstrip -fPIC -Ofast --dep cread_c --dep aro --dep aro_headers \
+# Apply the reader's target restrictions only to these private copies.
+cp -R "$(zig env | sed -n 's/^    \.lib_dir = "\(.*\)",$/\1/p')" lib
+git apply --no-index targets.patch
+zig build-lib "$@" --zig-lib-dir lib -fstrip -fPIC -Ofast --dep cread_c --dep aro --dep aro_headers \
     -Mroot=src/c_header_shim.zig -Ofast -Mcread_c=binding.zig \
     -Ofast --dep build_options --dep system_defaults -Maro=vendor/aro/aro.zig \
     -Maro_headers=vendor/aro/builtin_headers.zig -Mbuild_options=vendor/aro/build_options.zig \

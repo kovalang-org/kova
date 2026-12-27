@@ -11,6 +11,9 @@ const Allocator = std.mem.Allocator;
 const heap = std.heap.c_allocator;
 const empty: abi.kova_cread_buffer = .{ .data = null, .len = 0, .table_len = 0 };
 
+// The host owns the signal stacks. This library has no Zig main or worker threads.
+pub const std_options: std.Options = .{ .signal_stack_size = null };
+
 export fn kova_cread(request: ?*const abi.kova_cread_request, out: ?*abi.kova_cread_buffer) c_int {
     const result = out orelse return abi.KOVA_CREAD_INVALID_REQUEST;
     result.* = empty;
