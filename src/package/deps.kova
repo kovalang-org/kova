@@ -118,6 +118,8 @@ pub struct Missing {
 // lacks. `failed` where a line couldn't be had or a manifest has an error,
 // each reported.
 pub struct Resolved {
+    // Cache-only readers keep this lock with any paths they still need.
+    pub cache_lock: ?fs::Lock = null,
     pub root: Manifest,
     pub found: List<Found> = List<Found>.new(),
     pub missing: List<Missing> = List<Missing>.new(),
@@ -430,11 +432,18 @@ fn (root: own Manifest).resolve_fetched(
 // Reads the requested dependency scope with the build's version selection
 // rules. Missing cache entries are not fetched, and a missing selected
 // version does not select an older one.
-pub fn (root: own Manifest).resolve_cached(scope: Scope, io: std::Io) Resolved!std::IoError {
+pub fn (root: own Manifest).resolve_cached(
+    scope: Scope,
+    cache: own ?String,
+    io: std::Io,
+) Resolved!std::IoError {
+    if root.requires.len() == 0 {
+        return Resolved{ root: own root, .. }
+    }
+    let held: ?fs::Lock = lock_cache(cache, io)
     var pins = Pins{ .. }
     var ignored = diag::DiagnosticList{ .. }
-    let cache: ?String = store::cache_path("deps", io)
-    let out: Resolved = try (own root).resolve_graph(
+    var out: Resolved = try (own root).resolve_graph(
         own cache,
         scope,
         null,
@@ -442,8 +451,25 @@ pub fn (root: own Manifest).resolve_cached(scope: Scope, io: std::Io) Resolved!s
         mut ignored,
         io,
     )
-    (own pins).finish(io)
+    out.cache_lock = own held
     return out
+}
+
+// A sweep or publication takes this lock exclusively. Give it time to
+// finish, but still read a busy cache or one without lock support.
+fn lock_cache(cache: ?String, io: std::Io) ?fs::Lock {
+    if cache == null {
+        return null
+    }
+    let dir: fs::Dir!std::IoError = fs::Dir.open(cache, io)
+    if dir.error != null {
+        return null
+    }
+    let held: fs::Lock!std::IoError = dir.open_lock(".", fs::LockMode.Shared, io.within(250ms))
+    if held.error != null {
+        return null
+    }
+    return held
 }
 
 fn (root: own Manifest).resolve_graph(
@@ -2543,7 +2569,7 @@ struct Cached {
 
 // Removes entries unused for a week, then just enough of the least recently
 // used to fit `cap`, skipping any a build still pins.
-fn sweep_packages(cache: String, cap: u64, io: std::Io) !std::IoError {
+pub fn sweep_packages(cache: String, cap: u64, io: std::Io) !std::IoError {
     let c: fs::Dir = try fs::Dir.open(cache, io)
     let held: fs::Lock!std::IoError = c.open_lock(".", fs::LockMode.Exclusive, io.within(0s))
     if held.error != null {

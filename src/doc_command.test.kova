@@ -856,3 +856,59 @@ test "package listing formats public signatures and excludes test and private na
     testing::expect(err == "error: there are no `.kova` files in `${empty}`\n")
     try fs::remove_tree(dir, io)
 }
+
+test "written lookup keeps cached sources until the workspace goes away" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let cache = "${dir}/cache"
+    let hash = "b3:b1bd6b7cbf827ddee73df227fba1eb0bdb3f3c846929309791ce18f66a00e3f4"
+    try fs::mkdir(cache, io)
+    try fs::mkdir("${dir}/src", io)
+    var manifest = "name = \"app\"\nversion = \"1.0.0\"\n\n[deps]\n"
+    // More dependencies than a process with a 64-file limit can pin separately.
+    for i in 0..<100 {
+        let name = "codec${i}"
+        let url = "https://git.example/${name}"
+        let dep: String = package::entry(cache, hash, url)
+        try fs::mkdir(dep, io)
+        try fs::mkdir("${dep}/src", io)
+        try put_product("${dep}/kova.toml", "name = \"${name}\"\nversion = \"1.0.0\"\n", io)
+        try put_product("${dep}/src/codec.kova", "pub struct Value {}\n", io)
+        manifest->append(
+            "${name} = { git = \"${url}\", version = \"1.0.0\", hash = \"${hash}\" }\n",
+        )
+    }
+    try put_product("${dir}/kova.toml", manifest, io)
+    try put_product("${dir}/src/app.kova", "pub fn f() {}\n", io)
+    // A cache-only lookup still reads a tree it cannot lock.
+    let tree: fs::Dir = try fs::Dir.open(cache, io)
+    hold try tree.open_lock(".", fs::LockMode.Exclusive, io) {
+        var err = ""
+        let ws: ?DocWorkspace = try load_local_in(
+            dir,
+            mut err,
+            LocalMode.Written,
+            cache.clone(),
+            io,
+        )
+        testing::expect(ws != null && ws.check_deps.len() == 100 && ws.cache_lock == null)
+    }
+    testing::expect(sweep_during_lookup(dir, cache, io).error == std::IoError.Cancelled)
+    try package::sweep_packages(cache, 0, io)
+    testing::expect((try tree.readdir(io)).len() == 0)
+    try fs::remove_tree(dir, io)
+}
+
+fn sweep_during_lookup(dir: String, cache: String, io: std::Io) !std::IoError {
+    var err = ""
+    let ws: ?DocWorkspace = try load_local_in(dir, mut err, LocalMode.Written, cache.clone(), io)
+    if ws == null || ws.check_deps.len() != 100 || ws.cache_lock == null {
+        panic("expected a cached dependency")
+    }
+    try package::sweep_packages(cache, 0, io)
+    for dep in ws.check_deps {
+        let source: String = try get_product("${dep.dir}/src/codec.kova", io)
+        testing::expect(source.contains("pub struct Value"))
+    }
+    // An error leaving the lookup must release the lock too.
+    return std::IoError.Cancelled
+}
