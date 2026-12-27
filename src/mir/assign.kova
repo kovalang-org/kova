@@ -46,11 +46,12 @@ const EMPTY_PRESSURE: Pressure = Pressure{ touched: 0, slack: [i32.MAX, i32.MAX]
 // A register a global would like: another value's (a move would join
 // them) or a fixed register.
 struct Hint {
+    weight: u64,
     value: u32,
     fixed: bool,
 }
 
-const EMPTY_HINT: Hint = Hint{ value: 0, fixed: false }
+const EMPTY_HINT: Hint = Hint{ weight: 0, value: 0, fixed: false }
 
 struct HintPair {
     g: u32,
@@ -279,23 +280,26 @@ fn (a: mut Assigned)->index_segments(l: Live, n: usize, count: usize) {
     }
 }
 
-fn (a: mut Assigned)->pair(g: u32, value: u32, rank: u8) {
+fn (a: mut Assigned)->pair(g: u32, value: u32, rank: u8, w: u64) {
     if g != NONE {
-        a.pairs->push(HintPair{ g: g, hint: Hint{ value: value, fixed: rank != 0 }, rank: rank })
+        a.pairs->push(
+            HintPair{ g: g, hint: Hint{ weight: w, value: value, fixed: rank != 0 }, rank: rank },
+        )
     }
 }
 
 fn (a: mut Assigned)->collect_hints(m: Input, b: Body, l: Live, count: usize) {
     a.pairs->clear()
     for i in m.rows[0..<b.ni] {
+        let w: u64 = l.call_weight[usize(l.cfg.index[usize(i.block)])]
         let uses: []Use = m.uses(i.src)
         if i.kind == JUMP {
             let ps: Span = m.params[usize(i.x)]
             for x in 0..<usize(ps.size) {
                 let p: u32 = ps.start + u32(x)
                 let v: u32 = uses[x].value
-                a->pair(l.gid[usize(p)], v, 0)
-                a->pair(l.gid[usize(v)], p, 0)
+                a->pair(l.gid[usize(p)], v, 0, w)
+                a->pair(l.gid[usize(v)], p, 0, w)
             }
         }
         if i.dst == NONE {
@@ -304,15 +308,15 @@ fn (a: mut Assigned)->collect_hints(m: Input, b: Body, l: Live, count: usize) {
         let gd: u32 = l.gid[usize(i.dst)]
         if uses.len() != 0 && b.two_address && i.reuses_first() && uses[0].fixed == NO_PREG {
             let u: u32 = uses[0].value
-            a->pair(gd, u, 0)
-            a->pair(l.gid[usize(u)], i.dst, 0)
+            a->pair(gd, u, 0, w)
+            a->pair(l.gid[usize(u)], i.dst, 0, w)
         }
         if i.fixed != NO_PREG {
-            a->pair(gd, u32(i.fixed), 1)
+            a->pair(gd, u32(i.fixed), 1, w)
         }
         for u in uses {
             if u.fixed != NO_PREG {
-                a->pair(l.gid[usize(u.value)], u32(u.fixed), 2)
+                a->pair(l.gid[usize(u.value)], u32(u.fixed), 2, w)
             }
         }
     }
@@ -508,6 +512,8 @@ fn (a: Assigned).touched_by_others(
 // Null means a dead global: keep its slot but don't ask the rare-call pass.
 fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32) ?u64 {
     var candidates: u64 = b.pool & b.banks[bi]
+    // An assigned value changing registers already counts toward pressure.
+    let placing: bool = a.home[usize(v)] == NO_PREG
     // The registers its own uses are pinned to.
     var pins: u64 = 0
     for h in a.hints[usize(a.hint_start[g])..<usize(a.hint_start[g + 1])] {
@@ -523,7 +529,7 @@ fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: 
         }
         candidates &= ~a.through_mask[k]
         if seg.is_through(l.cfg, k) {
-            if a.through_count[k][bi] + 1 > a.pressure[k].slack[bi] {
+            if placing && a.through_count[k][bi] + 1 > a.pressure[k].slack[bi] {
                 return 0
             }
             var touched: u64 = a.pressure[k].touched
@@ -537,8 +543,9 @@ fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: 
                 let i: Row = m.rows[at]
                 let uses: []Use = m.uses(i.src)
                 if (
-                    a.through_count[k][bi] + a.load[at][bi] + i32(!i.counted(uses, v))
-                    > a.room[at][bi]
+                    placing
+                    && a.through_count[k][bi] + a.load[at][bi] + i32(!i.counted(uses, v))
+                        > a.room[at][bi]
                 ) {
                     return 0
                 }
@@ -779,6 +786,7 @@ fn (a: mut Assigned)->assign(m: Input, b: Body, l: Live) {
     a.found_calls = false
     a->place_globals(m, b, l)
     a->place_rare(m, b, l, n, count)
+    a->recolor(m, b, l, count)
     a->share_slots(l, count)
     a.acts->clear()
     fit(mut a.act_start, n + 1, 0)
@@ -871,4 +879,74 @@ fn (x: mut Assigned)->retain(r: mut Retain) {
     keep_pushed(mut x.calls, 4, 0, mut r)
     keep(mut x.rare, 1, mut r)
     keep(mut x.asks, 1, mut r)
+}
+
+// With both ends of each copy known, reconsider a global's register once.
+// Try only the most frequent partner if strictly better. Keep the set of
+// register values and the call saves; never open another preserved register.
+fn (a: mut Assigned)->recolor(m: Input, b: Body, l: Live, count: usize) {
+    fit(mut a.asks, count, false)
+    paint(mut a.asks[0..<count], false)
+    for save in a.saves {
+        a.asks[usize(l.gid[usize(save.value)])] = true
+    }
+    var votes = [64]u64.filled(0)
+    for item in a.order {
+        let g = usize(item.g)
+        let v: u32 = l.globals[g]
+        let old: u8 = a.home[usize(v)]
+        if old == NO_PREG || a.asks[g] {
+            continue
+        }
+        var best: u8 = old
+        var used: u64 = 0
+        for h in a.hints[usize(a.hint_start[g])..<usize(a.hint_start[g + 1])] {
+            let r: u8
+            if h.fixed {
+                r = u8(h.value)
+            } else {
+                r = a.home[usize(h.value)]
+            }
+            if r != NO_PREG && (reg_bit(r) & b.pool & (a.kept | b.clobbers)) != 0 {
+                used |= reg_bit(r)
+                votes[usize(r)] = plus_sat(votes[usize(r)], h.weight)
+                if votes[usize(r)] > votes[usize(best)] {
+                    best = r
+                }
+            }
+        }
+        let improve: bool = votes[usize(best)] > votes[usize(old)]
+        for used != 0 {
+            votes[usize(low_bit(used))] = 0
+            used &= used - 1
+        }
+        if !improve {
+            continue
+        }
+        let bi = usize(m.bank[usize(v)])
+        if ((a.candidates(m, b, l, g, bi, v) ?? 0) & reg_bit(best)) == 0 {
+            continue
+        }
+        a.home[usize(v)] = best
+        for ix in usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1]) {
+            let x = usize(a.by_global[ix])
+            let k = usize(a.seg_block[x])
+            let seg: Segment = l.segs[x]
+            if seg.is_through(l.cfg, k) {
+                a.through_mask[k] = (a.through_mask[k] & ~reg_bit(old)) | reg_bit(best)
+            } else {
+                var at: u32 = a.partial_head[k]
+                for at != NONE {
+                    let p: Partial = a.partials[usize(at)]
+                    if p.reg == old && p.start == seg.start && p.end == seg.end {
+                        a.partials[usize(at)].reg = best
+                        break
+                    }
+                    at = p.next
+                }
+                // The mask filters searches: another partial may still use old.
+                a.partial_mask[k] |= reg_bit(best)
+            }
+        }
+    }
 }
