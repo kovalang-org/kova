@@ -110,6 +110,12 @@ fn (s: mut Server)->enqueue(
                 reply(id, "null", io)
                 return
             }
+            if cursor_request(method) {
+                if s.projects[i].fixture() || !path.ends_with(".kova") {
+                    reply(id, "null", io)
+                    return
+                }
+            }
             let outline: bool = method == "textDocument/documentSymbol"
             var cached = false
             if name_request(method) {
@@ -132,6 +138,27 @@ fn (s: mut Server)->enqueue(
                     ) {
                         s.projects[i].schedule->change(now, true)
                     }
+                }
+            }
+            var point = List<u32>.new()
+            if (
+                (cursor_request(method) || (name_request(method) && !outline))
+                && !position(params.get("position"), mut point)
+            ) {
+                fail(id, -32602, "Expected position", io)
+                return
+            }
+            if cursor_request(method) {
+                // A second feature at the same place can use the same check,
+                // whether it is still running or has just finished.
+                let p: Project = s.projects[i]
+                if (
+                    p.checking != p.revision
+                    || p.cursor == null
+                    || p.cursor.path != path
+                    || p.cursor.position != point
+                ) {
+                    s.projects[i].schedule->change(now, true)
                 }
             }
             // Symbols depend only on this buffer. Reuse a current check,
@@ -169,6 +196,7 @@ fn (s: mut Server)->enqueue(
                 path: path.clone(),
                 ticket: ticket,
                 rewrite: rewrite,
+                range: own point,
                 ..
             }
             if tidy {
@@ -184,12 +212,6 @@ fn (s: mut Server)->enqueue(
                     fail(id, -32602, "Expected range", io)
                     return
                 }
-            }
-            if (
-                name_request(method) && !outline && !position(params.get("position"), mut req.range)
-            ) {
-                fail(id, -32602, "Expected position", io)
-                return
             }
             if cached {
                 reply(id, s.projects[i].name_result(req, s.opened_copies, io), io)
@@ -236,7 +258,15 @@ fn (p: mut Project)->next(
         return null
     }
     for p.waiting.len() != 0 && p.schedule.ready(p.waiting[0].ticket) {
+        if cursor_request(p.waiting[0].method) && !p.waiting[0].matches_cursor(p.cursor) {
+            p.schedule->change(now, true)
+            break
+        }
         let req: Request = p.waiting->remove_at(0)
+        if cursor_request(req.method) {
+            reply(req.id, p.cursor_result(req.method), io)
+            continue
+        }
         if req.method == "textDocument/documentSymbol" {
             let place = Place{ path: req.path.clone(), range: List<u32>.new(), .. }
             p.active = own req
@@ -300,11 +330,15 @@ fn (p: mut Project)->next(
     }
     if p.schedule->begin(now) {
         // Force bodies only where someone is reading, not in every open tab.
+        p.cursor = null
         p.coverage->clear()
         if p.open.contains(p.focus) {
             p.coverage->add(p.focus.clone())
         }
         for req in p.waiting {
+            if cursor_request(req.method) && p.cursor == null {
+                p.cursor = Cursor{ path: req.path.clone(), position: req.range.clone() }
+            }
             if name_request(req.method) && req.method != "textDocument/documentSymbol" {
                 p.coverage->add(req.path.clone())
             }

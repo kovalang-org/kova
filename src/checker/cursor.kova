@@ -1,0 +1,465 @@
+//! Record only what the winning walk saw. Listing other declarations belongs
+//! outside the body reader: those reads aren't dependencies of the program.
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::tables
+
+pub struct Cursor implements std::Equality {
+    pub file: String,
+    pub at: u32,
+}
+
+struct CursorSite {
+    at: u32,
+    start: u32,
+    end: u32,
+    previous: lexer::Tag = lexer::Tag.Eof,
+    operator: u32 = 0,
+    qualifier: ?[2]u32 = null,
+    parens: bool = false,
+    lending: bool = false,
+    taking: bool = false,
+    line_end: bool = false,
+    call: ?u32 = null,
+    empty_argument: bool = false,
+    active: u32 = 0,
+}
+
+fn (of: NamesOf).site(src: diag::Source) ?CursorSite {
+    match of {
+        NamesOf.Files => {
+            if of.cursor != null && of.cursor.file == src.name {
+                return cursor_site(src, of.cursor.at)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn cursor_site(src: diag::Source, at: u32) ?CursorSite {
+    let lexed: lexer::Lexed = lexer::tokenize(src.text)
+    for c in lexed.comments {
+        if c.start < at && at <= c.end {
+            return null
+        }
+    }
+    var site = CursorSite{ at: at, start: at, end: at, .. }
+    for i, token in lexed.tokens {
+        if token.tag.is_word() && token.start <= at && at <= token.end {
+            site.start = token.start
+            site.end = token.end
+            continue
+        }
+        if token.start >= at {
+            site.line_end = (
+                token.tag == lexer::Tag.Eof
+                || token.tag == lexer::Tag.Rbrace
+                || token.tag == lexer::Tag.Newline
+            )
+            site.parens = token.tag == lexer::Tag.Lparen || token.tag == lexer::Tag.Less
+            break
+        }
+        if at < token.end || (token.tag == lexer::Tag.UnterminatedString && token.end == at) {
+            return null
+        }
+        if token.tag == lexer::Tag.ColonColon && i > 0 {
+            let prev: lexer::Token = lexed.tokens[i - 1]
+            site.qualifier = [prev.start, prev.end]
+        } else {
+            site.qualifier = null
+        }
+        site.lending = false
+        site.taking = false
+        if token.tag == lexer::Tag.Keyword {
+            let word: String = src.text[usize(token.start)..<usize(token.end)]
+            site.lending = word == "mut"
+            site.taking = word == "own"
+        }
+        site.previous = token.tag
+        site.operator = token.start
+    }
+    return site
+}
+
+// Select by syntax, even for calls that will not resolve. In a closed call
+// only separators *between* parsed operands count, never those inside one.
+fn (site: mut CursorSite)->select_call(
+    src: diag::Source,
+    a: ast::Arena,
+    exprs: ast::Run<ast::Expr>,
+) {
+    var best: u32 = 0
+    let first = usize(exprs.start)
+    for i in first..<(first + exprs.len()) {
+        let e = ast::ExprRef{ index: u32(i) }
+        let x: ast::Expr = a.expr(e)
+        if x.start >= site.at || x.end < site.operator {
+            continue
+        }
+        let args: []ast::ExprRef
+        let written: ?ast::Ref<ast::TypeArgs>
+        match x.kind {
+            ast::ExprKind.Call => {
+                args = a.operands.get(x.kind.args)
+                written = x.kind.type_args
+            }
+            ast::ExprKind.MethodCall => {
+                args = a.operands.get(x.kind.args)
+                written = x.kind.type_args
+            }
+            ast::ExprKind.PathCall => {
+                if x.kind.value {
+                    continue
+                }
+                args = a.operands.get(x.kind.args)
+                written = x.kind.type_args
+            }
+            _ => continue
+        }
+        var open: u32 = 0
+        var active: u32 = 0
+        var separator: u32 = 0
+        for call in a.unfinished {
+            if call.start == x.start && call.end == x.end {
+                if site.at > call.end && src.text[usize(call.end)..<usize(site.at)].trim() != "" {
+                    break
+                }
+                open = call.open
+                for comma in call.commas {
+                    if comma < site.at {
+                        active += 1
+                        separator = comma
+                    }
+                }
+                break
+            }
+        }
+        if open == 0 && site.at < x.end {
+            let name: ?ast::Name = direct_name(x)
+            if name == null || name.start >= site.at {
+                continue
+            }
+            var start: u32 = name.start
+            if written != null {
+                start = a.type_args.get(written).end
+            }
+            if start >= site.at {
+                continue
+            }
+            let tokens: lexer::Lexed = lexer::tokenize_span(src.text, [start, x.end - 1])
+            var next: usize = 0
+            for token in tokens.tokens {
+                if token.start >= site.at {
+                    break
+                }
+                if open == 0 {
+                    if token.tag == lexer::Tag.Lparen {
+                        open = token.start
+                    }
+                } else if (
+                    token.tag == lexer::Tag.Comma
+                    && next < args.len()
+                    && a.expr(args[next]).end <= token.start
+                ) {
+                    separator = token.start
+                    next += 1
+                }
+            }
+            active = u32(next)
+        }
+        if open > best && open < site.at {
+            best = open
+            site.call = e.index
+            site.active = active
+            site.empty_argument = (
+                site.start == site.end && (site.operator == open || site.operator == separator)
+            )
+        }
+    }
+}
+
+struct CursorLocal {
+    name: String,
+    type: checked::Type,
+}
+
+struct CursorQuery {
+    receiver: checked::Type = checked::ERR,
+    variant: ?u32 = null,
+    moved: List<String> = List<String>.new(),
+    static: bool = false,
+    writable: bool = false,
+    needs: String = "",
+    parameter: checked::Type = checked::ERR,
+    module: ?u32 = null,
+    locals: ?List<CursorLocal> = null,
+    pattern: checked::Type = checked::ERR,
+    covered: List<u32> = List<u32>.new(),
+    want: checked::Type = checked::ERR,
+    signature: ?u32 = null,
+    intrinsic: ?Suggestion = null,
+    call_depth: usize = 0,
+    offset: usize = 0,
+    answer: ?CursorResult = null,
+}
+
+fn (s: mut Walk)->member_at(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+    t: checked::Type,
+    static: bool,
+) {
+    let name: ?ast::Name = direct_name(a.expr(e))
+    if t == checked::STRING && name != null && s.site != null && s.site.call == e.index {
+        var builtins = Suggestions{ .. }
+        builtins->string_intrinsics(static)
+        for item in builtins.items {
+            if item.label == name.text(src) {
+                s.query.intrinsic = item.clone()
+            }
+        }
+    }
+    if name != null && s.site != null && name.start == s.site.start && t != checked::ERR {
+        if !static && !s.view && s.path != 0 {
+            let slot: usize = s.root(s.path)
+            if s.missing_place_value(slot, s.path, true) {
+                return
+            }
+            let missing: u32 = s.locals[slot - 1].state.missing
+            if missing != 0 {
+                // Only paths already present in the walk can have moved. Don't
+                // intern names or create projections to answer an editor.
+                for i, path in s.parents {
+                    let child = u32(i) * 2 + 1
+                    if path.parent == s.path && s.missing_read(missing, child, false) {
+                        s.query.moved->push(s.last_field(child))
+                    }
+                }
+            }
+            var i: usize = s.cases.len()
+            for i != 0 {
+                i -= 1
+                let arm: WalkCase = s.cases[i]
+                if arm.path == s.path && t.named_index() == arm.owner {
+                    if s.case_live(arm) {
+                        s.query.variant = u32(arm.variant)
+                    }
+                    break
+                }
+            }
+        }
+        s.query.receiver = t
+        s.query.static = static
+        s.query.writable = !static && s.root_writable(src, a, object)
+        if !static && !s.query.writable {
+            let root: ?String = binding_root(src, a, object)
+            if root != null && s.slot(root) != 0 {
+                let local: WalkLocal = s.locals[s.slot(root) - 1]
+                if s.is_parameter(local.index) || local.anon_param {
+                    s.query.needs = root.clone()
+                    s.query.parameter = local.type
+                } else {
+                    s.query.needs = "needs `var ${root}`"
+                }
+            }
+        }
+    }
+}
+
+fn (s: Walk).available_argument(slot: usize, taking: bool) bool {
+    let local: WalkLocal = s.locals[slot - 1]
+    if taking {
+        if !local.owns_path(u32(slot) * 2) {
+            return false
+        }
+    } else if !local.writable {
+        return false
+    }
+    let path: u32 = s.origin(u32(slot) * 2)
+    for loan in s.loans {
+        if (
+            loan.depth != 0
+            && loan.depth == s.query.call_depth
+            && s.argument_overlap(path, loan.path)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Walk)->scope_at(want: checked::Type) {
+    var locals = List<CursorLocal>.new()
+    var i: usize = s.locals.len()
+    for i != 0 {
+        i -= 1
+        let l: WalkLocal = s.locals[i]
+        if l.id == 0 || usize(l.id) >= s.slots.len() || s.slots[usize(l.id)] != i + 1 {
+            continue
+        }
+        let name: String = s.names.text(s.names.spans[usize(l.id - 1)])
+        if name == "_" {
+            continue
+        }
+        // Even an unreadable binding still hides a module declaration.
+        var t: checked::Type = checked::ERR
+        let path = u32(i + 1) * 2
+        if (
+            l.state.unset == 0
+            && l.type != checked::ERR
+            && !s.missing_place_value(i + 1, path, false)
+            && (
+                s.site == null
+                || (!s.site.lending && !s.site.taking)
+                || s.available_argument(i + 1, s.site.taking)
+            )
+        ) {
+            t = s.narrow(path, l.type)
+        }
+        locals->push(CursorLocal{ name: name.clone(), type: t })
+    }
+    s.query.locals = own locals
+    s.query.want = want
+}
+
+pub struct CursorResult {
+    pub file: String,
+    pub start: u32,
+    pub end: u32,
+    pub dot: ?u32 = null,
+    pub parens: bool,
+    pub needs: String = "",
+    pub recheck: bool = false,
+    pub items: ?List<Suggestion> = null,
+    pub signature: ?Suggestion = null,
+    pub active: u32,
+}
+
+pub struct Suggestion {
+    pub label: String,
+    pub kind: String,
+    pub detail: String = "",
+    pub declaration: ?NameDeclaration = null,
+    pub arrow: bool = false,
+    pub params: List<String> = List<String>.new(),
+    pub arguments: List<String> = List<String>.new(),
+}
+
+fn (q: mut CursorQuery)->finish(b: mut BodyInput, src: diag::Source, site: CursorSite) {
+    var out = CursorResult{
+        file: src.name.clone(),
+        start: site.start,
+        end: site.end,
+        parens: site.parens,
+        active: site.active,
+        ..
+    }
+    var expected: checked::Type = checked::ERR
+    if q.signature != null {
+        let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(q.signature)
+        if sig.error == null && q.offset <= sig.callee.types.params.len() {
+            out.signature = b.function_item(src, sig, q.offset, null)
+            let i: usize = q.offset + usize(site.active)
+            if site.empty_argument && i < sig.callee.types.params.len() {
+                expected = sig.callee.types.params[i].type
+            }
+        }
+    }
+    if q.signature == null && q.intrinsic != null {
+        out.signature = q.intrinsic.clone()
+    }
+    var list = Suggestions{ .. }
+    if q.pattern != checked::ERR {
+        list->variants(b, src, q.pattern, site.previous != lexer::Tag.Dot, q.covered)
+        out.items = own list.items
+    } else if q.receiver != checked::ERR && b.types.is_known_type(q.receiver) {
+        if site.previous == lexer::Tag.Dot {
+            out.dot = site.operator
+        }
+        for name in q.moved {
+            list.seen->add(name.clone())
+        }
+        list->members(
+            mut b,
+            src,
+            q.receiver,
+            q.static,
+            q.variant,
+            q.moved.len() != 0,
+            q.writable || (q.needs != "" && site.previous == lexer::Tag.Dot),
+            site.previous == lexer::Tag.Arrow,
+        )
+        if q.parameter != checked::ERR && b.types.is_known_type(q.parameter) {
+            out.needs = "needs `${q.needs}: mut ${b.table_type_name(q.parameter,src)}`"
+        } else {
+            out.needs = q.needs.clone()
+        }
+        out.items = own list.items
+    } else if q.module != null {
+        if q.module == PTR_MODULE {
+            list->pointer_items(src.in_std)
+        }
+        list->module_items(b, src, b.types.module_prefix(q.module))
+        out.items = own list.items
+    } else if q.locals != null {
+        let prefix: String = src.text[usize(site.start)..<usize(site.end)]
+        for l in q.locals {
+            if (
+                l.type == checked::ERR
+                || !b.types.is_known_type(l.type)
+                || (site.taking && !b.types.moves(l.type))
+            ) {
+                list.seen->add(l.name.clone())
+                continue
+            }
+            if (
+                !site.lending
+                && !site.taking
+                && site.line_end
+                && site.at == site.end
+                && prefix != ""
+                && l.name.starts_with(prefix)
+            ) {
+                if l.name == prefix {
+                    // A no-op suggestion would take Enter away from the editor.
+                    q.answer = own out
+                    return
+                }
+                out.recheck = true
+            }
+            list->add(
+                Suggestion{
+                    label: l.name.clone(),
+                    kind: "variable",
+                    detail: b.table_type_name(l.type, src),
+                    ..
+                },
+            )
+        }
+        if site.lending || site.taking {
+            out.items = own list.items
+            q.answer = own out
+            return
+        }
+        list->variants(b, src, q.want.base(), true, [])
+        list->module_items(b, src, src.prefix())
+        for imp in b.scope.bindings() {
+            list->add(Suggestion{ label: imp.name.clone(), kind: "module", .. })
+        }
+        out.items = own list.items
+    } else if expected != checked::ERR {
+        list->variants(b, src, expected.base(), true, [])
+        if list.items.len() != 0 {
+            out.items = own list.items
+        }
+    }
+    if out.items != null || out.signature != null {
+        q.answer = own out
+    }
+}

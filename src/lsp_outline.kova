@@ -18,12 +18,16 @@ struct Head {
     end: u32,
     text: String = "",
     doc: String = "",
+    params: ?List<String> = null,
+    intrinsic: ?String = null,
+    arguments: List<String> = List<String>.new(),
 }
 
 struct Heads implements parser::SurfaceSink {
     src: diag::Source,
     wanted: Map<u32, usize>,
     outlining: bool,
+    parameters: bool = false,
     items: Map<u32, Head> = Map<u32, Head>.new(),
 }
 
@@ -49,6 +53,7 @@ fn (h: mut Heads)->record(
             end: end,
             text: declaration_head(h.src, kind, name.text(h.src), text),
             doc: comments.lines.join("\n"),
+            ..
         },
     )
 }
@@ -66,10 +71,58 @@ fn (h: mut Heads)->add(
 }
 
 fn (h: mut Heads)->function(f: ast::Fn, lead: u32, end: u32, text: String) !parser::FormatError {
+    let intrinsic: bool = h.parameters && f.is_compiler(h.src)
+    if intrinsic {
+        h.wanted->put(f.name.start, 0)
+    }
     h->record(ApiKind.Function, f.name, lead, end, f.marks, text)
+    if h.parameters && h.wanted.contains(f.name.start) {
+        let item: mut Head = mut h.items->at(f.name.start)
+        if intrinsic {
+            item.intrinsic = f.name.text(h.src).clone()
+        }
+        var params = List<String>.new()
+        for i, p in f.params {
+            if i == 0 && f.on_value {
+                continue
+            }
+            params->push(p.render(h.src))
+            if intrinsic {
+                var arg = ""
+                if p.mode != null {
+                    if p.mode.kind == ast::ModeKind.Mut {
+                        arg = "mut "
+                    } else {
+                        arg = "own "
+                    }
+                }
+                arg->append(p.name.text(h.src))
+                item.arguments->push(own arg)
+            }
+        }
+        item.params = own params
+    }
 }
 
 fn (part: HeadFile).describe(source: diag::Source, skips: [][2]u32, out: mut lsp::PackedNames) {
+    let items: Map<u32, Head> = part.heads(source, skips, mut out, false)
+    for entry in part.wanted.entries() {
+        let head: ?Head = items.get(entry.key)
+        if head == null {
+            continue
+        }
+        let i: usize = entry.value
+        out.declarations[i].head = head.text.clone()
+        out.declarations[i].doc = head.doc.clone()
+    }
+}
+
+fn (part: HeadFile).heads(
+    source: diag::Source,
+    skips: [][2]u32,
+    out: mut lsp::PackedNames,
+    parameters: bool,
+) Map<u32, Head> {
     var src: diag::Source = source.clone()
     if part.library != null {
         src.in_std = true
@@ -98,12 +151,13 @@ fn (part: HeadFile).describe(source: diag::Source, skips: [][2]u32, out: mut lsp
         parser::Habits.all(),
     )
     if file.error != null {
-        return
+        return Map<u32, Head>.new()
     }
     var heads = Heads{
         src: own src,
         wanted: part.wanted.clone(),
         outlining: part.outline != null,
+        parameters: parameters,
         ..
     }
     // A recovered tree need not match the tokens. Never make the outline
@@ -119,15 +173,7 @@ fn (part: HeadFile).describe(source: diag::Source, skips: [][2]u32, out: mut lsp
     if part.outline != null {
         heads.outline(file, lexed.tokens, mut out.files[part.outline].outline)
     }
-    for entry in part.wanted.entries() {
-        let head: ?Head = heads.items.get(entry.key)
-        if head == null {
-            continue
-        }
-        let i: usize = entry.value
-        out.declarations[i].head = head.text.clone()
-        out.declarations[i].doc = head.doc.clone()
-    }
+    return heads.items
 }
 
 fn (h: Heads).symbol(kind: String, name: ast::Name, lead: u32, end: u32) lsp::Outline {

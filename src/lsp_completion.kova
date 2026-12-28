@@ -1,0 +1,196 @@
+import std
+import std::utf8
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::lsp
+import kova_compiler::package
+import kova_compiler::std_assets
+
+fn worker_cursor(file: String, text: String, point: List<u32>) ?checker::Cursor {
+    if point.len() != 2 {
+        return null
+    }
+    let src = diag::Source.init(file.clone(), text.clone())
+    if usize(point[0]) >= src.line_starts.len() {
+        return null
+    }
+    let line: String = src.line_text(point[0] + 1)
+    var col: u32 = 0
+    var i: usize = 0
+    for col < point[1] {
+        let cp: ?utf8::Decoded = utf8::get(line.bytes(), i)
+        if cp == null {
+            return null
+        }
+        col += 1 + u32(cp.code_point > 0xffff)
+        i += cp.encoded_length
+    }
+    if col != point[1] {
+        return null
+    }
+    return checker::Cursor{ file: file.clone(), at: src.line_starts[usize(point[0])] + u32(i) }
+}
+
+fn (snapshot: FixSnapshot).worker_completion(io: std::Io) ?lsp::CursorAnswer {
+    if snapshot.names == null || snapshot.names.cursor == null {
+        return null
+    }
+    let row: checker::CursorResult = snapshot.names.cursor
+    var answer = lsp::CursorAnswer{ .. }
+    var help = HelpFiles{ .. }
+    if row.signature != null {
+        help->want(row.signature)
+    }
+    if row.items != null {
+        for item in row.items {
+            help->want(item)
+        }
+    }
+    if row.items != null {
+        for src in snapshot.sources {
+            if src.name != row.file {
+                continue
+            }
+            var list = lsp::Completion{
+                range: worker_range(src, row.start, row.end),
+                recheck: row.recheck,
+                ..
+            }
+            if row.dot != null {
+                list.dot = worker_range(src, row.dot, row.dot + 1)
+            }
+            var borrow = List<lsp::Item>.new()
+            var blocked = List<lsp::Item>.new()
+            for item in row.items {
+                let head: Head = help->lookup(snapshot, item, io)
+                var out = lsp::Item{
+                    label: item.label.clone(),
+                    kind: item.kind.clone(),
+                    detail: head.text.clone(),
+                    doc: head.doc.clone(),
+                    arrow: item.arrow,
+                    ..
+                }
+                if !row.parens && (item.kind == "function" || item.kind == "method") {
+                    if head.intrinsic != null {
+                        out.arguments = head.arguments.clone()
+                    } else if item.detail != "" {
+                        out.arguments = item.arguments.clone()
+                    }
+                }
+                if out.arrow && row.needs != "" {
+                    out.detail = "${row.needs} — ${out.detail}"
+                    blocked->push(own out)
+                } else if (
+                    item.kind == "method"
+                    && item.arguments.len() != 0
+                    && item.arguments[0].starts_with("mut ")
+                ) {
+                    borrow->push(own out)
+                } else {
+                    list.items->push(own out)
+                }
+            }
+            list.items->append(own borrow)
+            list.items->append(own blocked)
+            answer.completion = own list
+            break
+        }
+    }
+    if row.signature != null {
+        let head: Head = help->lookup(snapshot, row.signature, io)
+        var sig = lsp::Signature{
+            label: head.text.clone(),
+            parameters: head.params.clone() ?? row.signature.params.clone(),
+            ..
+        }
+        if usize(row.active) < sig.parameters.len() {
+            sig.active = row.active
+        }
+        answer.signature = own sig
+    }
+    return answer
+}
+
+// Ask the same surface printer as hover, once per declaration file. Only
+// the call being edited needs separately rendered parameter labels.
+struct HelpFiles {
+    wanted: Map<String, HeadFile> = Map<String, HeadFile>.new(),
+    files: Map<String, Map<u32, Head>> = Map<String, Map<u32, Head>>.new(),
+}
+
+fn (files: mut HelpFiles)->want(item: checker::Suggestion) {
+    let d: ?checker::NameDeclaration = item.declaration
+    if d == null {
+        return
+    }
+    if !files.wanted.contains(d.file) {
+        var part = HeadFile{ .. }
+        if d.in_std {
+            part.library = d.file.clone()
+        }
+        files.wanted->put(d.file.clone(), own part)
+    }
+    if d.start != null {
+        files.wanted->at(d.file).wanted->put(d.start, 0)
+    }
+}
+
+fn (files: mut HelpFiles)->lookup(
+    snapshot: FixSnapshot,
+    item: checker::Suggestion,
+    io: std::Io,
+) Head {
+    let d: ?checker::NameDeclaration = item.declaration
+    if d != null {
+        if !files.files.contains(d.file) {
+            let source: ?diag::Source = snapshot.help_source(d, io)
+            if source != null {
+                let part: HeadFile = files.wanted.at(d.file)
+                var out = lsp::PackedNames{ .. }
+                var skips = List<[2]u32>.new()
+                if snapshot.names != null && snapshot.names.bodies.contains(d.file) {
+                    skips = snapshot.names.bodies.at(d.file).clone()
+                }
+                files.files->put(d.file.clone(), part.heads(source, skips, mut out, true))
+            }
+        }
+        if files.files.contains(d.file) {
+            let heads: Map<u32, Head> = files.files.at(d.file)
+            if d.start == null {
+                for entry in heads.entries() {
+                    if entry.value.intrinsic == d.name {
+                        return entry.value.clone()
+                    }
+                }
+            } else {
+                let head: ?Head = heads.get(d.start)
+                if head != null && head.text != "" {
+                    return head.clone()
+                }
+            }
+        }
+    }
+    return Head{ lead: 0, end: 0, text: item.detail.clone(), params: item.params.clone(), .. }
+}
+
+fn (snapshot: FixSnapshot).help_source(d: checker::NameDeclaration, io: std::Io) ?diag::Source {
+    for src in snapshot.sources {
+        if src.in_std == d.in_std && src.name == d.file {
+            return src.clone()
+        }
+    }
+    if d.in_std && d.file.starts_with("std/") {
+        let dir: ?String = std_assets::source_dir(io)
+        if dir != null {
+            let text: String!std::IoError = package::read_file(
+                "${dir}/${d.file.trim_prefix("std/")}",
+                io,
+            )
+            if text.error == null {
+                return diag::Source.init(d.file.clone(), own text)
+            }
+        }
+    }
+    return null
+}

@@ -1,0 +1,112 @@
+import std::serde
+
+pub struct Cursor implements serde::Serialize, serde::Deserialize {
+    pub path: String #key("path"),
+    pub position: List<u32> #key("position"),
+}
+
+pub struct CursorAnswer implements serde::Serialize, serde::Deserialize {
+    pub completion: ?Completion = null #key("completion"),
+    pub signature: ?Signature = null #key("signature"),
+}
+
+pub struct Completion implements serde::Serialize, serde::Deserialize {
+    pub range: List<u32> #key("range"),
+    pub recheck: bool = false #key("recheck"),
+    pub dot: ?List<u32> = null #key("dot"),
+    pub items: List<Item> = List<Item>.new() #key("items"),
+}
+
+pub struct Item implements serde::Serialize, serde::Deserialize {
+    pub label: String #key("label"),
+    pub kind: String #key("kind"),
+    pub detail: String #key("detail"),
+    pub doc: String = "" #key("doc"),
+    pub arrow: bool = false #key("arrow"),
+    pub arguments: ?List<String> = null #key("arguments"),
+}
+
+pub struct Signature implements serde::Serialize, serde::Deserialize {
+    pub label: String #key("label"),
+    pub parameters: List<String> #key("parameters"),
+    pub active: ?u32 = null #key("active"),
+}
+
+fn cursor_request(method: String) bool {
+    return method == "textDocument/completion" || method == "textDocument/signatureHelp"
+}
+
+fn (req: Request).matches_cursor(point: ?Cursor) bool {
+    return point != null && req.path == point.path && req.range == point.position
+}
+
+fn (p: Project).cursor_result(method: String) String {
+    if p.failed || p.answer == null || !p.answer.checked || p.answer.cursor == null {
+        return "null"
+    }
+    let answer: CursorAnswer = p.answer.cursor
+    if method == "textDocument/signatureHelp" {
+        let sig: ?Signature = answer.signature
+        if sig == null {
+            return "null"
+        }
+        var params = ""
+        for param in sig.parameters {
+            add(mut params, "{\"label\":${encode(param)}}")
+        }
+        var active = ""
+        if sig.active != null {
+            active = ",\"activeParameter\":${sig.active}"
+        }
+        return "{\"signatures\":[{\"label\":${encode(sig.label)},\"parameters\":[${params}]}],\"activeSignature\":0${active}}"
+    }
+    let list: ?Completion = answer.completion
+    if list == null || !valid_range(list.range) || (list.dot != null && !valid_range(list.dot)) {
+        return "null"
+    }
+    var items = ""
+    for i, item in list.items {
+        var text: String = item.label.clone()
+        var extra = ""
+        if item.arrow && list.dot != null {
+            let edit = TextEdit{ range: span(list.dot), text: "->" }
+            extra = ",\"additionalTextEdits\":[${encode(edit)}]"
+        }
+        if item.arguments != null && (p.support.snippets || item.arguments.len() == 0) {
+            text->append("(")
+            for j, arg in item.arguments {
+                if j > 0 {
+                    text->append(", ")
+                }
+                let name: String = arg.trim_prefix("mut ").trim_prefix("own ")
+                text->append(arg[..<(arg.len() - name.len())])
+                text->append("\${${j+1}:${name}}")
+            }
+            text->append(")")
+            if p.support.snippets {
+                extra->append(",\"insertTextFormat\":2")
+            }
+        }
+        let edit = TextEdit{ range: span(list.range), text: own text }
+        let rank = "${1000000+i}"
+        add(
+            mut items,
+            "{\"label\":${encode(item.label)},\"sortText\":\"${rank}\",\"kind\":${item.number()},\"detail\":${encode(item.detail)},\"documentation\":${encode(item.doc)},\"textEdit\":${encode(edit)}${extra}}",
+        )
+    }
+    return "{\"isIncomplete\":${list.recheck},\"items\":[${items}]}"
+}
+
+fn (item: Item).number() u8 {
+    match item.kind {
+        "method" => return 2
+        "function" => return 3
+        "field" => return 5
+        "variable" => return 6
+        "type" => return 7
+        "module" => return 9
+        "variant" => return 20
+        "constant" => return 21
+        _ => return 1
+    }
+}

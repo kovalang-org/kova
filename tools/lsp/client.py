@@ -101,7 +101,8 @@ class Client:
             sent = self.pending.pop(msg['id'], None)
             if not sent or ('result' in msg) == ('error' in msg):
                 raise ValueError(f'unexpected or duplicate reply: {msg}')
-            if sent in ('textDocument/hover', 'textDocument/definition', 'textDocument/documentSymbol'):
+            if sent in ('textDocument/hover', 'textDocument/definition', 'textDocument/documentSymbol',
+                        'textDocument/completion', 'textDocument/signatureHelp'):
                 self.answers[msg['id']] = msg
             if sent == 'initialize':
                 caps = msg['result']['capabilities']

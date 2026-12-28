@@ -1,0 +1,485 @@
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::tables
+
+struct Suggestions {
+    items: List<Suggestion> = List<Suggestion>.new(),
+    seen: Set<String> = Set<String>.new(),
+}
+
+fn (list: mut Suggestions)->add(item: own Suggestion) {
+    if item.label != "" && !list.seen.contains(item.label) {
+        list.seen->add(item.label.clone())
+        list.items->push(own item)
+    }
+}
+
+fn (b: BodyInput).suggested(
+    name: String,
+    from: tables::SourceRef,
+    at: cells::Place,
+    kind: DeclarationKind,
+) ?NameDeclaration {
+    if !at.written() {
+        return null
+    }
+    return NameDeclaration{
+        file: (b.types.file_of(from) ?? "").clone(),
+        in_std: b.types.is_std(from),
+        start: at.at(),
+        kind: kind,
+        name: name.clone(),
+    }
+}
+
+fn (b: BodyInput).function_item(
+    src: diag::Source,
+    sig: tables::SignatureRow,
+    offset: usize,
+    owner: ?u32,
+) Suggestion {
+    let f: tables::Callee = sig.callee
+    var item = Suggestion{
+        label: f.short.clone(),
+        kind: "function",
+        declaration: b.suggested(f.short, f.access.src, sig.name_start, DeclarationKind.Function),
+        ..
+    }
+    var head = "fn "
+    if offset == 1 {
+        item.kind = "method"
+        item.arrow = f.types.params[0].writable
+    }
+    var params = ""
+    for i, p in f.types.params {
+        var mode = ""
+        if p.writable {
+            mode = "mut "
+        } else if p.owned {
+            mode = "own "
+        }
+        var ty = "?"
+        if b.types.is_known_type(p.type) {
+            ty = b.table_type_name(p.type, src)
+        }
+        let written = "${p.name}: ${mode}${ty}"
+        if i < offset {
+            head->append("(${written})")
+            if p.writable {
+                head->append("->")
+            } else {
+                head->append(".")
+            }
+        } else {
+            if i > offset {
+                params->append(", ")
+            }
+            params->append(written)
+            item.params->push(written.clone())
+            // The head says `own T`, but a place of plain T is copied and
+            // the checker rejects an explicit `own` at the call.
+            if p.owned && owner != null && b.copied_argument(sig, owner, p.type) {
+                mode = ""
+            }
+            item.arguments->push("${mode}${p.name}")
+        }
+    }
+    head->append("${f.short}(${params})")
+    if f.types.ret != null && b.types.is_known_type(f.types.ret) {
+        head->append(" ${b.table_type_name(f.types.ret,src)}")
+    }
+    item.detail = own head
+    return item
+}
+
+fn (b: BodyInput).copied_argument(sig: tables::SignatureRow, owner: u32, t: checked::Type) bool {
+    let args: []checked::Type = b.types.row(owner).args
+    for i in 0..<sig.owner_type_params {
+        if i < args.len() && sig.callee.type_params[i] == t.base() {
+            return b.types.is_known_type(args[i]) && !b.types.moves(args[i])
+        }
+    }
+    return false
+}
+
+fn (list: mut Suggestions)->variants(
+    b: BodyInput,
+    src: diag::Source,
+    t: checked::Type,
+    qualified: bool,
+    covered: []u32,
+) {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return
+    }
+    let variants: ?List<tables::Variant> = b.types.variants(id)
+    if variants == null {
+        return
+    }
+    for i, v in variants {
+        if i < covered.len() && covered[i] != 0 {
+            continue
+        }
+        let name = "${b.table_type_name(t,src)}.${v.name.text}"
+        var item = Suggestion{
+            label: v.name.text.clone(),
+            kind: "variant",
+            detail: name.clone(),
+            declaration: b.suggested(
+                v.name.text,
+                b.types.row(id).src,
+                v.name.start,
+                DeclarationKind.Variant,
+            ),
+            ..
+        }
+        if qualified {
+            item.label = name.clone()
+        }
+        list->add(own item)
+    }
+}
+
+// These heads live in the library source but have no signature slot.
+fn (list: mut Suggestions)->string_intrinsics(static: bool) {
+    for name in ["len", "bytes", "clone", "from", "over"] {
+        if static == (name == "from" || name == "over") {
+            list->add(
+                Suggestion{
+                    label: name.clone(),
+                    kind: "method",
+                    declaration: NameDeclaration{
+                        file: "std/string.kova",
+                        in_std: true,
+                        start: null,
+                        kind: DeclarationKind.Function,
+                        name: name.clone(),
+                    },
+                    ..
+                },
+            )
+        }
+    }
+}
+
+fn (list: mut Suggestions)->field(
+    b: BodyInput,
+    src: diag::Source,
+    from: tables::SourceRef,
+    f: tables::Field,
+) {
+    list->add(
+        Suggestion{
+            label: f.name.clone(),
+            kind: "field",
+            detail: "${f.name}: ${b.table_type_name(f.type,src)}",
+            declaration: b.suggested(f.name, from, f.start, DeclarationKind.Field),
+            ..
+        },
+    )
+}
+
+fn (list: mut Suggestions)->members(
+    b: mut BodyInput,
+    src: diag::Source,
+    t: checked::Type,
+    static: bool,
+    variant: ?u32,
+    partial: bool,
+    writable: bool,
+    arrow: bool,
+) {
+    if t.is_union() {
+        if !static && !arrow {
+            list->add(
+                Suggestion{
+                    label: "error",
+                    kind: "field",
+                    detail: b.table_type_name(t.union_error().optional(), src),
+                    ..
+                },
+            )
+        }
+        return
+    }
+    if arrow && !writable {
+        return
+    }
+    let id: ?u32 = t.named_index()
+    if id == null {
+        if t == checked::STRING && !arrow {
+            list->string_intrinsics(static)
+        }
+        var builtins = PackageBuiltins{ .. }
+        builtins->index_package_builtins(b)
+        var pending = List<String>.new()
+        for entry in builtins.pending.entries() {
+            pending->push(entry.key.clone())
+        }
+        for name in pending {
+            builtins->package_builtin(b, t, name)
+        }
+        if t.word() < u64(builtins.receivers.len()) {
+            for entry in builtins.receivers[usize(t.word())].entries() {
+                let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(entry.value)
+                if sig.error == null && b.can_call(src, sig.callee) {
+                    list->method(b, src, sig, id, static, writable, arrow)
+                }
+            }
+        }
+        return
+    }
+    if static {
+        list->variants(b, src, t, false, [])
+    } else if !arrow {
+        let from: tables::SourceRef = b.types.row(id).src
+        if variant != null {
+            let v: ?tables::Variant = b.types.variant_at(id, variant)
+            if v != null {
+                for f in v.fields {
+                    list->field(b, src, from, f)
+                }
+            }
+        }
+        var walk = tables::PlainWalk{ .. }
+        if (
+            !partial
+            && !b.types.is_slice(t)
+            && b.types.plain_at(t, mut walk) == tables::Plainness.Not
+            && b.types.cloned_of(t) == tables::Has.Yes
+        ) {
+            list->add(
+                Suggestion{
+                    label: "clone",
+                    kind: "method",
+                    detail: "fn clone() ${b.table_type_name(t,src)}",
+                    ..
+                },
+            )
+        }
+        for f in b.types.fields(id) {
+            if f.public || b.sees_source(src, from) {
+                list->field(b, src, from, f)
+            }
+        }
+    }
+    if partial {
+        return
+    }
+    let owners: ?RulesOwners = b.method_owners(id, static)
+    if owners == null {
+        return
+    }
+    let slots: ?List<u32> = b->method_slots(src, id, owners)
+    if slots == null {
+        return
+    }
+    for slot in slots {
+        let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
+        if sig.error == null {
+            list->method(b, src, sig, id, static, writable, arrow)
+        }
+    }
+}
+
+fn (list: mut Suggestions)->method(
+    b: BodyInput,
+    src: diag::Source,
+    sig: tables::SignatureRow,
+    owner: ?u32,
+    static: bool,
+    writable: bool,
+    arrow: bool,
+) {
+    let f: tables::Callee = sig.callee
+    if (
+        f.on_value == static
+        || sig.operator != null
+        || sig.any_shape()
+        || (f.on_value && f.types.params.len() == 0)
+    ) {
+        return
+    }
+    if f.on_value {
+        let p: tables::ParamType = f.types.params[0]
+        if (p.writable && !writable) || (arrow && !p.writable) || p.owned || (f.twin && !arrow) {
+            return
+        }
+    }
+    list->add(b.function_item(src, sig, usize(f.on_value), owner))
+}
+
+// Pointer operations are checked directly, without a declaration slot.
+fn (list: mut Suggestions)->pointer_items(in_std: bool) {
+    for name in [
+        "read",
+        "write",
+        "copy",
+        "add",
+        "of",
+        "read_string",
+        "read_bytes",
+        "cast",
+        "call",
+    ] {
+        list->add(
+            Suggestion{
+                label: name.clone(),
+                kind: "function",
+                declaration: NameDeclaration{
+                    file: "std/ptr/ptr.kova",
+                    in_std: true,
+                    start: null,
+                    kind: DeclarationKind.Function,
+                    name: name.clone(),
+                },
+                ..
+            },
+        )
+    }
+    if in_std {
+        for name in [
+            "nowhere",
+            "item",
+            "sub",
+            "resize",
+            "drops",
+            "move_out",
+            "take_run_item",
+            "try_fill_bytes",
+        ] {
+            list->add(Suggestion{ label: name.clone(), kind: "function", .. })
+        }
+    }
+}
+
+fn (list: mut Suggestions)->module_items(b: BodyInput, src: diag::Source, prefix: String) {
+    let library: bool = prefix == "std" || prefix.starts_with("std::")
+    let functions: tables::DeclarationRuns = b.types.written_signatures()
+    let types: tables::DeclarationRuns = b.types.declared_types()
+    let first: u32
+    let last: u32
+    let start: u32
+    let end: u32
+    if library && !src.in_std {
+        first = 0
+        last = functions.prefix_end
+        start = 0
+        end = types.prefix_end
+    } else {
+        first = functions.start
+        last = functions.end
+        start = types.start
+        end = types.end
+    }
+    for slot in first..<last {
+        let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
+        if sig.error != null {
+            continue
+        }
+        let f: tables::Callee = sig.callee
+        if (
+            f.owner == null
+            && sig.builtin() == null
+            && sig.operator == null
+            && !sig.is_main
+            && (
+                sig.name == tables::key_of(prefix, f.short)
+                || (library && b.types.module_of(f.access.src) == prefix)
+            )
+            && b.can_call(src, f)
+        ) {
+            list->add(b.function_item(src, sig, 0, null))
+        }
+    }
+    if library && !src.in_std {
+        for slot in 0..<b.types.first_constant() {
+            let c: tables::ConstantRow!tables::BodyError = b.types.constant_at(slot)
+            if c.error == null {
+                list->constant(b, src, prefix, c)
+            }
+        }
+    } else {
+        for c in b.types.constants_of(prefix) {
+            list->constant(b, src, prefix, c)
+        }
+    }
+    let installed: ?tables::Prefix = b.types.installed()
+    for slot in start..<end {
+        let row: tables::TypeRow
+        if installed != null && slot < types.start {
+            let frozen: tables::TypeRow!tables::RowError = installed.type_row(slot)
+            if frozen.error != null || b.types.module_of(frozen.src) != prefix {
+                continue
+            }
+            row = own frozen
+        } else {
+            row = b.types.row(slot)
+        }
+        let name: String = tables::last_name(row.declared_name ?? row.name)
+        if (
+            !row.param
+            && (!row.in_test_file || b.scope.is_test_file)
+            && (row.public || b.sees_source(src, row.src))
+            && (
+                slot < types.start
+                || row.name == tables::key_of(prefix, name)
+                || (library && b.types.module_of(row.src) == prefix)
+            )
+        ) {
+            list->add(
+                Suggestion{
+                    label: name.clone(),
+                    kind: "type",
+                    declaration: b.suggested(name, row.src, row.name_start, DeclarationKind.Type),
+                    ..
+                },
+            )
+        }
+    }
+}
+
+fn (list: mut Suggestions)->constant(
+    b: BodyInput,
+    src: diag::Source,
+    prefix: String,
+    c: tables::ConstantRow,
+) {
+    if b.hides(src, c) || !c.name_start.written() {
+        return
+    }
+    let name: String
+    if c.installed_name != null {
+        if b.types.module_of(c.access.src) != prefix {
+            return
+        }
+        name = tables::last_name(c.installed_name)
+    } else {
+        let at: ?u32 = c.access.src.declaration_unit()
+        if at == null || c.decl == null {
+            return
+        }
+        if c.access.src == b.source_ref {
+            if src.prefix() != prefix {
+                return
+            }
+            name = c.decl.name.text(src)
+        } else {
+            let other: diag::Source = b.files.source(usize(at))
+            if other.prefix() != prefix {
+                return
+            }
+            name = c.decl.name.text(other)
+        }
+    }
+    list->add(
+        Suggestion{
+            label: name.clone(),
+            kind: "constant",
+            declaration: b.suggested(name, c.access.src, c.name_start, DeclarationKind.Constant),
+            ..
+        },
+    )
+}

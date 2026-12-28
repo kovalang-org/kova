@@ -22,6 +22,7 @@ import kova_compiler::target
 import kova_compiler::store
 
 struct WorkerRequest implements serde::Deserialize {
+    cursor: ?lsp::Cursor = null #key("cursor"),
     job: String #key("job"),
     target: String #key("target"),
     platform: ?String = null #key("platform"),
@@ -70,6 +71,7 @@ struct WorkerIndex implements serde::Serialize {
 }
 
 struct WorkerCheck implements serde::Serialize {
+    cursor: ?lsp::CursorAnswer = null #key("cursor"),
     missing_dependency: bool = false #key("missing_dependency"),
     clean: ?String = null #key("clean"),
     checked: bool = false #key("checked"),
@@ -297,6 +299,7 @@ fn (r: WorkerRequest).check_open(
         resolved.stem = path::basename(r.target).trim_suffix(".kova").trim_suffix(".test").clone()
     }
     let dir: String = resolved.dir
+    var cursor: ?checker::Cursor = null
     var wanted = List<String>.new()
     var opened = Map<String, String>.new()
     for file in files.entries() {
@@ -304,6 +307,9 @@ fn (r: WorkerRequest).check_open(
             let name: String = file.key.trim_prefix(dir).trim_prefix("/")
             // A fixture alone must not create a module or a program.
             if !package::module_fixture_path(name) {
+                if r.cursor != null && r.cursor.path == file.value.path && r.job == "check" {
+                    cursor = worker_cursor(name, file.value.text, r.cursor.position)
+                }
                 if r.requested(file.value.path) {
                     wanted->push(name.clone())
                 }
@@ -386,8 +392,8 @@ fn (r: WorkerRequest).check_open(
             }
         }
     }
-    if wanted.len() != 0 {
-        trial.input.names_of = checker::NamesOf.Files{ names: own wanted }
+    if wanted.len() != 0 || cursor != null {
+        trial.input.names_of = checker::NamesOf.Files{ names: own wanted, cursor: own cursor }
     }
     if r.job == "tidy" || (r.job == "check" && r.at != null) {
         if r.at == null || !files.contains(r.at.path) || !path::within(r.at.path, dir) {
@@ -456,18 +462,23 @@ fn (r: WorkerRequest).check_open(
                     clean = files.at(r.at.path).path.clone()
                 }
             }
-            return WorkerCheck{
-                clean: own clean,
-                checked: true,
-                errors: snapshot.worker_errors(dir, trial.input.local.found, files, io),
-                names: snapshot.worker_names(
+            var names: ?lsp::PackedNames = null
+            if r.names {
+                names = snapshot.worker_names(
                     dir,
                     trial.input.local.found,
                     files,
                     trial.input.names_of,
                     library,
                     io,
-                ),
+                )
+            }
+            return WorkerCheck{
+                cursor: snapshot.worker_completion(io),
+                clean: own clean,
+                checked: true,
+                errors: snapshot.worker_errors(dir, trial.input.local.found, files, io),
+                names: own names,
                 index: WorkerIndex{ found: kept.found, written: kept.written },
                 ..
             }
