@@ -184,11 +184,17 @@ test "100 Continue at the first read of the body, and none for a body refused" (
     testing::expect(got[0] == "HTTP/1.1 100 Continue\n\n")
     testing::expect(
         got[1]
+        == "HTTP/1.1 201 Created\ncontent-type: application/json\ncontent-length: 28\nconnection: close\n\n{\"name\":\"eve\",\"type\":\"none\"}",
+    )
+    testing::expect(got[2] == got[0])
+    testing::expect(
+        got[3]
         == "HTTP/1.1 201 Created\ncontent-type: application/json\ncontent-length: 28\n\n{\"name\":\"eve\",\"type\":\"none\"}",
     )
     testing::expect(
-        got[2] == "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\n\n",
+        got[4] == "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\n\n",
     )
+    testing::expect(got[5] == got[1])
 }
 
 // What the client task does.
@@ -357,7 +363,7 @@ fn bodies(address: String, io: std::Io) List<String>!std::IoError {
 }
 
 // Two requests, one after the other, the first with a body its handler leaves, which `std`
-// reads past; then two sent at once, the last asking to close.
+// reads past; then three sent at once. The one after close gets no answer.
 fn keep_alive(address: String, io: std::Io) List<String>!std::IoError {
     var got = List<String>.new()
     var c = try Client.open(address, io)
@@ -367,10 +373,10 @@ fn keep_alive(address: String, io: std::Io) List<String>!std::IoError {
     try c->send("POST /items HTTP/1.1\r\nhost: shop\r\ncontent-length: 3\r\n\r\ndee", io)
     let second: String = try c->answer(false, io)
     got->push(own second)
-    try c->send(
-        "GET /items/3 HTTP/1.1\r\nhost: shop\r\n\r\nGET /items/4 HTTP/1.1\r\nhost: shop\r\nconnection: close\r\n\r\n",
-        io,
-    )
+    let third = "GET /items/3 HTTP/1.1\r\nhost: shop\r\nconnection: x-close, TE\r\n\r\n"
+    let fourth = "GET /items/4 HTTP/1.1\r\nhost: shop\r\nCoNNection: TE,,\tClOsE , x\r\nconnection: y\r\ncontent-length: 3\r\n\r\nxyz"
+    let fifth = "GET /items/5 HTTP/1.1\r\nhost: shop\r\n\r\n"
+    try c->send("${third}${fourth}${fifth}", io)
     for _ in 0..<3 {
         let a: String = try c->answer(false, io)
         got->push(own a)
@@ -378,25 +384,36 @@ fn keep_alive(address: String, io: std::Io) List<String>!std::IoError {
     return got
 }
 
-// A body sent once the server answers `100 Continue`; one over the limit is refused first.
+// Wait for 100 before sending the body, even when asking to close after the answer.
 fn go_on(address: String, io: std::Io) List<String>!std::IoError {
     var got = List<String>.new()
-    var c = try Client.open(address, io)
-    try c->send(
-        "POST /items HTTP/1.1\r\nhost: shop\r\nexpect: 100-continue\r\ncontent-length: 3\r\n\r\n",
-        io,
-    )
-    let go: String = try c->answer(false, io)
-    got->push(own go)
-    try c->send("eve", io)
-    let created: String = try c->answer(false, io)
-    got->push(own created)
+    for fields in [
+        "connection: close\r\nexpect: 100-continue",
+        "expect: x, 100-Continue , y\r\nexpect: z",
+    ] {
+        var c = try Client.open(address, io)
+        try c->send(
+            "POST /items HTTP/1.1\r\nhost: shop\r\n${fields}\r\ncontent-length: 3\r\n\r\n",
+            io,
+        )
+        let go: String = try c->answer(false, io)
+        got->push(own go)
+        try c->send("eve", io)
+        let created: String = try c->answer(false, io)
+        got->push(own created)
+    }
     let refused: String = try ask(
         address,
-        "POST /items HTTP/1.1\r\nhost: shop\r\nexpect: 100-continue\r\ncontent-length: 100\r\n\r\n",
+        "POST /items HTTP/1.1\r\nhost: shop\r\nconnection: close\r\nexpect: 100-continue\r\ncontent-length: 100\r\n\r\n",
         io,
     )
     got->push(own refused)
+    let old: String = try ask(
+        address,
+        "POST /items HTTP/1.0\r\nconnection: keep-alive\r\nexpect: 100-continue\r\ncontent-length: 3\r\n\r\neve",
+        io,
+    )
+    got->push(own old)
     return got
 }
 
