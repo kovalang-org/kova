@@ -133,6 +133,7 @@ class Peers(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
         self.machine = dict(started='2026-12-27', cpu='cpu', affinity=[0], repeats=1, rough=True,
+                            kernel='kernel', tools=TOOLS, warm=run.WARM, peer_files={},
                             sources=SOURCES, commands=run.commands(LANES), kova_sha256='old',
                             versions={'cc': ['cc'], 'kova': ['kova 0.2.0']}, release='v0.3.0')
         run.save(self.folder / 'machine.json', self.machine)
@@ -140,7 +141,7 @@ class Peers(unittest.TestCase):
             programs = {n: row([1], {'a': [2]}) for n in names}
             with gzip.open(self.folder / f'{suite}.json.gz', 'wt') as f:
                 json.dump(dict(cases={'a': Case()._asdict()}, programs=programs, host=['old'], rough=True), f)
-        self.current = dict(self.machine, started='2026-12-28', versions={'kova': ['kova 0.3.2']}, kova_sha256='new')
+        self.current = dict(self.machine, started='2026-12-28', versions={'cc': ['cc'], 'kova': ['kova 0.3.2']}, kova_sha256='new')
         del self.current['release']
 
     def test_replace_only_selected_rows(self):
@@ -167,8 +168,22 @@ class Peers(unittest.TestCase):
         self.assertEqual(later['kova_runs']['kmark']['started'], '2026-12-28')
         self.assertEqual(reused['kmark'], result)
 
+    def test_only_kova_sources_can_change(self):
+        self.current['sources'] = dict(SOURCES, kjq=['new'])
+        cases = run.load(self.folder, 'kjq')['cases']
+        run.reuse(self.folder, self.current, {'kjq': cases})
+        self.assertEqual(self.current['sources']['kjq'], ['new'])
+        self.current['peer_files'] = {'drivers/foot/main.c': 'changed'}
+        with self.assertRaisesRegex(ValueError, 'drivers'):
+            run.reuse(self.folder, self.current, {})
+        self.current['peer_files'] = {}
+        self.current['sources']['jq'] = ['new']
+        with self.assertRaisesRegex(ValueError, 'sources'):
+            run.reuse(self.folder, self.current, {})
+
     def test_refuse_unlike_runs(self):
-        for field, value in [('cpu', 'other'), ('affinity', [1]), ('repeats', 3), ('sources', {}), ('commands', {})]:
+        for field, value in [('cpu', 'other'), ('affinity', [1]), ('repeats', 3), ('sources', {}), ('commands', {}),
+                             ('kernel', 'other'), ('tools', {})]:
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 run.save(self.folder / 'machine.json', dict(self.machine, **{field: value}))
                 run.reuse(self.folder, self.current, {})

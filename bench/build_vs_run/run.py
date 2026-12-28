@@ -4,10 +4,12 @@ first timer starts."""
 import argparse
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -53,6 +55,13 @@ def commands(names):
     return {n: dict(configure=CONFIGURE.get(n), build=LANES[n][1]) for n in names}
 
 
+def peer_files():
+    here = builds.HERE
+    files = [here / name for name in ('checks.py', 'builds.py', 'measure.py', 'vtebench.json', 'unicode-dropped.txt')]
+    files.extend(p for folder in ('drivers', 'warm') for p in (here / folder).rglob('*') if p.is_file())
+    return {str(p.relative_to(here)): digest(p) for p in files}
+
+
 def receipt(work, names, repeats):
     data = dict(started=datetime.now(timezone.utc).isoformat(), kernel=platform.release(),
                 cpu=next(s.split(':', 1)[1].strip() for s in Path('/proc/cpuinfo').read_text().splitlines()
@@ -60,7 +69,7 @@ def receipt(work, names, repeats):
                 memory=Path('/proc/meminfo').read_text().splitlines()[0], system=platform.freedesktop_os_release(),
                 commit=capture('git', '-C', ROOT, 'rev-parse', 'HEAD'),
                 dirty=bool(capture('git', '-C', ROOT, 'diff', 'HEAD', '--name-only')),
-                sources=SOURCES, tools=TOOLS, versions=versions(work, names), warm=WARM,
+                sources=SOURCES, tools=TOOLS, peer_files=peer_files(), versions=versions(work, names), warm=WARM,
                 repeats=repeats, rough=repeats == 1,
                 commands=commands(names))
     if 'kova' in data['versions']:
@@ -104,9 +113,21 @@ def kova_run(data, suite):
 def reuse(folder, data, inputs):
     previous = load(folder, 'machine')
     base = previous.get('peers', previous)
-    for key in ('cpu', 'affinity', 'repeats'):
+    for key in ('cpu', 'affinity', 'repeats', 'kernel', 'tools', 'warm'):
         if base[key] != data[key]:
             raise ValueError(f'--peers: different {key}')
+    if base['versions']['cc'] != data['versions']['cc']:
+        raise ValueError('--peers: different system tools')
+    if 'peer_files' in previous:
+        if previous['peer_files'] != data['peer_files']:
+            raise ValueError('--peers: different drivers, checks or measurements')
+    else:
+        # Older runs predate the Kova syntax migration and vote cache. Their drivers,
+        # recordings and timing code must still match the clean checkout that ran them.
+        paths = ['drivers', 'warm', 'measure.py', 'vtebench.json', 'unicode-dropped.txt']
+        if (base['dirty'] or sp.call(['git', 'diff', '--quiet', base['commit'], '--', *paths], cwd=builds.HERE)
+                or capture('git', '-C', builds.HERE, 'ls-files', '--others', '--', *paths)):
+            raise ValueError('--peers: cannot verify original drivers and recordings')
     # A Kova program may move to a newer version of itself: its peers' sources and the inputs may not.
     if any(base['sources'].get(n) != data['sources'].get(n)
            for n in base['sources'].keys() | data['sources'].keys() if n not in SUITES):
@@ -117,7 +138,10 @@ def reuse(folder, data, inputs):
     stored = {suite: load(folder, suite) for suite in SUITES}
     data['peers'] = base
     data['kova_runs'] = {}
+    data['sources'] = data['sources'].copy()
     for suite, result in stored.items():
+        if suite not in inputs:
+            data['sources'][suite] = previous['sources'][suite]
         if set(result['programs']) != set(SUITES[suite]):
             raise ValueError(f'--peers: different programs for {suite}')
         for name, row in result['programs'].items():
@@ -162,16 +186,23 @@ def publish(out, work, checked, repeats, peers=None):
 
 def screen_key(work):
     """Everything that produces a terminal vote, except Kova itself."""
-    here = builds.HERE
-    files = [here / name for name in ('checks.py', 'builds.py', 'vtebench.json', 'unicode-dropped.txt')]
-    files.extend(p for p in (here / 'drivers').rglob('*') if p.is_file())
-    return dict(files={str(p.relative_to(here)): digest(p) for p in files}, tools=TOOLS,
+    # The C drivers use system headers and shared libraries; Blood also invokes system Clang.
+    # Without a package inventory, check the voters live.
+    if shutil.which('rpm'):
+        packages = sp.check_output(['rpm', '-qa'])
+    elif shutil.which('dpkg-query'):
+        packages = sp.check_output(['dpkg-query', '-W'])
+    else:
+        return None
+    inventory = hashlib.sha256(b'\n'.join(sorted(packages.splitlines()))).hexdigest()
+    return dict(files=peer_files(), tools=TOOLS,
                 sources={n: s for n, s in SOURCES.items() if n not in SUITES},
-                system=versions(work, []), kernel=platform.release())
+                system=versions(work, []), kernel=platform.release(), packages=inventory,
+                cpu=platform.machine(), affinity=sorted(os.sched_getaffinity(0)))
 
 
 def saved_screens(folder, key):
-    if not folder:
+    if not folder or not key:
         return None
     result = load(folder, 'kvt')
     check = result['programs']['kvt']['check']

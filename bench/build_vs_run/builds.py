@@ -105,7 +105,7 @@ def compiler(tool):
     if tool == 'kova':
         return KOVA.parent
     version, url, sha = TOOLS[tool]
-    dest = CACHE / 'tools' / f'{tool}-{version}'
+    dest = CACHE / 'tools' / f'{tool}-{version}-{sha}'
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not dest.exists():
         if tool == 'rust':
