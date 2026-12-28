@@ -709,7 +709,7 @@ fn (s: mut Selector)->select_inst(
             let copy: ?ConstantCopy = s.constant_copy(g, call.callee, args)
             if copy != null {
                 if copy.bytes != 0 {
-                    s.copy_inline(mut m, args[0], copy.source, copy.bytes)
+                    s.copy_inline(mut m, args[0], copy.source, copy.bytes, 0)
                 }
                 return
             }
@@ -1312,7 +1312,7 @@ fn (s: mut Selector)->bulk(
         s.access(mut m, g, true, dest, 0, count)
     }
     if inline_copy {
-        s.copy_inline(mut m, dest, src_or_byte, bytes)
+        s.copy_inline(mut m, dest, src_or_byte, bytes, 0)
         return
     }
     s->runtime_call(mut m, callee, [dest, src_or_byte, count], null)
@@ -1381,11 +1381,12 @@ fn (s: Selector).constant_copy(g: core::Graph, callee: u32, args: []ValueId) ?Co
     return ConstantCopy{ source: source, bytes: u32(bytes) }
 }
 
-fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32) {
+fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32, head: u32) {
     let chunks: u32 = bytes / 16
     let prefix: u32 = chunks * 16
     let clobbers: u64 = s.env.lowest(abi::Class.Vec, u8(chunks))
-    // The tail uses disjoint scalar lanes, captured before the vector stores.
+    // Scalar lanes are captured before any stores, including for overlapping
+    // ranges. With biased pointers the sub-word lanes precede the vectors.
     var lanes: [4]Memory = [
         Memory{ ty: Lane.Bool, .. },
         Memory{ ty: Lane.Bool, .. },
@@ -1399,11 +1400,11 @@ fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u3
         if bytes - offset < u32(width) {
             continue
         }
-        let lane = Memory{
-            ty: Lane.Int{ bits: u8(width) * 8, signed: false },
-            offset: i32(offset),
-            ..
+        var disp: i32 = i32(offset)
+        if head != 0 && width < 8 {
+            disp = -i32(offset + width - (bytes - head))
         }
+        let lane = Memory{ ty: Lane.Int{ bits: u8(width) * 8, signed: false }, offset: disp, .. }
         let value: ValueId = Selector.temp(mut m, lane.ty)
         s.add1(mut m, Op.Load{ mem: lane }, in_reg(src), in_reg(value), 0)
         lanes[n] = lane
