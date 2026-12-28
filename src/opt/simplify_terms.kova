@@ -1532,17 +1532,35 @@ fn (s: mut Simplify)->dead_code(g: Graph, p: Payloads, ix: Index) {
     if watch {
         needed = List<bool>.filled(g.inst_rows().len(), false)
     }
-    // A use precedes its defining instruction in this walk. Even on a back edge the jump reads an
-    // argument, not the target's parameter.
+    s.held->clear()
+    s.idle->clear()
+    // A use precedes its defining instruction in this walk, except an operand of a jump back to a
+    // block still to come. What such an operand needs is settled after the walk.
     let rpo: []BlockId = s.lay.rpo()
     var k: usize = rpo.len()
     for k > 0 {
         k -= 1
         let b: BlockId = rpo[k]
         s.operands->clear()
-        p.term_uses(s.terms[usize(b.index)] ?? g.term_at(b), mut s.operands)
-        for v in s.operands {
-            live[usize(s.value(v).index)] = true
+        let term: Term = s.terms[usize(b.index)] ?? g.term_at(b)
+        match term {
+            Term.Jump => {
+                let start: u32 = g.basic(term.to).params.start
+                for j, v in p.values(term.args) {
+                    let to: u32 = start + u32(j)
+                    if live[usize(to)] || s.pinned[usize(to)] {
+                        live[usize(s.value(v).index)] = true
+                    } else {
+                        s.held->push(HeldOperand{ to: to, value: v, .. })
+                    }
+                }
+            }
+            _ => {
+                p.term_uses(term, mut s.operands)
+                for v in s.operands {
+                    live[usize(s.value(v).index)] = true
+                }
+            }
         }
         let basic: Basic = g.basic(b)
         var i: usize = basic.insts.end()
@@ -1564,9 +1582,7 @@ fn (s: mut Simplify)->dead_code(g: Graph, p: Payloads, ix: Index) {
                 dead = false
             }
             if dead {
-                s.acts[i] = Action.Drop
-                s.counts.dead += 1
-                s.edits += 1
+                s.idle->push(u32(i))
                 continue
             }
             if watch && memory != null {
@@ -1584,6 +1600,97 @@ fn (s: mut Simplify)->dead_code(g: Graph, p: Payloads, ix: Index) {
             p.op_uses(op, mut s.operands)
             for v in s.operands {
                 live[usize(s.value(v).index)] = true
+            }
+        }
+    }
+    if s.held.len() != 0 {
+        s->settle_held(g, p, ix, mut live, mut needed)
+    }
+    for i in s.idle {
+        let result: ?ValueId = g.inst_rows()[usize(i)].result
+        if result != null {
+            if live[usize(s.value(result).index)] {
+                continue
+            }
+        } else if needed[usize(i)] {
+            continue
+        }
+        s.acts[usize(i)] = Action.Drop
+        s.counts.dead += 1
+        s.edits += 1
+    }
+    for x in s.held {
+        if live[usize(x.to)] {
+            continue
+        }
+        if s.removed.len() == 0 {
+            s.removed = List<bool>.filled(live.len(), false)
+        }
+        if !s.removed[usize(x.to)] {
+            s.removed[usize(x.to)] = true
+            s.edits += 1
+        }
+    }
+}
+
+// An operand a jump passes to parameter `to`, which nothing seen so far reads.
+struct HeldOperand {
+    to: u32,
+    value: ValueId,
+    next: u32 = 0,
+}
+
+// Keeps the held operands whose parameters turn out to be read, and all they are made from. A
+// parameter that only feeds itself round a loop stays unread.
+fn (s: mut Simplify)->settle_held(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    live: mut List<bool>,
+    needed: mut List<bool>,
+) {
+    let memory: ?Memory = s.places.memory
+    // Index deferred edges by parameter (one-based, zero ends the chain). A newly live parameter
+    // visits its own inputs once, even on a long cycle of loop parameters.
+    var first = List<u32>.filled(live.len(), 0)
+    s.operands->clear()
+    for i in 0..<s.held.len() {
+        let x: HeldOperand = s.held[i]
+        if live[usize(x.to)] {
+            s.operands->push(x.value)
+        } else {
+            s.held[i].next = first[usize(x.to)]
+            first[usize(x.to)] = u32(i + 1)
+        }
+    }
+    for let operand = s.operands->pop() {
+        let v: ValueId = s.value(operand)
+        if live[usize(v.index)] {
+            continue
+        }
+        live[usize(v.index)] = true
+        let id: ?core::InstId = ix.inst_of(g, v)
+        if id == null {
+            var link: u32 = first[usize(v.index)]
+            for link != 0 {
+                let x: HeldOperand = s.held[usize(link - 1)]
+                s.operands->push(x.value)
+                link = x.next
+            }
+            continue
+        }
+        let op: Op = s.op_at(g, usize(id.index))
+        p.op_uses(op, mut s.operands)
+        if needed.len() != 0 && memory != null {
+            match op {
+                Op.Load => {
+                    let writer: ?usize = memory.reaching_store(usize(id.index))
+                    if writer != null && !needed[writer] {
+                        needed[writer] = true
+                        p.op_uses(s.op_at(g, writer), mut s.operands)
+                    }
+                }
+                _ => {}
             }
         }
     }

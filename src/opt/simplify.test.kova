@@ -1807,3 +1807,148 @@ test "a branch on equal literal inputs folds even after a call" {
         testing::expect((out.counts.resolved > 0) == (bits == 0))
     }
 }
+
+test "a parameter nothing reads goes with its work, round a loop too, and one read elsewhere stays" {
+    // Round the loop: a count, a product only it reads, and a sum a second parameter carries to the
+    // result one turn late.
+    var b: PassGraph = PassGraph.of([WORD], WORD)
+    let one: ValueId = b->word(1)
+    let head: BlockId = b.g->block([WORD, WORD, WORD, WORD])
+    let body: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    b->jump(head, [one, one, one, one])
+    b->begin(head)
+    b->branch(b->compare(Comparison.Lt, b.param(head, 0), FIRST), body, done)
+    b->begin(body)
+    let count: ValueId = b->math(Arithmetic.Add, b.param(head, 0), one)
+    let product: ValueId = b->math(Arithmetic.Mul, b.param(head, 1), b.param(head, 0))
+    let sum: ValueId = b->math(Arithmetic.BitXor, b.param(head, 2), b.param(head, 0))
+    b->jump(head, [count, product, sum, b.param(head, 2)])
+    b->begin(done)
+    b->ret(b.param(head, 3))
+    let s: Simplified = try b->simplified()
+    testing::expect(s.changed)
+    testing::expect(s.b.maths(Arithmetic.Mul) == 0)
+    testing::expect(s.b.maths(Arithmetic.BitXor) == 1)
+    testing::expect(s.b.g.basic(BlockId{ index: 1 }).params.count == 3)
+    var again: PassGraph = s.b.clone()
+    let twice: Simplified = try again->simplified()
+    testing::expect(!twice.changed)
+}
+
+test "a join keeps only the parameters read after it, and the arms only their work" {
+    var b: PassGraph = PassGraph.of([Lane.Bool, WORD], WORD)
+    let yes: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([WORD, WORD])
+    b->branch(FIRST, yes, no)
+    b->begin(yes)
+    b->jump(
+        join,
+        [b->math(Arithmetic.Mul, SECOND, SECOND), b->math(Arithmetic.Add, SECOND, SECOND)],
+    )
+    b->begin(no)
+    b->jump(join, [SECOND, b->math(Arithmetic.BitXor, SECOND, b->word(5))])
+    b->begin(join)
+    b->ret(b.param(join, 1))
+    let s: Simplified = try b->simplified()
+    testing::expect(s.b.maths(Arithmetic.Mul) == 0)
+    testing::expect(s.b.maths(Arithmetic.Add) == 1 && s.b.maths(Arithmetic.BitXor) == 1)
+}
+
+test "dropping a join input keeps a call on one arm and a possible panic on the other" {
+    var b = PassGraph.of([Lane.Bool, WORD], WORD)
+    let work: BlockId = b.g->block([])
+    let skip: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([WORD])
+    b->branch(FIRST, work, skip)
+    b->begin(work)
+    let row = core::CallRow{ callee: 3, args: b.p->add_values([]), site: b->site(6, false), .. }
+    let value: ValueId = b.g->emit(WORD, Op.Call{ call: b.p->add_call(row) })
+    b->jump(join, [value])
+    b->begin(skip)
+    b->jump(join, [b->checked_at(Arithmetic.Mul, SECOND, SECOND, 7)])
+    b->begin(join)
+    b->ret(SECOND)
+    let out: Simplified = try b->simplified()
+    testing::expect(out.b.maths(Arithmetic.Mul) == 0)
+    testing::expect(out.b.calls_left() == [6])
+    testing::expect(out.b.checks() == 1)
+    for block in out.b.g.block_rows() {
+        match block.term {
+            Term.Panic => {
+                let fault: core::PanicRow = out.b.p.panic_payload(block.term.payload)
+                testing::expect(out.b.p.site(fault.site).line == 7)
+            }
+            null, _ => {}
+        }
+    }
+}
+
+test "a loop loses parameters that never change and ones nothing reads together" {
+    // In order: a count, a value that never changes and is returned, one that never changes and is
+    // not read, and a product that only feeds itself.
+    var b = PassGraph.of([WORD, WORD], WORD)
+    let one: ValueId = b->word(1)
+    let head: BlockId = b.g->block([WORD, WORD, WORD, WORD])
+    let body: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    b->jump(head, [one, SECOND, FIRST, one])
+    b->begin(head)
+    b->branch(b->compare(Comparison.Lt, b.param(head, 0), FIRST), body, done)
+    b->begin(body)
+    let count: ValueId = b->math(Arithmetic.Add, b.param(head, 0), one)
+    let product: ValueId = b->math(Arithmetic.Mul, b.param(head, 3), b.param(head, 0))
+    b->jump(head, [count, b.param(head, 1), b.param(head, 2), product])
+    b->begin(done)
+    b->ret(b.param(head, 1))
+    let s: Simplified = try b->simplified()
+    testing::expect(s.b.maths(Arithmetic.Mul) == 0)
+    testing::expect(s.b.g.basic(BlockId{ index: 1 }).params.count == 1)
+    var returned: ?ValueId = null
+    for block in s.b.g.block_rows() {
+        match block.term {
+            Term.Ret => returned = block.term.value
+            null, _ => {}
+        }
+    }
+    testing::expect(returned == SECOND)
+}
+
+test "liveness crosses successive back edges but not a cycle with no reader" {
+    var b = PassGraph.of([Lane.Bool, WORD], WORD)
+    var heads = List<BlockId>.new()
+    for _ in 0..<64 {
+        heads->push(b.g->block([WORD, WORD, WORD]))
+    }
+    let done: BlockId = b.g->block([])
+    b->jump(heads[0], [SECOND, SECOND, SECOND])
+    for i, head in heads {
+        b->begin(head)
+        if i + 1 < heads.len() {
+            let enter: BlockId = b.g->block([])
+            let back: BlockId = b.g->block([])
+            b->branch(FIRST, enter, back)
+            b->begin(enter)
+            b->jump(heads[i + 1], [SECOND, b.param(head, 1), b.param(head, 2)])
+            b->begin(back)
+        }
+        if i == 0 {
+            b->jump(done, [])
+        } else {
+            b->jump(heads[i - 1], [b.param(head, 0), b.param(head, 2), b.param(head, 1)])
+        }
+    }
+    b->begin(done)
+    b->ret(b.param(heads[0], 0))
+    // Every parameter is always SECOND. Leave them in place to test liveness alone.
+    let s: Simplified = try b->simplify(
+        SimplifyParts{ fold: false, branches: false, forward: false, join: false, .. },
+        false,
+    )
+    var kept: u32 = 0
+    for block in s.b.g.block_rows() {
+        kept += block.params.count
+    }
+    testing::expect(usize(kept) == heads.len())
+}

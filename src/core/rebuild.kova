@@ -552,20 +552,31 @@ fn Rewriter.start_with_lanes(
 
 // Create the output block for input block `b`, with its parameters and `extra` new ones after them.
 pub fn (w: mut Rewriter)->add_block(old: Graph, b: BlockId, extra: []Lane) {
+    w->add_kept_block(old, b, extra, [])
+}
+
+fn (w: mut Rewriter)->add_kept_block(old: Graph, b: BlockId, extra: []Lane, removed: []bool) {
     let params: Run<ValueId> = old.basic(b).params
     let block: BlockId
     if b != ENTRY {
         var lanes = List<Lane>.new()
-        lanes->append(old.lanes[usize(params.start)..<params.end()])
+        for k in usize(params.start)..<params.end() {
+            if removed.len() == 0 || !removed[k] {
+                lanes->push(old.lanes[k])
+            }
+        }
         lanes->append(extra)
         block = w.g->block_with(lanes[0..<lanes.len()])
     } else {
         block = ENTRY
     }
     w.m.blocks[usize(b.index)] = block
-    let start: u32 = w.g.basic(block).params.start
-    for k in 0..<params.count {
-        w.m.values[usize(params.start + k)] = ValueId{ index: start + k }
+    var next: u32 = w.g.basic(block).params.start
+    for k in usize(params.start)..<params.end() {
+        if removed.len() == 0 || !removed[k] {
+            w.m.values[k] = ValueId{ index: next }
+            next += 1
+        }
     }
 }
 
@@ -716,77 +727,6 @@ pub struct Moved implements std::Equality {
     pub to: BlockId,
 }
 
-// A block parameter that is always `value`, which dominates the block: the output has no such
-// parameter, and its uses take the value.
-pub struct SameParam implements std::Equality {
-    pub param: ValueId,
-    pub block: BlockId,
-    pub value: ValueId,
-}
-
-// Per value of the input, what a parameter in `fixed` always is (empty: no such parameter).
-fn (old: Graph).same_values(fixed: []SameParam) List<?ValueId> {
-    var same = List<?ValueId>.new()
-    if fixed.len() != 0 {
-        same = List<?ValueId>.filled(old.lanes.len(), null)
-        for row in fixed {
-            same[usize(row.param.index)] = row.value
-        }
-    }
-    return same
-}
-
-// Whether the output block for `b` has fewer parameters.
-fn (old: Graph).loses(same: []?ValueId, b: BlockId) bool {
-    if same.len() == 0 {
-        return false
-    }
-    let params: Run<ValueId> = old.basic(b).params
-    for v in same[usize(params.start)..<params.end()] {
-        if v != null {
-            return true
-        }
-    }
-    return false
-}
-
-// Create the output block for `b` without its parameters in `same`.
-fn (w: mut Rewriter)->add_part(old: Graph, b: BlockId, same: []?ValueId) {
-    let params: Run<ValueId> = old.basic(b).params
-    var lanes = List<Lane>.new()
-    for k in usize(params.start)..<params.end() {
-        if same[k] == null {
-            lanes->push(old.lanes[k])
-        }
-    }
-    let block: BlockId = w.g->block_with(lanes[0..<lanes.len()])
-    w.m.blocks[usize(b.index)] = block
-    var at: u32 = w.g.basic(block).params.start
-    for k in usize(params.start)..<params.end() {
-        if same[k] == null {
-            w.m.values[k] = ValueId{ index: at }
-            at += 1
-        }
-    }
-}
-
-// The arguments of jump `args` to `to`, without those for its parameters in `same`.
-fn (p: mut Payloads)->kept_args(
-    old: Graph,
-    to: BlockId,
-    args: Run<ValueId>,
-    same: []?ValueId,
-) Run<ValueId> {
-    let start = usize(old.basic(to).params.start)
-    var kept = List<ValueId>.new()
-    for k, v in p.values(args) {
-        if same[start + k] == null {
-            kept->push(v)
-        }
-    }
-    return p->add_values(kept[0..<kept.len()])
-}
-
 fn moved_at(moved: []Moved, i: usize) bool {
     for mv in moved {
         if usize(mv.inst) == i {
@@ -797,7 +737,9 @@ fn moved_at(moved: []Moved, i: usize) bool {
 }
 
 // The output graph, written into `out`. `actions` has one entry per input instruction; `ops` holds
-// the operations they replace instructions with.
+// the operations they replace instructions with. `removed` marks parameters to omit by old value
+// ID, or is empty to keep them all. `representatives` gives each value the one that stands for it,
+// so that the uses of a removed parameter can take another value; it is empty if none does.
 pub fn (old: Graph).rebuild(
     out: own Graph,
     p: mut Payloads,
@@ -808,18 +750,13 @@ pub fn (old: Graph).rebuild(
     ops: []Op,
     discharged: []bool,
     moved: []Moved,
-    fixed: []SameParam,
+    removed: []bool,
+    representatives: []ValueId,
 ) Graph {
     var w: Rewriter = Rewriter.start(own out, old, inputs, [])
-    let always: List<?ValueId> = old.same_values(fixed)
     for b in lay.rpo() {
-        if lay.merged(b) {
-            continue
-        }
-        if old.loses(always, b) {
-            w->add_part(old, b, always)
-        } else {
-            w->add_block(old, b, [])
+        if !lay.merged(b) {
+            w->add_kept_block(old, b, [], removed)
         }
     }
     for head in lay.rpo() {
@@ -833,12 +770,13 @@ pub fn (old: Graph).rebuild(
         var b: BlockId = head
         for {
             w.m.blocks[usize(b.index)] = into
-            if old.loses(always, b) {
+            if representatives.len() != 0 {
                 let params: Run<ValueId> = old.basic(b).params
-                for k in params.start..<(params.start + params.count) {
-                    let value: ?ValueId = always[usize(k)]
-                    if value != null {
-                        w->bind(ValueId{ index: k }, w.m.value(value))
+                for k in usize(params.start)..<params.end() {
+                    let value: ValueId = representatives[k]
+                    if usize(value.index) != k {
+                        // Like Action.Value, both can be dead and unbound.
+                        w.m.values[k] = w.m.values[usize(value.index)]
                     }
                 }
             }
@@ -885,23 +823,32 @@ pub fn (old: Graph).rebuild(
                     w->write(old, mut p, inst.result, inst.op)
                 }
             }
-            var term: ?Term = terms[usize(b.index)]
+            let term: ?Term = terms[usize(b.index)]
             match term {
                 Term.Jump => {
                     if lay.merged(term.to) {
                         let params: Run<ValueId> = old.basic(term.to).params
                         let args: []ValueId = p.values(term.args)
                         for k in 0..<args.len() {
-                            w->bind(ValueId{ index: params.start + u32(k) }, w.m.value(args[k]))
+                            let id: u32 = params.start + u32(k)
+                            if removed.len() == 0 || !removed[usize(id)] {
+                                w->bind(ValueId{ index: id }, w.m.value(args[k]))
+                            }
                         }
                         b = term.to
                         continue
                     }
-                    if old.loses(always, term.to) {
-                        term = Term.Jump{
-                            to: term.to,
-                            args: p->kept_args(old, term.to, term.args, always),
+                    let to: BlockId = w.m.block(term.to)
+                    if removed.len() != 0 && w.g.basic(to).params.count != term.args.count {
+                        let start: usize = usize(old.basic(term.to).params.start)
+                        var kept = List<ValueId>.new()
+                        for k, arg in p.values(term.args) {
+                            if !removed[start + k] {
+                                kept->push(w.m.value(arg))
+                            }
                         }
+                        w.g->end(Term.Jump{ to: to, args: p->add_values(kept[0..]) })
+                        break
                     }
                 }
                 null => panic("a laid out block without a decided terminator")
