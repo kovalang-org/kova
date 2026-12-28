@@ -4,14 +4,17 @@ KOVA_INTERNAL_NAMES=rows kova check --no-cache .
 python3 tools/incremental/name_census.py src rows
 For lib/std use `check --no-cache --std=lib/std lib/std` and `lib/std rows`.
 --show GROUP prints every gap of that shape. Groups are spelling clues, not a resolver.
-Every identifier must resolve, including unfamiliar shapes. Only initializers
-are counted separately. The --check-* options also verify destinations.
+Every identifier must resolve, including unfamiliar shapes. The --check-* options also verify destinations.
 """
 
 import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
 import re
+import os
+import subprocess
+from tempfile import TemporaryDirectory
+import sys
 
 WORD = rb'[A-Za-z_]\w*'
 SKIP = set(b'''_ fn let var const struct enum interface implements extends import pub export packed
@@ -25,34 +28,39 @@ STRING = re.compile(rb'\\.|\$\{|"+', re.S)
 def tokens(text):
     """Include expressions inside strings, and only the named counts in format specs."""
     pos, stack, fence = 0, [], 0
+    previous = None
     while pos < len(text):
         m = (STRING if fence else TOKEN).search(text, pos)
         if not m:
             return
         part, pos = m[0], m.end()
         if fence:
-            if part == b'${':
+            if part == b'${' and previous not in (b'test', b'panics'):
                 stack.append(fence)
                 fence = 0
             elif part.startswith(b'"') and len(part) >= fence:
-                pos = m.start() + fence
+                if fence == 1:
+                    pos = m.start() + fence
                 fence = 0
         elif part.startswith(b'"'):
             fence = len(part)
         elif part.startswith(b'//'):
             continue
         elif stack and stack[-1] and part == b':':
-            end = text.index(b'}', pos)
+            end = text.find(b'}', pos)
+            if end < 0:
+                return
             for count in re.finditer(WORD + rb'(?=\$)', text[pos:end]):
                 yield pos + count.start(), count[0]
             pos = end
         else:
-            if part == b'{':
+            if part in (b'{', b'(', b'['):
                 stack.append(0)
-            elif part == b'}' and stack:
+            elif part in (b'}', b')', b']') and stack:
                 fence = stack.pop()
                 if fence:
                     continue
+            previous = part
             yield m.start(), part
 
 
@@ -61,23 +69,25 @@ def syntax(parts, i, line, enclosing):
     prev, word, after = parts[i - 1][1], parts[i][1], parts[i + 1][1]
     # After c:: even a Kova keyword can be a C name. And `import c` before
     # a function declaration isn't the ABI marker of `c fn`.
-    if prev == b'::' or line.startswith(b'import '):
+    if prev in (b'::', b'.', b'->') or line.startswith(b'import '):
         return False
     if prev == b'#':  # name of a mark
         return True
-    if word in (b'c', b'js') and after in (b'fn', b'struct'):
+    if word in (b'c', b'js') and after in (b'fn', b'struct', b'const'):
         return True  # foreign ABI
     if word == b'type' and re.match(rb'(?:pub )?type \w+ =', line) and parts[i + 2][1] == b'=':
         return True  # alias introducer, not a field or variable named type
     if word == b'builtin' and prev == b'pub' and line.startswith(b'pub builtin '):
         return True  # implements clause on a built-in type
-    if word == b'panics' and prev == b'test':  # title and expected panic text are strings
+    if word == b'panics' and prev in (b'test', b')'):  # title and expected panic text are strings
         return True
     if enclosing is not None and parts[enclosing][1] == b'(':
         before = parts[enclosing - 1][1]
         if before == b'taskgroup' and word == b'limit' and after == b':' and prev == b',':
             return True  # taskgroup (io, limit: n)
         if parts[enclosing - 2][1] == b'#':
+            if before == b'key' and word == b'omit_null':
+                return True
             if before in (b'c', b'needs'):
                 return True  # blocking mode or capability, not a user reference
             if before == b'used_up' and after == b':':
@@ -123,14 +133,7 @@ def foreign_type(prev, word, after):
     return after != b'(' and (after == b'.' or not word.isupper() or prev in (b':', b'?', b'<', b']', b')'))
 
 
-# Restrict the exceptions to the source regions whose names have a different producer.
-# Use the indentation of formatted files so a missing annotation before `=` is still a gap.
-def deferred(text):
-    for m in re.finditer(rb'(?m)^(?:pub )?const [^=\n]+ = |^    (?:pub )?\w+: [^=\n]+ = ', text):
-        end = text.find(b'\n', m.end())
-        while end >= 0 and text.startswith(b'        ' if m[0].startswith(b' ') else b'    ', end + 1):
-            end = text.find(b'\n', end + 1)
-        yield m.end(), end, 'initializer'
+def heads(text):
     # Documentation prototypes, removed before declarations are collected (expand_twins).
     for m in re.finditer(rb'(?m)^#compiler\npub fn [^{\n]+$', text):
         yield m.start(), m.end(), 'compiler-header'
@@ -145,10 +148,62 @@ def deferred(text):
             yield m.start(2) + arm.start(1), m.start(2) + arm.end(1), 'variant-head'
 
 
+def scan(path, text, table, counts, exceptions=(), show=None, std=False, complete=None):
+    exceptions = list(exceptions)
+    parts = list(tokens(text)) + [(len(text), b'')] * 3
+    delimiters = []
+    for i, (at, word) in enumerate(parts):
+        if word in (b'{', b'(', b'['):
+            delimiters.append(i)
+        elif word in (b'}', b')', b']') and delimiters:
+            delimiters.pop()
+        if not re.fullmatch(WORD, word) or (at not in table and word in SKIP and parts[i - 1][1] not in (b'::', b'.', b'->')):
+            continue
+        end, unknown, target = table.pop(at, (None, True, None))
+        if target and target != word and word != b'Self':
+            raise ValueError(f'{path}:{at} {word!r} names {target!r}')
+        if end is not None and end != at + len(word):
+            raise ValueError(f'{path}:{at}-{end} is not {word!r}')
+        if not unknown:
+            counts['total']['resolved'] += 1
+            continue
+        line = text[text.rfind(b'\n', 0, at) + 1:text.find(b'\n', at)].strip()
+        enclosing = delimiters[-1] if delimiters else None
+        if syntax(parts, i, line, enclosing):
+            continue
+        kind = group(parts, i, line)
+        if kind == 'label' and (parts[i - 1][1] not in (b'{', b',') or enclosing is None or parts[enclosing][1] != b'{'):
+            kind = 'binding'
+        while exceptions and exceptions[-1][1] <= at:
+            exceptions.pop()
+        if exceptions and exceptions[-1][0] <= at:
+            kind = exceptions[-1][2]
+            if kind == 'compiler-header' and std:
+                continue
+        gap = 'absent' if end is None else 'unresolved'
+        if complete:
+            raise ValueError(f'{path}:{at} {gap} {word!r} in {line!r}')
+        counts[kind][gap] += 1
+        counts['total'][gap] += 1
+        if show in (kind, 'all'):
+            print(f'{path}:{at} {gap} {word.decode()} {line.decode()}')
+    for at, (end, unknown, target) in table.items():
+        # Only a stopped walk can have broken quoting. Recovery may resume
+        # where our scanner still sees string contents. Check the bytes anyway.
+        word = text[at:end]
+        if complete is not False or not re.fullmatch(WORD, word):
+            raise ValueError(f'{path}: row outside an identifier at {at}')
+        if target and target != word and word != b'Self':
+            raise ValueError(f'{path}:{at} {word!r} names {target!r}')
+        counts['total']['unresolved' if unknown else 'resolved'] += 1
+
+
 def census(root, dump, show, checks):
     rows = defaultdict(dict)
     counts = defaultdict(Counter)
     targets = defaultdict(set)
+    declared = defaultdict(dict)
+    checks = checks | {b'local', b'fn', b'type-parameter'}
     declarations = tuple(role + kind for kind in checks for role in (b'uses ', b'declares '))
     for line in dump:
         place, meaning = line.split(b' ', 1)
@@ -161,11 +216,16 @@ def census(root, dump, show, checks):
             raise ValueError(f'overlap or disorder: {line!r}')
         target = None
         if meaning.startswith(declarations):
-            role, kind, target, *place = meaning.partition(b' : ')[0].split()
-            path, at = place[-1].rsplit(b':', 1)
-            if role == b'declares' and (path, int(at)) != (file, start):
-                raise ValueError(f'declaration points elsewhere: {line!r}')
-            if path.startswith(root.name.encode() + b'/'):
+            role, kind, name = meaning.partition(b' : ')[0].split(maxsplit=2)
+            name, place = name.rsplit(b' ', 1)
+            # A method can include a qualified owner and its constraints.
+            target = name.removesuffix(b' std').rsplit(b'.', 1)[-1].rsplit(b'::', 1)[-1]
+            path, at = place.rsplit(b':', 1)
+            if role == b'declares':
+                if (path, at) != (file, str(start).encode()):
+                    raise ValueError(f'declaration points elsewhere: {line!r}')
+                declared[file.decode()][start] = kind
+            if at != b'made' and path.startswith(root.name.encode() + b'/'):
                 targets[path.decode()].add((int(at), kind, target))
         table[start] = end, meaning.startswith(b'unresolved '), target
     if not rows:
@@ -174,66 +234,53 @@ def census(root, dump, show, checks):
         key = path.relative_to(root.parent).as_posix()
         table = rows.pop(key, {})
         text = path.read_bytes()
-        exceptions = sorted(deferred(text), reverse=True)
-        heads = {start: group for start, _, group in exceptions if group.endswith('-head')}
+        exceptions = sorted(heads(text), reverse=True)
+        sites = {start: group for start, _, group in exceptions if group.endswith('-head')}
         for at, kind, target in targets.pop(key, ()):
+            if declared[key].get(at) != kind:
+                raise ValueError(f'{path}:{at} missing {kind.decode()} declaration row for {target!r}')
             found = re.match(WORD, text[at:at + len(target) + 1])
             if not found or found[0] != target:
                 raise ValueError(f'{path}:{at} does not declare {target!r}')
-            if kind in (b'field', b'variant') and heads.get(at) != kind.decode() + '-head':
+            if kind in (b'field', b'variant') and sites.get(at) != kind.decode() + '-head':
                 raise ValueError(f'{path}:{at} is not a {kind.decode()} declaration: {target!r}')
-        parts = list(tokens(text)) + [(len(text), b'')] * 3
-        delimiters = []
-        for i, (at, word) in enumerate(parts):
-            if word in (b'{', b'(', b'['):
-                delimiters.append(i)
-            elif word in (b'}', b')', b']') and delimiters:
-                delimiters.pop()
-            if not re.fullmatch(WORD, word) or (word in SKIP and parts[i - 1][1] != b'::'):
-                continue
-            end, unknown, target = table.pop(at, (None, True, None))
-            if target and target != word and word != b'Self':
-                raise ValueError(f'{path}:{at} {word!r} names {target!r}')
-            if end is not None and end != at + len(word):
-                raise ValueError(f'{path}:{at}-{end} is not {word!r}')
-            if not unknown:
-                counts['total']['resolved'] += 1
-                continue
-            line = text[text.rfind(b'\n', 0, at) + 1:text.find(b'\n', at)].strip()
-            enclosing = delimiters[-1] if delimiters else None
-            if syntax(parts, i, line, enclosing):
-                continue
-            kind = group(parts, i, line)
-            if kind == 'label' and (parts[i - 1][1] not in (b'{', b',') or enclosing is None or parts[enclosing][1] != b'{'):
-                kind = 'binding'
-            while exceptions and exceptions[-1][1] <= at:
-                exceptions.pop()
-            if exceptions and exceptions[-1][0] <= at:
-                kind = exceptions[-1][2]
-                if kind == 'compiler-header' and root.name == 'std':
-                    continue
-            gap = 'absent' if end is None else 'unresolved'
-            counts[kind][gap] += 1
-            counts['total'][gap] += 1
-            if show in (kind, 'all'):
-                print(f'{path}:{at} {gap} {word.decode()} {line.decode()}')
-        if table:
-            raise ValueError(f'{path}: row outside an identifier at {next(iter(table))}')
+        scan(path, text, table, counts, exceptions, show, root.name == 'std')
     if targets:
         raise ValueError(f'no source for target {next(iter(targets))}')
     if rows:
         raise ValueError(f'no source for {next(iter(rows))}')
     for name, count in sorted(counts.items()):
         print(name, dict(count))
-    gaps = counts.keys() - {'total', 'initializer'}
+    gaps = counts.keys() - {'total'}
     if gaps:
         raise SystemExit(f'unexplained gaps: {sorted(gaps)}; run with --show all')
 
 
+def trees(compiler, checks, show):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import compiler_package
+
+    # The package includes tests with warnings, which --release rejects. A
+    # development check can write sources, so check an isolated copy.
+    with TemporaryDirectory() as tmp:
+        dump = Path(tmp).resolve() / 'rows'
+        package = dump.parent / 'compiler'
+        compiler_package.copy(Path.cwd(), package)
+        for root, args in [(Path('lib/std'), ['--release', '--std=lib/std', 'lib/std']),
+                           (package / 'src', [package])]:
+            subprocess.run([compiler, 'check', '--no-cache', *args], check=True,
+                           env=os.environ | {'KOVA_INTERNAL_NAMES': str(dump)})
+            print(root.name)
+            with dump.open('rb') as rows:
+                census(root, rows, show, checks)
+            dump.unlink()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('root', type=Path)
-    parser.add_argument('dump', type=argparse.FileType('rb'))
+    parser.add_argument('--compiler', type=Path, help='check both trees, including std formatting')
+    parser.add_argument('root', type=Path, nargs='?')
+    parser.add_argument('dump', type=argparse.FileType('rb'), nargs='?')
     parser.add_argument('--show')
     parser.add_argument('--check-modules', action='store_true')
     parser.add_argument('--check-constants', action='store_true')
@@ -252,4 +299,9 @@ if __name__ == '__main__':
         checks.add(b'field')
     if args.check_variants:
         checks.add(b'variant')
-    census(args.root, args.dump, args.show, checks)
+    if args.compiler:
+        trees(args.compiler, checks, args.show)
+    elif args.root and args.dump:
+        census(args.root, args.dump, args.show, checks)
+    else:
+        parser.error('give --compiler KOVA or ROOT DUMP')

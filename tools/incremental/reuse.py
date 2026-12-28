@@ -2231,15 +2231,25 @@ def built_pairs(kova, seed, n, only, jobs=4, **_):
 
 
 def names(kova, only, **_):
+    env = {'KOVA_INTERNAL_TIDY': '0'}  # Compare the edits, not a repaired copy.
     made = list(names_programs.edits())
     for program in with_turns('names', names_programs.BASE, made, made, only):
-        yield replace(program, watch='src/use/use.kova')
+        yield replace(program, watch='src/use/use.kova', env=env)
     if only in (None, 'names: rows'):
         files = names_programs.BASE | {names_programs.ROWS: names_programs.EXAMPLE, 'src/testing/count.kova': names_programs.CHECKS,
                                        'c.h': 'struct point { int x; };\n#define match 0\nint point_x(void);\n'}
         broken = files | {names_programs.ROWS: names_programs.BROKEN}
         edits = [Edit('names: rows', files), Edit('names: failed type read', broken, says=('unknown-type',))]
-        yield Program('names: rows', files, edits, watch=names_programs.ROWS, quiet=True)
+        yield Program('names: rows', files, edits, watch=names_programs.ROWS, quiet=True, env=env)
+    if only in (None, 'names: values'):
+        earlier = 'src/use/earlier.test.kova'
+        files = names_programs.BASE | {names_programs.ROWS: names_programs.VALUES, earlier: 'const BEFORE: usize = 1\n',
+                                       'src/use/earlier.kova': 'const EXTRA: usize = 0\n'}
+        edits = [Edit('unrelated body', files | names_programs.changed('src/text/m_other.kova', '+ 1', '+ 2')),
+                 Edit('file-local slots', files | {names_programs.ROWS: names_programs.LOCAL_SLOTS}),
+                 Edit('files read each other', files | {earlier: 'const BEFORE: usize = COUNT - 1\n'}),
+                 Edit('failed values', files | {names_programs.ROWS: names_programs.FAILED_VALUES}, says=('constant-cycle',))]
+        yield Program('names: values', files, edits, watch=names_programs.ROWS, quiet=True, env=env)
 
 
 def named(kova, seed, n, only, verbose=False, **_):

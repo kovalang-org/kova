@@ -210,10 +210,8 @@ fn (s: mut Walk)->names_expr(
 ) checked::Type {
     // Only the branch choosing an intrinsic can set this. A declared call
     // without a row is a gap, never evidence for a compiler operation.
-    var builtin = false
-    if !s.observing {
-        return s->resolve_name(mut b, src, a, e, k, want, mut builtin)
-    }
+    let outer: bool = s.notes.builtin
+    s.notes.builtin = false
     if s.site != null && s.site.start == a.expr(e).start {
         match k {
             ast::ExprKind.Name, ast::ExprKind.Call, ast::ExprKind.PathCall => s->scope_at(want)
@@ -224,7 +222,9 @@ fn (s: mut Walk)->names_expr(
     // A missing operand can likewise leave the expected result without a value.
     let reports: usize = s.reports.items.len()
     let pending: usize = s.pending
-    let t: checked::Type = s->resolve_name(mut b, src, a, e, k, want, mut builtin)
+    let t: checked::Type = s->resolve_name(mut b, src, a, e, k, want)
+    let builtin: bool = s.notes.builtin
+    s.notes.builtin = outer
     if (
         builtin
         && s.pending == pending
@@ -247,7 +247,6 @@ fn (s: mut Walk)->resolve_name(
     e: ast::ExprRef,
     k: ast::ExprKind,
     want: checked::Type,
-    builtin: mut bool,
 ) checked::Type {
     let at: u32 = a.expr(e).start
     let any: checked::Type = checked::ERR
@@ -339,10 +338,11 @@ fn (s: mut Walk)->resolve_name(
                 // `?mut T` can replace T only through a presence proof.
                 s.target = null
             }
+            let narrowed: checked::Type = s.narrow(s.path, local.type)
             if (
                 !writing
                 && s.reason == 0
-                && s.narrow(s.path, local.type) == checked::VOID
+                && narrowed == checked::VOID
                 && b.spelling_ready(local.type, 0, true)
             ) {
                 let name: String = src.spelling(k.text)
@@ -355,7 +355,7 @@ fn (s: mut Walk)->resolve_name(
                 )
                 return s->settled(b, src, a, e, 1109)
             }
-            var result: checked::Type = s->read_type(s.path, local.type)
+            var result: checked::Type = s->read_narrowed(s.path, local.type, narrowed)
             // Where a `mut ?T` is wanted, a `?T!E` lends the optional it holds,
             // also where that is known to hold a value.
             if (
@@ -392,7 +392,7 @@ fn (s: mut Walk)->resolve_name(
                         }
                         let number: ?checked::ExprKind = number_constant(target, name, s.width)
                         if number != null {
-                            builtin.* = true
+                            s.notes.builtin = true
                             return s->emit(target, number)
                         }
                         let id: ?u32 = target.named_index()
@@ -406,7 +406,7 @@ fn (s: mut Walk)->resolve_name(
                                         grant.grant,
                                     )
                                 ) {
-                                    builtin.* = true
+                                    s.notes.builtin = true
                                     return s->emit(
                                         target,
                                         checked::ExprKind.TypeConstant{ which: grant.value },
@@ -919,7 +919,7 @@ fn (s: mut Walk)->resolve_name(
                 if b.no_c_function(src, k) {
                     return s->unknown_c_name(mut b, src, a, e, [], 27)
                 }
-                builtin.* = true
+                s.notes.builtin = true
                 return s->native_address(mut b, src, a, e, k.name.text(src), want)
             }
             if k.module.text(src) == "c" && !k.value && k.type_args == null {
@@ -930,7 +930,7 @@ fn (s: mut Walk)->resolve_name(
                     }
                     s.operator_calls->push(k.module.start)
                 }
-                builtin.* = true
+                s.notes.builtin = true
                 return s->c_call(mut b, src, a, e, at, k.name.text(src), a.operands.get(k.args))
             }
             let path: String = k.module.text(src)
@@ -1002,7 +1002,7 @@ fn (s: mut Walk)->resolve_name(
                 if k.type_args != null {
                     return s->stop(1802)
                 }
-                builtin.* = true
+                s.notes.builtin = true
                 if k.name.text(src) == "call" {
                     return s->indirect_c(mut b, src, a, e, at, a.operands.get(k.args))
                 }
@@ -1152,7 +1152,7 @@ fn (s: mut Walk)->resolve_name(
                             return s->no_c_type(mut b, src, a, e, args)
                         }
                         let named: String = obj.name.text(src)
-                        builtin.* = true
+                        s.notes.builtin = true
                         let t: checked::Type = s->zero_record(
                             mut b,
                             src,
@@ -1391,7 +1391,7 @@ fn (s: mut Walk)->resolve_name(
                     args[0],
                 )
                 if op != null {
-                    builtin.* = true
+                    s.notes.builtin = true
                     return op
                 }
             }
@@ -1406,7 +1406,7 @@ fn (s: mut Walk)->resolve_name(
             }
             if t == checked::STRING && !k.arrow {
                 if static_type != any && args.len() == 1 && (name == "over" || name == "from") {
-                    builtin.* = true
+                    s.notes.builtin = true
                     let ft: checked::Type
                     if name == "over" {
                         ft = b->resolve_written_name(src, "[]u8")
@@ -1468,7 +1468,7 @@ fn (s: mut Walk)->resolve_name(
                 }
                 if static_type == any {
                     if args.len() == 0 && name == "bytes" {
-                        builtin.* = true
+                        s.notes.builtin = true
                         s.view = true
                         let bytes: checked::Type = b->resolve_written_name(src, "[]u8")
                         let operand: ?checked::ExprId = s.value
@@ -1485,7 +1485,7 @@ fn (s: mut Walk)->resolve_name(
             if args.len() == 0 && !k.arrow && static_type == any {
                 let operand: ?checked::ExprId = s.value
                 if name == "len" && t == checked::STRING {
-                    builtin.* = true
+                    s.notes.builtin = true
                     if operand == null {
                         s->missing(1100)
                         return checked::USIZE
@@ -1499,7 +1499,7 @@ fn (s: mut Walk)->resolve_name(
                     s->move_plain(mut b, t)
                 }
                 if name == "clone" && !b.types.is_slice(t) {
-                    builtin.* = true
+                    s.notes.builtin = true
                     s.view = false
                     if t != checked::STRING {
                         // A recursive or damaged declaration is not proof
@@ -1557,7 +1557,7 @@ fn (s: mut Walk)->resolve_name(
                     )
                 )
             ) {
-                builtin.* = true
+                s.notes.builtin = true
                 // A conversion diagnoses a mutable argument at the call,
                 // not as a stand-alone borrow of the operand.
                 match a.expr(args[0]).kind {
@@ -1661,7 +1661,7 @@ fn (s: mut Walk)->resolve_name(
                     )
                     return s->settled(b, src, a, e, 28)
                 }
-                builtin.* = true
+                s.notes.builtin = true
                 let mask: ?checked::ExprId = s.value
                 let vector: checked::Type = s->expr(mut b, src, a, args[0], any)
                 let left: ?checked::ExprId = s.value
@@ -1716,7 +1716,7 @@ fn (s: mut Walk)->resolve_name(
                 && s.depth == s.discard_depth
                 && (t.is_number() || t == checked::BOOL || b.display_safe(t, true))
             ) {
-                builtin.* = true
+                s.notes.builtin = true
                 // A List probes its slice methods before falling back to
                 // structural formatting, even when no method is attached.
                 let run: ?tables::RunItems = b.types.run_items_in(t)
@@ -1772,7 +1772,7 @@ fn (s: mut Walk)->resolve_name(
                 && args.len() == 0
                 && b.types.hashed_of(t) == tables::Has.Yes
             ) {
-                builtin.* = true
+                s.notes.builtin = true
                 let operand: ?checked::ExprId = s.value
                 if operand == null {
                     return s->missing_value(checked::TYPE_U64)
@@ -1796,7 +1796,7 @@ fn (s: mut Walk)->resolve_name(
                     && byte_order_word(t) != null
                 ) {
                     // The unsigned routine is an implementation detail of this conversion.
-                    builtin.* = true
+                    s.notes.builtin = true
                     return s->byte_order(mut b, src, a, e, t, name, args)
                 }
                 return s->missing_method(
@@ -1864,7 +1864,7 @@ fn (s: mut Walk)->resolve_name(
                 && static_type == any
                 && item != any
             ) {
-                builtin.* = true
+                s.notes.builtin = true
                 s->missing(1108)
                 return checked::USIZE
             }

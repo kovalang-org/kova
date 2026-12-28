@@ -516,6 +516,75 @@ test "failed read" {
 '''
 
 
+TOTALS = '''import std::testing
+import app::face
+
+const COUNT: usize = 2
+const LIMIT: usize = BEFORE + COUNT + EXTRA
+const TOTAL: usize = LIMIT + face::LIMIT
+
+'''
+
+VALUES = 'import std\n' + TOTALS + '''enum Setting<Num: std::Integer> {
+    Fixed {
+        high: Num,
+    },
+}
+
+struct Defaults<Num: std::Integer> {
+    size: usize = TOTAL,
+    mode: Setting<Num> = Setting<Num>.Fixed{ high: Num.MAX },
+}
+
+const PRESET: Defaults<u32> = Defaults<u32>{ size: usize(u8.MAX), .. }
+
+test "generic defaults" {
+    let second = Defaults<u64>{ .. }
+    let face: usize = second.size
+    testing::expect(face == 10 && PRESET.size == 255 && face::LIMIT == 7)
+}
+
+fn run(f: fn() bool) bool {
+    return f()
+}
+
+test "pull binding" {
+    var values = List<u32>.from([1])
+    for let item = values->pop() {
+        testing::expect(item == 1)
+    }
+}
+
+test "captured lock" {
+    let guard = std::Mutex<u32>.new(1)
+    lock guard {
+        testing::expect(guard == 1)
+        testing::expect(
+            run(fn() bool {
+                return guard == 1
+            }),
+        )
+    }
+}
+'''
+
+# A literal with `..` forces the whole file to fold against package slots.
+# Without it the same references must survive the file-local slot mapping.
+LOCAL_SLOTS = TOTALS + '''test "totals" {
+    testing::expect(TOTAL == 10)
+}
+'''
+
+FAILED_VALUES = VALUES + '''
+const BAD_LOOP: usize = BAD_LOOP
+const BAD_SUM: usize = COUNT + NO_VALUE
+
+struct BadDefault {
+    size: usize = NO_SIZE,
+}
+'''
+
+
 def wrong_rows(text, source):
     rows = {}
     # A zero-padding flag touches the width name, but is not part of it.
@@ -530,10 +599,62 @@ def wrong_rows(text, source):
         rows[start] = meaning
         end = stop
 
-    def offset(mark, text=EXAMPLE):
+    def offset(mark, text=EXAMPLE if source == BROKEN else source):
         left, right = mark.split('|')
         assert text.count(left + right) == 1, mark
         return text.index(left + right) + len(left)
+
+    def target(kind, name, declaration, ty, role='uses'):
+        return f'{role} {kind} {name} {ROWS}:{offset(declaration)} : {ty}'
+
+    def parameter(name, declaration, role='uses'):
+        return target('type-parameter', name, declaration, name, role)
+
+    face = 'src/face/face.kova'
+    owner = 'fn Parcel<|Value>'
+    item = 'struct Parcel<|Item>'
+    operand = 'a: Parcel<|Item:'
+    count = target('constant', 'COUNT', 'const |COUNT:', 'usize')
+    if source in (VALUES, FAILED_VALUES, LOCAL_SLOTS):
+        expected = [
+            ('= |BEFORE +', 'uses constant BEFORE src/use/earlier.test.kova:6 : usize'),
+            ('BEFORE + |COUNT', count),
+            ('COUNT + |EXTRA', 'uses constant EXTRA src/use/earlier.kova:6 : usize'),
+            ('= |LIMIT + face', target('constant', 'LIMIT', 'const |LIMIT:', 'usize')),
+            ('LIMIT + |face::LIMIT', target('module', 'face', 'app::|face\n', '-')),
+            ('LIMIT + face::|LIMIT', f'uses constant LIMIT {face}:10 : usize'),
+        ]
+        if source != LOCAL_SLOTS:
+            expected += [
+                ('let face: |usize', 'uses : usize'),
+                ('expect(|face ==', target('local', 'face', 'let |face:', 'usize')),
+                ('&& |face::LIMIT', target('module', 'face', 'app::|face\n', '-')),
+                ('for let |item =', target('local', 'item', 'for let |item =', 'u32', 'declares')),
+                ('expect(|item ==', target('local', 'item', 'for let |item =', 'u32')),
+                ('expect(|guard ==', target('local', 'guard', 'let |guard =', 'u32')),
+                ('return |guard ==', target('local', 'guard', 'let |guard =', 'u32')),
+                ('size: usize = |TOTAL', target('constant', 'TOTAL', 'const |TOTAL:', 'usize')),
+                ('= |Setting<Num>', target('type', 'Setting', 'enum |Setting', 'Setting<Num>')),
+                ('= Setting<|Num>', parameter('Num', 'struct Defaults<|Num:')),
+                ('Setting<Num>.|Fixed', target('variant', 'Fixed', '|Fixed {', 'Setting<Num>')),
+                ('Fixed{ |high:', target('field', 'high', '|high: Num,', 'Num')),
+                ('high: |Num.MAX', parameter('Num', 'struct Defaults<|Num:')),
+                ('Num.|MAX', 'uses : Num'),
+                ('= |Defaults<u32>', target('type', 'Defaults', 'struct |Defaults', 'Defaults<u32>')),
+                ('= Defaults<|u32>', 'uses : u32'),
+                ('Defaults<u32>{ |size:', target('field', 'size', '|size: usize = TOTAL', 'usize')),
+                ('size: |usize(u8', 'uses : usize'), ('usize(|u8.MAX', 'uses : u8'), ('usize(u8.|MAX', 'uses : u8'),
+            ]
+        for mark, want in expected:
+            got = rows.get(offset(mark))
+            if got != want:
+                yield f'at {mark!r}: expected {want}, got {got}'
+        if source == FAILED_VALUES:
+            for mark in ('BAD_LOOP: usize = |BAD_LOOP', 'BAD_SUM: usize = |COUNT', '|NO_VALUE', '|NO_SIZE'):
+                got = rows.get(offset(mark))
+                if got not in (None, 'unresolved : -'):
+                    yield f'failed initializer left a row at {mark!r}: {got}'
+        return
 
     if source == BROKEN:
         for name in ('bad: fn', 'n: Amount'):
@@ -574,17 +695,6 @@ def wrong_rows(text, source):
         if not got.startswith(f'uses fn {fn} std ') or not got.endswith(' : void'):
             yield f'at {at}: expected a call of {fn} giving void, got {got}'
 
-    def target(kind, name, declaration, ty, role='uses'):
-        return f'{role} {kind} {name} {ROWS}:{offset(declaration)} : {ty}'
-
-    def parameter(name, declaration, role='uses'):
-        return target('type-parameter', name, declaration, name, role)
-
-    face = 'src/face/face.kova'
-    owner = 'fn Parcel<|Value>'
-    item = 'struct Parcel<|Item>'
-    operand = 'a: Parcel<|Item:'
-    count = target('constant', 'COUNT', 'const |COUNT:', 'usize')
     amount = target('type', 'Amount', 'type |Amount =', 'u32')
     parcel = target('type', 'Parcel', 'struct |Parcel<', 'Parcel<u32>')
     for mark, kind, name, ty in [

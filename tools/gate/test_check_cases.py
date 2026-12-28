@@ -218,7 +218,7 @@ class CheckCases(unittest.TestCase):
         compiler = self.root / 'compiler'
         compiler.write_text("""#!/bin/sh
 if [ "$1" = --internal-lsp-worker ]; then
-    echo '{"checked":true,"errors":[]}'
+    echo '{"checked":true,"errors":[],"names":{"files":[{"path":"'"$PWD"'/main.kova","names":[]}]}}'
 else
     [ "$1" = check ] || [ "$1" = build -a "$MARK" = warm ]
 fi
@@ -237,7 +237,7 @@ fi
             return entry(path, self.root)
 
         row, actions, message = execute(run, self.case)
-        self.assertEqual((row['status'], [action['kind'] for action in actions], message), ('pass', ['check'], ''))
+        self.assertEqual((row['status'], [action['kind'] for action in actions], message), ('pass', ['check'], 'editor names: example clean {}'))
         self.assertIs(execute(build, self.case / 'main.kova'), True)
 
     def test_only_darwin_fix_cpu_can_be_null(self):
@@ -588,6 +588,22 @@ fi
         out = json.dumps(dict(checked=True, errors=[error])).encode()
         with patch('case_program.command', return_value=(0, out, b'')):
             self.assertIsNone(check_cases.worker_check(job, b'c.h:1:9: error[c-header]: bad\n'))
+
+    def test_worker_checks_unknown_forms_and_stopped_walks(self):
+        path = str(self.case / 'main.kova')
+        opened = [dict(path=path, text='"💡" future(word)')]
+        rows = [[0, 12, 0, 16, 0, 0, 0]]
+        answer = dict(names=dict(files=[dict(path=path, names=rows)]), errors=[])
+        census = check_cases.worker_census.worker
+        with self.assertRaisesRegex(ValueError, 'absent.*future'):
+            census(opened, answer)
+        answer['errors'].append(dict(path=path, warning=False))
+        counts = census(opened, answer)
+        self.assertIn("'absent': 1", counts)
+        self.assertIn("'unresolved': 1", counts)
+        rows[0][3] -= 1
+        with self.assertRaisesRegex(ValueError, 'is not'):
+            census(opened, answer)
 
     def test_target_and_silent_rewrite(self):
         (self.case / 'main.test.kova').touch()

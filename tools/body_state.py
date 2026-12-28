@@ -35,7 +35,8 @@ WALK = 'carried from one walk of a body to the next, and emptied by its caller'
 STAYS = {'Walk': {
     'child': MODE, 'in_loop': MODE, 'constant': MODE,
     'supplied': CALLER, 'start': CALLER, 'end': CALLER, 'file': CALLER, 'recover_syntax': CALLER,
-    'open_defaults': CALLER, 'printed': CALLER,
+    'open_defaults': CALLER, 'printed': CALLER, 'site': CALLER,
+    'query': 'read only for a cursor site, reset by start_job whenever site is set',
     'out': TABLE, 'names': TABLE, 'builtins': TABLE,
     'slots': NAMES,
     'rewalks': WALK, 'lost': WALK, 'learned': WALK, 'walks': WALK,

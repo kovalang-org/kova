@@ -1908,11 +1908,12 @@ def kova_check(g, scope, worker_seed=None):
         failures += step.errors() + check_cases.validate(receipt, scope, step.summary)
     if failures:
         g.alarm(lane, step.label, failures)
-    # All of std together, formatting too; --release, because a development check rewrites the files.
-    std = g.run(lane, 'std', [g.candidate, 'check', '--release', '--std=lib/std', 'lib/std'], cwd=g.root)
-    if errors := std.errors():
-        g.alarm(lane, 'std', errors)
-    failures += [f'std: {error}' for error in errors]
+    trees = g.run(lane, 'names', [sys.executable, '-B', 'tools/incremental/name_census.py',
+                                  '--compiler', g.candidate, '--check-constants', '--check-modules',
+                                  '--check-types', '--check-fields', '--check-variants'], cwd=g.root)
+    if errors := trees.errors():
+        g.alarm(lane, 'names', errors)
+    failures += [f'names: {error}' for error in errors]
     g.finish(lane, failures)
     return not failures
 

@@ -86,6 +86,7 @@ struct NameRow {
 struct NameSink {
     file: ?String = null,
     enabled: bool = false,
+    builtin: bool = false,
     rows: List<NameRow> = List<NameRow>.new(),
 }
 
@@ -253,6 +254,30 @@ fn (s: mut Walk)->note_local(at: u32, name: String, slot: usize, t: checked::Typ
         return
     }
     let local: WalkLocal = s.locals[slot - 1]
+    let start: u32 = s.local_declaration(slot)
+    // The null test lowered from `for let` reads the binding at its own
+    // declaration. The source declares the payload, not a use of the optional.
+    if at == start {
+        if local.type.is_optional() {
+            s.notes->put(
+                at,
+                name.len(),
+                NameRole.Declaration,
+                NameTarget.Local{ start: start },
+                local.type.item(),
+            )
+        }
+        return
+    }
+    var actual: checked::Type = t
+    if actual == checked::ERR {
+        actual = s.narrow(u32(slot) * 2, local.type)
+    }
+    s.notes->put(at, name.len(), NameRole.Use, NameTarget.Local{ start: start }, actual)
+}
+
+fn (s: Walk).local_declaration(slot: usize) u32 {
+    let local: WalkLocal = s.locals[slot - 1]
     var start: u32 = local.start
     if local.lock_data {
         // What a `lock` guards goes by the name of the mutex, which was declared before.
@@ -262,11 +287,7 @@ fn (s: mut Walk)->note_local(at: u32, name: String, slot: usize, t: checked::Typ
             }
         }
     }
-    var actual: checked::Type = t
-    if actual == checked::ERR {
-        actual = s.narrow(u32(slot) * 2, local.type)
-    }
-    s.notes->put(at, name.len(), NameRole.Use, NameTarget.Local{ start: start }, actual)
+    return start
 }
 
 // TypeStore.instance keeps the declaration's source. Substitution changes a
@@ -630,7 +651,8 @@ fn names_table(
                     if !functions.contains(slot) {
                         let f: tables::SignatureRow = (try types->declaration_at(slot)).clone()
                         let source: tables::SourceRef = f.callee.access.src
-                        if f.name_start.written() {
+                        // Derived wire methods have the record's start, not a written method.
+                        if f.name_start.written() && !f.written {
                             to = out->intern(
                                 mut sites,
                                 types,

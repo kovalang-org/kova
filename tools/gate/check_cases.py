@@ -24,6 +24,7 @@ import run_cases
 import verdicts
 import written_cases
 import windows_target
+from incremental import worker_census
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
@@ -193,7 +194,7 @@ def worker_check(job, text):
     cwd = job.cwd
     if not job.dev and text:
         cwd = job.copy
-        status, text, err = case_program.command([job.kova, 'check', job.target], cwd, job.env)
+        status, text, err = case_program.command([job.kova, 'check', job.target], cwd, job.env | {'KOVA_INTERNAL_TIDY': '0'})
         if status not in (0, 1) or err:
             return f'development check exited {status}: {err!r}'
     before = inputs(cwd)
@@ -204,7 +205,7 @@ def worker_check(job, text):
         path = cwd / name
         if not path.is_symlink() and (name.suffix == '.kova' or str(name) in ('c.h', 'kova.toml')):
             opened.append(dict(path=str(path), text=path.read_bytes().decode()))
-    request = dict(job='check', target=str(cwd / job.target), open=opened)
+    request = dict(job='check', target=str(cwd / job.target), open=opened, names=True)
     with (job.work / 'request.json').open('w+b') as data:
         data.write(json.dumps(request).encode())
         data.seek(0)
@@ -256,6 +257,14 @@ def worker_check(job, text):
             return f"editor check only: {key} {item['message']!r}, text: {wanted[:2]}"
     if wanted:
         return f'text check only: {wanted[:2]}, editor: {answer.get("reason")}'
+
+    if answer['checked']:
+        try:
+            stopped = b'so this error is a warning until `--release`' in text
+            stats = worker_census.worker(opened, answer, stopped)
+        except (KeyError, ValueError, IndexError, TypeError) as exc:
+            return f'editor names: {exc}'
+        job.notes.append(f'editor names: {job.name} {stats}')
 
 
 def compare_worker(name, seed):

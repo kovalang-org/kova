@@ -488,7 +488,7 @@ class Receipts(unittest.TestCase):
         summary = 'check cases: 2 cases, 0 failed'
 
         def run(lane, label, argv, **kwargs):
-            if label == 'std':
+            if label == 'names':
                 return Step(lane, label, 0, 1, 1, [])
             self.assertEqual(argv[:3], [sys.executable, '-B', PYTHON_RUNNER])
             if label == 'containment':

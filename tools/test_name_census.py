@@ -37,9 +37,15 @@ fn make() Choice {
                 row = f'src/a.kova:{at}-{at + len(word)} uses {kind} {word} src/a.kova:'
                 checks = {kind.encode()}
                 rows = complete.copy()
-                rows[at] = f'{row}{source.index(word)} : -'.encode()
+                start = source.index(word)
+                rows[at] = f'{row}{start} : -'.encode()
+                with self.assertRaisesRegex(ValueError, f'missing {kind} declaration row'):
+                    census(root, rows.values(), None, checks)
+                rows[start] = (f'src/a.kova:{start}-{start + len(word)} declares {kind} {word} '
+                               f'src/a.kova:{start} : -').encode()
                 census(root, rows.values(), None, checks)
-                rows[at] = f'{row}{at} : -'.encode()
+                # Even a self-consistent declaration row must be at a declaration in the source.
+                rows[at] = f'{row}{at} : -'.replace(' uses ', ' declares ').encode()
                 with self.assertRaisesRegex(ValueError, f'not a {kind} declaration'):
                     census(root, rows.values(), None, checks)
 

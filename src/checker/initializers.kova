@@ -18,6 +18,7 @@ struct NeededDefault {
 
 // The body-only inputs an initializer must not see.
 struct InitializerScope {
+    written_names: NameSink = NameSink{ .. },
     params: Map<String, checked::Type> = Map<String, checked::Type>.new(),
     result: ?checked::Type = null,
     view: ?u32 = null,
@@ -30,6 +31,7 @@ struct InitializerScope {
 }
 
 fn (b: mut BodyInput)->exchange_initializer(scope: mut InitializerScope) {
+    mem::swap(mut b.written_names, mut scope.written_names)
     mem::swap(mut b.type_parameters, mut scope.params)
     mem::swap(mut b.result, mut scope.result)
     mem::swap(mut b.view, mut scope.view)
@@ -45,6 +47,7 @@ fn (b: mut BodyInput)->exchange_initializer(scope: mut InitializerScope) {
 fn (c: mut Rules)->initializer(
     e: ast::ExprRef,
     want: checked::Type,
+    declaration: bool,
 ) checked::ExprId!tables::BodyError {
     if c.initializers.len() == 0 {
         c.initializers->push(Walk{ constant: true, out: checked::Bodies.new(), .. })
@@ -55,12 +58,38 @@ fn (c: mut Rules)->initializer(
         List<ast::Stmt>.from([ast::Stmt.Ret{ value: own written }]),
     )
     let start: u32 = c.file.arena.expr(e).start
-    let value: ?checked::ExprId!tables::BodyError = c->accepted_initializer(e, want, stmts)
+    let file: ?usize = c.rows.defaults.active
+    let note_value: bool = (
+        declaration
+        && file != null
+        && c.input.value_names.len() != 0
+        && c.input.value_names[file].enabled
+    )
+    let value: ?checked::ExprId!tables::BodyError = c->accepted_initializer(
+        e,
+        want,
+        stmts,
+        note_value,
+    )
     c.file.arena->drop_stmts(stmts)
     if value.error != null {
         return value.error
     }
     if value != null {
+        if note_value && file != null {
+            let notes: mut NameSink = mut c.initializers[0].notes
+            // Include bounds inside written types, not only expression reads.
+            for row in mut notes.rows {
+                match row.target {
+                    NameTarget.Constant => {
+                        let slot: u32 = c.input.types.package_constant_slot(row.target.slot)
+                        row.target = NameTarget.Constant{ slot: slot }
+                    }
+                    _ => {}
+                }
+            }
+            c.input.value_names[file]->take_names(c.src, notes)
+        }
         return value
     }
     let s: mut Walk = mut c.initializers[0]
@@ -80,6 +109,7 @@ fn (c: mut Rules)->accepted_initializer(
     e: ast::ExprRef,
     want: checked::Type,
     stmts: ast::Stmts,
+    note_value: bool,
 ) ?checked::ExprId!tables::BodyError {
     // A dependency's own initializer runs between two passes over this one.
     var defaults = List<SuppliedDefault>.new()
@@ -96,6 +126,8 @@ fn (c: mut Rules)->accepted_initializer(
         let s: mut Walk = mut c.initializers[0]
         mem::swap(mut s.out, mut c.out)
         mem::swap(mut s.supplied, mut defaults)
+        // Supplying a dependency borrowed this same walk. Start afresh each time.
+        s.notes.enabled = note_value
         s.file = c.file_name
         let t: checked::Type = s->initial_value(mut c.input, c.src, c.file.arena, e, want, stmts)
         mem::swap(mut s.out, mut c.out)

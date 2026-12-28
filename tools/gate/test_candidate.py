@@ -44,11 +44,11 @@ class Candidate(unittest.TestCase):
             with patch.object(g, 'run', return_value=step) as run, patch('check_cases.validate', return_value=[]):
                 self.assertTrue(batch.kova_check(g, {'hello': Path(tmp)}, worker_seed=10))
             runner = [batch.sys.executable, '-B', chunks.PYTHON_RUNNER]
-            containment, check, std = (call.args[2] for call in run.call_args_list)
+            containment, check, trees = (call.args[2] for call in run.call_args_list)
             self.assertEqual(containment, [*runner, '--check-cgroups'])
             self.assertEqual(check[:4], [*runner, g.candidate])
             self.assertIn('--worker-seed=10', check)
-            self.assertEqual(std, [g.candidate, 'check', '--release', '--std=lib/std', 'lib/std'])
+            self.assertEqual(trees[2:5], ['tools/incremental/name_census.py', '--compiler', g.candidate])
 
     def test_native_and_nested_facts_probes_inherit_the_same_verified_pair(self):
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
@@ -425,7 +425,8 @@ class Candidate(unittest.TestCase):
             if argv[1] == '--internal-lsp-worker':
                 self.assertEqual(json.load(stdin)['target'], str(case / 'main.kova'))
                 calls.append((argv[1], env.get('KOVA_CACHE')))
-                return 0, b'{"checked":true,"errors":[]}', b''
+                files = [dict(path=str(case / 'main.kova'), names=[])]
+                return 0, json.dumps(dict(checked=True, errors=[], names=dict(files=files))).encode(), b''
             self.assertEqual(argv[-1], 'main.kova')
             cache = Path(env['XDG_CACHE_HOME']) / 'kova'
             for name in ('obj', 'std-c', 'std-prefix'):
@@ -436,7 +437,7 @@ class Candidate(unittest.TestCase):
             return 0, b'', b''
 
         def step(lane, label, argv, **kwargs):
-            if label == 'std':
+            if label == 'names':
                 return batch.Step(lane, label, 0, 1, 1, [])
             self.assertEqual(argv[:3], [sys.executable, '-B', batch.PYTHON_RUNNER])
             if label == 'containment':
