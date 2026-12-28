@@ -1731,8 +1731,95 @@ fn (s: mut Selector)->write_def(m: mut Func, g: core::Graph, v: ValueId) {
     }
 }
 
+// The instruction that does to a `ty` in its own register what `kind` with
+// `value` does to its bits, if the target has one: `fneg` or `fabs`.
+fn (s: Selector).sign_word(ty: Lane, kind: Alu, value: i64) ?u32 {
+    if s.rules.isa != Isa.Arm64 {
+        return null
+    }
+    let double: bool = ty == Lane.F64
+    let sign: u64 = 1 << 31
+    let all: u64 = 0xffff_ffff
+    var top: u64 = sign
+    var rest: u64 = all & ~sign
+    var bits: u64 = u64.wrap(value) & all
+    var width: u32 = 0
+    if double {
+        top = sign << 32
+        rest = ~top
+        bits = u64.wrap(value)
+        width = 0x40_0000
+    }
+    if kind == Alu.BitXor && bits == top {
+        return 0x1e21_4000 | width
+    }
+    if kind == Alu.BitAnd && bits == rest {
+        return 0x1e20_c000 | width
+    }
+    return null
+}
+
+// Whether row `last` ends a run of integer operations on the sign of a `ty`
+// whose bits nothing else reads. If so they act on the float instead, and the
+// cast before them loses its destination.
+fn (s: Selector).sign_in_place(m: mut Func, ty: Lane, last: u32) bool {
+    let block: BlockId = m.insts[usize(last)].block
+    var rewrite = false
+    for {
+        var at: u32 = last
+        for {
+            let i: Inst = m.insts[usize(at)]
+            let input = usize(i.src.start)
+            let from: ValueId = m.operands[input].value
+            match i.op {
+                Op.AluImm => {
+                    let word: ?u32 = s.sign_word(ty, i.op.kind, i.op.value)
+                    if word == null {
+                        return false
+                    }
+                    if rewrite {
+                        m.insts[usize(at)].op = Op.Vector{ word: word }
+                    }
+                }
+                Op.Canonical => {
+                    if i.op.lane != float_bits(ty) || m.types[usize(from.index)] != ty {
+                        return false
+                    }
+                    if rewrite {
+                        m.insts[usize(at)].dst = null
+                    }
+                    break
+                }
+                _ => return false
+            }
+            let before: u32 = s.def_rows[usize(from.index)]
+            if (
+                s.def_uses[usize(from.index)] != 1
+                || before == NO_DEF
+                || m.insts[usize(before)].block != block
+            ) {
+                return false
+            }
+            if rewrite {
+                match m.insts[usize(before)].op {
+                    Op.Canonical => {
+                        m.operands[input] = m.operands[usize(m.insts[usize(before)].src.start)]
+                    }
+                    _ => m.types[usize(from.index)] = ty
+                }
+            }
+            at = before
+        }
+        if rewrite {
+            return true
+        }
+        rewrite = true
+    }
+}
+
 // Match a same-block scalar access whose integer lane lives only between
-// memory and a bitcast, keeping the access at its position.
+// memory and a bitcast, keeping the access at its position. A sign that is
+// flipped or cleared between two bitcasts changes where the float is.
 fn (s: mut Selector)->combine_float_memory(m: mut Func) {
     fill_list(mut s.def_rows, m.types.len(), NO_DEF)
     fill_list(mut s.def_uses, m.types.len(), 0)
@@ -1775,6 +1862,13 @@ fn (s: mut Selector)->combine_float_memory(m: mut Func) {
                         m.insts[usize(at_row)].dst = i.dst
                         m.insts[row].dst = null
                         changed = true
+                    }
+                    Op.AluImm => {
+                        if s.sign_in_place(mut m, ty, at_row) {
+                            m.insts[usize(at_row)].dst = i.dst
+                            m.insts[row].dst = null
+                            changed = true
+                        }
                     }
                     _ => {}
                 }

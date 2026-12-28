@@ -267,3 +267,64 @@ test "a whole register is compared with zero, not tested as a field" {
         testing::expect(compares == 1)
     }
 }
+
+// What changes the bits of an input float by `kind` with `k` before they are a
+// float again.
+fn (isa: Isa).sign_operation(ty: Lane, kind: core::Arithmetic, k: u64, flipped: bool) String {
+    var g = core::Graph.new(NATIVE)
+    let p = core::Payloads.new()
+    let raw: Lane = float_bits(ty)
+    g->start([ty])
+    let bits: ValueId = g->emit(raw, core::Op.Bitcast{ value: value_at(0) })
+    let with: ValueId = g->emit(raw, core::Op.Iconst{ bits: k })
+    var changed: ValueId = g->emit(
+        raw,
+        core::Op.Arithmetic{ kind: kind, pair: [bits, with], checked_at: null, overflow_at: null },
+    )
+    if flipped {
+        let sign: ValueId = g->emit(raw, core::Op.Iconst{ bits: 1 << 63 })
+        changed = g->emit(
+            raw,
+            core::Op.Arithmetic{
+                kind: core::Arithmetic.BitXor,
+                pair: [changed, sign],
+                checked_at: null,
+                overflow_at: null,
+            },
+        )
+    }
+    let back: ValueId = g->emit(ty, core::Op.Bitcast{ value: changed })
+    g->end(core::Term.Ret{ value: back })
+    let m: Func = select_graph(g, p, [ty], ty, isa, Options{ matcher: true, .. })
+    m.expect_allocates()
+    var words = ""
+    for i in m.insts {
+        match i.op {
+            Op.Vector => words->append("${i.op.word} ")
+            Op.AluImm => words->append("integer ")
+            _ => {}
+        }
+    }
+    return words
+}
+
+test "arm64 flips or clears a float's sign where the float is" {
+    let xor = core::Arithmetic.BitXor
+    let and = core::Arithmetic.BitAnd
+    let sign: u64 = 1 << 63
+    let sign32: u64 = 1 << 31
+    testing::expect(Isa.Arm64.sign_operation(Lane.F64, xor, sign, false) == "${u32(0x1e61_4000)} ")
+    testing::expect(Isa.Arm64.sign_operation(Lane.F64, and, ~sign, false) == "${u32(0x1e60_c000)} ")
+    testing::expect(
+        Isa.Arm64.sign_operation(Lane.F32, xor, sign32, false) == "${u32(0x1e21_4000)} ",
+    )
+    testing::expect(
+        Isa.Arm64.sign_operation(Lane.F32, and, sign32 - 1, false) == "${u32(0x1e20_c000)} ",
+    )
+    testing::expect(
+        Isa.Arm64.sign_operation(Lane.F64, and, ~sign, true)
+        == "${u32(0x1e60_c000)} ${u32(0x1e61_4000)} ",
+    )
+    testing::expect(Isa.Arm64.sign_operation(Lane.F64, xor, sign32, false) == "integer ")
+    testing::expect(Isa.Arm64.sign_operation(Lane.F64, and, sign, false) == "integer ")
+}
