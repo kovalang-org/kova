@@ -133,7 +133,7 @@ fn (body: mut Body)->decompress(headers: mut Headers, partial: bool, limit: usiz
 struct Decoding {
     work: indirect DecodingWork,
     read: fn(mut DecodingWork, mut ?Borrowed, mut []u8, std::Io) ?usize!std::IoError,
-    read_all: fn(mut DecodingWork, mut ?Borrowed, usize, std::Io) String!std::IoError,
+    gather: fn(mut DecodingWork, mut ?Borrowed, ReadGoal, std::Io) String!std::IoError,
 }
 
 // The decoder of a body, and what it gave that no read has taken.
@@ -180,7 +180,7 @@ fn Decoding.new(coding: Coding, chunked: bool, limit: u64) Decoding {
             failed: null,
         },
         read: DecodingWork.piece,
-        read_all: DecodingWork.whole,
+        gather: DecodingWork.gather,
     }
 }
 
@@ -215,7 +215,7 @@ fn (sent: mut Sent)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf 
     return got
 }
 
-// The next decoded bytes of the body `from` holds, those a stopped `read_all` saved first.
+// The next decoded bytes of the body `from` holds, those a stopped read saved first.
 fn (work: mut DecodingWork)->piece(
     from: mut ?Borrowed,
     buf: mut []u8,
@@ -228,25 +228,31 @@ fn (work: mut DecodingWork)->piece(
     return try work->decode(mut from, mut buf, io)
 }
 
-fn (work: mut DecodingWork)->whole(
+fn (work: mut DecodingWork)->gather(
     from: mut ?Borrowed,
-    limit: usize,
+    goal: ReadGoal,
     io: std::Io,
 ) String!std::IoError {
     try std::IoError.of(os::stopped(io.stop()))
-    var count: usize = work.saved.count()
-    if count > limit {
+    if !goal.prefix && work.saved.count() > goal.limit {
         return work->spoil(mut from, std::IoError.TooLarge)
     }
-    var buf = List<u8>.filled(16 * 1024, 0)
-    for let n = try work->decode(mut from, mut buf, io) {
-        if n > limit - count {
+    var buf = List<u8>.filled(goal.room(work.saved.count(), 16 * 1024), 0)
+    for {
+        let room: usize = goal.room(work.saved.count(), buf.len())
+        if room == 0 {
+            break
+        }
+        let n: ?usize = try work->decode(mut from, mut buf[..<room], io)
+        if n == null {
+            break
+        }
+        if n > goal.limit - work.saved.count() {
             return work->spoil(mut from, std::IoError.TooLarge)
         }
         work.saved.bytes->append_copies(buf[..<n])
-        count += n
     }
-    return work.saved->take()
+    return work.saved->take(goal.limit)
 }
 
 // Decodes the next bytes, past those saved.
@@ -255,9 +261,6 @@ fn (work: mut DecodingWork)->decode(
     buf: mut []u8,
     io: std::Io,
 ) ?usize!std::IoError {
-    if work.failed != null {
-        return work.failed
-    }
     if work.decoder == null {
         return null
     }

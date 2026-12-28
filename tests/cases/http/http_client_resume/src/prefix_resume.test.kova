@@ -1,0 +1,45 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+test "a fixed length prefix survives two stops" (sim: testing::World) {
+    try prefix(FIXED_BODY, retry_prefix, sim.io())
+}
+
+test "a prefix survives stops in a chunk delimiter and the next payload" (sim: testing::World) {
+    try prefix(CHUNKED_BODY, retry_prefix, sim.io())
+}
+
+test "a broken body never replays a stopped prefix after the failure" (sim: testing::World) {
+    try prefix(FIXED_BODY[..<2], broken_prefix, sim.io())
+}
+
+fn prefix(
+    plan: []String,
+    retry: fn(mut http::ClientResponse, std::Io) !std::IoError,
+    io: std::Io,
+) !std::IoError {
+    var listener = try net::Listener.open("peer:80", io)
+    let accepted: u32
+    taskgroup (io) {
+        accepted = try spawn peer(mut listener, plan, io)
+        let client = http::Client.new(http::ClientConfig.standard())
+        let request = http::ClientRequest.new(http::Method.Get, "http://peer/items")
+        var r: http::ClientResponse = try client.send(request, io.within(5s))
+        testing::expect(r.body->read_up_to(10, io.within(6s)).error == std::IoError.TimedOut)
+        try retry(mut r, io)
+    }
+    testing::expect(accepted == 1)
+}
+
+fn retry_prefix(r: mut http::ClientResponse, io: std::Io) !std::IoError {
+    testing::expect(try r.body->read_up_to(2, io.within(1s)) == "he")
+    testing::expect(r.body->read_up_to(usize.MAX, io.within(8s)).error == std::IoError.TimedOut)
+    testing::expect(try r.body->read_all(8, io.within(12s)) == "lloworld")
+}
+
+fn broken_prefix(r: mut http::ClientResponse, io: std::Io) !std::IoError {
+    testing::expect(r.body->read_up_to(10, io.within(9s)).error == std::IoError.BadResponse)
+    testing::expect(r.body->read_up_to(1, io.within(1s)).error == std::IoError.BadResponse)
+}
