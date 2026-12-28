@@ -211,7 +211,7 @@ fn (p: mut Parser)->postfix_suffixes(
             return e
         }
         p->advance()
-        let n: Token = p->peek()
+        let n: Token = p->member_token()
         if t.tag == Tag.Dot && n.tag == Tag.Question {
             p->advance()
             p->unwrap_habit(t.start, "there is no `.?`", e)
@@ -301,14 +301,25 @@ fn (p: mut Parser)->postfix_suffixes(
             e = p->new_expr(start, p.last_end(), ast::ExprKind.Bad)
             continue
         }
-        let name_tok: Token
-        if p.after_dot_is_field(t) && n.tag.is_reserved() {
-            name_tok = p->advance()
+        let name: ast::Name
+        let end: u32
+        if n.tag == Tag.Ident || (p.after_dot_is_field(t) && n.tag.is_reserved()) {
+            p->advance()
+            name = ast::Name.span(n.start, n.end)
+            end = n.end
         } else {
-            let what: String = "a field or a function name after `${p.text(t)}`"
-            name_tok = try p->expect(Tag.Ident, what)
+            let message = "expected a field or a function name after `${p.text(t)}`, found ${p.describe(n)}"
+            if n.tag != Tag.Less && !missing_name_before(n.tag) {
+                return p->fail(n.start, message, null)
+            }
+            p->report(t.end, "syntax", message, "write the member name after `${p.text(t)}`")
+            name = ast::Name.span(t.end, t.end)
+            if p->skip_missing_literal() {
+                end = p.last_end()
+            } else {
+                end = t.end
+            }
         }
-        let name = ast::Name.span(name_tok.start, name_tok.end)
         let bad: ?ast::ExprRef = try p->go_wait_group(e, name)
         if bad != null {
             e = bad
@@ -322,13 +333,13 @@ fn (p: mut Parser)->postfix_suffixes(
             } else {
                 arrow = null
             }
-            e = try p->type_args_use(start, name, name_tok.end, type_args, e, arrow)
+            e = try p->type_args_use(start, name, end, type_args, e, arrow)
             continue
         }
         if t.tag == Tag.Arrow && p->peek().tag != Tag.Lparen {
             e = p->new_expr(
                 start,
-                name_tok.end,
+                end,
                 ast::ExprKind.Field{ object: e, name: name, colons: false, arrow: t.start },
             )
             continue
@@ -360,7 +371,7 @@ fn (p: mut Parser)->postfix_suffixes(
             } else {
                 e = p->new_expr(
                     start,
-                    name_tok.end,
+                    end,
                     ast::ExprKind.Field{ object: e, name: name, colons: false, arrow: null },
                 )
             }
@@ -487,10 +498,14 @@ fn is_expr_space(b: u8) bool {
 
 // Reads a lowercase function's type arguments, or null if the tokens are comparisons.
 pub fn (p: mut Parser)->call_type_args(name: ast::Name) ?ast::Ref<ast::TypeArgs>!Error {
-    if name.text(p.src)[0] >= 'A' && name.text(p.src)[0] <= 'Z' {
+    let first: Token = p->peek()
+    if first.tag != Tag.Less && first.tag != Tag.ColonColon {
         return null
     }
-    let first: Token = p->peek()
+    let text: String = name.text(p.src)
+    if text.len() != 0 && text[0] >= 'A' && text[0] <= 'Z' {
+        return null
+    }
     let colons: bool = first.tag == Tag.ColonColon && p->peek_next().tag == Tag.Less
     if !colons && !(first.tag == Tag.Less && p.type_args_call_ahead()) {
         return null
@@ -899,6 +914,34 @@ fn (p: mut Parser)->index_bounds(object: ast::ExprRef, open: Token) ast::ExprRef
     )
 }
 
+fn missing_name_before(tag: Tag) bool {
+    match tag {
+        Tag.Newline,
+        Tag.Eof,
+        Tag.Lparen,
+        Tag.Rparen,
+        Tag.Comma,
+        Tag.Lbracket,
+        Tag.Rbracket,
+        Tag.Lbrace,
+        Tag.Rbrace,
+        Tag.Semicolon,
+        Tag.FatArrow,
+        Tag.Dot,
+        Tag.Arrow,
+        Tag.Equal => return true
+        Tag.Ident, Tag.Less => return false
+        _ => return ast::BinOp.from_token(null, tag) != null
+    }
+}
+
+// Look for a real close at most once per argument list, and only if a
+// newline or an unexpected token could end the call early.
+struct CallScan {
+    first: usize = 0,
+    closes: ?bool = null,
+}
+
 // Reads the arguments of the call that starts at `start`, from `(` through `)`.
 pub fn (p: mut Parser)->parse_args(start: u32) ast::Run<ast::ExprRef>!Error {
     let open: Token = p->advance()
@@ -907,7 +950,10 @@ pub fn (p: mut Parser)->parse_args(start: u32) ast::Run<ast::ExprRef>!Error {
     p.in_header = false
     let outer: ?List<Spread> = mem::replace(mut p.spreads, List<Spread>.new())
     let base: usize = p.expr_items.len()
+    let outer_call: CallScan = p.call
+    p.call = CallScan{ first: p.pos, .. }
     let result: ast::Run<ast::ExprRef>!Error = p->read_args(start, open, base)
+    p.call = outer_call
     p.expr_items->keep_first(base)
     p.spreads = own outer
     p.in_header = in_header
@@ -917,10 +963,134 @@ pub fn (p: mut Parser)->parse_args(start: u32) ast::Run<ast::ExprRef>!Error {
     return result
 }
 
+// When a line at the caller's indentation could be the next statement,
+// leave it there only if this call cannot close. An argument can itself
+// contain braced blocks, so only the enclosing block's end is decisive.
+fn (p: mut Parser)->after_unclosed_call(start: u32, next: Token) bool {
+    let line: String = p.src.line_text(p.src.line_col(start).line)
+    if usize(p.src.line_col(next.start).col) > guard_indent(line) + 1 {
+        return false
+    }
+    return !p->call_closes()
+}
+
+fn (p: mut Parser)->call_closes() bool {
+    let known: ?bool = p.call.closes
+    if known != null {
+        return known
+    }
+    let found: bool = p.scan_close()
+    p.call.closes = found
+    return found
+}
+
+// Start at the open, not the member: a literal can have a `}` before the call's `)`.
+fn (p: Parser).scan_close() bool {
+    var parens: usize = 0
+    var braces: usize = 0
+    for token in p.tokens[p.call.first..] {
+        match token.tag {
+            Tag.Lparen => parens += 1
+            Tag.Rparen => {
+                if parens == 0 {
+                    return true
+                }
+                parens -= 1
+            }
+            Tag.Lbrace => braces += 1
+            Tag.Rbrace => {
+                if braces == 0 {
+                    return false
+                }
+                braces -= 1
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Inside a closed call, a newline is whitespace even after a member operator.
+// Otherwise don't take the next statement's first word for a member.
+fn (p: mut Parser)->member_ends_line(at: usize) bool {
+    return p.tokens[at].tag == Tag.Newline && p.call.first != 0 && !p->call_closes()
+}
+
+fn (p: mut Parser)->member_token() Token {
+    if p->member_ends_line(p.pos) {
+        return p.tokens[p.pos]
+    }
+    return p->peek()
+}
+
+// The missing name can be a type or variant. Its fields are not another
+// statement, nor do their commas belong to the enclosing call.
+fn (p: mut Parser)->skip_missing_literal() bool {
+    if (
+        p.tokens[p.pos].tag == Tag.Lbrace
+        && !p.in_header
+        && p.named_literal_form(p.pos) == LiteralAhead.Yes
+    ) {
+        p.pos += 1
+        p->skip_braces()
+        return true
+    }
+    return false
+}
+
 fn (p: mut Parser)->read_args(start: u32, open: Token, base: usize) ast::Run<ast::ExprRef>!Error {
     var words = List<usize>.new()
-    for p->peek().tag != Tag.Rparen {
+    var missing = false
+    for {
         let t: Token = p->peek()
+        if (
+            p.tokens[p.pos - 1].tag == Tag.Newline
+            && t.tag != Tag.Rparen
+            && p.call.closes != true
+            && p->after_unclosed_call(start, t)
+        ) {
+            break
+        }
+        match t.tag {
+            Tag.Rparen => break
+            Tag.Comma => {
+                p->report(
+                    t.start,
+                    "syntax",
+                    "expected an expression, found `,`",
+                    "write an argument before the comma or remove it",
+                )
+                missing = true
+                p.expr_items->push(p->new_expr(t.start, t.start, ast::ExprKind.Bad))
+                p->advance()
+                continue
+            }
+            Tag.Eof,
+            Tag.Rbrace,
+            Tag.Rbracket,
+            Tag.Semicolon,
+            Tag.KwLet,
+            Tag.KwVar,
+            Tag.FatArrow => break
+            // A binary operator with a right operand can follow the missing
+            // close. Leave a lone operator to the operator-value diagnostic.
+            Tag.EqualEqual,
+            Tag.BangEqual,
+            Tag.Greater,
+            Tag.GreaterEqual,
+            Tag.LessEqual,
+            Tag.LessLess,
+            Tag.AmpAmp,
+            Tag.Plus,
+            Tag.Slash,
+            Tag.Percent,
+            Tag.Caret => {
+                if starts_operand(p.peek_at(1)) {
+                    break
+                }
+            }
+            _ => {}
+        }
         if p.is_word(t, "params") && p->peek_next().tag == Tag.Equal {
             return p->fail(
                 t.start,
@@ -1005,13 +1175,80 @@ fn (p: mut Parser)->read_args(start: u32, open: Token, base: usize) ast::Run<ast
                 p.expr_items->push(try p->parse_value())
             }
         }
-        if p->peek().tag != Tag.Comma {
+        let next: Token = p->peek()
+        if next.tag == Tag.Comma {
+            p->advance()
+        } else if (
+            next.tag != Tag.Rparen
+            && (starts_operand(next) || p.is_keyword(next, "mut") || p.is_keyword(next, "own"))
+            && p->call_closes()
+        ) {
+            p->report(
+                next.start,
+                "syntax",
+                "expected `,` or `)` after the argument, found ${p.describe(next)}",
+                "separate the arguments with `,`",
+            )
+            missing = true
+        } else if (
+            next.tag != Tag.Rparen
+            && next.tag != Tag.Rbracket
+            && next.tag != Tag.Rbrace
+            && p->call_closes()
+        ) {
+            // Only diagnose a bad separator after an argument. At an empty
+            // slot a binary operator may belong to the enclosing expression.
+            return p->fail(
+                next.start,
+                "expected `,` or `)` after the argument, found ${p.describe(next)}",
+                "check the argument and its separator",
+            )
+        } else {
             break
         }
-        p->advance()
     }
-    let close: Token = try p->close_paren(open)
+    let close: Token = p.tokens[p.pos]
     p.paren_depth -= 1
+    if close.tag == Tag.Rparen {
+        p.pos += 1
+    } else {
+        if p.tokens[p.pos - 1].tag != Tag.Newline && starts_operand(close) {
+            return p->fail(
+                close.start,
+                "expected `,` or `)` after the argument, found ${p.describe(close)}",
+                "separate the arguments with `,`",
+            )
+        }
+        p->report(
+            open.start,
+            "syntax",
+            "this `(` is not closed",
+            "finish the argument list and close it with `)`",
+        )
+    }
+    if close.tag != Tag.Rparen || missing {
+        // peek skipped newlines inside the call. Give the following statement
+        // its boundary back, but only after a real close has failed.
+        for p.tokens[p.pos - 1].tag == Tag.Newline {
+            p.pos -= 1
+        }
+        var call = ast::UnfinishedCall{ start: start, end: p.last_end(), open: open.start, .. }
+        var i: usize = p.call.first
+        for arg in p.expr_items[base..] {
+            for i < p.pos && p.tokens[i].start < p.arena.expr(arg).end {
+                i += 1
+            }
+            for i < p.pos && p.tokens[i].tag == Tag.Newline {
+                i += 1
+            }
+            if i < p.pos && p.tokens[i].tag == Tag.Comma {
+                call.commas->push(p.tokens[i].start)
+                i += 1
+            }
+        }
+        p.arena.unfinished->push(own call)
+        return p->save_operands(base)
+    }
     let spreads: ?List<Spread> = mem::replace(mut p.spreads, null)
     if spreads != null {
         for s in spreads {

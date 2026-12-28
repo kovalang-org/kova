@@ -237,7 +237,12 @@ pub fn (p: mut Parser)->literal_after(
     object: ast::ExprRef,
     variant: ast::Name,
 ) ?ast::ExprRef!Error {
-    if p->peek().tag != Tag.Lbrace || variant.text(p.src)[0] < 'A' || variant.text(p.src)[0] > 'Z' {
+    if (
+        p->peek().tag != Tag.Lbrace
+        || variant.spelling.size() == 0
+        || variant.text(p.src)[0] < 'A'
+        || variant.text(p.src)[0] > 'Z'
+    ) {
         return null
     }
     let node: ast::Expr = p.arena.expr(object)
@@ -1553,6 +1558,9 @@ fn (p: mut Parser)->primary_ident(t: Token) ast::ExprRef!Error {
     }
     p->advance()
     var after: Tag = p->peek().tag
+    if after == Tag.ColonColon && p->missing_path_member() {
+        return try p->missing_path_name(ast::Name.span(t.start, t.end))
+    }
     if after == Tag.ColonColon && p.is_word(t, "c") {
         let module = ast::Name.span(t.start, t.end)
         return try p->c_path(module)
@@ -1703,6 +1711,39 @@ fn (p: mut Parser)->primary_type_member(t: Token, name: ast::Name) ast::ExprRef!
     )
 }
 
+fn (p: mut Parser)->missing_path_member() bool {
+    return (
+        p->member_ends_line(p.pos + 1) || missing_name_before(p.tokens[p.next_in_expr(p.pos)].tag)
+    )
+}
+
+fn (p: mut Parser)->missing_path_name(module: ast::Name) ast::ExprRef!Error {
+    let sep: Token = p->advance()
+    let next: Token = p->member_token()
+    p->skip_missing_literal()
+    p->report(
+        sep.end,
+        "syntax",
+        "expected a name after `::`, found ${p.describe(next)}",
+        "write the name from the module after `::`",
+    )
+    var args = ast::Run<ast::ExprRef>{ .. }
+    if next.tag == Tag.Lparen {
+        args = try p->parse_args(module.start)
+    }
+    return p->new_expr(
+        module.start,
+        p.last_end(),
+        ast::ExprKind.PathCall{
+            module: module,
+            name: ast::Name.span(sep.end, sep.end),
+            args: args,
+            value: next.tag != Tag.Lparen,
+            type_args: null,
+        },
+    )
+}
+
 fn (p: mut Parser)->primary_qualified(t: Token, name: ast::Name) ast::ExprRef!Error {
     p->advance()
     let builtin: bool = checked::Type.from_name(name.text(p.src)) != null
@@ -1715,6 +1756,9 @@ fn (p: mut Parser)->primary_qualified(t: Token, name: ast::Name) ast::ExprRef!Er
     var module: ast::Name = name
     var fn_tok: Token = first
     let next: Token = p->peek_next()
+    if p.tokens[p.pos].tag == Tag.ColonColon && p->missing_path_member() {
+        return try p->missing_path_name(p->path_name(t.start, first.end))
+    }
     let third_called: bool = (
         next.tag.is_reserved()
         && p.pos + 2 < p.tokens.len()

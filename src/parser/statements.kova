@@ -211,6 +211,14 @@ fn (p: mut Parser)->read_body(
     body_of: String,
     stmts: mut List<ast::Stmt>,
 ) ast::Block!Error {
+    if p.unfinished_head() {
+        return ast::Block{
+            stmts: ast::Stmts{ .. },
+            incomplete: true,
+            start: p.last_end(),
+            end: p.last_end(),
+        }
+    }
     if !p.braceless_ahead() {
         return try p->read_block(kw, what, open_what, mut stmts)
     }
@@ -316,6 +324,29 @@ fn (p: mut Parser)->expect_brace(open_what: String) Token!Error {
     return try p->expect(Tag.Lbrace, open_what)
 }
 
+// A head still being written has already reported the missing member or
+// close. Keep its expression without taking the next statement for a body.
+fn (p: Parser).unfinished_head() bool {
+    match p.tokens[p.pos].tag {
+        Tag.Newline, Tag.Rbrace, Tag.Eof => {}
+        _ => return false
+    }
+    var i: usize = p.pos - 1
+    for i > 0 && p.tokens[i].tag == Tag.Rparen {
+        i -= 1
+    }
+    match p.tokens[i].tag {
+        Tag.Dot, Tag.Arrow, Tag.ColonColon => return true
+        _ => {}
+    }
+    return p.unfinished_call_at(p.last_end())
+}
+
+fn (p: Parser).unfinished_call_at(end: u32) bool {
+    let n: usize = p.arena.unfinished.len()
+    return n != 0 && p.arena.unfinished[n - 1].end == end
+}
+
 // Reads `match` even in value position so a caller can diagnose that use.
 pub fn (p: mut Parser)->parse_match() ast::ExprRef!Error {
     var unused = List<ast::Stmt>.new()
@@ -381,6 +412,15 @@ fn (p: mut Parser)->match_subject_and_arms(
         )
     } else {
         subject = value
+    }
+    if p.unfinished_head() {
+        return p->new_expr(
+            kw.start,
+            p.last_end(),
+            ast::ExprKind.Match{
+                value: ast::Match{ subject: subject, arms: ast::Run<ast::Arm>{ .. }, go: go, .. },
+            },
+        )
     }
     try p->expect_brace("`{` after the value the `match` is on")
     p.in_header = false
@@ -2091,6 +2131,9 @@ fn (p: mut Parser)->parse_debug_print() ast::DebugPrint!Error {
     }
     let args: ast::Run<ast::ExprRef> = try p->parse_args(kw.start)
     let end: u32 = p.last_end()
+    if p.unfinished_call_at(end) {
+        return Error.Syntax
+    }
     if args.len() == 1 {
         return ast::DebugPrint{ start: kw.start, value: p.arena.operands.get(args)[0], end: end }
     }

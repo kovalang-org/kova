@@ -212,3 +212,130 @@ test "discovery stops after the last possible import, not the first declaration"
         }
     }
 }
+
+test "a missing member keeps the receiver and an empty name at the operator end" {
+    for text in ["x.\n", "x->\n", "m::\n", "m::sub::\n"] {
+        var p: Parser = parser_for_test(text.clone())
+        let e: ast::ExprRef = try p->parse_expr()
+        let end = u32(text.len() - 1)
+        testing::expect(p.arena.expr(e).end == end)
+        let k: ast::ExprKind = p.arena.expr(e).kind
+        match k {
+            ast::ExprKind.Field => {
+                testing::expect(p.source(k.object) == "x")
+                testing::expect(k.name.spelling.is_source_span(end, end))
+                testing::expect((k.arrow != null) == (end == 3))
+            }
+            ast::ExprKind.PathCall => {
+                testing::expect(k.module.text(p.src) == text[0..<(text.len() - 3)])
+                testing::expect(k.name.spelling.is_source_span(end, end))
+            }
+            _ => panic("expected a member")
+        }
+        testing::expect(p.diags.items.len() == 1 && p->peek().tag == Tag.Newline)
+    }
+}
+
+test "an unclosed call keeps just its own commas and leaves the next statement" {
+    var p: Parser = parser_for_test("f(g(x, y),\n  z,\nlet next = 1")
+    let e: ast::ExprRef = try p->parse_expr()
+    testing::expect(p.arena.unfinished_call(e))
+    let call: ast::UnfinishedCall = p.arena.unfinished[0]
+    testing::expect(call.open == 1 && call.end == 15)
+    testing::expect(call.commas.len() == 2 && call.commas[0] == 9 && call.commas[1] == 14)
+    let k: ast::ExprKind = p.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Call => {
+            let args: []ast::ExprRef = p.arena.operands.get(k.args)
+            testing::expect(k.callee.text(p.src) == "f" && args.len() == 2)
+            testing::expect(!p.arena.unfinished_call(args[0]))
+            testing::expect(p.source(args[0]) == "g(x, y)" && p.source(args[1]) == "z")
+        }
+        _ => panic("expected a call")
+    }
+    testing::expect(p.diags.items.len() == 1 && p->advance().tag == Tag.Newline)
+    testing::expect(p->peek().tag == Tag.KwLet)
+}
+
+test "a real closing parenthesis wins even after a newline or missing argument" {
+    for text in ["f(\n  x,\n  y,\n)", "f(\nx,\ny\n)", "f(, y)"] {
+        var p: Parser = parser_for_test(text.clone())
+        let e: ast::ExprRef = try p->parse_expr()
+        testing::expect(p->peek().tag == Tag.Eof)
+        testing::expect(p.arena.unfinished_call(e) == (text[2] == ','))
+        testing::expect(p.diags.items.len() == usize(text[2] == ','))
+        let k: ast::ExprKind = p.arena.expr(e).kind
+        match k {
+            ast::ExprKind.Call => {
+                let args: []ast::ExprRef = p.arena.operands.get(k.args)
+                testing::expect(args.len() == 2 && p.source(args[1]) == "y")
+            }
+            _ => panic("expected a call")
+        }
+    }
+}
+
+test "an open call does not take the next statement as its argument" {
+    var p: Parser = parser_for_test("f(\nnext()\n}")
+    let e: ast::ExprRef = try p->parse_expr()
+    testing::expect(p.arena.unfinished_call(e) && p.source(e) == "f(")
+    testing::expect(p->advance().tag == Tag.Newline)
+    let next: Token = p->peek()
+    testing::expect(p.is_word(next, "next"))
+}
+
+test "a lone comparison is not a missing call close" {
+    var p: Parser = parser_for_test("callback(==)")
+    let e: ast::ExprRef!Error = p->parse_expr()
+    testing::expect(e.error != null)
+    testing::expect(p.diags.items.len() == 1)
+    testing::expect(p.diags.items[0].message.contains("not a function value"))
+}
+
+test "an unclosed argument ending in a member does not take the next statement's name" {
+    for text in ["f(x.\nnext()", "f(x->\nnext()", "f(m::\nnext()"] {
+        var p: Parser = parser_for_test(text.clone())
+        let e: ast::ExprRef = try p->parse_expr()
+        testing::expect(p.arena.unfinished_call(e))
+        testing::expect(p.diags.items.len() == 2)
+        testing::expect(p->advance().tag == Tag.Newline)
+        let next: Token = p->peek()
+        testing::expect(p.is_word(next, "next"))
+    }
+    var p: Parser = parser_for_test("f(x.\nnext())")
+    let e: ast::ExprRef = try p->parse_expr()
+    testing::expect(!p.arena.unfinished_call(e) && p.diags.items.len() == 0)
+}
+
+test "missing names before literal fields leave the enclosing call intact" {
+    for text in ["f(T.{ x: 1 }, y)", "f(m::{ x: T{ .. } }, y)"] {
+        var p: Parser = parser_for_test(text.clone())
+        let e: ast::ExprRef = try p->parse_expr()
+        testing::expect(p->peek().tag == Tag.Eof)
+        testing::expect(!p.arena.unfinished_call(e) && p.diags.items.len() == 1)
+    }
+}
+
+test "an unexpected token before a real close is not an unclosed call" {
+    var p: Parser = parser_for_test("f(1 ::x)")
+    let e: ast::ExprRef!Error = p->parse_expr()
+    testing::expect(e.error != null)
+    testing::expect(p.diags.items.len() == 1 && p.diags.items[0].message.contains("found `::`"))
+}
+
+test "an unfinished call counts the comma after a variant with no name" {
+    var p: Parser = parser_for_test("f(T.{ x: 1 },")
+    let e: ast::ExprRef = try p->parse_expr()
+    testing::expect(p.arena.unfinished_call(e))
+    let call: ast::UnfinishedCall = p.arena.unfinished[0]
+    testing::expect(call.commas.len() == 1 && call.commas[0] == 12)
+}
+
+test "an enclosing parenthesis does not close an unfinished inner call" {
+    for text in ["f([u8( ])", "((usize( << 8) | y)"] {
+        var p: Parser = parser_for_test(text.clone())
+        let e: ast::ExprRef = try p->parse_expr()
+        testing::expect(p.source(e) == text)
+        testing::expect(p.arena.unfinished.len() == 1 && p.diags.items.len() == 1)
+    }
+}

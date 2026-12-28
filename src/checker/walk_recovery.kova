@@ -2,6 +2,104 @@
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::tables
+
+// A type can stand before a dot too. Do not diagnose it as a value just
+// because there is no member to look up yet.
+fn (s: mut Walk)->unfinished_member(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(object).kind
+    match k {
+        ast::ExprKind.Name => {
+            let text: String = src.spelling(k.text)
+            if (
+                s.slot(text) == 0
+                && (
+                    b.scope.lookup(b.types, text) != null
+                    || b->spelled_type(src, text, a.expr(object).start) != checked::ERR
+                )
+            ) {
+                return s->malformed(a, e)
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if k.value && b.names_c_type(src, k) {
+                return s->malformed(a, e)
+            }
+        }
+        _ => {}
+    }
+    // As for a complete field read, another field may already have moved.
+    let outer: ?u32 = s.base_expr
+    s.base_expr = object.strip_parens(a).index
+    s->expr(mut b, src, a, object, checked::ERR)
+    s.base_expr = outer
+    return s->malformed(a, e)
+}
+
+// Resolve the arguments that are present without committing a call or
+// diagnosing its arity. An empty argument still occupies a parameter slot.
+fn (s: mut Walk)->unfinished_arguments(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    args: []ast::ExprRef,
+    params: []tables::ParamType,
+) checked::Type {
+    for i, arg in args {
+        var hint: checked::Type = checked::ERR
+        if i < params.len() {
+            hint = params[i].type
+        }
+        let k: ast::ExprKind = a.expr(arg).kind
+        var value: ast::ExprRef = arg
+        match k {
+            // A callback needs the formal's capture and borrow rules. Walking
+            // it as an ordinary value would reject a valid argument.
+            ast::ExprKind.Bad, ast::ExprKind.Anon => continue
+            ast::ExprKind.Give => value = k.value
+            ast::ExprKind.BorrowMut => value = k.value
+            _ => {}
+        }
+        // Without a formal there is no evidence for or against a literal's type.
+        if hint == checked::ERR && (parser::needs_context(value, a) || means_null(a, value)) {
+            continue
+        }
+        let before: usize = s.reports.items.len()
+        let refusal: usize = s.refusal
+        let failure: WalkFailure = s.failure
+        let clean: bool = s.reason == 0
+        s->expr(mut b, src, a, value, hint)
+        if !clean {
+            continue
+        }
+        // Without a separator or close the tail may have the wrong shape:
+        // in `f(g(x, y)` the comma might belong to f. Even with a separator,
+        // only a complete call can decide how a callback is passed or typed.
+        let tail: bool = a.expr(arg).end == a.expr(e).end
+        if !tail {
+            if s.reports.items.len() != before + 1 {
+                continue
+            }
+            let name: String = s.reports.items[before].name
+            if name != "callback-escape" && name != "generic-value" {
+                continue
+            }
+        }
+        s.reports.items->keep_first(before)
+        s.reason = 0
+        s.refusal = refusal
+        s.failure = failure
+    }
+    return s->malformed(a, e)
+}
 
 // A plain let that reads a rejected parameter gets the same error value
 // as the parameter read. Do not treat untyped literals as failed formals.
