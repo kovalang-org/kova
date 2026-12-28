@@ -584,8 +584,9 @@ fn (t: CheckTarget).check(
             }
         }
     }
+    trial.input.tidy = !t.release && !inv.enabled && env::get("KOVA_INTERNAL_TIDY", io) == "1"
     var kept = CheckIndex{ .. }
-    let checked_: CheckAttempt!tables::RowError = trial->indexed(
+    let checked_: CheckAttempt!tables::RowError = trial->tidy(
         t,
         resolved,
         library,
@@ -809,6 +810,8 @@ struct CheckInput {
     internals: List<String> = List<String>.new(),
     std_texts: ?List<String> = null,
     collect_types: bool = false,
+    tidy: bool = false,
+    tidy_file: ?String = null,
     sanitized: bool = false,
     build_for: target::Target,
     checked_heap: bool = false,
@@ -1115,7 +1118,15 @@ fn (input: CheckInput).attempt(
         plan.passed = assets.later.passed
     }
     if plan != null {
-        plan.names_of = input.names_of.clone()
+        if input.tidy_file != null {
+            // A preceding editor check may have indexed the same text without
+            // asking for types. Check the saved file even when unchanged.
+            plan.names_of = checker::NamesOf.Files{
+                names: List<String>.from([input.tidy_file.clone()]),
+            }
+        } else {
+            plan.names_of = input.names_of.clone()
+        }
         let asked: tables::Request = input.request(read.packages.clone(), io)
         if !plan.has_context(asked) {
             assets.later.run = SliceRun{ full: "context", .. }
@@ -1758,6 +1769,15 @@ fn (input: CheckInput).attempt(
     if input.record_graphs {
         image.origins = checker::GraphKeys.new()
     }
+    if input.tidy_file != null {
+        for u in mut units {
+            u.typed = (
+                input.tidy_file == u.src.name
+                && u.src.editable()
+                && input.inputs.replaced.len() == 0
+            )
+        }
+    }
     var typed = checker::Typed.new()
     for r in input.inputs.replaced {
         if r.edit.len() != 0 {
@@ -1933,7 +1953,7 @@ fn (input: CheckInput).attempt(
                 }
                 let again: ?CheckAttempt = input.write_types(
                     mut assets,
-                    typed.edits(sources),
+                    typed.edits_for(sources, input.tidy),
                     sources,
                     mut reports,
                     rewrites,
@@ -2510,22 +2530,20 @@ fn (input: CheckInput).write_types(
 ) ?CheckAttempt {
     var trial: CheckInput = input.clone()
     for change in rewrites {
-        if trial.inputs->record_rewrite(change.name, change.text.clone()).error != null {
-            panic("a second check cannot write local types")
-        }
+        trial.inputs->stage(change)
     }
     if files.len() == 0 {
         return null
     }
     for file in files {
         let src: diag::Source = sources[file.file]
-        trial.inputs.replaced->push(
-            ReplacedSource{
-                file: src.name.clone(),
-                text: diag::apply_edit(src.text, file.pieces),
-                ..
-            },
-        )
+        if (
+            automatic(checker::UNTYPED_LOCAL, file.pieces, diag::VerifyEdit.None, src)
+            != Automatic.Type
+        ) {
+            return null
+        }
+        trial.inputs.replaced->push(ReplacedSource.edited(src, file.pieces))
     }
     // The shared check formats each proposed file before checking it. No
     // rewrite reaches disk until the whole package passes with those texts.
@@ -2540,12 +2558,17 @@ fn (input: CheckInput).write_types(
                 )
                 for file in files {
                     let name: String = sources[file.file].name
+                    var written = ""
+                    if input.tidy {
+                        written = written_at(sources[file.file], file.pieces)
+                    }
                     again.rewrites->push(
                         SourceRewrite{
                             sub_path: name.clone(),
                             name: name.clone(),
                             text: trial.text_checked(name, again.snapshot.sources, formatted),
                             typed: true,
+                            written: own written,
                         },
                     )
                 }

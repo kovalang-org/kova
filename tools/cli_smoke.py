@@ -157,7 +157,75 @@ def editor_worker(kova, work, env):
     for text in (formatted, 'fn broken('):
         files[standalone] = text
         assert ask('format', standalone, at=at)['text'] is None
+    # Tidy reads both unsaved texts but changes only the requested one. A
+    # check at this same version must not hide the outstanding local types.
+    files = {standalone: 'fn grow(xs: mut List<String>) {\n    xs->push("a")\n}\n',
+             test: 'test "💡" {\n    var xs = List<String>.new()\n    let x = "x".clone()\n'
+                   '    xs.push(x)\n    grow(xs)\n    let n = xs.len()\n    if n == 0 {panic("bad")}\n}\n'}
+    here = dict(path=str(test))
+    assert ask('tidy', standalone, at=at) == dict(edits=[], left=0)
+    assert ask(target=standalone)['errors']
+    expected = (files[test].replace('xs.push(x)', 'xs->push(own x)').replace('grow(xs)', 'grow(mut xs)')
+                .replace('let x =', 'let x: String =').replace('let n =', 'let n: usize ='))
+    tidy = ask('tidy', standalone, at=here)
+    assert tidy == dict(edits=[dict(**here, range=[0, 0, 8, 0], text=expected)], left=0), tidy
+    files[test] = expected
+    assert ask('tidy', standalone, at=here) == dict(edits=[], left=0)
+    files[test] = expected.replace('var xs', 'let xs').replace('grow(mut xs)', 'grow(xs)').replace('    xs->push(own x)\n', '')
+    assert ask('tidy', standalone, at=here) == dict(edits=[], left=1)
+    files[test] = expected.replace('own x', 'x').replace('grow(mut xs)', 'xs->push(own x)')
+    assert ask('tidy', standalone, at=here) == dict(edits=[], left=1)
+    files[test] = expected.replace('grow(mut xs)', 'grow(own xs)')
+    assert not ask('tidy', standalone, at=here)['edits']
+    files[test] = expected.replace('grow(mut xs)', 'grow(xs)') + 'fn broken('
+    assert not ask('tidy', standalone, at=here)['edits']
+    del files[test]
+    assert not ask('tidy', standalone, at=here)['edits']
+    files = {standalone: 'fn size(s: String) usize {let b = s.bytes()\nreturn b.len()}\n'}
+    assert ask('tidy', standalone, at=at)['edits'][0]['text'] == files[standalone].replace('b =', 'b: []u8 =')
+    # A join can remember just one move, but neither arm may give x away.
+    helpers = ('fn take(_: own String) {}\nfn inspect(f: fn() usize) usize {return f()}\n'
+               'fn grow(xs: mut List<String>) {xs->push("ok")}\n')
+    files = {standalone: helpers + 'fn read(xs: List<String>) {grow(xs)}\n'}
+    assert ask('tidy', standalone, at=at) == dict(edits=[], left=1)
+    for body in ('for i in 0..<2 {take(x)}',
+                 'take(x)\nif inspect(fn() usize {return x.len()}) == 0 {panic("empty")}',
+                 'if b {take(x)} else {take(x)}\ntake(x)',
+                 'match x.len() {0 => take(x)\n_ => take(x)}\ntake(x)',
+                 'match b {true => take(x)\nfalse => take(x)}\n'
+                 'if inspect(fn() usize {return x.len()}) == 0 {panic("empty")}',
+                 'if b {take(x)}\ntake(x)'):
+        files[standalone] = helpers + 'fn run(b: bool) {\nlet x: String = "a".clone()\n' + body + '\n}\n'
+        refused = ask('tidy', standalone, at=at)
+        assert not refused['edits'] and refused['left'], (body, refused)
+    files[standalone] = helpers + 'fn run(b: bool, x: own String) {if b {take(x)} else {take(x)}}\n'
+    assert ask('tidy', standalone, at=at)['edits'][0]['text'] == files[standalone].replace('take(x)', 'take(own x)')
+    # The missing mut stopped the call before its second argument. That
+    # argument still needs x, even if the first walk couldn't see the read.
+    files[standalone] = (helpers + 'fn add(xs: mut List<String>, s: String) {xs->push(s.clone())}\n'
+                         'fn run(x: own String) {var xs = List<String>.new()\ntake(x)\nadd(xs, x)}\n')
+    partial = ask('tidy', standalone, at=at)
+    assert partial['edits'][0]['text'] == files[standalone].replace('add(xs,', 'add(mut xs,') and partial['left'] == 1
+    files[standalone] = ('import std\nstruct Res implements std::Cleanup {name: String,}\n'
+                         'fn (r: mut Res)->cleanup() {if r.name.len() == 0 {panic("empty")}}\n'
+                         + helpers + 'fn run() {let r = Res{name: "x"}\ntake(r.name)}\n')
+    assert any(e['name'] == 'move-field' for e in ask(target=standalone)['errors'])
+    assert not ask('tidy', standalone, at=at)['edits']
+    # Even a chain longer than the pass limit keeps the proven prefix.
+    depth = 55
+    files[standalone] = ('fn put(xs: mut List<u32>, x: u32) u32 {xs->push(x)\nreturn x}\nfn run() u32 {\n'
+                         + ''.join(f'var v{i} = List<u32>.new()\n' for i in range(depth))
+                         + 'return ' + ''.join(f'put(v{i}, ' for i in range(depth)) + '1' + ')' * depth + '\n}\n')
+    progress = ask('tidy', standalone, at=at)
+    assert progress['edits'] and 'put(mut v0,' in progress['edits'][0]['text'], progress
     assert not standalone.exists() and before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+    # An explicit selection stays narrow even with automatic marks enabled.
+    original = (ROOT / 'tests/cases/tooling/dev_tidy/src/main.kova').read_bytes()
+    standalone.write_bytes(original)
+    result = subprocess.run([kova, 'check', '--apply=missing-arrow', standalone], capture_output=True,
+                            env=dict(env, KOVA_INTERNAL_TIDY='1'), timeout=30)
+    assert standalone.read_bytes() == original.replace(b'xs.push(s)', b'xs->push(s)'), result
 
 
 def scoped_failure(kova, work):

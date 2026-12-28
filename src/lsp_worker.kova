@@ -40,6 +40,11 @@ struct WorkerFormat implements serde::Serialize {
     text: ?String #key("text"),
 }
 
+struct WorkerTidy implements serde::Serialize {
+    edits: List<WorkerEdit> = List<WorkerEdit>.new() #key("edits"),
+    left: usize = 0 #key("left"),
+}
+
 struct WorkerFixes implements serde::Serialize {
     fixes: List<WorkerFix> = List<WorkerFix>.new() #key("fixes"),
 }
@@ -135,14 +140,18 @@ fn lsp_worker(io: std::Io) u8 {
         let answer = WorkerFormat{ text: request.format_open(files, io) }
         return worker_answer(answer, io)
     }
-    if request.job != "check" && request.job != "fixes" {
+    if request.job != "check" && request.job != "fixes" && request.job != "tidy" {
         return 2
     }
     var pins = package::Pins.new()
     pins.offline = true
-    let answer: WorkerCheck!std::IoError = request.check_open(files, mut pins, io)
+    var tidy = WorkerTidy{ .. }
+    let answer: WorkerCheck!std::IoError = request.check_open(files, mut pins, mut tidy, io)
     let missing: bool = pins.missing
     (own pins).finish(io)
+    if request.job == "tidy" {
+        return worker_answer(tidy, io)
+    }
     if request.job == "fixes" {
         var actions = WorkerFixes{ .. }
         if answer.error == null {
@@ -223,6 +232,7 @@ fn (r: WorkerRequest).format_open(files: Map<String, OpenText>, io: std::Io) ?St
 fn (r: WorkerRequest).check_open(
     files: Map<String, OpenText>,
     pins: mut package::Pins,
+    tidy: mut WorkerTidy,
     io: std::Io,
 ) WorkerCheck!std::IoError {
     if r.names && store::cache_path("lsp", io) == r.target {
@@ -320,11 +330,22 @@ fn (r: WorkerRequest).check_open(
     if wanted.len() != 0 {
         trial.input.names_of = checker::NamesOf.Files{ names: own wanted }
     }
+    if r.job == "tidy" {
+        if r.at == null || !files.contains(r.at.path) || !path::within(r.at.path, dir) {
+            return WorkerCheck{ .. }
+        }
+        let name: String = r.at.path.trim_prefix(dir).trim_prefix("/")
+        if t.opened == null || !t.opened.contains(name) || !name.ends_with(".kova") {
+            return WorkerCheck{ .. }
+        }
+        trial.input.tidy = true
+        trial.input.tidy_file = name.clone()
+    }
     trial.input.skip_format = true
     trial.input.batch = true
     var kept = CheckIndex{ .. }
     let library: ?StdInputs = trial.input.std_inputs(io)
-    let result: CheckAttempt!tables::RowError = trial->indexed(
+    let result: CheckAttempt!tables::RowError = trial->tidy(
         t,
         resolved,
         library,
@@ -341,6 +362,13 @@ fn (r: WorkerRequest).check_open(
         CheckAttempt.Refused => return WorkerCheck{ reason: result.gap.reason.clone(), .. }
         CheckAttempt.Checked => {
             var snapshot: FixSnapshot = own result.snapshot
+            if r.job == "tidy" && r.at != null {
+                let file: ?OpenText = files.get(r.at.path)
+                if file != null {
+                    tidy->answer(file, trial.input.tidy_file, snapshot, result.rewrites)
+                }
+                return WorkerCheck{ .. }
+            }
             if r.job == "fixes" {
                 if r.at == null || !snapshot->try_at(r.at, mut trial, io) {
                     return WorkerCheck{ .. }
@@ -529,4 +557,40 @@ fn (snapshot: FixSnapshot).worker_errors(
         out->push(own item)
     }
     return out
+}
+
+fn (answer: mut WorkerTidy)->answer(
+    file: OpenText,
+    name: ?String,
+    snapshot: FixSnapshot,
+    rewrites: []SourceRewrite,
+) {
+    for d in snapshot.diags {
+        if d.file == name && d.source_index < snapshot.sources.len() {
+            let how: Automatic = automatic(
+                d.name,
+                d.edit,
+                d.verify_edit,
+                snapshot.sources[d.source_index],
+            )
+            if how == Automatic.Mark || how == Automatic.Undecided {
+                answer.left += 1
+            }
+        }
+    }
+    // All passes refer to different texts. Give the editor one replacement
+    // against the document it sent, never ranges from a later check.
+    for change in rewrites {
+        if change.name == name {
+            let src = diag::Source.init(file.path.clone(), file.text.clone())
+            answer.edits->push(
+                WorkerEdit{
+                    path: file.path.clone(),
+                    range: worker_range(src, 0, u32(file.text.len())),
+                    text: change.text.clone(),
+                },
+            )
+            return
+        }
+    }
 }
