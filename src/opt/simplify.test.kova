@@ -587,6 +587,159 @@ test "threading the last bool join frees the short-circuit joins before it" {
     }
 }
 
+// `if !both(a, b)` of an inlined `both`, or with `kept` one that also returns the inverted bool.
+fn inverted_join(kept: bool) Simplified!core::Fault {
+    var b = PassGraph.of([Lane.Bool, Lane.Bool], Lane.Bool)
+    let right: BlockId = b.g->block([])
+    let short: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([Lane.Bool])
+    let yes: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    b->branch(FIRST, right, short)
+    b->begin(right)
+    b->jump(done, [SECOND])
+    b->begin(short)
+    b->jump(done, [b->literal(Lane.Bool, 0)])
+    b->begin(done)
+    let not: ValueId = b->compare(Comparison.Eq, b.param(done, 0), b->literal(Lane.Bool, 0))
+    b->branch(not, yes, no)
+    b->begin(yes)
+    if kept {
+        b->ret(not)
+    } else {
+        b->ret(b->literal(Lane.Bool, 1))
+    }
+    b->begin(no)
+    b->ret(b->literal(Lane.Bool, 0))
+    return try b->simplify(SimplifyParts{ branch_bools: true, .. }, false)
+}
+
+test "the inversion of a joined bool threads with its arms swapped" {
+    let out: Simplified = try inverted_join(false)
+    testing::expect(out.b.branches() == 2)
+    for i in out.b.g.inst_rows() {
+        match i.op {
+            Op.Compare => testing::expect(false)
+            _ => {}
+        }
+    }
+    // The way in with a false `both` ends in the arm of `!both`.
+    var at: BlockId = core::ENTRY
+    for _ in 0..<4 {
+        let term: Term = out.b.g.term_at(at)
+        match term {
+            Term.Branch => at = term.no
+            Term.Jump => at = term.to
+            _ => {}
+        }
+    }
+    testing::expect(out.b.constant(out.b.returned(at)) == 1)
+    testing::expect(!(try inverted_join(true)).changed)
+}
+
+// A loop that reads the hash seed under an inverted bool. The read moves out of the loop, to the
+// block that inverts: the nearest above it with one predecessor and instructions. With `split`,
+// that block follows a join by a jump alone, as promotion leaves a test.
+fn seed_under_inversion(split: bool) Simplified!core::Fault {
+    var b = PassGraph.of([Lane.Bool, Lane.Bool], WORD)
+    let left: BlockId = b.g->block([])
+    let right: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([Lane.Bool])
+    let head: BlockId = b.g->block([WORD, WORD])
+    let body: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    let row = core::CallRow{ callee: core::RUNTIME_HASH_SEED, .. }
+    let seed = Op.RuntimeCall{ call: b.p->add_call(row) }
+    let limit: ValueId = b->word(10)
+    let zero: ValueId = b->word(0)
+    if split {
+        b->branch(FIRST, left, right)
+        b->begin(left)
+        b->jump(join, [b->literal(Lane.Bool, 0)])
+        b->begin(right)
+        b->jump(join, [SECOND])
+    } else {
+        b->jump(join, [SECOND])
+    }
+    b->begin(join)
+    if split {
+        let inverts: BlockId = b.g->block([])
+        b->jump(inverts, [])
+        b->begin(inverts)
+    }
+    let not: ValueId = b->compare(Comparison.Eq, b.param(join, 0), b->literal(Lane.Bool, 0))
+    let enter: BlockId = b.g->block([])
+    b->branch(not, enter, no)
+    b->begin(enter)
+    b->jump(head, [zero, zero])
+    b->begin(head)
+    let i: ValueId = b.param(head, 0)
+    let sum: ValueId = b.param(head, 1)
+    b->branch(b->compare(Comparison.Lt, i, limit), body, exit)
+    b->begin(body)
+    let mixed: ValueId = b->math(Arithmetic.BitXor, sum, b.g->emit(WORD, seed))
+    b->jump(head, [b->math(Arithmetic.Add, i, b->word(1)), mixed])
+    b->begin(exit)
+    b->ret(sum)
+    b->begin(no)
+    b->ret(zero)
+    let parts = SimplifyParts{ branch_bools: true, known_joins: true, .. }
+    return try b->simplify(parts, false)
+}
+
+test "no edge bypasses a block the hash seed's read moves into" {
+    for split in [false, true] {
+        let out: Simplified = try seed_under_inversion(split)
+        testing::expect(out.changed)
+        // The read stands beside the comparison, in the block it moved to.
+        var beside: u32 = 0
+        for block in out.b.g.block_rows() {
+            var reads: u32 = 0
+            var inverts = false
+            for inst in out.b.g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+                match inst.op {
+                    Op.RuntimeCall => reads += 1
+                    Op.Compare => inverts = inverts || inst.op.kind == Comparison.Eq
+                    _ => {}
+                }
+            }
+            testing::expect(reads == 0 || inverts)
+            beside += reads
+        }
+        testing::expect(beside == 1)
+    }
+}
+
+test "an inverted join stays while a later value is redirected to its literal" {
+    var b = PassGraph.of([Lane.Bool], Lane.Bool)
+    let done: BlockId = b.g->block([Lane.Bool])
+    let yes: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    b->jump(done, [FIRST])
+    b->begin(done)
+    let zero: ValueId = b->literal(Lane.Bool, 0)
+    b->branch(b->compare(Comparison.Eq, b.param(done, 0), zero), yes, no)
+    b->begin(yes)
+    let copy: ValueId = b->literal(Lane.Bool, 0)
+    b->ret(copy)
+    b->begin(no)
+    b->ret(FIRST)
+    for redirected in [false, true] {
+        var ix = Index.new()
+        try b.g.verify_local(b.p, b.sig, [], mut ix)
+        ix->analyse(b.g, b.p)
+        var pass = Simplify.new()
+        let parts = SimplifyParts{ branch_bools: true, .. }
+        pass->prepare(b.g, b.p, ix, b.sig.inputs, parts)
+        if redirected {
+            pass->replace(2, copy, zero)
+        }
+        pass->terminators(b.g, b.p, ix)
+        testing::expect(pass.counts.threaded == u32(!redirected))
+    }
+}
+
 enum TagWrite implements std::Equality {
     None,
     SameType,

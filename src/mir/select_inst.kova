@@ -382,6 +382,55 @@ fn (s: Selector).masked_zero(g: core::Graph, ty: Lane, cmp: IntComparison) ?Sele
     }
 }
 
+// Compare an unsigned wrapping difference against a constant in a word. Below the bias a byte wraps
+// to at least 256 - bias, a word to at least 2^64 - bias. Both exceed the limit. Otherwise the
+// differences coincide.
+fn (s: Selector).word_difference(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    cmp: IntComparison,
+) ?Selected {
+    match ty {
+        Lane.Int => {
+            if ty.signed || ty.bits > 16 {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let v: ValueId = cmp.pair[0]
+    if !s.facts || usize(v.index) >= s.uses.len() || s.uses[usize(v.index)] != 1 {
+        return null
+    }
+    let op: ?core::Op = s.def(g, v)
+    match op {
+        core::Op.Arithmetic => {
+            if (
+                op.kind != core::Arithmetic.Sub
+                || op.checked_at != null
+                || op.overflow_at != null
+                || s.sunk(op.pair[0]) != Sink.None
+            ) {
+                return null
+            }
+            let bias: ?i32 = s.canonical_immediate(g, op.pair[1], ty)
+            let limit: ?i32 = s.rules.compare.immediate(s.canonical_immediate(g, cmp.pair[1], ty))
+            if bias == null || limit == null || bias + limit >= (1 << i32(lane_bytes(ty) * 8)) {
+                return null
+            }
+            let diff: ValueId = Selector.temp(mut m, word_lane())
+            s.add1(mut m, Op.LeaDisp{ disp: -bias }, in_reg(op.pair[0]), in_reg(diff), 0)
+            return Selected{
+                op: Compare{ cond: int_cond(ty, cmp.op), imm: limit, .. },
+                uses: [in_reg(diff), no_operand(), no_operand()],
+                n: 1,
+            }
+        }
+        null, _ => return null
+    }
+}
+
 fn (s: mut Selector)->int_compare(
     m: mut Func,
     g: core::Graph,
@@ -389,6 +438,10 @@ fn (s: mut Selector)->int_compare(
     written: IntComparison,
 ) Selected {
     var cmp: IntComparison = s.literal_second(g, ty, written)
+    let difference: ?Selected = s.word_difference(mut m, g, ty, cmp)
+    if difference != null {
+        return difference
+    }
     let masked: ?Selected = s.masked_zero(g, ty, cmp)
     if masked != null {
         return masked

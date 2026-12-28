@@ -117,6 +117,9 @@ struct Edge {
     args: core::Run<ValueId>,
 }
 
+// A literal and the comparison with it.
+const MAX_INVERSION: u32 = 2
+
 const NO_ARGS: core::Run<ValueId> = core::Run<ValueId>{ start: 0, count: 0 }
 
 fn (s: mut Simplify)->terminators(g: Graph, p: Payloads, ix: Index) {
@@ -1272,25 +1275,73 @@ struct BoolJoin {
     no: BlockId,
 }
 
-// An empty block that branches on one of its own parameters, not a loop header.
-fn (_: Simplify).branch_join(g: Graph, ix: Index, j: BlockId, term: ?Term) ?BoolJoin {
+// A block that only branches on one of its own parameters, not a loop header. `!` of a joined bool,
+// as of an inlined function's result, leaves a comparison with a literal there. It turns the branch
+// round, and goes with the block if nothing else reads it.
+fn (s: Simplify).branch_join(g: Graph, ix: Index, j: BlockId, term: ?Term) ?BoolJoin {
     let basic: Basic = g.basic(j)
-    if basic.insts.count != 0 || basic.params.count == 0 || ix.header(j) {
+    if basic.params.count == 0 || basic.insts.count > MAX_INVERSION || ix.header(j) {
         return null
     }
+    let tested: ValueId
+    let ways: BoolJoin
     match term {
         Term.Branch => {
             if term.yes == term.no {
                 return null
             }
-            let cond: u32 = term.cond.index
-            if cond < basic.params.start || cond >= basic.params.start + basic.params.count {
-                return null
-            }
-            return BoolJoin{ k: usize(cond - basic.params.start), yes: term.yes, no: term.no }
+            tested = term.cond
+            ways = BoolJoin{ k: 0, yes: term.yes, no: term.no }
         }
         null, _ => return null
     }
+    var cond: ValueId = tested
+    var out: BoolJoin = ways
+    if basic.insts.count != 0 {
+        if s.receives(j) {
+            return null
+        }
+        let row: Inst = g.inst_rows()[basic.insts.end() - 1]
+        if row.result != cond || ix.uses(cond) != 1 || s.pinned[usize(cond.index)] {
+            return null
+        }
+        let op: Op = row.op
+        match op {
+            Op.Compare => {
+                if (
+                    g.lane(op.pair[0]) != Lane.Bool
+                    || (op.kind != Comparison.Eq && op.kind != Comparison.Ne)
+                ) {
+                    return null
+                }
+                let lit: ?u64 = s.literal(g, ix, op.pair[1])
+                if lit == null {
+                    return null
+                }
+                if basic.insts.count == 2 {
+                    // The literal, read here alone.
+                    let made: ?ValueId = g.inst_rows()[usize(basic.insts.start)].result
+                    if (
+                        made != op.pair[1]
+                        || ix.uses(op.pair[1]) != 1
+                        || s.pinned[usize(op.pair[1].index)]
+                    ) {
+                        return null
+                    }
+                }
+                if (op.kind == Comparison.Eq) != (lit == 1) {
+                    out = BoolJoin{ k: 0, yes: out.no, no: out.yes }
+                }
+                cond = op.pair[0]
+            }
+            _ => return null
+        }
+    }
+    if cond.index < basic.params.start || cond.index >= basic.params.start + basic.params.count {
+        return null
+    }
+    out.k = usize(cond.index - basic.params.start)
+    return out
 }
 
 fn (s: Simplify).branch_only(g: Graph, j: BlockId, k: usize) bool {
@@ -1392,11 +1443,32 @@ fn (s: Simplify).edge_literal(g: Graph, p: Payloads, ix: Index, b: BlockId, v: V
     if lit != null {
         return (lit & 1) != 0
     }
-    let bits: ?u64 = s.edge_fact(g, ix, b, s.value(v), false)
-    if bits == null {
-        return null
+    let r: ValueId = s.value(v)
+    let bits: ?u64 = s.edge_fact(g, ix, b, r, false)
+    if bits != null {
+        return (bits & 1) != 0
     }
-    return (bits & 1) != 0
+    // A tag tested again against a literal on the way into the bool join. Follow the same SSA value
+    // only, never a new read of the same address.
+    let op: ?Op = s.def_op(g, ix, r)
+    match op {
+        Op.Compare => {
+            let ty: Lane = g.lane(op.pair[0])
+            if !small_int(ty) {
+                return null
+            }
+            let y: ?u64 = s.literal(g, ix, op.pair[1])
+            if y == null {
+                return null
+            }
+            let x: ?u64 = s.edge_fact(g, ix, b, s.value(op.pair[0]), true)
+            if x != null {
+                return compare_ints(ty, op.kind, x, y)
+            }
+        }
+        null, _ => {}
+    }
+    return null
 }
 
 fn (s: Simplify).edge_fact(g: Graph, ix: Index, from: BlockId, v: ValueId, exact: bool) ?u64 {
