@@ -1,4 +1,4 @@
-//! Which declaration each name in a body means, and its type, for an editor. Nothing is noted unless it is
+//! Which declaration each name means, and its type, for an editor. Nothing is noted unless it is
 //! asked for: a walk tests `naming` before it calls anything here. It notes what it resolves where it resolves
 //! it, and a walk that is done again starts anew.
 
@@ -13,7 +13,7 @@ import kova_compiler::tables
 // Whose names are wanted.
 pub enum NamesOf implements std::Equality {
     Nobody,
-    // Of the bodies in these files, by the name that a source has.
+    // In these files, by the name that a source has.
     Files {
         names: List<String>,
     },
@@ -52,6 +52,22 @@ enum NameTarget {
     Function {
         slot: u32,
     },
+    Constant {
+        slot: u32,
+    },
+    Type {
+        slot: u32,
+    },
+    // A field, variant, parameter, constant or import. Keep the unopened place of the
+    // declaration, not a number that differs between instances of the same type.
+    Written {
+        src: tables::SourceRef,
+        start: cells::Place,
+        kind: DeclarationKind,
+    },
+    // The qualifier of a resolved path, bound by an import of the same file.
+    Prefix,
+    Builtin,
     Unknown,
 }
 
@@ -63,22 +79,29 @@ struct NameRow {
     type: checked::Type = checked::ERR,
 }
 
-// The rows of one body.
-struct BodyNames {
-    file: u32,
-    rows: List<NameRow>,
+// A check owns one sink per file. A body writes to scratch until its last walk wins.
+struct NameSink {
+    file: ?String = null,
+    enabled: bool = false,
+    rows: List<NameRow> = List<NameRow>.new(),
 }
 
-fn (a: BodyNames).before(b: BodyNames) bool {
-    if a.file != b.file {
-        return a.file < b.file
-    }
-    return a.rows[0].start < b.rows[0].start
-}
-
-pub enum DeclarationKind implements std::Equality {
+pub enum DeclarationKind implements std::Equality, std::Hash {
     Local,
     Function,
+    Parameter,
+    Constant,
+    Field,
+    Variant,
+    Type,
+    TypeParameter,
+    Module,
+}
+
+struct NameSite implements std::Equality, std::Hash {
+    src: tables::SourceRef,
+    start: u32,
+    kind: DeclarationKind,
 }
 
 // A place that says the same in every check of the same texts.
@@ -108,16 +131,50 @@ pub struct NamesTable {
     pub declarations: List<NameDeclaration> = List<NameDeclaration>.new(),
 }
 
-fn (s: mut Walk)->name_row(
+// Join the readers before deciding whether the walk stands. A stopped walk can
+// publish a body for its diagnostic while discarding all its resolutions.
+fn (s: mut Walk)->finish_names(b: mut BodyInput) {
+    if s.notes.enabled {
+        s.notes.rows->append(b.written_names.rows[0..])
+        b.written_names.enabled = false
+    }
+}
+
+fn (s: mut NameSink)->take_names(src: diag::Source, from: NameSink) {
+    if s.enabled && s.file == src.name && from.enabled {
+        s.rows->append(from.rows[0..])
+    }
+}
+
+// One identifier from the syntax. A canonical type spelling is not a source span:
+// only the type readers can map its parts to the original bytes.
+fn (s: mut NameSink)->note(
+    src: diag::Source,
+    name: ast::Name,
+    role: NameRole,
+    target: NameTarget,
+    t: checked::Type,
+) {
+    if !s.enabled || (s.file != null && s.file != src.name) {
+        return
+    }
+    if name.spelling.is_source_span(name.start, name.spelling.end) {
+        s->put(name.start, name.spelling.size(), role, target, t)
+    }
+}
+
+fn (s: mut NameSink)->put(
     at: u32,
     length: usize,
     role: NameRole,
     target: NameTarget,
     t: checked::Type,
 ) {
-    s.name_rows->push(
-        NameRow{ start: at, end: at + u32(length), role: role, target: target, type: t },
-    )
+    if s.enabled {
+        s.rows->push(
+            NameRow{ start: at, end: at + u32(length), role: role, target: target, type: t },
+        )
+    }
 }
 
 // A read, a write or a borrow of the local in `slot`, by its name at `at`.
@@ -139,7 +196,7 @@ fn (s: mut Walk)->note_local(at: u32, name: String, slot: usize, t: checked::Typ
     if actual == checked::ERR {
         actual = s.narrow(u32(slot) * 2, local.type)
     }
-    s->name_row(at, name.len(), NameRole.Use, NameTarget.Local{ start: start }, actual)
+    s.notes->put(at, name.len(), NameRole.Use, NameTarget.Local{ start: start }, actual)
 }
 
 // A locked place like `work.queue` or `rows[i]` is read as one synthetic local. Its type isn't
@@ -175,13 +232,7 @@ fn (s: mut Walk)->note_function(
 ) {
     let name: ?ast::Name = function_name_in(a, e)
     if name != null {
-        s->name_row(
-            name.start,
-            name.text(src).len(),
-            NameRole.Use,
-            NameTarget.Function{ slot: slot },
-            t,
-        )
+        s.notes->note(src, name, NameRole.Use, NameTarget.Function{ slot: slot }, t)
     }
 }
 
@@ -208,22 +259,12 @@ fn direct_name(x: ast::Expr) ?ast::Name {
     }
 }
 
-// Ends the rows of a body: one for each place, of what was found there last, and one for each name in an
-// expression that has none.
+// Supply a fallback for expressions that the walk never reached.
 fn (s: mut Walk)->end_names(src: diag::Source, a: ast::Arena, exprs: ast::Run<ast::Expr>) {
-    var met = Set<u32>.new()
-    var rows = List<NameRow>.new()
-    for row in s.name_rows.reversed() {
-        // A name that the parser made up after an error stands nowhere.
-        if !met.contains(row.start) && is_written(src, row) {
-            met->add(row.start)
-            rows->push(row)
-        }
-    }
     let first: usize = usize(exprs.start)
     for i in first..<(first + exprs.len()) {
         let name: ?ast::Name = direct_name(a.expr(ast::ExprRef{ index: u32(i) }))
-        if name == null || met.contains(name.start) {
+        if name == null {
             continue
         }
         let text: String = name.text(src)
@@ -238,7 +279,7 @@ fn (s: mut Walk)->end_names(src: diag::Source, a: ast::Arena, exprs: ast::Run<as
         }
         // A static receiver can be a whole type spelling, not one identifier.
         if single_name(text) {
-            unresolved_row(mut rows, mut met, name.start, u32(end))
+            unresolved_row(mut s.notes.rows, name.start, u32(end))
         } else {
             let parts: lexer::Lexed = lexer::tokenize_span(src.text, [name.start, u32(end - 1)])
             for token in parts.tokens {
@@ -246,32 +287,54 @@ fn (s: mut Walk)->end_names(src: diag::Source, a: ast::Arena, exprs: ast::Run<as
                     token.tag == lexer::Tag.Ident
                     && src.text[usize(token.start)..<usize(token.end)] != "_"
                 ) {
-                    unresolved_row(mut rows, mut met, token.start, token.end)
+                    unresolved_row(mut s.notes.rows, token.start, token.end)
                 }
             }
         }
     }
-    rows->sort_by(NameRow.before)
-    s.name_rows = own rows
 }
 
-fn unresolved_row(rows: mut List<NameRow>, met: mut Set<u32>, start: u32, end: u32) {
-    if !met.contains(start) {
-        met->add(start)
-        rows->push(
-            NameRow{
-                start: start,
-                end: end,
-                role: NameRole.Unresolved,
-                target: NameTarget.Unknown,
-                ..
-            },
-        )
+fn unresolved_row(rows: mut List<NameRow>, start: u32, end: u32) {
+    rows->push(
+        NameRow{
+            start: start,
+            end: end,
+            role: NameRole.Unresolved,
+            target: NameTarget.Unknown,
+            ..
+        },
+    )
+}
+
+// Last resolution wins. A syntax sweep only fills holes, even if it ran after a resolution.
+fn (s: mut NameSink)->merge(src: diag::Source) {
+    var met = Map<u32, usize>.new()
+    var rows = List<NameRow>.new()
+    for row in s.rows {
+        if !is_written(src, row) {
+            continue
+        }
+        let earlier: ?usize = met.get(row.start)
+        if earlier == null {
+            met->put(row.start, rows.len())
+            rows->push(row)
+        } else if row.role != NameRole.Unresolved {
+            rows[earlier] = row
+        }
     }
+    rows->sort_by(NameRow.before)
+    s.rows = own rows
 }
 
 fn is_written(src: diag::Source, row: NameRow) bool {
-    if row.start == row.end || usize(row.end) > src.text.len() {
+    // A recovery spelling can match a prefix of a longer word. Only complete
+    // tokens survive, so two distinct starts cannot overlap.
+    if (
+        row.start >= row.end
+        || usize(row.end) > src.text.len()
+        || (row.start > 0 && tables::is_name_byte(src.text[usize(row.start) - 1]))
+        || (usize(row.end) < src.text.len() && tables::is_name_byte(src.text[usize(row.end)]))
+    ) {
         return false
     }
     return single_name(src.text[usize(row.start)..<usize(row.end)])
@@ -294,41 +357,124 @@ fn (a: NameRow).before(b: NameRow) bool {
 // declarations are open: what is read here is read for no body.
 fn names_table(
     _: cells::Declarations,
-    bodies: mut List<BodyNames>,
+    files: mut List<NameSink>,
     units: []tables::Unit,
     types: mut tables::TypeStore,
 ) NamesTable!tables::BodyError {
     var out = NamesTable{ .. }
     var functions = Map<u32, u32>.new()
-    bodies->sort_by(BodyNames.before)
-    for body in bodies {
-        let src: diag::Source = units[usize(body.file)].src
-        var locals = Map<u32, u32>.new()
-        for row in body.rows {
-            let to: ?u32
+    var sites = Map<NameSite, u32>.new()
+    for k, file in mut files {
+        if !file.enabled {
+            continue
+        }
+        let src: diag::Source = units[k].src
+        let here = tables::SourceRef.File{ index: u32(k) }
+        file->merge(src)
+        for row in file.rows {
+            let word: String = src.text[usize(row.start)..<usize(row.end)]
+            var to: ?u32 = null
+            var role: NameRole = row.role
             match row.target {
-                NameTarget.Unknown => to = null
+                NameTarget.Unknown, NameTarget.Builtin => {}
                 NameTarget.Local => {
-                    let start: u32 = row.target.start
-                    if !locals.contains(start) {
-                        locals->put(start, u32(out.declarations.len()))
-                        out.declarations->push(
-                            NameDeclaration{
-                                file: src.name.clone(),
-                                in_std: src.in_std,
-                                start: start,
-                                kind: DeclarationKind.Local,
-                                name: src.text[usize(row.start)..<usize(row.end)].clone(),
-                            },
+                    to = out->intern(
+                        mut sites,
+                        types,
+                        here,
+                        row.target.start,
+                        DeclarationKind.Local,
+                        word,
+                    )
+                }
+                NameTarget.Written => {
+                    if row.target.start.written() {
+                        to = out->intern(
+                            mut sites,
+                            types,
+                            row.target.src,
+                            row.target.start.at(),
+                            row.target.kind,
+                            word,
                         )
                     }
-                    to = locals.get(start)
+                }
+                NameTarget.Constant => {
+                    let c: tables::ConstantRow = try types.constant_at(row.target.slot)
+                    if c.name_start.written() {
+                        to = out->intern(
+                            mut sites,
+                            types,
+                            c.access.src,
+                            c.name_start.at(),
+                            DeclarationKind.Constant,
+                            word,
+                        )
+                    }
+                }
+                NameTarget.Type => {
+                    let slot: u32 = row.target.slot
+                    if types->demand(slot) == null {
+                        return tables::BodyError.PrefixDamage
+                    }
+                    let d: tables::TypeRow = types.row(types.row(slot).decl(slot))
+                    if d.name_start.written() {
+                        var kind = DeclarationKind.Type
+                        if d.param {
+                            kind = DeclarationKind.TypeParameter
+                        }
+                        to = out->intern(
+                            mut sites,
+                            types,
+                            d.src,
+                            d.name_start.at(),
+                            kind,
+                            d.declared_name ?? d.name,
+                        )
+                    }
+                }
+                NameTarget.Prefix => {
+                    for imp in units[k].file.imports {
+                        if imp.binds(src) == word {
+                            to = out->intern(
+                                mut sites,
+                                types,
+                                here,
+                                (imp.alias ?? imp.last).start,
+                                DeclarationKind.Module,
+                                word,
+                            )
+                            break
+                        }
+                    }
+                    if to == null {
+                        role = NameRole.Unresolved
+                    }
                 }
                 NameTarget.Function => {
                     let slot: u32 = row.target.slot
                     if !functions.contains(slot) {
-                        functions->put(slot, u32(out.declarations.len()))
-                        out.declarations->push(try function_declared(mut types, slot))
+                        let f: tables::SignatureRow = (try types->declaration_at(slot)).clone()
+                        let source: tables::SourceRef = f.callee.access.src
+                        if f.name_start.written() {
+                            to = out->intern(
+                                mut sites,
+                                types,
+                                source,
+                                f.name_start.at(),
+                                DeclarationKind.Function,
+                                f.name,
+                            )
+                        } else {
+                            to = out->add_declaration(
+                                types,
+                                source,
+                                null,
+                                DeclarationKind.Function,
+                                f.name,
+                            )
+                        }
+                        functions->put(slot, to)
                     }
                     to = functions.get(slot)
                 }
@@ -344,7 +490,7 @@ fn names_table(
                     file: src.name.clone(),
                     start: row.start,
                     end: row.end,
-                    role: row.role,
+                    role: role,
                     declaration: to,
                     type: own shown,
                 },
@@ -354,20 +500,55 @@ fn names_table(
     return out
 }
 
-fn function_declared(types: mut tables::TypeStore, slot: u32) NameDeclaration!tables::BodyError {
-    let row: tables::SignatureRow = (try types->declaration_at(slot)).clone()
-    let start: ?u32
-    if row.name_start.written() {
-        start = row.name_start.at()
-    } else {
-        start = null
+fn (out: mut NamesTable)->intern(
+    sites: mut Map<NameSite, u32>,
+    types: tables::TypeStore,
+    src: tables::SourceRef,
+    start: u32,
+    kind: DeclarationKind,
+    name: String,
+) u32 {
+    let key = NameSite{ src: src, start: start, kind: kind }
+    let known: ?u32 = sites.get(key)
+    if known != null {
+        return known
     }
-    return NameDeclaration{
-        file: (types.file_of(row.callee.access.src) ?? "").clone(),
-        in_std: types.is_std(row.callee.access.src),
-        start: start,
-        kind: DeclarationKind.Function,
-        name: row.name.clone(),
+    let id: u32 = out->add_declaration(types, src, start, kind, name)
+    sites->put(key, id)
+    return id
+}
+
+fn (out: mut NamesTable)->add_declaration(
+    types: tables::TypeStore,
+    src: tables::SourceRef,
+    start: ?u32,
+    kind: DeclarationKind,
+    name: String,
+) u32 {
+    let id: u32 = u32(out.declarations.len())
+    out.declarations->push(
+        NameDeclaration{
+            file: (types.file_of(src) ?? "").clone(),
+            in_std: types.is_std(src),
+            start: start,
+            kind: kind,
+            name: name.clone(),
+        },
+    )
+    return id
+}
+
+pub fn (kind: DeclarationKind).label() String {
+    match kind {
+        DeclarationKind.Local => return "local"
+        DeclarationKind.Function => return "function"
+        DeclarationKind.Parameter => return "parameter"
+        DeclarationKind.Constant => return "constant"
+        DeclarationKind.Field => return "field"
+        DeclarationKind.Variant => return "variant"
+        DeclarationKind.Type => return "type"
+        DeclarationKind.TypeParameter => return "type-parameter"
+        DeclarationKind.Module => return "module"
     }
 }
 
@@ -384,10 +565,9 @@ pub fn (t: NamesTable).text() String {
         out->append("${n.file}:${n.start}-${n.end} ${role}")
         if n.declaration != null {
             let d: NameDeclaration = t.declarations[usize(n.declaration)]
-            let kind: String
-            match d.kind {
-                DeclarationKind.Local => kind = "local"
-                DeclarationKind.Function => kind = "fn"
+            var kind: String = d.kind.label()
+            if d.kind == DeclarationKind.Function {
+                kind = "fn"
             }
             let at: String
             if d.start != null {
@@ -406,11 +586,4 @@ pub fn (t: NamesTable).text() String {
         out->append(" : ${n.type ?? "-"}\n")
     }
     return out
-}
-
-pub fn (kind: DeclarationKind).label() String {
-    match kind {
-        DeclarationKind.Local => return "local"
-        DeclarationKind.Function => return "function"
-    }
 }

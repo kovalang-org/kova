@@ -201,6 +201,8 @@ fn unwrap(a: ?Parcel) u32 {
                 assert hover and hover['contents']['value'] == kind, (line, col, hover)
                 assert dest['range']['start']['line'] == declaration, dest
 
+            shows(4, 7, 'Parcel', 0)
+            shows(16, 15, 'Parcel', 0)
             shows(16, 10, '?Parcel', 16)
             shows(19, 15, 'u32', 8)
             shows(19, 18, 'Parcel', 16)

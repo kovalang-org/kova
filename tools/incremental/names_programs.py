@@ -123,7 +123,9 @@ def edits():
 # One unchanged file with answers independent of either check. The loop loses the proof about maybe
 # on the back edge. Its first walk reads a u32, its final walk must read a ?u32.
 ROWS = 'src/use/rows.test.kova'
-EXAMPLE = '''import std::testing
+EXAMPLE = '''import c
+import std
+import std::testing
 import app::face
 
 fn first<T>(xs: []T) T in xs {
@@ -184,20 +186,94 @@ fn last(xs: []u32) ?u32 {
     }
     return result
 }
+
+type Amount = u32
+
+const COUNT: usize = 2
+
+pub interface Figure extends face::Shape {
+    fn (s: Self).label() String
+}
+
+struct Parcel<Item> implements std::Equality if Item: std::Equality {
+    value: Item,
+}
+
+fn (a: Parcel<Item: std::Equality>) == (b: Parcel<Item>) bool {
+    return a.value == b.value
+}
+
+fn Parcel<Value>.pack(value: own Value) Parcel<Value> {
+    return Parcel<Value>{ value: own value }
+}
+
+fn zero<Number: std::Integer>() Number {
+    return Number(0)
+}
+
+fn sum(pair: [COUNT]Amount) Amount {
+    return pair[0] + pair[1]
+}
+
+test "types" {
+    let point: c::struct_point = c::struct_point.zero()
+    testing::expect(point.x == 0)
+    let pair: [0x2]Amount = [1, 2]
+    let stored: Parcel<Amount> = Parcel<Amount>.pack(sum(pair))
+    let other = Parcel<u32>{ value: Amount(3) }
+    let get: fn() Amount = zero<Amount>
+    let repeated: fn(
+        [COUNT]Amount,  // the pair
+    ) Amount = sum
+    let square: ?face::Square = face::Square{ side: Amount(2) }
+    testing::expect(stored == other)
+    testing::expect(get() == 0 && repeated(pair) == 3 && square.side == 2)
+    testing::expect("${zero<Amount>()} ${u64(2)}" == "0 2")
+}
 '''
 
 
-def wrong_rows(text):
+# Both readers reach Amount before discovering the bad result. Neither partial answer stands.
+BROKEN = EXAMPLE + '''
+struct Broken<T> implements std::Equality {
+    item: T,
+}
+
+fn (a: Broken<T: MissingBound>) == (b: Broken<T>) bool {
+    return true
+}
+
+test "undecided" {
+    let n: Amount = Amount(1)
+    debug_print("${n}")
+    "Kova".clone()
+}
+
+test "failed read" {
+    let bad: fn(Amount) Missing = zero<Amount>
+    debug_print("${bad(1)}")
+}
+'''
+
+
+def wrong_rows(text, source):
     rows = {}
+    words = {m.span() for m in re.finditer(r"\b[a-zA-Z_]\w*\b", source)}
     end = 0
     for line in text.splitlines():
         site, meaning = line.split(' ', 1)
         path, span = site.rsplit(':', 1)
         start, stop = map(int, span.split('-'))
-        if path != ROWS or start < end or not re.fullmatch(r'[a-zA-Z_]\w*', EXAMPLE[start:stop]):
+        if path != ROWS or start < end or (start, stop) not in words:
             yield f'extra, overlapping or misplaced name: {line}'
         rows[start] = meaning
         end = stop
+
+    if source == BROKEN:
+        for word in ('Amount) Missing', 'Missing =', 'Amount = Amount(1)', 'Amount(1)', 'MissingBound'):
+            got = rows.get(source.index(word))
+            if got not in (None, 'unresolved : -'):
+                yield f'discarded read left a row at {word!r}: {got}'
 
     def local(word, declaration, ty):
         return f'uses local {word} {ROWS}:{EXAMPLE.index(declaration)} : {ty}'
@@ -223,3 +299,52 @@ def wrong_rows(text):
         got = rows.get(EXAMPLE.index(at), '')
         if not got.startswith(f'uses fn {fn} std ') or not got.endswith(' : void'):
             yield f'at {at}: expected a call of {fn} giving void, got {got}'
+
+    def offset(mark):
+        left, right = mark.split('|')
+        assert EXAMPLE.count(left + right) == 1, mark
+        return EXAMPLE.index(left + right) + len(left)
+
+    def target(kind, name, declaration, ty, role='uses'):
+        return f'{role} {kind} {name} {ROWS}:{offset(declaration)} : {ty}'
+
+    def parameter(name, declaration, role='uses'):
+        return target('type-parameter', name, declaration, name, role)
+
+    face = 'src/face/face.kova'
+    owner = 'fn Parcel<|Value>'
+    item = 'struct Parcel<|Item>'
+    operand = 'a: Parcel<|Item:'
+    count = target('constant', 'COUNT', 'const |COUNT:', 'usize')
+    amount = target('type', 'Amount', 'type |Amount =', 'u32')
+    parcel = target('type', 'Parcel', 'struct |Parcel<', 'Parcel<u32>')
+    for mark, want in [
+            ('point: c::|struct_point', 'uses : c::struct_point'),
+            ('= |c::struct_point', target('module', 'c', 'import |c\n', '-')),
+            ('= c::|struct_point', 'uses : c::struct_point'),
+            ('type Amount = |u32', 'uses : u32'), ('COUNT: |usize', 'uses : usize'),
+            ('extends face::|Shape', f'uses type Shape {face}:{BASE[face].index("Shape {")} : face::Shape'),
+            ('|Self).label', target('type', 'Figure', 'interface |Figure', 'Figure')),
+            (item, parameter('Item', item, 'declares')),
+            ('if |Item:', parameter('Item', item)), ('value: |Item,', parameter('Item', item)),
+            (operand, parameter('Item', operand, 'declares')),
+            ('b: Parcel<|Item>', parameter('Item', operand)),
+            ('fn |Parcel<Value>', target('type', 'Parcel', 'struct |Parcel<', 'Parcel<Value>')),
+            (owner, parameter('Value', owner, 'declares')),
+            ('own |Value)', parameter('Value', owner)), ('return Parcel<|Value>', parameter('Value', owner)),
+            ('|Integer>', 'uses : -'), ('return |Number(', parameter('Number', 'zero<|Number:')),
+            ('sum(pair: [|COUNT]', count), ('[COUNT]|Amount)', amount),
+            ('[0x2]|Amount', amount), ('stored: |Parcel', parcel), ('= |Parcel<Amount>', parcel),
+            ('= Parcel<|Amount>', amount), ('= |Parcel<u32>', parcel), ('|Amount(3)', amount),
+            ('fn() |Amount', amount), ('= zero<|Amount>', amount),
+            ('[|COUNT]Amount,', count), ('[COUNT]|Amount,', amount), (') |Amount = sum', amount),
+            ('?|face::Square', target('module', 'face', 'app::|face\n', '-')),
+            ('?face::|Square', f'uses type Square {face}:{BASE[face].index("Square implements")} : face::Square'),
+            ('${zero<|Amount>', amount), ('${|u64(2)', 'uses : u64')]:
+        got = rows.get(offset(mark))
+        if got != want:
+            yield f'at {mark!r}: expected {want}, got {got}'
+    for mark in ['implements std::|Equality', 'if Item: std::|Equality', 'a: Parcel<Item: std::|Equality']:
+        got = rows.get(offset(mark), '')
+        if not re.fullmatch(r'uses type Equality std std/builtin.kova:\d+ : std::Equality', got):
+            yield f'at {mark!r}: expected std::Equality, got {got}'

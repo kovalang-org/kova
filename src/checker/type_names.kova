@@ -1,0 +1,177 @@
+//! Rows from the readers of written types. Resolve by the canonical spelling, but put
+//! each identifier at its own place in the source, even in a repeated argument.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::tables
+
+fn (s: mut NameSink)->parameter(at: u32, text: String, t: checked::Type) {
+    let i: u32 = tables::generic_parameter_index(t)
+    s->put(at, text.len(), NameRole.Declaration, NameTarget.Type{ slot: i }, t)
+}
+
+// The caller has resolved this path. Join its qualifier to the import in this file, not to
+// the file declaring the member. The returned offset skips the qualifier and `::`.
+fn (s: mut NameSink)->prefix(at: u32, path: String) usize {
+    let sep: ?usize = path.index_of("::")
+    if sep == null {
+        return 0
+    }
+    s->put(at, sep, NameRole.Use, NameTarget.Prefix, checked::ERR)
+    return sep + 2
+}
+
+fn (d: Declared).naming(file: u32) bool {
+    return d.name_files.len() != 0 && d.name_files[usize(file)].enabled
+}
+
+fn (d: mut Declared)->take_types(src: diag::Source, reader: Written) {
+    if reader.notes.enabled {
+        d.name_files[usize(reader.file)]->take_names(src, reader.notes)
+    }
+}
+
+fn (d: mut Declared)->type_path(file: u32, src: diag::Source, path: ast::Path, slot: ?u32) {
+    let t: checked::Type
+    if slot == null {
+        t = checked::ERR
+    } else {
+        t = checked::Type.of_named(slot)
+    }
+    let notes: mut NameSink = mut d.name_files[usize(file)]
+    let before: usize = notes.rows.len()
+    notes->type_name(path.start, path.text, t, slot)
+    notes->align(src, before, path.start, path.text)
+}
+
+// The alias of the nearest named leaf, not the enclosing instance's declaration.
+fn (s: mut NameSink)->part(at: u32, text: String, t: checked::Type, alias: ?u32) {
+    if alias != null && !text.contains("<") {
+        s->type_name(at, text, t, alias)
+    } else {
+        s->type_name(at, text, t, t.named_index())
+    }
+}
+
+fn (s: mut NameSink)->type_name(at: u32, text: String, t: checked::Type, slot: ?u32) {
+    if (
+        text == ""
+        || text.starts_with("[")
+        || text.starts_with("fn(")
+        || text.starts_with("c fn(")
+        || text.starts_with("(")
+        || text.starts_with("...")
+    ) {
+        return
+    }
+    let path: String = ast::attachment_base(text)
+    let skip: usize = s->prefix(at, path)
+    let target: NameTarget
+    if slot == null || path.starts_with("c::") || path == "Ptr" || path == "AnyPtr" {
+        target = NameTarget.Builtin
+    } else {
+        target = NameTarget.Type{ slot: slot }
+    }
+    s->put(at + u32(skip), path.len() - skip, NameRole.Use, target, t)
+}
+
+// Canonical text can differ in spaces and comments. Match from the beginning, never
+// searching ahead for a similar name when recovery invented part of the spelling.
+fn (s: mut NameSink)->align(src: diag::Source, first: usize, at: u32, text: String) {
+    let base: usize = usize(at)
+    if base <= src.text.len() && src.text[base..].starts_with(text) {
+        return
+    }
+    // Child rows can precede their parent. Map the spelling once, regardless of row order.
+    var ends = List<u32>.filled(text.len(), 0)
+    var k: usize = base
+    for j in 0..<text.len() {
+        if text[j] <= ' ' {
+            continue
+        }
+        for k < src.text.len() {
+            if src.text[k] <= ' ' {
+                k += 1
+            } else if (src.text[k] == '(' || src.text[k] == ')') && src.text[k] != text[j] {
+                // Redundant grouping disappears from the canonical type.
+                k += 1
+            } else if src.text[k] == ',' && (text[j] == ')' || text[j] == '>') {
+                k += 1
+            } else if j > 0 && text[j - 1] == '?' && src.text[k..].starts_with("mut ") {
+                k += 4
+            } else if src.text[k..].starts_with("//") {
+                k += src.text[k..].index_of("\n") ?? (src.text.len() - k)
+            } else {
+                break
+            }
+        }
+        if k >= src.text.len() || src.text[k] != text[j] {
+            break
+        }
+        k += 1
+        ends[j] = u32(k)
+    }
+    for i in first..<s.rows.len() {
+        let row: mut NameRow = mut s.rows[i]
+        let length: u32 = row.end - row.start
+        let end: usize = usize(row.end - at)
+        if end == 0 || end > ends.len() || ends[end - 1] < length {
+            row.end = row.start
+        } else {
+            row.end = ends[end - 1]
+            row.start = row.end - length
+        }
+    }
+}
+
+fn (s: mut NameSink)->bound(at: u32, text: String, slot: u32, t: checked::Type) {
+    let skip: usize = s->prefix(at, text)
+    s->put(at + u32(skip), text.len() - skip, NameRole.Use, NameTarget.Constant{ slot: slot }, t)
+}
+
+fn (b: mut BodyInput)->finish_site(
+    src: diag::Source,
+    first: usize,
+    at: u32,
+    text: String,
+    accepted: bool,
+) {
+    b.record_type = false
+    if accepted {
+        b.written_names->align(src, first, at, text)
+    } else {
+        b.written_names.rows->keep_first(first)
+    }
+}
+
+// Only a committed read enters here. Probes call resolve_type_name directly.
+fn (b: mut BodyInput)->read_site(
+    src: diag::Source,
+    text: String,
+    at: ?u32,
+    argument: bool,
+    hole: ?u64,
+) checked::Type {
+    let record: bool = b.written_names.enabled && at != null && !b.types.is_inferring()
+    var first: usize = 0
+    if record {
+        first = b.written_names.rows.len()
+        b.record_type = true
+    }
+    let t: checked::Type
+    if hole == null {
+        t = b->resolve_type_name(src, text, 0, at, argument)
+    } else {
+        // `[_]` takes three bytes in the canonical text, not necessarily in the source.
+        let item: checked::Type = b->resolve_type_name(src, text[3..], 1, type_offset(at, 3), false)
+        t = b->array_type(hole, item)
+        if at != null {
+            b->mark_written_type(t, at)
+        }
+    }
+    if record && at != null {
+        b->finish_site(src, first, at, text, t != checked::ERR)
+    }
+    return t
+}

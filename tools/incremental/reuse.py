@@ -636,7 +636,7 @@ class Lanes:
                 command = edit.by or of
                 clean = runner.run(edit)
                 if runner.names == names_programs.ROWS and program.watch == names_programs.ROWS:
-                    if faults := list(names_programs.wrong_rows(clean.parts['names'])):
+                    if faults := list(names_programs.wrong_rows(clean.parts['names'], edit.files[runner.names])):
                         self.fail(program, edit, command, faults)
                 missing = set(edit.says) - codes(clean) if command == 'check' else ()  # a build reads no file of tests
                 if missing:
@@ -2233,8 +2233,10 @@ def names(kova, only, **_):
     for program in with_turns('names', names_programs.BASE, made, made, only):
         yield replace(program, watch='src/use/use.kova')
     if only in (None, 'names: rows'):
-        files = names_programs.BASE | {names_programs.ROWS: names_programs.EXAMPLE}
-        yield Program('names: rows', files, [Edit('names: rows', files)], watch=names_programs.ROWS, quiet=True)
+        files = names_programs.BASE | {names_programs.ROWS: names_programs.EXAMPLE, 'c.h': 'struct point { int x; };\n'}
+        broken = files | {names_programs.ROWS: names_programs.BROKEN}
+        edits = [Edit('names: rows', files), Edit('names: failed type read', broken, says=('unknown-type',))]
+        yield Program('names: rows', files, edits, watch=names_programs.ROWS, quiet=True)
 
 
 def named(kova, seed, n, only, verbose=False, **_):
