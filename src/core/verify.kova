@@ -38,7 +38,7 @@ fn (g: Graph).walk(
     bound: bool,
     ix: mut Index,
 ) !Fault {
-    if g.width != inputs.width {
+    if g.width != inputs.width || results.len() >= MAX_TRANSPORT_LEAVES {
         return Fault{ .. }
     }
     let bad: ?Fault = ix->build(g, p, sig.inputs)
@@ -47,6 +47,7 @@ fn (g: Graph).walk(
     }
     try ix->check_items(g, p, inputs, layouts, bound)
     let named: bool = inputs.rules.trace_lines && g.trace_named()
+    var extracted = List<u8>.new()
     for i, b in g.block_rows() {
         let id = BlockId{ index: u32(i) }
         let term: ?Term = b.term
@@ -58,7 +59,16 @@ fn (g: Graph).walk(
             continue
         }
         let rows: []Inst = g.insts[usize(b.insts.start)..<b.insts.end()]
-        try g.verify_rows(p, mut ix, Def{ block: id, order: 1 }, rows, inputs, named, bound)
+        try g.verify_rows(
+            p,
+            mut ix,
+            Def{ block: id, order: 1 },
+            rows,
+            inputs,
+            named,
+            bound,
+            mut extracted,
+        )
         at.order = b.insts.count + 1
         try g.verify_term(p, ix, at, term, sig, results)
     }
@@ -78,10 +88,20 @@ fn (g: Graph).verify_bindings(
     }
     try ix->check_items(g, p, inputs, layouts, true)
     let named: bool = inputs.rules.trace_lines && g.trace_named()
+    var extracted = List<u8>.new()
     for i in 0..<ix.pending.len() {
         let site: Def = ix.pending[i]
         let n: u32 = g.basic(site.block).insts.start + (site.order - 1)
-        try g.verify_rows(p, mut ix, site, g.insts[usize(n)..<(usize(n) + 1)], inputs, named, true)
+        try g.verify_rows(
+            p,
+            mut ix,
+            site,
+            g.insts[usize(n)..<(usize(n) + 1)],
+            inputs,
+            named,
+            true,
+            mut extracted,
+        )
     }
     reset_column(mut ix.pending, 8)
 }
@@ -221,6 +241,7 @@ fn (g: Graph).verify_rows(
     inputs: VerifyInputs,
     named: bool,
     bound: bool,
+    extracted: mut List<u8>,
 ) !Fault {
     for i, row in rows {
         let site = Def{ block: first.block, order: first.order + u32(i) }
@@ -366,7 +387,11 @@ fn (g: Graph).verify_rows(
                 }
                 let entry: Shape = inputs.shapes.shape(shape)
                 let wanted: []Lane = inputs.shapes.param_lanes(entry)
-                if entry.result != out || wanted.len() != usize(call.args.count) {
+                if (
+                    entry.result != out
+                    || wanted.len() != usize(call.args.count)
+                    || usize(entry.results.count) >= MAX_TRANSPORT_LEAVES
+                ) {
                     return at
                 }
                 for k, arg in p.values(call.args) {
@@ -451,9 +476,20 @@ fn (g: Graph).verify_rows(
                     Op.Call => callee = p.call(def.call).callee
                     null, _ => return no_call
                 }
-                if row.op.lane == 0 {
+                if row.op.lane == 0 || usize(row.op.lane) >= MAX_TRANSPORT_LEAVES {
                     return at
                 }
+                // Selection defines one SSA value per result register at the call. Two extractions
+                // of one lane would leave one of those values without a definition.
+                if extracted.len() == 0 {
+                    extracted.* = List<u8>.filled(ix.values, 0)
+                }
+                let call = usize(row.op.call.index)
+                let bit: u8 = 1 << row.op.lane
+                if (extracted[call] & bit) != 0 {
+                    return at
+                }
+                extracted[call] |= bit
                 if !bound {
                     ix.pending->push(site)
                     continue
