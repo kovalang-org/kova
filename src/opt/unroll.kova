@@ -275,6 +275,119 @@ fn (c: UnrollCopy).block(b: BlockId) BlockId {
     return out
 }
 
+// How one copy joins the next: its header goes straight inside and its latch to `to`, `pass`ing the
+// header's arguments if that block takes them.
+struct CopyEdges {
+    header: BlockId,
+    inside: BlockId,
+    latch: BlockId,
+    to: BlockId,
+    pass: bool,
+}
+
+// A copy behind one test of several trips: the trip test's result is bound already, and each copy
+// advances from the counter that was tested. A load can take the constant in its address instead of
+// waiting for the previous copy's add.
+struct Ahead {
+    counter: ValueId,
+    next: ValueId,
+    by: u64,
+    cond: ValueId,
+}
+
+// Read the main map as it is now: the loop's own values are not bound there yet, and everything
+// else a copy reads dominates it.
+fn (c: mut UnrollCopy)->start(g: Graph, ix: Index, w: core::Rewriter) {
+    let unset = ValueId{ index: UNROLL_UNSET }
+    let values: usize = g.lane_rows().len()
+    c.values = List<ValueId>.filled(values, unset)
+    for i in 0..<values {
+        let bound: ?ValueId = w.m.bound(ValueId{ index: u32(i) })
+        if bound != null {
+            c.values[i] = bound
+        }
+    }
+    for b in ix.rpo() {
+        let own_block: BlockId = c.own_blocks[usize(b.index)]
+        if own_block.index != UNROLL_UNSET {
+            c.blocks[usize(b.index)] = own_block
+        } else {
+            c.blocks[usize(b.index)] = w.m.placed(b) ?? own_block
+        }
+    }
+}
+
+// Write a copy of `blocks` into its own blocks, and give what its latch hands to the header.
+fn (c: mut UnrollCopy)->write(
+    g: Graph,
+    p: mut Payloads,
+    w: mut core::Rewriter,
+    blocks: []BlockId,
+    edges: CopyEdges,
+    ahead: ?Ahead,
+) List<ValueId> {
+    var carried = List<ValueId>.new()
+    for b in blocks {
+        let basic: Basic = g.basic(b)
+        let into: BlockId = c.blocks[usize(b.index)]
+        w.g->begin(into)
+        if b != edges.header {
+            let start: u32 = w.g.basic(into).params.start
+            for q in 0..<basic.params.count {
+                c.values[usize(basic.params.start + q)] = ValueId{ index: start + q }
+            }
+        }
+        for row in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+            let result: ?ValueId = row.result
+            if ahead != null && result == ahead.cond {
+                continue
+            }
+            let op: Op
+            if ahead != null && result == ahead.next {
+                let by: ValueId = w.g->emit(g.lane(ahead.next), Op.Iconst{ bits: ahead.by })
+                op = Op.Arithmetic{
+                    kind: Arithmetic.Add,
+                    pair: [ahead.counter, by],
+                    checked_at: null,
+                    overflow_at: null,
+                }
+            } else {
+                op = p->map_op(row.op, c)
+            }
+            if result == null {
+                w.g->effect(op)
+            } else {
+                let made: ValueId = w.g->emit(g.lane(result), op)
+                c.values[usize(result.index)] = made
+            }
+        }
+        let term: Term = g.term_at(b)
+        if b == edges.header {
+            let to: BlockId = c.blocks[usize(edges.inside.index)]
+            w.g->end(Term.Jump{ to: to, args: core::Run<ValueId>{ .. } })
+        } else if b == edges.latch {
+            match term {
+                Term.Jump => {
+                    for q in 0..<usize(term.args.count) {
+                        carried->push(c.value(p.values(term.args)[q]))
+                    }
+                }
+                _ => panic("a latch without a jump")
+            }
+            let args: core::Run<ValueId>
+            if edges.pass {
+                args = p->add_values(carried[0..])
+            } else {
+                args = core::Run<ValueId>{ .. }
+            }
+            w.g->end(Term.Jump{ to: edges.to, args: args })
+        } else {
+            w.g->end(p->map_term(term, c))
+        }
+    }
+    return carried
+}
+
 pub struct Unroll {
     stride: ?Stride = null,
     loops: List<UnrollLoop> = List<UnrollLoop>.new(),
@@ -293,21 +406,11 @@ fn rank_or_max(ix: Index, b: BlockId) u32 {
 }
 
 fn (u: Unroll).loop_has(l: UnrollLoop, b: BlockId) bool {
-    for x in u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()] {
-        if x == b {
-            return true
-        }
-    }
-    return false
+    return among(u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()], b)
 }
 
 fn (u: Unroll).member(b: BlockId) bool {
-    for x in u.members {
-        if x == b {
-            return true
-        }
-    }
-    return false
+    return among(u.members[0..], b)
 }
 
 // `g`, indexed by `ix`, with its candidate loops unrolled into `out`, sharing `p`. If none qualify,
@@ -349,7 +452,6 @@ pub fn (u: mut Unroll)->run(
     unrolled.* += u32(u.loops.len())
     let target: Graph = mem::replace(mut out, Graph.new(g.width))
     var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
-    let values: usize = g.lane_rows().len()
     let blocks: usize = g.block_rows().len()
     u.copies->clear()
     for _ in 0..<UNROLL_FACTOR {
@@ -388,7 +490,7 @@ pub fn (u: mut Unroll)->run(
     for b in ix.rpo() {
         let at: ?usize = u.loop_at(b)
         if at != null {
-            u->write_unrolled(g, mut p, ix, mut w, at, values)
+            u->write_unrolled(g, mut p, ix, mut w, at)
         }
         if b != core::ENTRY {
             w.g->begin(w.m.block(b))
@@ -469,6 +571,63 @@ fn unroll_limit(g: mut Graph, bound: ValueId, lane: Lane) ValueId {
     )
 }
 
+// The blocks of the loop whose back edge is `latch` → `header`, `max` at most and all under the
+// header, into `members`.
+fn loop_members(
+    ix: Index,
+    header: BlockId,
+    latch: BlockId,
+    max: usize,
+    members: mut List<BlockId>,
+    work: mut List<BlockId>,
+) bool {
+    members->clear()
+    work->clear()
+    members->push(header)
+    if latch != header {
+        members->push(latch)
+        work->push(latch)
+    }
+    for let b = work->pop() {
+        for pred in ix.preds(b) {
+            if !ix.dominates(header, pred) {
+                return false
+            }
+            if among(members[0..], pred) {
+                continue
+            }
+            if members.len() == max {
+                return false
+            }
+            members->push(pred)
+            work->push(pred)
+        }
+    }
+    return true
+}
+
+// Reverse postorder: ranks are distinct.
+fn by_rank(ix: Index, members: mut List<BlockId>) {
+    for i in 1..<members.len() {
+        var j: usize = i
+        for j > 0 && rank_or_max(ix, members[j - 1]) > rank_or_max(ix, members[j]) {
+            let t: BlockId = members[j]
+            members[j] = members[j - 1]
+            members[j - 1] = t
+            j -= 1
+        }
+    }
+}
+
+fn among(blocks: []BlockId, b: BlockId) bool {
+    for x in blocks {
+        if x == b {
+            return true
+        }
+    }
+    return false
+}
+
 // The loop whose back edge is `latch` → `header`, if it is one to unroll: innermost, entered by one
 // jump, left only at the header's trip test of a counter that each pass adds one to, with no call,
 // at least one fatal check and its receipts all inside. Appended to `loops`.
@@ -520,27 +679,8 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     if trip == null {
         return
     }
-    u.members->clear()
-    u.work->clear()
-    u.members->push(header)
-    if latch != header {
-        u.members->push(latch)
-        u.work->push(latch)
-    }
-    for let b = u.work->pop() {
-        for pred in ix.preds(b) {
-            if !ix.dominates(header, pred) {
-                return
-            }
-            if u.member(pred) {
-                continue
-            }
-            if u.members.len() == UNROLL_MAX_BLOCKS {
-                return
-            }
-            u.members->push(pred)
-            u.work->push(pred)
-        }
+    if !loop_members(ix, header, latch, UNROLL_MAX_BLOCKS, mut u.members, mut u.work) {
+        return
     }
     let inside: BlockId
     let exit: BlockId
@@ -604,16 +744,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     ) {
         u.stride = u.walk(g, p, ix, header, pre, cond, trip, next, entry, back_args)
     }
-    // Reverse postorder: ranks are distinct.
-    for i in 1..<u.members.len() {
-        var j: usize = i
-        for j > 0 && rank_or_max(ix, u.members[j - 1]) > rank_or_max(ix, u.members[j]) {
-            let t: BlockId = u.members[j]
-            u.members[j] = u.members[j - 1]
-            u.members[j - 1] = t
-            j -= 1
-        }
-    }
+    by_rank(ix, mut u.members)
     let first = u32(u.loop_blocks.len())
     u.loop_blocks->append(u.members[0..<u.members.len()])
     var insts: u32 = 0
@@ -731,27 +862,12 @@ fn (u: mut Unroll)->write_unrolled(
     ix: Index,
     w: mut core::Rewriter,
     at: usize,
-    values: usize,
 ) {
     let l: UnrollLoop = u.loops[at]
     // Each copy reads the main map as it is now: the loop's own values are not bound there yet, and
     // everything else it reads dominates it.
     for k in 0..<u.copies.len() {
-        u.copies[k].values = List<ValueId>.filled(values, ValueId{ index: UNROLL_UNSET })
-        for i in 0..<values {
-            let bound: ?ValueId = w.m.bound(ValueId{ index: u32(i) })
-            if bound != null {
-                u.copies[k].values[i] = bound
-            }
-        }
-        for b in ix.rpo() {
-            let own_block: BlockId = u.copies[k].own_blocks[usize(b.index)]
-            if own_block.index != UNROLL_UNSET {
-                u.copies[k].blocks[usize(b.index)] = own_block
-            } else {
-                u.copies[k].blocks[usize(b.index)] = w.m.block(b)
-            }
-        }
+        u.copies[k]->start(g, ix, w)
     }
     let head: core::Run<ValueId> = g.basic(l.header).params
     w.g->begin(l.main)
@@ -778,72 +894,24 @@ fn (u: mut Unroll)->write_unrolled(
         u.copies[0].values[usize(head.start + k)] = ValueId{ index: main_params + k }
     }
     for k in 0..<u.copies.len() {
-        for i in usize(l.blocks.start)..<l.blocks.end() {
-            let b: BlockId = u.loop_blocks[i]
-            let basic: Basic = g.basic(b)
-            let into: BlockId = u.copies[k].blocks[usize(b.index)]
-            w.g->begin(into)
-            if b != l.header {
-                let start: u32 = w.g.basic(into).params.start
-                for q in 0..<basic.params.count {
-                    u.copies[k].values[usize(basic.params.start + q)] = ValueId{ index: start + q }
-                }
-            }
-            for j in usize(basic.insts.start)..<basic.insts.end() {
-                let row: Inst = g.inst_rows()[j]
-                let result: ?ValueId = row.result
-                if b == l.header && result == l.cond {
-                    continue
-                }
-                let op: Op
-                if result == l.next {
-                    // Each copy advances from the same counter. A load can take the constant in its
-                    // address instead of waiting for the previous copy's add.
-                    let ahead: ValueId = w.g->emit(g.lane(l.next), Op.Iconst{ bits: u64(k) + 1 })
-                    op = Op.Arithmetic{
-                        kind: Arithmetic.Add,
-                        pair: [counter, ahead],
-                        checked_at: null,
-                        overflow_at: null,
-                    }
-                } else {
-                    op = p->map_op(row.op, u.copies[k])
-                }
-                if result == null {
-                    w.g->effect(op)
-                } else {
-                    let made: ValueId = w.g->emit(g.lane(result), op)
-                    u.copies[k].values[usize(result.index)] = made
-                }
-            }
-            if b == l.header {
-                let to: BlockId = u.copies[k].blocks[usize(l.inside.index)]
-                w.g->end(Term.Jump{ to: to, args: core::Run<ValueId>{ .. } })
-            } else if b == l.latch {
-                let term: Term = g.term_at(b)
-                let args_run: core::Run<ValueId>
-                match term {
-                    Term.Jump => args_run = term.args
-                    _ => panic("a latch without a jump")
-                }
-                if k + 1 < u.copies.len() {
-                    for q in 0..<usize(args_run.count) {
-                        let v: ValueId = p.values(args_run)[q]
-                        let carried: ValueId = u.copies[k].value(v)
-                        u.copies[k + 1].values[usize(head.start) + q] = carried
-                    }
-                    let to: BlockId = u.copies[k + 1].blocks[usize(l.header.index)]
-                    w.g->end(Term.Jump{ to: to, args: core::Run<ValueId>{ .. } })
-                } else {
-                    var mapped = List<ValueId>.new()
-                    for v in p.values(args_run) {
-                        mapped->push(u.copies[k].value(v))
-                    }
-                    w.g->end(Term.Jump{ to: l.main, args: p->add_values(mapped[0..<mapped.len()]) })
-                }
-            } else {
-                let term: Term = p->map_term(g.term_at(b), u.copies[k])
-                w.g->end(term)
+        let last: bool = k + 1 == u.copies.len()
+        let to: BlockId
+        if last {
+            to = l.main
+        } else {
+            to = u.copies[k + 1].blocks[usize(l.header.index)]
+        }
+        let carried: List<ValueId> = u.copies[k]->write(
+            g,
+            mut p,
+            mut w,
+            u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()],
+            CopyEdges{ header: l.header, inside: l.inside, latch: l.latch, to: to, pass: last },
+            Ahead{ counter: counter, next: l.next, by: u64(k) + 1, cond: l.cond },
+        )
+        if !last {
+            for q in 0..<carried.len() {
+                u.copies[k + 1].values[usize(head.start) + q] = carried[q]
             }
         }
     }
