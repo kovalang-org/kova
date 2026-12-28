@@ -100,8 +100,10 @@
 #include "core/fill.h"
 #if defined(__x86_64__)
 #include "arch/x86_64/teddy.h"
+#include "arch/x86_64/utf8.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/teddy.h"
+#include "arch/arm64/utf8.h"
 #elif defined(__wasm__)
 #include "arch/wasm/teddy.h"
 #endif

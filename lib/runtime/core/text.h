@@ -186,14 +186,88 @@ KOVA_RT size_t kova_os_utf8_count(const uint8_t *p, size_t n, const char *at) {
     return kova_utf8_count(p, n);
 }
 
-KOVA_RT size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char *at) {
-    (void)at;
+static inline __attribute__((always_inline)) size_t kova_utf8_scalar(const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n;) {
         const struct kova_utf8_unit unit = kova_utf8_decode(p + i, n - i);
         if (!unit.valid) return i;
         i += unit.length;
     }
     return n;
+}
+
+#if defined(KOVA_UTF8_TARGET) && defined(__has_attribute)
+#if __has_attribute(musttail)
+#define KOVA_UTF8_MUSTTAIL
+#endif
+#endif
+
+#ifdef KOVA_UTF8_MUSTTAIL
+// Keiser and Lemire's three lookups. A bit survives all three tables if
+// the previous byte (high and low nibble) and this byte (high nibble)
+// form a forbidden pair. Two continuations are forbidden *unless* a lead
+// two or three bytes back requires another continuation here.
+static KOVA_UTF8_TARGET __attribute__((noinline)) size_t kova_utf8_prefix(const uint8_t *p, size_t n) {
+    enum {
+        short_unit = 1, extra = 2, over2 = 4, over3 = 8, surrogate = 16,
+        low4 = 32, high4 = 64, pair = 128,
+        any = short_unit | extra | pair,
+        three = short_unit | over3 | surrogate,
+        four = short_unit | low4 | high4,
+        tail = extra | pair | over2,
+    };
+    // F0 and F5..FF forbid 80..8F; F4..FF forbid 90..BF.
+    const kova_u8x16 prev_hi = {extra, extra, extra, extra, extra, extra, extra, extra,
+        pair, pair, pair, pair, short_unit | over2, short_unit, three, four};
+    const kova_u8x16 prev_lo = {any | over2 | over3 | low4, any | over2, any, any,
+        any | high4, any | low4 | high4, any | low4 | high4, any | low4 | high4,
+        any | low4 | high4, any | low4 | high4, any | low4 | high4, any | low4 | high4,
+        any | low4 | high4, any | low4 | high4 | surrogate, any | low4 | high4, any | low4 | high4};
+    const kova_u8x16 next_hi = {1, 1, 1, 1, 1, 1, 1, 1,
+        tail | over3 | low4, tail | over3 | high4, tail | surrogate | high4, tail | surrogate | high4,
+        1, 1, 1, 1};
+    kova_u8x16 prev = {0};
+    size_t i = 0;
+    for (; n - i >= 16; i += 16) {
+        kova_u8x16 x;
+        memcpy(&x, p + i, 16);
+        if (kova_utf8_high(x | prev)) {
+            kova_u8x16 a = __builtin_shufflevector(prev, x, 15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30);
+            kova_u8x16 b = __builtin_shufflevector(prev, x, 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29);
+            kova_u8x16 c = __builtin_shufflevector(prev, x, 13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28);
+            kova_u8x16 bad = kova_utf8_lookup(prev_hi, a >> 4) & kova_utf8_lookup(prev_lo, a & 15) &
+                            kova_utf8_lookup(next_hi, x >> 4);
+            bad ^= (kova_u8x16)((b >= 0xe0) | (c >= 0xf0)) & pair;
+            if (kova_utf8_high((kova_u8x16)(bad != 0))) break;
+        }
+        prev = x;
+    }
+    // The last lead in the checked prefix may still need continuation
+    // bytes. Include it in the scalar check of the tail or failing block.
+    if (i && p[i - 1] >= 0x80) {
+        if (p[i - 3] >= 0xf0) return i - 3;
+        if (p[i - 2] >= 0xe0) return i - 2;
+        if (p[i - 1] >= 0xc0) return i - 1;
+    }
+    return i;
+}
+
+static KOVA_ABI __attribute__((noinline)) size_t kova_utf8_first_invalid_long(
+    const uint8_t *p, size_t n, const char *at) {
+    (void)at;
+    size_t i = kova_utf8_runs() ? kova_utf8_prefix(p, n) : 0;
+    if (i == n) return n;
+    return i + kova_utf8_scalar(p + i, n - i);
+}
+#endif
+
+KOVA_RT size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char *at) {
+    (void)at;
+#ifdef KOVA_UTF8_MUSTTAIL
+    // Keep the scalar path a leaf even with sibling-call optimisation off.
+    if (__builtin_expect(n >= 64, 0))
+        __attribute__((musttail)) return kova_utf8_first_invalid_long(p, n, at);
+#endif
+    return kova_utf8_scalar(p, n);
 }
 
 KOVA_RT uint32_t kova_os_utf8_decode(const uint8_t *p, size_t n, size_t *length, const char *at) {
