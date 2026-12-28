@@ -21,10 +21,8 @@ pub enum Home implements std::Equality {
     Local,
 }
 
-// Of `Uses.last`: read outside its block, but only in those that it dominates.
-const ELSEWHERE: u32 = u32.MAX - 1
-// No reader ends its local: one did already, or none may.
-const KEPT: u32 = u32.MAX - 2
+// Its last reader can run again without another definition.
+const ACROSS_LOOP: u32 = u32.MAX - 1
 // The most values made inside one another: `emit.kova` calls itself for each.
 const DEEPEST: u8 = 32
 
@@ -41,15 +39,21 @@ struct Uses {
     many: bool = false,
     // How deep in its user's code it would stand.
     depth: u8 = 0,
-    // The block that reads it, and the place there of the last instruction
-    // whose code reads it, or `ELSEWHERE` or `KEPT`.
+    // Last reader in emission order. NONE if no reader ends the local, ACROSS_LOOP if a loop does.
     block: u32 = NONE,
     last: u32 = NONE,
     // Of a call's first result, in `Homes.lanes` the first that names a later.
     lanes: u32 = NONE,
 }
 
+struct Position {
+    order: u32 = 0,
+    // Nearest dominating loop header, even for an exit block, or NONE.
+    header: u32 = NONE,
+}
+
 pub struct Homes {
+    positions: List<Position> = List<Position>.new(),
     rows: List<Uses> = List<Uses>.new(),
     lanes: List<CallResult> = List<CallResult>.new(),
     // By slot, where it is in the frame; `NONE` for one without a use.
@@ -70,21 +74,21 @@ fn (h: Homes).lanes_of(call: core::ValueId) u32 {
     return h.rows[usize(call.index)].lanes
 }
 
-// Whether nothing reads the local `v` after the instruction at `place` of its
-// block.
-fn (h: Homes).ends(v: core::ValueId, place: u32) bool {
-    return h.rows[usize(v.index)].last == place
+// A terminator and the first instruction of another block can have the same place.
+fn (h: Homes).ends(v: core::ValueId, block: core::BlockId, place: u32) bool {
+    let u: Uses = h.rows[usize(v.index)]
+    return u.block == block.index && u.last == place
 }
 
 // Whether the local of `v` is given back with the last of the blocks that its own dominates. In a
 // loop its block comes first each time round, so no later value of the local is lost.
 fn (h: Homes).lasts(v: core::ValueId) bool {
     let u: Uses = h.rows[usize(v.index)]
-    return u.home == Home.Local && u.last == ELSEWHERE
+    return u.home == Home.Local && u.last == ACROSS_LOOP
 }
 
 fn (h: mut Homes)->keep(v: core::ValueId) {
-    h.rows[usize(v.index)].last = KEPT
+    h.rows[usize(v.index)].last = NONE
 }
 
 pub fn (h: Homes).slot(s: core::SlotId) u32 {
@@ -128,7 +132,25 @@ struct Reader {
     depth: u8,
 }
 
-pub fn (h: mut Homes)->build(g: core::Graph, p: core::Payloads, ix: core::Index) {
+pub fn (h: mut Homes)->build(g: core::Graph, p: core::Payloads, ix: core::Index, s: Structure) {
+    // The order of siblings need not be that of their instructions or of reverse postorder.
+    refill(mut h.positions, g.block_rows().len(), Position{ .. })
+    for i, step in s.steps {
+        match step {
+            Step.Body => {
+                let at = usize(step.block.index)
+                var header: u32 = NONE
+                if s.headers[at] {
+                    header = step.block.index
+                } else {
+                    let above: core::BlockId = ix.idom(step.block) ?? core::ENTRY
+                    header = h.positions[usize(above.index)].header
+                }
+                h.positions[at] = Position{ order: u32(i), header: header }
+            }
+            _ => {}
+        }
+    }
     refill(mut h.rows, g.lane_rows().len(), Uses{ .. })
     refill(mut h.slots, g.slot_rows().len(), NONE)
     h.lanes->clear()
@@ -150,9 +172,10 @@ fn (h: mut Homes)->reads(v: core::ValueId, by: Reader) {
         return
     }
     u.many = true
-    if u.block != by.block {
-        u.last = ELSEWHERE
-    } else if u.last < by.place {
+    if u.block == by.block {
+        u.last = math::max(u.last, by.place)
+    } else if h.positions[usize(u.block)].order < h.positions[usize(by.block)].order {
+        u.block = by.block
         u.last = by.place
     }
 }
@@ -272,20 +295,18 @@ fn (h: mut Homes)->block(g: core::Graph, p: core::Payloads, ix: core::Index, blo
             if uses.last == NONE {
                 continue
             }
-            let local_to_block: bool = uses.block == block.index && uses.last != ELSEWHERE
-            let once: bool = local_to_block && !uses.many && uses.depth < DEEPEST
+            let once: bool = uses.block == block.index && !uses.many && uses.depth < DEEPEST
             let home: Home = Homes.home_of(g, ix, inst.op, once, effect, uses.last <= write)
-            h.rows[usize(result.index)].home = home
-            if !local_to_block {
-                h.rows[usize(result.index)].last = ELSEWHERE
-            }
             match home {
+                Home.Local => h->in_local(result, block)
                 Home.Stack => {
+                    h.rows[usize(result.index)].home = Home.Stack
                     by.place = uses.last
                     by.depth = uses.depth + 1
                 }
                 Home.Again => {
-                    h->reads_again(inst.op, uses, local_to_block)
+                    h.rows[usize(result.index)].home = Home.Again
+                    h->reads_again(inst.op, uses)
                     continue
                 }
                 _ => {}
@@ -333,13 +354,14 @@ fn (h: mut Homes)->names_result(
     }
 }
 
-// A value that has a local whoever reads it.
+// A loop around the last reader but not the definition can read the local on another turn.
+// An earlier reader in such a loop is safe: the loop ends before the last reader.
 fn (h: mut Homes)->in_local(v: core::ValueId, block: core::BlockId) {
     let u: mut Uses = mut h.rows[usize(v.index)]
     if u.last != NONE {
         u.home = Home.Local
-        if u.block != block.index {
-            u.last = ELSEWHERE
+        if h.positions[usize(u.block)].header != h.positions[usize(block.index)].header {
+            u.last = ACROSS_LOOP
         }
     }
 }
@@ -389,15 +411,11 @@ fn Homes.home_of(
 }
 
 // What code made again at each use of a value reads there.
-fn (h: mut Homes)->reads_again(op: core::Op, uses: Uses, local_to_block: bool) {
+fn (h: mut Homes)->reads_again(op: core::Op, uses: Uses) {
     match op {
         core::Op.SlotAddr => h.slots[usize(op.slot.index)] = 0
         core::Op.PtrAdd => {
-            var place: u32 = uses.last
-            if !local_to_block {
-                place = ELSEWHERE
-            }
-            h->reads_often(op.pair[0], Reader{ block: uses.block, place: place, depth: 1 })
+            h->reads_often(op.pair[0], Reader{ block: uses.block, place: uses.last, depth: 1 })
         }
         _ => {}
     }

@@ -23,7 +23,7 @@ One scan over each block, from its end, gives each value one home.
 
 - **On the stack:** read once, in its own block, with no write or call between it and its reader if it reads memory. It is written where it is read.
 - **Made again** at each use: constants, addresses, and an address with a constant step that fits in the load's or store's offset.
-- **A local:** all others, parameters of blocks and results of calls. A value that one block alone reads gives its local back after its last use, to a later value of its type, and any other once all that its block dominates is written. So a `match` with thousands of arms has a few locals, not thousands: a browser's first compiler takes memory for each local in each open block.
+- **A local:** all others, parameters of blocks and results of calls. A value gives its local back to a later value of its type after its last read in the order the blocks are written. A read on the stack counts where its user stands, and an address made again reads its base there too. If the nearest loop header that dominates the last read differs from the one for the definition, we wait until all the blocks the definition dominates are written. Another turn might read the value again. This also keeps some values longer than necessary: a loop header can dominate an exit from the loop. So a long run of `if`s or a `match` with thousands of arms needs few locals: a browser's first compiler takes memory for each local in each open block.
 
 The alternative was one local for each value, which is simpler. A browser's optimising compiler makes the same code of both; its first compiler, which runs a page's first seconds, gives each local a place in memory and copies there and back.
 
@@ -153,7 +153,7 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 ## Limits
 
-What browsers refuse in one function (7,654,321 bytes of code, 50,000 locals) and a frame that can't fit the stack are `target-limit` errors that name the function.
+More than 7,654,321 bytes of code or 50,000 locals (parameters included) in one function and a frame that can't fit the stack are `target-limit` errors that name the function. The browser can run out of memory below these limits: the cost of a local depends on how many branches the function has.
 
 ## Running the compiler in a page
 

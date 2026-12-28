@@ -15,7 +15,9 @@ fn homes(g: core::Graph, p: core::Payloads) Homes {
     var ix = core::Index.new()
     testing::expect(ix->index(g, p, 2) == null)
     var h = Homes.new()
-    h->build(g, p, ix)
+    var s = Structure.new()
+    testing::expect(s->build(g, p, ix))
+    h->build(g, p, ix, s)
     return h
 }
 
@@ -73,7 +75,7 @@ test "a local lasts as long as a loop that reads it" {
     let h: Homes = homes(g, p)
     testing::expect(h.of(made) == Home.Local && h.of(equal) == Home.Stack)
     let place = u32(g.basic(head).insts.end())
-    testing::expect(!h.ends(made, place) && !h.ends(input(1), place))
+    testing::expect(!h.ends(made, head, place) && !h.ends(input(1), head, place))
 }
 
 test "a slot that nothing uses takes no room" {
@@ -103,5 +105,49 @@ test "a later result of a call, named inside a loop, keeps its local" {
     let h: Homes = homes(g, p)
     // The call sets it once: neither its last reader nor the end of its block gives it back.
     testing::expect(h.of(later) == Home.Local && !h.lasts(later))
-    testing::expect(!h.ends(later, u32(g.basic(head).insts.end()) - 1))
+    testing::expect(!h.ends(later, head, u32(g.basic(head).insts.end()) - 1))
+}
+
+test "a local made each turn ends at its last reader in emitted order" {
+    var p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    let head: core::BlockId = g->block([])
+    let again: core::BlockId = g->block([])
+    let leave: core::BlockId = g->block([])
+    let on = core::Run<core::ValueId>{ .. }
+    g->end(core::Term.Jump{ to: head, args: on })
+    g->begin(head)
+    let call: core::CallId = p->add_call(core::CallRow{ callee: 0, .. })
+    let made: core::ValueId = g->emit(WORD, core::Op.Call{ call: call })
+    let equal: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Eq, pair: [made, input(1)] },
+    )
+    g->end(core::Term.Branch{ cond: equal, yes: again, no: leave })
+    // The lower instruction number comes last. Its terminator shares a number with the store.
+    g->begin(leave)
+    g->end(core::Term.Ret{ value: made })
+    g->begin(again)
+    g->write_at(input(0), 0, made)
+    g->end(core::Term.Jump{ to: head, args: on })
+    let h: Homes = homes(g, p)
+    let place = u32(g.basic(leave).insts.end())
+    testing::expect(!h.ends(made, again, place))
+    testing::expect(h.ends(made, leave, place) && !h.lasts(made))
+}
+
+test "an address made again keeps its base until the last stacked load is read" {
+    let p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    let step: core::ValueId = g->emit(WORD, core::Op.Iconst{ bits: 4 })
+    let ptr: core::ValueId = g->emit(core::Lane.Ptr, core::Op.PtrAdd{ pair: [input(0), step] })
+    let next: core::BlockId = g->block([])
+    g->end(core::Term.Jump{ to: next, args: core::Run<core::ValueId>{ .. } })
+    g->begin(next)
+    g->write_at(input(0), 0, input(1))
+    let read: core::ValueId = g->read_at(WORD, ptr, 0)
+    g->end(core::Term.Ret{ value: read })
+    let h: Homes = homes(g, p)
+    testing::expect(h.of(ptr) == Home.Again && h.of(read) == Home.Stack)
+    testing::expect(h.ends(input(0), next, u32(g.basic(next).insts.end())))
 }
