@@ -110,12 +110,21 @@ The code also names the operators whose bodies are part of it (`note_inlined`). 
 - **Whether a test ran before** is asked of the finished image, kept code included, and not of the index: `test_cache.kova` keys a pass by a digest of all code that the test leads to (`src/reach/`). The key is of what is linked, not of what should be: if stale code were taken as good, the old pass would be found for it. So a pass rests on `Program.stale_code` as much as the image does, and the lane `tools/incremental/test_passes.py` changes a test's outcome by each road that an edit has.
 - **What the key can't see** is kept with the code. A test that leads to a function using a raw pointer keeps no pass, and nothing in the code tells that, so each definition says it of itself (`Made.raw_pointer`). What else decides how tests run is read from the finished image, or from the names that kept code has (`KeptCode.reads_own_file`).
 
+## Names for an editor
+
+A check can be asked what the names in given files mean (`CheckInput.names_of`): for each local and each function that is called or given, its place, its declaration and its type. Nothing else in a check uses these rows, and none are made unless asked for. What the checker keeps of a body anyway can't say it: that has no places, and there is none of a body with an error.
+
+- **A slice takes every declaration of those files**, edited or not, as if it were stale (`slice_units`), and may be larger by their text. So the names come from bodies that are checked now. No index has names, and none can go stale: an earlier function of the same name in another file changes what an unedited line means, and the slice finds that by checking the line.
+- **The rows are written by the walk that decides**, not looked up afterwards. A walk that is done again starts anew, and an instance of a generic body writes none, so each name has one row.
+- After an error that ends the walk of a body, the names behind it are `unresolved`.
+
 ## When you change the checker
 
 | You add | You also | What stops you if you don't |
 |---|---|---|
 | A question to the tables (`cells::Question`) | say what has to be edited for another answer (`answerer`, `checker/silent_questions.kova`) and how a slice knows that its answer is complete (`Answers.question`) | the compiler, for the second and for the list `QUESTIONS`; for the first the proof: a question it doesn't know stops it |
 | A look at a type, a function or a name that the body's text doesn't have | nothing, if `slice/stale.kova` finds the body for it; otherwise a rule there | the proof |
+| A place that says what a name means | note it there, if `naming` (`checker/name_rows.kova`): the walk that decides says it, never one that guesses | **nothing** for a name that isn't noted: it is `unresolved`; the `names` lane if a slice says another thing than a clean check |
 | A property of a type that a body can meet without naming the type | make it a `TypeFact`, and work it out in `natures.kova` | the compiler |
 | A look at a type's members | use `fields`, `list` or `variants`, or `list_for` with the fact that it works out | the proof, but for a `list_for` that names another fact than it works out: **nothing** |
 | A field of `TypeRow` | say in `TypeRow.said` (`natures.kova`) whether it is part of what a type is | the compiler |

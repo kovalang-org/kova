@@ -717,7 +717,7 @@ def build_pairs(root):
 
 
 REUSE = ROOT / 'tools/incremental/reuse.py'
-REUSE_QUICK = ('written', 'questions', 'programs=4', 'wire=3', 'planted=18', 'aimed=18', 'varied=8', '--seed=1')
+REUSE_QUICK = ('written', 'names', 'questions', 'programs=4', 'wire=3', 'planted=18', 'aimed=18', 'varied=8', '--seed=1')
 
 
 def reuse_lanes(*, long=False):

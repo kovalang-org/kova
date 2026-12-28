@@ -29,6 +29,8 @@ modes:
                 kind; the type is edited, in 27 to 139 ways, and no use names it (feature_pairs.py)
   named=N       a few more that ask the same of modules, imports, names, constants, interfaces, C headers and of what keeps
                 a warning away, each edit alone and N in turn (named_pairs.py)
+  names         edits of one program after which a name in a file that isn't edited means another thing: for `--names=9`, with
+                which any mode compares what a slice and a clean check say that each name means (names_programs.py)
   built=N       N times a few edits of the programs of `pairs`, each with the uses that still build after it, so that what a
                 type is held by has code that is kept
   code=N        N generated programs that run and print what they work out: six edits of each, aimed at what only its code
@@ -78,6 +80,7 @@ import index_dump  # noqa: E402
 import index_programs  # noqa: E402
 import led_to  # noqa: E402
 import mutate  # noqa: E402
+import names_programs  # noqa: E402
 import named_pairs  # noqa: E402
 import planted  # noqa: E402
 import planted_questions  # noqa: E402
@@ -224,6 +227,7 @@ class Program:
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
     limits: bool = False  # a slice may be too large, as for users
     keep_cache: bool = False  # exercise reuse of a previous edit, not just the original index
+    watch: str | None = None  # always include this file when comparing names
     chained: bool = False  # each edit from what the one before left, as with --chain
     together: bool = False  # the first two commands start at once, in two directories
     led: dict = field(default_factory=dict)  # a `main` and a test for it, but for a check: without them no code is made
@@ -334,6 +338,7 @@ class Runner:
             path.mkdir(parents=True)
 
         self.left = {}  # the program as the build that filled the store left it
+        self.names = None  # the file whose names a check tells the meaning of
 
     def stored(self, way):
         return [path for path in sorted(self.stores[way].rglob('*')) if path.is_file()]
@@ -358,6 +363,10 @@ class Runner:
             env['KOVA_INTERNAL_RESULT_HASHES'] = str(self.dump)
             if not self.program.run_tests:
                 env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
+        told = self.dump.with_name('names')
+        if self.names:
+            env |= {'KOVA_INTERNAL_NAMES': str(told), 'KOVA_INTERNAL_NAMES_OF': self.names}
+        told.unlink(missing_ok=True)
         self.dump.unlink(missing_ok=True)
         if reuse and self.program.keep_cache:
             env['XDG_CACHE_HOME'] = str(self.cache.with_name('edits'))
@@ -371,6 +380,8 @@ class Runner:
         dump = self.dump.read_text(errors='replace') if self.dump.exists() else ''
         parts = {'exit': code, 'output': steady(out), 'diagnostics': WORK.sub('/kova-objects', steady(REPORT.sub('', err))), 'sources': tree(root),
                  'products': products, **image(dump, err.count(THROWN))}
+        if self.names:
+            parts['names'] = told.read_text() if told.exists() else ''
         return Result(parts, ''.join(REPORT.findall(err)))
 
 
@@ -551,11 +562,11 @@ def too_little(command, counts, least):
 
 class Lanes:
     # `chain`: each edit from what the one before left, in the same worktree.
-    def __init__(self, kova, commands, work, jobs, *, chain=False, ways=('record',), verbose=False, repeat=lambda name, command: name):
+    def __init__(self, kova, commands, work, jobs, *, chain=False, names=0, seed=0, ways=('record',), verbose=False, repeat=lambda name, command: name):
         self.ways = ways
         self.kova, self.commands, self.work, self.jobs = kova, commands, work, jobs
         self.verbose, self.repeat = verbose, repeat
-        self.chain = chain
+        self.chain, self.names, self.seed = chain, names, seed
         self.lock = threading.Lock()
         self.failed = 0
 
@@ -570,6 +581,21 @@ class Lanes:
             label = 'STALE' if stale else 'FAIL'
             print(f'{label} {name}: {command}', *(['  after: ' + edit.what] if edit.what else []), *('  ' + line for line in wrong),
                   '  again: ' + self.repeat(name, command), sep='\n', flush=True)
+
+    def told(self, program, command):
+        """Each edit, with `--names` once for each file whose names are asked for: that is one file at a time, as a slice that has the
+        bodies of all files leaves nothing out that a name could rest on."""
+        for edit in program.edits:
+            files = sorted(path for path in edit.files if path.endswith('.kova')) if self.names and (edit.by or command) == 'check' else []
+            chosen = []
+            if program.watch in files:
+                files.remove(program.watch)
+                chosen.append(program.watch)
+            if files or chosen:
+                # Forcing a whole file can put the slice over its limit.
+                edit = replace(edit, one_body=False, sliced=False)
+                chosen += random.Random(f'{edit.name} {self.seed}').sample(files, min(self.names - len(chosen), len(files)))
+            yield from [(edit, str(Path(path).relative_to(edit.cwd)) if Path(path).is_relative_to(edit.cwd) else path) for path in chosen] or [(edit, None)]
 
     def compare(self, program, command, *, again):
         """One program under one command: fill, then the edits from that store. What the reusing commands did."""
@@ -602,9 +628,12 @@ class Lanes:
             if wrong or changed:
                 self.fail(program, base, command, ['while filling', *wrong, *changed], stale=bool(changed))
             of = command
-            for edit in program.edits:
+            for edit, runner.names in self.told(program, of):
                 command = edit.by or of
                 clean = runner.run(edit)
+                if runner.names == names_programs.ROWS and program.watch == names_programs.ROWS:
+                    if faults := list(names_programs.wrong_rows(clean.parts['names'])):
+                        self.fail(program, edit, command, faults)
                 missing = set(edit.says) - codes(clean) if command == 'check' else ()  # a build reads no file of tests
                 if missing:
                     self.fail(program, edit, command, [f'shows nothing: a clean run must say {", ".join(sorted(missing))}, '
@@ -660,6 +689,8 @@ class Lanes:
                 counts.update(made_sliced=1, linking_sliced=counts['linked'] != 0)
             if counts['beside_c']:
                 counts.update(made_c=1, linking_c=counts['linked'] != 0)
+        if runner.names and not wrong and way == 'index' and counts['sliced'] and not counts['full']:
+            counts['names'] = clean.parts['names'].count('\n')
         if wrong:
             told = [f'  {line}' for line in reused.report.splitlines() if FULL.match(line) or SLICE.match(line) or line.startswith('reuse: round')]
             self.fail(program, edit, command, [f'by the {way}{what}', *told, *wrong], stale=stale)
@@ -720,6 +751,10 @@ class Lanes:
                 if of['past half']:
                     self.say(f'  looks read over half of the text, as they may once one has passed, {of["past half"]} times: {of["past half, linked"]} link kept code, '
                              f'{of["past half, marked"]} have C behind the type')
+                if self.names and way == 'index' and command == 'check':
+                    self.say(f'  {of["names"]} names of a slice mean what they do in a clean check')
+                    if not of['names']:
+                        wrong.append('no names of a slice were compared')
                 if way == 'index':
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
@@ -2149,6 +2184,15 @@ def built_pairs(kova, seed, n, only, jobs=4, **_):
             yield from (program for program in found if only in (None, program.name))
 
 
+def names(kova, only, **_):
+    made = list(names_programs.edits())
+    for program in with_turns('names', names_programs.BASE, made, made, only):
+        yield replace(program, watch='src/use/use.kova')
+    if only in (None, 'names: rows'):
+        files = names_programs.BASE | {names_programs.ROWS: names_programs.EXAMPLE}
+        yield Program('names: rows', files, [Edit('names: rows', files)], watch=names_programs.ROWS, quiet=True)
+
+
 def named(kova, seed, n, only, verbose=False, **_):
     for name, files, change, turns in named_pairs.programs(seed, n):
         if only is not None and only.partition(':')[0] != name:
@@ -2236,7 +2280,7 @@ MODES = {'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'pr
          'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
-         'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
+         'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'names': (names, None, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
 
 # What holds the proof that the clean checks ask for against something else than edits.
 PROOFS = ('questions', 'itself')
@@ -2252,6 +2296,7 @@ def main(argv=None):
     parser.add_argument('--ways', default=','.join(USED_WAYS), help='what they reuse: ' + ', '.join(RESTS_ON))
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--chain', action='store_true', help='each edit from what the one before left')
+    parser.add_argument('--names', type=int, default=0, metavar='N', help='compare what the names mean too, in N files of each edited program, one at a time (the mode names: 2)')
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args(argv)
     commands = [command for command in args.commands.split(',') if command]
@@ -2273,9 +2318,9 @@ def main(argv=None):
 
             def repeat(what, command, mode=f'{name}={n}' if n else name):
                 return shlex.join(['python3', 'tools/incremental/reuse.py', str(args.kova), mode, f'--seed={seed}',
-                                   f'--only={what}', f'--commands={command}', f'--ways={args.ways}'])
+                                   f'--only={what}', f'--commands={command}', f'--ways={args.ways}', *([f'--names={args.names}'] if args.names else [])])
 
-            lanes = Lanes(args.kova.resolve(), commands, work, args.jobs, chain=args.chain, ways=ways, verbose=args.verbose, repeat=repeat)
+            lanes = Lanes(args.kova.resolve(), commands, work, args.jobs, chain=args.chain, names=args.names or (name == 'names') * 2, seed=seed, ways=ways, verbose=args.verbose, repeat=repeat)
             if name == 'alone':
                 alone(lanes, args.kova.resolve(), args.only, work)
                 failed += lanes.failed

@@ -1,0 +1,409 @@
+//! Which declaration each name in a body means, and its type, for an editor. Nothing is noted unless it is
+//! asked for: a walk tests `naming` before it calls anything here. It notes what it resolves where it resolves
+//! it, and a walk that is done again starts anew.
+
+import std
+import kova_compiler::ast
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::tables
+
+// Whose names are wanted.
+pub enum NamesOf implements std::Equality {
+    Nobody,
+    // Of the bodies in these files, by the name that a source has.
+    Files {
+        names: List<String>,
+    },
+    Everybody,
+}
+
+// A file that Kova code is made for, as of a JavaScript module, has no places of its names.
+pub fn (of: NamesOf).wants(file: String) bool {
+    match of {
+        NamesOf.Nobody => return false
+        NamesOf.Files => {
+            for name in of.names {
+                if name == file {
+                    return file.ends_with(".kova")
+                }
+            }
+            return false
+        }
+        NamesOf.Everybody => return file.ends_with(".kova")
+    }
+}
+
+pub enum NameRole implements std::Equality {
+    Declaration,
+    Use,
+    // The checker gave it no meaning, or doesn't tell which one yet.
+    Unresolved,
+}
+
+// What a name means, by the numbers of one check.
+enum NameTarget {
+    // The local whose name stands there in the same file.
+    Local {
+        start: u32,
+    },
+    Function {
+        slot: u32,
+    },
+    Unknown,
+}
+
+struct NameRow {
+    start: u32,
+    end: u32,
+    role: NameRole,
+    target: NameTarget,
+    type: checked::Type = checked::ERR,
+}
+
+// The rows of one body.
+struct BodyNames {
+    file: u32,
+    rows: List<NameRow>,
+}
+
+fn (a: BodyNames).before(b: BodyNames) bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    return a.rows[0].start < b.rows[0].start
+}
+
+pub enum DeclarationKind implements std::Equality {
+    Local,
+    Function,
+}
+
+// A place that says the same in every check of the same texts.
+pub struct NameDeclaration {
+    pub file: String,
+    pub in_std: bool,
+    // Where its name stands; null for a function that the compiler makes.
+    pub start: ?u32,
+    pub kind: DeclarationKind,
+    pub name: String,
+}
+
+pub struct Name {
+    pub file: String,
+    pub start: u32,
+    pub end: u32,
+    pub role: NameRole,
+    // Its number in `NamesTable.declarations`.
+    pub declaration: ?u32,
+    // As the file writes it. Of a call it is the type of the result.
+    pub type: ?String,
+}
+
+pub struct NamesTable {
+    // By file in the order of the program, and in each by place.
+    pub names: List<Name> = List<Name>.new(),
+    pub declarations: List<NameDeclaration> = List<NameDeclaration>.new(),
+}
+
+fn (s: mut Walk)->name_row(
+    at: u32,
+    length: usize,
+    role: NameRole,
+    target: NameTarget,
+    t: checked::Type,
+) {
+    s.name_rows->push(
+        NameRow{ start: at, end: at + u32(length), role: role, target: target, type: t },
+    )
+}
+
+// A read, a write or a borrow of the local in `slot`, by its name at `at`.
+fn (s: mut Walk)->note_local(at: u32, name: String, slot: usize, t: checked::Type) {
+    if slot == 0 {
+        return
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    var start: u32 = local.start
+    if local.lock_data {
+        // What a `lock` guards goes by the name of the mutex, which was declared before.
+        for i in 0..<(slot - 1) {
+            if s.locals[i].id == local.id && !s.locals[i].lock_data {
+                start = s.locals[i].start
+            }
+        }
+    }
+    var actual: checked::Type = t
+    if actual == checked::ERR {
+        actual = s.narrow(u32(slot) * 2, local.type)
+    }
+    s->name_row(at, name.len(), NameRole.Use, NameTarget.Local{ start: start }, actual)
+}
+
+// A locked place like `work.queue` or `rows[i]` is read as one synthetic local. Its type isn't
+// the type of any of the locals named inside it.
+fn (s: mut Walk)->note_place(src: diag::Source, a: ast::Arena, e: ast::ExprRef, t: checked::Type) {
+    let x: ast::Expr = a.expr(e)
+    match x.kind {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(x.kind.text)
+            s->note_local(x.start, name, s.slot(name), t)
+        }
+        ast::ExprKind.Paren => s->note_place(src, a, x.kind.value, t)
+        ast::ExprKind.Field => s->note_place(src, a, x.kind.object, checked::ERR)
+        ast::ExprKind.Index => {
+            s->note_place(src, a, x.kind.object, checked::ERR)
+            s->note_place(src, a, x.kind.index, checked::ERR)
+        }
+        ast::ExprKind.Binary => {
+            s->note_place(src, a, x.kind.lhs, checked::ERR)
+            s->note_place(src, a, x.kind.rhs, checked::ERR)
+        }
+        _ => {}
+    }
+}
+
+// The function that `e` calls or names. `t` is what the call gives.
+fn (s: mut Walk)->note_function(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: u32,
+    t: checked::Type,
+) {
+    let name: ?ast::Name = function_name_in(a, e)
+    if name != null {
+        s->name_row(
+            name.start,
+            name.text(src).len(),
+            NameRole.Use,
+            NameTarget.Function{ slot: slot },
+            t,
+        )
+    }
+}
+
+// The name that says which function `e` calls or is. Null for an operator.
+fn function_name_in(a: ast::Arena, e: ast::ExprRef) ?ast::Name {
+    let x: ast::Expr = a.expr(e)
+    match x.kind {
+        ast::ExprKind.TypedValue => return function_name_in(a, x.kind.value)
+        ast::ExprKind.Paren => return function_name_in(a, x.kind.value)
+        ast::ExprKind.Try => return function_name_in(a, x.kind.value)
+        _ => return direct_name(x)
+    }
+}
+
+// The sweep sees each operand itself. Don't walk down a stack of wrappers for every one.
+fn direct_name(x: ast::Expr) ?ast::Name {
+    match x.kind {
+        ast::ExprKind.Name => return ast::Name{ start: x.start, spelling: x.kind.text }
+        ast::ExprKind.Call => return x.kind.callee
+        ast::ExprKind.MethodCall => return x.kind.name
+        ast::ExprKind.PathCall => return x.kind.name
+        ast::ExprKind.Field => return x.kind.name
+        _ => return null
+    }
+}
+
+// Ends the rows of a body: one for each place, of what was found there last, and one for each name in an
+// expression that has none.
+fn (s: mut Walk)->end_names(src: diag::Source, a: ast::Arena, exprs: ast::Run<ast::Expr>) {
+    var met = Set<u32>.new()
+    var rows = List<NameRow>.new()
+    for row in s.name_rows.reversed() {
+        // A name that the parser made up after an error stands nowhere.
+        if !met.contains(row.start) && is_written(src, row) {
+            met->add(row.start)
+            rows->push(row)
+        }
+    }
+    let first: usize = usize(exprs.start)
+    for i in first..<(first + exprs.len()) {
+        let name: ?ast::Name = direct_name(a.expr(ast::ExprRef{ index: u32(i) }))
+        if name == null || met.contains(name.start) {
+            continue
+        }
+        let text: String = name.text(src)
+        let end: usize = usize(name.start) + text.len()
+        if (
+            text == ""
+            || text == "_"
+            || end > src.text.len()
+            || src.text[usize(name.start)..<end] != text
+        ) {
+            continue
+        }
+        // A static receiver can be a whole type spelling, not one identifier.
+        if single_name(text) {
+            unresolved_row(mut rows, mut met, name.start, u32(end))
+        } else {
+            let parts: lexer::Lexed = lexer::tokenize_span(src.text, [name.start, u32(end - 1)])
+            for token in parts.tokens {
+                if (
+                    token.tag == lexer::Tag.Ident
+                    && src.text[usize(token.start)..<usize(token.end)] != "_"
+                ) {
+                    unresolved_row(mut rows, mut met, token.start, token.end)
+                }
+            }
+        }
+    }
+    rows->sort_by(NameRow.before)
+    s.name_rows = own rows
+}
+
+fn unresolved_row(rows: mut List<NameRow>, met: mut Set<u32>, start: u32, end: u32) {
+    if !met.contains(start) {
+        met->add(start)
+        rows->push(
+            NameRow{
+                start: start,
+                end: end,
+                role: NameRole.Unresolved,
+                target: NameTarget.Unknown,
+                ..
+            },
+        )
+    }
+}
+
+fn is_written(src: diag::Source, row: NameRow) bool {
+    if row.start == row.end || usize(row.end) > src.text.len() {
+        return false
+    }
+    return single_name(src.text[usize(row.start)..<usize(row.end)])
+}
+
+fn single_name(text: String) bool {
+    for c in text.bytes() {
+        if !tables::is_name_byte(c) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (a: NameRow).before(b: NameRow) bool {
+    return a.start < b.start
+}
+
+// Says of the rows what is the same in every check. All types and functions are made, and the
+// declarations are open: what is read here is read for no body.
+fn names_table(
+    _: cells::Declarations,
+    bodies: mut List<BodyNames>,
+    units: []tables::Unit,
+    types: mut tables::TypeStore,
+) NamesTable!tables::BodyError {
+    var out = NamesTable{ .. }
+    var functions = Map<u32, u32>.new()
+    bodies->sort_by(BodyNames.before)
+    for body in bodies {
+        let src: diag::Source = units[usize(body.file)].src
+        var locals = Map<u32, u32>.new()
+        for row in body.rows {
+            let to: ?u32
+            match row.target {
+                NameTarget.Unknown => to = null
+                NameTarget.Local => {
+                    let start: u32 = row.target.start
+                    if !locals.contains(start) {
+                        locals->put(start, u32(out.declarations.len()))
+                        out.declarations->push(
+                            NameDeclaration{
+                                file: src.name.clone(),
+                                in_std: src.in_std,
+                                start: start,
+                                kind: DeclarationKind.Local,
+                                name: src.text[usize(row.start)..<usize(row.end)].clone(),
+                            },
+                        )
+                    }
+                    to = locals.get(start)
+                }
+                NameTarget.Function => {
+                    let slot: u32 = row.target.slot
+                    if !functions.contains(slot) {
+                        functions->put(slot, u32(out.declarations.len()))
+                        out.declarations->push(try function_declared(mut types, slot))
+                    }
+                    to = functions.get(slot)
+                }
+            }
+            let shown: ?String
+            if row.type == checked::ERR {
+                shown = null
+            } else {
+                shown = tables::field_type_name(row.type, src, types)
+            }
+            out.names->push(
+                Name{
+                    file: src.name.clone(),
+                    start: row.start,
+                    end: row.end,
+                    role: row.role,
+                    declaration: to,
+                    type: own shown,
+                },
+            )
+        }
+    }
+    return out
+}
+
+fn function_declared(types: mut tables::TypeStore, slot: u32) NameDeclaration!tables::BodyError {
+    let row: tables::SignatureRow = (try types->declaration_at(slot)).clone()
+    let start: ?u32
+    if row.name_start.written() {
+        start = row.name_start.at()
+    } else {
+        start = null
+    }
+    return NameDeclaration{
+        file: (types.file_of(row.callee.access.src) ?? "").clone(),
+        in_std: types.is_std(row.callee.access.src),
+        start: start,
+        kind: DeclarationKind.Function,
+        name: row.name.clone(),
+    }
+}
+
+// One line for each name, for a comparison of two checks.
+pub fn (t: NamesTable).text() String {
+    var out = ""
+    for n in t.names {
+        let role: String
+        match n.role {
+            NameRole.Declaration => role = "declares"
+            NameRole.Use => role = "uses"
+            NameRole.Unresolved => role = "unresolved"
+        }
+        out->append("${n.file}:${n.start}-${n.end} ${role}")
+        if n.declaration != null {
+            let d: NameDeclaration = t.declarations[usize(n.declaration)]
+            let kind: String
+            match d.kind {
+                DeclarationKind.Local => kind = "local"
+                DeclarationKind.Function => kind = "fn"
+            }
+            let at: String
+            if d.start != null {
+                at = "${d.start}"
+            } else {
+                at = "made"
+            }
+            let library: String
+            if d.in_std {
+                library = "std "
+            } else {
+                library = ""
+            }
+            out->append(" ${kind} ${d.name} ${library}${d.file}:${at}")
+        }
+        out->append(" : ${n.type ?? "-"}\n")
+    }
+    return out
+}

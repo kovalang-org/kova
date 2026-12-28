@@ -339,6 +339,7 @@ fn (t: CheckTarget).discover(
             internals: t.internals.clone(),
             std_texts: t.std_texts.clone(),
             build_for: t.build_for,
+            names_of: names_asked(io),
             ..
         },
         ..
@@ -570,7 +571,12 @@ fn (t: CheckTarget).check(
         let earlier: reuse::Found = t.reuse(resolved, trial.input, library, io)
         match earlier {
             reuse::Found.Alone => {}
-            reuse::Found.Use => trial.assets.earlier = own earlier.file
+            reuse::Found.Use => {
+                // What an earlier check wrote has no names.
+                if trial.input.names_of == checker::NamesOf.Nobody {
+                    trial.assets.earlier = own earlier.file
+                }
+            }
             reuse::Found.Fill => {
                 cells::record_reads()
                 filler = own earlier.filler
@@ -622,6 +628,9 @@ fn (t: CheckTarget).check(
                 filler = null
             }
             var snapshot: FixSnapshot = own checked_.snapshot
+            if snapshot.names != null {
+                write_names(snapshot.names, io)
+            }
             if parts != null {
                 trial->check_each(parts, snapshot.sources, mut inv, io)
             }
@@ -749,6 +758,30 @@ fn (trial: mut CheckTrial)->recheck(
     }
 }
 
+// `KOVA_INTERNAL_NAMES=FILE` writes what the names in the package mean to FILE, a line for each, and
+// `KOVA_INTERNAL_NAMES_OF` names the files to do so for, with commas between them, instead of all.
+fn names_asked(io: std::Io) checker::NamesOf {
+    if env::get("KOVA_INTERNAL_NAMES", io) == null {
+        return checker::NamesOf.Nobody
+    }
+    let files: ?String = env::get("KOVA_INTERNAL_NAMES_OF", io)
+    if files == null {
+        return checker::NamesOf.Everybody
+    }
+    var names = List<String>.new()
+    for name in files.split(",") {
+        names->push(name.clone())
+    }
+    return checker::NamesOf.Files{ names: own names }
+}
+
+fn write_names(names: checker::NamesTable, io: std::Io) {
+    let to: ?String = env::get("KOVA_INTERNAL_NAMES", io)
+    if to != null && write_text(to, names.text(), io).error != null {
+        stderr::print("error: could not write the names to `${to}`\n", io)
+    }
+}
+
 struct CheckInput {
     observe_headers: bool = false,
     record_graphs: bool = false,
@@ -779,6 +812,8 @@ struct CheckInput {
     sanitized: bool = false,
     build_for: target::Target,
     checked_heap: bool = false,
+    // Of which files the check also tells what each name means. A slice has their bodies, edited or not.
+    names_of: checker::NamesOf = checker::NamesOf.Nobody,
 }
 
 // How many bodies were left out, and how many units of the earlier check's record are stale.
@@ -1089,6 +1124,7 @@ fn (input: CheckInput).attempt(
         plan.passed = assets.later.passed
     }
     if plan != null {
+        plan.names_of = input.names_of.clone()
         let asked: tables::Request = input.request(read.packages.clone(), io)
         if !plan.has_context(asked) {
             assets.later.run = SliceRun{ full: "context", .. }
@@ -1747,6 +1783,7 @@ fn (input: CheckInput).attempt(
     image.answers = own answers
     image.code = own kept
     image.indexes = assets.indexes
+    image.names_of = input.names_of.clone()
     image.indexes_any = assets.indexes && wants_each(io)
     assets.index = null
     if assets.earlier != null {
@@ -1779,6 +1816,7 @@ fn (input: CheckInput).attempt(
     assets.record = mem::replace(mut image.record, null)
     assets.index = mem::replace(mut image.index, null)
     assets.index_said = image.index_said
+    let names: ?checker::NamesTable = mem::replace(mut image.names, null)
     assets.numbers = mem::replace(mut image.numbers, List<u32>.new())
     if assets.later.run != null {
         var mark_unproved: bool = image.mark_unproved
@@ -2046,6 +2084,7 @@ fn (input: CheckInput).attempt(
             cast_checked: cast_checked,
             unparsed: own unparsed,
             stopped: gap != null,
+            names: own names,
         },
         rewrites: own rewrites,
         module: own module,
