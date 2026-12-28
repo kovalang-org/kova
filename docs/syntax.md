@@ -142,7 +142,7 @@ pub fn next_id(last: ?u32) u32 {
 One layout, no options. Dev `kova check`, `test`, `run` and `build` format each file and rewrite it (`formatted  <file>`).
 
 - 100 columns, 4-space indent, no column alignment, two spaces before a trailing comment.
-- Comment lines are filled to 100 columns like a paragraph: write them at any length. Blank `//` lines, lists, indented or fenced text, tables, licence lines and code commented out keep their lines; so does a trailing comment. `Word:` starts a paragraph.
+- Comment lines are filled to 100 columns like a paragraph: write them at any length. Blank `//` lines, lists, indented or fenced text, tables, a licence to the end of its comment and code commented out keep their lines; so does a trailing comment. `Word:` starts a paragraph.
 - Blocks always break; struct and enum declarations have one field or variant per line.
 - A `match` breaks across its outer braces. An arm with one simple statement that fits stays inline; a multiline or compound arm uses braces.
 - When a call has just one argument and it is a multiline array literal, `([` and `])` stay together. Long expressions break before operators, inside parentheses when needed to continue the expression.
