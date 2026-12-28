@@ -372,6 +372,8 @@ KOVA_RT size_t kova_os_find_control(const uint8_t *items, size_t count, uint8_t 
 // starts in the `count` at `items`, or `count` when there is none (`find.h`).
 KOVA_RT size_t kova_os_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
     (void)at;
+    // Skip the stack frame that `kova_find` sets up for longer parts.
+    if (n == 1) return kova_find_byte(items, count, part[0]);
     return kova_find(items, count, part, n);
 }
 
