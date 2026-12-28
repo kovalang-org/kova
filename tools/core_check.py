@@ -1811,7 +1811,7 @@ def layout(check):
     # target's limit, reported as the user's error: not a cast failure, wrong
     # offsets or an internal error.
     for name, limit in (('wide_layout', b'`big` has a value of 2 GiB or more'),
-                        ('wide_frame', b'`big` needs a stack frame of more than 2 GiB')):
+                        ('wide_frame', b'`big` needs a stack frame of 2 GiB or more')):
         source = ROOT / 'tools/core_cases' / name
         path = out / ('wide-' + name)
         path.mkdir()

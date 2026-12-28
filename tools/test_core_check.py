@@ -359,7 +359,7 @@ class CasebookTests(unittest.TestCase):
                                core_check.OWNERSHIP_TESTS)
 
     def test_fixture_books_refuse_every_wrong_result(self):
-        limits = {'wide-wide_layout': b'has a value of 2 GiB or more', 'wide-wide_frame': b'needs a stack frame of more than 2 GiB'}
+        limits = {'wide-wide_layout': b'has a value of 2 GiB or more', 'wide-wide_frame': b'needs a stack frame of 2 GiB or more'}
         for name, b in self.fixture_books().items():
             native = b''
             for action in b.actions:

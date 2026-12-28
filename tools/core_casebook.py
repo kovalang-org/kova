@@ -776,7 +776,7 @@ class Layout(Images):
                                                                        'many_arguments_mixed'))]
         self.pairs(rows)
         for name, message in (('wide_layout', b'has a value of 2 GiB or more'),
-                              ('wide_frame', b'needs a stack frame of more than 2 GiB')):
+                              ('wide_frame', b'needs a stack frame of 2 GiB or more')):
             source, cwd = fixtures / name, out / f'wide-{name}'
             arg, banner = self.fixture(source, source)
             refusal = re.compile(re.escape(banner) + rb'src/main\.kova:\d+:\d+: error\[target-limit\]: `big` ' + message + rb'\b.*', re.S)
