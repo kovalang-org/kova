@@ -67,47 +67,24 @@ fn (s: mut Selector)->convert_copy(m: mut Func, to: Lane, from: ValueId, dst: ?O
     s.add1(mut m, Op.Canonical{ lane: to }, in_reg(from), d, 0)
 }
 
-// A conversion, `kept` where the value fits the new type: then its register serves as it is.
-fn (s: mut Selector)->convert_value(
+// A conversion between core integers preserves the whole register when its check passed or the
+// operand already fits. As for the check itself, ask about the operand, not the result.
+fn (s: mut Selector)->convert_integer(
     m: mut Func,
-    to: Lane,
-    from: ValueId,
-    dst: ?Operand,
-    kept: bool,
-) {
-    let d: ?Operand = dst
-    if (
-        !kept
-        || d == null
-        || d.fixed != null
-        || lane_float(m.types[usize(from.index)])
-        || same_bits(m.types[usize(from.index)], to)
-    ) {
-        s->convert_copy(mut m, to, from, dst)
-    } else if usize(d.value.index) >= s.core_values || usize(from.index) >= s.core_values {
-        s.add1(mut m, Op.Canonical{ lane: to }, in_reg(from), d, 0)
-        m.insts[m.insts.len() - 1].exact = true
-    } else {
-        s->record_copy(d.value, from)
-    }
-}
-
-// Whether integer `v` is in the range of `to` by how it is computed or, in a release build, by a
-// test above this block.
-fn (s: Selector).value_fits(
     g: core::Graph,
     p: core::Payloads,
     ix: core::Index,
-    v: ValueId,
-    to: Lane,
-) bool {
-    if lane_bytes(to) == 8 {
-        return false
+    from: ValueId,
+    result: ValueId,
+    checked: bool,
+) {
+    let to: Lane = g.lane(result)
+    let pred = core::Predicate.Conversion{ value: from, to: to }
+    if checked || same_bits(g.lane(from), to) || s.check_holds(g, p, ix, s.block, pred) {
+        s->record_copy(result, from)
+    } else {
+        s.add1(mut m, Op.Canonical{ lane: to }, in_reg(from), in_reg(result), 0)
     }
-    return (
-        core::Facts.new().value_fits(g, p, ix, v, to)
-        || (s.o.matcher && core::Facts.at(g, p, ix, s.block).value_fits(g, p, ix, v, to))
-    )
 }
 
 // Mark the instruction just selected for the arithmetic `i` where the exact result fits its type.
@@ -822,16 +799,13 @@ fn (s: mut Selector)->select_inst(
                     s.clobbers_of(form),
                 )
             } else if !s->narrow_field(mut m, g, result, i.op.value) {
-                let kept: bool = i.op.checked_at != null || s.value_fits(g, p, ix, i.op.value, to)
-                s->convert_value(mut m, to, i.op.value, dst, kept)
+                s->convert_integer(mut m, g, p, ix, i.op.value, result, i.op.checked_at != null)
             }
         }
         core::Op.Bitcast => s->convert_copy(mut m, g.lane(result), i.op.value, dst)
         core::Op.Convert => {
             if !s->narrow_field(mut m, g, result, i.op.value) {
-                let to: Lane = g.lane(result)
-                let kept: bool = s.value_fits(g, p, ix, i.op.value, to)
-                s->convert_value(mut m, to, i.op.value, dst, kept)
+                s->convert_integer(mut m, g, p, ix, i.op.value, result, false)
             }
         }
         core::Op.Compare => {
