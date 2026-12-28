@@ -307,6 +307,14 @@ class Commands(unittest.TestCase):
                    '  fix: check the spelling or qualify the type with its module, as in `module::Missing`; '
                    'search with `kova doc --search Missing`\n\n1 error\n')
         ascii_file.write_text(text)
+        # Rename both the check and its call: only the required declaration is missing.
+        heap = std / 'heap.kova'
+        original = heap.read_text()
+        heap.write_text(original.replace('check_nan_item(', 'renamed_item('))
+        shown = self.rejected(f'--std={std}', main)
+        self.assertIn('error[missing-builtin]', shown)
+        self.assertIn('`std::HeapCore.check_nan_item`', shown)
+        heap.write_text(original)
         self.std_body_errors(std)
 
     def std_body_errors(self, std):

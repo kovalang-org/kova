@@ -1,33 +1,9 @@
 //! A private check can vanish at specialization, including its local reads.
 //! Decide before resolving the call so an erased check never demands a body.
 
-import std
 import std::mem
 import kova_compiler::checked
 import kova_compiler::tables
-
-enum PrivateCheck implements std::Equality {
-    Heap,
-    Reader,
-}
-
-// Project the installed signature onto the same recipe selector as planning.
-fn heap_check_of(in_std: bool, file: String, name: String) ?checked::HeapCheck {
-    return checked::HeapCheck.of(in_std, file, name)
-}
-
-fn (c: Rules).private_check(sig: tables::SignatureRow) ?PrivateCheck!tables::BodyError {
-    let src: tables::SourceRef = sig.callee.access.src
-    let in_std: bool = c.input.types.is_std(src)
-    let file: String = try c.source_file(src)
-    if heap_check_of(in_std, file, sig.callee.short) != null {
-        return PrivateCheck.Heap
-    }
-    if in_std && file == "std/streams.kova" && sig.callee.short == "check_read_time" {
-        return PrivateCheck.Reader
-    }
-    return null
-}
 
 fn (c: mut Rules)->buffers_http_body(source: checked::Type) bool!tables::BodyError {
     var t: checked::Type = source
@@ -77,9 +53,9 @@ fn (c: mut Rules)->omit_call(
     if call.through != null || call.type_args.count != 1 {
         return false
     }
-    let sig: tables::SignatureRow = (try c->signature_row(c.signature_scan_key(call.func))).clone()
-    let check: ?PrivateCheck = try c.private_check(sig)
-    if check == null || (check == PrivateCheck.Heap && call.args.count != 1) {
+    let sig: tables::SignatureRow = try c->signature_row(c.signature_scan_key(call.func))
+    let check: checked::StdFn = sig.callee.known
+    if check != checked::StdFn.ReaderTime && !(check.heap_check() && call.args.count == 1) {
         return false
     }
     for id in b.item_run(call.args) {
@@ -89,10 +65,10 @@ fn (c: mut Rules)->omit_call(
         }
     }
     let t: checked::Type = try c->instance_type(b.type_run(call.type_args)[0], params, args)
-    match check {
-        PrivateCheck.Heap => return !t.is_float()
-        PrivateCheck.Reader => return !try c->buffers_http_body(t)
+    if check.heap_check() {
+        return !t.is_float()
     }
+    return !try c->buffers_http_body(t)
 }
 
 fn (r: mut DefaultReplay)->omit_stmt(
@@ -133,23 +109,24 @@ fn (c: mut Rules)->reader_check_target(
     args: mut List<checked::Type>,
 ) u32!tables::BodyError {
     let called: tables::SignatureRow = try c->signature_row(c.signature_scan_key(slot))
-    let src: tables::SourceRef = called.callee.access.src
-    if (
-        !c.input.types.is_std(src)
-        || try c.source_file(src) != "std/streams.kova"
-        || !try c->buffers_http_body(args[0])
-    ) {
+    if called.callee.known != checked::StdFn.ReaderHook || !try c->buffers_http_body(args[0]) {
         return slot
     }
     let owner: ?u32 = args[0].named_index()
     if owner == null {
         panic("a buffered HTTP body has a named type")
     }
-    let target: ?u32 = try c->find_attached(owner, "check_read_time")
+    let target: ?u32 = try c->find_attached(owner, READ_TIME)
     if target == null {
         return slot
     }
     let given: tables::SignatureRow = try c->signature_row(c.signature_scan_key(target))
+    if (
+        given.callee.known != checked::StdFn.ReaderTime
+        && given.callee.known != checked::StdFn.BodyTime
+    ) {
+        return slot
+    }
     let arity: usize = given.callee.type_params.len()
     if arity == 0 {
         args->clear()

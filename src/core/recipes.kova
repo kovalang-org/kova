@@ -165,6 +165,9 @@ pub enum EntryRecipe {
 // The recipe that replaces `f`'s declaration, in the order Plan tries
 // them, or null when `f` has its declaration's body.
 pub fn entry_recipe(m: checked::Module, f: checked::Function, width: target::Width) ?EntryRecipe {
+    if f.runtime == null && f.known == checked::StdFn.Ordinary {
+        return null
+    }
     let name: []u8 = m.text(f.name)
     let locals: []checked::Local = m.bodies.local_run(m.bodies.body(f.body).locals)
     let leaf: ?EntryRecipe = leaf_recipe(m, f, name, locals, width)
@@ -250,11 +253,11 @@ fn leaf_recipe(
         // The sums are numbered as the scalar types are.
         return EntryRecipe.Run{ callee: u32(ret.word()), decode: false }
     }
-    let search: ?EntryRecipe = byte_search(m, f, name, locals)
+    let search: ?EntryRecipe = byte_search(m, f, locals)
     if search != null {
         return search
     }
-    let endian: ?EntryRecipe = endian_recipe(m, f, name)
+    let endian: ?EntryRecipe = endian_recipe(f.known)
     if endian != null {
         return endian
     }
@@ -337,36 +340,36 @@ fn os_leaf_recipe(name: []u8) ?EntryRecipe {
     return null
 }
 
-// `u16.from_little_endian` and kin, which `std/string.kova` declares.
-fn endian_recipe(m: checked::Module, f: checked::Function, name: []u8) ?EntryRecipe {
-    let owner: ?checked::Text = f.owner
-    if !f.in_std || owner == null || m.text(f.file) != "std/string.kova".bytes() {
-        return null
+fn endian_recipe(id: checked::StdFn) ?EntryRecipe {
+    let half = Lane.Int{ bits: 16, signed: false }
+    let word = Lane.Int{ bits: 32, signed: false }
+    match id {
+        checked::StdFn.FromLittle16 => {
+            return EntryRecipe.Endian{ read: true, big: false, lane: half }
+        }
+        checked::StdFn.FromBig16 => return EntryRecipe.Endian{ read: true, big: true, lane: half }
+        checked::StdFn.ToLittle16 => {
+            return EntryRecipe.Endian{ read: false, big: false, lane: half }
+        }
+        checked::StdFn.ToBig16 => return EntryRecipe.Endian{ read: false, big: true, lane: half }
+        checked::StdFn.FromLittle32 => {
+            return EntryRecipe.Endian{ read: true, big: false, lane: word }
+        }
+        checked::StdFn.FromBig32 => return EntryRecipe.Endian{ read: true, big: true, lane: word }
+        checked::StdFn.ToLittle32 => {
+            return EntryRecipe.Endian{ read: false, big: false, lane: word }
+        }
+        checked::StdFn.ToBig32 => return EntryRecipe.Endian{ read: false, big: true, lane: word }
+        checked::StdFn.FromLittle64 => {
+            return EntryRecipe.Endian{ read: true, big: false, lane: WIDE }
+        }
+        checked::StdFn.FromBig64 => return EntryRecipe.Endian{ read: true, big: true, lane: WIDE }
+        checked::StdFn.ToLittle64 => {
+            return EntryRecipe.Endian{ read: false, big: false, lane: WIDE }
+        }
+        checked::StdFn.ToBig64 => return EntryRecipe.Endian{ read: false, big: true, lane: WIDE }
+        _ => return null
     }
-    let lane: Lane
-    let integer: []u8 = m.text(owner)
-    if integer == "u16".bytes() {
-        lane = Lane.Int{ bits: 16, signed: false }
-    } else if integer == "u32".bytes() {
-        lane = Lane.Int{ bits: 32, signed: false }
-    } else if integer == "u64".bytes() {
-        lane = WIDE
-    } else {
-        return null
-    }
-    if name == "from_little_endian".bytes() {
-        return EntryRecipe.Endian{ read: true, big: false, lane: lane }
-    }
-    if name == "from_big_endian".bytes() {
-        return EntryRecipe.Endian{ read: true, big: true, lane: lane }
-    }
-    if name == "to_little_endian".bytes() {
-        return EntryRecipe.Endian{ read: false, big: false, lane: lane }
-    }
-    if name == "to_big_endian".bytes() {
-        return EntryRecipe.Endian{ read: false, big: true, lane: lane }
-    }
-    return null
 }
 
 fn (lane: Lane).is_int() bool {
@@ -385,17 +388,9 @@ pub fn (lane: Lane).is_signed_int() bool {
 
 // `index_of` and `contains` of a slice whose items are bytes. An instance
 // for any other item keeps the loop std declares.
-fn byte_search(
-    m: checked::Module,
-    f: checked::Function,
-    name: []u8,
-    locals: []checked::Local,
-) ?EntryRecipe {
-    let position: bool = name == "index_of".bytes()
-    if !position && name != "contains".bytes() {
-        return null
-    }
-    if !f.in_std || f.params != 2 || m.text(f.file) != "std/slice.kova".bytes() {
+fn byte_search(m: checked::Module, f: checked::Function, locals: []checked::Local) ?EntryRecipe {
+    let position: bool = f.known == checked::StdFn.IndexOf
+    if (!position && f.known != checked::StdFn.Contains) || f.params != 2 {
         return null
     }
     let slice: ?checked::TypeDecl = m.declaration(locals[0].type)
