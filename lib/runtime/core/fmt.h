@@ -132,10 +132,38 @@ KOVA_FN char *kova_decimal(char *end, bool neg, uint64_t mag) {
     return p;
 }
 
+// Write backwards directly into reserved room, including the terminator.
+KOVA_FN void kova_decimal_end(kova_string *o, bool neg, uint64_t mag, size_t after) {
+    o->len = after;
+    char *end = (char *)o->ptr + after;
+    *end = 0;
+    kova_decimal(end, neg, mag);
+}
+
+// Keep growth out of the digit loop's caller, as for kova_text_append.
+static __attribute__((noinline)) void kova_fmt_int_slow(kova_string *o, bool neg, uint64_t mag, size_t n) {
+    kova_string_reserve(o, n, "a value being formatted");
+    kova_decimal_end(o, neg, mag, o->len + n);
+}
+
 KOVA_FN void kova_fmt_int(kova_string *o, bool neg, uint64_t mag) {
-    char buf[24], *end = buf + sizeof buf;
-    char *p = kova_decimal(end, neg, mag);
-    kova_text_put(o, p, (size_t)(end - p));
+    // For 1..64 significant bits, floor(bits * log10(2)) is (bits * 1233) >> 12.
+    // The digit count is that or one more. Zero uses the same one-bit case as 1.
+    static const uint64_t ten[] = {
+        0, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+        10000000000ULL, 100000000000ULL, 1000000000000ULL, 10000000000000ULL,
+        100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL,
+        100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
+    };
+    unsigned bits = 64u - (unsigned)__builtin_clzll(mag | 1);
+    unsigned d = (bits * 1233) >> 12;
+    size_t n = d + (mag >= ten[d]) + neg;
+    size_t after;
+    if (__builtin_add_overflow(o->len, n, &after) || after >= o->cap) {
+        kova_fmt_int_slow(o, neg, mag, n);
+        return;
+    }
+    kova_decimal_end(o, neg, mag, after);
 }
 
 // As in kova_pad_from, repeat the fill once per missing column, even for a tab.
