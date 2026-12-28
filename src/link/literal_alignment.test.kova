@@ -1,0 +1,93 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::image
+import kova_compiler::target
+
+// A one-byte constant first, so concatenation without padding is detectable.
+fn literal_sections(sections: []image::Section, bytes: []u8) {
+    for s in sections {
+        if s.permissions != image::Permissions.ReadOnly {
+            continue
+        }
+        let data: []u8 = s.bytes.view(bytes)
+        for i, b in data {
+            if b == 0xa5 {
+                testing::expect(s.alignment_log >= 4 && i % 16 == 0)
+                testing::expect(data[i..<(i + 16)] == [16]u8.filled(0xa5))
+                return
+            }
+        }
+    }
+    panic("missing aligned literal")
+}
+
+test "object writers and executable layout preserve packed literal alignment" {
+    let apple = Machine{ target: target::MACOS_ARM64, libc: target::Libc.System }
+    for machine in [X86_64_LINUX_MUSL, X86_64_WINDOWS, apple] {
+        var p = image::Packet<image::Image>.new(image::Image.new())
+        let name: image::Name = c_name(mut p, "main")
+        let code: image::Span = packet_bytes(mut p, [8]u8.filled(0))
+        let first: image::Span = packet_bytes(mut p, [u8(1)])
+        let literal: image::Span = packet_bytes(mut p, [16]u8.filled(0xa5))
+        let sections: [_]image::Section = [
+            image::Section{
+                permissions: image::Permissions.Code,
+                alignment_log: 2,
+                bytes: code,
+                ..
+            },
+            image::Section{ permissions: image::Permissions.ReadOnly, bytes: first, .. },
+            image::Section{
+                permissions: image::Permissions.ReadOnly,
+                alignment_log: 4,
+                bytes: literal,
+                ..
+            },
+        ]
+        let symbols: [_]image::Symbol = [
+            exported(name, 0, 8),
+            local_symbol(1, 0, 1),
+            local_symbol(2, 0, 16),
+        ]
+        push_fragment(mut p, sections, symbols, [])
+        var reader = Link.new(machine)
+        let format: Format
+        if machine == apple {
+            let file: List<u8> = try write_macho_object(p, ObjectNames.new())
+            let scope = image::Span{ .. }
+            let obj: ObjectRows = try macho_rows(file, 0, scope, scope)
+            literal_sections(obj.sections, file)
+            format = macho_format()
+        } else if machine == X86_64_WINDOWS {
+            let file: List<u8> = try coff_of(p)
+            let obj: ObjectRef = try reader->read_coff_bytes(file)
+            literal_sections(reader.sections(obj), file)
+            format = coff_format()
+        } else {
+            let file: List<u8> = try write_elf_object(p, target::Arch.X8664, ObjectNames.new())
+            let obj: ObjectRef = try reader->read_into(file)
+            literal_sections(reader.sections(obj), file)
+            format = elf_format()
+        }
+        // In the direct link make both constant sections reachable.
+        p.rows = image::Image.new()
+        var kind: u16 = abi::X86Fixup.Rel32.tag()
+        if machine == apple {
+            kind = abi::ArmFixup.Prel32.tag()
+        }
+        push_fragment(
+            mut p,
+            sections,
+            symbols,
+            [code_fixup(0, 1, kind, -4), code_fixup(4, 2, kind, -4)],
+        )
+        var l = Link.new(machine)
+        let source: u32 = l->add_source(Source.of(own p))
+        l->add_generated(source)
+        var rows = Placement.off()
+        var linked: Linked = try l->keep(own format, mut rows)
+        try linked.layout->arrange(l, linked.bound, 1024)
+        let placed: Placed = linked.layout.placed(0, 2)
+        testing::expect(placed.live && linked.layout.section_address(placed, 0) % 16 == 0)
+    }
+}

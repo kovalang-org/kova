@@ -142,6 +142,31 @@ fn (s: Selector).vector_splat(m: mut Func, g: core::Graph, lane: Lane, x: ValueI
         s.add1(mut m, Op.Vector{ word: word | (size << 16) }, in_reg(x), dst, 0)
         return
     }
+    if s.o.matcher {
+        var literal: ?u64 = s.iconst(g, x)
+        if lane.is_float() {
+            literal = s.fconst(g, x)
+        }
+        if literal != null {
+            var bits: u64 = literal
+            var width: u64 = u64(size) * 8
+            if width < 64 {
+                bits &= (u64(1) << width) - 1
+                for width < 64 {
+                    bits |= bits << width
+                    width *= 2
+                }
+            }
+            if bits == 0 {
+                s.vector_literal(mut m, s.rules.isa.zeros_word(), dst)
+            } else if bits == u64.MAX {
+                s.vector_literal(mut m, X86_ONES, dst)
+            } else {
+                s.add0(mut m, Op.Imm{ bits: bits }, dst)
+            }
+            return
+        }
+    }
     var v: ValueId = x
     if !lane.is_float() {
         v = Selector.temp(mut m, Lane.Vec)
@@ -171,7 +196,30 @@ fn (s: Selector).x86_not(m: mut Func, x: ValueId, dst: Operand) {
 }
 
 // `x <= y` of unsigned bytes or words: nothing is left of `x` less `y`.
-fn (s: Selector).x86_unsigned_le(m: mut Func, lane: Lane, x: ValueId, y: ValueId, dst: Operand) {
+fn (s: Selector).x86_unsigned_le(
+    m: mut Func,
+    g: core::Graph,
+    lane: Lane,
+    x: ValueId,
+    y: ValueId,
+    dst: Operand,
+) {
+    // max(y, constant) == y puts the constant on the memory side of pmaxub.
+    if s.o.matcher && lane_bytes(lane) == 1 {
+        let op: ?core::Op = s.def(g, x)
+        if op != null {
+            match op {
+                core::Op.Vector => {
+                    if op.kind == core::VectorKind.Splat && s.iconst(g, op.pair[0]) != null {
+                        let high: ValueId = s.vector_pair_step(mut m, 0x66de, y, x)
+                        s.vector_pair(mut m, 0x6674, high, y, dst)
+                        return
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let isa: Isa = s.rules.isa
     let left: ValueId = s.vector_pair_step(
         mut m,
@@ -187,6 +235,7 @@ fn (s: Selector).x86_unsigned_le(m: mut Func, lane: Lane, x: ValueId, y: ValueId
 // The sequences of what SSE2 has no instruction for: whether it is one.
 fn (s: Selector).x86_sequence(
     m: mut Func,
+    g: core::Graph,
     kind: core::VectorKind,
     lane: Lane,
     pair: [2]ValueId,
@@ -216,10 +265,10 @@ fn (s: Selector).x86_sequence(
             if !lane.is_signed_int() && size != 4 {
                 if less {
                     let not_less: ValueId = Selector.temp(mut m, Lane.Vec)
-                    s.x86_unsigned_le(mut m, lane, y, x, in_reg(not_less))
+                    s.x86_unsigned_le(mut m, g, lane, y, x, in_reg(not_less))
                     s.x86_not(mut m, not_less, dst)
                 } else {
-                    s.x86_unsigned_le(mut m, lane, x, y, dst)
+                    s.x86_unsigned_le(mut m, g, lane, x, y, dst)
                 }
                 return true
             }
@@ -362,7 +411,7 @@ fn (s: Selector).select_vector(
         core::VectorKind.ShrAll => s.select_shift(mut m, g, kind, lane, pair, dst)
         core::VectorKind.Union => s.lanes_union(mut m, lane, pair[0], dst)
         _ => {
-            if intel && s.x86_sequence(mut m, kind, lane, pair, dst) {
+            if intel && s.x86_sequence(mut m, g, kind, lane, pair, dst) {
                 return
             }
             let word: u32 = s.rules.isa.vector_word(kind, lane)

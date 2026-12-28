@@ -1066,3 +1066,82 @@ test "arm64 loads a float constant that takes more than one move, kept once afte
     testing::expect(words[loads[0]] == u32.wrap(tenth))
     testing::expect(words[loads[0] + 1] == u32(tenth >> 32))
 }
+
+test "a packed literal is aligned after other data and shared only within its body" {
+    var s = Sections.new()
+    for trace in [false, true] {
+        s->start(trace)
+        s->text("ab")
+        let first: u32 = s->vector_literal(0x0123_4567_89ab_cdef)
+        testing::expect(s->vector_literal(0x0123_4567_89ab_cdef) == first)
+        let second: u32 = s->vector_literal(0x0101_0101_0101_0101)
+        testing::expect(first != second && s.data_alignment == 16 && s.data.len() == 48)
+        let r: ?image::Range = s.symbols[usize(first)].range()
+        testing::expect(r != null && r.section == 1 && r.offset == 16 && r.size == 16)
+        testing::expect(s.data[16..<24] == s.data[24..<32])
+        testing::expect(u64.from_little_endian(s.data[16..<24]) == 0x0123_4567_89ab_cdef)
+    }
+}
+
+test "full x86 allocation folds a packed compare's reload but fast mode keeps its register" {
+    check_packed_compare(false)
+}
+
+test "a reload that both operands of a packed compare read is not folded" {
+    check_packed_compare(true)
+}
+
+fn check_packed_compare(same: bool) {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    let lane = Lane.Int{ bits: 8, signed: false }
+    g->start([Lane.Ptr])
+    let k: ValueId = g->emit(lane, core::Op.Iconst{ bits: 10 })
+    let y: ValueId = g->emit(
+        Lane.Vec,
+        core::Op.Vector{ kind: core::VectorKind.Splat, lane: lane, pair: [k, k] },
+    )
+    let body: BlockId = g->block([])
+    g->end(jump(mut p, body, []))
+    g->begin(body)
+    let x: ValueId = g->emit(Lane.Vec, core::Op.Load{ disp: 0, pointer: value_at(0) })
+    let eq: ValueId = g->emit(
+        Lane.Vec,
+        core::Op.Vector{ kind: core::VectorKind.Eq, lane: lane, pair: [x, y] },
+    )
+    let mask: ValueId = g->emit(
+        WORD,
+        core::Op.Vector{ kind: core::VectorKind.Some, lane: lane, pair: [eq, eq] },
+    )
+    g->end(core::Term.Ret{ value: mask })
+    var m: Func = select_graph(g, p, [Lane.Ptr], WORD, Isa.X8664, Options{ matcher: true, .. })
+    if same {
+        // Selection gives `x op x` one operand. Given two, both read the one
+        // reload, which then can't be folded into the second.
+        for inst in m.insts {
+            match inst.op {
+                Op.VectorReuse => {
+                    if inst.src.count == 2 {
+                        let at = usize(inst.src.start)
+                        m.operands[at] = m.operands[at + 1]
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for mode in [Mode.Full, Mode.Fast] {
+        let out: image::Packet<image::Image> = fragment_of(g, p, m, mode)
+        let f: image::Fragment = out.rows.fragments()[0]
+        let sections: []image::Section = out.rows.sections(f)
+        let code: []u8 = out.bytes(sections[0].bytes)
+        testing::expect(sections[1].alignment_log == 4)
+        testing::expect(out.bytes(sections[1].bytes) == [16]u8.filled(10))
+        let fixups: []image::Fixup = out.rows.fixups(f)
+        testing::expect(fixups.len() == 1)
+        let at = usize(fixups[0].offset)
+        testing::expect((code[at - 1] & 0xc7) == 5)
+        testing::expect(code[at - 2] == 0x74 || code[at - 2] == 0x6f)
+        testing::expect((code[at - 2] == 0x74) == (mode == Mode.Full && !same))
+    }
+}

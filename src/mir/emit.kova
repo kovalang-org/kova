@@ -983,7 +983,13 @@ fn (w: mut Emitter)->edit(m: Func, x: Allocator, e: Edit) {
 // its instruction or recomputed at a use.
 fn (w: mut Emitter)->materialize(op: Op, to: u8, ty: Lane) {
     match op {
-        Op.Imm => w.e->imm(x86_reg(to), lane_extend(ty, op.bits))
+        Op.Imm => {
+            if ty == Lane.Vec {
+                w->vector_literal(0x666f, to, op.bits)
+            } else {
+                w.e->imm(x86_reg(to), lane_extend(ty, op.bits))
+            }
+        }
         Op.Address => {
             let k = usize(op.slot.index)
             let base: u8
@@ -1238,6 +1244,12 @@ fn (w: mut Emitter)->compare(m: Func, cmp: Compare, src: []u8) {
     } else {
         w.e->alu(abi::X86Alu.Compare, lhs, x86_reg(src[1]), abi::X86Width.Qword)
     }
+}
+
+fn (w: mut Emitter)->vector_literal(word: u32, dst: u8, bits: u64) {
+    let n: u32 = w.s->vector_literal(bits)
+    let at: usize = w.e->vector_rip(word, xmm_of(dst))
+    w.s->fixup(at, n, abi::X86Fixup.Rel32.tag(), -4)
 }
 
 fn (w: mut Emitter)->float_literal(width: abi::X86Float, bits: u64, reg: abi::Xmm, load: bool) {
@@ -1878,7 +1890,34 @@ fn (w: mut Emitter)->insts(
             w->edits(m, x, point.after)
             continue
         }
-        w->edits(m, x, point.before)
+        let op: Op = inst.op
+        let src: []u8 = x.scan.uses[usize(inst.src.start)..<inst.src.end()]
+        // Only full mode rematerializes for just this use. Its final edit
+        // has no intervening reader. A global home needs no such edit;
+        // fast mode may also depend on the new register after this use.
+        // Exclude immediate forms: their rel32 has a different bias.
+        // Two operands of one value share the reload, so the first needs it.
+        var before: Span = point.before
+        var literal: ?u64 = null
+        if before.size != 0 && src.len() == 2 && src[0] != src[1] && x.outcome == Outcome.Full {
+            match op {
+                Op.VectorReuse => {
+                    let e: Edit = x.scan.edits[usize(before.end()) - 1]
+                    if e.kind == EditKind.Remat && e.a == src[1] && op.word < X86_IMM {
+                        let source: Op = m.insts[usize(e.data)].op
+                        match source {
+                            Op.Imm => {
+                                literal = source.bits
+                                before.size -= 1
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        w->edits(m, x, before)
         // A jump's argument transfer is its own after-edits, emitted before it.
         let jump: bool = inst.op.jumps()
         if jump {
@@ -1893,7 +1932,6 @@ fn (w: mut Emitter)->insts(
             dst = X86_RAX
         }
         w.e.write_mask = mask
-        let src: []u8 = x.scan.uses[usize(inst.src.start)..<inst.src.end()]
         // Nothing falls into the cold part.
         let next: u32
         if n + 1 == usize(w.cold) {
@@ -1901,7 +1939,6 @@ fn (w: mut Emitter)->insts(
         } else {
             next = u32(n + 1)
         }
-        let op: Op = inst.op
         match op {
             // A stack parameter is read into a GPR, a float's bits too
             // (selection moves them across), at its own size and widened by
@@ -2266,7 +2303,11 @@ fn (w: mut Emitter)->insts(
                 } else {
                     from = dst
                 }
-                w.e->vector_op(op.word, dst & 15, from & 15, 1 << u64(dst))
+                if literal != null {
+                    w->vector_literal(op.word, dst, literal)
+                } else {
+                    w.e->vector_op(op.word, dst & 15, from & 15, 1 << u64(dst))
+                }
             }
             Op.BitScan => {
                 let target_reg: abi::X86Reg = x86_reg(dst)
