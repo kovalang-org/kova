@@ -2476,6 +2476,41 @@ static void test_fixed(void) {
     kova_drop_string(&out);
 }
 
+// Try every short length around the growth boundary. Allocate exactly n bytes
+// so AddressSanitizer catches overreads.
+static void test_append(void) {
+    for (size_t n = 0; n <= 40; n++) {
+        uint8_t *from = n ? malloc(n) : NULL;
+        CHECK(from != NULL || n == 0);
+        for (size_t i = 0; i < n; i++) from[i] = (uint8_t)(i + 1);
+        for (size_t room = 0; room <= n + 2; room++) {
+            kova_string s = {kova_alloc(4 + room, here), 3, 4 + room};
+            memset((uint8_t *)s.ptr + 4, 0xff, room);
+            memcpy((uint8_t *)s.ptr, "abc", 4);
+            const uint8_t *before = s.ptr;
+            kova_text_put(&s, from, n);
+            CHECK(s.len == 3 + n && s.len < s.cap && s.ptr[s.len] == 0);
+            CHECK(memcmp(s.ptr, "abc", 3) == 0 && (n == 0 || memcmp(s.ptr + 3, from, n) == 0));
+            CHECK(n > room || (s.ptr == before && s.cap == 4 + room));
+            kova_drop_string(&s);
+        }
+        kova_string literal = text("abc");
+        kova_text_put(&literal, from, n);
+        CHECK(literal.len == 3 + n && memcmp(literal.ptr, "abc", 3) == 0 && literal.ptr[literal.len] == 0);
+        CHECK((literal.cap == 0) == (n == 0) && (n == 0 || memcmp(literal.ptr + 3, from, n) == 0));
+        kova_drop_string(&literal);
+        free(from);
+    }
+    // A part of the text itself, where it fits.
+    kova_string s = {kova_alloc(64, here), 0, 64};
+    kova_text_put(&s, "abcdefghijklmnopqrst", 20);
+    kova_text_put(&s, s.ptr, 20);
+    kova_text_put(&s, s.ptr + 35, 5);
+    kova_text_put(&s, s.ptr + 44, 1);
+    CHECK(s.len == 46 && strcmp((const char *)s.ptr, "abcdefghijklmnopqrstabcdefghijklmnopqrstpqrstt") == 0);
+    kova_drop_string(&s);
+}
+
 #ifndef KOVA_TEST_SYSTEM
 // The name of the program's file, as it was started.
 static const char *program;
@@ -2522,7 +2557,7 @@ static const struct {
     void (*run)(void);
     const char *left_out;
 } tests[] = {
-    TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
+    TEST(faults), TEST(fixed), TEST(append), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
     TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
     POSIX_TEST(wakeup_descriptors, "no standard stream's number to take, and no fork"),
     POSIX_TEST(sleep_signals, "no signal interrupts a call"),

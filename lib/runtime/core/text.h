@@ -52,24 +52,38 @@ KOVA_RT void kova_os_string_reserve(kova_string *s, size_t n, const char *at) {
     kova_string_reserve(s, n, at);
 }
 
-// The append call borrows its source independently of its writable destination.
-KOVA_FN void kova_string_append(kova_string *s, const uint8_t *bytes, size_t n, const char *at) {
-    if (n == 0) return;
-    kova_string_reserve(s, n, at);
-    uint8_t *p = (uint8_t *)s->ptr;
-    memcpy(p + s->len, bytes, n);
+// The source is borrowed separately. Set the length and NUL first so nothing
+// needs to survive the memcpy call. Short writes stay inline.
+KOVA_FN void kova_string_add(kova_string *s, const uint8_t *bytes, size_t n) {
+    uint8_t *p = (uint8_t *)s->ptr + s->len;
     s->len += n;
-    p[s->len] = 0;
+    p[n] = 0;
+    if (n == 1) {
+        *p = *bytes;
+    } else if (n <= 16) {
+        kova_move(p, bytes, n);
+    } else {
+        memcpy(p, bytes, n);
+    }
 }
 
-// The text as its bytes and count, so a caller's literal or view needs no
-// descriptor in memory for the call.
+// Keep growth out of line, with the C calling convention so Windows C callers
+// need not save extra registers on every append.
+static __attribute__((noinline)) void kova_string_append_slow(kova_string *s, const uint8_t *bytes, size_t n, const char *at) {
+    if (n == 0) return;
+    kova_string_reserve(s, n, at);
+    kova_string_add(s, bytes, n);
+}
+
+// Generated code handles writes that fit. Pass bytes and count so a literal
+// or view needs no descriptor in memory.
 KOVA_RT void kova_os_string_append(kova_string *s, const uint8_t *bytes, size_t n, const char *at) {
-    kova_string_append(s, bytes, n, at);
+    kova_string_append_slow(s, bytes, n, at);
 }
 
 KOVA_RT void kova_os_string_push(kova_string *s, uint8_t b, const char *at) {
-    kova_string_append(s, &b, 1, at);
+    kova_string_reserve(s, 1, at);
+    kova_string_add(s, &b, 1);
 }
 
 KOVA_RT void kova_os_string_keep_first(kova_string *s, size_t n, const char *at) {
@@ -277,13 +291,25 @@ KOVA_RT uint32_t kova_os_utf8_decode(const uint8_t *p, size_t n, size_t *length,
     return unit.code_point;
 }
 
-// Formatting appends to the same NUL-terminated String that a written format receives.
-KOVA_FN void kova_text_put(kova_string *out, const void *bytes, size_t len) {
-    kova_string_append(out, bytes, len, "a value being formatted");
+// Leave room for the NUL. A literal (cap 0) always takes the slow path.
+KOVA_FN void kova_text_append(kova_string *s, const void *bytes, size_t n) {
+    size_t end;
+    if (!__builtin_add_overflow(s->len, n, &end) && end < s->cap) {
+        kova_string_add(s, bytes, n);
+    } else {
+        kova_string_append_slow(s, bytes, n, "a value being formatted");
+    }
+}
+
+// Share one copy among formatters, but inline single-byte writes.
+static __attribute__((unused, noinline)) void kova_text_put(kova_string *out, const void *bytes, size_t len) {
+    kova_text_append(out, bytes, len);
 }
 
 KOVA_FN void kova_text_puts(kova_string *out, const char *s) { kova_text_put(out, s, strlen(s)); }
-KOVA_FN void kova_text_putc(kova_string *out, char c) { kova_text_put(out, &c, 1); }
+KOVA_FN void kova_text_putc(kova_string *out, char c) {
+    kova_text_append(out, &c, 1);
+}
 
 // Two uppercase hex digits. The byte-list callers add their own escape prefix.
 KOVA_FN void kova_hex_byte(char pair[2], uint8_t b) {

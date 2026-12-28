@@ -269,11 +269,15 @@ KOVA_RT void kova_native_string_from_list(kova_string *out, const struct kova_by
     *out = kova_bytes_string(*in);
 }
 
+// Inline the append here too: every interpolation calls this entry.
+KOVA_RT void kova_native_text_put(kova_string *o, const void *p, size_t n) {
+    kova_text_append(o, p, n);
+}
+
 // Concrete cold/library operations that native code calls. Their
 // ordinary C callers still get the inline versions from the prelude.
 #define TEXT_HELPER(ret, name, params, args) \
     KOVA_RT ret kova_native_##name params { return kova_##name args; }
-TEXT_HELPER(void, text_put, (kova_string *o, const void *p, size_t n), (o, p, n))
 TEXT_HELPER(void, fmt_bool, (kova_string *o, bool v), (o, v))
 TEXT_HELPER(void, fmt_f64, (kova_string *o, double v), (o, v))
 TEXT_HELPER(void, fmt_i64, (kova_string *o, int64_t v), (o, v))
