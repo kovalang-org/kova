@@ -52,3 +52,65 @@ test "a word interval with a private second test branches once on the biased wor
         m.expect_allocates()
     }
 }
+
+test "two registers that share no set bit are tested without writing their common bits" {
+    for read_again in [false, true] {
+        var g = core::Graph.new(NATIVE)
+        g->start([WORD, WORD, Lane.Ptr])
+        let hit: BlockId = g->block([])
+        let miss: BlockId = g->block([])
+        let common: ValueId = g->emit(
+            WORD,
+            core::Op.Arithmetic{
+                kind: core::Arithmetic.BitAnd,
+                pair: [value_at(0), value_at(1)],
+                checked_at: null,
+                overflow_at: null,
+            },
+        )
+        let zero: ValueId = word(mut g, 0)
+        g->end(branch(compared(mut g, core::Comparison.Eq, common, zero), miss, hit))
+        g->begin(hit)
+        if read_again {
+            g->end(core::Term.Ret{ value: common })
+        } else {
+            g->end(core::Term.Ret{ value: value_at(0) })
+        }
+        g->begin(miss)
+        g->end(core::Term.Ret{ value: value_at(1) })
+        let m: Func = select_graph(
+            g,
+            core::Payloads.new(),
+            [WORD, WORD],
+            WORD,
+            Isa.X8664,
+            Options{ matcher: true, block_layout: true, .. },
+        )
+        var tests: usize = 0
+        for i in m.insts {
+            match i.op {
+                Op.Branch => {
+                    match i.op.cmp {
+                        BranchCompare.Int => {
+                            tests += 1
+                            testing::expect(i.op.cmp.cmp.bits != read_again)
+                            testing::expect(m.uses(i).len() == 2 - usize(read_again))
+                            if !read_again {
+                                testing::expect(m.uses(i)[0].value != m.uses(i)[1].value)
+                            }
+                        }
+                        null, _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        testing::expect(tests == 1)
+        m.expect_allocates()
+        if !read_again {
+            // TEST at full width: either argument may have only its top bit set.
+            let code: List<u8> = emitted(g, core::Payloads.new(), m, Mode.Full)
+            testing::expect(find(code, [0x48, 0x85], 0) != null)
+        }
+    }
+}
