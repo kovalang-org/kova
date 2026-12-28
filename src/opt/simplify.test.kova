@@ -879,7 +879,7 @@ enum HeaderUse implements std::Equality {
     Escaped,
 }
 
-test "bounded items drop their checks with a private header, not a changed or escaped one" {
+test "an escaped header needs the first check, a changed header needs both" {
     for case in [HeaderUse.Stable, HeaderUse.Changed, HeaderUse.Escaped] {
         var b = PassGraph.of([Lane.Ptr, Lane.Ptr], WORD)
         let home: ValueId = memory_slot(mut b.g, 16)
@@ -910,6 +910,9 @@ test "bounded items drop their checks with a private header, not a changed or es
         if case == HeaderUse.Stable {
             testing::expect(out.b.checks() == 0 && out.b.g.item_rows().len() == 0)
             testing::expect(out.b.maths(Arithmetic.Mul) == 1)
+        } else if case == HeaderUse.Escaped {
+            // The first check passes and the item store preserves the count.
+            testing::expect(out.b.checks() == 1 && out.b.g.item_rows().len() == 1)
         } else {
             testing::expect(out.b.checks() == 2 && out.b.g.item_rows().len() == 2)
         }
@@ -1032,6 +1035,93 @@ test "a slice's check goes with a loop test of its own count, not another's or a
             }
         }
         testing::expect((slices == 0) == (case == SliceBound.Same))
+    }
+}
+
+enum Advance {
+    Inclusive,  // by one unless the counter is the count
+    OtherEnd,  // by one unless the counter is something else
+    Checked,
+    Wrapping,
+    Down,
+}
+
+struct Before {
+    start: u64,
+    by: u64,
+    advance: Advance,
+    underflow: bool,  // whether each check has to stay
+    index: bool,
+}
+
+test "an item before a tested counter keeps its checks only where it may be out of range" {
+    let cases: [_]Before = [
+        Before{ start: 1, by: 1, advance: Advance.Inclusive, underflow: false, index: false },
+        Before{ start: 1, by: 1, advance: Advance.Checked, underflow: false, index: false },
+        Before{ start: 5, by: 2, advance: Advance.Inclusive, underflow: false, index: false },
+        Before{ start: 0, by: 1, advance: Advance.Inclusive, underflow: true, index: false },
+        Before{ start: 1, by: 2, advance: Advance.Inclusive, underflow: true, index: false },
+        Before{ start: 1, by: 0, advance: Advance.Inclusive, underflow: false, index: true },
+        Before{ start: 1, by: 1, advance: Advance.OtherEnd, underflow: true, index: false },
+        Before{ start: 1, by: 1, advance: Advance.Wrapping, underflow: true, index: false },
+        Before{ start: 1, by: 1, advance: Advance.Down, underflow: true, index: false },
+    ]
+    for case in cases {
+        var b = PassGraph.of([Lane.Ptr, WORD, WORD], WORD)
+        let other = ValueId{ index: SECOND.index + 1 }
+        let home: ValueId = memory_slot(mut b.g, 16)
+        b.g->write_at(home, 0, FIRST)
+        b.g->write_at(home, 8, SECOND)
+        let head: BlockId = b.g->block([WORD])
+        let body: BlockId = b.g->block([])
+        let latch: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        b->jump(head, [b->word(case.start)])
+        b->begin(head)
+        let j: ValueId = b.param(head, 0)
+        b->branch(b->compare(Comparison.Le, j, SECOND), body, done)
+        b->begin(done)
+        b->ret(j)
+        b->begin(body)
+        let left: ValueId = b->checked(Arithmetic.Sub, j, b->word(case.by))
+        b.g->write_at(b->list_item(home, left), 0, left)
+        match case.advance {
+            Advance.Inclusive => b->branch(b->compare(Comparison.Eq, j, SECOND), done, latch)
+            Advance.OtherEnd => b->branch(b->compare(Comparison.Eq, j, other), done, latch)
+            _ => b->jump(latch, [])
+        }
+        b->begin(latch)
+        let next: ValueId
+        match case.advance {
+            Advance.Checked => next = b->checked(Arithmetic.Add, j, b->word(1))
+            Advance.Down => next = b->checked(Arithmetic.Sub, j, b->word(1))
+            _ => next = b->math(Arithmetic.Add, j, b->word(1))
+        }
+        b->jump(head, [next])
+        let out: Simplified = try b->simplified()
+        var indexes: u32 = 0
+        var underflows: u32 = 0
+        for block in out.b.g.block_rows() {
+            match block.term {
+                Term.Check => {
+                    let pred: Predicate = out.b.p.check(block.term.pred)
+                    match pred {
+                        Predicate.Index => indexes += 1
+                        Predicate.Fits => {
+                            // The step down has a check of its own.
+                            let step: ?u64 = out.b.constant(pred.pair[1])
+                            if pred.kind == Arithmetic.Sub && step == case.by {
+                                underflows += 1
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                null, _ => {}
+            }
+        }
+        testing::expect((indexes == 1) == case.index)
+        testing::expect((underflows != 0) == case.underflow)
     }
 }
 

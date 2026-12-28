@@ -1,6 +1,7 @@
 //! Small, use-site bounds for integers. A dominating taken test of unsigned
 //! values describes the current SSA value, not an induction hypothesis about
-//! its next value. There is no loop fixed point and no speculation onto an
+//! its next value. A lower bound on a parameter must hold on every incoming
+//! edge. There is no loop fixed point and no speculation onto an
 //! exit. Definitions bound signed values too: a constant, a conversion that
 //! keeps its operand's value (`i64(x)` of an `i32` is within ±2^31), exact
 //! arithmetic of bounded operands, bits kept or shifted out of them
@@ -555,19 +556,26 @@ pub fn (f: Facts).below(
     if ox == null {
         return false
     }
-    // `need` is ox.k plus one when strict; past a word it bounds nothing.
-    let need: ?u64 = math::checked_add(ox.k, u64(strict))
-    let on: ?Offset = ix.offset_of(g, ln)
-    if on != null && need != null {
-        if on.exact && ix.same_base(g, p, ox, on, words) && need <= on.k {
-            return true
-        }
-    }
+    // Compare signed offsets from one base. A wrapping addition is only
+    // an upper bound, so it is safe on the left, never on the right.
+    var base: ?ValueId = ox.base
+    var delta: Num = Num.of(ox.k)
     let d: ?Decrement = f.decrement(g, p, ix, lx)
     if d != null {
-        if d.k >= u64(strict) && words.same(g, p, ix, d.from, bound) {
-            return true
-        }
+        base = d.from
+        delta = Num.of(d.k).negate()
+    }
+    let on: ?Offset = ix.offset_of(g, ln)
+    if (
+        on != null
+        && on.exact
+        && g.same_base(p, ix, base, on.base, words)
+        && delta.within_offset(0, on.k, strict)
+    ) {
+        return true
+    }
+    if base != null && words.same(g, p, ix, base, bound) && delta.within_offset(0, 0, strict) {
+        return true
     }
     let rx: ?Range = f.range(g, p, ix, lx)
     if rx != null {
@@ -584,23 +592,38 @@ pub fn (f: Facts).below(
         if !words.same(g, p, ix, edge.bound, bound) {
             continue
         }
+        // edge.value + strictness <= bound. Using the value itself
+        // needs no assumption about how that value was computed.
+        let margin = u64(edge.strict)
+        if (
+            base != null
+            && words.same(g, p, ix, base, edge.value)
+            && delta.within_offset(margin, 0, strict)
+        ) {
+            return true
+        }
         let ov: ?Offset = ix.offset_of(g, edge.value)
-        if ov == null {
-            continue
-        }
-        // need <= ov.k + strict, both up to 2^64 (null).
-        let room: ?u64 = math::checked_add(ov.k, u64(edge.strict))
-        let enough: bool
-        if need != null && room != null {
-            enough = need <= room
-        } else {
-            enough = room == null
-        }
-        if ov.exact && ix.same_base(g, p, ox, ov, words) && enough {
+        if (
+            ov != null
+            && ov.exact
+            && g.same_base(p, ix, base, ov.base, words)
+            && delta.within_offset(margin, ov.k, strict)
+        ) {
             return true
         }
     }
     return false
+}
+
+// delta + strict <= k + margin without forming a sum past u64.MAX.
+fn (delta: Num).within_offset(margin: u64, k: u64, strict: bool) bool {
+    if margin == u64(strict) {
+        return delta.at_most(Num.of(k))
+    }
+    if strict {
+        return delta < Num.of(k)
+    }
+    return k == u64.MAX || delta.at_most(Num.of(k + 1))
 }
 
 struct Decrement {
@@ -764,7 +787,13 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
                 }
             }
         }
-        null, _ => {}
+        null => {
+            let least: ?u64 = f.counts_from(g, p, ix, v)
+            if least != null {
+                r.lo = r.lo.max(ty.value_of(least))
+            }
+        }
+        _ => {}
     }
     for i in 0..<f.len {
         let edge: Test = f.tests[i]
@@ -821,6 +850,110 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
         return r
     }
     return whole
+}
+
+// The least constant a loop's unsigned counter `v` starts from, if each pass
+// leaves it or adds a constant to it without wrapping: it is never less.
+fn (f: Facts).counts_from(g: Graph, p: Payloads, ix: Index, v: ValueId) ?u64 {
+    let def: ?Def = ix.definition(v)
+    if def == null || !g.lane(v).unsigned() {
+        return null
+    }
+    let params: Run<ValueId> = g.basic(def.block).params
+    let preds: []BlockId = ix.preds(def.block)
+    if v.index < params.start || v.index >= params.start + params.count || preds.len() < 2 {
+        return null
+    }
+    var least: ?u64 = null
+    for pred in preds {
+        let term: Term = g.term_at(pred)
+        let next: ValueId
+        match term {
+            Term.Jump => next = p.values(term.args)[usize(v.index - params.start)]
+            _ => return null
+        }
+        let start: ?u64 = ix.constant(g, next)
+        if start != null {
+            least = math::min(least ?? start, start & g.lane(v).mask())
+        } else if next != v && !f.steps_up(g, ix, v, next, pred) {
+            return null
+        }
+    }
+    return least
+}
+
+// Whether `next` is `v` plus a constant that fits, on the way from the loop's
+// header to its latch: a checked sum, or `v + 1` below something. `v <= n`
+// with `v != n` is below `n`.
+fn (f: Facts).steps_up(g: Graph, ix: Index, v: ValueId, next: ValueId, latch: BlockId) bool {
+    let op: ?Op = ix.op(g, next)
+    match op {
+        Op.Arithmetic => {
+            if op.kind != Arithmetic.Add || op.pair[0] != v {
+                return false
+            }
+            let step: ?u64 = ix.constant(g, op.pair[1])
+            if step == null {
+                return false
+            }
+            if op.checked_at != null {
+                return true
+            }
+            if step != 1 {
+                return false
+            }
+        }
+        null, _ => return false
+    }
+    // Only use supplied sides. A test at the use need not be true on
+    // every trip to this latch. Check dominance separately for each one.
+    for i in 0..<f.len {
+        let t: Test = f.tests[i]
+        if (
+            t.value == v
+            && ix.dominates(t.side, latch)
+            && (t.strict || g.differs(ix, latch, v) == t.bound)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// What `v` was found unequal to on the only edge into `child`.
+fn (g: Graph).differs(ix: Index, child: BlockId, v: ValueId) ?ValueId {
+    let preds: []BlockId = ix.preds(child)
+    if preds.len() != 1 {
+        return null
+    }
+    let term: Term = g.term_at(preds[0])
+    match term {
+        Term.Branch => {
+            if term.yes == term.no {
+                return null
+            }
+            let cond: ?Op = ix.op(g, term.cond)
+            match cond {
+                Op.Compare => {
+                    let want: Comparison
+                    if term.yes == child {
+                        want = Comparison.Ne
+                    } else {
+                        want = Comparison.Eq
+                    }
+                    if cond.kind == want && cond.pair[0] == v {
+                        return cond.pair[1]
+                    }
+                    if cond.kind == want && cond.pair[1] == v {
+                        return cond.pair[0]
+                    }
+                }
+                null, _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // The largest `s` with `s * s <= x`.
@@ -901,7 +1034,7 @@ pub fn (ix: Index).bears(g: Graph, t: Test, x: ValueId) bool {
     let op: ?Op = ix.op(g, x)
     match op {
         Op.Arithmetic => {
-            if op.kind == Arithmetic.Sub && t.bound == op.pair[0] {
+            if op.kind == Arithmetic.Sub && (t.bound == op.pair[0] || t.value == op.pair[0]) {
                 return true
             }
         }
@@ -969,9 +1102,13 @@ pub fn (ix: Index).offset_of(g: Graph, v: ValueId) ?Offset {
     return Offset{ base: v, k: 0, exact: true }
 }
 
-fn (ix: Index).same_base(g: Graph, p: Payloads, x: Offset, y: Offset, words: WordIdentity) bool {
-    let a: ?ValueId = x.base
-    let b: ?ValueId = y.base
+fn (g: Graph).same_base(
+    p: Payloads,
+    ix: Index,
+    a: ?ValueId,
+    b: ?ValueId,
+    words: WordIdentity,
+) bool {
     if a == null {
         return b == null
     }
