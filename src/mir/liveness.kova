@@ -25,6 +25,10 @@ struct Back {
     header: u32,
 }
 
+// The most MIR rows of a loop whose pieces are each kept inside a line: a
+// piece that crosses one costs a turn about a cycle, which a long turn hides.
+const MAX_PIECED_LOOP: u32 = 48
+
 // The padding an innermost loop's 16-byte alignment may spend.
 pub enum Skip implements std::Equality {
     None,
@@ -260,6 +264,40 @@ fn (c: Cfg).straight_run(header: usize) ?[2]usize {
     return null
 }
 
+// A turn may jump between its blocks. Keep each other piece of the loop that
+// only jumps lead to inside a line too: nothing falls into it, so its padding
+// never runs.
+fn (c: mut Cfg)->jumped_runs(header: usize, entry: mut LoopAlign) {
+    for at in 0..<(c.work.len() + 1) {
+        var k: usize = header
+        if at != 0 {
+            k = usize(c.work[at - 1])
+        }
+        if c.fallthrough(k) {
+            continue
+        }
+        var last: usize = k
+        for (
+            last + 1 < c.ids.len() && usize(c.stamp[last + 1]) == header && c.fallthrough(last + 1)
+        ) {
+            last += 1
+        }
+        let first: u32 = c.first[k]
+        // One that falls into a padded top has that padding inside it.
+        let holds_top: bool = first < entry.first && entry.first < c.end[last]
+        if holds_top || c.end[last] - first > 32 {
+            continue
+        }
+        if first == entry.first {
+            if entry.run_end == NONE {
+                entry.run_end = c.end[last]
+            }
+        } else {
+            c.loops->push(LoopAlign{ first: first, skip: Skip.None, run_end: c.end[last] })
+        }
+    }
+}
+
 fn inc_depth(d: u8) u8 {
     if d == u8.MAX {
         return d
@@ -406,6 +444,9 @@ fn (c: mut Cfg)->order(layout: bool) {
                 entry.skip = Skip.None
             }
             entry.run_end = c.end[run[1]]
+        }
+        if rows <= MAX_PIECED_LOOP {
+            c->jumped_runs(header, mut entry)
         }
         if entry.first != NONE {
             c.loops->push(entry)
