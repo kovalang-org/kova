@@ -7,12 +7,10 @@ import tomllib
 from pathlib import Path
 
 PACKAGE = 'kova.toml'
-EARLIER = 'compiler/kova.toml'  # the same manifest, before the package moved to the repository root
 
 
-def trigger(text):
-    # An absent old version must not count as a version change. TOML itself
-    # refuses a second one.
+def parse(text):
+    # TOML itself refuses a second version.
     version = tomllib.loads(text).get('version')
     if not isinstance(version, str) or not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
         raise ValueError(f'{PACKAGE}: expected a compiler package version, got {version!r}')
@@ -20,11 +18,8 @@ def trigger(text):
 
 
 def at(commit):
-    """The version a commit has, in the manifest where that commit keeps it."""
-    listed = subprocess.check_output(['git', 'ls-tree', '--name-only', commit, '--', PACKAGE, EARLIER], text=True)
-    if len(paths := listed.splitlines()) != 1:
-        raise ValueError(f'{commit}: expected one of {PACKAGE} and {EARLIER}, got {paths}')
-    return trigger(subprocess.check_output(['git', 'show', f'{commit}:{paths[0]}'], text=True))
+    """The version a commit has."""
+    return parse(subprocess.check_output(['git', 'show', f'{commit}:{PACKAGE}'], text=True))
 
 
 def checkout(root):
@@ -35,7 +30,7 @@ def checkout(root):
         raise ValueError(f'expected clean sources at {sha}')
     subprocess.run(['git', 'ls-files', '--error-unmatch', '--', PACKAGE],
                    cwd=root, stdout=subprocess.DEVNULL, check=True)
-    return trigger((root / PACKAGE).read_text()), sha
+    return parse((root / PACKAGE).read_text()), sha
 
 
 def check_install(prefix, version, sha):

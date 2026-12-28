@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -37,8 +38,8 @@ class ReleaseVersion(unittest.TestCase):
         (self.root / version.PACKAGE).write_text(f'version = "{number}"\n')
         return self.commit()
 
-    def decide(self, before, expected=None):
-        result = subprocess.run(['sh', 'tools/release/version.sh', before], cwd=self.root,
+    def decide(self, expected=None):
+        result = subprocess.run(['sh', 'tools/release/version.sh'], cwd=self.root,
                                 env=self.env, capture_output=True, text=True)
         if expected is None:
             self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -47,32 +48,21 @@ class ReleaseVersion(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, expected)
 
-    def test_push(self):
-        self.decide(self.before, 'version=1.2.3\nrelease=false\n')
-        self.revision('1.2.4')
-        self.decide(self.before, 'version=1.2.4\nrelease=true\n')
-        self.decide(self.before[:12])
-        self.decide('0' * 40, 'version=1.2.4\nrelease=false\n')
+    def test_new_version(self):
+        self.decide('version=1.2.3\nrelease=true\n')
         self.git('remote', 'set-url', 'origin', str(self.root / 'missing'))
-        self.decide(self.before)
+        self.decide()
 
-    def test_push_that_moves_the_package_to_the_root(self):
-        """The version before the move is read where that commit has it; only a new version releases."""
-        old = self.root / version.EARLIER
-        old.parent.mkdir()
-        (self.root / version.PACKAGE).rename(old)
-        before = self.commit()
-        old.unlink()
-        moved = self.revision('1.2.3')
-        self.decide(before, 'version=1.2.3\nrelease=false\n')
+    def test_version_of_a_commit(self):
         self.revision('1.2.4')
-        for commit in (before, moved):
-            self.decide(commit, 'version=1.2.4\nrelease=true\n')
+        result = subprocess.run([sys.executable, 'tools/release/version.py', self.before], cwd=self.root,
+                                env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, '1.2.3\n')
 
     def test_wrong_workflow_commit(self):
         self.env['GITHUB_SHA'] = self.before
         self.revision('1.2.4')
-        self.decide(self.before)
+        self.decide()
 
     def test_existing_tag(self):
         # Simulate a successful exact lookup without creating a tag.
@@ -82,9 +72,9 @@ class ReleaseVersion(unittest.TestCase):
                        '  exit $?\nfi\nexec "$REAL_GIT" "$@"\n')
         self.env.update(REAL_GIT=shutil.which('git'), PATH=f'{git.parent}:{os.environ["PATH"]}')
         git.chmod(0o755)
-        self.decide('', 'version=1.2.3\nrelease=false\n')
+        self.decide('version=1.2.3\nrelease=false\n')
 
-    def test_missing_duplicate_and_restored_trigger(self):
+    def test_missing_and_malformed_versions(self):
         package = self.root / version.PACKAGE
         for content in (None, '', 'version = "1.2.3"\n' * 2, 'version = 1\n', 'version = "1.2"\n'):
             with self.subTest(content=content):
@@ -92,18 +82,16 @@ class ReleaseVersion(unittest.TestCase):
                     package.unlink()
                 else:
                     package.write_text(content)
-                bad = self.commit()
-                self.decide(self.before)
-                self.revision('1.2.4')
-                self.decide(bad)
+                self.commit()
+                self.decide()
 
     def test_metadata_drift(self):
         package = self.root / version.PACKAGE
         package.write_text(package.read_text() + '\n')
-        self.decide(self.before)
+        self.decide()
         self.git('add', package)
         self.git('restore', '--source', 'HEAD', package)
-        self.decide(self.before)  # Only the index differs from HEAD.
+        self.decide()  # Only the index differs from HEAD.
 
     def test_complete_stamp_and_exact_display(self):
         stamp = self.root / 'bin/kova-runtime/commit'
