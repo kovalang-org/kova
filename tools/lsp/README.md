@@ -1,6 +1,6 @@
 # Testing `kova lsp`
 
-`python3 tools/test.py fast --only lsp` runs two sessions. To replay one with an installed compiler:
+`python3 tools/test.py fast --only lsp` checks hover and definition from two packages as their shared dependency opens, changes and closes without saving. It then runs two seeded sessions. To replay one seed with an installed compiler:
 
 ```sh
 python3 tools/lsp/sessions.py "$KOVA" --seed 7 --sessions 1

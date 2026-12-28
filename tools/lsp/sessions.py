@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from client import editor, watches
-from names_test import compare_rows, unpack
+from names_test import compare_rows, span, unpack
 
 
 MAIN = 'src/a.kova'
@@ -292,6 +292,71 @@ def replay(s, rng):
     s.close(MAIN)
 
 
+def shared_dependency(kova):
+    target = 'dep/src/lib.kova'
+    disk = {'dep/kova.toml': MANIFEST.replace('sample', 'dep'), target: function('value')}
+    callers = ['app/src/main.kova', 'other/src/main.kova']
+    for caller in callers:
+        package = caller.split('/')[0]
+        disk[f'{package}/kova.toml'] = MANIFEST.replace('sample', package) + '\n[deps]\ndep = { path = "../dep" }\n'
+        disk[caller] = 'import dep\n\nfn main() u8 {\n    return dep::value()\n}\n'
+    with TemporaryDirectory() as scratch:
+        root = Path(scratch).resolve()
+        for name, text in disk.items():
+            write(root / name, text)
+        with editor(kova, root, True) as client:
+            s = Session(client, kova, disk)
+            expected = dict(**s.doc(target), range=span([0, 7, 0, 12]))
+
+            def check_names(caller):
+                hover, definition = client.names(root / caller, 3, 16)
+                assert definition == expected and hover, (caller, definition, hover)
+
+            s.open(callers[0])
+            check_names(callers[0])
+            s.open(target)
+            s.open(callers[1])  # Check a second consumer while the dependency is already open.
+            for caller in callers:
+                check_names(caller)
+            moved = '// moved\n' + disk[target]
+            s.edit(target, moved)
+            for caller in callers:
+                assert client.names(root / caller, 3, 16) == (None, None), caller
+            s.open(target)  # A repeated open replaces the buffer at this path.
+            check_names(callers[0])
+            s.edit(target, moved)
+            s.close(target)
+            for caller in callers:
+                check_names(caller)
+
+            # The watcher event can trail a request. Even a path seen open
+            # during the check must now be compared with the current disk text.
+            write(root / target, moved)
+            disk[target] = moved
+            s.stamps[target] = s.stamp(target)
+            for caller in callers:
+                assert client.names(root / caller, 3, 16) == (None, None), caller
+
+            renamed = 'dep/src/renamed.kova'
+            s.open(target)
+            s.external({target: None, renamed: moved})
+            s.close(target)
+            s.open(renamed)
+            expected = dict(**s.doc(renamed), range=span([1, 7, 1, 12]))
+            check_names(callers[0])
+
+            # Regroup the dirty buffer as a standalone file and back again.
+            manifest = disk['dep/kova.toml']
+            s.edit(renamed, function('value'))
+            s.external({'dep/kova.toml': None})
+            assert client.names(root / callers[0], 3, 16) == (None, None)
+            s.external({'dep/kova.toml': manifest})
+            assert client.names(root / callers[0], 3, 16) == (None, None)
+            s.close(renamed)
+            check_names(callers[0])
+        s.unchanged()
+
+
 def run(kova, seed):
     with TemporaryDirectory(prefix='editor #') as scratch:
         root = Path(scratch).resolve() / 'package'
@@ -325,6 +390,7 @@ def main():
             print(f'FAIL lsp: --seed {seed} --sessions 1', file=sys.stderr)
             raise
 
+    shared_dependency(args.kova.resolve())
     # Overlap the two editors’ pauses, not edits within an editor.
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(play, range(args.seed, args.seed + args.sessions)))

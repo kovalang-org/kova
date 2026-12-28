@@ -214,7 +214,7 @@ fn (s: mut Server)->enqueue(
                 }
             }
             if cached {
-                reply(id, s.projects[i].name_result(req, s.opened_copies, io), io)
+                reply(id, s.projects[i].name_result(req, s.projects, io), io)
             } else if tidy || method == "textDocument/formatting" {
                 s.projects[i].waiting->insert_at(0, own req)
             } else {
@@ -243,95 +243,111 @@ fn (p: mut Project)->cancel(id: String, io: std::Io) {
     }
 }
 
-fn (p: mut Project)->next(
-    now: std::Duration,
-    platform: String,
-    copies: Map<String, String>,
-    io: std::Io,
-) ?Work {
+fn (s: mut Server)->prepare(i: usize, now: std::Duration, io: std::Io) ?Job {
+    for let req = s.projects[i]->ready(now, io) {
+        if name_request(req.method) && req.method != "textDocument/documentSymbol" {
+            reply(req.id, s.projects[i].name_result(req, s.projects, io), io)
+            continue
+        }
+        let work: ?Work = s.projects[i]->dispatch(own req, s.platform, io)
+        if work != null {
+            return s.projects[i]->job(own work, s.progress, io)
+        }
+    }
+    if s.projects[i].busy() {
+        return null
+    }
+    let check: ?Work = s.projects[i]->begin(now, s.platform)
+    if check == null {
+        return null
+    }
+    return s.projects[i]->job(own check, s.progress, io)
+}
+
+fn (p: mut Project)->ready(now: std::Duration, io: std::Io) ?Request {
     // Answer obsolete requests even while a worker runs or typing continues.
     for p.waiting.len() != 0 && p.waiting[0].ticket.revision != p.revision {
         fail(p.waiting[0].id, -32801, "Content modified", io)
         p.waiting->drop_first(1)
     }
-    if p.busy() {
+    if p.busy() || p.waiting.len() == 0 || !p.schedule.ready(p.waiting[0].ticket) {
         return null
     }
-    for p.waiting.len() != 0 && p.schedule.ready(p.waiting[0].ticket) {
-        if cursor_request(p.waiting[0].method) && !p.waiting[0].matches_cursor(p.cursor) {
-            p.schedule->change(now, true)
-            break
-        }
-        let req: Request = p.waiting->remove_at(0)
-        if cursor_request(req.method) {
-            reply(req.id, p.cursor_result(req.method), io)
-            continue
-        }
-        if req.method == "textDocument/documentSymbol" {
-            let place = Place{ path: req.path.clone(), range: List<u32>.new(), .. }
-            p.active = own req
-            return p.request(WorkerJob.Outline, platform, own place)
-        }
-        if name_request(req.method) {
-            reply(req.id, p.name_result(req, copies, io), io)
-            continue
-        }
-        if req.method == "fetch" {
-            if p.failed || p.answer == null || !p.answer.missing() {
-                fail(req.id, -32602, "No missing dependencies", io)
-                continue
-            }
-            p.active = own req
-            let doc: ?Document = p.open.get("${p.target}/kova.toml")
-            if doc != null {
-                return Work.Fetch{ manifest: doc.text.clone() }
-            }
-            return Work.Fetch{ manifest: null }
-        }
-        var job = WorkerJob.Format
-        var calls = List<String>.new()
-        var layout_only = false
-        if req.method == "tidy" {
-            layout_only = (
-                req.ticket.check != 0
-                && !p.failed
-                && p.answered == p.revision
-                && p.answer != null
-                && p.answer.clean == req.path
-            )
-            if layout_only && !req.format {
-                reply(req.id, "[]", io)
-                continue
-            }
-            job = WorkerJob.Tidy
-        } else if req.method == "textDocument/codeAction" {
-            if p.failed || p.answer == null {
-                fail(req.id, -32603, "Check failed", io)
-                continue
-            }
-            if p.support.literals {
-                calls = p.answer.call_files()
-            }
-            if calls.len() == 0 && req.rewrite {
-                reply(req.id, "[]", io)
-                continue
-            }
-            if calls.len() == 0 && (!p.support.literals || !p.answer.doubtful_at(req)) {
-                reply(req.id, p.actions(req, p.answer), io)
-                continue
-            }
-            job = WorkerJob.Fixes
-        }
-        let place = Place{
-            layout_only: layout_only,
-            format: req.format,
-            calls: own calls,
-            path: req.path.clone(),
-            range: req.range.clone(),
+    if cursor_request(p.waiting[0].method) && !p.waiting[0].matches_cursor(p.cursor) {
+        p.schedule->change(now, true)
+        return null
+    }
+    return p.waiting->remove_at(0)
+}
+
+fn (p: mut Project)->dispatch(req: own Request, platform: String, io: std::Io) ?Work {
+    if cursor_request(req.method) {
+        reply(req.id, p.cursor_result(req.method), io)
+        return null
+    }
+    if req.method == "textDocument/documentSymbol" {
+        let place = Place{ path: req.path.clone(), range: List<u32>.new(), .. }
+        p.active = own req
+        return p.request(WorkerJob.Outline, platform, own place)
+    }
+    if req.method == "fetch" {
+        if p.failed || p.answer == null || !p.answer.missing() {
+            fail(req.id, -32602, "No missing dependencies", io)
+            return null
         }
         p.active = own req
-        return p.request(job, platform, own place)
+        let doc: ?Document = p.open.get("${p.target}/kova.toml")
+        if doc != null {
+            return Work.Fetch{ manifest: doc.text.clone() }
+        }
+        return Work.Fetch{ manifest: null }
     }
+    var job = WorkerJob.Format
+    var calls = List<String>.new()
+    var layout_only = false
+    if req.method == "tidy" {
+        layout_only = (
+            req.ticket.check != 0
+            && !p.failed
+            && p.answered == p.revision
+            && p.answer != null
+            && p.answer.clean == req.path
+        )
+        if layout_only && !req.format {
+            reply(req.id, "[]", io)
+            return null
+        }
+        job = WorkerJob.Tidy
+    } else if req.method == "textDocument/codeAction" {
+        if p.failed || p.answer == null {
+            fail(req.id, -32603, "Check failed", io)
+            return null
+        }
+        if p.support.literals {
+            calls = p.answer.call_files()
+        }
+        if calls.len() == 0 && req.rewrite {
+            reply(req.id, "[]", io)
+            return null
+        }
+        if calls.len() == 0 && (!p.support.literals || !p.answer.doubtful_at(req)) {
+            reply(req.id, p.actions(req, p.answer), io)
+            return null
+        }
+        job = WorkerJob.Fixes
+    }
+    let place = Place{
+        layout_only: layout_only,
+        format: req.format,
+        calls: own calls,
+        path: req.path.clone(),
+        range: req.range.clone(),
+    }
+    p.active = own req
+    return p.request(job, platform, own place)
+}
+
+fn (p: mut Project)->begin(now: std::Duration, platform: String) ?Work {
     if p.schedule->begin(now) {
         // Force bodies only where someone is reading, not in every open tab.
         p.cursor = null
