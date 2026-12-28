@@ -67,6 +67,116 @@ fn (s: mut Selector)->convert_copy(m: mut Func, to: Lane, from: ValueId, dst: ?O
     s.add1(mut m, Op.Canonical{ lane: to }, in_reg(from), d, 0)
 }
 
+// A conversion, `kept` where the value fits the new type: then its register serves as it is.
+fn (s: mut Selector)->convert_value(
+    m: mut Func,
+    to: Lane,
+    from: ValueId,
+    dst: ?Operand,
+    kept: bool,
+) {
+    let d: ?Operand = dst
+    if (
+        !kept
+        || d == null
+        || d.fixed != null
+        || lane_float(m.types[usize(from.index)])
+        || same_bits(m.types[usize(from.index)], to)
+    ) {
+        s->convert_copy(mut m, to, from, dst)
+    } else if usize(d.value.index) >= s.core_values || usize(from.index) >= s.core_values {
+        s.add1(mut m, Op.Canonical{ lane: to }, in_reg(from), d, 0)
+        m.insts[m.insts.len() - 1].exact = true
+    } else {
+        s->record_copy(d.value, from)
+    }
+}
+
+// Whether integer `v` is in the range of `to` by how it is computed or, in a release build, by a
+// test above this block.
+fn (s: Selector).value_fits(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    v: ValueId,
+    to: Lane,
+) bool {
+    if lane_bytes(to) == 8 {
+        return false
+    }
+    return (
+        core::Facts.new().value_fits(g, p, ix, v, to)
+        || (s.o.matcher && core::Facts.at(g, p, ix, s.block).value_fits(g, p, ix, v, to))
+    )
+}
+
+// Mark the instruction just selected for the arithmetic `i` where the exact result fits its type.
+// Of operands in canonical form its 64-bit result is then canonical too. Not a `u32`, whose 32-bit
+// form extends by itself, nor an instruction that is not the operation in 64 bits.
+fn (s: Selector).mark_exact(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    i: core::Inst,
+) {
+    let kind: core::Arithmetic
+    let pair: [2]ValueId
+    var exact = false
+    match i.op {
+        core::Op.Arithmetic => {
+            kind = i.op.kind
+            pair = i.op.pair
+            match kind {
+                core::Arithmetic.Add, core::Arithmetic.Sub, core::Arithmetic.Mul => {
+                    exact = i.op.checked_at != null
+                }
+                core::Arithmetic.Div => exact = i.op.overflow_at != null
+                core::Arithmetic.Rem => exact = true
+                _ => return
+            }
+        }
+        _ => return
+    }
+    let result: ValueId = i.result ?? NO_RESULT
+    let ty: Lane = g.lane(result)
+    match ty {
+        Lane.Int => {
+            if ty.bits == 64 || (ty.bits == 32 && !ty.signed) {
+                return
+            }
+            exact = exact || (kind == core::Arithmetic.Div && !ty.signed)
+        }
+        _ => return
+    }
+    if m.insts.len() == 0 {
+        return
+    }
+    let last: usize = m.insts.len() - 1
+    let d: ?Operand = m.insts[last].dst
+    if d == null || d.value != result {
+        return
+    }
+    let op: Op = m.insts[last].op
+    match op {
+        Op.Alu, Op.Mul, Op.MulImm, Op.Div => {}
+        // The displacement of a narrow signed constant is its bits, not its value.
+        Op.AluImm => {
+            if s.canonical_value(g, pair[1], ty) != op.value {
+                return
+            }
+        }
+        _ => return
+    }
+    if (
+        exact
+        || core::Facts.new().fits(g, p, ix, kind, pair)
+        || (s.o.matcher && core::Facts.at(g, p, ix, s.block).fits(g, p, ix, kind, pair))
+    ) {
+        m.insts[last].exact = true
+    }
+}
+
 fn (s: mut Selector)->select_power_of_two(
     m: mut Func,
     g: core::Graph,
@@ -606,6 +716,7 @@ fn (s: mut Selector)->select_inst(
     m: mut Func,
     g: core::Graph,
     p: core::Payloads,
+    ix: core::Index,
     inputs: core::VerifyInputs,
     i: core::Inst,
     frame: mut FrameValues,
@@ -711,13 +822,16 @@ fn (s: mut Selector)->select_inst(
                     s.clobbers_of(form),
                 )
             } else if !s->narrow_field(mut m, g, result, i.op.value) {
-                s->convert_copy(mut m, to, i.op.value, dst)
+                let kept: bool = i.op.checked_at != null || s.value_fits(g, p, ix, i.op.value, to)
+                s->convert_value(mut m, to, i.op.value, dst, kept)
             }
         }
         core::Op.Bitcast => s->convert_copy(mut m, g.lane(result), i.op.value, dst)
         core::Op.Convert => {
             if !s->narrow_field(mut m, g, result, i.op.value) {
-                s->convert_copy(mut m, g.lane(result), i.op.value, dst)
+                let to: Lane = g.lane(result)
+                let kept: bool = s.value_fits(g, p, ix, i.op.value, to)
+                s->convert_value(mut m, to, i.op.value, dst, kept)
             }
         }
         core::Op.Compare => {
