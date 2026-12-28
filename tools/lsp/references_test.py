@@ -61,7 +61,9 @@ fn direct() u32 {
                                  (4, 'read', [4, 16]), (11, 'read', [11, 24]),
                                  (19, 'blank', [19, 24]), (1, 'std_math', [1, 24])]:
         check(worker(root, file, line, word), [('api.kova', n) for n in expected])
-    check(worker(root, file, 24, 'min'), [('math.kova', 18), ('api.kova', 24)])
+    std_math = (Path(__file__).parents[2] / 'lib/std/math/math.kova').read_text().splitlines()
+    declared = next(n for n, text in enumerate(std_math) if text.startswith('pub fn min<'))
+    check(worker(root, file, 24, 'min'), [('math.kova', declared), ('api.kova', 24)])
     test = root / 'src/api.test.kova'
     write(test, 'test "blank" {\n    let p: Pair = Pair.blank()\n    debug_print(p.n)\n}\n')
     uses = [('api.kova', 19), ('api.kova', 24)]
