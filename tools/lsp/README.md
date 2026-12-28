@@ -15,3 +15,7 @@ Even seeds negotiate file watching. Odd seeds refresh through requests. Each pau
 `python3 tools/lsp/names_test.py "$KOVA"` checks navigation into and within the read-only library and compares seeded hovers and definitions in the compiler with the worker's rows.
 
 `python3 tools/lsp/names_speed.py "$KOVA"` times hover behind a save, in one tab and across two, and the same error before and after asking for names. Use a release compiler.
+
+`python3 tools/lsp/references_test.py "$KOVA"` checks handwritten answers, unsaved buffers in two packages, missing coverage, cancellation, highlights and fuzzy symbols. `python3 tools/lsp/references_probe.py "$KOVA"` compares a seeded declaration of each kind in the compiler and std with all rows from `check --no-cache`, then repeats on the compiler after edits and file changes. Run it from the repository root.
+
+`python3 tools/lsp/references_speed.py "$KOVA"` measures two searches per query with a fresh cache, then the time to a diagnostic when an edit interrupts a search. Use a release compiler. The generated modules share one `Meter.len` and each has eight calls to it.

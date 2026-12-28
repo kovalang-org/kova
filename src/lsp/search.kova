@@ -1,0 +1,167 @@
+//! A search can read several open packages. Wait for their checks and give
+//! the slot back on the first edit, without interrupting a diagnostic check.
+import std
+import std::json
+import std::serde
+import std::path
+
+struct Searches {
+    queue: List<SearchRequest> = List<SearchRequest>.new(),
+    running: bool = false,
+    stop: std::Stop,
+}
+
+struct SearchRequest {
+    id: String,
+    input: String,
+    include: bool,
+}
+
+pub struct SearchAnswer implements serde::Serialize, serde::Deserialize {
+    pub changed: bool = false #key("changed"),
+    pub complete: bool = true #key("complete"),
+    pub reason: String = "" #key("reason"),
+    pub hits: List<Hit> = List<Hit>.new() #key("hits"),
+}
+
+pub struct Hit implements serde::Serialize, serde::Deserialize {
+    pub path: String #key("path"),
+    pub range: List<u32> #key("range"),
+    pub declaration: bool = false #key("declaration"),
+    pub name: String = "" #key("name"),
+    pub kind: String = "" #key("kind"),
+    pub container: String = "" #key("container"),
+    pub score: u32 = 0 #key("score"),
+}
+
+fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: std::Io) {
+    var input = Input{ query: string(params, "query").clone(), job: "symbols", target: "", .. }
+    if s.platform != "" {
+        input.platform = s.platform.clone()
+    }
+    if method == "textDocument/references" {
+        let doc: ?json::Value = params.get("textDocument")
+        var point = List<u32>.new()
+        if doc == null || !position(params.get("position"), mut point) {
+            fail(id, -32602, "Expected document and position", io)
+            return
+        }
+        let file: ?String = file_path(string(doc, "uri"))
+        for p in s.projects {
+            if file != null && p.open.contains(file) && !p.fixture() {
+                input.target = p.target.clone()
+                input.job = "references"
+                input.at = Place{ path: file.clone(), range: own point, .. }
+                break
+            }
+        }
+        if input.at == null {
+            reply(id, "null", io)
+            return
+        }
+    }
+    for p in s.projects {
+        if p.open.len() == 0 || p.fixture() {
+            continue
+        }
+        if !p.library && p.target != input.target {
+            input.roots->push(p.target.clone())
+        }
+        for e in p.open.entries() {
+            input.files->push(Buffer{ path: e.key.clone(), text: e.value.text.clone() })
+        }
+    }
+    if (
+        s.root != null
+        && exists(path::resolve("kova.toml", s.root), io)
+        && !input.roots.contains(s.root)
+        && input.target != s.root
+    ) {
+        input.roots->push(s.root.clone())
+    }
+    if input.target == "" {
+        if input.roots.len() == 0 {
+            reply(id, "[]", io)
+            return
+        }
+        input.target = input.roots->remove_at(0)
+    }
+    s.searches.queue->push(
+        SearchRequest{
+            id: id.clone(),
+            input: encode(input),
+            include: enabled(params, ["context", "includeDeclaration"]),
+        },
+    )
+}
+
+fn (s: mut Searches)->start() ?Job {
+    if s.running || s.queue.len() == 0 {
+        return null
+    }
+    s.running = true
+    s.stop = std::Stop.new()
+    return Job{ target: "", request: s.queue[0].input.clone(), stop: s.stop.after(0ms), .. }
+}
+
+fn (s: mut Searches)->cancel(id: String, changed: bool, io: std::Io) {
+    var i: usize = 0
+    for i < s.queue.len() {
+        if s.queue[i].id == "" || (id != "" && id != s.queue[i].id) {
+            i += 1
+            continue
+        }
+        if changed {
+            fail(s.queue[i].id, -32801, "Content modified", io)
+        } else {
+            fail(s.queue[i].id, -32800, "Request cancelled", io)
+        }
+        if i == 0 && s.running {
+            s.queue[i].id = ""
+            s.stop.request()
+            i += 1
+        } else {
+            s.queue->remove_at(i)
+        }
+    }
+}
+
+fn (s: mut Searches)->finish(output: own String, io: std::Io) {
+    s.running = false
+    let req: SearchRequest = s.queue->remove_at(0)
+    if req.id == "" {
+        return
+    }
+    let answer: SearchAnswer!serde::DocumentError = json::deserialize<SearchAnswer>(own output)
+    if answer.error != null {
+        fail(req.id, -32603, "Invalid search answer", io)
+        return
+    }
+    if answer.changed {
+        fail(req.id, -32801, "Content modified", io)
+        return
+    }
+    if !answer.complete {
+        notify("window/showMessage", "{\"type\":2,\"message\":${encode(answer.reason)}}", io)
+    }
+    var out = ""
+    for hit in answer.hits {
+        if !valid_range(hit.range) {
+            fail(req.id, -32603, "Invalid search range", io)
+            return
+        }
+        if hit.declaration && !req.include {
+            continue
+        }
+        let loc = "{\"uri\":${encode(file_uri(hit.path))},\"range\":${encode(span(hit.range))}}"
+        if hit.kind == "" {
+            add(mut out, loc)
+        } else {
+            add(
+                mut out,
+                "{\"name\":${encode(hit.name)},\"kind\":${symbol_kind(hit.kind)},\"containerName\":${encode(hit.container)},\"location\":${loc}}",
+            )
+        }
+    }
+    reply(req.id, "[${out}]", io)
+}

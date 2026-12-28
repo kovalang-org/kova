@@ -102,7 +102,8 @@ class Client:
             if not sent or ('result' in msg) == ('error' in msg):
                 raise ValueError(f'unexpected or duplicate reply: {msg}')
             if sent in ('textDocument/hover', 'textDocument/definition', 'textDocument/documentSymbol',
-                        'textDocument/completion', 'textDocument/signatureHelp'):
+                        'textDocument/completion', 'textDocument/signatureHelp',
+                        'textDocument/references', 'textDocument/documentHighlight', 'workspace/symbol'):
                 self.answers[msg['id']] = msg
             if sent == 'initialize':
                 caps = msg['result']['capabilities']

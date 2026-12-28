@@ -1,0 +1,154 @@
+//! Cache the unfiltered outline, not the result of one keystroke. The module
+//! and file come from today's catalogue, so moving a file needs no invalidation.
+import std
+import std::ascii
+import std::json
+import std::serde
+import kova_compiler::diag
+import kova_compiler::lsp
+import kova_compiler::store
+import kova_compiler::host
+import kova_compiler::package
+
+// The same observation as the library digest memo. On a coarse filesystem,
+// or close to an edit, use the bytes instead. Never stat an editor buffer.
+fn outline_stamp(boot: ?host::Boot, path: String) ?store::Key {
+    if boot == null {
+        return null
+    }
+    let stamp: ?host::FileStamp = host::local_stamp(path)
+    var key: store::KeyBuilder = store::memo_key(boot, "workspace source")
+    if stamp == null || !stamp.regular() || !key->add_stamp(stamp, boot.now) {
+        return null
+    }
+    key->add(path)
+    return key.finish()
+}
+
+fn workspace_outline(
+    cache: ?store::Blobs,
+    path: String,
+    provided: ?String,
+    digest: store::Key,
+    io: std::Io,
+) List<lsp::Outline>!std::IoError {
+    let compiler: ?store::Key = embedded_id(host::compiler_slot())
+    var key: store::Key = digest
+    if cache != null && compiler != null {
+        var b = store::KeyBuilder.new(compiler, "workspace outline", "1")
+        b->add(key)
+        key = b.finish()
+        let found: ?List<u8> = cache.get(key, store::MAX_PAYLOAD, 0ms, io)
+        if found != null {
+            let outline: List<lsp::Outline>!serde::DocumentError = json::deserialize<List<lsp::Outline>>(
+                String.from(own found),
+            )
+            if outline.error == null {
+                return outline
+            }
+        }
+    }
+    let text: String = provided.clone() ?? try package::read_file(path, io)
+    var out = lsp::PackedNames{ .. }
+    out.files->push(lsp::PackedFile{ path: "", .. })
+    let part = HeadFile{ selections_only: true, outline: 0, .. }
+    part.describe(diag::Source.init(path.clone(), own text), [], mut out)
+    let file: lsp::PackedFile = out.files->remove_at(0)
+    if cache != null && compiler != null {
+        let encoded: String!serde::SerializeError = json::serialize(file.outline)
+        if encoded.error == null && !cache.put(key, encoded.bytes(), 0ms, io) {}
+    }
+    return file.outline
+}
+
+fn (s: mut Search)->symbols_of(
+    path: String,
+    module: String,
+    text: ?String,
+    digest: store::Key,
+    io: std::Io,
+) {
+    let items: List<lsp::Outline>!std::IoError = workspace_outline(s.cache, path, text, digest, io)
+    if items.error != null {
+        s.answer.changed = true
+        return
+    }
+    collect_symbols(items, path, module, ascii::lower(s.word.trim()), mut s.answer.hits)
+}
+
+fn collect_symbols(
+    items: []lsp::Outline,
+    path: String,
+    container: String,
+    query: String,
+    hits: mut List<lsp::Hit>,
+) {
+    for item in items {
+        var label: String = item.name.clone()
+        if item.kind == "test" {
+            label = "test \"${item.name}\""
+        }
+        let score: ?u32 = symbol_score(query, label)
+        if score != null {
+            hits->push(
+                lsp::Hit{
+                    path: path.clone(),
+                    range: item.name_range.clone(),
+                    name: own label,
+                    kind: item.kind.clone(),
+                    container: container.clone(),
+                    score: score,
+                    ..
+                },
+            )
+        }
+        if item.children.len() != 0 {
+            collect_symbols(item.children, path, item.name, query, mut hits)
+        }
+    }
+}
+
+// Prefer exact names, then prefixes, runs and initials over scattered letters.
+fn symbol_score(query: String, label: String) ?u32 {
+    if query == "" {
+        return 0
+    }
+    let name: String = ascii::lower(label)
+    if query == name {
+        return 0
+    }
+    var score: u32 = 1
+    var j: usize = 0
+    var next: usize = 0
+    for i, b in name.bytes() {
+        if b != query[j] {
+            continue
+        }
+        if i != next {
+            if name[i - 1] == '_' || name[i - 1] == '.' || label[i] != b {
+                score += 1
+            } else {
+                score += 8
+            }
+        }
+        next = i + 1
+        j += 1
+        if j == query.len() {
+            return score
+        }
+    }
+    return null
+}
+
+fn better_symbol(a: lsp::Hit, b: lsp::Hit) bool {
+    if a.score != b.score {
+        return a.score < b.score
+    }
+    if a.name.len() != b.name.len() {
+        return a.name.len() < b.name.len()
+    }
+    if a.name != b.name {
+        return a.name < b.name
+    }
+    return earlier_hit(a, b)
+}

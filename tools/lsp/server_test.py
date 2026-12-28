@@ -78,7 +78,7 @@ def worker():
     if text == 'garbage':
         print('not JSON')
         return
-    if text in ('blocked', 'disk-wait') or (job['job'] == 'format' and root.is_dir()):
+    if text in ('blocked', 'disk-wait') or (job['job'] in ('format', 'references', 'symbols') and root.is_dir()):
         (root / 'started').write_text(str(os.getpid()))
         while not (root / 'release').exists():
             sleep(.01)
@@ -226,6 +226,21 @@ def run(exe, root, mode):
             assert request('definition') is None
             change(broken.replace('p.left', ' p.left'))
             assert request('hover', col=0, check=True) is None
+            return
+        if mode == 'search':
+            opened(a, 'ok')
+            diagnostics()
+            send('workspace/symbol', id=1, params=dict(query='ok'))
+            wait_worker()
+            send('$/cancelRequest', params=dict(id=1))
+            assert read()['error']['code'] == -32800
+            started.unlink()
+            send('textDocument/references', id=2, params=dict(textDocument=dict(uri=a),
+                 position=dict(line=0, character=0)))
+            wait_worker()  # No release: cancellation has to free the slot.
+            change('edited')
+            assert read()['error']['code'] == -32801
+            assert diagnostics()['version'] == 2
             return
         if mode == 'name-race':
             opened(a, 'blocked')
@@ -543,7 +558,7 @@ if __name__ == '__main__':
     else:
         modes = ['session', 'cancel', 'exit', 'eof', 'disconnect', 'backpressure', 'death', 'terminate',
                  'manifest', 'move', 'switch', 'missing', 'format', 'wire', 'settings', 'fixture',
-                 'legacy', 'nested', 'invalid', 'filter', 'save', 'refresh', 'reopen', 'names', 'name-race']
+                 'legacy', 'nested', 'invalid', 'filter', 'save', 'refresh', 'reopen', 'names', 'name-race', 'search']
         for mode in (['typing'] if '--typing' in sys.argv else modes):
             with TemporaryDirectory() as folder:
                 root = Path(folder).resolve()

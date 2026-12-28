@@ -1,0 +1,535 @@
+//! Spelling selects files; only a checked declaration selects occurrences.
+//! Keep the projected source identity across package checks, not a table slot.
+import std
+import std::path
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::lexer
+import kova_compiler::lsp
+import kova_compiler::package
+import kova_compiler::std_assets
+import kova_compiler::store
+import kova_compiler::tables
+
+struct Search {
+    active: bool = false,
+    symbols: bool = false,
+    cache: ?store::Blobs = null,
+    boot: ?host::Boot = null,
+    verifying: bool = false,
+    inventory: Map<String, store::Key> = Map<String, store::Key>.new(),
+    verified: Set<String> = Set<String>.new(),
+    candidates: Map<String, String> = Map<String, String>.new(),
+    word: String = "",
+    origin: String = "",
+    offset: u32 = 0,
+    target: ?Binding = null,
+    answer: lsp::SearchAnswer = lsp::SearchAnswer{ .. },
+}
+
+struct Binding implements std::Equality {
+    file: String,
+    library: bool,
+    at: u32,
+    kind: checker::DeclarationKind,
+}
+
+fn (s: mut Search)->partial(reason: String) {
+    if s.answer.complete {
+        s.answer.complete = false
+        s.answer.reason = reason.clone()
+    }
+}
+
+fn (s: mut Search)->run(r: own WorkerRequest, files: Map<String, OpenText>, io: std::Io) {
+    s.active = true
+    s.symbols = r.job == "symbols"
+    if s.symbols {
+        s.word = r.query.clone()
+        s.boot = store::memo_boot(false, io)
+        if !store::is_off(io) {
+            s.cache = store::Blobs.for_build(io)
+        }
+    } else {
+        if r.at == null || !files.contains(r.at.path) {
+            s->partial("References need an open document.")
+            return
+        }
+        let text: String = files.at(r.at.path).text
+        let cursor: ?checker::Cursor = worker_cursor(r.at.path, text, r.at.range)
+        if (
+            cursor == null
+            || usize(cursor.at) >= text.len()
+            || !tables::is_name_byte(text[usize(cursor.at)])
+        ) {
+            return
+        }
+        s.origin = r.at.path.clone()
+        s.offset = cursor.at
+        var first = usize(cursor.at)
+        var last: usize = first
+        for first > 0 && tables::is_name_byte(text[first - 1]) {
+            first -= 1
+        }
+        for last < text.len() && tables::is_name_byte(text[last]) {
+            last += 1
+        }
+        if first + 1 < last && checker::padded_width(text, first + 1, last) {
+            first += 1
+        }
+        s.word = text[first..<last].clone()
+    }
+    var roots = List<String>.from([r.target.clone()])
+    for root in r.roots {
+        let dir: String = editor_path(root, io)
+        if !roots.contains(dir) {
+            roots->push(own dir)
+        }
+    }
+    let copies: ?String = store::cache_path("lsp", io)
+    var checked = Set<String>.new()
+    for pass in 0..<2 {
+        s.verifying = pass == 1
+        for dir in roots {
+            if copies == dir {
+                if !s.verifying {
+                    s->library(files, io)
+                }
+            } else {
+                r.target = dir.clone()
+                var pins = package::Pins.new()
+                pins.offline = true
+                for file in files.entries() {
+                    if file.key.ends_with("/kova.toml") {
+                        pins.opened->put(file.key.clone(), file.value.text.clone())
+                    } else if file.key.ends_with(".kova") {
+                        pins.opened->put(file.key.clone(), "")
+                    }
+                }
+                var tidy = WorkerTidy{ .. }
+                var actions = WorkerFixes{ .. }
+                let check: WorkerCheck!std::IoError = r.check_open(
+                    files,
+                    mut pins,
+                    mut tidy,
+                    mut actions,
+                    mut s,
+                    io,
+                )
+                (own pins).finish(io)
+                if check.error != null || !check.checked {
+                    if s.verifying && checked.contains(dir) {
+                        s.answer.changed = true
+                    }
+                    s->partial("Search results are incomplete: a package could not be checked.")
+                } else if !s.verifying {
+                    checked->add(dir.clone())
+                }
+            }
+            if !s.symbols && s.target == null {
+                s->partial("No written Kova declaration was found here.")
+                return
+            }
+        }
+    }
+    if s.verified.len() != s.inventory.len() || s.answer.changed {
+        s.answer.changed = true
+        s.answer.complete = false
+        s.answer.hits->clear()
+    } else if s.symbols {
+        s.answer.hits->sort_by(better_symbol)
+    } else {
+        s.answer.hits->sort_by(earlier_hit)
+    }
+}
+
+// Keep the declaration first and make file order independent of which tab
+// was opened first or which declarations came from the index.
+fn earlier_hit(a: lsp::Hit, b: lsp::Hit) bool {
+    if a.declaration != b.declaration {
+        return a.declaration
+    }
+    if a.path != b.path {
+        return a.path < b.path
+    }
+    if a.range[0] != b.range[0] {
+        return a.range[0] < b.range[0]
+    }
+    return a.range[1] < b.range[1]
+}
+
+// Re-run discovery after the last check. Compare non-candidates too: a
+// different import, or a new earlier declaration, can change a binding.
+fn (s: mut Search)->record(file: String, text: String) {
+    s->observe(file, store::blake3(text))
+}
+
+fn (s: mut Search)->observe(file: String, digest: store::Key) {
+    if s.verifying || s.inventory.contains(file) {
+        if s.inventory.get(file) != digest {
+            s.answer.changed = true
+        }
+        if s.verifying {
+            s.verified->add(file.clone())
+        }
+    } else {
+        s.inventory->put(file.clone(), digest)
+    }
+}
+
+fn (s: mut Search)->select(
+    dir: String,
+    local: mut package::Local,
+    files: Map<String, OpenText>,
+    io: std::Io,
+) !std::IoError {
+    s.candidates->clear()
+    for dep in local.found {
+        s->record(package::join(dep.dir, "kova.toml"), dep.manifest.src.text)
+    }
+    for f in mut local.files {
+        let full: String = diagnostic_path(dir, f.path, local.found)
+        let file: ?OpenText = files.get(full)
+        if s.symbols && !f.generated && file == null && f.text == null {
+            let stamp: ?store::Key = outline_stamp(s.boot, full)
+            if stamp != null {
+                s->observe(full, stamp)
+                if !s.verifying {
+                    s->symbols_of(full, f.module, null, stamp, io)
+                }
+                continue
+            }
+        }
+        let text: String
+        if file != null && !f.generated {
+            text = file.text.clone()
+        } else {
+            text = try f.load(dir, io)
+        }
+        s->record(full, text)
+        if s.verifying {
+            continue
+        }
+        // Dependencies have their own root when open. Read their declarations
+        // in this check too, but never count their bodies twice.
+        if !f.generated && f.label_len == 0 && f.path.ends_with(".kova") {
+            if s.symbols {
+                s->symbols_of(document_name(full, files), f.module, text, s.inventory.at(full), io)
+            } else if s.word == "Self" || checker::contains_word(text, s.word) {
+                s.candidates->put(f.path.clone(), full.clone())
+            }
+        }
+        if !s.symbols {
+            f.text = own text
+        }
+    }
+}
+
+// Only an explicit search from a library copy includes library bodies.
+fn (s: mut Search)->library(files: Map<String, OpenText>, io: std::Io) {
+    let dir: ?String = std_assets::source_dir(io)
+    let root: ?String = copies_for(installed_inputs(false, io), io)
+    if dir == null || root == null || !path::within(s.origin, root) {
+        return
+    }
+    var p = StdCheck{
+        dir: dir.clone(),
+        build_for: host::running_target(),
+        names_of: checker::NamesOf.Everybody,
+        ..
+    }
+    var said = ""
+    let result: ?ApplySnapshot!host::FileFailure = p->diagnose_apply(
+        ApplyFormatting.Off,
+        false,
+        mut said,
+        io,
+    )
+    if result.error != null || result == null {
+        return
+    }
+    for src in result.checked.sources {
+        if checker::contains_word(src.text, s.word) || s.word == "Self" {
+            let full: String = path::resolve(src.name, root)
+            let file: ?OpenText = files.get(full)
+            if file != null && file.text != src.text {
+                s.answer.changed = true
+                return
+            }
+            s.candidates->put(src.name.clone(), own full)
+        }
+    }
+    s->references(result.checked, root, [], files, root, io)
+}
+
+fn reference_binding(d: checker::NameDeclaration, dir: String, deps: []package::Found) ?Binding {
+    if d.start == null {
+        return null
+    }
+    var file: String = d.file.clone()
+    if !d.in_std {
+        file = diagnostic_path(dir, d.file, deps)
+    }
+    return Binding{ file: own file, library: d.in_std, at: d.start, kind: d.kind }
+}
+
+fn (s: mut Search)->references(
+    snapshot: FixSnapshot,
+    dir: String,
+    deps: []package::Found,
+    files: Map<String, OpenText>,
+    copies: ?String,
+    io: std::Io,
+) {
+    if snapshot.stopped || snapshot.unparsed.len() != 0 || snapshot.declarations_erred {
+        s->partial("References may be incomplete: the check did not finish cleanly.")
+    }
+    if snapshot.names == null {
+        s->partial("References are incomplete: no names were checked.")
+        return
+    }
+    let table: checker::NamesTable = snapshot.names
+    if s.target == null {
+        for row in table.names {
+            if (
+                row.start <= s.offset
+                && s.offset < row.end
+                && s.candidates.get(row.file) == s.origin
+                && row.declaration != null
+            ) {
+                let d: checker::NameDeclaration = table.declarations[usize(row.declaration)]
+                s.target = reference_binding(d, dir, deps)
+                if s.target != null {
+                    s->declaration(d, snapshot, files, copies, io)
+                }
+                break
+            }
+        }
+        if s.target == null {
+            return
+        }
+    }
+    let self_type: bool = s.target.kind == checker::DeclarationKind.Type
+    let file_only: bool = (
+        s.target.kind == checker::DeclarationKind.Module
+        || s.target.kind == checker::DeclarationKind.Local
+        || s.target.kind == checker::DeclarationKind.TypeParameter
+    )
+    var selected = Set<u32>.new()
+    for i, d in table.declarations {
+        if (
+            d.start == s.target.at
+            && d.kind == s.target.kind
+            && reference_binding(d, dir, deps) == s.target
+        ) {
+            selected->add(u32(i))
+        }
+    }
+    var seen = Set<String>.new()
+    var sources = Map<String, usize>.new()
+    for i, src in snapshot.sources {
+        if s.candidates.contains(src.name) {
+            sources->put(src.name.clone(), i)
+        }
+    }
+    var i: usize = 0
+    for i < table.names.len() {
+        let first: usize = i
+        let name: String = table.names[first].file
+        for i < table.names.len() && table.names[i].file == name {
+            i += 1
+        }
+        if !sources.contains(name) {
+            continue
+        }
+        seen->add(name.clone())
+        let src: diag::Source = snapshot.sources[sources.at(name)]
+        let rows: []checker::Name = table.names[first..<i]
+        if (
+            (!file_only || s.candidates.at(name) == s.origin)
+            && !covered(src, rows, s.word, self_type)
+        ) {
+            s->partial("References may be incomplete: not every candidate name resolved.")
+        }
+        let file: String = s.candidates.at(name)
+        var copied = false
+        for row in rows {
+            if (
+                row.role != checker::NameRole.Use
+                || row.declaration == null
+                || !selected.contains(row.declaration)
+            ) {
+                continue
+            }
+            if src.in_std && copies != null && !copied {
+                let copy: ?diag::Source!std::IoError = std_copy(name, copies, io)
+                if copy.error != null || copy == null {
+                    s->partial("References are incomplete: could not open a library source.")
+                    break
+                }
+                copied = true
+            }
+            s.answer.hits->push(
+                lsp::Hit{
+                    path: document_name(file, files),
+                    range: worker_range(src, row.start, row.end),
+                    ..
+                },
+            )
+        }
+    }
+    var missing = false
+    for e in s.candidates.entries() {
+        if (
+            (!file_only || e.value == s.origin)
+            && !seen.contains(e.key)
+            && (
+                !sources.contains(e.key)
+                || !covered(snapshot.sources[sources.at(e.key)], [], s.word, self_type)
+            )
+        ) {
+            missing = true
+        }
+    }
+    if missing {
+        s->partial("References may be incomplete: a candidate file has no names.")
+    }
+}
+
+fn (s: mut Search)->declaration(
+    d: checker::NameDeclaration,
+    snapshot: FixSnapshot,
+    files: Map<String, OpenText>,
+    copies: ?String,
+    io: std::Io,
+) {
+    if s.target == null {
+        return
+    }
+    var copy: ?diag::Source = null
+    if d.in_std && copies != null {
+        let read: ?diag::Source!std::IoError = std_copy(d.file, copies, io)
+        if read.error == null {
+            copy = own read
+        }
+    }
+    let src: ?diag::Source
+    if d.in_std {
+        src = copy
+    } else {
+        src = snapshot.source_named(d.file)
+    }
+    if src == null || (d.in_std && copy == null) {
+        s->partial("References are incomplete: could not read the declaration.")
+        return
+    }
+    var file: String = s.target.file.clone()
+    if d.in_std {
+        file = src.name.clone()
+    }
+    if files.contains(file) && files.at(file).text != src.text {
+        s.answer.changed = true
+        return
+    }
+    let first: u32 = s.target.at
+    var last = usize(first)
+    for last < src.text.len() && tables::is_name_byte(src.text[last]) {
+        last += 1
+    }
+    if last == usize(first) {
+        s->partial("References are incomplete: the declaration has no written name.")
+        return
+    }
+    s.word = src.text[usize(first)..<last].clone()
+    s.answer.hits->push(
+        lsp::Hit{
+            path: document_name(file, files),
+            range: worker_range(src, first, u32(last)),
+            declaration: true,
+            ..
+        },
+    )
+}
+
+// A missing row is not evidence that a token names something else. Include
+// code inside strings, and the named widths and precisions after a colon.
+fn covered(src: diag::Source, rows: []checker::Name, word: String, self_type: bool) bool {
+    let text: String = src.text
+    var i: usize = 0
+    let tokens: List<lexer::Token> = lexer::code_tokens(text)
+    for k, token in tokens {
+        let value: String = text[usize(token.start)..<usize(token.end)]
+        if token.tag == lexer::Tag.String && !lexer::is_raw(value) && value.contains("${word}$") {
+            match lexer::string_layout(value) {
+                lexer::LayoutOrError.Invalid => return false
+                lexer::LayoutOrError.Layout => {}
+            }
+            for part in lexer::split_string(value) {
+                match part {
+                    lexer::Segment.Value => {
+                        if part.colon != null {
+                            let spec: String = value[usize(part.colon)..<usize(part.end)]
+                            for end in 0..<spec.len() {
+                                if spec[end] != '$' {
+                                    continue
+                                }
+                                var first: usize = end
+                                for first > 0 && tables::is_name_byte(spec[first - 1]) {
+                                    first -= 1
+                                }
+                                if first < end && checker::padded_width(spec, first + 1, end) {
+                                    first += 1
+                                }
+                                if spec[first..<end] != word {
+                                    continue
+                                }
+                                let at: u32 = token.start + part.colon + u32(first)
+                                var found = false
+                                for row in rows {
+                                    if row.start == at && row.role != checker::NameRole.Unresolved {
+                                        found = true
+                                        break
+                                    }
+                                }
+                                if !found {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if value != word && (!self_type || value != "Self") {
+            continue
+        }
+        if k != 0 && tokens[k - 1].tag == lexer::Tag.Hash {
+            continue
+        }
+        for i < rows.len() && rows[i].start < token.start {
+            i += 1
+        }
+        if (
+            i == rows.len()
+            || rows[i].start != token.start
+            || rows[i].end != token.end
+            || rows[i].role == checker::NameRole.Unresolved
+        ) {
+            // Documentation prototypes are removed before the check.
+            if src.in_std {
+                let line: u32 = src.line_col(token.start).line
+                if (
+                    line > 1
+                    && src.line_text(line - 1) == "#compiler"
+                    && src.line_text(line).starts_with("pub fn ")
+                ) {
+                    continue
+                }
+            }
+            return false
+        }
+    }
+    return true
+}

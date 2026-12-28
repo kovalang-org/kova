@@ -21,6 +21,8 @@ enum Event {
 }
 
 struct Server {
+    root: ?String = null,
+    searches: Searches,
     copies: ?String = null,
     opened_copies: Map<String, String> = Map<String, String>.new(),
     projects: List<Project> = List<Project>.new(),
@@ -228,6 +230,8 @@ fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) b
                 s.initialized = true
                 s->initialize(id, params, io)
             }
+            "workspace/symbol", "textDocument/references" => s->search(id, method, params, io)
+            "textDocument/documentHighlight",
             "textDocument/formatting",
             "textDocument/codeAction",
             "textDocument/completion",
@@ -246,12 +250,16 @@ fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) b
                     s.projects[i]->cancel("", io)
                     s.projects[i]->end_progress(io)
                 }
+                s.searches->cancel("", false, io)
                 s.shutdown = true
                 reply(id, "null", io)
             }
             _ => fail(id, -32601, "Method not found", io)
         }
     } else {
+        if method.starts_with("textDocument/did") || method.starts_with("workspace/did") {
+            s.searches->cancel("", true, io)
+        }
         match method {
             "initialized" => s->register(io)
             "workspace/didChangeWatchedFiles" => {
@@ -267,6 +275,7 @@ fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) b
             "$/cancelRequest" => {
                 let cancel: ?json::Value = params.get("id")
                 if cancel != null {
+                    s.searches->cancel("${cancel}", false, io)
                     for i in 0..<s.projects.len() {
                         s.projects[i]->cancel("${cancel}", io)
                     }
@@ -316,7 +325,11 @@ fn run(io: std::Io) u8 {
     var cmd = process::Command.new(own worker ?? own exe, ["--internal-lsp-worker"])
     cmd.own_group = true
     let events = std::Channel<Event>.new(16)
-    var server = Server{ copies: store::cache_path("lsp", io), .. }
+    var server = Server{
+        searches: Searches{ stop: std::Stop.new(), .. },
+        copies: store::cache_path("lsp", io),
+        ..
+    }
     let stop = std::Stop.new()
     let io_jobs: std::Io = io.until(stop)
     let start: std::Instant = time::monotonic(io)
@@ -326,6 +339,7 @@ fn run(io: std::Io) u8 {
             let now: std::Duration = time::monotonic(io) - start
             var wake: ?std::Duration = null
             if !server.shutdown {
+                var idle = true
                 var i: usize = 0
                 for i < server.projects.len() {
                     if server.projects[i].open.len() == 0 {
@@ -338,6 +352,10 @@ fn run(io: std::Io) u8 {
                         let release: ?std::Duration = server.projects[i]->deadline(now, io)
                         if release != null && (wake == null || release < wake) {
                             wake = release
+                        }
+                        if server.searches.running {
+                            i += 1
+                            continue
                         }
                         let job: ?Job = server.projects[i]->prepare(
                             now,
@@ -355,7 +373,16 @@ fn run(io: std::Io) u8 {
                             }
                         }
                     }
+                    if server.projects[i].busy() || server.projects[i].schedule.due != null {
+                        idle = false
+                    }
                     i += 1
+                }
+                if idle {
+                    let search: ?Job = server.searches->start()
+                    if search != null {
+                        spawn run_worker(cmd, own search, events.sender, io_jobs)
+                    }
                 }
             }
             let event: ?Event = next_event(events.receiver, wake, start, io)
@@ -380,6 +407,10 @@ fn run(io: std::Io) u8 {
                     }
                 }
                 Event.Finished => {
+                    if event.target == "" {
+                        server.searches->finish(own event.output, io)
+                        continue
+                    }
                     let i: ?usize = server.find(event.target)
                     if i != null && !server.shutdown {
                         server->finished(i, own event.output, at, io)

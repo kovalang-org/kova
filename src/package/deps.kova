@@ -210,6 +210,8 @@ struct Fetching {
 // paths, including handing headers and sources to an external C compiler.
 // A fetch asks for the cache to be trimmed when the pins are let go.
 pub struct Pins {
+    // Unsaved manifests and source paths in local dependencies, by absolute path.
+    pub opened: Map<String, String> = Map<String, String>.new(),
     pub offline: bool = false,
     pub missing: bool = false,
     // Even failed resolution can report an error in a cached manifest.
@@ -253,6 +255,7 @@ fn (pins: mut Pins)->keep(held: own fs::Lock, dir: String, io: std::Io) {
 // What the resolver reads: every manifest met, the root's first, and every
 // copy of a package read.
 struct Resolver {
+    opened: Map<String, String> = Map<String, String>.new(),
     manifests: List<Manifest>,
     nodes: List<Node> = List<Node>.new(),
     choices: List<Choice> = List<Choice>.new(),
@@ -485,7 +488,7 @@ fn (root: own Manifest).resolve_graph(
     io: std::Io,
 ) Resolved!std::IoError {
     let before: usize = diags.items.len()
-    var rs = Resolver{ manifests: List<Manifest>.from([own root]), .. }
+    var rs = Resolver{ opened: pins.opened.clone(), manifests: List<Manifest>.from([own root]), .. }
     if fetching != null {
         rs.adding = fetching.adding.clone()
     }
@@ -923,8 +926,25 @@ fn (rs: mut Resolver)->read_local(
     let rel: String = relative_dir(root_dir, dir)
     let label = "${rel}/"
     for item in ["kova.toml", "src"] {
-        let st: ?fs::Stat = try fs::stat(join(dir, item), io)
+        let full: String = join(dir, item)
         let file: bool = item == "kova.toml"
+        // An open manifest or source counts even after its disk copy is gone.
+        if file && rs.opened.contains(full) {
+            continue
+        }
+        if !file && rs.opened.len() != 0 {
+            var present = false
+            for e in rs.opened.entries() {
+                if path::within(e.key, full) {
+                    present = true
+                    break
+                }
+            }
+            if present {
+                continue
+            }
+        }
+        let st: ?fs::Stat = try fs::stat(full, io)
         let ok: bool = (
             st != null && ((file && st.kind == fs::Kind.File) || (!file && st.kind == fs::Kind.Dir))
         )
@@ -946,7 +966,8 @@ fn (rs: mut Resolver)->read_local(
         )
         return null
     }
-    let text: String = try read_file(join(dir, "kova.toml"), io)
+    let manifest_path: String = join(dir, "kova.toml")
+    let text: String = rs.opened.get(manifest_path).clone() ?? try read_file(manifest_path, io)
     let before: usize = diags.items.len()
     let parsed: ?Manifest = parse(
         dir,
@@ -2839,7 +2860,7 @@ pub fn (local: mut Local)->add_dependencies(
         local.manifest = own resolved.root
         return false
     }
-    return try local->include_dependencies(own resolved, mut layout, mut diags, io)
+    return try local->include_dependencies(own resolved, pins.opened, mut layout, mut diags, io)
 }
 
 // A speculative lookup may pin verified dependencies but never fetch them.
@@ -2859,7 +2880,7 @@ pub fn (local: mut Local)->cached_dependencies(
         mut diags,
         io,
     )
-    return try local->include_dependencies(own resolved, mut layout, mut diags, io)
+    return try local->include_dependencies(own resolved, pins.opened, mut layout, mut diags, io)
 }
 
 // Reports each dependency whose own `targets` line leaves out a target the package is for: each
@@ -2962,6 +2983,7 @@ fn (resolved: Resolved).refuse_targets(
 
 fn (local: mut Local)->include_dependencies(
     resolved: own Resolved,
+    opened: Map<String, String>,
     layout: mut Layout,
     diags: mut diag::DiagnosticList,
     io: std::Io,
@@ -2976,7 +2998,13 @@ fn (local: mut Local)->include_dependencies(
         if st == null || st.kind != fs::Kind.Dir {
             return std::IoError.NotFound
         }
-        try d.append(u32(k + 1), mut layout, mut diags, mut local.files, io)
+        var tree: Tree = d.tree(u32(k + 1))
+        for e in opened.entries() {
+            if path::within(e.key, d.dir) {
+                tree.opened->push(e.key.clone())
+            }
+        }
+        try d.append_tree(tree, mut layout, mut diags, mut local.files, io)
     }
     return true
 }

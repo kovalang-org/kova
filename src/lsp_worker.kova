@@ -22,6 +22,8 @@ import kova_compiler::target
 import kova_compiler::store
 
 struct WorkerRequest implements serde::Deserialize {
+    roots: List<String> = List<String>.new() #key("roots"),
+    query: String = "" #key("query"),
     cursor: ?lsp::Cursor = null #key("cursor"),
     job: String #key("job"),
     target: String #key("target"),
@@ -142,6 +144,15 @@ fn lsp_worker(io: std::Io) u8 {
     if request.at != null {
         request.at.path = editor_path(request.at.path, io)
     }
+    var search = Search{ .. }
+    if request.job == "references" || request.job == "symbols" {
+        if conflict {
+            search.answer.changed = true
+        } else {
+            search->run(own request, files, io)
+        }
+        return worker_answer(search.answer, io)
+    }
     if request.job == "outline" {
         if request.at == null || !files.contains(request.at.path) {
             return 2
@@ -187,6 +198,7 @@ fn lsp_worker(io: std::Io) u8 {
         mut pins,
         mut tidy,
         mut actions,
+        mut search,
         io,
     )
     let missing: bool = pins.missing
@@ -286,6 +298,7 @@ fn (r: WorkerRequest).check_open(
     pins: mut package::Pins,
     tidy: mut WorkerTidy,
     actions: mut WorkerFixes,
+    search: mut Search,
     io: std::Io,
 ) WorkerCheck!std::IoError {
     if r.names && store::cache_path("lsp", io) == r.target {
@@ -327,6 +340,39 @@ fn (r: WorkerRequest).check_open(
                 }
             }
         }
+    }
+    if search.active && resolved.root != null {
+        for name in ["kova.toml", "c.h"] {
+            if !opened.contains(name) {
+                let full: String = package::join(dir, name)
+                if try fs::stat(full, io) != null {
+                    opened->put(name.clone(), try package::read_file(full, io))
+                }
+            }
+            if opened.contains(name) {
+                search->record(package::join(dir, name), opened.at(name))
+            }
+        }
+    }
+    if search.symbols {
+        var layout = package::Layout.new()
+        var reports = diag::DiagnosticList{ .. }
+        var local = package::Local{ .. }
+        if resolved.stem != null {
+            local = try package::standalone_with(dir, resolved.stem, true, opened, io)
+        } else {
+            local = try package::local_files_with(
+                dir,
+                resolved.programs,
+                true,
+                mut layout,
+                mut reports,
+                opened,
+                io,
+            )
+        }
+        try search->select(dir, mut local, files, io)
+        return WorkerCheck{ checked: reports.items.len() == 0, .. }
     }
     var given: ?target::Target = null
     if r.platform != null {
@@ -384,6 +430,17 @@ fn (r: WorkerRequest).check_open(
         }
     }
     var trial: CheckTrial = own prepared
+    if search.active {
+        try search->select(dir, mut trial.input.local, files, io)
+        if search.verifying || search.candidates.len() == 0 {
+            return WorkerCheck{ checked: true, .. }
+        }
+        if search.word == "Self" {
+            trial.input.names_of = checker::NamesOf.Everybody
+        } else {
+            trial.input.names_of = checker::NamesOf.Word{ word: search.word.clone() }
+        }
+    }
     if r.job == "fixes" && r.at != null {
         for file in r.at.calls {
             let full: String = editor_path(file, io)
@@ -428,6 +485,17 @@ fn (r: WorkerRequest).check_open(
         CheckAttempt.Refused => return WorkerCheck{ reason: result.gap.reason.clone(), .. }
         CheckAttempt.Checked => {
             var snapshot: FixSnapshot = own result.snapshot
+            if search.active {
+                search->references(
+                    snapshot,
+                    dir,
+                    trial.input.local.found,
+                    files,
+                    copies_for(library, io),
+                    io,
+                )
+                return WorkerCheck{ checked: true, .. }
+            }
             if r.job == "tidy" && r.at != null {
                 let file: ?OpenText = files.get(r.at.path)
                 if file != null {

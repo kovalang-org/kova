@@ -18,11 +18,16 @@ pub enum NamesOf implements std::Equality {
         names: List<String>,
         cursor: ?Cursor,
     },
+    // A reference query needs no types, or rows for unrelated spellings.
+    Word {
+        word: String,
+    },
     Everybody,
 }
 
 // A file that Kova code is made for, as of a JavaScript module, has no places of its names.
-pub fn (of: NamesOf).wants(file: String) bool {
+pub fn (of: NamesOf).wants(src: diag::Source) bool {
+    let file: String = src.name
     match of {
         NamesOf.Nobody => return false
         NamesOf.Files => {
@@ -33,8 +38,44 @@ pub fn (of: NamesOf).wants(file: String) bool {
             }
             return false
         }
+        NamesOf.Word => {
+            return (
+                !src.in_dependency() && file.ends_with(".kova") && contains_word(src.text, of.word)
+            )
+        }
         NamesOf.Everybody => return file.ends_with(".kova")
     }
+}
+
+fn (of: NamesOf).only_word() bool {
+    match of {
+        NamesOf.Word => return true
+        _ => return false
+    }
+}
+
+// In a format spec the zero-padding flag can touch the width name: :0width$.
+pub fn padded_width(text: String, start: usize, end: usize) bool {
+    return start > 0 && text[start - 1] == '0' && end < text.len() && text[end] == '$'
+}
+
+pub fn contains_word(text: String, word: String) bool {
+    var start: usize = 0
+    for start < text.len() {
+        let next: ?usize = text[start..].index_of(word)
+        if next == null {
+            return false
+        }
+        let at: usize = start + next
+        start = at + word.len()
+        if (
+            (at == 0 || !tables::is_name_byte(text[at - 1]) || padded_width(text, at, start))
+            && (start == text.len() || !tables::is_name_byte(text[start]))
+        ) {
+            return true
+        }
+    }
+    return false
 }
 
 pub enum NameRole implements std::Equality {
@@ -504,7 +545,7 @@ fn is_written(src: diag::Source, row: NameRow) bool {
     let end = usize(row.end)
     // In a format spec the zero-padding flag can touch the width name: :0width$.
     if start > 0 && tables::is_name_byte(src.text[start - 1]) {
-        if src.text[start - 1] != '0' || end == src.text.len() || src.text[end] != '$' {
+        if !padded_width(src.text, start, end) {
             return false
         }
     }
@@ -528,6 +569,7 @@ fn (a: NameRow).before(b: NameRow) bool {
 // declarations are open: what is read here is read for no body.
 fn names_table(
     _: cells::Declarations,
+    wanted: NamesOf,
     files: []NameSink,
     scopes: []tables::FileScope,
     units: []tables::Unit,
@@ -571,6 +613,14 @@ fn names_table(
         combined->merge(src)
         for row in combined.rows {
             let word: String = src.text[usize(row.start)..<usize(row.end)]
+            match wanted {
+                NamesOf.Word => {
+                    if word != wanted.word && word != "Self" {
+                        continue
+                    }
+                }
+                _ => {}
+            }
             var to: ?u32 = null
             var role: NameRole = row.role
             match row.target {
@@ -676,7 +726,7 @@ fn names_table(
                 }
             }
             let shown: ?String
-            if row.type == checked::ERR {
+            if row.type == checked::ERR || wanted.only_word() {
                 shown = null
             } else {
                 shown = tables::scoped_type_name(row.type, src, types, aliases)
