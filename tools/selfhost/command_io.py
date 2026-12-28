@@ -160,7 +160,7 @@ class Commands(unittest.TestCase):
         out = self.root / 'out'
         result = subprocess.run([kova, 'build', f'--out-dir={out}', self.pkg], env=self.env, capture_output=True)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(b'src/main.kova:15:1: error[syntax]: ', result.stdout + result.stderr)
+        self.assertIn(b'src/main.kova:14:26: error[syntax]: ', result.stdout + result.stderr)
         self.assertNotIn(b'unhandled', result.stdout + result.stderr)
 
     def test_missing(self):
