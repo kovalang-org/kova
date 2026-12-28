@@ -527,7 +527,7 @@ fn (s: mut Walk)->items_view(
     a: ast::Arena,
     arg: ast::ExprRef,
     t: checked::Type,
-    sink: OwnerSink,
+    call: ast::ExprRef,
     name: String,
 ) {
     let id: ?u32 = t.named_index()
@@ -540,15 +540,51 @@ fn (s: mut Walk)->items_view(
     ) {
         return
     }
-    let node: ast::Expr = a.expr(taken_place(a, arg))
-    let x: String = src.text[usize(node.start)..<usize(node.end)]
+    let place: ast::ExprRef = taken_place(a, arg)
+    let x: String = source_of(src, a, place)
     let ty: String = b.table_type_name(item, src)
+    // Keep the bounds in `xs[..][1..]`, but never repeat a refused `[..]`.
+    var receiver: ast::ExprRef = place
+    var bounds = ""
+    var whole: ?u32 = null
+    for {
+        let node: ast::Expr = a.expr(receiver.strip_parens(a))
+        let k: ast::ExprKind = node.kind
+        match k {
+            ast::ExprKind.Slice => {
+                if k.start == null && k.end == null {
+                    whole = node.start
+                } else {
+                    bounds = "${src.text[usize(k.open)..<usize(node.end)]}${bounds}"
+                }
+                receiver = k.object
+            }
+            _ => break
+        }
+    }
+    let copy = "${source_of(src, a, receiver)}${bounds}.clone()"
     let fix: String
-    if name.ends_with(".from") {
-        let call: String = src.text[usize(sink.start)..<usize(sink.end)]
-        fix = "write `${x}.clone()`, a list of a clone of each item, in place of `${call}`"
+    // A slice or list clones to a list. An array still needs `from`.
+    var collection: checked::Type = s.actual
+    if name == "List<T>.from" && whole != null && bounds.len() == 0 {
+        collection = s.declared_type(b, src, a, receiver)
+    }
+    if name == "List<T>.from" && collection != checked::ERR && b.array_length(collection) == null {
+        // Removing `List<T>.from` can also remove the local's written type.
+        var local: ?ast::Local = null
+        if s.drops.scopes.len() != 0 {
+            local = s.declared_by(a, call)
+        }
+        if local != null && local.type_name == null {
+            let end: usize = usize(local.name.start) + local.name.text(src).len()
+            let binding: String = src.text[usize(local.start)..<end]
+            fix = "write `${binding}: List<${ty}> = ${copy}`"
+        } else {
+            fix = "write `${copy}`, a list of a clone of each item, in place of `${source_of(src, a, call)}`"
+        }
     } else {
-        fix = "give clones: `${sink.shown(src, node, "${x}.clone()")}`"
+        let sink: OwnerSink = call_sink(a, call, name)
+        fix = "give clones: `${sink.shown(src, a.expr(arg), copy)}`"
     }
     s.reports->add(
         src,
@@ -557,6 +593,8 @@ fn (s: mut Walk)->items_view(
         "`${x}` is a view of `${ty}`s, and `${name}` takes its items with `own`: a view can't give away items another value owns",
         own fix,
     )
+    // Match the parser's whole-slice report even inside parentheses or `own`.
+    s.reports.items[s.reports.items.len() - 1].cause = whole
     s.reason = Stop.None
     s.path = 0
     s.view = false
