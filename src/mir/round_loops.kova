@@ -1,0 +1,301 @@
+//! A global that finds no register for its whole life may still have one that other values take
+//! only in loops that never read it. It gives the register up in each such loop: a store on the way
+//! in, or one where the value is made, and a reload on each way out. The value never changes, so
+//! its slot stays valid.
+
+import std
+
+enum RoundKind implements std::Equality {
+    // After the row that makes the value.
+    Made,
+    // Before the loop's jump in, or the first row of the block the value is a parameter of.
+    Store,
+    // Before the first row of a block the loop leads to.
+    Arrive,
+}
+
+struct Round {
+    at: u32,
+    value: u32,
+    reg: u8,
+    kind: RoundKind,
+}
+
+// A loop, with the registers other values take in it from the global being placed.
+struct RoundLoop {
+    header: u32,
+    blocks: Span,
+    taken: u64,
+}
+
+// The blocks of every loop with one way in, and the globals they read.
+fn (a: mut Assigned)->find_loops(l: Live, n: usize, words: usize) {
+    let c: Cfg = l.cfg
+    fit(mut a.member, n, NONE)
+    paint(mut a.member[0..<n], NONE)
+    a.nest_blocks->clear()
+    a.nest_reads->clear()
+    var at: usize = 0
+    for at < c.back.len() {
+        let h: u32 = c.back[at].header
+        let start: usize = a.nest_blocks.len()
+        a.nest_blocks->push(h)
+        a.member[usize(h)] = h
+        for at < c.back.len() && c.back[at].header == h {
+            let latch: u32 = c.back[at].latch
+            at += 1
+            if a.member[usize(latch)] != h {
+                a.member[usize(latch)] = h
+                a.nest_blocks->push(latch)
+            }
+        }
+        var next: usize = start + 1
+        for next < a.nest_blocks.len() {
+            let k = usize(a.nest_blocks[next])
+            next += 1
+            for p in c.predecessors(k) {
+                if a.member[usize(p)] != h {
+                    a.member[usize(p)] = h
+                    a.nest_blocks->push(p)
+                }
+            }
+        }
+        // Reached from below without passing the header, the entry shows a second way in. Only
+        // loops with one are kept: any two of those are apart or one inside the other, and a value
+        // that passes one is made outside it.
+        if h != 0 && a.member[0] == h {
+            a.nest_blocks->keep_first(start)
+            continue
+        }
+        let reads: usize = a.nest_reads.len()
+        a.nest_reads->append(l.gen[(usize(h) * words)..<((usize(h) + 1) * words)])
+        for k in a.nest_blocks[(start + 1)..] {
+            join_bits(
+                mut a.nest_reads[reads..],
+                l.gen[(usize(k) * words)..<((usize(k) + 1) * words)],
+            )
+        }
+        a.nests->push(
+            RoundLoop{
+                header: h,
+                blocks: Span{ start: u32(start), size: u32(a.nest_blocks.len() - start) },
+                taken: 0,
+            },
+        )
+    }
+    paint(mut a.member[0..<n], NONE)
+}
+
+// Mark with `g` the blocks of the chosen loops that take one of `regs` from it, and unmark the
+// rest.
+fn (a: mut Assigned)->mark_loops(g: usize, regs: u64) {
+    for x in a.chosen {
+        var to: u32 = NONE
+        if (x.taken & regs) != 0 {
+            to = u32(g)
+        }
+        for k in a.nest_blocks[usize(x.blocks.start)..<usize(x.blocks.end())] {
+            a.member[usize(k)] = to
+        }
+    }
+}
+
+// What global `g` pays to give a register up in the marked blocks: with one store where it is made,
+// and with one on each way in, null if a way has no place for one.
+struct RoundPrice {
+    once: u64,
+    each: ?u64,
+}
+
+fn (a: Assigned).price(m: Input, l: Live, g: usize) RoundPrice {
+    let c: Cfg = l.cfg
+    var stores: u64 = 0
+    var reloads: u64 = 0
+    var each = true
+    for s in a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])] {
+        let k = usize(a.seg_block[usize(s)])
+        if a.member[k] == u32(g) {
+            for p in c.predecessors(k) {
+                if a.member[usize(p)] != u32(g) {
+                    each = each && c.only_jumps(m, usize(p))
+                    stores = plus_sat(stores, l.call_weight[usize(p)])
+                }
+            }
+        } else if a.comes_back(l, g, k) {
+            reloads = plus_sat(reloads, l.call_weight[k])
+            // The reload serves every way in, so each needs the store.
+            for p in c.predecessors(k) {
+                each = each && a.member[usize(p)] == u32(g)
+            }
+        }
+    }
+    let def: u64 = l.call_weight[usize(l.def_block[usize(l.globals[g])])]
+    var price = RoundPrice{ once: plus_sat(def, reloads), each: null }
+    if each {
+        price.each = plus_sat(stores, reloads)
+    }
+    return price
+}
+
+// Whether block `k`, which isn't marked, takes global `g` from one that is.
+fn (a: Assigned).comes_back(l: Live, g: usize, k: usize) bool {
+    if usize(l.def_block[usize(l.globals[g])]) == k {
+        return false
+    }
+    for p in l.cfg.predecessors(k) {
+        if a.member[usize(p)] == u32(g) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether block `k` ends in a jump and leaves nowhere else.
+fn (c: Cfg).only_jumps(m: Input, k: usize) bool {
+    return c.successors(k).len() == 1 && m.rows[usize(c.end[k]) - 1].kind == JUMP
+}
+
+// Global `g` gives register `r` up in the marked blocks: the stores and reloads.
+fn (a: mut Assigned)->go_round(l: Live, g: usize, r: u8, once: bool) {
+    let c: Cfg = l.cfg
+    let v: u32 = l.globals[g]
+    if once {
+        let at: u32 = l.def_at[usize(v)]
+        if at == NONE {
+            let first: u32 = c.first[usize(l.def_block[usize(v)])]
+            a.rounds->push(Round{ at: first, value: v, reg: r, kind: RoundKind.Store })
+        } else {
+            a.rounds->push(Round{ at: at, value: v, reg: r, kind: RoundKind.Made })
+        }
+    }
+    for s in usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1]) {
+        let k = usize(a.seg_block[usize(a.by_global[s])])
+        if a.member[k] != u32(g) {
+            if a.comes_back(l, g, k) {
+                a.rounds->push(Round{ at: c.first[k], value: v, reg: r, kind: RoundKind.Arrive })
+            }
+            continue
+        }
+        for p in c.predecessors(k) {
+            if !once && a.member[usize(p)] != u32(g) {
+                let at: u32 = c.end[usize(p)] - 1
+                a.rounds->push(Round{ at: at, value: v, reg: r, kind: RoundKind.Store })
+            }
+        }
+    }
+}
+
+// Place global `g`, which no register takes for its whole life, in the one it can give up most
+// cheaply in loops that never read it.
+fn (a: mut Assigned)->place_round(m: Input, b: Body, l: Live, n: usize, g: usize) bool {
+    // What a register new to the function costs, at least.
+    if l.cfg.back.len() == 0 || l.weight[g] <= 128 {
+        return false
+    }
+    let words: usize = (usize(l.def_start[n]) + 63) / 64
+    if !a.found_loops {
+        a.found_loops = true
+        a->find_loops(l, n, words)
+    }
+    let word: usize = g / 64
+    let bit: u64 = reg_bit(u8(g % 64))
+    a.chosen->clear()
+    for j in 0..<a.nests.len() {
+        let x: RoundLoop = a.nests[j]
+        let h = usize(x.header)
+        if (
+            (l.live_in[h * words + word] & bit & ~a.nest_reads[j * words + word]) != 0
+            && a.member[h] == NONE
+        ) {
+            for k in a.nest_blocks[usize(x.blocks.start)..<usize(x.blocks.end())] {
+                a.member[usize(k)] = u32(a.chosen.len())
+            }
+            a.chosen->push(x)
+        }
+    }
+    if a.chosen.len() == 0 {
+        return false
+    }
+    let v: u32 = l.globals[g]
+    let bi = usize(m.bank[usize(v)])
+    let regs: u64 = a.outside(m, b, l, g, bi, v)
+    if regs == 0 {
+        a->mark_loops(g, 0)
+        return false
+    }
+    a->take_in(m, l, g, bi, v, regs)
+    var best: u8 = a.hint(g, regs, b.clobbers)
+    var least: u64 = l.weight[g]
+    var once = false
+    var left: u64 = regs
+    var r: u8 = best
+    var placed = false
+    for left != 0 {
+        left &= ~reg_bit(r)
+        a->mark_loops(g, reg_bit(r))
+        let price: RoundPrice = a.price(m, l, g)
+        var cost: u64 = price.once
+        if price.each != null && price.each <= cost {
+            cost = price.each
+        }
+        if (reg_bit(r) & (b.clobbers | a.kept)) == 0 {
+            cost = plus_sat(cost, 128)
+        }
+        if cost < least {
+            least = cost
+            best = r
+            once = price.each == null || price.each > price.once
+            placed = true
+        }
+        if left != 0 {
+            r = low_bit(left)
+        }
+    }
+    if placed {
+        a->mark_loops(g, reg_bit(best))
+        a->go_round(l, g, best, once)
+        for s in a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])] {
+            a.out[usize(s)] = a.member[usize(a.seg_block[usize(s)])] == u32(g)
+        }
+        a->take(m, b, l, g, bi, v, best)
+    }
+    a->mark_loops(g, 0)
+    return placed
+}
+
+// The registers global `g` can have in every block outside the chosen loops. Rows are read last:
+// the blocks that pass it on mostly leave none.
+fn (a: Assigned).outside(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32) u64 {
+    let pins: u64 = a.pins(g)
+    let segs: []u32 = a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])]
+    var regs: u64 = b.pool & b.banks[bi]
+    for through in [true, false] {
+        for s in segs {
+            let k = usize(a.seg_block[usize(s)])
+            let seg: Segment = l.segs[usize(s)]
+            if a.member[k] != NONE || seg.is_through(l.cfg, k) != through {
+                continue
+            }
+            if through {
+                regs = a.past(m, l.cfg, k, regs, pins, bi, v, true)
+            } else {
+                regs = a.within(m, k, seg, regs, bi, v, true)
+            }
+            if regs == 0 {
+                return 0
+            }
+        }
+    }
+    return regs
+}
+
+// The registers of `regs` that each chosen loop takes from global `g`, which passes all its blocks.
+fn (a: mut Assigned)->take_in(m: Input, l: Live, g: usize, bi: usize, v: u32, regs: u64) {
+    for s in a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])] {
+        let k = usize(a.seg_block[usize(s)])
+        if a.member[k] != NONE {
+            let free: u64 = a.past(m, l.cfg, k, regs, 0, bi, v, true)
+            a.chosen[usize(a.member[k])].taken |= regs & ~free
+        }
+    }
+}

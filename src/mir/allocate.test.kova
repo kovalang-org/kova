@@ -1629,3 +1629,244 @@ test "a jump to a register parameter does not write the slot it is saved to" {
         f->expect_check(AllocationFault.UnwrittenSpill)
     }
 }
+
+test "a value gives its register up round a loop that needs them all and never reads it" {
+    for isa in TEST_ISAS {
+        var f: Planned = isa.planned(4, [], [], [NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN])
+        f->start(0)
+        f->append(0, Op.HashSeed, [], 0)
+        f->append(0, Op.Jump{ to: to(1) }, [], null)
+        f->start(1)
+        f->append(1, call_op(), [], null)
+        f.m.insts[2].clobbers = f.m.env().class(abi::Class.Gpr)
+        f->append(1, Op.HashSeed, [], 1)
+        f->append(1, Op.Branch{ yes: to(1), no: to(2), cmp: null }, [1], null)
+        f->start(2)
+        f->append(2, Op.Jump{ to: to(3) }, [], null)
+        // The second loop reads it past its header.
+        f->start(3)
+        f->append(3, Op.HashSeed, [], 2)
+        f->append(3, Op.Branch{ yes: to(4), no: to(5), cmp: null }, [2], null)
+        f->start(4)
+        f->append(4, Op.HashSeed, [0], 3)
+        f->append(4, Op.Jump{ to: to(3) }, [], null)
+        f->start(5)
+        f->append(5, Op.Ret{ record: null }, [0], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        f->expect_check(null)
+        testing::expect(f.x.scan.count(EditKind.Save) == 1)
+        testing::expect(f.x.scan.count(EditKind.Reload) == 1)
+        // Before the first row past the loop.
+        let back: Span = f.x.scan.points[5].before
+        testing::expect(back.size == 1)
+        let edit = usize(back.start)
+        testing::expect(f.x.scan.edits[edit].kind == EditKind.Reload)
+        // The checker follows both the slot and the register.
+        let t: TestRegs = isa.test_regs()
+        let r: u8 = f.x.scan.edits[edit].a
+        f.x.scan.edits[edit].a = t.r0
+        if r == t.r0 {
+            f.x.scan.edits[edit].a = t.r1
+        }
+        f.x.scan.written = u64.MAX
+        f->expect_check(AllocationFault.WrongOperand)
+        f.x.scan.edits[edit].a = r
+        for e in mut f.x.scan.edits {
+            if e.kind == EditKind.Save {
+                e.* = EditKind.Move.edit(e.a, u32(e.a))
+            }
+        }
+        f->expect_check(AllocationFault.UnwrittenSpill)
+    }
+}
+
+test "a jump between two loops reloads before it saves the same register" {
+    for isa in TEST_ISAS {
+        var f: Planned = isa.planned(3, [], [], [NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN])
+        f->start(0)
+        f->append(0, Op.HashSeed, [], 0)
+        f->append(0, Op.Jump{ to: to(1) }, [], null)
+        f->start(1)
+        f->append(1, Op.Jump{ to: to(4) }, [], null)
+        // The second loop comes first in layout. Both take the value's register.
+        f->start(2)
+        f->append(2, call_op(), [], null)
+        f.m.insts[3].clobbers = f.m.env().class(abi::Class.Gpr)
+        f->append(2, Op.HashSeed, [], 1)
+        f->append(2, Op.Branch{ yes: to(2), no: to(5), cmp: null }, [1], null)
+        f->start(3)
+        f->append(3, Op.Jump{ to: to(2) }, [], null)
+        f->start(4)
+        f->append(4, call_op(), [], null)
+        f.m.insts[7].clobbers = f.m.env().class(abi::Class.Gpr)
+        f->append(4, Op.HashSeed, [], 2)
+        f->append(4, Op.Branch{ yes: to(4), no: to(3), cmp: null }, [2], null)
+        f->start(5)
+        f->append(5, Op.Ret{ record: null }, [0], null)
+        // The jumps in are cheaper than the definition.
+        f.x->measure_blocks(
+            [
+                BlockRange{ first: 0, last: 0, count: 10 },
+                BlockRange{ first: 5, last: 5, count: 20 },
+            ],
+            6,
+        )
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.scan.count(EditKind.Save) == 2)
+        f->expect_check(null)
+    }
+}
+
+test "a value comes back in a block that a way round the loop reaches too" {
+    for isa in TEST_ISAS {
+        var f: Planned = isa.planned(5, [], [], [NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN])
+        // The entry's way to block 4 keeps the register, the loop's doesn't: one store, where the
+        // value is made, serves both.
+        f->start(0)
+        f->append(0, Op.HashSeed, [], 0)
+        f->append(0, Op.HashSeed, [], 1)
+        f->append(0, Op.Branch{ yes: to(1), no: to(4), cmp: null }, [1], null)
+        f->start(1)
+        f->append(1, call_op(), [], null)
+        f.m.insts[3].clobbers = f.m.env().class(abi::Class.Gpr)
+        f->append(1, Op.HashSeed, [], 2)
+        f->append(1, Op.Branch{ yes: to(1), no: to(2), cmp: null }, [2], null)
+        f->start(2)
+        f->append(2, Op.HashSeed, [], 3)
+        f->append(2, Op.Branch{ yes: to(1), no: to(4), cmp: null }, [3], null)
+        f->start(3)
+        f->append(3, Op.Ret{ record: null }, [], null)
+        f->start(4)
+        f->append(4, Op.HashSeed, [0], 4)
+        f->append(4, Op.Branch{ yes: to(5), no: to(3), cmp: null }, [4], null)
+        f->start(5)
+        f->append(5, Op.HashSeed, [0], null)
+        f->append(5, Op.Jump{ to: to(4) }, [], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.scan.count(EditKind.Reload) == 1)
+        f->expect_check(null)
+    }
+}
+
+// A random body of many loops, nested, side by side and with several ways in, in any layout. The
+// entry and block 1, which has a parameter and may head a loop, make a few values; the other blocks
+// mostly read none, and some overwrite many registers or only jump.
+fn (d: mut Dice)->random_loops(isa: Isa) Func {
+    var m = Func.new()
+    m.isa = isa
+    let env: abi::RegEnv = m.env()
+    let n: usize = 4 + d->below(9)
+    m.types->push(WORD)
+    for b in 0..<n {
+        m.params->push(core::Run<ValueId>{ start: 0, count: u32(b == 1) })
+    }
+    var order = List<usize>.new()
+    for b in 0..<n {
+        order->push(b)
+    }
+    for k in 1..<n {
+        order->swap(k, k + d->below(n - k))
+    }
+    var entry = List<u32>.new()
+    var inner = List<u32>.from([0])
+    for _ in 0..<(1 + d->below(4)) {
+        entry->push(u32(m.types.len()))
+        m->random_type(mut d)
+    }
+    for _ in 0..<d->below(4) {
+        inner->push(u32(m.types.len()))
+        m->random_type(mut d)
+    }
+    var seen: List<u32> = entry.clone()
+    seen->append(inner.clone())
+    m.blocks->append(List<u32>.filled(n, 0))
+    for b in order {
+        let k = u32(b)
+        m.blocks[b] = u32(m.insts.len())
+        if b == 0 {
+            for v in entry {
+                m->random_row(mut d, k, Op.HashSeed, [], false, v)
+            }
+            m->random_jump(mut d, k, 1, entry)
+            continue
+        }
+        if b == 1 {
+            for v in inner[1..] {
+                m->random_row(mut d, k, Op.HashSeed, [], false, v)
+            }
+        } else {
+            let kind: usize = d->below(6)
+            if kind < 3 {
+                m->random_row(mut d, k, Op.HashSeed, [], false, null)
+                // One register, or most of one or both banks.
+                var set: u64 = d->reg(env.classes[0]).bit()
+                if kind != 0 {
+                    set = env.classes[0] | env.classes[1]
+                    for _ in 0..<d->below(3) {
+                        set &= ~d->reg(set).bit()
+                    }
+                }
+                m.insts[m.insts.len() - 1].clobbers = set
+            }
+            if kind == 3 {
+                let v: u32 = seen[d->below(seen.len())]
+                m->random_row(mut d, k, Op.HashSeed, [v], true, null)
+            }
+        }
+        if b + 1 == n {
+            let v: u32 = seen[d->below(seen.len())]
+            m->random_row(mut d, k, Op.Ret{ record: null }, [v], false, null)
+            continue
+        }
+        let other: usize = 1 + d->below(n - 1)
+        let way: usize = d->below(4)
+        if way == 0 || (other == 1 && way == 1) {
+            // A block nothing leads to but this one follows it, so it can't jump elsewhere alone.
+            m->random_jump(mut d, k, k + 1, seen)
+        } else if other == 1 {
+            let v = u32(m.types.len())
+            m.types->push(WORD)
+            m->random_row(mut d, k, Op.HashSeed, [], false, v)
+            m->random_row(mut d, k, Op.ExitNonzero{ failure: to(k + 1) }, [v], false, null)
+            m->random_jump(mut d, k, 1, seen)
+        } else if way == 1 {
+            let v = u32(m.types.len())
+            m.types->push(WORD)
+            m->random_row(mut d, k, Op.HashSeed, [], false, v)
+            m->random_row(mut d, k, Op.ExitNonzero{ failure: to(u32(other)) }, [v], false, null)
+            m->random_jump(mut d, k, k + 1, seen)
+        } else {
+            let fork = Op.Branch{ yes: to(k + 1), no: to(u32(other)), cmp: null }
+            m->random_row(mut d, k, fork, [], false, null)
+        }
+    }
+    return m
+}
+
+test "full mode keeps values round the loops of random bodies" {
+    for isa in TEST_ISAS {
+        var x = Allocator.new()
+        var round: usize = 0
+        for seed in 0..<ROUND_SEEDS {
+            var d = Dice{ state: u64(seed) }
+            let m: Func = d->random_loops(isa)
+            var hot = List<BlockRange>.from([BlockRange{ first: 0, last: 0, count: 1000 }])
+            if seed % 2 == 0 {
+                for b in 1..<m.blocks.len() {
+                    let count = u64(1 + d->below(40)) * u64(1 + d->below(1000))
+                    hot->push(BlockRange{ first: u32(b), last: u32(b), count: count })
+                }
+                x->measure_blocks(hot, m.blocks.len())
+            }
+            testing::expect(x->allocate(m, 0, Mode.Full) == Outcome.Full)
+            testing::expect(x.check(m).error == null)
+            testing::expect(x.scan.stores_only_what_it_loads())
+            round += usize(x.assigned.rounds.len() != 0)
+            x->end_body()
+        }
+        // Enough of them give a register up.
+        testing::expect(round * 20 > ROUND_SEEDS)
+    }
+}
+
+const ROUND_SEEDS: usize = 4000

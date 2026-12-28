@@ -626,6 +626,37 @@ fn (z: mut BlockScan)->activate(
     return true
 }
 
+fn (a: Assigned).round_at(ix: usize) usize {
+    if ix < a.rounds.len() {
+        return usize(a.rounds[ix].at)
+    }
+    return usize.MAX
+}
+
+// The stores and reloads of values that leave their registers round a loop, from `a.rounds[from]`:
+// those before row `n`, or after it (`after`). The first of a later sweep's rows.
+fn (s: mut Scan)->round(a: Assigned, n: usize, from: usize, after: bool) usize {
+    var ix: usize = from
+    for ix < a.rounds.len() && usize(a.rounds[ix].at) == n {
+        let x: Round = a.rounds[ix]
+        ix += 1
+        if (x.kind == RoundKind.Made) != after {
+            continue
+        }
+        let v = usize(x.value)
+        if s.save_slot[v] == NONE {
+            s.save_slot[v] = u32(s.slots.len())
+            s.slots->push(x.value)
+        }
+        if x.kind != RoundKind.Arrive {
+            s->add(EditKind.Save, x.reg, s.save_slot[v])
+        } else {
+            s->add(EditKind.Reload, x.reg, s.save_slot[v])
+        }
+    }
+    return ix
+}
+
 fn (z: mut BlockScan)->restore_saved(s: mut Scan, saves: []Save, operands: []Use) ?u64 {
     var saved: u64 = 0
     for x in saves {
@@ -1021,7 +1052,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
     } else {
         z.pool &= ~s->keep_across(m, b)
     }
-    if full && a.saves.len() != 0 {
+    if full && (a.saves.len() != 0 || a.rounds.len() != 0) {
         fit(mut s.save_slot, b.nv, NONE)
         paint(mut s.save_slot[0..<b.nv], NONE)
     }
@@ -1033,6 +1064,12 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
     var act: usize = 0
     var act_end: usize = 0
     var save: usize = 0
+    var round: usize = 0
+    // The next row, going back, with a store or reload round a loop.
+    var round_at: usize = usize.MAX
+    if full {
+        round_at = a.round_at(0)
+    }
     var stop: usize = b.ni
     var first_edit: usize = 0
     var n: usize = b.ni
@@ -1112,6 +1149,10 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 let start: usize = s.edits.len()
                 if first && !full {
                     z.enter(mut s)
+                }
+                if n == round_at {
+                    round = s->round(a, n, round, false)
+                    round_at = a.round_at(round)
                 }
                 z.restore(mut s)
                 s.points[n] = Point{
@@ -1212,6 +1253,12 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
         let before: usize = s.edits.len()
         if first && !full {
             z.enter(mut s)
+        }
+        let round_here: usize = round
+        let goes_round: bool = n == round_at
+        if goes_round {
+            round = s->round(a, n, round, false)
+            round_at = a.round_at(round)
         }
         if saved != 0 {
             for x in a.saves[saves_here..<save] {
@@ -1363,6 +1410,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
         if def != NO_PREG {
             if dst_home != NO_PREG && dst_home != def {
                 s->add(EditKind.Move, dst_home, u32(def))
+            }
+            if goes_round {
+                s->round(a, n, round_here, true)
             }
             let slot: u32 = s.info[dst].spill
             if slot != NONE {

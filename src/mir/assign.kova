@@ -94,8 +94,18 @@ struct Assigned {
     calls: List<u32>,
     rare: List<bool>,
     asks: List<bool>,
+    // By segment: its value is in its slot there, round a loop.
+    out: List<bool>,
+    rounds: List<Round>,
+    // Each loop, their blocks and, by loop, the globals read inside: found when first needed.
+    nests: List<RoundLoop>,
+    nest_blocks: List<u32>,
+    nest_reads: List<u64>,
+    chosen: List<RoundLoop>,
+    member: List<u32>,
     kept: u64,
     found_calls: bool,
+    found_loops: bool,
 }
 
 fn (i: Row).counted(uses: []Use, v: u32) bool {
@@ -503,52 +513,86 @@ fn (a: Assigned).touched_by_others(
     return touched & ~left
 }
 
-// Null means a dead global: keep its slot but don't ask the rare-call pass.
-fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32) ?u64 {
-    var candidates: u64 = b.pool & b.banks[bi]
-    // An assigned value changing registers already counts toward pressure.
-    let placing: bool = a.home[usize(v)] == NO_PREG
-    // The registers its own uses are pinned to.
+// The registers of `candidates` a global that block `k` only passes on could have there. `placing`:
+// it has none yet; one changing registers already counts toward pressure.
+fn (a: Assigned).past(
+    m: Input,
+    c: Cfg,
+    k: usize,
+    candidates: u64,
+    pins: u64,
+    bi: usize,
+    v: u32,
+    placing: bool,
+) u64 {
+    if placing && a.through_count[k][bi] + 1 > a.pressure[k].slack[bi] {
+        return 0
+    }
+    let left: u64 = candidates & ~(a.through_mask[k] | a.partial_mask[k])
+    let touched: u64 = a.pressure[k].touched
+    if (left & touched & pins) != 0 {
+        return left & ~a.touched_by_others(m, c, k, v, touched, pins)
+    }
+    return left & ~touched
+}
+
+// The same for segment `seg` of `v`, which covers part of block `k`.
+fn (a: Assigned).within(
+    m: Input,
+    k: usize,
+    seg: Segment,
+    candidates: u64,
+    bi: usize,
+    v: u32,
+    placing: bool,
+) u64 {
+    var left: u64 = candidates & ~a.through_mask[k]
+    if left == 0 {
+        return 0
+    }
+    for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
+        let i: Row = m.rows[at]
+        let uses: []Use = m.uses(i.src)
+        if (
+            placing
+            && a.through_count[k][bi] + a.load[at][bi] + i32(!i.counted(uses, v)) > a.room[at][bi]
+        ) {
+            return 0
+        }
+        left &= ~i.forbidden(uses, v, seg, at, a.writes[at])
+    }
+    if (left & a.partial_mask[k]) != 0 {
+        return a.forbid_partials(k, seg, left)
+    }
+    return left
+}
+
+// The registers global `g`'s own uses are pinned to.
+fn (a: Assigned).pins(g: usize) u64 {
     var pins: u64 = 0
     for h in a.hints[usize(a.hint_start[g])..<usize(a.hint_start[g + 1])] {
         if h.fixed {
             pins |= reg_bit(u8(h.value))
         }
     }
+    return pins
+}
+
+// Null means a dead global: keep its slot but don't ask the rare-call pass.
+fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32) ?u64 {
+    var candidates: u64 = b.pool & b.banks[bi]
+    let pins: u64 = a.pins(g)
+    let placing: bool = a.home[usize(v)] == NO_PREG
     for x in a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])] {
         let seg: Segment = l.segs[usize(x)]
-        let k = usize(a.seg_block[usize(x)])
         if seg.end == seg.start {
             return null
         }
-        candidates &= ~a.through_mask[k]
+        let k = usize(a.seg_block[usize(x)])
         if seg.is_through(l.cfg, k) {
-            if placing && a.through_count[k][bi] + 1 > a.pressure[k].slack[bi] {
-                return 0
-            }
-            var touched: u64 = a.pressure[k].touched
-            if (candidates & touched & pins) != 0 {
-                touched = a.touched_by_others(m, l.cfg, k, v, touched, pins)
-            }
-            candidates &= ~(touched | a.partial_mask[k])
+            candidates = a.past(m, l.cfg, k, candidates, pins, bi, v, placing)
         } else {
-            var fixed: u64 = 0
-            for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
-                let i: Row = m.rows[at]
-                let uses: []Use = m.uses(i.src)
-                if (
-                    placing
-                    && a.through_count[k][bi] + a.load[at][bi] + i32(!i.counted(uses, v))
-                        > a.room[at][bi]
-                ) {
-                    return 0
-                }
-                fixed |= i.forbidden(uses, v, seg, at, a.writes[at])
-            }
-            candidates &= ~fixed
-            if (candidates & a.partial_mask[k]) != 0 {
-                candidates = a.forbid_partials(k, seg, candidates)
-            }
+            candidates = a.within(m, k, seg, candidates, bi, v, placing)
         }
         if candidates == 0 {
             break
@@ -557,7 +601,7 @@ fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: 
     return candidates
 }
 
-fn (a: mut Assigned)->place_globals(m: Input, b: Body, l: Live) {
+fn (a: mut Assigned)->place_globals(m: Input, b: Body, l: Live, n: usize) {
     for ix in 0..<a.order.len() {
         let g = usize(a.order[ix].g)
         let v: u32 = l.globals[g]
@@ -571,7 +615,7 @@ fn (a: mut Assigned)->place_globals(m: Input, b: Body, l: Live) {
             continue
         }
         if candidates == 0 {
-            if !l.remat[vi] {
+            if !l.remat[vi] && !a->place_round(m, b, l, n, g) {
                 a.unfit->push(u32(g))
             }
             continue
@@ -685,6 +729,9 @@ fn (a: mut Assigned)->take(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u
     a.kept |= reg_bit(r) & ~b.clobbers
     for ix in usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1]) {
         let x = usize(a.by_global[ix])
+        if a.out[x] {
+            continue
+        }
         let seg: Segment = l.segs[x]
         let k = usize(a.seg_block[x])
         if seg.is_through(l.cfg, k) {
@@ -774,11 +821,24 @@ fn (a: mut Assigned)->assign(m: Input, b: Body, l: Live) {
     paint(mut a.home[0..<b.nv], NO_PREG)
     a.saves->clear()
     a.unfit->clear()
+    a.rounds->clear()
+    a.nests->clear()
+    fit(mut a.out, l.segs.len(), false)
+    paint(mut a.out[0..<l.segs.len()], false)
     a.calls->clear()
     a.kept = 0
     a.found_calls = false
-    a->place_globals(m, b, l)
+    a.found_loops = false
+    a->place_globals(m, b, l, n)
     a->place_rare(m, b, l, n, count)
+    // A block that only jumps from one loop to the next may reload and store on its one row, in
+    // that order: the store reads what the reload brought.
+    a.rounds->sort_by(fn(x: Round, y: Round) bool {
+        if x.at != y.at {
+            return x.at > y.at
+        }
+        return x.kind == RoundKind.Arrive && y.kind != RoundKind.Arrive
+    })
     a->recolor(m, b, l, count)
     a->share_slots(l, count)
     a.acts->clear()
@@ -788,7 +848,11 @@ fn (a: mut Assigned)->assign(m: Input, b: Body, l: Live) {
         let start: usize = a.acts.len()
         a.act_start[k] = u32(start)
         a.block_regs[k] = a.through_mask[k] | a.partial_mask[k]
-        for seg in l.segs[usize(l.seg_start[k])..<usize(l.seg_start[k + 1])] {
+        for x in usize(l.seg_start[k])..<usize(l.seg_start[k + 1]) {
+            if a.out[x] {
+                continue
+            }
+            let seg: Segment = l.segs[x]
             let v: u32 = l.globals[usize(seg.g)]
             let r: u8 = a.home[usize(v)]
             if r != NO_PREG {
@@ -838,8 +902,16 @@ fn Assigned.new() Assigned {
         calls: List<u32>.new(),
         rare: List<bool>.new(),
         asks: List<bool>.new(),
+        out: List<bool>.new(),
+        rounds: List<Round>.new(),
+        nests: List<RoundLoop>.new(),
+        nest_blocks: List<u32>.new(),
+        nest_reads: List<u64>.new(),
+        chosen: List<RoundLoop>.new(),
+        member: List<u32>.new(),
         kept: 0,
         found_calls: false,
+        found_loops: false,
     }
 }
 
@@ -863,6 +935,13 @@ fn (x: mut Assigned)->retain(r: mut Retain) {
     keep_pushed(mut x.pairs, 16, 0, mut r)
     keep(mut x.hints, 8, mut r)
     keep(mut x.home, 1, mut r)
+    keep(mut x.out, 1, mut r)
+    keep(mut x.member, 4, mut r)
+    keep_pushed(mut x.rounds, 12, 0, mut r)
+    keep_pushed(mut x.nests, 24, 0, mut r)
+    keep_pushed(mut x.nest_blocks, 4, 0, mut r)
+    keep_pushed(mut x.nest_reads, 8, 0, mut r)
+    keep_pushed(mut x.chosen, 24, 0, mut r)
     keep_pushed(mut x.saves, 12, 0, mut r)
     keep_pushed(mut x.acts, 12, 0, mut r)
     keep(mut x.act_start, 4, mut r)
@@ -882,6 +961,9 @@ fn (a: mut Assigned)->recolor(m: Input, b: Body, l: Live, count: usize) {
     paint(mut a.asks[0..<count], false)
     for save in a.saves {
         a.asks[usize(l.gid[usize(save.value)])] = true
+    }
+    for round in a.rounds {
+        a.asks[usize(l.gid[usize(round.value)])] = true
     }
     var votes = [64]u64.filled(0)
     for item in a.order {
