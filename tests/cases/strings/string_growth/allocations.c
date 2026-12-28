@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 
-static uint64_t count;
+static uint64_t count, last;
 
 #ifdef COUNT_STRING_ALLOCATIONS
 // Under a sanitizer, whose allocator calls a hook for each block it gives, `realloc`'s too: on
@@ -12,8 +12,8 @@ int __sanitizer_install_malloc_and_free_hooks(void (*malloc_hook)(const volatile
 
 static void counted(const volatile void *p, size_t n) {
     (void)p;
-    (void)n;
     count++;
+    last = n;
 }
 
 // The sanitizer installs none without both.
@@ -36,4 +36,8 @@ bool counting_allocations(void) {
 
 uint64_t allocation_count(void) {
     return count;
+}
+
+uint64_t last_allocation(void) {
+    return last;
 }
