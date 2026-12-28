@@ -1,0 +1,70 @@
+import std
+import std::testing
+
+const ROOM: u32 = 128
+
+enum Bulk implements std::Equality {
+    CopyTo,
+    CopyFrom,
+    Fill,
+}
+
+// The fault of a bulk operation of `bytes` bytes at `step` from a slot of
+// `ROOM` bytes; a null step is one the graph computes.
+fn (bulk: Bulk).fault(step: ?u64, bytes: u32, stage: GraphStage) ?Fault {
+    var b = ProofGraph.of([Lane.Ptr, WORD])
+    let slot: SlotId = b.g->add_slot(SlotRow{ size: ROOM, alignment: 8, stored: 0, .. })
+    let home: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+    var by = ValueId{ index: 1 }
+    if step != null {
+        by = b->word(step)
+    }
+    let at: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [home, by] })
+    let other = ValueId{ index: 0 }
+    match bulk {
+        Bulk.CopyTo => b.g->copy_at(at, 0, other, 0, bytes)
+        Bulk.CopyFrom => b.g->copy_at(other, 0, at, 0, bytes)
+        Bulk.Fill => b.g->fill_at(at, 0, b.g->emit(STATUS, Op.Iconst{ bits: 0 }), bytes)
+    }
+    b->ret()
+    var inputs = VerifyInputs.new(NATIVE)
+    inputs.rules.stage = stage
+    var ix = Index.new()
+    return b.g.verify(b.p, Signature{ inputs: 2, .. }, [], inputs, NoLayouts{}, mut ix).error
+}
+
+test "a lowered graph's bulk operation stays in its slot; a pass's output may hold any step" {
+    let back: u64 = 0 -% 8
+    for bulk in [Bulk.CopyTo, Bulk.CopyFrom, Bulk.Fill] {
+        for stage in [GraphStage.Lowered, GraphStage.Transported] {
+            testing::expect(bulk.fault(0, ROOM, stage) == null)
+            testing::expect(bulk.fault(8, ROOM - 8, stage) == null)
+            testing::expect(bulk.fault(null, ROOM + 8, stage) == null)
+            testing::expect(bulk.fault(0, ROOM + 1, stage) != null)
+            testing::expect(bulk.fault(8, ROOM, stage) != null)
+            testing::expect(bulk.fault(u64(ROOM), 8, stage) != null)
+            testing::expect(bulk.fault(back, 8, stage) != null)
+        }
+        testing::expect(bulk.fault(u64(ROOM), 8, GraphStage.Optimised) == null)
+        testing::expect(bulk.fault(back, 8, GraphStage.Optimised) == null)
+        testing::expect(bulk.fault(1 << 40, 8, GraphStage.Optimised) == null)
+    }
+}
+
+test "a fixture records the verified stage even after the caller restores its inputs" {
+    var b = ProofGraph.of([])
+    b->ret()
+    var inputs = VerifyInputs.new(NATIVE)
+    let entry: u32 = inputs.shapes->scalar_prototype([], null, true)
+    var ix = Index.new()
+    let sig = Signature{ inputs: 0, .. }
+    for stage in [GraphStage.Optimised, GraphStage.Transported, GraphStage.Lowered] {
+        inputs.rules.stage = stage
+        try b.g.verify(b.p, sig, [], inputs, NoLayouts{}, mut ix)
+        inputs.rules.stage = GraphStage.Lowered
+        let parts: VerifiedParts = b.g.native_verified_parts(b.p, inputs, entry, ix)
+        var decoded = Fixture{ .. }
+        decoded->read(parts.graph[0..])
+        testing::expect(decoded.inputs.rules.stage == stage)
+    }
+}
