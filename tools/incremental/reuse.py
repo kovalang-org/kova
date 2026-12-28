@@ -13,6 +13,8 @@ modes:
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
   programs=N    N generated programs, four random changes each
   wire=N        N chains of edits to serialized types, their imports, aliases and written methods
+  moved=N       N chains of edits that move declarations between files, with errors that come and go and a build or a test
+                now and then (moved_programs.py)
   deep=N        N generated programs of types that hold each other two to four levels deep, eight changes each
   random=N      N random edits of this repository's Kova programs
   planted=N     N edits of them that mostly make an error or a warning, in the edited body or in one that uses it
@@ -79,6 +81,7 @@ import feature_pairs  # noqa: E402
 import index_dump  # noqa: E402
 import index_programs  # noqa: E402
 import led_to  # noqa: E402
+import moved_programs  # noqa: E402
 import mutate  # noqa: E402
 import names_programs  # noqa: E402
 import named_pairs  # noqa: E402
@@ -204,6 +207,7 @@ class Edit:
     old: bool = False  # the store was filled hours ago, so a command may replace it
     by: str | None = None  # the command that runs it, if not the program's
     target: str | None = None  # and what it builds
+    renew: bool = False  # a check must leave a new index for the next edit
     alone: bool = False  # a file outside of a package, for which only a check keeps anything
 
 
@@ -667,6 +671,8 @@ class Lanes:
         before = None if what or self.chain or program.chained or program.together or edit.cwd != program.cwd else runner.left
         wrong, counts = judge(command, clean, reused, least, way, edit, before)
         merged = way == 'index' and 'reuse: index: written' in reused.report and not FULL.search(reused.report)
+        if edit.renew and not what and command == 'check' and way == 'index' and not merged:
+            wrong.append('the slice must leave an index')
         if merged:
             wrong += index_unlike(runner, edit)
             counts['merged'] = 1
@@ -1477,7 +1483,7 @@ def led_far():
 
 
 def large_file():
-    """A body that is worth another index, in a file that is too much to be read whole for one: the slice leaves none."""
+    """A body that is worth another index, in a file that is much of the program: only that body is read again for it."""
     def body(name, n):
         lines = ''.join(f'    if n == {i} {{\n        return n + {n + i}\n    }}\n' for i in range(8))
         return f'pub fn {name}(n: u32) u32 {{\n{lines}    return n\n}}\n'
@@ -1494,7 +1500,12 @@ def large_file():
                     ('src/main.kova', 'fn main(', '// Print the first four parts.\nfn main('))
     moved = replaced(call, (one, 'pub fn part3', '// Includes the closing brace in a comment.\npub fn part3'))
     wrong = replaced(moved, (small, 'small0_0(n: u32)', 'small0_0(n: u32, extra: u32)'))
-    edits = [Edit('one body of a large file', first, one_body=True),
+    # Each file is parsed again even when only its documentation changes.
+    docs = files.copy()
+    for path in (small, 'src/small1.kova'):
+        docs[path] = '/// A small part.\n' + files[path]
+    edits = [Edit('only documentation in two files', docs, sliced=True, renew=True),
+             Edit('one body of a large file', first, one_body=True),
              Edit('a new call in that body', call), Edit('a line above the call', moved),
              Edit('the callee needs another argument', wrong, says=('argument-count',), sliced=True),
              Edit('a fix outside the large file', replaced(moved, (small, 'return n + 0\n', 'return n + 9\n'))),
@@ -1502,6 +1513,29 @@ def large_file():
              Edit('a nested declaration', replaced(moved, (one, '// }', 'fn inside() {}')), says=('local-function',)),
              Edit('the file needs formatting', replaced(moved, (one, 'small0_0(n)', 'small0_0( n )')))]
     return Program('large file', files, edits, limits=True, keep_cache=True)
+
+
+def named_by_edited():
+    """What an edited file uses of its module, where nobody else does: a variant can have the name of the type that it holds.
+    Then one body after another in files of their own, each check from the index that the one before left."""
+    kinds, user = 'src/kinds.kova', 'src/user.kova'
+    files = {'kova.toml': 'name = "named"\nversion = "0.1.0"\n',
+             'src/held.kova': 'struct Ruled {\n    n: u32,\n}\n\nstruct Plain {\n    n: u32,\n}\n\nconst MOST: u32 = 9\n',
+             kinds: 'enum Kind {\n    Ruled {\n        by: Ruled,\n    },\n    None,\n}\n\nfn (k: Kind).read() u32 {\n    match k {\n        Kind.Ruled => return k.by.n\n        Kind.None => return 0\n    }\n}\n\npub fn one() u32 {\n    return Kind.None.read() + 1\n}\n\npub fn zero() u32 {\n    return 0\n}\n',
+             user: 'pub fn two() u32 {\n    let p = Plain{ n: MOST }\n    return p.n\n}\n\npub fn three() u32 {\n    return one() + 2\n}\n',
+             'src/other.kova': 'pub fn four() u32 {\n    return three() + 1\n}\n\npub fn five() u32 {\n    return 5\n}\n'}
+    # So much text that one small body alone is no reason for another index.
+    files['src/long.kova'] = '// Nothing but text.\n' * 500 + 'pub const LONG: u32 = 1\n'
+    first = replaced(files, (kinds, '{\n    return 0\n', '{\n    return 7\n'))
+    second = replaced(first, (user, 'one() + 2', 'one() + 4'))
+    third = replaced(second, ('src/other.kova', 'return 5\n', 'return 6\n'))
+    unused = replaced(third, (user, 'n: MOST', 'n: 3'))
+    again = replaced(unused, (kinds, '    Ruled {\n        by: Ruled,\n    },\n', '    Ruled {\n        by: u32,\n    },\n'), (kinds, 'k.by.n', 'k.by'))
+    return Program('named by edited files', files, [
+        Edit('a body beside the enum', first, one_body=True), Edit('a body beside the other use', second, one_body=True),
+        Edit('a body in a third file', third, one_body=True), Edit('a constant is used no more', unused, says=('unused-constant',), sliced=True),
+        Edit('nor is the type that the variant held', again, says=('unused-constant', 'unused-type'), sliced=True),
+        Edit('as at first', files)], chained=True, quiet=True)
 
 
 def callback():
@@ -1711,6 +1745,7 @@ def written(kova, commands=('check',), **_):
     yield led_far()
     yield from beside_a_library()
     yield large_file()
+    yield named_by_edited()
     yield from callback()
     yield marked_for_code()
     yield passes()
@@ -1749,6 +1784,15 @@ def wire(kova, seed, n, only, **_):
         if only is None or only == str(i):
             edits = [Edit(str(i), files, what=f'edit {j}: {what}') for j, (what, files) in enumerate(wire_programs.edits(seed, i), 1)]
             yield Program(str(i), wire_programs.sources(set()), edits, chained=True, must_build=True, run_tests=True)
+
+
+def moved(kova, seed, n, only, **_):
+    for i in range(n):
+        if only in (None, str(i)):
+            (_, first, *_), *turns = moved_programs.edits(seed, i)
+            edits = [Edit(str(i), files, what=what, says=says, by=by, target='.') for what, files, says, by in turns]
+            yield Program(str(i), first, edits, chained=True, quiet=True)
+            yield Program(f'{i}, by one command', first, [edit for edit in edits if not edit.by], chained=True, quiet=True)
 
 
 def deep(kova, seed, n, only, **_):
@@ -2276,7 +2320,7 @@ def shared(kova, seed, n, only, **_):
 
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
-MODES = {'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'deep': (deep, 12, None),
+MODES = {'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'moved': (moved, 2, None), 'deep': (deep, 12, None),
          'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),

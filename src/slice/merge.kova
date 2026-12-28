@@ -1,6 +1,6 @@
-//! The index of the program as it is now, once a slice with all of the edited files was checked: of those
-//! what the check found, and of the others what the earlier index has, but for the stale rows. That the
-//! rest is the same is what makes it not stale.
+//! The index of the program as it is now, once a slice was checked: of what differs or is stale it has what
+//! the check found, and of the rest what the earlier index has, in an edited file too. That the rest is the
+//! same is what makes it not stale.
 
 import kova_compiler::index
 
@@ -8,12 +8,36 @@ import kova_compiler::index
 // differ or are stale by the edit, which each later check would pay for again.
 const LEAVE_PARTS: usize = 100
 
+// Or if it takes more than one in so many of the program's declarations, for several edits together: these
+// add up, and the next check would take them all again. Measured, that is where a slice costs as much more
+// than a check of nothing as the index costs to write. Both follow the number of declarations.
+const TAKEN_PARTS: usize = 50
+
+// Even a change to a comment makes the next check parse the file again. Parsing costs less
+// than checking, but files can add up without a single declaration changing.
+const PARSED_PARTS: usize = 25
+
 // Whether a slice for this edit is to leave an index: `more` are the bodies that an earlier slice of it
-// asked for, and `size` is all the program's text.
-pub fn (p: Program).leaves_index(found: Stale, more: []u32, size: usize) bool {
+// asked for, `size` is all the program's text, and the slice takes `taken` declarations.
+pub fn (p: Program).leaves_index(found: Stale, more: []u32, size: usize, taken: usize) bool {
     if p.has_c_marks() && (p.index.program_flags() & index::ANY_MARK) == 0 {
         // Which bodies call C is only found where there is a mark.
         return false
+    }
+    if p.edits.len() > 1 {
+        var parsed: usize = 0
+        var changed: usize = 0
+        for e in p.edits.entries() {
+            let was: ?usize = p.files[e.key].was
+            // Files with messages may be read again even without an edit.
+            if was == null || p.index.file(was).text != e.value.info.text {
+                parsed += usize(e.value.info.size)
+                changed += 1
+            }
+        }
+        if changed > 1 && parsed * PARSED_PARTS > size {
+            return true
+        }
     }
     var rows = List<u32>.from(more)
     for row in found.roots {
@@ -34,7 +58,11 @@ pub fn (p: Program).leaves_index(found: Stale, more: []u32, size: usize) bool {
             rows->push(a.row)
         }
     }
-    return p.bodies_text(rows) * LEAVE_PARTS > size
+    // One body alone would cost the next check of it the same.
+    return (
+        p.bodies_text(rows) * LEAVE_PARTS > size
+        || (rows.len() > 1 && taken * TAKEN_PARTS > p.today_count())
+    )
 }
 
 // The types that hold an instance of one of `changed`, at any depth of such: what each is said to hold
@@ -64,25 +92,12 @@ pub fn (p: Program).biggest() u32 {
     return p.index.biggest()
 }
 
-// All that the edited files declare.
-pub fn (p: Program).rows_of_edited() List<u32> {
-    var out = List<u32>.new()
-    for f in p.files {
-        if f.same == null {
-            for row in f.first..<f.end {
-                out->push(row)
-            }
-        }
-    }
-    return out
-}
-
 // By today's rows, those of the index that `merged` gives.
 pub fn (k: Known).numbers() List<u32> {
     return k.program.numbers_now()
 }
 
-// `slice` is what the check drafted, with all of each edited file.
+// `slice` is what the check drafted.
 pub fn (k: Known).merged(slice: index::Draft) index::Draft {
     let p: Program = k.program
     let number: List<u32> = p.numbers_now()
@@ -103,7 +118,7 @@ pub fn (k: Known).merged(slice: index::Draft) index::Draft {
         }
     }
     var anew = List<bool>.filled(p.count(), false)
-    for rows in [k.found.heads, k.found.types, k.found.differing, k.differing] {
+    for rows in [k.found.roots, k.found.heads, k.found.types, k.found.differing, k.differing] {
         for row in rows {
             anew[usize(row)] = true
         }
@@ -113,28 +128,48 @@ pub fn (k: Known).merged(slice: index::Draft) index::Draft {
         var now = index::NowFile{
             scope: f.scope,
             old: f.same,
+            edited: p.edited_file(i, number),
             fresh: places[i],
             rows: List<index::NowRow>.new(),
         }
         for row in f.first..<f.end {
             let at: u32 = fresh[usize(row)]
-            if f.same == null {
-                now.rows->push(index::NowRow{ text: p.row(row), head: at, body: at, .. })
-                continue
-            }
-            var r = index::NowRow{ old: row, .. }
+            let d: index::Declaration = p.row(row)
+            let old: ?u32 = p.row_before(row)
+            var r = index::NowRow{ old: old ?? index::NONE, .. }
             if anew[usize(row)] {
                 r.head = at
             }
-            let d: index::Declaration = p.row(row)
             if k.stale[usize(row)] || (anew[usize(row)] && d.open == d.end) {
                 r.body = at
+            }
+            if f.same == null {
+                r.text = own d
             }
             now.rows->push(own r)
         }
         files->push(own now)
     }
     return p.index.merged(slice, files, number[..<usize(p.old)], from_slice)
+}
+
+// What the text of an edited file says of it, with today's rows by `number`. Null for one that is as it was.
+fn (p: Program).edited_file(file: usize, number: []u32) ?index::EditedFile {
+    let edit: ?Edited = p.edits.get(file)
+    if edit == null {
+        return null
+    }
+    var named = List<u32>.new()
+    for key in edit.named.items() {
+        p.named(key, mut named)
+    }
+    var info: index::EditedFile = edit.info.clone()
+    for row in named {
+        if index::is_hidden(p.row(row).flags) {
+            info.uses->push(number[usize(row)])
+        }
+    }
+    return info
 }
 
 // By row, its number among those of today, in the order of the files. One that is gone from its file has

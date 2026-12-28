@@ -1,5 +1,4 @@
-//! A slice of a program as the check gets it: the edited files whole, and of the others what the
-//! edited declarations rest on.
+//! A slice of a program as the check gets it: what an edit can have changed, and what that rests on.
 
 import std
 import std::env
@@ -105,7 +104,7 @@ pub struct SliceUnits {
     pub roots: List<u32> = List<u32>.new(),
     // For a slice, what tells whether it says what the program would.
     pub answers: ?Answers = null,
-    // Whether a check of it can leave an index: it has all of the edited files.
+    // Whether a check of it is to leave an index.
     pub leaves: bool = false,
     // How much text a check of it reads.
     pub cost: usize = 0,
@@ -178,7 +177,14 @@ pub fn slice_units(
                 named->push(imp.path.clone())
                 has_c = has_c || imp.path == "c"
             }
-            program->names_of_last(unit.src.text, unit.code, binds, named)
+            program->names_of_last(
+                unit.src.text,
+                unit.code,
+                binds,
+                named,
+                variant_names(unit.file),
+                rows.rest,
+            )
             if spoke.contains(unit.src.name) {
                 // It says so again only if all of it is read.
                 program.files[i].by_declaration = false
@@ -267,17 +273,8 @@ pub fn slice_units(
         }
         kept_code = own one
     }
-    // One that leaves an index has all of the edited files. Where that is too much it leaves none, and what
-    // the edits add up to is paid for each time, until that is too much too and a whole check leaves one.
-    var edited_text: usize = 0
-    for i, unit in whole {
-        if unit != null {
-            edited_text += texts[i].text.len()
-        }
-    }
-    // The most that a slice may be, one that leaves an index, and one with what is there for its code.
+    // The most that a slice may be, and one with what is there for its code.
     var most: usize = usize.MAX
-    var most_left: usize = usize.MAX
     let most_code: usize
     if spent == null {
         most_code = usize.MAX
@@ -285,7 +282,6 @@ pub fn slice_units(
         most_code = math::min(size / 100 * MOST_CODE, size - math::min(spent, size))
         if passed {
             most = most_code
-            most_left = most_code
         } else {
             if spent == 0 {
                 most = size / LEAST_PARTS
@@ -293,13 +289,11 @@ pub fn slice_units(
                 let together: usize = size / LEAST_PARTS_TOGETHER
                 most = together - math::min(spent, together)
             }
-            most_left = math::min(most, size / LEAST_PARTS)
         }
         if asked_text != 0 {
             // Those bodies are there whatever the edit is.
             let half: usize = size / LEAST_PARTS_TOGETHER
             most = math::max(most, math::min(most + asked_text, half))
-            most_left = math::max(most_left, math::min(most_left + asked_text, half))
         }
     }
     let builds: bool = kept_code != null
@@ -310,40 +304,54 @@ pub fn slice_units(
     if passed {
         paid->append(for_code.clone())
     }
-    var fitting: ?slice::Slice = null
-    var leaves = false
-    if may_leave && edited_text <= most_left && program.leaves_index(stale, paid, size) {
-        var all_roots: List<u32> = with_code.clone()
-        all_roots->append(program.rows_of_edited())
-        let more_types: List<u32> = program.with_instances_of(stale.types)
-        var all_heads: List<u32> = heads.clone()
-        all_heads->append(more_types.clone())
-        fitting = slice::Slice.of(program, texts, all_roots, all_heads, builds, plan, most_left)
-        if fitting != null {
-            leaves = true
-            for i, unit in whole {
-                program.files[i].by_declaration = program.files[i].by_declaration && unit == null
-            }
-            stale.heads->append(own more_types)
-            roots = own all_roots
-            heads = own all_heads
-        }
+    let largest: usize
+    if for_code.len() == 0 {
+        largest = most
+    } else {
+        largest = math::max(most, most_code)
     }
-    if !leaves {
-        let largest: usize
-        if for_code.len() == 0 {
-            largest = most
-        } else {
-            largest = math::max(most, most_code)
+    var fitting: ?slice::Slice = slice::Slice.of(
+        program,
+        texts,
+        with_code,
+        heads,
+        builds,
+        plan,
+        largest,
+    )
+    var leaves = false
+    if fitting != null && fitting.size > most {
+        fitting = slice::Slice.of(program, texts, roots, heads, builds, null, most)
+        if kept_code != null {
+            kept_code.left = own for_code
         }
-        fitting = slice::Slice.of(program, texts, with_code, heads, builds, plan, largest)
-        if fitting != null && fitting.size > most {
-            fitting = slice::Slice.of(program, texts, roots, heads, builds, null, most)
-            if kept_code != null {
-                kept_code.left = own for_code
+    } else {
+        roots = own with_code
+        leaves = (
+            may_leave
+            && fitting != null
+            && program.leaves_index(stale, paid, size, fitting.taken.len())
+        )
+    }
+    if leaves && stale.types.len() != 0 {
+        // What the index says of these follows from a type that changed.
+        let more_types: List<u32> = program.with_instances_of(stale.types)
+        if more_types.len() != 0 {
+            heads->append(more_types.clone())
+            let larger: ?slice::Slice = slice::Slice.of(
+                program,
+                texts,
+                roots,
+                heads,
+                builds,
+                plan,
+                most,
+            )
+            leaves = larger != null
+            if larger != null {
+                fitting = own larger
+                stale.heads->append(own more_types)
             }
-        } else {
-            roots = own with_code
         }
     }
     if fitting == null {
@@ -413,7 +421,7 @@ pub fn slice_units(
         }
         let made: tables::Unit
         if unit != null && !program.files[i].by_declaration {
-            // A merge, or changed imports, may need the original whole tree after all.
+            // Changed imports or diagnostics need the original whole tree.
             if !restore_whole(mut unit) {
                 return null
             }
@@ -458,7 +466,22 @@ pub fn slice_units(
     let starts: List<u32> = starts_of(program, texts, tests)
     out.answers = Answers.of(program.count(), own texts, in_slice, part.bare)
     out.known = slice::Known.of(own program, out.roots, own stale, own files, own starts)
-    out.known->use_names_of_edited()
+    return out
+}
+
+// Where the names of an enum's variants stand, which are no uses of what is called the same.
+fn variant_names(file: ast::File) Set<u32> {
+    var out = Set<u32>.new()
+    for d in file.decls {
+        match d {
+            ast::Decl.Enum => {
+                for v in d.value.variants {
+                    out->add(v.name.start)
+                }
+            }
+            _ => {}
+        }
+    }
     return out
 }
 
