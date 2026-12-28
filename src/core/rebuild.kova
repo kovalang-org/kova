@@ -5,6 +5,7 @@
 //! body's payload store: an unchanged run is named again, a changed one appended.
 
 import std
+import std::math
 import std::mem
 
 const UNSET_ID: u32 = u32.MAX
@@ -701,14 +702,18 @@ pub fn (w: mut Rewriter)->end(p: mut Payloads, term: Term, args: []Run<ValueId>)
 // `item_lanes` replaces (per input receipt; empty for none).
 pub fn (w: own Rewriter).finish(old: Graph, discharged: []bool, item_lanes: []?Backing) Graph {
     var g: Graph = own w.g
-    var proved = List<[2]u32>.new()
+    var proved = List<u32>.new()
     for k, item in old.item_rows() {
         let pointer: ?ValueId = w.m.bound(item.pointer)
         if pointer == null {
             continue
         }
         if discharged.len() != 0 && discharged[usize(item.guard.index)] {
-            proved->push([pointer.index, item.stride])
+            if proved.len() == 0 {
+                proved = List<u32>.filled(g.lanes.len(), 0)
+            }
+            let j = usize(pointer.index)
+            proved[j] = math::max(proved[j], item.stride)
             continue
         }
         var kept: ItemBounds = item
@@ -726,21 +731,18 @@ pub fn (w: own Rewriter).finish(old: Graph, discharged: []bool, item_lanes: []?B
     return g
 }
 
-// Let the copies out of `places`, addresses and the bytes a receipt vouches for there, say
-// themselves that their source can be read again: the receipt that told later passes so is about to
-// go.
-pub fn (g: mut Graph)->mark_reread(places: [][2]u32) {
+// Preserve a disappearing receipt on copies of at most the proven extent at that exact address.
+pub fn (g: mut Graph)->mark_reread(extent: []u32) {
     for inst in mut g.insts {
         match inst.op {
             Op.MemCopy => {
-                if inst.op.disp != 0 || inst.op.from_disp != 0 {
-                    continue
-                }
-                for place in places {
-                    if inst.op.source.index == place[0] && inst.op.bytes <= place[1] {
-                        inst.op.snapshot = true
-                        break
-                    }
+                if (
+                    inst.op.disp == 0
+                    && inst.op.from_disp == 0
+                    && inst.op.bytes != 0
+                    && inst.op.bytes <= extent[usize(inst.op.source.index)]
+                ) {
+                    inst.op.snapshot = true
                 }
             }
             _ => {}
