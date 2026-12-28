@@ -566,6 +566,7 @@ struct KeyTurn {
     right: checked::ExprId,
     loc: checked::Loc,
     left: ?KeyInput = null,
+    arm_test: ?EnumTest = null,
 }
 
 fn key_input(
@@ -655,6 +656,55 @@ fn (w: mut BodyLowering)->key_at_turn(
     }
 }
 
+fn (w: mut BodyLowering)->key_operand(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    turn: KeyTurn,
+    expr: checked::ExprId,
+) !LowerFault {
+    let arm_test: ?EnumTest = turn.arm_test
+    // The literal cannot change the other operand. Read its tag in place,
+    // but still evaluate both expressions for their checked cleanup.
+    let place: bool = (
+        arm_test != null
+        && arm_test.on_right == (turn.left == null)
+        && try w->place_read(m, body, plan, turn.operand)
+    )
+    w.frames->push(LowerFrame.KeyCompare{ turn: turn })
+    w.frames->push(LowerFrame.Expr{ expr: expr, place: place })
+}
+
+fn (w: mut BodyLowering)->test_variant(
+    m: checked::Module,
+    input: KeyInput,
+    index: u32,
+    equal: bool,
+) ValueId!LowerFault {
+    // An injected literal is always present. Never read an absent tag.
+    var done: ?BlockId = null
+    if input.ty.source.is_optional() {
+        let has: ValueId = try w->input_present(m, input)
+        let present: BlockId = w.graph->block([])
+        let absent: BlockId = w.graph->block([])
+        done = w.graph->block([Lane.Bool])
+        w.graph->end(Term.Branch{ cond: has, yes: present, no: absent })
+        w.graph->begin(absent)
+        w->jump_with(done, w.graph->constant(Lane.Bool, u64(!equal)))
+        w.graph->begin(present)
+    }
+    // A present optional starts with its payload; a nullable view already
+    // points to it. Neither needs a copy of the enum.
+    let tag: ValueId = try w->enum_tag(m, payload_of(input.ty).source, try input.value.passed())
+    let result: ValueId = w->equal_lanes([tag, w.graph->constant(ENUM_TAG, u64(index))], equal)
+    if done == null {
+        return result
+    }
+    w->jump_with(done, result)
+    w.graph->begin(done)
+    return ValueId{ index: w.graph.basic(done).params.start }
+}
+
 fn (w: mut BodyLowering)->key_compare(
     m: checked::Module,
     body: Lowered,
@@ -670,20 +720,26 @@ fn (w: mut BodyLowering)->key_compare(
         m,
         plan,
         input,
-        left == null && !only_reads(m.bodies, turn.right),
+        left == null && turn.arm_test == null && !only_reads(m.bodies, turn.right),
     )
     if left == null {
         var next: KeyTurn = turn
         next.left = right
         next.operand = checked::OccId{ index: cursor.next }
-        w.frames->push(LowerFrame.KeyCompare{ turn: next })
-        w.frames->push(LowerFrame.Expr{ expr: turn.right, place: false })
+        try w->key_operand(m, body, plan, next, turn.right)
         return null
     }
     let result: ValueId
     let order: ?u32 = turn.order
     let equal: bool = turn.op == ast::BinOp.Eq
-    if order != null {
+    let arm_test: ?EnumTest = turn.arm_test
+    if arm_test != null {
+        var subject: KeyInput = left
+        if !arm_test.on_right {
+            subject = right
+        }
+        result = try w->test_variant(m, subject, arm_test.index, equal)
+    } else if order != null {
         result = try w->written_order(m, plan, order, left, right, turn.op, turn.loc)
     } else if left.ty.source.is_optional() {
         let l: ValueId = try w->input_present(m, left)
