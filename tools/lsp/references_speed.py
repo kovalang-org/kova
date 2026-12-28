@@ -46,13 +46,15 @@ def populate(root, lines):
     print('lines', count, 'files', i + 1, flush=True)
 
 
-def measure(exe, root, cache):
+def measure(exe, root, cache, rename):
     file = root / MAIN
     buffer = dict(path=str(file), text=SOURCE)
     for name, point in [('rare_score', [8, 7]), ('len', [4, 18]), ('symbols', None)]:
+        if rename and not point:
+            return
         job = dict(job='symbols', query='rrscr', target=str(root), open=[buffer])
         if point:
-            job.update(job='references', at=dict(path=str(file), range=point))
+            job.update(job='rename' if rename else 'references', at=dict(path=str(file), range=point))
         for _ in range(2):
             start = monotonic()
             out = subprocess.check_output([exe, '--internal-lsp-worker'], input=json.dumps(job).encode(),
@@ -76,8 +78,10 @@ def measure(exe, root, cache):
 
 
 if __name__ == '__main__':
-    for lines in (32000, 535000, 4800000):
+    rename = '--rename' in sys.argv
+    sizes = (32000, 535000) if rename else (32000, 535000, 4800000)
+    for lines in sizes:
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             populate(base / 'sample', lines)
-            measure(Path(sys.argv[1]).resolve(), base / 'sample', base / 'cache')
+            measure(Path(sys.argv[1]).resolve(), base / 'sample', base / 'cache', rename)

@@ -10,13 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from names_test import places
-from rename_probe import compiler_package, rows
-
-
-def point(data, offset):
-    line = data.count(b'\n', 0, offset)
-    head = data[data.rfind(b'\n', 0, offset) + 1:offset]
-    return [line, len(head.decode().encode('utf-16-le')) // 2]
+from rename_probe import compiler_package, point, rows
 
 
 def compare(exe, root, cache, rng):

@@ -22,6 +22,10 @@ pub enum NamesOf implements std::Equality {
     Word {
         word: String,
     },
+    Rename {
+        word: String,
+        proposed: String,
+    },
     Everybody,
 }
 
@@ -43,8 +47,13 @@ pub fn (of: NamesOf).wants(src: diag::Source) bool {
                 !src.in_dependency() && file.ends_with(".kova") && contains_word(src.text, of.word)
             )
         }
+        NamesOf.Rename => return file.ends_with(".kova") && mentions(src.text, of.word, of.proposed)
         NamesOf.Everybody => return file.ends_with(".kova")
     }
+}
+
+fn mentions(text: String, word: String, proposed: String) bool {
+    return contains_word(text, word) || (proposed != "" && contains_word(text, proposed))
 }
 
 fn (of: NamesOf).only_word() bool {
@@ -171,6 +180,8 @@ pub struct Name {
 }
 
 pub struct NamesTable {
+    pub linked: List<[2]u32> = List<[2]u32>.new(),
+    pub fixed: Map<u32, String> = Map<u32, String>.new(),
     pub cursor: ?CursorResult = null,
     // By file in the order of the program, and in each by place.
     pub names: List<Name> = List<Name>.new(),
@@ -570,6 +581,7 @@ fn (a: NameRow).before(b: NameRow) bool {
 fn names_table(
     _: cells::Declarations,
     wanted: NamesOf,
+    interfaces: tables::CheckedInterfaces,
     files: []NameSink,
     scopes: []tables::FileScope,
     units: []tables::Unit,
@@ -611,7 +623,28 @@ fn names_table(
         combined->declarations(units[k], here, slots, types)
         combined->take_names(src, file)
         combined->merge(src)
+        // A cold check and a slice may visit different extra bodies. Compare
+        // every head in the candidate files and exactly the requested bodies.
+        var omitted = List<[2]u32>.new()
+        match wanted {
+            NamesOf.Rename => {
+                for span in body_spans(units[k]) {
+                    let body: String = src.text[usize(span[0])..<usize(span[1])]
+                    if !mentions(body, wanted.word, wanted.proposed) {
+                        omitted->push(span)
+                    }
+                }
+            }
+            _ => {}
+        }
+        var next: usize = 0
         for row in combined.rows {
+            for next < omitted.len() && row.start >= omitted[next][1] {
+                next += 1
+            }
+            if next < omitted.len() && row.start >= omitted[next][0] {
+                continue
+            }
             let word: String = src.text[usize(row.start)..<usize(row.end)]
             match wanted {
                 NamesOf.Word => {
@@ -742,6 +775,10 @@ fn names_table(
                 },
             )
         }
+    }
+    match wanted {
+        NamesOf.Rename => out->rename_groups(interfaces, units, sites, functions, wanted.proposed)
+        _ => {}
     }
     for entry in sites.entries() {
         let index: ?u32 = entry.key.src.declaration_unit()

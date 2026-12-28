@@ -3,8 +3,11 @@
 Run from the repository root with a compiler path and optional seed. This tests
 identity, not whether a rename preserves a public API or a wire format. A
 seed can also find a prohibited edit (a collision, a fixed name like io).
+With --worker, try one name per kind through the server's worker, compare its
+edits with the direct rows and check the accepted edits together.
 """
 from collections import Counter, defaultdict
+import json
 import os
 from pathlib import Path
 import random
@@ -28,7 +31,47 @@ def rows(path):
                 yield head[-1], head[1], head[2], file.decode(), start, end
 
 
-def probe(compiler, root, std, rng):
+def point(data, offset):
+    line = data.count(b'\n', 0, offset)
+    head = data[data.rfind(b'\n', 0, offset) + 1:offset]
+    return [line, len(head.decode().encode('utf-16-le')) // 2]
+
+
+def worker_changes(compiler, root, std, edits, changes):
+    from names_test import places
+
+    base = root.parent if std else root
+    destination = places(compiler).parents[2] if std else root
+    expected = defaultdict(set)
+    jobs = {}
+    for file, sites in edits.items():
+        data = file.read_bytes()
+        path = str(destination / file.relative_to(base))
+        for start, end, d, kind in sites:
+            if data[start:end] == b'Self':
+                continue
+            place = point(data, start) + point(data, end)
+            expected[d].add((path, tuple(place)))
+            if d not in jobs:
+                jobs[d] = dict(job='rename', target=str(destination.parent if std else root),
+                               query=changes[d][1].decode(), at=dict(path=path, range=place[:2]),
+                               open=[dict(path=path, text=data.decode())])
+    for d, job in jobs.items():
+        out = subprocess.check_output([compiler, '--internal-lsp-worker'], input=json.dumps(job).encode())
+        result = json.loads(out)
+        print(root.name, d.decode(), len(result['hits']), result['reason'], flush=True)
+        assert not result['changed']
+        if not result['complete']:
+            assert not result['hits'] and result['reason']
+            del changes[d]
+            continue
+        assert not std
+        actual = {(h['path'], tuple(h['range'])) for h in result['hits'] if h['name'] == job['query']}
+        assert len(actual) == len(result['hits']) and actual == expected[d], list(actual ^ expected[d])[:5]
+    assert std or changes, root
+
+
+def probe(compiler, root, std, rng, worker):
     def check(dump=None):
         args = [f'--std={root}'] if std else []
         env = os.environ | {'KOVA_INTERNAL_TIDY': '0'}
@@ -49,8 +92,14 @@ def probe(compiler, root, std, rng):
         if kind == b'module' and (base / file).read_bytes()[start - 4:start] != b' as ':
             continue
         candidates[kind].append(d)
-    changes = {d: None for group in candidates.values() for d in rng.sample([d for d in group if uses[d]], 2)}
-    assert len(changes) == (14 if std else 16), candidates.keys()
+    changes = {}
+    for group in candidates.values():
+        used = [d for d in group if uses[d]]
+        if used:
+            for d in rng.sample(used, 1 if worker else 2):
+                changes[d] = None
+    if root.name in ('std', 'compiler'):
+        assert len(changes) == (7 if std else 8) * (1 if worker else 2), candidates.keys()
     edits = defaultdict(list)
     for d, role, kind, file, start, end in rows(before):
         if d in changes:
@@ -60,6 +109,8 @@ def probe(compiler, root, std, rng):
         text = bytearray(file.read_bytes())
         for start, end, d, kind in sites:
             old = bytes(text[start:end])
+            if old == b'Self':
+                continue
             if not changes[d]:
                 new = bytes(rng.choice(b'jqxz') for _ in old)
                 if old.isupper():
@@ -71,7 +122,13 @@ def probe(compiler, root, std, rng):
                 changes[d] = old, new
             original, new = changes[d]
             assert old == original, (d, old, original)
-            text[start:end] = new
+    if worker:
+        worker_changes(compiler, root, std, edits, changes)
+    for file, sites in edits.items():
+        text = bytearray(file.read_bytes())
+        for start, end, d, kind in sites:
+            if d in changes and text[start:end] != b'Self':
+                text[start:end] = changes[d][1]
         file.write_bytes(text)
     check()
     check(after)
@@ -85,10 +142,18 @@ def probe(compiler, root, std, rng):
 
 
 if __name__ == '__main__':
+    worker = '--worker' in sys.argv
+    if worker:
+        sys.argv.remove('--worker')
     rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 7294)
     with TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         compiler_package.copy(Path.cwd(), base / 'compiler')
         shutil.copytree('lib/std', base / 'std')
-        for tree in ('compiler', 'std'):
-            probe(Path(sys.argv[1]).resolve(), base / tree, tree == 'std', rng)
+        trees = ['compiler', 'std']
+        if worker:
+            for case in ('wordfreq', 'calc', 'kvserver'):
+                shutil.copytree(Path('tests/cases/programs') / case, base / case)
+                trees.append(case)
+        for tree in trees:
+            probe(Path(sys.argv[1]).resolve(), base / tree, tree == 'std', rng, worker)

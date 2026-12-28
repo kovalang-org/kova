@@ -245,3 +245,150 @@ fn body_spans(u: tables::Unit) List<[2]u32> {
     }
     return spans
 }
+
+// An interface call names the requirement, not a particular implementation.
+// Only rename needs the edges between their distinct declarations.
+fn (out: mut NamesTable)->rename_groups(
+    interfaces: tables::CheckedInterfaces,
+    units: []tables::Unit,
+    sites: Map<NameSite, u32>,
+    functions: Map<u32, u32>,
+    proposed: String,
+) {
+    var linked = Set<u32>.new()
+    for edge in interfaces.implementations {
+        let method: ?u32 = functions.get(edge[0])
+        let requirement: ?u32 = sites.get(
+            NameSite{
+                src: tables::SourceRef.File{ index: edge[1] },
+                start: edge[2],
+                kind: DeclarationKind.Function,
+            },
+        )
+        if method != null && requirement != null {
+            out.linked->push([method, requirement])
+            linked->add(method)
+        }
+    }
+    for e in interfaces.fixed_by.entries() {
+        let id: ?u32 = functions.get(e.key)
+        if id != null && !linked.contains(id) {
+            out.fixed->put(id, "The interface `${e.value}` requires this method name.")
+        }
+    }
+    // A bare function and a qualifier can be told apart by `::`, but a
+    // rename must not give them the same spelling in any one module.
+    var imports = Set<String>.new()
+    var free = Set<String>.new()
+    if proposed != "" {
+        for u in units {
+            for imp in u.file.imports {
+                if imp.binds(u.src) == proposed {
+                    imports->add(u.src.module.clone())
+                }
+            }
+            for d in u.file.decls {
+                match d {
+                    ast::Decl.Func => {
+                        if d.value.owner == null && d.value.name.text(u.src) == proposed {
+                            free->add(u.src.module.clone())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for i, u in units {
+        let here = tables::SourceRef.File{ index: u32(i) }
+        for imp in u.file.imports {
+            if imp.alias == null {
+                out->protect(
+                    sites,
+                    here,
+                    imp.last,
+                    DeclarationKind.Module,
+                    "Only an explicit `as` alias can be renamed, not the import path.",
+                )
+            } else if free.contains(u.src.module) {
+                out->protect(
+                    sites,
+                    here,
+                    imp.alias,
+                    DeclarationKind.Module,
+                    "A function in this module already has that name.",
+                )
+            }
+        }
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Func => {
+                    let f: ast::Fn = d.value
+                    if f.foreign != null || f.js != null {
+                        out->protect(
+                            sites,
+                            here,
+                            f.name,
+                            DeclarationKind.Function,
+                            "This name is part of the C or JavaScript interface.",
+                        )
+                    } else if (
+                        f.owner == null
+                        && (f.name.text(u.src) == "main" || proposed == "main")
+                        && (u.src.root || u.src.is_program())
+                    ) {
+                        out->protect(
+                            sites,
+                            here,
+                            f.name,
+                            DeclarationKind.Function,
+                            "`main` is reserved for the entry point.",
+                        )
+                    } else if f.owner == null && imports.contains(u.src.module) {
+                        out->protect(
+                            sites,
+                            here,
+                            f.name,
+                            DeclarationKind.Function,
+                            "An import in this module already has that name.",
+                        )
+                    }
+                }
+                ast::Decl.Const => {
+                    if d.value.foreign != null {
+                        out->protect(
+                            sites,
+                            here,
+                            d.value.name,
+                            DeclarationKind.Constant,
+                            "This name is part of the C interface.",
+                        )
+                    }
+                }
+                ast::Decl.Struct => {
+                    if d.value.foreign != null {
+                        let reason = "This name is part of the C interface."
+                        out->protect(sites, here, d.value.name, DeclarationKind.Type, reason)
+                        for field in d.value.fields {
+                            out->protect(sites, here, field.name, DeclarationKind.Field, reason)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn (out: mut NamesTable)->protect(
+    sites: Map<NameSite, u32>,
+    here: tables::SourceRef,
+    name: ast::Name,
+    kind: DeclarationKind,
+    reason: String,
+) {
+    let id: ?u32 = sites.get(NameSite{ src: here, start: name.start, kind: kind })
+    if id != null {
+        out.fixed->put(id, reason.clone())
+    }
+}

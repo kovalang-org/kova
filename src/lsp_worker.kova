@@ -145,11 +145,22 @@ fn lsp_worker(io: std::Io) u8 {
         request.at.path = editor_path(request.at.path, io)
     }
     var search = Search{ .. }
-    if request.job == "references" || request.job == "symbols" {
+    if (
+        request.job == "references"
+        || request.job == "symbols"
+        || request.job == "rename"
+        || request.job == "prepareRename"
+    ) {
         if conflict {
             search.answer.changed = true
         } else {
             search->run(own request, files, io)
+        }
+        if search.renaming && search.target == null {
+            search->partial("There is no written Kova declaration here to rename.")
+        }
+        if search.renaming && (!search.answer.complete || search.answer.changed) {
+            search.answer.hits->clear()
         }
         return worker_answer(search.answer, io)
     }
@@ -430,12 +441,39 @@ fn (r: WorkerRequest).check_open(
         }
     }
     var trial: CheckTrial = own prepared
+    var dependent = Search{ .. }
+    if search.renaming && r.target != search.rename_root {
+        // The same source has a dependency prefix in this check. Stage the
+        // original edits there, never edits to the dependent's own sources.
+        for dep in trial.input.local.found {
+            if dep.dir == search.rename_root {
+                for file in trial.input.local.files {
+                    if file.path.starts_with(dep.label) {
+                        let pieces: ?List<diag::Piece> = search.edits.get(
+                            file.path[dep.label.len()..],
+                        )
+                        if pieces != null {
+                            dependent.edits->put(file.path.clone(), pieces.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if dependent.edits.len() == 0 {
+            return WorkerCheck{ checked: true, .. }
+        }
+    }
     if search.active {
         try search->select(dir, mut trial.input.local, files, io)
         if search.verifying || search.candidates.len() == 0 {
             return WorkerCheck{ checked: true, .. }
         }
-        if search.word == "Self" {
+        if search.renaming {
+            trial.input.names_of = checker::NamesOf.Rename{
+                word: search.word.clone(),
+                proposed: search.proposed.clone(),
+            }
+        } else if search.word == "Self" {
             trial.input.names_of = checker::NamesOf.Everybody
         } else {
             trial.input.names_of = checker::NamesOf.Word{ word: search.word.clone() }
@@ -485,6 +523,17 @@ fn (r: WorkerRequest).check_open(
         CheckAttempt.Refused => return WorkerCheck{ reason: result.gap.reason.clone(), .. }
         CheckAttempt.Checked => {
             var snapshot: FixSnapshot = own result.snapshot
+            if dependent.edits.len() != 0 {
+                dependent.word = search.word.clone()
+                dependent.proposed = search.proposed.clone()
+                dependent->verify_rename(snapshot, mut trial, t, resolved, library, io)
+                if !dependent.answer.complete {
+                    search->partial(
+                        "Rename also affects `${dir}`. Update both packages together. ${dependent.answer.reason}",
+                    )
+                }
+                return WorkerCheck{ checked: true, .. }
+            }
             if search.active {
                 search->references(
                     snapshot,
@@ -494,6 +543,9 @@ fn (r: WorkerRequest).check_open(
                     copies_for(library, io),
                     io,
                 )
+                if search.renaming && !search.preparing && search.answer.complete {
+                    search->verify_rename(snapshot, mut trial, t, resolved, library, io)
+                }
                 return WorkerCheck{ checked: true, .. }
             }
             if r.job == "tidy" && r.at != null {

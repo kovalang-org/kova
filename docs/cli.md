@@ -51,6 +51,8 @@ Checks use cached dependencies only. If one is missing, choose **Fetch dependenc
 
 The server reads open files from the editor, including unsaved changes. It reports errors and warnings as you type. New errors on the line you’re editing wait until you pause for half a second, edit another line or save. Quick fixes and document formatting return edits to the editor; the server never rewrites your source. Formatting changes layout, not types. Only local `file:` documents are supported.
 
+It also answers hover, go to definition, find references, symbol search, completion with missing imports, parameter help and rename. **Rename** checks the whole package with the new name before it edits anything. It refuses if a name would change its meaning or an error could hide a use, and says why. Doc comments and serialized keys keep the old name. A fix-all on save (`source.fixAll.kova`) writes the marks and types a development check would.
+
 If the package needs another platform, set `kova.target` in an editor that supports workspace configuration. Use a value accepted by `--target`, such as `linux-arm64`. By default the compiler selects the platform as for `kova check`.
 
 ## Init

@@ -14,6 +14,8 @@ struct Searches {
 struct SearchRequest {
     id: String,
     input: String,
+    job: String,
+    target: String,
     include: bool,
 }
 
@@ -39,7 +41,7 @@ fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: 
     if s.platform != "" {
         input.platform = s.platform.clone()
     }
-    if method == "textDocument/references" {
+    if method != "workspace/symbol" {
         let doc: ?json::Value = params.get("textDocument")
         var point = List<u32>.new()
         if doc == null || !position(params.get("position"), mut point) {
@@ -50,13 +52,20 @@ fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: 
         for p in s.projects {
             if file != null && p.open.contains(file) && !p.fixture() {
                 input.target = p.target.clone()
-                input.job = "references"
+                input.job = method.trim_prefix("textDocument/").clone()
+                if input.job == "rename" {
+                    input.query = string(params, "newName").clone()
+                }
                 input.at = Place{ path: file.clone(), range: own point, .. }
                 break
             }
         }
         if input.at == null {
-            reply(id, "null", io)
+            if method == "textDocument/references" {
+                reply(id, "null", io)
+            } else {
+                fail(id, -32803, "Rename needs an open Kova source file.", io)
+            }
             return
         }
     }
@@ -90,6 +99,8 @@ fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: 
         SearchRequest{
             id: id.clone(),
             input: encode(input),
+            job: input.job.clone(),
+            target: input.target.clone(),
             include: enabled(params, ["context", "includeDeclaration"]),
         },
     )
@@ -126,7 +137,7 @@ fn (s: mut Searches)->cancel(id: String, changed: bool, io: std::Io) {
     }
 }
 
-fn (s: mut Searches)->finish(output: own String, io: std::Io) {
+fn (s: mut Searches)->finish(output: own String, projects: []Project, io: std::Io) {
     s.running = false
     let req: SearchRequest = s.queue->remove_at(0)
     if req.id == "" {
@@ -139,6 +150,41 @@ fn (s: mut Searches)->finish(output: own String, io: std::Io) {
     }
     if answer.changed {
         fail(req.id, -32801, "Content modified", io)
+        return
+    }
+    if req.job == "rename" || req.job == "prepareRename" {
+        if !answer.complete {
+            fail(req.id, -32803, answer.reason, io)
+            return
+        }
+        if answer.hits.len() == 0 {
+            fail(req.id, -32803, "There is no Kova name here to rename.", io)
+            return
+        }
+        if req.job == "prepareRename" && valid_range(answer.hits[0].range) {
+            reply(req.id, encode(span(answer.hits[0].range)), io)
+            return
+        }
+        for p in projects {
+            if p.target == req.target && req.job == "rename" {
+                var edits = List<Edit>.new()
+                for hit in answer.hits {
+                    edits->push(
+                        Edit{
+                            path: hit.path.clone(),
+                            range: hit.range.clone(),
+                            text: hit.name.clone(),
+                        },
+                    )
+                }
+                let edit: String = p.workspace_edit(edits)
+                if edit != "" {
+                    reply(req.id, edit, io)
+                    return
+                }
+            }
+        }
+        fail(req.id, -32603, "Invalid rename answer", io)
         return
     }
     if !answer.complete {

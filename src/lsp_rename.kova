@@ -1,0 +1,325 @@
+//! Try the whole workspace edit against the same texts. Even a successful
+//! check can have captured a name, so compare every row by written place.
+import std
+import std::fs
+import kova_compiler::ast
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::lsp
+import kova_compiler::tables
+
+fn valid_rename(word: String) bool {
+    let lexed: lexer::Lexed = lexer::tokenize(word)
+    return (
+        word != "_"
+        && lexed.tokens.len() == 2
+        && lexed.tokens[0].tag == lexer::Tag.Ident
+        && lexed.tokens[0].start == 0
+        && usize(lexed.tokens[0].end) == word.len()
+    )
+}
+
+fn (s: mut Search)->rename_target(
+    d: checker::NameDeclaration,
+    row: checker::Name,
+    snapshot: FixSnapshot,
+) {
+    if d.in_std || !s.candidates.contains(d.file) {
+        s->partial("Only declarations in this package can be renamed.")
+        return
+    }
+    if (
+        d.kind == checker::DeclarationKind.Local
+        && (
+            (s.word == "io" && row.type == "std::Io") || (s.word == "cpu" && row.type == "std::Cpu")
+        )
+    ) {
+        s->partial("The capability must be called `${s.word}`.")
+        return
+    }
+    if s.preparing {
+        let src: ?diag::Source = snapshot.source_named(row.file)
+        if src != null {
+            s.answer.hits->push(
+                lsp::Hit{
+                    path: s.origin.clone(),
+                    range: worker_range(src, row.start, row.end),
+                    ..
+                },
+            )
+        }
+    }
+}
+
+fn (s: mut Search)->link_methods(table: checker::NamesTable, selected: mut Set<u32>) {
+    var more = true
+    for more {
+        let n: usize = selected.len()
+        for pair in table.linked {
+            if selected.contains(pair[0]) || selected.contains(pair[1]) {
+                selected->add(pair[0])
+                selected->add(pair[1])
+            }
+        }
+        more = selected.len() != n
+    }
+    for i, d in table.declarations {
+        if selected.contains(u32(i)) {
+            let why: ?String = table.fixed.get(u32(i))
+            if why != null {
+                s->partial(why)
+            } else if d.in_std || !s.candidates.contains(d.file) {
+                s->partial("This method is required by an interface outside this package.")
+            }
+        }
+    }
+}
+
+fn (s: mut Search)->rename_site(src: diag::Source, row: checker::Name, path: String) {
+    let text: String = src.text[usize(row.start)..<usize(row.end)]
+    if text == "Self" {
+        return
+    }
+    if text != s.word || !src.editable() || src.in_std {
+        s->partial("Not every use has an editable name in this package.")
+        return
+    }
+    if !s.edits.contains(src.name) {
+        s.edits->put(src.name.clone(), List<diag::Piece>.new())
+    }
+    s.edits->at(src.name)->push(
+        diag::Piece{ start: row.start, end: row.end, text: s.proposed.clone(), .. },
+    )
+    s.answer.hits->push(
+        lsp::Hit{
+            path: path.clone(),
+            range: worker_range(src, row.start, row.end),
+            declaration: row.role == checker::NameRole.Declaration,
+            name: s.proposed.clone(),
+            ..
+        },
+    )
+}
+
+// Every replacement changes the length by the same amount. Rows and hence
+// pieces arrive in source order. Only pieces ending before a boundary move it.
+fn (s: Search).moved(file: String, at: u32) u32 {
+    let pieces: ?List<diag::Piece> = s.edits.get(file)
+    if pieces == null {
+        return at
+    }
+    var lo: usize = 0
+    var hi: usize = pieces.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if pieces[mid].end <= at {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return u32(i64(at) + i64(lo) * (i64(s.proposed.len()) - i64(s.word.len())))
+}
+
+fn (s: Search).same_binding(a: checker::NameDeclaration, b: checker::NameDeclaration) bool {
+    if a.kind != b.kind || a.file != b.file || a.in_std != b.in_std {
+        return false
+    }
+    if a.start == null || a.in_std {
+        return a.start == b.start && a.name == b.name
+    }
+    return s.moved(a.file, a.start) == b.start
+}
+
+fn (s: Search).same_type(a: ?String, b: ?String) bool {
+    if a == b {
+        return true
+    }
+    if a == null || b == null {
+        return false
+    }
+    let before: lexer::Lexed = lexer::tokenize(a)
+    let after: lexer::Lexed = lexer::tokenize(b)
+    if before.tokens.len() != after.tokens.len() {
+        return false
+    }
+    for i, t in before.tokens {
+        let other: lexer::Token = after.tokens[i]
+        let old: String = a[usize(t.start)..<usize(t.end)]
+        let new: String = b[usize(other.start)..<usize(other.end)]
+        if old != new && (old != s.word || new != s.proposed) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: Search).same_rows(before: checker::NamesTable, after: checker::NamesTable) bool {
+    if before.names.len() != after.names.len() {
+        return false
+    }
+    for i, a in before.names {
+        let b: checker::Name = after.names[i]
+        if (
+            a.file != b.file
+            || a.role != b.role
+            || s.moved(a.file, a.start) != b.start
+            || s.moved(a.file, a.end) != b.end
+            || !s.same_type(a.type, b.type)
+        ) {
+            return false
+        }
+        if a.declaration == null || b.declaration == null {
+            if a.declaration != b.declaration {
+                return false
+            }
+        } else if (
+            !s.same_binding(
+                before.declarations[usize(a.declaration)],
+                after.declarations[usize(b.declaration)],
+            )
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Search)->verify_rename(
+    before: FixSnapshot,
+    trial: mut CheckTrial,
+    t: CheckTarget,
+    resolved: ResolvedTarget,
+    library: ?StdInputs,
+    io: std::Io,
+) {
+    if s.edits.len() == 0 || before.names == null {
+        s->partial("The declaration could not be checked. Fix the errors in its file first.")
+        return
+    }
+    // A spelling that changes the grammar at a use can otherwise produce a
+    // parse error before the naming diagnostic at the declaration.
+    if s.target != null {
+        match s.target.kind {
+            checker::DeclarationKind.Type,
+            checker::DeclarationKind.TypeParameter,
+            checker::DeclarationKind.Variant => {
+                if !ast::is_type_name(s.proposed) {
+                    s->partial(
+                        "Choose a capitalised name without underscores or consecutive capitals, such as `RowCount`.",
+                    )
+                    return
+                }
+            }
+            checker::DeclarationKind.Constant => {
+                if !ast::is_constant_name(s.proposed) {
+                    s->partial(
+                        "Choose a constant name in capitals, with two consecutive capitals or an underscore, such as `ROW_COUNT`.",
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    var inputs = SourceInputs.new()
+    for e in s.edits.entries() {
+        let src: ?diag::Source = before.source_named(e.key)
+        if src == null {
+            break
+        }
+        inputs.replaced->push(ReplacedSource.edited(src, e.value))
+    }
+    if inputs.replaced.len() != s.edits.len() {
+        s->partial("A file to rename could not be read.")
+        return
+    }
+    for change in inputs.replaced {
+        let path: ?String = s.candidates.get(change.file)
+        if path != null {
+            let st: ?fs::Stat!std::IoError = fs::stat(path, io)
+            if st.error != null || (st != null && (st.mode & 0o222) == 0) {
+                s->partial("Make `${path}` writable before renaming.")
+                return
+            }
+        }
+    }
+    // Both checks ask for the same heads and bodies for either spelling.
+    // The index also invalidates readers of changed heads, even in other files.
+    trial.input.inputs.replaced = inputs.replaced.clone()
+    trial.assets = CommandStd{ .. }
+    var inv = checker::CheckInventory{ .. }
+    var kept = CheckIndex{ .. }
+    let result: CheckAttempt!tables::RowError = trial->indexed(
+        t,
+        resolved,
+        library,
+        null,
+        mut inv,
+        mut kept,
+        io,
+    )
+    if result.error != null {
+        s->partial("Could not read the standard library.")
+        return
+    }
+    let after: FixSnapshot
+    match result {
+        CheckAttempt.Checked => after = own result.snapshot
+        _ => {
+            s->partial("Could not finish checking the proposed name.")
+            return
+        }
+    }
+    if after.stopped {
+        s->partial("Could not finish checking the proposed name.")
+        return
+    }
+    for change in inputs.replaced {
+        let checked_file: ?diag::Source = after.source_named(change.file)
+        if checked_file == null || checked_file.text != change.text {
+            s->partial("Could not check every edited file.")
+            return
+        }
+    }
+    var matched = List<bool>.filled(before.diags.len(), false)
+    for d in after.diags {
+        if d.warning {
+            continue
+        }
+        var site: ?diag::LineCol = d.place()
+        let edits: ?List<diag::Piece> = s.edits.get(d.file)
+        if edits != null {
+            site = before.rebase_fix_site(after, d, edits)
+        }
+        var known = false
+        for i, old in before.diags {
+            if (
+                site != null
+                && !matched[i]
+                && !old.warning
+                && old.file == d.file
+                && old.line == site.line
+                && old.col == site.col
+                && old.name == d.name
+                && old.message == d.message
+            ) {
+                matched[i] = true
+                known = true
+                break
+            }
+        }
+        if !known {
+            s->partial(
+                "Cannot rename to `${s.proposed}`: ${d.message} (${d.file}:${d.line}). Choose another name.",
+            )
+            return
+        }
+    }
+    if after.names == null || !s.same_rows(before.names, after.names) {
+        s->partial(
+            "Renaming to `${s.proposed}` would change what another name means or leave a use unchecked.",
+        )
+    }
+}

@@ -14,6 +14,11 @@ import kova_compiler::tables
 
 struct Search {
     active: bool = false,
+    renaming: bool = false,
+    preparing: bool = false,
+    rename_root: String = "",
+    proposed: String = "",
+    edits: Map<String, List<diag::Piece>> = Map<String, List<diag::Piece>>.new(),
     symbols: bool = false,
     cache: ?store::Blobs = null,
     boot: ?host::Boot = null,
@@ -44,6 +49,33 @@ fn (s: mut Search)->partial(reason: String) {
 
 fn (s: mut Search)->run(r: own WorkerRequest, files: Map<String, OpenText>, io: std::Io) {
     s.active = true
+    s.preparing = r.job == "prepareRename"
+    s.renaming = s.preparing || r.job == "rename"
+    if s.renaming {
+        s.rename_root = r.target.clone()
+        if store::cache_path("lsp", io) == r.target {
+            s->partial("The standard library is read-only.")
+            return
+        }
+        // The library checkout has no src/ tree. Checking one of its files
+        // as a standalone program cannot establish coverage of its callers.
+        for dir in path::ancestors(r.target) {
+            let library: bool!std::IoError = is_std_source(dir, path::basename(dir), io)
+            if library.error == null && library {
+                s->partial(
+                    "Rename cannot check the standard library as a single file. Update its sources together.",
+                )
+                return
+            }
+        }
+        if !s.preparing {
+            if !valid_rename(r.query) {
+                s->partial("Choose one Kova identifier, not a reserved word or `_`.")
+                return
+            }
+            s.proposed = r.query.clone()
+        }
+    }
     s.symbols = r.job == "symbols"
     if s.symbols {
         s.word = r.query.clone()
@@ -58,16 +90,23 @@ fn (s: mut Search)->run(r: own WorkerRequest, files: Map<String, OpenText>, io: 
         }
         let text: String = files.at(r.at.path).text
         let cursor: ?checker::Cursor = worker_cursor(r.at.path, text, r.at.range)
-        if (
-            cursor == null
-            || usize(cursor.at) >= text.len()
-            || !tables::is_name_byte(text[usize(cursor.at)])
-        ) {
+        if cursor == null {
             return
         }
-        s.origin = r.at.path.clone()
         s.offset = cursor.at
-        var first = usize(cursor.at)
+        if usize(cursor.at) >= text.len() || !tables::is_name_byte(text[usize(cursor.at)]) {
+            if (
+                !s.renaming
+                || cursor.at == 0
+                || usize(cursor.at) > text.len()
+                || !tables::is_name_byte(text[usize(cursor.at) - 1])
+            ) {
+                return
+            }
+            s.offset -= 1
+        }
+        s.origin = r.at.path.clone()
+        var first = usize(s.offset)
         var last: usize = first
         for first > 0 && tables::is_name_byte(text[first - 1]) {
             first -= 1
@@ -79,6 +118,10 @@ fn (s: mut Search)->run(r: own WorkerRequest, files: Map<String, OpenText>, io: 
             first += 1
         }
         s.word = text[first..<last].clone()
+        if s.renaming && s.word == "Self" {
+            s->partial("`Self` always names the enclosing interface. Rename the interface instead.")
+            return
+        }
     }
     var roots = List<String>.from([r.target.clone()])
     for root in r.roots {
@@ -92,6 +135,17 @@ fn (s: mut Search)->run(r: own WorkerRequest, files: Map<String, OpenText>, io: 
     for pass in 0..<2 {
         s.verifying = pass == 1
         for dir in roots {
+            if s.renaming && dir != s.rename_root {
+                if s.preparing || s.edits.len() == 0 || s.target == null {
+                    continue
+                }
+                match s.target.kind {
+                    checker::DeclarationKind.Module,
+                    checker::DeclarationKind.Local,
+                    checker::DeclarationKind.TypeParameter => continue
+                    _ => {}
+                }
+            }
             if copies == dir {
                 if !s.verifying {
                     s->library(files, io)
@@ -122,7 +176,11 @@ fn (s: mut Search)->run(r: own WorkerRequest, files: Map<String, OpenText>, io: 
                     if s.verifying && checked.contains(dir) {
                         s.answer.changed = true
                     }
-                    s->partial("Search results are incomplete: a package could not be checked.")
+                    if s.renaming {
+                        s->partial("Cannot check `${dir}`. Fix the package errors before renaming.")
+                    } else {
+                        s->partial("Search results are incomplete: a package could not be checked.")
+                    }
                 } else if !s.verifying {
                     checked->add(dir.clone())
                 }
@@ -216,7 +274,11 @@ fn (s: mut Search)->select(
         if !f.generated && f.label_len == 0 && f.path.ends_with(".kova") {
             if s.symbols {
                 s->symbols_of(document_name(full, files), f.module, text, s.inventory.at(full), io)
-            } else if s.word == "Self" || checker::contains_word(text, s.word) {
+            } else if (
+                s.word == "Self"
+                || checker::contains_word(text, s.word)
+                || (s.proposed != "" && checker::contains_word(text, s.proposed))
+            ) {
                 s.candidates->put(f.path.clone(), full.clone())
             }
         }
@@ -282,7 +344,10 @@ fn (s: mut Search)->references(
     copies: ?String,
     io: std::Io,
 ) {
-    if snapshot.stopped || snapshot.unparsed.len() != 0 || snapshot.declarations_erred {
+    if (
+        snapshot.stopped
+        || (!s.renaming && (snapshot.unparsed.len() != 0 || snapshot.declarations_erred))
+    ) {
         s->partial("References may be incomplete: the check did not finish cleanly.")
     }
     if snapshot.names == null {
@@ -301,7 +366,11 @@ fn (s: mut Search)->references(
                 let d: checker::NameDeclaration = table.declarations[usize(row.declaration)]
                 s.target = reference_binding(d, dir, deps)
                 if s.target != null {
-                    s->declaration(d, snapshot, files, copies, io)
+                    if s.renaming {
+                        s->rename_target(d, row, snapshot)
+                    } else {
+                        s->declaration(d, snapshot, files, copies, io)
+                    }
                 }
                 break
             }
@@ -310,7 +379,8 @@ fn (s: mut Search)->references(
             return
         }
     }
-    let self_type: bool = s.target.kind == checker::DeclarationKind.Type
+    let binding: Binding = s.target.clone()
+    let self_type: bool = binding.kind == checker::DeclarationKind.Type
     let file_only: bool = (
         s.target.kind == checker::DeclarationKind.Module
         || s.target.kind == checker::DeclarationKind.Local
@@ -326,6 +396,13 @@ fn (s: mut Search)->references(
             selected->add(u32(i))
         }
     }
+    if s.renaming {
+        s->link_methods(table, mut selected)
+        if !s.answer.complete {
+            return
+        }
+    }
+    var declarations = Set<u32>.new()
     var seen = Set<String>.new()
     var sources = Map<String, usize>.new()
     for i, src in snapshot.sources {
@@ -346,20 +423,54 @@ fn (s: mut Search)->references(
         seen->add(name.clone())
         let src: diag::Source = snapshot.sources[sources.at(name)]
         let rows: []checker::Name = table.names[first..<i]
+        // An unresolved name in a different body cannot refer to a local
+        // declared inside this one. Parameters may also occur in a view.
+        var scope: ?[2]u32 = null
+        if (
+            s.renaming
+            && binding.kind == checker::DeclarationKind.Local
+            && table.bodies.contains(name)
+        ) {
+            for body in table.bodies.at(name) {
+                if body[0] < binding.at && binding.at < body[1] {
+                    scope = body
+                    break
+                }
+            }
+        }
         if (
             (!file_only || s.candidates.at(name) == s.origin)
-            && !covered(src, rows, s.word, self_type)
+            && (
+                !covered(src, rows, s.word, self_type, scope)
+                || (s.proposed != "" && !covered(src, rows, s.proposed, false, scope))
+                || (s.renaming && snapshot.unparsed.contains(name))
+            )
         ) {
-            s->partial("References may be incomplete: not every candidate name resolved.")
+            if s.renaming {
+                s->partial(
+                    "Fix the errors in `${name}` first. Not every possible use could be checked.",
+                )
+            } else {
+                s->partial("References may be incomplete: not every candidate name resolved.")
+            }
         }
-        let file: String = s.candidates.at(name)
+        let file: String = s.candidates.at(name).clone()
         var copied = false
         for row in rows {
             if (
-                row.role != checker::NameRole.Use
+                (!s.renaming && row.role != checker::NameRole.Use)
                 || row.declaration == null
                 || !selected.contains(row.declaration)
             ) {
+                continue
+            }
+            if s.renaming {
+                if row.role == checker::NameRole.Declaration {
+                    declarations->add(row.declaration)
+                }
+                if !s.preparing {
+                    s->rename_site(src, row, document_name(file, files))
+                }
                 continue
             }
             if src.in_std && copies != null && !copied {
@@ -379,6 +490,9 @@ fn (s: mut Search)->references(
             )
         }
     }
+    if s.renaming && declarations.len() != selected.len() {
+        s->partial("A declaration is missing. Fix the errors in its file first.")
+    }
     var missing = false
     for e in s.candidates.entries() {
         if (
@@ -386,7 +500,11 @@ fn (s: mut Search)->references(
             && !seen.contains(e.key)
             && (
                 !sources.contains(e.key)
-                || !covered(snapshot.sources[sources.at(e.key)], [], s.word, self_type)
+                || !covered(snapshot.sources[sources.at(e.key)], [], s.word, self_type, null)
+                || (
+                    s.proposed != ""
+                    && !covered(snapshot.sources[sources.at(e.key)], [], s.proposed, false, null)
+                )
             )
         ) {
             missing = true
@@ -454,11 +572,20 @@ fn (s: mut Search)->declaration(
 
 // A missing row is not evidence that a token names something else. Include
 // code inside strings, and the named widths and precisions after a colon.
-fn covered(src: diag::Source, rows: []checker::Name, word: String, self_type: bool) bool {
+fn covered(
+    src: diag::Source,
+    rows: []checker::Name,
+    word: String,
+    self_type: bool,
+    scope: ?[2]u32,
+) bool {
     let text: String = src.text
     var i: usize = 0
     let tokens: List<lexer::Token> = lexer::code_tokens(text)
     for k, token in tokens {
+        if scope != null && (token.start < scope[0] || token.start > scope[1]) {
+            continue
+        }
         let value: String = text[usize(token.start)..<usize(token.end)]
         if token.tag == lexer::Tag.String && !lexer::is_raw(value) && value.contains("${word}$") {
             match lexer::string_layout(value) {

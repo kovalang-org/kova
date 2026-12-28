@@ -103,6 +103,7 @@ class Client:
                 raise ValueError(f'unexpected or duplicate reply: {msg}')
             if sent in ('textDocument/hover', 'textDocument/definition', 'textDocument/documentSymbol',
                         'textDocument/completion', 'textDocument/signatureHelp',
+                        'textDocument/prepareRename', 'textDocument/rename',
                         'textDocument/references', 'textDocument/documentHighlight', 'workspace/symbol'):
                 self.answers[msg['id']] = msg
             if sent == 'initialize':
