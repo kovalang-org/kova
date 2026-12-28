@@ -1444,3 +1444,40 @@ test "a loop home cannot borrow a register clobbered on the way back" {
         }
     }
 }
+
+test "arm64 selects between floats by the comparison itself, unless something else reads it" {
+    for shared in [false, true] {
+        var g = core::Graph.new(NATIVE)
+        let p = core::Payloads.new()
+        g->start([Lane.F64, Lane.F64, Lane.Ptr])
+        let x: ValueId = value_at(0)
+        let y: ValueId = value_at(1)
+        let below: ValueId = compared(mut g, core::Comparison.Lt, x, y)
+        if shared {
+            g->effect(core::Op.Store{ disp: 0, pointer: value_at(2), value: below })
+        }
+        let chosen: ValueId = g->emit(Lane.F64, core::Op.Select{ cond: below, yes: x, no: y })
+        g->end(core::Term.Ret{ value: chosen })
+        let options = Options{ matcher: true, scalar_float: true, .. }
+        let inputs: [3]Lane = [Lane.F64, Lane.F64, Lane.Ptr]
+        let m: Func = select_graph(g, p, inputs, Lane.F64, Isa.Arm64, options)
+        var compares: usize = 0
+        var by_float: usize = 0
+        var by_flag: usize = 0
+        for row in m.insts {
+            match row.op {
+                Op.FloatCompare => compares += 1
+                Op.FloatSelect => {
+                    match row.op.cmp {
+                        BranchCompare.Float => by_float += 1
+                        BranchCompare.Int => by_flag += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        testing::expect(compares == usize(shared))
+        testing::expect(by_float == usize(!shared))
+        testing::expect(by_flag == usize(shared))
+    }
+}

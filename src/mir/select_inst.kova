@@ -521,6 +521,74 @@ fn (s: Selector).note_access(m: mut Func, g: core::Graph, inst: usize) {
     }
 }
 
+// A comparison of floats and the operands it reads from registers.
+struct FloatComparison {
+    cmp: FloatCompare,
+    uses: [2]Operand,
+    n: usize = 2,
+}
+
+fn (s: Selector).float_comparison(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    written: IntComparison,
+) FloatComparison {
+    var fc = FloatComparison{
+        cmp: FloatCompare{ width: float_width(ty), op: written.op, literal: null },
+        uses: [in_reg(written.pair[0]), in_reg(written.pair[1])],
+        ..
+    }
+    if !s.o.scalar_float {
+        return fc
+    }
+    var lhs: usize = 0
+    if fc.cmp.reversed() {
+        lhs = 1
+    }
+    // Positive zero is cheaper to synthesize than to pool.
+    let bits: u64 = s.fconst(g, written.pair[1 - lhs]) ?? 0
+    if bits != 0 {
+        fc.cmp.literal = Selector.float_compare_literal(mut m, bits)
+        fc.uses[0] = fc.uses[lhs]
+        fc.n = 1
+    }
+    return fc
+}
+
+// A select of floats on arm64: its comparison and one `fcsel`.
+fn (s: mut Selector)->float_select(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    cond: ValueId,
+    arms: [2]ValueId,
+    dst: Operand,
+) {
+    var uses: [4]Operand = [in_reg(arms[0]), in_reg(arms[1]), in_reg(cond), no_operand()]
+    var n: usize = 3
+    let cmp: BranchCompare
+    let sunk: ?IntComparison = s.sunk_comparison(g, cond)
+    if sunk == null {
+        // A bool in a register: against zero.
+        cmp = BranchCompare.Int{ cmp: Compare{ cond: Cond.NotEqual, imm: 0, .. } }
+    } else if lane_float(g.lane(sunk.pair[0])) {
+        let fc: FloatComparison = s.float_comparison(mut m, g, g.lane(sunk.pair[0]), sunk)
+        cmp = BranchCompare.Float{ cmp: fc.cmp }
+        uses[2] = fc.uses[0]
+        uses[3] = fc.uses[1]
+        n = 2 + fc.n
+    } else {
+        let sel: Selected = s->int_compare(mut m, g, g.lane(sunk.pair[0]), sunk)
+        cmp = BranchCompare.Int{ cmp: sel.op }
+        for k in 0..<sel.n {
+            uses[2 + k] = sel.uses[k]
+        }
+        n = 2 + sel.n
+    }
+    s.add(mut m, Op.FloatSelect{ width: float_width(ty), cmp: cmp }, uses[0..<n], dst, 0)
+}
+
 fn Selector.float_compare_literal(m: mut Func, bits: u64) u32 {
     let k = u32(m.compare_literals.len())
     m.compare_literals->push(bits)
@@ -657,34 +725,12 @@ fn (s: mut Selector)->select_inst(
         core::Op.Compare => {
             let ty: Lane = g.lane(i.op.pair[0])
             if lane_float(ty) {
-                var fc = FloatCompare{ width: float_width(ty), op: i.op.kind, literal: null }
-                let operands: [2]Operand = [in_reg(i.op.pair[0]), in_reg(i.op.pair[1])]
-                if s.o.scalar_float {
-                    let lhs: usize
-                    if fc.reversed() {
-                        lhs = 1
-                    } else {
-                        lhs = 0
-                    }
-                    // Positive zero is cheaper to synthesize than to pool.
-                    let bits: u64 = s.fconst(g, i.op.pair[1 - lhs]) ?? 0
-                    if bits != 0 {
-                        fc.literal = Selector.float_compare_literal(mut m, bits)
-                        s.add1(
-                            mut m,
-                            Op.FloatCompare{ cmp: fc },
-                            operands[lhs],
-                            s.def_of(Form.FloatCompare, result),
-                            s.clobbers_of(Form.FloatCompare),
-                        )
-                        return
-                    }
-                }
-                s.add2(
+                let written = IntComparison{ op: i.op.kind, pair: i.op.pair }
+                let fc: FloatComparison = s.float_comparison(mut m, g, ty, written)
+                s.add(
                     mut m,
-                    Op.FloatCompare{ cmp: fc },
-                    operands[0],
-                    operands[1],
+                    Op.FloatCompare{ cmp: fc.cmp },
+                    fc.uses[0..<fc.n],
                     s.def_of(Form.FloatCompare, result),
                     s.clobbers_of(Form.FloatCompare),
                 )
@@ -1184,6 +1230,10 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
     var no: ValueId = vno
     var yes: ValueId = vyes
     var out: Operand = dst ?? in_reg(result)
+    if lane_float(ty) && s.rules.isa == Isa.Arm64 && s.o.scalar_float {
+        s->float_select(mut m, g, ty, cond, [no, yes], out)
+        return
+    }
     if lane_float(ty) {
         // Select the exact bits; the bank moves are flag-neutral.
         let bits: Lane = float_bits(ty)

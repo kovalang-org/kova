@@ -12,7 +12,7 @@ fn test_select(g: Graph, p: mut Payloads, sig: core::Signature, expected: u32) ?
     var pass = Select.new()
     var out = Graph.new(NATIVE)
     var count: u32 = 0
-    let changed: bool = pass->run(g, mut p, ix, sig.inputs, true, true, mut out, mut count)
+    let changed: bool = pass->run(g, mut p, ix, sig.inputs, true, true, true, mut out, mut count)
     testing::expect(count == expected)
     if changed {
         try out.verify_local(p, sig, [], mut ix)
@@ -72,6 +72,103 @@ test "select hoists the two arms of a diamond or one arm of a triangle" {
             Term.Jump => testing::expect(p.values(edge.args)[0] == chosen.result)
             _ => panic("the selected diamond does not jump to its join")
         }
+    }
+}
+
+enum FloatChoice implements std::Equality {
+    // Its arm adds to a value of this turn.
+    Apart,
+    // Its arm adds to what the choice gave the turn before.
+    Chained,
+    // An arm divides.
+    Divides,
+    // An arm computes two floats.
+    Long,
+    // Its arm adds to what the loop reads where it writes the choice.
+    Trails,
+    // The same, but it writes elsewhere.
+    Beside,
+    // No loop around it.
+    Once,
+}
+
+test "a choice of a computed float selects only where no turn waits for the last" {
+    for shape in [
+        FloatChoice.Apart,
+        FloatChoice.Chained,
+        FloatChoice.Divides,
+        FloatChoice.Long,
+        FloatChoice.Trails,
+        FloatChoice.Beside,
+        FloatChoice.Once,
+    ] {
+        var g = Graph.new(NATIVE)
+        var p = Payloads.new()
+        g->start([Lane.Bool, Lane.F64, Lane.F64, Lane.Ptr, Lane.Ptr])
+        let from_at = ValueId{ index: 3 }
+        var to_at: ValueId = from_at
+        if shape == FloatChoice.Beside {
+            to_at = ValueId{ index: 4 }
+        }
+        let head: BlockId = g->block([Lane.F64])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        let join: BlockId = g->block([Lane.F64])
+        let done: BlockId = g->block([])
+        g->end(Term.Jump{ to: head, args: p->add_values([TEST_X]) })
+        g->begin(head)
+        let last = ValueId{ index: g.basic(head).params.start }
+        let memory: bool = shape == FloatChoice.Trails || shape == FloatChoice.Beside
+        var read: ValueId = TEST_X
+        if memory {
+            read = g->emit(Lane.F64, Op.Load{ disp: 0, pointer: from_at })
+        }
+        g->end(Term.Branch{ cond: TEST_COND, yes: yes, no: no })
+        g->begin(yes)
+        var kind: Arithmetic = Arithmetic.Sub
+        if shape == FloatChoice.Divides {
+            kind = Arithmetic.Div
+        }
+        var from: ValueId = TEST_X
+        if shape == FloatChoice.Chained {
+            from = last
+        }
+        if memory {
+            from = read
+        }
+        var v: ValueId = lane_binary(mut g, Lane.F64, kind, from, TEST_Y)
+        if shape == FloatChoice.Long {
+            v = lane_binary(mut g, Lane.F64, Arithmetic.Mul, v, TEST_Y)
+        }
+        g->end(Term.Jump{ to: join, args: p->add_values([v]) })
+        g->begin(no)
+        g->end(Term.Jump{ to: join, args: p->add_values([TEST_Y]) })
+        g->begin(join)
+        let chosen = ValueId{ index: g.basic(join).params.start }
+        if memory {
+            g->effect(Op.Store{ disp: 8, pointer: to_at, value: chosen })
+        }
+        if shape == FloatChoice.Once {
+            g->end(Term.Jump{ to: done, args: core::Run<ValueId>{ .. } })
+        } else {
+            let again: BlockId = g->block([])
+            g->end(Term.Branch{ cond: TEST_COND, yes: again, no: done })
+            g->begin(again)
+            g->end(Term.Jump{ to: head, args: p->add_values([chosen]) })
+        }
+        g->begin(done)
+        g->end(Term.Ret{ value: chosen })
+        var expected: u32 = 0
+        if shape == FloatChoice.Apart || shape == FloatChoice.Beside {
+            expected = 1
+        }
+        let output: ?Graph = try test_select(
+            g,
+            mut p,
+            core::Signature{ inputs: 5, result: Lane.F64 },
+            expected,
+        )
+        testing::expect((output != null) == (expected == 1))
     }
 }
 

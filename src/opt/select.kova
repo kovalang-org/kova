@@ -12,10 +12,15 @@ import kova_compiler::core
 // Operations of both arms, inner selects included.
 const MAX_ARM_OPS: u32 = 8
 
+// Float additions, subtractions and multiplications of one arm, which a
+// select computes on both paths.
+const MAX_ARM_FLOATS: u32 = 1
+
 struct SelectChoice {
     to: ?BlockId,
     lane: Lane,
     cost: u32,
+    floats: u32 = 0,
 }
 
 enum SelectAction {
@@ -58,7 +63,7 @@ struct ReductionEdges {
 // Whether `g` has a leaf diamond, or a reduction with `reductions`: a
 // screen before building an index, which the previous pass's rebuild
 // discarded.
-pub fn select_candidate(g: core::Graph, p: core::Payloads, reductions: bool) bool {
+pub fn select_candidate(g: core::Graph, p: core::Payloads, reductions: bool, floats: bool) bool {
     for id, b in g.block_rows() {
         let term: ?Term = b.term
         match term {
@@ -71,19 +76,15 @@ pub fn select_candidate(g: core::Graph, p: core::Payloads, reductions: bool) boo
                 if reductions && reduction_edges(g, p, term.yes, term.no) != null {
                     return true
                 }
-                let yes: ?SelectChoice = leaf_choice(g, p, term.yes)
+                let yes: ?SelectChoice = leaf_choice(g, p, term.yes, floats)
                 if yes == null {
                     continue
                 }
-                let no: ?SelectChoice = leaf_choice(g, p, term.no)
+                let no: ?SelectChoice = leaf_choice(g, p, term.no, floats)
                 if no == null {
                     continue
                 }
-                if (
-                    yes.choices_match(no, term.yes, term.no)
-                    && speculable(g, term.yes)
-                    && speculable(g, term.no)
-                ) {
+                if yes.choices_match(no, term.yes, term.no) {
                     return true
                 }
             }
@@ -107,6 +108,7 @@ pub struct Select {
     edits: List<SelectEdit> = List<SelectEdit>.new(),
     chain: List<GateUpdate> = List<GateUpdate>.new(),
     updated: List<bool> = List<bool>.new(),
+    waits: FloatWaits = FloatWaits{ .. },
 }
 
 pub fn Select.new() Select {
@@ -124,10 +126,12 @@ pub fn (s: mut Select)->run(
     inputs: u32,
     reductions: bool,
     branch_bools: bool,
+    floats: bool,
     out: mut core::Graph,
     selects: mut u32,
 ) bool {
     var any = false
+    s.waits.ready = false
     let order: []BlockId = ix.rpo()
     var k: usize = order.len()
     for k > 0 {
@@ -168,11 +172,11 @@ pub fn (s: mut Select)->run(
                 continue
             }
         }
-        let yes: ?SelectChoice = s.arm(g, p, ix, any, head, yes_edge)
+        let yes: ?SelectChoice = s.arm(g, p, ix, any, head, yes_edge, floats)
         if yes == null {
             continue
         }
-        let no: ?SelectChoice = s.arm(g, p, ix, any, head, no_edge)
+        let no: ?SelectChoice = s.arm(g, p, ix, any, head, no_edge, floats)
         if no == null {
             continue
         }
@@ -189,12 +193,21 @@ pub fn (s: mut Select)->run(
         ) {
             continue
         }
+        let computed: u32 = yes.floats + no.floats
+        if computed != 0 && !s.waits->choice_pays(g, p, ix, head, yes.to) {
+            continue
+        }
         if !any {
             s.edits = List<SelectEdit>.filled(g.block_rows().len(), SelectEdit{ .. })
             any = true
         }
         s.edits[usize(head.index)].action = SelectAction.Choice{
-            choice: SelectChoice{ to: yes.to, lane: yes.lane, cost: yes.cost + no.cost + 1 },
+            choice: SelectChoice{
+                to: yes.to,
+                lane: yes.lane,
+                cost: yes.cost + no.cost + 1,
+                floats: computed,
+            },
         }
         s.edits[usize(yes_edge.index)].absorbed = true
         s.edits[usize(no_edge.index)].absorbed = true
@@ -216,6 +229,7 @@ fn (s: Select).arm(
     any: bool,
     head: BlockId,
     b: BlockId,
+    floats: bool,
 ) ?SelectChoice {
     if !private_to(ix, b, head) {
         return null
@@ -234,27 +248,286 @@ fn (s: Select).arm(
             _ => {}
         }
     }
-    var choice: ?SelectChoice = inner
-    if choice == null {
-        choice = leaf_choice(g, p, b)
-        if choice == null {
-            return null
-        }
+    if inner == null {
+        return leaf_choice(g, p, b, floats)
     }
-    if !speculable(g, b) {
+    let computed: ?u32 = speculated_floats(g, b, floats)
+    if computed == null || inner.floats + computed > MAX_ARM_FLOATS {
         return null
     }
-    if inner != null {
-        return SelectChoice{
-            to: choice.to,
-            lane: choice.lane,
-            cost: choice.cost + basic.insts.count,
-        }
+    return SelectChoice{
+        to: inner.to,
+        lane: inner.lane,
+        cost: inner.cost + basic.insts.count,
+        floats: inner.floats + computed,
     }
-    return choice
 }
 
-fn leaf_choice(g: Graph, p: Payloads, b: BlockId) ?SelectChoice {
+// What decides whether a choice between computed floats is better than its
+// branch. The columns are by value or block, made at a body's first such
+// choice; a value belongs to the choice, or the loop, whose number it has.
+struct FloatWaits {
+    ready: bool = false,
+    // The steps left to this body's choices, a few for each of its values.
+    left: usize = 0,
+    // By block: the header of the innermost loop it is in or after.
+    header: List<?BlockId> = List<?BlockId>.new(),
+    choice: u32 = 0,
+    // The values the choice waits for, and those still to follow.
+    waited: List<u32> = List<u32>.new(),
+    work: List<ValueId> = List<ValueId>.new(),
+    operands: List<ValueId> = List<ValueId>.new(),
+    // The pointers the choice reads through, back to where they come from.
+    read: List<u32> = List<u32>.new(),
+    pointers: List<ValueId> = List<ValueId>.new(),
+    // Those the loop at `writes_of` writes through, and their slots.
+    writes_of: ?BlockId = null,
+    loops: u32 = 0,
+    written: List<u32> = List<u32>.new(),
+    slots: List<core::SlotId> = List<core::SlotId>.new(),
+}
+
+const WAIT_STEPS: usize = 8
+
+fn (f: mut FloatWaits)->start(g: Graph, ix: Index) {
+    let values: usize = g.lane_rows().len()
+    f.ready = true
+    f.left = WAIT_STEPS * (values + 128)
+    f.choice = 0
+    f.loops = 0
+    f.writes_of = null
+    f.waited = List<u32>.filled(values, 0)
+    f.read = List<u32>.filled(values, 0)
+    f.written = List<u32>.filled(values, 0)
+    f.header = List<?BlockId>.filled(g.block_rows().len(), null)
+    for b in ix.rpo() {
+        if turns_back(ix, b) {
+            f.header[usize(b.index)] = b
+        } else if b != core::ENTRY {
+            let above: ?BlockId = f.header[usize(ix.parent(b).index)]
+            f.header[usize(b.index)] = above
+        }
+    }
+}
+
+// Whether a choice at `head` between computed floats, going on at `to`, is
+// better than its branch. The branch is predicted, so its consumers start
+// before the condition is known; a select waits for the condition and both
+// arms. Where what it waits for comes from its own result of the turn
+// before, that wait adds up over the turns, through a value or through
+// memory the loop writes. Elsewhere in a loop the turns overlap and only a
+// wrong prediction costs. A caller's loop is not seen, and a body whose
+// choices took all its steps keeps the rest of its branches.
+fn (f: mut FloatWaits)->choice_pays(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    head: BlockId,
+    to: ?BlockId,
+) bool {
+    if to == null {
+        return false
+    }
+    if !f.ready {
+        f->start(g, ix)
+    }
+    let around: ?BlockId = f.header[usize(head.index)]
+    if around == null {
+        return false
+    }
+    f.choice += 1
+    f.work->clear()
+    f.pointers->clear()
+    let term: Term = g.term_at(head)
+    match term {
+        Term.Branch => {
+            f->wait_for(term.cond)
+            for arm_block in [term.yes, term.no] {
+                let v: ?ValueId = arm_value_in(p, g.term_at(arm_block))
+                if v != null {
+                    f->wait_for(v)
+                }
+            }
+        }
+        _ => return false
+    }
+    let result = ValueId{ index: g.basic(to).params.start }
+    for let v = f.work->pop() {
+        if v == result {
+            return false
+        }
+        let op: ?Op = ix.op(g, v)
+        f.operands->clear()
+        if op != null {
+            match op {
+                Op.Load => f.pointers->push(op.pointer)
+                _ => {}
+            }
+            p.op_uses(op, mut f.operands)
+        } else {
+            passed_values(g, p, ix, v, mut f.operands)
+        }
+        if !f->spend(f.operands.len() + 1) {
+            return false
+        }
+        for k in 0..<f.operands.len() {
+            let operand: ValueId = f.operands[k]
+            f->wait_for(operand)
+        }
+    }
+    return f.pointers.len() == 0 || !f->reads_written(g, p, ix, around)
+}
+
+fn (f: mut FloatWaits)->spend(steps: usize) bool {
+    if steps > f.left {
+        f.left = 0
+        return false
+    }
+    f.left -= steps
+    return true
+}
+
+fn (f: mut FloatWaits)->wait_for(v: ValueId) {
+    if f.waited[usize(v.index)] != f.choice {
+        f.waited[usize(v.index)] = f.choice
+        f.work->push(v)
+    }
+}
+
+// Whether the loop at `header` writes to where `pointers` read, or there are
+// no steps left to tell. Two pointers are to one place if they come from one
+// input, slot or call: a guess that only costs time.
+fn (f: mut FloatWaits)->reads_written(g: Graph, p: Payloads, ix: Index, header: BlockId) bool {
+    if f.writes_of != header {
+        let reads: List<ValueId> = mem::replace(mut f.pointers, List<ValueId>.new())
+        let found: bool = f->find_writes(g, p, ix, header)
+        f.pointers = own reads
+        if !found {
+            return true
+        }
+    }
+    for let v = f.pointers->pop() {
+        let k = usize(v.index)
+        if f.read[k] == f.choice {
+            continue
+        }
+        f.read[k] = f.choice
+        if f.written[k] == f.loops {
+            return true
+        }
+        let slot: ?core::SlotId = pointer_origins(g, p, ix, v, mut f.pointers)
+        if slot != null {
+            for known in f.slots {
+                if known == slot {
+                    return true
+                }
+            }
+        }
+        if !f->spend(f.slots.len() + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// Mark what the loop at `header` writes floats through, or copies to, back
+// to where it comes from. False if there are no steps left for it.
+fn (f: mut FloatWaits)->find_writes(g: Graph, p: Payloads, ix: Index, header: BlockId) bool {
+    f.writes_of = null
+    f.loops += 1
+    f.slots->clear()
+    let order: []BlockId = ix.rpo()
+    if !f->spend(order.len()) {
+        return false
+    }
+    for b in order {
+        if !ix.dominates(header, b) {
+            continue
+        }
+        let basic: Basic = g.basic(b)
+        if !f->spend(usize(basic.insts.count)) {
+            return false
+        }
+        for i in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+            let op: Op = i.op
+            match op {
+                Op.Store => {
+                    if g.lane(op.value).is_float() {
+                        f.pointers->push(op.pointer)
+                    }
+                }
+                Op.MemCopy => f.pointers->push(op.dest)
+                _ => {}
+            }
+        }
+    }
+    for let v = f.pointers->pop() {
+        let k = usize(v.index)
+        if f.written[k] == f.loops {
+            continue
+        }
+        f.written[k] = f.loops
+        let slot: ?core::SlotId = pointer_origins(g, p, ix, v, mut f.pointers)
+        if slot != null {
+            f.slots->push(slot)
+        }
+        if !f->spend(1) {
+            return false
+        }
+    }
+    f.writes_of = header
+    return true
+}
+
+// Add the pointers `v` is computed or loaded from to `out`. Its slot if it
+// is one's address.
+fn pointer_origins(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    v: ValueId,
+    out: mut List<ValueId>,
+) ?core::SlotId {
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.SlotAddr => return op.slot
+        Op.PtrAdd => out->push(op.pair[0])
+        Op.Load => out->push(op.pointer)
+        null => passed_values(g, p, ix, v, mut out)
+        _ => {}
+    }
+    return null
+}
+
+// Add what each jump passes for block parameter `v` to `out`; nothing for an
+// input.
+fn passed_values(g: Graph, p: Payloads, ix: Index, v: ValueId, out: mut List<ValueId>) {
+    let def: ?Def = ix.definition(v)
+    if def == null || def.block == core::ENTRY {
+        return
+    }
+    let place: u32 = v.index - g.basic(def.block).params.start
+    for pred in ix.preds(def.block) {
+        let edge: Term = g.term_at(pred)
+        match edge {
+            Term.Jump => out->push(p.values(edge.args)[usize(place)])
+            _ => {}
+        }
+    }
+}
+
+// Whether `b` heads a loop. The index's own loop headers are only there
+// after its analysis, which this pass does without.
+fn turns_back(ix: Index, b: BlockId) bool {
+    for pred in ix.preds(b) {
+        if ix.dominates(b, pred) {
+            return true
+        }
+    }
+    return false
+}
+
+fn leaf_choice(g: Graph, p: Payloads, b: BlockId, floats: bool) ?SelectChoice {
     let basic: Basic = g.basic(b)
     if basic.insts.count > MAX_ARM_OPS {
         return null
@@ -268,10 +541,16 @@ fn leaf_choice(g: Graph, p: Payloads, b: BlockId) ?SelectChoice {
     if lane == Lane.Ptr || lane == Lane.Vec {
         return null
     }
-    match term {
-        Term.Jump => return SelectChoice{ to: term.to, lane: lane, cost: basic.insts.count }
-        _ => return SelectChoice{ to: null, lane: lane, cost: basic.insts.count }
+    let computed: ?u32 = speculated_floats(g, b, floats)
+    if computed == null {
+        return null
     }
+    var to: ?BlockId = null
+    match term {
+        Term.Jump => to = term.to
+        _ => {}
+    }
+    return SelectChoice{ to: to, lane: lane, cost: basic.insts.count, floats: computed }
 }
 
 // A branch-only join needs no materialized value. Also keep a
@@ -344,50 +623,60 @@ fn masks_payload(
     return kn == 0 && ky == null && dy != null && dy.block != yes_edge
 }
 
-fn speculable(g: Graph, b: BlockId) bool {
+// The float operations `b` would run on every path, null where one of its
+// operations has to stay behind the branch.
+fn speculated_floats(g: Graph, b: BlockId, floats: bool) ?u32 {
+    var computed: u32 = 0
     let basic: Basic = g.basic(b)
     for i in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
         // Pure at the original point is not enough: checked arithmetic and
         // conversions stay put even when their checks are outside the arm.
-        // Moving float bits is fine, but FP computations can raise
-        // exceptions (for example, an unordered compare on a signaling NaN).
+        // Float work may move, as the status flags it leaves are unspecified,
+        // but only what `floats` allows is worth doing on both paths: one
+        // addition, subtraction or multiplication.
         let op: Op = i.op
         let result: ?ValueId = i.result
         match op {
             Op.Iconst, Op.Fconst, Op.Convert, Op.Bitcast => {}
             Op.Compare => {
                 if g.lane(op.pair[0]).is_float() {
-                    return false
+                    return null
                 }
             }
             Op.Arithmetic => {
-                if result == null || g.lane(result).is_float() {
-                    return false
+                if result == null {
+                    return null
+                }
+                if g.lane(result).is_float() {
+                    computed += 1
+                    if !floats || computed > MAX_ARM_FLOATS {
+                        return null
+                    }
                 }
                 if op.kind == Arithmetic.Div || op.kind == Arithmetic.Rem {
-                    return false
+                    return null
                 }
                 if op.checked_at != null || op.overflow_at != null {
-                    return false
+                    return null
                 }
             }
             Op.NumericConvert => {
                 if op.checked_at != null || g.lane(op.value).is_float() {
-                    return false
+                    return null
                 }
                 if result == null || g.lane(result).is_float() {
-                    return false
+                    return null
                 }
             }
             Op.Select => {
                 if result == null || g.lane(result) == Lane.Ptr {
-                    return false
+                    return null
                 }
             }
-            _ => return false
+            _ => return null
         }
     }
-    return true
+    return computed
 }
 
 // The value a return or a one-argument jump passes on.
