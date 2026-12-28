@@ -86,11 +86,20 @@ struct LocalJump {
     to: usize,
 }
 
-// An `adr` of the byte at `offset` in the body's tail.
+// An `adr` or a literal load of the byte at `offset` in the body's tail.
 struct NearAddress {
     at: usize,
     offset: usize,
 }
+
+// A float constant in the body's tail.
+struct NearFloat {
+    bits: u64,
+    offset: usize,
+}
+
+// How many of a body's last float constants a new one is compared with.
+const MAX_FLOATS_COMPARED: usize = 64
 
 // A preserved register the body writes, in its word above `x29`.
 struct ArmSave {
@@ -140,12 +149,13 @@ pub struct ArmEmitter {
     frame: Frame,
     jumps: List<ArmJump>,
     local_jumps: List<LocalJump>,
-    // A body with no PC table keeps its texts and jump tables after its
-    // code, in one section with it (`near`): the tail and the `adr`s to
-    // patch.
+    // A body with no PC table keeps its texts, jump tables and float
+    // constants after its code, in one section with it (`near`): the tail
+    // and the `adr`s and literal loads to patch.
     tail: List<u8>,
     tail_alignment: u32,
     nears: List<NearAddress>,
+    floats: List<NearFloat>,
     addresses: List<usize>,
     // By slot: its offset from `x29`, or from the slab's base.
     slot_offsets: List<u64>,
@@ -184,6 +194,7 @@ pub fn ArmEmitter.new() ArmEmitter {
         tail: List<u8>.new(),
         tail_alignment: 4,
         nears: List<NearAddress>.new(),
+        floats: List<NearFloat>.new(),
         addresses: List<usize>.new(),
         slot_offsets: List<u64>.new(),
         saves: List<ArmSave>.new(),
@@ -214,6 +225,7 @@ pub fn (w: mut ArmEmitter)->end_body() {
     keep_pushed(mut w.local_jumps, 16, 0, mut w.retain)
     keep_pushed(mut w.tail, 1, 0, mut w.retain)
     keep_pushed(mut w.nears, 16, 0, mut w.retain)
+    keep_pushed(mut w.floats, 16, 0, mut w.retain)
     keep(mut w.addresses, 8, mut w.retain)
     keep(mut w.slot_offsets, 8, mut w.retain)
     keep_pushed(mut w.saves, 16, 0, mut w.retain)
@@ -467,6 +479,7 @@ fn (w: mut ArmEmitter)->encode(
     w.tail->clear()
     w.tail_alignment = 4
     w.nears->clear()
+    w.floats->clear()
     w.seed_slot = null
     w.at_inst = 0
     w.returns->clear()
@@ -663,8 +676,9 @@ fn (w: mut ArmEmitter)->encode(
         }
         return true
     }
-    // The body's own texts and tables after its code, each reached by one
-    // `adr`.
+    // The body's own texts, tables and float constants after its code, each
+    // reached by one `adr` or `ldr`, whose fields for a word's distance are
+    // the same.
     let base = usize(align_up(u64(w.e.code.len()), u64(w.tail_alignment)))
     for w.e.code.len() < base {
         w.e.code->push(0)
@@ -1640,8 +1654,36 @@ fn (w: mut ArmEmitter)->float_const(width: abi::ArmFloat, vd: abi::ArmVector, bi
         w.e->float_move_imm(width, vd, imm8)
         return
     }
+    if w.near && abi::WideConstant.Arm64.wide(bits) {
+        w.nears->push(NearAddress{ at: w.e.at(), offset: w->near_float(bits) })
+        w.e->float_load_literal(width, vd)
+        return
+    }
     w.e->imm(xr(16), bits)
     w.e->float_from_bits(width, vd, xr(16))
+}
+
+// Where the body's tail holds `bits`, a doubleword whatever the width: an
+// f32 is its first half.
+fn (w: mut ArmEmitter)->near_float(bits: u64) usize {
+    var k: usize = w.floats.len()
+    let last: usize = k - math::min(k, MAX_FLOATS_COMPARED)
+    for k > last {
+        k -= 1
+        if w.floats[k].bits == bits {
+            return w.floats[k].offset
+        }
+    }
+    if w.tail_alignment < 8 {
+        w.tail_alignment = 8
+    }
+    let offset = usize(align_up(u64(w.tail.len()), 8))
+    for w.tail.len() < offset {
+        w.tail->push(0)
+    }
+    w.tail->append(u64.to_little_endian(bits))
+    w.floats->push(NearFloat{ bits: bits, offset: offset })
+    return offset
 }
 
 // Fails where a finite f64 would round to an f32 infinity: unsigned,

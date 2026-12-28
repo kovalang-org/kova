@@ -1007,3 +1007,46 @@ test "a switch's key leaves r11 only where a wide case compares through it" {
     let wide: List<u8> = switch_on_r11(1 << 40)
     testing::expect(find(wide, [0x4d, 0x89, 0xda], 0) != null && find(wide, narrow, 0) == null)
 }
+
+test "arm64 loads a float constant that takes more than one move, kept once after the code" {
+    var g = core::Graph.new(NATIVE)
+    let p = core::Payloads.new()
+    g->start([Lane.F64])
+    var sum: ValueId = value_at(0)
+    let tenth: u64 = f64.to_bits(0.1)
+    for bits in [tenth, f64.to_bits(100.0), tenth] {
+        let k: ValueId = g->emit(Lane.F64, core::Op.Fconst{ bits: bits })
+        sum = g->emit(
+            Lane.F64,
+            core::Op.Arithmetic{
+                kind: core::Arithmetic.Mul,
+                pair: [sum, k],
+                checked_at: null,
+                overflow_at: null,
+            },
+        )
+    }
+    g->end(core::Term.Ret{ value: sum })
+    let m: Func = select_graph(
+        g,
+        p,
+        [Lane.F64],
+        Lane.F64,
+        Isa.Arm64,
+        Options{ matcher: true, scalar_float: true, .. },
+    )
+    let words: List<u32> = arm_words(emitted(g, p, m, Mode.Fast))
+    var loads = List<usize>.new()
+    var moves: usize = 0
+    for k in 0..<words.len() {
+        // `ldr d, .+n` and `fmov d, x16`
+        if (words[k] & 0xff00_0000) == 0x5c00_0000 {
+            loads->push(k + usize((words[k] >> 5) & 0x7_ffff))
+        }
+        moves += usize((words[k] & 0xffff_ffe0) == 0x9e67_0200)
+    }
+    testing::expect(loads.len() == 2 && loads[0] == loads[1] && loads[0] % 2 == 0)
+    testing::expect(moves == 1)
+    testing::expect(words[loads[0]] == u32.wrap(tenth))
+    testing::expect(words[loads[0] + 1] == u32(tenth >> 32))
+}
