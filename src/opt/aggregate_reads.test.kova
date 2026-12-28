@@ -1,4 +1,5 @@
 import std::testing
+import kova_compiler::core
 
 // A write to even the last element can change the answer. The dynamic index and its bounds check
 // stay the same whether the array is read in place or through a copy.
@@ -50,5 +51,67 @@ test "an indexed read needs a current source for the whole array" {
             }
             testing::expect(out.item_rows().len() == usize(changed == 0))
         }
+    }
+}
+
+enum Barrier {
+    Short,
+    WrongEdge,
+    Raw,
+    Call,
+    Free,
+}
+
+test "an indexed source needs the last byte, the right edge and permission to read again" {
+    for barrier in [Barrier.Short, Barrier.WrongEdge, Barrier.Raw, Barrier.Call, Barrier.Free] {
+        var b = PassGraph.of([Lane.Ptr, WORD, WORD], WORD)
+        let dest: ValueId = memory_slot(mut b.g, 88)
+        var size: u32 = 80
+        var snapshot = true
+        match barrier {
+            Barrier.Short => size = 79
+            Barrier.Raw => snapshot = false
+            _ => {}
+        }
+        b.g->effect(
+            Op.MemCopy{
+                disp: 0,
+                from_disp: 0,
+                dest: dest,
+                source: FIRST,
+                bytes: size,
+                snapshot: snapshot,
+            },
+        )
+        match barrier {
+            Barrier.Call => {
+                let row = core::CallRow{ callee: 0, args: b.p->add_values([FIRST]), .. }
+                b.g->effect(Op.ForeignCall{ call: b.p->add_call(row) })
+            }
+            Barrier.Free => {
+                // Runtime free.
+                let row = core::CallRow{ callee: 32, args: b.p->add_values([FIRST]), .. }
+                b.g->effect(Op.RuntimeCall{ call: b.p->add_call(row) })
+            }
+            _ => {}
+        }
+        let n: ValueId = b->word(10)
+        match barrier {
+            Barrier.WrongEdge => {
+                let yes: BlockId = b.g->block([])
+                let no: BlockId = b.g->block([])
+                b->branch(b->compare(Comparison.Lt, SECOND, n), yes, no)
+                b->begin(yes)
+                b->ret(THIRD)
+                b->begin(no)
+            }
+            _ => b->guard(Predicate.Index{ pair: [SECOND, n] })
+        }
+        let offset: ValueId = b->math(Arithmetic.Mul, SECOND, b->word(8))
+        let ptr: ValueId = b->address(dest, offset)
+        b->ret(b.g->read_at(WORD, ptr, 0))
+        var counts = MemoryCounts{ .. }
+        try run_memory(b.g, mut b.p, true, mut counts)
+        testing::expect(counts.sources == 0)
     }
 }
