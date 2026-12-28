@@ -1,5 +1,6 @@
 import std
 import std::testing
+import kova_compiler::checker
 import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::lexer
@@ -33,4 +34,90 @@ test "file workers return diagnostics and layout in source order" (io: std::Io) 
     testing::expect(formats[0].text == null && formats[2].text == null)
     testing::expect(formats[1].text == "fn g() {}\n")
     testing::expect(!formats[1].unchanged && formats[3].unchanged)
+}
+
+// Clean and unformatted files, and errors in several.
+fn mixed_files() List<diag::Source> {
+    var sources = List<diag::Source>.new()
+    for i in 0..<40 {
+        let text: String
+        match i % 5 {
+            1 => text = "fn f${i}(){}\n"
+            2 => text = "fn f${i}( {\n}\n"
+            4 => text = "async fn f${i}() {}\nfn g${i}(){}\n"
+            _ => text = "fn f${i}() {}\n"
+        }
+        var src = diag::Source.init("${i}.kova", own text)
+        src.source_index = i
+        sources->push(own src)
+    }
+    return sources
+}
+
+fn (work: FileWork).described() String {
+    var sources = List<diag::Source>.new()
+    var lexed = List<lexer::Lexed>.new()
+    var reports = diag::DiagnosticList{ .. }
+    var formats = List<FileFormat>.new()
+    let units: List<tables::Unit>!parser::Error = work.publish(
+        mut sources,
+        mut lexed,
+        mut reports,
+        mut formats,
+    )
+    if units.error != null {
+        return "no units"
+    }
+    var out = ""
+    for i, u in units {
+        let text: String = formats[i].text.clone() ?? ""
+        out->append("${u.src.name} ${u.file.decls.len()} ${lexed[i].tokens.len()} ")
+        out->append("${formats[i].unchanged} ${text}\n")
+    }
+    for d in reports.items {
+        out->append("${d.file}:${d.line}:${d.col}: ${d.name}: ${d.message}\n")
+    }
+    return out
+}
+
+// A worker on a thread of its own reads the first `apart` files, then the caller reads the rest.
+fn read_apart(apart: usize, cpu: std::Cpu) String {
+    var sources: List<diag::Source> = mixed_files()
+    let n: usize = sources.len()
+    sources->keep_first(apart)
+    var rest: List<diag::Source> = mixed_files()
+    rest->drop_first(apart)
+    var lexed = List<lexer::Lexed>.new()
+    checker::lex_units(sources, [], mut lexed)
+    var later = List<lexer::Lexed>.new()
+    checker::lex_units(rest, [], mut later)
+    let work = FileWork{
+        queue: std::Mutex<FileQueue>.new(
+            FileQueue{
+                budget: host::Budget.fixed(2),
+                sources: own sources,
+                lexed: own lexed,
+                done: List<?ParsedFile>.filled(n, null),
+                ..
+            },
+        ),
+        declared: parser::Habits.new(),
+    }
+    taskgroup (cpu) {
+        spawn work.parse_apart(1)
+    }
+    lock mut work.queue {
+        testing::expect(work.queue.next == apart)
+        work.queue.sources->append(own rest)
+        work.queue.lexed->append(own later)
+    }
+    work.parse_files(0)
+    return work.described()
+}
+
+test "files read by several workers say what one says" (io: std::Io) {
+    let cpu = io.cpu()
+    let one: String = read_apart(0, cpu)
+    testing::expect(one.contains("fn f1() {}") && one.contains("2.kova:1:"))
+    testing::expect(one == read_apart(17, cpu) && one == read_apart(40, cpu))
 }

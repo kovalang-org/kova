@@ -1,5 +1,6 @@
 //! Once the package's type names are known, each file owns its tree and its diagnostics.
 //! Publish both in source order. Only the command knows which format results to report.
+import c
 import std
 import std::mem
 import kova_compiler::ast
@@ -38,6 +39,12 @@ struct FileQueue {
     sources: List<diag::Source>,
     lexed: List<lexer::Lexed>,
     done: List<?ParsedFile>,
+}
+
+// What the threads share.
+struct FileWork {
+    queue: std::Mutex<FileQueue>,
+    declared: parser::Habits,
 }
 
 fn formatted_files(
@@ -81,28 +88,41 @@ fn parallel_files(
 ) List<tables::Unit>!parser::Error {
     let workers: usize = budget.workers
     let n: usize = sources.len()
-    let queue = std::Mutex<FileQueue>.new(
-        FileQueue{
-            budget: own budget,
-            sources: mem::replace(mut sources, List<diag::Source>.new()),
-            lexed: mem::replace(mut lexed, List<lexer::Lexed>.new()),
-            done: List<?ParsedFile>.filled(n, null),
-            ..
-        },
-    )
+    let work = FileWork{
+        queue: std::Mutex<FileQueue>.new(
+            FileQueue{
+                budget: own budget,
+                sources: mem::replace(mut sources, List<diag::Source>.new()),
+                lexed: mem::replace(mut lexed, List<lexer::Lexed>.new()),
+                done: List<?ParsedFile>.filled(n, null),
+                ..
+            },
+        ),
+        declared: declared,
+    }
     taskgroup (cpu) {
         for rank in 1..<workers {
-            spawn parse_files(queue, declared, rank)
+            spawn work.parse_apart(rank)
         }
-        parse_files(queue, declared, 0)
+        work.parse_files(0)
     }
+    return try work.publish(mut sources, mut lexed, mut reports, mut formats)
+}
+
+// What the workers made of the files, in source order.
+fn (work: FileWork).publish(
+    sources: mut List<diag::Source>,
+    lexed: mut List<lexer::Lexed>,
+    reports: mut diag::DiagnosticList,
+    formats: mut List<FileFormat>,
+) List<tables::Unit>!parser::Error {
     var units = List<tables::Unit>.new()
-    units->reserve(n)
-    formats->reserve(n)
-    lock mut queue {
-        mem::swap(mut lexed, mut queue.lexed)
-        mem::swap(mut sources, mut queue.sources)
-        for slot in mut queue.done {
+    lock mut work.queue {
+        units->reserve(work.queue.done.len())
+        formats->reserve(work.queue.done.len())
+        mem::swap(mut lexed, mut work.queue.lexed)
+        mem::swap(mut sources, mut work.queue.sources)
+        for slot in mut work.queue.done {
             let row: ?ParsedFile = mem::replace(mut slot, null)
             if row == null {
                 return parser::Error.Syntax
@@ -115,22 +135,42 @@ fn parallel_files(
     return units
 }
 
-fn parse_files(queue: std::Mutex<FileQueue>, declared: parser::Habits, rank: usize) {
+// A task's thread stays, idle, and keeps what its heap has free. So a worker is a thread that ends
+// with its files: the rest of the command then allocates from what it leaves.
+#c(blocks)
+fn (work: FileWork).parse_apart(rank: usize) {
+    var worker = Worker{ rank: rank, .. }
+    // If it can't start, the other workers read every file.
+    c::kovac_host_fresh_stack(parse_on_thread, mut worker, work, null)
+}
+
+c fn parse_on_thread(worker: mut Worker, work: FileWork, _: ?AnyPtr) {
+    work.parse_files(worker.rank)
+    worker.ended = true
+}
+
+// `ended` is written only so that C can take a worker as `mut`, as it calls the function.
+struct Worker {
+    rank: usize,
+    ended: bool = false,
+}
+
+fn (work: FileWork).parse_files(rank: usize) {
     var reader = parser::ParseWorkspace.new()
     var writer = parser::FormatWorkspace.new()
     for {
         let i: usize
         var src = diag::Source.empty()
         var run = lexer::Lexed.empty()
-        lock mut queue {
-            queue.budget->lower()
-            i = queue.next
-            if i == queue.sources.len() || rank >= queue.budget.workers {
+        lock mut work.queue {
+            work.queue.budget->lower()
+            i = work.queue.next
+            if i == work.queue.sources.len() || rank >= work.queue.budget.workers {
                 return
             }
-            queue.next += 1
-            mem::swap(mut src, mut queue.sources[i])
-            mem::swap(mut run, mut queue.lexed[i])
+            work.queue.next += 1
+            mem::swap(mut src, mut work.queue.sources[i])
+            mem::swap(mut run, mut work.queue.lexed[i])
         }
         var reports = diag::DiagnosticList{ .. }
         let file: ast::File!parser::Error = reader->parse(
@@ -138,7 +178,7 @@ fn parse_files(queue: std::Mutex<FileQueue>, declared: parser::Habits, rank: usi
             mut run.tokens,
             mut reports,
             false,
-            declared,
+            work.declared,
         )
         if file.error != null {
             return
@@ -154,9 +194,9 @@ fn parse_files(queue: std::Mutex<FileQueue>, declared: parser::Habits, rank: usi
                 parser::Outcome.Bug => {}
             }
         }
-        lock mut queue {
-            queue.lexed[i] = own run
-            queue.done[i] = ParsedFile{
+        lock mut work.queue {
+            work.queue.lexed[i] = own run
+            work.queue.done[i] = ParsedFile{
                 unit: tables::Unit{ src: own src, file: own file, .. },
                 reports: own reports,
                 format: own format,
