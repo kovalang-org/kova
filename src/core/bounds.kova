@@ -1,10 +1,11 @@
 //! Small, use-site bounds for integers. A dominating taken test of integers describes the current
 //! SSA value, not an induction hypothesis about its next value. A lower bound on a parameter must
-//! hold on every incoming edge. There is no loop fixed point and no speculation onto an exit. A
-//! checked operation's value exists only once its check passed, so it lies in its type. Definitions
-//! bound signed values too: a constant, a conversion that keeps its operand's value (`i64(x)` of an
-//! `i32` is within ±2^31), exact arithmetic of bounded operands, bits kept or shifted out of them
-//! (`x & 63`, `x >> 58`, `x % 64`).
+//! hold on every incoming edge; its range is that of the values passed to it, by their definitions
+//! alone. There is no loop fixed point and no speculation onto an exit. A checked operation's value
+//! exists only once its check passed, so it lies in its type. Definitions bound signed values too:
+//! a constant, a conversion that keeps its operand's value (`i64(x)` of an `i32` is within ±2^31),
+//! exact arithmetic of bounded operands, bits kept or shifted out of them (`x & 63`, `x >> 58`,
+//! `x % 64`).
 
 import std
 import std::math
@@ -12,6 +13,9 @@ import std::math
 const MAX_WALK: usize = 48
 const MAX_TESTS: usize = 12
 const MAX_EXPRESSION: u8 = 6
+// The parameters and edges a parameter's values are followed through.
+const MAX_JOINED: usize = 8
+const MAX_EDGES: usize = 24
 // A loop test far above a run of byte reads still bounds them: one block or more per byte, 32 bytes
 // a block of a hash.
 const MAX_SEARCH: usize = 160
@@ -406,10 +410,12 @@ fn (ix: Index).one_value(g: Graph, x: ValueId, y: ValueId) bool {
 pub struct Facts {
     pub tests: [12]Test,
     pub len: usize = 0,
+    // Whether a parameter's range may be read from the values passed to it: not again for those.
+    joins: bool = true,
 }
 
 pub fn Facts.new() Facts {
-    return Facts{ tests: [12]Test.filled(Test{ .. }), len: 0 }
+    return Facts{ tests: [12]Test.filled(Test{ .. }), .. }
 }
 
 // Normalize `value < bound` / `value <= bound`, and `x != 0` on its unequal side as `0 < x`. A
@@ -972,6 +978,66 @@ fn (f: Facts).at_least(g: Graph, ix: Index, xs: [2]ValueId) bool {
     return false
 }
 
+// The range of a parameter as that of all values passed to it, through other parameters too: at any
+// time it holds one of them. Their definitions alone count, as a test above the use says nothing of
+// an earlier trip. Null if they may be anything.
+fn (f: Facts).joined(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Range {
+    if !f.joins || depth == 0 {
+        return null
+    }
+    let whole: ?Range = Range.full(g.lane(v))
+    var alone = Facts.new()
+    alone.joins = false
+    var params = [8]ValueId.filled(v)
+    var len: usize = 1
+    var edges: usize = 0
+    var out: ?Range = null
+    var at: usize = 0
+    for at < len {
+        let param: ValueId = params[at]
+        at += 1
+        let def: ?Def = ix.definition(param)
+        if def == null {
+            return null
+        }
+        let run: Run<ValueId> = g.basic(def.block).params
+        let preds: []BlockId = ix.preds(def.block)
+        edges += preds.len()
+        if param.index < run.start || param.index >= run.start + run.count || edges > MAX_EDGES {
+            return null
+        }
+        for pred in preds {
+            let term: Term = g.term_at(pred)
+            let next: ValueId
+            match term {
+                Term.Jump => next = p.values(term.args)[usize(param.index - run.start)]
+                _ => return null
+            }
+            if params[0..<len].contains(next) {
+                continue
+            }
+            if ix.op(g, next) == null {
+                if len == MAX_JOINED {
+                    return null
+                }
+                params[len] = next
+                len += 1
+                continue
+            }
+            let r: ?Range = alone.get(g, p, ix, next, depth - 1)
+            if r == null {
+                return null
+            }
+            let so_far: Range = out ?? r
+            out = Range{ lo: so_far.lo.min(r.lo), hi: so_far.hi.max(r.hi) }
+            if out == whole {
+                return null
+            }
+        }
+    }
+    return out
+}
+
 fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Range {
     let ty: Lane = g.lane(v)
     let whole: ?Range = Range.full(ty)
@@ -1035,6 +1101,10 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
             let least: ?u64 = f.counts_from(g, p, ix, v)
             if least != null {
                 r.lo = r.lo.max(ty.value_of(least))
+            }
+            let passed: ?Range = f.joined(g, p, ix, v, depth)
+            if passed != null {
+                r = Range{ lo: r.lo.max(passed.lo), hi: r.hi.min(passed.hi) }
             }
         }
         _ => {}

@@ -427,6 +427,57 @@ test "a checked sum is at least its operands' least, a wrapping one is not" {
     }
 }
 
+// How a loop's second value goes on to the next pass.
+enum Carry implements std::Equality {
+    Masked,
+    Checked,
+    Wrapping,
+    Swapped,
+    Kept,
+    Input,
+}
+
+// Whether `y * 256` fits in 16 bits for a loop's `y`, 3 at first as its `x` is, where `x` goes on
+// masked to a byte and `y` as `carry` says: it fits for a byte and for nothing larger.
+fn (carry: Carry).cell_fits() bool!Fault {
+    let ty: Lane = sized_lane(false, 16)
+    var b = ProofGraph.of([ty, ty])
+    let start: ValueId = b.g->emit(ty, Op.Iconst{ bits: 3 })
+    let mask: ValueId = b.g->emit(ty, Op.Iconst{ bits: 255 })
+    let width: ValueId = b.g->emit(ty, Op.Iconst{ bits: 256 })
+    let head: BlockId = b.g->block([ty, ty])
+    b.g->end(Term.Jump{ to: head, args: b.p->add_values([start, start]) })
+    b.g->begin(head)
+    let first: u32 = b.g.basic(head).params.start
+    let y = ValueId{ index: first }
+    let x = ValueId{ index: first + 1 }
+    let moved: ValueId = b->math(Arithmetic.Add, [x, INPUT_A], null)
+    let next: ValueId = b->math(Arithmetic.BitAnd, [moved, mask], null)
+    let more: ValueId
+    match carry {
+        Carry.Masked => more = b->math(Arithmetic.BitAnd, [INPUT_A, mask], null)
+        Carry.Checked => more = b->checked(Arithmetic.Add, [y, mask])
+        Carry.Wrapping => more = b->math(Arithmetic.Add, [y, mask], null)
+        Carry.Swapped => more = x
+        Carry.Kept => more = y
+        Carry.Input => more = INPUT_B
+    }
+    let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Mul, pair: [y, width] })
+    b->math(Arithmetic.Mul, [y, width], at)
+    b->side(b->compare(Comparison.Lt, INPUT_A, INPUT_B), true)
+    b.g->end(Term.Jump{ to: head, args: b.p->add_values([more, next]) })
+    return try b.proves(at, CheckWitness.Interval{ edges: Edges.new(0) })
+}
+
+test "a loop's value is bounded by all values passed to it, not by its start" {
+    testing::expect(try Carry.Masked.cell_fits())
+    testing::expect(try Carry.Swapped.cell_fits())
+    testing::expect(try Carry.Kept.cell_fits())
+    testing::expect(!try Carry.Checked.cell_fits())
+    testing::expect(!try Carry.Wrapping.cell_fits())
+    testing::expect(!try Carry.Input.cell_fits())
+}
+
 test "a compared count proves a check of the count read again only if nothing wrote it" {
     for clobber in [false, true] {
         var b = ProofGraph.of([WORD])
