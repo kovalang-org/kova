@@ -19,15 +19,10 @@ struct Places {
     memory: ?Memory = null,
     // Per block: a guard whose check goes (empty: none).
     dropped: List<bool> = List<bool>.new(),
-    // Per dropped guard: the taken side that proves it, if one is needed.
-    edges: List<?BlockId> = List<?BlockId>.new(),
+    // Per block: a dropped guard's proof, for the verifier to replay.
+    proofs: List<?CheckWitness> = List<?CheckWitness>.new(),
     // Per value: the address of a dropped guard's item.
     addresses: List<?Address> = List<?Address>.new(),
-}
-
-// A taken edge proving a dropped check, when the proof needs one.
-struct CheckEdge {
-    side: ?BlockId,
 }
 
 fn (pl: mut Places)->inspect(g: Graph, p: Payloads, ix: Index, inputs: u32) {
@@ -50,9 +45,12 @@ fn Places.find(g: Graph, p: Payloads, ix: Index, inputs: u32, enabled: bool) Pla
             continue
         }
         let facts: Facts = core::Facts.at(g, p, ix, item.guard)
+        // A row and a column are bounded by a test each.
+        let scaled: bool = looped && facts.len >= 2 && facts.scaled_index(g, p, ix, pair)
         if pl.memory == null {
             if (
-                facts.index_edge(g, p, ix, pair, core::Screen{}) == null
+                !scaled
+                && facts.index_edge(g, p, ix, pair, core::Screen{}) == null
                 && !offset_candidate(g, p, ix, pair, facts)
             ) {
                 continue
@@ -63,17 +61,23 @@ fn Places.find(g: Graph, p: Payloads, ix: Index, inputs: u32, enabled: bool) Pla
         if memory == null {
             panic("memory was inspected")
         }
-        var side: ?BlockId = facts.index_edge(g, p, ix, pair, memory)
-        if side == null {
-            let found: ?core::Premise = ix.search(g, p, item.guard, Below{ pair: pair }, memory)
-            if found == null {
-                continue
+        let proof: CheckWitness
+        if scaled {
+            proof = CheckWitness.Interval{ edges: facts.edges() }
+        } else {
+            var side: ?BlockId = facts.index_edge(g, p, ix, pair, memory)
+            if side == null {
+                let found: ?core::Premise = ix.search(g, p, item.guard, Below{ pair: pair }, memory)
+                if found == null {
+                    continue
+                }
+                side = found.side
             }
-            side = found.side
+            proof = CheckWitness.TakenBounds{ side: side }
         }
         if pl.dropped.len() == 0 {
             pl.dropped = List<bool>.filled(g.block_rows().len(), false)
-            pl.edges = List<?BlockId>.filled(g.block_rows().len(), null)
+            pl.proofs = List<?CheckWitness>.filled(g.block_rows().len(), null)
             pl.addresses = List<?Address>.filled(g.lane_rows().len(), null)
         }
         let elem: ?Op = ix.op(g, item.pointer)
@@ -83,7 +87,7 @@ fn Places.find(g: Graph, p: Payloads, ix: Index, inputs: u32, enabled: bool) Pla
             null, _ => panic("an item receipt's address is not an offset")
         }
         pl.dropped[usize(item.guard.index)] = true
-        pl.edges[usize(item.guard.index)] = side
+        pl.proofs[usize(item.guard.index)] = proof
         pl.addresses[usize(item.pointer.index)] = Address{
             base: memory.origin(g, p, ix, base),
             index: pair[0],
@@ -109,11 +113,11 @@ fn index_pair(g: Graph, p: Payloads, guard: BlockId) [2]ValueId {
     panic("an item receipt's guard is not an index check")
 }
 
-fn (pl: Places).edge(b: BlockId) ?CheckEdge {
-    if pl.dropped.len() != 0 && pl.dropped[usize(b.index)] {
-        return CheckEdge{ side: pl.edges[usize(b.index)] }
+fn (pl: Places).proof(b: BlockId) ?CheckWitness {
+    if pl.proofs.len() == 0 {
+        return null
     }
-    return null
+    return pl.proofs[usize(b.index)]
 }
 
 fn in_slot(g: Graph, ix: Index, count: ValueId) bool {

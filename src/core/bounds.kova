@@ -645,6 +645,122 @@ fn (delta: Num).within_offset(margin: u64, k: u64, strict: bool) bool {
     return k == u64.MAX || delta.at_most(Num.of(k + 1))
 }
 
+// What a test of a row number against `count / stride - k` says:
+// `(row + margin) * stride <= count`, where `margin` is `k`, and one more if the test is strict.
+// The quotient rounds down, so the count need not be a multiple of the stride. The subtraction must
+// be checked: wrapped, it would leave a limit past every row. A constant count less `k` has the
+// stride one.
+struct Rows {
+    count: ValueId,
+    stride: u64,
+    margin: u64,
+}
+
+fn (t: Test).rows(g: Graph, ix: Index) ?Rows {
+    let ty: Lane = g.lane(t.bound)
+    if !ty.unsigned() {
+        return null
+    }
+    var v: ValueId = t.bound
+    var margin = u64(t.strict)
+    let a: ?Op = ix.op(g, v)
+    match a {
+        Op.Arithmetic => {
+            if a.kind == Arithmetic.Sub && a.checked_at != null {
+                let k: ?u64 = ix.constant(g, a.pair[1])
+                if k == null || k == u64.MAX {
+                    return null
+                }
+                margin += k & ty.mask()
+                v = a.pair[0]
+            }
+        }
+        null, _ => return null
+    }
+    if ix.constant(g, v) != null {
+        return Rows{ count: v, stride: 1, margin: margin }
+    }
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.Div {
+                let stride: u64 = (ix.constant(g, op.pair[1]) ?? 0) & ty.mask()
+                if stride != 0 {
+                    return Rows{ count: op.pair[0], stride: stride, margin: margin }
+                }
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
+// Whether the index `row * stride + a + b - c …` is below the length, from a test of the row
+// against that length's quotient and the largest sum of the other terms: `row * stride` is at most
+// `length - margin * stride`, so terms below `margin * stride` stay inside. Only an upper bound is
+// needed, which a wrapping addition or multiplication can't pass; a subtraction must fit, as a
+// wrapped one is larger. Below a constant length the index's own range decides.
+pub fn (f: Facts).scaled_index(g: Graph, p: Payloads, ix: Index, pair: [2]ValueId) bool {
+    var v: ValueId = pair[0]
+    let ty: Lane = g.lane(v)
+    if !ty.unsigned() {
+        return false
+    }
+    var delta = Num.of(1)  // index + 1 <= row * stride + delta
+    for _ in 0..<MAX_EXPRESSION {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.Arithmetic => {
+                let rhs: ValueId = op.pair[1]
+                if op.kind == Arithmetic.Mul {
+                    let stride: u64 = (ix.constant(g, rhs) ?? 0) & ty.mask()
+                    let length: ?u64 = ix.constant(g, pair[1])
+                    if length != null {
+                        let r: ?Range = f.range(g, p, ix, pair[0])
+                        return r != null && r.hi < Num.of(length & ty.mask())
+                    }
+                    for i in 0..<f.len {
+                        let edge: Test = f.tests[i]
+                        if edge.value != op.pair[0] {
+                            continue
+                        }
+                        let rows: ?Rows = edge.rows(g, ix)
+                        if rows != null && rows.count == pair[1] && rows.stride == stride {
+                            let room: ?Num = Num.of(rows.margin).times(Num.of(stride))
+                            if room != null && delta.at_most(room) {
+                                return true
+                            }
+                        }
+                    }
+                    return false
+                }
+                if op.kind != Arithmetic.Add && op.kind != Arithmetic.Sub {
+                    return false
+                }
+                let r: ?Range = f.range(g, p, ix, rhs)
+                if r == null {
+                    return false
+                }
+                var offset: Num = r.hi
+                if op.kind == Arithmetic.Sub {
+                    if op.checked_at == null && !f.fits(g, p, ix, op.kind, op.pair) {
+                        return false
+                    }
+                    offset = r.lo.negate()
+                }
+                let sum: ?Num = delta.plus(offset)
+                if sum == null {
+                    return false
+                }
+                delta = sum
+                v = op.pair[0]
+            }
+            null, _ => return false
+        }
+    }
+    return false
+}
+
 struct Decrement {
     from: ValueId,
     k: u64,
@@ -846,6 +962,19 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
             }
         } else if edge.value == v {
             r.hi = r.hi.min(cap)
+            if bound_bits == null {
+                // The longest count its type holds limits the row by itself, so that the products
+                // and sums of an index can be shown to fit.
+                let rows: ?Rows = edge.rows(g, ix)
+                if rows != null {
+                    let top: u64 = (
+                        ((ix.constant(g, rows.count) ?? ty.mask()) & ty.mask()) / rows.stride
+                    )
+                    if rows.margin <= top {
+                        r.hi = r.hi.min(Num.of(top - rows.margin))
+                    }
+                }
+            }
         } else {
             let o: ?Offset = ix.offset_of(g, edge.value)
             if o != null {

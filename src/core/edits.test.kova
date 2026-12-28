@@ -58,6 +58,7 @@ fn (b: mut ProofGraph)->guard(pred: Predicate) BlockId {
     match pred {
         Predicate.Index => reason = PanicReason.Index{ pair: pred.pair }
         Predicate.Slice => reason = PanicReason.Slice{ bounds: pred.bounds }
+        Predicate.Nonzero => reason = PanicReason.Message{ text: b.p->add_data("division by zero") }
         Predicate.Conversion => {
             reason = PanicReason.Message{ text: b.p->add_data("conversion out of range") }
         }
@@ -782,5 +783,148 @@ test "a loop-carried value has only its lane's range" {
         b.g->end(Term.Jump{ to: head, args: b.p->add_values([next]) })
         let witness = CheckWitness.Interval{ edges: Edges.new(0) }
         testing::expect(try b.proves(at, witness) == (ty == half))
+    }
+}
+
+test "a scaled index needs both bounds, the right stride and enough space for its offset" {
+    for stride in [_]u64([17, 18]) {
+        for add in [_]u64([17, 18]) {
+            var b = ProofGraph.of([WORD, WORD, WORD])
+            let width: ValueId = b->word(17)
+            let check: BlockId = b->guard(Predicate.Nonzero{ value: width })
+            let rows: ValueId = b->math(Arithmetic.Div, [INPUT_C, width], check)
+            let limit: ValueId = b->checked(Arithmetic.Sub, [rows, b->word(1)])
+            let y: Sides = b->side(b->compare(Comparison.Lt, INPUT_A, limit), true)
+            let x: Sides = b->side(b->compare(Comparison.Lt, INPUT_B, width), true)
+            let base: ValueId = b->checked(Arithmetic.Mul, [INPUT_A, b->word(stride)])
+            let i: ValueId = b->checked(Arithmetic.Add, [base, INPUT_B])
+            let j: ValueId = b->checked(Arithmetic.Add, [i, b->word(add)])
+            let at: BlockId = b->index_check(j, INPUT_C)
+            b->ret()
+            var edges = Edges.new(2)
+            edges.blocks[0] = y.here
+            edges.blocks[1] = x.here
+            testing::expect(
+                try b.proves(at, CheckWitness.Interval{ edges: edges })
+                == (stride == 17 && add == 17),
+            )
+            testing::expect(!try b.proves(at, interval(y.here)))
+            testing::expect(!try b.proves(at, interval(x.here)))
+            edges.blocks[1] = x.other
+            testing::expect(!try b.proves(at, CheckWitness.Interval{ edges: edges }))
+        }
+    }
+}
+
+// Bounded rows and columns, including room for a one-cell halo. Test the proof against the original
+// operands, not just the code after rewriting.
+fn grid_check(shift: u64, lower: bool, dynamic: bool, wrapping: bool, change: bool) bool!Fault {
+    var b = ProofGraph.of([WORD, WORD, WORD, WORD])
+    let one: ValueId = b->word(1)
+    let width: ValueId
+    if dynamic {
+        width = ValueId{ index: 3 }
+    } else {
+        width = b->word(17)
+    }
+    let check: BlockId = b->guard(Predicate.Nonzero{ value: width })
+    let rows: ValueId = b->math(Arithmetic.Div, [INPUT_C, width], check)
+    let limit: ValueId
+    if wrapping {
+        limit = b->math(Arithmetic.Sub, [rows, one], null)
+    } else {
+        limit = b->checked(Arithmetic.Sub, [rows, one])
+    }
+    var edges = Edges.new(4)
+    edges.blocks[0] = b->side(b->compare(Comparison.Lt, INPUT_A, limit), true).here
+    edges.blocks[1] = b->side(b->compare(Comparison.Lt, INPUT_B, b->word(16)), true).here
+    edges.blocks[2] = b->side(b->compare(Comparison.Lt, b->word(0), INPUT_A), true).here
+    edges.blocks[3] = b->side(b->compare(Comparison.Lt, b->word(0), INPUT_B), true).here
+    let base: ValueId = b->math(Arithmetic.Mul, [INPUT_A, width], null)
+    var x: ValueId = INPUT_B
+    if change {
+        x = b->math(Arithmetic.Add, [x, one], null)
+    }
+    let i: ValueId = b->math(Arithmetic.Add, [base, x], null)
+    let j: ValueId
+    if lower {
+        j = b->math(Arithmetic.Sub, [i, b->word(shift)], null)
+    } else {
+        j = b->math(Arithmetic.Add, [i, b->word(shift)], null)
+    }
+    let at: BlockId = b->index_check(j, INPUT_C)
+    b->ret()
+    return try b.proves(at, CheckWitness.Interval{ edges: edges })
+}
+
+test "scaled indices keep both borders, changed counters and wrapping limits distinct" {
+    for lower in [false, true] {
+        testing::expect(try grid_check(18, lower, false, false, false))
+        testing::expect(!try grid_check(19, lower, false, false, false))
+        testing::expect(!try grid_check(18, lower, true, false, false))
+        testing::expect(!try grid_check(18, lower, false, true, false))
+    }
+    testing::expect(!try grid_check(18, false, false, false, true))
+}
+
+// Whether the check of `row * stride + col + offset` below a count is proved, where `row` is below
+// (or at most) `count / stride - less` and `col` is below 3.
+fn grid_proved(stride: u64, less: u64, inclusive: bool, offset: u64, literal: ?u64) bool!Fault {
+    var b = ProofGraph.of([WORD, WORD, WORD])
+    var count: ValueId = INPUT_C
+    if literal != null {
+        count = b->word(literal)
+    }
+    let width: ValueId = b->word(stride)
+    let nonzero: BlockId = b->guard(Predicate.Nonzero{ value: width })
+    var limit: ValueId = b->math(Arithmetic.Div, [count, width], nonzero)
+    if less != 0 {
+        limit = b->checked(Arithmetic.Sub, [limit, b->word(less)])
+    }
+    let kind: Comparison
+    if inclusive {
+        kind = Comparison.Le
+    } else {
+        kind = Comparison.Lt
+    }
+    var edges = Edges.new(2)
+    edges.blocks[0] = b->side(b->compare(kind, INPUT_A, limit), true).here
+    edges.blocks[1] = b->side(b->compare(Comparison.Lt, INPUT_B, b->word(3)), true).here
+    let base: ValueId = b->math(Arithmetic.Mul, [INPUT_A, width], null)
+    let cell: ValueId = b->math(Arithmetic.Add, [base, INPUT_B], null)
+    let index: ValueId = b->math(Arithmetic.Add, [cell, b->word(offset)], null)
+    let at: BlockId = b->index_check(index, count)
+    b->ret()
+    return try b.proves(at, CheckWitness.Interval{ edges: edges })
+}
+
+// The same claim by its last row and column: null if no row passes the test.
+fn grid_holds(stride: u64, less: u64, inclusive: bool, offset: u64, count: u64) ?bool {
+    let above: u64 = less + u64(!inclusive)
+    if count / stride < above {
+        return null
+    }
+    return (count / stride - above) * stride + 2 + offset < count
+}
+
+test "a scaled index is proved exactly where its last cell is inside every count" {
+    for stride in u64(1)..=5 {
+        for less in u64(0)..=2 {
+            for inclusive in [false, true] {
+                for offset in u64(0)..=12 {
+                    var all = true
+                    for count in u64(0)..<60 {
+                        let holds: ?bool = grid_holds(stride, less, inclusive, offset, count)
+                        all = all && holds != false
+                        if holds != null && count % 7 == 3 {
+                            testing::expect(
+                                try grid_proved(stride, less, inclusive, offset, count) == holds,
+                            )
+                        }
+                    }
+                    testing::expect(try grid_proved(stride, less, inclusive, offset, null) == all)
+                }
+            }
+        }
     }
 }
