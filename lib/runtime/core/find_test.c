@@ -2,8 +2,9 @@
 // `kova_find_control` and `kova_find` (`find.h`) against byte loops: every alignment and
 // length 0..64 (and lengths about each multiple of 32 to 800) with the byte or part at each
 // place and outside the range, ranges that end or start at a page with no access beside it,
-// random ranges, and a part whose rare bytes are everywhere; on x86-64 with SSE2 alone and with
-// AVX2. `system_cc.test.kova`'s test compiles and runs it.
+// ranges that cross from one page into the next, random ranges, and a part whose rare bytes are
+// everywhere; on x86-64 with SSE2 alone and with AVX2. `system_cc.test.kova`'s test compiles and
+// runs it.
 #define _GNU_SOURCE
 // The wider blocks from 256 bytes in, not a KB, so the lengths below reach them.
 #define KOVA_FIND_WIDE_FROM 256
@@ -183,6 +184,30 @@ static void pages(void) {
     hi[-1] = 'b';
     check(lo, page, 'b', "whole page, last");
     munmap(map, 3 * page);
+}
+
+// Ranges that start in the last 32 bytes of a 4 KiB page and go on into the next, both mapped: the
+// first look is then an aligned block that holds fewer than 16 bytes of the range. The byte
+// nowhere, everywhere outside the range, and at each place.
+static void crossings(void) {
+    static _Alignas(4096) uint8_t buf[2 * 4096];
+    for (size_t before = 0; before <= 32; before++) {
+        uint8_t *items = buf + 4096 - before;
+        for (size_t count = 0; count <= 200; count++) {
+            memset(buf, 'x', sizeof buf);
+            check(items, count, 'b', "crossing, absent");
+            memset(buf, 'b', sizeof buf);
+            memset(items, 'x', count);
+            check(items, count, 'b', "crossing, outside");
+            items[-1] = items[count] = 'x';
+            check(items, count, 'b', "crossing, outside, past the next");
+            for (size_t i = 0; i < count; i++) {
+                items[i] = 'b';
+                check(items, count, 'b', "crossing, one");
+                items[i] = 'x';
+            }
+        }
+    }
 }
 
 // Random ranges of a random buffer over a few byte values, so most searches end in a match
@@ -417,6 +442,7 @@ static void asked(size_t got, size_t want, const char *what, uint32_t set) {
 static void byte_all(void) {
     alignments();
     pages();
+    crossings();
     random_ranges();
 }
 
