@@ -164,10 +164,23 @@ struct MemRoot {
     exact: bool = true,
 }
 
+fn MemRoot.new(slot: bool, id: usize, offset: i64) MemRoot {
+    return MemRoot{ slot: slot, id: id, offset: offset, exact: exact_offset(offset) }
+}
+
+// A place in an access at `r`. The offset of an inexact root says nothing, and
+// adding to it could overflow.
 fn (r: MemRoot).at(delta: u32) MemRoot {
+    if !r.exact {
+        return r
+    }
     var out: MemRoot = r
     out.offset += i64(delta)
     return out
+}
+
+fn (r: MemRoot).range(bytes: u32) ByteRange {
+    return ByteRange{ start: r.offset, len: bytes }
 }
 
 enum Content {
@@ -193,6 +206,10 @@ struct MemEntry {
     derived: bool = false,
     far: bool = false,
     loaded: bool = false,
+}
+
+fn (e: MemEntry).range() ByteRange {
+    return e.root.range(e.bytes)
 }
 
 enum MemAct {
@@ -417,20 +434,16 @@ fn (m: MemoryPass).memory_place(g: Graph, ix: Index, pointer: ValueId, disp: u32
     for _ in 0..<16 {
         let op: ?Op = ix.op(g, v)
         match op {
-            Op.SlotAddr => {
-                return MemRoot{ slot: true, id: usize(op.slot.index), offset: offset, .. }
-            }
+            Op.SlotAddr => return MemRoot.new(true, usize(op.slot.index), offset)
             Op.PtrAdd => {
                 let bits: ?u64 = ix.step(g, op.pair[1])
                 if bits == null {
-                    return MemRoot{ slot: false, id: m.canon[usize(v.index)], offset: offset, .. }
+                    return MemRoot.new(false, m.canon[usize(v.index)], offset)
                 }
                 offset = offset +% i64.wrap(bits)
                 v = op.pair[0]
             }
-            null, _ => {
-                return MemRoot{ slot: false, id: m.canon[usize(v.index)], offset: offset, .. }
-            }
+            null, _ => return MemRoot.new(false, m.canon[usize(v.index)], offset)
         }
     }
     if slot != null {
@@ -444,7 +457,7 @@ fn (m: MemoryPass).may_alias(x: MemRoot, xb: u32, y: MemRoot, yb: u32) bool {
         if !x.exact || !y.exact {
             return true
         }
-        return x.offset < y.offset + i64(yb) && y.offset < x.offset + i64(xb)
+        return x.range(xb).overlaps(y.range(yb))
     }
     if x.slot && y.slot {
         return false
@@ -592,10 +605,7 @@ fn (m: mut MemoryPass)->kill(k: usize) {
             Content.Value => continue
             _ => {}
         }
-        if (
-            o.root.offset >= e.root.offset + i64(e.bytes)
-            || e.root.offset >= o.root.offset + i64(o.bytes)
-        ) {
+        if !o.range().overlaps(e.range()) {
             continue
         }
         m.entries[j].dead = true
@@ -643,7 +653,7 @@ fn (m: mut MemoryPass)->write_covered(at: MemRoot, bytes: u32, covered: bool) !M
             && e.root.exact
             && at.slot == e.root.slot
             && at.id == e.root.id
-            && (at.offset > e.root.offset || at.offset + i64(bytes) < e.root.offset + i64(e.bytes))
+            && !at.range(bytes).holds(e.range())
         )
         if partial {
             m.kills->push(k)
@@ -701,7 +711,7 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
     if !at.exact {
         return null
     }
-    let bytes: i64 = i64(ty.bytes(g.width))
+    let wanted: ByteRange = at.range(ty.bytes(g.width))
     let count: usize = m.scope().len()
     try m->spend(count)
     var k: usize = m.entries.len()
@@ -711,10 +721,10 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
         if e.dead || e.root.slot != at.slot || e.root.id != at.id {
             continue
         }
-        if at.offset >= e.root.offset + i64(e.bytes) || e.root.offset >= at.offset + bytes {
+        if !e.range().overlaps(wanted) {
             continue
         }
-        if e.root.offset > at.offset || at.offset + bytes > e.root.offset + i64(e.bytes) {
+        if !e.range().holds(wanted) {
             if e.derived || e.loaded {
                 continue
             }
@@ -785,7 +795,10 @@ fn (m: MemoryPass).rereadable(snapshot: bool, bytes: u32, from: MemRoot) bool {
 }
 
 fn (m: MemoryPass).within(at: MemRoot, bytes: u32) bool {
-    return !at.slot && at.exact && at.offset >= 0 && at.offset + i64(bytes) <= i64(m.extent[at.id])
+    if at.slot || !at.exact {
+        return false
+    }
+    return ByteRange{ start: 0, len: m.extent[at.id] }.holds(at.range(bytes))
 }
 
 fn (m: mut MemoryPass)->preorder(g: Graph, ix: Index) List<BlockId> {
@@ -1375,7 +1388,7 @@ fn (m: mut MemoryPass)->recipe(
                 _ => {}
             }
             var x: i64 = math::max(e.root.offset, at.offset)
-            let hi: i64 = math::min(e.root.offset + i64(e.bytes), at.offset + i64(bytes))
+            let hi: i64 = math::min(e.range().end(), at.range(bytes).end())
             for x < hi {
                 let o = usize(x - at.offset)
                 if writers[o] == MEMORY_NONE || (loaded && writers[o] == MEMORY_HELD) {
@@ -1438,6 +1451,7 @@ fn (m: mut MemoryPass)->recipe(
                 if (
                     depth >= MAX_CHASE
                     || !from.slot
+                    || !from.exact
                     || !try m->recipe(g, ix, from, n, pos, depth + 1)
                 ) {
                     m.pieces->keep_first(undo)
@@ -1497,7 +1511,7 @@ fn (m: mut MemoryPass)->written_bytes(g: Graph, ix: Index, slot: usize) []bool i
                 break
             }
             let lo: i64 = math::clamp(r.offset, 0, i64(out.len()))
-            let hi: i64 = math::clamp(r.offset + i64(bytes), 0, i64(out.len()))
+            let hi: i64 = math::clamp(r.range(bytes).end(), 0, i64(out.len()))
             for k in usize(lo)..<usize(hi) {
                 out[k] = true
             }
@@ -1765,7 +1779,7 @@ fn (m: mut MemoryPass)->place(
         }
         counts.lanes += u32(lanes.len())
         for x in memory_below(needs, range) {
-            let lane: ?MemLane = memory_lane(g, ix, x.at)
+            let lane: ?MemLane = m.memory_lane(g, ix, x.at)
             if lane == null {
                 panic("missing moved load")
             }
@@ -1781,16 +1795,23 @@ fn (m: mut MemoryPass)->place(
     }
 }
 
-fn memory_lane(g: Graph, ix: Index, i: usize) ?MemLane {
+// The part of a slot a load reads; null if its place isn't known or isn't all
+// in the slot.
+fn (m: MemoryPass).memory_lane(g: Graph, ix: Index, i: usize) ?MemLane {
     let row: Inst = g.inst_rows()[i]
     let op: Op = row.op
     match op {
         Op.Load => {
-            let offset: ?u64 = ix.place_offset(g, op.pointer, op.disp)
-            if offset == null {
+            let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
+            let ty: Lane = g.lane(result_of(row))
+            if !at.slot || !at.exact {
                 return null
             }
-            return MemLane{ offset: u32(offset), ty: g.lane(result_of(row)) }
+            let slot = ByteRange{ start: 0, len: g.slot_rows()[at.id].size }
+            if !slot.holds(at.range(ty.bytes(g.width))) {
+                return null
+            }
+            return MemLane{ offset: u32(at.offset), ty: ty }
         }
         _ => return null
     }
@@ -1809,7 +1830,7 @@ fn (m: MemoryPass).lanes_below(
         if x.at == MEMORY_NONE {
             return null
         }
-        let lane: ?MemLane = memory_lane(g, ix, x.at)
+        let lane: ?MemLane = m.memory_lane(g, ix, x.at)
         if lane == null || m.pinned[usize(result_of(g.inst_rows()[x.at]).index)] {
             return null
         }
@@ -2266,17 +2287,13 @@ fn (m: mut MemoryPass)->copy_of(at: MemRoot, bytes: u32) ?MemEntry!MemoryLimit {
         if e.dead || e.loaded || e.root.slot != at.slot || e.root.id != at.id {
             continue
         }
-        if at.offset >= e.root.offset + i64(e.bytes) || e.root.offset >= at.offset + i64(bytes) {
+        if !e.range().overlaps(at.range(bytes)) {
             continue
         }
         let w: Content = e.what
         match w {
             Content.Copy => {
-                if (
-                    w.reread
-                    && e.root.offset <= at.offset
-                    && at.offset + i64(bytes) <= e.root.offset + i64(e.bytes)
-                ) {
+                if w.reread && e.range().holds(at.range(bytes)) {
                     return e
                 }
             }

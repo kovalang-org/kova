@@ -54,7 +54,7 @@ fn run_memory(
     counts: mut MemoryCounts,
 ) ?Graph!core::Fault {
     var ix = Index.new()
-    var out = Graph.new(NATIVE)
+    var out = Graph.new(g.width)
     let sig = core::Signature{ inputs: 3, result: WORD }
     try g.verify_local(p, sig, [], mut ix)
     let calls = MemoryCalls{}
@@ -196,6 +196,23 @@ test "a store a read can't take at its width shadows the fill under it" {
     testing::expect((try loads_left(g, mut p)) == 1)
 }
 
+test "steps that wrap back to a slot on a 32-bit target write over its store" {
+    var g = Graph.new(target::Width.Bits32)
+    var p = Payloads.new()
+    g->start([WORD, Lane.Ptr, WORD])
+    let s: ValueId = memory_slot(mut g, 16)
+    g->write_at(s, 0, ValueId{ index: 0 })
+    var around: ValueId = s
+    for _ in 0..<4 {
+        around = offset_address(mut g, around, 0x4000_0000)
+    }
+    g->write_at(around, 0, ValueId{ index: 2 })
+    let r: ValueId = g->read_at(WORD, s, 0)
+    memory_copy(mut g, ValueId{ index: 1 }, s, 16)
+    g->end(Term.Ret{ value: r })
+    testing::expect((try loads_left(g, mut p)) == 1)
+}
+
 test "a fill forgotten for want of room is not taken back at a join" {
     var g = Graph.new(NATIVE)
     var p = Payloads.new()
@@ -318,4 +335,43 @@ test "a read-only call can use a snapshot source in place of the argument home" 
         Op.Call => testing::expect(p.values(p.call(op.call).args)[0] == src)
         _ => panic("missing call")
     }
+}
+
+test "a load from a copy of the last bytes a pointer reaches stays a load" {
+    var g = Graph.new(NATIVE)
+    var p = Payloads.new()
+    g->start([WORD, Lane.Ptr, WORD])
+    let s: ValueId = memory_slot(mut g, 16)
+    let step: ValueId = g->emit(WORD, Op.Iconst{ bits: u64(i64.MAX) })
+    let far: ValueId = g->emit(Lane.Ptr, Op.PtrAdd{ pair: [ValueId{ index: 1 }, step] })
+    memory_copy(mut g, s, far, 16)
+    let r: ValueId = g->read_at(WORD, s, 8)
+    g->end(Term.Ret{ value: r })
+    testing::expect((try loads_left(g, mut p)) == 1)
+}
+
+// The walk to the slot gives up after 16 steps, so where in it the copy reads
+// is not known: not the two words at its start.
+test "a copy from deep in a slot is not built from the slot's first bytes" {
+    var g = Graph.new(NATIVE)
+    var p = Payloads.new()
+    g->start([WORD, Lane.Ptr, WORD])
+    let t: ValueId = memory_slot(mut g, 160)
+    g->write_at(t, 0, ValueId{ index: 0 })
+    g->write_at(t, 8, ValueId{ index: 0 })
+    var deep: ValueId = t
+    for _ in 0..<17 {
+        deep = offset_address(mut g, deep, 8)
+    }
+    g->write_at(deep, 0, ValueId{ index: 2 })
+    g->write_at(deep, 8, ValueId{ index: 2 })
+    g->write_at(t, 0, ValueId{ index: 0 })
+    g->write_at(t, 8, ValueId{ index: 0 })
+    let s: ValueId = memory_slot(mut g, 16)
+    memory_copy(mut g, s, deep, 16)
+    memory_copy(mut g, ValueId{ index: 1 }, s, 16)
+    g->end(Term.Ret{ value: ValueId{ index: 0 } })
+    var counts = MemoryCounts{ .. }
+    try run_memory(g, mut p, false, mut counts)
+    testing::expect(counts.built == 0)
 }

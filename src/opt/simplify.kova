@@ -51,8 +51,13 @@ struct Root implements std::Equality {
     id: u32,
     offset: i64,
     // False past the walk's bound: the chain may still reach a slot, a
-    // closed one included, so the access may overlap anything.
+    // closed one included, so the access may overlap anything. False too for
+    // an offset past `MAX_ROOT_OFFSET`.
     exact: bool = true,
+}
+
+fn Root.new(slot: bool, id: u32, offset: i64) Root {
+    return Root{ slot: slot, id: id, offset: offset, exact: exact_offset(offset) }
 }
 
 // A value known to be in memory at `pointer`, whose access is rooted at
@@ -516,11 +521,15 @@ fn load_pointer(op: Op) ValueId {
 }
 
 fn (r: Root).in_slot(g: Graph, bytes: u32) bool {
-    if !r.slot || !r.exact || r.offset < 0 {
+    if !r.slot || !r.exact {
         return false
     }
-    let size = i64(g.slot_rows()[usize(r.id)].size)
-    return r.offset <= size && i64(bytes) <= size - r.offset
+    let size: u32 = g.slot_rows()[usize(r.id)].size
+    return ByteRange{ start: 0, len: size }.holds(r.range(bytes))
+}
+
+fn (r: Root).range(bytes: u32) ByteRange {
+    return ByteRange{ start: r.offset, len: bytes }
 }
 
 fn remember(avail: mut List<Available>, e: Available) {
@@ -596,16 +605,16 @@ fn (s: Simplify).place(g: Graph, ix: Index, pointer: ValueId, disp: u32) Root {
     for _ in 0..<16 {
         let op: ?Op = s.def_op(g, ix, v)
         match op {
-            Op.SlotAddr => return Root{ slot: true, id: op.slot.index, offset: offset, .. }
+            Op.SlotAddr => return Root.new(true, op.slot.index, offset)
             Op.PtrAdd => {
                 let bits: ?u64 = s.literal(g, ix, op.pair[1])
                 if bits == null {
-                    return Root{ slot: false, id: v.index, offset: offset, .. }
+                    return Root.new(false, v.index, offset)
                 }
                 offset = offset +% i64.wrap(g.signed_word(bits))
                 v = s.value(op.pair[0])
             }
-            null, _ => return Root{ slot: false, id: v.index, offset: offset, .. }
+            null, _ => return Root.new(false, v.index, offset)
         }
     }
     return Root{ slot: false, id: v.index, offset: offset, exact: false }
@@ -623,9 +632,7 @@ fn (s: Simplify).may_alias(g: Graph, ix: Index, x: Root, p_bytes: u32, y: Root, 
         return true
     }
     if x.slot == y.slot && x.id == y.id {
-        // Offsets and sizes are far from the ends of an i64 in any frame; a wrapped
-        // offset only makes the ranges look apart.
-        return overlap(x.offset, p_bytes, y.offset, q_bytes)
+        return x.range(p_bytes).overlaps(y.range(q_bytes))
     }
     if x.slot && y.slot {
         return false
@@ -637,15 +644,6 @@ fn (s: Simplify).may_alias(g: Graph, ix: Index, x: Root, p_bytes: u32, y: Root, 
         return false
     }
     return true
-}
-
-// `lo < other + q && other < lo + p` in exact arithmetic.
-fn overlap(lo: i64, p: u32, other: i64, q: u32) bool {
-    let a: Num = core::Num.signed(lo)
-    let b: Num = core::Num.signed(other)
-    let b_end: Num = b.plus(core::Num.of(u64(q))) ?? b
-    let a_end: Num = a.plus(core::Num.of(u64(p))) ?? a
-    return a < b_end && b < a_end
 }
 
 // The hash seed's reads: `widened`'s answer for a store's value.
