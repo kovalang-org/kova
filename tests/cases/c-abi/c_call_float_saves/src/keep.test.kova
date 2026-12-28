@@ -1,0 +1,173 @@
+import c
+import std
+import std::math
+import std::ptr
+import std::testing
+import std::time
+
+fn plain(x: f64) f64 {
+    return (
+        (x + 1.0) * (x + 9.0)
+        + (x + 2.0) * (x + 8.0)
+        + (x + 3.0) * (x + 7.0)
+        + (x + 4.0) * (x + 6.0)
+        + (x + 5.0) * (x + 1.0)
+        + (x + 2.0) * (x + 3.0) * (x + 4.0)
+    )
+}
+
+// Ten sums live across the call in the loop: `rounds` of each `seed + k`.
+#c(never_blocks)
+fn across_callback(seed: f64, rounds: usize) f64 {
+    var a: f64 = 0.0
+    var b: f64 = 0.0
+    var d: f64 = 0.0
+    var e: f64 = 0.0
+    var f: f64 = 0.0
+    var g: f64 = 0.0
+    var h: f64 = 0.0
+    var i: f64 = 0.0
+    var j: f32 = 0.0
+    var k: f64 = 0.0
+    for _ in 0..<rounds {
+        k += c::through(churn, seed, 2)
+        a += seed
+        b += seed + 1.0
+        d += seed + 2.0
+        e += seed + 3.0
+        f += seed + 4.0
+        g += seed + 5.0
+        h += seed + 6.0
+        i += seed + 7.0
+        j += 0.5
+    }
+    testing::expect(k == f64(rounds) * (plain(seed) + plain(seed + 1.0)))
+    testing::expect(b - a == f64(rounds) && d - a == 2.0 * f64(rounds))
+    testing::expect(e - a == 3.0 * f64(rounds) && f - a == 4.0 * f64(rounds))
+    testing::expect(g - a == 5.0 * f64(rounds) && h - a == 6.0 * f64(rounds))
+    testing::expect(i - a == 7.0 * f64(rounds) && f64(j) == 0.5 * f64(rounds))
+    return a
+}
+
+// Sums live across C's `exp`, a wait in which other tasks run, and memory the list grows by.
+fn across_waits(seed: f64, rounds: usize, io: std::Io) f64 {
+    var a: f64 = 0.0
+    var b: f64 = 0.0
+    var d: f64 = 0.0
+    var seen = List<f64>.new()
+    for _ in 0..<rounds {
+        a += seed * math::exp(seed * 0.0)
+        b += seed + 1.0
+        testing::expect(time::sleep(10us, io).error == null)
+        d += seed * 2.0
+        seen->push(a)
+    }
+    testing::expect(b - a == f64(rounds) && d == 2.0 * a && seen[rounds - 1] == a)
+    return a
+}
+
+// Both halves of a vector, and a scalar beside it.
+fn across_vector(seed: f64, rounds: usize) f64 {
+    var v = f64x2.filled(seed)
+    var a: f64 = 0.0
+    let step = f64x2.filled(1.0)
+    for _ in 0..<rounds {
+        a += math::exp(a * 0.0)
+        v = v + step
+    }
+    var lanes = [2]f64.filled(0.0)
+    v.store(mut lanes)
+    testing::expect(lanes[0] == seed + a && lanes[1] == seed + a)
+    return a
+}
+
+test "sums survive C that calls back into Kova" {
+    testing::expect(across_callback(3.0, 50) == 150.0)
+}
+
+test "sums survive waits that run other tasks" (io: std::Io) {
+    let a: f64
+    let b: f64
+    let d: f64
+    let e: f64
+    taskgroup (io) {
+        a = spawn across_waits(1.0, 50, io)
+        b = spawn across_waits(2.0, 50, io)
+        d = spawn across_waits(3.0, 50, io)
+        e = spawn across_waits(4.0, 50, io)
+    }
+    testing::expect(a == 50.0 && b == 100.0 && d == 150.0 && e == 200.0)
+}
+
+test "both halves of a vector survive a call of C" {
+    testing::expect(across_vector(2.5, 100) == 100.0)
+}
+
+// Four sums live across C called through a pointer.
+#c(never_blocks)
+fn across_pointer(f: c fn(f64) f64, seed: f64, rounds: usize) f64 {
+    var a: f64 = 0.0
+    var b: f64 = 0.0
+    var d: f64 = 0.0
+    var k: f64 = 0.0
+    for _ in 0..<rounds {
+        let y: f64 = ptr::call(f, seed)
+        k += y
+        a += seed
+        b += seed + 1.0
+        d += seed + 2.0
+    }
+    testing::expect(b - a == f64(rounds) && d - a == 2.0 * f64(rounds))
+    return k
+}
+
+#c(never_blocks)
+test "sums survive C called through a pointer" {
+    testing::expect(across_pointer(c::twice, 3.0, 50) == 300.0)
+    testing::expect(across_pointer(churn, 3.0, 50) == 50.0 * plain(3.0))
+}
+
+// Eight floats of any bits stay what they are across C that calls back, while the loop adds
+// to others.
+#c(never_blocks)
+fn across_bits(bits: []u64, rounds: usize) f64 {
+    let a = f64.from_bits(bits[0])
+    let b = f64.from_bits(bits[1])
+    let d = f64.from_bits(bits[2])
+    let e = f64.from_bits(bits[3])
+    var f = f64.from_bits(bits[4])
+    var sum: f64 = 0.0
+    var other: f64 = 0.0
+    for _ in 0..<rounds {
+        let y: f64 = c::through(churn, 3.0, 1)
+        sum += y
+        // Each stays a float: it is negated twice a round.
+        f = -f
+        other = f
+    }
+    testing::expect(f64.to_bits(a) == bits[0] && f64.to_bits(b) == bits[1])
+    testing::expect(f64.to_bits(d) == bits[2] && f64.to_bits(e) == bits[3])
+    testing::expect(f64.to_bits(-other) == bits[4])
+    return sum
+}
+
+test "bits survive C that calls back into Kova" {
+    let bits: [5]u64 = [
+        0x7ff0_dead_0000_beef,
+        0xfff8_0000_0000_1234,
+        0x8000_0000_0000_0000,
+        0x0000_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+    ]
+    testing::expect(across_bits(bits, 51) == 51.0 * plain(3.0))
+}
+
+#c(never_blocks)
+test "C's registers survive a call into Kova" {
+    testing::expect(c::kept_by(churn, 3.0, plain(3.0)) == 1)
+}
+
+#c(blocks)
+test "C's registers survive an export that waits, on C's threads too" {
+    testing::expect(c::kept_by_export(3.0 * plain(3.0) + 2.0 * plain(4.0)) == 1)
+}

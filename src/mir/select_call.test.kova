@@ -286,3 +286,47 @@ test "a call overwrites what the convention it follows lets it" {
         }
     }
 }
+
+// What entry `callee` of `(f64)` overwrites on arm64 in a body that also has a
+// value of `lane`.
+fn arm_entry_clobbers(callee: u32, lane: Lane, o: Options) u64 {
+    var x = core::VerifyInputs.new(NATIVE)
+    x.shapes.lanes->append([Lane.F64, lane, Lane.Ptr])
+    x.shapes.rows->push(
+        core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, result: Lane.F64, .. },
+    )
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start(x.shapes.lanes[0..])
+    let call: core::CallId = p->add_call(
+        core::CallRow{ callee: callee, args: p->add_values([value_at(0)]), .. },
+    )
+    let a: ValueId = g->emit(Lane.F64, core::Op.RuntimeCall{ call: call })
+    g->end(core::Term.Ret{ value: a })
+    var s = Selector.new()
+    var m = Func.new()
+    let rules: Rules = Isa.Arm64.rules_of(abi::Convention.Sysv)
+    s->select(g, p, indexed(g, p, 3), x, 0, rules, o, [], mut m)
+    m.expect_allocates()
+    var clobbers: u64 = 0
+    for i in m.insts {
+        match i.op {
+            Op.RuntimeCall => clobbers |= i.clobbers
+            _ => {}
+        }
+    }
+    return clobbers
+}
+
+test "arm64 keeps a float in v8 to v15 across C, unless the body has a wider value or the entry can run Kova code" {
+    let env: abi::RegEnv = Isa.Arm64.env_of()
+    let release = Options{ matcher: true, .. }
+    let floor: u32 = 14
+    let stopped: u32 = 84
+    let kept: u64 = env.call_clobbers & ~env.c_saved_low
+    testing::expect(kept != env.call_clobbers)
+    testing::expect(arm_entry_clobbers(floor, Lane.F64, release) == kept)
+    testing::expect(arm_entry_clobbers(floor, Lane.Vec, release) == env.call_clobbers)
+    testing::expect(arm_entry_clobbers(stopped, Lane.F64, release) == env.call_clobbers)
+    testing::expect(arm_entry_clobbers(floor, Lane.F64, Options{ .. }) == env.call_clobbers)
+}

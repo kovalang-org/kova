@@ -31,6 +31,10 @@ The runtime, `lib/runtime/`:
   a calling convention that C there doesn't (`KOVA_ABI` in `os/sys.h`), so an entry without it is refused, and so is a
   pointer to generated code whose type lacks it, as an entry's parameter or in a record it reads. A `c fn` of `std`'s
   is called as C's own functions are, without it.
+- An entry the compiler takes for C that never runs generated code (`is_plain_c` in src/core/runtime_names.kova) reaches
+  no switch of tasks and no call through a pointer but the panic's, after which nothing resumes: a caller on arm64 keeps
+  floats in v8 to v15 across it, which generated code doesn't preserve. The calls are Clang's reading of `object.c`,
+  for each way tasks wait and with traces, in which a function whose address is taken counts as called.
 
 The compiler's calls to the system, `src/host/` and `src/hosted/`, are laid out so too, each with one file that picks a
 system's, `host.c` and `hosted.c`. The rules on an OS's names, headers, calls and paths are the same. There `core/` may
@@ -302,6 +306,57 @@ def compiler_portable(scratch, directory, lists):
     return found + [f'{directory}/{lists} reads `core/` where the system isn\'t POSIX: take what it lacks there from os/sys.h'] * bool(found)
 
 
+def plain_entries(names):
+    """The runtime's own entries that `is_plain_c` names, from the compiler's source, by name."""
+    body = re.search(r'pub fn is_plain_c\(k: u32\) bool \{\n    return k <= (\d+) \|\| k == RUNTIME_ALLOC\n\}', names)
+    if body is None:
+        raise SystemExit(f'{__file__}: can\'t read `is_plain_c` in {runtime_entries.NAMES} any more')
+    spelled = {int(k): name for k, name in re.findall(r'^        (\d+) => return "(\w+)"$', names, re.M)}
+    table = (ROOT / runtime_entries.TABLE).read_text(encoding='utf-8')
+    alloc = int(re.search(r'const RUNTIME_ALLOC: u32 = (\d+)$', table, re.M)[1])
+    return {spelled[k] for k in [*range(int(body[1]) + 1), alloc] if spelled.get(k, '').startswith('kova_')}
+
+
+def runs_code(entries, ir):
+    """For each function of `ir`, LLVM's text, that switches tasks or calls through a pointer, how one of `entries`
+    reaches it; and the functions `ir` defines."""
+    names, indirect = {}, {'kova_fiber_swap_raw'}
+    for name, body in re.findall(r'^define [^\n]*?@([\w.$]+)\([^\n]*\{\n(.*?)^\}', ir, re.M | re.S):
+        names[name] = re.findall(r'@([\w.$]+)', body)
+        if re.search(r'\b(?:call|invoke)\b[^\n@]*?%[\w.]+\(', body):
+            indirect.add(name)
+    # A panic ends the process: its pointer is to the runtime's own C, and no caller resumes.
+    indirect.discard('kova_panic_line')
+    found = {}
+    for entry in sorted(entries & names.keys()):
+        paths = {entry: (entry,)}
+        for name in (work := [entry]):
+            if name in indirect:
+                found.setdefault(name, paths[name])
+            for to in names.get(name, ()):
+                if to not in paths:
+                    paths[to] = (*paths[name], to)
+                    work.append(to)
+    return found, names.keys()
+
+
+def plain_c():
+    """What breaks the rule on `is_plain_c`'s entries."""
+    entries = plain_entries((ROOT / runtime_entries.NAMES).read_text(encoding='utf-8'))
+    messages, defined = [], set()
+    for flags in build_runtime.BACKENDS.values() if sys.platform == 'linux' else [[]]:
+        done = subprocess.run(['clang', '-std=gnu11', '-w', '-O0', '-DKOVA_TRACE=1', *flags, '-S', '-emit-llvm', RUNTIME / 'object.c',
+                               '-o', '-'], cwd=ROOT, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError(f'{RUNTIME / "object.c"}: clang failed\n{done.stderr}')
+        found, names = runs_code(entries, done.stdout)
+        defined |= names
+        messages += [f'{runtime_entries.NAMES}: `is_plain_c` has `{path[0]}`, which can run generated code: {" → ".join(path)}'
+                     for path in found.values()]
+    messages += [f'{runtime_entries.NAMES}: `is_plain_c` has `{name}`, which object.c doesn\'t define' for name in sorted(entries - defined)]
+    return sorted(set(messages))
+
+
 def main():
     failures = 0
     files = sorted(p for p in RUNTIME.rglob('*') if p.is_file() and p.suffix in ('.c', '.h'))
@@ -330,11 +385,11 @@ def main():
             read = portable(scratch)
             for directory, lists in COMPILER.items():
                 read += compiler_portable(scratch, directory, lists)
-            for message in read:
+            for message in read + plain_c():
                 print(message)
                 failures += 1
     else:
-        print('runtime layout: no `clang` on the PATH, so core/ is not read for Windows and WebAssembly')
+        print('runtime layout: no `clang` on the PATH, so core/ is not read for Windows and WebAssembly, nor the calls of plain entries')
     print(f'runtime layout: {count} files, {failures} violation{"" if failures == 1 else "s"}')
     return 1 if failures else 0
 

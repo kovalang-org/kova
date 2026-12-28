@@ -160,6 +160,26 @@ class RuntimeLayoutTest(unittest.TestCase):
             self.assertIn('(wasm32-unknown-unknown)', found[0])
             self.assertIn('or cast one', found[1])
 
+    def test_a_plain_entry_runs_no_generated_code(self):
+        def said(rows):
+            names = (layout.ROOT / layout.runtime_entries.NAMES).read_text(encoding='utf-8')
+            return layout.plain_entries(names.replace('return k <= 83 ||', f'return k <= {rows} ||'))
+
+        self.assertIn('kova_os_next_id', said(83))
+        self.assertNotIn('kova_os_stopped', said(83))
+        self.assertIn('kova_os_stopped', said(84))
+        with self.assertRaises(SystemExit):
+            layout.plain_entries('pub fn is_plain_c(k: u32) bool {\n    return true\n}')
+        ir = ('define void @kova_a(ptr %0) #0 {\n  call void @kova_b(ptr %0)\n}\n'
+              'define internal void @kova_b(ptr %0) {\n  %2 = load ptr, ptr %0\n  call void %2(ptr %0)\n}\n'
+              'define void @kova_c() {\n  store ptr @kova_wait, ptr @table\n}\n'
+              'define void @kova_wait() {\n  call void @kova_fiber_swap_raw(ptr null, ptr null)\n}\n'
+              'define void @kova_d() {\n  call void @kova_panic_line()\n}\n'
+              'define void @kova_panic_line() {\n  %1 = load ptr, ptr @first\n  call void %1()\n}\n')
+        found, _ = layout.runs_code({'kova_a', 'kova_c', 'kova_d'}, ir)
+        self.assertEqual(found, {'kova_b': ('kova_a', 'kova_b'),
+                                 'kova_fiber_swap_raw': ('kova_c', 'kova_wait', 'kova_fiber_swap_raw')})
+
     def test_the_compilers_c_keeps_its_layout(self):
         def said(rel, text):
             return [message for _, message in layout.check(rel, text, 'host.c')]
