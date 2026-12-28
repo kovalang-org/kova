@@ -51,18 +51,24 @@ class Comparison(unittest.TestCase):
         self.assertNotIn('clear', self.table({'self/dev': [layout(factor=x) for x in (.9, .9, 1.1)]}))
         self.assertNotIn('clear', self.table({'self/dev': [layout(factor=.5)[::6]]}))
 
-    def test_median_then_one_vote_each_and_driver_only(self):
+    def test_mean_of_layouts_then_one_vote_each_and_driver_only(self):
         def fixed(ratio):
             samples = layout([[(100, 100)] * 6] * 3, ratio)
             for s in samples:
                 s['cpu_us'] = 125 if s['lane'] == 'change' else 100
             return samples
 
-        text = self.table({'self/dev': [fixed(.8), fixed(.01), fixed(.8)], 'self/check': [fixed(.8)] * 3,
+        text = self.table({'self/dev': [fixed(1), fixed(.8), fixed(.64)], 'self/check': [fixed(.8)] * 3,
                            'other': [fixed(1.25)] * 3})
-        self.assertRegex(text, r'self +-20\.00 .*clear gain')
-        self.assertRegex(text, r'equal programs +\+0\.00 ')
-        self.assertRegex(text, r'worst CPU: other +\+25\.00 ')
+        self.assertRegex(text, r'self +-10\.56 +-20\.00 ')
+        self.assertRegex(text, r'equal programs +\+5\.74 +\+0\.00 ')
+        self.assertRegex(text, r'worst CPU: other +\+25\.00 +\+25\.00 ')
+
+    def test_programs_may_have_more_layouts_than_the_compiler(self):
+        self.assertEqual([codegen.layout_count(k, 8) for k in ('cost/kova', 'self/dev', 'kjq/group')], [1, 3, 8])
+        text = self.table({'self/check': [layout()] * 3, 'other': [layout(factor=x) for x in [1, .5] * 4]})
+        self.assertRegex(text, r'other +\+0\.22 .* -29\.14 ')
+        self.assertRegex(text, r'equal programs +\+0\.22 ')
 
     def test_failed_or_missing_lane(self):
         samples = [dict(lane=lane, series=0, round=0) for lane in codegen.LANES]

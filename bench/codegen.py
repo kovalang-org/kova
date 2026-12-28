@@ -158,15 +158,17 @@ def prepare(args):
         print(f'Candidate generated self profile SHA-256: {profile_hash}', flush=True)
     layouts = []
     for seed in range(1 if args.smoke else args.layouts):
-        packages = {name: dict(lanes={}, errors={}, excluded={}) for name in PROGRAMS}
+        packages = {name: dict(lanes={}, errors={}, excluded={}) for name in PROGRAMS
+                    if name != 'self' or seed < SELF_LAYOUTS}
         for lane, producer in producers.items():
             oracle = bool(args.llvm_self and lane == 'after')
             settings = {'KOVA_INTERNAL_LAYOUT_SEED': str(seed)} if seed else {}
             work = out / str(seed) / lane
             work.mkdir(parents=True)
             selected = profile if lane == 'after' else default
-            packages['self']['lanes'][lane] = (inputs.binary(args.llvm_self / 'bin/kova') if oracle else
-                                               generated(work, producer, runtime, source, settings, selected))
+            if 'self' in packages:
+                packages['self']['lanes'][lane] = (inputs.binary(args.llvm_self / 'bin/kova') if oracle else
+                                                   generated(work, producer, runtime, source, settings, selected))
             for name, src in sources.items():
                 binary = core_llvm.core_binary(work / name, src, name, producer, oracle=oracle,
                                                release=True, extra_env=settings)
@@ -223,11 +225,21 @@ def page_usage(key, seed, samples):
 
 
 LANES = ('before', 'change', 'shadow')
+# The compiler runs far more code than a program, so placement averages out inside it;
+# each further layout is two more compilers to generate.
+SELF_LAYOUTS = 3
+
+
+def layout_count(key, layouts):
+    return 1 if key.startswith('cost/') else min(layouts, SELF_LAYOUTS) if key.startswith('self/') else layouts
 
 
 def batches(key):
     # Split dev at the half rotation; check fits all six triples in a single job.
-    return {'self/dev': (2, 3), 'self/check': (1, 6), 'kmark/progit': (1, 25)}.get(key, (1, 1))
+    # Programs take three jobs per layout, `apps` as a whole: one triple of a row can be 15% out.
+    if key.startswith('cost'):
+        return 1, 1
+    return {'self/dev': (2, 3), 'self/check': (1, 6), 'kmark/progit': (3, 25)}.get(key, (3, 1))
 
 
 def validate(key, result, series, reps, smoke=False):
@@ -305,13 +317,13 @@ def summarize(out, smoke=False):
     prep = bench.read(out / 'plan.json')
     if prep.get('new_profile_sha256'):
         print(f"Candidate generated self profile SHA-256: {prep['new_profile_sha256']}")
-    for seed, layout in enumerate(prep['layouts']):
+    for seed, layout in enumerate(prep['layouts'][:SELF_LAYOUTS]):
         lanes = layout['self']['lanes']
         print(f"Layout {seed} profile matched/total: base {lanes['before']['profile']}, "
               f"candidate {lanes['change'].get('profile', 'n/a')}")
     readings = {}
     for key, action in prep['rows'].items():
-        count = 1 if key.startswith('cost/') else len(prep['layouts'])
+        count = layout_count(key, len(prep['layouts']))
         readings[key] = []
         jobs, reps = batches(key)
         for seed in range(count):
@@ -369,7 +381,8 @@ def report(readings, packages):
     for key, samples in readings.items():
         points, bounds = zip(*(placement(key, s) for s in samples))
         layouts[key] = points
-        rows[key] = list(map(statistics.median, zip(*points)))
+        # The mean over placements; the shipped one has a column of its own.
+        rows[key] = geo(points)
         # Carry the whole envelope through aggregation, not signed control errors.
         if all(all(pair) for pair in bounds):
             limits[key] = [v for axis in zip(*bounds) for v in (min(a for a, _ in axis), max(b for _, b in axis))]
@@ -395,10 +408,11 @@ def report(readings, packages):
                 verdict = 'clear gain'
             elif min(band[::2]) > 1:
                 verdict = 'clear loss'
-        print(f'{name:30}', *fields, pct(point[2]), pct(size) if size else '       ', verdict)
+        print(f'{name:30}', pct(positions[0][1]), *fields, pct(point[2]), pct(size) if size else '       ', verdict)
 
     print('Compiler rows: driver CPU time; whole-tree counters. No verdict without six triples per layout and input.')
-    print('change / controls, %           CPU [layout range] paired envelope        '
+    print('change / controls, %          shipped  mean of layouts\n'
+          '                               cycles     CPU [layout range] paired envelope        '
           'cycles [layout range] paired envelope     instr   bytes')
     votes = {}
     for program, keys in PROGRAMS.items():
@@ -409,7 +423,7 @@ def report(readings, packages):
             for key in keys:
                 show('  ' + key, *describe([key]))
     points, positions, bands = zip(*votes.values())
-    show('equal programs', geo(points), [geo(group) for group in zip(*positions, strict=True)],
+    show('equal programs', geo(points), [geo(group) for group in zip(*positions)],  # the layouts every program has
          geo(bands) if all(bands) else None)
     for key in rows:
         if key.startswith('cost/'):
@@ -428,7 +442,7 @@ if __name__ == '__main__':
         alternative.add_argument('--' + name, type=lambda p: Path(p).resolve())
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--reps', type=int, default=1)
-    parser.add_argument('--layouts', type=int, default=3)
+    parser.add_argument('--layouts', type=int, default=8)
     parser.add_argument('--step', choices=['prepare', *PROGRAMS['self'], 'apps', 'cost', 'report', 'smoke'])
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--series', type=int, default=0)
@@ -469,6 +483,8 @@ if __name__ == '__main__':
         else:
             for seed in range(args.layouts):
                 for step in (*PROGRAMS['self'], 'apps'):
+                    if step != 'apps' and seed >= SELF_LAYOUTS:
+                        continue
                     for series in range(args.reps * batches(step)[0]):
                         dispatch(step, 'measure', seed, series)
             if not args.llvm_self:
