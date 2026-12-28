@@ -361,6 +361,15 @@ fn (s: mut Walk)->names_expr(
                             if variants != null {
                                 for i, v in variants {
                                     if v.name.text == name && v.fields.len() == 0 {
+                                        if s.notes.enabled {
+                                            s.notes->note_variant(
+                                                src,
+                                                k.name,
+                                                b.types.row(id),
+                                                v,
+                                                target,
+                                            )
+                                        }
                                         return s->emit(
                                             target,
                                             checked::ExprKind.Variant{
@@ -471,22 +480,29 @@ fn (s: mut Walk)->names_expr(
             let object: ?checked::ExprId = s.value
             let parent: u32 = s.path
             if t.is_union() && name == "error" {
+                let result: checked::Type
                 if parent == 0 || s.view {
-                    return s->temporary_error(b, src, a, e, k.object, t, object)
+                    result = s->temporary_error(b, src, a, e, k.object, t, object)
+                } else {
+                    let key: u32 = s.names->identify(name).index
+                    s.path = s->project(parent, key)
+                    let error_type: checked::Type = t.union_error().optional()
+                    if object == null {
+                        s->missing(1100)
+                        result = s.narrow(s.path, error_type)
+                    } else {
+                        result = s->read_value(
+                            b,
+                            error_type,
+                            checked::ExprKind.ErrorOf{ operand: object },
+                            writing,
+                        )
+                    }
                 }
-                let key: u32 = s.names->identify(name).index
-                s.path = s->project(parent, key)
-                let error_type: checked::Type = t.union_error().optional()
-                if object == null {
-                    s->missing(1100)
-                    return s.narrow(s.path, error_type)
+                if s.notes.enabled && result != checked::ERR {
+                    s.notes->note(src, k.name, NameRole.Use, NameTarget.Builtin, result)
                 }
-                return s->read_value(
-                    b,
-                    error_type,
-                    checked::ExprKind.ErrorOf{ operand: object },
-                    writing,
-                )
+                return result
             }
             var remaining: usize = s.cases.len()
             for remaining != 0 {
@@ -506,22 +522,22 @@ fn (s: mut Walk)->names_expr(
                                 s->field_rules(b, f.type)
                                 let key: u32 = s.names->identify(name).index
                                 s.path = s->project_field(parent, key, f.is_indirect)
-                                if object == null {
-                                    s->missing(1104)
-                                    return s.narrow(s.path, f.type)
-                                }
-                                let member = checked::ExprKind.Field{
-                                    object: object,
-                                    index: u32(j),
-                                    arm: arm.arm,
-                                }
-                                if (
+                                let whole: bool = (
                                     s.target == e.index
                                     || (s.borrow_wrapper == e.index && f.type == want)
-                                ) {
-                                    return s->emit(f.type, member)
-                                }
-                                return s->read_value(b, f.type, member, writing)
+                                )
+                                return s->read_field(
+                                    b,
+                                    src,
+                                    k.name,
+                                    arm.owner,
+                                    f,
+                                    object,
+                                    u32(j),
+                                    arm.arm,
+                                    whole,
+                                    writing,
+                                )
                             }
                         }
                     }
@@ -657,18 +673,13 @@ fn (s: mut Walk)->names_expr(
             if (!opaque || s.place_of(src, a, k.object) == parent) && parent != 0 {
                 s.path = s->member_path(b, t, f, parent)
             }
-            if object == null {
-                s->missing(1100)
-                return s.narrow(s.path, f.type)
-            }
-            if native || f.c_written != null || b.types.holds_exported(f.type) {
+            if object != null && (native || f.c_written != null || b.types.holds_exported(f.type)) {
                 s->held_in_place(b, src, a, e, object, f)
             }
-            let member = checked::ExprKind.Field{ object: object, index: field, arm: null }
-            if opaque || s.target == e.index || (s.borrow_wrapper == e.index && f.type == want) {
-                return s->emit(f.type, member)
-            }
-            return s->read_value(b, f.type, member, writing)
+            let whole: bool = (
+                opaque || s.target == e.index || (s.borrow_wrapper == e.index && f.type == want)
+            )
+            return s->read_field(b, src, k.name, owner, f, object, field, null, whole, writing)
         }
         ast::ExprKind.Call => {
             let name: String = k.callee.text(src)
@@ -2173,4 +2184,39 @@ fn (s: mut Walk)->numeric_conversion(
         return s->no_conversion_to(b, src, a, arg, cast, at, spelling)
     }
     return s->failed_conversion(mut b, src, a, arg, t, cast, spelling)
+}
+
+// Record the type actually read, not the stored wrapper under a presence proof.
+fn (s: mut Walk)->read_field(
+    b: BodyInput,
+    src: diag::Source,
+    name: ast::Name,
+    owner: u32,
+    f: tables::Field,
+    object: ?checked::ExprId,
+    index: u32,
+    arm: ?checked::ArmId,
+    whole: bool,
+    writing: bool,
+) checked::Type {
+    let result: checked::Type
+    if object == null {
+        if arm == null {
+            s->missing(1100)
+        } else {
+            s->missing(1104)
+        }
+        result = s.narrow(s.path, f.type)
+    } else {
+        let member = checked::ExprKind.Field{ object: object, index: index, arm: arm }
+        if whole {
+            result = s->emit(f.type, member)
+        } else {
+            result = s->read_value(b, f.type, member, writing)
+        }
+    }
+    if s.notes.enabled {
+        s.notes->note_field(src, name, b.types.row(owner), f, result)
+    }
+    return result
 }

@@ -5,6 +5,9 @@ python3 tools/incremental/name_census.py src rows
 For lib/std use `check --no-cache --std=lib/std lib/std` and `lib/std rows`.
 --show GROUP prints every gap of that shape. Groups are spelling clues, not a resolver.
 --check-types rejects type-shaped gaps outside the separately counted heads and initializers.
+--check-fields rejects selector and literal label gaps in bodies.
+--check-variants rejects dotted variant gaps there.
+Both check that destinations in the tree are member declarations, not just the same word.
 """
 
 import argparse
@@ -73,8 +76,10 @@ def group(parts, i, line):
     if prev == b'::' and parts[i - 2][1] == b'c':
         return 'type' if foreign_type(parts[i - 3][1], word, after) else 'foreign'
     if prev in (b'.', b'->'):
-        if after == b'(':
+        if after == b'(' or (after == b'<' and re.match(rb'(?:pub )?fn ', line)):
             return 'method'
+        if word in (b'MIN', b'MAX', b'INF', b'NAN', b'EPSILON'):
+            return 'numeric'
         return 'variant' if word[:1].isupper() else 'selector'
     if prev in (b'struct', b'enum', b'interface', b'const', b'type') or (prev == b'fn' and after != b'.' and not word[:1].isupper()):
         return 'head'
@@ -101,15 +106,22 @@ def deferred(text):
         yield m.end(), end, 'initializer'
     for m in re.finditer(rb'(?m)^#compiler[^\n]*\npub fn [^\n]+', text):
         yield m.start(), m.end(), 'compiler-header'
-    for m in re.finditer(rb'(?ms)^(?:pub )?enum [^{]+\{(.*?)^}', text):
-        for arm in re.finditer(rb'(?m)^    (\w+)(?:,| \{)', m[1]):
-            yield m.start(1) + arm.start(1), m.start(1) + arm.end(1), 'variant-head'
+    # An empty struct ends on its opening line. Never include the following function.
+    for m in re.finditer(rb'(?ms)^(?:(?:pub|c|export|packed) )*(struct|enum) [^{]+\{(?!})(.*?)^}', text):
+        indent = b'        ' if m[1] == b'enum' else b'    '
+        for field in re.finditer(rb'(?m)^' + indent + rb'(?:(?:pub|indirect) )*(\w+):(?!:)', m[2]):
+            yield m.start(2) + field.start(1), m.start(2) + field.end(1), 'field-head'
+        if m[1] != b'enum':
+            continue
+        for arm in re.finditer(rb'(?m)^    (\w+)(?:,| \{)', m[2]):
+            yield m.start(2) + arm.start(1), m.start(2) + arm.end(1), 'variant-head'
 
 
-def census(root, dump, show, check_types):
+def census(root, dump, show, checks):
     rows = defaultdict(dict)
     counts = defaultdict(Counter)
-    targets = defaultdict(dict)
+    targets = defaultdict(set)
+    declarations = tuple(role + kind for kind in checks for role in (b'uses ', b'declares '))
     for line in dump:
         place, meaning = line.split(b' ', 1)
         file, span = place.rsplit(b':', 1)
@@ -120,13 +132,13 @@ def census(root, dump, show, check_types):
         if table and start < table[next(reversed(table))][0]:
             raise ValueError(f'overlap or disorder: {line!r}')
         target = None
-        if check_types and meaning.startswith((b'uses type', b'declares type')):
-            role, _, target, *place = meaning.partition(b' : ')[0].split()
+        if meaning.startswith(declarations):
+            role, kind, target, *place = meaning.partition(b' : ')[0].split()
             path, at = place[-1].rsplit(b':', 1)
             if role == b'declares' and (path, int(at)) != (file, start):
                 raise ValueError(f'declaration points elsewhere: {line!r}')
             if path.startswith(root.name.encode() + b'/'):
-                targets[path.decode()][int(at)] = target
+                targets[path.decode()].add((int(at), kind, target))
         table[start] = end, meaning.startswith(b'unresolved '), target
     if not rows:
         raise ValueError('no rows for this tree')
@@ -134,13 +146,21 @@ def census(root, dump, show, check_types):
         key = path.relative_to(root.parent).as_posix()
         table = rows.pop(key, {})
         text = path.read_bytes()
-        for at, target in targets.pop(key, {}).items():
+        exceptions = sorted(deferred(text), reverse=True)
+        heads = {start: group for start, _, group in exceptions if group.endswith('-head')}
+        for at, kind, target in targets.pop(key, ()):
             found = re.match(WORD, text[at:at + len(target) + 1])
             if not found or found[0] != target:
                 raise ValueError(f'{path}:{at} does not declare {target!r}')
-        exceptions = sorted(deferred(text), reverse=True)
+            if kind in (b'field', b'variant') and heads.get(at) != kind.decode() + '-head':
+                raise ValueError(f'{path}:{at} is not a {kind.decode()} declaration: {target!r}')
         parts = list(tokens(text)) + [(len(text), b'')] * 3
+        delimiters = []
         for i, (at, word) in enumerate(parts):
+            if word in (b'{', b'(', b'['):
+                delimiters.append(word)
+            elif word in (b'}', b')', b']') and delimiters:
+                delimiters.pop()
             if not re.fullmatch(WORD, word) or word in SKIP:
                 continue
             end, unknown, target = table.pop(at, (None, True, None))
@@ -155,7 +175,9 @@ def census(root, dump, show, check_types):
             if parts[i - 1][1] == b'#' or (line.startswith(b'#') and not line.startswith(b'#used_up')):
                 continue
             kind = group(parts, i, line)
-            if kind == 'type':
+            if kind == 'label' and (parts[i - 1][1] not in (b'{', b',') or delimiters[-1:] != [b'{']):
+                kind = 'binding'
+            if kind in ('type', 'label', 'selector', 'variant'):
                 while exceptions and exceptions[-1][1] <= at:
                     exceptions.pop()
                 if exceptions and exceptions[-1][0] <= at:
@@ -173,8 +195,10 @@ def census(root, dump, show, check_types):
         raise ValueError(f'no source for {next(iter(rows))}')
     for name, count in sorted(counts.items()):
         print(name, dict(count))
-    if check_types and counts['type']:
-        raise SystemExit('unexplained type gaps; run with --show type')
+    for kind in checks.values():
+        for gap in kind:
+            if counts[gap]:
+                raise SystemExit(f'unexplained {gap} gaps; run with --show {gap}')
 
 
 if __name__ == '__main__':
@@ -183,5 +207,14 @@ if __name__ == '__main__':
     parser.add_argument('dump', type=argparse.FileType('rb'))
     parser.add_argument('--show')
     parser.add_argument('--check-types', action='store_true')
+    parser.add_argument('--check-fields', action='store_true')
+    parser.add_argument('--check-variants', action='store_true')
     args = parser.parse_args()
-    census(args.root, args.dump, args.show, args.check_types)
+    checks = {}
+    if args.check_types:
+        checks[b'type'] = ('type',)
+    if args.check_fields:
+        checks[b'field'] = ('selector', 'label')
+    if args.check_variants:
+        checks[b'variant'] = ('variant',)
+    census(args.root, args.dump, args.show, checks)

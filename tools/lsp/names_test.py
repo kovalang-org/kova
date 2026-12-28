@@ -186,6 +186,27 @@ fn unwrap(a: ?Parcel) u32 {
     }
     return 0
 }
+
+enum Cargo {
+    Empty,
+    Full {
+        count: u32,
+    },
+}
+
+fn pack(n: u32) Cargo {
+    if n == 0 {
+        return Cargo.Empty
+    }
+    return Cargo.Full{ count: n }
+}
+
+fn (c: Cargo).size() u32 {
+    match c {
+        Cargo.Empty => return 0
+        Cargo.Full => return c.count
+    }
+}
 '''
     with TemporaryDirectory() as folder:
         file = Path(folder).resolve() / 'main.kova'
@@ -202,6 +223,13 @@ fn unwrap(a: ?Parcel) u32 {
                 assert dest['range']['start']['line'] == declaration, dest
 
             shows(4, 7, 'Parcel', 0)
+            shows(5, 13, 'u32', 1)
+            shows(33, 21, 'Cargo', 25)
+            shows(35, 17, 'Cargo', 26)
+            shows(35, 23, 'u32', 27)
+            shows(40, 14, 'Cargo', 25)
+            shows(41, 14, 'Cargo', 26)
+            shows(41, 31, 'u32', 27)
             shows(16, 15, 'Parcel', 0)
             shows(16, 10, '?Parcel', 16)
             shows(19, 15, 'u32', 8)

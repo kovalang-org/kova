@@ -230,6 +230,139 @@ test "types" {
     testing::expect(get() == 0 && repeated(pair) == 3 && square.side == 2)
     testing::expect("${zero<Amount>()} ${u64(2)}" == "0 2")
 }
+
+struct Pair {
+    a: u32,
+    area: ?u32,
+}
+
+struct Fault implements std::Error {
+    code: u32,
+}
+
+fn fail(n: u32) u32!Fault {
+    if n == 0 {
+        return Fault{ code: 1 }
+    }
+    return n
+}
+
+struct Shared {
+    queue: std::Mutex<u32>,
+}
+
+#also_mut
+fn (pair: Pair).peek() Pair in pair {
+    return pair
+}
+
+test "fields" {
+    let tried: u32!Fault = fail(0)
+    if tried.error != null {
+        testing::expect(tried.error.code == 1)
+    }
+    let a: u32 = 1
+    var pair = Pair{ a: a, area: a }
+    if pair.area != null {
+        let n: u32 = pair.area
+        reset(mut pair.area)
+        testing::expect(n == pair.peek().a)
+    }
+    pair->peek().a = 2
+    let box = Parcel<u32>{ value: a }
+    let result: u32 = apply(a, fn(x: u32) u32 {
+        return box.value + x
+    })
+    let work = Shared{ queue: std::Mutex<u32>.new(result) }
+    lock mut work.queue {
+        work.queue.* += 1
+        testing::expect(work.queue == 3)
+        let total: u32 = apply(a, fn(x: u32) u32 {
+            return work.queue + x
+        })
+        testing::expect(total == 4)
+    }
+}
+
+enum Reply<T> {
+    Empty,
+    Left {
+        part: T,
+    },
+    Right {
+        part: u32,
+    },
+}
+
+fn Reply<T>.send(part: own T) Reply<T> {
+    return Reply<T>.Left{ part: own part }
+}
+
+fn score(bias: u32, r: Reply<u32>) u32 {
+    match r {
+        Reply<u32>.Empty => return 0
+        Reply<u32>.Left => {
+            let part: u32 = r.part
+            return part
+        }
+        Reply<u32>.Right => return r.part + bias
+    }
+}
+
+type Answer = Reply<u32>
+
+fn nested(r: Answer, err: std::IoError) u32 {
+    match r {
+        Answer.Left => {
+            match err {
+                std::IoError.NotFound => return r.part
+                _ => return 0
+            }
+        }
+        _ => return 0
+    }
+}
+
+test "variants" {
+    let empty = Reply<u32>.Empty
+    let left = Reply<u32>.send(1)
+    let right = Reply<u32>.Right{ part: 2 }
+    testing::expect(score(1, empty) == 0 && score(1, left) == 1 && score(1, right) == 3)
+    testing::expect(nested(left, std::IoError.NotFound) == 1)
+}
+
+struct Tree {
+    branch: ?Parcel<u32>,
+    value: String,
+}
+
+test "same name after a move" {
+    var tree = Tree{ branch: Parcel<u32>{ value: 3 }, value: "text" }
+    let text: String = own tree.value
+    tree.value = "new"
+    if tree.branch != null {
+        testing::expect(tree.branch.value == u32(tree.value.len()) && text.len() == 4)
+    }
+}
+
+fn last_area(xs: []u32) ?u32 {
+    var p = Pair{ a: 1, area: 2 }
+    var result: ?u32 = null
+    if p.area != null {
+        for x in xs {
+            result = p.area
+            p.area = null
+            if x == 1 {
+                p.area = x
+            }
+        }
+    }
+    return result
+}
+
+test "field proof lost at the loop back edge" {
+    testing::expect(last_area([1, 1]) == 1)
+}
 '''
 
 
@@ -243,7 +376,31 @@ fn (a: Broken<T: MissingBound>) == (b: Broken<T>) bool {
     return true
 }
 
+test "wrong order" {
+    let bad = Pair{ area: null, a: 1 }
+    debug_print("${bad.a}")
+}
+
+test "wrong label" {
+    let bad = Pair{ a: 1, missing: null }
+    debug_print("${bad.a}")
+}
+
+test "missing field" {
+    let bad = Pair{ a: 3 }
+    debug_print("${bad.a}")
+}
+
+test "repeated field" {
+    let bad = Pair{ a: 4, a: 5 }
+    debug_print("${bad.a}")
+}
+
 test "undecided" {
+    let dropped = Reply<u32>.Right{ part: 9 }
+    debug_print("${score(1, dropped)}")
+    let gone = Pair{ a: 1, area: null }
+    debug_print("${gone.a}")
     let n: Amount = Amount(1)
     debug_print("${n}")
     "Kova".clone()
@@ -269,11 +426,18 @@ def wrong_rows(text, source):
         rows[start] = meaning
         end = stop
 
+    def offset(mark, text=EXAMPLE):
+        left, right = mark.split('|')
+        assert text.count(left + right) == 1, mark
+        return text.index(left + right) + len(left)
+
     if source == BROKEN:
-        for word in ('Amount) Missing', 'Missing =', 'Amount = Amount(1)', 'Amount(1)', 'MissingBound'):
-            got = rows.get(source.index(word))
+        for mark in ('|Amount) Missing', '|Missing =', '|Amount = Amount(1)', '|Amount(1)', '|MissingBound',
+                     'Pair{ |area: null, a:', 'area: null, |a: 1', '|missing: null', 'gone = Pair{ |a:', 'gone.|a}',
+                     'dropped = Reply<u32>.|Right', 'Right{ |part: 9', 'Pair{ |a: 3 }', 'a: 4, |a: 5'):
+            got = rows.get(offset(mark, source))
             if got not in (None, 'unresolved : -'):
-                yield f'discarded read left a row at {word!r}: {got}'
+                yield f'discarded read left a row at {mark!r}: {got}'
 
     def local(word, declaration, ty):
         return f'uses local {word} {ROWS}:{EXAMPLE.index(declaration)} : {ty}'
@@ -300,11 +464,6 @@ def wrong_rows(text, source):
         if not got.startswith(f'uses fn {fn} std ') or not got.endswith(' : void'):
             yield f'at {at}: expected a call of {fn} giving void, got {got}'
 
-    def offset(mark):
-        left, right = mark.split('|')
-        assert EXAMPLE.count(left + right) == 1, mark
-        return EXAMPLE.index(left + right) + len(left)
-
     def target(kind, name, declaration, ty, role='uses'):
         return f'{role} {kind} {name} {ROWS}:{offset(declaration)} : {ty}'
 
@@ -319,6 +478,46 @@ def wrong_rows(text, source):
     amount = target('type', 'Amount', 'type |Amount =', 'u32')
     parcel = target('type', 'Parcel', 'struct |Parcel<', 'Parcel<u32>')
     for mark, want in [
+            ('Answer.|Left =>', target('variant', 'Left', '|Left {', 'Reply<u32>')),
+            ('NotFound => return r.|part', target('field', 'part', '|part: T,', 'u32')),
+            ('own tree.|value', target('field', 'value', '|value: String,', 'String')),
+            ('tree.|value =', target('field', 'value', '|value: String,', 'String')),
+            ('tree.|branch.value', target('field', 'branch', '|branch: ?Parcel', 'Parcel<u32>')),
+            ('tree.branch.|value', target('field', 'value', '|value: Item,', 'u32')),
+            ('tree.|value.len()', target('field', 'value', '|value: String,', 'String')),
+            ('result = p.|area', target('field', 'area', '|area: ?u32', '?u32')),
+            ('p.|area = null', target('field', 'area', '|area: ?u32', '?u32')),
+            ('= Reply<u32>.|Empty', target('variant', 'Empty', '|Empty,', 'Reply<u32>')),
+            ('Reply<u32>.|Empty =>', target('variant', 'Empty', '|Empty,', 'Reply<u32>')),
+            ('Reply<T>.|Left{', target('variant', 'Left', '|Left {', 'Reply<T>')),
+            ('Reply<u32>.|Left =>', target('variant', 'Left', '|Left {', 'Reply<u32>')),
+            ('Reply<u32>.|Right{', target('variant', 'Right', '|Right {', 'Reply<u32>')),
+            ('Reply<u32>.|Right =>', target('variant', 'Right', '|Right {', 'Reply<u32>')),
+            ('Left{ |part:', target('field', 'part', '|part: T,', 'T')),
+            ('Right{ |part:', target('field', 'part', '|part: u32,', 'u32')),
+            ('= r.|part', target('field', 'part', '|part: T,', 'u32')),
+            ('return r.|part +', target('field', 'part', '|part: u32,', 'u32')),
+            ('return |part', target('local', 'part', 'let |part: u32', 'u32')),
+            ('if tried.|error', 'uses : ?Fault'),
+            ('tried.|error.code', 'uses : Fault'),
+            ('tried.error.|code', target('field', 'code', '|code: u32,', 'u32')),
+            ('point.|x ==', 'uses : i32'),
+            ('a.|value ==', target('field', 'value', '|value: Item,', 'Item')),
+            ('Parcel<Value>{ |value:', target('field', 'value', '|value: Item,', 'Value')),
+            ('Parcel<u32>{ |value: Amount', target('field', 'value', '|value: Item,', 'u32')),
+            ('box.|value +', target('field', 'value', '|value: Item,', 'u32')),
+            ('Pair{ |a: a', target('field', 'a', '|a: u32,', 'u32')),
+            ('Pair{ a: |a', target('local', 'a', 'let |a: u32', 'u32')),
+            ('pair->peek().|a', target('field', 'a', '|a: u32,', 'u32')),
+            ('pair.peek().|a', target('field', 'a', '|a: u32,', 'u32')),
+            ('if pair.|area', target('field', 'area', '|area: ?u32', '?u32')),
+            ('n: u32 = pair.|area', target('field', 'area', '|area: ?u32', 'u32')),
+            ('reset(mut pair.|area', target('field', 'area', '|area: ?u32', '?u32')),
+            ('lock mut work.|queue', target('field', 'queue', '|queue: std::Mutex<u32>,', 'std::Mutex<u32>')),
+            ('work.|queue.*', target('field', 'queue', '|queue: std::Mutex<u32>,', 'u32')),
+            ('work.|queue +', target('field', 'queue', '|queue: std::Mutex<u32>,', 'u32')),
+            ('work.|queue ==', target('field', 'queue', '|queue: std::Mutex<u32>,', 'u32')),
+            ('square.|side ==', f'uses field side {face}:{BASE[face].index("side:")} : u32'),
             ('point: c::|struct_point', 'uses : c::struct_point'),
             ('= |c::struct_point', target('module', 'c', 'import |c\n', '-')),
             ('= c::|struct_point', 'uses : c::struct_point'),
@@ -335,7 +534,7 @@ def wrong_rows(text, source):
             ('|Integer>', 'uses : -'), ('return |Number(', parameter('Number', 'zero<|Number:')),
             ('sum(pair: [|COUNT]', count), ('[COUNT]|Amount)', amount),
             ('[0x2]|Amount', amount), ('stored: |Parcel', parcel), ('= |Parcel<Amount>', parcel),
-            ('= Parcel<|Amount>', amount), ('= |Parcel<u32>', parcel), ('|Amount(3)', amount),
+            ('= Parcel<|Amount>', amount), ('other = |Parcel<u32>', parcel), ('|Amount(3)', amount),
             ('fn() |Amount', amount), ('= zero<|Amount>', amount),
             ('[|COUNT]Amount,', count), ('[COUNT]|Amount,', amount), (') |Amount = sum', amount),
             ('?|face::Square', target('module', 'face', 'app::|face\n', '-')),
@@ -344,6 +543,10 @@ def wrong_rows(text, source):
         got = rows.get(offset(mark))
         if got != want:
             yield f'at {mark!r}: expected {want}, got {got}'
+    for mark in ['IoError.|NotFound =>', 'IoError.|NotFound)']:
+        got = rows.get(offset(mark), '')
+        if not re.fullmatch(r'uses variant NotFound std std/io.kova:\d+ : std::IoError', got):
+            yield f'at {mark!r}: expected std::IoError.NotFound, got {got}'
     for mark in ['implements std::|Equality', 'if Item: std::|Equality', 'a: Parcel<Item: std::|Equality']:
         got = rows.get(offset(mark), '')
         if not re.fullmatch(r'uses type Equality std std/builtin.kova:\d+ : std::Equality', got):

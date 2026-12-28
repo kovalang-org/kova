@@ -199,24 +199,94 @@ fn (s: mut Walk)->note_local(at: u32, name: String, slot: usize, t: checked::Typ
     s.notes->put(at, name.len(), NameRole.Use, NameTarget.Local{ start: start }, actual)
 }
 
-// A locked place like `work.queue` or `rows[i]` is read as one synthetic local. Its type isn't
-// the type of any of the locals named inside it.
-fn (s: mut Walk)->note_place(src: diag::Source, a: ast::Arena, e: ast::ExprRef, t: checked::Type) {
-    let x: ast::Expr = a.expr(e)
+// TypeStore.instance keeps the declaration's source. Substitution changes a
+// field's type but copies its unopened place, even for a variant's fields.
+fn (s: mut NameSink)->note_field(
+    src: diag::Source,
+    name: ast::Name,
+    row: tables::TypeRow,
+    field: tables::Field,
+    t: checked::Type,
+) {
+    let target: NameTarget
+    if row.c_record != null {
+        target = NameTarget.Builtin
+    } else {
+        target = NameTarget.Written{ src: row.src, start: field.start, kind: DeclarationKind.Field }
+    }
+    s->note(src, name, NameRole.Use, target, t)
+}
+
+fn (s: mut NameSink)->note_variant(
+    src: diag::Source,
+    name: ast::Name,
+    row: tables::TypeRow,
+    variant: tables::Variant,
+    t: checked::Type,
+) {
+    let target = NameTarget.Written{
+        src: row.src,
+        start: variant.name.start,
+        kind: DeclarationKind.Variant,
+    }
+    s->note(src, name, NameRole.Use, target, t)
+}
+
+// access_kind replaces the whole locked place by the name at the lock header.
+// Pair its syntax with the use: spaces and parentheses need not match. Only
+// the final field gives the guarded value instead of the mutex.
+fn (s: mut Walk)->note_place(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    header: ast::ExprRef,
+    t: checked::Type,
+) {
+    let x: ast::Expr = a.expr(e.strip_parens(a))
+    let h: ast::ExprKind = a.expr(header.strip_parens(a)).kind
     match x.kind {
         ast::ExprKind.Name => {
             let name: String = src.spelling(x.kind.text)
             s->note_local(x.start, name, s.slot(name), t)
         }
-        ast::ExprKind.Paren => s->note_place(src, a, x.kind.value, t)
-        ast::ExprKind.Field => s->note_place(src, a, x.kind.object, checked::ERR)
+        ast::ExprKind.Field => {
+            match h {
+                ast::ExprKind.Field => {
+                    s->note_place(src, a, x.kind.object, h.object, checked::ERR)
+                    var i: usize = s.notes.rows.len()
+                    for i != 0 {
+                        i -= 1
+                        let row: NameRow = s.notes.rows[i]
+                        if row.start == h.name.start {
+                            var actual: checked::Type = t
+                            if actual == checked::ERR {
+                                actual = row.type
+                            }
+                            s.notes->note(src, x.kind.name, NameRole.Use, row.target, actual)
+                            break
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         ast::ExprKind.Index => {
-            s->note_place(src, a, x.kind.object, checked::ERR)
-            s->note_place(src, a, x.kind.index, checked::ERR)
+            match h {
+                ast::ExprKind.Index => {
+                    s->note_place(src, a, x.kind.object, h.object, checked::ERR)
+                    s->note_place(src, a, x.kind.index, h.index, checked::ERR)
+                }
+                _ => {}
+            }
         }
         ast::ExprKind.Binary => {
-            s->note_place(src, a, x.kind.lhs, checked::ERR)
-            s->note_place(src, a, x.kind.rhs, checked::ERR)
+            match h {
+                ast::ExprKind.Binary => {
+                    s->note_place(src, a, x.kind.lhs, h.lhs, checked::ERR)
+                    s->note_place(src, a, x.kind.rhs, h.rhs, checked::ERR)
+                }
+                _ => {}
+            }
         }
         _ => {}
     }
