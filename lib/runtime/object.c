@@ -282,6 +282,7 @@ TEXT_HELPER(void, fmt_bool, (kova_string *o, bool v), (o, v))
 TEXT_HELPER(void, fmt_f64, (kova_string *o, double v), (o, v))
 TEXT_HELPER(void, fmt_i64, (kova_string *o, int64_t v), (o, v))
 TEXT_HELPER(void, fmt_u64, (kova_string *o, uint64_t v), (o, v))
+TEXT_HELPER(size_t, text_digits, (uint64_t v, bool sign), (v, sign))
 TEXT_HELPER(void, fmt_padded, (kova_string *o, uint64_t v, bool sign, size_t width, int how, uint8_t fill),
             (o, v, sign, width, how, fill))
 TEXT_HELPER(int, places, (size_t p, const char *at), (p, at))

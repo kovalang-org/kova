@@ -161,6 +161,12 @@ KOVA_FN unsigned kova_decimal_digits(uint64_t mag) {
     return d + ((mag | 1) >= kova_decimal_power[d]);
 }
 
+// The length of an integer's plain text, its sign included.
+KOVA_FN size_t kova_text_digits(uint64_t v, bool is_signed) {
+    const bool neg = is_signed && v > INT64_MAX;
+    return kova_decimal_digits(neg ? -v : v) + neg;
+}
+
 KOVA_FN void kova_fmt_int(kova_string *o, bool neg, uint64_t mag) {
     size_t n = kova_decimal_digits(mag) + neg;
     size_t after;

@@ -362,7 +362,7 @@ ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
-                  'value-walk-growth-oom')
+                  'value-walk-growth-oom', 'interpolation-oom')
 # A detached branch commit can run a single lane only for changes to that lane's own tooling.
 # Routine inputs (compiler and runtime sources, case packages) don't authorize a whole lane.
 RUNNER_CODE = r'tools/gate/(?:chunks|check_cases|run_cases|written_cases|case_\w+)\.py$'

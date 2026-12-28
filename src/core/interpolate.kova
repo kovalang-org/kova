@@ -10,6 +10,8 @@ struct TextTurn {
     output: ?ValueId = null,
     base: usize = 0,
     fresh: bool = false,
+    // Whether to ask for the text's room at once: a new String, not a loop's scratch.
+    sized: bool = false,
 }
 
 struct TextInput {
@@ -51,6 +53,7 @@ fn (w: mut BodyLowering)->interpolate_start(
         turn.output = scratch
     } else {
         turn.output = w->builder_home(site)
+        turn.sized = !w.panics_next()
     }
     turn.fresh = true
     return try w->interpolate_piece(m, body, mut cursor, plan, targets, turn, 0)
@@ -187,6 +190,113 @@ fn later_piece(pieces: []checked::Piece, next: u32) bool {
     return false
 }
 
+// Whether the text is a panic's reason, written once at most, where size counts and speed doesn't.
+fn (w: BodyLowering).panics_next() bool {
+    let n: usize = w.frames.len()
+    if n == 0 {
+        return false
+    }
+    match w.frames.items()[n - 1] {
+        LowerFrame.PanicMessage => return true
+        _ => return false
+    }
+}
+
+// Room for a number's text: most have fewer digits.
+const NUMBER_ROOM: u64 = 8
+
+// Every operand is known before the first byte is written, so a new String of two or more pieces is
+// allocated once, at its exact length, where every piece's length is known without writing it: the
+// literal text, a plain string, integer or `bool`. A guess for any other piece could keep more
+// memory than growing piece by piece does, so a String with one grows.
+fn (w: mut BodyLowering)->text_room(
+    b: checked::Bodies,
+    out: ValueId,
+    pieces: []checked::Piece,
+    base: usize,
+) !LowerFault {
+    if pieces.len() < 2 {
+        return
+    }
+    var fixed: u64 = 0
+    var input: usize = base
+    for piece in pieces {
+        match piece {
+            checked::Piece.Bytes => fixed += u64(b.text(piece.text).len())
+            checked::Piece.Value => {
+                let value: TextInput = w.text_inputs[input]
+                input += 1
+                if piece.spec.width != 0 || value.width != null || piece.spec.plus {
+                    return
+                }
+                match value.recipe {
+                    TextRecipe.Bytes => {
+                        if value.value.address() == null {
+                            return
+                        }
+                    }
+                    TextRecipe.Boolean, TextRecipe.Integer => {}
+                    _ => return
+                }
+            }
+        }
+    }
+    var total: ?ValueId = null
+    for i in base..<input {
+        let value: TextInput = w.text_inputs[i]
+        let address: ?ValueId = value.value.address()
+        let count: ValueId
+        match value.recipe {
+            TextRecipe.Bytes => {
+                if address == null {
+                    return LowerFault.BadFacts
+                }
+                count = w->text_count(address)
+            }
+            _ => count = try w->scalar_room(try value.value.lane())
+        }
+        total = w->joined_count(total, count)
+    }
+    if fixed != 0 {
+        let count: ValueId = w.graph->integer(fixed)
+        total = w->joined_count(total, count)
+    }
+    if total != null {
+        // The place a panic names where memory runs out, as an append's does.
+        let at: ValueId = w.graph->emit(
+            Lane.Ptr,
+            Op.DataAddr{ bytes: w.payloads->add_data("a value being formatted\0") },
+        )
+        w->runtime_value(null, runtime("string_reserve"), [out, total, at])
+    }
+}
+
+// The length of a plain integer's or `bool`'s text.
+fn (w: mut BodyLowering)->scalar_room(value: ValueId) ValueId!LowerFault {
+    match w.graph.lane(value) {
+        Lane.Bool => {
+            let yes: ValueId = w.graph->integer(4)
+            let no: ValueId = w.graph->integer(5)
+            return w.graph->emit(w.graph.word(), Op.Select{ cond: value, yes: yes, no: no })
+        }
+        _ => {
+            let bits: [2]ValueId = try w->integer_bits(value)
+            let count: ?ValueId = w->runtime_value(w.graph.word(), runtime("text_digits"), bits)
+            if count == null {
+                return LowerFault.BadFacts
+            }
+            return count
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->joined_count(total: ?ValueId, count: ValueId) ValueId {
+    if total == null {
+        return count
+    }
+    return w->arithmetic(w.graph.word(), Arithmetic.Add, [total, count])
+}
+
 fn (w: mut BodyLowering)->interpolate_piece(
     m: checked::Module,
     body: Lowered,
@@ -215,6 +325,9 @@ fn (w: mut BodyLowering)->interpolate_piece(
     let out: ?ValueId = turn.output
     if out == null {
         return LowerFault.BadFacts
+    }
+    if turn.sized {
+        try w->text_room(b, out, pieces, turn.base)
     }
     var input: usize = turn.base
     for piece in pieces {
