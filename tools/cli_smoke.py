@@ -2,6 +2,7 @@
 """One live item per CLI-output consumer, using the same entry points as the lanes."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import random
@@ -30,6 +31,133 @@ def package(path, source):
     (path / 'kova.toml').write_text('name = "cli_smoke"\nversion = "0.1.0"\n')
     (path / 'src/smoke.test.kova').write_text(source)
     return path
+
+
+def editor_worker(kova, work, env):
+    root = work / 'editor'
+    root.mkdir()
+    index = work / 'indexes'
+    env = dict(env, KOVA_INTERNAL_INDEX_DIR=str(index), KOVA_INTERNAL_REUSE_MIN='0',
+               KOVA_INTERNAL_REUSE_REPORT='1', KOVA_INTERNAL_REUSE='on')
+    manifest = 'name = "app"\nversion = "1.0.0"\n'
+    (root / 'kova.toml').write_text(manifest)
+    (root / 'src').mkdir()
+    (root / 'src/disk.kova').write_text('pub fn disk() i32 {\n    return 1\n}\n')
+    plain = subprocess.run([kova, 'check', '.'], cwd=root, env=env, capture_output=True, timeout=30, check=True)
+    assert b'index: written' in plain.stderr, plain
+    (root / 'kova.toml').write_text('bad manifest')
+    (root / 'c.h').write_text('bad header')
+    (root / 'extra.h').write_text('int read_value(int);\n')
+    before = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    files = {'kova.toml': manifest, 'src/disk.kova': 'import app::other\npub fn a() i32 {return other::b()}\n',
+             'src/other/b.kova': 'pub fn b() i32 {return 1}\n'}
+
+    def ask(job='check', target=root, **kwargs):
+        request = dict(job=job, target=str(target), open=[dict(path=str(root / p), text=t) for p, t in files.items()],
+                       **kwargs)
+        result = subprocess.run([kova, '--internal-lsp-worker'], cwd=root, env=env, input=json.dumps(request).encode(),
+                                capture_output=True, timeout=30, check=True)
+        return json.loads(result.stdout)
+
+    first = ask()
+    assert first['checked'] and not first['errors'] and first['index'] == dict(found=False, written=True), first
+    again = ask()
+    assert again['index'] == dict(found=True, written=False) and not again['errors'], again
+    files['src/other/b.kova'] = 'pub struct Value { pub value: i32, }\n'
+    files['c.h'] = 'int read_value(int);\n'
+    files['src/disk.kova'] = ('import app::other\nimport c\n#c(never_blocks)\n'
+                              'pub fn a(v: other.Value) i32 {return c::read_value(v.value)}\n')
+    error, = ask()['errors']
+    assert error['name'] == 'module-dot' and error['doubtful'] and not error['edits'], error
+    at = dict(path=str(root / 'src/disk.kova'), range=[3, 12, 3, 12])
+    fix, = ask('fixes', at=at)['fixes']
+    assert fix['error'] == error['name'] and fix['edits'] == [dict(path=at['path'], range=[3, 12, 3, 23],
+                                                                  text='other::Value')], fix
+    assert not ask('fixes', at=dict(at, range=[0, 0, 0, 0]))['fixes']
+    # A second proposal on the same line doesn't belong to this cursor.
+    files['src/disk.kova'] = files['src/disk.kova'].replace(') i32', ', w: other.Value) i32')
+    assert len([e for e in ask()['errors'] if e['doubtful']]) == 2
+    assert ask('fixes', at=at)['fixes'] == [fix]
+    files['src/other/b.kova'] = 'pub struct Different {}\n'
+    assert not ask('fixes', at=at)['fixes']
+    files['src/disk.kova'] = 'import c\n#c(never_blocks)\npub fn a() i32 {return c::read_value(1)}\n'
+    files['src/other/b.kova'] = '// ' + 'x' * 65536 + '\n'
+    del env['KOVA_INTERNAL_REUSE_MIN']
+    assert ask()['index']['written']
+    warm = ask()
+    assert warm['index'] == dict(found=True, written=False) and not warm['errors'], warm
+    files['c.h'] = '\r\n/* 💡 */ bad x;\r\n'
+    error, = ask()['errors']
+    assert error['path'] == str(root / 'c.h') and error['range'] == [1, 9, 1, 9], error
+    files['c.h'] = '\ufeffbad x;\n'
+    assert ask()['errors'][0]['range'] == [0, 1, 0, 1]
+    files['c.h'] = '\n\n#include "extra.h"\n'
+    error, = ask()['errors']
+    assert error['name'] == 'c-left-out' and error['range'] == [2, 10, 2, 10], error
+    # Opening a linked package header overrides its referent too. Closing it
+    # puts the diagnostic back on the disk text, including its leading BOM.
+    linked = work / 'with_header'
+    linked.mkdir()
+    (linked / 'impl.h').write_text('\ufeffbad x;\n')
+    (linked / 'c.h').symlink_to('impl.h')
+    saved = files
+    files = {linked / 'kova.toml': manifest, linked / 'src/a.kova': saved['src/disk.kova'],
+             linked / 'c.h': 'int read_value(int);\n'}
+    assert not ask(target=linked)['errors']
+    del files[linked / 'c.h']
+    error, = ask(target=linked)['errors']
+    assert error['path'] == str(linked / 'impl.h') and error['range'] == [0, 1, 0, 1], error
+    files = saved
+    files['kova.toml'] += '\n[deps]\ntiles = { git = "https://git.example/tiles", version = "1.0.0", hash = "b3:' + '1' * 64 + '" }\n'
+    missing = ask()
+    assert not missing['checked'] and missing['missing_dependency'] and 'cache' in missing['reason'], missing
+    files = {'kova.toml': '\r\nname = "💡"\r\nversion = "1.0.0"\r\n'}
+    failed = ask()
+    assert not failed['checked'] and not failed.get('missing_dependency'), failed
+    error, = failed['errors']
+    assert error['path'] == str(root / 'kova.toml') and error['range'] == [1, 7, 1, 7], error
+    alias = work / 'alias'
+    alias.symlink_to(root, target_is_directory=True)
+    files = {alias / 'kova.toml': manifest, 'src/../src/disk.kova': 'fn main(){missing()}',
+             alias / 'src/testdata/ignored.kova': 'bad', 'cmd/absent/testdata/x.kova': 'bad',
+             alias / 'cmd/new/main.kova': 'fn main(){}'}
+    error, = ask()['errors']
+    assert 'missing' in error['message'], error
+    files = {'kova.toml': manifest, 'src/disk.kova': '', 'cmd/new/main.kova': 'fn main(){missing()}'}
+    error, = ask(target=alias)['errors']
+    assert error['path'] == str(root / 'cmd/new/main.kova'), error
+    real = root / 'src/disk.kova'
+    other = work / 'linked.kova'
+    other.symlink_to(real)
+    files = {'kova.toml': manifest, other: 'fn main(){missing()}'}
+    error, = ask()['errors']
+    assert error['path'] == str(other) and 'missing' in error['message'], error
+    assert ask('format', at=dict(path=str(real)))['text'] == 'fn main() {\n    missing()\n}\n'
+    folder = work / 'app.kova'
+    folder.mkdir()
+    files = {folder / 'kova.toml': manifest, folder / 'src/a.kova': 'fn main(){missing()}'}
+    error, = ask(target=folder)['errors']
+    assert error['path'] == str(folder / 'src/a.kova'), error
+    standalone = work / 'alone.kova'
+    test = work / 'alone.test.kova'
+    files = {standalone: '', test: 'test "a" {\r\n    missing()\r\n}\r\n'}
+    error, = ask(target=test)['errors']
+    assert error['path'] == str(test) and error['range'] == [1, 4, 1, 4], error
+    for text in ('\ufefffn main() {}', 'fn main() {\r\n    missi'):
+        files = {standalone: text}
+        assert ask(target=standalone)['errors'][0]['range'] == [0, 0, 0, 0]
+    files = {standalone: 'fn main(){let a = "💡"; missing()}\n'}
+    errors = ask(target=standalone)['errors']
+    assert any(e['range'][:2] == [0, 24] and 'missing' in e['message'] for e in errors), errors
+    assert errors[0]['edits'][1]['range'] == [0, 22, 0, 24], errors
+    files[standalone] = 'fn main(){foo("💡", missing())}\n'
+    at = dict(path=str(standalone))
+    formatted = ask('format', standalone, at=at)['text']
+    assert formatted == 'fn main() {\n    foo("💡", missing())\n}\n', formatted
+    for text in (formatted, 'fn broken('):
+        files[standalone] = text
+        assert ask('format', standalone, at=at)['text'] is None
+    assert not standalone.exists() and before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
 
 
 def scoped_failure(kova, work):
@@ -910,6 +1038,7 @@ def main(kova, work):
     env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), KOVA_TEST_FRESH='1')
     subprocess.run([sys.executable, '-B', ROOT / 'tools/difftest.py', kova,
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
+    editor_worker(kova, work, env)
     tested = scoped_failure(kova, work)
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)

@@ -216,7 +216,13 @@ class CheckCases(unittest.TestCase):
     def test_fresh_case_and_warmup_entries(self):
         (self.case / 'main.kova').touch()
         compiler = self.root / 'compiler'
-        compiler.write_text('#!/bin/sh\n[ "$1" = check ] || [ "$1" = build -a "$MARK" = warm ]\n')
+        compiler.write_text("""#!/bin/sh
+if [ "$1" = --internal-lsp-worker ]; then
+    echo '{"checked":true,"errors":[]}'
+else
+    [ "$1" = check ] || [ "$1" = build -a "$MARK" = warm ]
+fi
+""")
         compiler.chmod(0o700)
         run = check_cases.Run(compiler, self.root, 'check', None, None, False)
         build = case_cache.Build(compiler, 'warm', ['--release'], 0, dict(os.environ, MARK='warm'))
@@ -574,6 +580,15 @@ class CheckCases(unittest.TestCase):
             with self.subTest(other=other), self.assertRaisesRegex(ValueError, "what callers of b'1:image'"):
                 check_cases.same_facts([seeded, *source], [*other, *installed])
 
+    def test_worker_compares_c_columns_as_characters(self):
+        header = self.case / 'c.h'
+        header.write_text('\ufeff/* 💡 */ bad x;\n')
+        job = Mock(cwd=self.case, work=self.root, dev=True, env={}, target='.')
+        error = dict(path=str(header), range=[0, 10, 0, 10], name='c-header', warning=False, message='bad')
+        out = json.dumps(dict(checked=True, errors=[error])).encode()
+        with patch('case_program.command', return_value=(0, out, b'')):
+            self.assertIsNone(check_cases.worker_check(job, b'c.h:1:9: error[c-header]: bad\n'))
+
     def test_target_and_silent_rewrite(self):
         (self.case / 'main.test.kova').touch()
         self.assertEqual(case_files.target(self.case), 'main.test.kova')
@@ -587,7 +602,8 @@ class CheckCases(unittest.TestCase):
         self.assertEqual(len(actions), 1)
         self.assertIn('rewrote', message)
 
-    def test_messages_must_not_depend_on_the_order_the_bodies_are_checked_in(self):
+    @patch("check_cases.worker_check", return_value=None)
+    def test_messages_must_not_depend_on_the_order_the_bodies_are_checked_in(self, worker):
         (self.case / 'main.kova').touch()
         self.expected.write_bytes(b'error[a]: x\nerror[a]: y\n2 errors\nexit: 1\n')
         compiler = self.root / 'compiler'

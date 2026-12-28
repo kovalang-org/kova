@@ -1,0 +1,498 @@
+//! One editor request per process. The catalogue and the checks see the same open
+//! files, including files that haven't been saved yet.
+
+import std
+import std::fs
+import std::json
+import std::math
+import std::path
+import std::serde
+import std::stdout
+import std::utf8
+import kova_compiler::ast
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::target
+
+struct WorkerRequest implements serde::Deserialize {
+    job: String #key("job"),
+    target: String #key("target"),
+    platform: ?String = null #key("platform"),
+    opened: List<OpenText> #key("open"),
+    at: ?WorkerAt = null #key("at"),
+}
+
+struct WorkerAt implements serde::Deserialize {
+    path: String #key("path"),
+    range: List<u32> = List<u32>.new() #key("range"),
+}
+
+struct WorkerFormat implements serde::Serialize {
+    text: ?String #key("text"),
+}
+
+struct WorkerFixes implements serde::Serialize {
+    fixes: List<WorkerFix> = List<WorkerFix>.new() #key("fixes"),
+}
+
+struct WorkerFix implements serde::Serialize {
+    title: String #key("title"),
+    name: String #key("error"),
+    edits: List<WorkerEdit> #key("edits"),
+}
+
+struct OpenText implements serde::Deserialize {
+    path: String #key("path"),
+    text: String #key("text"),
+}
+
+struct WorkerIndex implements serde::Serialize {
+    found: bool = false #key("found"),
+    written: bool = false #key("written"),
+}
+
+struct WorkerCheck implements serde::Serialize {
+    missing_dependency: bool = false #key("missing_dependency"),
+    checked: bool = false #key("checked"),
+    reason: ?String = null #key("reason"),
+    errors: List<WorkerError> = List<WorkerError>.new() #key("errors"),
+    index: WorkerIndex = WorkerIndex{ .. } #key("index"),
+}
+
+struct WorkerError implements serde::Serialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+    name: String #key("name"),
+    warning: bool #key("warning"),
+    message: String #key("message"),
+    fix: ?String #key("fix"),
+    related: List<WorkerRelated> = List<WorkerRelated>.new() #key("related"),
+    edits: List<WorkerEdit> = List<WorkerEdit>.new() #key("edits"),
+    doubtful: bool #key("doubtful"),
+}
+
+struct WorkerRelated implements serde::Serialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+    message: String #key("message"),
+}
+
+struct WorkerEdit implements serde::Serialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+    text: String #key("text"),
+}
+
+fn worker_answer(answer: serde::Serialize, io: std::Io) u8 {
+    let line: String!serde::SerializeError = json::serialize(answer)
+    if line.error != null || stdout::print(line, io).error != null {
+        return 1
+    }
+    return 0
+}
+
+fn lsp_worker(io: std::Io) u8 {
+    var from = fs::FileReader.stdin(io)
+    let text: String!std::IoError = from->read_all(usize(u32.MAX), io)
+    if text.error != null {
+        return 2
+    }
+    var request: WorkerRequest!serde::DocumentError = json::deserialize<WorkerRequest>(own text)
+    if request.error != null {
+        return 2
+    }
+    // Match a document once, by identity, but answer at the editor's spelling.
+    request.target = editor_path(request.target, io)
+    var files = Map<String, OpenText>.new()
+    for let file = request.opened->pop_first() {
+        files->put(editor_path(file.path, io), own file)
+    }
+    if request.at != null {
+        request.at.path = editor_path(request.at.path, io)
+    }
+    if request.job == "format" {
+        let answer = WorkerFormat{ text: request.format_open(files, io) }
+        return worker_answer(answer, io)
+    }
+    if request.job != "check" && request.job != "fixes" {
+        return 2
+    }
+    var pins = package::Pins.new()
+    pins.offline = true
+    let answer: WorkerCheck!std::IoError = request.check_open(files, mut pins, io)
+    let missing: bool = pins.missing
+    (own pins).finish(io)
+    if request.job == "fixes" {
+        var actions = WorkerFixes{ .. }
+        if answer.error == null {
+            for e in answer.errors {
+                if e.edits.len() != 0 {
+                    actions.fixes->push(
+                        WorkerFix{
+                            title: e.fix.clone() ?? e.message.clone(),
+                            name: e.name.clone(),
+                            edits: e.edits.clone(),
+                        },
+                    )
+                }
+            }
+        }
+        return worker_answer(actions, io)
+    }
+    if answer.error != null {
+        let failure = host::FileFailure.at(
+            host::Doing.ReadPackage{ path: request.target.clone() },
+            answer.error,
+        )
+        var reason: String = failure.message("check")
+        if missing {
+            reason = "A dependency is not in the cache. Run `kova check` to fetch dependencies."
+        }
+        return worker_answer(WorkerCheck{ missing_dependency: missing, reason: reason, .. }, io)
+    }
+    return worker_answer(answer, io)
+}
+
+// A new file can have a whole missing subtree below a link to the package.
+fn editor_path(name: String, io: std::Io) String {
+    for part in path::ancestors(name) {
+        let real: ?String!std::IoError = fs::realpath(part, io)
+        if real.error == null && real != null {
+            return path::clean("${real}/${name[part.len()..]}")
+        }
+    }
+    return path::clean(name)
+}
+
+fn (r: WorkerRequest).format_open(files: Map<String, OpenText>, io: std::Io) ?String {
+    if r.at == null || !r.at.path.ends_with(".kova") {
+        return null
+    }
+    let text: String
+    let file_open: ?OpenText = files.get(r.at.path)
+    if file_open != null {
+        text = file_open.text.clone()
+    } else {
+        let disk: String!std::IoError = package::read_file(r.at.path, io)
+        if disk.error != null {
+            return null
+        }
+        text = own disk
+    }
+    var src = diag::Source.init(r.at.path.clone(), own text)
+    var reports = diag::DiagnosticList{ .. }
+    var lexed: lexer::Lexed = lexer::tokenize(src.text)
+    let declared: parser::Habits = parser::declared_habits(src.text, lexed.tokens)
+    let file: ast::File!parser::Error = parser::parse_in(
+        mut src,
+        mut lexed.tokens,
+        mut reports,
+        declared,
+    )
+    if file.error != null || reports.items.len() != 0 {
+        return null
+    }
+    let outcome: parser::Outcome = parser::format_checked_lexed(mut src, file, mut lexed)
+    match outcome {
+        parser::Outcome.Changed => return outcome.src.text
+        _ => return null
+    }
+}
+
+fn (r: WorkerRequest).check_open(
+    files: Map<String, OpenText>,
+    pins: mut package::Pins,
+    io: std::Io,
+) WorkerCheck!std::IoError {
+    var resolved = ResolvedTarget{ dir: r.target.clone(), root: r.target.clone(), .. }
+    let st: ?fs::Stat = try fs::stat(r.target, io)
+    if r.target.ends_with(".kova") && (st == null || st.kind != fs::Kind.Dir) {
+        resolved.dir = path::dirname(r.target).clone()
+        resolved.root = null
+        resolved.stem = path::basename(r.target).trim_suffix(".kova").trim_suffix(".test").clone()
+    }
+    let dir: String = resolved.dir
+    var opened = Map<String, String>.new()
+    for file in files.entries() {
+        if path::within(file.key, dir) {
+            let name: String = file.key.trim_prefix(dir).trim_prefix("/")
+            // A fixture alone must not create a module or a program.
+            if !package::module_fixture_path(name) {
+                opened->put(name.clone(), file.value.text.clone())
+            }
+        }
+    }
+    // Discovery asks for these by their fixed names, even when they are links.
+    if resolved.root != null {
+        for name in ["kova.toml", "c.h"] {
+            if !opened.contains(name) {
+                let file: ?OpenText = files.get(editor_path(package::join(dir, name), io))
+                if file != null {
+                    opened->put(name.clone(), file.text.clone())
+                }
+            }
+        }
+    }
+    var given: ?target::Target = null
+    if r.platform != null {
+        given = target::Target.parse(r.platform)
+        if given == null {
+            return WorkerCheck{ reason: "Unknown target: ${r.platform}", .. }
+        }
+    }
+    var build_for: target::Target = given ?? host::running_target()
+    if resolved.root != null {
+        let text: ?String = opened.get("kova.toml")
+        let stated: ?package::Stated
+        if text != null {
+            stated = package::stated_in(text.clone())
+        } else {
+            stated = try package::stated_targets(dir, io)
+        }
+        if stated != null {
+            let choice: TargetChoice = choose_stated(stated, "check", given, host::running_target())
+            match choice {
+                TargetChoice.Taken => build_for = choice.target
+                TargetChoice.Refused => {
+                    return worker_failed(
+                        dir,
+                        files,
+                        selection_diagnostics(own choice.reports),
+                        "The package is not for this target.",
+                        io,
+                    )
+                }
+                TargetChoice.Damaged => return WorkerCheck{ reason: "Damaged target headers", .. }
+            }
+        }
+    }
+    let t = CheckTarget{ opened: own opened, build_for: build_for, .. }
+    var inv = checker::CheckInventory{ .. }
+    let found: Discovery = try t.discover(resolved, mut pins, mut inv, io)
+    let prepared: CheckTrial
+    let read: ?Read
+    match found {
+        Discovery.Empty => {
+            var items: List<diag::Diagnostic> = own found.diagnostics
+            for d in mut items {
+                let cached: ?String = pins.manifests.get(d.file)
+                if cached != null {
+                    d.file = cached.clone()
+                }
+            }
+            return worker_failed(dir, files, own items, found.output, io)
+        }
+        Discovery.Done => return WorkerCheck{ reason: "Could not discover sources", .. }
+        Discovery.Ready => {
+            prepared = own found.trial
+            read = own found.read
+        }
+    }
+    var trial: CheckTrial = own prepared
+    trial.input.skip_format = true
+    trial.input.batch = true
+    var kept = CheckIndex{ .. }
+    let library: ?StdInputs = trial.input.std_inputs(io)
+    let result: CheckAttempt!tables::RowError = trial->indexed(
+        t,
+        resolved,
+        library,
+        own read,
+        mut inv,
+        mut kept,
+        io,
+    )
+    if result.error != null {
+        return WorkerCheck{ reason: "Could not read the standard library", .. }
+    }
+    match result {
+        CheckAttempt.ReadFailed => return result.cause
+        CheckAttempt.Refused => return WorkerCheck{ reason: result.gap.reason.clone(), .. }
+        CheckAttempt.Checked => {
+            var snapshot: FixSnapshot = own result.snapshot
+            if r.job == "fixes" {
+                if r.at == null || !snapshot->try_at(r.at, mut trial, io) {
+                    return WorkerCheck{ .. }
+                }
+            }
+            suggest_std_matches(mut snapshot.diags, trial.assets.prefix, build_for.is_browser(), io)
+            return WorkerCheck{
+                checked: true,
+                errors: snapshot.worker_errors(dir, trial.input.local.found, files, io),
+                index: WorkerIndex{ found: kept.found, written: kept.written },
+                ..
+            }
+        }
+    }
+}
+
+// Keep the full list for the trial delta, but try only edits under the cursor.
+fn (snapshot: mut FixSnapshot)->try_at(at: WorkerAt, trial: mut CheckTrial, io: std::Io) bool {
+    if at.range.len() != 4 {
+        return false
+    }
+    for d in mut snapshot.diags {
+        if d.edit.len() == 0 {
+            continue
+        }
+        let col: u32 = worker_col(d, snapshot.sources)
+        let row: u32 = d.line - 1
+        if (
+            path::resolve(d.file, trial.input.dir) != at.path
+            || row < at.range[0]
+            || row > at.range[2]
+            || (row == at.range[0] && col < at.range[1])
+            || (row == at.range[2] && col > at.range[3])
+        ) {
+            d.edit = List<diag::Piece>.new()
+        }
+    }
+    let verified: String!FixError = snapshot->check_fixes(mut trial, FixOptions{ .. }, io)
+    if verified.error != null || trial.gap != null {
+        return false
+    }
+    for d in mut snapshot.diags {
+        d.verify_edit = diag::VerifyEdit.None
+    }
+    return true
+}
+
+fn worker_failed(
+    dir: String,
+    files: Map<String, OpenText>,
+    items: own List<diag::Diagnostic>,
+    reason: String,
+    io: std::Io,
+) WorkerCheck {
+    let snapshot = FixSnapshot{ diags: own items, sources: List<diag::Source>.new(), .. }
+    return WorkerCheck{
+        reason: reason.clone(),
+        errors: snapshot.worker_errors(dir, [], files, io),
+        ..
+    }
+}
+
+// A dependency is displayed as `name@version/` by the command, but the
+// editor needs the file in the cache, not a path made from that label.
+fn diagnostic_path(dir: String, name: String, deps: []package::Found) String {
+    for dep in deps {
+        if name.starts_with(dep.label) {
+            return path::resolve(name[dep.label.len()..], dep.dir)
+        }
+    }
+    return path::resolve(name, dir)
+}
+
+// Kova columns are byte offsets from one. Aro counts Unicode scalars instead.
+fn worker_col(d: diag::Diagnostic, sources: []diag::Source) u32 {
+    let line: String = d.external_line ?? sources[d.source_index].line_text(d.line)
+    if d.name == "c-header" {
+        return utf16_units(line, d.col - 1)
+    }
+    return worker_column(line, d.col)
+}
+
+fn worker_column(line: String, col: u32) u32 {
+    return utf16_units(line[..<math::min(usize(col - 1), line.len())], u32.MAX)
+}
+
+fn utf16_units(text: String, scalars: u32) u32 {
+    var units: u32 = 0
+    for i, cp in utf8::code_points(text) {
+        if i >= usize(scalars) {
+            break
+        }
+        units += 1 + u32(cp > 0xffff)
+    }
+    return units
+}
+
+fn worker_range(src: diag::Source, first: u32, end: u32) List<u32> {
+    let a: diag::LineCol = src.line_col(first)
+    let b: diag::LineCol = src.line_col(end)
+    return List<u32>.from([
+        a.line - 1,
+        worker_column(src.line_text(a.line), a.col),
+        b.line - 1,
+        worker_column(src.line_text(b.line), b.col),
+    ])
+}
+
+fn document_name(name: String, files: Map<String, OpenText>) String {
+    let file: ?OpenText = files.get(name)
+    if file != null {
+        return file.path.clone()
+    }
+    return name.clone()
+}
+
+fn header_bom(name: String, file: ?OpenText, io: std::Io) bool {
+    if file != null {
+        return file.text.starts_with("\xef\xbb\xbf")
+    }
+    let disk: fs::FileReader!std::IoError = fs::FileReader.open(name, io)
+    var prefix = [3]u8.filled(0)
+    return (
+        disk.error == null
+        && disk.read_exact_at(0, mut prefix, io).error == null
+        && prefix == [0xef, 0xbb, 0xbf]
+    )
+}
+
+fn (snapshot: FixSnapshot).worker_errors(
+    dir: String,
+    deps: []package::Found,
+    files: Map<String, OpenText>,
+    io: std::Io,
+) List<WorkerError> {
+    var out = List<WorkerError>.new()
+    for d in snapshot.diags {
+        let name: String = diagnostic_path(dir, d.file, deps)
+        var col: u32 = worker_col(d, snapshot.sources)
+        if d.name == "c-header" && d.line == 1 && header_bom(name, files.get(name), io) {
+            col += 1
+        }
+        var item = WorkerError{
+            path: document_name(name, files),
+            range: List<u32>.from([d.line - 1, col, d.line - 1, col]),
+            name: d.name.clone(),
+            warning: d.warning,
+            message: d.message.clone(),
+            fix: d.fix.clone(),
+            doubtful: d.edit.len() != 0 && d.verify_edit != diag::VerifyEdit.None,
+            ..
+        }
+        if d.cause != null && d.external_line == null {
+            item.related->push(
+                WorkerRelated{
+                    path: item.path.clone(),
+                    range: worker_range(snapshot.sources[d.source_index], d.cause, d.cause),
+                    message: "Earlier use",
+                },
+            )
+        }
+        if !item.doubtful {
+            for piece in d.edit {
+                let src: ?diag::Source = snapshot.source_named(piece.file ?? d.file)
+                if src == null || !src.editable() {
+                    item.edits = List<WorkerEdit>.new()
+                    break
+                }
+                item.edits->push(
+                    WorkerEdit{
+                        path: document_name(path::resolve(src.name, dir), files),
+                        range: worker_range(src, piece.start, piece.end),
+                        text: piece.text.clone(),
+                    },
+                )
+            }
+        }
+        out->push(own item)
+    }
+    return out
+}

@@ -414,8 +414,12 @@ class Candidate(unittest.TestCase):
                 with TemporaryDirectory() as work:
                     yield path, (run(path, Path(work)), dict(cpu_us=1, wall_us=2))
 
-        def invoke(argv, cwd, env):
+        def invoke(argv, cwd, env, stdin=None):
             self.assertEqual(argv[0], kova)
+            if argv[1] == '--internal-lsp-worker':
+                self.assertEqual(json.load(stdin)['target'], str(case / 'main.kova'))
+                calls.append((argv[1], env.get('KOVA_CACHE')))
+                return 0, b'{"checked":true,"errors":[]}', b''
             self.assertEqual(argv[-1], 'main.kova')
             cache = Path(env['XDG_CACHE_HOME']) / 'kova'
             for name in ('obj', 'std-c', 'std-prefix'):
@@ -448,7 +452,7 @@ class Candidate(unittest.TestCase):
         executable(kova, lane, 1)
         (g.artifacts / lane).mkdir()
         self.assertTrue(batch.kova_check(g, {'hello': case}))
-        self.assertEqual(calls, [('check', None)])
+        self.assertEqual(calls, [('check', None), ('--internal-lsp-worker', None)])
 
     def test_a_refusing_compiler_fails_every_lane_that_tests_it(self):
         with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),

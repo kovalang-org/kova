@@ -183,6 +183,81 @@ def compare_packs(job):
     return None
 
 
+# Diagnostic heads only: source excerpts and fix advice have their own snapshots.
+DIAGNOSTIC = re.compile(r'^([^\n]+?):(\d+):(\d+): (error|warning)\[([^]]+)\]: (.*)$', re.M)
+
+
+def worker_check(job, text):
+    # Release promotes warnings and can reject valid development code. Ask the development
+    # command on a writable copy for those rows. Its places refer to the text it leaves.
+    cwd = job.cwd
+    if not job.dev and text:
+        cwd = job.copy
+        status, text, err = case_program.command([job.kova, 'check', job.target], cwd, job.env)
+        if status not in (0, 1) or err:
+            return f'development check exited {status}: {err!r}'
+    before = inputs(cwd)
+    opened = []
+    for name in before:
+        if len(name.parts) > 1 and (name.parts[0] not in ('src', 'cmd') or 'testdata' in name.parts):
+            continue
+        path = cwd / name
+        if not path.is_symlink() and (name.suffix == '.kova' or str(name) in ('c.h', 'kova.toml')):
+            opened.append(dict(path=str(path), text=path.read_bytes().decode()))
+    request = dict(job='check', target=str(cwd / job.target), open=opened)
+    with (job.work / 'request.json').open('w+b') as data:
+        data.write(json.dumps(request).encode())
+        data.seek(0)
+        status, out, err = case_program.command([job.kova, '--internal-lsp-worker'], cwd, job.env, stdin=data)
+    if status or err or inputs(cwd) != before:
+        return f'editor check exited {status}, wrote a source or wrote to stderr: {err!r}'
+    answer = json.loads(out)
+    heads = DIAGNOSTIC.findall(text.decode())
+    # The command can diagnose a broken fetch or an invalid remote manifest. Neither
+    # leaves the required dependency in the cache, so no offline check can take place.
+    if heads and all(name.endswith('kova.toml') for name, *_ in heads) and any(
+            code in ('deps-fetch', 'deps-hash', 'deps-path') for *_, code, message in heads
+    ) and not answer['checked'] and answer.get('missing_dependency') and not answer['errors']:
+        return None
+    wanted = []
+    for name, line, col, kind, code, message in heads:
+        path = cwd / name
+        # The CLI uses a package label rather than the cache path for a Git dependency.
+        label, _, rest = name.partition('/')
+        if '@' in label and not path.exists():
+            cache = Path(job.env['XDG_CACHE_HOME']) / 'kova/deps'
+            for manifest in cache.glob('b3-*/kova.toml'):
+                fields = dict(re.findall(r'^(name|version) *= *"([^"]+)"', manifest.read_text(), re.M))
+                if label == f"{fields.get('name')}@{fields.get('version')}":
+                    path = manifest.parent / rest
+                    break
+        column = int(col) - 1
+        if (column or code == 'c-header') and path.is_file():
+            row = path.read_bytes().split(b'\n')[int(line) - 1]
+            if code == 'c-header':
+                # The C reader drops the initial BOM and counts Unicode scalars.
+                prefix = row.decode()[:column + int(line == '1' and row.startswith(b'\xef\xbb\xbf'))]
+            else:
+                prefix = row[:column].decode()
+            column = len(prefix.encode('utf-16-le')) // 2
+        wanted.append((os.path.normpath(path), int(line) - 1, column, kind == 'warning', code, message))
+    if not wanted and not answer['checked']:
+        return f'editor check stopped: {answer}'
+    for item in answer['errors']:
+        key = (item['path'], *item['range'][:2], item['warning'], item['name'])
+        for i, row in enumerate(wanted):
+            # A failed trial appends its own diagnostic after the primary one. An editor
+            # request for diagnostics alone does not try doubtful fixes.
+            if row[:-1] == key and (row[-1] == item['message'] or
+                                    (item['doubtful'] and row[-1].startswith(item['message'] + '; '))):
+                wanted.pop(i)
+                break
+        else:
+            return f"editor check only: {key} {item['message']!r}, text: {wanted[:2]}"
+    if wanted:
+        return f'text check only: {wanted[:2]}, editor: {answer.get("reason")}'
+
+
 def check_snapshot(job, want, build_only):
     before = inputs(job.cwd)
     with job.action('check'):
@@ -198,16 +273,18 @@ def check_snapshot(job, want, build_only):
             del proofs['KOVA_INTERNAL_RECORD_TYPES']
         code, out, err = job.command(argv, job.cwd, job.env | proofs)
         forwards = job.command(argv, job.cwd, job.env) if b'[' in out else (code, out, err)
-    if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
-        problem = 'check rewrote its input'
-    elif not matches(want, build_only, code, out, err, job.name):
-        problem = f'check ended with {case_snapshot.last_line(out)!r}, exit {code}; snapshot: {want!r}'
-    elif (forwards[0], sorted(forwards[1].splitlines())) != (code, sorted(out.splitlines())):
-        # Messages at one place may stand in either order.
-        problem = f'check says something else first to last:\n{forwards[1].decode(errors="replace")}\nand last to first:'
-    else:
-        return None
-    return f'{problem}\n{(out + err).decode(errors="replace")}'
+        if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
+            problem = 'check rewrote its input'
+        elif not matches(want, build_only, code, out, err, job.name):
+            problem = f'check ended with {case_snapshot.last_line(out)!r}, exit {code}; snapshot: {want!r}'
+        elif (forwards[0], sorted(forwards[1].splitlines())) != (code, sorted(out.splitlines())):
+            # Messages at one place may stand in either order.
+            problem = f'check says something else first to last:\n{forwards[1].decode(errors="replace")}\nand last to first:'
+        else:
+            if 'KOVA_INTERNAL_FACTS_CENSUS' not in job.env:
+                return worker_check(job, forwards[1])
+            return None
+        return f'{problem}\n{(out + err).decode(errors="replace")}'
 
 
 def check(kova, case, work, shared, packs=False):

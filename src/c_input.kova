@@ -156,9 +156,14 @@ pub fn read_headers(
         if out.headers[k].in_std {
             continue
         }
-        let found: ?fs::Stat!std::IoError = fs::stat(out.headers[k].path, io)
-        if found.error != null || found == null || found.kind == fs::Kind.Dir {
-            continue
+        var text: ?List<u8> = null
+        if out.headers[k].dep == null && reader.header != null {
+            text = List<u8>.from(reader.header)
+        } else {
+            let found: ?fs::Stat!std::IoError = fs::stat(out.headers[k].path, io)
+            if found.error != null || found == null || found.kind == fs::Kind.Dir {
+                continue
+            }
         }
         // The names after `c::`, in every file that imports this `c`.
         let all: ?List<String> = probes.get(unit_package(units, k) ?? u32.MAX)
@@ -170,12 +175,12 @@ pub fn read_headers(
                 }
             }
         }
-        let read: c_build::HeaderRead = try reader.observed_header(
-            t,
-            out.headers[k].path,
-            all ?? names,
-            io,
-        )
+        let read: c_build::HeaderRead
+        if text != null {
+            read = try reader.read(t, out.headers[k].path, text, all ?? names, io)
+        } else {
+            read = try reader.observed_header(t, out.headers[k].path, all ?? names, io)
+        }
         out.headers[k].hit = read.hit
         let table: c_table::Table = own read.table
         let include: ?String = missing_system_header(table)
@@ -192,7 +197,7 @@ pub fn read_headers(
         out.headers[k].report_errors(table, host, missing_fix, mut out.diagnostics)
         let p: ?package::Package = packages.get(unit_package(units, k))
         if p != null && !p.dep {
-            out.headers[k].report_left_out(table, p, mut out.diagnostics, io)
+            out.headers[k].report_left_out(table, p, reader.header, mut out.diagnostics, io)
         }
         out.headers[k].table = own table
     }
@@ -501,6 +506,7 @@ fn (h: Header).report_errors(
 fn (h: Header).report_left_out(
     t: c_table::Table,
     p: package::Package,
+    header: ?String,
     out: mut List<Cdiagnostic>,
     io: std::Io,
 ) {
@@ -519,7 +525,7 @@ fn (h: Header).report_left_out(
         if left == null || !left.first_in(mut seen) {
             continue
         }
-        let at: ?Where = include_of(files, dir, files[i], io)
+        let at: ?Where = include_of(files, dir, files[i], header, io)
         let by: String
         if at != null && at.file != h.path {
             by = at.file[(dir.len() + 1)..].clone()
@@ -680,22 +686,22 @@ fn trim_blanks(s: String) String in s {
 
 // Where a file of `files`, those of the package in `dir`, includes `target` by a name in
 // quotes, as `#include "crc.h"`; null when none does so (a macro's include).
-pub fn include_of(files: []String, dir: String, target: String, io: std::Io) ?Where {
+fn include_of(files: []String, dir: String, target: String, header: ?String, io: std::Io) ?Where {
     let wanted: String = path::clean(target)
     for f in files {
         if !f.starts_with(dir) {
             continue
         }
-        let opened: fs::FileReader!std::IoError = fs::FileReader.open(f, io)
-        if opened.error != null {
-            continue
+        let text: String
+        if header != null && f == files[0] {
+            text = header
+        } else {
+            let read: String!std::IoError = package::read_file(f, io)
+            if read.error != null {
+                continue
+            }
+            text = own read
         }
-        var reader: fs::FileReader = own opened
-        let read: String!std::IoError = reader->read_all(usize(u32.MAX), io)
-        if read.error != null {
-            continue
-        }
-        let text: String = own read
         var n: u32 = 0
         for line in text.split("\n") {
             n += 1

@@ -186,6 +186,7 @@ pub fn (layout: mut Layout)->report(scope: ?LayoutScope, diags: mut diag::Diagno
 
 // A directory of `.kova` files being read: the one given, or a dependency's.
 struct Tree {
+    opened: List<String> = List<String>.new(),
     // Where to read it: the directory given, or the dependency's.
     dir: String,
     // What a file's `read` starts with: empty for the directory given, else
@@ -249,19 +250,68 @@ fn (t: Tree).at(rel: String) String {
     return join(t.dir, rel)
 }
 
-// The names of `kind` directly in `path`, in byte order.
-fn names(p: String, kind: fs::Kind, io: std::Io) List<String>!std::IoError {
-    let listed: ?List<fs::DirEntry> = try fs::readdir(p, io)
-    if listed == null {
-        return std::IoError.NotFound
-    }
-    var out = List<String>.new()
-    for e in listed {
-        if e.kind == kind {
-            out->push(e.name.clone())
+// Read a directory once. Its files and subdirectories must agree about
+// what existed, including the directories implied by unsaved files.
+struct Members {
+    files: List<String> = List<String>.new(),
+    dirs: List<String> = List<String>.new(),
+}
+
+fn members(p: String, opened: []String, io: std::Io) Members!std::IoError {
+    var listed: ?List<fs::DirEntry> = try fs::readdir(p, io)
+    var out = Members{ .. }
+    if listed != null {
+        for let e = listed->pop_first() {
+            if e.kind == fs::Kind.File {
+                out.files->push(own e.name)
+            } else if e.kind == fs::Kind.Dir {
+                out.dirs->push(own e.name)
+            }
         }
     }
+    if opened.len() != 0 {
+        let prefix: String = join(p, "")
+        let file_count: usize = out.files.len()
+        let dirs: usize = out.dirs.len()
+        for file in opened {
+            if !file.starts_with(prefix) {
+                continue
+            }
+            let tail: String = file[prefix.len()..]
+            let slash: ?usize = tail.index_of("/")
+            if slash != null {
+                let child: String = tail[..<slash]
+                if !out.dirs.contains(child) {
+                    out.dirs->push(child.clone())
+                }
+            } else if !out.files.contains(tail) {
+                out.files->push(tail.clone())
+            }
+        }
+        if out.files.len() != file_count {
+            out.files->sort()
+        }
+        if out.dirs.len() != dirs {
+            out.dirs->sort()
+        }
+    }
+    if listed == null && out.files.len() == 0 && out.dirs.len() == 0 {
+        return std::IoError.NotFound
+    }
     return out
+}
+
+fn (t: Tree).has_dir(rel: String, io: std::Io) bool!std::IoError {
+    let dir: String = t.at(rel)
+    if t.opened.len() != 0 {
+        let prefix = "${dir}/"
+        for file in t.opened {
+            if file.starts_with(prefix) {
+                return true
+            }
+        }
+    }
+    return try is_dir(dir, io)
 }
 
 // Whether `p` is a directory, through links.
@@ -281,9 +331,9 @@ fn (t: Tree).module(
     layout: mut Layout,
     diags: mut diag::DiagnosticList,
     out: mut List<File>,
-    io: std::Io,
-) !std::IoError {
-    for n in try names(t.at(rel), fs::Kind.File, io) {
+    names: []String,
+) {
+    for n in names {
         if !n.ends_with(".kova") {
             continue
         }
@@ -353,9 +403,10 @@ fn (t: Tree).open(
     out: mut List<File>,
     io: std::Io,
 ) Frame!std::IoError {
-    try t.module(rel, p, root, mut layout, mut diags, mut out, io)
+    let found: Members = try members(t.at(rel), t.opened, io)
+    t.module(rel, p, root, mut layout, mut diags, mut out, found.files)
     var subs = List<String>.new()
-    for sub in try names(t.at(rel), fs::Kind.Dir, io) {
+    for sub in found.dirs {
         if sub[0] != '.' && sub != "testdata" {
             subs->push(sub.clone())
         }
@@ -437,7 +488,7 @@ fn (t: Tree).tree(
     io: std::Io,
 ) !std::IoError {
     let first: usize = out.len()
-    if !try is_dir(t.at("src"), io) {
+    if !try t.has_dir("src", io) {
         return
     }
     try t.walk("src", m.name, true, mut layout, mut diags, mut out, io)
@@ -567,12 +618,13 @@ pub fn script_files(dir: String, io: std::Io) List<String>!std::IoError {
         waiting->push("js")
     }
     for let at = waiting->pop() {
-        for name in try names(join(dir, at), fs::Kind.File, io) {
+        let found: Members = try members(join(dir, at), [], io)
+        for name in found.files {
             if !name.starts_with(".") {
                 out->push("${at}/${name}")
             }
         }
-        for name in try names(join(dir, at), fs::Kind.Dir, io) {
+        for name in found.dirs {
             if !name.starts_with(".") {
                 waiting->push("${at}/${name}")
             }
@@ -618,7 +670,8 @@ pub fn program_names(dir: String, io: std::Io) List<String>!std::IoError {
     if !try is_dir(cmd, io) {
         return List<String>.new()
     }
-    return try names(cmd, fs::Kind.Dir, io)
+    let found: Members = try members(cmd, [], io)
+    return found.dirs
 }
 
 pub fn missing_main(diags: mut diag::DiagnosticList, where: diag::Source, cmd: String) {
@@ -667,7 +720,8 @@ fn (t: Tree).program(
         )
         return
     }
-    for sub in try names(t.at(rel), fs::Kind.Dir, io) {
+    let found: Members = try members(t.at(rel), t.opened, io)
+    for sub in found.dirs {
         if sub == "testdata" {
             continue
         }
@@ -685,7 +739,7 @@ fn (t: Tree).program(
         )
     }
     let start: usize = out.len()
-    try t.module(rel, rel, false, mut layout, mut diags, mut out, io)
+    t.module(rel, rel, false, mut layout, mut diags, mut out, found.files)
     for f in out[start..] {
         if !target::is_test(f.path) {
             return
@@ -756,7 +810,25 @@ pub fn local_files(
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) Local!std::IoError {
-    let text: String = try read_file(join(dir, "kova.toml"), io)
+    return try local_files_with(dir, programs, tests, mut layout, mut diags, null, io)
+}
+
+pub fn local_files_with(
+    dir: String,
+    programs: Programs,
+    tests: bool,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    opened: ?Map<String, String>,
+    io: std::Io,
+) Local!std::IoError {
+    var t = Tree{ dir: dir.clone(), package: 0, tests: tests, .. }
+    if opened != null {
+        for e in opened.entries() {
+            t.opened->push(join(dir, e.key))
+        }
+    }
+    let text: String = try read_open(dir, "kova.toml", opened, io)
     let parsed: ?Manifest = parse(
         dir,
         diag::Source.init("kova.toml", own text),
@@ -774,11 +846,12 @@ pub fn local_files(
     // A `.kova` file beside the manifest is in no module, so only a
     // whole-package target sees it.
     if !layout.held {
-        for n in try names(dir, fs::Kind.File, io) {
+        let found: Members = try members(dir, t.opened, io)
+        for n in found.files {
             if !n.ends_with(".kova") || (!tests && target::is_test(n)) {
                 continue
             }
-            let stray = diag::Source.init(n.clone(), try read_file(join(dir, n), io))
+            let stray = diag::Source.init(n.clone(), try read_open(dir, n, opened, io))
             diags->add(
                 stray,
                 0,
@@ -789,13 +862,19 @@ pub fn local_files(
         }
     }
     let own_package: Package = m.package(false)
-    let t = Tree{ dir: dir.clone(), package: 0, tests: tests, .. }
     var out = List<File>.new()
     try t.tree(m, mut layout, mut diags, mut out, io)
+    let all: List<String>
+    if try t.has_dir("cmd", io) {
+        let found: Members = try members(t.at("cmd"), t.opened, io)
+        all = own found.dirs
+    } else {
+        all = List<String>.new()
+    }
     let selected: List<String>
     match programs {
         Programs.None => selected = List<String>.new()
-        Programs.All, Programs.Group => selected = try program_names(dir, io)
+        Programs.All, Programs.Group => selected = all.clone()
         Programs.Selected => selected = programs.names.clone()
         Programs.One => selected = List<String>.from([programs.name.clone()])
     }
@@ -805,7 +884,7 @@ pub fn local_files(
     t.manifest_module(m, 0, mut out)
     try t.js_module(m, 0, mut diags, mut out, io)
     var unread_programs = false
-    for name in try program_names(dir, io) {
+    for name in all {
         unread_programs = unread_programs || !selected.contains(name)
     }
     return Local{
@@ -828,12 +907,39 @@ pub fn files(dir: String, diags: mut diag::DiagnosticList, io: std::Io) List<Fil
 // A standalone target reads exactly the source and, if `tests`, the test file
 // that share its basename.
 pub fn standalone_files(dir: String, stem: String, tests: bool, io: std::Io) Local!std::IoError {
+    return try standalone_with(dir, stem, tests, null, io)
+}
+
+fn read_open(
+    dir: String,
+    name: String,
+    opened: ?Map<String, String>,
+    io: std::Io,
+) String!std::IoError {
+    if opened != null {
+        let text: ?String = opened.get(name)
+        if text != null {
+            return text.clone()
+        }
+    }
+    return try read_file(join(dir, name), io)
+}
+
+pub fn standalone_with(
+    dir: String,
+    stem: String,
+    tests: bool,
+    opened: ?Map<String, String>,
+    io: std::Io,
+) Local!std::IoError {
     var out = List<File>.new()
     var untested = Set<String>.new()
     for suffix in [".kova", ".test.kova"] {
         let name = "${stem}${suffix}"
         let st: ?fs::Stat = try fs::stat(join(dir, name), io)
-        if st == null || st.kind != fs::Kind.File {
+        if (
+            (st == null || st.kind != fs::Kind.File) && (opened == null || opened.get(name) == null)
+        ) {
             continue
         }
         if !tests && target::is_test(name) {
@@ -940,7 +1046,8 @@ pub fn dependency_root_files(
     var out = List<File>.new()
     var layout = Layout{ .. }
     let t = Tree{ dir: dir.clone(), tests: false, .. }
-    try t.module("src", m.name, true, mut layout, mut diags, mut out, io)
+    let found: Members = try members(t.at("src"), [], io)
+    t.module("src", m.name, true, mut layout, mut diags, mut out, found.files)
     return out
 }
 
