@@ -203,7 +203,8 @@ fn lsp_worker(io: std::Io) u8 {
     pins.offline = true
     var actions = WorkerFixes{ .. }
     var tidy = WorkerTidy{ .. }
-    let answer: WorkerCheck!std::IoError = request.check_open(
+    var retries = SourceRetries{ .. }
+    var answer: WorkerCheck!host::FileFailure = request.check_open(
         files,
         mut pins,
         mut tidy,
@@ -211,6 +212,9 @@ fn lsp_worker(io: std::Io) u8 {
         mut search,
         io,
     )
+    for answer.error != null && retries->again(answer.error) {
+        answer = request.check_open(files, mut pins, mut tidy, mut actions, mut search, io)
+    }
     let missing: bool = pins.missing
     (own pins).finish(io)
     if request.job == lsp::WorkerJob.Tidy {
@@ -240,11 +244,7 @@ fn lsp_worker(io: std::Io) u8 {
         return worker_answer(local, io)
     }
     if answer.error != null {
-        let failure = host::FileFailure.at(
-            host::Doing.ReadPackage{ path: request.target.clone() },
-            answer.error,
-        )
-        var reason: String = failure.message("check")
+        var reason: String = answer.error.message("check")
         if missing {
             reason = "A dependency is not in the cache. Run `kova check` to fetch dependencies."
         }
@@ -283,6 +283,9 @@ fn (r: WorkerRequest).format_open(files: Map<String, OpenText>, io: std::Io) ?St
 }
 
 fn format_text(path: String, text: own String) ?String {
+    if diag::encoding_problem(text) != null {
+        return null
+    }
     var src = diag::Source.init(path.clone(), own text)
     var reports = diag::DiagnosticList{ .. }
     var lexed: lexer::Lexed = lexer::tokenize(src.text)
@@ -310,12 +313,15 @@ fn (r: WorkerRequest).check_open(
     actions: mut WorkerFixes,
     search: mut Search,
     io: std::Io,
-) WorkerCheck!std::IoError {
+) WorkerCheck!host::FileFailure {
     if r.names && store::cache_path("lsp", io) == r.target {
         return r.library_names(files, io)
     }
     var resolved = ResolvedTarget{ dir: r.target.clone(), root: r.target.clone(), .. }
-    let st: ?fs::Stat = try fs::stat(r.target, io)
+    let st: ?fs::Stat!std::IoError = fs::stat(r.target, io)
+    if st.error != null {
+        return package_failure(r.target, st.error)
+    }
     if r.target.ends_with(".kova") && (st == null || st.kind != fs::Kind.Dir) {
         resolved.dir = path::dirname(r.target).clone()
         resolved.root = null
@@ -372,8 +378,22 @@ fn (r: WorkerRequest).check_open(
         for name in ["kova.toml", "c.h"] {
             if !opened.contains(name) {
                 let full: String = package::join(dir, name)
-                if try fs::stat(full, io) != null {
-                    opened->put(name.clone(), try package::read_file(full, io))
+                let info: ?fs::Stat!std::IoError = fs::stat(full, io)
+                if info.error != null {
+                    return host::FileFailure.at(
+                        host::Doing.ReadSource{ path: full.clone() },
+                        info.error,
+                    )
+                }
+                if info != null {
+                    let text: String!std::IoError = package::read_file(full, io)
+                    if text.error != null {
+                        return host::FileFailure.at(
+                            host::Doing.ReadSource{ path: full.clone() },
+                            text.error,
+                        )
+                    }
+                    opened->put(name.clone(), own text)
                 }
             }
             if opened.contains(name) {
@@ -386,9 +406,19 @@ fn (r: WorkerRequest).check_open(
         var reports = diag::DiagnosticList{ .. }
         var local = package::Local{ .. }
         if resolved.stem != null {
-            local = try package::standalone_with(dir, resolved.stem, true, opened, io)
+            let found: package::Local!std::IoError = package::standalone_with(
+                dir,
+                resolved.stem,
+                true,
+                opened,
+                io,
+            )
+            if found.error != null {
+                return package_failure(dir, found.error)
+            }
+            local = own found
         } else {
-            local = try package::local_files_with(
+            local = try package::catalog(
                 dir,
                 resolved.programs,
                 true,
@@ -415,7 +445,11 @@ fn (r: WorkerRequest).check_open(
         if text != null {
             stated = package::stated_in(text.clone())
         } else {
-            stated = try package::stated_targets(dir, io)
+            let disk: ?package::Stated!std::IoError = package::stated_targets(dir, io)
+            if disk.error != null {
+                return manifest_failure(dir, disk.error)
+            }
+            stated = own disk
         }
         if stated != null {
             let choice: TargetChoice = choose_stated(stated, "check", given, host::running_target())
@@ -535,7 +569,7 @@ fn (r: WorkerRequest).check_open(
         return WorkerCheck{ reason: "Could not read the standard library", .. }
     }
     match result {
-        CheckAttempt.ReadFailed => return result.cause
+        CheckAttempt.ReadFailed => return result.failure
         CheckAttempt.Refused => return WorkerCheck{ reason: result.gap.reason.clone(), .. }
         CheckAttempt.Checked => {
             var snapshot: FixSnapshot = own result.snapshot

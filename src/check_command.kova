@@ -204,13 +204,19 @@ fn (asked: own CheckTarget).resolve_and_check(
         try stdout::print(out, io)
         return status
     }
-    var pins = package::Pins.new()
-    let result: u8!std::IoError = t.check(input, resolved, mut pins, mut inv, io)
-    (own pins).finish(io)
-    if result.error != null {
-        return result.error
+    var retries = SourceRetries{ .. }
+    for {
+        var pins = package::Pins.new()
+        let result: ?u8!std::IoError = t.check(input, resolved, mut retries, mut pins, mut inv, io)
+        (own pins).finish(io)
+        if result.error != null {
+            return result.error
+        }
+        if result != null {
+            return result
+        }
+        inv.* = checker::CheckInventory{ enabled: inv.enabled, .. }
     }
-    return result
 }
 
 enum Discovery {
@@ -232,11 +238,11 @@ fn (t: CheckTarget).discover(
     pins: mut package::Pins,
     inv: mut checker::CheckInventory,
     io: std::Io,
-) Discovery!std::IoError {
+) Discovery!host::FileFailure {
+    var layout = package::Layout.new()
     let dir: String = resolved.dir
     let scope: ?package::LayoutScope = resolved.layout_scope
     var selection = diag::DiagnosticList.capturing_lines()
-    var layout = package::Layout.new()
     var roots: ?SelectedRoots = null
     if scope != null {
         layout = package::Layout.deferred()
@@ -247,9 +253,19 @@ fn (t: CheckTarget).discover(
     }
     var local = package::Local{ .. }
     if resolved.stem != null {
-        local = try package::standalone_with(dir, resolved.stem, true, t.opened, io)
+        let files: package::Local!std::IoError = package::standalone_with(
+            dir,
+            resolved.stem,
+            true,
+            t.opened,
+            io,
+        )
+        if files.error != null {
+            return package_failure(dir, files.error)
+        }
+        local = own files
     } else {
-        local = try package::local_files_with(
+        local = try package::catalog(
             dir,
             resolved.programs,
             true,
@@ -268,7 +284,17 @@ fn (t: CheckTarget).discover(
         && local.manifest.requires.len() != 0
         && (read == null || read.needs_deps || !resolved.programs.focused())
     ) {
-        if !try local->add_dependencies(t.build_for, mut pins, mut layout, mut selection, io) {
+        let added: bool!std::IoError = local->add_dependencies(
+            t.build_for,
+            mut pins,
+            mut layout,
+            mut selection,
+            io,
+        )
+        if added.error != null {
+            return package_failure(dir, added.error)
+        }
+        if !added {
             if scope != null {
                 layout->report(scope, mut selection)
             }
@@ -382,11 +408,8 @@ fn (p: mut ApplyTarget)->diagnose_apply(
 ) ?ApplySnapshot!host::FileFailure {
     let t: CheckTarget = p->new_found(as_release, io)
     var normal = checker::CheckInventory{ .. }
-    let found: Discovery!std::IoError = t.discover(p.resolved, mut p.pins, mut normal, io)
+    let found: Discovery = try t.discover(p.resolved, mut p.pins, mut normal, io)
     let dir: String = p.resolved.dir
-    if found.error != null {
-        return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, found.error)
-    }
     let prepared: CheckTrial
     let read: ?Read
     match found {
@@ -421,9 +444,7 @@ fn (p: mut ApplyTarget)->diagnose_apply(
         return null
     }
     match d {
-        CheckAttempt.ReadFailed => {
-            return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, d.cause)
-        }
+        CheckAttempt.ReadFailed => return d.failure
         CheckAttempt.Refused => {
             p.gap = d.gap.clone()
             return null
@@ -547,12 +568,16 @@ fn (trial: mut CheckTrial)->indexed(
 fn (t: CheckTarget).check(
     input: String,
     resolved: ResolvedTarget,
+    retries: mut SourceRetries,
     pins: mut package::Pins,
     inv: mut checker::CheckInventory,
     io: std::Io,
-) u8!std::IoError {
+) ?u8!std::IoError {
     let dir: String = resolved.dir
-    let found: Discovery = try t.discover(resolved, mut pins, mut inv, io)
+    let found: Discovery!host::FileFailure = t.discover(resolved, mut pins, mut inv, io)
+    if found.error != null {
+        return retries->report(found.error, "check", input, t.probe, io)
+    }
     let prepared: CheckTrial
     let read: ?Read
     match found {
@@ -612,7 +637,7 @@ fn (t: CheckTarget).check(
             if inv.enabled {
                 inv->unreached(input, "source read failed")
             }
-            return checked_.cause
+            return retries->report(checked_.failure, "check", input, t.probe, io)
         }
         CheckAttempt.Refused => return show_gap(checked_.gap, mut inv, io)
         CheckAttempt.Checked => {
@@ -658,7 +683,14 @@ fn (t: CheckTarget).check(
                 }
             }
             // A refusal has just one line, so publish the banner only with a result.
-            try announce_package(resolved.root, io)
+            let manifest: ?package::Manifest = trial.input.local.manifest
+            if (
+                manifest != null
+                && resolved.root != null
+                && try fs::realpath(".", io) != resolved.root
+            ) {
+                stderr::print("package ${manifest.name} at ${resolved.root}\n", io)
+            }
             stderr::print(package::override_notes(trial.input.local.found), io)
             let rewrites: []SourceRewrite = checked_.rewrites
             let written: !host::FileFailure = write_sources(dir, rewrites, std::Stop.new(), io)
@@ -753,12 +785,7 @@ fn (trial: mut CheckTrial)->recheck(
             trial.gap = tried.gap.clone()
             return null
         }
-        CheckAttempt.ReadFailed => {
-            return host::FileFailure.at(
-                host::Doing.ReadPackage{ path: trial.input.dir.clone() },
-                tried.cause,
-            )
-        }
+        CheckAttempt.ReadFailed => return tried.failure
     }
 }
 
@@ -851,7 +878,7 @@ enum CheckAttempt {
         gap: tables::CheckGap,
     },
     ReadFailed {
-        cause: std::IoError,
+        failure: host::FileFailure,
     },
 }
 
@@ -1007,6 +1034,38 @@ fn (input: CheckInput).normal_attempt(
     return result
 }
 
+// A failure before type checking. Keep the sources for the diagnostics,
+// not a partial program in which their declarations would appear missing.
+fn without_program(
+    diagnostics: own diag::DiagnosticList,
+    sources: own List<diag::Source>,
+    unparsed: own List<String>,
+    rewrites: own List<SourceRewrite>,
+    origins: own c_build::LinkOrigins,
+    note: own String,
+) CheckAttempt {
+    var reports: diag::DiagnosticList = own diagnostics
+    reports->finish()
+    return CheckAttempt.Checked{
+        note: own note,
+        snapshot: FixSnapshot{
+            diags: own reports.items,
+            sources: own sources,
+            unparsed: own unparsed,
+            ..
+        },
+        rewrites: own rewrites,
+        module: null,
+        javascript: null,
+        uses_page: false,
+        has_main: false,
+        origins: own origins,
+        tables: List<c_table::Table>.new(),
+        use_packs: false,
+        spared: Spared{ .. },
+    }
+}
+
 fn (input: CheckInput).attempt(
     assets: mut CommandStd,
     installed: own ?tables::Prefix,
@@ -1022,7 +1081,7 @@ fn (input: CheckInput).attempt(
     )
     // Test discovery parses imports and projected files before the slice is known.
     inputs.lines_later = input.selected_tests() == null && after_edit
-    let read: Read!std::IoError
+    let read: Read!host::FileFailure
     var layout: package::Layout = input.layout.clone() ?? package::Layout.new()
     if prepared != null && !prepared.needs_deps {
         read = own prepared
@@ -1058,19 +1117,38 @@ fn (input: CheckInput).attempt(
     }
     if read.error != null {
         assets.prefix = own installed
-        return CheckAttempt.ReadFailed{ cause: read.error }
+        return CheckAttempt.ReadFailed{ failure: own read.error }
     }
     if read.projection_failed {
         return check_refusal(input.dir, "driver/test_selection:parseProjected")
     }
     var sources: List<diag::Source> = own read.sources
     var lexed: List<lexer::Lexed> = own read.lexed
+    var reports = diag::DiagnosticList{ .. }
+    var unparsed = List<String>.new()
     for i in 0..<sources.len() {
         sources[i].source_index = i
+        let encoding: ?String = diag::encoding_problem(sources[i].text)
+        if encoding != null {
+            sources[i]->find_lines()
+            reports->add(sources[i], 0, "file-encoding", own encoding, diag::ENCODING_FIX)
+            unparsed->push(sources[i].name.clone())
+        }
         let overlay: ?ReplacedSource = input.inputs.replacement(sources[i].name)
         if overlay != null {
             sources[i].cast_at = overlay.cast_at
         }
+    }
+    if reports.items.len() != 0 {
+        assets.prefix = own installed
+        return without_program(
+            own reports,
+            own sources,
+            own unparsed,
+            List<SourceRewrite>.new(),
+            c_build::LinkOrigins{ packages: own read.packages, c: package::Cbuild{ .. }, .. },
+            "",
+        )
     }
     var budget: ?host::Budget = null
     if !input.skip_format && !after_edit {
@@ -1208,7 +1286,6 @@ fn (input: CheckInput).attempt(
             src->find_lines()
         }
     }
-    var reports = diag::DiagnosticList{ .. }
     var shapes = List<?checker::FileShape>.new()
     if assets.earlier != null && lexed.len() == 0 {
         shapes = shapes_of(assets.earlier, sources, io)
@@ -1297,7 +1374,6 @@ fn (input: CheckInput).attempt(
     }
     var units: List<tables::Unit> = own parsed
     var uses_page: bool = checker::imports_page(units)
-    var unparsed = List<String>.new()
     for d in reports.items {
         if !unparsed.contains(d.file) {
             unparsed->push(d.file.clone())
@@ -1308,7 +1384,7 @@ fn (input: CheckInput).attempt(
         let clash: !std::IoError = input.check_mains(units, mut reports, io)
         if clash.error != null {
             assets.prefix = own installed
-            return CheckAttempt.ReadFailed{ cause: clash.error }
+            return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, clash.error) }
         }
     }
     for d in input.selection {
@@ -1462,7 +1538,7 @@ fn (input: CheckInput).attempt(
         let clash: !std::IoError = input.check_mains(units, mut reports, io)
         if clash.error != null {
             assets.prefix = own installed
-            return CheckAttempt.ReadFailed{ cause: clash.error }
+            return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, clash.error) }
         }
     }
     let sliced: bool = plan != null
@@ -1547,7 +1623,7 @@ fn (input: CheckInput).attempt(
             let clash: !std::IoError = input.check_mains(units, mut reports, io)
             if clash.error != null {
                 assets.prefix = own installed
-                return CheckAttempt.ReadFailed{ cause: clash.error }
+                return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, clash.error) }
             }
         }
     } else {
@@ -1591,32 +1667,17 @@ fn (input: CheckInput).attempt(
         }
         if imports_c {
             assets.prefix = own installed
-            reports->finish()
             for k in 0..<units.len() {
                 sources[k] = mem::replace(mut units[k].src, diag::Source.empty())
             }
-            return CheckAttempt.Checked{
-                note: "",
-                snapshot: FixSnapshot{
-                    diags: own reports.items,
-                    sources: own sources,
-                    unparsed: own unparsed,
-                    ..
-                },
-                rewrites: own rewrites,
-                module: null,
-                javascript: null,
-                uses_page: false,
-                has_main: false,
-                origins: c_build::LinkOrigins{
-                    packages: own read.packages,
-                    c: package::Cbuild{ .. },
-                    ..
-                },
-                tables: List<c_table::Table>.new(),
-                use_packs: false,
-                spared: Spared{ .. },
-            }
+            return without_program(
+                own reports,
+                own sources,
+                own unparsed,
+                own rewrites,
+                c_build::LinkOrigins{ packages: own read.packages, c: package::Cbuild{ .. }, .. },
+                "",
+            )
         }
     }
     var image: checker::PackageImage = checker::PackageImage.new(input.program, input.tests)
@@ -1703,7 +1764,7 @@ fn (input: CheckInput).attempt(
         if !input.batch {
             let written: !std::IoError = stdout::print(note, io)
             if written.error != null {
-                return CheckAttempt.ReadFailed{ cause: written.error }
+                return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, written.error) }
             }
         }
     }
@@ -1728,7 +1789,7 @@ fn (input: CheckInput).attempt(
             io,
         )
         if library.error != null {
-            return CheckAttempt.ReadFailed{ cause: library.error }
+            return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, library.error) }
         }
         if library.gap != null {
             return CheckAttempt.Refused{ gap: own library.gap }
@@ -1743,28 +1804,17 @@ fn (input: CheckInput).attempt(
         stdlib = own installed
     }
     if stdlib == null {
-        reports->finish()
         for k in 0..<units.len() {
             sources[k] = mem::replace(mut units[k].src, diag::Source.empty())
         }
-        return CheckAttempt.Checked{
-            note: own note,
-            snapshot: FixSnapshot{
-                diags: own reports.items,
-                sources: own sources,
-                unparsed: own unparsed,
-                ..
-            },
-            rewrites: own rewrites,
-            module: null,
-            javascript: null,
-            uses_page: false,
-            has_main: false,
-            origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
-            tables: List<c_table::Table>.new(),
-            use_packs: false,
-            spared: Spared{ .. },
-        }
+        return without_program(
+            own reports,
+            own sources,
+            own unparsed,
+            own rewrites,
+            c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
+            own note,
+        )
     }
     request.std_modules = stdlib.std_files().modules().clone()
     if input.tests {

@@ -11,7 +11,9 @@ import std
 import std::fs
 import std::mem
 import std::path
+import std::time
 import kova_compiler::diag
+import kova_compiler::host
 import kova_compiler::javascript
 import kova_compiler::target
 
@@ -49,11 +51,16 @@ pub struct File {
 }
 
 // The file's text. `dir` is the directory given.
-pub fn (f: File).load(dir: String, io: std::Io) String!std::IoError {
+pub fn (f: File).load(dir: String, io: std::Io) String!host::FileFailure {
     if f.text != null {
         return f.text.clone()
     }
-    return try read_file(f.read_path(dir), io)
+    let file: String = f.read_path(dir)
+    let text: String!std::IoError = read_file(file, io)
+    if text.error != null {
+        return host::FileFailure.at(host::Doing.ReadSource{ path: file }, text.error)
+    }
+    return text
 }
 
 pub fn (f: File).read_path(dir: String) String {
@@ -136,10 +143,21 @@ fn (issue: Issue).report(diags: mut diag::DiagnosticList) {
 // modules it reaches. Even a directory rejected by the walk can be named by a
 // path or import. With `deferred` false, each problem is reported at once.
 pub struct Layout {
+    // The directory walk also serves callers that need the original IoError.
+    // Only the walk sets this; catalog consumes it before returning.
+    failure: ?host::FileFailure = null,
     issues: List<Issue> = List<Issue>.new(),
     held: bool = false,
     // The package's modules whose test files the walk left out, for `Local.untested`.
     untested: Set<String> = Set<String>.new(),
+}
+
+fn (layout: mut Layout)->failed(file: own String, cause: std::IoError) std::IoError {
+    layout.failure = host::FileFailure{
+        doing: host::Doing.ReadSource{ path: own file },
+        cause: host::Cause.of(cause),
+    }
+    return cause
 }
 
 pub fn (layout: Layout).clean() bool {
@@ -254,17 +272,55 @@ fn (t: Tree).at(rel: String) String {
     return join(t.dir, rel)
 }
 
-// Read a directory once. Its files and subdirectories must agree about
+// Read a directory as a unit. Its files and subdirectories must agree about
 // what existed, including the directories implied by unsaved files.
 struct Members {
     files: List<String> = List<String>.new(),
     dirs: List<String> = List<String>.new(),
 }
 
-fn members(p: String, opened: []String, io: std::Io) Members!std::IoError {
-    var listed: ?List<fs::DirEntry> = try fs::readdir(p, io)
+// Even an atomic replacement can leave the name out of a concurrent
+// readdir. Check the directory, not just the files we happened to see.
+fn (layout: mut Layout)->members(p: String, opened: []String, io: std::Io) Members!std::IoError {
+    let found: ?Members!std::IoError = scan(p, opened, io)
+    if found.error != null {
+        return layout->failed(p.clone(), found.error)
+    }
+    if found != null {
+        return found
+    }
+    layout.failure = host::FileFailure{
+        doing: host::Doing.ReadSource{ path: p.clone() },
+        cause: host::Cause.SourceChanged,
+    }
+    return std::IoError.Other
+}
+
+// Don't accept a torn listing, even if two such listings agree. Bound
+// both the work on a small directory and the wait on a large one.
+fn scan(p: String, opened: []String, io: std::Io) ?Members!std::IoError {
+    var until: ?std::Instant = null
+    var listed: ?List<fs::DirEntry> = null
+    var attempts: usize = 0
+    var before: ?fs::Stat = try fs::stat(p, io)
+    for {
+        listed = try fs::readdir(p, io)
+        let after: ?fs::Stat = try fs::stat(p, io)
+        if before == after {
+            break
+        }
+        before = after
+        listed = null
+        attempts += 1
+        if until == null {
+            until = time::monotonic(io) + 250ms
+        } else if attempts >= 4096 || time::monotonic(io) >= until {
+            return null
+        }
+    }
     var out = Members{ .. }
     if listed != null {
+        out.files->reserve(listed.len())
         for let e = listed->pop_first() {
             if e.kind == fs::Kind.File {
                 out.files->push(own e.name)
@@ -353,7 +409,12 @@ fn (t: Tree).module(
         } else {
             own_path = "${rel}/${n}"
         }
-        let shown = "${t.label}${own_path}"
+        let shown: String
+        if t.label == "" {
+            shown = own_path.clone()
+        } else {
+            shown = "${t.label}${own_path}"
+        }
         let problem: ?target::NameProblem = source_name_problem(n)
         if problem != null {
             t.issue(
@@ -370,7 +431,7 @@ fn (t: Tree).module(
         }
         let read: String
         if t.base.len() == 0 {
-            read = own_path.clone()
+            read = own own_path
         } else {
             read = "${t.base}/${own_path}"
         }
@@ -407,7 +468,7 @@ fn (t: Tree).open(
     out: mut List<File>,
     io: std::Io,
 ) Frame!std::IoError {
-    let found: Members = try members(t.at(rel), t.opened, io)
+    let found: Members = try layout->members(t.at(rel), t.opened, io)
     t.module(rel, p, root, mut layout, mut diags, mut out, found.files)
     var subs = List<String>.new()
     for sub in found.dirs {
@@ -617,12 +678,13 @@ fn (t: Tree).js_module(
 // The files below `js/` that go with the `js.js` in `dir`, by their paths from there.
 pub fn script_files(dir: String, io: std::Io) List<String>!std::IoError {
     var out = List<String>.new()
+    var layout = Layout.new()
     var waiting = List<String>.new()
     if try is_dir(join(dir, "js"), io) {
         waiting->push("js")
     }
     for let at = waiting->pop() {
-        let found: Members = try members(join(dir, at), [], io)
+        let found: Members = try layout->members(join(dir, at), [], io)
         for name in found.files {
             if !name.starts_with(".") {
                 out->push("${at}/${name}")
@@ -674,7 +736,8 @@ pub fn program_names(dir: String, io: std::Io) List<String>!std::IoError {
     if !try is_dir(cmd, io) {
         return List<String>.new()
     }
-    let found: Members = try members(cmd, [], io)
+    var layout = Layout.new()
+    let found: Members = try layout->members(cmd, [], io)
     return found.dirs
 }
 
@@ -724,7 +787,7 @@ fn (t: Tree).program(
         )
         return
     }
-    let found: Members = try members(t.at(rel), t.opened, io)
+    let found: Members = try layout->members(t.at(rel), t.opened, io)
     for sub in found.dirs {
         if sub == "testdata" {
             continue
@@ -817,7 +880,34 @@ pub fn local_files(
     return try local_files_with(dir, programs, tests, mut layout, mut diags, null, io)
 }
 
-pub fn local_files_with(
+pub fn catalog(
+    dir: String,
+    programs: Programs,
+    tests: bool,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    opened: ?Map<String, String>,
+    io: std::Io,
+) Local!host::FileFailure {
+    let local: Local!std::IoError = local_files_with(
+        dir,
+        programs,
+        tests,
+        mut layout,
+        mut diags,
+        opened,
+        io,
+    )
+    if local.error != null {
+        if layout.failure != null {
+            return layout.failure.clone()
+        }
+        return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, local.error)
+    }
+    return local
+}
+
+fn local_files_with(
     dir: String,
     programs: Programs,
     tests: bool,
@@ -832,7 +922,7 @@ pub fn local_files_with(
             t.opened->push(join(dir, e.key))
         }
     }
-    let text: String = try read_open(dir, "kova.toml", opened, io)
+    let text: String = try layout->read_open(dir, "kova.toml", opened, io)
     let parsed: ?Manifest = parse(
         dir,
         diag::Source.init("kova.toml", own text),
@@ -850,12 +940,12 @@ pub fn local_files_with(
     // A `.kova` file beside the manifest is in no module, so only a
     // whole-package target sees it.
     if !layout.held {
-        let found: Members = try members(dir, t.opened, io)
+        let found: Members = try layout->members(dir, t.opened, io)
         for n in found.files {
             if !n.ends_with(".kova") || (!tests && target::is_test(n)) {
                 continue
             }
-            let stray = diag::Source.init(n.clone(), try read_open(dir, n, opened, io))
+            let stray = diag::Source.init(n.clone(), try layout->read_open(dir, n, opened, io))
             diags->add(
                 stray,
                 0,
@@ -870,7 +960,7 @@ pub fn local_files_with(
     try t.tree(m, mut layout, mut diags, mut out, io)
     let all: List<String>
     if try t.has_dir("cmd", io) {
-        let found: Members = try members(t.at("cmd"), t.opened, io)
+        let found: Members = try layout->members(t.at("cmd"), t.opened, io)
         all = own found.dirs
     } else {
         all = List<String>.new()
@@ -901,20 +991,13 @@ pub fn local_files_with(
     }
 }
 
-// The package's own files, without resolving dependencies.
-pub fn files(dir: String, diags: mut diag::DiagnosticList, io: std::Io) List<File>!std::IoError {
-    var layout = Layout{ .. }
-    let local: Local = try local_files(dir, Programs.None, true, mut layout, mut diags, io)
-    return local.files
-}
-
 // A standalone target reads exactly the source and, if `tests`, the test file
 // that share its basename.
 pub fn standalone_files(dir: String, stem: String, tests: bool, io: std::Io) Local!std::IoError {
     return try standalone_with(dir, stem, tests, null, io)
 }
 
-fn read_open(
+fn (layout: mut Layout)->read_open(
     dir: String,
     name: String,
     opened: ?Map<String, String>,
@@ -926,7 +1009,12 @@ fn read_open(
             return text.clone()
         }
     }
-    return try read_file(join(dir, name), io)
+    let file: String = join(dir, name)
+    let text: String!std::IoError = read_file(file, io)
+    if text.error != null {
+        return layout->failed(own file, text.error)
+    }
+    return text
 }
 
 pub fn standalone_with(
@@ -1059,7 +1147,7 @@ pub fn dependency_root_files(
     var out = List<File>.new()
     var layout = Layout{ .. }
     let t = Tree{ dir: dir.clone(), tests: false, .. }
-    let found: Members = try members(t.at("src"), [], io)
+    let found: Members = try layout->members(t.at("src"), [], io)
     t.module("src", m.name, true, mut layout, mut diags, mut out, found.files)
     return out
 }

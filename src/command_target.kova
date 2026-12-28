@@ -10,6 +10,58 @@ import kova_compiler::host
 import kova_compiler::package
 import kova_compiler::target
 
+fn package_failure(dir: String, cause: std::IoError) host::FileFailure {
+    return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, cause)
+}
+
+// A missing source invalidates the whole selection, including its test files.
+// Restart before publishing edits or running anything, never by skipping a file.
+struct SourceRetries {
+    attempts: usize = 0,
+}
+
+fn (r: mut SourceRetries)->again(f: host::FileFailure) bool {
+    if r.attempts >= 12 || f.cause != host::Cause.FileNotFound || f.doing == null {
+        return false
+    }
+    match f.doing {
+        host::Doing.ReadSource => {
+            r.attempts += 1
+            return true
+        }
+        _ => return false
+    }
+}
+
+// A second selection without the named file might accept its companion alone.
+fn (r: mut SourceRetries)->rediscover(f: host::FileFailure, input: String, io: std::Io) bool {
+    if !r->again(f) {
+        return false
+    }
+    if !input.ends_with(".kova") {
+        return true
+    }
+    let st: ?fs::Stat!std::IoError = fs::stat(input, io)
+    return st.error == null && st != null
+}
+
+fn (r: mut SourceRetries)->report(
+    f: host::FileFailure,
+    command: String,
+    input: String,
+    probe: bool,
+    io: std::Io,
+) ?u8 {
+    if r->rediscover(f, input, io) {
+        return null
+    }
+    if probe {
+        return probe_output(f.message(command), 1, io)
+    }
+    stderr::print(f.message(command), io)
+    return 1
+}
+
 fn report_package_error(
     command: String,
     input: String,
@@ -59,6 +111,9 @@ fn (chosen: CommandTarget).manifest_flags() ManifestFlags {
 }
 
 enum TargetSelection {
+    Failed {
+        failure: host::FileFailure,
+    },
     MissingManifest,
     // A manifest that stops file discovery: its diagnostics, rendered, are the
     // whole report.
@@ -293,14 +348,18 @@ fn (resolved: ResolvedTarget).select_sources(
     if layout_scope != null {
         layout = package::Layout.deferred()
     }
-    let local: package::Local = try package::local_files(
+    let local: package::Local!host::FileFailure = package::catalog(
         dir,
         programs,
         tests,
         mut layout,
         mut reports,
+        null,
         io,
     )
+    if local.error != null {
+        return TargetSelection.Failed{ failure: own local.error }
+    }
     if layout_scope != null {
         layout->report(layout_scope, mut reports)
         for extra in resolved.extra_scopes {

@@ -662,12 +662,48 @@ fn (out: mut ProgramCheck)->check_program(
     pins: mut package::Pins,
     io: std::Io,
 ) u8!std::IoError {
+    var retries = SourceRetries{ .. }
+    for {
+        let status: ?u8 = try out->check_once(
+            mut assets,
+            command,
+            resolved,
+            input,
+            opts,
+            dump,
+            allow_empty,
+            mut pins,
+            mut retries,
+            io,
+        )
+        if status != null {
+            return status
+        }
+        assets.* = CommandStd{ .. }
+    }
+}
+
+fn (out: mut ProgramCheck)->check_once(
+    assets: mut CommandStd,
+    command: String,
+    resolved: ResolvedTarget,
+    input: String,
+    opts: BuildOptions,
+    dump: seam::FragmentDump,
+    allow_empty: bool,
+    pins: mut package::Pins,
+    retries: mut SourceRetries,
+    io: std::Io,
+) ?u8!std::IoError {
     let release: bool = opts.release
     let sanitizer: core::Sanitizer = opts.sanitizer
     let writes: bool = command == "build" || opts.for_page
     let selected: TargetSelection = try resolved.select_sources(command, io)
     let chosen: CommandTarget
     match selected {
+        TargetSelection.Failed => {
+            return retries->report(selected.failure, command, input, false, io)
+        }
         TargetSelection.MissingManifest => {
             return print_refusal("directory target without a package manifest", input, io)
         }
@@ -734,7 +770,7 @@ fn (out: mut ProgramCheck)->check_program(
                 roots.package_entry = PackageEntry.Root
             }
         } else if flags.dependencies {
-            prepared = try prepare_selected(
+            let read: Read!host::FileFailure = prepare_selected(
                 chosen.dir,
                 local,
                 roots,
@@ -742,6 +778,10 @@ fn (out: mut ProgramCheck)->check_program(
                 opts.internals,
                 io,
             )
+            if read.error != null {
+                return retries->report(read.error, command, input, false, io)
+            }
+            prepared = own read
         }
     }
     if flags.dependencies && (prepared == null || prepared.needs_deps) {
@@ -811,7 +851,9 @@ fn (out: mut ProgramCheck)->check_program(
         head = null
     }
     match attempt {
-        CheckAttempt.ReadFailed => return attempt.cause
+        CheckAttempt.ReadFailed => {
+            return retries->report(attempt.failure, command, input, false, io)
+        }
         CheckAttempt.Refused => {
             let status: u8 = show_gap(attempt.gap, mut inv, io)
             return finish_inventory(file, mut inv, status, io)
@@ -902,12 +944,16 @@ fn (out: mut ProgramCheck)->check_program(
                     )
                     return 1
                 }
-                var made: ?ProgramProduct = try wrapped.with_wrappers(
+                var made: ?ProgramProduct!host::FileFailure = wrapped.with_wrappers(
                     own attempt.javascript,
                     chosen.name,
                     mut assets,
                     io,
                 )
+                if made.error != null {
+                    stderr::print(made.error.message(command), io)
+                    return 1
+                }
                 if made == null {
                     return UNHANDLED
                 }

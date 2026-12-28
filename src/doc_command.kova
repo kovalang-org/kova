@@ -139,17 +139,13 @@ struct DocWorkspace {
     check_deps: List<package::Found> = List<package::Found>.new(),
 }
 
-fn doc_read_failure(dir: String, cause: std::IoError) host::FileFailure {
-    return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, cause)
-}
-
 fn doc_root(cwd: String, err: mut String, io: std::Io) ?String!host::FileFailure {
     let dir: ?String = try nearest_manifest_dir(cwd, io)
     if dir != null && dir != cwd {
         var diags = diag::DiagnosticList{ .. }
         let m: ?package::Manifest!std::IoError = package::read_manifest(dir, mut diags, io)
         if m.error != null {
-            return doc_read_failure(dir, m.error)
+            return manifest_failure(dir, m.error)
         }
         if m != null {
             err->append("package ${m.name} at ${dir}\n")
@@ -224,7 +220,7 @@ fn (assets: DocAssets).list_embedded_std(out: mut String, io: std::Io) u8!std::I
 fn list_dir(dir: String, out: mut String, err: mut String, io: std::Io) u8!std::IoError {
     let loaded: ?DocDir!std::IoError = load_doc_dir(dir, mut err, io)
     if loaded.error != null {
-        err->append(doc_read_failure(dir, loaded.error).message("doc"))
+        err->append(package_failure(dir, loaded.error).message("doc"))
         return 1
     }
     if loaded == null {
@@ -540,7 +536,7 @@ fn (assets: DocAssets).load_std_embedded(ws: mut DocWorkspace, io: std::Io) !std
         f.path = "std/${f.path}"
         f.root = false
     }
-    let parsed: List<ApiFile> = try parse_doc_files(
+    let parsed: List<ApiFile>!host::FileFailure = parse_doc_files(
         assets.std_dir,
         files,
         package::Local{ .. },
@@ -548,7 +544,7 @@ fn (assets: DocAssets).load_std_embedded(ws: mut DocWorkspace, io: std::Io) !std
         mut diags,
         io,
     )
-    if diags.items.len() != 0 {
+    if parsed.error != null || diags.items.len() != 0 {
         return std::IoError.Other
     }
     let entries: List<ApiEntry>!parser::FormatError = extract(parsed, "std")
@@ -631,28 +627,62 @@ fn load_doc_dir(dir: String, err: mut String, io: std::Io) ?DocDir!std::IoError 
     let basename: String = path::basename(absolute)
     let of_std: bool = try is_std_source(dir, basename, io)
     var diags = diag::DiagnosticList.capturing_lines()
-    let files: List<package::File>
+    var local = package::Local{ .. }
+    let parsed: List<ApiFile>!host::FileFailure
     if of_std {
-        files = try package::std_files(dir, mut diags, io)
+        let files: List<package::File> = try package::std_files(dir, mut diags, io)
+        parsed = parse_doc_files(dir, files, local, true, mut diags, io)
     } else {
-        files = try package::files(dir, mut diags, io)
+        parsed = package_docs(dir, mut local, mut diags, io)
     }
-    if files.len() == 0 {
+    if parsed.error != null {
+        err->append(parsed.error.message("doc"))
+        return null
+    }
+    if parsed.len() == 0 {
         doc_no_files(mut err, dir, mut diags)
         return null
     }
-    let parsed: List<ApiFile> = try parse_doc_files(
-        dir,
-        files,
-        package::Local{ .. },
-        of_std,
-        mut diags,
-        io,
-    )
     if report_diagnostics(mut err, mut diags) {
         return null
     }
     return DocDir{ basename: basename.clone(), of_std: of_std, parsed: own parsed }
+}
+
+fn package_docs(
+    dir: String,
+    local: mut package::Local,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) List<ApiFile>!host::FileFailure {
+    var retries = SourceRetries{ .. }
+    for {
+        var layout = package::Layout.new()
+        local.* = try package::catalog(
+            dir,
+            package::Programs.None,
+            true,
+            mut layout,
+            mut diags,
+            null,
+            io,
+        )
+        let parsed: List<ApiFile>!host::FileFailure = parse_doc_files(
+            dir,
+            local.files,
+            local,
+            false,
+            mut diags,
+            io,
+        )
+        if parsed.error == null {
+            return parsed
+        }
+        if !retries->again(parsed.error) {
+            return parsed.error
+        }
+        diags.* = diag::DiagnosticList.capturing_lines()
+    }
 }
 
 fn parse_doc_files(
@@ -662,11 +692,16 @@ fn parse_doc_files(
     of_std: bool,
     diags: mut diag::DiagnosticList,
     io: std::Io,
-) List<ApiFile>!std::IoError {
+) List<ApiFile>!host::FileFailure {
     var read: Read = try read_sources(dir, files, local, [], of_std, io)
     var tokens = List<lexer::Lexed>.new()
     var declared = parser::Habits.new()
     for src in read.sources {
+        let encoding: ?String = diag::encoding_problem(src.text)
+        if encoding != null {
+            diags->add(src, 0, "file-encoding", own encoding, diag::ENCODING_FIX)
+            return List<ApiFile>.new()
+        }
         let lexed: lexer::Lexed = lexer::tokenize(src.text)
         declared->merge(parser::declared_habits(src.text, lexed.tokens))
         tokens->push(own lexed)
@@ -759,7 +794,7 @@ fn load_local_in(
     var manifest_diags = diag::DiagnosticList.capturing_lines()
     let m: ?package::Manifest!std::IoError = package::read_manifest(dir, mut manifest_diags, io)
     if m.error != null {
-        err->append(doc_read_failure(dir, m.error).message("doc"))
+        err->append(manifest_failure(dir, m.error).message("doc"))
         return null
     }
     let broken: bool = mode != LocalMode.Lint && error_places(manifest_diags.items).len() > 0
@@ -772,38 +807,17 @@ fn load_local_in(
         ws.current_pkg = m.name.clone()
         ws.for_page = m.targets != null && m.targets.listed.contains(target::BROWSER_WASM)
         var diags = diag::DiagnosticList.capturing_lines()
-        let local: package::Local
-        if broken {
-            local = package::Local{ .. }
-        } else {
-            var layout = package::Layout.new()
-            let files: package::Local!std::IoError = package::local_files(
-                dir,
-                package::Programs.None,
-                true,
-                mut layout,
-                mut diags,
-                io,
-            )
-            if files.error != null {
-                err->append(doc_read_failure(dir, files.error).message("doc"))
+        var local = package::Local{ .. }
+        var parsed = List<ApiFile>.new()
+        if !broken {
+            let docs: List<ApiFile>!host::FileFailure = package_docs(dir, mut local, mut diags, io)
+            if docs.error != null {
+                err->append(docs.error.message("doc"))
                 return null
             }
-            local = own files
+            parsed = own docs
         }
         if local.files.len() > 0 {
-            let parsed: List<ApiFile>!std::IoError = parse_doc_files(
-                dir,
-                local.files,
-                local,
-                false,
-                mut diags,
-                io,
-            )
-            if parsed.error != null {
-                err->append(doc_read_failure(dir, parsed.error).message("doc"))
-                return null
-            }
             if mode == LocalMode.Lint && report_diagnostics(mut err, mut diags) {
                 return null
             }
@@ -839,7 +853,7 @@ fn load_local_in(
             }
             var dep = package::Local{ .. }
             dep.found->push(d.clone())
-            let parsed: List<ApiFile> = try parse_doc_files(
+            let dep_docs: List<ApiFile>!host::FileFailure = parse_doc_files(
                 ".",
                 files,
                 dep,
@@ -847,9 +861,13 @@ fn load_local_in(
                 mut dep_diags,
                 io,
             )
+            if dep_docs.error != null {
+                err->append(dep_docs.error.message("doc"))
+                return null
+            }
             try ws->docs_without_errors(
                 mut err,
-                own parsed,
+                own dep_docs,
                 d.package,
                 dep_diags.items,
                 d.package.name,
@@ -1693,7 +1711,11 @@ fn (ws: DocWorkspace).run_written_src_lookup(
     err: mut String,
     io: std::Io,
 ) u8!std::IoError {
-    let lookup: WrittenLookup = try ws.find_written_methods(dir, q, io)
+    let lookup: WrittenLookup!host::FileFailure = ws.find_written_methods(dir, q, io)
+    if lookup.error != null {
+        err->append(lookup.error.message("doc"))
+        return 1
+    }
     if lookup.refusal != null {
         return unhandled(lookup.refusal, io)
     }
@@ -1765,20 +1787,24 @@ fn (ws: DocWorkspace).find_written_methods(
     dir: String,
     q: DocTarget,
     io: std::Io,
-) WrittenLookup!std::IoError {
+) WrittenLookup!host::FileFailure {
     var load_diags = diag::DiagnosticList{ .. }
     var layout = package::Layout.new()
-    var local: package::Local = try package::local_files(
+    var local: package::Local = try package::catalog(
         dir,
         package::Programs.None,
         true,
         mut layout,
         mut load_diags,
+        null,
         io,
     )
     for i, d in ws.check_deps {
         var dep_diags = diag::DiagnosticList{ .. }
-        let dep_files: List<package::File> = try d.files(u32(i + 1), mut dep_diags, io)
+        let dep_files: List<package::File>!std::IoError = d.files(u32(i + 1), mut dep_diags, io)
+        if dep_files.error != null {
+            return package_failure(d.dir, dep_files.error)
+        }
         local.found->push(d.clone())
         if dep_files.len() == 0 {
             continue
@@ -1828,7 +1854,7 @@ fn (ws: DocWorkspace).find_written_methods(
         io,
     )
     if headers.error != null {
-        return std::IoError.Other
+        return package_failure(dir, std::IoError.Other)
     }
     for h in headers.diagnostics {
         diags.items->push(h.diagnostic.clone())

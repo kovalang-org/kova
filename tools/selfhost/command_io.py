@@ -1,5 +1,6 @@
 """Check the compiler's streams and on-disk edits under real filesystem failures."""
 
+import json
 import os
 from pathlib import Path
 import resource
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -97,6 +99,97 @@ class Commands(unittest.TestCase):
                 result = subprocess.run([kova, 'test', *flags, target], env=self.env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1, result)
                 self.assertEqual(result.stderr, expected)
+
+    def worker(self, job, **options):
+        request = dict(job=job, target=str(self.pkg), open=[], **options)
+        result = subprocess.run([kova, '--internal-lsp-worker'], input=json.dumps(request),
+                                env=self.env, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)
+
+    def test_unreadable_input(self):
+        for path in (self.src / 'main.kova', self.src / 'main.test.kova', self.pkg / 'kova.toml'):
+            with self.subTest(path=path):
+                path.touch()
+                path.chmod(0)
+                try:
+                    if os.access(path, os.R_OK):
+                        self.skipTest('process bypasses file permissions')
+                    error = f"error: can't read `{path}`: permission denied: make it readable\n"
+                    for target in (self.pkg, self.src):
+                        self.check(target, status=1, err=error)
+                    commands = [['test', self.pkg], ['doc', '--list']]
+                    if path.name != 'main.test.kova':
+                        commands.extend([['run', self.pkg], ['build', self.pkg]])
+                    if path.name != 'main.kova':
+                        commands.append(['test', '--list', self.pkg])
+                    for args in commands:
+                        result = subprocess.run([kova, *args], cwd=self.pkg, env=self.env,
+                                                capture_output=True, text=True)
+                        self.assertEqual((result.returncode, result.stderr), (1, error), result)
+                    self.assertEqual(self.worker('check')['reason'], error)
+                finally:
+                    path.chmod(0o644)
+
+    def test_file_encoding(self):
+        # Don't check a partial package and diagnose the missing declaration.
+        (self.src / 'uses.kova').write_text('pub fn call() {\n    a()\n}\n')
+        for path, text in ((self.src / 'a.kova', 'pub fn a() {}\n'),
+                           (self.pkg / 'kova.toml', 'name = "pkg"\nversion = "0.1.0"\n')):
+            for encoding in ('utf-8-sig', 'utf-16', 'utf-16-be', 'utf-16-le'):
+                with self.subTest(path=path, encoding=encoding):
+                    data = text.encode(encoding)
+                    path.write_bytes(data)
+                    problem = ('starts with a UTF-8 byte order mark' if encoding == 'utf-8-sig'
+                               else 'looks like UTF-16')
+                    self.check(self.pkg, status=1, err='' if path.parent == self.pkg else self.banner,
+                               out=f'{path.relative_to(self.pkg)}:1:1: error[file-encoding]: this file {problem}\n'
+                                   '  fix: save it as UTF-8 without a byte order mark\n\n1 error\n')
+                    self.assertEqual(path.read_bytes(), data)
+            path.write_text(text)
+
+    def test_encoded_tests_are_not_an_empty_suite(self):
+        path = self.src / 'a.test.kova'
+        data = 'test "present" {}\n'.encode('utf-16-le')
+        path.write_bytes(data)
+        result = subprocess.run([kova, 'test', '--list', self.pkg], env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('src/a.test.kova:1:1: error[file-encoding]', result.stderr)
+        self.assertIsNone(self.worker('format', at={'path': str(path)})['text'])
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_concurrent_save(self):
+        # The test is always present, even while the directory changes. A
+        # check that silently missed it would succeed.
+        (self.src / 'a.kova').write_text('pub fn a() {}\n')
+        test = self.src / 'a.test.kova'
+        bad = 'test "must be checked" {\n    missing()\n}\n'
+        test.write_text(bad)
+        temporary = self.src / 'tmp_new.kova'
+        staged = self.src / 'replacement'
+        stop = threading.Event()
+
+        def save():
+            while not stop.is_set():
+                temporary.touch()
+                staged.write_text(bad)
+                staged.replace(test)
+                temporary.unlink()
+
+        writer = threading.Thread(target=save)
+        writer.start()
+        try:
+            for _ in range(20):
+                result = subprocess.run([kova, 'check', self.pkg], env=self.env, capture_output=True, text=True)
+                self.assertEqual((result.returncode, result.stderr), (1, self.banner), result)
+                self.assertIn('src/a.test.kova:2:5: error[unknown-function]', result.stdout)
+                listed = subprocess.run([kova, 'test', '--list', self.pkg], env=self.env,
+                                        capture_output=True, text=True)
+                self.assertEqual((listed.returncode, listed.stdout), (0, 'src/a.test.kova: must be checked\n'), listed)
+                self.assertTrue(writer.is_alive())
+        finally:
+            stop.set()
+            writer.join()
 
     def test_unreadable_package(self):
         self.env.pop('TMPDIR', None)
