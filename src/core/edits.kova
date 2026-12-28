@@ -18,6 +18,10 @@ pub enum CheckWitness {
     TakenBounds {
         side: ?BlockId,
     },
+    // The same overflow check, of the same operands, that passed at `at` on every path here.
+    Repeated {
+        at: BlockId,
+    },
 }
 
 fn (g: Graph).fail_edit(b: BlockId, order: ?u32, reason: String) {
@@ -112,6 +116,11 @@ fn (g: Graph).checked_success(
                         _ => return null
                     }
                 }
+                CheckWitness.Repeated => {
+                    if !g.passed_before(p, ix, b, pred, witness.at) {
+                        return null
+                    }
+                }
                 CheckWitness.TakenBounds => {
                     var sides = List<BlockId>.new()
                     let side: ?BlockId = witness.side
@@ -136,6 +145,84 @@ fn (g: Graph).checked_success(
             return term.success
         }
         _ => return null
+    }
+}
+
+// Whether `at` ends in the overflow check `pred` too, and its success edge is on every path to `b`.
+fn (g: Graph).passed_before(p: Payloads, ix: Index, b: BlockId, pred: Predicate, at: BlockId) bool {
+    let first: ?CheckAt = g.check_at(p, at)
+    if first == null || !first.fatal {
+        return false
+    }
+    let other: Predicate = first.pred
+    match pred {
+        Predicate.Fits => {
+            match other {
+                Predicate.Fits => {
+                    return (
+                        pred.kind == other.kind
+                        && pred.kind != Arithmetic.Div
+                        && ix.preds(first.success).len() == 1
+                        && ix.dominates(first.success, b)
+                        && ix.same_pair(g, pred.kind, pred.pair, other.pair, SAME_DEPTH)
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// Sums of sums compared as one value.
+pub const SAME_DEPTH: u8 = 4
+
+// Whether `kind` of `x` and of `y` is one number: the operands are the same values, in either order
+// for a sum or a product.
+pub fn (ix: Index).same_pair(
+    g: Graph,
+    kind: Arithmetic,
+    x: [2]ValueId,
+    y: [2]ValueId,
+    depth: u8,
+) bool {
+    if ix.same_value(g, x[0], y[0], depth) && ix.same_value(g, x[1], y[1], depth) {
+        return true
+    }
+    match kind {
+        Arithmetic.Add, Arithmetic.Mul => {
+            return ix.same_value(g, x[0], y[1], depth) && ix.same_value(g, x[1], y[0], depth)
+        }
+        _ => return false
+    }
+}
+
+fn (ix: Index).same_value(g: Graph, x: ValueId, y: ValueId, depth: u8) bool {
+    if x == y {
+        return true
+    }
+    if g.lane(x) != g.lane(y) {
+        return false
+    }
+    let c: ?u64 = ix.constant(g, x)
+    if c != null {
+        return ix.constant(g, y) == c
+    }
+    if depth == 0 {
+        return false
+    }
+    let a: ?Op = ix.op(g, x)
+    let b: ?Op = ix.op(g, y)
+    match a {
+        Op.Arithmetic => {
+            match b {
+                Op.Arithmetic => {
+                    return a.kind == b.kind && ix.same_pair(g, a.kind, a.pair, b.pair, depth - 1)
+                }
+                null, _ => return false
+            }
+        }
+        null, _ => return false
     }
 }
 

@@ -449,6 +449,14 @@ fn (s: mut Simplify)->pure(
         Op.Arithmetic => {
             let at: ?BlockId = op.checked_at
             if at != null && interval_check(g, p, at) && s->safe_fits_at(g, p, ix, at) {
+                if s.repeated.len() != 0 && !s.pinned[usize(result.index)] {
+                    let first: ?ValueId = s.repeated[usize(at.index)]
+                    if first != null {
+                        s->replace(i, result, s.value(first))
+                        s.counts.merged += 1
+                        return
+                    }
+                }
                 var pair: [2]ValueId = op.pair
                 if commutes(op.kind) && s.literal(g, ix, pair[0]) != null {
                     pair = [pair[1], pair[0]]
@@ -620,6 +628,139 @@ fn (_: Simplify).call_free(g: Graph, p: Payloads, ix: Index, at: Def, b: BlockId
         }
     }
     return true
+}
+
+// Find the overflow checks that repeat one passed on every path to them. Reverse postorder comes to
+// a dominating block first, so the last one of a key is enough.
+fn (s: mut Simplify)->find_repeats(g: Graph, p: Payloads, ix: Index) {
+    var checks: usize = 0
+    for b in ix.rpo() {
+        if fatal_fits(g, p, b) != null {
+            checks += 1
+        }
+    }
+    if checks < 2 {
+        return
+    }
+    let blocks: usize = g.block_rows().len()
+    var passed = Map<CheckedKey, BlockId>.new()
+    // The checked result a check guards.
+    var results = List<?ValueId>.filled(blocks, null)
+    // Per value, the first one equal to it: empty while no check repeats another.
+    var first = List<u32>.new()
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for row in g.inst_rows()[usize(run.start)..<run.end()] {
+            let result: ?ValueId = row.result
+            let op: Op = row.op
+            match op {
+                Op.Arithmetic => {
+                    let at: ?BlockId = op.checked_at
+                    if at == null || result == null {
+                        continue
+                    }
+                    if results[usize(at.index)] == null {
+                        results[usize(at.index)] = result
+                    }
+                    if s.repeats.len() == 0 || s.repeats[usize(at.index)].index == UNSET {
+                        continue
+                    }
+                    let same: ?ValueId = results[usize(s.repeats[usize(at.index)].index)]
+                    let def: ?Def = ix.definition(same ?? result)
+                    if same != null && def != null && ix.dominates(def.block, b) {
+                        if first.len() == 0 {
+                            for v in 0..<g.lane_rows().len() {
+                                first->push(u32(v))
+                            }
+                        }
+                        first[usize(result.index)] = first[usize(same.index)]
+                        s.repeated[usize(at.index)] = same
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fits: ?FitsClaim = fatal_fits(g, p, b)
+        if fits == null {
+            continue
+        }
+        let key: CheckedKey = checked_key(g, ix, first, fits)
+        let at: ?BlockId = passed.get(key)
+        if at != null {
+            let earlier: ?FitsClaim = fatal_fits(g, p, at)
+            let next: BlockId = checked_next(g, at)
+            if (
+                earlier != null
+                && ix.preds(next).len() == 1
+                && ix.dominates(next, b)
+                && ix.same_pair(g, fits.kind, fits.pair, earlier.pair, core::SAME_DEPTH)
+            ) {
+                if s.repeats.len() == 0 {
+                    s.repeats = List<BlockId>.filled(blocks, BlockId{ index: UNSET })
+                    s.repeated = List<?ValueId>.filled(blocks, null)
+                }
+                s.repeats[usize(b.index)] = at
+                s.safe_fits[usize(b.index)] = true
+                continue
+            }
+        }
+        passed->put(key, b)
+    }
+}
+
+// The sum, difference or product whose fatal overflow check ends `b`.
+fn fatal_fits(g: Graph, p: Payloads, b: BlockId) ?FitsClaim {
+    let term: Term = g.term_at(b)
+    match term {
+        Term.Check => {
+            if !term.fatal {
+                return null
+            }
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Fits => {
+                    if pred.kind == Arithmetic.Div {
+                        return null
+                    }
+                    return FitsClaim{ kind: pred.kind, pair: pred.pair }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn checked_next(g: Graph, at: BlockId) BlockId {
+    let term: Term = g.term_at(at)
+    match term {
+        Term.Check => return term.success
+        _ => panic("an earlier check is no check")
+    }
+}
+
+fn checked_key(g: Graph, ix: Index, first: List<u32>, fits: FitsClaim) CheckedKey {
+    var pair: [2]CheckedOperand = [
+        checked_operand(g, ix, first, fits.pair[0]),
+        checked_operand(g, ix, first, fits.pair[1]),
+    ]
+    let x: CheckedOperand = pair[0]
+    let y: CheckedOperand = pair[1]
+    if commutes(fits.kind) && (y.value < x.value || (y.value == x.value && y.bits < x.bits)) {
+        pair = [y, x]
+    }
+    return CheckedKey{ kind: fits.kind, pair: pair }
+}
+
+fn checked_operand(g: Graph, ix: Index, first: List<u32>, v: ValueId) CheckedOperand {
+    let bits: ?u64 = ix.constant(g, v)
+    if bits != null {
+        return CheckedOperand{ value: UNSET, bits: bits }
+    }
+    if first.len() == 0 {
+        return CheckedOperand{ value: v.index, .. }
+    }
+    return CheckedOperand{ value: first[usize(v.index)], .. }
 }
 
 fn (s: mut Simplify)->safe_fits_at(g: Graph, p: Payloads, ix: Index, at: BlockId) bool {
