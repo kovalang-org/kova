@@ -14,7 +14,9 @@ BASE = {
     'src/text/z_size.kova': SIZE,
     'src/one/one.kova': 'pub fn make(n: u32) u32 {\n    return n\n}\n\npub fn twice(n: u32) u32 {\n    return make(n) + make(n)\n}\n',
     'src/two/two.kova': 'pub fn make(n: u32) u64 {\n    return u64(n)\n}\n',
-    'src/face/face.kova': '''pub interface Shape {
+    'src/face/face.kova': '''pub const LIMIT: usize = 7
+
+pub interface Shape {
     fn (s: Self).area() u32
 }
 
@@ -123,10 +125,23 @@ def edits():
 # One unchanged file with answers independent of either check. The loop loses the proof about maybe
 # on the back edge. Its first walk reads a u32, its final walk must read a ?u32.
 ROWS = 'src/use/rows.test.kova'
+CHECKS = '''import std
+
+pub const ZERO: i32 = 0
+
+pub struct Item {}
+
+pub fn zero<T: std::Integer>() T {
+    return T(0)
+}
+'''
+
 EXAMPLE = '''import c
 import std
+import std::ptr
 import std::testing
 import app::face
+import app::testing as checks
 
 fn first<T>(xs: []T) T in xs {
     return xs[0]
@@ -218,13 +233,57 @@ fn zero<Number: std::Integer>() Number {
     return Number(0)
 }
 
+fn ceiling<N: std::Integer>() N {
+    return N.MAX
+}
+
+fn aliases(xs: []checks::Item) usize {
+    let checks: fn() usize = checks::zero<usize>
+    return checks() + xs.len()
+}
+
+test "compiler operations" {
+    testing::expect(aliases([checks::Item{}]) == 1)
+    let text: String = "abc".clone()
+    testing::expect(text.len() == 3 && String.over(text.bytes()) == text)
+    let data = [2]u8.filled(u8.MAX)
+    for chunk in data.chunks(1) {
+        testing::expect(chunk[0] == ceiling<u8>())
+    }
+    for byte in data.reversed() {
+        testing::expect(byte == u8.wrap(u32(255)))
+    }
+    for idx in (0..<COUNT).reversed() {
+        testing::expect(data[idx] == u8.checked(u32(255)))
+    }
+    let addr: Ptr<u8> = ptr::of(data[0])
+    testing::expect(ptr::read(addr) == 255)
+    var cell: u8 = 0
+    let slot: Ptr<u8> = ptr::of(mut cell)
+    ptr::write(slot, 7)
+    testing::expect(cell == 7)
+    testing::expect(f64.to_bits(0.0) == 0)
+    testing::expect(i32.from_little_endian([1, 0, 0, 0]) == 1)
+}
+
+fn counts(n: usize, x: f64, places: usize) String {
+    match n {
+        COUNT => return "${n:>COUNT$} ${n:0COUNT$} ${n:08x} ${x:.places$}"
+        _ => return "${face::LIMIT + COUNT}"
+    }
+}
+
 fn sum(pair: [COUNT]Amount) Amount {
     return pair[0] + pair[1]
 }
 
+#c(never_blocks)
 test "types" {
+    testing::expect(counts(1, 1.0, 1) == "9")
     let point: c::struct_point = c::struct_point.zero()
     testing::expect(point.x == 0)
+    let origin: i32 = c::match
+    testing::expect(origin == checks::ZERO && c::point_x() == origin)
     let pair: [0x2]Amount = [1, 2]
     let stored: Parcel<Amount> = Parcel<Amount>.pack(sum(pair))
     let other = Parcel<u32>{ value: Amount(3) }
@@ -383,6 +442,43 @@ fn (a: Broken<T: MissingBound>) == (b: Broken<T>) bool {
     return true
 }
 
+test "unknown adapter" {
+    let number: u32 = 7
+    for item in number.reversed() {
+        debug_print("${item}")
+    }
+}
+
+test "missing import" {
+    debug_print("${one::make(1)}")
+}
+
+test "failed conditions" {
+    if ptr::ghost() {
+        panic("no")
+    }
+}
+
+test "unknown C condition" {
+    if c::ghost() {
+        panic("no")
+    }
+}
+
+test "no clone" {
+    if u8(1).clone() {
+        panic("no")
+    }
+}
+
+test "unknown operation" {
+    debug_print("${u8.UNKNOWN}")
+}
+
+test "unknown path" {
+    debug_print("${face::MISSING}")
+}
+
 test "wrong order" {
     let bad = Pair{ area: null, a: 1 }
     debug_print("${bad.a}")
@@ -422,7 +518,8 @@ test "failed read" {
 
 def wrong_rows(text, source):
     rows = {}
-    words = {m.span() for m in re.finditer(r"\b[a-zA-Z_]\w*\b", source)}
+    # A zero-padding flag touches the width name, but is not part of it.
+    words = {m.span() for m in re.finditer(r"(?:\b|(?<=0)(?=\w+\$))[a-zA-Z_]\w*\b", source)}
     end = 0
     for line in text.splitlines():
         site, meaning = line.split(' ', 1)
@@ -444,7 +541,8 @@ def wrong_rows(text, source):
             want = f'declares local {name.split(":")[0]} {ROWS}:{at} : -'
             if rows.get(at) != want:
                 yield f'at {name!r}: expected {want}, got {rows.get(at)}'
-        for mark in ('|Amount) Missing', '|Missing =', '|Amount = Amount(1)', '|Amount(1)', '|MissingBound',
+        for mark in ('number.|reversed', 'one::|make', 'ptr::|ghost', 'c::|ghost', 'u8(1).|clone',
+                     'u8.|UNKNOWN', 'face::|MISSING', '"Kova".|clone()', '|Amount) Missing', '|Missing =', '|Amount = Amount(1)', '|Amount(1)', '|MissingBound',
                      'Pair{ |area: null, a:', 'area: null, |a: 1', '|missing: null', 'gone = Pair{ |a:', 'gone.|a}',
                      'dropped = Reply<u32>.|Right', 'Right{ |part: 9', 'Pair{ |a: 3 }', 'a: 4, |a: 5'):
             got = rows.get(offset(mark, source))
@@ -508,6 +606,31 @@ def wrong_rows(text, source):
         if got != want:
             yield f'at {mark!r}: expected {want}, got {got}'
     for mark, want in [
+            ('checks::|zero', f'uses fn app::testing::zero src/testing/count.kova:{CHECKS.index("zero<")} : fn() usize'),
+            ('checks::|ZERO', f'uses constant ZERO src/testing/count.kova:{CHECKS.index("ZERO")} : i32'),
+            ('[]checks::|Item', f'uses type Item src/testing/count.kova:{CHECKS.index("Item")} : checks::Item'),
+            ('n:0|COUNT$', count), ('|checks::zero', target('module', 'checks', 'as |checks', '-')),
+            ('|checks() +', target('local', 'checks', 'let |checks:', 'fn() usize')),
+            ('+ |xs.len()', target('local', 'xs', 'aliases(|xs:', '[]checks::Item')),
+            ('N.|MAX', 'uses : N'), ('u8.|MAX', 'uses : u8'),
+            ('"abc".|clone', 'uses : String'), ('text.|len() == 3', 'uses : usize'),
+            ('String.|over', 'uses : String'), ('text.|bytes', 'uses : []u8'),
+            ('u8.|filled', 'uses : [2]u8'), ('data.|chunks', 'uses : -'),
+            ('data.|reversed', 'uses : -'), ('COUNT).|reversed', 'uses : -'),
+            ('u8.|wrap', 'uses : u8'), ('u8.|checked', 'uses : ?u8'),
+            ('ptr::|of(data', 'uses : Ptr<u8>'), ('ptr::|write', 'uses : void'), ('ptr::|read', 'uses : u8'),
+            ('f64.|to_bits', 'uses : u64'), ('i32.|from_little_endian', 'uses : i32'),
+            ('struct_point.|zero', 'uses : c::struct_point'),
+            ('import |app::testing', 'uses : -'), ('app::|testing as', 'uses : -'),
+            ('as |checks', target('module', 'checks', 'as |checks', '-', 'declares')),
+            ('|checks::ZERO', target('module', 'checks', 'as |checks', '-')),
+            ('app::|face\n', target('module', 'face', 'app::|face\n', '-', 'declares')),
+            ('|face::LIMIT', target('module', 'face', 'app::|face\n', '-')),
+            ('|c::match', target('module', 'c', 'import |c\n', '-')),
+            ('c::|match', 'uses : i32'), ('c::|point_x', 'uses : i32'),
+            ('|COUNT =>', count), ('n:>|COUNT$', count), ('LIMIT + |COUNT', count),
+            ('x:.|places$', target('local', 'places', '|places: usize', 'usize')),
+            ('face::|LIMIT', f'uses constant LIMIT {face}:10 : usize'),
             ('in |xs {\n    return xs', target('local', 'xs', 'first<T>(|xs:', '[]T')),
             ('Answer.|Left =>', target('variant', 'Left', '|Left {', 'Reply<u32>')),
             ('NotFound => return r.|part', target('field', 'part', '|part: T,', 'u32')),
@@ -562,7 +685,7 @@ def wrong_rows(text, source):
             ('fn |Parcel<Value>', target('type', 'Parcel', 'struct |Parcel<', 'Parcel<Value>')),
             (owner, parameter('Value', owner, 'declares')),
             ('own |Value)', parameter('Value', owner)), ('return Parcel<|Value>', parameter('Value', owner)),
-            ('|Integer>', 'uses : -'), ('return |Number(', parameter('Number', 'zero<|Number:')),
+            ('Number: std::|Integer>', 'uses : -'), ('return |Number(', parameter('Number', 'zero<|Number:')),
             ('sum(pair: [|COUNT]', count), ('[COUNT]|Amount)', amount),
             ('[0x2]|Amount', amount), ('stored: |Parcel', parcel), ('= |Parcel<Amount>', parcel),
             ('= Parcel<|Amount>', amount), ('other = |Parcel<u32>', parcel), ('|Amount(3)', amount),

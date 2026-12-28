@@ -28,6 +28,36 @@ def unpack(table):
     return table
 
 
+def modules(exe):
+    with TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        (root / 'kova.toml').write_text('name = "sample"\nversion = "0.1.0"\n')
+        (root / 'js.js').write_text('/** @returns {number} */\nexport function one() { return 1; }\n')
+        file = root / 'src/main.kova'
+        (root / 'src/math').mkdir(parents=True)
+        (root / 'src/math/lib.kova').write_text('pub const LIMIT: u32 = 2\n')
+        text = '''import js
+import std::math
+import sample::math
+
+fn value() f64 {
+    return math::min(js::one(), 2.0)
+}
+'''
+        job = dict(job='check', target=str(root), open=[dict(path=str(file), text=text)], names=True)
+        answer = json.loads(subprocess.check_output([exe, '--internal-lsp-worker'], input=json.dumps(job).encode()))
+        assert any(e['name'] == 'import-alias' for e in answer['errors']), answer['errors']
+        table = unpack(answer['names'])
+        rows = {tuple(n['range'][:2]): n for n in table['files'][0]['names']}
+        # Error recovery uses the first import, not the last one registered.
+        qualifier = table['declarations'][rows[5, 11]['declaration']]
+        assert qualifier['range'] == [1, 12, 1, 16], qualifier
+        # The wrapper's offsets don't designate words in the JavaScript source.
+        call = rows[5, 25]
+        assert call['type'] == 'f64', call
+        assert call['declaration'] is None or table['declarations'][call['declaration']]['path'] is None, table
+
+
 def places(exe):
     with TemporaryDirectory() as folder:
         file = Path(folder).resolve() / 'main.kova'
@@ -412,6 +442,7 @@ if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve()
     with TemporaryDirectory() as cache:
         os.environ['XDG_CACHE_HOME'] = cache
+        modules(binary)
         outline(binary)
         recovered_variant(binary)
         damaged_heads(binary)

@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import re
 import unittest
 
 from incremental.name_census import census
@@ -28,10 +29,27 @@ fn make() Choice {
             root = Path(folder) / 'src'
             root.mkdir()
             (root / 'a.kova').write_text(source)
+            # The census requires a complete dump, even when only checking member destinations.
+            complete = {m.start(): f'src/a.kova:{m.start()}-{m.end()} uses : -'.encode()
+                        for m in re.finditer(r'\b(?:Choice|Some|count|u32|Empty|make)\b', source)}
             for kind, word in [('variant', 'Some'), ('field', 'count')]:
                 at = source.rindex(word)
                 row = f'src/a.kova:{at}-{at + len(word)} uses {kind} {word} src/a.kova:'
-                checks = {kind.encode(): ()}
-                census(root, [(row + str(source.index(word)) + ' : -').encode()], None, checks)
+                checks = {kind.encode()}
+                rows = complete.copy()
+                rows[at] = f'{row}{source.index(word)} : -'.encode()
+                census(root, rows.values(), None, checks)
+                rows[at] = f'{row}{at} : -'.encode()
                 with self.assertRaisesRegex(ValueError, f'not a {kind} declaration'):
-                    census(root, [(row + str(at) + ' : -').encode()], None, checks)
+                    census(root, rows.values(), None, checks)
+
+    def test_foreign_import_is_not_an_abi_marker(self):
+        with TemporaryDirectory() as folder, redirect_stdout(StringIO()):
+            root = Path(folder) / 'src'
+            root.mkdir()
+            for name, declaration in [('c', 'fn f() {}'), ('js', 'struct F {}')]:
+                source = f'import {name}\n\n{declaration}\n'
+                (root / 'a.kova').write_text(source)
+                at = source.index(declaration) + declaration.index(' ') + 1
+                with self.assertRaisesRegex(SystemExit, 'import'):
+                    census(root, [f'src/a.kova:{at}-{at + 1} uses : -'.encode()], None, set())

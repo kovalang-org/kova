@@ -67,6 +67,8 @@ enum NameTarget {
     },
     // The qualifier of a resolved path, bound by an import of the same file.
     Prefix,
+    // A proposed import lets checking continue but doesn't bind the member.
+    Suggested,
     Builtin,
     Unknown,
 }
@@ -176,6 +178,70 @@ fn (s: mut NameSink)->put(
         s.rows->push(
             NameRow{ start: at, end: at + u32(length), role: role, target: target, type: t },
         )
+    }
+}
+
+// An import declares one local name. The other path segments designate a
+// module, not declarations in a particular source file.
+fn (s: mut NameSink)->note_imports(
+    unit: tables::Unit,
+    scope: tables::FileScope,
+    here: tables::SourceRef,
+) Map<String, u32> {
+    var bindings = Map<String, u32>.new()
+    for imp in unit.file.imports {
+        var bound: bool = scope.header_import() == imp.start
+        for binding in scope.bindings() {
+            if binding.at == imp.start {
+                bound = true
+                break
+            }
+        }
+        let name: ast::Name = imp.alias ?? imp.last
+        let end: u32 = name.spelling.end
+        if end <= imp.start || usize(end) > unit.src.text.len() {
+            continue
+        }
+        let parts: lexer::Lexed = lexer::tokenize_span(unit.src.text, [imp.start, end - 1])
+        for part in parts.tokens {
+            if (
+                part.tag != lexer::Tag.Ident
+                || (part.start > imp.last.start && part.start != name.start)
+            ) {
+                continue
+            }
+            if !bound {
+                unresolved_row(mut s.rows, part.start, part.end)
+            } else if part.start == name.start {
+                s->declare(unit.src, here, name, DeclarationKind.Module)
+                // FileScope.lookup chooses the first of conflicting imports.
+                if !bindings.contains(name.text(unit.src)) {
+                    bindings->put(name.text(unit.src).clone(), name.start)
+                }
+            } else {
+                s->note(
+                    unit.src,
+                    ast::Name.span(part.start, part.end),
+                    NameRole.Use,
+                    NameTarget.Builtin,
+                    checked::ERR,
+                )
+            }
+        }
+    }
+    return bindings
+}
+
+fn (s: mut NameSink)->note_literal(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) {
+    let path: ?[2]ast::Name = a.literal_paths.get(e.index)
+    if path != null {
+        s->note(src, path[0], NameRole.Use, NameTarget.Prefix, checked::ERR)
+        s->note(src, path[1], NameRole.Use, NameTarget.Builtin, t)
     }
 }
 
@@ -391,7 +457,10 @@ fn (s: mut NameSink)->merge(src: diag::Source) {
             met->put(row.start, rows.len())
             rows->push(row)
         } else if row.role != NameRole.Unresolved {
-            rows[earlier] = row
+            match rows[earlier].target {
+                NameTarget.Suggested => {}
+                _ => rows[earlier] = row
+            }
         }
     }
     rows->sort_by(NameRow.before)
@@ -404,12 +473,19 @@ fn is_written(src: diag::Source, row: NameRow) bool {
     if (
         row.start >= row.end
         || usize(row.end) > src.text.len()
-        || (row.start > 0 && tables::is_name_byte(src.text[usize(row.start) - 1]))
         || (usize(row.end) < src.text.len() && tables::is_name_byte(src.text[usize(row.end)]))
     ) {
         return false
     }
-    return single_name(src.text[usize(row.start)..<usize(row.end)])
+    let start = usize(row.start)
+    let end = usize(row.end)
+    // In a format spec the zero-padding flag can touch the width name: :0width$.
+    if start > 0 && tables::is_name_byte(src.text[start - 1]) {
+        if src.text[start - 1] != '0' || end == src.text.len() || src.text[end] != '$' {
+            return false
+        }
+    }
+    return single_name(src.text[start..<end])
 }
 
 fn single_name(text: String) bool {
@@ -430,6 +506,7 @@ fn (a: NameRow).before(b: NameRow) bool {
 fn names_table(
     _: cells::Declarations,
     files: []NameSink,
+    scopes: []tables::FileScope,
     units: []tables::Unit,
     types: mut tables::TypeStore,
 ) NamesTable!tables::BodyError {
@@ -459,6 +536,13 @@ fn names_table(
         let src: diag::Source = units[k].src
         let here = tables::SourceRef.File{ index: u32(k) }
         var combined = NameSink{ file: src.name.clone(), enabled: true, .. }
+        let bindings: Map<String, u32> = combined->note_imports(units[k], scopes[k], here)
+        var aliases = List<tables::Binding>.new()
+        for binding in scopes[k].bindings() {
+            if types.module_last(binding.module) != binding.name {
+                aliases->push(binding.clone())
+            }
+        }
         combined->declarations(units[k], here, slots, types)
         combined->take_names(src, file)
         combined->merge(src)
@@ -467,7 +551,7 @@ fn names_table(
             var to: ?u32 = null
             var role: NameRole = row.role
             match row.target {
-                NameTarget.Unknown, NameTarget.Builtin => {}
+                NameTarget.Unknown, NameTarget.Suggested, NameTarget.Builtin => {}
                 NameTarget.Local => {
                     to = out->intern(
                         mut sites,
@@ -525,20 +609,17 @@ fn names_table(
                     }
                 }
                 NameTarget.Prefix => {
-                    for imp in units[k].file.imports {
-                        if imp.binds(src) == word {
-                            to = out->intern(
-                                mut sites,
-                                types,
-                                here,
-                                (imp.alias ?? imp.last).start,
-                                DeclarationKind.Module,
-                                word,
-                            )
-                            break
-                        }
-                    }
-                    if to == null {
+                    let binding: ?u32 = bindings.get(word)
+                    if binding != null {
+                        to = out->intern(
+                            mut sites,
+                            types,
+                            here,
+                            binding,
+                            DeclarationKind.Module,
+                            word,
+                        )
+                    } else {
                         role = NameRole.Unresolved
                     }
                 }
@@ -574,7 +655,7 @@ fn names_table(
             if row.type == checked::ERR {
                 shown = null
             } else {
-                shown = tables::field_type_name(row.type, src, types)
+                shown = tables::scoped_type_name(row.type, src, types, aliases)
             }
             out.names->push(
                 Name{
@@ -626,11 +707,17 @@ fn (out: mut NamesTable)->add_declaration(
     name: String,
 ) u32 {
     let id: u32 = u32(out.declarations.len())
+    let file: String = types.file_of(src) ?? ""
+    // A JavaScript import's signature is in generated Kova, not at that offset in js.js.
+    var written: ?u32 = start
+    if !file.ends_with(".kova") {
+        written = null
+    }
     out.declarations->push(
         NameDeclaration{
-            file: (types.file_of(src) ?? "").clone(),
+            file: file.clone(),
             in_std: types.is_std(src),
-            start: start,
+            start: written,
             kind: kind,
             name: name.clone(),
         },

@@ -2233,7 +2233,8 @@ def names(kova, only, **_):
     for program in with_turns('names', names_programs.BASE, made, made, only):
         yield replace(program, watch='src/use/use.kova')
     if only in (None, 'names: rows'):
-        files = names_programs.BASE | {names_programs.ROWS: names_programs.EXAMPLE, 'c.h': 'struct point { int x; };\n'}
+        files = names_programs.BASE | {names_programs.ROWS: names_programs.EXAMPLE, 'src/testing/count.kova': names_programs.CHECKS,
+                                       'c.h': 'struct point { int x; };\n#define match 0\nint point_x(void);\n'}
         broken = files | {names_programs.ROWS: names_programs.BROKEN}
         edits = [Edit('names: rows', files), Edit('names: failed type read', broken, says=('unknown-type',))]
         yield Program('names: rows', files, edits, watch=names_programs.ROWS, quiet=True)

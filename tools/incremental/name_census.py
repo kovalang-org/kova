@@ -4,10 +4,8 @@ KOVA_INTERNAL_NAMES=rows kova check --no-cache .
 python3 tools/incremental/name_census.py src rows
 For lib/std use `check --no-cache --std=lib/std lib/std` and `lib/std rows`.
 --show GROUP prints every gap of that shape. Groups are spelling clues, not a resolver.
---check-types rejects type-shaped gaps outside the separately counted heads and initializers.
---check-fields rejects selector and literal label gaps in bodies.
---check-variants rejects dotted variant gaps there.
-Both check that destinations in the tree are member declarations, not just the same word.
+Every identifier must resolve, including unfamiliar shapes. Only initializers
+are counted separately. The --check-* options also verify destinations.
 """
 
 import argparse
@@ -58,6 +56,35 @@ def tokens(text):
             yield m.start(), part
 
 
+def syntax(parts, i, line, enclosing):
+    """Exclude vocabulary by its grammatical position, never by a name's shape."""
+    prev, word, after = parts[i - 1][1], parts[i][1], parts[i + 1][1]
+    # After c:: even a Kova keyword can be a C name. And `import c` before
+    # a function declaration isn't the ABI marker of `c fn`.
+    if prev == b'::' or line.startswith(b'import '):
+        return False
+    if prev == b'#':  # name of a mark
+        return True
+    if word in (b'c', b'js') and after in (b'fn', b'struct'):
+        return True  # foreign ABI
+    if word == b'type' and re.match(rb'(?:pub )?type \w+ =', line) and parts[i + 2][1] == b'=':
+        return True  # alias introducer, not a field or variable named type
+    if word == b'builtin' and prev == b'pub' and line.startswith(b'pub builtin '):
+        return True  # implements clause on a built-in type
+    if word == b'panics' and prev == b'test':  # title and expected panic text are strings
+        return True
+    if enclosing is not None and parts[enclosing][1] == b'(':
+        before = parts[enclosing - 1][1]
+        if before == b'taskgroup' and word == b'limit' and after == b':' and prev == b',':
+            return True  # taskgroup (io, limit: n)
+        if parts[enclosing - 2][1] == b'#':
+            if before in (b'c', b'needs'):
+                return True  # blocking mode or capability, not a user reference
+            if before == b'used_up' and after == b':':
+                return True  # text keys only; bare arguments name methods
+    return False
+
+
 def type_word(word):
     # As in ast.is_constant_name: U2 is a type name, TWO and T_2 are constants.
     return (word[:1].isupper() and not (word.isupper() and re.search(rb'[A-Z][A-Z]|_', word))
@@ -104,7 +131,8 @@ def deferred(text):
         while end >= 0 and text.startswith(b'        ' if m[0].startswith(b' ') else b'    ', end + 1):
             end = text.find(b'\n', end + 1)
         yield m.end(), end, 'initializer'
-    for m in re.finditer(rb'(?m)^#compiler[^\n]*\npub fn [^\n]+', text):
+    # Documentation prototypes, removed before declarations are collected (expand_twins).
+    for m in re.finditer(rb'(?m)^#compiler\npub fn [^{\n]+$', text):
         yield m.start(), m.end(), 'compiler-header'
     # An empty struct ends on its opening line. Never include the following function.
     for m in re.finditer(rb'(?ms)^(?:(?:pub|c|export|packed) )*(struct|enum) [^{]+\{(?!})(.*?)^}', text):
@@ -158,10 +186,10 @@ def census(root, dump, show, checks):
         delimiters = []
         for i, (at, word) in enumerate(parts):
             if word in (b'{', b'(', b'['):
-                delimiters.append(word)
+                delimiters.append(i)
             elif word in (b'}', b')', b']') and delimiters:
                 delimiters.pop()
-            if not re.fullmatch(WORD, word) or word in SKIP:
+            if not re.fullmatch(WORD, word) or (word in SKIP and parts[i - 1][1] != b'::'):
                 continue
             end, unknown, target = table.pop(at, (None, True, None))
             if target and target != word and word != b'Self':
@@ -172,16 +200,18 @@ def census(root, dump, show, checks):
                 counts['total']['resolved'] += 1
                 continue
             line = text[text.rfind(b'\n', 0, at) + 1:text.find(b'\n', at)].strip()
-            if parts[i - 1][1] == b'#' or (line.startswith(b'#') and not line.startswith(b'#used_up')):
+            enclosing = delimiters[-1] if delimiters else None
+            if syntax(parts, i, line, enclosing):
                 continue
             kind = group(parts, i, line)
-            if kind == 'label' and (parts[i - 1][1] not in (b'{', b',') or delimiters[-1:] != [b'{']):
+            if kind == 'label' and (parts[i - 1][1] not in (b'{', b',') or enclosing is None or parts[enclosing][1] != b'{'):
                 kind = 'binding'
-            if kind in ('type', 'label', 'selector', 'variant'):
-                while exceptions and exceptions[-1][1] <= at:
-                    exceptions.pop()
-                if exceptions and exceptions[-1][0] <= at:
-                    kind = exceptions[-1][2]
+            while exceptions and exceptions[-1][1] <= at:
+                exceptions.pop()
+            if exceptions and exceptions[-1][0] <= at:
+                kind = exceptions[-1][2]
+                if kind == 'compiler-header' and root.name == 'std':
+                    continue
             gap = 'absent' if end is None else 'unresolved'
             counts[kind][gap] += 1
             counts['total'][gap] += 1
@@ -195,10 +225,9 @@ def census(root, dump, show, checks):
         raise ValueError(f'no source for {next(iter(rows))}')
     for name, count in sorted(counts.items()):
         print(name, dict(count))
-    for kind in checks.values():
-        for gap in kind:
-            if counts[gap]:
-                raise SystemExit(f'unexplained {gap} gaps; run with --show {gap}')
+    gaps = counts.keys() - {'total', 'initializer'}
+    if gaps:
+        raise SystemExit(f'unexplained gaps: {sorted(gaps)}; run with --show all')
 
 
 if __name__ == '__main__':
@@ -206,15 +235,21 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     parser.add_argument('dump', type=argparse.FileType('rb'))
     parser.add_argument('--show')
+    parser.add_argument('--check-modules', action='store_true')
+    parser.add_argument('--check-constants', action='store_true')
     parser.add_argument('--check-types', action='store_true')
     parser.add_argument('--check-fields', action='store_true')
     parser.add_argument('--check-variants', action='store_true')
     args = parser.parse_args()
-    checks = {}
+    checks = set()
+    if args.check_modules:
+        checks.add(b'module')
+    if args.check_constants:
+        checks.add(b'constant')
     if args.check_types:
-        checks[b'type'] = ('type',)
+        checks.add(b'type')
     if args.check_fields:
-        checks[b'field'] = ('selector', 'label')
+        checks.add(b'field')
     if args.check_variants:
-        checks[b'variant'] = ('variant',)
+        checks.add(b'variant')
     census(args.root, args.dump, args.show, checks)
