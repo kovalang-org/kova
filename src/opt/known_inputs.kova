@@ -1,0 +1,218 @@
+//! known-inputs: a private function that every call passes the same literal takes it as a literal.
+//! The calls are read before any body is optimised. That is enough: a spliced copy of a call passes
+//! what the call passed, so no later edit can bring another value.
+
+import std
+import std::mem
+import kova_compiler::core
+
+// Whether a body may take literals for its inputs: a trace or a sanitizer reads them as they came.
+pub fn takes_known(g: core::Graph) bool {
+    return !g.traced() && g.sanitizer == core::Sanitizer.None
+}
+
+// What the calls seen so far pass in an input.
+enum Passed implements std::Equality {
+    Nothing,
+    // `Iconst`, or `Fconst` if `float`.
+    Literal {
+        bits: u64,
+        float: bool,
+    },
+    Varies,
+}
+
+pub struct KnownInput implements std::Equality {
+    pub input: core::ValueId,
+    pub op: core::Op,
+}
+
+// The inputs of the image's entries whose every call is seen, one row an input.
+pub struct KnownInputs {
+    // By entry, its rows: from the end of the entry before it.
+    ends: List<u32> = List<u32>.new(),
+    passed: List<Passed> = List<Passed>.new(),
+    // A caller's own input passed on: from its row to the callee's.
+    passes: List<[2]u32> = List<[2]u32>.new(),
+    // By value, the instruction of a literal: of the body being read, or left from one before.
+    literals: List<u32> = List<u32>.new(),
+}
+
+pub fn KnownInputs.new() KnownInputs {
+    return KnownInputs{ .. }
+}
+
+// Adds the next entry, with its parameters; none if a call of it may not be seen.
+pub fn (k: mut KnownInputs)->entry(params: u32) {
+    for _ in 0..<params {
+        k.passed->push(Passed.Nothing)
+    }
+    k.ends->push(u32(k.passed.len()))
+}
+
+fn (k: KnownInputs).start(entry: u32) u32 {
+    if entry == 0 {
+        return 0
+    }
+    return k.ends[usize(entry) - 1]
+}
+
+fn (k: KnownInputs).params(entry: u32) u32 {
+    return k.ends[usize(entry)] - k.start(entry)
+}
+
+// Reads the calls of a body, `entry`'s if it is one's.
+pub fn (k: mut KnownInputs)->read(g: core::Graph, p: core::Payloads, entry: ?u32) {
+    var own_start: u32 = 0
+    var own_params: u32 = 0
+    if entry != null {
+        own_start = k.start(entry)
+        own_params = k.params(entry)
+    }
+    let missing: usize = g.lane_rows().len()
+    if k.literals.len() < missing {
+        k.literals->append(List<u32>.filled(missing - k.literals.len(), 0))
+    }
+    let insts: []Inst = g.inst_rows()
+    for at, inst in insts {
+        let op: Op = inst.op
+        match op {
+            Op.Iconst, Op.Fconst => {
+                if inst.result != null {
+                    k.literals[usize(inst.result.index)] = u32(at)
+                }
+            }
+            Op.Call => {
+                let row: core::CallRow = p.call(op.call)
+                let first: u32 = k.start(row.callee)
+                let args: []ValueId = p.values(row.args)
+                for i in 0..<k.params(row.callee) {
+                    if k.passed[usize(first + i)] == Passed.Varies {
+                        continue
+                    }
+                    let v: ValueId = args[usize(i)]
+                    if v.index < own_params {
+                        k.passes->push([own_start + v.index, first + i])
+                    } else {
+                        let value: Passed = literal_at(insts, k.literals[usize(v.index)], v)
+                        k->pass(first + i, value)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// The literal `v` is, if instruction `at` makes it. A place noted for another body doesn't.
+fn literal_at(insts: []Inst, at: u32, v: ValueId) Passed {
+    if usize(at) >= insts.len() || insts[usize(at)].result != v {
+        return Passed.Varies
+    }
+    let op: Op = insts[usize(at)].op
+    match op {
+        Op.Iconst => return Passed.Literal{ bits: op.bits, float: false }
+        Op.Fconst => return Passed.Literal{ bits: op.bits, float: true }
+        _ => return Passed.Varies
+    }
+}
+
+// Whether the row changed.
+fn (k: mut KnownInputs)->pass(row: u32, value: Passed) bool {
+    let old: Passed = k.passed[usize(row)]
+    if value == Passed.Nothing || old == Passed.Varies || old == value {
+        return false
+    }
+    if old == Passed.Nothing {
+        k.passed[usize(row)] = value
+    } else {
+        k.passed[usize(row)] = Passed.Varies
+    }
+    return true
+}
+
+// Follows the inputs that callers pass on. A row changes at most twice, so the rounds end.
+pub fn (k: mut KnownInputs)->settle() {
+    var edges: List<[2]u32> = mem::replace(mut k.passes, List<[2]u32>.new())
+    edges->sort_by(fn(x: [2]u32, y: [2]u32) bool {
+        return x[0] < y[0] || (x[0] == y[0] && x[1] < y[1])
+    })
+    var firsts = List<u32>.filled(k.passed.len() + 1, 0)
+    for e in edges {
+        firsts[usize(e[0]) + 1] += 1
+    }
+    for i in 1..<firsts.len() {
+        firsts[i] += firsts[i - 1]
+    }
+    var work = List<u32>.new()
+    for row in 0..<u32(k.passed.len()) {
+        if k.passed[usize(row)] != Passed.Nothing {
+            work->push(row)
+        }
+    }
+    for let from = work->pop() {
+        let value: Passed = k.passed[usize(from)]
+        for at in firsts[usize(from)]..<firsts[usize(from) + 1] {
+            let to: u32 = edges[usize(at)][1]
+            if k->pass(to, value) {
+                work->push(to)
+            }
+        }
+    }
+}
+
+// The inputs of `entry` that are literals.
+pub fn (k: KnownInputs).of(entry: u32) List<KnownInput> {
+    var out = List<KnownInput>.new()
+    if usize(entry) >= k.ends.len() {
+        return out
+    }
+    let first: u32 = k.start(entry)
+    for i in 0..<k.params(entry) {
+        let passed: Passed = k.passed[usize(first + i)]
+        match passed {
+            Passed.Literal => {
+                let op: Op
+                if passed.float {
+                    op = Op.Fconst{ bits: passed.bits }
+                } else {
+                    op = Op.Iconst{ bits: passed.bits }
+                }
+                out->push(KnownInput{ input: ValueId{ index: i }, op: op })
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+// Writes `g` with its known inputs as literals. The signature stays.
+pub fn write_inputs(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: core::Index,
+    inputs: u32,
+    known: []KnownInput,
+    out: mut core::Graph,
+) {
+    let target: Graph = mem::replace(mut out, Graph.new(g.width))
+    var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    for row in known {
+        w->bind(row.input, w.g->emit(g.lane(row.input), row.op))
+    }
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let inst: Inst = g.inst_rows()[i]
+            w->write(g, mut p, inst.result, inst.op)
+        }
+        w->end(mut p, g.term_at(b), [])
+    }
+    out.* = (own w).finish(g, [], [])
+}

@@ -1,0 +1,56 @@
+import std::testing
+import kova_compiler::core
+
+fn call_of(p: mut Payloads, callee: u32, args: []ValueId) Op {
+    let run: core::Run<ValueId> = p->add_values(args)
+    return Op.Call{ call: p->add_call(core::CallRow{ callee: callee, args: run, .. }) }
+}
+
+fn number(bits: u64) KnownInput {
+    return KnownInput{ input: ValueId{ index: 0 }, op: Op.Iconst{ bits: bits } }
+}
+
+test "an input is known only if every call passes one literal, however it gets there" {
+    var p = core::Payloads.new()
+    // 0 calls 1 with 7 and 2 with 7 and 8; 1 and 2 pass their input on to each other, and 1 to 3.
+    // Nothing is known of 4, whose calls aren't all seen, or of what it passes to 5.
+    for other in [u64(7), 8] {
+        var rows = KnownInputs.new()
+        for params in [u32(0), 1, 1, 1, 0, 1] {
+            rows->entry(params)
+        }
+        var root = Graph.new(NATIVE)
+        root->start([])
+        let seven: ValueId = root->emit(WORD, Op.Iconst{ bits: 7 })
+        let second: ValueId = root->emit(WORD, Op.Iconst{ bits: other })
+        root->effect(call_of(mut p, 1, [seven]))
+        root->effect(call_of(mut p, 2, [second]))
+        root->effect(call_of(mut p, 4, [seven]))
+        root->end(Term.Ret{ value: null })
+        rows->read(root, p, 0)
+        for entry in [u32(1), 2, 4] {
+            var g = Graph.new(NATIVE)
+            g->start([WORD])
+            let own_input = ValueId{ index: 0 }
+            if entry == 1 {
+                g->effect(call_of(mut p, 2, [own_input]))
+                g->effect(call_of(mut p, 3, [own_input]))
+            } else if entry == 2 {
+                g->effect(call_of(mut p, 1, [own_input]))
+            } else {
+                g->effect(call_of(mut p, 5, [own_input]))
+            }
+            g->end(Term.Ret{ value: null })
+            rows->read(g, p, entry)
+        }
+        rows->settle()
+        for entry in [u32(1), 2, 3] {
+            if other == 7 {
+                testing::expect(rows.of(entry) == [number(7)])
+            } else {
+                testing::expect(rows.of(entry).len() == 0)
+            }
+        }
+        testing::expect(rows.of(4).len() == 0 && rows.of(5).len() == 0)
+    }
+}

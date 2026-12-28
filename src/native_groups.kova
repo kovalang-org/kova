@@ -218,6 +218,49 @@ fn (d: mut ReleaseDemand)->plan_copies(store: mut opt::Store) !NativeFault {
     d.eligible_code->clear()
 }
 
+// Finds the literals that every call of an entry passes, where all its calls are in the bodies
+// optimised here. A pack's entries have callers it doesn't see.
+fn (d: mut ReleaseDemand)->find_known_inputs() {
+    if !d.config.known_inputs || d.offers != null {
+        return
+    }
+    var known = opt::KnownInputs.new()
+    let entries: u32 = d.base + u32(d.copies.len())
+    for row in 0..<entries {
+        var params: u32 = 0
+        if row >= d.base || d.called.contains(row) {
+            let body: ?QueuedBody = d.pending.get(opt::Code.Entry{ id: row })
+            if body != null && opt::takes_known(body.job.graph) {
+                params = body.job.calls.shapes.shape(0).params.count
+            }
+        }
+        known->entry(params)
+    }
+    for row in 0..<(d.links.entries + entries) {
+        let body: ?QueuedBody = d.pending.get(d.links.code(row))
+        if body != null {
+            let entry: ?u32
+            if row >= d.links.entries {
+                entry = row - d.links.entries
+            } else {
+                entry = null
+            }
+            known->read(body.job.graph, body.job.payloads, entry)
+        }
+    }
+    known->settle()
+    for row in 0..<entries {
+        let inputs: List<opt::KnownInput> = known.of(row)
+        if inputs.len() == 0 {
+            continue
+        }
+        let body: ?mut QueuedBody = mut d.pending->get(opt::Code.Entry{ id: row })
+        if body != null {
+            body.job.known = own inputs
+        }
+    }
+}
+
 // Finds which bodies each body may read and an order with callees first. Nothing here depends on
 // the order between bodies that don't call each other.
 fn (d: mut ReleaseDemand)->plan_bodies(
@@ -227,6 +270,7 @@ fn (d: mut ReleaseDemand)->plan_bodies(
     d.links.closures = plan.closure_count()
     d.links.entries = d.links.closures + plan.pass_count()
     try d->plan_copies(mut store)
+    d->find_known_inputs()
     let count: u32 = d.links.entries + d.base + u32(d.copies.len())
     d.links.sites = List<u32>.filled(usize(count), 0)
     d.links.loops = List<bool>.filled(usize(count), false)
