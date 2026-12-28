@@ -842,18 +842,30 @@ def release_program():
         else:
             (runtime / child.name).symlink_to(child)
     copy_executable(kova, twin)
-    for hit in (False, True, False):
-        before = product.stat().st_mtime_ns
+
+    def twin_build(at, hit):
+        output = at / 'other/big'
+        before = output.stat().st_mtime_ns if output.exists() else None
         time.sleep(.15)
-        subprocess.run([twin, *args], cwd=app, env=base | ON, check=True, capture_output=True)
-        assert (product.stat().st_mtime_ns == before) == hit, (hit, twin.stat())
-        if hit:
-            # Linux can still hold the old executable open after the process exits.
-            replace(twin, twin.read_bytes() + b'\0')
-    # A seal still names the release pack after it has disappeared.
+        subprocess.run([twin, *args], cwd=at, env=base | ON, check=True, capture_output=True)
+        assert (output.stat().st_mtime_ns == before) == hit, (at, hit, twin.stat())
+
+    twin_build(app, False)
+    twin_build(app, True)
+    # Linux can still hold the old executable open after the process exits.
+    replace(twin, twin.read_bytes() + b'\0')
+    twin_build(app, False)
+
+    # Package C bypasses the pack. A pure program needs it even on a published
+    # install, where startup doesn't check every file. Confirm a receipt hit
+    # before removing the pack, then try that receipt before the clean build.
+    pure = package(work / 'pure', files=1)
+    run(pure, 'check')
+    twin_build(pure, False)
+    twin_build(pure, True)
     (runtime / 'std-release.pack').unlink()
-    clean = subprocess.run([twin, *args, '--no-cache'], cwd=app, env=base | ON, capture_output=True)
-    again = subprocess.run([twin, *args], cwd=app, env=base | ON, capture_output=True)
+    again = subprocess.run([twin, *args], cwd=pure, env=base | ON, capture_output=True)
+    clean = subprocess.run([twin, *args, '--no-cache'], cwd=pure, env=base | ON, capture_output=True)
     assert clean.returncode != 0 and (again.returncode, again.stdout, again.stderr) == (
         clean.returncode, clean.stdout, clean.stderr), (clean, again)
     write(body, body.read_text() + '\nfn unrelated() u32 {\n    return missing\n}\n')
