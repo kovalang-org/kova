@@ -487,6 +487,8 @@ fn (w: BodyLowering).compact_word_copy(bytes: u32) bool {
     )
 }
 
+// Bytes that a binding names can be read again there while nothing changes them, as a binding's own
+// read offers.
 fn (w: mut BodyLowering)->copy_bytes(dest: ValueId, source: ValueId, extent: Extent) {
     if (
         extent.size > INLINE_BYTES
@@ -499,7 +501,7 @@ fn (w: mut BodyLowering)->copy_bytes(dest: ValueId, source: ValueId, extent: Ext
                 dest: dest,
                 source: source,
                 bytes: extent.size,
-                snapshot: false,
+                snapshot: w.graph.snapshot_copies && w.named == source,
             },
         )
         return
@@ -844,6 +846,13 @@ fn (g: mut Graph)->zero_extent(dest: ValueId, extent: Extent) {
     }
 }
 
+// What the view stored at `source` names.
+fn (w: mut BodyLowering)->viewed(source: ValueId) ValueId {
+    let address: ValueId = w->read(Lane.Ptr, source)
+    w.named = address
+    return address
+}
+
 // A detached copy of the value of `ty` stored at `source`.
 fn (w: mut BodyLowering)->snapshot(
     m: checked::Module,
@@ -857,9 +866,8 @@ fn (w: mut BodyLowering)->snapshot(
         Layout.Unit => return Repr.Unit
         Layout.Callback => return w->read_callable(source)
         Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, source) }
-        Layout.Address, Layout.Nullable => {
-            return try layout.held(w->read(Lane.Ptr, source), ty.mode)
-        }
+        Layout.Address => return Repr.Place{ address: w->viewed(source) }
+        Layout.Nullable => return try layout.held(w->read(Lane.Ptr, source), ty.mode)
         Layout.Object => {
             let home: ValueId = w->reserve(ty, layout)
             let reusable: bool = try w->adoptable(m, plan, ty, layout, home, true)
@@ -988,6 +996,7 @@ fn (w: mut BodyLowering)->read_binding(
         // address can still name a local slot.
         let address: ValueId = try w->selected(i)
         w.graph->expose(address)
+        w.named = address
         return Repr.Place{ address: address }
     }
     let input = checked::ValueType{ source: fact.source, mode: fact.mode }
@@ -1347,6 +1356,9 @@ fn (w: mut BodyLowering)->field_read(
     let at: ValueId = w->follow_field(cell, member.boxed)
     if place {
         w.graph->expose(at)
+        if w.named == base && !member.boxed && !member.foreign {
+            w.named = at
+        }
         let whole = Repr.Place{ address: at }
         return try w->finish_expression(m, body, mut cursor, id, plan, whole)
     }
@@ -1905,6 +1917,7 @@ fn (w: mut BodyLowering)->install_with_padding(
                         home,
                         layout.extent(w.graph.width),
                         v.payload,
+                        v.present,
                     )
                     return
                 }

@@ -38,12 +38,20 @@ fn (w: mut BodyLowering)->optional_of_nullable(
     home: ValueId,
     extent: Extent,
     pointer: ValueId,
+    present: bool,
 ) !LowerFault {
     let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
     let layout: ?Layout = w.types->layout(m, payload.source, payload.mode)
     let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
     if layout == null || niche.error != null {
         return LowerFault.BadPlan
+    }
+    if present {
+        try w->install(m, plan, payload, layout, home, Repr.Place{ address: pointer })
+        if niche == Niche.None {
+            w->write_present(home, layout, extent)
+        }
+        return
     }
     let nil: ValueId = w.graph->null_address()
     let some: ValueId = w.graph->compare(Comparison.Ne, pointer, nil)
@@ -55,15 +63,20 @@ fn (w: mut BodyLowering)->optional_of_nullable(
     let held = Repr.Place{ address: pointer }
     try w->install(m, plan, payload, layout, home, held)
     if niche == Niche.None {
-        let tag: ValueId = w.graph->constant(Lane.Bool, 1)
-        let size: u32 = layout.extent(w.graph.width).size
-        w->write_zero_padded_lane(home, size, extent.size, extent.alignment, tag, Lane.Bool)
+        w->write_present(home, layout, extent)
     }
     w->jump_if_open(done)
     w.graph->begin(no)
     w->zero_bytes(home, extent)
     w->jump_if_open(done)
     w.graph->begin(done)
+}
+
+// The presence flag behind the payload of the optional in `home`, and the padding after it.
+fn (w: mut BodyLowering)->write_present(home: ValueId, payload: Layout, extent: Extent) {
+    let tag: ValueId = w.graph->constant(Lane.Bool, 1)
+    let size: u32 = payload.extent(w.graph.width).size
+    w->write_zero_padded_lane(home, size, extent.size, extent.alignment, tag, Lane.Bool)
 }
 
 // A wide tagged optional can use the same fresh return destination as a result. Only offer its
@@ -125,7 +138,7 @@ fn (w: mut BodyLowering)->optional_some(
 // The present optional of a payload read where it lies: that place's address.
 fn (v: Repr).as_payload() Repr!LowerFault {
     match v {
-        Repr.Place => return Repr.Nullable{ payload: v.address }
+        Repr.Place => return Repr.Nullable{ payload: v.address, present: true }
         _ => return LowerFault.BadFacts
     }
 }
