@@ -148,7 +148,7 @@ const INPUT_A: ValueId = ValueId{ index: 0 }
 const INPUT_B: ValueId = ValueId{ index: 1 }
 const INPUT_C: ValueId = ValueId{ index: 2 }
 
-test "an interval witness needs its edge, its success block, its step and an unsigned test" {
+test "an interval witness needs its edge, its success block and its step" {
     for signed in [false, true] {
         let ty: Lane = sized_lane(signed, 64)
         var b = ProofGraph.of([ty, ty])
@@ -157,7 +157,7 @@ test "an interval witness needs its edge, its success block, its step and an uns
         let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Add, pair: [INPUT_A, step] })
         b->math(Arithmetic.Add, [INPUT_A, step], at)
         b->ret()
-        testing::expect(try b.proves(at, interval(sides.here)) == !signed)
+        testing::expect(try b.proves(at, interval(sides.here)))
         testing::expect(!try b.edits(at, sides.other, interval(sides.here)))
         testing::expect(!try b.proves(at, null))
         testing::expect(!try b.proves(at, interval(sides.other)))
@@ -235,6 +235,124 @@ test "a strict signed comparison leaves its upper operand above the least value,
             b->ret()
             testing::expect(!try b.proves(at, interval(sides.here)))
         }
+    }
+}
+
+// Whether `a op step` fits after `a kind b`, or `b kind a` if `turned`, in a signed 64-bit lane;
+// `b` is a literal if `bound` is.
+fn (kind: Comparison).signed_step(turned: bool, bound: ?u64, op: Arithmetic, step: u64) bool!Fault {
+    let ty: Lane = sized_lane(true, 64)
+    var b = ProofGraph.of([ty, ty])
+    var other: ValueId = INPUT_B
+    if bound != null {
+        other = b.g->emit(ty, Op.Iconst{ bits: bound })
+    }
+    var tested: [2]ValueId = [INPUT_A, other]
+    if turned {
+        tested = [other, INPUT_A]
+    }
+    let sides: Sides = b->side(b->compare(kind, tested[0], tested[1]), true)
+    let pair: [2]ValueId = [INPUT_A, b.g->emit(ty, Op.Iconst{ bits: step })]
+    let at: BlockId = b->guard(Predicate.Fits{ kind: op, pair: pair })
+    b->math(op, pair, at)
+    b->ret()
+    return try b.proves(at, interval(sides.here))
+}
+
+test "a signed test bounds a step only on its own side, and never from the least value" {
+    let add = Arithmetic.Add
+    let sub = Arithmetic.Sub
+    let lt = Comparison.Lt
+    let minus: u64 = u64.MAX  // -1
+    let min: u64 = u64(1) << 63
+    testing::expect(try lt.signed_step(false, null, add, 1))
+    testing::expect(!try lt.signed_step(false, min, add, 1))
+    testing::expect(!try Comparison.Le.signed_step(false, null, add, 1))
+    testing::expect(!try lt.signed_step(false, null, add, minus))
+    testing::expect(!try lt.signed_step(false, null, sub, 1))
+    testing::expect(!try lt.signed_step(true, null, add, 1))
+    // `-1 < a` leaves `a - 1` at least -1; `MIN <= a` says nothing.
+    testing::expect(try lt.signed_step(true, minus, sub, 1))
+    testing::expect(try lt.signed_step(true, minus, add, minus))
+    testing::expect(!try Comparison.Le.signed_step(true, min, sub, 1))
+}
+
+test "a signed test doesn't bound the same bits read as a word" {
+    for kind in [Comparison.Lt, Comparison.Le] {
+        for bound in [u64(0), 255, u64.MAX] {
+            let signed: Lane = sized_lane(true, 64)
+            var b = ProofGraph.of([signed])
+            let k: ValueId = b.g->emit(signed, Op.Iconst{ bits: bound })
+            let sides: Sides = b->side(b->compare(kind, INPUT_A, k), true)
+            // -1 passes each test but `-1 < -1`, where -2 does, and is the largest word.
+            let pair: [2]ValueId = [b->convert(INPUT_A, WORD), b->word(2)]
+            let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Add, pair: pair })
+            b->math(Arithmetic.Add, pair, at)
+            b->ret()
+            testing::expect(!try b.proves(at, interval(sides.here)))
+        }
+    }
+}
+
+// Whether `u8(x)` of a signed `x` holds between two tests `x kind literal`.
+fn (ty: Lane).narrows(tests: [2]Comparison, literals: [2]u64) bool!Fault {
+    var b = ProofGraph.of([ty])
+    var edges = Edges.new(2)
+    for i in 0..<2 {
+        let k: ValueId = b.g->emit(ty, Op.Iconst{ bits: literals[i] })
+        edges.blocks[i] = b->side(b->compare(tests[i], INPUT_A, k), true).here
+    }
+    let narrow: Lane = sized_lane(false, 8)
+    let at: BlockId = b->guard(Predicate.Conversion{ value: INPUT_A, to: narrow })
+    b.g->emit(narrow, Op.NumericConvert{ value: INPUT_A, checked_at: at })
+    b->ret()
+    var ix = Index.new()
+    try b.g.verify_local(b.p, Signature{ inputs: b.inputs, .. }, [], mut ix)
+    ix->analyse(b.g, b.p)
+    let facts: ?Facts = Facts.replay(b.g, b.p, ix, at, edges.blocks[0..<2])
+    if facts == null {
+        return false  // a test that bounds nothing
+    }
+    return facts.holds(b.g, b.p, ix, Predicate.Conversion{ value: INPUT_A, to: narrow })
+}
+
+test "tests of a signed value bound it on both sides" {
+    let ge = Comparison.Ge
+    let le = Comparison.Le
+    let gt = Comparison.Gt
+    let lt = Comparison.Lt
+    for bits in [u8(16), 32, 64] {
+        let ty: Lane = sized_lane(true, bits)
+        let minus: u64 = ty.mask()
+        let min: u64 = u64(1) << u64(bits - 1)
+        testing::expect(try ty.narrows([ge, le], [0, 255]))
+        testing::expect(try ty.narrows([gt, lt], [minus, 256]))
+        testing::expect(!try ty.narrows([ge, le], [minus, 255]))
+        testing::expect(!try ty.narrows([gt, lt], [min, 256]))
+        testing::expect(!try ty.narrows([ge, le], [min, 255]))
+        testing::expect(!try ty.narrows([ge, le], [0, 256]))
+        testing::expect(!try ty.narrows([Comparison.Ne, le], [0, 255]))
+        testing::expect(!try ty.narrows([lt, le], [min, 255]))  // no value is below the least
+    }
+}
+
+test "a test of the unsigned reading says nothing of the signed one" {
+    let signed: Lane = sized_lane(true, 64)
+    for k in [u64(0), 1, 255, u64(1) << 63, u64.MAX] {
+        var b = ProofGraph.of([signed])
+        let word: ValueId = b->convert(INPUT_A, WORD)
+        let low: Sides = b->side(b->compare(Comparison.Le, word, b->word(k)), true)
+        let at: BlockId = b->guard(Predicate.Conversion{ value: INPUT_A, to: WORD })
+        b.g->emit(WORD, Op.NumericConvert{ value: INPUT_A, checked_at: at })
+        b->ret()
+        var ix = Index.new()
+        try b.g.verify_local(b.p, Signature{ inputs: 1, .. }, [], mut ix)
+        ix->analyse(b.g, b.p)
+        let facts: ?Facts = Facts.replay(b.g, b.p, ix, at, [low.here])
+        testing::expect(
+            facts != null
+            && !facts.holds(b.g, b.p, ix, Predicate.Conversion{ value: INPUT_A, to: WORD }),
+        )
     }
 }
 
