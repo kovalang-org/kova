@@ -2,63 +2,58 @@
 //! and file come from today's catalogue, so moving a file needs no invalidation.
 import std
 import std::ascii
-import std::json
-import std::serde
 import kova_compiler::diag
 import kova_compiler::lsp
 import kova_compiler::store
 import kova_compiler::host
-import kova_compiler::package
-
-// The same observation as the library digest memo. On a coarse filesystem,
-// or close to an edit, use the bytes instead. Never stat an editor buffer.
-fn outline_stamp(boot: ?host::Boot, path: String) ?store::Key {
-    if boot == null {
-        return null
-    }
-    let stamp: ?host::FileStamp = host::local_stamp(path)
-    var key: store::KeyBuilder = store::memo_key(boot, "workspace source")
-    if stamp == null || !stamp.regular() || !key->add_stamp(stamp, boot.now) {
-        return null
-    }
-    key->add(path)
-    return key.finish()
-}
+import kova_compiler::tables
 
 fn workspace_outline(
     cache: ?store::Blobs,
     path: String,
     provided: ?String,
     digest: store::Key,
+    stamp: ?host::FileStamp,
     io: std::Io,
-) List<lsp::Outline>!std::IoError {
+) List<u8>!std::IoError {
     let compiler: ?store::Key = embedded_id(host::compiler_slot())
     var key: store::Key = digest
     if cache != null && compiler != null {
-        var b = store::KeyBuilder.new(compiler, "workspace outline", "1")
+        var b = store::KeyBuilder.new(compiler, "workspace outline", "2")
         b->add(key)
         key = b.finish()
         let found: ?List<u8> = cache.get(key, store::MAX_PAYLOAD, 0ms, io)
         if found != null {
-            let outline: List<lsp::Outline>!serde::DocumentError = json::deserialize<List<lsp::Outline>>(
-                String.from(own found),
-            )
-            if outline.error == null {
-                return outline
-            }
+            return found
         }
     }
-    let text: String = provided.clone() ?? try package::read_file(path, io)
+    let text: String = provided.clone() ?? try read_observed(path, stamp, io)
     var out = lsp::PackedNames{ .. }
     out.files->push(lsp::PackedFile{ path: "", .. })
     let part = HeadFile{ selections_only: true, outline: 0, .. }
     part.describe(diag::Source.init(path.clone(), own text), [], mut out)
-    let file: lsp::PackedFile = out.files->remove_at(0)
-    if cache != null && compiler != null {
-        let encoded: String!serde::SerializeError = json::serialize(file.outline)
-        if encoded.error == null && !cache.put(key, encoded.bytes(), 0ms, io) {}
+    var rows = tables::Out{ .. }
+    write_symbols(out.files[0].outline, null, mut rows)
+    if cache != null && compiler != null && !cache.put(key, rows.bytes, 0ms, io) {}
+    return rows.bytes
+}
+
+// A workspace query needs only the label, kind, enclosing name and selection.
+// Leave the module out: it comes from the current catalogue, not the text.
+fn write_symbols(items: []lsp::Outline, parent: ?String, rows: mut tables::Out) {
+    for item in items {
+        if item.kind == "test" {
+            rows->text("test \"${item.name}\"")
+        } else {
+            rows->text(item.name)
+        }
+        rows->text(item.kind)
+        rows->maybe_text(parent)
+        for n in item.name_range {
+            rows->word(n)
+        }
+        write_symbols(item.children, item.name, mut rows)
     }
-    return file.outline
 }
 
 fn (s: mut Search)->symbols_of(
@@ -66,44 +61,48 @@ fn (s: mut Search)->symbols_of(
     module: String,
     text: ?String,
     digest: store::Key,
+    stamp: ?host::FileStamp,
     io: std::Io,
 ) {
-    let items: List<lsp::Outline>!std::IoError = workspace_outline(s.cache, path, text, digest, io)
+    let items: List<u8>!std::IoError = workspace_outline(s.cache, path, text, digest, stamp, io)
     if items.error != null {
         s.answer.changed = true
         return
     }
-    collect_symbols(items, path, module, ascii::lower(s.word.trim()), mut s.answer.hits)
+    let read: !tables::RowError = s->collect_symbols(items, path, module)
+    if read.error != null {
+        s.answer.changed = true
+    }
 }
 
-fn collect_symbols(
-    items: []lsp::Outline,
-    path: String,
-    container: String,
-    query: String,
-    hits: mut List<lsp::Hit>,
-) {
-    for item in items {
-        var label: String = item.name.clone()
-        if item.kind == "test" {
-            label = "test \"${item.name}\""
+fn (s: mut Search)->collect_symbols(items: []u8, path: String, module: String) !tables::RowError {
+    var row = tables::In{ .. }
+    for row.at < items.len() {
+        let label: String = String.over(try row->bytes(items))
+        let kind: String = String.over(try row->bytes(items))
+        let container: String
+        if try row->flag(items) {
+            container = String.over(try row->bytes(items))
+        } else {
+            container = module
         }
-        let score: ?u32 = symbol_score(query, label)
+        var range = [4]u32.filled(0)
+        for i in 0..<4 {
+            range[i] = try row->word(items)
+        }
+        let score: ?u32 = symbol_score(s.word, label)
         if score != null {
-            hits->push(
+            s.answer.hits->push(
                 lsp::Hit{
                     path: path.clone(),
-                    range: item.name_range.clone(),
-                    name: own label,
-                    kind: item.kind.clone(),
+                    range: List<u32>.from(range),
+                    name: label.clone(),
+                    kind: kind.clone(),
                     container: container.clone(),
                     score: score,
                     ..
                 },
             )
-        }
-        if item.children.len() != 0 {
-            collect_symbols(item.children, path, item.name, query, mut hits)
         }
     }
 }
@@ -113,19 +112,18 @@ fn symbol_score(query: String, label: String) ?u32 {
     if query == "" {
         return 0
     }
-    let name: String = ascii::lower(label)
-    if query == name {
+    if ascii::equal_ignore_case(query, label) {
         return 0
     }
     var score: u32 = 1
     var j: usize = 0
     var next: usize = 0
-    for i, b in name.bytes() {
-        if b != query[j] {
+    for i, b in label.bytes() {
+        if b != query[j] && !(b >= 'A' && b <= 'Z' && b + 32 == query[j]) {
             continue
         }
         if i != next {
-            if name[i - 1] == '_' || name[i - 1] == '.' || label[i] != b {
+            if label[i - 1] == '_' || label[i - 1] == '.' || b != query[j] {
                 score += 1
             } else {
                 score += 8

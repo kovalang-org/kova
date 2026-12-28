@@ -49,6 +49,10 @@ def cases(root):
     check(fn, 'score', 'points', other=fn.replace('score', 'points'))
     check('const WIDTH: usize = 6\n', 'WIDTH', 'SIZE', 2,
           'fn show(value: u32) String {\n    return "${value:0WIDTH$}"\n}\n')
+    width = 'const W: usize = 6\n'
+    show = 'fn show(x: u32) String {\n    return "${x:0W$}"\n}\n'
+    check(width, 'W', 'SIZE', 2, show + '// W SIZE\nfn raw() String {\n    return r"${x:0SIZE$}"\n}\n')
+    check(width, 'W', 'SIZE', other=show.replace('0W$', '0SIZE$'))
     check('export c const SAMPLE_OK: i32 = 0\n', 'SAMPLE_OK', 'SAMPLE_DONE', reason='C interface')
     for abi in ('c', 'js'):
         check(f'export {abi} fn tally(n: u32) u32 {{\n    return n\n}}\n', 'tally', 'count', reason='interface')
