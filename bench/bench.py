@@ -103,7 +103,7 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
     if conf['pair']:
         return [], refs
     if conf.get('headline'):
-        return [lane for lane in headline_summary.LANES if lane != 'native'], refs
+        return [lane for lane in conf['lanes'] if lane != 'native'], refs
     if name == frontend_row.ROW:
         return ['zig'], refs
     if manifest is None:
@@ -824,6 +824,7 @@ def main():
     p.add_argument('--full', action='store_true', help='every row, every lane but matched C, timed live in one '
                    'exclusive session: 3 rounds with a repeat over 3%% spread, 2 for Lox full inputs, 1 for loc/200000 '
                    'and builds (--reps sets all)')
+    p.add_argument('--headline-peers', type=Path, help='refresh Kova and C from a stored headline; rerun all on drift')
     p.add_argument('--headline', action='store_true', help='the rows and lanes the project README quotes '
                    '(Kova, hand-written C, Rust, Go), runtime only, timed live in one exclusive session, '
                    f'{headline_summary.REPS} rounds; writes HEADLINE.md')
@@ -893,6 +894,8 @@ def main():
             raise ValueError('unsupported previous receipt schema')
     except (OSError, ValueError) as e:
         p.error(str(e))
+    if args.headline_peers and (not args.headline or args.smoke or args.reps not in (None, headline_summary.REPS)):
+        p.error('--headline-peers requires a timed --headline with the standard round count')
     out = args.output.resolve()
     out.mkdir(parents=True)
     conf = dict(kova=str(args.kova), pair=str(args.pair) if args.pair else None, only=keys, compile_only=extra,
@@ -911,6 +914,25 @@ def main():
         # Runtime only, every lane live, in one exclusive session like --full.
         conf.update(headline=True, runtime_only=True, quiet=not args.smoke, cached=False,
                     reps=args.reps or headline_summary.REPS, lanes=list(headline_summary.LANES))
+    if args.headline_peers:
+        import headline_peers as peers
+        conf['fingerprint'] = peers.fingerprint(conf)
+        base = results_summary.read_receipt(args.headline_peers)
+        if base['config'].get('fingerprint') == conf['fingerprint'] and peers.complete(base, headline_summary.LANES):
+            trial = out / 'control'
+            trial.mkdir()
+            if code := session(trial, dict(conf, lanes=conf['lanes'][:2]), args, previous):
+                return code
+            if data := peers.refresh(base, read(trial / 'receipt.json')):
+                save(out / 'receipt.json', data)
+                (out / 'HEADLINE.md').write_text(headline_summary.render(data))
+                return 0
+        print('No comparable headline; measuring all six languages.', flush=True)
+    return session(out, conf, args, previous)
+
+
+def session(out, conf, args, previous):
+    keys, extra = conf["only"], conf["compile_only"]
     save(out / 'config.json', conf)
     # A full run times arm64 on the Mac beside it, from the start: that side takes longer.
     arm64 = start_arm64(out, args) if args.full and not args.smoke else None
@@ -921,7 +943,7 @@ def main():
         if arm64:
             arm64.terminate()
             arm64.wait()
-        p.exit(1, 'bench: preparation failed; no timing attempted\n')
+        raise SystemExit('bench: preparation failed; no timing attempted\n')
     # Keep the validated comparison receipt across preparation and the queue wait.
     if previous is not None:
         save(out / 'previous.json', previous)

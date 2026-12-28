@@ -441,6 +441,11 @@ def render(data):
                 'in this session and timed on one CPU. Each workload ran one untimed output check per program, then '
                 f'{conf["reps"]} rounds back to back; a round runs the {WORDS[len(lanes)]} programs once, in an order '
                 'that rotates from round to round, and checks each output.')]
+    if peers := data.get('peers'):
+        parts[-1] = (f'Kova and C were checked and timed in this session, alternating for {conf["reps"]} rounds. '
+                     f'C++, Rust, Zig and Go use the samples from {peers["date"][:10]} (`{peers["git"]}`). '
+                     'Each C median stayed within 1% of that session. Comparisons across sessions are not paired; '
+                     'treat differences of a few percent as ties.')
     host = data.get('host') or {}
     chunks = [c for r in data['results'].values() for c in r.get('series', [])]
     fragmented = sum(bool((s := stalls(c)) and s['fragmented']) for c in chunks)
@@ -464,11 +469,11 @@ def render(data):
         parts += ['**Untimed check (`--smoke`): no figures.** Output checks per lane:', '\n'.join(lines)]
     else:
         memory, small = memory_table(data)
-        parts += [*ratios(data), '## Wall time',
+        parts += [*([] if data.get('peers') else ratios(data)), '## Wall time',
                   f'Each program\'s elapsed time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
                   'to Kova\'s. Lower is better; the lowest in each row is bold. The last row is the geometric mean of '
                   'each language\'s ratios over the workloads.', time_table(data, 'wall_ns', 1_000_000),
-                  'Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).',
+                  'See the session dates above.' if data.get('peers') else 'Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).',
                   '## CPU time',
                   'Median user plus system time, including all threads. Ratios here use Kova’s CPU time.',
                   time_table(data, 'cpu_us', 1000),
@@ -524,6 +529,6 @@ def render(data):
               + (', after bench mode compacted memory: ' if host.get('isolated') else ': ')
               + '; at the end: '.join('—' if n is None else f'{n:,}' for n in free)
               + f'. Fewer than {LOW_FREE_2M:,} reads as fragmented.']),
-              *([] if smoke else between_rounds(data)),
+              *([] if smoke or data.get('peers') else between_rounds(data)),
               *system]
     return '\n\n'.join(parts) + '\n'

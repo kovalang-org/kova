@@ -64,6 +64,10 @@ On a shared host (a plain machine runs the command in [Run](#run)); the publishe
 KOVA_BENCH_MODE=1 python3 bench/bench.py "$scratch/headline" --kova "$(tools/kova_at.py --release-exact HEAD)/bin/kova" --headline --hold-tests
 ```
 
+To refresh just the Kova comparison, add `--headline-peers bench/results/headline.json.gz` to a timed headline. The first run with this option establishes a baseline by measuring all six languages. With matching programs, benchmark code, tools, machine, kernel and settings, the next run builds and checks Kova and C and times them together. Each workload's median C wall time must be within 1% of the **original** full session. Otherwise the command measures all six again. A failed measurement stops the run.
+
+When peer samples are reused, read `receipt.json` and `HEADLINE.md` in the output directory; `control/` holds the two-language run. C is a check for drift, not a correction factor. The four reused languages were not timed alongside Kova; the headline gives both dates and omits paired verdicts. Treat gaps of a few percent as ties or rerun without `--headline-peers`.
+
 The [0.3.2 headline](results/HEADLINE.md) used CPUs 0–4 and 6–10 for preparation and CPU 5 for timing.
 
 - Rows: the nine single-input workloads with a hand-written C port: `sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`, `raytrace-main`, `nbody-main`, `spectralnorm-main` and `mandelbrot-main`. Every table uses this one set, fixed by which ports exist rather than by any result; a single `*-main` input that gains a qualified C port joins it. RESULTS.md also compares Kova with Rust and Go on rows without a C port. Lanes: Kova, hand-written C compiled by Clang `-O2`, C++ compiled by Clang `-O2` with libstdc++, Rust, Zig built `ReleaseSafe` and Go, all built from the checkout and timed live in this session; no samples are read from earlier receipts, and the Kova via C and matched C lanes are left out. Runtime only.
