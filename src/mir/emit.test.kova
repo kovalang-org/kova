@@ -1228,3 +1228,64 @@ fn check_packed_compare(same: bool) {
         testing::expect((code[at - 2] == 0x74) == (mode == Mode.Full && !same))
     }
 }
+
+// f(n): while i != 100 { if i & 1 == 0 { x = i + 3 } else { x = i + 5 }; i = x + 1 }. Two arms meet
+// in the latch.
+fn (isa: Isa).two_arms() List<u8> {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start([WORD])
+    let head: BlockId = g->block([WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let body: BlockId = g->block([])
+    let even: BlockId = g->block([])
+    let odd: BlockId = g->block([])
+    let latch: BlockId = g->block([WORD])
+    let x: ValueId = value_at(g.basic(latch).params.start)
+    let done: BlockId = g->block([])
+    g->end(jump(mut p, head, [value_at(0)]))
+    g->begin(head)
+    let end: ValueId = word(mut g, 100)
+    let over: ValueId = compared(mut g, EQ, i, end)
+    g->end(branch(over, done, body))
+    g->begin(body)
+    let one: ValueId = word(mut g, 1)
+    let low: ValueId = arith(mut g, core::Arithmetic.BitAnd, i, one)
+    let none: ValueId = word(mut g, 0)
+    let is_even: ValueId = compared(mut g, EQ, low, none)
+    g->end(branch(is_even, even, odd))
+    g->begin(even)
+    let three: ValueId = add(mut g, i, 3)
+    g->end(jump(mut p, latch, [three]))
+    g->begin(odd)
+    let five: ValueId = add(mut g, i, 5)
+    g->end(jump(mut p, latch, [five]))
+    g->begin(latch)
+    let next: ValueId = add(mut g, x, 1)
+    g->end(jump(mut p, head, [next]))
+    g->begin(done)
+    g->end(core::Term.Ret{ value: i })
+    let m: Func = select_graph(g, p, [WORD], WORD, isa, Options{ block_layout: true, .. })
+    return emitted(g, p, m, Mode.Full)
+}
+
+test "each arm that ends a loop's pass tests the loop itself" {
+    // The test at the top and one for each arm; no jump back.
+    let code: List<u8> = Isa.X8664.two_arms()
+    var tests: usize = 0
+    for at in 0..<(code.len() - 3) {
+        if code[at] == 0x48 && code[at + 1] == 0x83 && code[at + 3] == 100 {
+            tests += 1
+        }
+        testing::expect(code[at] != 0xeb || code[at + 1] < 0x80)
+    }
+    testing::expect(tests == 3)
+    tests = 0
+    for w in arm_words(Isa.Arm64.two_arms()) {
+        if (w & 0xffff_fc1f) == 0xf101_901f {
+            tests += 1
+        }
+        testing::expect((w & 0xfe00_0000) != 0x1600_0000)
+    }
+    testing::expect(tests == 3)
+}

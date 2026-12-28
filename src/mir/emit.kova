@@ -1875,6 +1875,38 @@ fn (w: mut Emitter)->count_block(id: BlockId) {
     w.e.code->append(u32.to_little_endian(w.counter_base + 8 * id.index))
 }
 
+// Whether the jump at `n` goes back up to a few plain instructions that end in a branch into what
+// follows them: a loop's test. Written again in the jump's place, they go straight on into the
+// loop, and entering it stays as it was.
+fn (m: Func).turns(to: BlockId, n: usize) bool {
+    let first = usize(m.blocks[usize(to.index)])
+    if first >= n || !m.laid {
+        return false
+    }
+    for k in first..<n {
+        if k - first == 7 {
+            return false
+        }
+        let op: Op = m.insts[k].op
+        match op {
+            Op.Jump => {
+                if usize(m.blocks[usize(op.to.index)]) != k + 1 {
+                    return false
+                }
+            }
+            Op.Branch => {
+                return (
+                    usize(m.blocks[usize(op.yes.index)]) == k + 1
+                    || usize(m.blocks[usize(op.no.index)]) == k + 1
+                )
+            }
+            Op.Copy, Op.Imm, Op.Alu, Op.AluImm, Op.Lea, Op.LeaDisp, Op.Load, Op.Compare => {}
+            _ => return false
+        }
+    }
+    return false
+}
+
 // Walk the plan and encode each instruction in place. Keep the body inputs here rather than passing
 // them and a copy of each MIR row through a call.
 fn (w: mut Emitter)->insts(
@@ -1911,13 +1943,20 @@ fn (w: mut Emitter)->insts(
     var frameless: bool = leaf || w.bare
     // The block's place in the control flow.
     var place: usize = 0
-    for n, inst in m.insts {
-        if w.reporting && block != inst.block.index {
+    // The jump whose loop test is written again in its place (`turns`), and the instruction to go
+    // on with.
+    var turn: ?usize = null
+    var step: usize = 0
+    for step < m.insts.len() {
+        let n: usize = step
+        let inst: Inst = m.insts[n]
+        step += 1
+        if w.reporting && turn == null && block != inst.block.index {
             w.report->block(block, start, w.e.code.len(), spill_weight(depths[usize(block)]))
             start = w.e.code.len()
             block = inst.block.index
         }
-        if n == usize(w.cold) {
+        if n == usize(w.cold) && turn == null {
             w->thunks(m, 0, false)
             cold_tables = w.s.tables.len()
             if w.reporting {
@@ -1925,13 +1964,15 @@ fn (w: mut Emitter)->insts(
             }
         }
         let point: Point = x.scan.points[n]
-        w.addresses[n] = w.e.code.len()
-        if w.bare && n != 0 && m.insts[n - 1].block != inst.block {
-            place += 1
-            frameless = w.late[place] == BARE
-            if w.late[place] == FRAMED {
-                w->enter(framed)
-                w->save_kept()
+        if turn == null {
+            w.addresses[n] = w.e.code.len()
+            if w.bare && n != 0 && m.insts[n - 1].block != inst.block {
+                place += 1
+                frameless = w.late[place] == BARE
+                if w.late[place] == FRAMED {
+                    w->enter(framed)
+                    w->save_kept()
+                }
             }
         }
         if w.counter_base != 0 && m.blocks[usize(inst.block.index)] == u32(n) {
@@ -1984,10 +2025,11 @@ fn (w: mut Emitter)->insts(
         w.e.write_mask = mask
         // Nothing falls into the cold part.
         let next: u32
-        if n + 1 == usize(w.cold) {
+        let spot: usize = turn ?? n
+        if spot + 1 == usize(w.cold) {
             next = NO_START - 1
         } else {
-            next = u32(n + 1)
+            next = u32(spot + 1)
         }
         match op {
             // A stack parameter is read into a GPR, a float's bits too (selection moves them
@@ -2575,8 +2617,22 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.Jump => {
-                if m.blocks[usize(op.to.index)] != next {
-                    w->jump(op.to, null)
+                if turn != null {
+                    // On into the header, laid out next.
+                } else if m.blocks[usize(op.to.index)] != next {
+                    if (
+                        x.outcome == Outcome.Full
+                        && n < usize(w.cold)
+                        && w.addresses[usize(m.blocks[usize(inst.block.index)])] != w.e.code.len()
+                        // A bare path may need the frame made at the original test.
+                        && !(w.bare && frameless)
+                        && m.turns(op.to, n)
+                    ) {
+                        turn = n
+                        step = usize(m.blocks[usize(op.to.index)])
+                    } else {
+                        w->jump(op.to, null)
+                    }
                 }
             }
             Op.Branch => {
@@ -2598,7 +2654,7 @@ fn (w: mut Emitter)->insts(
                         abi::X86Width.Qword,
                     )
                 }
-                let inverted: bool = m.branch_inverted(op.yes, op.no, n, next)
+                let inverted: bool = m.branch_inverted(op.yes, op.no, spot, next)
                 let other: BlockId
                 if inverted {
                     w->jump_on(op.no, flags, true)
@@ -2609,6 +2665,10 @@ fn (w: mut Emitter)->insts(
                 }
                 if m.blocks[usize(other.index)] != next {
                     w->jump(other, null)
+                }
+                if turn != null {
+                    step = turn + 1
+                    turn = null
                 }
             }
             Op.Switch => w->dispatch(m, m.switches[usize(op.id)], src, next)

@@ -169,6 +169,9 @@ pub struct ArmEmitter {
     ways: [2]List<u32>,
     // The instruction being written.
     at_inst: u32,
+    // The jump whose loop test is written again in its place, and the instruction to go on with.
+    turn: ?usize,
+    step: usize,
     // The data's word holding the hash seed's address, once a read needs it.
     seed_slot: ?u32,
     retain: Retain,
@@ -200,6 +203,8 @@ pub fn ArmEmitter.new() ArmEmitter {
         cold_at: 0,
         ways: [List<u32>.new(), List<u32>.new()],
         at_inst: 0,
+        turn: null,
+        step: 0,
         seed_slot: null,
         retain: Retain{ .. },
         ..
@@ -487,6 +492,8 @@ fn (w: mut ArmEmitter)->encode(
     w.floats->clear()
     w.seed_slot = null
     w.at_inst = 0
+    w.turn = null
+    w.step = 0
     w.returns->clear()
     if w.unwind && !frame.frameless {
         w->enter_fixed(frame, mut out)
@@ -564,18 +571,22 @@ fn (w: mut ArmEmitter)->encode(
     here.frameless = frame.frameless || w.bare
     // The block's place in the control flow.
     var place: usize = 0
-    for n in 0..<ni {
+    for w.step < ni {
+        let n: usize = w.step
+        w.step += 1
         let i: Inst = m.insts[n]
         let point: Point = x.scan.points[n]
-        w.addresses[n] = w.e.at()
-        w.at_inst = u32(n)
-        if w.bare && n != 0 && m.insts[n - 1].block != i.block {
-            place += 1
-            here.frameless = w.late[place] == BARE
-            if w.late[place] == FRAMED {
-                w->reserve(frame.size)
-                w->record(frame)
-                w->saved(abi::ArmAccess.Store)
+        if w.turn == null {
+            w.addresses[n] = w.e.at()
+            w.at_inst = u32(n)
+            if w.bare && n != 0 && m.insts[n - 1].block != i.block {
+                place += 1
+                here.frameless = w.late[place] == BARE
+                if w.late[place] == FRAMED {
+                    w->reserve(frame.size)
+                    w->record(frame)
+                    w->saved(abi::ArmAccess.Store)
+                }
             }
         }
         if paired {
@@ -2641,10 +2652,11 @@ fn (w: mut ArmEmitter)->inst(
 ) bool!EmitError {
     // Nothing falls into the cold part.
     let next: u32
-    if n + 1 == usize(w.cold) {
+    let spot: usize = w.turn ?? n
+    if spot + 1 == usize(w.cold) {
         next = NO_START - 1
     } else {
-        next = u32(n + 1)
+        next = u32(spot + 1)
     }
     let d: ?Operand = i.dst
     let def_vec: bool = def != NO_PREG && is_vec(def)
@@ -3056,12 +3068,26 @@ fn (w: mut ArmEmitter)->inst(
         }
         Op.HashSeed => w->hash_seed(mut out, dst)
         Op.Jump => {
-            if m.blocks[usize(op.to.index)] != next {
-                w->jump(op.to, null)
+            if w.turn != null {
+                // On into the header, laid out next.
+            } else if m.blocks[usize(op.to.index)] != next {
+                if (
+                    x.outcome == Outcome.Full
+                    && n < usize(w.cold)
+                    && w.addresses[usize(m.blocks[usize(i.block.index)])] != w.e.at()
+                    // A bare path may need the frame made at the original test.
+                    && !(w.bare && frame.frameless)
+                    && m.turns(op.to, n)
+                ) {
+                    w.turn = n
+                    w.step = usize(m.blocks[usize(op.to.index)])
+                } else {
+                    w->jump(op.to, null)
+                }
             }
         }
         Op.Branch => {
-            let inverted: bool = m.branch_inverted(op.yes, op.no, n, next)
+            let inverted: bool = m.branch_inverted(op.yes, op.no, spot, next)
             let to: BlockId
             let other: BlockId
             if inverted {
@@ -3097,6 +3123,11 @@ fn (w: mut ArmEmitter)->inst(
             }
             if m.blocks[usize(other.index)] != next {
                 w->jump(other, null)
+            }
+            let turned: ?usize = w.turn
+            if turned != null {
+                w.step = turned + 1
+                w.turn = null
             }
         }
         Op.Switch => w->dispatch(m, m.switches[usize(op.id)], src, next)
