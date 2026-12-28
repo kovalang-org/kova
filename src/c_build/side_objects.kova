@@ -3,6 +3,7 @@
 
 import std
 import std::fs
+import std::mem
 import std::path
 import kova_compiler::c_table
 import kova_compiler::checked
@@ -144,8 +145,10 @@ fn (batch: mut Objects)->check_sides(
 ) !SystemLinkError {
     let headers: []checked::HeaderUse = m.header_rows()
     try origins.check_header_definitions(m, tables)
-    var report = ""
-    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    // No side file depends on another's object: write them all, then compile together.
+    var written = List<Side>.new()
+    var kept = List<?CompiledObject>.new()
+    var jobs = List<SourceJob>.new()
     for i, h in headers {
         let t: c_table::Table = tables[usize(h.table)]
         let file: String = files[i]
@@ -170,21 +173,33 @@ fn (batch: mut Objects)->check_sides(
                 ..
             },
         )
-        let made: CompileResult!CompileError
+        if checked_side == null {
+            try put_side("${batch.dir}/${name}", side.text, io)
+            jobs->push(SourceJob{ dir: batch.dir.clone(), path: own name, generated: true, .. })
+        }
+        written->push(own side)
+        kept->push(own checked_side)
+    }
+    var results = List<CompileResult>.new()
+    let compiled: !CompileError = batch->slots(words, jobs, mut results, io)
+    if compiled.error == CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
+        return SystemLinkError.Diagnostic{
+            text: "error: there is no C compiler `${words[0]}`, to build the C side code: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+        }
+    }
+    if compiled.error != null {
+        return compiled.error.link_error()
+    }
+    var report = ""
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    for i, h in headers {
+        let t: c_table::Table = tables[usize(h.table)]
+        let checked_side: ?CompiledObject = mem::replace(mut kept[i], null)
+        let made: CompileResult
         if checked_side != null {
             made = CompileResult.Made{ object: own checked_side }
         } else {
-            try put_side("${batch.dir}/${name}", side.text, io)
-            let job = SourceJob{ dir: batch.dir.clone(), path: name.clone(), generated: true, .. }
-            made = batch->one(words, job, io)
-        }
-        if made.error == CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
-            return SystemLinkError.Diagnostic{
-                text: "error: there is no C compiler `${words[0]}`, to build the C side code: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
-            }
-        }
-        if made.error != null {
-            return made.error.link_error()
+            made = results->remove_at(0)
         }
         match made {
             CompileResult.Made => {
@@ -197,7 +212,17 @@ fn (batch: mut Objects)->check_sides(
             }
             CompileResult.Rejected => {
                 let before: usize = diags.items.len()
-                origins.side_error(m, h, t, side, name, file, made.text, mut report, mut diags)
+                origins.side_error(
+                    m,
+                    h,
+                    t,
+                    written[i],
+                    side_file_name(m.text(h.shown)),
+                    files[i],
+                    made.text,
+                    mut report,
+                    mut diags,
+                )
                 let tail: mut []diag::Diagnostic = mut diags.items[before..]
                 diag::sort(mut tail)
                 let lines: ?List<String> = diags.captured_lines
