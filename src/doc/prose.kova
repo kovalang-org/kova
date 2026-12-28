@@ -28,23 +28,29 @@ struct Line {
     body: usize,
     end: usize,
     next: usize,
-    kind: LineKind,
+    kind: LineKind = LineKind.Kept,
+    // Columns of the prose and of its first word, excluding the slashes and space.
+    width: usize = 0,
+    first: usize = 0,
+    // Backticks are unpaired at a word boundary. A span might cross the line break.
+    span: bool = false,
 }
 
-fn read_line(text: String, start: usize) Line {
-    var first: usize = start
-    for text[first] == ' ' || text[first] == '\t' {
-        first += 1
+fn read_line(text: String, at: usize) ?Line {
+    if at >= text.len() {
+        return null
     }
-    var stop: usize = first
-    for stop < text.len() && text[stop] != '\n' {
-        stop += 1
+    var start: usize = at
+    for text[start] == ' ' || text[start] == '\t' {
+        start += 1
     }
+    let rest: String = text[start..]
+    let stop: usize = start + (rest.index_of("\n") ?? rest.len())
     var end: usize = stop
-    for text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' {
+    for is_space(text[end - 1]) {
         end -= 1
     }
-    var body: usize = first + 2
+    var body: usize = start + 2
     if (
         body < end
         && (text[body] == '/' || text[body] == '!')
@@ -52,31 +58,64 @@ fn read_line(text: String, start: usize) Line {
     ) {
         body += 1
     }
-    return Line{
-        start: first,
-        body: body,
-        end: end,
-        next: stop + 1,
-        kind: line_kind(text[body..<end]),
+    var line = Line{ start: start, body: body, end: end, next: stop + 1, .. }
+    if body == end {
+        line.kind = LineKind.Blank
+    } else if text[body] == ' ' && !is_space(text[body + 1]) {
+        line.kind = line->classify(text[(body + 1)..<end])
     }
+    return line
 }
 
-fn line_kind(body: String) LineKind {
-    if body.len() == 0 {
-        return LineKind.Blank
+// Measure the first word and the line while looking for layout that must be preserved.
+fn (l: mut Line)->classify(line: String) LineKind {
+    var first: usize = line.len()
+    var aligned = false
+    var equal = false
+    var odd = false
+    // Each UTF-8 continuation byte contributes no column.
+    var extra: usize = 0
+    for i, c in line.bytes() {
+        if c > ' ' {
+            if c == '=' {
+                equal = true
+            } else if c == '`' {
+                odd = !odd
+            } else if (c & 0xc0) == 0x80 {
+                extra += 1
+            }
+            continue
+        }
+        match c {
+            '\r' => return LineKind.Kept
+            ' ', '\t' => {
+                if first == line.len() {
+                    first = i
+                    l.first = i - extra
+                }
+                if c == '\t' || line[i - 1] == ' ' {
+                    aligned = true
+                }
+                if odd {
+                    l.span = true
+                }
+            }
+            _ => {}
+        }
     }
-    if body[0] != ' ' || body.len() == 1 || is_space(body[1]) || body.contains("\r") {
-        return LineKind.Kept
+    l.span = l.span || odd
+    l.width = line.len() - extra
+    if first == line.len() {
+        l.first = l.width
     }
-    let line: String = body[1..]
     if line.starts_with("```") || line.starts_with("~~~") {
         return LineKind.Fence
     }
-    let word: String = line[..<word_end(line, 0)]
+    let word: String = line[..<first]
     if keeps_line(word) {
         return LineKind.Kept
     }
-    if is_aligned(line) || is_code(line, word) {
+    if aligned || is_code(line, word, equal) {
         return LineKind.Code
     }
     if is_label(word) {
@@ -86,14 +125,6 @@ fn line_kind(body: String) LineKind {
         return LineKind.Link
     }
     return LineKind.Prose
-}
-
-fn word_end(text: String, from: usize) usize {
-    var end: usize = from
-    for end < text.len() && !is_space(text[end]) {
-        end += 1
-    }
-    return end
 }
 
 fn is_space(c: u8) bool {
@@ -121,12 +152,14 @@ fn keeps_line(word: String) bool {
 
 // Whether a paragraph opens a licence, whose lines name one holder or one tag each.
 fn is_licence(line: String) bool {
-    for mark in ["copyright", "spdx-", "licensed "] {
-        if line.len() >= mark.len() && ascii::equal_ignore_case(line[..<mark.len()], mark) {
-            return true
-        }
+    let mark: String
+    match line[0] {
+        'C', 'c' => mark = "copyright"
+        'S', 's' => mark = "spdx-"
+        'L', 'l' => mark = "licensed "
+        _ => return false
     }
-    return false
+    return line.len() >= mark.len() && ascii::equal_ignore_case(line[..<mark.len()], mark)
 }
 
 // `Note:`, `TODO(name):`.
@@ -140,18 +173,8 @@ fn is_label(word: String) bool {
     )
 }
 
-// Whether a gap inside the line lines it up with others.
-fn is_aligned(line: String) bool {
-    for i in 1..<line.len() {
-        if line[i] == '\t' || (line[i] == ' ' && line[i - 1] == ' ') {
-            return true
-        }
-    }
-    return false
-}
-
 // Whether the whole line has the shape of a statement, in Kova or a language like it.
-fn is_code(line: String, word: String) bool {
+fn is_code(line: String, word: String, equal: bool) bool {
     if line == ".." || word == "^" || word == "&" || word == "??" {
         return true
     }
@@ -168,28 +191,28 @@ fn is_code(line: String, word: String) bool {
     if is_call(line) {
         return true
     }
-    if line.contains(" => ") || line.contains(" := ") || word == "&&" || word == "||" {
+    if word == "&&" || word == "||" || (equal && (line.contains(" => ") || line.contains(" := "))) {
         return true
     }
-    if word.ends_with(",") && line.contains(" = ") && !line.contains("`") {
+    if equal && word.ends_with(",") && line.contains(" = ") && !line.contains("`") {
         return true
     }
-    if last == ';' && (line.contains(" = ") || ends_call(line[..<(line.len() - 1)])) {
+    if last == ';' && ((equal && line.contains(" = ")) || ends_call(line[..<(line.len() - 1)])) {
         return true
     }
     if word.len() == line.len() {
         return false
     }
     let rest: String = line[(word.len() + 1)..]
-    let second: String = rest[..<word_end(rest, 0)]
-    if second.len() <= 3 && second[second.len() - 1] == '=' {
+    let second: String = rest[..<(rest.index_of(" ") ?? rest.len())]
+    if equal && second.len() <= 3 && second.ends_with("=") {
         return true
     }
     match word {
         "if", "for", "while", "switch" => return rest[0] == '('
         "from" => return rest.contains(" import ")
         "let", "var", "const", "pub", "static", "type" => {
-            return second.ends_with(":") || rest.contains(" = ") || last == ';'
+            return second.ends_with(":") || (equal && rest.contains(" = ")) || last == ';'
         }
         "return", "try", "import", "own", "mut", "await", "throw", "break", "continue" => {
             return (
@@ -256,14 +279,25 @@ fn ends_call(text: String) bool {
     return false
 }
 
-// Prints a run of comment lines at the current indent.
+// Print the lines as they come. Only replace a paragraph if it turns out to be prose and its breaks
+// can change. A later line of code can still keep the whole paragraph.
 fn (p: mut Printer)->prose(text: String) {
     let indent: u32 = p.line_indent
-    var at: usize = 0
+    if (
+        text.len() != 0
+        && text[0] == '/'
+        && usize(indent) + text.len() <= usize(p.width)
+        && !text.contains("\n")
+        && !is_space(text[text.len() - 1])
+    ) {
+        p->bytes(text)
+        p->newline(indent)
+        return
+    }
     var kept = false
     var fenced = false
-    for at < text.len() {
-        let line: Line = read_line(text, at)
+    var line: ?Line = read_line(text, 0)
+    for line != null {
         if line.kind == LineKind.Fence {
             fenced = !fenced
             kept = true
@@ -273,60 +307,51 @@ fn (p: mut Printer)->prose(text: String) {
             kept = true
         }
         let prose: bool = line.kind == LineKind.Prose || line.kind == LineKind.Label
-        if prose && is_licence(text[(line.body + 1)..<line.end]) {
+        if !kept && prose && is_licence(text[(line.body + 1)..<line.end]) {
             kept = true
         }
-        if kept || !prose {
+        let before: usize = p.out.len()
+        let start: usize = line.start
+        let marker: String = text[start..<line.body]
+        let prefix: usize = usize(indent) + marker.len() + 1
+        var names = true
+        var refill = false
+        for {
             p->bytes(text[line.start..<line.end])
             p->newline(indent)
-            at = line.next
-            continue
-        }
-        var last: Line = line
-        // Whether each line is one word: a list of names.
-        var names: bool = is_word(text, line)
-        var single = true
-        at = line.next
-        for at < text.len() {
-            let more: Line = read_line(text, at)
-            if more.kind == LineKind.Code {
+            let last: Line = line
+            line = read_line(text, last.next)
+            if kept || !prose {
+                break
+            }
+            names = names && last.first == last.width
+            refill = refill || prefix + last.width > usize(p.width)
+            if line != null && line.kind == LineKind.Code {
                 kept = true
             }
             if (
-                (more.kind != LineKind.Prose && more.kind != LineKind.Code)
-                || text[more.start..<more.body] != text[line.start..<line.body]
+                line == null
+                || line.kind != LineKind.Prose
+                || text[line.start..<line.body] != marker
             ) {
+                if (
+                    (names && last.start != start)
+                    || text[last.end - 1] == ','
+                    || text[last.end - 1] == ';'
+                ) {
+                    kept = true
+                }
+                if refill && !kept {
+                    p.out->keep_first(before)
+                    p->fill(text[start..<last.end], marker.len())
+                }
                 break
             }
-            last = more
-            names = names && is_word(text, more)
-            single = false
-            at = more.next
-            if kept {
-                break
-            }
+            // A prose line never starts with a marker, so only a code span can push the last word
+            // onto the next line. In the other direction, try a fill if even one word could move.
+            refill = refill || last.span || prefix + last.width + 1 + line.first <= usize(p.width)
         }
-        let end: usize = last.end
-        // Prose ends in neither `,` nor `;`.
-        if (names && !single) || text[end - 1] == ',' || text[end - 1] == ';' {
-            kept = true
-        }
-        if kept {
-            at = line.start
-            for at < end {
-                let same: Line = read_line(text, at)
-                p->bytes(text[same.start..<same.end])
-                p->newline(indent)
-                at = same.next
-            }
-            continue
-        }
-        p->fill(text[line.start..<end], line.body - line.start)
     }
-}
-
-fn is_word(text: String, line: Line) bool {
-    return word_end(text, line.body + 1) >= line.end
 }
 
 // Prints one paragraph whose lines each start with `marker` bytes of slashes.
@@ -337,30 +362,85 @@ fn (p: mut Printer)->fill(text: String, marker: usize) {
     if usize(p.width) > prefix {
         room = usize(p.width) - prefix
     }
-    p->bytes(text[..<marker])
-    var word: ?[2]usize = next_word(text, marker, marker)
-    var fresh = true
-    for word != null {
-        // `last` ends the words that stay on one line with this one.
-        let unit: Unit = unit_at(text, marker, word, room)
-        if !fresh && usize(p.col) + 1 + unit.width > usize(p.width) {
-            p->newline(indent)
-            p->bytes(text[..<marker])
+    var used: usize = 0
+    var line: usize = marker + 1
+    var last: usize = line
+    var word: Word = next_word(text, marker, marker)
+    for word.start < text.len() {
+        let start: usize = word.start
+        var end: usize = word.end
+        var width: usize = word.width
+        let span: bool = word.odd
+        word = next_word(text, marker, end)
+        // A code span travels together if it closes within a line. Otherwise only its opening word
+        // is committed.
+        if span {
+            var probe: Word = word
+            var total: usize = width
+            for probe.start < text.len() {
+                total += 1 + probe.width
+                if total > room {
+                    break
+                }
+                if probe.odd {
+                    end = probe.end
+                    width = total
+                    word = next_word(text, marker, end)
+                    break
+                }
+                probe = next_word(text, marker, probe.end)
+            }
         }
-        fresh = false
-        for word != null && word[0] <= unit.last {
-            p->byte(' ')
-            let piece: String = text[word[0]..<word[1]]
-            p.out->append(piece)
-            p.col += u32(columns(piece))
-            word = next_word(text, marker, word[1])
+        // Take along any marker that would keep a line it started.
+        for word.start < text.len() && width + 1 + word.width <= room {
+            let part: String = text[word.start..<word.end]
+            if !keeps_line(part) && !is_label(part) {
+                break
+            }
+            width += 1 + word.width
+            end = word.end
+            word = next_word(text, marker, end)
         }
+        if used != 0 && used + 1 + width > room {
+            p->filled_line(text, marker, line, last)
+            line = start
+            used = 0
+        }
+        if used != 0 {
+            used += 1
+        }
+        used += width
+        last = end
     }
-    p->newline(indent)
+    p->filled_line(text, marker, line, last)
 }
 
-// The next word of a paragraph at or after `from`, past the slashes of a line that starts there.
-fn next_word(text: String, marker: usize, from: usize) ?[2]usize {
+// Inside a line the spaces are already right. Replace only the old line breaks.
+fn (p: mut Printer)->filled_line(text: String, marker: usize, start: usize, end: usize) {
+    p->bytes(text[..<(marker + 1)])
+    for i, piece in text[start..<end].split("\n") {
+        var stop: usize = piece.len()
+        for is_space(piece[stop - 1]) {
+            stop -= 1
+        }
+        if i == 0 {
+            p.out->append(piece[..<stop])
+        } else {
+            p.out->append(piece[..<stop].trim_start()[marker..])
+        }
+    }
+    p->newline(p.line_indent)
+}
+
+struct Word {
+    start: usize,
+    end: usize,
+    width: usize = 0,
+    // An odd number of backticks opens or closes a code span.
+    odd: bool = false,
+}
+
+fn next_word(text: String, marker: usize, from: usize) Word {
     var at: usize = from
     for at < text.len() && is_space(text[at]) {
         at += 1
@@ -371,81 +451,16 @@ fn next_word(text: String, marker: usize, from: usize) ?[2]usize {
             at += marker
         }
     }
-    if at == text.len() {
-        return null
-    }
-    return [at, word_end(text, at)]
-}
-
-// Characters, not bytes.
-fn columns(text: String) usize {
-    var n: usize = 0
-    for c in text.bytes() {
+    var word = Word{ start: at, end: at, .. }
+    for word.end < text.len() && !is_space(text[word.end]) {
+        let c: u8 = text[word.end]
         if (c & 0xc0) != 0x80 {
-            n += 1
+            word.width += 1
         }
-    }
-    return n
-}
-
-struct Unit {
-    // Where its last word starts.
-    last: usize,
-    width: usize,
-}
-
-// The words from `first` that share a line: a code span, unless it is wider than `room`, and any
-// word after it that would keep a line it started.
-fn unit_at(text: String, marker: usize, first: [2]usize, room: usize) Unit {
-    let word: String = text[first[0]..<first[1]]
-    var unit = Unit{ last: first[0], width: columns(word) }
-    var end: usize = first[1]
-    if opens_span(word) {
-        var width: usize = unit.width
-        var at: usize = first[1]
-        for {
-            let more: ?[2]usize = next_word(text, marker, at)
-            if more == null {
-                break
-            }
-            let part: String = text[more[0]..<more[1]]
-            width += 1 + columns(part)
-            if width > room {
-                break
-            }
-            at = more[1]
-            if opens_span(part) {
-                unit = Unit{ last: more[0], width: width }
-                end = at
-                break
-            }
-        }
-    }
-    for {
-        let more: ?[2]usize = next_word(text, marker, end)
-        if more == null {
-            return unit
-        }
-        let part: String = text[more[0]..<more[1]]
-        if !keeps_line(part) && !is_label(part) {
-            return unit
-        }
-        let width: usize = unit.width + 1 + columns(part)
-        if width > room {
-            return unit
-        }
-        unit = Unit{ last: more[0], width: width }
-        end = more[1]
-    }
-}
-
-// Whether `word` has an odd number of backticks, so it opens or closes a span.
-fn opens_span(word: String) bool {
-    var odd = false
-    for c in word.bytes() {
         if c == '`' {
-            odd = !odd
+            word.odd = !word.odd
         }
+        word.end += 1
     }
-    return odd
+    return word
 }
