@@ -127,6 +127,26 @@ fn (s: mut Selector)->scan(g: core::Graph, p: core::Payloads, indexes: bool) {
         }
         for k in usize(blocks[n].insts.start)..<blocks[n].insts.end() {
             let op: core::Op = g.inst_rows()[k].op
+            match op {
+                core::Op.MemCopy => {
+                    let head: u32 = op.bytes % 8
+                    if (
+                        s.rules.isa == Isa.X8664
+                        && g.sanitizer == core::Sanitizer.None
+                        && op.bytes >= 16
+                        && op.bytes <= INLINE_COPY_BYTES
+                        && head != 0
+                        && op.from_disp % 8 == 8 - head
+                        && op.disp % 8 == 8 - head
+                    ) {
+                        if s.copy_heads.len() == 0 {
+                            fill_list(mut s.copy_heads, g.inst_rows().len(), 0)
+                        }
+                        s->plan_copy(g, k, op.source, op.dest, op.disp + op.bytes, op.bytes)
+                    }
+                }
+                _ => {}
+            }
             op_values(p, op, mut s.visit)
             for v in s.visit {
                 s.uses[usize(v.index)] = sat_add(s.uses[usize(v.index)])
@@ -1391,4 +1411,51 @@ fn (s: Selector).select_shifted(
         s.add2(mut m, op, in_reg(pair[0]), in_reg(f.value), dst, 0)
     }
     return true
+}
+
+// A whole move alone wants the original copy. With a field reader too,
+// align both vector runs from the end: put each copy's scalar remainder
+// first. Neither copy needs extra loads or stores. This bounded scan only
+// predicts forwarding; it need not prove which path or alias is taken.
+fn (s: mut Selector)->plan_copy(
+    g: core::Graph,
+    start: usize,
+    src: ValueId,
+    dest: ValueId,
+    end: u32,
+    bytes: u32,
+) {
+    var v: ValueId = dest
+    var head = u8(bytes % 8)
+    var field = false
+    let rows: []core::Inst = g.inst_rows()
+    for i in (start + 1)..<rows.len() {
+        if i - start > WINDOW {
+            break
+        }
+        let op: core::Op = rows[i].op
+        match op {
+            core::Op.Load => {
+                if (op.pointer == v || op.pointer == src) && op.disp >= 8 && op.disp < end {
+                    field = true
+                }
+            }
+            core::Op.MemCopy => {
+                if op.source != v {
+                    continue
+                }
+                if op.from_disp == 0 && op.bytes == end && end <= INLINE_COPY_BYTES {
+                    if !field {
+                        return
+                    }
+                    head = u8(bytes % 16)
+                    s.copy_heads[i] = u8(end % 16)
+                    continue
+                }
+                v = op.dest
+            }
+            _ => {}
+        }
+    }
+    s.copy_heads[start] = head
 }

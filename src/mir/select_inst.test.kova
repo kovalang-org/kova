@@ -370,3 +370,119 @@ test "only the matching low product comes free with an x86 high word" {
         }
     }
 }
+
+test "a displaced copy keeps the word boundaries and reads before writing" {
+    for head in 1..=7 {
+        var g = core::Graph.new(NATIVE)
+        g->start([Lane.Ptr, Lane.Ptr, Lane.Ptr])
+        g->effect(
+            core::Op.MemCopy{
+                disp: 16 - u32(head),
+                from_disp: 8 - u32(head),
+                dest: value_at(1),
+                source: value_at(0),
+                bytes: 24 + u32(head),
+                snapshot: false,
+            },
+        )
+        g->end(core::Term.Ret{ value: null })
+        let m: Func = select_graph(
+            g,
+            core::Payloads.new(),
+            [Lane.Ptr, Lane.Ptr],
+            null,
+            Isa.X8664,
+            Options{ matcher: true, .. },
+        )
+        var loads: u32 = 0
+        var stores: u32 = 0
+        var copied = false
+        for inst in m.insts {
+            let op: Op = inst.op
+            let lane: Memory
+            match op {
+                Op.Load => lane = op.mem
+                Op.Store => lane = op.mem
+                Op.Copy => {
+                    testing::expect(!copied && op.bytes == 16)
+                    copied = true
+                    continue
+                }
+                _ => continue
+            }
+            let start = u32(lane.offset + 8)
+            let bytes = u32(lane_bytes(lane.ty))
+            let mask: u32 = ((1 << bytes) - 1) << start
+            match op {
+                Op.Load => {
+                    testing::expect(!copied && (loads & mask) == 0)
+                    loads |= mask
+                }
+                _ => {
+                    testing::expect(copied && (stores & mask) == 0)
+                    stores |= mask
+                }
+            }
+        }
+        testing::expect(loads == stores && loads == (0xff000000 | (256 - (1 << (8 - u32(head))))))
+    }
+}
+
+test "a suffix and its whole moves align their vectors from the end with a field reader" {
+    for size in [_]u32([80, 88]) {
+        for field in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            g->start([Lane.Ptr, Lane.Ptr, Lane.Ptr])
+            g->copy_at(value_at(1), 4, value_at(0), 4, size - 4)
+            let result: ValueId
+            if field {
+                result = g->emit(WORD, core::Op.Load{ disp: 32, pointer: value_at(1) })
+            } else {
+                result = g->emit(WORD, core::Op.Iconst{ bits: 0 })
+            }
+            g->copy_at(value_at(0), 0, value_at(1), 0, size)
+            g->copy_at(value_at(2), 0, value_at(1), 0, size)
+            g->end(core::Term.Ret{ value: result })
+            let m: Func = select_graph(
+                g,
+                core::Payloads.new(),
+                [Lane.Ptr, Lane.Ptr, Lane.Ptr],
+                WORD,
+                Isa.X8664,
+                Options{ matcher: true, .. },
+            )
+            let prefix: u32 = (size - 4) % 16 * u32(field)
+            var vectors: usize = 0
+            var loads: u32 = 0
+            var stores: u32 = 0
+            for inst in m.insts {
+                let op: Op = inst.op
+                match op {
+                    Op.Copy => {
+                        if vectors == 0 {
+                            testing::expect(loads == prefix)
+                        } else {
+                            testing::expect(op.bytes == size / 16 * 16)
+                        }
+                        vectors += 1
+                    }
+                    Op.Load => {
+                        if op.mem.offset < 0 {
+                            testing::expect(field && vectors <= 2)
+                            loads += u32(lane_bytes(op.mem.ty))
+                        }
+                    }
+                    Op.Store => {
+                        if op.mem.offset < 0 {
+                            testing::expect(vectors > 0 && stores < loads)
+                            stores += u32(lane_bytes(op.mem.ty))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let heads: u32 = prefix + 2 * (size % 16) * u32(field)
+            testing::expect(vectors == 3 && loads == stores && loads == heads)
+        }
+    }
+}
