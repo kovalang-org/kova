@@ -1,9 +1,9 @@
 """Refresh Kova against a complete headline, using C as a live control."""
 import hashlib
 import json
+import os
 from pathlib import Path
 from statistics import median
-import subprocess
 
 from common import ROOT, chosen
 import headline_summary as h
@@ -15,13 +15,23 @@ LIMIT = .01
 
 def fingerprint(conf):
     # Hash the actual ports, drivers and timing code, not the revision of the compiler being compared.
-    paths = ['bench/' + k.removesuffix('-main') for k in h.ROWS]
-    files = subprocess.check_output(['git', 'ls-files', '-z', '--', ':(glob)bench/*.py', ':(glob)bench/*.c', *paths], cwd=ROOT)
+    bench = ROOT / 'bench'
+    files = {p.name: inputs.digest(p) for pattern in ('*.py', '*.c') for p in bench.glob(pattern)}
+    cargo = {Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))}
+    for key in h.ROWS:
+        directory = bench / inputs.package_dir(key.removesuffix('-main'))
+        # A new Go file or Rust build script participates even before it is tracked.
+        files[key] = {name: inputs.file_hashes(directory / name) for name in ('c', *h.LANES[2:])}
+        files[key]['kova'] = inputs.file_hashes(directory / 'kova', '*.kova')
+        files[key]['manifest'] = inputs.digest(directory / 'kova/kova.toml')
+        cargo.update(parent / '.cargo' for parent in (directory, *directory.parents))
+    for folder in cargo:
+        for name in ('config', 'config.toml'):
+            if (path := folder / name).is_file():
+                files[str(path)] = inputs.digest(path)
     key = hashlib.sha256(Path('/etc/machine-id').read_bytes())
-    for item in files.split(b'\0')[:-1]:
-        key.update(item + b'\0' + hashlib.sha256((ROOT / item.decode()).read_bytes()).digest())
     settings = {k: conf.get(k) for k in ('reps', 'machine', 'hold_tests', 'bench_mode', 'timing_cpu')}
-    key.update(json.dumps([settings, inputs.tools(conf['timing_cpu'])], sort_keys=True).encode())
+    key.update(json.dumps([files, settings, inputs.tools(conf['timing_cpu'])], sort_keys=True).encode())
     return key.hexdigest()
 
 
@@ -40,6 +50,8 @@ def control(data):
 def refresh(base, live):
     """Return None rather than carry a single unqualified sample forward."""
     if (not complete(live, h.LANES[:2]) or not complete(base, h.LANES)
+            or base['config'].get('fingerprint') != live['config'].get('fingerprint')
+            or base['prepare']['frozen'] != live['prepare']['frozen']
             or base['prepare']['tools'] != live['prepare']['tools'] or base['prepare']['rows'] != live['prepare']['rows']
             or any(base['host'].get(k) != live['host'].get(k) for k in ('isolated', 'cpus', 'affinity'))):
         return None

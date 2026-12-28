@@ -45,11 +45,15 @@ class Refresh(unittest.TestCase):
         self.live['prepare']['tools']['kernel'] += '-new'
         self.assertIsNone(peers.refresh(self.base, self.live))
 
+    def test_frozen_change(self):
+        self.live['prepare']['frozen']['seed'] = 'changed'
+        self.assertIsNone(peers.refresh(self.base, self.live))
+
     def test_source_change(self):
-        with patch.object(peers.inputs, 'tools', return_value={}), patch.object(peers.subprocess, 'check_output') as ls:
-            ls.return_value = b'bench/bench.py\0'
+        with patch.object(peers.inputs, 'tools', return_value={}), patch.object(peers.inputs, 'file_hashes') as files:
+            files.return_value = {}
             key = peers.fingerprint(self.live['config'])
-            ls.return_value = b'bench/bench.py\0bench/sort/c/main.c\0'
+            files.side_effect = lambda path, *args: {'extra.go': 'new'} if path.name == 'go' else {}
             self.assertNotEqual(key, peers.fingerprint(self.live['config']))
 
     def test_toolchain(self):

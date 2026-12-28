@@ -923,12 +923,17 @@ def main():
             trial.mkdir()
             if code := session(trial, dict(conf, lanes=conf['lanes'][:2]), args, previous):
                 return code
+            if peers.fingerprint(conf) != conf['fingerprint']:
+                raise SystemExit('bench: headline inputs changed during the run')
             if data := peers.refresh(base, read(trial / 'receipt.json')):
                 save(out / 'receipt.json', data)
                 (out / 'HEADLINE.md').write_text(headline_summary.render(data))
                 return 0
         print('No comparable headline; measuring all six languages.', flush=True)
-    return session(out, conf, args, previous)
+    code = session(out, conf, args, previous)
+    if args.headline_peers and not code and peers.fingerprint(conf) != conf['fingerprint']:
+        raise SystemExit('bench: headline inputs changed during the run')
+    return code
 
 
 def session(out, conf, args, previous):
@@ -954,8 +959,12 @@ def session(out, conf, args, previous):
     if not SHARED_HOST:
         # Every timed program inherits this one CPU, as under `taskset`.
         print(f'Timing on CPU {conf["timing_cpu"]} of this plain machine', flush=True)
+        allowed = os.sched_getaffinity(0)
         os.sched_setaffinity(0, {conf['timing_cpu']})
-        return run_timing(out, conf, previous)
+        try:
+            return run_timing(out, conf, previous)
+        finally:
+            os.sched_setaffinity(0, allowed)
     if not conf['quiet']:
         print('Timing with one measure admission per row series and build round', flush=True)
         return run_timing(out, conf, previous)

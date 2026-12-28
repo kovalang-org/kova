@@ -517,7 +517,7 @@ class PlainMachineTest(unittest.TestCase):
             self.assertFalse(board.counted(conf))
             run.assert_called_once_with([*board.SCRIPT, '_prepare', out])
             session.assert_not_called()
-            pin.assert_called_once_with(0, {3})
+            self.assertEqual(pin.call_args_list, [mock.call(0, {3}), mock.call(0, board.os.sched_getaffinity(0))])
             timing.assert_called_once_with(out, conf, None)
 
     def test_smoke_runs_anywhere_without_the_queue(self):

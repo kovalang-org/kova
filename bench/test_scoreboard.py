@@ -265,7 +265,9 @@ class ScoreboardTest(unittest.TestCase):
                 self.assertEqual(inputs.file_hashes(copy, '*.kova'), inputs.file_hashes(inputs.BENCH / name / 'kova', '*.kova'))
             # Never in a headline run.
             with mock.patch.object(board.headline_summary, 'provenance', return_value=None):
-                prep = board.prepare(Path(d) / 'headline', dict(conf, pair=None, headline=True))
+                control = dict(conf, pair=None, headline=True, lanes=['native', 'c-handwritten'], runtime_only=True)
+                prep = board.prepare(Path(d) / 'headline', control)
+                self.assertEqual(list(prep['packages']['raytrace']['lanes']), control['lanes'])
             for name in inputs.UNCHECKED:
                 self.assertNotIn(inputs.UNCHECKED_LANE, prep['packages'][name]['lanes'])
             frozen.assert_not_called()
