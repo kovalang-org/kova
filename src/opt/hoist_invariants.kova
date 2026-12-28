@@ -1,4 +1,4 @@
-//! hoist-invariants: move fixed descriptor, float and vector reads, IEEE arithmetic on
+//! hoist-invariants: move fixed float and vector reads, IEEE arithmetic on
 //! them and vectors of one repeated scalar out of a natural loop into its
 //! preheader. No check, call or write moves.
 //! Speculation (including on zero trips) is limited to known-live storage
@@ -28,24 +28,16 @@ pub struct HoistCounts implements std::Equality {
 }
 
 // Whether `g` may have something to hoist, before building an index: a
-// checked descriptor, float load or bitcast, or repeated scalar, in a body of at least three
+// float load or bitcast, or a repeated scalar, in a body of at least three
 // blocks, within the pass's size bounds.
 pub fn hoist_candidate(g: core::Graph) bool {
     let blocks: usize = g.block_rows().len()
     if (
-        blocks < 3 || g.inst_rows().len() > HOIST_MAX_INSTS || g.slot_rows().len() > HOIST_MAX_SLOTS
+        blocks < 3
+        || blocks > HOIST_MAX_BLOCKS
+        || g.inst_rows().len() > HOIST_MAX_INSTS
+        || g.slot_rows().len() > HOIST_MAX_SLOTS
     ) {
-        return false
-    }
-    if g.slot_rows().len() != 0 {
-        for item in g.item_rows() {
-            match item.backing {
-                Backing.Descriptor => return true
-                _ => {}
-            }
-        }
-    }
-    if blocks > HOIST_MAX_BLOCKS {
         return false
     }
     for row in g.inst_rows() {
@@ -94,7 +86,6 @@ enum HoistMoveKind {
 }
 
 struct HoistMove {
-    pre: BlockId,
     result: ValueId,
     kind: HoistMoveKind,
 }
@@ -112,18 +103,14 @@ pub struct Hoist {
     uses: List<u32> = List<u32>.new(),
     // The analysis bound ran out.
     limited: bool = false,
-    // A call or indirect write restricts motion to closed slots.
-    private_only: bool = false,
-    lanes: List<?Backing> = List<?Backing>.new(),
 }
 
 pub fn Hoist.new() Hoist {
     return Hoist{ .. }
 }
 
-// Try outer loops first. Descriptor pairs are independent; stop after a
-// float chain since its operands use the move map as an invariance proof.
-// `g` is indexed by `ix`; the output goes into
+// Hoist out of the first loop, in reverse postorder of its header, that
+// has something to move. `g` is indexed by `ix`; the output goes into
 // `out`, sharing `p`. Returns whether it moved anything.
 pub fn (h: mut Hoist)->run(
     g: core::Graph,
@@ -135,54 +122,49 @@ pub fn (h: mut Hoist)->run(
 ) bool {
     var left: usize = 3 * (g.inst_rows().len() + g.block_rows().len())
     h.limited = false
-    h.moves->clear()
-    h.map->clear()
-    h.lanes->clear()
-    h.members = List<bool>.filled(g.block_rows().len(), false)
-    h.work->clear()
-    ix->analyse(g, p)
+    var sized = false
+    var found = false
     for header in ix.rpo() {
-        if !ix.header(header) {
-            continue
-        }
         if !h->find(g, p, ix, header, mut left) {
             if h.limited {
-                break
+                return false
             }
             continue
         }
-        if h.map.len() == 0 {
+        if !core::spend(mut left, g.inst_rows().len()) {
+            return false
+        }
+        if !sized {
             h.map = List<u8>.filled(g.lane_rows().len(), 0)
-        }
-        if !h.private_only && h.moves.len() == 0 && g.block_rows().len() <= HOIST_MAX_BLOCKS {
-            if !core::spend(mut left, g.inst_rows().len()) {
-                break
-            }
-            for b in ix.rpo() {
-                if !h.member(b) {
-                    continue
-                }
-                let basic: Basic = g.basic(b)
-                for i in usize(basic.insts.start)..<basic.insts.end() {
-                    let row: Inst = g.inst_rows()[i]
-                    let result: ?ValueId = row.result
-                    if result != null && (g.lane(result).is_float() || g.lane(result) == Lane.Vec) {
-                        h->add(g, ix, row.op, result)
-                    }
-                }
-            }
-            if h.moves.len() != 0 {
-                break
+            sized = true
+        } else {
+            for i in 0..<h.map.len() {
+                h.map[i] = 0
             }
         }
-        if !core::spend(mut left, g.item_rows().len()) {
+        h.moves->clear()
+        for b in ix.rpo() {
+            if !h.members[usize(b.index)] {
+                continue
+            }
+            let basic: Basic = g.basic(b)
+            for i in usize(basic.insts.start)..<basic.insts.end() {
+                let row: Inst = g.inst_rows()[i]
+                let result: ?ValueId = row.result
+                if result != null && (g.lane(result).is_float() || g.lane(result) == Lane.Vec) {
+                    h->add(g, ix, row.op, result)
+                }
+            }
+        }
+        if h.moves.len() != 0 {
+            found = true
             break
         }
-        h->descriptors(g, p, ix)
     }
-    if h.moves.len() == 0 {
+    if !found {
         return false
     }
+    ix->analyse(g, p)
     h.uses->clear()
     h.uses->append(ix.all_uses())
     h->discard_operands(g, ix)
@@ -202,15 +184,14 @@ fn (h: mut Hoist)->add_member(b: BlockId) {
     h.work->push(b)
 }
 
-// Collect members, preheader, written slots and possible indirect effects. False
+// The natural loop `header` heads, if its blocks only write fixed slot
+// bytes and call nothing: its members, preheader and written slots. False
 // with `limited` set when the bound ran out.
 fn (h: mut Hoist)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, left: mut usize) bool {
     var pre: ?BlockId = null
-    for b in h.work {
-        h.members[usize(b.index)] = false
-    }
+    h.members = List<bool>.filled(g.block_rows().len(), false)
     h.work->clear()
-    h->add_member(header)
+    h.members[usize(header.index)] = true
     if !core::spend(mut left, ix.preds(header).len()) {
         h.limited = true
         return false
@@ -236,13 +217,7 @@ fn (h: mut Hoist)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, left:
         return false
     }
     h.pre = pre
-    var next: usize = 1
-    for next < h.work.len() {
-        let b: BlockId = h.work[next]
-        next += 1
-        if h.work.len() > HOIST_MAX_BLOCKS {
-            return false
-        }
+    for let b = h.work->pop() {
         if !core::spend(mut left, ix.preds(b).len()) {
             h.limited = true
             return false
@@ -254,10 +229,12 @@ fn (h: mut Hoist)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, left:
             h->add_member(pred)
         }
     }
-    h.private_only = false
     h.writes = List<bool>.filled(g.slot_rows().len(), false)
-    for b in h.work {
-        let block: Basic = g.basic(b)
+    for i in 0..<h.members.len() {
+        if !h.members[i] {
+            continue
+        }
+        let block: Basic = g.basic(BlockId{ index: u32(i) })
         if !core::spend(mut left, usize(block.insts.count)) {
             h.limited = true
             return false
@@ -286,24 +263,15 @@ fn (h: mut Hoist)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, left:
                 _ => {
                     match p.effect_of(op) {
                         Effect.Pure, Effect.Read => continue
-                        Effect.Call => {
-                            h.private_only = true
-                            continue
-                        }
-                        Effect.Write, Effect.Marker => return false
+                        Effect.Call, Effect.Write, Effect.Marker => return false
                     }
                 }
             }
             let addr: ?HoistAddress = fixed_address(g, ix, dest, op.displacement(), size)
             if addr == null || !addr.slot {
-                h.private_only = true
-                let root: ?u32 = ix.slot_root(dest)
-                if root != null {
-                    h.writes[usize(root)] = true
-                }
-            } else {
-                h.writes[usize(addr.id)] = true
+                return false
             }
+            h.writes[usize(addr.id)] = true
         }
     }
     return true
@@ -393,90 +361,20 @@ fn (h: mut Hoist)->load(g: Graph, ix: Index, r: ValueId, pointer: ValueId, disp:
     if addr.slot && (h.writes[usize(addr.id)] || g.slot_rows()[usize(addr.id)].bounded) {
         return
     }
-    h->read(g, r, addr)
-}
-
-fn (h: mut Hoist)->read(g: Graph, r: ValueId, addr: HoistAddress) {
-    let lane: Lane = g.lane(r)
     for k in 0..<h.moves.len() {
-        if h.moves[k].pre != h.pre {
-            continue
-        }
         let result: ValueId = h.moves[k].result
         let kind: HoistMoveKind = h.moves[k].kind
         match kind {
             HoistMoveKind.Load => {
                 if kind.address == addr && g.lane(result) == lane {
-                    h->append(
-                        HoistMove{
-                            pre: h.pre,
-                            result: r,
-                            kind: HoistMoveKind.Alias{ value: result },
-                        },
-                    )
+                    h->append(HoistMove{ result: r, kind: HoistMoveKind.Alias{ value: result } })
                     return
                 }
             }
             _ => {}
         }
     }
-    h->append(HoistMove{ pre: h.pre, result: r, kind: HoistMoveKind.Load{ address: addr } })
-}
-
-// A checked item supplies both reads. A closed unexposed slot has no
-// alias through which an element store or a call could write its header.
-// Keep the index guard, but attach its now invariant lanes to the receipt.
-fn (h: mut Hoist)->descriptors(g: Graph, p: Payloads, ix: Index) {
-    for k, item in g.item_rows() {
-        if h.moves.len() + 2 > HOIST_MAX_MOVES {
-            return
-        }
-        let d: core::Backing = item.backing
-        match d {
-            Backing.Descriptor => {
-                if !h.member(item.guard) {
-                    continue
-                }
-                let slot: ?u32 = ix.slot_root(d.base)
-                if slot == null || ix.slot_use(slot) != SlotUse.Closed || h.writes[usize(slot)] {
-                    continue
-                }
-                let home: core::SlotRow = g.slot_rows()[usize(slot)]
-                if home.bounded || home.exposed {
-                    continue
-                }
-                let pair: ?[2]ValueId = count_and_items(g, p, ix, item)
-                if pair == null || ix.uses(pair[1]) != 1 {
-                    continue
-                }
-                // Descriptor verification proves these are the two loads at
-                // these offsets. Only the items read must follow its guard.
-                var ok = true
-                for v in pair {
-                    let def: ?core::Def = ix.definition(v)
-                    if def == null || !h.member(def.block) || h.map[usize(v.index)] != 0 {
-                        ok = false
-                    }
-                }
-                if !ok || !g.is_word(g.lane(pair[0])) || g.lane(pair[1]) != Lane.Ptr {
-                    continue
-                }
-                let bytes: u32 = g.word_bytes()
-                let count: ?HoistAddress = fixed_address(g, ix, d.base, d.count, bytes)
-                let items: ?HoistAddress = fixed_address(g, ix, d.base, d.items, bytes)
-                if count == null || items == null {
-                    continue
-                }
-                h->read(g, pair[0], count)
-                h->read(g, pair[1], items)
-                if h.lanes.len() == 0 {
-                    h.lanes = List<?Backing>.filled(g.item_rows().len(), null)
-                }
-                h.lanes[k] = Backing.Lanes{ items: pair[1], count: pair[0] }
-            }
-            _ => {}
-        }
-    }
+    h->append(HoistMove{ result: r, kind: HoistMoveKind.Load{ address: addr } })
 }
 
 // Move `r`'s operation after the literals among its operands.
@@ -487,10 +385,10 @@ fn (h: mut Hoist)->move_with(g: Graph, ix: Index, op: Op, r: ValueId, operands: 
             if def_op == null {
                 panic("a moved operand without a definition")
             }
-            h->append(HoistMove{ pre: h.pre, result: v, kind: HoistMoveKind.Same{ op: def_op } })
+            h->append(HoistMove{ result: v, kind: HoistMoveKind.Same{ op: def_op } })
         }
     }
-    h->append(HoistMove{ pre: h.pre, result: r, kind: HoistMoveKind.Same{ op: op } })
+    h->append(HoistMove{ result: r, kind: HoistMoveKind.Same{ op: op } })
 }
 
 fn (h: mut Hoist)->add(g: Graph, ix: Index, op: Op, r: ValueId) {
@@ -609,8 +507,8 @@ fn (h: Hoist).emit(
             }
             w->write(g, mut p, row.result, row.op)
         }
-        for m in h.moves {
-            if b == m.pre {
+        if b == h.pre {
+            for m in h.moves {
                 let kind: HoistMoveKind = m.kind
                 match kind {
                     HoistMoveKind.Load => {
@@ -644,5 +542,5 @@ fn (h: Hoist).emit(
         }
         w->end(mut p, g.term_at(b), [])
     }
-    out.* = (own w).finish(g, [], h.lanes[0..])
+    out.* = (own w).finish(g, [], [])
 }
