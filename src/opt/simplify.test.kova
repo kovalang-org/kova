@@ -1646,3 +1646,81 @@ fn shuffled_parts(width: target::Width, draw: mut random::PredictableGenerator) 
     b->ret(all)
     return b
 }
+
+test "a constant object read at a known offset gives its bytes" {
+    let data: [16]u8 = [0x01, 0x02, 0x83, 0xff, 0, 0, 0xc0, 0x3f, 1, 2, 0, 0, 0, 0, 0, 0]
+    let int32: Lane = Lane.Int{ bits: 32, signed: false }
+    // Offset, type read, and the literal if it folds.
+    let reads: [11]StaticRead = [
+        StaticRead{ at: 0, ty: Lane.Int{ bits: 8, signed: false }, bits: 1 },
+        StaticRead{ at: 2, ty: Lane.Int{ bits: 8, signed: false }, bits: 0x83 },
+        StaticRead{ at: 2, ty: Lane.Int{ bits: 16, signed: true }, bits: 0xffffffffffffff83 },
+        StaticRead{ at: 0, ty: int32, bits: 0xff830201 },
+        StaticRead{ at: 4, ty: Lane.F32, bits: 0x3fc00000 },
+        StaticRead{ at: 8, ty: Lane.Bool, bits: 1 },
+        // Not a bool.
+        StaticRead{ at: 9, ty: Lane.Bool, bits: null },
+        StaticRead{ at: 12, ty: int32, bits: 0 },
+        // Past the end, by three bytes and wholly.
+        StaticRead{ at: 13, ty: int32, bits: null },
+        StaticRead{ at: 16, ty: int32, bits: null },
+        // Four bytes before it.
+        StaticRead{ at: core::low_mask(core::word_bytes(NATIVE)) - 3, ty: int32, bits: null },
+    ]
+    for read in reads {
+        testing::expect(try folded_read(data[0..], [], read.at, read.ty) == read.bits)
+    }
+}
+
+struct StaticRead {
+    at: u64,
+    ty: Lane,
+    bits: ?u64,
+}
+
+test "a constant object's address words are the linker's to fill" {
+    let word = u64(core::word_bytes(NATIVE))
+    let zeros: [32]u8 = [32]u8.filled(0)
+    let byte: Lane = Lane.Int{ bits: 8, signed: false }
+    testing::expect(try folded_read(zeros[0..], [u32(word)], 0, WORD) == 0)
+    testing::expect(try folded_read(zeros[0..], [u32(word)], word - 1, byte) == 0)
+    testing::expect(try folded_read(zeros[0..], [u32(word)], word, byte) == null)
+    testing::expect(try folded_read(zeros[0..], [u32(word)], word, WORD) == null)
+    testing::expect(try folded_read(zeros[0..], [u32(word)], word / 2, WORD) == null)
+    testing::expect(try folded_read(zeros[0..], [u32(word)], 2 * word - 1, byte) == null)
+    testing::expect(try folded_read(zeros[0..], [u32(word)], 2 * word, WORD) == 0)
+}
+
+// What simplify makes of a `ty` read `at` bytes into a constant object, with addresses at `texts`.
+fn folded_read(bytes: []u8, texts: []u32, at: u64, ty: Lane) ?u64!core::Fault {
+    var b = PassGraph.of([], ty)
+    var rows = List<core::StaticText>.new()
+    for offset in texts {
+        rows->push(core::StaticText{ offset: offset, bytes: b.p->add_data("text".bytes()) })
+    }
+    let data: core::StaticId = b.p->add_static(
+        core::StaticRow{
+            bytes: b.p->add_data(bytes),
+            alignment: 8,
+            texts: b.p->add_texts(rows[0..]),
+        },
+    )
+    let base: ValueId = b.g->emit(Lane.Ptr, Op.StaticAddr{ data: data })
+    let odd: u64 = at & 1
+    let near: ValueId = b->address(base, b->word(at - odd))
+    b->ret(b.g->emit(ty, Op.Load{ disp: u32(odd), pointer: near }))
+    let out: Simplified = try b->simplified()
+    let result: ?ValueId = out.b.returned(core::ENTRY)
+    for inst in out.b.g.inst_rows() {
+        if inst.result != result {
+            continue
+        }
+        let op: Op = inst.op
+        match op {
+            Op.Iconst => return op.bits
+            Op.Fconst => return op.bits
+            _ => {}
+        }
+    }
+    return null
+}

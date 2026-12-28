@@ -384,6 +384,14 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                     let ty: Lane = g.lane(r)
                     let at: Root = s.place(g, ix, pointer, op.displacement())
                     if !s.pinned[usize(r.index)] {
+                        if s.parts.fold {
+                            let known: ?Op = s.static_item(g, p, ix, at, ty)
+                            if known != null {
+                                s->rewrite(i, known)
+                                s.counts.folded += 1
+                                continue
+                            }
+                        }
                         if s.places.dropped.len() != 0 && s->reuse_word(g, p, ix, b, i, r) {
                             continue
                         }
@@ -633,6 +641,40 @@ fn (s: Simplify).place(g: Graph, ix: Index, pointer: ValueId, disp: u32) Root {
         }
     }
     return Root{ slot: false, id: v.index, offset: offset, exact: false }
+}
+
+// What a `ty` read at `at` gives if it lies in one read-only object: the bytes are the literal,
+// unless a link-time address covers part of them.
+fn (s: Simplify).static_item(g: Graph, p: Payloads, ix: Index, at: Root, ty: Lane) ?Op {
+    if at.slot || !at.exact || at.offset < 0 || ty == Lane.Ptr || ty == Lane.Vec {
+        return null
+    }
+    let op: ?Op = s.def_op(g, ix, ValueId{ index: at.id })
+    let data: core::StaticRow
+    match op {
+        Op.StaticAddr => data = p.static_data(op.data)
+        null, _ => return null
+    }
+    let bytes: []u8 = p.data(data.bytes)
+    let start = u64(at.offset)
+    let end: u64 = start + u64(ty.bytes(g.width))
+    if end > u64(bytes.len()) {
+        return null
+    }
+    for text in p.static_texts(data.texts) {
+        let word = u64(text.offset)
+        if word < end && start < word + u64(core::word_bytes(g.width)) {
+            return null
+        }
+    }
+    var bits: u64 = 0
+    for k in usize(start)..<usize(end) {
+        bits |= u64(bytes[k]) << u64(8 * (k - usize(start)))
+    }
+    if ty == Lane.Bool && bits > 1 {
+        return null
+    }
+    return lane_literal(ty, bits)
 }
 
 fn (_: Simplify).private_slot(g: Graph, ix: Index, id: u32) bool {
