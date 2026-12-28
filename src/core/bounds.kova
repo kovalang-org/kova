@@ -1,8 +1,9 @@
 //! Small, use-site bounds for integers. A dominating taken test of unsigned values describes the
 //! current SSA value, not an induction hypothesis about its next value. A lower bound on a
 //! parameter must hold on every incoming edge. There is no loop fixed point and no speculation onto
-//! an exit. Definitions bound signed values too: a constant, a conversion that keeps its operand's
-//! value (`i64(x)` of an `i32` is within ±2^31), exact arithmetic of bounded operands, bits kept or
+//! an exit. A checked operation's value exists only once its check passed, so it lies in its type.
+//! Definitions bound signed values too: a constant, a conversion that keeps its operand's value
+//! (`i64(x)` of an `i32` is within ±2^31), exact arithmetic of bounded operands, bits kept or
 //! shifted out of them (`x & 63`, `x >> 58`, `x % 64`).
 
 import std
@@ -268,6 +269,58 @@ fn Range.exact(op: Arithmetic, x: Range, y: Range, limit: Range) ?Range {
     return null
 }
 
+// The values of `x op y` in `limit`, given that it lies there: a checked sum, difference or
+// product. Null for another operation, or if none does.
+fn Range.kept(op: Arithmetic, x: Range, y: Range, limit: Range) ?Range {
+    var lo: Num = limit.lo
+    var hi: Num = limit.hi
+    match op {
+        // An end past the span of `Num` is past the limit's.
+        Arithmetic.Add => {
+            lo = x.lo.plus(y.lo) ?? lo
+            hi = x.hi.plus(y.hi) ?? hi
+        }
+        Arithmetic.Sub => {
+            lo = x.lo.minus(y.hi) ?? lo
+            hi = x.hi.minus(y.lo) ?? hi
+        }
+        Arithmetic.Mul => {
+            lo = limit.hi
+            hi = limit.lo
+            for a in [x.lo, x.hi] {
+                for b in [y.lo, y.hi] {
+                    let corner: ?Num = a.times(b)
+                    if corner != null {
+                        lo = lo.min(corner)
+                        hi = hi.max(corner)
+                    } else if a.neg == b.neg {
+                        hi = limit.hi
+                    } else {
+                        lo = limit.lo
+                    }
+                }
+            }
+        }
+        _ => return null
+    }
+    let r = Range{ lo: lo.max(limit.lo), hi: hi.min(limit.hi) }
+    if r.lo.at_most(r.hi) {
+        return r
+    }
+    return null
+}
+
+// How far the values lie from zero.
+fn (r: Range).distance() Range {
+    if !r.lo.neg {
+        return r
+    }
+    if r.hi.neg {
+        return Range{ lo: r.hi.negate(), hi: r.lo.negate() }
+    }
+    return Range{ lo: Num.of(0), hi: r.hi.max(r.lo.negate()) }
+}
+
 // `x` with every bit below its highest set.
 fn low_ones(x: u64) u64 {
     var out: u64 = x
@@ -395,7 +448,8 @@ pub fn Facts.taken(g: Graph, p: Payloads, ix: Index, child: BlockId) ?Test {
             let cond: ?Op = ix.op(g, term.cond)
             match cond {
                 Op.Compare => {
-                    if !g.lane(cond.pair[0]).unsigned() {
+                    let ty: Lane = g.lane(cond.pair[0])
+                    if !ty.unsigned() {
                         return null
                     }
                     let kind: Comparison = cond.kind
@@ -805,7 +859,7 @@ pub fn (f: Facts).slice(g: Graph, p: Payloads, ix: Index, s: SliceCheck, words: 
 }
 
 pub fn (f: Facts).fits(g: Graph, p: Payloads, ix: Index, op: Arithmetic, xs: [2]ValueId) bool {
-    return f.calculate(g, p, ix, op, xs, MAX_EXPRESSION) != null
+    return f.calculate(g, p, ix, op, xs, false, MAX_EXPRESSION) != null
 }
 
 pub fn (f: Facts).range(g: Graph, p: Payloads, ix: Index, v: ValueId) ?Range {
@@ -857,20 +911,26 @@ pub fn (f: Facts).holds(g: Graph, p: Payloads, ix: Index, pred: Predicate) bool 
     }
 }
 
+// The range of `op` on `xs`, or null if it may wrap; one that is `checked` has a value only where
+// it fits.
 fn (f: Facts).calculate(
     g: Graph,
     p: Payloads,
     ix: Index,
     op: Arithmetic,
     xs: [2]ValueId,
+    checked: bool,
     depth: u8,
 ) ?Range {
     if depth == 0 {
         return null
     }
-    let x: ?Range = f.get(g, p, ix, xs[0], depth - 1)
+    var x: ?Range = f.get(g, p, ix, xs[0], depth - 1)
     if x == null {
         return null
+    }
+    if xs[0] == xs[1] && op == Arithmetic.Mul {
+        x = x.distance()  // a square is never negative
     }
     var y: Range = x
     if xs[0] != xs[1] {
@@ -884,7 +944,11 @@ fn (f: Facts).calculate(
     if full == null {
         return null
     }
-    return Range.exact(op, x, y, full)
+    let exact: ?Range = Range.exact(op, x, y, full)
+    if exact == null && checked {
+        return Range.kept(op, x, y, full)
+    }
+    return exact
 }
 
 fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Range {
@@ -907,7 +971,8 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
                 let value: Num = ty.value_of(k)
                 return Range{ lo: value, hi: value }
             }
-            let exact: ?Range = f.calculate(g, p, ix, op.kind, op.pair, depth)
+            let checked: bool = op.checked_at != null
+            let exact: ?Range = f.calculate(g, p, ix, op.kind, op.pair, checked, depth)
             if exact != null {
                 r = exact
             }
