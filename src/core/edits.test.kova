@@ -325,6 +325,44 @@ test "a signed test bounds a step only on its own side, and never from the least
     testing::expect(try lt.signed_step(true, minus, sub, 1))
     testing::expect(try lt.signed_step(true, minus, add, minus))
     testing::expect(!try Comparison.Le.signed_step(true, min, sub, 1))
+    // `b < a` leaves `a` above the least value, not above zero.
+    testing::expect(!try lt.signed_step(true, null, sub, 2))
+    // A negative bound is read as one, and `a < 0` is no impossible test.
+    testing::expect(try Comparison.Le.signed_step(false, minus, add, min - 1))
+    testing::expect(try lt.signed_step(false, 0, add, min - 1))
+    testing::expect(!try Comparison.Le.signed_step(false, 1, add, min - 1))
+}
+
+test "operands in order say nothing of their sum or product, and only a square is never negative" {
+    for kind in [Arithmetic.Add, Arithmetic.Mul] {
+        var b = ProofGraph.of([WORD, WORD])
+        let sides: Sides = b->side(b->compare(Comparison.Le, INPUT_B, INPUT_A), true)
+        let at: BlockId = b->guard(Predicate.Fits{ kind: kind, pair: [INPUT_A, INPUT_B] })
+        b->math(kind, [INPUT_A, INPUT_B], at)
+        b->ret()
+        testing::expect(!try b.proves(at, interval(sides.here)))
+    }
+    for square in [false, true] {
+        let ty: Lane = sized_lane(true, 64)
+        var b = ProofGraph.of([ty, ty])
+        let zero: ValueId = b.g->emit(ty, Op.Iconst{ bits: 0 })
+        var edges = Edges.new(2)
+        edges.blocks[0] = b->side(b->compare(Comparison.Lt, INPUT_A, zero), true).here
+        edges.blocks[1] = b->side(b->compare(Comparison.Lt, zero, INPUT_B), true).here
+        var y: ValueId = INPUT_A
+        if !square {
+            y = INPUT_B  // the product is below zero
+        }
+        let product: ValueId = b->checked(Arithmetic.Mul, [INPUT_A, y])
+        let pair: [2]ValueId = [product, b.g->emit(ty, Op.Iconst{ bits: u64.MAX >> 1 })]
+        let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Sub, pair: pair })
+        b->math(Arithmetic.Sub, pair, at)
+        b->ret()
+        if square {
+            edges = Edges.new(0)  // whatever its operand's sign
+        }
+        testing::expect(try b.proves(at, CheckWitness.Interval{ edges: edges }) == square)
+    }
 }
 
 test "a signed test doesn't bound the same bits read as a word" {
@@ -432,6 +470,7 @@ enum Carry implements std::Equality {
     Masked,
     Checked,
     Falling,
+    Rest,
     Sinking,
     Wrapping,
     Swapped,
@@ -460,6 +499,7 @@ fn (carry: Carry).cell_fits() bool!Fault {
         Carry.Masked => more = b->math(Arithmetic.BitAnd, [INPUT_A, mask], null)
         Carry.Checked => more = b->checked(Arithmetic.Add, [y, mask])
         Carry.Falling => more = b->checked(Arithmetic.Sub, [y, INPUT_A])
+        Carry.Rest => more = b->checked(Arithmetic.Sub, [INPUT_B, y])
         Carry.Sinking => more = b->math(Arithmetic.Sub, [y, INPUT_A], null)
         Carry.Wrapping => more = b->math(Arithmetic.Add, [y, mask], null)
         Carry.Swapped => more = x
@@ -479,9 +519,124 @@ test "a loop's value is bounded by all values passed to it, not by its start" {
     testing::expect(try Carry.Kept.cell_fits())
     testing::expect(!try Carry.Checked.cell_fits())
     testing::expect(try Carry.Falling.cell_fits())
+    testing::expect(!try Carry.Rest.cell_fits())
     testing::expect(!try Carry.Sinking.cell_fits())
     testing::expect(!try Carry.Wrapping.cell_fits())
     testing::expect(!try Carry.Input.cell_fits())
+}
+
+// Whether `y + 1` fits for the first of `count` values of an inner loop, where each goes on as the
+// next one and the last as a value of the outer loop. All are 3 at first; the outer one goes on as
+// a byte, or as any word.
+fn chain_fits(count: u32, byte: bool) bool!Fault {
+    var b = ProofGraph.of([WORD, WORD])
+    let start: ValueId = b->word(3)
+    let outer: BlockId = b.g->block([WORD])
+    let inner: BlockId = b.g->block(List<Lane>.filled(usize(count), WORD))
+    b.g->end(Term.Jump{ to: outer, args: b.p->add_values([start]) })
+    b.g->begin(outer)
+    let starts: Run<ValueId> = b.p->add_values(List<ValueId>.filled(usize(count), start))
+    b.g->end(Term.Jump{ to: inner, args: starts })
+    b.g->begin(inner)
+    let first: u32 = b.g.basic(inner).params.start
+    let pair: [2]ValueId = [ValueId{ index: first }, b->word(1)]
+    let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Add, pair: pair })
+    b->math(Arithmetic.Add, pair, at)
+    var more: ValueId = INPUT_B
+    if byte {
+        more = b->math(Arithmetic.BitAnd, [INPUT_A, b->word(255)], null)
+    }
+    let again: BlockId = b.g->block([])
+    let leave: BlockId = b.g->block([])
+    let goes_on: ValueId = b->compare(Comparison.Lt, INPUT_A, INPUT_B)
+    b.g->end(Term.Branch{ cond: goes_on, yes: again, no: leave })
+    b.g->begin(leave)
+    b.g->end(Term.Jump{ to: outer, args: b.p->add_values([more]) })
+    b.g->begin(again)
+    var next = List<ValueId>.new()
+    for k in 1..<count {
+        next->push(ValueId{ index: first + k })
+    }
+    next->push(ValueId{ index: b.g.basic(outer).params.start })
+    b.g->end(Term.Jump{ to: inner, args: b.p->add_values(next) })
+    return try b.proves(at, CheckWitness.Interval{ edges: Edges.new(0) })
+}
+
+test "a loop's value is bounded through other values, and not past the walk's limit" {
+    for count in 1..=8 {
+        testing::expect(!try chain_fits(u32(count), false))
+        // The outer value is one more to follow.
+        testing::expect(try chain_fits(u32(count), true) == (count < 8))
+    }
+}
+
+test "a falling unsigned value is bounded by its start, a signed one is not" {
+    for signed in [false, true] {
+        let ty: Lane = sized_lane(signed, 16)
+        var b = ProofGraph.of([ty, ty])
+        let head: BlockId = b.g->block([ty])
+        let start: ValueId = b.g->emit(ty, Op.Iconst{ bits: 3 })
+        b.g->end(Term.Jump{ to: head, args: b.p->add_values([start]) })
+        b.g->begin(head)
+        let y = ValueId{ index: b.g.basic(head).params.start }
+        let pair: [2]ValueId = [y, b.g->emit(ty, Op.Iconst{ bits: 100 })]
+        let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Mul, pair: pair })
+        b->math(Arithmetic.Mul, pair, at)
+        let next: ValueId = b->checked(Arithmetic.Sub, [y, INPUT_A])
+        b->side(b->compare(Comparison.Lt, INPUT_A, INPUT_B), true)
+        b.g->end(Term.Jump{ to: head, args: b.p->add_values([next]) })
+        testing::expect(try b.proves(at, CheckWitness.Interval{ edges: Edges.new(0) }) == !signed)
+    }
+}
+
+test "a loop's start counts where only what goes on is small" {
+    for start in [u64(255), 256] {
+        let ty: Lane = sized_lane(false, 16)
+        var b = ProofGraph.of([ty, ty])
+        let head: BlockId = b.g->block([ty])
+        let first: ValueId = b.g->emit(ty, Op.Iconst{ bits: start })
+        b.g->end(Term.Jump{ to: head, args: b.p->add_values([first]) })
+        b.g->begin(head)
+        let y = ValueId{ index: b.g.basic(head).params.start }
+        let pair: [2]ValueId = [y, b.g->emit(ty, Op.Iconst{ bits: 256 })]
+        let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Mul, pair: pair })
+        b->math(Arithmetic.Mul, pair, at)
+        let mask: ValueId = b.g->emit(ty, Op.Iconst{ bits: 7 })
+        let next: ValueId = b->math(Arithmetic.BitAnd, [INPUT_A, mask], null)
+        b->side(b->compare(Comparison.Lt, INPUT_A, INPUT_B), true)
+        b.g->end(Term.Jump{ to: head, args: b.p->add_values([next]) })
+        testing::expect(
+            try b.proves(at, CheckWitness.Interval{ edges: Edges.new(0) }) == (start == 255),
+        )
+    }
+}
+
+test "a test of this pass's value says nothing of the one the last pass handed on" {
+    let ty: Lane = sized_lane(false, 16)
+    var b = ProofGraph.of([ty])
+    let head: BlockId = b.g->block([ty])
+    let under: BlockId = b.g->block([])
+    let over: BlockId = b.g->block([])
+    let zero: ValueId = b.g->emit(ty, Op.Iconst{ bits: 0 })
+    let limit: ValueId = b.g->emit(ty, Op.Iconst{ bits: 255 })
+    let width: ValueId = b.g->emit(ty, Op.Iconst{ bits: 256 })
+    b.g->end(Term.Jump{ to: head, args: b.p->add_values([zero]) })
+    b.g->begin(head)
+    let y = ValueId{ index: b.g.basic(head).params.start }
+    // Each pass hands `next` on, tested or not.
+    let next: ValueId = b->math(Arithmetic.BitXor, [y, INPUT_A], null)
+    let small: ValueId = b->compare(Comparison.Le, next, limit)
+    b.g->end(Term.Branch{ cond: small, yes: under, no: over })
+    b.g->begin(over)
+    b.g->end(Term.Jump{ to: head, args: b.p->add_values([next]) })
+    b.g->begin(under)
+    let old: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Mul, pair: [y, width] })
+    b->math(Arithmetic.Mul, [y, width], old)
+    let new: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Mul, pair: [next, width] })
+    b->math(Arithmetic.Mul, [next, width], new)
+    b->ret()
+    testing::expect(!try b.proves(old, interval(under)))
+    testing::expect(try b.proves(new, interval(under)))
 }
 
 test "a compared count proves a check of the count read again only if nothing wrote it" {
@@ -656,6 +811,34 @@ test "a difference that fits is at most what it is taken from" {
             testing::expect(!try tail_holds(checked, tested, true, false, INPUT_A))
             testing::expect(!try tail_holds(checked, tested, false, false, INPUT_C))
         }
+    }
+}
+
+test "a sum of a count is not below it" {
+    var b = ProofGraph.of([WORD, WORD])
+    let y: ValueId = b->checked(Arithmetic.Add, [INPUT_B, b->word(1)])
+    let sum: ValueId = b->checked(Arithmetic.Add, [INPUT_A, y])
+    let at: BlockId = b->index_check(sum, INPUT_A)
+    b->ret()
+    testing::expect(!try b.proves(at, on_side(null)))
+}
+
+test "a product taken from an index is not one added to it" {
+    for kind in [Arithmetic.Add, Arithmetic.Sub] {
+        var b = ProofGraph.of([WORD, WORD, WORD])
+        let width: ValueId = b->word(17)
+        let check: BlockId = b->guard(Predicate.Nonzero{ value: width })
+        let rows: ValueId = b->math(Arithmetic.Div, [INPUT_C, width], check)
+        var edges = Edges.new(2)
+        edges.blocks[0] = b->side(b->compare(Comparison.Lt, INPUT_A, rows), true).here
+        edges.blocks[1] = b->side(b->compare(Comparison.Lt, INPUT_B, width), true).here
+        let row: ValueId = b->checked(Arithmetic.Mul, [width, INPUT_A])
+        let index: ValueId = b->checked(kind, [INPUT_B, row])
+        let at: BlockId = b->index_check(index, INPUT_C)
+        b->ret()
+        testing::expect(
+            try b.proves(at, CheckWitness.Interval{ edges: edges }) == (kind == Arithmetic.Add),
+        )
     }
 }
 
