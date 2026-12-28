@@ -187,7 +187,8 @@ fn main(io: std::Io) !std::IoError {
     }
     try stdout::print("${a + b} ${n}\n", io)
     taskgroup (io) {
-        // The first runs on the stack of `main`, which waits for them all, and the others on their own.
+        // The first runs on the stack of `main`, which waits for them all, and the others on their
+        // own.
         n = try spawn naps(io)
         a = spawn large(5)
         b = spawn deeper(5)
