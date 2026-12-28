@@ -5,6 +5,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::lexer
+import kova_compiler::slice
 import kova_compiler::tables
 
 pub struct Cursor implements std::Equality {
@@ -19,6 +20,7 @@ struct CursorSite {
     previous: lexer::Tag = lexer::Tag.Eof,
     operator: u32 = 0,
     qualifier: ?[2]u32 = null,
+    import_count: usize = 0,
     parens: bool = false,
     lending: bool = false,
     taking: bool = false,
@@ -49,6 +51,9 @@ fn cursor_site(src: diag::Source, at: u32) ?CursorSite {
     }
     var site = CursorSite{ at: at, start: at, end: at, .. }
     for i, token in lexed.tokens {
+        if token.tag == lexer::Tag.KwImport {
+            site.import_count += 1
+        }
         if token.tag.is_word() && token.start <= at && at <= token.end {
             site.start = token.start
             site.end = token.end
@@ -66,7 +71,12 @@ fn cursor_site(src: diag::Source, at: u32) ?CursorSite {
         if at < token.end || (token.tag == lexer::Tag.UnterminatedString && token.end == at) {
             return null
         }
-        if token.tag == lexer::Tag.ColonColon && i > 0 {
+        if (
+            token.tag == lexer::Tag.ColonColon
+            && i > 0
+            && lexed.tokens[i - 1].tag == lexer::Tag.Ident
+            && (i < 2 || lexed.tokens[i - 2].tag != lexer::Tag.ColonColon)
+        ) {
             let prev: lexer::Token = lexed.tokens[i - 1]
             site.qualifier = [prev.start, prev.end]
         } else {
@@ -195,7 +205,6 @@ struct CursorQuery {
     writable: bool = false,
     needs: String = "",
     parameter: checked::Type = checked::ERR,
-    module: ?u32 = null,
     locals: ?List<CursorLocal> = null,
     pattern: checked::Type = checked::ERR,
     covered: List<u32> = List<u32>.new(),
@@ -349,9 +358,16 @@ pub struct Suggestion {
     pub arrow: bool = false,
     pub params: List<String> = List<String>.new(),
     pub arguments: List<String> = List<String>.new(),
+    pub insertion: ?diag::Piece = null,
 }
 
-fn (q: mut CursorQuery)->finish(b: mut BodyInput, src: diag::Source, site: CursorSite) {
+fn (q: mut CursorQuery)->finish(
+    b: mut BodyInput,
+    src: diag::Source,
+    site: CursorSite,
+    imports: []ast::Import,
+    known: ?slice::Known,
+) {
     var out = CursorResult{
         file: src.name.clone(),
         start: site.start,
@@ -401,12 +417,24 @@ fn (q: mut CursorQuery)->finish(b: mut BodyInput, src: diag::Source, site: Curso
             out.needs = q.needs.clone()
         }
         out.items = own list.items
-    } else if q.module != null {
-        if q.module == PTR_MODULE {
-            list->pointer_items(src.in_std)
+    } else if site.qualifier != null {
+        // A module name is independent of local values. A missing import
+        // can stop the walk before a second use in the same body.
+        let span: [2]u32 = site.qualifier
+        let name: String = src.text[usize(span[0])..<usize(span[1])]
+        let module: ?u32 = b.scope.lookup(b.types, name)
+        if module != null && b.scope.binding(module) == name {
+            if module == PTR_MODULE {
+                list->pointer_items(src.in_std)
+            }
+            list->module_items(b, src, b.types.module_prefix(module))
+            out.items = own list.items
+        } else if site.import_count == imports.len() {
+            list->unimported(b, src, imports, known, name)
+            if list.items.len() != 0 {
+                out.items = own list.items
+            }
         }
-        list->module_items(b, src, b.types.module_prefix(q.module))
-        out.items = own list.items
     } else if q.locals != null {
         let prefix: String = src.text[usize(site.start)..<usize(site.end)]
         for l in q.locals {
@@ -451,6 +479,11 @@ fn (q: mut CursorQuery)->finish(b: mut BodyInput, src: diag::Source, site: Curso
         list->module_items(b, src, src.prefix())
         for imp in b.scope.bindings() {
             list->add(Suggestion{ label: imp.name.clone(), kind: "module", .. })
+        }
+        // Recovery can drop an unfinished import, including its alias.
+        // Never add a second one on the strength of that partial list.
+        if site.import_count == imports.len() {
+            list->unimported(b, src, imports, known, null)
         }
         out.items = own list.items
     } else if expected != checked::ERR {

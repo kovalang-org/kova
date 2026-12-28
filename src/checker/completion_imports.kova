@@ -1,0 +1,109 @@
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::javascript
+import kova_compiler::slice
+
+// Follow imports backwards once. Anyone who reaches this module, even
+// through another file's imports, would close a circle.
+fn (b: BodyInput).importers(src: diag::Source, known: ?slice::Known) Set<u64> {
+    var edges = List<[2]u64>.new()
+    if known != null {
+        edges = known.program.import_edges()
+    } else {
+        for u in b.files.all() {
+            if u.src.module != src.module && !u.src.in_std {
+                for imp in u.file.imports {
+                    edges->push([module_scope(u.src), index::scope_of(imp.path)])
+                }
+            }
+        }
+    }
+    var reverse = Map<u64, List<u64>>.new()
+    for edge in edges {
+        if !reverse.contains(edge[1]) {
+            reverse->put(edge[1], List<u64>.new())
+        }
+        reverse->at(edge[1])->push(edge[0])
+    }
+    var blocked = Set<u64>.new()
+    var work = List<u64>.from([module_scope(src)])
+    for let scope = work->pop() {
+        if !blocked.contains(scope) {
+            blocked->add(scope)
+            if reverse.contains(scope) {
+                for other in reverse.at(scope) {
+                    work->push(other)
+                }
+            }
+        }
+    }
+    return blocked
+}
+
+fn import_in_order(src: diag::Source, imports: []ast::Import, path: String) diag::Piece {
+    var last: ?u32 = null
+    for imp in imports {
+        if path < imp.path {
+            // Leave a comment on the following import with that import.
+            var line: u32 = src.line_col(imp.start).line
+            for line > 1 && src.line_text(line - 1).trim().starts_with("//") {
+                line -= 1
+            }
+            let at: u32 = src.line_starts[usize(line - 1)]
+            let text: String = "import ${path}${src.line_ending()}"
+            return diag::Piece{ start: at, end: at, text: own text, .. }
+        }
+        last = imp.start
+    }
+    return src.import_piece(last, "import ${path}")
+}
+
+fn (list: mut Suggestions)->unimported(
+    b: BodyInput,
+    src: diag::Source,
+    imports: []ast::Import,
+    known: ?slice::Known,
+    qualifier: ?String,
+) {
+    if src.in_std {
+        return
+    }
+    for imp in imports {
+        list.seen->add(imp.binds(src).clone())
+    }
+    let blocked: Set<u64> = b.importers(src, known)
+    for i in 0..<b.types.suggested_modules() {
+        let m = u32(i)
+        let path: String = b.types.module_path(m)
+        let name: String = b.types.module_last(m)
+        if (
+            (qualifier != null && qualifier != name)
+            || list.seen.contains(name)
+            || b.scope.imported(m)
+            || !b.types.importable(m)
+            || !can_import(src, b.types, m)
+            || (path == PAGE_MODULE && !b.types.build_for.is_browser())
+            || javascript::is_module_path(path)
+            || blocked.contains(index::scope_of(path))
+        ) {
+            continue
+        }
+        let piece: diag::Piece = import_in_order(src, imports, path)
+        if qualifier == null {
+            list.items->push(
+                Suggestion{ label: name.clone(), kind: "module", insertion: own piece, .. },
+            )
+        } else {
+            var members = Suggestions{ .. }
+            if m == PTR_MODULE {
+                members->pointer_items(false)
+            }
+            members->module_items(b, src, b.types.module_prefix(m))
+            for item in mut members.items {
+                item.insertion = piece.clone()
+            }
+            list.items->append(own members.items)
+        }
+    }
+}

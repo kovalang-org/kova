@@ -127,6 +127,10 @@ def exercise(session):
             continue
         assert reply and not reply['isIncomplete'], (statement, reply)
         items = reply['items']
+        if expected.endswith(' ascii'):
+            scoped = len(expected.split())
+            assert all('additionalTextEdits' in i for i in items[scoped:])
+            items = items[:scoped]
         assert [i['label'] for i in items] == expected.split(), (statement, [i['label'] for i in items])
         if statement == 'a.se|t':
             field, get, put = items
@@ -184,7 +188,106 @@ def exercise(session):
         assert reply and name.split('.')[1] + '(' in reply['signatures'][0]['label'], (name, reply)
         assert reply.get('activeParameter') == (0 if name.startswith('String') else None)
 
+    assert 'cwd' in [i['label'] for i in ask('let fs: u8 = 1\n    fs::|')['items']]
+    assert all(i['kind'] != 9 or i['label'] != 'fs' for i in ask('let fs: u8 = 1\n    return f|')['items'])
     session.unchanged()
+
+
+def imports(exe, root):
+    files = {
+        'kova.toml': MANIFEST + '\n[deps]\nother = { path = "./other" }\n',
+        MAIN: 'pub fn one() u8 {\n    return 1\n}\n',
+        'src/beta/b.kova': 'pub fn two() u8 {\n    return 2\n}\n\nfn hidden() {}\n',
+        'src/ascii/a.kova': 'pub fn two() u8 {\n    return 2\n}\n',
+        'src/back/b.kova': 'import sample\n\npub fn back() u8 {\n    return sample::one()\n}\n',
+        'src/ring/r.kova': 'import sample::back\n\npub fn ring() u8 {\n    return back::back()\n}\n',
+        'other/kova.toml': 'name = "other"\nversion = "1.0.0"\npublic = ["extra"]\n\n[deps]\nleaf = { path = "../leaf" }\n',
+        'other/src/a.kova': 'pub fn four() u8 {\n    return 4\n}\n',
+        'other/src/extra/e.kova': 'pub fn five() u8 {\n    return 5\n}\n',
+        'other/src/internal/i.kova': 'pub fn secret() {}\n',
+        'leaf/kova.toml': 'name = "leaf"\nversion = "1.0.0"\n',
+        'leaf/src/l.kova': 'pub fn six() u8 {\n    return 6\n}\n',
+        'cmd/demo/main.kova': 'fn main() {}\n',
+    }
+    for name, text in files.items():
+        write(root / name, text)
+    with editor(exe, root, True) as client:
+        session = Session(client, exe, files)
+        session.open(MAIN)
+        client.pump(30, lambda: MAIN in client.shown)
+
+        def ask(expr, before='', name=MAIN):
+            text, (line, col) = at(expr, before + 'pub fn one() u8 {\n    return STATEMENT\n}\n')
+            session.edit(name, text)
+            req = client.request('textDocument/completion', textDocument=session.doc(name),
+                                 position=dict(line=line, character=col))
+            client.pump(30, lambda: req in client.answers)
+            return (client.answers.pop(req)['result'] or {}).get('items', [])
+
+        def take(item):
+            change, = item['additionalTextEdits']
+            text = session.opened[MAIN]
+            for edit in (item['textEdit'], change):
+                start, end = (edit['range'][key] for key in ('start', 'end'))
+                assert start['line'] == end['line']
+                line = sum(map(len, text.splitlines(True)[:start['line']]))
+                text = text[:line + start['character']] + edit['newText'] + text[line + end['character']:]
+            return text
+
+        items = ask('f|')
+        assert items[0]['label'] == 'one' and all('additionalTextEdits' in i for i in items[1:])
+        labels = {i['label'] for i in items}
+        assert {'fs', 'beta', 'other', 'extra'} <= labels, labels
+        assert not {'sample', 'back', 'ring', 'leaf', 'internal', 'os', 'browser', 'hidden', 'two'} & labels
+        for name in ('back', 'ring', 'leaf', 'internal', 'os', 'browser', 'sample'):
+            assert not ask(name + '::|'), name
+        assert [i['label'] for i in ask('other::|')] == ['four']
+        assert [i['label'] for i in ask('extra::|')] == ['five']
+        assert 'cwd' in [i['label'] for i in ask('fs::|', 'fn fs() {}\n\n')]
+        assert not ask('fs::|', 'import std::fs as\n\n')
+        assert not ask('std::fs::|')
+        assert {i['detail'] for i in items if i['label'] == 'ascii'} == {
+            'import std::ascii', 'import sample::ascii'}
+        choices = ask('ascii::|')
+        assert {i['label'] for i in choices} == set(ASCII.split()) | {'two'}
+        assert all(i['detail'].endswith('import sample::ascii' if i['label'] == 'two' else 'import std::ascii')
+                   for i in choices)
+        for before in ('', 'import std\n\n'):
+            std = {i['label'] for i in ask('std::|', before)}
+            assert 'Io' in std and not std & {'List', 'Map', 'Set', 'Slice', 'Capability'}
+        two, = ask('beta::two() + beta::t|wo()', '// Licence\r\n\r\n')
+        assert take(two).startswith('// Licence\r\n\r\nimport sample::beta\r\n\r\n')
+        two, = ask('beta::|', 'import other\n// ASCII\nimport std::ascii\n\n')
+        assert take(two).startswith('import other\nimport sample::beta\n// ASCII\nimport std::ascii\n')
+        assert not ask('fs::|', 'import missing::fs\n\n')
+        bound = ask('fs::|', 'import std::ascii as fs\n\n')
+        assert [i['label'] for i in bound] == ASCII.split()
+        assert all('additionalTextEdits' not in i for i in bound)
+        fs = next(i for i in items if i['label'] == 'fs')
+        assert fs['kind'] == 9 and fs['detail'] == 'import std::fs'
+        assert fs['sortText'] > items[0]['sortText']
+        cwd = next(i for i in ask('fs::|') if i['label'] == 'cwd')
+        assert cwd['additionalTextEdits'] == fs['additionalTextEdits']
+        assert cwd['detail'].endswith('import std::fs')
+        two, = ask('beta::|', '// Header\n\n')
+        assert take(two) == '// Header\n\nimport sample::beta\n\npub fn one() u8 {\n    return beta::two()\n}\n'
+        before = 'import other\nimport std::ascii\n\n'
+        expr = 'b|ad::two() + other::four() + u8(ascii::is_digit(1))'
+        item = next(i for i in ask(expr, before) if i['label'] == 'beta')
+        taken = take(item)
+        assert taken.startswith('import other\nimport sample::beta\nimport std::ascii\n\n')
+        # Opening a file can break a cycle that still exists on disk.
+        session.open('src/back/b.kova')
+        session.edit('src/back/b.kova', 'pub fn back() u8 {\n    return 1\n}\n')
+        assert [i['label'] for i in ask('ring::|')] == ['ring']
+        session.edit('src/back/b.kova', files['src/back/b.kova'])
+        assert not ask('ring::|')
+        session.open('cmd/demo/main.kova')
+        assert not ask('beta::|', name='cmd/demo/main.kova')
+        session.unchanged()
+    write(root / MAIN, taken)
+    subprocess.run([exe, 'check', str(root)], check=True, capture_output=True)
+    assert (root / MAIN).read_text() == taken
 
 
 def invariance(exe, root):
@@ -252,4 +355,7 @@ if __name__ == '__main__':
         with editor(exe, root, True, completion=dict(completionItem=dict(snippetSupport=True))) as client:
             exercise(Session(client, exe, files))
         invariance(exe, root)
-        print(f'{len(LISTS)} completion sites, enum arguments, signatures and index comparisons passed')
+        # Also exercise the cursor on a slice while the editor asks for types.
+        os.environ['KOVA_INTERNAL_REUSE_MIN'] = '0'
+        imports(exe, root / 'imports')
+        print(f'{len(LISTS)} completion sites, imports, enum arguments, signatures and index comparisons passed')
