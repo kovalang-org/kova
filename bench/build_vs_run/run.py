@@ -3,6 +3,7 @@
 first timer starts."""
 import argparse
 from datetime import datetime, timezone
+import gzip
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,10 @@ def versions(work, names):
     return result
 
 
+def commands(names):
+    return {n: dict(configure=CONFIGURE.get(n), build=LANES[n][1]) for n in names}
+
+
 def receipt(work, names, repeats):
     data = dict(started=datetime.now(timezone.utc).isoformat(), kernel=platform.release(),
                 cpu=next(s.split(':', 1)[1].strip() for s in Path('/proc/cpuinfo').read_text().splitlines()
@@ -57,7 +62,7 @@ def receipt(work, names, repeats):
                 dirty=bool(capture('git', '-C', ROOT, 'diff', 'HEAD', '--name-only')),
                 sources=SOURCES, tools=TOOLS, versions=versions(work, names), warm=WARM,
                 repeats=repeats, rough=repeats == 1,
-                commands={n: dict(configure=CONFIGURE.get(n), build=LANES[n][1]) for n in names})
+                commands=commands(names))
     if 'kova' in data['versions']:
         data['kova_sha256'] = digest(builds.KOVA)
     return data
@@ -65,9 +70,16 @@ def receipt(work, names, repeats):
 
 def label(data):
     """What the chart's reader needs to know of the run: its date, repeats and toolchains."""
-    toolchains = ', '.join(f'{LANGUAGE[tool]} {TOOLS[tool][0]}' if tool in TOOLS else lines[0]
-                           for tool, lines in data['versions'].items())
-    return (f"{data['started'][:10]}, {'rough, one repeat' if data['rough'] else 'median of three repeats'}. "
+    base = data.get('peers', data)
+    tools = base.get('tools', TOOLS)
+    toolchains = ', '.join(f'{LANGUAGE[tool]} {tools[tool][0]}' if tool in tools else lines[0]
+                           for tool, lines in base['versions'].items() if tool != 'kova' or 'peers' not in data)
+    date = base['started'][:10]
+    if 'peers' in data:
+        date = 'Peers ' + date
+        for suite, run in data['kova_runs'].items():
+            toolchains += f"; {suite}: {run['version']} on {run['started'][:10]}"
+    return (f"{date}, {'rough, one repeat' if data['rough'] else 'median of three repeats'}. "
             f'{toolchains}. Cold release build and release runs. x = C wall time / program wall time. '
             'run_limited marks a 120 s cap.')
 
@@ -76,19 +88,70 @@ def save(path, data):
     path.write_text(json.dumps(data, indent=2, default=str) + '\n')
 
 
-def publish(out, work, checked, repeats):
+def load(folder, name):
+    path = folder / f'{name}.json'
+    with (path.open() if path.exists() else gzip.open(str(path) + '.gz')) as f:
+        return json.load(f)
+
+
+def kova_run(data, suite):
+    # Published receipts can identify a release more precisely than `kova version`.
+    version = 'Kova ' + data['release'].removeprefix('v') if 'release' in data else data['versions']['kova'][0]
+    return dict(started=data.get('suite_starts', {}).get(suite, data['started']), version=version,
+                sha256=data['kova_sha256'])
+
+
+def reuse(folder, data, inputs):
+    previous = load(folder, 'machine')
+    base = previous.get('peers', previous)
+    for key in ('cpu', 'affinity', 'repeats', 'sources'):
+        if base[key] != data[key]:
+            raise ValueError(f'--peers: different {key}')
+    for name, command in commands(LANES.keys() - SUITES.keys()).items():
+        if base['commands'].get(name) != command:
+            raise ValueError(f'--peers: different commands for {name}')
+    stored = {suite: load(folder, suite) for suite in SUITES}
+    data['peers'] = base
+    data['kova_runs'] = {}
+    for suite, result in stored.items():
+        if set(result['programs']) != set(SUITES[suite]):
+            raise ValueError(f'--peers: different programs for {suite}')
+        for name, row in result['programs'].items():
+            if (len(row['builds']) != data['repeats'] or row['runs'].keys() != result['cases'].keys()
+                    or any(len(samples) != data['repeats'] for samples in row['runs'].values())):
+                raise ValueError(f'--peers: incomplete samples for {name}')
+        if suite in inputs:
+            if result['cases'] != inputs[suite]:
+                raise ValueError(f'--peers: different cases for {suite}')
+            result.setdefault('peer_host', result['host'])
+            data['kova_runs'][suite] = kova_run(data, suite)
+        else:
+            data['kova_runs'][suite] = previous.get('kova_runs', {}).get(suite) or kova_run(base, suite)
+    return stored
+
+
+def publish(out, work, checked, repeats, peers=None):
     data = receipt(work, [name for programs, _, _ in checked.values() for name in programs], repeats)
-    save(out / 'machine.json', data)
-    release = {'_': label(data)}
-    for suite, (programs, cases, checks) in checked.items():
+    inputs = {}
+    for suite, (_, cases, _) in checked.items():
         # Paths in the receipt are relative to the reproducible input trees, never the host.
-        inputs = json.dumps({k: c._asdict() for k, c in cases.items()}, default=str)
-        inputs = inputs.replace(str(work), '$WORK').replace(str(CACHE), '$CACHE')
+        text = json.dumps({k: c._asdict() for k, c in cases.items()}, default=str)
+        inputs[suite] = json.loads(text.replace(str(work), '$WORK').replace(str(CACHE), '$CACHE'))
+    stored = reuse(peers, data, inputs) if peers else {}
+    save(out / 'machine.json', data)
+    for suite in stored.keys() - checked.keys():
+        save(out / f'{suite}.json', stored[suite])
+    for suite, (programs, cases, checks) in checked.items():
+        result = stored.setdefault(suite, dict(rough=repeats == 1, cases=inputs[suite], programs={}))
         for rows, host in measure(work, suite, programs, cases, checks, repeats):
             for name, cmd in programs.items():
                 rows[name].update(command=[LANES[name][2], *cmd[1:]], sha256=digest(cmd[0]))
-            save(out / f'{suite}.json', dict(rough=repeats == 1, cases=json.loads(inputs), host=host, programs=rows))
-        release[suite] = chart(suite, rows)
+            result['programs'].update(rows)
+            result['host'] = host
+            save(out / f'{suite}.json', result)
+    release = {'_': label(data)}
+    for suite, result in stored.items():
+        release[suite] = chart(suite, result['programs'])
     save(out / 'release.json', release)
     print(out / 'release.json')
 
@@ -99,6 +162,7 @@ def main():
     parser.add_argument('--kova', type=measured, help='the kova to measure, built as released (tools/kova_at.py --release-exact)')
     parser.add_argument('--apps', type=Path, help='directory with Git checkouts of kmark, kjq and kvt to build instead '
                         'of fetching them; the revisions stay those of sources.json')
+    parser.add_argument('--peers', type=Path, metavar='DIR', help='time only Kova, reusing peers from a complete run')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='only build and compare outputs')
     mode.add_argument('--rough', action='store_true', help='one repeat instead of three')
@@ -106,6 +170,10 @@ def main():
                         help='suites (commonmark, jq, terminal) or implementations')
     args = parser.parse_args()
     selected = select(args.only, args.check)
+    if args.peers:
+        if args.check:
+            parser.error('--peers is for timing, not --check')
+        selected = select(selected, True)  # Check each selected Kova program against its reference or voters.
     if (platform.system(), platform.machine()) != ('Linux', 'x86_64'):
         parser.error('the pinned toolchains are for x86-64 Linux')
     if args.output.exists():
@@ -132,12 +200,14 @@ def main():
                 cases, checks = CHECK[suite](work, programs)
             if args.check:
                 check_regressions(checks)
+            if args.peers:
+                programs = {suite: programs[suite]}
             checked[suite] = programs, cases, checks
         args.output.mkdir(parents=True)
         if args.check:
             save(args.output / 'checks.json', {suite: checks for suite, (_, _, checks) in checked.items()})
         else:
-            publish(args.output, work, checked, 1 if args.rough else 3)
+            publish(args.output, work, checked, 1 if args.rough else 3, args.peers)
 
 
 if __name__ == '__main__':

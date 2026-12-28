@@ -177,6 +177,11 @@ def prepare(work, name):
             updated = updated.replace(': export fn(', ': c fn(')
             if updated != text:
                 path.write_text(updated)
+        # Let this compiler wrap comments. Keep only its source edits, not its build cache.
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            run(['kova', 'check'], cwd=project, env=environment(tool, Path(tmp)))
+        if (project / 'kova-out').exists():
+            shutil.rmtree(project / 'kova-out')
     if name == 'foot':
         foot_libs(work / 'prefix')
         (project / 'prefix').symlink_to(work / 'prefix')

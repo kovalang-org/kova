@@ -1,14 +1,18 @@
 """The arithmetic, parsing and selection of build_vs_run, without a download or a build of any of its programs."""
 
+import gzip
+import json
 import os
 from pathlib import Path
 import signal
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from build_vs_run.builds import CONFIGURE, LANES, PACKAGES, SOURCES, SUITES, TOOLS
 from build_vs_run.checks import Case, KNOWN, check_regressions, examples, own_tests, stopped, values, without_dialect
 from build_vs_run.measure import LANGUAGE, chart, compile_time, costs, timed_run
+from build_vs_run import run
 from build_vs_run.run import label, select
 
 
@@ -113,6 +117,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(select(['goldmark'], True), {'kmark': ['cmark', 'goldmark']})
         self.assertEqual(select(['foot'], True), {'kvt': SUITES['kvt']})
         self.assertEqual(select(['gojq'], False), {'kjq': SUITES['kjq']})
+        self.assertEqual(select(['kmark', 'kvt'], True), {'kmark': ['cmark', 'kmark'], 'kvt': SUITES['kvt']})
 
     def test_results_name_their_date_and_toolchains(self):
         text = label(dict(started='2026-12-24T01:02:03+00:00', rough=True,
@@ -120,3 +125,53 @@ class Scope(unittest.TestCase):
                                     'kova': ['kova 0.2.0']}))
         self.assertTrue(text.startswith(
             f"2026-12-24, rough, one repeat. cc (GCC) 15.3.1, Go {TOOLS['go'][0]}, kova 0.2.0. Cold release build"), text)
+
+
+class Peers(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.machine = dict(started='2026-12-27', cpu='cpu', affinity=[0], repeats=1, rough=True,
+                            sources=SOURCES, commands=run.commands(LANES), kova_sha256='old',
+                            versions={'cc': ['cc'], 'kova': ['kova 0.2.0']}, release='v0.3.0')
+        run.save(self.folder / 'machine.json', self.machine)
+        for suite, names in SUITES.items():
+            programs = {n: row([1], {'a': [2]}) for n in names}
+            with gzip.open(self.folder / f'{suite}.json.gz', 'wt') as f:
+                json.dump(dict(cases={'a': Case()._asdict()}, programs=programs, host=['old'], rough=True), f)
+        self.current = dict(self.machine, started='2026-12-28', versions={'kova': ['kova 0.3.2']}, kova_sha256='new')
+        del self.current['release']
+
+    def test_replace_only_selected_rows(self):
+        out = self.folder / 'out'
+        out.mkdir()
+        checked = {'kmark': ({'kmark': ['exe']}, {'a': Case()}, {})}
+        fresh = row([0.5], {'a': [0.1]}, ['a'])
+        with (patch.object(run, 'receipt', return_value=self.current), patch.object(run, 'digest', return_value='hash'),
+              patch.object(run, 'measure', return_value=[({'kmark': fresh}, ['new'])])):
+            run.publish(out, self.folder, checked, 1, self.folder)
+        release = run.load(out, 'release')
+        self.assertEqual(set(release), {'_', *SUITES})
+        self.assertIn('kmark: kova 0.3.2 on 2026-12-28', release['_'])
+        self.assertIn('kjq: Kova 0.3.0 on 2026-12-27', release['_'])
+        point = next(r for r in release['kmark']['rows'] if r['program'] == 'kmark')
+        self.assertEqual((point['build_x'], point['run_x']), (2, 1))  # wrong answer still penalised
+        self.assertEqual(run.load(out, 'kjq'), run.load(self.folder, 'kjq'))
+        result = run.load(out, 'kmark')
+        self.assertEqual((result['peer_host'], result['host']), (['old'], ['new']))
+        self.assertEqual(result['programs']['cmark'], run.load(self.folder, 'kmark')['programs']['cmark'])
+        later = dict(self.current, started='2026-12-29')
+        reused = run.reuse(out, later, {'kvt': result['cases']})
+        self.assertEqual(later['peers'], self.machine)
+        self.assertEqual(later['kova_runs']['kmark']['started'], '2026-12-28')
+        self.assertEqual(reused['kmark'], result)
+
+    def test_refuse_unlike_runs(self):
+        for field, value in [('cpu', 'other'), ('affinity', [1]), ('repeats', 3), ('sources', {}), ('commands', {})]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                run.save(self.folder / 'machine.json', dict(self.machine, **{field: value}))
+                run.reuse(self.folder, self.current, {})
+        run.save(self.folder / 'machine.json', self.machine)
+        with self.assertRaisesRegex(ValueError, 'cases'):
+            run.reuse(self.folder, self.current, {'kvt': {}})
