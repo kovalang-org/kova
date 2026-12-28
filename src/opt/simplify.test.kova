@@ -919,6 +919,97 @@ test "an escaped header needs the first check, a changed header needs both" {
     }
 }
 
+// What comes between two validations of one handle.
+enum Between implements std::Equality {
+    Nothing,
+    OtherIndex,
+    OtherKey,
+    // A store to another field of the record that owns the list.
+    OtherField,
+    Write,
+    Call,
+    Marker,
+}
+
+// `index < used && generation == key`, then the checked item: a handle's
+// validation, in a body without a loop.
+fn (b: mut PassGraph)->validated(
+    record: ValueId,
+    narrow: ValueId,
+    key: ValueId,
+    stale: BlockId,
+) ValueId {
+    let index: ValueId = b.g->emit(WORD, Op.NumericConvert{ value: narrow, checked_at: null })
+    let used: ValueId = b.g->read_at(WORD, record, 32)
+    let next: BlockId = b.g->block([])
+    let good: BlockId = b.g->block([])
+    b->branch(b->compare(Comparison.Ge, index, used), stale, next)
+    b->begin(next)
+    let base: ValueId = b.g->read_at(Lane.Ptr, record, 0)
+    let raw: ValueId = b->address(base, b->math(Arithmetic.Mul, index, b->word(8)))
+    b->branch(b->compare(Comparison.Eq, b.g->read_at(WORD, raw, 0), key), good, stale)
+    b->begin(good)
+    return b->list_item(record, index)
+}
+
+test "a handle proved valid twice is asked once, unless something came between" {
+    for case in [
+        Between.Nothing,
+        Between.OtherIndex,
+        Between.OtherKey,
+        Between.OtherField,
+        Between.Write,
+        Between.Call,
+        Between.Marker,
+    ] {
+        let half = Lane.Int{ bits: 32, signed: false }
+        var b = PassGraph.of([Lane.Ptr, half, WORD, half, Lane.Ptr, WORD], WORD)
+        let key = ValueId{ index: 2 }
+        let slot: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 8, alignment: 8, stored: 0, .. },
+        )
+        let stale: BlockId = b.g->block([])
+        let one: ValueId = b->validated(FIRST, SECOND, key, stale)
+        let x: ValueId = b.g->read_at(WORD, one, 0)
+        var narrow: ValueId = SECOND
+        var again: ValueId = key
+        match case {
+            Between.Nothing => {}
+            Between.OtherIndex => narrow = ValueId{ index: 3 }
+            Between.OtherKey => again = ValueId{ index: 5 }
+            Between.OtherField => b.g->write_at(FIRST, 64, x)
+            Between.Write => b.g->write_at(ValueId{ index: 4 }, 0, x)
+            Between.Call => b->call(0, [], 1)
+            Between.Marker => b.g->effect(Op.Lifetime{ slot: slot, live: true })
+        }
+        let two: ValueId = b->validated(FIRST, narrow, again, stale)
+        b->ret(b->math(Arithmetic.Add, x, b.g->read_at(WORD, two, 0)))
+        b->begin(stale)
+        b->ret(b->word(0))
+        let out: Simplified = try b->simplified()
+        let checks: u32
+        let branches: u32
+        match case {
+            Between.Nothing => {
+                checks = 1
+                branches = 2
+            }
+            // The index is proved, the generation asked again: against
+            // another key, or since the store may have been into the items.
+            Between.OtherKey, Between.OtherField => {
+                checks = 1
+                branches = 3
+            }
+            _ => {
+                checks = 2
+                branches = 4
+            }
+        }
+        testing::expect(out.b.checks() == checks)
+        testing::expect(out.b.branches() == branches)
+    }
+}
+
 enum CountTest implements std::Equality {
     Strict,
     Inclusive,

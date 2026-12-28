@@ -1,0 +1,274 @@
+//! Repeated values: whether two values of one graph are the same, computed
+//! twice. Simplify asks to decide a test already decided above it and to
+//! take a value already read; the verifier asks again before a branch goes.
+
+import std::math
+
+// Operations deep two values are compared: a handle's generation, read
+// through its list's header at an index scaled to an address.
+const MAX_REPEAT: u32 = 8
+// Blocks and instructions between two reads of one word.
+const MAX_BETWEEN_BLOCKS: usize = 16
+const MAX_BETWEEN: usize = 256
+// Dominators searched for a test's earlier answer.
+const MAX_ANSWERS: usize = 16
+
+// Whether `x` and `y` are the same: one value, or the same operation on
+// values that are the same. A read repeats an earlier one when nothing
+// between can have written the word. That needs a walk from the one read to
+// the other, so the operations are compared first without it: most pairs
+// differ there.
+pub fn (g: Graph).repeats(p: Payloads, ix: Index, x: ValueId, y: ValueId) bool {
+    return (
+        g.repeats_at(p, ix, x, y, MAX_REPEAT, false) && g.repeats_at(p, ix, x, y, MAX_REPEAT, true)
+    )
+}
+
+fn (g: Graph).repeats_at(
+    p: Payloads,
+    ix: Index,
+    x: ValueId,
+    y: ValueId,
+    depth: u32,
+    walk: bool,
+) bool {
+    if x == y {
+        return true
+    }
+    if depth == 0 || g.lane(x) != g.lane(y) {
+        return false
+    }
+    if g.lane(x) == Lane.Ptr {
+        let at: ?Place = g.word_at(ix, x, 0)
+        let to: ?Place = g.word_at(ix, y, 0)
+        if at != null && to != null && (at.root != x || to.root != y) {
+            return at.offset == to.offset && g.repeats_at(p, ix, at.root, to.root, depth, walk)
+        }
+    }
+    let a: ?Op = ix.op(g, x)
+    let b: ?Op = ix.op(g, y)
+    if a == null || b == null {
+        return false
+    }
+    let left: [2]ValueId
+    let right: [2]ValueId
+    match a {
+        Op.Iconst => {
+            match b {
+                Op.Iconst => return a.bits == b.bits
+                _ => return false
+            }
+        }
+        // The lanes are the same, so both widen or narrow alike.
+        Op.NumericConvert => {
+            match b {
+                Op.NumericConvert => return g.repeats_at(p, ix, a.value, b.value, depth - 1, walk)
+                _ => return false
+            }
+        }
+        Op.Load => {
+            match b {
+                Op.Load => {
+                    return (
+                        a.disp == b.disp
+                        && g.repeats_at(p, ix, a.pointer, b.pointer, depth - 1, walk)
+                        && (!walk || g.unwritten_between(p, ix, x, y))
+                    )
+                }
+                _ => return false
+            }
+        }
+        Op.PtrAdd => {
+            match b {
+                Op.PtrAdd => {
+                    left = a.pair
+                    right = b.pair
+                }
+                _ => return false
+            }
+        }
+        Op.Compare => {
+            match b {
+                Op.Compare => {
+                    if a.kind != b.kind {
+                        return false
+                    }
+                    left = a.pair
+                    right = b.pair
+                }
+                _ => return false
+            }
+        }
+        Op.Arithmetic => {
+            match b {
+                Op.Arithmetic => {
+                    if a.kind != b.kind {
+                        return false
+                    }
+                    left = a.pair
+                    right = b.pair
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    return (
+        g.repeats_at(p, ix, left[0], right[0], depth - 1, walk)
+        && g.repeats_at(p, ix, left[1], right[1], depth - 1, walk)
+    )
+}
+
+// Whether the word load `first` read still holds when load `again` reads
+// it. Every block from the one to the other has one predecessor, the block
+// before, and what lies between is pure, reads, or stores elsewhere: into a
+// closed slot, or to other bytes from the same root.
+fn (g: Graph).unwritten_between(p: Payloads, ix: Index, first: ValueId, again: ValueId) bool {
+    let from: ?InstId = ix.defining_inst(g, first)
+    let to: ?InstId = ix.defining_inst(g, again)
+    let start: ?Def = ix.definition(first)
+    let end: ?Def = ix.definition(again)
+    if from == null || to == null || start == null || end == null {
+        return false
+    }
+    let word: ?Place
+    let read: Op = g.insts[usize(from.index)].op
+    match read {
+        Op.Load => word = g.word_at(ix, read.pointer, read.disp)
+        _ => return false
+    }
+    if word == null {
+        return false
+    }
+    let bytes: u32 = g.lane_bytes(first)
+    var at: BlockId = end.block
+    var stop = usize(to.index)
+    var left: usize = MAX_BETWEEN
+    for _ in 0..<MAX_BETWEEN_BLOCKS {
+        let last: bool = at == start.block
+        var low = usize(g.basic(at).insts.start)
+        if last {
+            low = usize(from.index) + 1
+            if stop < low {
+                return false
+            }
+        }
+        if stop - low > left {
+            return false
+        }
+        left -= stop - low
+        for i in low..<stop {
+            let op: Op = g.insts[i].op
+            match p.effect_of(op) {
+                Effect.Pure, Effect.Read => {}
+                Effect.Write => {
+                    match op {
+                        Op.Store => {
+                            let size: u32 = g.lane_bytes(op.value)
+                            if !g.stores_elsewhere(ix, op.pointer, op.disp, size, word, bytes) {
+                                return false
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+                Effect.Call, Effect.Marker => return false
+            }
+        }
+        if last {
+            return true
+        }
+        let preds: []BlockId = ix.preds(at)
+        if preds.len() != 1 {
+            return false
+        }
+        at = preds[0]
+        stop = g.basic(at).insts.end()
+    }
+    return false
+}
+
+// `word` is no closed slot's (`word_at`), so a store into one misses it.
+fn (g: Graph).stores_elsewhere(
+    ix: Index,
+    pointer: ValueId,
+    disp: u32,
+    size: u32,
+    word: Place,
+    bytes: u32,
+) bool {
+    let slot: ?u32 = ix.slot_root(pointer)
+    if slot != null && ix.slot_use(slot) != SlotUse.Escaping {
+        return true
+    }
+    let to: ?Place = g.word_at(ix, pointer, disp)
+    return (
+        to != null
+        && to.root == word.root
+        && math::max(to.offset, word.offset) < (u64(1) << 62)
+        && (to.offset + u64(size) <= word.offset || word.offset + u64(bytes) <= to.offset)
+    )
+}
+
+// The arm of a test on the way to `b` that already answered `cond`: a
+// block only that arm enters, which dominates `b`.
+pub fn (g: Graph).answered(p: Payloads, ix: Index, b: BlockId, cond: ValueId) ?BlockId {
+    var child: BlockId = b
+    for _ in 0..<MAX_ANSWERS {
+        if child == ENTRY {
+            return null
+        }
+        if g.answer(p, ix, b, cond, child) != null {
+            return child
+        }
+        child = ix.parent(child)
+    }
+    return null
+}
+
+// What `cond` is in `b`, by the test whose taken arm is `side`.
+fn (g: Graph).answer(p: Payloads, ix: Index, b: BlockId, cond: ValueId, side: BlockId) ?bool {
+    let preds: []BlockId = ix.preds(side)
+    if preds.len() != 1 || !ix.dominates(side, b) {
+        return null
+    }
+    let term: Term = g.term_at(preds[0])
+    match term {
+        Term.Branch => {
+            if term.yes == term.no || !g.repeats(p, ix, term.cond, cond) {
+                return null
+            }
+            return term.yes == side
+        }
+        _ => return null
+    }
+}
+
+// The only rewrite of a branch whose condition is no literal: `side`, the
+// arm taken of an earlier test of the same condition, gives the arm to
+// take.
+pub fn (g: Graph).branch_edit(p: Payloads, ix: Index, b: BlockId, side: BlockId) BlockId {
+    let to: ?BlockId = g.repeated_arm(p, ix, b, side)
+    if to == null {
+        g.fail_edit(b, null, "invalid repeated test witness")
+        return b
+    }
+    return to
+}
+
+pub fn (g: Graph).repeated_arm(p: Payloads, ix: Index, b: BlockId, side: BlockId) ?BlockId {
+    let term: Term = g.term_at(b)
+    match term {
+        Term.Branch => {
+            let holds: ?bool = g.answer(p, ix, b, term.cond, side)
+            if holds == null {
+                return null
+            }
+            if holds {
+                return term.yes
+            }
+            return term.no
+        }
+        _ => return null
+    }
+}

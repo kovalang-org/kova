@@ -18,6 +18,8 @@ import kova_compiler::core
 const MAX_STEPS: usize = 8
 // Loads and stores remembered along a single-predecessor chain.
 const MAX_AVAILABLE: usize = 32
+// Of those, the newest whose addresses are compared by how they are computed.
+const MAX_COMPARED: u32 = 4
 const UNSET: u32 = u32.MAX
 
 pub struct Counts implements std::Equality {
@@ -196,8 +198,8 @@ fn (s: mut Simplify)->prepare(g: Graph, p: Payloads, ix: Index, inputs: u32, par
     s.counts = Counts{ .. }
     s.edits = 0
     s.inputs = inputs
-    let looped: bool = (parts.bounds || parts.places) && parts.branches && ix.has_loop()
-    s.places = Places.find(g, p, ix, inputs, looped && parts.places && parts.dead)
+    let looped: bool = parts.bounds && parts.branches && ix.has_loop()
+    s.places = Places.find(g, p, ix, inputs, parts.places && parts.branches && parts.dead)
     s.rep->clear()
     for i in 0..<values {
         s.rep->push(ValueId{ index: u32(i) })
@@ -210,7 +212,7 @@ fn (s: mut Simplify)->prepare(g: Graph, p: Payloads, ix: Index, inputs: u32, par
     s.edge_counted = false
     s.check_refs->clear()
     s.checks_counted = false
-    if parts.bounds && looped {
+    if looped {
         s.safe_fits = List<?bool>.filled(blocks, null)
         s.far_fits = List<BlockId>.filled(blocks, BlockId{ index: UNSET })
     } else {
@@ -383,6 +385,9 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                         }
                         if s.parts.reuse {
                             let found: ?ValueId = find(
+                                g,
+                                p,
+                                ix,
                                 avail[0..<avail.len()],
                                 pointer,
                                 op.displacement(),
@@ -525,21 +530,40 @@ fn remember(avail: mut List<Available>, e: Available) {
     avail->push(e)
 }
 
-fn find(avail: []Available, pointer: ValueId, disp: u32, at: ?Root, ty: Lane) ?ValueId {
+fn find(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    avail: []Available,
+    pointer: ValueId,
+    disp: u32,
+    at: ?Root,
+    ty: Lane,
+) ?ValueId {
     var k: usize = avail.len()
+    var left: u32 = MAX_COMPARED
     for k > 0 {
         k -= 1
         let e: Available = avail[k]
-        var same: bool = e.pointer == pointer && e.disp == disp
-        if !same && at != null {
-            same = (
-                e.root.slot == at.slot
-                && e.root.exact
-                && e.root.id == at.id
-                && e.root.offset == at.offset
-            )
+        if e.ty != ty {
+            continue
         }
-        if same && e.ty == ty {
+        var same: bool = e.pointer == pointer && e.disp == disp
+        if (
+            !same
+            && at != null
+            && e.root.slot == at.slot
+            && e.root.exact
+            && e.root.offset == at.offset
+        ) {
+            same = e.root.id == at.id
+            if !same && !at.slot && left > 0 {
+                left -= 1
+                let x = ValueId{ index: e.root.id }
+                same = g.repeats(p, ix, x, ValueId{ index: at.id })
+            }
+        }
+        if same {
             return e.value
         }
     }

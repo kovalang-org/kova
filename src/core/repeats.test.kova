@@ -1,0 +1,97 @@
+//! The witness of a repeated test, replayed on graphs that must refuse it.
+
+import std
+import std::testing
+
+const RECORD: ValueId = ValueId{ index: 0 }
+const NUMBER: ValueId = ValueId{ index: 1 }
+const OTHER: ValueId = ValueId{ index: 2 }
+
+enum Gap implements std::Equality {
+    Nothing,
+    Field,
+    Overlap,
+    Unknown,
+    Call,
+    Marker,
+    Fill,
+}
+
+// `number < record.count`, asked twice with `gap` between.
+struct Asked {
+    b: ProofGraph,
+    first: Sides,
+    second: BlockId,
+    again: Sides,
+}
+
+fn (gap: Gap).asked() Asked {
+    let half: Lane = sized_lane(false, 32)
+    var b = ProofGraph.of([Lane.Ptr, WORD, Lane.Ptr, half])
+    let slot: SlotId = b.g->add_slot(SlotRow{ size: 8, alignment: 8, stored: 0, .. })
+    let count: ValueId = b.g->read_at(WORD, RECORD, 8)
+    let first: Sides = b->side(b->compare(Comparison.Lt, NUMBER, count), true)
+    match gap {
+        Gap.Nothing => {}
+        Gap.Field => b.g->write_at(RECORD, 16, NUMBER)
+        Gap.Overlap => b.g->write_at(RECORD, 12, ValueId{ index: 3 })
+        Gap.Unknown => b.g->write_at(OTHER, 0, NUMBER)
+        Gap.Call => b.g->effect(Op.Call{ call: b.p->add_call(CallRow{ .. }) })
+        Gap.Marker => b.g->effect(Op.Lifetime{ slot: slot, live: true })
+        Gap.Fill => {
+            let zero: ValueId = b.g->emit(sized_lane(false, 8), Op.Iconst{ bits: 0 })
+            b.g->effect(Op.MemFill{ disp: 0, dest: OTHER, byte: zero, bytes: 8 })
+        }
+    }
+    let second: BlockId = b.g->block([])
+    b.g->end(Term.Jump{ to: second, args: Run<ValueId>{ .. } })
+    b.g->begin(second)
+    let read: ValueId = b.g->read_at(WORD, RECORD, 8)
+    let again: Sides = b->side(b->compare(Comparison.Lt, NUMBER, read), true)
+    b->ret()
+    return Asked{ b: own b, first: first, second: second, again: again }
+}
+
+test "a repeated test's witness holds only with nothing between that can write what it read" {
+    for gap in [Gap.Nothing, Gap.Field, Gap.Overlap, Gap.Unknown, Gap.Call, Gap.Marker, Gap.Fill] {
+        let a: Asked = gap.asked()
+        var ix = Index.new()
+        try a.b.g.verify_local(a.b.p, Signature{ inputs: a.b.inputs, .. }, [], mut ix)
+        ix->analyse(a.b.g, a.b.p)
+        let to: ?BlockId = a.b.g.repeated_arm(a.b.p, ix, a.second, a.first.here)
+        if gap == Gap.Nothing || gap == Gap.Field {
+            testing::expect(to == a.again.here)
+        } else {
+            testing::expect(to == null)
+        }
+        // The other arm doesn't lead here, and an arm can't prove itself.
+        testing::expect(a.b.g.repeated_arm(a.b.p, ix, a.second, a.first.other) == null)
+        testing::expect(a.b.g.repeated_arm(a.b.p, ix, a.second, a.again.here) == null)
+    }
+}
+
+fn (b: mut ProofGraph)->widen(value: ValueId, to: Lane) ValueId {
+    return b.g->emit(to, Op.NumericConvert{ value: value, checked_at: null })
+}
+
+test "two widenings repeat only from one value to one lane" {
+    let narrow: Lane = sized_lane(false, 32)
+    var b = ProofGraph.of([narrow, narrow])
+    let other: ValueId = b.g->emit(sized_lane(true, 32), Op.Convert{ value: RECORD })
+    let signed: Lane = sized_lane(true, 64)
+    let word: ValueId = b->widen(RECORD, WORD)
+    let same: ValueId = b->widen(RECORD, WORD)
+    let as_signed: ValueId = b->widen(RECORD, signed)
+    let from_signed: ValueId = b->widen(other, signed)
+    let from_next: ValueId = b->widen(NUMBER, WORD)
+    b->ret()
+    var ix = Index.new()
+    try b.g.verify_local(b.p, Signature{ inputs: b.inputs, .. }, [], mut ix)
+    ix->analyse(b.g, b.p)
+    testing::expect(b.g.repeats(b.p, ix, word, same))
+    testing::expect(ix.one_value(b.g, word, same))
+    for pair in [[word, as_signed], [as_signed, from_signed], [word, from_next]] {
+        testing::expect(!b.g.repeats(b.p, ix, pair[0], pair[1]))
+        testing::expect(!ix.one_value(b.g, pair[0], pair[1]))
+    }
+}
