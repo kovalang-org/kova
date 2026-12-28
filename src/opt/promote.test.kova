@@ -2,14 +2,6 @@ import std
 import std::testing
 import kova_compiler::core
 
-const STORED_SLICE: u64 = 1
-
-struct SliceKey implements SliceLayouts {}
-
-fn (_: SliceKey).slice_layout(slot: core::SlotRow) bool {
-    return slot.stored == STORED_SLICE
-}
-
 struct Promoted {
     b: PassGraph,
     changed: bool,
@@ -28,7 +20,6 @@ fn (b: mut PassGraph)->promoted() Promoted!core::Fault {
         mut ix,
         b.sig.inputs,
         true,
-        SliceKey{},
         true,
         mut out,
         mut counts,
@@ -106,7 +97,7 @@ test "a checked slice uses the reaching stores only while its descriptor is priv
         let index = ValueId{ index: 5 }
         let sink = ValueId{ index: 6 }
         let slot: core::SlotId = b.g->add_slot(
-            core::SlotRow{ size: 16, alignment: 8, stored: STORED_SLICE, .. },
+            core::SlotRow{ size: 16, alignment: 8, stored: 0, .. },
         )
         let home: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
         b.g->write_at(home, 0, SECOND)
@@ -160,6 +151,81 @@ test "a checked slice uses the reaching stores only while its descriptor is priv
         let entered: JumpEdge = out.b.edge(arms[1])
         testing::expect(updated.args == [new_items, new_count])
         testing::expect(entered.args == [SECOND, THIRD])
+    }
+}
+
+enum HeaderWrite implements std::Equality {
+    None,
+    BeforeCheck,
+    AfterCheck,
+    Copied,
+    CountAbove,
+    ItemsBelow,
+}
+
+test "a private list's receipt lifts only if one unwritten header gave both words" {
+    for write in [
+        HeaderWrite.None,
+        HeaderWrite.BeforeCheck,
+        HeaderWrite.AfterCheck,
+        HeaderWrite.Copied,
+        HeaderWrite.CountAbove,
+        HeaderWrite.ItemsBelow,
+    ] {
+        // The list lies in a larger local, after another word.
+        var b = PassGraph.of([Lane.Ptr, WORD, WORD, Lane.Ptr], WORD)
+        let slot: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 40, alignment: 8, stored: 0, .. },
+        )
+        let local: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+        let list: ValueId = b->address(local, b->word(8))
+        b.g->write_at(list, 0, FIRST)
+        b.g->write_at(list, 8, SECOND)
+        let count: ValueId = b.g->read_at(WORD, list, 8)
+        if write == HeaderWrite.CountAbove {
+            let next: BlockId = b.g->block([])
+            b->jump(next, [])
+            b->begin(next)
+        }
+        // A push between the two reads: one more item, in another allocation.
+        if write == HeaderWrite.BeforeCheck {
+            b.g->write_at(list, 0, b.param(core::ENTRY, 3))
+            b.g->write_at(list, 8, b->math(Arithmetic.Add, count, b->word(1)))
+        }
+        let guard: BlockId = b->guard(Predicate.Index{ pair: [THIRD, count] })
+        match write {
+            HeaderWrite.AfterCheck => b.g->write_at(list, 0, b.param(core::ENTRY, 3))
+            HeaderWrite.Copied => b.g->copy_at(list, 0, b.param(core::ENTRY, 3), 32, 8)
+            HeaderWrite.ItemsBelow => {
+                let next: BlockId = b.g->block([])
+                b->jump(next, [])
+                b->begin(next)
+            }
+            _ => {}
+        }
+        let items: ValueId = b.g->read_at(Lane.Ptr, list, 0)
+        let pointer: ValueId = b->address(items, b->math(Arithmetic.Mul, THIRD, b->word(8)))
+        b->ret(b.g->read_at(WORD, pointer, 0))
+        b.g->add_item(
+            core::ItemBounds{
+                pointer: pointer,
+                guard: guard,
+                stride: 8,
+                backing: core::Backing.Descriptor{ base: list, count: 8, items: 0 },
+            },
+        )
+        let out: Promoted = try b->promoted()
+        testing::expect(out.changed == (write == HeaderWrite.None))
+        testing::expect(out.b.g.item_rows().len() == 1)
+        let backing: core::Backing = out.b.g.item_rows()[0].backing
+        match backing {
+            core::Backing.Lanes => {
+                testing::expect(write == HeaderWrite.None)
+                testing::expect(backing.items == FIRST && backing.count == SECOND)
+            }
+            core::Backing.Descriptor => testing::expect(write != HeaderWrite.None)
+            _ => testing::expect(false)
+        }
     }
 }
 

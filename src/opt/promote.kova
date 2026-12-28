@@ -19,12 +19,6 @@ pub struct PromoteCounts {
     pub receipts: u32 = 0,
 }
 
-// The checked layout question needed when lifting a receipt from an addressed slice to its SSA
-// lanes. Slot size alone is not a type proof.
-pub interface SliceLayouts {
-    fn (l: Self).slice_layout(slot: core::SlotRow) bool
-}
-
 struct CellSpan implements std::Equality {
     start: u32,
     size: u32,
@@ -181,15 +175,14 @@ fn (s: mut Promotion)->recycle() {
     core::reset_column(mut s.params, 48)
 }
 
-// The interprocedural lane can also replace typed slice snapshots with pairs of SSA values, using
-// `layouts` for the slice descriptor types.
+// With `header_values`, the interprocedural lane also takes out of memory the private headers of
+// lists and slices that items are read through.
 pub fn (s: mut Promotion)->run(
     g: core::Graph,
     p: mut core::Payloads,
     ix: mut core::Index,
     inputs: u32,
-    slice_values: bool,
-    layouts: SliceLayouts,
+    header_values: bool,
     out: mut core::Graph,
     total: mut PromoteCounts,
 ) bool {
@@ -214,8 +207,7 @@ pub fn (s: mut Promotion)->run(
                 mut p,
                 ix,
                 inputs,
-                slice_values,
-                layouts,
+                header_values,
                 mut out,
                 mut total,
             )
@@ -234,13 +226,12 @@ pub fn (s: mut Promotion)->run_release(
     p: mut core::Payloads,
     ix: mut core::Index,
     inputs: u32,
-    slice_values: bool,
-    layouts: SliceLayouts,
+    header_values: bool,
     after_inline: bool,
     out: mut core::Graph,
     total: mut PromoteCounts,
 ) bool!core::Fault {
-    let edited: bool = s->run(g, mut p, mut ix, inputs, slice_values, layouts, mut out, mut total)
+    let edited: bool = s->run(g, mut p, mut ix, inputs, header_values, mut out, mut total)
     if !edited || !after_inline || !s.removed_address || !ix.has_loop() {
         return edited
     }
@@ -249,7 +240,7 @@ pub fn (s: mut Promotion)->run_release(
         return fault
     }
     var next = Graph.new(g.width)
-    if s->run(out, mut p, mut ix, inputs, slice_values, layouts, mut next, mut total) {
+    if s->run(out, mut p, mut ix, inputs, header_values, mut next, mut total) {
         mem::swap(mut out, mut next)
     }
     return true
@@ -260,8 +251,7 @@ fn (s: mut Promotion)->promote_cells(
     p: mut Payloads,
     ix: Index,
     inputs: u32,
-    slice_values: bool,
-    layouts: SliceLayouts,
+    header_values: bool,
     out: mut Graph,
     total: mut PromoteCounts,
 ) bool {
@@ -271,8 +261,7 @@ fn (s: mut Promotion)->promote_cells(
         mut p,
         ix,
         inputs,
-        slice_values,
-        layouts,
+        header_values,
         mut out,
         mut counts,
     )
@@ -293,14 +282,13 @@ fn (s: mut Promotion)->plan_cells(
     p: mut Payloads,
     ix: Index,
     inputs: u32,
-    slice_values: bool,
-    layouts: SliceLayouts,
+    header_values: bool,
     out: mut Graph,
     counts: mut PromoteCounts,
 ) bool!PromotionLimit {
     s.repoint->repoint_cells(g, p, ix, inputs)
-    if slice_values {
-        s.repoint.slice_receipts(g, p, ix, layouts, mut s.item_lanes)
+    if header_values {
+        s.repoint.header_receipts(g, p, ix, mut s.item_lanes)
     }
     s->collect(g, p, ix)
     if !try s->discover(g.traced(), mut counts) {
@@ -1626,49 +1614,68 @@ fn input_descriptor(
     return CellSource{ home: home.address, delta: at.offset }
 }
 
-fn (r: RepointCells).slice_receipts(
-    g: Graph,
-    p: Payloads,
-    ix: Index,
-    layouts: SliceLayouts,
-    out: mut List<?Backing>,
-) {
+// Turn a receipt on a private header, a list's or a slice's, into one on the two values read from
+// it, so that the header can leave memory. `Lanes` no longer says that both words come from one
+// header, or that the items are read after the check. So that is asked here: the guard's block
+// reads the count, the block it opens reads the items, and nothing writes the header between the
+// two.
+fn (r: RepointCells).header_receipts(g: Graph, p: Payloads, ix: Index, out: mut List<?Backing>) {
     for k, item in g.item_rows() {
-        let d: Backing = item.backing
-        match d {
-            Backing.Descriptor => {
-                if d.items != 0 || d.count != g.word_bytes() {
-                    continue
-                }
-                let op: ?Op = ix.op(g, d.base)
-                match op {
-                    Op.SlotAddr => {
-                        if ix.slot_use(op.slot.index) != core::SlotUse.Closed {
-                            continue
-                        }
-                        let slot: core::SlotRow = g.slot_rows()[usize(op.slot.index)]
-                        if (
-                            slot.source
-                            || slot.exposed
-                            || slot.bounded
-                            || slot.size != 2 * g.word_bytes()
-                            || !layouts.slice_layout(slot)
-                        ) {
-                            continue
-                        }
-                        let pair: ?[2]ValueId = count_and_items(g, p, ix, item)
-                        if pair == null || r.word(pair[0]) != null {
-                            continue
-                        }
-                        if out.len() == 0 {
-                            fill_pass_column(mut out, g.item_rows().len(), null)
-                        }
-                        out[k] = Backing.Lanes{ items: pair[1], count: pair[0] }
-                    }
-                    null, _ => {}
-                }
-            }
-            _ => {}
+        let root: ?u32 = closed_descriptor(ix, item)
+        if root == null {
+            continue
+        }
+        let pair: ?[2]ValueId = count_and_items(g, p, ix, item)
+        if pair == null || r.word(pair[0]) != null || !one_header(g, ix, item, pair, root) {
+            continue
+        }
+        if out.len() == 0 {
+            fill_pass_column(mut out, g.item_rows().len(), null)
+        }
+        out[k] = Backing.Lanes{ items: pair[1], count: pair[0] }
+    }
+}
+
+// Whether the guard reads its count, and then its success block the items, with no write to the
+// closed slot `root` between them.
+fn one_header(g: Graph, ix: Index, item: core::ItemBounds, pair: [2]ValueId, root: u32) bool {
+    let term: Term = g.term_at(item.guard)
+    let success: BlockId
+    match term {
+        Term.Check => success = term.success
+        _ => return false
+    }
+    let count: ?core::Def = ix.definition(pair[0])
+    let items: ?core::Def = ix.definition(pair[1])
+    if count == null || items == null || count.block != item.guard || items.block != success {
+        return false
+    }
+    // Orders are one-based, and zero for a parameter.
+    if count.order == 0 || items.order == 0 {
+        return false
+    }
+    let before: core::Run<core::Inst> = g.basic(item.guard).insts
+    let after: core::Run<core::Inst> = g.basic(success).insts
+    return (
+        !writes_slot(g, ix, usize(before.start) + usize(count.order), before.end(), root)
+        && !writes_slot(g, ix, usize(after.start), usize(after.start) + usize(items.order), root)
+    )
+}
+
+// Whether instructions `from..<to` write the closed slot `root`.
+fn writes_slot(g: Graph, ix: Index, from: usize, to: usize, root: u32) bool {
+    for i in from..<to {
+        let op: Op = g.inst_rows()[i].op
+        let dest: ValueId
+        match op {
+            Op.Store => dest = op.pointer
+            Op.MemCopy => dest = op.dest
+            Op.MemFill => dest = op.dest
+            _ => continue
+        }
+        if ix.slot_root(dest) == root {
+            return true
         }
     }
+    return false
 }
