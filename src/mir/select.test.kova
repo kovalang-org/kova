@@ -93,6 +93,133 @@ test "literal unsigned division and remainder select without an exit" {
     }
 }
 
+fn (m: Func).has_panic_exit() bool {
+    for i in m.insts {
+        if i.op.is_panic() {
+            return true
+        }
+    }
+    return false
+}
+
+test "a strict upper bound makes an increment safe, leaving no panic block" {
+    for strict in [true, false] {
+        var g = core::Graph.new(NATIVE)
+        var p = core::Payloads.new()
+        g->start([WORD, WORD])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        var kind = core::Comparison.Le
+        if strict {
+            kind = core::Comparison.Lt
+        }
+        let x: ValueId = value_at(0)
+        let below: ValueId = compared(mut g, kind, x, value_at(1))
+        g->end(branch(below, yes, no))
+        g->begin(no)
+        g->end(core::Term.Ret{ value: x })
+        g->begin(yes)
+        let pair: [_]core::Id<core::ValueKey> = [x, word(mut g, 1)]
+        let plus = core::Arithmetic.Add
+        guard(mut g, mut p, yes, core::Predicate.Fits{ kind: plus, pair: pair })
+        let next: ValueId = g->emit(
+            WORD,
+            core::Op.Arithmetic{ kind: plus, pair: pair, checked_at: yes, overflow_at: null },
+        )
+        g->end(core::Term.Ret{ value: next })
+        for isa in TEST_ISAS {
+            let m: Func = select_graph(g, p, [WORD, WORD], WORD, isa, Options{ matcher: true, .. })
+            testing::expect(m.has_panic_exit() != strict)
+        }
+    }
+}
+
+test "a test that bounds a factor makes the product safe, leaving no panic block" {
+    // 2^56 - 1 times 255 fits in a word; 2^57 - 1 times 255 may not.
+    for bound in [u64(1) << 56, 1 << 57] {
+        let byte = Lane.Int{ bits: 8, signed: false }
+        var g = core::Graph.new(NATIVE)
+        var p = core::Payloads.new()
+        g->start([WORD, byte])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        let x: ValueId = value_at(0)
+        let wide: ValueId = g->emit(WORD, core::Op.Convert{ value: value_at(1) })
+        let below: ValueId = compared(mut g, core::Comparison.Lt, x, word(mut g, bound))
+        g->end(branch(below, yes, no))
+        g->begin(no)
+        g->end(core::Term.Ret{ value: x })
+        g->begin(yes)
+        let pair: [_]core::Id<core::ValueKey> = [x, wide]
+        let times = core::Arithmetic.Mul
+        guard(mut g, mut p, yes, core::Predicate.Fits{ kind: times, pair: pair })
+        let product: ValueId = g->emit(
+            WORD,
+            core::Op.Arithmetic{ kind: times, pair: pair, checked_at: yes, overflow_at: null },
+        )
+        g->end(core::Term.Ret{ value: product })
+        for isa in TEST_ISAS {
+            let m: Func = select_graph(g, p, [WORD, byte], WORD, isa, Options{ matcher: true, .. })
+            testing::expect(m.has_panic_exit() == (bound == (1 << 57)))
+        }
+    }
+}
+
+test "doubling a byte needs the unsigned bound on every path to the product" {
+    let byte = Lane.Int{ bits: 8, signed: false }
+    for signed in [false, true] {
+        for bypass in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            var p = core::Payloads.new()
+            g->start([byte, Lane.Bool])
+            let x: ValueId = value_at(0)
+            let double: BlockId = g->block([])
+            let no: BlockId = g->block([])
+            let ty = Lane.Int{ bits: 8, signed: signed }
+            var tested: ValueId = x
+            if signed {
+                tested = g->emit(ty, core::Op.Convert{ value: x })
+            }
+            let limit: ValueId = g->emit(ty, core::Op.Iconst{ bits: 127 })
+            let small: ValueId = compared(mut g, core::Comparison.Le, tested, limit)
+            g->end(branch(small, double, no))
+            g->begin(no)
+            if bypass {
+                let done: BlockId = g->block([])
+                g->end(branch(value_at(1), double, done))
+                g->begin(done)
+            }
+            g->end(core::Term.Ret{ value: x })
+            g->begin(double)
+            let two: ValueId = g->emit(byte, core::Op.Iconst{ bits: 2 })
+            let pair: [2]ValueId = [x, two]
+            let times = core::Arithmetic.Mul
+            guard(mut g, mut p, double, core::Predicate.Fits{ kind: times, pair: pair })
+            let product: ValueId = g->emit(
+                byte,
+                core::Op.Arithmetic{
+                    kind: times,
+                    pair: pair,
+                    checked_at: double,
+                    overflow_at: null,
+                },
+            )
+            g->end(core::Term.Ret{ value: product })
+            for isa in TEST_ISAS {
+                let m: Func = select_graph(
+                    g,
+                    p,
+                    [byte, Lane.Bool],
+                    byte,
+                    isa,
+                    Options{ matcher: true, .. },
+                )
+                testing::expect(m.has_panic_exit() == (signed || bypass))
+            }
+        }
+    }
+}
+
 test "a shift whose count needs no check reads the count without its mask" {
     var g = core::Graph.new(NATIVE)
     var p = core::Payloads.new()
