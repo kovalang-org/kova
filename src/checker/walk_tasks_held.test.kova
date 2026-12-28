@@ -9,41 +9,47 @@ import kova_compiler::tables
 test "a field moved out on one path is still held, on every path it is gone" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.locals->push(WalkLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
-    let sender: u32 = s->project(2, 1)
-    let other: u32 = s->project(2, 2)
+    let sender: Place = s->project(Place.local(1), 1)
+    let other: Place = s->project(Place.local(1), 2)
     testing::expect(s.end_held(sender) && !s.end_moved(sender, true))
-    s.locals[0].state.missing = sender
+    s.locals[0].state.missing = FieldSet.single(sender)
     testing::expect(s.end_held(sender) && s.end_moved(sender, true))
     testing::expect(s.end_held(other) && !s.end_moved(other, true))
-    s.locals[0].state.gone = sender
+    s.locals[0].state.gone = FieldSet.single(sender)
     testing::expect(!s.end_held(sender) && s.end_held(other))
 }
 
 test "at a join only what every path moved is gone" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.locals->push(WalkLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
-    let channel: u32 = s->project(2, 1)
-    let sender: u32 = s->project(channel, 1)
-    let other: u32 = s->project(2, 2)
+    let channel: Place = s->project(Place.local(1), 1)
+    let sender: Place = s->project(channel, 1)
+    let other: Place = s->project(Place.local(1), 2)
     let kept = WalkState{ .. }
-    let one = WalkState{ missing: sender, gone: sender, .. }
-    let two = WalkState{ missing: other, gone: other, .. }
-    let above = WalkState{ missing: channel, gone: channel, .. }
+    let one = WalkState{ missing: FieldSet.single(sender), gone: FieldSet.single(sender), .. }
+    let two = WalkState{ missing: FieldSet.single(other), gone: FieldSet.single(other), .. }
+    let above = WalkState{ missing: FieldSet.single(channel), gone: FieldSet.single(channel), .. }
     let whole = WalkState{ live: false, .. }
     let perhaps = WalkState{ live: false, maybe: true, .. }
-    testing::expect(s->gone_fields(one, kept) == 0 && s->gone_fields(kept, one) == 0)
-    testing::expect(s->gone_fields(one, two) == 0 && s->gone_fields(one, one) == sender)
+    testing::expect(
+        s->gone_fields(one, kept) == NO_FIELDS && s->gone_fields(kept, one) == NO_FIELDS,
+    )
+    testing::expect(s->gone_fields(one, two) == NO_FIELDS && s->gone_fields(one, one) == one.gone)
     // The sender went with its channel, or with the whole local.
-    testing::expect(s->gone_fields(one, above) == sender && s->gone_fields(above, one) == sender)
-    testing::expect(s->gone_fields(one, whole) == sender && s->gone_fields(whole, one) == sender)
-    testing::expect(s->gone_fields(one, perhaps) == 0)
+    testing::expect(
+        s->gone_fields(one, above) == one.gone && s->gone_fields(above, one) == one.gone,
+    )
+    testing::expect(
+        s->gone_fields(one, whole) == one.gone && s->gone_fields(whole, one) == one.gone,
+    )
+    testing::expect(s->gone_fields(one, perhaps) == NO_FIELDS)
 }
 
 test "a sender given away before a loop is held where a pass finds it again" {
     var s = Walk{ out: checked::Bodies.new(), rewalks: true, .. }
     s.locals->push(WalkLocal{ index: 0, start: 7, id: 1, type: checked::STRING, .. })
-    let sender: u32 = s->project(2, 1)
-    let gone = WalkState{ missing: sender, gone: sender, .. }
+    let sender: Place = s->project(Place.local(1), 1)
+    let gone = WalkState{ missing: FieldSet.single(sender), gone: FieldSet.single(sender), .. }
     s->lose_value(9, 1, gone, gone)
     testing::expect(s.lost.len() == 0)
     s->lose_value(9, 1, gone, WalkState{ live: false, .. })
@@ -63,18 +69,20 @@ test "a local moved on one path is still held" {
     s.locals->push(WalkLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
     s.locals[0].state.live = false
     s.locals[0].state.maybe = true
-    testing::expect(s.end_held(2) && s.end_moved(2, true))
+    testing::expect(s.end_held(Place.local(1)) && s.end_moved(Place.local(1), true))
     s.locals[0].state.maybe = false
-    testing::expect(!s.end_held(2))
+    testing::expect(!s.end_held(Place.local(1)))
     s.locals[0].state = WalkState{ sender: WalkSender.Released, .. }
-    testing::expect(!s.end_held(2))
+    testing::expect(!s.end_held(Place.local(1)))
 }
 
 test "what a `hold` keeps has no name to be used by" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.locals->push(WalkLocal{ index: 0, start: 0, id: 0, type: checked::STRING, .. })
-    let field: u32 = s->project(2, 1)
-    testing::expect(s.place_text(2) == null && s.place_text(field) == null && !s.usable(1))
+    let field: Place = s->project(Place.local(1), 1)
+    testing::expect(
+        s.place_text(Place.local(1)) == null && s.place_text(field) == null && !s.usable(1),
+    )
 }
 
 test "a loop with a return doesn't wait for the close alone" {
@@ -122,18 +130,24 @@ test "a list is empty from the end of its clear to its next change" {
     )
     s.sender_clones->push(WalkClone{ value: checked::ExprId.of(0), slot: 1, local: 0, .. })
     s.locals[0].state.sender = WalkSender.Stored
-    let call = WalkLoan{ depth: 1, path: 2, write: true, listed: WalkSender.Released, .. }
+    let call = WalkLoan{
+        depth: 1,
+        path: Place.local(1),
+        write: true,
+        listed: WalkSender.Released,
+        ..
+    }
     s->listed(call)
-    testing::expect(s.locals[0].state.sender == WalkSender.Released && !s.end_held(2))
+    testing::expect(s.locals[0].state.sender == WalkSender.Released && !s.end_held(Place.local(1)))
     // Another local, then the list itself.
-    s->refilled(4)
+    s->refilled(Place.local(2))
     testing::expect(s.locals[0].state.sender == WalkSender.Released)
-    s->refilled(2)
-    testing::expect(s.locals[0].state.sender == WalkSender.Unknown && s.end_held(2))
+    s->refilled(Place.local(1))
+    testing::expect(s.locals[0].state.sender == WalkSender.Unknown && s.end_held(Place.local(1)))
     // Through a writable name.
     s->listed(call)
-    s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, binding: 2, .. })
-    s->refilled(4)
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(1), write: true, binding: 2, .. })
+    s->refilled(Place.local(2))
     testing::expect(s.locals[0].state.sender == WalkSender.Unknown)
 }
 
@@ -143,7 +157,7 @@ test "a pass that fills an empty list takes the proof from the header" {
         WalkLocal{ index: 0, start: 0, writable: true, id: 1, type: checked::STRING, .. },
     )
     s.locals[0].state.sender = WalkSender.Released
-    s->lose(7, 2, 0, WalkLoss.Proof)
+    s->lose(7, Place.local(1), 0, WalkLoss.Proof)
     testing::expect(s.again)
     s->forget_lost(8)
     testing::expect(s.locals[0].state.sender == WalkSender.Released)
@@ -154,7 +168,7 @@ test "a pass that fills an empty list takes the proof from the header" {
 test "a clone of a given channel is followed by the parameter" {
     var s = Walk{ out: checked::Bodies.new(), parameters: 1, .. }
     s.locals->push(WalkLocal{ index: 0, start: 0, owned: true, id: 1, type: checked::STRING, .. })
-    s.path = s->project(2, 1)
+    s.path = s->project(Place.local(1), 1)
     testing::expect(s.given_channel() == 1 && s.clone_channel() == 0)
     // Another channel was put in the parameter.
     s.locals[0].changed = true
@@ -165,10 +179,10 @@ test "only a clone held on every path is certain" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.locals->push(WalkLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
     s.locals[0].state.sender = WalkSender.Held
-    testing::expect(s.certain_end(2))
+    testing::expect(s.certain_end(Place.local(1)))
     s.locals[0].state.live = false
     s.locals[0].state.maybe = true
-    testing::expect(!s.certain_end(2) && s.end_held(2))
+    testing::expect(!s.certain_end(Place.local(1)) && s.end_held(Place.local(1)))
 }
 
 test "a list holds a channel's sender, none, or it isn't known" {
@@ -230,9 +244,9 @@ test "each place whose type can contain a sender is asked, the others aren't" {
     s.edges->push(loop)
     let holder = WalkDrainHolder{
         e: ast::ExprRef{ index: 0 },
-        original: 2,
+        original: Place.local(1),
         channel: 0,
-        beside: 2,
+        beside: Place.local(1),
         first: 0,
         ..
     }
@@ -241,7 +255,7 @@ test "each place whose type can contain a sender is asked, the others aren't" {
     s.locals[1].unproven = 1
     testing::expect(s->none_held(b, loop, holder))
     // Something was put in it, by any way.
-    s->refilled(4)
+    s->refilled(Place.local(2))
     testing::expect(s.locals[1].written && !s->none_held(b, loop, holder))
     // A write of a place that can't contain one says nothing.
     s.locals[1].type = checked::STRING
@@ -259,19 +273,19 @@ test "each place whose type can contain a sender is asked, the others aren't" {
     let value: checked::ExprId = s->put_expr(
         checked::Expr{ type: holds, kind: checked::ExprKind.Local{ local: 1 }, .. },
     )
-    testing::expect(!s->made_without(b, value, 4, sender, 0))
+    testing::expect(!s->made_without(b, value, Place.local(2), sender, 0))
     s.locals[1].state.live = false
-    testing::expect(s->made_without(b, value, 4, sender, 0))
-    testing::expect(!s->made_without(b, value, 0, sender, 0))
+    testing::expect(s->made_without(b, value, Place.local(2), sender, 0))
+    testing::expect(!s->made_without(b, value, NO_PLACE, sender, 0))
 }
 
 test "each receive loop has its own bit, and the 33rd in another has none" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     let holder = WalkDrainHolder{
         e: ast::ExprRef{ index: 0 },
-        original: 2,
+        original: Place.local(1),
         channel: 0,
-        beside: 2,
+        beside: Place.local(1),
         first: 0,
         ..
     }
@@ -334,29 +348,32 @@ test "a list in a field is empty until something writes in it or around it" {
     }
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.locals->push(WalkLocal{ index: 0, start: 0, writable: true, id: 1, type: holds, .. })
-    let one: u32 = s->named_field(2, "one")
-    let two: u32 = s->named_field(2, "two")
-    let n: u32 = s->named_field(2, "n")
-    let item: u32 = s->project(one, u32.MAX)
-    testing::expect(s.plain_path(one) && s.plain_path(2) && !s.plain_path(item))
+    let one: Place = s->named_field(Place.local(1), "one")
+    let two: Place = s->named_field(Place.local(1), "two")
+    let n: Place = s->named_field(Place.local(1), "n")
+    let item: Place = s->project(one, u32.MAX)
+    testing::expect(s.plain_path(one) && s.plain_path(Place.local(1)) && !s.plain_path(item))
     let cleared = WalkLoan{ depth: 1, path: one, write: true, listed: WalkSender.Released, .. }
     s->listed(cleared)
     // The other field may still hold one.
-    testing::expect(!s->all_empty(b, 2, holds, sender, s.locals[0].state.emptied))
+    var emptied: FieldSet = s.locals[0].state.emptied
+    testing::expect(!s->all_empty(b, Place.local(1), holds, sender, emptied))
     s->listed(WalkLoan{ depth: 1, path: two, write: true, listed: WalkSender.Released, .. })
-    testing::expect(s->all_empty(b, 2, holds, sender, s.locals[0].state.emptied))
+    emptied = s.locals[0].state.emptied
+    testing::expect(s->all_empty(b, Place.local(1), holds, sender, emptied))
     s->refilled(n)
-    testing::expect(s->all_empty(b, 2, holds, sender, s.locals[0].state.emptied))
+    emptied = s.locals[0].state.emptied
+    testing::expect(s->all_empty(b, Place.local(1), holds, sender, emptied))
     // An item of it, then all of what it lies in.
     s->refilled(item)
     testing::expect(!s.field_present(s.locals[0].state.emptied, one))
     testing::expect(s.field_present(s.locals[0].state.emptied, two))
-    s->refilled(2)
-    testing::expect(s.locals[0].state.emptied == 0)
+    s->refilled(Place.local(1))
+    testing::expect(s.locals[0].state.emptied == NO_FIELDS)
 }
 
 // `for x in y { … }` around `body`, with a writable channel `ch` before it.
-fn kept_sender(body: String, state: WalkState) u32!parser::Error {
+fn kept_sender(body: String, state: WalkState) Place!parser::Error {
     var c: Rules = trial_rules()
     c.src = diag::Source.init(
         "held.kova",
@@ -371,8 +388,8 @@ fn kept_sender(body: String, state: WalkState) u32!parser::Error {
         _ => panic("expected a function")
     }
     s->bind(c.input, "ch", 0, test_var(checked::STRING))
-    let channel: u32 = 2
-    let sender: u32 = s->named_field(channel, "sender")
+    let channel = Place.local(1)
+    let sender: Place = s->named_field(channel, "sender")
     s.locals[0].state = state
     s.drops.scopes->push(
         WalkScope{
@@ -392,9 +409,9 @@ test "a sender ended on some paths is still held at a receive loop, on all it is
     let kept = WalkState{ .. }
     let some = WalkState{ live: false, maybe: true, .. }
     let gone = WalkState{ live: false, .. }
-    testing::expect(try kept_sender("watch(y)", kept) != 0)
-    testing::expect(try kept_sender("watch(y)", some) != 0)
-    testing::expect(try kept_sender("watch(y)", gone) == 0)
+    testing::expect(try kept_sender("watch(y)", kept) != NO_PLACE)
+    testing::expect(try kept_sender("watch(y)", some) != NO_PLACE)
+    testing::expect(try kept_sender("watch(y)", gone) == NO_PLACE)
     // The pass itself may end it.
-    testing::expect(try kept_sender("close(own ch)", some) == 0)
+    testing::expect(try kept_sender("close(own ch)", some) == NO_PLACE)
 }

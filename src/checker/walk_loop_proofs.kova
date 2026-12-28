@@ -31,24 +31,24 @@ struct WalkLost {
     taken: u32 = 0,
 }
 
-fn (s: Walk).names_lost(lost: WalkLost, path: u32) bool {
-    var at: u32 = path
+fn (s: Walk).names_lost(lost: WalkLost, path: Place) bool {
+    var at: Place = path
     for step in lost.steps {
-        if (at & 1) == 0 {
+        if !at.is_projection() {
             return false
         }
-        let row: WalkPath = s.parents[usize(at >> 1)]
+        let row: WalkPath = s.parents[at.projection_index()]
         if row.field != step {
             return false
         }
         at = row.parent
     }
-    return (at & 1) == 0 && at != 0 && s.locals[usize(at >> 1) - 1].start == lost.declared
+    return at.is_local() && s.locals[at.slot() - 1].start == lost.declared
 }
 
 // Whether an open loop started without the proof of `path`.
-fn (s: Walk).lost_here(path: u32) bool {
-    if path == 0 {
+fn (s: Walk).lost_here(path: Place) bool {
+    if path == NO_PLACE {
         return false
     }
     for lost in s.lost {
@@ -81,19 +81,19 @@ fn (s: mut Walk)->forget_lost(loop: u32) List<WalkDelta> {
                     continue
                 }
                 WalkLoss.Absence => {
-                    let path: u32 = s->lost_path(slot, i)
-                    if path != 0 {
+                    let path: Place = s->lost_path(slot, i)
+                    if path != NO_PLACE {
                         state.gone = s->refill(state.gone, path)
                     }
                     continue
                 }
                 WalkLoss.Proof => {}
             }
-            if state.present > s.lost[i].present && s.names_lost(s.lost[i], u32(slot) * 2) {
+            if state.present > s.lost[i].present && s.names_lost(s.lost[i], Place.local(slot)) {
                 state.present = s.lost[i].present
             }
-            var rest: u32 = state.present_field
-            for rest != 0 {
+            var rest: FieldSet = state.present_field
+            for rest != NO_FIELDS {
                 let link: WalkOmission = s.field_link(rest)
                 if s.names_lost(s.lost[i], link.field) {
                     state.present_field = s->refill(state.present_field, link.field)
@@ -101,7 +101,7 @@ fn (s: mut Walk)->forget_lost(loop: u32) List<WalkDelta> {
                 rest = link.prior
             }
             rest = state.emptied
-            for rest != 0 {
+            for rest != NO_FIELDS {
                 let link: WalkOmission = s.field_link(rest)
                 if s.names_lost(s.lost[i], link.field) {
                     state.emptied = s->filled(state.emptied, link.field)
@@ -112,7 +112,7 @@ fn (s: mut Walk)->forget_lost(loop: u32) List<WalkDelta> {
             if (
                 s.locals[slot - 1].writable
                 && state.sender.tells()
-                && s.names_lost(s.lost[i], u32(slot) * 2)
+                && s.names_lost(s.lost[i], Place.local(slot))
             ) {
                 state.sender = WalkSender.Unknown
             }
@@ -128,12 +128,12 @@ fn (s: mut Walk)->forget_lost(loop: u32) List<WalkDelta> {
 // `state` of the local in `slot` at a header that a pass may reach without
 // what `s.lost[i]` names, as where two branches meet.
 fn (s: mut Walk)->without(slot: usize, state: WalkState, i: usize) WalkState {
-    let path: u32 = s->lost_path(slot, i)
-    if path == 0 || state.once != Assignment.Ordinary {
+    let path: Place = s->lost_path(slot, i)
+    if path == NO_PLACE || state.once != Assignment.Ordinary {
         return state
     }
     var result: WalkState = state
-    if (path & 1) == 0 {
+    if !path.is_projection() {
         if !state.live && state.maybe {
             return state
         }
@@ -143,7 +143,7 @@ fn (s: mut Walk)->without(slot: usize, state: WalkState, i: usize) WalkState {
         if s.field_present(state.missing, path) {
             return state
         }
-        result.missing = s->omit(state.missing, path)
+        result.missing = s->add_field(state.missing, path)
     }
     if state.live && s.lost[i].taken != 0 {
         s.locals[slot - 1].take_statement = s.lost[i].taken
@@ -153,12 +153,12 @@ fn (s: mut Walk)->without(slot: usize, state: WalkState, i: usize) WalkState {
     return result
 }
 
-// The place in the local of `slot` that `s.lost[i]` names, or 0 for another's.
-fn (s: mut Walk)->lost_path(slot: usize, i: usize) u32 {
+// The place in the local of `slot` that `s.lost[i]` names, or NO_PLACE for another's.
+fn (s: mut Walk)->lost_path(slot: usize, i: usize) Place {
     if s.locals[slot - 1].start != s.lost[i].declared {
-        return 0
+        return NO_PLACE
     }
-    var path: u32 = u32(slot) * 2
+    var path = Place.local(slot)
     for j in (0..<s.lost[i].steps.len()).reversed() {
         let step: u32 = s.lost[i].steps[j]
         path = s->project(path, step)
@@ -226,13 +226,13 @@ fn (s: mut Walk)->lose_proofs(src: diag::Source) {
             s->unmarked_each_pass(src, slot, loop.reports)
         }
         if now.present < head.present {
-            s->lose(loop.start, u32(slot) * 2, now.present, WalkLoss.Proof)
+            s->lose(loop.start, Place.local(slot), now.present, WalkLoss.Proof)
         }
         if s.locals[slot - 1].writable && now.sender != head.sender && head.sender.tells() {
-            s->lose(loop.start, u32(slot) * 2, now.present, WalkLoss.Proof)
+            s->lose(loop.start, Place.local(slot), now.present, WalkLoss.Proof)
         }
-        var rest: u32 = head.present_field
-        for rest != 0 && rest != now.present_field {
+        var rest: FieldSet = head.present_field
+        for rest != NO_FIELDS && rest != now.present_field {
             let link: WalkOmission = s.field_link(rest)
             if !s.field_present(now.present_field, link.field) {
                 s->lose(loop.start, link.field, 0, WalkLoss.Proof)
@@ -240,7 +240,7 @@ fn (s: mut Walk)->lose_proofs(src: diag::Source) {
             rest = link.prior
         }
         rest = head.emptied
-        for rest != 0 && rest != now.emptied {
+        for rest != NO_FIELDS && rest != now.emptied {
             let link: WalkOmission = s.field_link(rest)
             if !s.field_present(now.emptied, link.field) {
                 s->lose(loop.start, link.field, now.present, WalkLoss.Proof)
@@ -263,10 +263,10 @@ fn (s: Walk).told_nothing(since: usize) bool {
 // a store must know whether a pass may find something to drop.
 fn (s: mut Walk)->lose_value(loop: u32, slot: usize, head: WalkState, now: WalkState) {
     if head.live != now.live && (head.live || !head.maybe) {
-        s->lose(loop, u32(slot) * 2, 0, WalkLoss.Value)
+        s->lose(loop, Place.local(slot), 0, WalkLoss.Value)
     }
-    var rest: u32 = now.missing
-    for rest != 0 && rest != head.missing {
+    var rest: FieldSet = now.missing
+    for rest != NO_FIELDS && rest != head.missing {
         let link: WalkOmission = s.field_link(rest)
         if !s.field_present(head.missing, link.field) {
             s->lose(loop, link.field, 0, WalkLoss.Value)
@@ -278,16 +278,16 @@ fn (s: mut Walk)->lose_value(loop: u32, slot: usize, head: WalkState, now: WalkS
     }
     // What waits for a sender must know that the next pass has it again.
     rest = head.gone
-    for rest != 0 && rest != now.gone {
+    for rest != NO_FIELDS && rest != now.gone {
         let link: WalkOmission = s.field_link(rest)
-        if now.gone == 0 || !s.missing_read(now.gone, link.field, true) {
+        if now.gone == NO_FIELDS || !s.missing_read(now.gone, link.field, true) {
             s->lose(loop, link.field, 0, WalkLoss.Absence)
         }
         rest = link.prior
     }
 }
 
-fn (s: mut Walk)->lose(loop: u32, path: u32, present: u8, kind: WalkLoss) {
+fn (s: mut Walk)->lose(loop: u32, path: Place, present: u8, kind: WalkLoss) {
     if !s.rewalks {
         s->stop_for(Stop.LoopState)
         return
@@ -305,9 +305,9 @@ fn (s: mut Walk)->lose(loop: u32, path: u32, present: u8, kind: WalkLoss) {
         }
     }
     var steps = List<u32>.new()
-    var at: u32 = path
-    for (at & 1) != 0 {
-        let row: WalkPath = s.parents[usize(at >> 1)]
+    var at: Place = path
+    for at.is_projection() {
+        let row: WalkPath = s.parents[at.projection_index()]
         if kind != WalkLoss.Proof && row.field == u32.MAX {
             // The arm that found this variant isn't found again by its path.
             s->stop_for(Stop.LoopState)
@@ -319,11 +319,11 @@ fn (s: mut Walk)->lose(loop: u32, path: u32, present: u8, kind: WalkLoss) {
     s.lost->push(
         WalkLost{
             loop: loop,
-            declared: s.locals[usize(at >> 1) - 1].start,
+            declared: s.locals[at.slot() - 1].start,
             steps: own steps,
             present: present,
             kind: kind,
-            taken: s.locals[usize(at >> 1) - 1].take_statement,
+            taken: s.locals[at.slot() - 1].take_statement,
         },
     )
     s.again = true
@@ -331,8 +331,8 @@ fn (s: mut Walk)->lose(loop: u32, path: u32, present: u8, kind: WalkLoss) {
 
 // Whether the place at `path` can owe its type `t` to a proof. In a loop an
 // error that says so waits in `loop_reports`: a later pass may lose the proof.
-fn (s: Walk).may_rest_on_proof(path: u32, t: checked::Type) bool {
-    return path != 0 && ((path & 1) != 0 || s.locals[usize(path >> 1) - 1].type != t)
+fn (s: Walk).may_rest_on_proof(path: Place, t: checked::Type) bool {
+    return path != NO_PLACE && (path.is_projection() || s.locals[path.slot() - 1].type != t)
 }
 
 fn (s: Walk).inside_loop() bool {
@@ -355,7 +355,7 @@ fn (s: mut Walk)->doubt_loop(src: diag::Source, a: ast::Arena, stmt: ast::Stmt) 
     var list = AccessList{ .. }
     ast::walk(stmt, a, mut list)
     for i in loop.rested..<s.rested.len() {
-        let path: u32 = s.rested[i]
+        let path: Place = s.rested[i]
         if s.root(path) > loop.limit || !s.proven_at_head(loop, path) {
             continue
         }
@@ -368,7 +368,7 @@ fn (s: mut Walk)->doubt_loop(src: diag::Source, a: ast::Arena, stmt: ast::Stmt) 
     }
 }
 
-fn (s: Walk).proven_at_head(loop: WalkLoop, path: u32) bool {
+fn (s: Walk).proven_at_head(loop: WalkLoop, path: Place) bool {
     let slot: usize = s.root(path)
     var state: WalkState = s.locals[slot - 1].state
     for i in loop.exits.start..<s.undo.len() {
@@ -377,7 +377,7 @@ fn (s: Walk).proven_at_head(loop: WalkLoop, path: u32) bool {
             break
         }
     }
-    if (path & 1) == 0 {
+    if !path.is_projection() {
         return state.present != 0
     }
     return s.field_present(state.present_field, path)

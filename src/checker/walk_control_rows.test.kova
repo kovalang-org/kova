@@ -158,19 +158,21 @@ test "a divergent loan checks both sources until the last read" {
         c.input,
         "view",
         0,
-        WalkBinding{ type: checked::STRING, live: false, owner: false, loan: 0, .. },
+        WalkBinding{ type: checked::STRING, live: false, owner: false, loan: NO_PLACE, .. },
     )
     var fork: WalkFork = s->fork()
-    for loan in [u32(2), u32(4)] {
+    for loan in [Place.local(1), Place.local(2)] {
         s->update(3, WalkState{ loan: loan, .. })
         s->arm(mut fork)
     }
     s->join(fork)
-    testing::expect(s.running() && s.origin(6) == 6)
-    testing::expect(s.overlap(2, 6) && s.overlap(4, 6))
-    s->invalidate(4, 0)
+    testing::expect(s.running() && s.origin(Place.local(3)) == Place.local(3))
+    testing::expect(
+        s.overlap(Place.local(1), Place.local(3)) && s.overlap(Place.local(2), Place.local(3)),
+    )
+    s->invalidate(Place.local(2), 0)
     testing::expect(s.running() && s.locals[2].state.invalid)
-    s->read_path(6, false, true)
+    s->read_path(Place.local(3), false, true)
     testing::expect(s.reason == Stop.UnavailableValue)
 }
 
@@ -183,21 +185,27 @@ test "a loan retired by a back edge cannot be read in another iteration" {
             c.input,
             "v",
             0,
-            WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 2, .. },
+            WalkBinding{
+                type: checked::STRING,
+                live: true,
+                owner: false,
+                loan: Place.local(1),
+                ..
+            },
         )
-        s->read_path(4, false, true)
+        s->read_path(Place.local(2), false, true)
         let exits: WalkFork = s->fork()
         s.loop_number = 1
         s.edges->push(WalkLoop{ exits: exits, limit: 2, scopes: 0, guards: 0, .. })
         if early {
-            s->read_path(4, false, true)
+            s->read_path(Place.local(2), false, true)
         }
-        s->invalidate(2, 0)
+        s->invalidate(Place.local(1), 0)
         s->edge()
         if !early {
             testing::expect(s.running())
             s->rollback(exits.start)
-            s->read_path(4, false, true)
+            s->read_path(Place.local(2), false, true)
         }
         testing::expect(s.reason == Stop.LoopState)
     }
@@ -218,28 +226,31 @@ test "integer match coverage counts disjoint ranges beyond a machine word" {
 
 test "projected optional proofs intersect by path, not insertion order" {
     var s = Walk{ out: checked::Bodies.new(), .. }
-    let a: u32 = s->add_proof(1, 3)
-    let b: u32 = s->add_proof(3, 1)
-    let c: u32 = s->add_proof(b, 5)
-    let shared: u32 = s->common_fields(a, c)
-    testing::expect(s.field_present(shared, 1) && s.field_present(shared, 3))
-    testing::expect(!s.field_present(shared, 5))
-    testing::expect(s->common_fields(a, 3) == 3)
+    let x = Place.projection(0)
+    let y = Place.projection(1)
+    let z = Place.projection(2)
+    let a: FieldSet = s->add_field(FieldSet.single(x), y)
+    let b: FieldSet = s->add_field(FieldSet.single(y), x)
+    let c: FieldSet = s->add_field(b, z)
+    let shared: FieldSet = s->common_fields(a, c)
+    testing::expect(s.field_present(shared, x) && s.field_present(shared, y))
+    testing::expect(!s.field_present(shared, z))
+    testing::expect(s->common_fields(a, FieldSet.single(y)) == FieldSet.single(y))
 }
 
 test "a field moved on either live arm cannot be read after the join" {
     var s = Walk{ out: checked::Bodies.new(), .. }
-    let before = WalkState{ missing: 1, .. }
-    let other = WalkState{ missing: 3, .. }
+    let before = WalkState{ missing: FieldSet.single(Place.projection(0)), .. }
+    let other = WalkState{ missing: FieldSet.single(Place.projection(1)), .. }
     let state: WalkState = s->combine(
         1,
         before,
         other,
         WalkFork{ start: 0, saved: 0, outer: 0, .. },
     )
-    testing::expect(s.running() && s.field_present(state.missing, 1))
-    testing::expect(s.field_present(state.missing, 3))
-    testing::expect(!s.field_present(state.missing, 5))
+    testing::expect(s.running() && s.field_present(state.missing, Place.projection(0)))
+    testing::expect(s.field_present(state.missing, Place.projection(1)))
+    testing::expect(!s.field_present(state.missing, Place.projection(2)))
     s.events.enabled = true
     s->combine(1, before, other, WalkFork{ start: 0, saved: 0, outer: 0, .. })
     testing::expect(s.pending == Stop.None)
@@ -306,21 +317,21 @@ test "writing a parent retires its descendants but not its sibling or its payloa
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "x", 0, test_var(checked::BOOL))
-    let parent: u32 = s->project(2, 1)
-    let child: u32 = s->project(parent, 2)
-    let other: u32 = s->project(2, 3)
-    let pair: u32 = s->add_proof(parent, child)
-    let all: u32 = s->add_proof(pair, other)
+    let parent: Place = s->project(Place.local(1), 1)
+    let child: Place = s->project(parent, 2)
+    let other: Place = s->project(Place.local(1), 3)
+    let pair: FieldSet = s->add_field(FieldSet.single(parent), child)
+    let all: FieldSet = s->add_field(pair, other)
     s.locals[0].state.present_field = all
     let fork: WalkFork = s->fork()
     s->write_place(parent, WalkWrite.Payload)
-    let surviving: u32 = s.locals[0].state.present_field
+    let surviving: FieldSet = s.locals[0].state.present_field
     testing::expect(s.running() && !s.field_present(surviving, child))
     testing::expect(s.field_present(surviving, parent) && s.field_present(surviving, other))
     s->rollback(fork.start)
     testing::expect(s.locals[0].state.present_field == all)
     s->write_place(parent, WalkWrite.Replace)
-    testing::expect(s.locals[0].state.present_field == other)
+    testing::expect(s.locals[0].state.present_field == FieldSet.single(other))
 }
 
 test "else-if tests precede the blocks without changing their parents" {
@@ -350,11 +361,11 @@ test "a short-circuit write cannot recreate the left guard on arrival" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "x", 0, test_var(checked::BOOL))
-    let field: u32 = s->project(2, 1)
+    let field: Place = s->project(Place.local(1), 1)
     let t: checked::Type = checked::BOOL.optional()
     s.limit = 1
     s->prove_test(field, 1, false)
-    s->write_place(2, WalkWrite.Borrow)
+    s->write_place(Place.local(1), WalkWrite.Borrow)
     s->finish_test(0)
     s->prove_test(field, 1, false)
     s->guard_arrival(0)
@@ -399,12 +410,12 @@ test "a variant proof survives a sibling replacement, not a live join" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "x", 0, test_var(checked::BOOL))
-    let tag: u32 = s->case_proof(2)
-    let field: u32 = s->project(2, 1)
+    let tag: Place = s->case_proof(Place.local(1))
+    let field: Place = s->project(Place.local(1), 1)
     s->write_place(field, WalkWrite.Replace)
     testing::expect(s.field_present(s.locals[0].state.present_field, tag))
     var fork: WalkFork = s->fork()
-    s->write_place(2, WalkWrite.Replace)
+    s->write_place(Place.local(1), WalkWrite.Replace)
     s->arm(mut fork)
     testing::expect(s.field_present(s.locals[0].state.present_field, tag))
     s->arm(mut fork)
@@ -472,20 +483,20 @@ test "a loop retires a loan on exit but not in a disjoint branch" {
         c.input,
         "view",
         0,
-        WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 2, .. },
+        WalkBinding{ type: checked::STRING, live: true, owner: false, loan: Place.local(1), .. },
     )
     var branch: WalkFork = s->fork()
     var exits: WalkFork = s->fork()
     exits.arms = 1
     s.loop_number = 1
     s.edges->push(WalkLoop{ exits: exits, limit: 2, scopes: 0, guards: 0, .. })
-    s->invalidate_views(2)
+    s->invalidate_views(Place.local(1))
     s->edge()
     s->join_loop()
-    testing::expect(!s->record_read(4, false, true))
+    testing::expect(!s->record_read(Place.local(2), false, true))
     s.terminal = true
     s->arm(mut branch)
-    testing::expect(s->record_read(4, false, true) && s.running())
+    testing::expect(s->record_read(Place.local(2), false, true) && s.running())
 }
 
 test "a bad match keeps later diagnostics and publishes no rows" {
@@ -609,10 +620,10 @@ test "a guard read before replacement matters on re-entry, not on break" {
     for exits in [true, false] {
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->bind(c.input, "x", 0, test_var(checked::BOOL.optional()))
-        s.refinements->push(WalkGuard{ read_in: 1, path: 2, .. })
+        s.refinements->push(WalkGuard{ read_in: 1, path: Place.local(1), .. })
         let fork: WalkFork = s->fork()
         s.edges->push(WalkLoop{ number: 1, exits: fork, limit: 1, scopes: 0, guards: 1, .. })
-        s->write_place(2, WalkWrite.Replace)
+        s->write_place(Place.local(1), WalkWrite.Replace)
         if exits {
             s->break_edge()
             testing::expect(s.running())
@@ -645,15 +656,15 @@ test "alternative exits keep just the optional layers they both proved" {
     var fork: WalkFork = s->fork()
     for count in [u32(2), u32(1)] {
         for _ in 0..<count {
-            s->prove_test(2, 1, false)
+            s->prove_test(Place.local(1), 1, false)
         }
         s->branch_proofs(0)
         testing::expect(s.refinements.len() == 0)
-        testing::expect(s.narrow(2, outer).depth() == 2 - u8(count))
+        testing::expect(s.narrow(Place.local(1), outer).depth() == 2 - u8(count))
         s->arm(mut fork)
     }
     s->join(fork)
-    testing::expect(s.narrow(2, outer) == inner && s.running())
+    testing::expect(s.narrow(Place.local(1), outer) == inner && s.running())
 }
 
 test "checked integer to float injects the conversion at the same site" {
@@ -748,7 +759,7 @@ test "a callback captures a wrapper and reads its proven payload" {
     s->bind(c.input, "n", 0, test_var(wrapper))
     s->add_local(checked::Local{ name: s.out->intern("n"), type: wrapper, mutable: true, .. })
     s.locals[0].state.present = 1
-    s.refinements->push(WalkGuard{ path: 2, .. })
+    s.refinements->push(WalkGuard{ path: Place.local(1), .. })
     s.loop_number = 1
     let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
     testing::expect(result == checked::BOOL && s.no_gaps())
@@ -996,23 +1007,33 @@ test "a place counts the proofs above it, and its own where its value is read" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "x", 0, test_var(checked::BOOL))
-    let tag: u32 = s->case_proof(2)
+    let tag: Place = s->case_proof(Place.local(1))
     s.cases->push(
-        WalkCase{ proof: tag, path: 2, owner: 0, variant: 0, arm: checked::ArmId.of(0), .. },
+        WalkCase{
+            proof: tag,
+            path: Place.local(1),
+            owner: 0,
+            variant: 0,
+            arm: checked::ArmId.of(0),
+            ..
+        },
     )
-    let field: u32 = s->project(2, 1)
-    let part: u32 = s->project(field, 2)
-    s.locals[0].state.present_field = s->add_proof(s.locals[0].state.present_field, field)
-    testing::expect(s.proofs_over(2, false) == 0 && s.proofs_over(2, true) == 1)
+    let field: Place = s->project(Place.local(1), 1)
+    let part: Place = s->project(field, 2)
+    let proven: FieldSet = s.locals[0].state.present_field
+    s.locals[0].state.present_field = s->add_field(proven, field)
+    testing::expect(
+        s.proofs_over(Place.local(1), false) == 0 && s.proofs_over(Place.local(1), true) == 1,
+    )
     testing::expect(s.proofs_over(field, false) == 1 && s.proofs_over(field, true) == 2)
     testing::expect(s.proofs_over(part, false) == 2)
     // A sibling's change ends neither; the field's ends its own, the whole's both.
-    let sibling: u32 = s->project(2, 3)
+    let sibling: Place = s->project(Place.local(1), 3)
     s->write_place(sibling, WalkWrite.Replace)
     testing::expect(s.proofs_over(part, true) == 2)
     s->write_place(field, WalkWrite.Replace)
     testing::expect(s.proofs_over(part, true) == 1)
-    s->write_place(2, WalkWrite.Replace)
+    s->write_place(Place.local(1), WalkWrite.Replace)
     testing::expect(s.proofs_over(part, true) == 0)
 }
 
@@ -1034,7 +1055,9 @@ test "a way out of a group takes back what its tasks write at the end" {
                 } else {
                     s.results->push(WalkResult{ state: WalkState{ .. }, scope: 2, .. })
                 }
-                s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, given: u32(i + 1), .. })
+                s.loans->push(
+                    WalkLoan{ depth: 0, path: Place.local(1), write: true, given: u32(i + 1), .. },
+                )
             }
             s->break_edge()
             let after: WalkState = s.locals[0].state

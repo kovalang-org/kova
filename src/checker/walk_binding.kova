@@ -99,7 +99,7 @@ fn (s: mut Walk)->binding_statement(
                 } else {
                     s.let_value = s.pointer_cast
                 }
-                s.beside = 0
+                s.beside = NO_FIELDS
                 s.cast_type = t
                 let got: checked::Type
                 if t == any && s.float_alone(b, src, a, decl.value) {
@@ -168,7 +168,7 @@ fn (s: mut Walk)->binding_statement(
                 }
                 s->local_rules(mut b, src, a, decl, t)
             }
-            let loan: u32
+            let loan: Place
             if decl.value != null {
                 // Only the success payload can be a copied view.
                 if s.running() && !s.dead {
@@ -190,9 +190,9 @@ fn (s: mut Walk)->binding_statement(
                     return
                 }
             } else {
-                loan = 0
+                loan = NO_PLACE
             }
-            if loan != 0 && loan == u32(s.inline_move.slot) * 2 {
+            if loan != NO_PLACE && loan == Place.local(s.inline_move.slot) {
                 s.inline_move.kept = true
             }
             s.drops->transfer()
@@ -238,8 +238,8 @@ fn (s: mut Walk)->binding_statement(
                     return
                 }
             }
-            if loan != 0 && s.root(loan) < s.locals.len() {
-                let world: u32 = s.locals[s.root(loan) - 1].world
+            if loan != NO_PLACE && s.root(loan) < s.locals.len() {
+                let world: Place = s.locals[s.root(loan) - 1].world
                 s.locals[s.locals.len() - 1].world = world
             }
             if limited {
@@ -252,10 +252,10 @@ fn (s: mut Walk)->binding_statement(
             }
             // A result may borrow a constant on success but its error
             // still lives in this local. Never let that arm escape as static.
-            if loan != 0 && s.beside != 0 {
-                var rest: u32 = s.beside
-                s.beside = 0
-                for rest != 0 {
+            if loan != NO_PLACE && s.beside != NO_FIELDS {
+                var rest: FieldSet = s.beside
+                s.beside = NO_FIELDS
+                for rest != NO_FIELDS {
                     let link: WalkOmission = s.field_link(rest)
                     if !s->join_source(s.locals.len(), link.field) {
                         s->stop_for(Stop.ViewEscape)
@@ -263,7 +263,7 @@ fn (s: mut Walk)->binding_statement(
                     }
                     rest = link.prior
                 }
-            } else if loan != 0 && loan == u32(s.locals.len()) * 2 {
+            } else if loan != NO_PLACE && loan == Place.local(s.locals.len()) {
                 if !t.is_union() {
                     s.locals[s.locals.len() - 1].static_loan = true
                 } else if s.value != null && !s.null_lender(s.out.expr(s.value)) {
@@ -272,11 +272,11 @@ fn (s: mut Walk)->binding_statement(
             }
             // A lending call owns its failure. A binding made by reading
             // another result instead borrows both arms from that result.
-            if loan != 0 && t.is_union() && s.view && s.value != null && b.owns_error(t) {
+            if loan != NO_PLACE && t.is_union() && s.view && s.value != null && b.owns_error(t) {
                 match s.out.expr(s.value).kind {
                     checked::ExprKind.Call => {
                         let field: u32 = s.names->identify("error").index
-                        let error_path: u32 = s->project(u32(s.locals.len()) * 2, field)
+                        let error_path: Place = s->project(Place.local(s.locals.len()), field)
                         s.locals[s.locals.len() - 1].owned_error = error_path
                     }
                     _ => {}
@@ -324,7 +324,7 @@ fn (s: mut Walk)->binding_statement(
                     ..
                 },
             )
-            if s.events.enabled && loan != 0 {
+            if s.events.enabled && loan != NO_PLACE {
                 s.events.borrowed->push(number)
             }
             // Installation checks whether an owned result is live. The
@@ -425,7 +425,7 @@ fn (s: mut Walk)->binding_statement(
             let time: bool = op != null && !t.is_number() && b.time_value(t)
             var func: ?u32 = null
             var types = checked::Run<checked::Type>{ .. }
-            let target: u32 = s.path
+            let target: Place = s.path
             if (
                 ((op == ast::BinOp.Add && !t.is_number()) || (op == null && t == checked::STRING))
                 && s->join_write(mut b, src, a, stmt.value, written, target, t)
@@ -450,13 +450,12 @@ fn (s: mut Walk)->binding_statement(
             let custom: bool = op != null && !time && !b.builtin_compound_assignment(t, op)
             s->assignment_target_fact(b, t, op == null)
             let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps)
-            var several: u32 = 0
+            var several: FieldSet = NO_FIELDS
             if (
                 stmt.value.op == null
-                && target != 0
-                && (target & 1) == 0
-                && s.locals[usize(target >> 1) - 1].state.once == Assignment.Unset
-                && !s.locals[usize(target >> 1) - 1].writable
+                && target.is_local()
+                && s.locals[target.slot() - 1].state.once == Assignment.Unset
+                && !s.locals[target.slot() - 1].writable
             ) {
                 let held: WalkPassed = s->passing(a, stmt.value.value)
                 let outer: ?u32 = s.let_value
@@ -464,7 +463,7 @@ fn (s: mut Walk)->binding_statement(
                 s->view_sink(mut b, src, a, stmt.value.value, t, true)
                 s.let_value = outer
                 several = s->passed_places(held)
-                if s.running() && s.view && s.path == 0 {
+                if s.running() && s.view && s.path == NO_PLACE {
                     let source: ast::ExprKind = a.expr(stmt.value.value.strip_parens(a)).kind
                     if (
                         s.static_return(b, src, a, source)
@@ -507,9 +506,8 @@ fn (s: mut Walk)->binding_statement(
                     op == ast::BinOp.Mul
                     && right.is_float()
                     && written == lhs
-                    && target != 0
-                    && (target & 1) == 0
-                    && s.locals[usize(target >> 1) - 1].writable
+                    && target.is_local()
+                    && s.locals[target.slot() - 1].writable
                 ) {
                     s->scaled_span(
                         b,
@@ -539,9 +537,7 @@ fn (s: mut Walk)->binding_statement(
                 }
             } else {
                 s->sink_expr(mut b, src, a, stmt.value.value, t, stmt.value.op == null)
-                if (
-                    s.reason == Stop.ChoiceAsValue && op == null && target != 0 && (target & 1) == 0
-                ) {
+                if s.reason == Stop.ChoiceAsValue && op == null && target.is_local() {
                     s->choice_sink(src, a, stmt.value.value)
                 }
                 if (
@@ -601,7 +597,7 @@ fn (s: mut Walk)->binding_statement(
                 if t.is_union() && s.running() {
                     s->replace_result(b, t, target)
                 }
-                if target != 0 && (target & 1) == 0 && path.count != 0 {
+                if target.is_local() && path.count != 0 {
                     s->write_place(target, WalkWrite.Payload)
                 } else {
                     s->write_place(target, WalkWrite.Replace)
@@ -611,25 +607,27 @@ fn (s: mut Walk)->binding_statement(
             }
             if (
                 s.reason == Stop.BlockedAccess
-                && target != 0
+                && target != NO_PLACE
                 && s->binding_conflict(b, src, a, target, written, false)
             ) {
                 s.reason = Stop.None
                 return
             }
-            if target != 0 && s.running() {
+            if target != NO_PLACE && s.running() {
                 s->target_rules(mut b, target, t, src, a, stmt.value, through || view)
             }
             if s->slice_storage(b, t) {
                 let slot: usize = s.root(target)
                 if (
                     slot == 0
-                    || target != u32(slot) * 2
+                    || target != Place.local(slot)
                     || s.locals[slot - 1].state.once != Assignment.Unset
                 ) {
                     s->stop_for(Stop.SliceStorage)
                 }
-            } else if target != 0 && s.locals[s.root(target) - 1].state.once == Assignment.Unset {
+            } else if (
+                target != NO_PLACE && s.locals[s.root(target) - 1].state.once == Assignment.Unset
+            ) {
                 s->slice_ends(
                     b,
                     src,
@@ -643,18 +641,18 @@ fn (s: mut Walk)->binding_statement(
             if s.reason == Stop.SliceStorage && s.settled_slice(b, target) {
                 s->slice_word(src, a, written)
             }
-            if s.iteration.outline.active && target != 0 {
+            if s.iteration.outline.active && target != NO_PLACE {
                 s->pass_use(s.root(target), stmt.value.op != null, true, false)
             }
             if (
-                (target & 1) != 0
+                target.is_projection()
                 && s.running()
                 && s.locals[s.root(target) - 1].state.once != Assignment.Ordinary
             ) {
                 s->once_field_write(b, src, a, stmt.value, target)
                 return
             }
-            if target != 0 && s.running() {
+            if target != NO_PLACE && s.running() {
                 let owner: WalkLocal = s.locals[s.root(target) - 1]
                 if !owner.writable && owner.state.once == Assignment.Ordinary {
                     if s.settled_slice(b, target) {
@@ -667,7 +665,7 @@ fn (s: mut Walk)->binding_statement(
                     if (
                         s.running()
                         && op == null
-                        && s.path != 0
+                        && s.path != NO_PLACE
                         && s.root(s.path) <= s.parameters
                         && !s.locals[s.root(s.path) - 1].owned
                         && !s->plain(b, t)
@@ -684,17 +682,17 @@ fn (s: mut Walk)->binding_statement(
                 s.running()
                 && op == null
                 && t == checked::STRING
-                && s.path != 0
-                && target != 0
+                && s.path != NO_PLACE
+                && target != NO_PLACE
                 && s.locals[s.root(target) - 1].writable
             ) {
                 if s.unmarked_string(b, a, stmt.value.value) {
                     s->unmarked(b, src, a, stmt.value.value, "into `${source_of(src,a,written)}`")
                 } else if s.view && s->borrowed_binding(b, src, a, stmt.value.value, t, true) {
                     // An item, which what holds it keeps. Told once.
-                    s.path = 0
+                    s.path = NO_PLACE
                     s.view = false
-                } else if s.view || s.locals[s.root(s.path) - 1].state.loan != 0 {
+                } else if s.view || s.locals[s.root(s.path) - 1].state.loan != NO_PLACE {
                     s->reject_view(
                         b,
                         src,
@@ -706,17 +704,11 @@ fn (s: mut Walk)->binding_statement(
                     )
                 }
             }
-            if (
-                s.running()
-                && target != 0
-                && (target & 1) == 0
-                && s.value != null
-                && s.value == s.narrowed
-            ) {
-                s->world_escape(b, src, a, stmt.value, usize(target >> 1))
+            if s.running() && target.is_local() && s.value != null && s.value == s.narrowed {
+                s->world_escape(b, src, a, stmt.value, target.slot())
             }
             let standing: WalkState
-            if target != 0 {
+            if target != NO_PLACE {
                 standing = s.locals[s.root(target) - 1].state
             } else {
                 standing = WalkState{ .. }
@@ -731,15 +723,20 @@ fn (s: mut Walk)->binding_statement(
                 s.drops.scopes[s.drops.scopes.len() - 1].statement,
                 several,
             )
-            if s.reason == Stop.WorkerWorld && s.group != null && target != 0 && !s.has_refusal() {
+            if (
+                s.reason == Stop.WorkerWorld
+                && s.group != null
+                && target != NO_PLACE
+                && !s.has_refusal()
+            ) {
                 s->worker_world(b, src, a, stmt.value.target, target)
             }
-            if s.running() && target != 0 && (target & 1) == 0 {
-                let slot = usize(target >> 1)
+            if s.running() && target.is_local() {
+                let slot: usize = target.slot()
                 let declared: checked::Type = s.locals[slot - 1].type
                 if (
                     declared.is_union()
-                    && s.locals[slot - 1].state.loan != 0
+                    && s.locals[slot - 1].state.loan != NO_PLACE
                     && !s->result_loan(b, src, a, stmt.value, slot, declared)
                 ) {
                     s->stop(202)
@@ -761,7 +758,7 @@ fn (s: mut Walk)->binding_statement(
                 // Only a stable field path can carry a proof across reads.
                 let slot: usize = s.root(target)
                 var state: WalkState = s.locals[slot - 1].state
-                state.present_field = s->add_proof(state.present_field, target)
+                state.present_field = s->add_field(state.present_field, target)
                 s->update(slot, state)
             }
             if s.running() {
@@ -863,7 +860,7 @@ fn (s: mut Walk)->parameters_for(b: BodyInput, src: diag::Source, f: ast::Fn) {
             type: t,
             live: true,
             owner: owner,
-            loan: 0,
+            loan: NO_PLACE,
             writable: mode != null,
             parameter: true,
         }
@@ -906,13 +903,13 @@ fn (s: mut Walk)->assignment_row(
     src: diag::Source,
     a: ast::Assign,
     t: checked::Type,
-    target: u32,
+    target: Place,
     path: checked::Run<checked::PathStep>,
     func: ?u32,
     types: checked::Run<checked::Type>,
 ) {
     let value: ?checked::ExprId = s.value
-    if value == null || target == 0 {
+    if value == null || target == NO_PLACE {
         s->missing(Stop.Other{ site: 1503 })
         return
     }

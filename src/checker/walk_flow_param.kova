@@ -17,7 +17,7 @@ fn (s: mut Walk)->move_at(
     if (
         s.running()
         && !s.view
-        && (s.path & 1) != 0
+        && s.path.is_projection()
         && b.params.len() == 1
         && s.method != null
         && s.root(s.path) == 1
@@ -27,7 +27,7 @@ fn (s: mut Walk)->move_at(
         // An explicit take may instead suggest removing `own`. That edit
         // needs a proof about later uses of the binding and its root.
         if !explicit && s->receiver_move(b, src, a, e, t) {
-            s.path = 0
+            s.path = NO_PLACE
             return
         }
     }
@@ -49,15 +49,15 @@ fn (s: mut Walk)->move_at(
     if (
         explicit
         && s.running()
-        && s.path != 0
+        && s.path != NO_PLACE
         && (
             s.view
             || !s.locals[s.root(s.path) - 1].owned
-            || s.locals[s.root(s.path) - 1].state.loan != 0
+            || s.locals[s.root(s.path) - 1].state.loan != NO_PLACE
         )
         && s->borrowed_binding(b, src, a, e, t, false)
     ) {
-        s.path = 0
+        s.path = NO_PLACE
         s.view = false
         return
     }
@@ -77,7 +77,7 @@ fn (s: mut Walk)->move_at(
     s->take(b, t, explicit)
     if s.reason == Stop.NotOwned && s->returned_parameter(b, src, a, e, t) {
         s.reason = Stop.None
-        s.path = 0
+        s.path = NO_PLACE
     }
     if s.reason == Stop.NotOwned {
         if sink != null {
@@ -117,7 +117,7 @@ fn (s: mut Walk)->move_at(
     }
     if s.reason == Stop.PartialMove && s->blocked_field(b, src, a, e, t, explicit) {
         s.reason = Stop.None
-        s.path = 0
+        s.path = NO_PLACE
     }
 }
 
@@ -168,7 +168,7 @@ fn (s: mut Walk)->items_moved(
         !s.running()
         || s.view
         || !s.in_own_items(b)
-        || s.path != u32(slot) * 2
+        || s.path != Place.local(slot)
         || s->plain(b, t)
         || s.is_items_arg(a, e)
     ) {
@@ -188,7 +188,7 @@ fn (s: mut Walk)->items_moved(
         "`${x}` holds the items `${b.name}` takes with `own`, which go on whole only where `own []T` takes them, so they can't be moved ${sink.into}",
         "read them where they lie, as `${x}[i]` or `for x in ${x}`; to keep them, move them into a list: `List<${item}>.from(own ${x})`",
     )
-    s.path = 0
+    s.path = NO_PLACE
     return true
 }
 
@@ -231,7 +231,7 @@ fn (s: mut Walk)->held_item(
     }
     let root: String = source_of(src, a, holder)
     let take: String
-    if s.path == 0 {
+    if s.path == NO_PLACE {
         take = "name `${root}` in a `var` first, and take the item out of that"
     } else {
         take = "take it out with `mem::replace(mut ${place}, …)`, which leaves another in its place"
@@ -249,7 +249,7 @@ fn (s: mut Walk)->held_item(
         "`${x}` is ${what} `${root}`, which still holds it, so it can't be moved out",
         own fix,
     )
-    s.path = 0
+    s.path = NO_PLACE
     s.view = false
     return true
 }
@@ -369,7 +369,7 @@ fn (s: mut Walk)->borrowed_binding(
     let held: String = b.table_type_name(t, src)
     let slot: usize = s.root(s.path)
     let local: WalkLocal = s.locals[slot - 1]
-    if local.state.loan != 0 {
+    if local.state.loan != NO_PLACE {
         return t == checked::STRING && s->given_view(src, a, e, slot, local)
     }
     if local.type.is_union() || s.child || s.drops.scopes.len() == 0 || s.root_stmts.count == 0 {
@@ -403,8 +403,8 @@ fn (s: mut Walk)->borrowed_binding(
         }
         ast::Stmt.Assign => {
             let write: ast::Assign = stmt.value
-            let target: u32 = s.path_of(src, a, write.target)
-            if target == 0 || (target & 1) != 0 || write.op != null || write.go_more != null {
+            let target: Place = s.path_of(src, a, write.target)
+            if !target.is_local() || write.op != null || write.go_more != null {
                 return false
             }
             let dest: usize = s.root(target)
@@ -496,7 +496,7 @@ fn (s: mut Walk)->borrowed_binding(
         }
         let ty: String = b.table_type_name(local.type, src)
         let take: ?String = s.parameter_take(b, src, local, root, ty)
-        if (s.path & 1) != 0 {
+        if s.path.is_projection() {
             code = "move-field"
             message = "this moves `${x}`, ${diag::an(held)}, out of the parameter `${root}`, which only borrows its value"
         } else {
@@ -508,7 +508,7 @@ fn (s: mut Walk)->borrowed_binding(
         if slot > s.parameters || local.owned || s.path_of(src, a, e) != s.path {
             return false
         }
-        if (s.path & 1) != 0 {
+        if s.path.is_projection() {
             code = "move-field"
             message = "this moves `${x}`, ${diag::an(held)}, out of the `mut` parameter `${root}`, whose value the caller still owns: something must stay behind"
         } else {
@@ -560,11 +560,11 @@ fn (s: mut Walk)->given_view(
     if (
         s.child
         || s.drops.scopes.len() == 0
-        || local.state.sources != 0
+        || local.state.sources != NO_FIELDS
         || local.writable
         || local.type != checked::STRING
         || slot <= s.parameters
-        || s.path != u32(slot) * 2
+        || s.path != Place.local(slot)
     ) {
         return false
     }
@@ -583,15 +583,20 @@ fn (s: mut Walk)->given_view(
     if given == null || given.place != e {
         return false
     }
-    let loan: u32 = local.state.loan
+    let loan: Place = local.state.loan
     let root: usize = s.root(loan)
     let owner: WalkLocal = s.locals[root - 1]
     let place: String
     let give: String
-    if root <= s.parameters && !owner.owned && owner.type == checked::STRING && (loan & 1) == 0 {
+    if (
+        root <= s.parameters
+        && !owner.owned
+        && owner.type == checked::STRING
+        && !loan.is_projection()
+    ) {
         place = s.parameter_name(root).clone()
         give = ""
-    } else if root > s.parameters && root < slot && owner.owned && (loan & 1) != 0 {
+    } else if root > s.parameters && root < slot && owner.owned && loan.is_projection() {
         let init: ?ast::ExprRef = s.binding_value(a, slot)
         if init == null || s.path_of(src, a, init) != loan || !s.fixed_address(loan) {
             return false
@@ -625,7 +630,7 @@ fn (s: mut Walk)->parameter_call(
     if b.types.capability_of(t) != null {
         // No parameter can own one: `own std::Io` is refused where it is
         // declared, and a type parameter at the call.
-        s.path = 0
+        s.path = NO_PLACE
         return
     }
     // A call alias takes precedence over either operand's move error.
@@ -634,7 +639,7 @@ fn (s: mut Walk)->parameter_call(
             return
         }
     }
-    if t == checked::STRING && (s.view || s.locals[s.root(s.path) - 1].state.loan != 0) {
+    if t == checked::STRING && (s.view || s.locals[s.root(s.path) - 1].state.loan != NO_PLACE) {
         let decl: tables::SignatureRow!tables::RowError = b.types.signature_at(callee)
         if (
             decl.error == null
@@ -658,7 +663,7 @@ fn (s: mut Walk)->parameter_call(
     let l: WalkLocal = s.locals[slot - 1]
     if (
         l.owned
-        || l.state.loan != 0
+        || l.state.loan != NO_PLACE
         || l.type.is_optional()
         || l.type.is_union()
         || t.is_optional()
@@ -694,7 +699,7 @@ fn (s: mut Walk)->parameter_call(
     }
     let message: String
     let take: ?String
-    let field: bool = (s.path & 1) != 0
+    let field: bool = s.path.is_projection()
     if l.writable {
         if !close && t != checked::STRING {
             return
@@ -731,7 +736,7 @@ fn (s: mut Walk)->parameter_call(
     } else {
         s.reports->add(src, node.start, "move-parameter", own message, own fix)
     }
-    s.path = 0
+    s.path = NO_PLACE
 }
 
 // The item that `xs[i]`, `xs[i].a` or `xs[i].a.b` names or lies in.
@@ -800,7 +805,7 @@ fn (s: mut Walk)->item_sink(
             || holder.is_optional()
             || id == null
             || !b.types.holds(id)
-            || s.path_of(src, a, object) == 0
+            || s.path_of(src, a, object) == NO_PLACE
         ) {
             return
         }
@@ -822,7 +827,7 @@ fn (s: mut Walk)->item_sink(
                 "${what}, which `${b.name}` takes with `own`, and moving its items out one by one is not built yet",
                 "${copy}; or move them all into a list, `var ${ys} = List<${item}>.from(own ${root})`, and take one out of that: `${ys}->pop()` gives the last item, and `mem::replace(mut ${ys}[i], …)` leaves another in its place",
             )
-            s.path = 0
+            s.path = NO_PLACE
             s.view = false
             return
         }
@@ -862,7 +867,7 @@ fn (s: mut Walk)->item_sink(
         return
     }
     s.reports->add(src, node.start, "move-item", own message, own fix)
-    s.path = 0
+    s.path = NO_PLACE
     s.view = false
 }
 
@@ -903,7 +908,11 @@ fn (b: BodyInput).return_replacement(field: String, t: checked::Type) ?String {
 fn (s: mut Walk)->error_of_moved(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
     let slot: usize = s.root(s.path)
     let local: WalkLocal = s.locals[slot - 1]
-    if s.parent(s.path) != u32(slot) * 2 || !local.type.is_union() || local.state.missing == 0 {
+    if (
+        s.parent(s.path) != Place.local(slot)
+        || !local.type.is_union()
+        || local.state.missing == NO_FIELDS
+    ) {
         return false
     }
     let k: ast::ExprKind = a.expr(e).kind
@@ -936,7 +945,7 @@ fn (s: mut Walk)->blocked_field(
     t: checked::Type,
     explicit: bool,
 ) bool {
-    if (s.path & 1) == 0 || s.child || !b.display_ready(t, 0) || s.drops.scopes.len() == 0 {
+    if !s.path.is_projection() || s.child || !b.display_ready(t, 0) || s.drops.scopes.len() == 0 {
         return false
     }
     if explicit && s->error_of_moved(src, a, e) {
@@ -959,7 +968,7 @@ fn (s: mut Walk)->blocked_field(
     let root = String.over(
         s.out.text(s.out.local_row(checked::LocalId.of(s.local_base + local.index)).name),
     )
-    let parent: u32 = s.parent(s.path)
+    let parent: Place = s.parent(s.path)
     var steps = List<checked::Part>.new()
     let container: checked::Type = s.move_path(b, local.type, parent, mut steps)
     let field: String = source_of(src, a, e)
@@ -1080,7 +1089,7 @@ fn (s: mut Walk)->optional_part(
     e: ast::ExprRef,
     t: checked::Type,
 ) bool {
-    if (s.path & 1) == 0 || s.child || !b.display_ready(t, 0) {
+    if !s.path.is_projection() || s.child || !b.display_ready(t, 0) {
         return false
     }
     let k: ast::ExprKind = s.access_kind(src, a, e)
@@ -1094,7 +1103,7 @@ fn (s: mut Walk)->optional_part(
         _ => return false
     }
     let local: WalkLocal = s.locals[s.root(s.path) - 1]
-    let parent: u32 = s.parent(s.path)
+    let parent: Place = s.parent(s.path)
     var steps = List<checked::Part>.new()
     let container: checked::Type = s.move_path(b, local.type, parent, mut steps)
     let id: ?u32 = container.base().named_index()
@@ -1104,7 +1113,7 @@ fn (s: mut Walk)->optional_part(
         || !b.types.holds(id)
         || !b.display_ready(container, 0)
         || !local.owned
-        || local.state.loan != 0
+        || local.state.loan != NO_PLACE
         || s.path_of(src, a, object) != parent
         || b.types.cloned_of(t) != tables::Has.No
     ) {
@@ -1146,7 +1155,7 @@ fn (s: mut Walk)->returned_parameter(
     t: checked::Type,
 ) bool {
     if (
-        s.path == 0
+        s.path == NO_PLACE
         || s.view
         || s.child
         || s.exported
@@ -1167,13 +1176,13 @@ fn (s: mut Walk)->returned_parameter(
     let local: WalkLocal = s.locals[slot - 1]
     if (
         local.owned
-        || local.state.loan != 0
+        || local.state.loan != NO_PLACE
         || local.type.is_union()
         || !b.display_ready(local.type, 0)
     ) {
         return false
     }
-    let field: bool = (s.path & 1) != 0
+    let field: bool = s.path.is_projection()
     let x: String = source_of(src, a, e)
     let name: String = s.parameter_name(slot)
     let owner: String = b.table_type_name(local.type, src)

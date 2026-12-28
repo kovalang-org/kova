@@ -9,7 +9,7 @@ const UNION_FIELD: u32 = u32.MAX - 1
 
 // One field below another place, or the unnamed tag of a match arm.
 struct WalkPath {
-    parent: u32,
+    parent: Place,
     field: u32 = u32.MAX,
     // An `indirect` field: it lies in memory of its own, which goes when
     // anything above it is given a new value.
@@ -30,8 +30,8 @@ enum WalkStep implements std::Equality {
     Tag,
 }
 
-fn (s: Walk).step(path: u32) WalkStep {
-    let row: WalkPath = s.parents[usize(path >> 1)]
+fn (s: Walk).step(path: Place) WalkStep {
+    let row: WalkPath = s.parents[path.projection_index()]
     if row.field == UNION_FIELD {
         return WalkStep.Union
     }
@@ -39,29 +39,29 @@ fn (s: Walk).step(path: u32) WalkStep {
         return WalkStep.Field{ name: row.field }
     }
     // Only an item is found again through its parent.
-    if s.projections.get((u64(row.parent) << 32) | u64(u32.MAX)) == path {
+    if s.projections.get(row.parent.field_key(u32.MAX)) == path {
         return WalkStep.Item
     }
     return WalkStep.Tag
 }
 
-fn (s: Walk).parent(path: u32) u32 {
-    return s.parents[usize(path >> 1)].parent
+fn (s: Walk).parent(path: Place) Place {
+    return s.parents[path.projection_index()].parent
 }
 
 // How many tests and `match` arms the way to `path` goes through: an optional
 // or a variant above it, and with `value` an optional at `path` itself. Nothing
 // inside an expression renews a proof, so fewer afterwards means that one ended.
-fn (s: Walk).proofs_over(path: u32, value: bool) usize {
-    if path == 0 {
+fn (s: Walk).proofs_over(path: Place, value: bool) usize {
+    if path == NO_PLACE {
         return 0
     }
     let state: WalkState = s.locals[s.root(path) - 1].state
     var n: usize = 0
-    var at: u32 = path
+    var at: Place = path
     var counts: bool = value
     for {
-        let field: bool = (at & 1) != 0
+        let field: bool = at.is_projection()
         if counts {
             if !field {
                 n += usize(state.present)
@@ -82,48 +82,48 @@ fn (s: Walk).proofs_over(path: u32, value: bool) usize {
     }
 }
 
-fn (s: mut Walk)->project(parent: u32, field: u32) u32 {
-    if parent == 0 {
-        return 0
+fn (s: mut Walk)->project(parent: Place, field: u32) Place {
+    if parent == NO_PLACE {
+        return NO_PLACE
     }
-    let key: u64 = (u64(parent) << 32) | u64(field)
-    let old: ?u32 = s.projections.get(key)
+    let key: u64 = parent.field_key(field)
+    let old: ?Place = s.projections.get(key)
     if old != null {
         return old
     }
-    let path: u32 = s->child_path(parent)
-    s.parents[usize(path >> 1)].field = field
+    let path: Place = s->child_path(parent)
+    s.parents[path.projection_index()].field = field
     s.projections->put(key, path)
     return path
 }
 
-fn (s: mut Walk)->child_path(parent: u32) u32 {
-    let path: u32 = u32(s.parents.len()) * 2 + 1
+fn (s: mut Walk)->child_path(parent: Place) Place {
+    let path = Place.projection(s.parents.len())
     s.parents->push(WalkPath{ parent: parent, .. })
     return path
 }
 
-fn (s: Walk).within(path: u32, base: u32) bool {
-    var p: u32 = path
-    for p != base && (p & 1) != 0 {
+fn (s: Walk).within(path: Place, base: Place) bool {
+    var p: Place = path
+    for p != base && p.is_projection() {
         p = s.parent(p)
     }
     return p == base
 }
 
-fn (s: Walk).union_step(path: u32) bool {
-    return (path & 1) != 0 && s.parents[usize(path >> 1)].field == UNION_FIELD
+fn (s: Walk).union_step(path: Place) bool {
+    return path.is_projection() && s.parents[path.projection_index()].field == UNION_FIELD
 }
 
 // Paths which part at a union name the same bytes through two members,
 // whatever fields or items follow.
-fn (s: Walk).unions_meet(x: u32, y: u32) bool {
+fn (s: Walk).unions_meet(x: Place, y: Place) bool {
     if !s.unions {
         return false
     }
-    var p: u32 = x
-    for (p & 1) != 0 {
-        let outer: u32 = s.parent(p)
+    var p: Place = x
+    for p.is_projection() {
+        let outer: Place = s.parent(p)
         if s.union_step(outer) && s.within(y, outer) {
             return y != outer && !s.within(y, p)
         }
@@ -133,13 +133,13 @@ fn (s: Walk).unions_meet(x: u32, y: u32) bool {
 }
 
 // Both paths go on below their members. Neither names a member whole.
-fn (s: Walk).unions_meet_inside(x: u32, y: u32) bool {
+fn (s: Walk).unions_meet_inside(x: Place, y: Place) bool {
     return s.unions_meet(x, y) && !s.union_step(s.parent(x)) && !s.union_step(s.parent(y))
 }
 
-fn (s: mut Walk)->union_member(parent: u32, member: u32) u32 {
+fn (s: mut Walk)->union_member(parent: Place, member: u32) Place {
     s.unions = true
-    let shared: u32 = s->project(parent, UNION_FIELD)
+    let shared: Place = s->project(parent, UNION_FIELD)
     return s->project(shared, member)
 }
 
@@ -210,7 +210,7 @@ fn (s: mut Walk)->places_expr(
                     s.running()
                     && s.reports.items.len() == errors
                     && !s.child
-                    && s.path != 0
+                    && s.path != NO_PLACE
                     && held != checked::ERR
                     && !s.locals[s.root(s.path) - 1].writable
                     && binding_root(src, a, k.value) != null
@@ -219,7 +219,7 @@ fn (s: mut Walk)->places_expr(
                         b,
                         src,
                         a,
-                        s.path,
+                        s.place(),
                         a.expr(k.value.strip_parens(a)).start,
                         "mut",
                         false,
@@ -244,7 +244,7 @@ fn (s: mut Walk)->places_expr(
                         }
                     }
                     checked::ExprKind.Local, checked::ExprKind.Field => {
-                        if want.is_optional() && t == want && s.path != 0 {
+                        if want.is_optional() && t == want && s.path != NO_PLACE {
                             mode = WalkWrite.Replace
                         }
                     }
@@ -262,7 +262,7 @@ fn (s: mut Walk)->places_expr(
                 s.late_expr = null
                 s.late_path = s.path
             } else if !argument || mode != WalkWrite.Borrow || !s.matched_local(s.path) {
-                s->write_place(s.path, mode)
+                s->write_place(s.place(), mode)
             }
             return t
         }
@@ -271,17 +271,19 @@ fn (s: mut Walk)->places_expr(
 }
 
 // Whether the place itself, not something in it, rests on a proof.
-fn (s: Walk).proven_whole(path: u32) bool {
+fn (s: Walk).proven_whole(path: Place) bool {
     for guard in s.refinements {
         if guard.path == path && !guard.settled {
             return true
         }
     }
-    if path == 0 {
+    if path == NO_PLACE {
         return true
     }
     let state: WalkState = s.locals[s.root(path) - 1].state
-    return ((path & 1) == 0 && state.present != 0) || s.field_present(state.present_field, path)
+    return (
+        (!path.is_projection() && state.present != 0) || s.field_present(state.present_field, path)
+    )
 }
 
 // Only the object is part of the destination. The subscript, if present,
@@ -361,7 +363,7 @@ fn writable_range(a: ast::Arena, e: ast::ExprRef) bool {
 // Both borrow the same validated backing, never the temporary descriptor.
 fn (s: Walk).range_backing(b: BodyInput, t: checked::Type) ?checked::ExprId {
     let id: ?checked::ExprId = s.value
-    if id == null || s.path == 0 || !b.is_loaded_slice(t) || !s.running() {
+    if id == null || s.path == NO_PLACE || !b.is_loaded_slice(t) || !s.running() {
         return null
     }
     if b.headers.bound() && s.reads_copy(b, id) {
@@ -381,7 +383,7 @@ fn (s: Walk).range_backing(b: BodyInput, t: checked::Type) ?checked::ExprId {
                 checked::ExprKind.Payload => {
                     if (
                         b.is_loaded_slice(input.type)
-                        && (s.path != u32(slot) * 2 || local.owned || local.type != input.type)
+                        && (s.path != Place.local(slot) || local.owned || local.type != input.type)
                     ) {
                         return null
                     }
@@ -403,19 +405,19 @@ fn (s: mut Walk)->borrow_range(b: BodyInput, t: checked::Type) checked::Type {
 }
 
 // The place of a field. `apart`: the field is `indirect`.
-fn (s: mut Walk)->project_field(parent: u32, field: u32, apart: bool) u32 {
-    let path: u32 = s->project(parent, field)
-    if apart && path != 0 {
-        s.parents[usize(path >> 1)].apart = true
+fn (s: mut Walk)->project_field(parent: Place, field: u32, apart: bool) Place {
+    let path: Place = s->project(parent, field)
+    if apart && path != NO_PLACE {
+        s.parents[path.projection_index()].apart = true
     }
     return path
 }
 
 // Whether what `path` lies in can go while the local at its root stays.
-fn (s: Walk).lies_apart(path: u32) bool {
-    var at: u32 = path
-    for (at & 1) != 0 {
-        if s.parents[usize(at >> 1)].apart {
+fn (s: Walk).lies_apart(path: Place) bool {
+    var at: Place = path
+    for at.is_projection() {
+        if s.parents[at.projection_index()].apart {
             return true
         }
         at = s.parent(at)

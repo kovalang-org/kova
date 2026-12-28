@@ -119,7 +119,7 @@ fn (s: mut Walk)->report_move(
     }
     if s.running() && s.locals[s.root(s.path) - 1].state.invalid {
         if s.writable_binding(s.root(s.path)) {
-            let access: u32 = s.path
+            let access: Place = s.path
             return s->binding_conflict(b, src, a, access, e, false)
         }
         return s->report_change(b, src, a, e, false)
@@ -179,8 +179,8 @@ fn (s: mut Walk)->report_move(
     let before: String = witness.prefix
     let after: String = witness.suffix
     let into: String = witness.into
-    let moved: u32 = s.path_of(src, a, from)
-    let field: bool = (moved & 1) != 0
+    let moved: Place = s.path_of(src, a, from)
+    let field: bool = moved.is_projection()
     let x: String = source_of(src, a, from)
     let used: String = source_of(src, a, e)
     if x.contains("\n") || used.contains("\n") {
@@ -563,7 +563,7 @@ fn (s: Walk).told_move() ?u32 {
 // An unmarked owner is still moved. Only the failed read, if any,
 // changes the proposed edit from giving it up to giving a copy.
 fn (s: Walk).unmarked_string(b: BodyInput, a: ast::Arena, e: ast::ExprRef) bool {
-    if !s.running() || s.path == 0 || s.view || s.actual != checked::STRING {
+    if !s.running() || s.path == NO_PLACE || s.view || s.actual != checked::STRING {
         return false
     }
     match a.expr(e.strip_parens(a)).kind {
@@ -572,7 +572,7 @@ fn (s: Walk).unmarked_string(b: BodyInput, a: ast::Arena, e: ast::ExprRef) bool 
     }
     let l: WalkLocal = s.locals[s.root(s.path) - 1]
     // A part of a value that moves only as a whole stays there, `own` or not.
-    return l.owned && l.state.loan == 0 && !l.lock_data && s.moved_whole(b, s.path) == null
+    return l.owned && l.state.loan == NO_PLACE && !l.lock_data && s.moved_whole(b, s.path) == null
 }
 
 fn (s: mut Walk)->unmarked(
@@ -599,7 +599,7 @@ fn (s: mut Walk)->missing_owner(
 ) {
     if (
         !s.reason.cannot_keep_value()
-        || s.path == 0
+        || s.path == NO_PLACE
         || s.view
         || s.child
         || s.spawn_depth != null
@@ -610,7 +610,7 @@ fn (s: mut Walk)->missing_owner(
     let l: WalkLocal = s.locals[s.root(s.path) - 1]
     if !l.state.live {
         if s.told_gone(src, a.expr(e).start) {
-            s.path = 0
+            s.path = NO_PLACE
             s.reason = Stop.None
         }
         return
@@ -632,7 +632,7 @@ fn (s: mut Walk)->missing_owner(
     )
     s.reason = Stop.None
     if s->optional_part(b, src, a, e.strip_parens(a), t) {
-        s.path = 0
+        s.path = NO_PLACE
         return
     }
     s->missing_mark(b, src, a, e, t, into, receiver, copy)
@@ -703,7 +703,7 @@ fn (s: mut Walk)->later_argument(
     e: ast::ExprRef,
     sink: ast::ExprRef,
 ) bool {
-    if s.reports.items.len() == 0 || s.assigning || s.dead || s.view || s.path == 0 {
+    if s.reports.items.len() == 0 || s.assigning || s.dead || s.view || s.path == NO_PLACE {
         return false
     }
     let l: WalkLocal = s.locals[s.root(s.path) - 1]
@@ -711,8 +711,7 @@ fn (s: mut Walk)->later_argument(
         l.state.invalid
         || l.state.maybe
         || l.writable
-        // An even `missing` is a chain of fields, never the path of one.
-        || (l.state.live && ((s.path & 1) == 0 || l.state.missing != s.path))
+        || (l.state.live && !l.state.missing.only(s.path))
     ) {
         return false
     }
@@ -810,9 +809,11 @@ fn (s: Walk).given_in_index(
             var writes = FlowWrites{ .. }
             ast::walk(sub, a, mut writes)
             for w in writes.items {
-                let path: u32 = s.path_of(src, a, w.place)
+                let path: Place = s.path_of(src, a, w.place)
                 if (
-                    w.how == "moved" && path != 0 && s.locals[s.root(path) - 1].index == local.index
+                    w.how == "moved"
+                    && path != NO_PLACE
+                    && s.locals[s.root(path) - 1].index == local.index
                 ) {
                     return sub
                 }
@@ -883,27 +884,27 @@ fn (s: Walk).move_site(
         }
         _ => {}
     }
-    let expected: u32
+    let expected: Place
     if local.state.live {
         // The one missing field that is read, or that lies in what is read.
-        var field: u32 = 0
-        var rest: u32 = local.state.missing
-        for rest != 0 {
+        var field: Place = NO_PLACE
+        var rest: FieldSet = local.state.missing
+        for rest != NO_FIELDS {
             let link: WalkOmission = s.field_link(rest)
             if s.within(s.path, link.field) || s.within(link.field, s.path) {
-                if field != 0 {
+                if field != NO_PLACE {
                     return null
                 }
                 field = link.field
             }
             rest = link.prior
         }
-        if field == 0 {
+        if field == NO_PLACE {
             return null
         }
         expected = field
     } else {
-        expected = u32(s.root(s.path)) * 2
+        expected = s.root_place(s.path)
     }
     sink = s.consumer_within(src, a, sink, expected) ?? sink
     let k: ast::ExprKind = a.expr(sink).kind
@@ -942,7 +943,7 @@ fn (s: Walk).move_site(
                         if items != null && given == null {
                             input = items
                             callee = ""
-                        } else if given != null && s.path_of(src, a, k.object) == 0 {
+                        } else if given != null && s.path_of(src, a, k.object) == NO_PLACE {
                             input = given
                             callee = "${source_of(src,a,k.object)}.${k.name.text(src)}"
                         } else {
@@ -1118,7 +1119,7 @@ fn (s: Walk).array_site(
     src: diag::Source,
     a: ast::Arena,
     items: ast::Run<ast::ExprRef>,
-    path: u32,
+    path: Place,
 ) ?FlowMoveSite {
     for item in a.operands.get(items) {
         let place: ?ast::ExprRef = s.given_place(src, a, item, path)
@@ -1153,7 +1154,7 @@ fn (s: Walk).consumer_within(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) ?ast::ExprRef {
     let outer: ast::Expr = a.expr(e)
     var given: ?ast::Expr = null
@@ -1217,7 +1218,7 @@ fn (s: Walk).given_input(
     src: diag::Source,
     a: ast::Arena,
     args: ast::Run<ast::ExprRef>,
-    path: u32,
+    path: Place,
 ) ?ast::ExprRef {
     for arg in a.operands.get(args) {
         if s.given_place(src, a, arg, path) != null {
@@ -1233,7 +1234,7 @@ fn (s: Walk).given_place(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) ?ast::ExprRef {
     let k: ast::ExprKind = a.expr(e).kind
     let place: ast::ExprRef
@@ -1273,7 +1274,7 @@ fn (s: Walk).default_mark(
     a: ast::Arena,
     left: ast::ExprRef,
     right: ast::ExprRef,
-    expected: u32,
+    expected: Place,
 ) ast::ExprRef {
     let k: ast::ExprKind = a.expr(left).kind
     match k {
@@ -1421,8 +1422,7 @@ fn (s: mut Walk)->marked_bytes(
     // A local's list is given away instead when nothing names it later.
     let given: bool = (
         b.types.list_item(t) == checked::TYPE_U8
-        && s.path != 0
-        && (s.path & 1) == 0
+        && s.path.is_local()
         && s.locals[slot - 1].owned
         && !named_between(src, a, x, node.end, s.end)
     )
@@ -1430,7 +1430,7 @@ fn (s: mut Walk)->marked_bytes(
     if given {
         var viewed = false
         for l in s.locals {
-            viewed = viewed || (l.state.loan != 0 && s.root(l.state.loan) == slot)
+            viewed = viewed || (l.state.loan != NO_PLACE && s.root(l.state.loan) == slot)
         }
         if viewed {
             return s->stop_for(Stop.ArgumentMode)
@@ -1459,7 +1459,7 @@ fn (s: mut Walk)->bytes_owner(
     arg: ast::ExprRef,
     t: checked::Type,
 ) {
-    if s.path == 0 || s.child || (s.path & 1) != 0 {
+    if !s.path.is_local() || s.child {
         return
     }
     let node: ast::Expr = a.expr(arg)
@@ -1471,7 +1471,7 @@ fn (s: mut Walk)->bytes_owner(
     let l: WalkLocal = s.locals[slot - 1]
     let x: String = source_of(src, a, arg)
     let fix: String = string_over_alternatives(x)
-    if l.state.loan != 0 {
+    if l.state.loan != NO_PLACE {
         let view: ?FlowViewSource = s.stored_view(src, a, arg)
         if view == null {
             return
@@ -1487,7 +1487,7 @@ fn (s: mut Walk)->bytes_owner(
         return
     }
     s.reason = Stop.None
-    s.path = 0
+    s.path = NO_PLACE
 }
 
 // Whether a move of it leaves nothing behind. A type parameter may be plain in

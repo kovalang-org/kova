@@ -211,7 +211,7 @@ fn (s: mut Walk)->worker_slice(
 }
 
 struct WorkerInput {
-    path: u32,
+    path: Place,
     view: bool = false,
     formal: checked::Type,
     sent: ?checked::Type = null,
@@ -270,7 +270,7 @@ fn (s: mut Walk)->task_group(
     }
     let header_slot: u32 = s.events->reserve()
     let ty: checked::Type = s->expr(mut b, src, a, cap, checked::ERR)
-    let cap_path: u32 = s.path
+    let cap_path: Place = s.path
     let id: ?u32 = ty.named_index()
     let value: ?checked::ExprId = s.value
     if s.running() && ty.is_number() {
@@ -354,7 +354,7 @@ fn (s: mut Walk)->task_group(
     }
     // The block's loan holds the name itself, and a world a capability runs
     // on can't be changed while a group is open, whichever world that is.
-    if cap_path == 0 {
+    if cap_path == NO_PLACE {
         s->stop(1725)
         return
     }
@@ -474,7 +474,7 @@ fn (s: mut Walk)->invalid_group(
     }
     let enabled: bool = s.events.enabled
     s.events.enabled = false
-    s->group_block(mut b, src, a, g, 0, null, null, false)
+    s->group_block(mut b, src, a, g, NO_PLACE, null, null, false)
     s.events.enabled = enabled
 }
 
@@ -483,7 +483,7 @@ fn (s: mut Walk)->group_block(
     src: diag::Source,
     a: ast::Arena,
     g: ast::TaskGroup,
-    cap_path: u32,
+    cap_path: Place,
     header: ?checked::ExprId,
     limit: ?checked::ExprId,
     on_pool: bool,
@@ -1078,7 +1078,7 @@ fn (s: mut Walk)->spawn_line(
             return
         }
         // The task's copies of the indexes are taken when it is handed over.
-        s.path = 0
+        s.path = NO_PLACE
         for slot in s.worker_slots.clone() {
             let copy: u32 = s.events->reserve()
             s->expression_fact(b, copy, slot)
@@ -1134,11 +1134,11 @@ fn (s: Walk).worker_once() bool {
     return s.group_loop() == null
 }
 
-fn (s: mut Walk)->retain_worker(path: u32, write: bool, group: u32) {
+fn (s: mut Walk)->retain_worker(path: Place, write: bool, group: u32) {
     // Unlike a synchronous read, the worker can still be reading when
     // the loop writes through an item, which has its own local path.
     if !write {
-        let origin: u32 = s.origin(path)
+        let origin: Place = s.origin(path)
         for i in 0..<s.loans.len() {
             let loan: WalkLoan = s.loans[i]
             if loan.write && loan.item_slot != 0 && s.argument_overlap(loan.path, origin) {
@@ -1156,19 +1156,19 @@ fn (s: mut Walk)->retain_worker(path: u32, write: bool, group: u32) {
 
 // Whether the place lies in what the header of a loop around the whole group
 // makes: the group ends in the pass, and the value lives until the loop ends.
-fn (s: Walk).made_outside(path: u32, group: u32) bool {
+fn (s: Walk).made_outside(path: Place, group: u32) bool {
     let home: usize = s.locals[s.root(s.origin(path)) - 1].unnamed
     return home != 0 && s.locals[home - 1].made && s.locals[home - 1].index < group
 }
 
 // The place in a local, a parameter or a loop's item that a writable `let`
-// names, through others like it. 0 if `slot` is no such `let`.
-fn (s: Walk).named_place(slot: usize) u32 {
-    var place: u32 = 0
+// names, through others like it. NO_PLACE if `slot` is no such `let`.
+fn (s: Walk).named_place(slot: usize) Place {
+    var place: Place = NO_PLACE
     var at: usize = slot
     for s.writable_binding(at) {
-        let next: u32 = s.named_by(at)
-        if next == 0 {
+        let next: Place = s.named_by(at)
+        if next == NO_PLACE {
             return place
         }
         place = next
@@ -1179,27 +1179,27 @@ fn (s: Walk).named_place(slot: usize) u32 {
 
 // The local that a write to `slot` changes: `slot`, or the one that it names.
 fn (s: Walk).written_slot(slot: usize) usize {
-    let place: u32 = s.named_place(slot)
-    if place == 0 {
+    let place: Place = s.named_place(slot)
+    if place == NO_PLACE {
         return slot
     }
     return s.root(place)
 }
 
-fn (s: Walk).named_by(slot: usize) u32 {
+fn (s: Walk).named_by(slot: usize) Place {
     for loan in s.loans {
         if loan.binding == u32(slot) {
             return loan.path
         }
     }
-    return 0
+    return NO_PLACE
 }
 
 // The task uses a writable `let`. Hold what it uses under each name on the way,
 // as any of them can change it.
-fn (s: mut Walk)->retain_named(path: u32, write: bool, group: u32) {
-    var place: u32 = path
-    for place != 0 {
+fn (s: mut Walk)->retain_named(path: Place, write: bool, group: u32) {
+    var place: Place = path
+    for place != NO_PLACE {
         s.loans->push(
             WalkLoan{ depth: 0, path: place, write: write, until_group: group, task: s.tasks, .. },
         )
@@ -1214,7 +1214,7 @@ fn (s: Walk).worker_stable(slot: usize, cap: bool) bool {
         && (
             (slot <= s.parameters && !l.owned)
             || (cap && l.known_world)
-            || (l.owned && l.state.loan == 0 && l.state.sources == 0)
+            || (l.owned && l.state.loan == NO_PLACE && l.state.sources == NO_FIELDS)
         )
     )
 }
@@ -1222,7 +1222,7 @@ fn (s: Walk).worker_stable(slot: usize, cap: bool) bool {
 // Whether the loan of a place that the group's tasks read on every pass covers
 // what they read. It guards what comes after the `spawn`, and `meet_round` what
 // the next pass does before it. Views still depend on their backing.
-fn (s: mut Walk)->worker_kept(a: ast::Arena, path: u32, cap: bool) bool {
+fn (s: mut Walk)->worker_kept(a: ast::Arena, path: Place, cap: bool) bool {
     let slot: usize = s.root(path)
     // Immutable owners and parameters declared before the group cannot
     // be replaced on a backedge.
@@ -1232,15 +1232,15 @@ fn (s: mut Walk)->worker_kept(a: ast::Arena, path: u32, cap: bool) bool {
     let l: WalkLocal = s.locals[slot - 1]
     // A joined view holds its own path. Both changed_earlier and meet_round
     // compare writes with every source of that path through overlap.
-    if l.state.sources != 0 && l.state.loan != u32(slot) * 2 {
+    if l.state.sources != NO_FIELDS && l.state.loan != Place.local(slot) {
         return false
     }
-    if l.state.loan != 0 {
+    if l.state.loan != NO_PLACE {
         if l.writable {
             return false
         }
         // Follow a single backing place just as reserve does for the task.
-        let from: ?u32 = s.taken_from(slot)
+        let from: ?Place = s.taken_from(slot)
         if from != null {
             return s->worker_kept(a, from, false)
         }
@@ -1277,9 +1277,9 @@ fn (s: mut Walk)->hold_frozen(i: usize, group: u32) {
 
 // Lends the task the place outside the group that an item or a view declared
 // inside it reads.
-fn (s: mut Walk)->retain_origin(a: ast::Arena, path: u32, group: u32, once: bool) bool {
-    let origin: u32 = s.origin(path)
-    var held: u32 = origin
+fn (s: mut Walk)->retain_origin(a: ast::Arena, path: Place, group: u32, once: bool) bool {
+    let origin: Place = s.origin(path)
+    var held: Place = origin
     var frozen: ?usize = null
     // The loops have already frozen what they read the items from.
     for s.locals[s.root(held) - 1].index >= group {
@@ -1306,12 +1306,12 @@ fn (s: mut Walk)->worker_loan(
     a: ast::Arena,
     group: u32,
     arg: checked::ExprId,
-    path: u32,
+    path: Place,
     write: bool,
     cap: bool,
 ) {
     let operand: checked::ExprKind = s.out.expr(arg).kind
-    if path == 0 && !write && !cap {
+    if path == NO_PLACE && !write && !cap {
         // A view of a literal or a constant lasts as long as the program, too.
         var lent: checked::ExprId = arg
         match operand {
@@ -1335,7 +1335,7 @@ fn (s: mut Walk)->worker_loan(
             return
         }
     }
-    if path == 0 || s.group_scope == 0 {
+    if path == NO_PLACE || s.group_scope == 0 {
         s->stop_for(Stop.WorkerAccess)
         return
     }
@@ -1344,11 +1344,11 @@ fn (s: mut Walk)->worker_loan(
     let local: u32 = l.index
     let once: bool = s.worker_once()
     if local >= group {
-        let named: u32 = s.named_place(slot)
+        let named: Place = s.named_place(slot)
         if (
             !write
             && !cap
-            && named != 0
+            && named != NO_PLACE
             && s.drops.scopes.len() == s.group_scope
             && s.locals[s.root(named) - 1].index < group
         ) {
@@ -1357,7 +1357,7 @@ fn (s: mut Walk)->worker_loan(
         }
         // A view can expire before the join; retain the original owner,
         // following a read-only item back to its collection if needed.
-        if write || cap || l.state.sources != 0 || !s->retain_origin(a, path, group, once) {
+        if write || cap || l.state.sources != NO_FIELDS || !s->retain_origin(a, path, group, once) {
             s->stop_for(Stop.WorkerAccess)
         }
         return
@@ -1416,7 +1416,7 @@ fn (s: mut Walk)->worker_loan(
         // its place is retired. Other local references have no such proof.
         if row.by_ref && !l.lock_data && slot > s.parameters {
             // The iterator is held by the loop, and goes on once the group ends.
-            var item: bool = l.lies_in != 0
+            var item: bool = l.lies_in != NO_PLACE
             for loan in s.loans {
                 if loan.item_slot == slot && loan.write {
                     item = true
@@ -1424,8 +1424,8 @@ fn (s: mut Walk)->worker_loan(
                 }
             }
             if !item {
-                let named: u32 = s.named_by(slot)
-                if named == 0 || (path & 1) != 0 || !s.writable_binding(slot) {
+                let named: Place = s.named_by(slot)
+                if named == NO_PLACE || path.is_projection() || !s.writable_binding(slot) {
                     s->stop_for(Stop.WorkerAccess)
                     return
                 }
@@ -1446,16 +1446,16 @@ fn (s: mut Walk)->worker_item(
     a: ast::Arena,
     group: u32,
     arg: checked::ExprId,
-    path: u32,
+    path: Place,
     write: bool,
     sp: ast::ExprRef,
     ordinal: u32,
 ) bool {
-    if path == 0 || (path & 1) != 0 || s.iteration.outline.active {
+    if !path.is_local() || s.iteration.outline.active {
         return false
     }
     let loop: ?WalkLoop = s.group_loop()
-    let slot = usize(path >> 1)
+    let slot: usize = path.slot()
     if loop == null || loop.number != s.edges[s.edges.len() - 1].number || slot != loop.limit + 1 {
         return false
     }
@@ -1518,16 +1518,16 @@ fn (s: mut Walk)->worker_item(
     return false
 }
 
-fn (s: Walk).worker_function(arg: checked::ExprId, path: u32) bool {
+fn (s: Walk).worker_function(arg: checked::ExprId, path: Place) bool {
     let k: checked::ExprKind = s.out.expr(arg).kind
     match k {
         checked::ExprKind.Anon => return false
         checked::ExprKind.Payload => return s.worker_function(k.operand, path)
         checked::ExprKind.Local => {
-            if path == 0 || (path & 1) != 0 {
+            if !path.is_local() {
                 return false
             }
-            let l: WalkLocal = s.locals[usize(path >> 1) - 1]
+            let l: WalkLocal = s.locals[path.slot() - 1]
             return l.index == k.local && (!l.callback || l.owned)
         }
         // Only a parameter can hold a borrowed closure. A field, an item or a

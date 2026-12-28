@@ -11,8 +11,8 @@ import kova_compiler::tables
 // The local's place `at` holds an end that was made as `origin`, or a clone
 // of it. With `collection`, one of the items of `at` does.
 struct HeldEnd {
-    origin: u32,
-    at: u32,
+    origin: Place,
+    at: Place,
     collection: bool = false,
     clone: bool = false,
 }
@@ -48,14 +48,14 @@ fn (s: Walk).is_parameter(local: u32) bool {
     return slot != 0 && slot <= s.parameters
 }
 
-fn (s: mut Walk)->named_field(parent: u32, name: String) u32 {
+fn (s: mut Walk)->named_field(parent: Place, name: String) Place {
     let id: u32 = s.names->identify(name).index
     return s->project(parent, id)
 }
 
 // The name of the last field of `path`, empty if it is no field.
-fn (s: Walk).last_field(path: u32) String {
-    if (path & 1) != 0 {
+fn (s: Walk).last_field(path: Place) String {
+    if path.is_projection() {
         let step: WalkStep = s.step(path)
         match step {
             WalkStep.Field => return s.names.text(s.names.spans[usize(step.name - 1)]).clone()
@@ -66,18 +66,18 @@ fn (s: Walk).last_field(path: u32) String {
 }
 
 // `path`, which lies below `from`, moved below `to`.
-fn (s: mut Walk)->grafted(path: u32, from: u32, to: u32) u32 {
-    if path == from || to == 0 {
+fn (s: mut Walk)->grafted(path: Place, from: Place, to: Place) Place {
+    if path == from || to == NO_PLACE {
         return to
     }
-    let parent: u32 = s->grafted(s.parent(path), from, to)
-    return s->project(parent, s.parents[usize(path >> 1)].field)
+    let parent: Place = s->grafted(s.parent(path), from, to)
+    return s->project(parent, s.parents[path.projection_index()].field)
 }
 
 // The type of a place made of written fields only.
-fn (s: Walk).end_type(b: BodyInput, path: u32) checked::Type {
-    if (path & 1) == 0 {
-        return s.locals[usize(path >> 1) - 1].type.base()
+fn (s: Walk).end_type(b: BodyInput, path: Place) checked::Type {
+    if !path.is_projection() {
+        return s.locals[path.slot() - 1].type.base()
     }
     let id: ?u32 = s.end_type(b, s.parent(path)).named_index()
     if id == null || !b.types.holds(id) {
@@ -93,19 +93,19 @@ fn (s: Walk).end_type(b: BodyInput, path: u32) checked::Type {
 }
 
 // The place a checked value reads or moves.
-fn (s: mut Walk)->end_place(b: BodyInput, v: checked::ExprId) u32 {
+fn (s: mut Walk)->end_place(b: BodyInput, v: checked::ExprId) Place {
     let k: checked::ExprKind = s.out.expr(v).kind
     match k {
-        checked::ExprKind.Local => return u32(s.slot_of(k.local)) * 2
-        checked::ExprKind.Moved => return u32(s.slot_of(k.local)) * 2
+        checked::ExprKind.Local => return Place.local(s.slot_of(k.local))
+        checked::ExprKind.Moved => return Place.local(s.slot_of(k.local))
         checked::ExprKind.Field => {
             let id: ?u32 = s.out.expr(k.object).type.named_index()
             if k.arm != null || id == null || !b.types.holds(id) {
-                return 0
+                return NO_PLACE
             }
-            let object: u32 = s->end_place(b, k.object)
-            if object == 0 {
-                return 0
+            let object: Place = s->end_place(b, k.object)
+            if object == NO_PLACE {
+                return NO_PLACE
             }
             let owner: checked::Type = checked::Type.of_named(id)
             return s->member_path(b, owner, b.types.field_at(id, k.index), object)
@@ -113,15 +113,15 @@ fn (s: mut Walk)->end_place(b: BodyInput, v: checked::ExprId) u32 {
         checked::ExprKind.Taken => {
             let slot: usize = s.slot_of(k.local)
             if slot == 0 {
-                return 0
+                return NO_PLACE
             }
-            var path: u32 = u32(slot) * 2
+            var path = Place.local(slot)
             var t: checked::Type = s.locals[slot - 1].type
             let parts = List<checked::Part>.from(s.out.part_run(k.path))
             for part in parts {
                 let id: ?u32 = t.named_index()
                 if part.variant != null || id == null || !b.types.holds(id) {
-                    return 0
+                    return NO_PLACE
                 }
                 let field: tables::Field = b.types.field_at(id, part.field)
                 path = s->member_path(b, t, field, path)
@@ -129,13 +129,13 @@ fn (s: mut Walk)->end_place(b: BodyInput, v: checked::ExprId) u32 {
             }
             return path
         }
-        _ => return 0
+        _ => return NO_PLACE
     }
 }
 
 // Whether the channel at `path` was made as one, by a call, not put
 // together from two ends.
-fn (s: Walk).paired_at(b: BodyInput, path: u32) bool {
+fn (s: Walk).paired_at(b: BodyInput, path: Place) bool {
     if !b.channel_type(s.end_type(b, path)) {
         return false
     }
@@ -151,9 +151,9 @@ fn (s: Walk).paired_at(b: BodyInput, path: u32) bool {
 
 // The value `path` was given where its local was made, or what is known to
 // hold it.
-fn (s: Walk).made_at(b: BodyInput, path: u32) ?checked::ExprId {
-    if (path & 1) == 0 {
-        return s.bound_value(usize(path >> 1))
+fn (s: Walk).made_at(b: BodyInput, path: Place) ?checked::ExprId {
+    if !path.is_projection() {
+        return s.bound_value(path.slot())
     }
     let v: ?checked::ExprId = s.made_at(b, s.parent(path))
     if v == null {
@@ -183,7 +183,7 @@ fn (s: Walk).made_at(b: BodyInput, path: u32) ?checked::ExprId {
 fn (s: mut Walk)->value_ends(
     b: BodyInput,
     v: checked::ExprId,
-    at: u32,
+    at: Place,
     collection: bool,
     clone: bool,
     out: mut List<HeldEnd>,
@@ -198,7 +198,7 @@ fn (s: mut Walk)->value_ends(
             }
             let values = List<checked::ExprId>.from(s.out.item_run(k.fields))
             for i, x in values {
-                let into: u32
+                let into: Place
                 if collection {
                     into = at
                 } else {
@@ -217,7 +217,7 @@ fn (s: mut Walk)->value_ends(
             if (
                 b.channel_kind(row.type, "std::Sender") || b.channel_kind(row.type, "std::Receiver")
             ) {
-                let from: u32 = s->end_place(b, k.operand)
+                let from: Place = s->end_place(b, k.operand)
                 s->place_ends(b, from, at, collection, true, mut out)
             }
         }
@@ -243,7 +243,7 @@ fn (s: mut Walk)->value_ends(
             }
         }
         checked::ExprKind.Moved, checked::ExprKind.Taken => {
-            let from: u32 = s->end_place(b, v)
+            let from: Place = s->end_place(b, v)
             s->place_ends(b, from, at, collection, clone, mut out)
         }
         _ => {}
@@ -252,13 +252,13 @@ fn (s: mut Walk)->value_ends(
 
 fn (s: mut Walk)->place_ends(
     b: BodyInput,
-    from: u32,
-    at: u32,
+    from: Place,
+    at: Place,
     collection: bool,
     clone: bool,
     out: mut List<HeldEnd>,
 ) {
-    if from == 0 || s.locals[s.root(from) - 1].changed {
+    if from == NO_PLACE || s.locals[s.root(from) - 1].changed {
         return
     }
     let last: String = s.last_field(from)
@@ -270,7 +270,7 @@ fn (s: mut Walk)->place_ends(
         if !s.within(h.at, from) {
             continue
         }
-        let into: u32
+        let into: Place
         if collection {
             into = at
         } else {
@@ -292,19 +292,19 @@ fn (s: mut Walk)->local_ends(b: BodyInput, slot: usize) List<HeldEnd> {
     var out = List<HeldEnd>.new()
     let value: ?checked::ExprId = s.bound_value(slot)
     if value != null {
-        s->value_ends(b, value, u32(slot) * 2, false, false, mut out)
+        s->value_ends(b, value, Place.local(slot), false, false, mut out)
     }
     return out
 }
 
 // The place where the channel at `rec` was made, if both its ends come
 // from there.
-fn (s: mut Walk)->channel_origin(b: BodyInput, rec: u32) u32 {
+fn (s: mut Walk)->channel_origin(b: BodyInput, rec: Place) Place {
     let slot: usize = s.root(rec)
     if s.bound_value(slot) == null || s.locals[slot - 1].changed || s.paired_at(b, rec) {
         return rec
     }
-    let receiver: u32 = s->named_field(rec, "receiver")
+    let receiver: Place = s->named_field(rec, "receiver")
     let held: List<HeldEnd> = s->local_ends(b, slot)
     for h in held {
         if !h.collection && h.at == receiver && s.last_field(h.origin) == "receiver" {
@@ -315,26 +315,26 @@ fn (s: mut Walk)->channel_origin(b: BodyInput, rec: u32) u32 {
 }
 
 // Whether `path` has moved out: on every path to this line, or on one.
-fn (s: Walk).end_moved(path: u32, any: bool) bool {
+fn (s: Walk).end_moved(path: Place, any: bool) bool {
     let slot: usize = s.root(path)
     let local: WalkLocal = s.locals[slot - 1]
     if !local.state.live && (any || !local.state.maybe) {
         return true
     }
     if any {
-        return local.state.missing != 0 && s.missing_read(local.state.missing, path, true)
+        return local.state.missing != NO_FIELDS && s.missing_read(local.state.missing, path, true)
     }
-    return local.state.gone != 0 && s.missing_read(local.state.gone, path, true)
+    return local.state.gone != NO_FIELDS && s.missing_read(local.state.gone, path, true)
 }
 
-fn (s: Walk).end_held(path: u32) bool {
+fn (s: Walk).end_held(path: Place) bool {
     let local: WalkLocal = s.locals[s.root(path) - 1]
     return local.state.sender != WalkSender.Released && !s.end_moved(path, false)
 }
 
 // The place that still holds the sender made as `original`, itself or the
-// channel it was moved to. Zero if none does.
-fn (s: mut Walk)->sender_holder(b: BodyInput, original: u32) u32 {
+// channel it was moved to. NO_PLACE if none does.
+fn (s: mut Walk)->sender_holder(b: BodyInput, original: Place) Place {
     if s.end_held(original) {
         return original
     }
@@ -356,7 +356,7 @@ fn (s: mut Walk)->sender_holder(b: BodyInput, original: u32) u32 {
             }
         }
     }
-    return 0
+    return NO_PLACE
 }
 
 // The loans of tasks that borrow `path`: how many, and the first.
@@ -365,12 +365,12 @@ struct WalkBorrowers {
     loan: ?WalkLoan = null,
 }
 
-fn (s: Walk).sender_borrowers(path: u32) WalkBorrowers {
+fn (s: Walk).sender_borrowers(path: Place) WalkBorrowers {
     var all = WalkBorrowers{ .. }
     for loan in s.loans {
         if (
             loan.until_group != null
-            && loan.path != 0
+            && loan.path != NO_PLACE
             && (s.within(loan.path, path) || s.within(path, loan.path))
         ) {
             all.count += 1
@@ -416,7 +416,7 @@ fn (s: Walk).add_end(
     src: diag::Source,
     a: ast::Arena,
     ends: mut RulesHeldEnds,
-    path: u32,
+    path: Place,
     how: RulesSenderHow,
     caller_owns: bool,
 ) {
@@ -448,14 +448,14 @@ fn (s: mut Walk)->held_ends(
     b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
-    original: u32,
-    holder: u32,
+    original: Place,
+    holder: Place,
     caller_owns: bool,
     limit: usize,
     drain: ?WalkDrainHolder,
 ) RulesHeldEnds {
     var ends = RulesHeldEnds{ .. }
-    var named = List<u32>.new()
+    var named = List<Place>.new()
     for slot in 1..=limit {
         let list: bool = s.clone_list(slot)
         if (
@@ -481,7 +481,7 @@ fn (s: mut Walk)->held_ends(
             ) {
                 continue
             }
-            if ends.names.len() == 0 && holder != 0 {
+            if ends.names.len() == 0 && holder != NO_PLACE {
                 s.add_end(src, a, mut ends, holder, RulesSenderHow.End, caller_owns)
             }
             let how: RulesSenderHow
@@ -521,7 +521,7 @@ fn (s: mut Walk)->receive_decided(
         return true
     }
     // No clone is held here. The pass is still followed.
-    let rec: u32 = s.parent(s.path)
+    let rec: Place = s.parent(s.path)
     if (
         !b.channel_type(s.end_type(b, rec))
         || !s.waits_for_close(src, a, e)
@@ -529,8 +529,8 @@ fn (s: mut Walk)->receive_decided(
     ) {
         return true
     }
-    let channel: u32 = s->channel_origin(b, rec)
-    let original: u32 = s->named_field(channel, "sender")
+    let channel: Place = s->channel_origin(b, rec)
+    let original: Place = s->named_field(channel, "sender")
     return s->track_drain(b, e, channel, original)
 }
 
@@ -547,19 +547,19 @@ fn (s: mut Walk)->record_decided(
     if !s.waits_for_close(src, a, e) || !s.unlimited(src, a, args) {
         return true
     }
-    let at: u32 = s.path
+    let at: Place = s.path
     let slot: usize = s.root(at)
     let ends: List<HeldEnd> = s->local_ends(b, slot)
-    var channel: u32 = 0
+    var channel: Place = NO_PLACE
     for h in ends {
         if h.at == at && !h.collection && s.last_field(h.origin) == "receiver" {
             channel = s.parent(h.origin)
         }
     }
-    if channel == 0 {
+    if channel == NO_PLACE {
         return true
     }
-    let original: u32 = s->named_field(channel, "sender")
+    let original: Place = s->named_field(channel, "sender")
     for h in ends {
         if (
             h.origin != original
@@ -583,8 +583,8 @@ fn (s: mut Walk)->record_decided(
         held_sender_report(mut s.reports, src, a.expr(e).start, ch, text, some)
         return true
     }
-    let holder: u32 = s->certain_holder(b, src, a, original)
-    if holder != 0 {
+    let holder: Place = s->certain_holder(b, src, a, original)
+    if holder != NO_PLACE {
         return (
             !s.limit_untold(b, src, a, args)
             && s->holder_refused(b, src, a, e, s.end_type(b, at), channel, holder)
@@ -600,7 +600,7 @@ fn (s: Walk).pass_keeps(src: diag::Source, a: ast::Arena, slot: usize) bool {
         return true
     }
     let body: ?ast::Block = s.pass_body(a, s.edges[s.edges.len() - 1].scopes)
-    let name: ?String = s.place_text(u32(slot) * 2)
+    let name: ?String = s.place_text(Place.local(slot))
     return (
         !l.changed
         && body != null
@@ -616,10 +616,10 @@ fn (s: mut Walk)->certain_holder(
     b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
-    original: u32,
-) u32 {
-    let holder: u32 = s->sender_holder(b, original)
-    if holder != 0 && s.pass_keeps(src, a, s.root(holder)) {
+    original: Place,
+) Place {
+    let holder: Place = s->sender_holder(b, original)
+    if holder != NO_PLACE && s.pass_keeps(src, a, s.root(holder)) {
         return holder
     }
     for slot in 1..=s.locals.len() {
@@ -633,7 +633,7 @@ fn (s: mut Walk)->certain_holder(
             }
         }
     }
-    return 0
+    return NO_PLACE
 }
 
 // Whether the wait of a receive is a name that no time limit narrows.
@@ -664,7 +664,7 @@ fn (s: Walk).limit_untold(
     args: []ast::ExprRef,
 ) bool {
     let wait: usize = s.slot(source_of(src, a, args[0].strip_parens(a)))
-    let from: usize = s.root(s.origin(u32(wait) * 2))
+    let from: usize = s.root(s.origin(Place.local(wait)))
     let l: WalkLocal = s.locals[from - 1]
     return (
         (from > s.parameters && l.writable && !l.known_world)
@@ -692,14 +692,14 @@ fn (s: mut Walk)->ends_decided(
     receiver: checked::Type,
     args: []ast::ExprRef,
 ) bool {
-    let rec: u32 = s.waited_channel(b, src, a, args)
-    if rec == 0 || s.end_moved(u32(s.root(rec)) * 2, true) {
+    let rec: Place = s.waited_channel(b, src, a, args)
+    if rec == NO_PLACE || s.end_moved(s.root_place(rec), true) {
         return false
     }
-    let channel: u32 = s->channel_origin(b, rec)
-    let original: u32 = s->named_field(channel, "sender")
-    let holder: u32 = s->sender_holder(b, original)
-    if holder == 0 {
+    let channel: Place = s->channel_origin(b, rec)
+    let original: Place = s->named_field(channel, "sender")
+    let holder: Place = s->sender_holder(b, original)
+    if holder == NO_PLACE {
         return !s.waits_for_close(src, a, e) || s->track_drain(b, e, channel, original)
     }
     return (
@@ -715,10 +715,10 @@ fn (s: mut Walk)->holder_refused(
     a: ast::Arena,
     e: ast::ExprRef,
     receiver: checked::Type,
-    channel: u32,
-    holder: u32,
+    channel: Place,
+    holder: Place,
 ) bool {
-    let original: u32 = s->named_field(channel, "sender")
+    let original: Place = s->named_field(channel, "sender")
     let ch: ?String = s.place_text(channel)
     if ch == null {
         return false
@@ -746,11 +746,11 @@ fn (s: mut Walk)->holder_refused(
     let tasks: WalkBorrowers = s.sender_borrowers(holder)
     let loan: ?WalkLoan = tasks.loan
     if loan != null {
-        let whole: bool = tasks.count == 1 && (s.parent(holder) & 1) == 0
+        let whole: bool = tasks.count == 1 && !s.parent(holder).is_projection()
         return s->borrowed_sender(src, a, at, ch, text, loan, tasks.count > 1, whole)
     }
     if caller_owns {
-        let name: String = s.place_text(u32(slot) * 2) ?? ""
+        let name: String = s.place_text(Place.local(slot)) ?? ""
         let rx: String = b.table_type_name(receiver, src)
         caller_sender_report(mut s.reports, src, at, ch, text, name, rx)
         return true
@@ -775,13 +775,13 @@ fn (s: Walk).waited_channel(
     src: diag::Source,
     a: ast::Arena,
     args: []ast::ExprRef,
-) u32 {
-    if s.dead || s.child || s.path == 0 || s.last_field(s.path) != "receiver" {
-        return 0
+) Place {
+    if s.dead || s.child || s.path == NO_PLACE || s.last_field(s.path) != "receiver" {
+        return NO_PLACE
     }
-    let rec: u32 = s.parent(s.path)
+    let rec: Place = s.parent(s.path)
     if !s.unlimited(src, a, args) || !b.channel_type(s.end_type(b, rec)) {
-        return 0
+        return NO_PLACE
     }
     return rec
 }
@@ -842,7 +842,7 @@ struct WalkPassLocal {
     // It is no list, and was made with a clone of the channel's sender.
     given: bool = false,
     // Its lists that are empty on each way to the next pass.
-    emptied: u32 = 0,
+    emptied: FieldSet = NO_FIELDS,
     // So nothing in it is a sender.
     clean: bool = false,
 }
@@ -852,11 +852,11 @@ struct WalkPassLocal {
 // put a clone in a local made before the loop.
 struct WalkDrainHolder {
     e: ast::ExprRef,
-    original: u32,
+    original: Place,
     // The local that holds the channel, by number.
     channel: u32,
     // The sender beside the receiver that waits.
-    beside: u32,
+    beside: Place,
     // Where this loop's part of `changed_before` starts.
     first: usize,
     // Its own bit: a loop in its pass may follow another channel.
@@ -895,12 +895,12 @@ fn (s: Walk).list_kept(slot: usize, bit: u32) bool {
 // The original sender is gone at the header. Follows what else holds one
 // through the pass. False if a writable holder is no list of clones, or if a
 // clone may have gone from a list to another place.
-fn (s: mut Walk)->track_drain(b: BodyInput, e: ast::ExprRef, channel: u32, original: u32) bool {
+fn (s: mut Walk)->track_drain(b: BodyInput, e: ast::ExprRef, channel: Place, original: Place) bool {
     let bit: u32 = s.pass_bit()
     if bit == 0 {
         return false
     }
-    let beside: u32 = s->named_field(s.parent(s.path), "sender")
+    let beside: Place = s->named_field(s.parent(s.path), "sender")
     s.edges[s.edges.len() - 1].holder = WalkDrainHolder{
         e: e,
         original: original,
@@ -956,7 +956,8 @@ fn (s: mut Walk)->pass_holds(loop: WalkLoop, before: WalkDrainHolder) WalkDrainH
             if (s.locals[slot - 1].unproven & holder.bit) == 0 {
                 s.changed_before[i].emptied = state.emptied
             } else {
-                let both: u32 = s->common_fields(s.changed_before[i].emptied, state.emptied)
+                let emptied: FieldSet = s.changed_before[i].emptied
+                let both: FieldSet = s->common_fields(emptied, state.emptied)
                 s.changed_before[i].emptied = both
             }
             s.locals[slot - 1].unproven |= holder.bit
@@ -977,7 +978,7 @@ fn (s: mut Walk)->pass_holds(loop: WalkLoop, before: WalkDrainHolder) WalkDrainH
                     s.sender_clones[i].open |= holder.bit
                 }
             } else if s.from_caller(copy) && !s.clone_list(copy.slot) {
-                let path: u32 = u32(copy.slot) * 2
+                let path = Place.local(copy.slot)
                 if s.certain_end(path) {
                     s.sender_clones[i].kept |= holder.bit
                 } else if s.end_held(path) {
@@ -1014,10 +1015,10 @@ fn (s: mut Walk)->finish_drain(
     let sender: checked::Type = s.end_type(b, holder.original)
     for slot in 1..=loop.limit {
         let i: usize = holder.first + slot - 1
-        let emptied: u32 = s.changed_before[i].emptied
-        if emptied != 0 && (s.locals[slot - 1].unproven & holder.bit) != 0 {
+        let emptied: FieldSet = s.changed_before[i].emptied
+        if emptied != NO_FIELDS && (s.locals[slot - 1].unproven & holder.bit) != 0 {
             let t: checked::Type = s.locals[slot - 1].type
-            s.changed_before[i].clean = s->all_empty(b, u32(slot) * 2, t, sender, emptied)
+            s.changed_before[i].clean = s->all_empty(b, Place.local(slot), t, sender, emptied)
         }
     }
     let drain: ?WalkDrainHolder
@@ -1026,7 +1027,16 @@ fn (s: mut Walk)->finish_drain(
     } else {
         drain = null
     }
-    var ends: RulesHeldEnds = s->held_ends(b, src, a, holder.original, 0, false, loop.limit, drain)
+    var ends: RulesHeldEnds = s->held_ends(
+        b,
+        src,
+        a,
+        holder.original,
+        NO_PLACE,
+        false,
+        loop.limit,
+        drain,
+    )
     if holder.drained && !s.add_given(src, a, holder.bit, mut ends) {
         s.changed_before->keep_first(holder.first)
         s->stop(1752)
@@ -1056,7 +1066,7 @@ fn (s: mut Walk)->finish_drain(
 }
 
 // Whether every path to this line leaves the clone in its immutable local.
-fn (s: Walk).certain_end(path: u32) bool {
+fn (s: Walk).certain_end(path: Place) bool {
     let sender: WalkSender = s.locals[s.root(path) - 1].state.sender
     return (sender == WalkSender.Held || sender == WalkSender.Packed) && !s.end_moved(path, true)
 }
@@ -1095,7 +1105,7 @@ fn (s: Walk).add_given(src: diag::Source, a: ast::Arena, bit: u32, ends: mut Rul
         ) {
             continue
         }
-        let path: u32 = u32(copy.slot) * 2
+        let path = Place.local(copy.slot)
         if !s.end_held(path) {
             continue
         }
@@ -1133,7 +1143,7 @@ fn (s: Walk).pass_gains(
     }
     for slot in 1..=loop.limit {
         let l: WalkLocal = s.locals[slot - 1]
-        let name: String = s.place_text(u32(slot) * 2) ?? ""
+        let name: String = s.place_text(Place.local(slot)) ?? ""
         let list: bool = s.clone_list(slot)
         let kept: bool = list && s.list_kept(slot, holder.bit)
         // `none_held` asks for one that was made with a clone and changed since.
@@ -1162,7 +1172,7 @@ fn (s: Walk).pass_gains(
                 if l.state.sender.of(holder.channel) != true {
                     return false
                 }
-                s.add_end(src, a, mut ends, u32(slot) * 2, RulesSenderHow.Collection, false)
+                s.add_end(src, a, mut ends, Place.local(slot), RulesSenderHow.Collection, false)
             }
             continue
         }
@@ -1187,7 +1197,7 @@ fn (s: Walk).pass_gains(
         ) {
             return false
         }
-        s.add_end(src, a, mut ends, u32(slot) * 2, RulesSenderHow.Value, false)
+        s.add_end(src, a, mut ends, Place.local(slot), RulesSenderHow.Value, false)
     }
     return true
 }
@@ -1219,7 +1229,7 @@ fn (s: mut Walk)->none_held(b: BodyInput, loop: WalkLoop, holder: WalkDrainHolde
             continue
         }
         // A view: what it is of is asked itself.
-        if l.state.loan != 0 && !l.writable {
+        if l.state.loan != NO_PLACE && !l.writable {
             continue
         }
         if l.written || l.changed || l.wrote_inside || b.types.shares(l.type, sender) {
@@ -1230,7 +1240,7 @@ fn (s: mut Walk)->none_held(b: BodyInput, loop: WalkLoop, holder: WalkDrainHolde
             continue
         }
         let value: ?checked::ExprId = s.bound_value(slot)
-        if value == null || !s->made_without(b, value, u32(slot) * 2, sender, holder.channel) {
+        if value == null || !s->made_without(b, value, Place.local(slot), sender, holder.channel) {
             return false
         }
     }
@@ -1241,10 +1251,10 @@ fn (s: mut Walk)->none_held(b: BodyInput, loop: WalkLoop, holder: WalkDrainHolde
 // contain one is a list in `emptied`, or gone.
 fn (s: mut Walk)->all_empty(
     b: BodyInput,
-    at: u32,
+    at: Place,
     t: checked::Type,
     sender: checked::Type,
-    emptied: u32,
+    emptied: FieldSet,
 ) bool {
     if !b.can_contain(t, sender) || s.field_present(emptied, at) || s.end_moved(at, false) {
         return true
@@ -1258,7 +1268,7 @@ fn (s: mut Walk)->all_empty(
         return false
     }
     for f in b.types.fields(id) {
-        let into: u32 = s->named_field(at, f.name)
+        let into: Place = s->named_field(at, f.name)
         if !s->all_empty(b, into, f.type, sender, emptied) {
             return false
         }
@@ -1283,7 +1293,7 @@ fn (b: BodyInput).can_contain(t: checked::Type, sender: checked::Type) bool {
 fn (s: mut Walk)->made_without(
     b: BodyInput,
     value: checked::ExprId,
-    at: u32,
+    at: Place,
     sender: checked::Type,
     channel: u32,
 ) bool {
@@ -1292,8 +1302,8 @@ fn (s: mut Walk)->made_without(
         return true
     }
     // What was given away or closed is in no place any more.
-    if at != 0 {
-        let end: u32
+    if at != NO_PLACE {
+        let end: Place
         if b.channel_type(row.type) {
             end = s->named_field(at, "sender")
         } else {
@@ -1322,9 +1332,9 @@ fn (s: mut Walk)->made_without(
             }
             let values = List<checked::ExprId>.from(s.out.item_run(k.fields))
             for i, part in values {
-                let into: u32
-                if at == 0 {
-                    into = 0
+                let into: Place
+                if at == NO_PLACE {
+                    into = NO_PLACE
                 } else {
                     into = s->named_field(at, b.types.fields(id)[i].name)
                 }
@@ -1335,8 +1345,10 @@ fn (s: mut Walk)->made_without(
             return true
         }
         checked::ExprKind.ArrayLit => parts = s.out.item_run(k.items)
-        checked::ExprKind.OwnItems => return s->made_without(b, k.operand, 0, sender, channel)
-        checked::ExprKind.Wrap => return s->made_without(b, k.operand, 0, sender, channel)
+        checked::ExprKind.OwnItems => {
+            return s->made_without(b, k.operand, NO_PLACE, sender, channel)
+        }
+        checked::ExprKind.Wrap => return s->made_without(b, k.operand, NO_PLACE, sender, channel)
         checked::ExprKind.Null => return true
         checked::ExprKind.Clone => {
             for copy in s.sender_clones {
@@ -1350,7 +1362,7 @@ fn (s: mut Walk)->made_without(
     }
     let values = List<checked::ExprId>.from(parts)
     for part in values {
-        if !s->part_without(b, part, 0, sender, channel) {
+        if !s->part_without(b, part, NO_PLACE, sender, channel) {
             return false
         }
     }
@@ -1360,7 +1372,7 @@ fn (s: mut Walk)->made_without(
 fn (s: mut Walk)->part_without(
     b: BodyInput,
     part: checked::ExprId,
-    at: u32,
+    at: Place,
     sender: checked::Type,
     channel: u32,
 ) bool {
@@ -1393,7 +1405,7 @@ fn (s: Walk).may_escape(
         return true
     }
     for slot in 1..=loop.limit {
-        let name: String = s.place_text(u32(slot) * 2) ?? ""
+        let name: String = s.place_text(Place.local(slot)) ?? ""
         if s.usable(slot) && pass_use(src, a, body, name) == WalkPassUse.None {
             continue
         }
@@ -1437,7 +1449,7 @@ fn (s: Walk).list_open(slot: usize, bit: u32) bool {
 
 // Whether the slot's name still means it here.
 fn (s: Walk).usable(slot: usize) bool {
-    let name: ?String = s.place_text(u32(slot) * 2)
+    let name: ?String = s.place_text(Place.local(slot))
     return name != null && s.slot(name) == slot
 }
 

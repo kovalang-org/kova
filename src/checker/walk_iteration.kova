@@ -121,7 +121,7 @@ fn (s: mut Walk)->iterate_header(
     loop_start: u32,
     x: ast::Each,
     t: checked::Type,
-    several: u32,
+    several: FieldSet,
     delegate: bool,
 ) ?checked::Iterate {
     let id: ?checked::ExprId = s.value
@@ -129,7 +129,7 @@ fn (s: mut Walk)->iterate_header(
     if (
         !s.running()
         || id == null
-        || (writable && (!s.view || s.path == 0))
+        || (writable && (!s.view || s.path == NO_PLACE))
         || (s.view && t.is_union())
         || (!s.view && !s->plain(b, t) && !b.fact_owner(t))
     ) {
@@ -188,14 +188,16 @@ fn (s: mut Walk)->iterate_header(
     }
     // Items in a copied argument lie in no place of the caller's.
     if !writable && s.view && s.lends_from_copy(b, selected) {
-        s.path = 0
+        s.path = NO_PLACE
     }
-    let backing: u32 = s.origin(s.path)
+    let backing: Place = s.origin(s.path)
     // The iterator reads every place its receiver may be in each pass.
     s->reserve_all(several, 0)
     // Resolve the backing before the item can shadow an argument. A
     // missing path alone could also mean a temporary, not a constant.
-    let constant: bool = s.view && backing == 0 && s.static_return(b, src, a, a.expr(x.items).kind)
+    let constant: bool = (
+        s.view && backing == NO_PLACE && s.static_return(b, src, a, a.expr(x.items).kind)
+    )
     let static_item: bool = b.view != null && constant
     let item: ?u32 = s->loop_local(b, src, x.item, t, writable, writable)
     // The pass body is a separate expression scope. Its statements must
@@ -215,10 +217,10 @@ fn (s: mut Walk)->iterate_header(
         }
         // This proves only the backing of a yield; ordinary loans still
         // end with the pass, not the parameter.
-        if delegate && item != null && backing != 0 && b.view != null {
+        if delegate && item != null && backing != NO_PLACE && b.view != null {
             let slot: usize = s.root(backing)
             let origin: WalkLocal = s.locals[slot - 1]
-            if slot <= s.parameters && origin.index == b.view && origin.state.sources == 0 {
+            if slot <= s.parameters && origin.index == b.view && origin.state.sources == NO_FIELDS {
                 s.locals[s.locals.len() - 1].return_item = true
             }
         }
@@ -247,12 +249,12 @@ fn (s: mut Walk)->iterate_header(
         s->move_plain(mut b, t)
         s.locals[s.locals.len() - 1].state.loan = backing
         s.locals[s.locals.len() - 1].return_item = static_item
-        if several != 0 {
-            s.locals[s.locals.len() - 1].state.loan = u32(s.locals.len()) * 2
+        if several != NO_FIELDS {
+            s.locals[s.locals.len() - 1].state.loan = Place.local(s.locals.len())
             s.locals[s.locals.len() - 1].unnamed = s.unnamed_in(several)
         }
-        var rest: u32 = several
-        for rest != 0 {
+        var rest: FieldSet = several
+        for rest != NO_FIELDS {
             let link: WalkOmission = s.field_link(rest)
             if !s->join_source(s.locals.len(), link.field) {
                 s->stop_for(Stop.ViewEscape)
@@ -260,7 +262,7 @@ fn (s: mut Walk)->iterate_header(
             }
             rest = link.prior
         }
-        if backing == 0 && !constant {
+        if backing == NO_PLACE && !constant {
             s.locals[s.locals.len() - 1].unnamed = s.locals.len()
             s.locals[s.locals.len() - 1].walked = LoopWalked{
                 place: x.items.strip_parens(a),
@@ -344,15 +346,15 @@ fn (s: mut Walk)->pass_wrote(slot: usize, through: bool) {
     if !through {
         return
     }
-    let from: ?u32 = s.taken_from(slot)
+    let from: ?Place = s.taken_from(slot)
     if from != null && s.root(from) < slot {
         s->pass_wrote(s.root(from), true)
     }
-    if local.lies_in != 0 {
+    if local.lies_in != NO_PLACE {
         s->pass_wrote(s.root(local.lies_in), true)
     }
-    var sources: u32 = local.state.sources
-    for sources != 0 {
+    var sources: FieldSet = local.state.sources
+    for sources != NO_FIELDS {
         let link: WalkOmission = s.field_link(sources)
         if s.root(link.field) < slot {
             s->pass_wrote(s.root(link.field), true)
@@ -363,7 +365,7 @@ fn (s: mut Walk)->pass_wrote(slot: usize, through: bool) {
         let loan: WalkLoan = s.loans[i]
         if (
             loan.write
-            && loan.path != 0
+            && loan.path != NO_PLACE
             && (loan.item_slot == slot || usize(loan.binding) == slot)
             && s.root(loan.path) < slot
         ) {
@@ -383,8 +385,8 @@ fn (s: mut Walk)->pass_argument(b: BodyInput, t: checked::Type) {
 // The syntax of a borrow is decided at the consuming edge, which can
 // project through a field or index. Do not follow the binding's own loan:
 // the pass captures the view, not the backing owner.
-fn (s: mut Walk)->pass_borrow(path: u32) {
-    if s.running() && s.iteration.outline.active && path != 0 {
+fn (s: mut Walk)->pass_borrow(path: Place) {
+    if s.running() && s.iteration.outline.active && path != NO_PLACE {
         s->pass_use(s.root(path), true, false, true)
     }
 }
@@ -405,7 +407,7 @@ fn (s: mut Walk)->pass_view() {
             _ => part = null
         }
     }
-    s->pass_borrow(s.path)
+    s->pass_borrow(s.place())
 }
 
 fn (s: mut Walk)->finish_iteration(

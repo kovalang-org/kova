@@ -10,7 +10,7 @@ import kova_compiler::tables
 // `path` is what the call holds; `text` spells it. A view names itself
 // in `via`, and keeps the part of a literal that lies in the place.
 struct FlowPlace {
-    path: u32,
+    path: Place,
     text: String,
     via: ?String = null,
     // A place a call with `->` hands out in it.
@@ -39,18 +39,18 @@ fn (s: Walk).held_place(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    near: u32,
+    near: Place,
 ) ?FlowPlace {
     let x: ast::ExprRef = e.strip_parens(a)
     let whole: String = source_of(src, a, x)
-    let exact: u32 = s.place_of(src, a, x)
-    if exact != 0 && s.origin(exact) == exact {
+    let exact: Place = s.place_of(src, a, x)
+    if exact != NO_PLACE && s.origin(exact) == exact {
         return FlowPlace{ path: exact, text: whole.clone(), .. }
     }
     // An item of a named view lies in what the view's own name borrows.
-    let path: u32 = s.path_of(src, a, x)
-    if path != 0 {
-        let origin: u32 = s.origin(path)
+    let path: Place = s.path_of(src, a, x)
+    if path != NO_PLACE {
+        let origin: Place = s.origin(path)
         let named: ?String = s.alias_source(src, a, x, origin)
         let owner: ?String
         if named != null {
@@ -131,7 +131,7 @@ fn (s: Walk).held_place(
 }
 
 // A name for a place in another: a loop's `mut` item, or a writable `let`.
-fn (s: Walk).lies_in(path: u32) u32 {
+fn (s: Walk).lies_in(path: Place) Place {
     let root: usize = s.root(path)
     for i in (0..<s.loans.len()).reversed() {
         let loan: WalkLoan = s.loans[i]
@@ -139,14 +139,14 @@ fn (s: Walk).lies_in(path: u32) u32 {
             return loan.path
         }
     }
-    return 0
+    return NO_PLACE
 }
 
-fn (s: Walk).held_apart(x: u32, y: u32) bool {
-    var p: u32 = x
-    for p != 0 {
-        var q: u32 = y
-        for q != 0 {
+fn (s: Walk).held_apart(x: Place, y: Place) bool {
+    var p: Place = x
+    for p != NO_PLACE {
+        var q: Place = y
+        for q != NO_PLACE {
             if s.overlap(p, q) {
                 return false
             }
@@ -159,15 +159,15 @@ fn (s: Walk).held_apart(x: u32, y: u32) bool {
 
 // A place by its path. Null below an item, whose index the path doesn't
 // hold, below a variant's tag, and for what a `hold` keeps, which has no name.
-fn (s: Walk).place_text(path: u32) ?String {
-    if path == 0 {
+fn (s: Walk).place_text(path: Place) ?String {
+    if path == NO_PLACE {
         return null
     }
-    if (path & 1) == 0 {
-        if s.locals[usize(path >> 1) - 1].id == 0 {
+    if !path.is_projection() {
+        if s.locals[path.slot() - 1].id == 0 {
             return null
         }
-        return s.parameter_name(usize(path >> 1)).clone()
+        return s.parameter_name(path.slot()).clone()
     }
     let within: ?String = s.place_text(s.parent(path))
     if within == null {
@@ -191,9 +191,9 @@ fn (s: Walk).place_text(path: u32) ?String {
 
 // `within`, which the place `x` lies in. An item has no path to spell, but
 // a `let` which names it does.
-fn (s: Walk).within_text(src: diag::Source, a: ast::Arena, x: u32, within: u32) ?String {
+fn (s: Walk).within_text(src: diag::Source, a: ast::Arena, x: Place, within: Place) ?String {
     let text: ?String = s.place_text(within)
-    if text != null || within == 0 || s.lies_in(x) != within {
+    if text != null || within == NO_PLACE || s.lies_in(x) != within {
         return text
     }
     let value: ?ast::ExprRef = s.binding_value(a, s.root(x))
@@ -219,13 +219,13 @@ fn (s: Walk).within_text(src: diag::Source, a: ast::Arena, x: u32, within: u32) 
 }
 
 // The path of what the place `x` lies in, when the other argument holds
-// that place under its own name. Zero if it doesn't.
-fn (s: Walk).held_within(x: u32, other: u32) u32 {
+// that place under its own name. NO_PLACE if it doesn't.
+fn (s: Walk).held_within(x: Place, other: Place) Place {
     if s.root(x) == s.root(other) {
-        return 0
+        return NO_PLACE
     }
-    var within: u32 = s.lies_in(x)
-    for within != 0 && !s.overlap(within, other) {
+    var within: Place = s.lies_in(x)
+    for within != NO_PLACE && !s.overlap(within, other) {
         within = s.lies_in(within)
     }
     return within
@@ -286,7 +286,7 @@ fn (s: Walk).bound_source(
     src: diag::Source,
     a: ast::Arena,
     name: ast::ExprRef,
-    origin: u32,
+    origin: Place,
 ) ?String in src {
     let init: ?ast::ExprRef = s.binding_value(a, s.root(s.path_of(src, a, name)))
     if init == null {
@@ -405,7 +405,7 @@ fn (s: Walk).held_args(
         } else {
             mode = RulesHold.Read
         }
-        let place: ?FlowPlace = s.held_place(b, src, a, expr, 0)
+        let place: ?FlowPlace = s.held_place(b, src, a, expr, NO_PLACE)
         if place == null {
             continue
         }
@@ -589,10 +589,10 @@ fn (s: Walk).held_pair(
 }
 
 // Whether the block of a lock reaches the place as the lock's own data.
-fn (s: Walk).locked_within(src: diag::Source, a: ast::Arena, path: u32) bool {
+fn (s: Walk).locked_within(src: diag::Source, a: ast::Arena, path: Place) bool {
     for e in s.locked_places {
-        let data: u32 = s.path_of(src, a, e)
-        if data != 0 && s.within(path, data) {
+        let data: Place = s.path_of(src, a, e)
+        if data != NO_PLACE && s.within(path, data) {
             return true
         }
     }
@@ -619,7 +619,7 @@ fn (s: Walk).held_view(a: ast::Arena, x: FlowHeld) bool {
 
 // One field of a C record on the way to a place.
 struct FlowMember {
-    owner: u32,
+    owner: Place,
     name: String,
 }
 
@@ -669,7 +669,7 @@ fn (s: Walk).c_members(
             ast::ExprKind.Field => {
                 let t: checked::Type = s.held_type(b, src, a, k.object)
                 if b.types.record_layout(t) != null {
-                    let owner: ?FlowPlace = s.held_place(b, src, a, k.object, 0)
+                    let owner: ?FlowPlace = s.held_place(b, src, a, k.object, NO_PLACE)
                     if owner == null {
                         return false
                     }
@@ -678,13 +678,13 @@ fn (s: Walk).c_members(
                 at = k.object.strip_parens(a)
             }
             ast::ExprKind.Name => {
-                let path: u32 = s.path_of(src, a, at)
-                if path == 0 {
+                let path: Place = s.path_of(src, a, at)
+                if path == NO_PLACE {
                     return false
                 }
                 let slot: usize = s.root(path)
                 if !s.writable_binding(slot) && s.origin(path) == path {
-                    return s.lies_in(path) == 0
+                    return s.lies_in(path) == NO_PLACE
                 }
                 let init: ?ast::ExprRef = s.binding_value(a, slot)
                 if init == null {
@@ -855,7 +855,7 @@ fn (s: mut Walk)->held_moved(
         message = "`${x.place.text}` is moved into `${named}` by a later argument, so the call can't borrow `${via}`, a view of `${y.place.text}`: a call borrows its arguments only once all of them have been evaluated"
     } else {
         message = "`${x.place.text}` was moved into `${named}` on this line, so it can't be used here"
-        let field: bool = (x.place.path & 1) != 0
+        let field: bool = x.place.path.is_projection()
         if !field && x.type != checked::STRING && b.types.list_item(x.type) == null {
             let why: ?String = b.move_explanation(src, x.type)
             if why == null {
@@ -888,11 +888,11 @@ fn (s: Walk).named_view(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?ast:
             ast::ExprKind.Index => at = k.object.strip_parens(a)
             ast::ExprKind.Slice => at = k.object.strip_parens(a)
             ast::ExprKind.Name => {
-                let path: u32 = s.path_of(src, a, at)
-                if path == 0 || s.writable_binding(s.root(path)) {
+                let path: Place = s.path_of(src, a, at)
+                if path == NO_PLACE || s.writable_binding(s.root(path)) {
                     return null
                 }
-                if s.locals[s.root(path) - 1].state.loan == 0 {
+                if s.locals[s.root(path) - 1].state.loan == NO_PLACE {
                     return null
                 }
                 return at
@@ -931,11 +931,11 @@ fn (s: mut Walk)->report_held(
     if named == null {
         return false
     }
-    let x_within: u32 = s.held_within(x.place.path, y.place.path)
-    let y_within: u32 = s.held_within(y.place.path, x.place.path)
+    let x_within: Place = s.held_within(x.place.path, y.place.path)
+    let y_within: Place = s.held_within(y.place.path, x.place.path)
     let x_in: ?String = s.within_text(src, a, x.place.path, x_within)
     let y_in: ?String = s.within_text(src, a, y.place.path, y_within)
-    if (x_within != 0 && x_in == null) || (y_within != 0 && y_in == null) {
+    if (x_within != NO_PLACE && x_in == null) || (y_within != NO_PLACE && y_in == null) {
         return false
     }
     let at: u32
@@ -946,8 +946,8 @@ fn (s: mut Walk)->report_held(
     }
     let y_text: String
     let via: ?String = y.place.via
-    let sources: u32 = s.locals[s.root(y.place.path) - 1].state.sources
-    if via == null && sources != 0 && s.field_present(sources, x.place.path) {
+    let sources: FieldSet = s.locals[s.root(y.place.path) - 1].state.sources
+    if via == null && sources != NO_FIELDS && s.field_present(sources, x.place.path) {
         // A view of one of several values, given to it on different paths.
         y_text = "`${y.place.text}`, a view of `${x.place.text}`,"
     } else if via != null {
@@ -1073,7 +1073,7 @@ fn (s: mut Walk)->report_held(
         _ => {}
     }
     // Not a second name for the whole of it.
-    let inside: bool = y_in != null && (y_in != x.place.text || (y.place.path & 1) != 0)
+    let inside: bool = y_in != null && (y_in != x.place.text || y.place.path.is_projection())
     let outer: String
     if (
         !x.place.text.starts_with("${y.place.text}[")

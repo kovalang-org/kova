@@ -10,10 +10,10 @@ const UNION_BYTES: String = "they are fields of one C union, which share their b
 
 // The path a writable name stands for: what it was bound to, through every
 // name between.
-fn (s: Walk).lent_place(place: u32) u32 {
-    var path: u32 = s.origin(place)
+fn (s: Walk).lent_place(place: Place) Place {
+    var path: Place = s.origin(place)
     for loan in s.loans.reversed() {
-        if path != 0 && loan.binding != 0 && usize(loan.binding) == s.root(path) {
+        if path != NO_PLACE && loan.binding != 0 && usize(loan.binding) == s.root(path) {
             path = loan.path
         }
     }
@@ -23,11 +23,11 @@ fn (s: Walk).lent_place(place: u32) u32 {
 // Where two places meet as members of one union, each told by the name it
 // is written with or by one that name was bound to. A name's own fields are
 // lost once it is replaced by its place.
-fn (s: Walk).lent_members(x: u32, y: u32) ?[2]u32 {
-    var from: u32 = s.origin(x)
-    for from != 0 {
-        var to: u32 = s.origin(y)
-        for to != 0 {
+fn (s: Walk).lent_members(x: Place, y: Place) ?[2]Place {
+    var from: Place = s.origin(x)
+    for from != NO_PLACE {
+        var to: Place = s.origin(y)
+        for to != NO_PLACE {
             if s.unions_meet(from, to) {
                 return [from, to]
             }
@@ -38,14 +38,14 @@ fn (s: Walk).lent_members(x: u32, y: u32) ?[2]u32 {
     return null
 }
 
-// The place a writable name was bound to. Zero if the path has another root.
-fn (s: Walk).lent_step(path: u32) u32 {
+// The place a writable name was bound to. NO_PLACE if the path has another root.
+fn (s: Walk).lent_step(path: Place) Place {
     for loan in s.loans.reversed() {
         if loan.binding != 0 && usize(loan.binding) == s.root(path) {
             return loan.path
         }
     }
-    return 0
+    return NO_PLACE
 }
 
 // The place written where a name was bound. Null for one a call returned.
@@ -89,7 +89,7 @@ fn (s: Walk).lent_text(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String
         return "`${text}`"
     }
     let place: ?ast::ExprRef = s.bound_place(a, slot)
-    if place == null || s.place_of(src, a, place) == 0 {
+    if place == null || s.place_of(src, a, place) == NO_PLACE {
         return "`${text}`"
     }
     return "`${text}`, a place in `${source_of(src, a, place)}`,"
@@ -108,8 +108,8 @@ fn borrowed_place(a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
 
 // An open call's own writable argument ended this name, through another
 // member of the union the name lies in.
-fn (s: Walk).union_pending(path: u32, slot: usize) bool {
-    if !s.unions || !s.unions_meet(path, s.lent_place(u32(slot) * 2)) {
+fn (s: Walk).union_pending(path: Place, slot: usize) bool {
+    if !s.unions || !s.unions_meet(path, s.lent_place(Place.local(slot))) {
         return false
     }
     for loan in s.loans {
@@ -136,14 +136,14 @@ fn (s: mut Walk)->union_read(
     if s.name_reported(slot) {
         return true
     }
-    let held: u32 = s.place_of(src, a, named)
+    let held: Place = s.place_of(src, a, named)
     var source: ?String = s.first_place(src, a, slot, s.binding_root(slot))
     let decl: ?ast::Local = s.flow_declaration(a, slot)
     let bound: ?ast::ExprRef = s.bound_place(a, slot)
     if source == null || decl == null || bound == null {
         return false
     }
-    if (s.lent_step(u32(slot) * 2) & 1) != 0 && !source.contains(".") {
+    if s.lent_step(Place.local(slot)).is_projection() && !source.contains(".") {
         // The first name took all of the union; this one says which member.
         source = source_of(src, a, bound).clone()
     }
@@ -231,8 +231,10 @@ fn (s: mut Walk)->union_alias(
     let second: ast::ExprRef = borrowed_place(a, arg)
     let offset: usize = usize(receives)
     let right: tables::ParamType = params[j]
-    let to: u32 = s.place_of(src, a, second)
-    let copies: bool = s.lent_place(to) == 0 || (b.types.primitive(right.type) && view != u32(j))
+    let to: Place = s.place_of(src, a, second)
+    let copies: bool = (
+        s.lent_place(to) == NO_PLACE || (b.types.primitive(right.type) && view != u32(j))
+    )
     if right.owned {
         return false
     }
@@ -252,7 +254,7 @@ fn (s: mut Walk)->union_alias(
         } else {
             first = borrowed_place(a, args[i - offset])
         }
-        let from: u32 = s.place_of(src, a, first)
+        let from: Place = s.place_of(src, a, first)
         if !right.writable && copies {
             if s->union_read(b, src, a, first, arg) {
                 return true
@@ -261,14 +263,14 @@ fn (s: mut Walk)->union_alias(
         }
         if (
             !left.writable
-            && (s.lent_place(from) == 0 || (b.types.primitive(left.type) && view != u32(i)))
+            && (s.lent_place(from) == NO_PLACE || (b.types.primitive(left.type) && view != u32(i)))
         ) {
             if s->union_read(b, src, a, second, first) {
                 return true
             }
             continue
         }
-        let met: ?[2]u32 = s.lent_members(from, to)
+        let met: ?[2]Place = s.lent_members(from, to)
         if met == null {
             continue
         }

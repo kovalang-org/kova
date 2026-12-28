@@ -5,7 +5,7 @@ import kova_compiler::tables
 
 fn (s: mut Walk)->target_rules(
     b: mut BodyInput,
-    target: u32,
+    target: Place,
     t: checked::Type,
     src: diag::Source,
     arena: ast::Arena,
@@ -16,7 +16,7 @@ fn (s: mut Walk)->target_rules(
     let local: WalkLocal = s.locals[slot - 1]
     let outside: bool = s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit
     // A validated .* writes the caller’s storage, not a local initializer.
-    if !through && target == u32(slot) * 2 {
+    if !through && target == Place.local(slot) {
         if local.writer && s.writer_open(slot) {
             s->writer_report(
                 mut b,
@@ -48,7 +48,10 @@ fn (s: mut Walk)->target_rules(
                     s->once_error(b, src, arena, write, slot, outside)
                 } else if (
                     s.running()
-                    && (s.view || (t == checked::STRING && s.path != 0 && s.root(s.path) > slot))
+                    && (
+                        s.view
+                        || (t == checked::STRING && s.path != NO_PLACE && s.root(s.path) > slot)
+                    )
                 ) {
                     s->check_escape(b, src, arena, write, slot, t)
                 }
@@ -58,7 +61,7 @@ fn (s: mut Walk)->target_rules(
     // The item a loop hands out is older than a pass of its body, too.
     if (
         local.type == checked::STRING
-        && target == u32(slot) * 2
+        && target == Place.local(slot)
         && s.edges.len() != 0
         && slot <= s.drops.scopes[s.edges[s.edges.len() - 1].scopes].base
     ) {
@@ -69,7 +72,7 @@ fn (s: mut Walk)->target_rules(
 // Only static storage can back an unrooted slice. Use the emitted
 // operand's provenance, not the spelling of the reference.
 fn (s: mut Walk)->slice_storage(b: BodyInput, t: checked::Type) bool {
-    if !s.running() || s.path != 0 || !b.is_loaded_slice(t.base()) {
+    if !s.running() || s.path != NO_PLACE || !b.is_loaded_slice(t.base()) {
         return false
     }
     let id: ?checked::ExprId = s.value
@@ -222,12 +225,12 @@ fn (s: mut Walk)->once_error(
 // A proof that stood when a `lock`, `hold` or `taskgroup` block began.
 struct WalkStanding {
     slot: usize,
-    path: u32,
+    path: Place,
     // How many payloads of the whole local were proven.
     present: u8,
     // An unnamed child of `path`. A write that ends the proof clears it with
     // the rest below the path, and proving the place again can't bring it back.
-    tag: u32,
+    tag: Place,
 }
 
 // Such a block exports its writes, but no proof made inside. Branches and
@@ -248,33 +251,33 @@ fn (s: mut Walk)->begin_proof_scope() usize {
     let mark: usize = s.standing.len()
     for i in 0..<s.locals.len() {
         var state: WalkState = s.locals[i].state
-        if state.present == 0 && state.present_field == 0 {
+        if state.present == 0 && state.present_field == NO_FIELDS {
             continue
         }
         let slot: usize = i + 1
-        var fields: u32 = state.present_field
+        var fields: FieldSet = state.present_field
         if state.present != 0 {
-            let path: u32 = u32(slot) * 2
+            let path = Place.local(slot)
             // That a `?T!E` holds no error can outlive that it isn't null.
             var level: u8 = state.present
             if s.locals[i].type.is_union() {
                 level = 1
             }
             for {
-                let tag: u32 = s->child_path(path)
+                let tag: Place = s->child_path(path)
                 s.standing->push(WalkStanding{ slot: slot, path: path, present: level, tag: tag })
-                state.present_field = s->add_proof(state.present_field, tag)
+                state.present_field = s->add_field(state.present_field, tag)
                 if level == state.present {
                     break
                 }
                 level = state.present
             }
         }
-        for fields != 0 {
+        for fields != NO_FIELDS {
             let proof: WalkOmission = s.field_link(fields)
-            let tag: u32 = s->child_path(proof.field)
+            let tag: Place = s->child_path(proof.field)
             s.standing->push(WalkStanding{ slot: slot, path: proof.field, present: 0, tag: tag })
-            state.present_field = s->add_proof(state.present_field, tag)
+            state.present_field = s->add_field(state.present_field, tag)
             fields = proof.prior
         }
         s->update(slot, state)
@@ -286,19 +289,19 @@ fn (s: mut Walk)->end_proof_scope(mark: usize) {
     for i in 0..<s.locals.len() {
         let slot: usize = i + 1
         var state: WalkState = s.locals[i].state
-        if state.present == 0 && state.present_field == 0 {
+        if state.present == 0 && state.present_field == NO_FIELDS {
             continue
         }
         let inside: WalkState = state
         state.present = 0
-        state.present_field = 0
+        state.present_field = NO_FIELDS
         for n in mark..<s.standing.len() {
             let proof: WalkStanding = s.standing[n]
             if proof.slot != slot || !s.field_present(inside.present_field, proof.tag) {
                 continue
             }
             if proof.present == 0 {
-                state.present_field = s->add_proof(state.present_field, proof.path)
+                state.present_field = s->add_field(state.present_field, proof.path)
             } else if proof.present < inside.present {
                 state.present = proof.present
             } else {
@@ -312,8 +315,13 @@ fn (s: mut Walk)->end_proof_scope(mark: usize) {
 
 // A write into the payload keeps the proof of `path` itself, so also the
 // marks which say that it stood before a block: those of up to `levels`.
-fn (s: mut Walk)->keep_standing(before: u32, after: u32, path: u32, levels: u8) u32 {
-    var fields: u32 = after
+fn (s: mut Walk)->keep_standing(
+    before: FieldSet,
+    after: FieldSet,
+    path: Place,
+    levels: u8,
+) FieldSet {
+    var fields: FieldSet = after
     for i in 0..<s.standing.len() {
         let proof: WalkStanding = s.standing[i]
         if (
@@ -321,7 +329,7 @@ fn (s: mut Walk)->keep_standing(before: u32, after: u32, path: u32, levels: u8) 
             && s.field_present(before, proof.tag)
             && !s.field_present(fields, proof.tag)
         ) {
-            fields = s->add_proof(fields, proof.tag)
+            fields = s->add_field(fields, proof.tag)
         }
     }
     return fields

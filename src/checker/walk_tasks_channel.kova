@@ -35,11 +35,11 @@ struct WalkListCall {
 }
 
 fn (s: Walk).list_call(b: BodyInput, receiver: checked::Type, f: tables::Callee) ?WalkListCall {
-    if s.path == 0 || !b.types.default_list(receiver) {
+    if s.path == NO_PLACE || !b.types.default_list(receiver) {
         return null
     }
     let slot: usize = s.root(s.path)
-    if (s.path & 1) != 0 || !s.clone_list(slot) {
+    if s.path.is_projection() || !s.clone_list(slot) {
         // Of any other list only that it is empty is noted.
         if f.short != "clear" || s.sender_clones.len() == 0 || !s.plain_path(s.path) {
             return null
@@ -92,13 +92,13 @@ fn (sender: WalkSender).tells() bool {
 
 // Nothing is known of what a changed list holds, nor of one that the changed
 // place lies in. Every write passes here, through a writable name too.
-fn (s: mut Walk)->refilled(path: u32) {
-    var at: u32 = path
-    for at != 0 {
+fn (s: mut Walk)->refilled(path: Place) {
+    var at: Place = path
+    for at != NO_PLACE {
         let slot: usize = s.root(at)
         s.locals[slot - 1].written = true
-        let emptied: u32 = s.locals[slot - 1].state.emptied
-        if emptied != 0 {
+        let emptied: FieldSet = s.locals[slot - 1].state.emptied
+        if emptied != NO_FIELDS {
             var state: WalkState = s.locals[slot - 1].state
             state.emptied = s->filled(emptied, at)
             s->update(slot, state)
@@ -116,17 +116,17 @@ fn (s: mut Walk)->refilled(path: u32) {
 
 // The empty lists that stay so when `path` is written: neither in it nor
 // around it.
-fn (s: mut Walk)->filled(emptied: u32, path: u32) u32 {
-    var kept: u32 = 0
-    var rest: u32 = emptied
-    for rest != 0 {
+fn (s: mut Walk)->filled(emptied: FieldSet, path: Place) FieldSet {
+    var kept: FieldSet = NO_FIELDS
+    var rest: FieldSet = emptied
+    for rest != NO_FIELDS {
         let link: WalkOmission = s.field_link(rest)
         if (
             !s.within(link.field, path)
             && !s.within(path, link.field)
             && !s.unions_meet(link.field, path)
         ) {
-            kept = s->add_proof(kept, link.field)
+            kept = s->add_field(kept, link.field)
         }
         rest = link.prior
     }
@@ -135,9 +135,9 @@ fn (s: mut Walk)->filled(emptied: u32, path: u32) u32 {
 
 // Whether `path` is a local or a field of a field of one: no item, and nothing
 // that a test found.
-fn (s: Walk).plain_path(path: u32) bool {
-    var at: u32 = path
-    for (at & 1) != 0 {
+fn (s: Walk).plain_path(path: Place) bool {
+    var at: Place = path
+    for at.is_projection() {
         if s.last_field(at) == "" {
             return false
         }
@@ -154,9 +154,9 @@ fn (s: mut Walk)->listed(loan: WalkLoan) {
     }
     let slot: usize = s.root(loan.path)
     var state: WalkState = s.locals[slot - 1].state
-    if (loan.path & 1) != 0 || !s.clone_list(slot) {
+    if loan.path.is_projection() || !s.clone_list(slot) {
         if !s.field_present(state.emptied, loan.path) {
-            state.emptied = s->add_proof(state.emptied, loan.path)
+            state.emptied = s->add_field(state.emptied, loan.path)
             s->update(slot, state)
         }
         return
@@ -307,14 +307,14 @@ fn (s: mut Walk)->pair_ends(tx: checked::ExprId, rx: checked::ExprId) {
 }
 
 fn (s: Walk).channel_end(sender: bool) usize {
-    if (s.path & 1) == 0 {
+    if !s.path.is_projection() {
         return 0
     }
-    let parent: u32 = s.parent(s.path)
-    if parent == 0 || (parent & 1) != 0 {
+    let parent: Place = s.parent(s.path)
+    if !parent.is_local() {
         return 0
     }
-    let slot = usize(parent >> 1)
+    let slot: usize = parent.slot()
     for pair in s.channel_pairs {
         if pair.local == s.locals[slot - 1].index {
             if sender {
@@ -663,17 +663,15 @@ fn (s: Walk).clones_released(channel: u32) bool {
 }
 
 fn (s: Walk).receiver_parameter(receiver: checked::Type) bool {
-    let slot = usize(s.path >> 1)
-    return (
-        (s.path & 1) == 0
-        && slot != 0
-        && slot <= s.parameters
-        && s.locals[slot - 1].type == receiver
-    )
+    if !s.path.is_local() {
+        return false
+    }
+    let slot: usize = s.path.slot()
+    return slot <= s.parameters && s.locals[slot - 1].type == receiver
 }
 
 // A narrowed Io owns its stop, so it must not become a view for cleanup.
-// Keep its world separately from the view loan. Zero is a caller-held
+// Keep its world separately from the view loan. NO_PLACE is a caller-held
 // world; null means the source is not stable enough to track.
 fn (s: mut Walk)->stable_world(
     b: BodyInput,
@@ -681,20 +679,22 @@ fn (s: mut Walk)->stable_world(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-) ?u32 {
+) ?Place {
     if s.receiver_parameter(receiver) {
-        return 0
+        return NO_PLACE
     }
     if s.value != null && s.value == s.narrowed {
         return s.narrowed_world
     }
-    if s.path == 0 {
+    if s.path == NO_PLACE {
         return null
     }
-    if (s.path & 1) == 0 {
-        let at = usize(s.path >> 1)
+    if !s.path.is_projection() {
+        let at: usize = s.path.slot()
         let holder: WalkLocal = s.locals[at - 1]
-        let own_value: bool = holder.owned && holder.state.loan == 0 && holder.state.sources == 0
+        let own_value: bool = (
+            holder.owned && holder.state.loan == NO_PLACE && holder.state.sources == NO_FIELDS
+        )
         if holder.type == receiver && (own_value || s.world_told(at)) {
             return s->world_of(at)
         }
@@ -702,15 +702,15 @@ fn (s: mut Walk)->stable_world(
     let slot: usize = s.root(s.origin(s.path))
     let owner: WalkLocal = s.locals[slot - 1]
     if slot <= s.parameters && !owner.writable && !owner.owned {
-        return 0
+        return NO_PLACE
     }
     let id: ?u32 = owner.type.named_index()
     if (
         slot <= s.parameters
         || !owner.owned
         || (owner.writable && (s.group != null || s.loops != 0))
-        || owner.state.sources != 0
-        || owner.state.loan != 0
+        || owner.state.sources != NO_FIELDS
+        || owner.state.loan != NO_PLACE
         || id == null
         || !b.types.holds(id)
         || !b.is_from_std(b.types.row(id).src)
@@ -727,23 +727,23 @@ fn (s: mut Walk)->stable_world(
         }
     }
     s.locals[slot - 1].frozen_world = true
-    return u32(slot) * 2
+    return Place.local(slot)
 }
 
 // The world that the capability in the local runs on. Where it can't be told
 // which, the local stands for it: each world it may run on lives as long. As
 // that isn't found by its world, none may change from here on.
-fn (s: mut Walk)->world_of(slot: usize) u32 {
+fn (s: mut Walk)->world_of(slot: usize) Place {
     if s.world_told(slot) {
         return s.locals[slot - 1].world
     }
     s.world_untold = true
-    return u32(slot) * 2
+    return Place.local(slot)
 }
 
 // Whether `world` is a capability that stands for the one it runs on.
-fn (s: Walk).stands_for_world(b: BodyInput, world: u32) bool {
-    return world != 0 && b.holds_capability(s.locals[s.root(world) - 1].type)
+fn (s: Walk).stands_for_world(b: BodyInput, world: Place) bool {
+    return world != NO_PLACE && b.holds_capability(s.locals[s.root(world) - 1].type)
 }
 
 fn (s: Walk).world_told(slot: usize) bool {
@@ -751,15 +751,15 @@ fn (s: Walk).world_told(slot: usize) bool {
 }
 
 // Whether a world lives as long as the local that a write to `slot` changes.
-fn (s: mut Walk)->world_lives(slot: usize, world: u32) bool {
+fn (s: mut Walk)->world_lives(slot: usize, world: Place) bool {
     let written: usize = s.written_slot(slot)
-    return world == u32(written) * 2 || s->loan_lives(written, world)
+    return world == Place.local(written) || s->loan_lives(written, world)
 }
 
 // Whether a line further up moves the world, on a way out of the loop: a pass after
 // this one can take it, with what this pass narrowed still in use.
-fn (s: Walk).world_left(world: u32) bool {
-    if world == 0 {
+fn (s: Walk).world_left(world: Place) bool {
+    if world == NO_PLACE {
         return false
     }
     let local: WalkLocal = s.locals[s.root(world) - 1]
@@ -790,7 +790,11 @@ fn (s: Walk).worlds_known(b: BodyInput) bool {
             continue
         }
         // A view ends with what it lies in: the world, or the caller's.
-        if local.state.loan == 0 || local.state.sources != 0 || s.writable_binding(i + 1) {
+        if (
+            local.state.loan == NO_PLACE
+            || local.state.sources != NO_FIELDS
+            || s.writable_binding(i + 1)
+        ) {
             return false
         }
         let from: usize = s.root(local.state.loan)
@@ -805,7 +809,7 @@ fn (s: Walk).worlds_known(b: BodyInput) bool {
 // who drops their stop. Rebinding the handle resets its state normally.
 // Calls, moves, forks and active workers still require a stable world, and so
 // does a capability narrowed from one of an unknown world: it isn't found by it.
-fn (s: mut Walk)->replace_world(b: BodyInput, slot: usize, target: u32) {
+fn (s: mut Walk)->replace_world(b: BodyInput, slot: usize, target: Place) {
     if s.world_untold || slot <= s.limit || s.group != null || s.loops != 0 || !s.worlds_known(b) {
         return
     }

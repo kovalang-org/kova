@@ -7,19 +7,19 @@ import kova_compiler::parser
 import kova_compiler::tables
 
 fn test_borrow(t: checked::Type) WalkBinding {
-    return WalkBinding{ type: t, live: true, owner: false, loan: 0, .. }
+    return WalkBinding{ type: t, live: true, owner: false, loan: NO_PLACE, .. }
 }
 
 fn test_mut_borrow(t: checked::Type) WalkBinding {
-    return WalkBinding{ type: t, live: true, owner: false, loan: 0, writable: true, .. }
+    return WalkBinding{ type: t, live: true, owner: false, loan: NO_PLACE, writable: true, .. }
 }
 
 fn test_let(t: checked::Type) WalkBinding {
-    return WalkBinding{ type: t, live: true, owner: true, loan: 0, .. }
+    return WalkBinding{ type: t, live: true, owner: true, loan: NO_PLACE, .. }
 }
 
 fn test_var(t: checked::Type) WalkBinding {
-    return WalkBinding{ type: t, live: true, owner: true, loan: 0, writable: true, .. }
+    return WalkBinding{ type: t, live: true, owner: true, loan: NO_PLACE, writable: true, .. }
 }
 
 test "checked local ordinals survive discard parameters and lexical slot reuse" {
@@ -46,7 +46,7 @@ test "checked local ordinals survive discard parameters and lexical slot reuse" 
         s->bind(c.input, "tmp", 0, test_let(checked::BOOL))
         s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::BOOL, .. })
         testing::expect(s.locals[base].index == u32(i))
-        s->read_path(u32(base + 1) * 2, false, true)
+        s->read_path(Place.local(base + 1), false, true)
         testing::expect(s->hide_locals(base, false) == Stop.None)
         s.locals->keep_first(base)
     }
@@ -57,7 +57,7 @@ test "a move marks the emitted read and a second read cannot commit" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "x", 0, test_let(checked::STRING))
-    s.path = 2
+    s.path = Place.local(1)
     s->emit(checked::STRING, checked::ExprKind.Local{ local: 0 })
     s->take(c.input, checked::STRING, true)
     testing::expect(s.running())
@@ -70,7 +70,7 @@ test "a move marks the emitted read and a second read cannot commit" {
         checked::ExprKind.Moved => testing::expect(row.kind.local == 0 && row.intent.take)
         _ => panic("expected a move")
     }
-    s->read_path(2, false, true)
+    s->read_path(Place.local(1), false, true)
     testing::expect(s.reason == Stop.UnavailableValue)
 }
 
@@ -108,8 +108,8 @@ test "a field assignment records the path from its root and only the right-hand 
         value: ast::ExprRef{ index: 1 },
         ..
     }
-    let first: u32 = s->project(2, 5)
-    let target: u32 = s->project(first, 6)
+    let first: Place = s->project(Place.local(1), 5)
+    let target: Place = s->project(first, 6)
     s->assignment_row(
         c.src,
         a,
@@ -141,16 +141,16 @@ test "pending receivers allow reads but streaming and iteration writes do not" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "x", 0, test_var(checked::STRING))
-    s->reserve(2, true, 1)
-    s->read_path(2, false, true)
+    s->reserve(Place.local(1), true, 1)
+    s->read_path(Place.local(1), false, true)
     testing::expect(s.running())
     s.loans[0].streaming = true
-    s->read_path(2, false, true)
+    s->read_path(Place.local(1), false, true)
     testing::expect(s.reason == Stop.BlockedAccess)
     s.reason = Stop.None
     s.loans->clear()
-    s->reserve(2, true, 0)
-    s->read_path(2, false, true)
+    s->reserve(Place.local(1), true, 0)
+    s->read_path(Place.local(1), false, true)
     testing::expect(s.reason == Stop.BlockedAccess)
 }
 
@@ -162,15 +162,15 @@ test "a nested write invalidates stored views only once its arguments complete" 
         c.input,
         "slice",
         0,
-        WalkBinding{ type: checked::STRING, live: true, owner: true, loan: 2, .. },
+        WalkBinding{ type: checked::STRING, live: true, owner: true, loan: Place.local(1), .. },
     )
-    s->reserve(2, true, 1)
+    s->reserve(Place.local(1), true, 1)
     s.loans[0].stable = true
-    s->reserve(2, true, 2)
-    s->read_path(4, false, true)
+    s->reserve(Place.local(1), true, 2)
+    s->read_path(Place.local(2), false, true)
     testing::expect(s.running())
     s->release_loans(1)
-    s->read_path(4, false, true)
+    s->read_path(Place.local(2), false, true)
     testing::expect(s.reason == Stop.UnavailableValue)
 }
 
@@ -207,8 +207,8 @@ test "taking a field publishes one path in the current body and keeps its siblin
     s->add_local(row)
     let l: u32 = s.names->identify("left").index
     let r: u32 = s.names->identify("right").index
-    let left: u32 = s->project(2, l)
-    let right: u32 = s->project(2, r)
+    let left: Place = s->project(Place.local(1), l)
+    let right: Place = s->project(Place.local(1), r)
     let root: checked::ExprId = s->put_expr(
         checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
     )
@@ -279,22 +279,22 @@ test "refilling a record restores moved children but not a sibling or a saved br
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "p", 0, test_var(checked::STRING))
-    let pair: u32 = s->project(2, 1)
-    let left: u32 = s->project(pair, 2)
-    let right: u32 = s->project(pair, 3)
-    let other: u32 = s->project(2, 4)
-    let first: u32 = s->omit(left, other)
-    let all: u32 = s->omit(first, right)
+    let pair: Place = s->project(Place.local(1), 1)
+    let left: Place = s->project(pair, 2)
+    let right: Place = s->project(pair, 3)
+    let other: Place = s->project(Place.local(1), 4)
+    let first: FieldSet = s->add_field(FieldSet.single(left), other)
+    let all: FieldSet = s->add_field(first, right)
     s.locals[0].state.missing = all
     let fork: WalkFork = s->fork()
     s->assigned(c, pair, checked::STRING, 0)
-    testing::expect(s.locals[0].state.missing == other)
+    testing::expect(s.locals[0].state.missing == FieldSet.single(other))
     s->assigned(c, other, checked::STRING, 0)
-    testing::expect(s.locals[0].state.missing == 0)
+    testing::expect(s.locals[0].state.missing == NO_FIELDS)
     s->rollback(fork.start)
     testing::expect(s.locals[0].state.missing == all)
     s->assigned(c, left, checked::STRING, 0)
-    let kept: u32 = s.locals[0].state.missing
+    let kept: FieldSet = s.locals[0].state.missing
     testing::expect(!s.missing_read(kept, left, false) && s.missing_read(kept, right, false))
     testing::expect(s.missing_read(kept, other, false) && s.running())
 }
@@ -304,7 +304,7 @@ test "a payload moves its source without taking a contextual wrap" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     let t: checked::Type = checked::STRING.optional()
     s->bind(c.input, "x", 0, test_let(t))
-    s.path = 2
+    s.path = Place.local(1)
     let root: checked::ExprId = s->put_expr(
         checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
     )
@@ -360,9 +360,9 @@ test "moving a variant field preserves the matched projection" {
     s->bind(c.input, "item", 0, test_let(t))
     s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: t, .. })
     let matched: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: 0 })
-    s.cases->push(WalkCase{ path: 2, owner: owner, variant: 0, arm: matched, .. })
+    s.cases->push(WalkCase{ path: Place.local(1), owner: owner, variant: 0, arm: matched, .. })
     let text_key: u32 = s.names->identify("text").index
-    s.path = s->project(2, text_key)
+    s.path = s->project(Place.local(1), text_key)
     let root: checked::ExprId = s->put_expr(
         checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
     )
@@ -563,7 +563,7 @@ test "a narrowed error consumes the result, not a separately droppable field" {
     for lending in [false, true] {
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->bind(c.input, "source", 0, test_borrow(checked::STRING))
-        let loan: u32 = u32(lending) * 2
+        let loan = Place.local(usize(lending))
         s->bind(
             c.input,
             "x",
@@ -576,10 +576,12 @@ test "a narrowed error consumes the result, not a separately droppable field" {
         let arm: checked::ExprId = checked::ExprId.of(1)
         s->emit(failure, checked::ExprKind.Payload{ operand: arm })
         let field: u32 = s.names->identify("error").index
-        s.path = s->project(4, field)
+        s.path = s->project(Place.local(2), field)
         if lending {
             s.locals[1].owned_error = s.path
-            testing::expect(s.origin(4) == 2 && s.origin(s.path) == s.path)
+            testing::expect(
+                s.origin(Place.local(2)) == Place.local(1) && s.origin(s.path) == s.path,
+            )
         }
         s->take(c.input, failure, false)
         testing::expect(s.no_gaps() && !s.locals[1].state.live && s.locals[0].state.live)
@@ -636,16 +638,16 @@ test "a subscript may grow the payload but not replace its wrapper or move the l
     var s = Walk{ out: checked::Bodies.new(), .. }
     let list: checked::Type = checked::STRING
     s->bind(c.input, "xs", 0, test_var(list.optional()))
-    s->reserve(2, false, 1)
+    s->reserve(Place.local(1), false, 1)
     s.loans[0].indexing = list
     s.actual = list
-    s->invalidate(2, 2)
+    s->invalidate(Place.local(1), 2)
     testing::expect(s.running())
-    s->invalidate(2, 0)
+    s->invalidate(Place.local(1), 0)
     testing::expect(s.reason == Stop.LoanConflict)
     s.reason = Stop.None
     s.actual = list.optional()
-    s->invalidate(2, 2)
+    s->invalidate(Place.local(1), 2)
     testing::expect(s.reason == Stop.LoanConflict)
 }
 
@@ -658,39 +660,39 @@ test "an address of what a pending call reads is a write of it" {
         c.input,
         "view",
         0,
-        WalkBinding{ type: checked::STRING, live: true, owner: true, loan: 2, .. },
+        WalkBinding{ type: checked::STRING, live: true, owner: true, loan: Place.local(1), .. },
     )
     s->bind(c.input, "ys", 0, test_var(checked::STRING))
     s->bind(c.input, "lent", 0, test_borrow(checked::STRING))
-    s->reserve(2, false, 1)
+    s->reserve(Place.local(1), false, 1)
     s.depth = 2
     testing::expect(
-        s.address_lent(c.input, 2, checked::TYPE_U8)
-        && s.address_lent(c.input, 4, checked::TYPE_U8),
+        s.address_lent(c.input, Place.local(1), checked::TYPE_U8)
+        && s.address_lent(c.input, Place.local(2), checked::TYPE_U8),
     )
     testing::expect(
-        s.address_lent(c.input, 0, checked::TYPE_U8)
-        && s.address_lent(c.input, 8, checked::TYPE_U8),
+        s.address_lent(c.input, NO_PLACE, checked::TYPE_U8)
+        && s.address_lent(c.input, Place.local(4), checked::TYPE_U8),
     )
     // Only two names that own their values are certainly apart.
-    testing::expect(!s.address_lent(c.input, 6, checked::TYPE_U8))
+    testing::expect(!s.address_lent(c.input, Place.local(3), checked::TYPE_U8))
     // What the call got is an address itself, or a loan of no call.
     s.loans[0].address = true
-    testing::expect(!s.address_lent(c.input, 2, checked::TYPE_U8))
+    testing::expect(!s.address_lent(c.input, Place.local(1), checked::TYPE_U8))
     s.loans[0].address = false
     s.loans[0].depth = 0
-    testing::expect(!s.address_lent(c.input, 2, checked::TYPE_U8))
+    testing::expect(!s.address_lent(c.input, Place.local(1), checked::TYPE_U8))
     // A name for a place in another isn't apart from anything.
-    s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, binding: 3, .. })
-    s.loans->push(WalkLoan{ depth: 1, path: 6, write: false, .. })
-    testing::expect(s.address_lent(c.input, 2, checked::TYPE_U8))
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(1), write: true, binding: 3, .. })
+    s.loans->push(WalkLoan{ depth: 1, path: Place.local(3), write: false, .. })
+    testing::expect(s.address_lent(c.input, Place.local(1), checked::TYPE_U8))
 }
 
 test "a second field test unwraps just its own optional layer" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "r", 0, test_let(checked::BOOL))
-    let field: u32 = s->project(2, 1)
+    let field: Place = s->project(Place.local(1), 1)
     let t: checked::Type = checked::BOOL.optional().optional()
     let branch: WalkFork = s->fork()
     s->prove_test(field, 1, false)
@@ -711,17 +713,17 @@ test "a writable item aliases every enclosing collection in either argument orde
     for name in ["rows", "row", "cell"] {
         s->bind(c.input, name, 0, test_mut_borrow(checked::STRING))
     }
-    s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, item_slot: 2, .. })
-    s.loans->push(WalkLoan{ depth: 0, path: 4, write: true, item_slot: 3, .. })
-    s->reserve(6, true, 1)
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(1), write: true, item_slot: 2, .. })
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(2), write: true, item_slot: 3, .. })
+    s->reserve(Place.local(3), true, 1)
     testing::expect(s.running())
-    s->reserve(2, false, 1)
+    s->reserve(Place.local(1), false, 1)
     testing::expect(s.reason == Stop.LoanConflict)
     s.reason = Stop.None
     s.loans->keep_first(2)
-    s->reserve(4, false, 1)
+    s->reserve(Place.local(2), false, 1)
     testing::expect(s.running())
-    s->reserve(6, true, 1)
+    s->reserve(Place.local(3), true, 1)
     testing::expect(s.reason == Stop.LoanConflict)
 }
 
@@ -835,12 +837,14 @@ test "a task scope exports the replacement but not its optional proof" {
     s->wrapped(c.input, 1, t)
     s->wrapped(c.input, 2, t)
     let scope: usize = s->begin_proof_scope()
-    s->assigned(c, 2, t, 1)
+    s->assigned(c, Place.local(1), t, 1)
     s->wrapped(c.input, 1, t)
-    testing::expect(s.narrow(2, t) == checked::BOOL)
+    testing::expect(s.narrow(Place.local(1), t) == checked::BOOL)
     s->end_proof_scope(scope)
     testing::expect(s.running() && s.locals[0].changed)
-    testing::expect(s.narrow(2, t) == t && s.narrow(4, t) == checked::BOOL)
+    testing::expect(
+        s.narrow(Place.local(1), t) == t && s.narrow(Place.local(2), t) == checked::BOOL,
+    )
 }
 
 test "a view escaping its branch only suggests rebinding there for branch-local uses" {
@@ -880,13 +884,13 @@ test "nested C item writes cannot replace a pending run or alias in one call" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "xs", 0, test_var(checked::STRING))
-    s->reserve_path(2, 2, true, 1, true)
-    s->reserve_path(2, 2, true, 2, true)
+    s->reserve_path(Place.local(1), Place.local(1), true, 1, true)
+    s->reserve_path(Place.local(1), Place.local(1), true, 2, true)
     testing::expect(s.running())
-    s->reserve_path(2, 2, true, 2, true)
+    s->reserve_path(Place.local(1), Place.local(1), true, 2, true)
     testing::expect(s.reason == Stop.LoanConflict)
     s.reason = Stop.None
-    s->reserve(2, true, 3)
+    s->reserve(Place.local(1), true, 3)
     testing::expect(s.reason == Stop.LoanConflict)
 }
 
@@ -900,29 +904,31 @@ test "a writable name can end before a disjoint child but not before an active a
         c.input,
         "v",
         0,
-        WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 6, .. },
+        WalkBinding{ type: checked::STRING, live: true, owner: false, loan: Place.local(3), .. },
     )
-    let left: u32 = s->project(4, 1)
-    let sibling: u32 = s->project(2, 2)
-    s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, binding: 2, direct: true, .. })
+    let left: Place = s->project(Place.local(2), 1)
+    let sibling: Place = s->project(Place.local(1), 2)
+    s.loans->push(
+        WalkLoan{ depth: 0, path: Place.local(1), write: true, binding: 2, direct: true, .. },
+    )
     s.loans->push(WalkLoan{ depth: 0, path: left, write: true, binding: 3, handed: true, .. })
     let fork: WalkFork = s->fork()
     s->read_path(sibling, false, true)
     testing::expect(s.running() && s.locals[1].state.invalid && !s.locals[2].state.invalid)
-    s->read_path(2, false, true)
+    s->read_path(Place.local(1), false, true)
     testing::expect(s.running() && s.locals[2].state.invalid)
     // The view taken through the ended name is one of what the name stood for.
     let behind: WalkState = s.locals[3].state
-    testing::expect(!behind.invalid && s.within(behind.loan, 2))
+    testing::expect(!behind.invalid && s.within(behind.loan, Place.local(1)))
     s->rollback(fork.start)
     testing::expect(!s.locals[1].state.invalid && !s.locals[2].state.invalid)
-    testing::expect(s.locals[3].state.loan == 6)
+    testing::expect(s.locals[3].state.loan == Place.local(3))
     s.loans[1].handed = false
     s->read_path(sibling, false, true)
     testing::expect(s.running() && s.locals[2].state.invalid && !s.locals[3].state.invalid)
     s->rollback(fork.start)
-    s->reserve(6, true, 1)
-    s->read_path(2, false, true)
+    s->reserve(Place.local(3), true, 1)
+    s->read_path(Place.local(1), false, true)
     testing::expect(s.reason == Stop.BlockedAccess)
 }
 
@@ -1110,17 +1116,17 @@ test "a place is spelled through fields and unions, and not at all through an it
     s->add_local(checked::Local{ name: s.out->intern("a"), type: checked::STRING, .. })
     let cells: u32 = s.names->identify("cells").index
     let text: u32 = s.names->identify("text").index
-    let field: u32 = s->project(2, cells)
-    let member: u32 = s->project(s->project(2, UNION_FIELD), text)
-    let item: u32 = s->project(field, u32.MAX)
-    let tag: u32 = s->child_path(field)
-    testing::expect(s.place_text(0) == null)
-    testing::expect(s.place_text(2) == "a")
+    let field: Place = s->project(Place.local(1), cells)
+    let member: Place = s->project(s->project(Place.local(1), UNION_FIELD), text)
+    let item: Place = s->project(field, u32.MAX)
+    let tag: Place = s->child_path(field)
+    testing::expect(s.place_text(NO_PLACE) == null)
+    testing::expect(s.place_text(Place.local(1)) == "a")
     testing::expect(s.place_text(field) == "a.cells")
     testing::expect(s.place_text(member) == "a.text")
     for unknown in [item, tag] {
         testing::expect(s.place_text(unknown) == null)
-        let below: u32 = s->project(unknown, text)
+        let below: Place = s->project(unknown, text)
         testing::expect(s.place_text(below) == null)
     }
     testing::expect(s.step(item) == WalkStep.Item && s.step(tag) == WalkStep.Tag)
@@ -1130,14 +1136,14 @@ test "a write inside an item leaves it where it is, a change of its list doesn't
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "tree", 0, test_var(checked::STRING))
-    let list: u32 = s->project(2, s.names->identify("leaves").index)
-    let item: u32 = s->project(list, u32.MAX)
-    let name: u32 = s->project(item, s.names->identify("name").index)
-    let count: u32 = s->project(item, s.names->identify("count").index)
+    let list: Place = s->project(Place.local(1), s.names->identify("leaves").index)
+    let item: Place = s->project(list, u32.MAX)
+    let name: Place = s->project(item, s.names->identify("name").index)
+    let count: Place = s->project(item, s.names->identify("count").index)
     for path in [name, item, count] {
         testing::expect(!s.moves_item(path, name))
     }
-    for path in [list, 2] {
+    for path in [list, Place.local(1)] {
         testing::expect(s.moves_item(path, name))
         testing::expect(s.moves_item(path, item))
     }
@@ -1147,20 +1153,20 @@ test "a new value above an `indirect` field moves what it holds, one for the fie
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "tree", 0, test_var(checked::STRING))
-    let outer: u32 = s->project_field(2, s.names->identify("outer").index, false)
-    let cell: u32 = s->project_field(outer, s.names->identify("leaves").index, true)
-    let name: u32 = s->project_field(cell, s.names->identify("name").index, false)
-    let count: u32 = s->project_field(cell, s.names->identify("count").index, false)
+    let outer: Place = s->project_field(Place.local(1), s.names->identify("outer").index, false)
+    let cell: Place = s->project_field(outer, s.names->identify("leaves").index, true)
+    let name: Place = s->project_field(cell, s.names->identify("name").index, false)
+    let count: Place = s->project_field(cell, s.names->identify("count").index, false)
     for path in [name, cell, count] {
         testing::expect(s.lies_apart(path))
         testing::expect(!s.moves_item(path, name))
     }
-    for path in [outer, 2] {
+    for path in [outer, Place.local(1)] {
         testing::expect(!s.lies_apart(path))
         testing::expect(s.moves_item(path, name))
         testing::expect(s.moves_item(path, cell))
     }
-    let deep: u32 = s->project_field(name, s.names->identify("rest").index, true)
+    let deep: Place = s->project_field(name, s.names->identify("rest").index, true)
     testing::expect(s.moves_item(name, deep))
     testing::expect(s.moves_item(cell, deep))
     testing::expect(!s.moves_item(deep, deep))
@@ -1196,24 +1202,24 @@ test "a write through an item meets an inner loop over its list, but not over an
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->bind(c.input, "tree", 0, test_var(checked::STRING))
         s->bind(c.input, "leaf", 0, test_mut_borrow(checked::STRING))
-        let list: u32 = s->project(2, s.names->identify("leaves").index)
+        let list: Place = s->project(Place.local(1), s.names->identify("leaves").index)
         let name: u32 = s.names->identify("name").index
         s->reserve(list, true, 0)
         s.loans[0].item_slot = 2
-        var held: u32 = s->project(list, u32.MAX)
+        var held: Place = s->project(list, u32.MAX)
         if field == "leaves" {
             held = list
         } else if field == "rest" {
-            held = s->project(2, s.names->identify("rest").index)
+            held = s->project(Place.local(1), s.names->identify("rest").index)
         } else {
             held = s->project(held, s.names->identify(field).index)
         }
         s.loans->push(WalkLoan{ depth: 0, path: held, write: false, place: held, .. })
-        let written: u32 = s->project(4, name)
+        let written: Place = s->project(Place.local(2), name)
         testing::expect(!s->item_overlap(written, 0))
         testing::expect(s->item_overlap(written, 1) == (field == "leaves" || field == "name"))
         testing::expect(s.running())
-        s.loans[1].place = 0
+        s.loans[1].place = NO_PLACE
         s->item_overlap(written, 1)
         testing::expect((s.reason == Stop.LoanConflict) == (field == "leaves" || field == "name"))
     }
@@ -1225,20 +1231,27 @@ test "a loop's list holds what lies in it, and a list that is only a bound prove
             let c: Rules = trial_rules()
             var s = Walk{ out: checked::Bodies.new(), .. }
             s->bind(c.input, "leaves", 0, test_var(checked::STRING))
-            let item: u32 = s->project(2, u32.MAX)
-            let name: u32 = s->project(item, s.names->identify("name").index)
-            let count: u32 = s->project(item, s.names->identify("count").index)
-            let place: u32
+            let item: Place = s->project(Place.local(1), u32.MAX)
+            let name: Place = s->project(item, s.names->identify("name").index)
+            let count: Place = s->project(item, s.names->identify("count").index)
+            let place: Place
             if vague {
-                place = 0
+                place = NO_PLACE
             } else {
                 place = name
             }
             s.loans->push(
-                WalkLoan{ depth: 0, path: 2, write: false, place: place, vague: vague, .. },
+                WalkLoan{
+                    depth: 0,
+                    path: Place.local(1),
+                    write: false,
+                    place: place,
+                    vague: vague,
+                    ..
+                },
             )
             s.edges->push(WalkLoop{ exits: s->fork(), limit: 0, scopes: 0, guards: 0, .. })
-            let paths: [4]u32 = [2, item, name, count]
+            let paths: [4]Place = [Place.local(1), item, name, count]
             s->invalidate_place(paths[written], 1, false)
             testing::expect((s.running()) == (!vague && written == 3))
             // What the loop marks is a proven change; the rest only stops.
@@ -1258,15 +1271,27 @@ test "a writable iterator ends the views of what it walks, and keeps its borrow"
             c.input,
             "saved",
             0,
-            WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 2, .. },
+            WalkBinding{
+                type: checked::STRING,
+                live: true,
+                owner: false,
+                loan: Place.local(1),
+                ..
+            },
         )
         s->bind(
             c.input,
             "apart",
             0,
-            WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 4, .. },
+            WalkBinding{
+                type: checked::STRING,
+                live: true,
+                owner: false,
+                loan: Place.local(2),
+                ..
+            },
         )
-        s->reserve(2, write, 1)
+        s->reserve(Place.local(1), write, 1)
         s->end_changed(0, null)
         testing::expect(s.running() && s.loans.len() == 1)
         testing::expect(s.locals[2].state.invalid == write)
@@ -1287,23 +1312,29 @@ test "only a proof that stood before a task scope and never ended there outlives
     }
     let outer: usize = s->begin_proof_scope()
     let inner: usize = s->begin_proof_scope()
-    s->assigned(c, 4, t, 1)
+    s->assigned(c, Place.local(2), t, 1)
     s->wrapped(c.input, 2, t)
     s->wrapped(c.input, 3, t)
     // This write is on a path that leaves the body.
     var fork: WalkFork = s->fork()
-    s->assigned(c, 8, t, 1)
+    s->assigned(c, Place.local(4), t, 1)
     s.terminal = true
     s->arm(mut fork)
     s->arm(mut fork)
     s->join(fork)
-    testing::expect(s.narrow(4, t) == checked::BOOL && s.narrow(6, t) == checked::BOOL)
+    testing::expect(
+        s.narrow(Place.local(2), t) == checked::BOOL
+        && s.narrow(Place.local(3), t) == checked::BOOL,
+    )
     s->end_proof_scope(inner)
     s->end_proof_scope(outer)
     testing::expect(s.running() && s.standing.len() == 0)
-    testing::expect(s.narrow(2, t) == checked::BOOL && s.narrow(8, t) == checked::BOOL)
-    testing::expect(s.narrow(4, t) == t && s.narrow(6, t) == t)
-    testing::expect(s.locals[0].state.present_field == 0)
+    testing::expect(
+        s.narrow(Place.local(1), t) == checked::BOOL
+        && s.narrow(Place.local(4), t) == checked::BOOL,
+    )
+    testing::expect(s.narrow(Place.local(2), t) == t && s.narrow(Place.local(3), t) == t)
+    testing::expect(s.locals[0].state.present_field == NO_FIELDS)
 }
 
 test "a call's own conflict takes the place of an argument's error, but not of an earlier move" {
@@ -1588,11 +1619,11 @@ test "a fork that an error left open ends with its statement, and accepts nothin
         }
         // One arm arrives and the next one holds the error.
         var inner: WalkFork = s->fork()
-        s->assigned(c, 2, t, 1)
-        s->assigned(c, 6, t, 1)
+        s->assigned(c, Place.local(1), t, 1)
+        s->assigned(c, Place.local(3), t, 1)
         s->arm(mut inner)
-        s->assigned(c, 2, t, 1)
-        s->assigned(c, 6, t, 1)
+        s->assigned(c, Place.local(1), t, 1)
+        s->assigned(c, Place.local(3), t, 1)
         s.reason = Stop.Reported
         s->arm(mut inner)
         s->join(inner)
@@ -1611,11 +1642,11 @@ test "a fork that an error left open ends with its statement, and accepts nothin
         s.reason = Stop.None
         s.locals->pop()
         s->arm(mut outer)
-        testing::expect(s.narrow(2, t) == checked::BOOL)
+        testing::expect(s.narrow(Place.local(1), t) == checked::BOOL)
         s->arm(mut outer)
         s->join(outer)
         testing::expect(s.forks == 0 && s.limit == 0 && s.undo.len() == 0)
-        testing::expect(s.narrow(2, t) == t)
+        testing::expect(s.narrow(Place.local(1), t) == t)
     }
 }
 
@@ -1740,8 +1771,22 @@ test "a writable name ends when a call changes its place, not while the argument
 }
 
 // An assignment with no text behind it.
-fn (s: mut Walk)->assigned(c: Rules, target: u32, t: checked::Type, statement: u32) {
+fn (s: mut Walk)->assigned(c: Rules, target: Place, t: checked::Type, statement: u32) {
     let nothing = ast::ExprRef{ index: 0 }
     let write = ast::Assign{ target: nothing, op: null, op_start: 0, value: nothing, .. }
-    s->assign(c.input, c.src, c.file.arena, write, target, t, statement, 0)
+    s->assign(c.input, c.src, c.file.arena, write, target, t, statement, NO_FIELDS)
+}
+
+test "a loan can include an unnamed source alongside a field of the last local" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    testing::expect(Place.local(0) == NO_PLACE && !NO_PLACE.is_local())
+    testing::expect(s.root(NO_PLACE) == 0)
+    let last: usize = 2147483647
+    let local = Place.local(last)
+    let field: Place = s->project(local, 0)
+    testing::expect(field == Place.projection(0) && s.root(field) == last)
+    let unnamed: FieldSet = s->add_field(NO_FIELDS, NO_PLACE)
+    let both: FieldSet = s->add_field(unnamed, field)
+    testing::expect(s.field_present(both, field) && s.field_present(both, NO_PLACE))
+    testing::expect(!s.field_present(unnamed, field) && !s.field_present(NO_FIELDS, NO_PLACE))
 }

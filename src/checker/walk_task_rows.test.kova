@@ -195,11 +195,11 @@ test "failed group takes the error before closing and never publishes" {
 
 test "list publication outlives the range but not the taskgroup" {
     var s = Walk{ out: checked::Bodies.new(), group: 4, .. }
-    s.loans->push(WalkLoan{ depth: 0, path: 2, write: false, .. })
-    s.loans->push(WalkLoan{ depth: 0, path: 4, write: false, .. })
-    s.loans->push(WalkLoan{ depth: 0, path: 6, write: true, until_group: 4, .. })
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(1), write: false, .. })
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(2), write: false, .. })
+    s.loans->push(WalkLoan{ depth: 0, path: Place.local(3), write: true, until_group: 4, .. })
     s->close_scope_loans(1)
-    testing::expect(s.loans.len() == 2 && s.loans[1].path == 6)
+    testing::expect(s.loans.len() == 2 && s.loans[1].path == Place.local(3))
     s.group = null
     s->close_scope_loans(0)
     testing::expect(s.loans.len() == 0)
@@ -251,7 +251,7 @@ test "a receive needs sender release on every incoming edge" {
     s.locals->push(
         WalkLocal{ index: 0, start: 0, state: released, id: 1, type: checked::STRING, .. },
     )
-    s.path = s->child_path(2)
+    s.path = s->child_path(Place.local(1))
     testing::expect(s.receivable(src, a, checked::STRING, []))
     // An end moved into a record is no longer the original holder,
     // unless another channel pair could have taken it back.
@@ -294,7 +294,7 @@ test "a worker sees previous pass accesses even across a view or nested loop" {
         WalkLocal{
             index: 1,
             start: 1,
-            state: WalkState{ loan: 2, .. },
+            state: WalkState{ loan: Place.local(1), .. },
             id: 2,
             type: checked::STRING,
             ..
@@ -309,9 +309,9 @@ test "a worker sees previous pass accesses even across a view or nested loop" {
         ..
     }
     testing::expect(s.unused_on_pass(1, loop))
-    s->read_path(4, false, true)
+    s->read_path(Place.local(2), false, true)
     testing::expect(s.running() && !s.unused_on_pass(1, loop))
-    s->invalidate(4, 0)
+    s->invalidate(Place.local(2), 0)
     testing::expect(s.running() && !s.unused_on_pass(2, loop))
 }
 
@@ -362,11 +362,11 @@ test "a worker receives only outer formals and only declared function values" {
     s->declared_item(checked::BOOL, f.types.params[0])
     testing::expect(s.worker_inputs.len() == 0)
     s.depth = 1
-    s.path = 2
+    s.path = Place.local(1)
     s->declared_item(checked::STRING, f.types.params[0])
     testing::expect(s.worker_inputs.len() == 1)
     let input: WorkerInput = s.worker_inputs[0]
-    testing::expect(input.path == 2 && input.formal == checked::STRING)
+    testing::expect(input.path == Place.local(1) && input.formal == checked::STRING)
     s.locals->push(WalkLocal{ index: 0, start: 0, callback: true, id: 1, type: checked::BOOL, .. })
     testing::expect(!s.worker_function(s.call_items[1], input.path))
     s.locals[0].owned = true
@@ -444,10 +444,10 @@ test "a worker can retain a repeated view only through a stable backing" {
     s.locals[0].writable = true
     testing::expect(!s.worker_stable(1, false))
     s.locals[0].writable = false
-    s.locals[0].state.loan = 2
+    s.locals[0].state.loan = Place.local(1)
     testing::expect(!s.worker_stable(1, false))
-    s.locals[0].state.loan = 0
-    s.locals[0].state.sources = 1
+    s.locals[0].state.loan = NO_PLACE
+    s.locals[0].state.sources = FieldSet.single(Place.projection(0))
     testing::expect(!s.worker_stable(1, false))
 }
 
@@ -514,7 +514,7 @@ test "a reconstructed channel takes each end from its own original pair" {
     s.channel_pairs->push(
         WalkPair{ value: checked::ExprId.of(0), local: 2, sender: 1, receiver: 2 },
     )
-    s.path = s->child_path(6)
+    s.path = s->child_path(Place.local(3))
     testing::expect(s.clone_channel() == 0)
     testing::expect(s.receivable(src, a, checked::STRING, []))
     s.locals[1].state.sender = WalkSender.Held
@@ -537,9 +537,9 @@ test "a clone in a drain list must be cleared on each back edge" {
     let fork = WalkFork{ start: 0, saved: 0, outer: 0, .. }
     let holder = WalkDrainHolder{
         e: ast::ExprRef{ index: 0 },
-        original: 4,
+        original: Place.local(2),
         channel: 0,
-        beside: 4,
+        beside: Place.local(2),
         first: 0,
         ..
     }
@@ -595,10 +595,10 @@ test "each nested constant argument keeps its own worker proof" {
     )
     s.worker_constants->push(item)
     s.worker_constants->push(row)
-    s->worker_loan(a, 1, item, 0, false, false)
+    s->worker_loan(a, 1, item, NO_PLACE, false, false)
     testing::expect(s.running() && s.loans.len() == 0)
     s.worker_constants->clear()
-    s->worker_loan(a, 1, item, 0, false, false)
+    s->worker_loan(a, 1, item, NO_PLACE, false, false)
     testing::expect(s.reason == Stop.WorkerAccess)
 }
 
@@ -625,7 +625,9 @@ test "worker commit keeps the caller temporary but hands off the guarded backing
 
 fn (s: mut Walk)->arm_task() {
     s.tasks += 1
-    s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, until_group: 3, task: s.tasks, .. })
+    s.loans->push(
+        WalkLoan{ depth: 0, path: Place.local(1), write: true, until_group: 3, task: s.tasks, .. },
+    )
 }
 
 test "a task is held where the arms join, not in the other arm or after a return" {
@@ -710,14 +712,30 @@ test "the next pass meets a task with what its own pass did before the spawn" {
             }
             s.edges->push(loop)
             s.group_writes->push(
-                WalkGroupWrite{ path: 2, named: 2, statement: 0, loop: at, told: at == 6, .. },
+                WalkGroupWrite{
+                    path: Place.local(1),
+                    named: Place.local(1),
+                    statement: 0,
+                    loop: at,
+                    told: at == 6,
+                    ..
+                },
             )
             if at > 6 {
                 s.group_writes[0].joined = at - 4
             }
             let meets: bool = at == 5 || at == 8
-            testing::expect(s.changed_earlier(2) == meets)
-            s.loans->push(WalkLoan{ depth: 0, path: 2, write: false, until_group: 3, task: 1, .. })
+            testing::expect(s.changed_earlier(Place.local(1)) == meets)
+            s.loans->push(
+                WalkLoan{
+                    depth: 0,
+                    path: Place.local(1),
+                    write: false,
+                    until_group: 3,
+                    task: 1,
+                    ..
+                },
+            )
             // Its arm left the loop, so the task isn't there in the next pass.
             s.loans[0].left = left
             s.loans[0].pass = 5
@@ -740,15 +758,18 @@ test "a member of a union has one path, and a result goes only to what was reser
         } else {
             mark = ""
         }
-        let path: u32 = s->steps_path(2, ["${mark}whole"], "whole")
+        let path: Place = s->steps_path(Place.local(1), ["${mark}whole"], "whole")
         // Looked up by its name, it is the same place.
-        testing::expect(s.known_field(2, named) == path && s->project(2, named) == path)
+        testing::expect(
+            s.known_field(Place.local(1), named) == path
+            && s->project(Place.local(1), named) == path,
+        )
         testing::expect(s.union_step(s.parent(path)) == shared)
         // A macro may call it something else.
-        testing::expect(s->steps_path(2, ["${mark}whole"], "renamed") == path)
+        testing::expect(s->steps_path(Place.local(1), ["${mark}whole"], "renamed") == path)
         let renamed: u32 = s.names->identify("renamed").index
-        testing::expect(s.known_field(2, renamed) == path)
-        let other: u32 = s->steps_path(2, ["${mark}part"], "part")
+        testing::expect(s.known_field(Place.local(1), renamed) == path)
+        let other: Place = s->steps_path(Place.local(1), ["${mark}part"], "part")
         testing::expect(s.overlap(other, path) == shared)
         s.publishing = path
         s->invalidate_place(path, 0, false)
@@ -773,15 +794,15 @@ test "a result for a field of an item reserves that field, and to find another o
         let c: Rules = trial_rules()
         var s = Walk{ out: checked::Bodies.new(), group: 3, .. }
         s->bind(c.input, "items", 0, test_let(checked::STRING))
-        let item: u32 = s->project(2, u32.MAX)
-        let count: u32 = s->project(item, s.names->identify("count").index)
-        let beside: u32 = s->project(item, s.names->identify("name").index)
+        let item: Place = s->project(Place.local(1), u32.MAX)
+        let count: Place = s->project(item, s.names->identify("count").index)
+        let beside: Place = s->project(item, s.names->identify("name").index)
         s.loans->push(WalkLoan{ depth: 0, path: count, write: true, publication: true, .. })
         if i < 2 {
             s.locating = i == 0
-            s->reserve(2, false, 0)
+            s->reserve(Place.local(1), false, 0)
         } else {
-            s->invalidate_place([beside, count, item, u32(2)][i - 2], 0, false)
+            s->invalidate_place([beside, count, item, Place.local(1)][i - 2], 0, false)
         }
         if s.reason != stop {
             panic("row ${i}: stop ${s.reason}")

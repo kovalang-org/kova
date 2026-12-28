@@ -125,7 +125,7 @@ fn (s: mut Walk)->refused_writes(
         if slot == 0 || !s.writable_binding(slot) {
             continue
         }
-        let held: u32 = s.lies_in(u32(slot) * 2)
+        let held: Place = s.lies_in(Place.local(slot))
         var read: ?ast::ExprRef = null
         match a.expr(call).kind {
             ast::ExprKind.MethodCall => read = s.read_in(src, a, call, held)
@@ -154,11 +154,11 @@ fn (s: Walk).changed_slot(change: WalkChange) usize {
 }
 
 // The place a value is, or lies in, if that meets `held`.
-fn (s: Walk).read_in(src: diag::Source, a: ast::Arena, e: ast::ExprRef, held: u32) ?ast::ExprRef {
+fn (s: Walk).read_in(src: diag::Source, a: ast::Arena, e: ast::ExprRef, held: Place) ?ast::ExprRef {
     var at: ast::ExprRef = e.strip_parens(a)
     for {
-        let path: u32 = s.place_of(src, a, at)
-        if path != 0 {
+        let path: Place = s.place_of(src, a, at)
+        if path != NO_PLACE {
             if s.overlap(path, held) {
                 return at
             }
@@ -186,7 +186,7 @@ fn (s: mut Walk)->binding_conflict(
     b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
-    target: u32,
+    target: Place,
     e: ast::ExprRef,
     again: bool,
 ) bool {
@@ -291,15 +291,15 @@ fn (s: mut Walk)->binding_conflict(
             _ => return false
         }
         let source: String
-        let path: u32 = s.path_of(src, a, origin)
-        if path != 0 && root != s.root(path) {
+        let path: Place = s.path_of(src, a, origin)
+        if path != NO_PLACE && root != s.root(path) {
             source = s.first_place(src, a, s.root(path), root) ?? owner.clone()
         } else {
             source = source_of(src, a, origin)
         }
         let shares: String
-        let met: u32 = s.lent_place(s.place_of(src, a, site.place))
-        let held: u32 = s.lent_place(u32(slot) * 2)
+        let met: Place = s.lent_place(s.place_of(src, a, site.place))
+        let held: Place = s.lent_place(Place.local(slot))
         if s.unions_meet_inside(met, held) || (site.read != null && s.unions_meet(met, held)) {
             shares = ", which shares its bytes with `${place}` as another member of the same C union,"
         } else {
@@ -379,7 +379,7 @@ fn (s: Walk).read_first(
     let owner: String = s.source_name(id)
     if source_of(src, a, place) == owner {
         // A field that has moved leaves nothing whole to read or copy.
-        if local.state.missing != 0 {
+        if local.state.missing != NO_FIELDS {
             return null
         }
         let plain: bool = b.types.is_plain(local.type)
@@ -478,8 +478,8 @@ fn (s: Walk).lent_method(
     object: ast::ExprRef,
     short: String,
 ) ?tables::SignatureRow {
-    let path: u32 = s.path_of(src, a, object)
-    if path == 0 || (path & 1) != 0 {
+    let path: Place = s.path_of(src, a, object)
+    if !path.is_local() {
         return null
     }
     let sig: ?tables::SignatureRow = s.method_called(b, s.locals[s.root(path) - 1].type, short)
@@ -561,7 +561,7 @@ fn (s: Walk).named_write(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) ?FlowChangeSite {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
@@ -592,9 +592,9 @@ fn (s: mut Walk)->handed_index(
     a: ast::Arena,
     base: ast::ExprRef,
     subscript: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) {
-    if s.child || s.reports.items.len() != 0 || path == 0 {
+    if s.child || s.reports.items.len() != 0 || path == NO_PLACE {
         return
     }
     let receiver: ast::ExprRef
@@ -666,8 +666,8 @@ fn (s: mut Walk)->handed_index(
         }
         _ => return
     }
-    let changed: u32 = s.path_of(src, a, root)
-    if changed == 0 || !s.overlap(path, changed) {
+    let changed: Place = s.path_of(src, a, root)
+    if changed == NO_PLACE || !s.overlap(path, changed) {
         return
     }
     let place: String = source_of(src, a, base)
@@ -694,10 +694,10 @@ fn (s: mut Walk)->index_conflict(
     e: ast::ExprRef,
     obj: ast::ExprRef,
     subscript: ast::ExprRef,
-    path: u32,
+    path: Place,
     writing: bool,
 ) {
-    if s.child || s.reports.items.len() != 0 || path == 0 {
+    if s.child || s.reports.items.len() != 0 || path == NO_PLACE {
         return
     }
     if writing && s->index_moved(b, src, a, obj, subscript, path) {
@@ -714,9 +714,9 @@ fn (s: mut Walk)->index_conflict(
 }
 
 // Whether the index moved what `path` lies in.
-fn (s: Walk).index_loses(path: u32) bool {
+fn (s: Walk).index_loses(path: Place) bool {
     for loan in s.loans.reversed() {
-        if loan.path == path && loan.ended_by != 0 {
+        if loan.path == path && loan.ended_by != NO_PLACE {
             return s.moves_item(loan.ended_by, path)
         }
     }
@@ -730,7 +730,7 @@ fn (s: mut Walk)->index_moved(
     a: ast::Arena,
     obj: ast::ExprRef,
     subscript: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) bool {
     let at: u32 = a.expr(obj).start
     let x: String = source_of(src, a, obj)
@@ -743,7 +743,7 @@ fn (s: mut Walk)->index_moved(
             let k: ast::ExprKind = a.expr(a.operands.get(call.args)[0]).kind
             match k {
                 ast::ExprKind.Give => {
-                    let taken: u32 = s.path_of(src, a, k.value)
+                    let taken: Place = s.path_of(src, a, k.value)
                     if (
                         taken != path
                         || s.path_of(src, a, obj) != path
@@ -758,7 +758,7 @@ fn (s: mut Walk)->index_moved(
                     }
                     let what: String
                     var fix = "to keep `${x}`, move a copy: `${named}(${x}.clone())`"
-                    if (path & 1) == 0 {
+                    if !path.is_projection() {
                         what = "it"
                     } else {
                         what = "`${x}[…]`"
@@ -793,7 +793,7 @@ fn (s: mut Walk)->index_borrowed(
     a: ast::Arena,
     obj: ast::ExprRef,
     subscript: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) bool {
     let x: String = source_of(src, a, obj)
     let ix: ast::ExprKind = a.expr(subscript).kind
@@ -852,8 +852,8 @@ fn (s: mut Walk)->index_borrowed(
         ast::ExprKind.MethodCall => receiver = ix.object
         _ => return false
     }
-    let root: u32 = s.path_of(src, a, receiver)
-    if root == 0 || !s.within(s.path_of(src, a, source), root) {
+    let root: Place = s.path_of(src, a, receiver)
+    if root == NO_PLACE || !s.within(s.path_of(src, a, source), root) {
         return false
     }
     let changed: String = source_of(src, a, receiver)
@@ -872,16 +872,16 @@ fn (s: mut Walk)->index_borrowed(
     return true
 }
 
-fn (s: Walk).item_access(src: diag::Source, a: ast::Arena, object: ast::ExprRef, path: u32) bool {
-    let root: u32 = s.path_of(src, a, object)
+fn (s: Walk).item_access(src: diag::Source, a: ast::Arena, object: ast::ExprRef, path: Place) bool {
+    let root: Place = s.path_of(src, a, object)
     return (
-        root != 0
+        root != NO_PLACE
         && (
             path == root
             || (
-                (path & 1) != 0
+                path.is_projection()
                 && s.parent(path) == root
-                && s.parents[usize(path >> 1)].field == u32.MAX
+                && s.parents[path.projection_index()].field == u32.MAX
             )
         )
     )

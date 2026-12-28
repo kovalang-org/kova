@@ -9,7 +9,7 @@ import kova_compiler::tables
 
 struct WalkChange {
     local: u32,
-    path: u32,
+    path: Place,
     statement: u32,
     call: ?ast::ExprRef,
     replaceable: bool,
@@ -181,13 +181,13 @@ fn (s: Walk).given_site(src: diag::Source, a: ast::Arena, change: WalkChange) ?F
     return null
 }
 
-// The first place in the list that a change of `path` meets, or 0.
-fn (s: mut Walk)->place_in(places: u32, path: u32) u32 {
-    var rest: u32 = places
-    for rest != 0 {
+// The first place in the list that a change of `path` meets, or NO_PLACE.
+fn (s: mut Walk)->place_in(places: FieldSet, path: Place) Place {
+    var rest: FieldSet = places
+    for rest != NO_FIELDS {
         let link: WalkOmission = s.field_link(rest)
-        var place: u32 = link.field
-        for place != 0 {
+        var place: Place = link.field
+        for place != NO_PLACE {
             if s.overlap(path, place) {
                 return place
             }
@@ -195,7 +195,7 @@ fn (s: mut Walk)->place_in(places: u32, path: u32) u32 {
         }
         rest = link.prior
     }
-    return 0
+    return NO_PLACE
 }
 
 fn (s: mut Walk)->report_change(
@@ -208,12 +208,12 @@ fn (s: mut Walk)->report_change(
 ) bool {
     let slot: usize = s.root(s.path)
     let local: WalkLocal = s.locals[slot - 1]
-    if local.state.invalid && local.world != 0 && !s.dead {
+    if local.state.invalid && local.world != NO_PLACE && !s.dead {
         return s->world_read(src, a, slot, e)
     }
     if (
         !local.state.invalid
-        || local.state.loan == 0
+        || local.state.loan == NO_PLACE
         || local.state.once == Assignment.Unset
         || s.dead
         || s.writable_binding(slot)
@@ -235,7 +235,7 @@ fn (s: mut Walk)->report_change(
     let late: bool = assignment != null
     let init: ast::ExprRef
     let bind_at: u32
-    var loan: u32 = local.state.loan
+    var loan: Place = local.state.loan
     if assignment != null {
         let first: ast::Stmt = a.all_statements()[usize(assignment)]
         match first {
@@ -298,33 +298,35 @@ fn (s: mut Walk)->report_change(
         if change.reported {
             continue
         }
-        if !late && local.state.sources != 0 {
+        if !late && local.state.sources != NO_FIELDS {
             // One of several places: the one that changed.
-            let place: u32 = s->place_in(local.state.sources, change.path)
-            if place == 0 {
+            let place: Place = s->place_in(local.state.sources, change.path)
+            if place == NO_PLACE {
                 return false
             }
             loan = place
         }
         // It may have been taken through a name of what changed.
-        var held_in: u32 = loan
-        for held_in != 0 && s.root(held_in) != s.root(change.path) {
+        var held_in: Place = loan
+        for held_in != NO_PLACE && s.root(held_in) != s.root(change.path) {
             held_in = s->behind(held_in)
         }
-        var hit: u32 = change.path
-        if held_in != 0 {
+        var hit: Place = change.path
+        if held_in != NO_PLACE {
             loan = held_in
         } else {
             // Or the change was made through one.
-            for hit != 0 && s.root(hit) != s.root(loan) {
+            for hit != NO_PLACE && s.root(hit) != s.root(loan) {
                 hit = s->behind(hit)
             }
-            if hit == 0 {
+            if hit == NO_PLACE {
                 hit = change.path
             }
         }
-        let root_loan: bool = (loan & 1) == 0 && s.within(hit, loan)
-        let joined: bool = s.locals[s.root(loan) - 1].state.sources != 0 && s.overlap(hit, loan)
+        let root_loan: bool = !loan.is_projection() && s.within(hit, loan)
+        let joined: bool = (
+            s.locals[s.root(loan) - 1].state.sources != NO_FIELDS && s.overlap(hit, loan)
+        )
         let around: bool = hit != loan && s.within(loan, hit)
         if !late && hit != loan && !root_loan && !joined && !around {
             let k: ast::ExprKind = a.expr(init).kind
@@ -519,7 +521,7 @@ fn (s: Walk).late_bindings(
     src: diag::Source,
     a: ast::Arena,
     slot: usize,
-    path: u32,
+    path: Place,
     end: u32,
 ) ?FlowBindings {
     let local: WalkLocal = s.locals[slot - 1]
@@ -550,7 +552,7 @@ fn (s: Walk).late_bindings(
                 if (
                     a.expr(target).start < local.start
                     || a.expr(target).start >= end
-                    || s.path_of(src, a, target) != u32(slot) * 2
+                    || s.path_of(src, a, target) != Place.local(slot)
                     || is_null_literal(s.access_kind(src, a, stmt.value.value))
                 ) {
                     continue
@@ -563,9 +565,9 @@ fn (s: Walk).late_bindings(
                     ast::ExprKind.String => continue
                     _ => place = stmt.value.value
                 }
-                let from: u32 = s.path_of(src, a, place)
+                let from: Place = s.path_of(src, a, place)
                 if (
-                    from == 0
+                    from == NO_PLACE
                     || (from != local.state.loan && !s.field_present(local.state.sources, from))
                 ) {
                     return null
@@ -603,8 +605,8 @@ fn (s: Walk).late_bindings(
 }
 
 fn (s: Walk).narrowed_place(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
-    let path: u32 = s.path_of(src, a, e)
-    return path != 0 && !s.fixed_address(path)
+    let path: Place = s.path_of(src, a, e)
+    return path != NO_PLACE && !s.fixed_address(path)
 }
 
 // A writable name aliases its source. Follow the live binding loans,
@@ -615,7 +617,7 @@ fn (s: Walk).binding_owner(slot: usize) ?String {
         if loan.binding != u32(root) {
             continue
         }
-        if (loan.path & 1) != 0 {
+        if loan.path.is_projection() {
             return null
         }
         root = s.root(loan.path)
@@ -678,7 +680,7 @@ fn (s: Walk).owned_parts(
     a: ast::Arena,
     init: ast::ExprRef,
     t: checked::Type,
-    path: u32,
+    path: Place,
 ) ?String {
     let id: ?u32 = t.named_index()
     if id == null || !b.types.holds(id) {
@@ -719,7 +721,7 @@ fn (s: Walk).views_place(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    path: u32,
+    path: Place,
 ) bool {
     let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
     match k {
@@ -732,7 +734,7 @@ fn (s: Walk).views_place(
             return false
         }
         _ => {
-            let place: ?FlowPlace = s.held_place(b, src, a, e, 0)
+            let place: ?FlowPlace = s.held_place(b, src, a, e, NO_PLACE)
             return place != null && s.overlap(path, place.path)
         }
     }

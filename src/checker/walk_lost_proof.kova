@@ -17,7 +17,7 @@ fn (s: mut Walk)->lost_proof(
     t: checked::Type,
 ) bool {
     let place: ast::ExprRef = written_value(a, e)
-    let path: u32 = s.path_of(src, a, place)
+    let path: Place = s.path_of(src, a, place)
     let at: u32 = a.expr(place).start
     if (
         !(t.is_optional() || t.is_union())
@@ -29,7 +29,7 @@ fn (s: mut Walk)->lost_proof(
     ) {
         return false
     }
-    if path == 0 {
+    if path == NO_PLACE {
         let x: String = source_of(src, a, place)
         s->worked_out_again(src, at, x)
     } else {
@@ -89,13 +89,18 @@ fn (s: mut Walk)->unproven(
 // The same place was tested, matched or assigned earlier in this body.
 // A call or an item is no place, nor is a field of one: only a test of the
 // same words counts.
-fn (s: Walk).tested_earlier(src: diag::Source, a: ast::Arena, place: ast::ExprRef, path: u32) bool {
+fn (s: Walk).tested_earlier(
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    path: Place,
+) bool {
     let at: u32 = a.expr(place).start
     let from: u32
     let words: String
-    if path != 0 {
+    if path != NO_PLACE {
         let local: WalkLocal = s.locals[s.root(path) - 1]
-        if (path & 1) == 0 && local.given_value {
+        if !path.is_projection() && local.given_value {
             return true
         }
         from = local.start
@@ -143,7 +148,7 @@ fn (s: Walk).tested_earlier(src: diag::Source, a: ast::Arena, place: ast::ExprRe
             _ => {}
         }
     }
-    if path == 0 {
+    if path == NO_PLACE {
         return false
     }
     for stmt in a.all_statements() {
@@ -170,21 +175,21 @@ fn (s: Walk).proves(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    path: u32,
+    path: Place,
     words: String,
 ) bool {
-    if path == 0 {
+    if path == NO_PLACE {
         let text: String = source_of(src, a, e)
         return text == words || text == "${words}.error"
     }
-    let tested: u32 = s.path_of(src, a, e)
+    let tested: Place = s.path_of(src, a, e)
     if tested == path {
         return true
     }
     return (
-        (tested & 1) != 0
+        tested.is_projection()
         && s.parent(tested) == path
-        && s.parents[usize(tested >> 1)].field == s.names.find("error").index
+        && s.parents[tested.projection_index()].field == s.names.find("error").index
     )
 }
 
@@ -240,7 +245,7 @@ fn (s: mut Walk)->lost_target(
     src: diag::Source,
     a: ast::Arena,
     target: ast::ExprRef,
-    path: u32,
+    path: Place,
     value: bool,
     before: usize,
 ) {
@@ -265,8 +270,8 @@ fn (s: mut Walk)->lost_target(
             _ => break
         }
         let t: checked::Type = s.declared_type(b, src, a, at)
-        let place: u32 = s.path_of(src, a, at)
-        if place != 0 && s.unproven_now(place, t) {
+        let place: Place = s.path_of(src, a, at)
+        if place != NO_PLACE && s.unproven_now(place, t) {
             lost = at
         }
     }
@@ -274,8 +279,8 @@ fn (s: mut Walk)->lost_target(
         return
     }
     let t: checked::Type = s.declared_type(b, src, a, lost)
-    let place: u32 = s.path_of(src, a, lost)
-    if place == 0 || !s.unproven_now(place, t) {
+    let place: Place = s.path_of(src, a, lost)
+    if place == NO_PLACE || !s.unproven_now(place, t) {
         return
     }
     let start: u32 = a.expr(target).start
@@ -307,7 +312,7 @@ fn (s: mut Walk)->lost_place(
 ) bool {
     if (
         held >= s.loans.len()
-        || s.loans[held].ended_by == 0
+        || s.loans[held].ended_by == NO_PLACE
         || s.child
         || s.poisoned
         || s.has_refusal()
@@ -315,7 +320,7 @@ fn (s: mut Walk)->lost_place(
     ) {
         return false
     }
-    let by: u32 = s.loans[held].ended_by
+    let by: Place = s.loans[held].ended_by
     let whole: checked::Type = s.loans[held].ended_as
     var at: ast::ExprRef = place
     var needed: bool = value
@@ -323,9 +328,9 @@ fn (s: mut Walk)->lost_place(
     var lost: ?ast::ExprRef = null
     var arm: ?WalkCase = null
     for {
-        let path: u32 = s.path_of(src, a, at)
+        let path: Place = s.path_of(src, a, at)
         let t: checked::Type = s.declared_type(b, src, a, at)
-        if path != 0 && s.within(path, by) {
+        if path != NO_PLACE && s.within(path, by) {
             if (t.is_optional() || t.is_union()) && needed && (path != by || t == whole) {
                 lost = at
                 arm = null
@@ -372,7 +377,7 @@ fn (s: mut Walk)->lost_place(
 }
 
 // The arm that shows `field`, a field of one variant only.
-fn (s: Walk).arm_with(b: BodyInput, path: u32, field: String) ?WalkCase {
+fn (s: Walk).arm_with(b: BodyInput, path: Place, field: String) ?WalkCase {
     for arm in s.cases {
         let variant: ?tables::Variant = b.types.variant_at(arm.owner, u32(arm.variant))
         if arm.path == path && variant != null {
@@ -400,7 +405,7 @@ fn (s: mut Walk)->lost_lent(
 ) bool {
     for held in from..<s.loans.len() {
         let loan: WalkLoan = s.loans[held]
-        if loan.ended_by == 0 || !loan.write || loan.depth != s.depth {
+        if loan.ended_by == NO_PLACE || !loan.write || loan.depth != s.depth {
             continue
         }
         let k: ast::ExprKind = a.expr(call).kind
@@ -429,10 +434,10 @@ fn (s: mut Walk)->lost_lent(
     return false
 }
 
-fn (s: Walk).unproven_now(place: u32, t: checked::Type) bool {
+fn (s: Walk).unproven_now(place: Place, t: checked::Type) bool {
     if t.is_optional() {
         let state: WalkState = s.locals[s.root(place) - 1].state
-        if (place & 1) == 0 {
+        if !place.is_projection() {
             return state.present == 0
         }
         return !s.field_present(state.present_field, place)
@@ -479,7 +484,7 @@ fn (s: Walk).declared_type(
             if at != null {
                 return b.types.field_at(id, at).type
             }
-            let object: u32 = s.path_of(src, a, k.object)
+            let object: Place = s.path_of(src, a, k.object)
             let live: checked::Type = s.arm_field(b, object, name)
             if live != checked::ERR {
                 return live

@@ -495,7 +495,7 @@ fn (s: Walk).kept_from(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
 // alone, through any number of calls and parts.
 fn (s: Walk).static_view(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
     let value: ?checked::ExprId = s.value
-    if value == null || !s.view || s.path != 0 {
+    if value == null || !s.view || s.path != NO_PLACE {
         return false
     }
     return s.views_static(b, src, a, e, value, false)
@@ -528,7 +528,7 @@ fn (s: mut Walk)->slice_ends(
     t: checked::Type,
     e: ast::ExprRef,
 ) bool {
-    if s.reason != Stop.SliceStorage || s.path != 0 {
+    if s.reason != Stop.SliceStorage || s.path != NO_PLACE {
         return false
     }
     match a.expr(e.strip_parens(a)).kind {
@@ -563,7 +563,7 @@ fn (s: mut Walk)->view_ends(
         return
     }
     let sink: ?OwnerSink = s.statement_sink(b, src, a, e, t)
-    if s.path == 0 && sink != null {
+    if s.path == NO_PLACE && sink != null {
         s->made_field(b, src, a, e.strip_parens(a), t, sink)
         if s.running() {
             return
@@ -574,12 +574,12 @@ fn (s: mut Walk)->view_ends(
     let message: String
     var fix = ""
     let home: usize
-    if s.path == 0 {
+    if s.path == NO_PLACE {
         home = 0
     } else {
         home = s.locals[s.root(s.origin(s.path)) - 1].unnamed
     }
-    if s.path == 0 || home != 0 {
+    if s.path == NO_PLACE || home != 0 {
         if home == 0 && !s.view {
             return
         }
@@ -618,9 +618,9 @@ fn (s: mut Walk)->view_ends(
             fix = "bind `${temp}` with a `let` of its own beside `${name}`'s declaration, and take the view of that name"
         }
     } else {
-        let path: u32 = s.origin(s.path)
+        let path: Place = s.origin(s.path)
         let root: usize = s.root(path)
-        let whole: ?String = s.place_text(u32(root) * 2)
+        let whole: ?String = s.place_text(Place.local(root))
         if slot == 0 || root <= slot || s->loan_lives(slot, path) || whole == null {
             return
         }
@@ -647,27 +647,27 @@ fn (s: mut Walk)->view_ends(
     }
     s.reports->add(src, a.expr(e).start, own code, own message, own fix)
     s.reason = Stop.None
-    s.path = 0
+    s.path = NO_PLACE
     s.view = false
 }
 
 // Whether `path` certainly lies in a value that a block inside the one of
 // `slot` drops. A name for another place ends without it: a writable one, a
 // view, a record of views.
-fn (s: Walk).ends_inside(slot: usize, path: u32) bool {
+fn (s: Walk).ends_inside(slot: usize, path: Place) bool {
     var root: usize = s.root(path)
     for {
         let local: WalkLocal = s.locals[root - 1]
         if local.lock_data {
             return true
         }
-        let named: u32 = s.named_by(root)
-        if named == 0 {
+        let named: Place = s.named_by(root)
+        if named == NO_PLACE {
             return (
                 local.owned
-                && local.state.loan == 0
-                && local.state.sources == 0
-                && local.lies_in == 0
+                && local.state.loan == NO_PLACE
+                && local.state.sources == NO_FIELDS
+                && local.lies_in == NO_PLACE
             )
         }
         let next: usize = s.root(s.origin(named))
@@ -700,7 +700,7 @@ fn (s: Walk).owned_strings(
                     return null
                 }
                 let local: WalkLocal = s.locals[slot - 1]
-                if local.owned && local.state.loan == 0 && s.edges.len() == 0 {
+                if local.owned && local.state.loan == NO_PLACE && s.edges.len() == 0 {
                     let stmt: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
                     // Moving the literal before the call must spare earlier arguments too.
                     let from: u32 = tables::stmt_start(a, stmt)
@@ -755,10 +755,10 @@ fn (s: Walk).used_between(
         match node.kind {
             ast::ExprKind.Name => {
                 let seen: usize = s.slot(src.spelling(node.kind.text))
-                if seen == slot && s.locals[slot - 1].owned_error != 0 {
+                if seen == slot && s.locals[slot - 1].owned_error != NO_PLACE {
                     return true
                 }
-                if seen != 0 && s.root(s.origin(u32(seen) * 2)) == slot {
+                if seen != 0 && s.root(s.origin(Place.local(seen))) == slot {
                     return true
                 }
             }
@@ -781,15 +781,15 @@ fn (s: mut Walk)->check_escape(
     if s.child || (t != checked::STRING && !b.is_loaded_slice(t)) {
         return
     }
-    if s.path == 0 {
+    if s.path == NO_PLACE {
         let name: String = source_of(src, a, write.target)
         if s->unnamed_view(b, src, a, slot, name, t, write.value) {
             s.view = false
         }
         return
     }
-    let path: u32 = s.origin(s.path)
-    if (path & 1) != 0 || s.root(path) <= slot || s->loan_lives(slot, path) {
+    let path: Place = s.origin(s.path)
+    if path.is_projection() || s.root(path) <= slot || s->loan_lives(slot, path) {
         return
     }
     if !s.ends_inside(slot, path) {
@@ -798,7 +798,7 @@ fn (s: mut Walk)->check_escape(
     let root: usize = s.root(path)
     let holder: WalkLocal = s.locals[root - 1]
     let target: WalkLocal = s.locals[slot - 1]
-    if holder.lock_data || holder.state.loan != 0 || target.type != t {
+    if holder.lock_data || holder.state.loan != NO_PLACE || target.type != t {
         return
     }
     let inner: ast::ExprRef = write.value.strip_parens(a)
@@ -869,7 +869,7 @@ fn (s: mut Walk)->check_escape(
     }
     s.reports->add(src, a.expr(write.value).start, "view-outlives", own message, own fix)
     // Keep checking sibling assignments without exporting a dangling slot.
-    s.path = 0
+    s.path = NO_PLACE
     s.view = false
 }
 
@@ -893,7 +893,7 @@ fn (s: mut Walk)->result_loan(
     slot: usize,
     t: checked::Type,
 ) bool {
-    let source: u32 = s.locals[slot - 1].state.loan
+    let source: Place = s.locals[slot - 1].state.loan
     if s.child || s.root(source) >= slot || !b.display_ready(t, 0) {
         return false
     }
@@ -902,13 +902,18 @@ fn (s: mut Walk)->result_loan(
         ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => called = true
         _ => {}
     }
-    if !called && ((source & 1) != 0 || s.path_of(src, a, write.value) != source) {
+    if !called && (source.is_projection() || s.path_of(src, a, write.value) != source) {
         return false
     }
     let local: WalkLocal = s.locals[s.root(source) - 1]
     if (
         !called
-        && (!local.owned || local.type != t || local.state.loan != 0 || local.state.missing != 0)
+        && (
+            !local.owned
+            || local.type != t
+            || local.state.loan != NO_PLACE
+            || local.state.missing != NO_FIELDS
+        )
     ) {
         return false
     }

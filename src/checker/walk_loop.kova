@@ -469,7 +469,14 @@ fn (s: mut Walk)->loop_local(
     if text == "_" || !s.running() {
         return null
     }
-    let binding = WalkBinding{ type: t, live: true, owner: false, loan: 0, writable: writable, .. }
+    let binding = WalkBinding{
+        type: t,
+        live: true,
+        owner: false,
+        loan: NO_PLACE,
+        writable: writable,
+        ..
+    }
     let issue: Stop = s->try_bind(b, text, name.start, binding)
     if issue != Stop.None && s->refused_name(b, src, name, binding, issue) {
         // The loop owns and lends its items the same under any name.
@@ -524,7 +531,7 @@ fn (s: mut Walk)->source_places(
     call: ast::ExprRef,
     first: usize,
 ) {
-    var places = List<u32>.new()
+    var places = List<Place>.new()
     var from = List<ast::ExprRef>.new()
     var known = true
     let k: ast::ExprKind = a.expr(call).kind
@@ -547,13 +554,13 @@ fn (s: mut Walk)->source_places(
         }
     }
     for place in places {
-        if place == 0 {
+        if place == NO_PLACE {
             known = false
         }
     }
     for i in first..<s.loans.len() {
         let loan: WalkLoan = s.loans[i]
-        if loan.write || loan.capture != 0 || loan.path == 0 {
+        if loan.write || loan.capture != 0 || loan.path == NO_PLACE {
             continue
         }
         var before: usize = 0
@@ -569,7 +576,7 @@ fn (s: mut Walk)->source_places(
         var found: usize = 0
         var fits: usize = 0
         for j, place in places {
-            if place != 0 && s.within(place, loan.path) {
+            if place != NO_PLACE && s.within(place, loan.path) {
                 if fits == before {
                     found = j
                 }
@@ -597,7 +604,7 @@ fn (s: Walk).scalar_operand(a: ast::Arena, e: ast::ExprRef) bool {
 // `Look` in `Look.pick(xs)`: no value, so it holds nothing.
 fn (s: Walk).names_type(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
     match a.expr(e).kind {
-        ast::ExprKind.Name => return s.path_of(src, a, e) == 0
+        ast::ExprKind.Name => return s.path_of(src, a, e) == NO_PLACE
         _ => return false
     }
 }
@@ -645,22 +652,24 @@ fn (s: mut Walk)->hold_source(
     a: ast::Arena,
     i: usize,
     e: ast::ExprRef,
-    found: u32,
+    found: Place,
 ) bool {
     var from: ?ast::ExprRef = s.source_value(src, a, e)
     if from != null {
         s.loans[i].beside_items = s->beside_items(b, s.held_type(b, src, a, from))
     }
-    var place: u32 = found
+    var place: Place = found
     var bound = false
     // A `let` for a view lies where the view it was given lies.
     for _ in 0..<16 {
-        if place == 0 || from == null || s.root(place) == s.root(s.loans[i].path) {
+        if place == NO_PLACE || from == null || s.root(place) == s.root(s.loans[i].path) {
             break
         }
         let slot: usize = s.root(place)
         if (
-            place != u32(slot) * 2 || s.locals[slot - 1].state.loan == 0 || s.writable_binding(slot)
+            place != Place.local(slot)
+            || s.locals[slot - 1].state.loan == NO_PLACE
+            || s.writable_binding(slot)
         ) {
             break
         }
@@ -675,7 +684,7 @@ fn (s: mut Walk)->hold_source(
         place = s->exact_place(b, src, a, from)
         bound = true
     }
-    if place == 0 || s.root(place) != s.root(s.loans[i].path) {
+    if place == NO_PLACE || s.root(place) != s.root(s.loans[i].path) {
         s.loans[i].vague = true
         return false
     }
@@ -691,35 +700,40 @@ fn (s: mut Walk)->source_place(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-) u32 {
+) Place {
     let from: ?ast::ExprRef = s.source_value(src, a, e)
     if from == null {
-        return 0
+        return NO_PLACE
     }
     return s->exact_place(b, src, a, from)
 }
 
 // The place an expression names, down to its item and field even where the
-// walk keeps only the list. Zero for anything but names, fields and items.
-fn (s: mut Walk)->exact_place(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+// walk keeps only the list. NO_PLACE for anything but names, fields and items.
+fn (s: mut Walk)->exact_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) Place {
     let k: ast::ExprKind = s.access_kind(src, a, e)
     match k {
         ast::ExprKind.Name => return s.path_of(src, a, e)
         ast::ExprKind.Paren => return s->exact_place(b, src, a, k.value)
         ast::ExprKind.Field => {
-            let parent: u32 = s->exact_place(b, src, a, k.object)
+            let parent: Place = s->exact_place(b, src, a, k.object)
             let name: String = k.name.text(src)
             if b.headers.bound() {
                 // A field of C's may go by several names.
                 let t: checked::Type = s.held_type(b, src, a, k.object)
                 let id: ?u32 = t.named_index()
                 if id == null || !b.types.holds(id) {
-                    return 0
+                    return NO_PLACE
                 }
                 if b.types.row(id).c_record != null {
                     let i: ?u32 = b.types.field(id, name)
                     if i == null {
-                        return 0
+                        return NO_PLACE
                     }
                     return s->member_path(b, t, b.types.field_at(id, i), parent)
                 }
@@ -727,11 +741,11 @@ fn (s: mut Walk)->exact_place(b: BodyInput, src: diag::Source, a: ast::Arena, e:
             return s->project(parent, s.names->identify(name).index)
         }
         ast::ExprKind.Index => {
-            let parent: u32 = s->exact_place(b, src, a, k.object)
+            let parent: Place = s->exact_place(b, src, a, k.object)
             return s->project(parent, u32.MAX)
         }
         ast::ExprKind.Slice => return s->exact_place(b, src, a, k.object)
-        _ => return 0
+        _ => return NO_PLACE
     }
 }
 
@@ -894,7 +908,7 @@ fn (s: mut Walk)->each_header(
         s.iteration.depth = s.depth + 1
     }
     // The places, if several, that the collection may be in.
-    var several: u32 = 0
+    var several: FieldSet = NO_FIELDS
     let t: checked::Type
     var binding: u32 = 0
     var hidden: u32 = 0
@@ -919,7 +933,7 @@ fn (s: mut Walk)->each_header(
         if s.iteration.found {
             s.iteration.header = null
             s.iteration.found = false
-            iteration.* = s->iterate_header(mut b, src, a, loop_start, x, root, 0, delegate)
+            iteration.* = s->iterate_header(mut b, src, a, loop_start, x, root, NO_FIELDS, delegate)
             return null
         }
         if s.events.enabled {
@@ -962,7 +976,7 @@ fn (s: mut Walk)->each_header(
             s.loans[i].part = null
         }
         several = s->passed_places(held)
-        if several != 0 && s.group != null {
+        if several != NO_FIELDS && s.group != null {
             s->stop_for(Stop.ViewEscape)
         }
     }
@@ -1182,13 +1196,13 @@ fn (s: mut Walk)->each_header(
         // write_expr already checked packed field alignment. The loan
         // must still name the collection itself, not a temporary view.
         if (
-            s.path == 0
+            s.path == NO_PLACE
             || (part && s.range_backing(b, t) == null)
             || (!part && returned == null && s.view && !indexed)
             || (
                 !part
                 && returned == null
-                && (s.path & 1) == 0
+                && !s.path.is_projection()
                 && s.locals[s.root(s.path) - 1].type != t
                 // A tested optional or result is the place of its value: the loop keeps it as it is.
                 && s.locals[s.root(s.path) - 1].type != t.optional()
@@ -1198,23 +1212,23 @@ fn (s: mut Walk)->each_header(
             s->stop(1301)
             return null
         }
-        s->write_place(s.path, WalkWrite.Payload)
+        s->write_place(s.place(), WalkWrite.Payload)
     }
-    if several == 0 {
-        s->pass_borrow(s.path)
+    if several == NO_FIELDS {
+        s->pass_borrow(s.place())
     }
     let freeze: usize = s.loans.len()
-    if writable && s.path != 0 && !s.view && !s.locals[s.root(s.path) - 1].writable {
-        s->immutable(b, src, a, s.path, a.expr(inner).start, "for", false)
-        s->reserve(s.path, false, 0)
+    if writable && s.path != NO_PLACE && !s.view && !s.locals[s.root(s.path) - 1].writable {
+        s->immutable(b, src, a, s.place(), a.expr(inner).start, "for", false)
+        s->reserve(s.place(), false, 0)
     } else {
-        s->reserve(s.path, writable, 0)
+        s->reserve(s.place(), writable, 0)
     }
     if s.running() && freeze < s.loans.len() {
         if returned != null {
             s.loans[freeze].vague = true
         } else {
-            let place: u32 = s->source_place(b, src, a, inner)
+            let place: Place = s->source_place(b, src, a, inner)
             s->hold_source(b, src, a, freeze, inner, place)
         }
     }
@@ -1223,12 +1237,15 @@ fn (s: mut Walk)->each_header(
     // alignment lie in a copy that the header makes, not in the place.
     let copied: bool = !writable && b.headers.bound() && s.reads_copy(b, list)
     if copied {
-        s.path = 0
+        s.path = NO_PLACE
     }
     // A collection loop freezes the collection against replacement or
     // mutation but still allows reads. A mut iterator receiver, by
     // contrast, is exclusive until the iterator finishes.
-    if (writable || (s.group != null && s.path != 0 && x.item.text(src) != "_")) && s.running() {
+    if (
+        (writable || (s.group != null && s.path != NO_PLACE && x.item.text(src) != "_"))
+        && s.running()
+    ) {
         s.loans[s.loans.len() - 1].item_slot = s.locals.len() + 1
     }
     let chunk: ?checked::ExprId
@@ -1238,7 +1255,7 @@ fn (s: mut Walk)->each_header(
             width.* = s.events.cut()
         }
         // The size is read after the list, whose place the items still lie in.
-        let place: u32 = s.path
+        let place: Place = s.path
         s->expr(mut b, src, a, size, checked::USIZE)
         // The wrong size is told alone, without what else the header has.
         let sized: bool = (
@@ -1290,7 +1307,7 @@ fn (s: mut Walk)->each_header(
         s.loans[freeze].item_slot = s.locals.len()
     }
     if item != null && !b.types.primitive(payload) {
-        if s.path != 0 {
+        if s.path != NO_PLACE {
             var held: usize = s.locals[s.root(s.origin(s.path)) - 1].unnamed
             if held == 0 {
                 held = s.unnamed_in(several)
@@ -1308,12 +1325,15 @@ fn (s: mut Walk)->each_header(
         s.locals[s.locals.len() - 1].item_of = s.path
     }
     let lent: bool = in_place || delegate || (size != null && !writable)
-    if item != null && lent && b.view != null && s.path != 0 {
+    if item != null && lent && b.view != null && s.path != NO_PLACE {
         let origin: usize = s.root(s.origin(s.path))
         let local: WalkLocal = s.locals[origin - 1]
-        if several != 0 {
+        if several != NO_FIELDS {
             s.locals[s.locals.len() - 1].return_item = s.all_in(several, b.view)
-        } else if local.state.sources == 0 && s.locals[s.root(s.path) - 1].state.sources == 0 {
+        } else if (
+            local.state.sources == NO_FIELDS
+            && s.locals[s.root(s.path) - 1].state.sources == NO_FIELDS
+        ) {
             s.locals[s.locals.len() - 1].return_item = (
                 local.return_item
                 || (origin <= s.parameters && !local.owned && local.index == b.view)

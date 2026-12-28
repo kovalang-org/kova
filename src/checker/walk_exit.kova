@@ -52,7 +52,7 @@ fn (s: mut Walk)->exit_statement(
                 // A rejected view still checks its operand and any slice
                 // conversion. It neither transfers ownership nor establishes
                 // a loan from a parameter that the header failed to name.
-                var several: u32 = 0
+                var several: FieldSet = NO_FIELDS
                 let signature: ?tables::SignatureRow = b.types.package_signature(b.fact_key.ordinal)
                 let rejected: bool = (
                     !s.child && b.view == null && signature != null && signature.view_error
@@ -323,9 +323,9 @@ fn (s: mut Walk)->return_value_error(
 }
 
 // Whether each place in the list lies in what the parameter lends.
-fn (s: Walk).all_in(places: u32, parameter: u32) bool {
-    var rest: u32 = places
-    for rest != 0 {
+fn (s: Walk).all_in(places: FieldSet, parameter: u32) bool {
+    var rest: FieldSet = places
+    for rest != NO_FIELDS {
         let link: WalkOmission = s.field_link(rest)
         if !s.lies_in_parameter(s.root(link.field), parameter) {
             return false
@@ -387,7 +387,7 @@ fn (s: mut Walk)->view_return(
                 || slot > s.parameters
                 || s.locals[slot - 1].index != parameter
                 || s.locals[slot - 1].owned
-                || s.locals[slot - 1].state.sources != 0
+                || s.locals[slot - 1].state.sources != NO_FIELDS
                 || e != e.strip_parens(a)
             ) {
                 s->stop_for(Stop.ReturnOrigin)
@@ -440,7 +440,7 @@ fn (s: mut Walk)->view_return(
             // call or slice has already accounted for its own operands.
             match k {
                 ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => {
-                    s->pass_borrow(s.path)
+                    s->pass_borrow(s.place())
                 }
                 _ => {}
             }
@@ -461,8 +461,8 @@ fn (s: mut Walk)->view_return(
                 s.out->set_expr(id, row)
                 return
             }
-            if slot > s.parameters && s.locals[slot - 1].state.sources != 0 {
-                let places: u32 = s.locals[slot - 1].state.sources
+            if slot > s.parameters && s.locals[slot - 1].state.sources != NO_FIELDS {
+                let places: FieldSet = s.locals[slot - 1].state.sources
                 if s->lies_in_two(src, a, e, places, parameter) {
                     return
                 }
@@ -490,8 +490,8 @@ fn (s: mut Walk)->view_return(
 }
 
 // What a loop's item lies in: the list it walks, or what a `mut` iterator is called on.
-fn (l: WalkLocal).walks() u32 {
-    if l.item_of != 0 {
+fn (l: WalkLocal).walks() Place {
+    if l.item_of != NO_PLACE {
         return l.item_of
     }
     return l.lies_in
@@ -500,8 +500,8 @@ fn (l: WalkLocal).walks() u32 {
 // Whether all that the name in `slot` stands for lies in that parameter: a
 // writable `let` in the place it was bound to, a `mut` item in what its loop
 // walks, a `let` given its value in branches, or a default, in the place of
-// each. Such a `let` counts as an owner until it has one; `maybe` and a loan
-// of zero: some branch gave it an owner. A `let` that owns nothing on
+// each. Such a `let` counts as an owner until it has one; `maybe` and
+// `loan == NO_PLACE` mean some branch gave it an owner. A `let` that owns nothing on
 // any path, as `null` or text, lies nowhere, and so in any parameter, unless a
 // view of it is an address.
 fn (s: Walk).lies_in_parameter(slot: usize, parameter: u32) bool {
@@ -510,9 +510,10 @@ fn (s: Walk).lies_in_parameter(slot: usize, parameter: u32) bool {
     }
     let local: WalkLocal = s.locals[slot - 1]
     let given: bool = (
-        (local.state.once.assigned_by() != null && !local.writable) || s.places_of(slot) != 0
+        (local.state.once.assigned_by() != null && !local.writable)
+        || s.places_of(slot) != NO_FIELDS
     )
-    if local.view_copied && local.state.owes_nothing && local.state.loan == 0 {
+    if local.view_copied && local.state.owes_nothing && local.state.loan == NO_PLACE {
         return true
     }
     if (local.owned && !given) || local.lock_data {
@@ -524,17 +525,21 @@ fn (s: Walk).lies_in_parameter(slot: usize, parameter: u32) bool {
     if local.return_item && !local.writable {
         return true
     }
-    if local.writable && local.walks() != 0 {
+    if local.writable && local.walks() != NO_PLACE {
         return s.lies_in_parameter(s.root(s.origin(local.walks())), parameter)
     }
     if s.writable_binding(slot) {
         return s.lies_in_parameter(s.root(s.origin(s.named_by(slot))), parameter)
     }
-    let loan: u32 = local.state.loan
-    if local.state.maybe || loan == 0 || (loan == u32(slot) * 2 && local.state.sources == 0) {
+    let loan: Place = local.state.loan
+    if (
+        local.state.maybe
+        || loan == NO_PLACE
+        || (loan == Place.local(slot) && local.state.sources == NO_FIELDS)
+    ) {
         return false
     }
-    if loan != u32(slot) * 2 && !s.lies_in_parameter(s.root(loan), parameter) {
+    if loan != Place.local(slot) && !s.lies_in_parameter(s.root(loan), parameter) {
         return false
     }
     return s.all_in(local.state.sources, parameter)

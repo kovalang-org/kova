@@ -154,7 +154,7 @@ fn (s: mut Walk)->call(
     }
     var narrowing = false
     var timed = false
-    var world: u32 = 0
+    var world: Place = NO_PLACE
     if offset != 0 && b.is_from_std(f.access.src) {
         if (
             f.short == "receive"
@@ -172,7 +172,7 @@ fn (s: mut Walk)->call(
                 && (f.short == "within" || f.short == "until" || f.short == "cpu")
             )
         ) {
-            let source: ?u32 = s->stable_world(b, receiver, src, a, e)
+            let source: ?Place = s->stable_world(b, receiver, src, a, e)
             if source == null && !of_cpu {
                 s->unnamed_world(b, src, a, e)
                 return s->stop_for(Stop.WorkerWorld)
@@ -188,7 +188,7 @@ fn (s: mut Walk)->call(
             timed = (
                 f.short == "within"
                 || (s.value != null && s.value == s.narrowed && s.narrowed_limit)
-                || (s.path != 0 && (s.path & 1) == 0 && s.keeps_limit(usize(s.path >> 1)))
+                || (s.path.is_local() && s.keeps_limit(s.path.slot()))
             )
         }
     }
@@ -269,8 +269,8 @@ fn (s: mut Walk)->call(
     let received: usize = s.reports.items.len()
     let base: usize = s.call_items.len()
     let loans: usize = s.loans.len()
-    let target: u32 = s.path
-    var origin: u32 = 0
+    let target: Place = s.path
+    var origin: Place = NO_PLACE
     let borrows: bool = arrow && !(offset != 0 && s->reads_twin(b, e, f))
     if offset != 0 {
         s->declared_item(receiver, f.types.params[0])
@@ -296,7 +296,7 @@ fn (s: mut Walk)->call(
                 s->release_sender(sender)
             }
             s->move_plain(mut b, receiver)
-            if s.path != 0 {
+            if s.path != NO_PLACE {
                 let invocation: ast::ExprKind = a.expr(e).kind
                 match invocation {
                     ast::ExprKind.MethodCall => {
@@ -334,9 +334,9 @@ fn (s: mut Walk)->call(
             s.drops->claim()
         } else if f.iterator_ || borrows || f.view == 0 || !b.types.primitive(receiver) {
             s->pass_argument(b, receiver)
-            if borrows && s.path != 0 && !s.locals[s.root(s.path) - 1].writable {
-                s->immutable(b, src, a, s.path, at, "->", false)
-                s->reserve(s.path, false, s.depth)
+            if borrows && s.path != NO_PLACE && !s.locals[s.root(s.path) - 1].writable {
+                s->immutable(b, src, a, s.place(), at, "->", false)
+                s->reserve(s.place(), false, s.depth)
             } else {
                 let list: ?WalkListCall
                 if borrows && b.is_from_std(f.access.src) {
@@ -344,7 +344,7 @@ fn (s: mut Walk)->call(
                 } else {
                     list = null
                 }
-                s->reserve(s.path, borrows, s.depth)
+                s->reserve(s.place(), borrows, s.depth)
                 s->keep_list_call(list)
             }
             if borrows && s.running() {
@@ -425,7 +425,7 @@ fn (s: mut Walk)->call(
     var literal: u32 = 0
     var waited: bool = f.type_params.len() == 0
     // Places given with `mut` that hold proofs the later arguments may read.
-    var changed = List<u32>.new()
+    var changed = List<Place>.new()
     for i, arg in args {
         let j: usize = i + offset
         if !waited && waits_for_types(a, arg) {
@@ -629,7 +629,7 @@ fn (s: mut Walk)->call(
                 ast::ExprKind.BorrowMut => s.late_expr = lent.value.index
                 _ => s.late_expr = null
             }
-            s.late_path = 0
+            s.late_path = NO_PLACE
             // A numeric result marked `in` is read by value, not a place
             // that can still be changed after the call writes back.
             let by_value: bool = (
@@ -646,7 +646,7 @@ fn (s: mut Walk)->call(
                 s.events.turns->keep_first(turns)
                 return checked::ERR
             }
-            if s.late_expr == null && s.late_path != 0 {
+            if s.late_expr == null && s.late_path != NO_PLACE {
                 changed->push(s.late_path)
             }
             s.late_expr = outer
@@ -786,7 +786,8 @@ fn (s: mut Walk)->call(
                     s->reserve_passed(held)
                 } else if keeps {
                     // The arguments after it can't change any place it may view.
-                    s->reserve_all(s.beside, s.depth)
+                    let beside: FieldSet = s.beside
+                    s->reserve_all(beside, s.depth)
                 }
                 s.lent_part = part
                 s->handle_argument(b, src, a, arg, f)
@@ -921,7 +922,7 @@ fn (s: mut Walk)->call(
             return s->stop(1211)
         }
         if f.iterator_ && b.types.primitive(actual) {
-            s->reserve(s.path, false, s.depth)
+            s->reserve(s.place(), false, s.depth)
         }
         if want == checked::ERR && !bindings->bind(mut b, f, p.type, actual) {
             if s->shape_misfit(b, src, a, f, arg, j, actual) {
@@ -1134,10 +1135,10 @@ fn (s: mut Walk)->writable_argument(
                     return s->stop_for(Stop.UnplacedCall)
                 }
                 // As for a `let`: only proofs beneath what the call was given end.
-                s->write_place(s.path, WalkWrite.Payload)
+                s->write_place(s.place(), WalkWrite.Payload)
                 // The cell is held through the call, not exclusively
                 // while later arguments compute their plain copies.
-                s->reserve(s.path, true, s.depth)
+                s->reserve(s.place(), true, s.depth)
                 return t
             }
             part = writable_range(a, k.value)
@@ -1182,7 +1183,7 @@ fn (s: mut Walk)->writable_argument(
     let actual: checked::Type = s->argument(mut b, src, a, arg, hint, p, source)
     s.address_of = addressed
     s.borrow_wrapper = outer
-    if !s.running() || s.path == 0 {
+    if !s.running() || s.path == NO_PLACE {
         return s->stop_for(Stop.PlaceBorrow)
     }
     let slot: usize = s.root(s.path)
@@ -1353,7 +1354,7 @@ fn (s: mut Walk)->reference(start: usize, t: checked::Type) {
 
 fn (s: mut Walk)->reference_value(start: usize, t: checked::Type, copied: bool) {
     s.write_expr = null
-    if s.running() && s.path != 0 && s.value != null {
+    if s.running() && s.path != NO_PLACE && s.value != null {
         let operand: checked::ExprId = s.value
         let local: u32 = s.locals[s.root(s.path) - 1].index
         var projected: u32 = 0
@@ -1586,8 +1587,8 @@ fn (s: Walk).fits_whole(
 }
 
 // The field `name` of the variant that a `match` arm around it proves.
-fn (s: Walk).arm_field(b: BodyInput, object: u32, name: String) checked::Type {
-    if object == 0 {
+fn (s: Walk).arm_field(b: BodyInput, object: Place, name: String) checked::Type {
+    if object == NO_PLACE {
         return checked::ERR
     }
     for arm in s.cases {
@@ -1614,7 +1615,7 @@ fn (s: mut Walk)->reads_twin(b: BodyInput, e: ast::ExprRef, f: tables::Callee) b
         return false
     }
     let row: tables::SignatureRow!tables::RowError = b.types.signature_at(f.slot)
-    if row.error != null || row.pair == null || s.child || s.path == 0 {
+    if row.error != null || row.pair == null || s.child || s.path == NO_PLACE {
         return false
     }
     // As a borrow with `->`, it could be refused for the place it changes.
@@ -1622,7 +1623,7 @@ fn (s: mut Walk)->reads_twin(b: BodyInput, e: ast::ExprRef, f: tables::Callee) b
         return false
     }
     for local in s.locals {
-        if local.state.live && local.state.loan != 0 {
+        if local.state.live && local.state.loan != NO_PLACE {
             return false
         }
     }
@@ -1637,7 +1638,7 @@ fn (s: mut Walk)->reads_twin(b: BodyInput, e: ast::ExprRef, f: tables::Callee) b
 // error, and `x` is given away all the same.
 fn (s: mut Walk)->ends_receiver(src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
     var slot: usize = 0
-    if s.path != 0 {
+    if s.path != NO_PLACE {
         slot = s.root(s.path)
     } else {
         // A value given away has left its place.

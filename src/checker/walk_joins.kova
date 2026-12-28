@@ -12,7 +12,7 @@ import kova_compiler::target
 
 // An uninitialized let can be declared before its backing in the same
 // block. Neither may escape the block; invalidation must also look back.
-fn (s: mut Walk)->loan_lives(slot: usize, loan: u32) bool {
+fn (s: mut Walk)->loan_lives(slot: usize, loan: Place) bool {
     let root: usize = s.root(loan)
     if root < slot {
         return true
@@ -31,8 +31,9 @@ fn (s: mut Walk)->loan_lives(slot: usize, loan: u32) bool {
 
 // Keep all possible backing paths at a divergent let. Flatten a prior
 // join once when storing it, not on every later read.
-fn (s: mut Walk)->join_source(slot: usize, loan: u32) bool {
-    let paths: ?u32 = s->with_source(slot, s.locals[slot - 1].state.sources, loan, s.merged.len())
+fn (s: mut Walk)->join_source(slot: usize, loan: Place) bool {
+    let sources: FieldSet = s.locals[slot - 1].state.sources
+    let paths: ?FieldSet = s->with_source(slot, sources, loan, s.merged.len())
     if paths == null {
         return false
     }
@@ -47,36 +48,37 @@ fn (s: mut Walk)->join_source(slot: usize, loan: u32) bool {
 // The places in `paths`, and what `loan` lies in. Null if that ends before
 // the local at `slot`. The arms merged from `saved` on count too: the loan may
 // be from one of them, of a name that is a choice of places in that arm alone.
-fn (s: mut Walk)->with_source(slot: usize, paths: u32, loan: u32, saved: usize) ?u32 {
-    if loan == 0 || loan == u32(slot) * 2 {
+fn (s: mut Walk)->with_source(slot: usize, paths: FieldSet, loan: Place, saved: usize) ?FieldSet {
+    if loan == NO_PLACE || loan == Place.local(slot) {
         return paths
     }
     if !s->loan_lives(slot, loan) {
         return null
     }
     let root: usize = s.root(loan)
-    var more: u32 = s.locals[root - 1].state.sources
+    var more: FieldSet = s.locals[root - 1].state.sources
     for i in saved..<s.merged.len() {
         if s.merged[i].slot == root {
-            more = s->either_fields(more, s.merged[i].state.sources)
+            let merged: FieldSet = s.merged[i].state.sources
+            more = s->either_fields(more, merged)
         }
     }
     if s.field_present(paths, loan) {
         return s->either_fields(paths, more)
     }
-    return s->either_fields(s->add_proof(paths, loan), more)
+    return s->either_fields(s->add_field(paths, loan), more)
 }
 
-fn (s: mut Walk)->either_fields(left: u32, right: u32) u32 {
-    if left == 0 || left == right {
+fn (s: mut Walk)->either_fields(left: FieldSet, right: FieldSet) FieldSet {
+    if left == NO_FIELDS || left == right {
         return right
     }
-    var paths: u32 = left
-    var rest: u32 = right
-    for rest != 0 {
+    var paths: FieldSet = left
+    var rest: FieldSet = right
+    for rest != NO_FIELDS {
         let link: WalkOmission = s.field_link(rest)
         if !s.field_present(paths, link.field) {
-            paths = s->add_proof(paths, link.field)
+            paths = s->add_field(paths, link.field)
         }
         rest = link.prior
     }
@@ -84,46 +86,37 @@ fn (s: mut Walk)->either_fields(left: u32, right: u32) u32 {
 }
 
 // What has moved whichever of two paths ran.
-fn (s: mut Walk)->gone_fields(left: WalkState, right: WalkState) u32 {
+fn (s: mut Walk)->gone_fields(left: WalkState, right: WalkState) FieldSet {
     if left.gone == right.gone || (!left.live && !left.maybe) {
         return right.gone
     }
     if !right.live && !right.maybe {
         return left.gone
     }
-    return s->gone_within(right.gone, left.gone, s->gone_within(left.gone, right.gone, 0))
+    return s->gone_within(right.gone, left.gone, s->gone_within(left.gone, right.gone, NO_FIELDS))
 }
 
 // Adds to `to` the fields of `some` that went with one of `others`.
-fn (s: mut Walk)->gone_within(some: u32, others: u32, to: u32) u32 {
-    var kept: u32 = to
-    var rest: u32 = some
-    for rest != 0 {
+fn (s: mut Walk)->gone_within(some: FieldSet, others: FieldSet, to: FieldSet) FieldSet {
+    var kept: FieldSet = to
+    var rest: FieldSet = some
+    for rest != NO_FIELDS {
         let link: WalkOmission = s.field_link(rest)
         if (
-            others != 0
+            others != NO_FIELDS
             && s.missing_read(others, link.field, true)
             && !s.field_present(kept, link.field)
         ) {
-            kept = s->add_proof(kept, link.field)
+            kept = s->add_field(kept, link.field)
         }
         rest = link.prior
     }
     return kept
 }
 
-// Projection singletons fit inline. Local roots and larger sets use
-// the same immutable chain as partial moves; snapshots cost one word.
-fn (s: Walk).field_link(fields: u32) WalkOmission {
-    if (fields & 1) != 0 {
-        return WalkOmission{ prior: 0, field: fields }
-    }
-    return s.omissions[usize(fields >> 1) - 1]
-}
-
-fn (s: Walk).field_present(fields: u32, path: u32) bool {
-    var rest: u32 = fields
-    for rest != 0 {
+fn (s: Walk).field_present(fields: FieldSet, path: Place) bool {
+    var rest: FieldSet = fields
+    for rest != NO_FIELDS {
         let entry: WalkOmission = s.field_link(rest)
         if entry.field == path {
             return true
@@ -133,24 +126,16 @@ fn (s: Walk).field_present(fields: u32, path: u32) bool {
     return false
 }
 
-fn (s: mut Walk)->add_proof(fields: u32, path: u32) u32 {
-    if fields == 0 && (path & 1) != 0 {
-        return path
-    }
-    s.omissions->push(WalkOmission{ prior: fields, field: path })
-    return u32(s.omissions.len()) * 2
-}
-
-fn (s: mut Walk)->common_fields(left: u32, right: u32) u32 {
-    if left == right || right == 0 {
+fn (s: mut Walk)->common_fields(left: FieldSet, right: FieldSet) FieldSet {
+    if left == right || right == NO_FIELDS {
         return right
     }
-    var result: u32 = 0
-    var rest: u32 = left
-    for rest != 0 {
+    var result: FieldSet = NO_FIELDS
+    var rest: FieldSet = left
+    for rest != NO_FIELDS {
         let entry: WalkOmission = s.field_link(rest)
         if s.field_present(right, entry.field) {
-            result = s->add_proof(result, entry.field)
+            result = s->add_field(result, entry.field)
         }
         rest = entry.prior
     }
@@ -161,7 +146,7 @@ fn (s: mut Walk)->common_fields(left: u32, right: u32) u32 {
 // no view, and no `null`, literal text or enum without a payload, which own
 // nothing. The error of a `T!E` may own.
 fn (s: Walk).gives_owner(slot: usize, state: WalkState) bool {
-    return state.loan == 0 && (!state.owes_nothing || s.locals[slot - 1].type.is_union())
+    return state.loan == NO_PLACE && (!state.owes_nothing || s.locals[slot - 1].type.is_union())
 }
 
 fn (s: mut Walk)->combine(
@@ -170,10 +155,10 @@ fn (s: mut Walk)->combine(
     right: WalkState,
     fork: WalkFork,
 ) WalkState {
-    var loan: u32 = left.loan
-    var sources: u32 = s->either_fields(left.sources, right.sources)
+    var loan: Place = left.loan
+    var sources: FieldSet = s->either_fields(left.sources, right.sources)
     var guarded: bool = left.maybe || right.maybe || left.live != right.live
-    var missing: u32 = left.missing
+    var missing: FieldSet = left.missing
     if left.missing != right.missing {
         // Reads require the field on every path; per-member live bits
         // retain the branch-specific information needed for cleanup.
@@ -182,8 +167,8 @@ fn (s: mut Walk)->combine(
     if left.loan != right.loan && s->stands_for(left.loan, right.loan) {
         loan = right.loan
     } else if left.loan != right.loan && !s->stands_for(right.loan, left.loan) {
-        var chosen: ?u32 = null
-        if left.live && right.live && missing == 0 && !s.locals[slot - 1].writable {
+        var chosen: ?FieldSet = null
+        if left.live && right.live && missing == NO_FIELDS && !s.locals[slot - 1].writable {
             chosen = s->with_source(slot, sources, left.loan, fork.saved)
             if chosen != null {
                 chosen = s->with_source(slot, chosen, right.loan, fork.saved)
@@ -193,12 +178,12 @@ fn (s: mut Walk)->combine(
         // the same record. Keep the exact alternatives through the join.
         if chosen != null {
             sources = chosen
-            loan = u32(slot) * 2
+            loan = Place.local(slot)
             guarded = guarded || s.gives_owner(slot, left) || s.gives_owner(slot, right)
         } else if left.once != Assignment.Ordinary && (!left.live || !right.live) {
             // A `let` that some path leaves unset is never read again, so what
             // the other paths lent it isn't held.
-            loan = 0
+            loan = NO_PLACE
         } else {
             s->stop(59)
         }
@@ -225,7 +210,7 @@ fn (s: mut Walk)->combine(
     if right.present < present {
         present = right.present
     }
-    let field: u32 = s->common_fields(left.present_field, right.present_field)
+    let field: FieldSet = s->common_fields(left.present_field, right.present_field)
     var sender: WalkSender = left.sender
     if sender != right.sender {
         if (
@@ -336,7 +321,11 @@ fn (s: mut Walk)->break_edge() {
     var exits: WalkFork = s.edges[i].exits
     for d in s.undo[exits.start..] {
         let l: WalkLocal = s.locals[d.slot - 1]
-        if d.slot <= s.edges[i].limit && !l.take_round && (!l.state.live || l.state.missing != 0) {
+        if (
+            d.slot <= s.edges[i].limit
+            && !l.take_round
+            && (!l.state.live || l.state.missing != NO_FIELDS)
+        ) {
             s.locals[d.slot - 1].take_leaves = true
         }
     }
@@ -348,7 +337,7 @@ fn (s: mut Walk)->break_edge() {
 
 struct WalkRetirement {
     loop: u32,
-    path: u32,
+    path: Place,
     // What it named changed, so it ends with the loop. The outer read is
     // repeated only if a pass of its own loop comes round again.
     outer_read: ?u32 = null,
@@ -520,7 +509,7 @@ fn (s: mut Walk)->edge() {
             if (
                 back.invalid
                 && !d.state.invalid
-                && (d.state.loan != 0 || s.writable_binding(d.slot))
+                && (d.state.loan != NO_PLACE || s.writable_binding(d.slot))
             ) {
                 let read: u32 = s.locals[d.slot - 1].carried_read
                 if read != u32.MAX {
@@ -539,7 +528,7 @@ fn (s: mut Walk)->edge() {
                     s.retirements->push(
                         WalkRetirement{
                             loop: loop.number,
-                            path: u32(d.slot) * 2,
+                            path: Place.local(d.slot),
                             outer_read: outer_read,
                         },
                     )
@@ -1074,13 +1063,13 @@ fn (s: mut Walk)->dotted_extension(
     s->refuse(Stop.Other{ site: 201 })
 }
 
-fn (s: Walk).narrow(path: u32, t: checked::Type) checked::Type {
-    if path == 0 || (!t.is_optional() && !t.is_union()) {
+fn (s: Walk).narrow(path: Place, t: checked::Type) checked::Type {
+    if path == NO_PLACE || (!t.is_optional() && !t.is_union()) {
         return t
     }
     var result: checked::Type = t
-    if (path & 1) == 0 {
-        let present: u8 = s.locals[usize(path >> 1) - 1].state.present
+    if !path.is_projection() {
+        let present: u8 = s.locals[path.slot() - 1].state.present
         if present != 0 {
             var levels: u8 = present
             if t.is_union() {
@@ -1127,45 +1116,45 @@ fn (s: Walk).narrow(path: u32, t: checked::Type) checked::Type {
 
 // Look up an existing place at a branch boundary, without resolving its
 // type again. Index projections are not stable narrowing subjects.
-fn (s: Walk).path_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+fn (s: Walk).path_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) Place {
     let k: ast::ExprKind = s.access_kind(src, a, e)
     match k {
-        ast::ExprKind.Name => return u32(s.slot(src.spelling(k.text))) * 2
+        ast::ExprKind.Name => return Place.local(s.slot(src.spelling(k.text)))
         ast::ExprKind.Paren => return s.path_of(src, a, k.value)
         ast::ExprKind.Field => {
-            let parent: u32 = s.path_of(src, a, k.object)
+            let parent: Place = s.path_of(src, a, k.object)
             let name: u32 = s.names.find(k.name.text(src)).index
             return s.known_field(parent, name)
         }
-        _ => return 0
+        _ => return NO_PLACE
     }
 }
 
-fn (s: Walk).known_field(parent: u32, name: u32) u32 {
-    let direct: ?u32 = s.projections.get((u64(parent) << 32) | u64(name))
+fn (s: Walk).known_field(parent: Place, name: u32) Place {
+    let direct: ?Place = s.projections.get(parent.field_key(name))
     if direct != null || !s.unions {
-        return direct ?? 0
+        return direct ?? NO_PLACE
     }
-    let shared: ?u32 = s.projections.get((u64(parent) << 32) | u64(UNION_FIELD))
+    let shared: ?Place = s.projections.get(parent.field_key(UNION_FIELD))
     if shared == null {
-        return 0
+        return NO_PLACE
     }
-    return s.projections.get((u64(shared) << 32) | u64(name)) ?? 0
+    return s.projections.get(shared.field_key(name)) ?? NO_PLACE
 }
 
 // The place an expression names, its items included: they share one path,
 // so this can report an overlap and never narrow.
-fn (s: Walk).place_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+fn (s: Walk).place_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) Place {
     let k: ast::ExprKind = s.access_kind(src, a, e)
     match k {
         ast::ExprKind.Paren => return s.place_of(src, a, k.value)
         ast::ExprKind.Field => {
-            let parent: u32 = s.place_of(src, a, k.object)
+            let parent: Place = s.place_of(src, a, k.object)
             return s.known_field(parent, s.names.find(k.name.text(src)).index)
         }
         ast::ExprKind.Index => {
-            let object: u32 = s.place_of(src, a, k.object)
-            return s.projections.get((u64(object) << 32) | u64(u32.MAX)) ?? 0
+            let object: Place = s.place_of(src, a, k.object)
+            return s.projections.get(object.field_key(u32.MAX)) ?? NO_PLACE
         }
         _ => return s.path_of(src, a, e)
     }
@@ -1209,7 +1198,7 @@ fn (s: mut Walk)->wrapped(b: BodyInput, slot: usize, t: checked::Type) {
 
 struct WalkGuard {
     read_in: u32 = 0,
-    path: u32,
+    path: Place,
     // Proves that a `T!E` holds its value, not that this value isn't null.
     success: bool = false,
     ended: bool = false,
@@ -1233,27 +1222,21 @@ enum WalkWrite implements std::Equality {
 // A kill is monotone, even across sibling arms. Refuse a later read that
 // could depend on which arm wrote the place, rather than assuming either
 // type. Loop back edges also check earlier reads of the killed proof.
-fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
+fn (s: mut Walk)->write_place(path: Place, mode: WalkWrite) {
     if !s.running() {
         return
     }
-    if (
-        mode == WalkWrite.Borrow
-        && path != 0
-        && (path & 1) == 0
-        && s.locals[usize(path >> 1) - 1].state.present != 0
-    ) {
+    if mode == WalkWrite.Borrow && path.is_local() && s.locals[path.slot() - 1].state.present != 0 {
         s->stop_for(Stop.InvalidatedGuard)
         return
     }
     let inside: bool = mode == WalkWrite.Payload || mode == WalkWrite.Optional
     // A nullable binding has no writable wrapper, even after a test.
     if (
-        path != 0
-        && (path & 1) == 0
+        path.is_local()
         && !inside
         && s.events.leaves.len() != 0
-        && s.events.leaves.contains(s.locals[usize(path >> 1) - 1].index)
+        && s.events.leaves.contains(s.locals[path.slot() - 1].index)
     ) {
         s.absent_place = mode == WalkWrite.Replace
         s->stop_for(Stop.AbsentPlace)
@@ -1262,7 +1245,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
     // Joined proofs are part of the local state. A write retires only
     // proofs beneath its target, and arm rollback restores them with the
     // other fields of that local. A payload loan keeps the wrapper itself.
-    if path != 0 {
+    if path != NO_PLACE {
         let slot: usize = s.root(path)
         // A whole replacement need not have read the target first.
         if (
@@ -1277,8 +1260,8 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
             state.owes_nothing = false
             s->update(slot, state)
         }
-        var fields: u32 = s.locals[slot - 1].state.present_field
-        for fields != 0 {
+        var fields: FieldSet = s.locals[slot - 1].state.present_field
+        for fields != NO_FIELDS {
             let entry: WalkOmission = s.field_link(fields)
             if (
                 (s.within(entry.field, path) || s.unions_meet(entry.field, path))
@@ -1288,11 +1271,11 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
                     s->missing(Stop.UnionOverlap)
                 }
                 var state: WalkState = s.locals[slot - 1].state
-                let before: u32 = state.present_field
+                let before: FieldSet = state.present_field
                 state.present_field = s->refill(before, path)
                 if inside {
                     if s.field_present(before, path) {
-                        state.present_field = s->add_proof(state.present_field, path)
+                        state.present_field = s->add_field(state.present_field, path)
                     }
                     state.present_field = s->keep_standing(
                         before,
@@ -1310,7 +1293,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
     if s.refinements.len() == 0 {
         return
     }
-    if path == 0 {
+    if path == NO_PLACE {
         s->stop_for(Stop.InvalidatedGuard)
         return
     }
@@ -1318,7 +1301,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         if s.refinements[i].settled {
             continue
         }
-        let guard: u32 = s.refinements[i].path
+        let guard: Place = s.refinements[i].path
         if (
             s.refinements[i].ended
             && s.within(path, guard)
@@ -1369,7 +1352,7 @@ fn (s: mut Walk)->finish_test(mark: usize) {
 // An arm refines the same tests again after the write that ended one, so
 // only a test by another `operand` counts as a new proof. Within the test
 // where the first one ended, that isn't followed.
-fn (s: mut Walk)->prove_test(path: u32, operand: u32, success: bool) {
+fn (s: mut Walk)->prove_test(path: Place, operand: u32, success: bool) {
     for i in 0..<s.refinements.len() {
         if s.refinements[i].ended && s.refinements[i].path == path {
             if s.refinements[i].by != operand {
@@ -1460,23 +1443,23 @@ fn (s: mut Walk)->refine_test(
                 return
             }
             let nonnull: bool = (k.op == ast::BinOp.Ne) == yes
-            let path: u32 = s.path_of(src, a, side)
-            if path == 0 {
+            let path: Place = s.path_of(src, a, side)
+            if path == NO_PLACE {
                 return
             }
             // A failed test of the whole result proves neither arm.
             if (
                 s.reports.items.len() != 0
-                && (path & 1) == 0
-                && s.narrow(path, s.locals[usize(path >> 1) - 1].type).is_union()
+                && !path.is_projection()
+                && s.narrow(path, s.locals[path.slot() - 1].type).is_union()
             ) {
                 return
             }
             if nonnull {
                 s->prove_test(path, side.index, false)
             } else {
-                if branch && (path & 1) == 0 {
-                    let slot: usize = usize(path >> 1)
+                if branch && !path.is_projection() {
+                    let slot: usize = path.slot()
                     if s.locals[slot - 1].writer {
                         var state: WalkState = s.locals[slot - 1].state
                         state.owes_nothing = true
@@ -1491,13 +1474,13 @@ fn (s: mut Walk)->refine_test(
 }
 
 // A null error projection proves that the union holds its value.
-fn (s: mut Walk)->success(src: diag::Source, a: ast::Arena, e: ast::ExprRef, path: u32) {
+fn (s: mut Walk)->success(src: diag::Source, a: ast::Arena, e: ast::ExprRef, path: Place) {
     let lhs: ast::ExprKind = a.expr(e).kind
     match lhs {
         ast::ExprKind.Field => {
-            if (path & 1) != 0 && lhs.name.text(src) == "error" {
-                let parent: u32 = s.parent(path)
-                if (parent & 1) == 0 && s.locals[usize(parent / 2) - 1].type.is_union() {
+            if path.is_projection() && lhs.name.text(src) == "error" {
+                let parent: Place = s.parent(path)
+                if !parent.is_projection() && s.locals[parent.slot() - 1].type.is_union() {
                     s->prove_test(parent, e.index, true)
                 }
             }
@@ -1674,7 +1657,7 @@ fn (s: mut Walk)->match_choice(
     // Subject operands outlive every arm but belong to the surrounding
     // expression, not the first statement of the first block.
     let retained: u32 = s.events->detach_inputs(s.events.current)
-    var subject: u32 = s.path
+    var subject: Place = s.path
     let id: ?u32 = t.base().named_index()
     var variants: usize = 0
     if id != null && b.types.holds(id) {
@@ -1703,8 +1686,12 @@ fn (s: mut Walk)->match_choice(
     }
     var patterns = WalkPatterns{ .. }
     // A loan origin is not necessarily the stable place being matched.
-    if (optional || variants != 0) && subject != 0 && s.path_of(src, a, choice.subject) != subject {
-        subject = 0
+    if (
+        (optional || variants != 0)
+        && subject != NO_PLACE
+        && s.path_of(src, a, choice.subject) != subject
+    ) {
+        subject = NO_PLACE
     }
     var null_cuts = List<WalkCut>.new()
     var null_proofs = List<checked::Type>.new()
@@ -1876,7 +1863,9 @@ fn (s: mut Walk)->match_choice(
                                     _ => return s->stop(321)
                                 }
                                 let proven: bool = s.may_rest_on_proof(subject, t)
-                                if subject == 0 || t == checked::BOOL || (proven && s.child) {
+                                if (
+                                    subject == NO_PLACE || t == checked::BOOL || (proven && s.child)
+                                ) {
                                     return s->stop(321)
                                 }
                                 let x: String = source_of(src, a, choice.subject)
@@ -2156,7 +2145,7 @@ fn (s: mut Walk)->match_choice(
             }
         }
         let entry: usize = s.refinements.len()
-        if optional && !invalid && subject != 0 {
+        if optional && !invalid && subject != NO_PLACE {
             if !takes_null {
                 s.refinements->push(WalkGuard{ path: subject, .. })
             } else if arm.patterns.len() == 1 {
@@ -2238,9 +2227,9 @@ fn (s: mut Walk)->match_choice(
         s->guard_arrival(entry)
         s->restore(entry)
         if s.cases.len() > mark {
-            let proof: u32 = s.cases[mark].proof
+            let proof: Place = s.cases[mark].proof
             s.cases->keep_first(mark)
-            if proof != 0 && s.running() && !s.terminal {
+            if proof != NO_PLACE && s.running() && !s.terminal {
                 let slot: usize = s.root(proof)
                 var state: WalkState = s.locals[slot - 1].state
                 state.present_field = s->refill(state.present_field, proof)
@@ -2322,14 +2311,14 @@ fn (s: mut Walk)->match_choice(
 // write to that place clears it, a field write does not, and the existing
 // field-proof journal handles siblings, joins and loop exits. Each arm gets
 // a distinct child: matching the place again cannot revive an outer tag.
-fn (s: mut Walk)->case_proof(path: u32) u32 {
+fn (s: mut Walk)->case_proof(path: Place) Place {
     let slot: usize = s.root(path)
     if !s.locals[slot - 1].writable {
-        return 0
+        return NO_PLACE
     }
-    let tag: u32 = s->child_path(path)
+    let tag: Place = s->child_path(path)
     var state: WalkState = s.locals[slot - 1].state
-    state.present_field = s->add_proof(state.present_field, tag)
+    state.present_field = s->add_field(state.present_field, tag)
     s->update(slot, state)
     return tag
 }
@@ -2338,7 +2327,7 @@ fn (s: Walk).case_live(arm: WalkCase) bool {
     return (
         !arm.ended
         && (
-            arm.proof == 0
+            arm.proof == NO_PLACE
             || s.field_present(s.locals[s.root(arm.path) - 1].state.present_field, arm.proof)
         )
     )
@@ -2358,7 +2347,7 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
             owned: l.callback && l.owned,
             callback: l.callback,
             anon_param: l.anon_param,
-            outer_view: l.outer_view || l.state.loan != 0 || s.loop_item(i + 1) == false,
+            outer_view: l.outer_view || l.state.loan != NO_PLACE || s.loop_item(i + 1) == false,
             id: l.id,
             type: l.type,
             ..
@@ -2371,7 +2360,7 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
         if l.state.once == Assignment.Unset && !l.state.live {
             child.captured_unset->push(CapturedCapability{ local: l.index, at: 0 })
         }
-        let inner: checked::Type = s.narrow(u32(i + 1) * 2, l.type)
+        let inner: checked::Type = s.narrow(Place.local(i + 1), l.type)
         if inner != checked::ERR && inner != l.type {
             if l.writable && s.edges.len() != 0 {
                 child.in_loop = true
@@ -2385,8 +2374,8 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
         child.locals->push(local)
     }
     for arm in s.cases {
-        let path: u32 = s.path_in(mut child, arm.path)
-        if path != 0 {
+        let path: Place = s.path_in(mut child, arm.path)
+        if path != NO_PLACE {
             // Nothing in there can replace the value the arm was chosen for. One that was replaced
             // before is kept to say so.
             child.cases->push(
@@ -2402,22 +2391,22 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
         }
     }
     for i, l in s.locals {
-        var rest: u32 = l.state.present_field
-        for rest != 0 {
+        var rest: FieldSet = l.state.present_field
+        for rest != NO_FIELDS {
             let link: WalkOmission = s.field_link(rest)
-            let path: u32 = s.path_in(mut child, link.field)
-            if path != 0 {
-                let fields: u32 = child.locals[i].state.present_field
-                child.locals[i].state.present_field = child->add_proof(fields, path)
+            let path: Place = s.path_in(mut child, link.field)
+            if path != NO_PLACE {
+                let fields: FieldSet = child.locals[i].state.present_field
+                child.locals[i].state.present_field = child->add_field(fields, path)
                 child.outer_proofs->push(WalkOuterProof{ path: path, outer: link.field, .. })
             }
             rest = link.prior
         }
     }
     for guard in s.refinements {
-        if (guard.path & 1) != 0 {
-            let path: u32 = s.path_in(mut child, guard.path)
-            if path != 0 {
+        if guard.path.is_projection() {
+            let path: Place = s.path_in(mut child, guard.path)
+            if path != NO_PLACE {
                 child.refinements->push(
                     WalkGuard{
                         path: path,
@@ -2442,20 +2431,20 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
 // A proof of the enclosing body about a field, and whether the callback
 // read the field by it.
 struct WalkOuterProof {
-    path: u32,
-    outer: u32,
+    path: Place,
+    outer: Place,
     read: bool = false,
 }
 
-// The same field in the callback's own table; 0 for the tag of a match arm,
+// The same field in the callback's own table; NO_PLACE for the tag of a match arm,
 // which has no name.
-fn (s: Walk).path_in(child: mut Walk, path: u32) u32 {
+fn (s: Walk).path_in(child: mut Walk, path: Place) Place {
     var fields = List<WalkPath>.new()
-    var at: u32 = path
-    for (at & 1) != 0 {
-        let step: WalkPath = s.parents[usize(at >> 1)]
+    var at: Place = path
+    for at.is_projection() {
+        let step: WalkPath = s.parents[at.projection_index()]
         if step.field == u32.MAX || step.field == UNION_FIELD {
-            return 0
+            return NO_PLACE
         }
         fields->push(step)
         at = step.parent
@@ -2468,8 +2457,8 @@ fn (s: Walk).path_in(child: mut Walk, path: u32) u32 {
 }
 
 struct WalkCase {
-    proof: u32 = 0,
-    path: u32,
+    proof: Place = NO_PLACE,
+    path: Place,
     owner: u32,
     variant: usize,
     arm: checked::ArmId,
@@ -2477,10 +2466,10 @@ struct WalkCase {
     ended: bool = false,
 }
 
-fn (s: mut Walk)->select_variant(subject: u32, id: u32, i: usize) {
+fn (s: mut Walk)->select_variant(subject: Place, id: u32, i: usize) {
     let arm: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: u32(i) })
-    if subject != 0 {
-        let proof: u32 = s->case_proof(subject)
+    if subject != NO_PLACE {
+        let proof: Place = s->case_proof(subject)
         s.cases->push(WalkCase{ proof: proof, path: subject, owner: id, variant: i, arm: arm, .. })
     }
 }
@@ -2490,7 +2479,7 @@ fn (s: mut Walk)->variant(
     src: diag::Source,
     a: ast::Arena,
     value: ast::ExprKind,
-    subject: u32,
+    subject: Place,
     t: checked::Type,
     single: bool,
 ) ?usize {
@@ -2791,8 +2780,8 @@ fn (s: mut Walk)->interpolation(
                 }
                 // The formatter reads all non-primitive operands after
                 // evaluation. Later operands must not invalidate them.
-                if s.path != 0 && !b.types.primitive(t) {
-                    s->reserve(s.path, false, s.depth)
+                if s.path != NO_PLACE && !b.types.primitive(t) {
+                    s->reserve(s.place(), false, s.depth)
                 }
                 let width: ?checked::ExprId = s->format_count(
                     mut b,
