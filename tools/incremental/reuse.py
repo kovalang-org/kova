@@ -1592,7 +1592,9 @@ def trapped(kova, leads=False):
                 raise ValueError(f'{trap.name}: {t.name}: it must move nothing')
             edits.append(Edit(f'{trap.name}: {t.name}', files, says=t.says, one_body=t.silent, sliced=t.sliced))
         own = [str(Path(path).parent) for path in base if re.fullmatch(r'cmd/\w+/main\.kova', path)]  # the library beside it has no code
-        yield Program(trap.name, base, edits, quiet=trap.quiet, led=led, targets=dict.fromkeys(('build', 'run'), own[0]) if own else {})
+        # Compare diagnostics of the edit, including missing marks, before any repair.
+        yield Program(trap.name, base, edits, quiet=trap.quiet, led=led, env={'KOVA_INTERNAL_TIDY': '0'},
+                      targets=dict.fromkeys(('build', 'run'), own[0]) if own else {})
 
 
 def one_after_another():

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import random
@@ -50,7 +51,8 @@ def check(kova, texts, scratch):
         root = Path(directory)
         for name, text in texts.items():
             write(root / name, text)
-        run = subprocess.run([kova, 'check', '.'], cwd=root, capture_output=True, text=True, timeout=60)
+        run = subprocess.run([kova, 'check', '.'], cwd=root, capture_output=True, text=True, timeout=60,
+                             env=dict(os.environ, KOVA_INTERNAL_TIDY='0'))
         # A byte column in formatted output is usable only if layout survived.
         for name, text in texts.items():
             if (root / name).read_text() != text.replace('\r\n', '\n'):

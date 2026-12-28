@@ -293,11 +293,20 @@ fn later(s: own String) usize { let y = take(s)
     layout = ask('format', standalone, at=at)['text']
     assert layout and ask('tidy', standalone, at=dict(at, format=True))['edits'][0]['text'] == layout
 
-    # An explicit selection stays narrow even with automatic marks enabled.
+    # A formatted save and a command-line check must leave identical text.
     original = (ROOT / 'tests/cases/tooling/dev_tidy/src/main.kova').read_bytes()
+    files[standalone] = (original.decode().replace('xs.len()', 'xs.len() + size("ok")')
+                         + '\nfn size(s: String) usize {let b = s.bytes()\nreturn b.len()}\n')
+    standalone.write_text(files[standalone])
+    saved, = ask('tidy', standalone, at=dict(at, format=True))['edits']
+    subprocess.run([kova, 'check', standalone], capture_output=True, env=env, timeout=30, check=True)
+    assert standalone.read_bytes() == saved['text'].encode(), saved
+    assert all(s in saved['text'] for s in ('xs->push(own s)', 'grow(mut xs)', 'let b: []u8 = s.bytes()'))
+
+    # An explicit selection stays narrow even with automatic marks enabled.
     standalone.write_bytes(original)
     result = subprocess.run([kova, 'check', '--apply=missing-arrow', standalone], capture_output=True,
-                            env=dict(env, KOVA_INTERNAL_TIDY='1'), timeout=30)
+                            env=env, timeout=30)
     assert standalone.read_bytes() == original.replace(b'xs.push(s)', b'xs->push(s)'), result
 
 
@@ -305,12 +314,14 @@ def tidy_programs(kova, work, env):
     root = package(work / 'tidy', 'test "growth" {}\n')
     main = root / 'src/main.kova'
     original = (ROOT / 'tests/cases/tooling/dev_tidy/src/main.kova').read_bytes()
-    env = dict(env, KOVA_INTERNAL_TIDY='1', KOVA_INTERNAL_REUSE_MIN='0', KOVA_TEST_FRESH='0', KOVA_CACHE='1')
+    env = dict(env, KOVA_INTERNAL_REUSE_MIN='0', KOVA_TEST_FRESH='0', KOVA_CACHE='1')
 
     def invoke(command, *args, status=0, target='.'):
         result = subprocess.run([kova, command, *args, target], cwd=root, env=env,
                                 capture_output=True, timeout=30)
         assert result.returncode == status, result
+        if command == 'run' and status == 0:
+            assert not result.stdout, result  # Only the program writes to stdout.
         return result.stdout + result.stderr
 
     for command in ('check', 'run', 'build', 'test'):
@@ -325,6 +336,20 @@ def tidy_programs(kova, work, env):
             assert b'xs->push(own s)' in expected and b'grow(mut xs)' in expected
         assert main.read_bytes() == expected and all(line in output for line in lines), output
         assert b'marked  ' not in invoke(command)
+
+    # An earlier edit on the same line must not displace the remaining error.
+    main.write_text('fn main() {var xs = List<String>.new()\nxs.push(42)}\n')
+    failure = invoke('check', status=1)
+    assert b'src/main.kova:3:14: error[' in failure and b'xs->push(42)' in failure, failure
+    assert b'formatted  src/main.kova' in failure and b'marked  src/main.kova' in failure
+    assert 'xs->push(42)' in main.read_text()
+
+    # A recovered signature isn't evidence that the writer meant this call.
+    main.write_bytes(original + b'\nfn grow(xs: List<String>) {}\n')
+    failure = invoke('check', status=1)
+    assert b'duplicate-function' in failure and b'marked  ' not in failure, failure
+    assert b'grow(xs)' in main.read_bytes()
+    main.write_bytes(expected)
 
     test = root / 'src/smoke.test.kova'
     test.write_text('test "growth" {var xs = List<String>.new()\ngrow(xs)\nif xs.len() != 1 {panic("bad")}}\n')
@@ -378,8 +403,7 @@ def tidy_programs(kova, work, env):
     applied = invoke('check', '--apply=missing-mut')
     assert b'applied 1' in applied and b'marked  ' not in applied and main.read_bytes() == expected
 
-    del env['KOVA_INTERNAL_TIDY']
-    for source in (b'fn main(){}\n', original.replace(b'xs.push(s)', b'xs->push(own s)').replace(
+    for source in (original, b'fn main(){}\n', original.replace(b'xs.push(s)', b'xs->push(own s)').replace(
             b'grow(xs)', b'grow(mut xs)')):
         main.write_bytes(source)
         main.chmod(0o444)
@@ -389,7 +413,6 @@ def tidy_programs(kova, work, env):
         finally:
             main.chmod(0o644)
 
-    env['KOVA_INTERNAL_TIDY'] = '1'
     dep = root / 'local/dep'
     (dep / 'src').mkdir(parents=True)
     (dep / 'kova.toml').write_text('name = "dep"\nversion = "1.0.0"\n')

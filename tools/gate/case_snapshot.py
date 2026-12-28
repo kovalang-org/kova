@@ -164,7 +164,7 @@ def without_traces(text):
     place of a stack overflow and of a use of freed memory, which a release build doesn't know, the lines that say `kova`
     formatted a source, which it does as it builds, and the flag of a command that runs a test again."""
     for pattern, kept in (
-            (rb'^(?:formatted|typed)  .*\n', b''),
+            (rb'^(?:formatted|typed|marked|added)  .*\n', b''),
             (rb'^(    replay: <kova> test) --release', rb'\1'),
             (r'^(?:\| |      )  (?:in .+ (?:\S+:\d+:\d+|\(unknown\)|\(no call yet\))(?: × \d+)?|… \d+ frames?(?: in std)?)\n'.encode(), b''),
             (rb'^(?:\| |      )?error trace:\n', b''),

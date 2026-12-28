@@ -49,7 +49,7 @@ A name owns its value (`let x: T = f()`, `var`, an `own` parameter) or views a p
 | Take it | `x: own T` | `f(own x)`, `(own x).f()` | `let a: T = own place` |
 
 - `let` binds once (`assign-let`). `var` is the function's own changeable storage and can't hold a view. `let mut` is `let-mut`: write `var`.
-- A `mut` parameter needs `mut` at the call (`missing-mut`). A method on `mut Self` is called with `->`.
+- A `mut` parameter needs `mut` at the call (`missing-mut`). A method on `mut Self` is called with `->`. Development commands write these marks for you when the signature settles the call. They never change `let` to `var` or change a parameter. With `--release`, a missing mark is an error.
 - An `own` parameter is the callee's `var`: it may change it, move it on, or let it drop. One the body never moves, assigns or borrows with `mut` warns `unused-own`.
 - Through a writable view, write fields and items directly (`slot.count += 1`) and the whole value with `.*` (`slot.* = v`, `n.* += 1`). A bare `n = v` on a view is `write-through`.
 
@@ -76,6 +76,8 @@ test "modes" {
 - **After a move** the name is `moved` until assigned again. A move in one branch of `if` or `match`, or on the right of `&&` / `||`, counts as a move after it. Moving an outside value inside a loop is `moved` unless the pass assigns it again or leaves the loop.
 - **A field moves out** with `own p.left` from a local or `own` parameter, and from an optional, `T!E` or enum local once narrowed. The whole value is unusable until the field gets a new value.
 - **Nothing moves out of a borrowed parameter** (`move-parameter`; a field of one, `move-field`) or a list or slice item (`move-item`). Behind `mut`, swap instead (`import std::mem`): `mem::replace(mut slot, own new_value)` returns the old value; `mem::swap(mut a, mut b)`.
+
+In this example a development check writes `out->push(own first)`. With `--release` it reports the missing `own` instead. If you still need `first` after the call, Kova leaves the choice to you: move its last use before the call or pass `first.clone()`.
 
 ```kova error[own-missing]
 pub fn names(first: own String) List<String> {

@@ -165,7 +165,7 @@ def test_report(output):
         return None
     rows = []
     lines = deque(lines)
-    while lines and lines[0].startswith(('formatted  ', 'typed  ')):
+    while lines and lines[0].startswith(('formatted  ', 'typed  ', 'marked  ', 'added  ')):
         lines.popleft()
     # A development build's warnings come next, ended by their count (diag.zig, `render`).
     if lines and (first := _DIAGNOSTIC.match(lines[0])) and first[1] == 'warning':

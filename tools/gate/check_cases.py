@@ -276,8 +276,10 @@ def check_snapshot(job, want, build_only, worker_seed):
         if 'KOVA_INTERNAL_FACTS_CENSUS' in job.env:
             # The ownership verifier of a census asks more of the types than a check does, in the name of the same body.
             del proofs['KOVA_INTERNAL_RECORD_TYPES']
-        code, out, err = job.command(argv, job.cwd, job.env | proofs)
-        forwards = job.command(argv, job.cwd, job.env) if b'[' in out else (code, out, err)
+        # Compare with the worker on the text as written, including missing marks.
+        env = job.diagnostic_env
+        code, out, err = job.command(argv, job.cwd, env | proofs)
+        forwards = job.command(argv, job.cwd, env) if b'[' in out else (code, out, err)
         if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
             problem = 'check rewrote its input'
         elif not matches(want, build_only, code, out, err, job.name):

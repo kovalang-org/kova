@@ -141,6 +141,9 @@ class Case:
         self.target = case_files.target(case)
         self.name = case.name
         self.dev = self.name.startswith('dev_')
+        # The default snapshot tries every fix on the original errors, and
+        # the layout probe compares only formatting and types. Variants run normally.
+        self.diagnostic_env = env | {'KOVA_INTERNAL_TIDY': '0'} if self.dev or self.name.startswith('fmt_') else env
         self.cwd = self.copy if self.dev else case
         internals = case / 'internals.txt'
         self.internals = ['--internals=' + internals.read_text().strip(' \n')] if internals.exists() else []
@@ -286,7 +289,8 @@ class Case:
                    if 'testdata' not in p.relative_to(cwd).parts and p.is_file()}
         writes = self.dev or self.name.startswith('fmt_')
         argv = [self.kova, 'check', *([] if writes else ['--internal-format-probe']), self.target]
-        code, out, err = self.command(argv, cwd, self.env)
+        env = self.diagnostic_env
+        code, out, err = self.command(argv, cwd, env)
         if err or code < 0 or (not writes and code):
             raise ValueError(f'formatter failed ({code}): {out + err!r}')
         reported = {name for name in sources if re.search(rb'^' + re.escape(name) + rb':.*: error\[(?:format|untyped-local)\]: ', release, re.M)}
@@ -302,7 +306,7 @@ class Case:
         listed = set(re.findall(rb'^(?:formatted|typed)  (.*)$', out, re.M))
         if changed.keys() != listed or listed != reported:
             raise ValueError(f'formatter changed {list(changed)}, listed {listed}, expected {reported}')
-        code, out, err = self.command(argv, cwd, self.env)
+        code, out, err = self.command(argv, cwd, env)
         if code < 0 or err or re.search(rb'^(?:formatted|typed)  ', out, re.M) or any(
                 (cwd / os.fsdecode(name)).read_bytes() != text for name, text in (sources | changed).items()):
             raise ValueError(f'second format pass failed or rewrote a file: {out + err!r}')
@@ -369,7 +373,7 @@ class Case:
             raise ValueError(f'missing snapshot section: {line}')
 
         with self.action('test_default'):
-            code, out, err = self.test('test', ['--fixes'], self.env)
+            code, out, err = self.test('test', ['--fixes'], self.diagnostic_env)
             if err or code < 0:
                 raise ValueError(f'kova test failed ({code}): {out + err!r}')
             snapshot.check_kind(self.name, out)

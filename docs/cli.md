@@ -100,13 +100,16 @@ There are two modes. No flag is development; `--release` is the production build
 | | dev (no flag) | `--release` |
 |---|---|---|
 | Unformatted files | rewritten in place and listed (`formatted  main.kova`) | `format` error; no automatic reformatting |
-| `let`/`var` missing a required type annotation | type written after a clean check (`typed  main.kova`) | `untyped-local` error; no automatic type insertion |
+| Missing `->`, `mut` or `own` | written when unambiguous (`marked  main.kova:3:7 ->`) | error naming the required mark; no automatic edit |
+| `let`/`var` missing a required type annotation | type written after a clean check (`typed  main.kova:4:10 usize`) | `untyped-local` error; no automatic type insertion |
 | Warnings (unused names, `unchanged-mut`, ...) | printed; the build continues | errors |
 | Errors in bodies no `main`, `export c fn` or (in `check` and `test`) test reaches | warnings | errors |
 | `debug_print` | allowed | `debug-print-release` |
 | Generated code | fast to compile | optimised |
 
-- Even `kova check` edits your files in dev mode. After it, reread any file listed as `formatted` or `typed` before making a scripted text edit: the old spelling or spacing may no longer match. The formatter has no options; the layout rules are in `kova doc syntax#formatting`.
+- `check`, `run`, `test` and `build` can edit your sources even if another error stops the command. For CI or a read-only tree use `--release`.
+- Kova writes the marks a signature requires, including `own` only when it can tell you’re done with the value. Fix declaration errors and shadowed names first. Inside `${…}` in a string, write the marks yourself. Kova never changes `let` to `var`, changes a parameter, corrects a mark you wrote or adds `.clone()` or `try`.
+- Reread files listed as `formatted`, `marked`, `typed` or `added` (an import) before making a scripted edit. Positions show where each pass made its edits. The formatter has no options; the layout rules are in `kova doc syntax#formatting`.
 - A source rewrite replaces the file as a whole instead of truncating it in place.
 - A function or test body with an error does not also report warnings.
 - `kova check --release` checks every function body but does not lower it to native code. A native code generation decline only shows up in a command that compiles code, such as `kova test --release` for tests or `kova build --release` for a program.

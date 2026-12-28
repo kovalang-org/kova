@@ -43,7 +43,7 @@ Casing is enforced (`naming`, with the renamed spelling as the fix):
 
 - A constant named like a type, such as `X` or `A1`, is rejected. Module directories and file suffixes: `kova doc modules#file-names`.
 - No type is named `String`, `List`, `Map`, `Set` (`builtin-name`), `Option`, `Result` or `Box` (`reserved-name`).
-- `::` follows a module (`fs::FileReader`); `.` follows a type or a value (`List<u8>.new()`, `xs.len()`); `->` replaces `.` for a call that may change the value (`xs->push(x)`, else `missing-arrow`). Use `.` for fields and constants (`arrow-field`), even on a `mut` value.
+- `::` follows a module (`fs::FileReader`); `.` follows a type or a value (`List<u8>.new()`, `xs.len()`); `->` replaces `.` for a call that may change the value (`xs->push(x)`, `missing-arrow` if absent). A development check writes the arrow for you; `--release` reports it instead. Use `.` for fields and constants (`arrow-field`), even on a `mut` value.
 - `io`, `io_*`, `cpu` and `cpu_*` are reserved for capability bindings (`reserved-name`); `io_buffer` is not a name for an ordinary buffer. See `kova doc io#capabilities`.
 - **No shadowing** (`shadowing`): a local, parameter or `for` binding can't reuse the name of a visible local or parameter, or of a function of its module. A local may share an imported module's name: `let path: String = path::clean(raw)`.
 
@@ -146,6 +146,7 @@ One layout, no options. Dev `kova check`, `test`, `run` and `build` format each 
 - A `match` breaks across its outer braces. An arm with one simple statement that fits stays inline; a multiline or compound arm uses braces.
 - When a call has just one argument and it is a multiline array literal, `([` and `])` stay together. Long expressions break before operators, inside parentheses when needed to continue the expression.
 - A list stays on one line when it fits, with no trailing comma; broken, one item per line, each with a comma.
-- After a dev check finds no errors it writes each missing `let` and `var` type (`typed  <file>`), unless the value, after `try`, starts with that type (`User.new(name)`, `List<u8>.new()`, `u16(n)`) or is a string or `bool` literal.
+- After formatting, the checker fills in missing `->`, `mut` and `own` marks it can determine (`kova doc ownership#modes`). It checks the result before reporting any remaining errors.
+- After a dev check finds no errors it writes each missing `let` and `var` type (`typed  <file>:<line>:<column> <type>`), unless the value, after `try`, starts with that type (`User.new(name)`, `List<u8>.new()`, `u16(n)`) or is a string or `bool` literal.
 - A converted literal moves into the type: `let z = u8(5)` becomes `let z: u8 = 5`.
-- With `--release`, Kova does not automatically reformat sources or add local type annotations: an unformatted file is a `format` error and a missing required annotation is an `untyped-local` error. `kova check --apply=code,...` explicitly applies source edits for the named diagnostic codes, even with `--release` (`kova doc cli#dev-and-release`).
+- With `--release`, Kova does not automatically reformat sources, fill in marks or add local type annotations: an unformatted file is a `format` error and a missing required annotation is an `untyped-local` error. `kova check --apply=code,...` explicitly applies source edits for the named diagnostic codes, even with `--release` (`kova doc cli#dev-and-release`).

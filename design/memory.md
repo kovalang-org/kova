@@ -2,7 +2,7 @@
 
 Part of the [design brief](README.md). Related: [Strings and slicing](strings.md) (string views, slicing), [Errors](errors.md) (optionals, narrowing), [Generics](generics.md) (function values), [Collections](collections.md) (`std`'s containers, lookups by key).
 
-In one line: ownership-based value semantics. Every value has one owner; a name is its own value, or a view of a place that can't be stored. Plain data is copied, an owner moves, `.clone()` is the only written copy, and every change is marked where it happens.
+In one line: ownership-based value semantics. Every value has one owner; a name is its own value, or a view of a place that can't be stored. Plain data is copied, an owner moves, `.clone()` is the only written copy, and every change is marked where it happens. The [development checker](tooling.md#required-marks) writes missing marks when only one choice is possible.
 
 ## Ownership and drops
 

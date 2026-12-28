@@ -77,7 +77,7 @@ A static library comes from the case's `libs/`: the runner compiles the C files 
 
 ## Case name prefixes
 
-A case whose name starts with `dev_` shows a development build instead: it runs `kova test` on the target in a temporary copy, and runs its program in the same copy. The fixture's files are never rewritten. Such a case must be formatted.
+A case whose name starts with `dev_` shows a development build instead: it runs `kova test` on the target in a temporary copy, and runs its program in the same copy. The fixture's files are never rewritten. Such a case must be formatted. The initial test and check leave missing `->`, `mut` and `own` marks in place to test their diagnostics and fixes. Commands in `tests.txt` use the normal defaults, so a `check` there tests the edits themselves ([example](tooling/dev_tidy/tests.txt)).
 
 The prefix of a case's name also says what its output must show, whatever `expected.txt` holds, so a case can't pass by matching the wrong kind of output:
 - A case named with none of `err_`, `fmt_` and `dev_` is a running case. The compiler must accept it, with no `error[…]`, and its output must end in the test summary, as `3 tests: 3 passed, 0 failed`, with at least one test.
@@ -90,4 +90,4 @@ A case that breaks its rule fails, and `--update` doesn't write its `expected.tx
 
 The case's run passes `--fixes`: after its errors and warnings, each of their fixes that is an edit is applied in memory and checked again. The output gives a line for each, `fix of main.kova:7:5 [print]: clean`, or that line ending in the count of errors the edit leaves, then each, so a fix that doesn't compile shows in `expected.txt`.
 
-Then it checks the formatter on a temporary copy of each case. For `dev_` and `fmt_`, plain `kova check` runs twice; otherwise one probe applies both passes in memory. For `dev_` cases, the first pass must leave the files alone. For the other cases, it must rewrite and list exactly the files that `kova test --release` reported. The second pass must change nothing. A `fmt_` case's snapshot ends with a section for each file the first pass rewrote, `format: <file>` and the rewrite's diff, since `error[format]` shows only its first changed line.
+Then it checks the formatter on a temporary copy of each case. For `dev_` and `fmt_`, `kova check` runs twice with only layout and type insertion enabled; otherwise one probe applies both passes in memory. For `dev_` cases, the first pass must leave the files alone. For the other cases, it must rewrite and list exactly the files that `kova test --release` reported. The second pass must change nothing. A `fmt_` case's snapshot ends with a section for each file the first pass rewrote, `format: <file>` and the rewrite's diff, since `error[format]` shows only its first changed line.

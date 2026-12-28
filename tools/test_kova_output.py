@@ -33,7 +33,7 @@ class OutputContract(unittest.TestCase):
         self.assertTrue(compared.endswith(b'1 of 5 tests: 0 passed, 1 failed\n'))
 
     def test_cached_is_a_pass_and_count_mismatch_is_not_a_report(self):
-        out = 'typed  one.test.kova\ncached  one.test.kova "example"\n1 test: 1 passed, 0 failed, 1 cached\n'
+        out = 'marked  one.test.kova:3:7 ->\ntyped  one.test.kova:4:10 usize\ncached  one.test.kova "example"\n1 test: 1 passed, 0 failed, 1 cached\n'
         self.assertTrue(test_counts(out, 1, cached=1))
         self.assertIsNotNone(test_report(out))
         self.assertIsNone(test_report(out.replace('cached  ', 'pass  ')))
