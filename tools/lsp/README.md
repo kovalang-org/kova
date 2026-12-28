@@ -18,7 +18,7 @@ Even seeds negotiate file watching. Odd seeds refresh through requests. Each pau
 
 `python3 tools/lsp/references_test.py "$KOVA"` checks handwritten answers, unsaved buffers in two packages, missing coverage, cancellation, highlights and fuzzy symbols. `python3 tools/lsp/references_probe.py "$KOVA"` compares a seeded declaration of each kind in the compiler and std with all rows from `check --no-cache`, then repeats on the compiler after edits and file changes. Run it from the repository root.
 
-`python3 tools/lsp/references_speed.py "$KOVA"` measures two searches per query with a fresh cache, then the time to a diagnostic when an edit interrupts a search. Use a release compiler. The generated modules share one `Meter.len` and each has eight calls to it.
+`python3 tools/lsp/references_speed.py "$KOVA"` times fresh and warm checks, a body edit, two references requests and a rename on the compiler and generated packages of 535k and 5M lines. Add `--perf` on Linux for instructions, elapsed seconds and peak KiB. `--search` measures two searches per query with a fresh cache, then the time to a diagnostic when an edit interrupts a search. Use a release compiler. The generated modules share one `Meter.len` and each has eight calls to it.
 
 `python3 tools/lsp/rename_test.py "$KOVA"` checks `prepareRename`, `rename` and refusal reasons. Run `python3 tools/lsp/rename_probe.py "$KOVA" --worker` from the repository root to compare seeded edits in the compiler and example programs with whole checks, and to check refusals in std. `python3 tools/lsp/references_speed.py "$KOVA" --rename` times rare and common renames at 32k and 535k lines.
 

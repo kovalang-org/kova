@@ -152,6 +152,14 @@ def sets():
                ('an interface of the library', [('std::Cleanup {', 'std::Cleanup, std::Equality {')], 'hold-type'),
                ('no cleanup any more', [('import std\n\n', ''), (' implements std::Cleanup', '')], 'hold-type'),
                low=True)
+    # A comment leaves the first method in its place, before the one in the unedited file.
+    # Another receiver's method of the same name must not be needed to get that order right.
+    first = 'src/low/a.kova'
+    other = 'struct Other {\n    n: u32,\n}\n\nfn (o: Other).count() u32 {\n    return o.n\n}\n\n'
+    yield trap('first method in a hold diagnostic', hold.replace('fn go()', other + 'fn (_: Other).go()'), GUARD,
+               ('edit only the first file', [(first, '}\n', '}\n\n// End.\n')], 'hold-type'),
+               low=True, quiet=False, more={first: 'fn (g: Guard).count() u32 {\n    return g.n\n}\n',
+                                            'src/low/z.kova': 'fn (g: Guard).size() u32 {\n    return g.n\n}\n'})
     # An interface fixes the modes of a function that implements it, and neither names the other.
     sink = 'import app::low\n\nstruct Count implements low::Sink {\n    n: u32,\n}\n\n' \
         'fn (c: mut Count)->put(n: u32) u32 {\n    return c.n + n\n}\n\nfn (c: Count).keep(_: own String) u32 {\n    return c.n\n}\n\n' \

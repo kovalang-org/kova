@@ -11,6 +11,7 @@ modes:
   directed      fixed build regressions for edits to dependencies and generated code
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
+  methods=N     N families of types with common method names, with edits to their declarations and uses
   programs=N    N generated programs, four random changes each
   wire=N        N chains of edits to serialized types, their imports, aliases and written methods
   moved=N       N chains of edits that move declarations between files, with errors that come and go and a build or a test
@@ -1781,6 +1782,73 @@ def programs(kova, seed, n, only, **_):
         yield Program(str(i), formatted(kova, reuse_programs.sources(first)), edits, run_tests=True, must_build=True)
 
 
+def methods(kova, seed, n, only, **_):
+    """A declaration, a requirement and uses of the same spelling, each in a different file."""
+    for i in range(n):
+        if only and only.split(':')[0] != str(i):
+            continue
+        rng = random.Random(f'methods {seed} {i}')
+        word, other = rng.sample(('size', 'count', 'read', 'last', 'get'), 2)
+        types = [f'Item{k}' for k in range(rng.randint(5, 12))]
+        rng.shuffle(types)
+        impl, plain, spare = types[:3]
+        face, test = 'src/interface.kova', 'src/use.test.kova'
+        files = {'kova.toml': index_programs.MANIFEST,
+                 'src/main.kova': f'fn main() {{\n    if through({impl}{{ n: 1 }}) != 1 {{\n        panic("size")\n    }}\n}}\n',
+                 face: f'pub interface Sized {{\n    fn (x: Self).{word}() u32\n}}\n',
+                 LOW: index_programs.public(index_programs.GUARD),
+                 'src/use.kova': 'import app::low\n\npub fn through(x: Sized) u32 {\n    return x.' + word + '()\n}\n\n'
+                                 'pub fn work() {}\n\npub fn go() {\n    hold low::make() {\n        work()\n    }\n}\n',
+                 test: 'import std::testing\n\ntest "calls" {\n'
+                       f'    testing::expect(through({impl}{{ n: 1 }}) == {plain}{{ n: 1 }}.{word}())\n}}\n'}
+
+        def method(t, name):
+            return f'pub fn (x: {t}).{name}() u32 {{\n    return x.n\n}}\n'
+
+        for t in types:
+            implements = ' implements Sized' if t == impl else ''
+            heads = [method(t, other)]
+            if t != spare:
+                heads.append(method(t, word))
+            rng.shuffle(heads)
+            files[f'src/{t.lower()}.kova'] = f'pub struct {t}{implements} {{\n    n: u32,\n}}\n\n' + '\n'.join(heads)
+        files['src/box.kova'] = ('pub struct Crate<T> {\n    n: u32,\n    value: T,\n}\n\n' + method('Crate<T>', word)
+                                 + f'\npub fn boxed(b: Crate<{plain}>) u32 {{\n    return b.{word}()\n}}\n')
+        files['src/default.kova'] = 'pub struct Default {\n    n: u32 = 1,\n}\n'
+        # Holding the types needs their first methods, but not every method of those names.
+        args = ', '.join(f'_: {t}' for t in types[1:])
+        files['src/held.kova'] = f'pub fn held(_: u32, {args}) u32 {{\n    return 0\n}}\n'
+        guard = LOW
+        if rng.randrange(2):
+            guard = 'dep/' + LOW
+            files[guard] = files.pop(LOW)
+            files['dep/kova.toml'] = 'name = "dep"\nversion = "0.1.0"\npublic = ["low"]\n'
+            files['kova.toml'] += '\n[deps]\ndep = { path = "dep" }\n'
+            files['src/use.kova'] = files['src/use.kova'].replace('app::low', 'dep::low')
+        target = f'src/{plain.lower()}.kova'
+        base = method(plain, word)
+        edits = []
+
+        def change(label, *changes):
+            name = f'{i}: {label}'
+            if only in (None, str(i), name):
+                edits.append(Edit(name, replaced(files, *changes)))
+
+        change('held', ('src/held.kova', 'return 0', 'return 1'))
+        change('require another', (face, word, other))
+        change('rename implementation', (f'src/{impl.lower()}.kova', word, 'more'))
+        change('move', (target, base, method(spare, word)))
+        change('delete', (target, base, ''))
+        change('duplicate', (face, files[face], files[face] + '\n' + base))
+        change('field', (target, '    n: u32,', f'    n: u32,\n    {word}: u32 = 0,'))
+        change('guard method', (guard, files[guard], files[guard] + '\n' + method('Guard', word)))
+        change('generic', ('src/box.kova', method('Crate<T>', word), method('Crate<T>', other)))
+        change('default', ('src/default.kova', '= 1', f'= {plain}{{ n: 1 }}.{word}()'))
+        change('test', (test, f'.{word}()', f'.{other}()'))
+        change('add', (target, base, base + '\n' + method(spare, word)))
+        yield Program(str(i), files, edits, quiet=True)
+
+
 def wire(kova, seed, n, only, **_):
     for i in range(n):
         if only is None or only == str(i):
@@ -2335,7 +2403,7 @@ def shared(kova, seed, n, only, **_):
 
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
-MODES = {'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'moved': (moved, 2, None), 'deep': (deep, 12, None),
+MODES = {'methods': (methods, 4, 0), 'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'moved': (moved, 2, None), 'deep': (deep, 12, None),
          'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),

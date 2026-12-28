@@ -81,23 +81,33 @@ fn (l: Omitted).spared(
             if old == null {
                 panic("a new body is left unread")
             }
-            out[k] = l.uses(known, old)
+            out[k] = l.uses(known, old, index::CALLED | index::TAKEN | index::REACHED)
         }
     }
     return out
 }
 
-// What a body does by its row in the index.
-fn (l: Omitted).uses(known: slice::Known, old: u32) BodyUses {
+// Translate just the edges this pass follows, directly into slots. Most lead to bodies
+// outside the slice, for which there is no slot to look up.
+fn (l: Omitted).uses(known: slice::Known, old: u32, mask: u32) BodyUses {
     var uses = BodyUses{ calls_c: known.calls_c(old), .. }
-    for use in known.program.uses(old) {
-        let of: ?List<u32> = l.slots.get(use[0])
+    let all: []u8 = known.program.uses(old)
+    for i in 0..<(all.len() / 4) {
+        let use: u32 = index::number_at(all, i)
+        let row: ?u32 = known.program.used(use, mask)
+        if row == null {
+            continue
+        }
+        let how: u32 = use & mask
+        if l.is_absent(row) {
+            uses->add(ABSENT | row, how)
+            continue
+        }
+        let of: ?List<u32> = l.slots.get(row)
         if of != null {
             for slot in of {
-                uses->add(slot, use[1])
+                uses->add(slot, how)
             }
-        } else if l.is_absent(use[0]) {
-            uses->add(ABSENT | use[0], use[1])
         }
         // Else what an interface asks for, which has no body. What it leads to is taken as reached.
     }
@@ -121,7 +131,7 @@ fn (l: Omitted).is_absent(row: u32) bool {
 }
 
 // Of what stands for a declaration that isn't in the slice.
-fn (l: Omitted).uses_of(known: slice::Known, slot: u32) ?BodyUses {
+fn (l: Omitted).uses_of(known: slice::Known, slot: u32, mask: u32) ?BodyUses {
     if slot < ABSENT {
         return null
     }
@@ -129,7 +139,7 @@ fn (l: Omitted).uses_of(known: slice::Known, slot: u32) ?BodyUses {
     if old == null {
         return null
     }
-    return l.uses(known, old)
+    return l.uses(known, old, mask)
 }
 
 // The functions and tests of today that aren't in the slice, by row.
@@ -139,7 +149,7 @@ fn (l: Omitted).bodies(known: slice::Known) List<u32> {
         let rows: index::Rows = known.program.rows_of(i)
         for row in rows.from..<rows.end {
             if !l.present[row] {
-                let kind: u32 = known.program.row(u32(row)).kind()
+                let kind: u32 = index::kind_of(known.program.flags(u32(row)))
                 if kind == index::Kind.Function.tag() || kind == index::Kind.Test.tag() {
                     out->push(u32(row))
                 }
@@ -152,12 +162,12 @@ fn (l: Omitted).bodies(known: slice::Known) List<u32> {
 // Adds those that nothing uses now, for what is said of them.
 fn (l: Omitted).want_unused(known: slice::Known, called: Set<u32>, wanted: mut List<u32>) {
     for row in l.bodies(known) {
-        let d: index::Declaration = known.program.row(row)
+        let flags: u32 = known.program.flags(row)
         let file: ?u32 = known.program.file_of(row)
         if (
-            d.kind() == index::Kind.Function.tag()
+            index::kind_of(flags) == index::Kind.Function.tag()
             && (file == null || !known.program.files[usize(file)].partial)
-            && (d.flags & (index::PUBLIC | index::MAIN | index::EXPORT)) == 0
+            && (flags & (index::PUBLIC | index::MAIN | index::EXPORT)) == 0
             && !known.program.is_fixed(row)
             && !called.contains(ABSENT | row)
         ) {
@@ -186,11 +196,11 @@ fn (l: Omitted).want_unpassed(
     wanted: mut List<u32>,
 ) {
     for row in l.bodies(known) {
-        let d: index::Declaration = known.program.row(row)
+        let flags: u32 = known.program.flags(row)
         let file: ?u32 = known.program.file_of(row)
         let for_tests: bool = Omitted.is_test(known, row)
         if (
-            (d.flags & (index::PUBLIC | index::POINTED)) == index::POINTED
+            (flags & (index::PUBLIC | index::POINTED)) == index::POINTED
             && !(for_tests && file != null && known.program.files[usize(file)].partial)
             && !authority.passes(ABSENT | row, for_tests)
         ) {
@@ -206,7 +216,7 @@ fn (l: Omitted).want_callers(known: slice::Known, lacking: []u32, wanted: mut Li
         return
     }
     for row in l.bodies(known) {
-        let uses: ?BodyUses = l.uses_of(known, ABSENT | row)
+        let uses: ?BodyUses = l.uses_of(known, ABSENT | row, index::CALLED)
         if uses != null {
             for target in uses.named {
                 if lacking.contains(target) {

@@ -46,6 +46,43 @@ def populate(root, lines):
     print('lines', count, 'files', i + 1, flush=True)
 
 
+def jobs(exe, root, cache, compiler=False):
+    file = root / ('src/tidy.kova' if compiler else MAIN)
+    text = file.read_text()
+    name = 'written_at' if compiler else 'rare_score'
+    before, sep, _ = text.partition('fn ' + name + '(')
+    assert sep
+    point = [before.count('\n'), len(before.rsplit('\n', 1)[-1]) + 3]
+    edited = '->tidy(' if compiler else sep
+    body = text.index('{\n', text.index(edited)) + 2
+    buffer = dict(path=str(file), text=text)
+    request = dict(job='check', target=str(root), open=[buffer])
+    for label in ['cold', 'warm', 'edit', 'references', 'repeat', 'rename']:
+        if label == 'edit':
+            buffer['text'] = text[:body] + '    // edit\n' + text[body:]
+        if label == 'references':
+            request.update(job=label, at=dict(path=str(file), range=point))
+        if label == 'rename':
+            request.update(job=label, query=name + '_new')
+        cmd = [exe, '--internal-lsp-worker']
+        if '--perf' in sys.argv:
+            cmd = ['perf', 'stat', '--no-big-num', '-e', 'instructions:u', '--',
+                   '/usr/bin/time', '-f', 'rss %M', *cmd]
+        start = monotonic()
+        result = subprocess.run(cmd, input=json.dumps(request).encode(), capture_output=True,
+                                env=dict(os.environ, XDG_CACHE_HOME=str(cache), LC_ALL='C'), check=True)
+        ms = 1000 * (monotonic() - start)
+        if result.stderr:
+            print(result.stderr.decode(), end='', flush=True)
+        answer = json.loads(result.stdout)
+        print(label, round(ms), 'ms', answer.get('index', len(answer.get('hits', []))), flush=True)
+        if request['job'] == 'check':
+            assert answer['checked'] and all(e['warning'] for e in answer['errors']), str(answer)[:500]
+            assert answer['index']['written' if label == 'cold' else 'found']
+        else:
+            assert answer['complete'] and len(answer['hits']) == (3 if compiler else 2), answer
+
+
 def measure(exe, root, cache, rename):
     file = root / MAIN
     buffer = dict(path=str(file), text=SOURCE)
@@ -78,10 +115,19 @@ def measure(exe, root, cache, rename):
 
 
 if __name__ == '__main__':
+    exe = Path(sys.argv[1]).resolve()
+    if '--rename' not in sys.argv and '--search' not in sys.argv:
+        with TemporaryDirectory() as tmp:
+            jobs(exe, Path(__file__).resolve().parents[2], Path(tmp), compiler=True)
+            for lines in (535000, 5000000):
+                base = Path(tmp).resolve() / str(lines)
+                populate(base / 'sample', lines)
+                jobs(exe, base / 'sample', base / 'cache')
+        sys.exit()
     rename = '--rename' in sys.argv
     sizes = (32000, 535000) if rename else (32000, 535000, 4800000)
     for lines in sizes:
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             populate(base / 'sample', lines)
-            measure(Path(sys.argv[1]).resolve(), base / 'sample', base / 'cache', rename)
+            measure(exe, base / 'sample', base / 'cache', rename)
