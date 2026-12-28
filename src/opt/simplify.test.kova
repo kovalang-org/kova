@@ -1089,43 +1089,71 @@ test "a nonzero test protects a decrement in a body without a loop" {
 }
 
 test "a proved check that fails to an ordinary path stays, with its value" {
-    var b = PassGraph.of([WORD], WORD)
-    let zero: ValueId = b->word(0)
-    let one: ValueId = b->word(1)
-    let stop: BlockId = b.g->block([])
-    let step: BlockId = b.g->block([])
-    let fits: BlockId = b.g->block([])
-    let none: BlockId = b.g->block([])
-    b->branch(b->compare(Comparison.Eq, FIRST, zero), stop, step)
-    b->begin(stop)
-    b->ret(zero)
-    b->begin(step)
-    let pair: [2]ValueId = [FIRST, one]
-    let pred: core::CheckId = b.p->add_check(Predicate.Fits{ kind: Arithmetic.Sub, pair: pair })
-    b.g->end(Term.Check{ pred: pred, success: fits, failure: none, fatal: false })
-    b->begin(none)
-    b->ret(one)
-    b->begin(fits)
-    let linked = Op.Arithmetic{
-        kind: Arithmetic.Sub,
-        pair: pair,
-        checked_at: step,
-        overflow_at: null,
-    }
-    b->ret(b.g->emit(WORD, linked))
-    let out: Simplified = try b->simplified()
-    testing::expect(out.b.checks() == 1)
-    var kept: usize = 0
-    for i in out.b.g.inst_rows() {
-        match i.op {
-            Op.Arithmetic => {
-                testing::expect(i.op.checked_at != null)
-                kept += 1
-            }
-            _ => {}
+    let byte = Lane.Int{ bits: 8, signed: false }
+    for converts in [false, true] {
+        var b = PassGraph.of([WORD], WORD)
+        let zero: ValueId = b->word(0)
+        let one: ValueId = b->word(1)
+        let stop: BlockId = b.g->block([])
+        let step: BlockId = b.g->block([])
+        let fits: BlockId = b.g->block([])
+        let none: BlockId = b.g->block([])
+        let out_of_range: ValueId
+        if converts {
+            out_of_range = b->compare(Comparison.Gt, FIRST, b->word(255))
+        } else {
+            out_of_range = b->compare(Comparison.Eq, FIRST, zero)
         }
+        b->branch(out_of_range, stop, step)
+        b->begin(stop)
+        b->ret(zero)
+        b->begin(step)
+        let pair: [2]ValueId = [FIRST, one]
+        let claim: Predicate
+        if converts {
+            claim = Predicate.Conversion{ value: FIRST, to: byte }
+        } else {
+            claim = Predicate.Fits{ kind: Arithmetic.Sub, pair: pair }
+        }
+        b.g->end(
+            Term.Check{ pred: b.p->add_check(claim), success: fits, failure: none, fatal: false },
+        )
+        b->begin(none)
+        b->ret(one)
+        b->begin(fits)
+        if converts {
+            let narrow: ValueId = b.g->emit(
+                byte,
+                Op.NumericConvert{ value: FIRST, checked_at: step },
+            )
+            b->ret(b.g->emit(WORD, Op.Convert{ value: narrow }))
+        } else {
+            let linked = Op.Arithmetic{
+                kind: Arithmetic.Sub,
+                pair: pair,
+                checked_at: step,
+                overflow_at: null,
+            }
+            b->ret(b.g->emit(WORD, linked))
+        }
+        let out: Simplified = try b->simplified()
+        testing::expect(out.b.checks() == 1)
+        var kept: usize = 0
+        for i in out.b.g.inst_rows() {
+            match i.op {
+                Op.Arithmetic => {
+                    testing::expect(i.op.checked_at != null)
+                    kept += 1
+                }
+                Op.NumericConvert => {
+                    testing::expect(i.op.checked_at != null)
+                    kept += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(kept == 1)
     }
-    testing::expect(kept == 1)
 }
 
 test "a taken counter test discharges only arithmetic within its bound" {
@@ -1250,6 +1278,31 @@ test "an escaped header needs the first check, a changed header needs both" {
             testing::expect(out.b.checks() == 1 && out.b.g.item_rows().len() == 1)
         } else {
             testing::expect(out.b.checks() == 2 && out.b.g.item_rows().len() == 2)
+        }
+    }
+}
+
+test "a conversion that a test proves to fit becomes the plain one, and may be selected" {
+    let narrow = Lane.Int{ bits: 8, signed: false }
+    for signed in [false, true] {
+        for most in [u64(255), 256] {
+            let ty = Lane.Int{ bits: 32, signed: signed }
+            var b = PassGraph.of([ty], narrow)
+            let join: BlockId = b.g->block([narrow])
+            let over: BlockId = b.g->block([])
+            let within: BlockId = b.g->block([])
+            let above: ValueId = b->compare(Comparison.Gt, FIRST, b->literal(ty, most))
+            b->branch(above, over, within)
+            b->begin(over)
+            b->jump(join, [b->literal(narrow, 255)])
+            b->begin(within)
+            let at: BlockId = b->guard(Predicate.Conversion{ value: FIRST, to: narrow })
+            b->jump(join, [b.g->emit(narrow, Op.NumericConvert{ value: FIRST, checked_at: at })])
+            b->begin(join)
+            b->ret(b.param(join, 0))
+            let out: Simplified = try b->simplified()
+            // A signed value may be below zero, where only its lower test would help.
+            testing::expect((out.b.checks() == 0) == (most == 255 && !signed))
         }
     }
 }

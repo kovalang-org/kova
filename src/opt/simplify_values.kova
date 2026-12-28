@@ -448,7 +448,7 @@ fn (s: mut Simplify)->pure(
     match op {
         Op.Arithmetic => {
             let at: ?BlockId = op.checked_at
-            if at != null && fits_check(g, p, at) && s->safe_fits_at(g, p, ix, at) {
+            if at != null && interval_check(g, p, at) && s->safe_fits_at(g, p, ix, at) {
                 var pair: [2]ValueId = op.pair
                 if commutes(op.kind) && s.literal(g, ix, pair[0]) != null {
                     pair = [pair[1], pair[0]]
@@ -465,7 +465,12 @@ fn (s: mut Simplify)->pure(
             }
         }
         Op.NumericConvert => {
-            if ty.is_float() && g.lane(op.value) == core::WIDE {
+            let at: ?BlockId = op.checked_at
+            if at != null && interval_check(g, p, at) && s->safe_fits_at(g, p, ix, at) {
+                // The plain conversion has a value for every operand, so it may also leave the
+                // branch that proved it.
+                s->rewrite(i, Op.Convert{ value: op.value })
+            } else if ty.is_float() && g.lane(op.value) == core::WIDE {
                 let facts: Facts = core::Facts.at(g, p, ix, b)
                 let range: ?Range = facts.range(g, p, ix, op.value)
                 if range != null && range.hi.at_most(core::Num.signed(i64.MAX)) {
@@ -479,9 +484,10 @@ fn (s: mut Simplify)->pure(
     }
 }
 
-// A check for overflow that panics. Only such a check goes once it is proved. Where the failing
-// exit is an ordinary path the check stays, and its value stays linked to it.
-fn fits_check(g: Graph, p: Payloads, at: BlockId) bool {
+// A check that panics and that its operands' ranges can prove, by `safe_fits_at`. Only such a check
+// goes once it is proved. Where the failing exit is an ordinary path the check stays, and its value
+// stays linked to it.
+fn interval_check(g: Graph, p: Payloads, at: BlockId) bool {
     let term: ?Term = g.basic(at).term
     match term {
         Term.Check => {
@@ -490,7 +496,7 @@ fn fits_check(g: Graph, p: Payloads, at: BlockId) bool {
             }
             let pred: Predicate = p.check(term.pred)
             match pred {
-                Predicate.Fits => return true
+                Predicate.Fits, Predicate.Conversion => return true
                 _ => return false
             }
         }
@@ -634,6 +640,11 @@ fn (s: mut Simplify)->safe_fits_at(g: Graph, p: Payloads, ix: Index, at: BlockId
                 Predicate.Fits => {
                     kind = pred.kind
                     pair = pred.pair
+                }
+                Predicate.Conversion => {
+                    let holds: bool = core::Facts.at(g, p, ix, at).holds(g, p, ix, pred)
+                    s.safe_fits[usize(at.index)] = holds
+                    return holds
                 }
                 _ => panic("a fits verdict for another check")
             }
