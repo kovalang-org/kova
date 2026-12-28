@@ -8,6 +8,12 @@ import kova_compiler::link::wasm
 // The most bytes that a copy or fill of a constant size does by loads and
 // stores.
 const IN_PLACE: u32 = 128
+
+// The most that goes into the offset of a load or store, which adds it without
+// wrapping. A pointer's own steps wrap, but the base of one that ends at this
+// address or above hasn't: only the last bytes of the stack are below it.
+pub const FOLDED: u32 = 1024
+
 const MEMORY_COPY: u32 = 10
 const MEMORY_FILL: u32 = 11
 const V128_LOAD: u32 = 0
@@ -128,13 +134,40 @@ fn constant_copy(g: core::Graph, p: core::Payloads, ix: core::Index, call: core:
 }
 
 // Pushes an address for a load or store, which adds the offset it returns.
-// That sum can't wrap, so only steps forward go into it.
 fn (e: mut Emitter)->address(
     g: core::Graph,
     p: core::Payloads,
     ix: core::Index,
     v: core::ValueId,
     offset: u32,
+) u32 {
+    if offset > FOLDED {
+        e->pointer(g, p, ix, v, offset)
+        return 0
+    }
+    return e->base(g, p, ix, v, offset, FOLDED)
+}
+
+// Pushes an address that is used as it is.
+fn (e: mut Emitter)->pointer(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    v: core::ValueId,
+    offset: u32,
+) {
+    e->add_constant(e->base(g, p, ix, v, offset, u32(i32.MAX)))
+}
+
+// Pushes what is left of `v` without its constant steps, and returns their sum
+// with `offset`: at most `most`, but for a slot's place in the frame.
+fn (e: mut Emitter)->base(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    v: core::ValueId,
+    offset: u32,
+    most: u32,
 ) u32 {
     var at: core::ValueId = v
     var sum: u32 = offset
@@ -151,7 +184,7 @@ fn (e: mut Emitter)->address(
             }
             core::Op.PtrAdd => {
                 let step: ?u32 = constant_step(g, ix, op.pair[1])
-                if step == null || step > u32(i32.MAX) - math::min(sum, u32(i32.MAX)) {
+                if step == null || step > most - math::min(sum, most) {
                     break
                 }
                 sum += step
@@ -162,21 +195,6 @@ fn (e: mut Emitter)->address(
     }
     e->value(g, p, ix, at)
     return sum
-}
-
-// Pushes an address that is used as it is.
-fn (e: mut Emitter)->pointer(
-    g: core::Graph,
-    p: core::Payloads,
-    ix: core::Index,
-    v: core::ValueId,
-    offset: u32,
-) {
-    let sum: u32 = e->address(g, p, ix, v, offset)
-    if sum != 0 {
-        e.code->constant(core::Lane.Ptr, u64(sum))
-        e.code->op(I32_ADD)
-    }
 }
 
 // All is loaded before anything is stored: the two may overlap.

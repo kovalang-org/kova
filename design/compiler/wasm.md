@@ -22,14 +22,14 @@ A branch can only leave blocks and loops that are around it, so the blocks are o
 One scan over each block, from its end, gives each value one home.
 
 - **On the stack:** read once, in its own block, with no write or call between it and its reader if it reads memory. It is written where it is read.
-- **Made again** at each use: constants, addresses, and an address with a constant step, which goes into the load's or store's offset.
+- **Made again** at each use: constants, addresses, and an address with a constant step that fits in the load's or store's offset.
 - **A local:** all others, parameters of blocks and results of calls. A value that one block alone reads gives its local back after its last use, to a later value of its type, and any other once all that its block dominates is written. So a `match` with thousands of arms has a few locals, not thousands: a browser's first compiler takes memory for each local in each open block.
 
 The alternative was one local for each value, which is simpler. A browser's optimising compiler makes the same code of both; its first compiler, which runs a page's first seconds, gives each local a place in memory and copies there and back.
 
 **Integers under 32 bits are held extended by their own sign,** as in native registers and as C passes them, so a call or a callback needs no repair.
 
-**An offset adds without wrapping,** unlike the addition it stands for, so only a step forward goes into one.
+**An offset adds without wrapping,** unlike the addition it stands for. A raw pointer may have stepped back through zero, and a step forward must then wrap again. The base of an access has wrapped only if the address it ends at is less than the constant steps folded into its offset. So an offset takes 1,024 bytes at most, the steps and the operation's own displacement together, and more is an `i32.add`; a slot's place in the frame isn't counted, as the frame's address is real. This needs no knowledge of what a pointer points to, and few programs have a field further into a struct; the compiler in a page has many, and is 0.4% larger for it. Emscripten folds up to the same bound: its optimised links leave those 1,024 bytes empty. In all other links the end of the stack is there ([Memory](#memory)), so a raw pointer that stepped back through zero and then forward to one of its last 1,024 bytes traps, which only a program about to overflow its stack can meet.
 
 ## Memory
 
