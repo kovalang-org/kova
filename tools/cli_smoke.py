@@ -1172,6 +1172,12 @@ fn main() {
     else:
         raise AssertionError('truncated CGI4 receipt accepted')
 
+    # The literal substitution is an edit between pre-opt and the next pass.
+    known, _ = build('known', opt='inline,known-inputs')
+    assert b'\tknown-inputs\tedited\t' in known, known
+    frames = (work / 'known.cgi').read_bytes()
+    assert core_graphs.row_differences(known, frames, frames) == []
+
     for label, changed in (('opcode', original.replace('a ^ b', 'a & b')),
                            ('operand order', original.replace('a ^ b', 'b ^ a'))):
         receipt, _ = build(label, changed)
