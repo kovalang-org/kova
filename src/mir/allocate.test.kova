@@ -1748,6 +1748,59 @@ test "a value comes back in a block that a way round the loop reaches too" {
     }
 }
 
+test "a value that goes round a loop keeps the register its stores and reloads name" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // The first register asked for, so value 1's.
+        let wanted: Preg = Preg.of(t.r0)
+        let pool: u64 = wanted.bit() | reg_bit(t.r1) | reg_bit(t.other)
+        // Value 0 lives from the entry to the end, value 1 beside it up to the loop, and 2 to 4
+        // take all three registers in the loop.
+        var f: Planned = isa.planned(11, [], [], [NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN])
+        f->start(0)
+        f->append(0, Op.HashSeed, [], 0)
+        f->append(0, Op.HashSeed, [], 1)
+        f->append(0, Op.Jump{ to: to(1) }, [], null)
+        f->start(1)
+        for _ in 0..<8 {
+            f->append(1, Op.HashSeed, [1], null)
+        }
+        f->append(1, Op.Jump{ to: to(2) }, [], null)
+        f->start(2)
+        for v in u32(2)..<5 {
+            f->append(2, Op.HashSeed, [], v)
+        }
+        f->append(2, Op.Jump{ to: to(3) }, [], null)
+        f->start(3)
+        for v in u32(2)..<5 {
+            f->append(3, Op.HashSeed, [v], null)
+        }
+        f->append(3, Op.HashSeed, [], 5)
+        f->append(3, Op.Branch{ yes: to(2), no: to(4), cmp: null }, [5], null)
+        f->start(4)
+        for v in u32(6)..<11 {
+            f->append(4, Op.HashSeed, [0], v)
+            f.m.operands[f.m.operands.len() - 1].fixed = wanted
+        }
+        f->append(4, Op.Ret{ record: null }, [], null)
+        let words: u64 = f.m.env().class(abi::Class.Gpr)
+        testing::expect(f.x->allocate(f.m, words & ~pool, Mode.Full) == Outcome.Full)
+        f->expect_check(null)
+        f.x.body = f.x.input->classify(f.m, f.m.env(), words & ~pool, Mode.Full)
+        let a: mut Assigned = mut f.x.assigned
+        testing::expect(a.rounds.len() == 2 && a.rounds[0].value == 0)
+        let home: u8 = a.home[0]
+        testing::expect(home == a.rounds[0].reg && home != wanted.n && a.home[1] == wanted.n)
+        // Once the others are gone, the register its reads ask for is free.
+        for k in 0..<5 {
+            a.through_mask[k] = 0
+            a.partial_mask[k] = 0
+        }
+        a->recolor(f.x.input, f.x.body, f.x.live, f.x.live.globals.len())
+        testing::expect(a.home[0] == home)
+    }
+}
+
 // A random body of many loops, nested, side by side and with several ways in, in any layout. The
 // entry and block 1, which has a parameter and may head a loop, make a few values; the other blocks
 // mostly read none, and some overwrite many registers or only jump.
