@@ -264,7 +264,7 @@ KOVA_RT size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char
     (void)at;
 #ifdef KOVA_UTF8_MUSTTAIL
     // Keep the scalar path a leaf even with sibling-call optimisation off.
-    if (__builtin_expect(n >= 64, 0))
+    if (__builtin_expect(n >= 16, 0))
         __attribute__((musttail)) return kova_utf8_first_invalid_long(p, n, at);
 #endif
     return kova_utf8_scalar(p, n);
