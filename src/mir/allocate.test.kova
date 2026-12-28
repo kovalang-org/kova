@@ -203,6 +203,94 @@ test "a spill forwards until its register is overwritten and still serves a succ
     }
 }
 
+test "a two-address result takes the register of whichever input ends, where the two commute" {
+    let double = FloatWidth.Double
+    let ops: [_]Op = [
+        Op.Alu{ kind: Alu.Add },
+        Op.Mul,
+        Op.FloatAlu{ width: double, kind: FloatOp.Mul },
+        Op.Alu{ kind: Alu.Sub },
+        Op.FloatAlu{ width: double, kind: FloatOp.Div },
+    ]
+    for isa in TEST_ISAS {
+        for mode in [Mode.Fast, Mode.Full] {
+            for n, op in ops {
+                // `z = x op y; return z op x`: `x` lives on past the first operation, `y` doesn't.
+                var f: Planned = isa.planned(4, [0, 1, 2, 0, 3], [0], [NO_RUN])
+                var source: Op = Op.Imm{ bits: 1 }
+                if n == 2 || n == 4 {
+                    source = Op.FloatConst{ bits: 1 }
+                    for v in 0..<4 {
+                        f.m.types[v] = Lane.F64
+                    }
+                }
+                f->row(0, source, NO_RUN, 0)
+                f->row(0, source, NO_RUN, 1)
+                f->row(0, op, [0, 2], 2)
+                f->row(0, op, [2, 2], 3)
+                f->row(0, Op.Ret{ record: null }, [4, 1], null)
+                testing::expect(f.x->allocate(f.m, 0, mode) != Outcome.Budget)
+                let got: !AllocationFault = f.x.check(f.m)
+                testing::expect(got.error == null)
+                if isa.env_of().two_address {
+                    let over_second: bool = f.x.scan.points[2].def == f.x.scan.uses[1]
+                    testing::expect(over_second == (n < 3))
+                    var tape = List<u8>.new()
+                    f.m.write_mir2(mut tape, 0, mode)
+                    var cursor = Words.new()
+                    testing::expect(f.x->replay_mir2(tape, mut cursor) != null)
+                    testing::expect((f.x.scan.points[2].def == f.x.scan.uses[1]) == over_second)
+                }
+            }
+        }
+    }
+}
+
+test "the checker takes a result over its second input only where the two commute" {
+    let t: TestRegs = Isa.X8664.test_regs()
+    for kind in [Alu.Add, Alu.Sub, Alu.BitXor] {
+        var f: Planned = Isa.X8664.planned(3, [0, 1, 2], [0], [NO_RUN])
+        f->row(0, Op.Imm{ bits: 1 }, NO_RUN, 0)
+        f->row(0, Op.Imm{ bits: 2 }, NO_RUN, 1)
+        f->row(0, Op.Alu{ kind: kind }, [0, 2], 2)
+        f->row(0, Op.Ret{ record: null }, [2, 1], null)
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, t.r0),
+                point(NO_RUN, NO_RUN, t.r1),
+                point(NO_RUN, NO_RUN, t.r1),
+                point(NO_RUN, NO_RUN, NO_PREG),
+            ],
+            [t.r0, t.r1, t.r1],
+            [],
+            [],
+            [],
+        )
+        if kind == Alu.Sub {
+            // A mistaken allocation tag must not authorize swapping a subtraction.
+            f.x.body = f.x.input->classify(f.m, f.m.env(), 0, Mode.Full)
+            f.x.input.rows[2].commutes = true
+            let got: !AllocationFault = f.x.check(f.m)
+            testing::expect(got.error == AllocationFault.WrongResult)
+        } else {
+            f->expect_check(null)
+        }
+    }
+    // `x + x` reads one input, here away from its result.
+    var f: Planned = Isa.X8664.planned(2, [0, 1], [0], [NO_RUN])
+    f->row(0, Op.Imm{ bits: 1 }, NO_RUN, 0)
+    f->row(0, Op.Alu{ kind: Alu.Add }, [0, 1], 1)
+    f->row(0, Op.Ret{ record: null }, [1, 1], null)
+    f->plan(
+        [point(NO_RUN, NO_RUN, t.r0), point(NO_RUN, NO_RUN, t.r1), point(NO_RUN, NO_RUN, NO_PREG)],
+        [t.r0, t.r1],
+        [],
+        [],
+        [],
+    )
+    f->expect_check(null)
+}
+
 test "allocation checks that a jump stores each argument into its parameter's slot" {
     for isa in TEST_ISAS {
         let t: TestRegs = isa.test_regs()

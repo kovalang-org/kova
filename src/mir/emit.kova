@@ -920,6 +920,23 @@ fn (w: mut Emitter)->edits(m: Func, x: Allocator, run: Span) {
     }
 }
 
+// Bring a two-address operation's first input to `dst` and return the register of the other: `dst`
+// itself for a lone input. An input already there stays, the second only where the two commute.
+fn (w: mut Emitter)->tie(dst: u8, src: []u8) u8 {
+    if src.len() == 2 && src[1] == dst {
+        return src[0]
+    }
+    if is_xmm(dst) {
+        w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
+    } else {
+        w.e->mov(x86_reg(dst), x86_reg(src[0]))
+    }
+    if src.len() == 2 {
+        return src[1]
+    }
+    return dst
+}
+
 // One allocation edit. Edits can fall between a compare and its flags' readers: every encoding
 // preserves the flags.
 fn (w: mut Emitter)->edit(m: Func, x: Allocator, e: Edit) {
@@ -2203,8 +2220,8 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.Alu => {
-                w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                w.e->alu(op.kind.x86_alu(), x86_reg(dst), x86_reg(src[1]), m.lane_bits(inst))
+                let other: u8 = w->tie(dst, src)
+                w.e->alu(op.kind.x86_alu(), x86_reg(dst), x86_reg(other), m.lane_bits(inst))
             }
             Op.AluMem => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
@@ -2241,8 +2258,8 @@ fn (w: mut Emitter)->insts(
                 w.e->alu_imm(op.kind.x86_alu(), x86_reg(dst), i32(op.value), m.lane_bits(inst))
             }
             Op.Mul => {
-                w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                w.e->mul(x86_reg(dst), x86_reg(src[1]), m.lane_bits(inst))
+                let other: u8 = w->tie(dst, src)
+                w.e->mul(x86_reg(dst), x86_reg(other), m.lane_bits(inst))
             }
             // A power of two in the register it multiplies is a shift: a cycle, not three.
             Op.MulImm => {
@@ -2315,13 +2332,7 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.FloatAlu => {
-                w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
-                let other: u8
-                if src.len() != 1 {
-                    other = src[1]
-                } else {
-                    other = dst
-                }
+                let other: u8 = w->tie(dst, src)
                 w.e->float_alu(
                     op.width.float_of(),
                     op.kind.x86_float_op(),
@@ -2619,10 +2630,10 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.ExitAlu => {
-                w.e->mov(x86_reg(dst), x86_reg(src[0]))
+                let other: u8 = w->tie(dst, src)
                 let int: IntLane = op.int
                 if op.kind == core::Arithmetic.Mul {
-                    w.e->mul(x86_reg(dst), x86_reg(src[1]), width_of(u32(int.bits)))
+                    w.e->mul(x86_reg(dst), x86_reg(other), width_of(u32(int.bits)))
                 } else {
                     let alu: abi::X86Alu
                     if op.kind == core::Arithmetic.Add {
@@ -2634,7 +2645,7 @@ fn (w: mut Emitter)->insts(
                     if imm != null {
                         w.e->alu_imm(alu, x86_reg(dst), imm, width_of(u32(int.bits)))
                     } else {
-                        w.e->alu(alu, x86_reg(dst), x86_reg(src[1]), width_of(u32(int.bits)))
+                        w.e->alu(alu, x86_reg(dst), x86_reg(other), width_of(u32(int.bits)))
                     }
                 }
                 if int.signed {
@@ -2642,9 +2653,9 @@ fn (w: mut Emitter)->insts(
                 } else {
                     w->jump(op.failure, abi::X86Condition.Below)
                 }
-                // ADD and SUB start with the canonical left operand, even when copied. A byte or
-                // word write preserves its zero high bits; a dword write clears them. Neither
-                // preserves a sign extension if the sign changes. Only signed MUL gets here.
+                // ADD and SUB start with a canonical operand, even when copied. A byte or word
+                // write preserves its zero high bits; a dword write clears them. Neither preserves
+                // a sign extension if the sign changes. Only signed MUL gets here.
                 if int.signed {
                     w.e->canonical(x86_reg(dst), width_of(u32(int.bits)), int.signed)
                 }
