@@ -1,4 +1,5 @@
 import std
+import std::random
 import std::testing
 import kova_compiler::core
 import kova_compiler::target
@@ -1378,4 +1379,157 @@ test "selecting a splat of zero leaves only the other masked arm" {
         testing::expect(out.b.returned(core::ENTRY) == SECOND)
         testing::expect(out.b.g.inst_rows().len() == 0)
     }
+}
+
+// The pass gives `b` the same result for every input, and says what it now returns.
+fn (b: mut PassGraph)->keeps_result() ?ValueId!core::Fault {
+    let s: Simplified = try b->simplified()
+    for x in EDGES {
+        for y in EDGES {
+            let inputs: [2]u64 = [x *% 0x9e3779b97f4a7c15, y ^ (x << 32)]
+            for pair in [[x, y], inputs] {
+                testing::expect(s.b.evaluate(pair) == b.evaluate(pair))
+            }
+        }
+    }
+    return s.b.returned(core::ENTRY)
+}
+
+fn (b: mut PassGraph)->half(word: ValueId, offset: u32) ValueId {
+    return extract_lane(mut b.g, word, WORD, offset, sized(false, 32))
+}
+
+fn (b: mut PassGraph)->halves(low: ValueId, high: ValueId) ValueId {
+    let first: ValueId = insert_lane(mut b.g, b->word(0), WORD, low, 0)
+    return insert_lane(mut b.g, first, WORD, high, 4)
+}
+
+test "a part of a joined word reads back as the part" {
+    let half: Lane = sized(false, 32)
+    for offset in [u32(0), 4] {
+        var b = PassGraph.of([half, half], half)
+        b->ret(b->half(b->halves(FIRST, SECOND), offset))
+        testing::expect(try b->keeps_result() == [FIRST, SECOND][usize(offset / 4)])
+    }
+    // Bytes of both halves.
+    var b = PassGraph.of([half, half], half)
+    b->ret(b->half(b->halves(FIRST, SECOND), 2))
+    let kept: ?ValueId = try b->keeps_result()
+    testing::expect(kept != FIRST && kept != SECOND)
+}
+
+test "a word joined from its own halves is the word, and no other one is" {
+    var same = PassGraph.of([WORD, WORD], WORD)
+    same->ret(same->halves(same->half(FIRST, 0), same->half(FIRST, 4)))
+    testing::expect(try same->keeps_result() == FIRST)
+    var swapped = PassGraph.of([WORD, WORD], WORD)
+    swapped->ret(swapped->halves(swapped->half(FIRST, 4), swapped->half(FIRST, 0)))
+    var mixed = PassGraph.of([WORD, WORD], WORD)
+    mixed->ret(mixed->halves(mixed->half(FIRST, 0), mixed->half(SECOND, 4)))
+    // The low half joined with itself, and with bytes 2 to 5.
+    var twice = PassGraph.of([WORD, WORD], WORD)
+    twice->ret(twice->halves(twice->half(FIRST, 0), twice->half(FIRST, 0)))
+    var across = PassGraph.of([WORD, WORD], WORD)
+    across->ret(across->halves(across->half(FIRST, 0), across->half(FIRST, 2)))
+    var others: [_]PassGraph = [own swapped, own mixed, own twice, own across]
+    for b in mut others {
+        let kept: ?ValueId = try b->keeps_result()
+        testing::expect(kept != FIRST && kept != SECOND)
+    }
+}
+
+test "a low half widened by its sign doesn't stand for the word" {
+    var b = PassGraph.of([WORD, WORD], WORD)
+    let low: ValueId = b.g->emit(sized(true, 32), Op.Convert{ value: FIRST })
+    let wide: ValueId = b.g->emit(sized(true, 64), Op.Convert{ value: low })
+    let bits: ValueId = b.g->emit(WORD, Op.Convert{ value: wide })
+    // Inserting the high half would clear the sign bits first. An OR leaves them set.
+    let high: ValueId = b->math(Arithmetic.BitAnd, FIRST, b->word(0xffff_ffff_0000_0000))
+    b->ret(b->math(Arithmetic.BitOr, bits, high))
+    testing::expect(try b->keeps_result() != FIRST)
+    var signed = PassGraph.of([WORD, WORD], WORD)
+    let cut: ValueId = signed.g->emit(sized(true, 32), Op.Convert{ value: FIRST })
+    let sign: ValueId = signed.g->emit(sized(true, 64), Op.Convert{ value: cut })
+    signed->ret(signed.g->emit(WORD, Op.Convert{ value: sign }))
+    testing::expect(try signed->keeps_result() != FIRST)
+}
+
+test "a widened byte doesn't read back as the word it was cut from" {
+    let half: Lane = sized(false, 32)
+    var b = PassGraph.of([half, half], half)
+    let byte: ValueId = b.g->emit(sized(false, 8), Op.Convert{ value: FIRST })
+    b->ret(b.g->emit(half, Op.Convert{ value: byte }))
+    testing::expect(try b->keeps_result() != FIRST)
+}
+
+test "a mask goes only where it clears nothing" {
+    for kept in [u64(0xffff_ffff), 0xffff_fffe, 0x1_ffff_ffff, 0x7fff_ffff] {
+        var b = PassGraph.of([sized(false, 32), WORD], WORD)
+        let wide: ValueId = b.g->emit(WORD, Op.Convert{ value: FIRST })
+        b->ret(b->math(Arithmetic.BitAnd, wide, b->word(kept)))
+        try b->keeps_result()
+        let s: Simplified = try b->simplified()
+        testing::expect(
+            (s.b.maths(Arithmetic.BitAnd) == 0) == ((kept & 0xffff_ffff) == 0xffff_ffff),
+        )
+    }
+}
+
+test "random parts cut from words and joined again keep their values" {
+    var changed: u32 = 0
+    for width in [NARROW, NATIVE] {
+        for seed in 0..<u64(1500) {
+            var draw: random::PredictableGenerator = random::PredictableGenerator.new(seed)
+            let b: PassGraph = shuffled_parts(width, mut draw)
+            var copy: PassGraph = b.clone()
+            let after: ?PassGraph = try copy->after(Stage.Simplify)
+            if after == null {
+                continue
+            }
+            changed += 1
+            for x in EDGES {
+                let inputs: [2]u64 = [x *% 0x9e3779b97f4a7c15 +% seed, ~x]
+                testing::expect(after.evaluate(inputs) == b.evaluate(inputs))
+            }
+        }
+    }
+    testing::expect(changed > 2000)
+}
+
+// Two words, then six more: parts of 1, 2 or 4 bytes cut from one and put into another, mostly back
+// where they came from.
+fn shuffled_parts(width: target::Width, draw: mut random::PredictableGenerator) PassGraph {
+    let wide: Lane = core::WIDE
+    var b: PassGraph = passing(width, [wide, wide], wide)
+    var words: List<ValueId> = List<ValueId>.from([FIRST, SECOND, b->literal(wide, 0)])
+    for _ in 0..<6 {
+        let size: u32 = u32(1) << u32(draw->below(usize(3)))
+        let from: ValueId = words[draw->below(words.len())]
+        var word: ValueId = words[draw->below(words.len())]
+        for at in 0..<(8 / size) {
+            if draw->below(usize(4)) == 0 {
+                continue
+            }
+            let part: ValueId = extract_lane(
+                mut b.g,
+                from,
+                wide,
+                at * size,
+                sized(false, u8(size * 8)),
+            )
+            var to: u32 = at
+            if draw->below(usize(8)) == 0 {
+                to = u32(draw->below(usize(8 / size)))
+            }
+            word = insert_lane(mut b.g, word, wide, part, to * size)
+        }
+        words->push(word)
+    }
+    var all: ValueId = words[3]
+    for w in words[4..] {
+        let turned: ValueId = b->math(Arithmetic.Rotl, all, b->literal(wide, 7))
+        all = b->math(Arithmetic.BitXor, turned, w)
+    }
+    b->ret(all)
+    return b
 }

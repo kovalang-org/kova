@@ -303,7 +303,22 @@ fn (s: mut Simplify)->pure(
     }
     let ty: Lane = g.lane(result)
     if s.parts.fold {
-        let f: ?Fold = s.fold(g, ix, op, ty)
+        var f: ?Fold = s.fold(g, ix, op, ty)
+        if f == null && ty.unsigned() {
+            match op {
+                Op.Convert => {
+                    if g.lane(op.value).unsigned() {
+                        f = s.word_part(g, p, ix, op.value, ty)
+                    }
+                }
+                Op.Arithmetic => {
+                    if op.kind == Arithmetic.BitOr || op.kind == Arithmetic.BitAnd {
+                        f = s.whole_word(g, p, ix, op.kind, op.pair, ty)
+                    }
+                }
+                _ => {}
+            }
+        }
         if f != null {
             s.counts.folded += 1
             match f {
@@ -854,6 +869,265 @@ fn (s: Simplify).rotation(g: Graph, ix: Index, pair: [2]ValueId, ty: Lane) ?Op {
         }
     }
     return null
+}
+
+// How far a word's parts are looked for.
+const PART_STEPS: u32 = 12
+
+// What stands for `v`, seen through the parameters of blocks only one jump enters: a spliced body's
+// end, which joins its caller in this same pass.
+fn (s: Simplify).passed(g: Graph, p: Payloads, ix: Index, v: ValueId) ValueId {
+    var at: ValueId = s.value(v)
+    for _ in 0..<PART_STEPS {
+        let def: ?core::Def = ix.definition(at)
+        if def == null || def.order != 0 || def.block == core::ENTRY {
+            return at
+        }
+        let preds: []BlockId = ix.preds(def.block)
+        if preds.len() != 1 {
+            return at
+        }
+        let term: Term = g.term_at(preds[0])
+        match term {
+            Term.Jump => {
+                let k: u32 = at.index - g.basic(def.block).params.start
+                at = s.value(p.values(term.args)[usize(k)])
+            }
+            _ => return at
+        }
+    }
+    return at
+}
+
+// The low bytes of a word joined from parts (`insert_lane`), read back: the part itself, or a read
+// of an earlier word when the parts joined since lie elsewhere.
+fn (s: Simplify).word_part(g: Graph, p: Payloads, ix: Index, value: ValueId, ty: Lane) ?Fold {
+    let part = u64(ty.fixed_bytes()) * 8
+    // Widening clears the bits above its operand, whatever the operand was cut from.
+    if u64(g.lane(value).fixed_bytes()) * 8 < part {
+        return null
+    }
+    var at: ValueId = s.passed(g, p, ix, value)
+    var low: u64 = 0
+    var moved: bool = false
+    for _ in 0..<PART_STEPS {
+        let lane: Lane = g.lane(at)
+        if !lane.unsigned() {
+            return null
+        }
+        let bits = u64(lane.fixed_bytes()) * 8
+        if low == 0 && bits == part && moved {
+            return Fold.Value{ value: at }
+        }
+        let op: ?Op = s.def_op(g, ix, at)
+        match op {
+            Op.Convert => {
+                let inner: ValueId = s.passed(g, p, ix, op.value)
+                let from: Lane = g.lane(inner)
+                if from == Lane.Bool {
+                    if low >= 8 {
+                        return konst(ty, 0)
+                    }
+                    if low == 0 {
+                        return Fold.Rewrite{ op: Op.Convert{ value: inner } }
+                    }
+                    return null
+                }
+                if !from.unsigned() {
+                    return null
+                }
+                let narrow = u64(from.fixed_bytes()) * 8
+                if low >= narrow {
+                    return konst(ty, 0)
+                }
+                if low + part > narrow {
+                    if low == 0 {
+                        return Fold.Rewrite{ op: Op.Convert{ value: inner } }
+                    }
+                    return null
+                }
+                at = inner
+            }
+            Op.Arithmetic => {
+                let count: ?u64 = s.literal(g, ix, op.pair[1])
+                match op.kind {
+                    Arithmetic.Rotl, Arithmetic.Rotr => {
+                        if count == null || count >= bits {
+                            return null
+                        }
+                        let turn: u64
+                        if op.kind == Arithmetic.Rotl {
+                            turn = bits - count
+                        } else {
+                            turn = count
+                        }
+                        low = (low + turn) % bits
+                        if low + part > bits {
+                            return null
+                        }
+                        at = s.passed(g, p, ix, op.pair[0])
+                    }
+                    Arithmetic.BitAnd => {
+                        if count == null {
+                            return null
+                        }
+                        let kept: u64 = (count >> low) & ty.mask()
+                        if kept == 0 {
+                            return konst(ty, 0)
+                        }
+                        if kept != ty.mask() {
+                            return null
+                        }
+                        at = s.passed(g, p, ix, op.pair[0])
+                    }
+                    Arithmetic.BitOr => {
+                        let mask: u64 = ty.mask() << low
+                        if (s.maybe_set(g, p, ix, op.pair[0], PART_STEPS) & mask) == 0 {
+                            at = s.passed(g, p, ix, op.pair[1])
+                        } else if (s.maybe_set(g, p, ix, op.pair[1], PART_STEPS) & mask) == 0 {
+                            at = s.passed(g, p, ix, op.pair[0])
+                        } else {
+                            return null
+                        }
+                    }
+                    _ => return null
+                }
+            }
+            null, _ => {
+                if moved && low == 0 {
+                    return Fold.Rewrite{ op: Op.Convert{ value: at } }
+                }
+                return null
+            }
+        }
+        moved = true
+    }
+    return null
+}
+
+// A value as bits of `word`: `word` turned left by `turn`, zero outside `mask`.
+struct WordBits {
+    word: ValueId,
+    turn: u64,
+    mask: u64,
+}
+
+// A word put together again from its own parts, or a mask that clears nothing.
+fn (s: Simplify).whole_word(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    kind: Arithmetic,
+    pair: [2]ValueId,
+    ty: Lane,
+) ?Fold {
+    if kind == Arithmetic.BitAnd {
+        let kept: ?u64 = s.literal(g, ix, pair[1])
+        if kept == null || (s.maybe_set(g, p, ix, pair[0], PART_STEPS) & ~kept) != 0 {
+            return null
+        }
+        return Fold.Value{ value: pair[0] }
+    }
+    let a: WordBits = s.word_bits(g, p, ix, pair[0], ty)
+    if a.turn != 0 || g.lane(a.word) != ty || a.mask == ty.mask() {
+        return null
+    }
+    let b: WordBits = s.word_bits(g, p, ix, pair[1], ty)
+    if b.turn != 0 || a.word != b.word || (a.mask | b.mask) != ty.mask() {
+        return null
+    }
+    return Fold.Value{ value: a.word }
+}
+
+fn (s: Simplify).word_bits(g: Graph, p: Payloads, ix: Index, value: ValueId, ty: Lane) WordBits {
+    let width = u64(ty.fixed_bytes()) * 8
+    var at: ValueId = s.passed(g, p, ix, value)
+    // From `at` to `value`: a turn to the left, then a mask.
+    var turn: u64 = 0
+    var mask: u64 = ty.mask()
+    for _ in 0..<PART_STEPS {
+        let lane: Lane = g.lane(at)
+        mask &= rotate(ty, true, lane.mask() & ty.mask(), turn)
+        let op: ?Op = s.def_op(g, ix, at)
+        match op {
+            Op.Convert => {
+                if !g.lane(op.value).unsigned() {
+                    break
+                }
+                at = s.passed(g, p, ix, op.value)
+            }
+            Op.Arithmetic => {
+                let count: ?u64 = s.literal(g, ix, op.pair[1])
+                if count == null {
+                    break
+                }
+                match op.kind {
+                    Arithmetic.BitAnd => mask &= rotate(ty, true, count & ty.mask(), turn)
+                    Arithmetic.Rotl => {
+                        if lane != ty || count >= width {
+                            break
+                        }
+                        turn = (turn + count) % width
+                    }
+                    Arithmetic.Rotr => {
+                        if lane != ty || count >= width {
+                            break
+                        }
+                        turn = (turn + width - count) % width
+                    }
+                    _ => break
+                }
+                at = s.passed(g, p, ix, op.pair[0])
+            }
+            null, _ => break
+        }
+    }
+    return WordBits{ word: at, turn: turn, mask: mask }
+}
+
+// The bits of an unsigned `value` that may be set, looking through at most `steps` joins.
+fn (s: Simplify).maybe_set(g: Graph, p: Payloads, ix: Index, value: ValueId, steps: u32) u64 {
+    let at: ValueId = s.passed(g, p, ix, value)
+    let lane: Lane = g.lane(at)
+    let all: u64 = lane.mask()
+    if steps == 0 {
+        return all
+    }
+    let op: ?Op = s.def_op(g, ix, at)
+    match op {
+        Op.Iconst => return op.bits & all
+        Op.Convert => {
+            let from: Lane = g.lane(op.value)
+            if from == Lane.Bool {
+                return 1
+            }
+            if !from.unsigned() {
+                return all
+            }
+            return s.maybe_set(g, p, ix, op.value, steps - 1) & all
+        }
+        Op.Arithmetic => {
+            let count: ?u64 = s.literal(g, ix, op.pair[1])
+            match op.kind {
+                Arithmetic.BitAnd => {
+                    if count == null {
+                        return all
+                    }
+                    return s.maybe_set(g, p, ix, op.pair[0], steps - 1) & count & all
+                }
+                Arithmetic.Rotl => {
+                    let bits = u64(lane.fixed_bytes()) * 8
+                    if count == null || count == 0 || count >= bits {
+                        return all
+                    }
+                    let x: u64 = s.maybe_set(g, p, ix, op.pair[0], steps - 1)
+                    return ((x << count) | (x >> (bits - count))) & all
+                }
+                _ => return all
+            }
+        }
+        null, _ => return all
+    }
 }
 
 fn commutes(kind: Arithmetic) bool {
