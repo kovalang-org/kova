@@ -1,6 +1,4 @@
-//! Selection of an unsigned quotient or remainder by a constant that is no power of two: a multiply
-//! by the divisor's scaled reciprocal and shifts in place of the hardware divide. A register holds
-//! its value extended to 64 bits, so every step is of 64 bits.
+//! Selection of integer division by a constant. Operands arrive extended to a full word.
 
 import kova_compiler::core
 
@@ -64,7 +62,14 @@ fn narrow_reciprocal(d: u64, limit: u64) ?Reciprocal {
 }
 
 // The reciprocal of `d`, neither zero nor a power of two, for a dividend of `bits`.
-fn Reciprocal.of(d: u64, bits: u8) Reciprocal {
+fn Reciprocal.of(d: u64, int: IntLane) Reciprocal {
+    let bits: u8 = int.bits
+    if int.signed && bits < 64 {
+        // At s = bits + floor_log2(d), e < d gives e * 2^(bits-1) < 2^s. Thus by < 2^bits and even
+        // the signed product fits a word.
+        let shift: u8 = bits + floor_log2(d)
+        return Reciprocal{ by: (1 << u64(shift)) / d + 1, after: shift, .. }
+    }
     if bits < 64 {
         let narrow: ?Reciprocal = narrow_reciprocal(d, (1 << u64(bits)) - 1)
         if narrow != null {
@@ -75,7 +80,7 @@ fn Reciprocal.of(d: u64, bits: u8) Reciprocal {
     }
     var after: u8 = floor_log2(d)
     let scaled: Divided = divide_wide(1 << u64(after), d)
-    if d - scaled.rest <= (1 << u64(after)) {
+    if int.signed || d - scaled.rest <= (1 << u64(after)) {
         var by: u64 = scaled.quotient + 1
         for after != 0 && (by & 1) == 0 {
             by >>= 1
@@ -107,9 +112,15 @@ fn Reciprocal.of(d: u64, bits: u8) Reciprocal {
     }
 }
 
-// The quotient of `x` by the constant `d`.
-fn (s: Selector).reciprocal_quotient(m: mut Func, x: Operand, d: u64, bits: u8, dst: Operand) {
-    let r: Reciprocal = Reciprocal.of(d, bits)
+// The quotient of `x` by the divisor whose reciprocal is `r`.
+fn (s: Selector).reciprocal_quotient(
+    m: mut Func,
+    x: Operand,
+    r: Reciprocal,
+    signed: bool,
+    negative: bool,
+    dst: Operand,
+) {
     let from: Operand
     if r.before != 0 {
         from = Selector.word(mut m)
@@ -118,7 +129,7 @@ fn (s: Selector).reciprocal_quotient(m: mut Func, x: Operand, d: u64, bits: u8, 
         from = x
     }
     let product: Operand
-    if r.add || r.after != 0 {
+    if signed || r.add || r.after != 0 {
         product = Selector.word(mut m)
     } else {
         product = dst
@@ -127,7 +138,7 @@ fn (s: Selector).reciprocal_quotient(m: mut Func, x: Operand, d: u64, bits: u8, 
     if r.high {
         let by: Operand = Selector.word(mut m)
         s.add0(mut m, Op.Imm{ bits: r.by }, by)
-        s.mul_high(mut m, by.value, from.value, product.value)
+        s.mul_high(mut m, by.value, from.value, product.value, signed)
     } else if imm != null {
         s.add1(mut m, Op.MulImm{ value: imm }, from, product, 0)
     } else {
@@ -135,7 +146,28 @@ fn (s: Selector).reciprocal_quotient(m: mut Func, x: Operand, d: u64, bits: u8, 
         s.add0(mut m, Op.Imm{ bits: r.by }, by)
         s.add2(mut m, Op.Mul, by, from, product, 0)
     }
-    if r.add {
+    if signed {
+        var scaled: Operand = product
+        if i64.wrap(r.by) < 0 {
+            // Signed high multiply subtracted one dividend for the top bit of `by`.
+            scaled = Selector.word(mut m)
+            s.add2(mut m, Op.Alu{ kind: Alu.Add }, product, x, scaled, 0)
+        }
+        if r.after != 0 {
+            let shifted: Operand = Selector.word(mut m)
+            s.asr(mut m, scaled, r.after, shifted)
+            scaled = shifted
+        }
+        // The reciprocal's strictly positive excess rounds a negative dividend down one too far,
+        // even on exact multiples. Subtract its sign word to truncate.
+        let sign: Operand = Selector.word(mut m)
+        s.asr(mut m, x, 63, sign)
+        if negative {
+            s.add2(mut m, Op.Alu{ kind: Alu.Sub }, sign, scaled, dst, 0)
+        } else {
+            s.add2(mut m, Op.Alu{ kind: Alu.Sub }, scaled, sign, dst, 0)
+        }
+    } else if r.add {
         // Half the difference first: the sum has 65 bits.
         let rest: Operand = Selector.word(mut m)
         let half: Operand = Selector.word(mut m)
@@ -157,29 +189,100 @@ fn Selector.word(m: mut Func) Operand {
     return in_reg(Selector.temp(mut m, core::WIDE))
 }
 
-// The quotient or remainder of an unsigned `dividend` of `bits` by `divisor`, the constant `d`.
-fn (s: Selector).select_reciprocal(
+fn (s: Selector).asr(m: mut Func, value: Operand, count: u8, dst: Operand) {
+    s.add1(mut m, Op.ShiftImm{ kind: Shift.ArithmeticRight, count: count }, value, dst, 0)
+}
+
+fn (s: Selector).divide_mask(m: mut Func, src: Operand, mask: i64, dst: Operand) {
+    if s.rules.logical.fits(mask) {
+        s.add1(mut m, Op.AluImm{ kind: Alu.BitAnd, value: mask }, src, dst, 0)
+    } else {
+        let wide: Operand = Selector.word(mut m)
+        s.add0(mut m, Op.Imm{ bits: u64.wrap(mask) }, wide)
+        s.add2(mut m, Op.Alu{ kind: Alu.BitAnd }, src, wide, dst, 0)
+    }
+}
+
+fn (s: Selector).negate_word(m: mut Func, x: Operand, dst: Operand) {
+    let zero: Operand = Selector.word(mut m)
+    s.add0(mut m, Op.Imm{ bits: 0 }, zero)
+    s.add2(mut m, Op.Alu{ kind: Alu.Sub }, zero, x, dst, 0)
+}
+
+fn (s: Selector).signed_power(
     m: mut Func,
-    bits: u8,
-    dividend: ValueId,
-    divisor: ValueId,
+    x: Operand,
+    d: u64,
+    negative: bool,
+    dst: Operand,
+    remainder: bool,
+) {
+    if d == 1 {
+        // -1: Core guards checked negation of MIN before this instruction.
+        if remainder {
+            s.add0(mut m, Op.Imm{ bits: 0 }, dst)
+        } else {
+            s.negate_word(mut m, x, dst)
+        }
+        return
+    }
+    // Add d-1 only to negative inputs so the shift truncates toward zero.
+    let shift: u8 = ctz64(d)
+    var sign: Operand = x
+    if shift != 1 {
+        sign = Selector.word(mut m)
+        s.asr(mut m, x, 63, sign)
+    }
+    let bias: Operand = Selector.word(mut m)
+    s.shift_right(mut m, sign, 64 - shift, bias)
+    let sum: Operand = Selector.word(mut m)
+    s.add2(mut m, Op.Alu{ kind: Alu.Add }, x, bias, sum, 0)
+    if remainder {
+        let back: Operand = Selector.word(mut m)
+        s.divide_mask(mut m, sum, i64.wrap(0 -% d), back)
+        s.add2(mut m, Op.Alu{ kind: Alu.Sub }, x, back, dst, 0)
+    } else if negative {
+        let q: Operand = Selector.word(mut m)
+        s.asr(mut m, sum, shift, q)
+        s.negate_word(mut m, q, dst)
+    } else {
+        s.asr(mut m, sum, shift, dst)
+    }
+}
+
+fn (s: Selector).constant_divide(
+    m: mut Func,
+    int: IntLane,
+    pair: [2]ValueId,
     d: u64,
     dst: Operand,
     remainder: bool,
 ) {
-    let x: Operand = in_reg(dividend)
-    if !remainder {
-        s.reciprocal_quotient(mut m, x, d, bits, dst)
+    let x: Operand = in_reg(pair[0])
+    var magnitude: u64 = d
+    let negative: bool = int.signed && i64.wrap(d) < 0
+    if negative {
+        magnitude = 0 -% d
+    }
+    if is_pow2(magnitude) {
+        s.signed_power(mut m, x, magnitude, negative, dst, remainder)
         return
     }
-    let quotient: Operand = Selector.word(mut m)
+    let r: Reciprocal = Reciprocal.of(magnitude, int)
+    var quotient: Operand = dst
+    if remainder {
+        quotient = Selector.word(mut m)
+    }
+    s.reciprocal_quotient(mut m, x, r, int.signed, negative, quotient)
+    if !remainder {
+        return
+    }
     let back: Operand = Selector.word(mut m)
-    s.reciprocal_quotient(mut m, x, d, bits, quotient)
-    let imm: ?i32 = s.rules.mul.immediate(i32.checked(d))
+    let imm: ?i32 = s.rules.mul.immediate(i32.checked(i64.wrap(d)))
     if imm != null {
         s.add1(mut m, Op.MulImm{ value: imm }, quotient, back, 0)
     } else {
-        s.add2(mut m, Op.Mul, quotient, in_reg(divisor), back, 0)
+        s.add2(mut m, Op.Mul, quotient, in_reg(pair[1]), back, 0)
     }
     s.add2(mut m, Op.Alu{ kind: Alu.Sub }, x, back, dst, 0)
 }

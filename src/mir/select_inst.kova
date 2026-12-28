@@ -93,13 +93,7 @@ fn (s: mut Selector)->select_power_of_two(
         s.add0(mut m, Op.Imm{ bits: 0 }, dst)
         return
     }
-    if s.rules.logical.fits_unsigned(mask) {
-        s.add1(mut m, Op.AluImm{ kind: Alu.BitAnd, value: i64(mask) }, src, dst, 0)
-        return
-    }
-    let wide: Operand = in_reg(Selector.temp(mut m, ty))
-    s.add0(mut m, Op.Imm{ bits: mask }, wide)
-    s.add2(mut m, Op.Alu{ kind: Alu.BitAnd }, src, wide, dst, 0)
+    s.divide_mask(mut m, src, i64(mask), dst)
 }
 
 fn schedulable(g: core::Graph, i: core::Inst) bool {
@@ -977,10 +971,10 @@ fn (s: Selector).shift_amount(g: core::Graph, op: Shift, int: IntLane, v: ValueI
 }
 
 // The same high word serves division by a constant and a widening product.
-fn (s: Selector).mul_high(m: mut Func, x: ValueId, y: ValueId, result: ValueId) {
+fn (s: Selector).mul_high(m: mut Func, x: ValueId, y: ValueId, result: ValueId, signed: bool) {
     s.add2(
         mut m,
-        Op.MulHigh,
+        Op.MulHigh{ signed: signed },
         s.use_of(Form.MulHigh, 0, x),
         in_reg(y),
         s.def_of(Form.MulHigh, result),
@@ -1067,16 +1061,11 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
         core::Arithmetic.Div, core::Arithmetic.Rem => {
             let remainder: bool = kind == core::Arithmetic.Rem
             let wraps: bool = int.signed && !remainder && overflow_at == null && int.bits == 64
-            let divisor: u64
-            if !int.signed {
-                divisor = s.integer_literal(g, pair[1]) ?? 0
-            } else {
-                divisor = 0
-            }
-            if divisor != 0 && is_pow2(divisor) {
+            let divisor: u64 = u64.wrap(s.canonical_value(g, pair[1], ty) ?? 0)
+            if (!int.signed || divisor == 1) && is_pow2(divisor) {
                 s->select_power_of_two(mut m, g, ty, pair[0], dst, divisor, remainder)
             } else if divisor != 0 && s.o.by_constant {
-                s.select_reciprocal(mut m, int.bits, pair[0], pair[1], divisor, dst, remainder)
+                s.constant_divide(mut m, int, pair, divisor, dst, remainder)
             } else {
                 s.add2(
                     mut m,
@@ -1088,7 +1077,7 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
                 )
             }
         }
-        core::Arithmetic.MulHigh => s.mul_high(mut m, pair[0], pair[1], result)
+        core::Arithmetic.MulHigh => s.mul_high(mut m, pair[0], pair[1], result, false)
         core::Arithmetic.Mul => {
             if s.scaled_in_address(m, g, result) {
                 return
