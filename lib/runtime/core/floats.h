@@ -111,7 +111,18 @@ KOVA_FN bool kova_shortest(double v, bool single, uint64_t *digits, int *exp) {
             s += vb > 4 * s + 2 || (vb == 4 * s + 2 && (s & 1));
         }
     }
-    for (; s % 10 == 0 && s != 0; k++) s /= 10;
+    // Drop the zeros at its end, up to 17 of them: 8 at a time, then 4, 2 and 1. How many are left
+    // is hard to predict, so those three steps choose without a branch.
+    if (s % 10 == 0 && s != 0) {
+        for (; s % 100000000 == 0; k += 8) s /= 100000000;
+        static const uint16_t tens[3] = {10000, 100, 10};
+        for (int j = 0; j < 3; j++) {
+            const uint64_t q = s / tens[j];
+            const bool whole = q * tens[j] == s;
+            s = whole ? q : s;
+            k += whole ? 4 >> j : 0;
+        }
+    }
     *digits = s;
     *exp = k;
     return raw >> (single ? 31 : 63);
@@ -130,8 +141,7 @@ KOVA_FN void kova_fmt_float(kova_string *o, double v, bool single, bool omit_dot
     int k;
     const bool neg = kova_shortest(v, single, &s, &k);
     // The digits: `n`, the first of them at 10^x.
-    int n = 1;
-    for (uint64_t r = s; r >= 10; r /= 10) n++;
+    const int n = (int)kova_decimal_digits(s);
     const int x = k + n - 1;
     const bool sci = x < -4 || x >= 16;
     if (!sci && x < 0) {
@@ -140,19 +150,29 @@ KOVA_FN void kova_fmt_float(kova_string *o, double v, bool single, bool omit_dot
         kova_fmt_int(o, false, s);
         return;
     }
-    // `s` as `whole.fraction`, `after` digits after the `.`: the fraction is written after a 1,
-    // which keeps its first zeros, and the `.` takes the place of that 1.
+    // `s` as `whole.fraction`, `after` digits after the `.` and one or more before it.
     const int after = sci ? n - 1 : -k;
-    uint64_t p10 = 1;
-    for (int i = 0; i < after; i++) p10 *= 10;
-    for (int i = 0; i > after; i--) s *= 10;
-    kova_fmt_int(o, neg, s / p10);
     if (after > 0) {
-        const size_t at = o->len;
-        kova_fmt_int(o, false, s % p10 + p10);
-        ((char *)o->ptr)[at] = '.';
-    } else if (!sci && !omit_dot_zero) {
-        kova_text_put(o, ".0", 2);
+        const size_t size = (size_t)n + 1 + neg;
+        if (o->len + size >= o->cap) kova_os_string_reserve(o, size, "a value being formatted");
+        o->len += size;
+        char *p = (char *)o->ptr + o->len;
+        *p = 0;
+        int left = after;
+        for (; left >= 2; left -= 2, s /= 100) {
+            p -= 2;
+            kova_decimal_pair(p, (unsigned)(s % 100));
+        }
+        if (left != 0) {
+            *--p = (char)('0' + s % 10);
+            s /= 10;
+        }
+        *--p = '.';
+        kova_decimal(p, neg, s);
+    } else {
+        // `s` times 10^-after is below 10^16.
+        kova_fmt_int(o, neg, s * kova_decimal_power[-after]);
+        if (!sci && !omit_dot_zero) kova_text_put(o, ".0", 2);
     }
     if (sci) {
         kova_text_putc(o, 'e');

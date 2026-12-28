@@ -146,18 +146,23 @@ static __attribute__((noinline)) void kova_fmt_int_slow(kova_string *o, bool neg
     kova_decimal_end(o, neg, mag, o->len + n);
 }
 
-KOVA_FN void kova_fmt_int(kova_string *o, bool neg, uint64_t mag) {
+static const uint64_t kova_decimal_power[] = {
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+    10000000000ULL, 100000000000ULL, 1000000000000ULL, 10000000000000ULL,
+    100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL,
+    100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
+};
+
+KOVA_FN unsigned kova_decimal_digits(uint64_t mag) {
     // For 1..64 significant bits, floor(bits * log10(2)) is (bits * 1233) >> 12.
     // The digit count is that or one more. Zero uses the same one-bit case as 1.
-    static const uint64_t ten[] = {
-        0, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
-        10000000000ULL, 100000000000ULL, 1000000000000ULL, 10000000000000ULL,
-        100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL,
-        100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
-    };
     unsigned bits = 64u - (unsigned)__builtin_clzll(mag | 1);
     unsigned d = (bits * 1233) >> 12;
-    size_t n = d + (mag >= ten[d]) + neg;
+    return d + ((mag | 1) >= kova_decimal_power[d]);
+}
+
+KOVA_FN void kova_fmt_int(kova_string *o, bool neg, uint64_t mag) {
+    size_t n = kova_decimal_digits(mag) + neg;
     size_t after;
     if (__builtin_add_overflow(o->len, n, &after) || after >= o->cap) {
         kova_fmt_int_slow(o, neg, mag, n);
