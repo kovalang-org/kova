@@ -1,4 +1,5 @@
 import std
+import std::math
 import std::random
 import std::testing
 import kova_compiler::core
@@ -426,6 +427,78 @@ test "the hash seed is read once, before a loop that runs" {
         }
     }
     testing::expect(reads == 1)
+}
+
+enum LoopFlag implements std::Equality {
+    Same,
+    Swapped,
+    OtherLiteral,
+    OtherOnce,
+    Changed,
+}
+
+test "a loop value that every edge passes as one literal is that literal" {
+    for flag in [
+        LoopFlag.Same,
+        LoopFlag.Swapped,
+        LoopFlag.OtherLiteral,
+        LoopFlag.OtherOnce,
+        LoopFlag.Changed,
+    ] {
+        var b = PassGraph.of([Lane.Bool, Lane.Bool, WORD], WORD)
+        let one: ValueId = b->word(1)
+        let entry: ValueId
+        if flag == LoopFlag.OtherOnce {
+            entry = b->word(2)
+        } else {
+            entry = one
+        }
+        // The loop carries two values, and one arm in it sets them anew.
+        let header: BlockId = b.g->block([WORD, WORD])
+        let set: BlockId = b.g->block([])
+        let join: BlockId = b.g->block([WORD, WORD])
+        let after: BlockId = b.g->block([])
+        let body: BlockId = b.g->block([])
+        b->jump(header, [one, entry])
+        b->begin(header)
+        b->branch(FIRST, body, after)
+        b->begin(body)
+        let direct: BlockId = b.g->block([])
+        b->branch(SECOND, set, direct)
+        b->begin(set)
+        let again: ValueId = b->word(1)
+        let second: ValueId
+        if flag == LoopFlag.OtherLiteral {
+            second = b->word(2)
+        } else if flag == LoopFlag.Changed {
+            second = b->math(Arithmetic.Add, b.param(header, 1), THIRD)
+        } else {
+            second = again
+        }
+        b->jump(join, [again, second])
+        b->begin(direct)
+        b->jump(join, [b.param(header, 0), b.param(header, 1)])
+        b->begin(join)
+        if flag == LoopFlag.Swapped {
+            b->jump(header, [b.param(join, 1), b.param(join, 0)])
+        } else {
+            b->jump(header, [b.param(join, 0), b.param(join, 1)])
+        }
+        b->begin(after)
+        b->ret(b->math(Arithmetic.Add, b.param(header, 0), b.param(header, 1)))
+        let out: Simplified = try b->simplified()
+        testing::expect(out.changed)
+        var most: u32 = 0
+        for block in out.b.g.block_rows() {
+            most = math::max(most, block.params.count)
+        }
+        let both: bool = flag == LoopFlag.Same || flag == LoopFlag.Swapped
+        if both {
+            testing::expect(most == 0)
+        } else {
+            testing::expect(most == 1)
+        }
+    }
 }
 
 test "a bool is never threaded into a loop header" {

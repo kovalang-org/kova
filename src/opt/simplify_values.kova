@@ -186,6 +186,114 @@ fn (s: Simplify).first_trip(g: Graph, p: Payloads, ix: Index, b: BlockId, depth:
     }
 }
 
+// Give each parameter of loop header `b` that every edge passes the same value, or the parameter
+// itself, that value: the flag that a list pushed to in a loop needs its cleanup, for one. Around
+// the loop it may pass through other parameters. Assume that they are all that value, then look at
+// every edge into each.
+fn (s: mut Simplify)->same_params(g: Graph, p: Payloads, ix: Index, b: BlockId) {
+    let params: core::Run<ValueId> = g.basic(b).params
+    for k in 0..<params.count {
+        let first = ValueId{ index: params.start + k }
+        if s.value(first) != first {
+            continue
+        }
+        let value: ?ValueId = s.entry_value(g, p, ix, b, k)
+        if value == null {
+            continue
+        }
+        let start: usize = s.fixed.len()
+        if s->always(g, p, ix, first, b, value) {
+            for i in start..<s.fixed.len() {
+                let v: ValueId = s.fixed[i].param
+                s.rep[usize(v.index)] = value
+                s.edits += 1
+                s.counts.folded += 1
+            }
+            s.pinned[usize(value.index)] = true
+        } else {
+            s.fixed->keep_first(start)
+        }
+    }
+}
+
+// What the edges from before the loop pass header `b` as parameter `k`, if one value that dominates
+// it.
+fn (s: Simplify).entry_value(g: Graph, p: Payloads, ix: Index, b: BlockId, k: u32) ?ValueId {
+    for pred in ix.preds(b) {
+        if ix.dominates(b, pred) {
+            continue
+        }
+        let term: Term = g.term_at(pred)
+        match term {
+            Term.Jump => {
+                let v: ValueId = s.value(p.values(term.args)[usize(k)])
+                let d: ?Def = ix.definition(v)
+                if d != null && ix.dominates(d.block, b) {
+                    return v
+                }
+                return null
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+// Whether every edge passes `value` to `param` of block `b`, directly or through other parameters
+// of which the same holds. Leaves all of them at the end of `s.fixed`.
+fn (s: mut Simplify)->always(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    first: ValueId,
+    b: BlockId,
+    value: ValueId,
+) bool {
+    let start: usize = s.fixed.len()
+    let bits: ?u64 = s.literal(g, ix, value)
+    s.fixed->push(core::SameParam{ param: first, block: b, value: value })
+    var next: usize = start
+    for next < s.fixed.len() {
+        let at: core::SameParam = s.fixed[next]
+        next += 1
+        let k = usize(at.param.index - g.basic(at.block).params.start)
+        for pred in ix.preds(at.block) {
+            let term: Term = g.term_at(pred)
+            let arg: ValueId
+            match term {
+                Term.Jump => arg = s.value(p.values(term.args)[k])
+                _ => return false
+            }
+            if arg == value || (bits != null && s.literal(g, ix, arg) == bits) {
+                continue
+            }
+            var seen: bool = false
+            for i in start..<s.fixed.len() {
+                if s.fixed[i].param == arg {
+                    seen = true
+                    break
+                }
+            }
+            if seen {
+                continue
+            }
+            let d: ?Def = ix.definition(arg)
+            if (
+                d == null
+                || d.order != 0
+                || d.block == core::ENTRY
+                || !ix.dominates(b, d.block)
+                || s.pinned[usize(arg.index)]
+                || s.fixed.len() - start == SAME_PARAMS
+            ) {
+                return false
+            }
+            s.fixed->push(core::SameParam{ param: arg, block: d.block, value: value })
+        }
+    }
+    return true
+}
+
 fn (s: mut Simplify)->reuse_word(
     g: Graph,
     p: Payloads,
@@ -878,6 +986,9 @@ fn (s: Simplify).rotation(g: Graph, ix: Index, pair: [2]ValueId, ty: Lane) ?Op {
 
 // How far a word's parts are looked for.
 const PART_STEPS: u32 = 12
+
+// The most parameters `always` follows.
+const SAME_PARAMS: usize = 16
 
 // What stands for `v`, seen through the parameters of blocks only one jump enters: a spliced body's
 // end, which joins its caller in this same pass.
