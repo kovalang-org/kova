@@ -351,22 +351,31 @@ def screen(cmd, path):
     return hashlib.sha256(text).hexdigest()
 
 
-def terminal_checks(work, programs):
+def terminal_checks(work, programs, voters=None):
     from collections import Counter
     cases = recordings(work)
     checks = {name: dict(wrong={}) for name in programs}
+    screens = {}
     for key in cases:
         for path in [*(work / f'{key}.{i}' for i in range(1, 9)), work / key]:
             outputs = {n: screen(cmd, path) for n, cmd in programs.items()}
-            votes = Counter(h for n, h in outputs.items() if n != 'kvt' and len(h) == 64)
+            # Kova never votes, including on a refresh. Keep every peer answer, not just the winners:
+            # two screens can tie, and a failed voter is not a vote for any answer.
+            if voters is not None:
+                outputs.update(voters[path.name])
+            screens[path.name] = {n: h for n, h in outputs.items() if n != 'kvt'}
+            votes = Counter(h for h in screens[path.name].values() if len(h) == 64)
             most = max(votes.values(), default=0)
             if most < 2:
                 raise ValueError(f'{path.name}: no consensus: {outputs}')
-            for name, h in outputs.items():
+            for name in programs:
+                h = outputs[name]
                 if votes[h] < most:
                     checks[name]['wrong'][key] = h if len(h) != 64 else f'different screen at {path.name}'
+    if 'kvt' in checks:
+        checks['kvt']['screens'] = screens
     for name, check in checks.items():
-        print(name, check, flush=True)
+        print(name, check['wrong'], flush=True)
         if len(check['wrong']) > 4:
             raise ValueError(f'{name}: too few correct screens')
     return cases, checks

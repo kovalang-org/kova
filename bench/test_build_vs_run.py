@@ -175,3 +175,29 @@ class Peers(unittest.TestCase):
         run.save(self.folder / 'machine.json', self.machine)
         with self.assertRaisesRegex(ValueError, 'cases'):
             run.reuse(self.folder, self.current, {'kvt': {}})
+
+
+class ScreenVotes(unittest.TestCase):
+    def test_replay_checks_every_point_again_without_kova_voting(self):
+        from build_vs_run import checks
+        with tempfile.TemporaryDirectory() as folder, patch.object(checks, 'recordings', return_value={'one': Case()}):
+            work = Path(folder)
+            # Two peers agree, two disagree and the rest time out. A tie accepts both screens.
+            names = SUITES['kvt']
+            answers = dict.fromkeys(names, 'stopped')
+            for i, name in enumerate(names[:4]):
+                answers[name] = ('a' if i < 2 else 'b') * 64
+            answers['kvt'] = 'a' * 64
+            with patch.object(checks, 'screen', side_effect=lambda cmd, _: answers[cmd]):
+                _, full = checks.terminal_checks(work, {n: n for n in names})
+            self.assertFalse(full['kvt']['wrong'])
+            run.save(work / 'kvt.json', dict(cases={'one': {}}, programs={'kvt': dict(check=dict(
+                screen_key='before', **full['kvt']))}))
+            self.assertIsNone(run.saved_screens(work, 'changed'))
+            screens = run.saved_screens(work, 'before')
+            self.assertEqual(len(screens), 9)
+            self.assertNotIn('kvt', screens['one'])
+            with patch.object(checks, 'screen', side_effect=['b' * 64] * 8 + ['c' * 64]) as live:
+                _, refreshed = checks.terminal_checks(work, {'kvt': 'new'}, screens)
+            self.assertEqual(live.call_count, 9)
+            self.assertIn('one', refreshed['kvt']['wrong'])

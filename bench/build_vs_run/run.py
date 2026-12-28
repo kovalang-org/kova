@@ -160,6 +160,32 @@ def publish(out, work, checked, repeats, peers=None):
     print(out / 'release.json')
 
 
+def screen_key(work):
+    """Everything that produces a terminal vote, except Kova itself."""
+    here = builds.HERE
+    files = [here / name for name in ('checks.py', 'builds.py', 'vtebench.json', 'unicode-dropped.txt')]
+    files.extend(p for p in (here / 'drivers').rglob('*') if p.is_file())
+    return dict(files={str(p.relative_to(here)): digest(p) for p in files}, tools=TOOLS,
+                sources={n: s for n, s in SOURCES.items() if n not in SUITES},
+                system=versions(work, []), kernel=platform.release())
+
+
+def saved_screens(folder, key):
+    if not folder:
+        return None
+    result = load(folder, 'kvt')
+    check = result['programs']['kvt']['check']
+    if check.get('screen_key') != key:
+        return None
+    screens = check['screens']
+    names = set(SUITES['kvt']) - {'kvt'}
+    cases = result['cases']
+    if (set(screens) != {case + suffix for case in cases for suffix in ['', *(f'.{i}' for i in range(1, 9))]}
+            or any(set(outputs) != names for outputs in screens.values())):
+        raise ValueError('--peers: incomplete terminal votes')
+    return screens
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='directory for the results; must not exist')
@@ -197,11 +223,22 @@ def main():
         checked = {}
         for suite, names in selected.items():
             programs = {}
+            screens = None
+            if suite == 'kvt':
+                key = screen_key(work)
+                screens = saved_screens(args.peers, key)
+                if screens:
+                    print('kvt: reusing terminal votes', flush=True)
+                    names = ['kvt']
             for name in names:
                 builds.prepare(work, name)
                 programs[name], _ = builds.build(work, name)
             with one_cpu():
-                cases, checks = CHECK[suite](work, programs)
+                if suite == 'kvt':
+                    cases, checks = terminal_checks(work, programs, screens)
+                    checks['kvt']['screen_key'] = key
+                else:
+                    cases, checks = CHECK[suite](work, programs)
             if args.check:
                 check_regressions(checks)
             if args.peers:
