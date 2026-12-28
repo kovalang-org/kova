@@ -22,17 +22,17 @@ fn (s: mut Walk)->stop_for(why: Stop) checked::Type {
     return checked::ERR
 }
 
-fn (s: mut Walk)->bind(
-    b: BodyInput,
-    name: String,
-    start: u32,
-    t: checked::Type,
-    owner: bool,
-    writable: bool,
+struct WalkBinding {
+    type: checked::Type,
     live: bool,
+    owner: bool,
     loan: u32,
-) {
-    let issue: Stop = s->try_bind(b, name, start, t, owner, writable, live, loan)
+    writable: bool = false,
+    parameter: bool = false,
+}
+
+fn (s: mut Walk)->bind(b: BodyInput, name: String, start: u32, binding: WalkBinding) {
+    let issue: Stop = s->try_bind(b, name, start, binding)
     if issue != Stop.None {
         s->stop_for(issue)
     }
@@ -40,37 +40,25 @@ fn (s: mut Walk)->bind(
 
 // Returns why the name can't be bound, or `Stop.None`. `refused_name`
 // turns the failure into a report.
-fn (s: mut Walk)->try_bind(
-    b: BodyInput,
-    name: String,
-    start: u32,
-    t: checked::Type,
-    owner: bool,
-    writable: bool,
-    live: bool,
-    loan: u32,
-) Stop {
-    return s->bind_checked(b, name, start, t, owner, writable, live, loan, false)
+fn (s: mut Walk)->try_bind(b: BodyInput, name: String, start: u32, binding: WalkBinding) Stop {
+    return s->bind_checked(b, name, start, binding, false)
 }
 
 fn (s: mut Walk)->bind_checked(
     b: BodyInput,
     name: String,
     start: u32,
-    t: checked::Type,
-    owner: bool,
-    writable: bool,
-    live: bool,
-    loan: u32,
+    binding: WalkBinding,
     recovery: bool,
 ) Stop {
+    let t: checked::Type = binding.type
     // A name goes in together with its row, which a stopped walk doesn't
     // write. The declaration's own recovery binds the name after that.
     if !s.running() && !recovery {
         return s.reason
     }
     if name == "_" {
-        if owner && t.is_union() && b.is_writer(t.union_value()) {
+        if binding.owner && t.is_union() && b.is_writer(t.union_value()) {
             s->stop_for(Stop.UnfinishedWriter)
         }
         return Stop.None
@@ -140,12 +128,14 @@ fn (s: mut Walk)->bind_checked(
         payload = t.union_value()
     }
     // A second name only views the writer, which its owner still finishes.
-    let writer: bool = owner && loan == 0 && b.is_writer(payload) && !b.is_from_std(b.source_ref)
+    let writer: bool = (
+        binding.owner && binding.loan == 0 && b.is_writer(payload) && !b.is_from_std(b.source_ref)
+    )
     if writer {
         // is_writer also guards unresolved generic declarations.
         let writer_id: ?u32 = payload.base().named_index()
         if (
-            !live
+            !binding.live
             || payload.depth() > 1
             || writer_id == null
             || !b.types.holds(b.types.row(writer_id).decl(writer_id))
@@ -153,7 +143,7 @@ fn (s: mut Walk)->bind_checked(
             return Stop.UnfinishedWriter
         }
     }
-    s->install_binding(id, start, t, owner, writable, live, loan)
+    s->install_binding(id, start, binding)
     if writer {
         s.locals[s.locals.len() - 1].writer = true
         if t.is_union() || payload.is_optional() {
@@ -172,16 +162,9 @@ fn (s: mut Walk)->name_slot(name: String) u32 {
     return id
 }
 
-fn (s: mut Walk)->install_binding(
-    id: u32,
-    start: u32,
-    t: checked::Type,
-    owner: bool,
-    writable: bool,
-    live: bool,
-    loan: u32,
-) {
-    var state = WalkState{ live: live, loan: loan, .. }
+fn (s: mut Walk)->install_binding(id: u32, start: u32, binding: WalkBinding) {
+    let live: bool = binding.live
+    var state = WalkState{ live: live, loan: binding.loan, .. }
     if !live {
         state.once = 1
     }
@@ -190,17 +173,23 @@ fn (s: mut Walk)->install_binding(
             index: s.next_local,
             start: start,
             state: state,
-            owned: owner,
-            writable: writable,
+            owned: binding.owner,
+            writable: binding.writable,
             id: id,
-            type: t,
+            type: binding.type,
             ..
         },
     )
     s.slots[usize(id)] = s.locals.len()
     if s.notes.enabled {
         let length: usize = s.names.text(s.names.spans[usize(id) - 1]).len()
-        s.notes->put(start, length, NameRole.Declaration, NameTarget.Local{ start: start }, t)
+        s.notes->put(
+            start,
+            length,
+            NameRole.Declaration,
+            NameTarget.Local{ start: start },
+            binding.type,
+        )
     }
 }
 

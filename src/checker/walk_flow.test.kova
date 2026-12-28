@@ -6,6 +6,22 @@ import kova_compiler::diag
 import kova_compiler::parser
 import kova_compiler::tables
 
+fn test_borrow(t: checked::Type) WalkBinding {
+    return WalkBinding{ type: t, live: true, owner: false, loan: 0, .. }
+}
+
+fn test_mut_borrow(t: checked::Type) WalkBinding {
+    return WalkBinding{ type: t, live: true, owner: false, loan: 0, writable: true, .. }
+}
+
+fn test_let(t: checked::Type) WalkBinding {
+    return WalkBinding{ type: t, live: true, owner: true, loan: 0, .. }
+}
+
+fn test_var(t: checked::Type) WalkBinding {
+    return WalkBinding{ type: t, live: true, owner: true, loan: 0, writable: true, .. }
+}
+
 test "checked local ordinals survive discard parameters and lexical slot reuse" {
     var c: Rules = trial_rules()
     c.src = diag::Source.init("body.kova", "fn f(_: bool, x: mut u8, y: own String) {}\n")
@@ -27,7 +43,7 @@ test "checked local ordinals survive discard parameters and lexical slot reuse" 
     testing::expect(y.mutable && !y.by_ref && y.own_)
     let base: usize = s.locals.len()
     for i in 3..<5 {
-        s->bind(c.input, "tmp", 0, checked::BOOL, true, false, true, 0)
+        s->bind(c.input, "tmp", 0, test_let(checked::BOOL))
         s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::BOOL, .. })
         testing::expect(s.locals[base].index == u32(i))
         s->read_path(u32(base + 1) * 2, false, true)
@@ -40,7 +56,7 @@ test "checked local ordinals survive discard parameters and lexical slot reuse" 
 test "a move marks the emitted read and a second read cannot commit" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "x", 0, checked::STRING, true, false, true, 0)
+    s->bind(c.input, "x", 0, test_let(checked::STRING))
     s.path = 2
     s->emit(checked::STRING, checked::ExprKind.Local{ local: 0 })
     s->take(c.input, checked::STRING, true)
@@ -61,7 +77,7 @@ test "a move marks the emitted read and a second read cannot commit" {
 test "a field assignment records the path from its root and only the right-hand value" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    s->bind(c.input, "x", 0, test_var(checked::BOOL))
     let root: checked::ExprId = s->put_expr(
         checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
     )
@@ -124,7 +140,7 @@ test "a field assignment records the path from its root and only the right-hand 
 test "pending receivers allow reads but streaming and iteration writes do not" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "x", 0, test_var(checked::STRING))
     s->reserve(2, true, 1)
     s->read_path(2, false, true)
     testing::expect(s.running())
@@ -141,8 +157,13 @@ test "pending receivers allow reads but streaming and iteration writes do not" {
 test "a nested write invalidates stored views only once its arguments complete" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
-    s->bind(c.input, "slice", 0, checked::STRING, true, false, true, 2)
+    s->bind(c.input, "x", 0, test_var(checked::STRING))
+    s->bind(
+        c.input,
+        "slice",
+        0,
+        WalkBinding{ type: checked::STRING, live: true, owner: true, loan: 2, .. },
+    )
     s->reserve(2, true, 1)
     s.loans[0].stable = true
     s->reserve(2, true, 2)
@@ -182,7 +203,7 @@ test "taking a field publishes one path in the current body and keeps its siblin
     var s = Walk{ out: checked::Bodies.new(), .. }
     let row = checked::Local{ name: checked::EMPTY_TEXT, type: t, .. }
     s.out->add_local(row)
-    s->bind(c.input, "p", 0, t, true, true, true, 0)
+    s->bind(c.input, "p", 0, test_var(t))
     s->add_local(row)
     let l: u32 = s.names->identify("left").index
     let r: u32 = s.names->identify("right").index
@@ -257,7 +278,7 @@ test "single-assignment reports preserve the first write or the missing path" {
 test "refilling a record restores moved children but not a sibling or a saved branch" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "p", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "p", 0, test_var(checked::STRING))
     let pair: u32 = s->project(2, 1)
     let left: u32 = s->project(pair, 2)
     let right: u32 = s->project(pair, 3)
@@ -282,7 +303,7 @@ test "a payload moves its source without taking a contextual wrap" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     let t: checked::Type = checked::STRING.optional()
-    s->bind(c.input, "x", 0, t, true, false, true, 0)
+    s->bind(c.input, "x", 0, test_let(t))
     s.path = 2
     let root: checked::ExprId = s->put_expr(
         checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
@@ -336,7 +357,7 @@ test "moving a variant field preserves the matched projection" {
         panic("missing item type")
     }
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "item", 0, t, true, false, true, 0)
+    s->bind(c.input, "item", 0, test_let(t))
     s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: t, .. })
     let matched: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: 0 })
     s.cases->push(WalkCase{ path: 2, owner: owner, variant: 0, arm: matched, .. })
@@ -382,7 +403,7 @@ test "own moves the named value before an optional binding lifts it" {
         _ => panic("expected a function")
     }
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "x", 0, test_var(checked::STRING))
     s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::STRING, .. })
     s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
     testing::expect(s.no_gaps())
@@ -491,9 +512,9 @@ test "range copy checks inclusive length and preserves destination and backing" 
     for t in [source, dest] {
         var s = Walk{ out: checked::Bodies.new(), .. }
         s.file = s.out->intern(c.src.name)
-        s->bind(c.input, "dst", 0, dest, false, true, true, 0)
+        s->bind(c.input, "dst", 0, test_mut_borrow(dest))
         s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: dest, .. })
-        s->bind(c.input, "xs", 0, t, false, false, true, 0)
+        s->bind(c.input, "xs", 0, test_borrow(t))
         s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
         if t == dest {
             testing::expect(s.running() && s.rows.len() == 0 && s.reports.items.len() == 1)
@@ -541,9 +562,14 @@ test "a narrowed error consumes the result, not a separately droppable field" {
     let result: checked::Type = checked::TYPE_U8.error_union(failure)
     for lending in [false, true] {
         var s = Walk{ out: checked::Bodies.new(), .. }
-        s->bind(c.input, "source", 0, checked::STRING, false, false, true, 0)
+        s->bind(c.input, "source", 0, test_borrow(checked::STRING))
         let loan: u32 = u32(lending) * 2
-        s->bind(c.input, "x", 0, result, true, false, true, loan)
+        s->bind(
+            c.input,
+            "x",
+            0,
+            WalkBinding{ type: result, live: true, owner: true, loan: loan, .. },
+        )
         s->emit(result, checked::ExprKind.Local{ local: 1 })
         let local: checked::ExprId = checked::ExprId.of(0)
         s->emit(failure.optional(), checked::ExprKind.ErrorOf{ operand: local })
@@ -609,7 +635,7 @@ test "a subscript may grow the payload but not replace its wrapper or move the l
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     let list: checked::Type = checked::STRING
-    s->bind(c.input, "xs", 0, list.optional(), true, true, true, 0)
+    s->bind(c.input, "xs", 0, test_var(list.optional()))
     s->reserve(2, false, 1)
     s.loans[0].indexing = list
     s.actual = list
@@ -627,10 +653,15 @@ test "a subscript may grow the payload but not replace its wrapper or move the l
 test "an address of what a pending call reads is a write of it" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "xs", 0, checked::STRING, true, true, true, 0)
-    s->bind(c.input, "view", 0, checked::STRING, true, false, true, 2)
-    s->bind(c.input, "ys", 0, checked::STRING, true, true, true, 0)
-    s->bind(c.input, "lent", 0, checked::STRING, false, false, true, 0)
+    s->bind(c.input, "xs", 0, test_var(checked::STRING))
+    s->bind(
+        c.input,
+        "view",
+        0,
+        WalkBinding{ type: checked::STRING, live: true, owner: true, loan: 2, .. },
+    )
+    s->bind(c.input, "ys", 0, test_var(checked::STRING))
+    s->bind(c.input, "lent", 0, test_borrow(checked::STRING))
     s->reserve(2, false, 1)
     s.depth = 2
     testing::expect(
@@ -658,7 +689,7 @@ test "an address of what a pending call reads is a write of it" {
 test "a second field test unwraps just its own optional layer" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "r", 0, checked::BOOL, true, false, true, 0)
+    s->bind(c.input, "r", 0, test_let(checked::BOOL))
     let field: u32 = s->project(2, 1)
     let t: checked::Type = checked::BOOL.optional().optional()
     let branch: WalkFork = s->fork()
@@ -678,7 +709,7 @@ test "a writable item aliases every enclosing collection in either argument orde
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     for name in ["rows", "row", "cell"] {
-        s->bind(c.input, name, 0, checked::STRING, false, true, true, 0)
+        s->bind(c.input, name, 0, test_mut_borrow(checked::STRING))
     }
     s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, item_slot: 2, .. })
     s.loans->push(WalkLoan{ depth: 0, path: 4, write: true, item_slot: 3, .. })
@@ -798,8 +829,8 @@ test "a task scope exports the replacement but not its optional proof" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     let t: checked::Type = checked::BOOL.optional()
-    s->bind(c.input, "x", 0, t, true, true, true, 0)
-    s->bind(c.input, "y", 0, t, true, true, true, 0)
+    s->bind(c.input, "x", 0, test_var(t))
+    s->bind(c.input, "y", 0, test_var(t))
     s.actual = checked::BOOL
     s->wrapped(c.input, 1, t)
     s->wrapped(c.input, 2, t)
@@ -848,7 +879,7 @@ test "a view escaping its branch only suggests rebinding there for branch-local 
 test "nested C item writes cannot replace a pending run or alias in one call" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "xs", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "xs", 0, test_var(checked::STRING))
     s->reserve_path(2, 2, true, 1, true)
     s->reserve_path(2, 2, true, 2, true)
     testing::expect(s.running())
@@ -862,10 +893,15 @@ test "nested C item writes cannot replace a pending run or alias in one call" {
 test "a writable name can end before a disjoint child but not before an active argument" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "p", 0, checked::STRING, true, true, true, 0)
-    s->bind(c.input, "w", 0, checked::STRING, false, true, true, 0)
-    s->bind(c.input, "a", 0, checked::STRING, false, true, true, 0)
-    s->bind(c.input, "v", 0, checked::STRING, false, false, true, 6)
+    s->bind(c.input, "p", 0, test_var(checked::STRING))
+    s->bind(c.input, "w", 0, test_mut_borrow(checked::STRING))
+    s->bind(c.input, "a", 0, test_mut_borrow(checked::STRING))
+    s->bind(
+        c.input,
+        "v",
+        0,
+        WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 6, .. },
+    )
     let left: u32 = s->project(4, 1)
     let sibling: u32 = s->project(2, 2)
     s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, binding: 2, direct: true, .. })
@@ -1046,7 +1082,7 @@ test "a call's conflict isn't reported between the members of one C union" {
         c.input.types->add_callee(cells::Declarations.new(), "bump", bump.clone())
         c->call_table()
         var s = Walk{ out: checked::Bodies.new(), .. }
-        s->bind(c.input, "n", 0, t, true, true, true, 0)
+        s->bind(c.input, "n", 0, test_var(t))
         s.reason = Stop.LoanConflict
         let k: ast::ExprKind = c.file.arena.expr(call).kind
         match k {
@@ -1070,7 +1106,7 @@ test "a call's conflict isn't reported between the members of one C union" {
 test "a place is spelled through fields and unions, and not at all through an item or a tag" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "a", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "a", 0, test_var(checked::STRING))
     s->add_local(checked::Local{ name: s.out->intern("a"), type: checked::STRING, .. })
     let cells: u32 = s.names->identify("cells").index
     let text: u32 = s.names->identify("text").index
@@ -1093,7 +1129,7 @@ test "a place is spelled through fields and unions, and not at all through an it
 test "a write inside an item leaves it where it is, a change of its list doesn't" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "tree", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "tree", 0, test_var(checked::STRING))
     let list: u32 = s->project(2, s.names->identify("leaves").index)
     let item: u32 = s->project(list, u32.MAX)
     let name: u32 = s->project(item, s.names->identify("name").index)
@@ -1110,7 +1146,7 @@ test "a write inside an item leaves it where it is, a change of its list doesn't
 test "a new value above an `indirect` field moves what it holds, one for the field itself doesn't" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "tree", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "tree", 0, test_var(checked::STRING))
     let outer: u32 = s->project_field(2, s.names->identify("outer").index, false)
     let cell: u32 = s->project_field(outer, s.names->identify("leaves").index, true)
     let name: u32 = s->project_field(cell, s.names->identify("name").index, false)
@@ -1158,8 +1194,8 @@ test "a write through an item meets an inner loop over its list, but not over an
     for field in ["leaves", "rest", "name", "tags"] {
         let c: Rules = trial_rules()
         var s = Walk{ out: checked::Bodies.new(), .. }
-        s->bind(c.input, "tree", 0, checked::STRING, true, true, true, 0)
-        s->bind(c.input, "leaf", 0, checked::STRING, false, true, true, 0)
+        s->bind(c.input, "tree", 0, test_var(checked::STRING))
+        s->bind(c.input, "leaf", 0, test_mut_borrow(checked::STRING))
         let list: u32 = s->project(2, s.names->identify("leaves").index)
         let name: u32 = s.names->identify("name").index
         s->reserve(list, true, 0)
@@ -1188,7 +1224,7 @@ test "a loop's list holds what lies in it, and a list that is only a bound prove
         for written in 0..<4 {
             let c: Rules = trial_rules()
             var s = Walk{ out: checked::Bodies.new(), .. }
-            s->bind(c.input, "leaves", 0, checked::STRING, true, true, true, 0)
+            s->bind(c.input, "leaves", 0, test_var(checked::STRING))
             let item: u32 = s->project(2, u32.MAX)
             let name: u32 = s->project(item, s.names->identify("name").index)
             let count: u32 = s->project(item, s.names->identify("count").index)
@@ -1216,10 +1252,20 @@ test "a writable iterator ends the views of what it walks, and keeps its borrow"
     for write in [true, false] {
         let c: Rules = trial_rules()
         var s = Walk{ out: checked::Bodies.new(), .. }
-        s->bind(c.input, "names", 0, checked::STRING, true, true, true, 0)
-        s->bind(c.input, "other", 0, checked::STRING, true, true, true, 0)
-        s->bind(c.input, "saved", 0, checked::STRING, false, false, true, 2)
-        s->bind(c.input, "apart", 0, checked::STRING, false, false, true, 4)
+        s->bind(c.input, "names", 0, test_var(checked::STRING))
+        s->bind(c.input, "other", 0, test_var(checked::STRING))
+        s->bind(
+            c.input,
+            "saved",
+            0,
+            WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 2, .. },
+        )
+        s->bind(
+            c.input,
+            "apart",
+            0,
+            WalkBinding{ type: checked::STRING, live: true, owner: false, loan: 4, .. },
+        )
         s->reserve(2, write, 1)
         s->end_changed(0, null)
         testing::expect(s.running() && s.loans.len() == 1)
@@ -1233,7 +1279,7 @@ test "only a proof that stood before a task scope and never ended there outlives
     var s = Walk{ out: checked::Bodies.new(), .. }
     let t: checked::Type = checked::BOOL.optional()
     for name in ["kept", "again", "inside", "left"] {
-        s->bind(c.input, name, 0, t, true, true, true, 0)
+        s->bind(c.input, name, 0, test_var(t))
     }
     s.actual = checked::BOOL
     for slot in [usize(1), 2, 4] {
@@ -1508,13 +1554,13 @@ test "a value changed by a later part is refused only where it is still to be re
 test "a stopped walk binds no name, and the recovery binds one with its row" {
     let c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->bind(c.input, "a", 0, checked::BOOL, false, false, true, 0)
+    s->bind(c.input, "a", 0, test_borrow(checked::BOOL))
     s->add_local(checked::Local{ name: s.out->intern("a"), type: checked::BOOL, .. })
     s->stop_for(Stop.NotWritable)
-    s->bind(c.input, "b", 0, checked::BOOL, false, true, true, 0)
+    s->bind(c.input, "b", 0, test_mut_borrow(checked::BOOL))
     testing::expect(s.locals.len() == 1 && s.slot("b") == 0 && s.reason == Stop.NotWritable)
     testing::expect(
-        s->bind_checked(c.input, "b", 0, checked::ERR, false, true, true, 0, true) == Stop.None,
+        s->bind_checked(c.input, "b", 0, test_mut_borrow(checked::ERR), true) == Stop.None,
     )
     s->add_local(checked::Local{ name: s.out->intern("b"), type: checked::ERR, .. })
     testing::expect(s.slot("b") == 2 && s.locals.len() == usize(s.next_local))
@@ -1526,12 +1572,12 @@ test "a fork that an error left open ends with its statement, and accepts nothin
         var s = Walk{ out: checked::Bodies.new(), .. }
         let t: checked::Type = checked::BOOL.optional()
         for name in ["x", "y"] {
-            s->bind(c.input, name, 0, t, true, true, true, 0)
+            s->bind(c.input, name, 0, test_var(t))
         }
         s.actual = checked::BOOL
         s->wrapped(c.input, 1, t)
         var outer: WalkFork = s->fork()
-        s->bind(c.input, "inside", 0, t, true, true, true, 0)
+        s->bind(c.input, "inside", 0, test_var(t))
         let marks = WalkMarks{
             forks: s.forks,
             limit: s.limit,
