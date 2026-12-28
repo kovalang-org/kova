@@ -12,11 +12,11 @@ fn number(bits: u64) KnownInput {
 
 test "an input is known only if every call passes one literal, however it gets there" {
     var p = core::Payloads.new()
-    // 0 calls 1 with 7 and 2 with 7 and 8; 1 and 2 pass their input on to each other, and 1 to 3.
+    // 0 calls 1 with 7 and 2 with 7 or 8. The inputs pass between 1 and 2, then from 1 to 3 to 6.
     // Nothing is known of 4, whose calls aren't all seen, or of what it passes to 5.
     for other in [u64(7), 8] {
         var rows = KnownInputs.new()
-        for params in [u32(0), 1, 1, 1, 0, 1] {
+        for params in [u32(0), 1, 1, 1, 0, 1, 1] {
             rows->entry(params)
         }
         var root = Graph.new(NATIVE)
@@ -28,7 +28,7 @@ test "an input is known only if every call passes one literal, however it gets t
         root->effect(call_of(mut p, 4, [seven]))
         root->end(Term.Ret{ value: null })
         rows->read(root, p, 0)
-        for entry in [u32(1), 2, 4] {
+        for entry in [u32(1), 2, 3, 4] {
             var g = Graph.new(NATIVE)
             g->start([WORD])
             let own_input = ValueId{ index: 0 }
@@ -37,6 +37,8 @@ test "an input is known only if every call passes one literal, however it gets t
                 g->effect(call_of(mut p, 3, [own_input]))
             } else if entry == 2 {
                 g->effect(call_of(mut p, 1, [own_input]))
+            } else if entry == 3 {
+                g->effect(call_of(mut p, 6, [own_input]))
             } else {
                 g->effect(call_of(mut p, 5, [own_input]))
             }
@@ -44,7 +46,7 @@ test "an input is known only if every call passes one literal, however it gets t
             rows->read(g, p, entry)
         }
         rows->settle()
-        for entry in [u32(1), 2, 3] {
+        for entry in [u32(1), 2, 3, 6] {
             if other == 7 {
                 testing::expect(rows.of(entry) == [number(7)])
             } else {
@@ -53,4 +55,46 @@ test "an input is known only if every call passes one literal, however it gets t
         }
         testing::expect(rows.of(4).len() == 0 && rows.of(5).len() == 0)
     }
+}
+
+test "a float input preserves every bit, including a NaN payload" {
+    let nan: u64 = 0x7ff8_0000_0000_0042
+    for other in [nan, nan + 1] {
+        var rows = KnownInputs.new()
+        rows->entry(1)
+        var p = core::Payloads.new()
+        var g = Graph.new(NATIVE)
+        g->start([])
+        for bits in [nan, other] {
+            let arg: ValueId = g->emit(Lane.F64, Op.Fconst{ bits: bits })
+            g->effect(call_of(mut p, 0, [arg]))
+        }
+        g->end(Term.Ret{ value: null })
+        rows->read(g, p, null)
+        rows->settle()
+        if other == nan {
+            let expected = KnownInput{ input: ValueId{ index: 0 }, op: Op.Fconst{ bits: nan } }
+            testing::expect(rows.of(0) == [expected])
+        } else {
+            testing::expect(rows.of(0).len() == 0)
+        }
+    }
+}
+
+test "an input is not the literal at its value number in another caller" {
+    var rows = KnownInputs.new()
+    rows->entry(1)
+    var p = core::Payloads.new()
+    for inputs in 0..<2 {
+        var g = Graph.new(NATIVE)
+        let lanes: [1]Lane = [WORD]
+        g->start(lanes[0..<inputs])
+        let seven: ValueId = g->emit(WORD, Op.Iconst{ bits: 7 })
+        g->effect(call_of(mut p, 0, [seven]))
+        g->effect(call_of(mut p, 0, [ValueId{ index: 0 }]))
+        g->end(Term.Ret{ value: null })
+        rows->read(g, p, null)
+    }
+    rows->settle()
+    testing::expect(rows.of(0).len() == 0)
 }
