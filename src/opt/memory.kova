@@ -471,7 +471,10 @@ fn (m: MemoryPass).may_alias(x: MemRoot, xb: u32, y: MemRoot, yb: u32) bool {
     if m.unchanging_root(x) || m.unchanging_root(y) {
         return false
     }
-    if m.fresh && ((!x.slot && x.id == 0) || (!y.slot && y.id == 0)) {
+    // Root 0 names the result home. Past the projection limit a root names
+    // where the walk stopped, which may be based on it. The answers above
+    // hold there too: a slot and an unchanging value are known at any depth.
+    if m.fresh && ((!x.slot && x.id == 0) || (!y.slot && y.id == 0)) && x.exact && y.exact {
         return false
     }
     return true
@@ -514,6 +517,8 @@ fn (m: mut MemoryPass)->inputs(
         for row in g.inst_rows()[usize(range.start)..<range.end()] {
             let op: Op = row.op
             match op {
+                // Most instructions, first: none writes.
+                Op.Iconst, Op.Arithmetic, Op.Compare, Op.Convert => {}
                 Op.PtrAdd => {
                     let k: usize = usize(result_of(row).index)
                     m.unchanging[k] = m.unchanging[usize(op.pair[0].index)]
@@ -528,14 +533,18 @@ fn (m: mut MemoryPass)->inputs(
                 Op.Store => visit->value(deep[0..], op.pointer)
                 Op.MemCopy => visit->value(deep[0..], op.dest)
                 Op.MemFill => visit->value(deep[0..], op.dest)
-                Op.ForeignCall, Op.RuntimeCall => {
+                // Kova calls respect the read-only view contract.
+                Op.Call, Op.CallIndirect => {}
+                _ => {
+                    if !p.effect_of(op).may_write() {
+                        continue
+                    }
                     operands->clear()
                     p.op_uses(op, mut operands)
                     for v in operands {
                         visit->value(deep[0..], v)
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -977,6 +986,8 @@ fn (m: mut MemoryPass)->clobber(
     op: Op,
 ) !MemoryLimit {
     match op {
+        // Most instructions, first: none writes.
+        Op.Iconst, Op.PtrAdd, Op.Load, Op.Arithmetic, Op.Compare, Op.Convert => {}
         Op.Store => {
             if !m.promotes(ix, op.pointer) {
                 let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
@@ -1005,12 +1016,11 @@ fn (m: mut MemoryPass)->clobber(
                 MemoryEffect.Unknown => try m->call()
             }
         }
-        Op.RuntimeCall, Op.ForeignCall, Op.CallIndirect => {
-            if p.effect_of(op) == Effect.Call {
+        _ => {
+            if p.effect_of(op).may_write() {
                 try m->call()
             }
         }
-        _ => {}
     }
 }
 
@@ -1886,7 +1896,7 @@ fn (m: mut MemoryPass)->mark(
                     continue
                 }
                 _ => {
-                    if p.effect_of(op) == Effect.Call {
+                    if p.effect_of(op) != Effect.Pure {
                         l.work->push(i)
                     }
                     continue
