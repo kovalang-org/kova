@@ -305,15 +305,52 @@ fn (f: mut Formatter)->finish_skipped_closers(count: usize) {
 }
 
 fn (f: mut Formatter)->list(docs: own List<Doc>) Doc {
+    let result: Doc = f->concat(docs)
+    f->recycle(own docs)
+    return result
+}
+
+fn (f: mut Formatter)->concat(docs: []Doc) Doc {
     if docs.len() == 0 {
         return Doc.empty()
     }
     if docs.len() == 1 {
-        let one: Doc = docs[0]
-        f->recycle(own docs)
-        return one
+        return docs[0]
     }
-    return f->save_stage(Layout.List, own docs)
+    let first: Doc = docs[0]
+    match first {
+        Doc.Source => {
+            let end: ?u32 = f.source_end(first.end, docs[1..])
+            if end != null {
+                return Doc.Source{ start: first.start, end: end }
+            }
+        }
+        _ => {}
+    }
+    return f.docs->save(Layout.List, docs)
+}
+
+// A fixed run already present in the source needs only one node, both for fitting and printing.
+fn (f: Formatter).source_end(start: u32, rest: []Doc) ?u32 {
+    var end: u32 = start
+    for d in rest {
+        match d {
+            Doc.Source => {
+                if d.start != end {
+                    return null
+                }
+                end = d.end
+            }
+            Doc.Byte => {
+                if f.src.text.get(usize(end)) != d.value {
+                    return null
+                }
+                end += 1
+            }
+            _ => return null
+        }
+    }
+    return end
 }
 
 // Takes a comment, with the lines right below it if it has a line of its own.
@@ -1157,9 +1194,13 @@ enum TypeGroup {
     },
 }
 
-fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !FormatError {
+fn (f: Formatter).plain_name(written: diag::Spelling) bool {
     let first: Token = f.next()
-    if first.tag == Tag.Ident && written.is_source_span(first.start, first.end) {
+    return first.tag == Tag.Ident && written.is_source_span(first.start, first.end)
+}
+
+fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !FormatError {
+    if f.plain_name(written) {
         try f->take(mut out, Tag.Ident, true)
         return
     }
@@ -2208,9 +2249,14 @@ fn (f: mut Formatter)->expr(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
     if host::stack_low() {
         return try f->continue_format(a, FormatNode.Expr{ ref: e })
     }
-    let k: ast::ExprKind = a.expr(e).kind
-    if postfix_object(k) == null {
+    let base: ?ast::ExprRef = postfix_object(a.expr(e).kind)
+    if base == null {
         return try f->expr_inner(a, e)
+    }
+    // A single suffix needs no stack. A method chain always has at least two.
+    if postfix_object(a.expr(base).kind) == null {
+        let receiver: doc::Doc = try f->expr_inner(a, base)
+        return try f->expr_suffix(a, e, receiver)
     }
     var suffixes = List<Suffix>.new()
     var calls = List<ast::ExprRef>.new()
@@ -2277,7 +2323,8 @@ fn postfix_object(k: ast::ExprKind) ?ast::ExprRef {
 
 fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef, object: Doc) Doc!FormatError {
     let k: ast::ExprKind = a.expr(e).kind
-    var out = List<Doc>.from([object])
+    var out: List<Doc> = f->stage()
+    out->push(object)
     match k {
         ast::ExprKind.Index => {
             if has_method_chain(a, k.index) {
@@ -2363,6 +2410,15 @@ fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef, object: Doc) 
 fn (f: mut Formatter)->expr_inner(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
     let e: ast::Expr = a.expr(ref)
     let k: ast::ExprKind = e.kind
+    // Take a bare name before borrowing a staging buffer, as it needs no list.
+    match k {
+        ast::ExprKind.Name => {
+            if f.plain_name(k.text) {
+                return try f->token(Tag.Ident)
+            }
+        }
+        _ => {}
+    }
     var out: List<Doc> = f->stage()
     match k {
         ast::ExprKind.Int => return try f->number(Tag.Int, k.negative)
@@ -2930,6 +2986,9 @@ fn (f: mut Formatter)->close_paren(
 }
 
 fn (f: mut Formatter)->leading() Doc {
+    if !f.has_pending(f.next().start) {
+        return Doc.empty()
+    }
     var out: List<Doc> = f->stage()
     f->pending(mut out)
     return f->list(own out)
@@ -5365,10 +5424,8 @@ fn (f: mut Formatter)->call_head(
     let k: ast::ExprKind = e.kind
     match k {
         ast::ExprKind.Call => {
-            let conversion: bool = (
-                checked::Type.from_name(k.callee.text(f.src).clone()) != null
-                || k.callee.text(f.src).clone().starts_with("[")
-            )
+            let name: String = k.callee.text(f.src)
+            let conversion: bool = checked::Type.from_name(name) != null || name.starts_with("[")
             if e.start < k.callee.start {
                 if f.next().tag == Tag.Dot {
                     out->push(try f->token(Tag.Dot))
