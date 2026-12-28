@@ -43,8 +43,20 @@ test "a failed source stage leaves every source unchanged, even through symlinks
     try fs::symlink("one", "${folder}/link.kova", io)
     try put_product("${folder}/two.kova", "old second", io)
     let changes: [2]SourceRewrite = [
-        SourceRewrite{ sub_path: "link.kova", name: "link.kova", text: "new", .. },
-        SourceRewrite{ sub_path: "two.kova", name: "two.kova", text: "x".repeat(8192), .. },
+        SourceRewrite{
+            sub_path: "link.kova",
+            name: "link.kova",
+            text: "new",
+            before: "old first",
+            ..
+        },
+        SourceRewrite{
+            sub_path: "two.kova",
+            name: "two.kova",
+            text: "x".repeat(8192),
+            before: "old second",
+            ..
+        },
     ]
     let failed: !host::FileFailure
     let limit: host::FileSizeLimit!host::SystemError = host::FileSizeLimit.limit(4096)
@@ -79,7 +91,7 @@ test "a staging fsync failure keeps the original bytes and removes the written s
     let folder: String = try fs::mkdtemp(io)
     try put_product("${folder}/one.kova", "old", io)
     let changes: [1]SourceRewrite = [
-        SourceRewrite{ sub_path: "one.kova", name: "one.kova", text: "new", .. },
+        SourceRewrite{ sub_path: "one.kova", name: "one.kova", text: "new", before: "old", .. },
     ]
     let failed: !host::FileFailure = write_sources_with_sync(
         folder,
@@ -172,4 +184,26 @@ test "a fixture cannot be selected through a file, its companion or a directory 
         testing::expect(result == null && log.contains("is inside `testdata/`"))
     }
     try fs::remove_tree(dir, io)
+}
+
+test "a stale rewrite stops publication, but an identical concurrent edit is harmless" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    try put_product("${folder}/one", "old", io)
+    try put_product("${folder}/two", "other edit", io)
+    let changes: [2]SourceRewrite = [
+        SourceRewrite{ sub_path: "one", name: "one", text: "new", before: "old", .. },
+        SourceRewrite{ sub_path: "two", name: "two", text: "new", before: "old", .. },
+    ]
+    let failed: !host::FileFailure = write_sources(folder, changes, std::Stop.new(), io)
+    testing::expect(failed.error != null && failed.error.cause == host::Cause.SourceChanged)
+    testing::expect((try get_product("${folder}/one", io)) == "old")
+    testing::expect((try get_product("${folder}/two", io)) == "other edit")
+    try fs::remove("${folder}/two", io)
+    try put_product("${folder}/two", "new", io)
+    testing::expect(write_sources(folder, changes, std::Stop.new(), io).error == null)
+    testing::expect((try get_product("${folder}/one", io)) == "new")
+    testing::expect((try names(folder, io)) == "one two ")
+    try fs::remove_tree(folder, io)
 }

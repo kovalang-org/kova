@@ -2,6 +2,7 @@
 """One live item per CLI-output consumer, using the same entry points as the lanes."""
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 import check_docs
 import core_check
@@ -226,6 +228,107 @@ def editor_worker(kova, work, env):
     result = subprocess.run([kova, 'check', '--apply=missing-arrow', standalone], capture_output=True,
                             env=dict(env, KOVA_INTERNAL_TIDY='1'), timeout=30)
     assert standalone.read_bytes() == original.replace(b'xs.push(s)', b'xs->push(s)'), result
+
+
+def tidy_programs(kova, work, env):
+    root = package(work / 'tidy', 'test "growth" {}\n')
+    main = root / 'src/main.kova'
+    original = (ROOT / 'tests/cases/tooling/dev_tidy/src/main.kova').read_bytes()
+    env = dict(env, KOVA_INTERNAL_TIDY='1', KOVA_INTERNAL_REUSE_MIN='0', KOVA_TEST_FRESH='0', KOVA_CACHE='1')
+
+    def invoke(command, *args, status=0, target='.'):
+        result = subprocess.run([kova, command, *args, target], cwd=root, env=env,
+                                capture_output=True, timeout=30)
+        assert result.returncode == status, result
+        return result.stdout + result.stderr
+
+    for command in ('check', 'run', 'build', 'test'):
+        main.write_bytes(original)
+        assert b'missing-arrow' in invoke(command, '--release', status=1)
+        assert main.read_bytes() == original
+        output = invoke(command)
+        if command == 'check':
+            expected = main.read_bytes()
+            lines = [line for line in output.splitlines() if line.startswith((b'marked  ', b'typed  '))]
+            assert len(lines) == 5, output
+            assert b'xs->push(own s)' in expected and b'grow(mut xs)' in expected
+        assert main.read_bytes() == expected and all(line in output for line in lines), output
+        assert b'marked  ' not in invoke(command)
+
+    test = root / 'src/smoke.test.kova'
+    test.write_text('test "growth" {var xs = List<String>.new()\ngrow(xs)\nif xs.len() != 1 {panic("bad")}}\n')
+    assert b'growth' in invoke('test', '--list') and 'grow(xs)' in test.read_text()
+    assert b'marked  ' in invoke('test') and 'grow(mut xs)' in test.read_text()
+    assert b'cached  ' in invoke('test')
+    test.write_text(test.read_text().replace('grow(mut xs)', 'grow(xs)').replace('!= 1', '== 1'))
+    assert b'marked  ' in invoke('test', status=1)
+    assert 'grow(mut xs)' in test.read_text()
+    # A warm build must see both a fresh edit and the new marks in it.
+    main.write_bytes(original.replace(b'main() {', b'main() u8 {').rstrip()[:-1] + b'    return 23\n}\n')
+    assert b'marked  ' in invoke('run', status=23)
+    assert b'marked  ' not in invoke('run', status=23)
+
+    # Stop publication after staging. An editor saves while the compiler waits.
+    main.write_bytes(original)
+    directory = os.open(main.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        with subprocess.Popen([kova, 'run', '.'], cwd=root, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                deadline = time.monotonic() + 10
+                while child.poll() is None and time.monotonic() < deadline:
+                    if any(re.fullmatch('[0-9a-f]{16}', f.name) for f in main.parent.iterdir()):
+                        break
+                    time.sleep(.01)
+                else:
+                    raise AssertionError("did not wait for source lock")
+                assert child.poll() is None and main.read_bytes() == original
+                main.write_bytes(b'// edited\n')
+            finally:
+                fcntl.flock(directory, fcntl.LOCK_UN)
+            child.communicate(timeout=10)
+            assert child.returncode == 1 and main.read_bytes() == b'// edited\n'
+    finally:
+        os.close(directory)
+
+    main.write_bytes(original)
+    (root / 'blocked').write_text('not a directory')
+    failure = invoke('build', '--out-dir=blocked', status=1)
+    assert main.read_bytes() == expected and all(line in failure for line in lines), failure
+
+    for path in (root / 'cmd/tool/main.kova', work / 'standalone.kova'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(original)
+        target = 'cmd/tool' if path.parent.name == 'tool' else str(path)
+        assert b'marked  ' in invoke('run', target=target) and path.read_bytes() == expected
+
+    main.write_bytes(expected.replace(b'grow(mut xs)', b'grow(xs)'))
+    applied = invoke('check', '--apply=missing-mut')
+    assert b'applied 1' in applied and b'marked  ' not in applied and main.read_bytes() == expected
+
+    del env['KOVA_INTERNAL_TIDY']
+    for source in (b'fn main(){}\n', original.replace(b'xs.push(s)', b'xs->push(own s)').replace(
+            b'grow(xs)', b'grow(mut xs)')):
+        main.write_bytes(source)
+        main.chmod(0o444)
+        try:
+            assert b'kova run --release' in invoke('run', status=1)
+            assert main.read_bytes() == source
+        finally:
+            main.chmod(0o644)
+
+    env['KOVA_INTERNAL_TIDY'] = '1'
+    dep = root / 'local/dep'
+    (dep / 'src').mkdir(parents=True)
+    (dep / 'kova.toml').write_text('name = "dep"\nversion = "1.0.0"\n')
+    with (root / 'kova.toml').open('a') as manifest:
+        manifest.write('\n[deps]\ndep = { path = "./local/dep" }\n')
+    foreign = dep / 'src/lib.kova'
+    broken = original.replace(b'fn main()', b'pub fn start()')
+    foreign.write_bytes(broken)
+    main.write_text('import dep\n\nfn main() {\n    dep::start()\n}\n')
+    assert b'missing-arrow' in invoke('run', status=1) and foreign.read_bytes() == broken
 
 
 def scoped_failure(kova, work):
@@ -1107,6 +1210,7 @@ def main(kova, work):
     subprocess.run([sys.executable, '-B', ROOT / 'tools/difftest.py', kova,
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
     editor_worker(kova, work, env)
+    tidy_programs(kova, work, env)
     tested = scoped_failure(kova, work)
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)

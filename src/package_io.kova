@@ -716,6 +716,7 @@ pub struct SourceRewrite {
     pub sub_path: String,
     pub name: String,
     pub text: String,
+    pub before: String,
     pub typed: bool = false,
     pub written: String = "",
 }
@@ -723,6 +724,8 @@ pub struct SourceRewrite {
 struct StagedRewrite {
     temporary: String,
     target_path: String,
+    first: usize,
+    last: usize,
 }
 
 // Writes and syncs every replacement beside its resolved target before any
@@ -767,7 +770,19 @@ fn stage_and_replace_sources(
     sync: fn(host::RewriteFile) !host::SystemError,
     io: std::Io,
 ) !host::FileFailure {
-    for change in changes {
+    // Layout and types have separate report lines, but publish only the final text.
+    var slots = Map<String, usize>.new()
+    for i, change in changes {
+        let prior: ?usize = slots.get(change.sub_path)
+        if prior != null {
+            staged[prior].last = i
+            continue
+        }
+        slots->put(change.sub_path.clone(), staged.len())
+        staged->push(StagedRewrite{ temporary: "", target_path: "", first: i, last: i })
+    }
+    for file in mut staged {
+        let change: SourceRewrite = changes[file.last]
         let original: String = source_rewrite_path(dir, change.sub_path)
         let resolved: ?String!std::IoError = present(original, io)
         if resolved.error != null {
@@ -785,25 +800,80 @@ fn stage_and_replace_sources(
             return rewrite_failure(dir, change, original, host::Cause.system(created.error), io)
         }
         let saved: !host::SystemError = save_rewrite(own created, change.text, sync)
-        staged->push(StagedRewrite{ temporary: own temporary, target_path: own resolved })
+        file.temporary = own temporary
+        file.target_path = own resolved
         if saved.error != null {
             return rewrite_failure(dir, change, original, host::Cause.system(saved.error), io)
         }
     }
-    for i in 0..<staged.len() {
-        let moved: !std::IoError = fs::rename(staged[i].temporary, staged[i].target_path, io)
-        if moved.error != null {
-            let change: SourceRewrite = changes[i]
-            return rewrite_failure(
-                dir,
-                change,
-                source_rewrite_path(dir, change.sub_path),
-                host::Cause.of(moved.error),
-                io,
-            )
+    // Catch conflicts across the package before the first rename. Recheck each
+    // target under its directory lock so concurrent commands cannot both win.
+    if staged.len() > 1 {
+        for file in staged {
+            if try file.needs_write(dir, changes, io) {}
         }
-        staged[i].temporary = ""
     }
+    for file in mut staged {
+        let change: SourceRewrite = changes[file.last]
+        let folder: String = path::dirname(file.target_path)
+        let opened: host::WrittenDir!host::SystemError = host::WrittenDir.open(folder)
+        if opened.error != null {
+            let cause: host::Cause = host::Cause.system(opened.error)
+            return rewrite_failure(dir, change, file.target_path, own cause, io)
+        }
+        let parent: host::WrittenDir = own opened
+        let doing = host::Doing.WriteSource{ file: change.name.clone(), dir: folder.clone() }
+        hold try parent.open_lock(doing, io) {
+            if try file.needs_write(dir, changes, io) {
+                let moved: !std::IoError = fs::rename(file.temporary, file.target_path, io)
+                if moved.error != null {
+                    return host::FileFailure.at(doing, moved.error)
+                }
+                file.temporary = ""
+            }
+        }
+    }
+}
+
+fn (file: StagedRewrite).needs_write(
+    dir: String,
+    changes: []SourceRewrite,
+    io: std::Io,
+) bool!host::FileFailure {
+    let change: SourceRewrite = changes[file.last]
+    let original: String = source_rewrite_path(dir, change.sub_path)
+    let resolved: ?String!std::IoError = present(original, io)
+    if resolved.error != null {
+        return rewrite_failure(dir, change, original, host::Cause.of(resolved.error), io)
+    }
+    if resolved != file.target_path {
+        return rewrite_failure(dir, change, original, host::Cause.SourceChanged, io)
+    }
+    let info: ?fs::Stat!std::IoError = fs::stat(file.target_path, io)
+    if info.error != null {
+        return rewrite_failure(dir, change, original, host::Cause.of(info.error), io)
+    }
+    let current: String!std::IoError = package::read_file(file.target_path, io)
+    if current.error != null {
+        return rewrite_failure(dir, change, original, host::Cause.of(current.error), io)
+    }
+    if current == change.text {
+        return false
+    }
+    if current != changes[file.first].before {
+        return rewrite_failure(dir, change, original, host::Cause.SourceChanged, io)
+    }
+    let after: ?fs::Stat!std::IoError = fs::lstat(file.target_path, io)
+    if after.error != null {
+        return rewrite_failure(dir, change, original, host::Cause.of(after.error), io)
+    }
+    if after != info {
+        return rewrite_failure(dir, change, original, host::Cause.SourceChanged, io)
+    }
+    if info == null || (info.mode & 0o222) == 0 {
+        return rewrite_failure(dir, change, original, host::Cause.PermissionDenied, io)
+    }
+    return true
 }
 
 fn save_rewrite(

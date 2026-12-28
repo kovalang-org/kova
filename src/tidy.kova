@@ -2,6 +2,7 @@
 //! another error; only a clean check may supply types, including their imports.
 
 import std
+import std::env
 import std::mem
 import kova_compiler::checker
 import kova_compiler::diag
@@ -142,6 +143,7 @@ fn (s: FixSnapshot).marks(only: ?String) List<SourceRewrite> {
                     sub_path: src.name.clone(),
                     name: own marked.file,
                     text: own marked.text,
+                    before: src.text.clone(),
                     written: written_at(src, file.pieces),
                     ..
                 },
@@ -163,9 +165,7 @@ fn (trial: mut CheckTrial)->tidy(
     io: std::Io,
 ) CheckAttempt!tables::RowError {
     var pending: ?Read = own read
-    var written = List<SourceRewrite>.new()
-    var slots = Map<String, usize>.new()
-    var pass: usize = 0
+    var edits = Tidy{ .. }
     for {
         var result: CheckAttempt = try trial->indexed(
             t,
@@ -176,46 +176,103 @@ fn (trial: mut CheckTrial)->tidy(
             mut kept,
             io,
         )
-        if !trial.input.tidy {
+        if !edits->advance(mut trial.input, mut result) {
             return result
-        }
-        match result {
-            CheckAttempt.Checked => {
-                let marks: List<SourceRewrite> = result.snapshot.marks(trial.input.tidy_file)
-                if marks.len() == 0 && written.len() == 0 {
-                    return result
-                }
-                // The current check already describes every staged edit. At
-                // the limit, return those texts and their remaining errors.
-                let done: bool = marks.len() == 0 || pass == APPLY_CAP
-                if !done {
-                    result.rewrites->append(own marks)
-                }
-                // Stage just the final text of each file, even when one mark
-                // exposed another in a later check.
-                for let change = result.rewrites->pop_first() {
-                    if !done {
-                        trial.input.inputs->stage(change)
-                    }
-                    let slot: ?usize = slots.get(change.name)
-                    if slot == null {
-                        slots->put(change.name.clone(), written.len())
-                        written->push(own change)
-                    } else {
-                        written[slot].text = own change.text
-                        written[slot].typed = written[slot].typed || change.typed
-                        written[slot].written->append(change.written)
-                    }
-                }
-                if done {
-                    result.rewrites = own written
-                    return result
-                }
-            }
-            _ => return result
         }
         trial.assets = CommandStd{ .. }
         kept.* = CheckIndex{ .. }
-        pass += 1
+    }
+}
+
+fn (input: CheckInput).wants_tidy(inv: checker::CheckInventory, io: std::Io) bool {
+    return !input.release && !inv.enabled && env::get("KOVA_INTERNAL_TIDY", io) == "1"
+}
+
+// Builds keep code alongside their index. After a change, start selection
+// again with the staged texts, never with a previous pass's reads or code.
+fn (input: mut CheckInput)->check_program(
+    resolved: ResolvedTarget,
+    reuse_code: bool,
+    prepared: own ?Read,
+    assets: mut CommandStd,
+    code: mut CodeReuse,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) CheckAttempt {
+    input.tidy = input.wants_tidy(inv, io)
+    var pending: ?Read = own prepared
+    var edits = Tidy{ .. }
+    for {
+        if reuse_code {
+            code.* = input.code_reuse(mut assets, resolved, io)
+        }
+        let first: CheckAttempt = input.run_with_library(
+            mut assets,
+            mem::replace(mut pending, null),
+            mut inv,
+            io,
+        )
+        var result: CheckAttempt = input.rounds_after(
+            own first,
+            mut assets,
+            code.place,
+            mut code.filler,
+            mut inv,
+            io,
+        )
+        if !edits->advance(mut input, mut result) {
+            code->take_index(
+                mut assets,
+                result.leaves_no_index(assets.index_said && !input.report_format),
+                io,
+            )
+            return result
+        }
+        assets.* = CommandStd{ .. }
+        code.* = CodeReuse{ .. }
+    }
+}
+
+struct Tidy {
+    written: List<SourceRewrite> = List<SourceRewrite>.new(),
+    slots: Map<String, usize> = Map<String, usize>.new(),
+    pass: usize = 0,
+}
+
+// Keep the first input and last checked output of each file, including
+// layout and types. Only a new mark calls for another check.
+fn (edits: mut Tidy)->advance(input: mut CheckInput, result: mut CheckAttempt) bool {
+    if !input.tidy {
+        return false
+    }
+    match result {
+        CheckAttempt.Checked => {
+            let marks: List<SourceRewrite> = result.snapshot.marks(input.tidy_file)
+            let again: bool = marks.len() != 0 && edits.pass < APPLY_CAP
+            if again {
+                result.rewrites->append(own marks)
+            }
+            for let change = result.rewrites->pop_first() {
+                // A JavaScript library gets one more check with its wrappers.
+                if again || result.javascript != null {
+                    input.inputs->stage(change)
+                }
+                let slot: ?usize = edits.slots.get(change.name)
+                if slot == null {
+                    edits.slots->put(change.name.clone(), edits.written.len())
+                    edits.written->push(own change)
+                } else {
+                    edits.written[slot].text = own change.text
+                    edits.written[slot].typed = edits.written[slot].typed || change.typed
+                    edits.written[slot].written->append(change.written)
+                }
+            }
+            if !again {
+                result.rewrites = mem::replace(mut edits.written, List<SourceRewrite>.new())
+            }
+            edits.pass += 1
+            return again
+        }
+        _ => return false
     }
 }
