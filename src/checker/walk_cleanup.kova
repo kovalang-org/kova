@@ -5,13 +5,13 @@
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::tables
+import std
 
 struct WalkTemp {
-    expr: u32,
     type: checked::Type,
     live: bool = true,
     recorded: bool = false,
-    taken: ?checked::ExprId = null,
+    taken: bool = false,
 }
 
 struct WalkScope {
@@ -30,10 +30,9 @@ struct WalkCleanup {
     claims: List<usize> = List<usize>.new(),
     result: usize = 0,
     projection: ?checked::ExprId = null,
-    member: u32 = 0,
     owner: ?checked::ExprId = null,
     fields: List<checked::Part> = List<checked::Part>.new(),
-    actions: List<WalkDrop> = List<WalkDrop>.new(),
+    unrecorded_drop: bool = false,
 }
 
 fn (d: mut WalkCleanup)->reset() {
@@ -42,24 +41,10 @@ fn (d: mut WalkCleanup)->reset() {
     d.claims->clear()
     d.result = 0
     d.projection = null
-    d.actions->clear()
+    d.unrecorded_drop = false
     d.unfinished->clear()
-    d.member = 0
     d.owner = null
     d.fields->clear()
-}
-
-struct WalkDrop {
-    tag: u64,
-    id: u32,
-    type: checked::Type,
-    missing: u32,
-    guarded: bool,
-    taken: ?checked::ExprId = null,
-}
-
-fn (d: mut WalkCleanup)->action(tag: u64, id: u32, t: checked::Type, missing: u32, guarded: bool) {
-    d.actions->push(WalkDrop{ tag: tag, id: id, type: t, missing: missing, guarded: guarded, .. })
 }
 
 fn (d: mut WalkCleanup)->transfer() {
@@ -108,7 +93,7 @@ fn (s: mut Walk)->droppable(b: BodyInput, t: checked::Type, view: bool) bool {
     return true
 }
 
-fn (s: mut Walk)->temporary(b: BodyInput, e: ast::ExprRef, k: ast::ExprKind, t: checked::Type) {
+fn (s: mut Walk)->temporary(b: BodyInput, k: ast::ExprKind, t: checked::Type) {
     if !s.running() {
         return
     }
@@ -122,7 +107,7 @@ fn (s: mut Walk)->temporary(b: BodyInput, e: ast::ExprRef, k: ast::ExprKind, t: 
             // A read leaves the owner live. Only a consuming sink will
             // turn the pending projection into a take and exclude it.
             if s.drops.result != 0 || (s.view && s.path == 0) {
-                s->temporary_field(b, e.index)
+                s->temporary_field(b)
             }
             if s.drops.result != 0 {
                 s.view = true
@@ -149,27 +134,27 @@ fn (s: mut Walk)->temporary(b: BodyInput, e: ast::ExprRef, k: ast::ExprKind, t: 
             _ => {}
         }
     }
-    s.drops.stack->push(WalkTemp{ expr: e.index, type: t, .. })
+    s.drops.stack->push(WalkTemp{ type: t, .. })
     s.drops.result = s.drops.stack.len()
 }
 
-fn (d: mut WalkCleanup)->temps(first: usize, end: usize, tag: u64) {
-    var i: usize = end
-    for i > first {
-        i -= 1
-        let temp: WalkTemp = d.stack[i]
+// Owner rows cover recorded temporaries. One live exception anywhere in
+// the body is enough to rule out the binding-only cleanup plan.
+fn (d: mut WalkCleanup)->check_temps(first: usize) {
+    if d.unrecorded_drop {
+        return
+    }
+    for temp in d.stack[first..] {
         if temp.live && !temp.recorded {
-            d->action(tag, temp.expr, temp.type, 0, false)
-            if temp.taken != null {
-                d.actions[d.actions.len() - 1].taken = temp.taken
-            }
+            d.unrecorded_drop = true
+            return
         }
     }
 }
 
 fn (d: mut WalkCleanup)->finish(mark: usize, emit: bool) {
     if emit {
-        d->temps(mark, d.stack.len(), 1)
+        d->check_temps(mark)
     }
     d.stack->keep_first(mark)
     d.result = 0
@@ -182,48 +167,38 @@ fn (s: Walk).writer_open(slot: usize) bool {
     return !local.state.owes_nothing && (local.state.live || local.state.maybe)
 }
 
-fn (s: mut Walk)->drop_locals(b: BodyInput, first: usize, end: usize, tag: u64) {
-    var i: usize = end
+fn (s: mut Walk)->check_writers(first: usize) {
+    var i: usize = s.locals.len()
     for i > first {
         i -= 1
-        let l: WalkLocal = s.locals[i]
-        // An unfinished writer may leave only along a failure edge
-        // (temporary tag 6, local tag 7). All other live exits
-        // are reported as an unfinished writer.
-        if l.writer && tag != 7 && s.writer_open(i + 1) {
+        if s.locals[i].writer && s.writer_open(i + 1) {
             s.drops.unfinished->push(i + 1)
             s->stop_for(Stop.UnfinishedWriter)
-        }
-        let mixed: bool = l.state.loan == u32(i + 1) * 2 && l.state.maybe
-        if (
-            l.owned
-            && (l.state.live || l.state.maybe)
-            && s->droppable(b, l.type, l.state.loan != 0 && !mixed)
-        ) {
-            s.drops->action(tag, u32(i + 1) * 2, l.type, l.state.missing, l.state.maybe)
         }
     }
 }
 
+enum WalkExit implements std::Equality {
+    Success,
+    Failure,
+}
+
 // Alternate exits inspect live state without consuming the fallthrough
-// stack. Temps of an outer match outlive the locals of the selected arm.
-fn (s: mut Walk)->unwind(b: BodyInput, through: usize, tag: u64) {
+// stack. Only a failure may leave a writer unfinished.
+fn (s: mut Walk)->unwind(through: usize, exit: WalkExit) {
     if !s.running() {
         return
     }
-    var top: usize = s.locals.len()
-    var end: usize = s.drops.stack.len()
-    var i: usize = s.drops.scopes.len()
-    for i > through {
-        i -= 1
-        let scope: WalkScope = s.drops.scopes[i]
-        s.drops->temps(scope.temps, end, tag)
-        s->drop_locals(b, scope.base, top, tag + 1)
-        top = scope.base
-        end = scope.temps
+    if through < s.drops.scopes.len() {
+        s.drops->check_temps(s.drops.scopes[through].temps)
+    }
+    if exit == WalkExit.Failure {
+        return
     }
     if through == 0 {
-        s->drop_locals(b, 0, top, tag + 1)
+        s->check_writers(0)
+    } else if through < s.drops.scopes.len() {
+        s->check_writers(s.drops.scopes[through].base)
     }
 }
 
