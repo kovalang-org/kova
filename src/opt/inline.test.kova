@@ -776,3 +776,54 @@ test "a splice bounds a runtime call's scratch, not an address the callee stores
     }
     testing::expect(starts == 1 && ends == 1)
 }
+
+test "a spliced signed division needs only the check its literal divisor can fail" {
+    let ty: Lane = sized(true, 8)
+    var callee: PassGraph = entry_body([ty, ty], ty)
+    let pair: [2]ValueId = [FIRST, SECOND]
+    let nonzero: BlockId = callee->guard(Predicate.Nonzero{ value: SECOND })
+    let fits: BlockId = callee->guard(Predicate.Fits{ kind: Arithmetic.Div, pair: pair })
+    callee->ret(
+        callee.g->emit(
+            ty,
+            Op.Arithmetic{
+                kind: Arithmetic.Div,
+                pair: pair,
+                checked_at: nonzero,
+                overflow_at: fits,
+            },
+        ),
+    )
+    for bits in [_]u64([0, 255, 128, 7]) {
+        var s = Splices.new()
+        try s->keep(callee, false)
+        var b: PassGraph = entry_body([ty], ty)
+        let by: ValueId = b.g->emit(ty, Op.Iconst{ bits: bits })
+        let row = core::CallRow{
+            callee: 0,
+            args: b.p->add_values([FIRST, by]),
+            site: b->site(7, false),
+            ..
+        }
+        b->ret(b.g->emit(ty, Op.Call{ call: b.p->add_call(row) }))
+        let out: Spliced = try s->splice(b)
+        testing::expect(out.counts.spliced == 1 && out.b.checks() == 2)
+        var ix = Index.new()
+        try out.b.g.verify_local(out.b.p, out.b.sig, [], mut ix)
+        for block in out.b.g.block_rows() {
+            let term: ?Term = block.term
+            match term {
+                Term.Check => {
+                    let pred: Predicate = out.b.p.check(term.pred)
+                    let passes: bool = pred.literal_divisor_passes(out.b.g, ix)
+                    match pred {
+                        Predicate.Nonzero => testing::expect(passes == (bits != 0))
+                        Predicate.Fits => testing::expect(passes == (bits != 255))
+                        _ => panic("unexpected division check")
+                    }
+                }
+                null, _ => {}
+            }
+        }
+    }
+}
