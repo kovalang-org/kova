@@ -185,11 +185,14 @@ def selections(kova):
         folder = 'src/low'
         a, b = (f'{folder}/{name}.test.kova' for name in ('one', 'two'))
         (root / a).write_text('import std::testing\n\ntest "first" {\n    testing::expect(answer() == 3)\n}\n')
-        (root / b).write_text('fn answer() i32 {\n    return BASE\n}\n\ntest "second" {}\n')
+        (root / b).write_text('fn answer() i32 {\n    return BASE\n}\n\nconst EXPECTED: i32 = 3\n\ntest "second" {}\n')
         compare('.')
         compare(folder)
         compare(a)
         compare(b)
+        compare(a, reuse=True)
+        # Pull a sibling's constant into the slice, not the test that follows it.
+        (root / a).write_text((root / a).read_text().replace('== 3', '== EXPECTED'))
         compare(a, reuse=True)
         compare(folder, reuse=True)
         compare('--name=first', folder)
