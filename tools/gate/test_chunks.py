@@ -209,7 +209,7 @@ class Chunks(unittest.TestCase):
                                        'tls-suites', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'mixed-fuzz', 'matrix',
                                        'release-compile', 'facts', 'facts-probes', 'facts-matrix', 'facts-value',
                                        'core-acceptance', 'core-lox', 'linux-arm64-16k', 'runtime-conformance',
-                                       'build-pairs', 'std-pack', 'std-pack-diff'})
+                                       'build-pairs', 'lsp', 'std-pack', 'std-pack-diff'})
 
     def test_compile_sweep_runs_only_its_lane_over_the_scope(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:

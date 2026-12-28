@@ -239,6 +239,7 @@ ROUTES = (
     # Match whole std files: declarations as well as comments affect search and lookup.
     Route('doc lookup and search', r'(?s)(?:src/doc_(?:api|command|search|topics)(?:\.test)?\.kova'
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
+    Route('language server', r'(?:tools/lsp/|src/lsp[./_])', fast=frozenset({'lsp'}), gate=frozenset({'lsp'})),
     Route('CLI output contract', KOVA_CLI + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
           fast=frozenset({'cli-smoke'})),
     Route('compile-only targets', r'src/target/target\.kova$', cases=('=compile_only_target',)),
@@ -350,7 +351,7 @@ GATE_ALWAYS = ('python-tests', 'kova-check',
                'macos-arm64', 'browser-wasm', 'c-table-parity')
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
-                  'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
+                  'ownership-fuzz', 'value-fuzz', 'lsp', 'tls-suites', 'bench', 'runtime-conformance')
 FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'mixed-fuzz', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k',
              'std-pack', 'std-pack-diff')
@@ -377,6 +378,7 @@ LANE_PATHS = {
     'case-classes': RUNNER_CODE,
     **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
                      'written-static', 'release-compile'), RUNNER_CODE),
+    'lsp': r'tools/lsp/.*\.py$',
     'difftest': r'tools/difftest[^/]*\.(?:py|jsonl)$',
     'runtime-conformance': r'tools/runtime_conformance\.py$',
     'check-docs': r'tools/check_docs\.py$',
@@ -628,7 +630,7 @@ def python_step(folder):
 PYTHON_ONLY = {python_step(folder): folder for folder in python_suites(None, full=True)}
 NATIVE_STEPS = {
     'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes',
-    'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+    'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'lsp', 'difftest',
     'core', 'probes', 'std-check', 'std-docs', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS,
 }
 FAST_ONLY = sorted({
@@ -1084,6 +1086,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('docs', extra.get('docs', '--only=docs'),
             [*heavy, 'bash', '-ec', 'python3 -B tools/check_docs_integration.py "$1"; python3 -B tools/check_docs.py "$1"',
              'docs', dev])
+    if selected('lsp'):
+        add('lsp', extra.get('lsp', '--only=lsp'),
+            [*heavy, sys.executable, '-B', 'tools/lsp/sessions.py', dev],
+            validate=lambda lines: [error] if (error := require(lines, 'lsp: 2 sessions passed from seed 0')) else [])
     if wants_cli:
         add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
             [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', dev, str(scratch / 'cli-smoke')])

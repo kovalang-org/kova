@@ -712,7 +712,7 @@ STAGES = (
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'hand-probes', 'tls-suites', 'native-accept',
                               'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'browser-wasm', 'bench', 'difftest', 'check-docs', 'facts-value',
-                              'runtime-conformance', 'c-table-parity', 'build-pairs', *STD_CASES)),
+                              'runtime-conformance', 'c-table-parity', 'build-pairs', 'lsp', *STD_CASES)),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
 
@@ -880,6 +880,7 @@ def plan(cfg):
                              '; '.join(dict.fromkeys(lanes.get('native-probes', []) + lanes.get('runtime-probes', [])))
                              ) if probes else (False, 'not triggered')
     rows['native-accept'] = triggered('native-accept', 'traced native acceptance, both program tiers')
+    rows['lsp'] = triggered('lsp', '20 editor sessions checked against clean copies')
     rows['bench'] = triggered('bench', f'{len(BENCHMARKS)} benchmark status builds' + verified)
     rows['tls-suites'] = triggered('tls-suites', 'every default suite and fuzz target')
     rows['hand-probes'] = triggered('hand-probes', 'hand-written soundness probes in all required modes')
@@ -1015,7 +1016,7 @@ CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap'
 CANDIDATE_LANES = {
     'kova-check', 'difftest', 'browser-wasm', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
     'native-accept', 'bench', 'tls-suites', 'build-pairs', 'hand-probes', 'ownership-fuzz',
-    'value-fuzz', 'mixed-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
+    'value-fuzz', 'mixed-fuzz', 'lsp', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
 COMPILER_LANES = CANDIDATE_LANES | {'compiler-package'}
@@ -1340,7 +1341,7 @@ def batch(g):
     jobs = {
         'python-tests': partial(python_tests, g),
         'compiler-package': partial(compiler_package, g, kova),
-        'kova-check': partial(kova_check, g, check_paths),
+        'kova-check': partial(kova_check, g, check_paths, None if cfg.get('full') else cfg.get('mixed_seed', 0)),
         'case-containment': partial(g.check, 'case-containment',
                                     [*CASE_RUNNER, '--check-containment'],
                                     validate=lambda lines: [None if confirmation in lines else 'missing ' + confirmation]),
@@ -1378,6 +1379,10 @@ def batch(g):
         return CaseLanes(g, selected, CASE_JOBS)
 
     checks = {}
+    if 'lsp' in runs:
+        checks['lsp'] = partial(
+            g.check, 'lsp', [sys.executable, '-B', ROOT / 'tools/lsp/sessions.py', kova, '--sessions=20'], cwd=ROOT, cpus=2,
+            validate=lambda lines: [verdicts.require(lines, 'lsp: 20 sessions passed from seed 0', candidates='lsp:')])
     if 'difftest' in runs:
         verified = verify_lowered(cfg, 'difftest')
         flags = ['--verify-lowered'] if verified else []
@@ -1884,7 +1889,7 @@ def package_commands(g, lane, rebuilt):
     return errors
 
 
-def kova_check(g, scope):
+def kova_check(g, scope, worker_seed=None):
     """Check each case against its snapshot."""
     lane = 'kova-check'
     g.start(lane)
@@ -1896,7 +1901,8 @@ def kova_check(g, scope):
     if not failures:
         receipt = g.artifacts / lane / 'cases.jsonl'
         step = g.run(lane, 'run', [*CASE_RUNNER, g.candidate, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',
-                                   f'--report={receipt}', '--mode=check'],
+                                   f'--report={receipt}', '--mode=check',
+                                   *([] if worker_seed is None else [f'--worker-seed={worker_seed}'])],
                      kind='cases', suite_cap=True, evidence=(receipt,))
         import check_cases
         failures += step.errors() + check_cases.validate(receipt, scope, step.summary)

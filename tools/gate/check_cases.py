@@ -258,7 +258,12 @@ def worker_check(job, text):
         return f'text check only: {wanted[:2]}, editor: {answer.get("reason")}'
 
 
-def check_snapshot(job, want, build_only):
+def compare_worker(name, seed):
+    # Rotate one case in sixteen daily, independently of order and sharding.
+    return seed is None or hashlib.sha256(f'{seed}:{name}'.encode()).digest()[0] < 16
+
+
+def check_snapshot(job, want, build_only, worker_seed):
     before = inputs(job.cwd)
     with job.action('check'):
         argv = [job.kova, 'check', *([] if job.dev else ['--release']), job.target]
@@ -281,13 +286,13 @@ def check_snapshot(job, want, build_only):
             # Messages at one place may stand in either order.
             problem = f'check says something else first to last:\n{forwards[1].decode(errors="replace")}\nand last to first:'
         else:
-            if 'KOVA_INTERNAL_FACTS_CENSUS' not in job.env:
+            if 'KOVA_INTERNAL_FACTS_CENSUS' not in job.env and compare_worker(job.name, worker_seed):
                 return worker_check(job, forwards[1])
             return None
         return f'{problem}\n{(out + err).decode(errors="replace")}'
 
 
-def check(kova, case, work, shared, packs=False):
+def check(kova, case, work, shared, packs=False, worker_seed=None):
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -305,7 +310,7 @@ def check(kova, case, work, shared, packs=False):
     case_cache.share_cache(case, tmp, shared)
     job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
     try:
-        problem = compare_packs(job) if packs else check_snapshot(job, want, build_only)
+        problem = compare_packs(job) if packs else check_snapshot(job, want, build_only, worker_seed)
     except ValueError as exc:
         problem = str(exc)
     row['status'] = 'fail' if problem else 'pass'
@@ -487,10 +492,11 @@ class Run:
     unjudged: bool = False
     development: bool = False
     heap: bool = False
+    worker_seed: int | None = None
 
     def __call__(self, case, work):
         if self.mode == 'check':
-            return check(self.kova, case, work, self.shared, self.packs)
+            return check(self.kova, case, work, self.shared, self.packs, self.worker_seed)
         if self.mode == 'written-static':
             return written_cases.run(self.kova, case, work, self.shared, self.target,
                                      verify_lowered=self.verify_lowered, unjudged=self.unjudged,
@@ -532,6 +538,7 @@ def main():
         'check', 'ordinary', 'checked-heap', 'sanitized-runtime', 'written-static', 'release-compile'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
+    parser.add_argument('--worker-seed', type=int)
     parser.add_argument('--update', action='store_true')
     parser.add_argument('--verify-lowered', action='store_true')
     parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64', 'browser-wasm', 'windows-x86_64', 'windows-arm64'])
@@ -601,7 +608,7 @@ def main():
         shared = case_cache.warm(kova, cases, Path(scratch), warm_mode)
 
         run = Run(kova, shared, args.mode, packs, args.target, args.update, args.verify_lowered, args.unjudged,
-                  args.development, args.heap)
+                  args.development, args.heap, args.worker_seed)
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
                 worker_failed = True

@@ -7,12 +7,12 @@ Run server_test.py KOVA [--typing] on POSIX. The longer test types through
 import json
 import os
 from pathlib import Path
-from queue import Queue
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
 from time import monotonic, sleep
+
+from client import Client
 
 
 def worker():
@@ -59,37 +59,19 @@ def worker():
     print(json.dumps(dict(checked=True, errors=errors)))
 
 
-def receive(pipe, queue, limit):
-    while header := pipe.readline():
-        length = int(header.split(b':')[1])
-        assert pipe.readline() == b'\r\n'
-        queue.put(json.loads(pipe.read(length)))
-        limit -= 1
-        if limit == 0:
-            return
-    queue.put(None)
-
-
 def run(exe, root, mode):
     env = dict(os.environ, WRITE_FIRST='1' if mode == 'wire' else '',
                KOVA_INTERNAL_LSP_WORKER=str(Path(__file__).resolve()))
     proc = subprocess.Popen([exe, 'lsp'], stdin=-1, stdout=-1, env=env)
-    messages = Queue()
-    # Stop after initialization and opening both files to simulate a lost reader.
-    limit = 5 if mode in ('disconnect', 'backpressure', 'death') else 0
-    Thread(target=receive, args=(proc.stdout, messages, limit), daemon=True).start()
+    client = Client(proc, root, False)
     a, b = [(root / 'src' / f'{name}.kova').as_uri() for name in 'ab']
     started, release = root / 'started', root / 'release'
 
     def send(method, **data):
-        frame(json.dumps(dict(jsonrpc='2.0', method=method, **data)).encode())
-
-    def frame(body):
-        proc.stdin.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
-        proc.stdin.flush()
+        client.send(method=method, **data)
 
     def read():
-        msg = messages.get(timeout=6)
+        msg = client.receive(monotonic() + 6)
         assert msg is not None, proc.poll()
         return msg
 
@@ -198,7 +180,7 @@ def run(exe, root, mode):
             new = read()['id']
             assert old != new
             for key, target in [(new, 'linux-arm64'), (old, 'linux-x86_64')]:
-                frame(json.dumps(dict(jsonrpc='2.0', id=key, result=[dict(target=target)])).encode())
+                client.send(id=key, result=[dict(target=target)])
             opened(a, 'settings')
             assert diagnostics()['diagnostics'][0]['message'].startswith('linux-arm64')
             return
@@ -297,9 +279,10 @@ def run(exe, root, mode):
             times = [start]
             while monotonic() < start + 30:
                 change(f'typing {version}')
-                sleep(.05)
-                while not messages.empty():
-                    d = diagnostics()
+                deadline = monotonic() + .05
+                while msg := client.receive(deadline):
+                    assert msg['method'] == 'textDocument/publishDiagnostics', msg
+                    d = msg['params']
                     assert d['uri'] == b and d['diagnostics']
                     times.append(monotonic())
             gaps = [y - x for x, y in zip(times, times[1:] + [monotonic()])]
@@ -360,7 +343,7 @@ def run(exe, root, mode):
                 change('ok')
                 diagnostics()
                 diagnostics()
-            frame(b'{')
+            client.frame(b'{')
             assert read()['error']['code'] == -32700
             pos = dict(line=0, character=0)
             send('textDocument/codeAction', id=3, params=dict(textDocument=dict(uri=a), range=dict(start=pos, end=pos)))

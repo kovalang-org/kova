@@ -132,7 +132,7 @@ SUMMARY = re.compile(
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'(?:orders|reuse|record-cost|test-passes): (?:passed\b|\d+ failed$)|record-cost: .*: lower the limit|checker-size: |written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|probes|units|tls-suites|times):|'
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
-    rf'facts census:|CLI smoke:|difftest:|{BROWSER_PREFIXES}|'
+    rf'facts census:|CLI smoke:|lsp:|difftest:|{BROWSER_PREFIXES}|'
     r'tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|known_answers:|ordinary:|mixed:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'

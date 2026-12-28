@@ -211,6 +211,12 @@ class Routing(unittest.TestCase):
         for route in t.ROUTES:
             self.assertLessEqual(route.gate, set(t.GATE_TRIGGERED), route.why)
 
+    def test_editor_and_server_changes_run_both_session_profiles(self):
+        for path in ('tools/lsp/sessions.py', 'src/lsp/server.kova', 'src/lsp_worker.kova'):
+            diff = Diff((path,))
+            self.assertIn('lsp', steps(diff)[0])
+            self.assertIn('lsp', t.gate_lanes(diff))
+
     def test_kova_behavior_routes_cover_the_corresponding_contracts(self):
         for path, contract in (
             ('checker/rules_moves.kova', 'move, view or spawn rules'), ('checker/rules_operators.kova', 'value walks'),
@@ -2184,7 +2190,7 @@ class GatePlan(unittest.TestCase):
         self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, mixed-fuzz, facts-matrix, release-compile, facts-probes, facts, '
                                     'sanitized-runtime, written-static, core-acceptance, core-lox, hand-probes, '
                                     'tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
-                                    'runtime-conformance, build-pairs, std-pack, std-pack-diff')
+                                    'runtime-conformance, build-pairs, lsp, std-pack, std-pack-diff')
 
     def test_dry_run_selects_hand_probes_only_in_full(self):
         self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))

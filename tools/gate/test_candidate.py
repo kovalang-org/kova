@@ -42,11 +42,12 @@ class Candidate(unittest.TestCase):
             g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', shard='checks'), 'commit')
             step = batch.Step('kova-check', 'run', 0, 1, 1, ['cases: cgroup v2 containment ready'])
             with patch.object(g, 'run', return_value=step) as run, patch('check_cases.validate', return_value=[]):
-                self.assertTrue(batch.kova_check(g, {'hello': Path(tmp)}))
+                self.assertTrue(batch.kova_check(g, {'hello': Path(tmp)}, worker_seed=10))
             runner = [batch.sys.executable, '-B', chunks.PYTHON_RUNNER]
             containment, check, std = (call.args[2] for call in run.call_args_list)
             self.assertEqual(containment, [*runner, '--check-cgroups'])
             self.assertEqual(check[:4], [*runner, g.candidate])
+            self.assertIn('--worker-seed=10', check)
             self.assertEqual(std, [g.candidate, 'check', '--release', '--std=lib/std', 'lib/std'])
 
     def test_native_and_nested_facts_probes_inherit_the_same_verified_pair(self):
@@ -213,7 +214,7 @@ class Candidate(unittest.TestCase):
             self.assertTrue(g.candidate.with_name('kova-runtime').is_dir())
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
-                'ownership-fuzz', 'value-fuzz')
+                'ownership-fuzz', 'value-fuzz', 'lsp')
         full = (*batch.CASE_LANES, 'difftest', 'browser-wasm', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix', 'mixed-fuzz',
                 'native-accept', 'core', 'core-acceptance', 'core-lox', *batch.STD_CASES, 'build-pairs')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
@@ -399,6 +400,11 @@ class Candidate(unittest.TestCase):
             for lane in ('bench-example', 'native-accept-dev', 'native-accept-release'):
                 with self.assertRaisesRegex(ValueError, 'lowered verification'):
                     g.run(lane, 'bad', [g.candidate])
+
+    def test_editor_comparison_rotates_without_sampling_the_snapshot_check(self):
+        self.assertTrue(check_cases.compare_worker('hello', None))
+        self.assertTrue(check_cases.compare_worker('hello', 10))
+        self.assertFalse(check_cases.compare_worker('hello', 11))
 
     def test_check_lanes_without_installed_runners(self):
         root = Path(self.enterContext(TemporaryDirectory()))
