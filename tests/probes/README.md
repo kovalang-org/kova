@@ -51,7 +51,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Stand-in ELF, runtime archive closure and execution | `static-runtime` |
 | Written ELF function symbols | `static-symbols` |
 | Constants' read-only storage, one copy per program | `static-constants` |
-| Views, addressable places and function results | `nullable,nested-,view-` |
+| Views, addressable places and function results | `nullable,nested-,view-,item-views` |
 | Closures, interfaces and function values | `generic-code` |
 | Reuse of cached C objects across builds and checkouts | `c-object-reuse` |
 | The file of an earlier build's work: many processes that write, use, damage and replace one | `reuse-file` |

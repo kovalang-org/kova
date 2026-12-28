@@ -348,7 +348,44 @@ fn (w: mut BodyLowering)->lent_argument(
         Lies.Raw => return false
         Lies.Frame => return size > INLINE_BYTES
         Lies.Behind => return true
+        Lies.Item => {
+            if !try w.only_reads(m, body, row, call, ty) {
+                return false
+            }
+            // `call_result_home` gives the result a slot, or a `try`'s place in one or in the
+            // caller's home: never the storage the item lies in.
+            let home: ?Repr = call.home
+            if home != null {
+                let address: ?ValueId = home.address()
+                if address != null && !w.graph.in_home(address, w.result_output()) {
+                    panic("internal compiler error: a call's result is written over what it reads")
+                }
+            }
+            return true
+        }
     }
+}
+
+// Whether a call given a view of raw memory can't write there: all it takes are read-only views of
+// that one type.
+fn (w: BodyLowering).only_reads(
+    m: checked::Module,
+    body: Lowered,
+    row: checked::Boundary,
+    call: CallTurn,
+    ty: checked::ValueType,
+) bool!LowerFault {
+    for other in m.bodies.fact_rows().boundaries_at(body.facts, row.site) {
+        if other.role != checked::BoundaryRole.Argument {
+            continue
+        }
+        let input: checked::ValueRow = try value_of(m.bodies, body, other.input)
+        let formal: checked::ValueType = try w.call_formal(m, call, other, input.source)
+        if other.write_back || formal.source != ty.source || formal.mode != ty.mode {
+            return false
+        }
+    }
+    return true
 }
 
 // Where the bytes of a checked place are.
@@ -359,6 +396,8 @@ enum Lies {
     Frame,
     // Behind an address: a borrowed value, or an item of a list.
     Behind,
+    // Where `ptr::item` views it: raw memory only its own function answers for.
+    Item,
 }
 
 fn (w: mut BodyLowering)->place_lies(
@@ -385,7 +424,8 @@ fn (w: mut BodyLowering)->place_lies(
                 id = checked::OccId{ index: id.index + 1 }
                 let base: checked::ValueRow = try value_of(m.bodies, body, id)
                 match place.projection.step {
-                    checked::Step.Indirection, checked::Step.RawItem => return Lies.Raw
+                    checked::Step.Indirection => return Lies.Raw
+                    checked::Step.RawItem => return Lies.Item
                     checked::Step.Item => {
                         let decl: ?checked::TypeDecl = m.declaration(base.source)
                         if decl == null || decl.array == null {
