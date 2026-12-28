@@ -11,8 +11,36 @@ import kova_compiler::lexer
 import kova_compiler::parser
 import kova_compiler::tables
 
-// Amortise a worker and its formatter over at least this many files.
-const FILES_PER_WORKER: usize = 32
+// About 5 ms of parsing and formatting, against 1 ms to start a worker and warm it up. A few
+// milliseconds of history can hide other commands from the load sample: starting one worker too
+// many must then cost little.
+const BYTES_PER_WORKER: usize = 128 * 1024
+
+// One file can't be split, so the largest bounds how many workers have something to do. The last of
+// them may have less to read than that file, but not less than pays for it.
+fn worker_share(sources: []diag::Source, kept: []List<[2]u32>) usize {
+    var total: usize = 0
+    var share: usize = BYTES_PER_WORKER
+    for i, src in sources {
+        if i < kept.len() && kept[i].len() != 0 {
+            continue
+        }
+        total += src.text.len()
+        if src.text.len() > share {
+            share = src.text.len()
+        }
+    }
+    return (total + share - BYTES_PER_WORKER) / share
+}
+
+// Samples the load from before the files are lexed, or gives null if they are too little text for
+// a second worker. A file whose bodies are in `kept` doesn't count.
+fn file_budget(sources: []diag::Source, kept: []List<[2]u32>) ?host::Budget {
+    if worker_share(sources, kept) < 2 {
+        return null
+    }
+    return host::Budget.begin()
+}
 
 // Beyond four workers development spends more CPU and memory for little wall time.
 fn worker_limit(release: bool, limit: usize) usize {
@@ -57,14 +85,13 @@ fn formatted_files(
     release: bool,
     io: std::Io,
 ) List<tables::Unit>!parser::Error {
-    // Either reading or lexing can outlast a sample. The name scan gives
-    // even a very large package a fresh interval before the first worker.
+    // Lexing can outlast a sample. The name scan gives even a very large
+    // package a fresh interval before the first worker.
     var budget: host::Budget = own workers
-    budget->refresh()
     checker::lex_units(sources, [], mut lexed)
     budget->refresh()
     checker::declare_units(sources, lexed, mut declared)
-    budget->start(worker_limit(release, sources.len() / FILES_PER_WORKER))
+    budget->start(worker_limit(release, worker_share(sources, [])))
     let cpu = io.cpu()
     return try parallel_files(
         mut sources,

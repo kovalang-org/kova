@@ -1019,16 +1019,16 @@ fn (input: CheckInput).attempt(
     )
     // Test discovery parses imports and projected files before the slice is known.
     inputs.lines_later = input.selected_tests() == null && after_edit
-    // Sample across source discovery and lexing, before asking for any file workers.
-    var budget: ?host::Budget = null
-    if !input.skip_format && !after_edit && input.local.files.len() >= 2 * FILES_PER_WORKER {
-        budget = host::Budget.begin()
-    }
     let read: Read!std::IoError
     var layout: package::Layout = input.layout.clone() ?? package::Layout.new()
     if prepared != null && !prepared.needs_deps {
         read = own prepared
     } else if input.roots != null {
+        var prior: Read = own prepared ?? Read{ .. }
+        if after_edit {
+            // No worker reads files yet, so there is no load to sample.
+            prior.load = host::Budget.fixed(1)
+        }
         read = read_selected_with(
             input.dir,
             input.local.files,
@@ -1037,7 +1037,7 @@ fn (input: CheckInput).attempt(
             mut layout,
             input.internals,
             inputs,
-            own prepared ?? Read{ .. },
+            own prior,
             io,
         )
     } else {
@@ -1067,6 +1067,13 @@ fn (input: CheckInput).attempt(
         let overlay: ?ReplacedSource = input.inputs.replacement(sources[i].name)
         if overlay != null {
             sources[i].cast_at = overlay.cast_at
+        }
+    }
+    var budget: ?host::Budget = null
+    if !input.skip_format && !after_edit {
+        budget = own read.load
+        if budget == null {
+            budget = file_budget(sources, [])
         }
     }
     var plan: ?SlicePlan = mem::replace(mut assets.later.plan, null)
@@ -1179,11 +1186,6 @@ fn (input: CheckInput).attempt(
         looked_at_before = List<u8>.from(plan.index.headers())
         headers_changed = plan.headers_changed
         plan->split(mut sources, mut lexed)
-        // A slice may still fit such an edit, and then a check or test reads the edited files from
-        // the bodies an earlier one kept, on one thread.
-        if plan.limit != null && input.written_only && sources.len() >= 2 * FILES_PER_WORKER {
-            budget = host::Budget.begin()
-        }
     } else {
         looked_at_before = List<u8>.new()
         headers_changed = false
@@ -1216,7 +1218,6 @@ fn (input: CheckInput).attempt(
         && assets.later.compiler != null
         && shapes.len() == 0
         && declared.is_empty()
-        && budget == null
         && sources.len() > 1
     ) {
         // A lone edit has no earlier files to carry. Stop at the first slow lookup;
@@ -1246,9 +1247,18 @@ fn (input: CheckInput).attempt(
             edits->push(own spans)
         }
     }
+    // A slice may still fit such an edit, and then a check or test reads the edited files on one
+    // thread. A build reads them on workers only if enough of their text has no kept bodies.
+    if plan != null && plan.limit != null && input.written_only {
+        budget = file_budget(sources, edits)
+        if budget != null {
+            // This build reads every body, and its index will have them. Don't keep them twice.
+            blobs = null
+        }
+    }
     var formats = List<FileFormat>.new()
     let parsed: List<tables::Unit>!parser::Error
-    if budget != null && shapes.len() == 0 && sources.len() >= 2 * FILES_PER_WORKER {
+    if budget != null && shapes.len() == 0 {
         parsed = formatted_files(
             mut sources,
             mut lexed,
