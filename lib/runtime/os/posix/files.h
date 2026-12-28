@@ -909,29 +909,25 @@ KOVA_RT uint8_t kova_native_os_sync_dir(const kova_string *path, const char *at)
 // The most links a draft's path follows, Linux's, as a walk does.
 #define KOVA_DRAFT_HOPS 40
 
-// A hidden name for a draft of the file named `name`, `.<name>.<random>.draft`, into `out`,
-// of `KOVA_DRAFT_NAME` bytes: 0, or the secure generator's failure. The random part is
-// 96 bits, 16 letters, digits, `-` and `_`, so no other user guesses it; `name` is cut to 200
-// bytes, so the whole stays under Linux's 255.
-#define KOVA_DRAFT_NAME 256
-KOVA_FN kova_sys_error kova_draft_name(char *out, const char *name) {
+// `.<random>.draft`: 96 random bits, independent of the target so no name needs cutting.
+#define KOVA_DRAFT_RANDOM 16
+#define KOVA_DRAFT_NAME (1 + KOVA_DRAFT_RANDOM + sizeof ".draft")
+KOVA_FN kova_sys_error kova_draft_name(char *out) {
     static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    uint8_t bits[16];
+    uint8_t bits[KOVA_DRAFT_RANDOM];
     const kova_sys_error e = kova_sys_entropy(bits, sizeof bits);
     if (e != 0) return e;
-    char random[sizeof bits + 1];
-    for (size_t i = 0; i < sizeof bits; i++) random[i] = letters[bits[i] & 63];
-    random[sizeof bits] = 0;
-    snprintf(out, KOVA_DRAFT_NAME, ".%.200s.%s.draft", name, random);
+    out[0] = '.';
+    for (size_t i = 0; i < sizeof bits; i++) out[1 + i] = letters[bits[i] & 63];
+    memcpy(out + 1 + sizeof bits, ".draft", sizeof ".draft");
     return 0;
 }
 
-// A new hidden file in `dir` for a draft of the file named `name`, made with `O_EXCL` and
-// `mode` under the umask, its name into `hidden`, a new one each time one is taken: its
-// descriptor, or -1 with `errno` set.
-KOVA_FN int kova_draft_create(int dir, const char *name, char *hidden, mode_t mode) {
+// A new hidden file in `dir`, made with `O_EXCL` and `mode` under the umask, its name
+// into `hidden`, a new one each time one is taken: its descriptor, or -1 with `errno` set.
+KOVA_FN int kova_draft_create(int dir, char *hidden, mode_t mode) {
     for (int tries = 0; tries < 100; tries++) {
-        const kova_sys_error e = kova_draft_name(hidden, name);
+        const kova_sys_error e = kova_draft_name(hidden);
         if (e != 0) {
             errno = e;
             return -1;
@@ -949,9 +945,9 @@ KOVA_FN int kova_draft_create(int dir, const char *name, char *hidden, mode_t mo
 // default ACL, into `*mode`, and 0, or the failure: read from a hidden file made there and
 // removed at once, never written, as the umask can't be read without changing it for every
 // thread.
-KOVA_FN uint8_t kova_draft_default_mode(int dir, const char *name, mode_t asked, mode_t *mode) {
+KOVA_FN uint8_t kova_draft_default_mode(int dir, mode_t asked, mode_t *mode) {
     char probe[KOVA_DRAFT_NAME];
-    const int fd = kova_draft_create(dir, name, probe, asked);
+    const int fd = kova_draft_create(dir, probe, asked);
     if (fd < 0) return kova_os_failure(errno);
     struct stat st;
     const int r = kova_disk_fstat(fd, &st);
@@ -1061,7 +1057,7 @@ KOVA_RT int32_t kova_native_os_draft_open(const kova_string *path, bool private_
 #endif
     // A file system without unnamed files, as NFS: a hidden one.
     if (failure == 0 && fd < 0) {
-        fd = kova_draft_create(dfd, last, hidden, 0600);
+        fd = kova_draft_create(dfd, hidden, 0600);
         if (fd < 0) failure = kova_os_failure(errno);
     }
     // A hidden file made here, which a failure after it removes.
@@ -1105,7 +1101,7 @@ KOVA_RT uint8_t kova_native_os_draft_finish(int32_t fd, int32_t dir, const kova_
         file = S_ISREG(st.st_mode);
     }
     if (!private_file) {
-        if (failure == 0 && !file && temp->len > 0) failure = kova_draft_default_mode(dir, target, (mode_t)mode, &st.st_mode);
+        if (failure == 0 && !file && temp->len > 0) failure = kova_draft_default_mode(dir, (mode_t)mode, &st.st_mode);
         if (failure == 0 && (file || temp->len > 0) && kova_disk_fchmod(fd, st.st_mode & 0777) != 0) failure = kova_os_failure(errno);
     }
     if (failure == 0) failure = kova_os_sync(fd, at);
@@ -1124,7 +1120,7 @@ KOVA_RT uint8_t kova_native_os_draft_finish(int32_t fd, int32_t dir, const kova_
         snprintf(self, sizeof self, "%s/%d", kova_sys_fd_dir(), (int)fd);
         int linked = -1;
         for (int tries = 0; failure == 0 && linked != 0 && tries < 100; tries++) {
-            const kova_sys_error e = kova_draft_name(hidden, target);
+            const kova_sys_error e = kova_draft_name(hidden);
             if (e != 0) failure = kova_os_failure(e);
             else if ((linked = kova_disk_linkat(AT_FDCWD, self, dir, hidden, AT_SYMLINK_FOLLOW)) != 0 && errno != EEXIST) failure = kova_os_failure(errno);
         }

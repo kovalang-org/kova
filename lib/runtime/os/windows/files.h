@@ -1212,18 +1212,15 @@ KOVA_RT int32_t kova_native_os_draft_open(const kova_string *path, bool private_
     const bool rules_kept = failure == 0 && kova_keeps_rules(in);
     if (failure == 0 && (private_file || rules_kept)) failure = kova_rules_new(&rules, in, KOVA_PRIVATE, false, NULL, at);
     const size_t last = kova_path_last(p, p->units);
-    // `.<name>.<random>.draft`, the name cut so that the whole stays under Windows' 255.
-    wchar_t hidden[256] = L".";
-    const size_t cut = p->units - last < 200 ? p->units - last : 200;
-    const size_t units = 1 + cut + 1 + 20 + 6;
+    // `.<random>.draft`, independent of the target's UTF-16 length.
+    enum { random_units = 20, units = 1 + random_units + 6 };
+    wchar_t hidden[units] = L".";
     if (failure == 0) {
-        memcpy(hidden + 1, p->at + last, cut * sizeof *hidden);
-        hidden[1 + cut] = '.';
-        memcpy(hidden + 1 + cut + 1 + 20, L".draft", 6 * sizeof *hidden);
+        memcpy(hidden + 1 + random_units, L".draft", 6 * sizeof *hidden);
         NTSTATUS s;
         int tries = 100;
         do {
-            kova_random_letters(hidden + 1 + cut + 1, 20);
+            kova_random_letters(hidden + 1, random_units);
             s = kova_nt_open(&h, NULL, (struct kova_opening){
                 .in = in, .at = hidden, .units = units, .how = FILE_CREATE, .links = KOVA_LINK_ITSELF, .overlapped = true, .rules = rules.sd,
                 .access = FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE | READ_CONTROL | WRITE_DAC, .attributes = FILE_ATTRIBUTE_HIDDEN,
