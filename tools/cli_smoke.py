@@ -487,6 +487,8 @@ def measurement_layout(kova, work, env):
     build(KOVA_INTERNAL_LAYOUT_SEED='1').check_returncode()
     assert exe.read_bytes() != plain
     assert subprocess.run([exe], cwd=work, timeout=10).returncode == 17
+    bad = build(KOVA_INTERNAL_BRANCH_SEED='oops')
+    assert bad.returncode == 1 and bad.stderr == b'error: KOVA_INTERNAL_BRANCH_SEED: `oops` is not a whole number\n', bad
     bad = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
     assert bad.returncode == 1 and bad.stderr == b'error: KOVA_INTERNAL_LAYOUT_SEED: `oops` is not a whole number\n', bad
     order = work / 'order'

@@ -212,6 +212,9 @@ pub struct Emitter {
     pub counter_base: u32,
     // Another layout for measuring, 0 for the one shipped (`image::pad_code`).
     pub layout_seed: u64 = 0,
+    // Not 0: padding drawn from it follows each unconditional jump (`pad_jumps`).
+    pub branch_seed: u64 = 0,
+    branch_key: u64 = 0,
     // Where in a fetch line that starts the body.
     phase: usize = 0,
     counted: List<bool>,
@@ -251,6 +254,8 @@ pub fn Emitter.new() Emitter {
     return Emitter{
         counter_base: 0,
         layout_seed: 0,
+        branch_seed: 0,
+        branch_key: 0,
         phase: 0,
         counted: List<bool>.new(),
         check: false,
@@ -579,6 +584,12 @@ pub fn (w: mut Emitter)->x86_fragment(
         }
     }
     let loops: []LoopAlign = x.inner_loops()
+    if w.branch_seed != 0 {
+        w.branch_key = image::wyhash(
+            w.branch_seed,
+            u64.to_little_endian(image::spelling_hash(spelling)),
+        )
+    }
     w->shorten(m, loops)
     w.phase = 0
     if w.layout_seed != 0 && w.keeps_run(loops, m.insts.len()) {
@@ -2920,7 +2931,9 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
     w.tops->clear()
     w.most->clear()
     w.most->push(0)
+    var jumped: usize = 0
     for l in loops {
+        w->most_after_jumps(mut jumped, w.addresses[usize(l.first)] + 1)
         w.tops->push(w.addresses[usize(l.first)])
         var pad: usize = 0
         if l.skip == Skip.Short {
@@ -2935,6 +2948,7 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         }
         w.most->push(w.most[w.most.len() - 1] + pad)
     }
+    w->most_after_jumps(mut jumped, cold)
     fit(mut w.padding, n, 0)
     for k in 0..<n {
         let r: Rel = w.rels[k]
@@ -3079,6 +3093,62 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
     }
 }
 
+// The most padding `pad_jumps` may put after a jump.
+const MAX_JUMP_PADDING: usize = 15
+
+// Counts the padding `pad_jumps` may put after each unconditional jump from `k` on that ends before
+// `end`.
+fn (w: mut Emitter)->most_after_jumps(k: mut usize, end: usize) {
+    if w.branch_seed == 0 {
+        return
+    }
+    for k < w.rels.len() && w.rels[k].end < end {
+        if w.rels[k].long == 5 && w.jumps[k].form != JUMP_GONE {
+            w.tops->push(w.rels[k].end)
+            w.most->push(w.most[w.most.len() - 1] + MAX_JUMP_PADDING)
+        }
+        k.* += 1
+    }
+}
+
+// Pads after each unconditional jump from `k` on that ends before `end`, by bytes drawn from the
+// seed: control never falls into them, so only the places of the branches change. Returns the bytes
+// added.
+fn (w: mut Emitter)->pad_jumps(k: mut usize, end: usize) usize {
+    if w.branch_seed == 0 {
+        return 0
+    }
+    var shift: usize = 0
+    for k < w.jumps.len() {
+        let j: Jump = w.jumps[k]
+        if j.form == JUMP_GONE {
+            k.* += 1
+            continue
+        }
+        let after: usize
+        if j.form == JUMP_SHORT {
+            after = j.at + 1
+        } else {
+            after = j.at + 4
+        }
+        if after >= end {
+            break
+        }
+        k.* += 1
+        let opcode: u8 = w.e.code[j.at - 1]
+        if opcode != 0xe9 && opcode != 0xeb {
+            continue
+        }
+        let draw: u64 = image::wyhash(w.branch_key, u64.to_little_endian(u64(after)))
+        let pad = usize(draw % (u64(MAX_JUMP_PADDING) + 1))
+        if pad != 0 {
+            w.pads->push(Pad{ at: after, bytes: pad })
+            shift += pad
+        }
+    }
+    return shift
+}
+
 // An offset at a loop top is past the padding when it starts something there, before it when it
 // ends something there.
 fn padded(pads: []Pad, off: usize, starts: bool) usize {
@@ -3125,12 +3195,14 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
     w.pads->clear()
     var fits = false
     var shift: usize = 0
+    var jumped: usize = 0
     for l in loops {
         // The cold part starts at no boundary, and its loops needn't.
         if l.first >= w.cold {
             break
         }
         let at: usize = w.addresses[usize(l.first)]
+        shift += w->pad_jumps(mut jumped, at + 1)
         let top: usize = w.phase + at + shift
         var pad: usize = 0
         if l.skip != Skip.None {
@@ -3154,6 +3226,7 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
         w.pads->push(Pad{ at: at, bytes: pad })
         shift += pad
     }
+    shift += w->pad_jumps(mut jumped, w.boundary())
     if shift == 0 {
         if fits {
             return FETCH_LINE
