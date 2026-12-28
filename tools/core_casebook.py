@@ -612,7 +612,7 @@ class Workloads(Images):
 # Reviewed against the written snapshots, fixture assertions and the frozen
 # benchmark scoreboard at 535aabdc6cc8. The digest covers whole packages,
 # including the snapshots and the declarations of tests without snapshots.
-COLLECTIONS_DIGEST = 'be54a2cce0d3bb41bdb8c90c60e58a12fdb5f027357e7efe80e9d9b63fd3db57'
+COLLECTIONS_DIGEST = '2cedf1182aa0f52fb3bc215819a143c4f09d793529a311d15ec5bd4fea88f877'
 COLLECTIONS_RECEIPT = f'core casebook: collections source={COLLECTIONS_DIGEST} commands=78 native+LLVM'
 
 

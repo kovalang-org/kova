@@ -1,5 +1,5 @@
 // `Map<K, V>`: values of `V` found by keys of `K`, both of which it owns. Its entries are one list,
-// in the order they were put, including through removals, which leave holes until compaction. A
+// in the order they were put, including through removals, which can leave holes until compaction. A
 // `Table` finds a key for `m.at(key)` or `m->at(key)`, as it finds a set's items.
 import std
 import std::math
@@ -167,7 +167,7 @@ pub fn (m: mut Map<K, V>)->remove(key: K) ?V {
         return null
     }
     let e: usize = m.table.entry(s)
-    m.table->erase(s, e)
+    m.table->erase(s, e, mut m.list.count)
     let entry: MapEntry<K, V> = ptr::move_out(ptr::add(m.list.items, e))
     if m.table.holes >= m.len() {
         compact_entries(mut m.table, mut m.list, fn(row: MapEntry<K, V>) u64 {
@@ -299,8 +299,17 @@ fn (t: mut Table<K>)->erase_slot(s: usize) {
     }
 }
 
-fn (t: mut Table<K>)->erase(s: usize, e: usize) {
+fn (t: mut Table<K>)->erase(s: usize, e: usize, count: mut usize) {
     t->erase_slot(s)
+    // Reuse the last entry without a hole only when doing so cannot postpone clearing tombstones. A
+    // single group always has an empty slot. With more groups than entries, compact_entries would
+    // leave the index in place anyway. Otherwise keep counting holes: even a run of tail removals
+    // must eventually shorten probes through removed slots.
+    let groups: usize = t.groups.len()
+    if e +% 1 == count && (groups == 1 || groups > count) {
+        count.* = e
+        return
+    }
     let word: usize = e >> 6
     if word >= t.dead.len() {
         t->extend_dead(word +% 1)
@@ -323,14 +332,27 @@ fn (t: Table<K>).live(i: usize) bool {
     return word >= t.dead.len() || (ptr::item(t.dead.items, word) & (u64(1) << u64(i & 63))) == 0
 }
 
-// Close holes for into_list without touching the table, which is about to be dropped.
+// Visit the set bits of the live mask in order, ignoring bits beyond the last entry. No entry after
+// the bitmap can have been removed, so move that suffix as one run.
 fn pack_entries<K, E>(t: mut Table<K>, entries: mut List<E>) {
     var next: usize = 0
-    for i in 0..<entries.len() {
-        if t.live(i) {
+    for word in 0..<t.dead.len() {
+        var live: u64 = ~ptr::item(t.dead.items, word)
+        for live != 0 {
+            let i: usize = (word << 6) | math::trailing_zeros(live)
+            if i >= entries.len() {
+                break
+            }
             shift_entry(entries.items, i, next)
             next +%= 1
+            live &= live -% 1
         }
+    }
+    let suffix: usize = t.dead.len() << 6
+    if suffix < entries.len() {
+        let n: usize = entries.len() -% suffix
+        ptr::move_items(ptr::add(entries.items, next), ptr::add(entries.items, suffix), n)
+        next +%= n
     }
     entries.count = next
     t->forget_holes()
@@ -451,21 +473,21 @@ fn (m: mut Map<K, V>)->rebuild(size: usize) {
     })
 }
 
-// Rebuilding already visits every entry, so move each survivor to its new position in the same
-// pass. Only the entry list (not the probe path) reads the hole bitmap.
+// Index a dense run. When there are holes, close them in insertion order first.
 fn rebuild_entries<K, E>(t: mut Table<K>, entries: mut List<E>, size: usize, hash: fn(E) u64) {
-    t->reset(size, entries.len() -% t.holes)
-    var next: usize = 0
-    for i in 0..<entries.len() {
-        if t.live(i) {
-            shift_entry(entries.items, i, next)
-            let h: u64 = hash(ptr::item(entries.items, next))
-            t.fill(t.free(h), h, next)
-            next +%= 1
-        }
+    if t.holes != 0 {
+        pack_entries(mut t, mut entries)
     }
-    entries.count = next
-    t->forget_holes()
+    t->reset(size, entries.len())
+    for i in 0..<entries.len() {
+        let h: u64 = hash(ptr::item(entries.items, i))
+        let s: usize = t.free(h)
+        // No removals since reset: every free byte is 0xFF. Flip just the bits the tag clears.
+        let at: Ptr<Group<K>> = ptr::add(t.groups.items, s >> 3)
+        let change: u64 = ((h >> 57) ^ 0xFF) << (u64(s & 7) << 3)
+        ptr::write(at, Group<K>{ control: ptr::item(at, 0).control ^ change })
+        t.write_entry(s, i)
+    }
 }
 
 // The count of groups that holds `n` entries: a power of two, 7 entries to each group.
