@@ -1345,7 +1345,7 @@ fn (w: mut Emitter)->divide(op: Op, by: u8) {
             wraps = op.wraps
         }
         Op.MulHigh => {
-            w.e->mul_wide(x86_reg(by), op.signed)
+            w.e->mul_wide(x86_reg(by), op.signed, abi::X86Width.Qword)
             return
         }
         _ => panic("expected a divide or high product")
@@ -1537,7 +1537,7 @@ fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId, src
     }
 }
 
-fn (w: mut Emitter)->overflow(kind: core::Arithmetic, int: IntLane, failure: BlockId) {
+fn (w: mut Emitter)->overflow(kind: core::Arithmetic, int: IntLane, src: []u8, failure: BlockId) {
     if kind == core::Arithmetic.Div {
         w.e->alu_imm(abi::X86Alu.Compare, x86_reg(X86_RCX), -1, abi::X86Width.Qword)
         let ok: usize = w->local(abi::X86Condition.NotEqual)
@@ -1547,18 +1547,19 @@ fn (w: mut Emitter)->overflow(kind: core::Arithmetic, int: IntLane, failure: Blo
         w->land(ok)
         return
     }
-    if int.bits == 64 && !int.signed && kind == core::Arithmetic.Mul {
-        w.e->mul_wide(x86_reg(X86_RCX), false)
-        w.e->alu(abi::X86Alu.Test, x86_reg(X86_RDX), x86_reg(X86_RDX), abi::X86Width.Qword)
-        w->jump(failure, abi::X86Condition.NotEqual)
+    if int.bits >= 32 && !int.signed && kind == core::Arithmetic.Mul {
+        // `mul` sets the overflow flag when the product's high half isn't zero, and at 32 bits
+        // leaves the low half zero-extended.
+        w.e->mul_wide(x86_reg(src[1]), false, width_of(u32(int.bits)))
+        w->jump(failure, abi::X86Condition.Overflow)
         return
     }
     // Byte IMUL has an implicit accumulator, and two-address IMUL's overflow flag is signed.
     // Compare the full product to its lane.
-    if kind != core::Arithmetic.Mul || int.bits >= 64 {
+    if kind != core::Arithmetic.Mul || int.bits >= 32 {
         panic("an overflow check of a narrow multiply")
     }
-    w.e->mul(x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+    w.e->mul(x86_reg(X86_RAX), x86_reg(src[1]), abi::X86Width.Qword)
     w.e->mov(x86_reg(X86_RDX), x86_reg(X86_RAX))
     w.e->canonical(x86_reg(X86_RAX), width_of(u32(int.bits)), int.signed)
     w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RDX), abi::X86Width.Qword)
@@ -2660,7 +2661,7 @@ fn (w: mut Emitter)->insts(
                     w.e->canonical(x86_reg(dst), width_of(u32(int.bits)), int.signed)
                 }
             }
-            Op.ExitOverflow => w->overflow(op.kind, op.int, op.failure)
+            Op.ExitOverflow => w->overflow(op.kind, op.int, src, op.failure)
             Op.Panic => {
                 if frameless {
                     w.e.write_mask = abi::X86_UNRESTRICTED
