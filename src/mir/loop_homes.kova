@@ -1,0 +1,69 @@
+//! A spilled value read on every visit to an innermost header can use a
+//! spare register for the turn. Each outside jump fills it after its moves;
+//! the slot stays valid, so even a side exit needs no repair.
+
+struct LoopHome {
+    free: u64,
+    value: u32 = NONE,
+    reg: u8 = NO_PREG,
+}
+
+fn (a: Assigned).loop_homes(m: Input, b: Body, l: Live, s: Scan) List<LoopHome> {
+    let c: Cfg = l.cfg
+    let n: usize = c.ids.len()
+    // Don't open a preserved register or displace another value. Charge
+    // the extra through value against every block, including calls.
+    var homes = List<LoopHome>.filled(n, LoopHome{ free: b.pool & (a.kept | b.clobbers), .. })
+    for k in 0..<n {
+        if c.inner[k] == NONE {
+            continue
+        }
+        let h = usize(c.inner[k])
+        homes[h].free &= ~(a.block_regs[k] | a.pressure[k].touched)
+        for bi in 0..<2 {
+            if a.through_count[k][bi] >= a.pressure[k].slack[bi] {
+                homes[h].free &= ~b.banks[bi]
+            }
+        }
+    }
+    for h in 0..<n {
+        if c.inner[h] != u32(h) || homes[h].free == 0 || c.inner[0] == u32(h) {
+            continue
+        }
+        for p in c.predecessors(h) {
+            let k = usize(p)
+            if c.inner[k] != u32(h) {
+                let term: Row = m.rows[usize(c.end[k]) - 1]
+                if term.kind != JUMP || term.x != c.ids[h] || c.succ_start[k] != c.term_start[k] {
+                    homes[h].free = 0
+                }
+            }
+        }
+        // A header read repays even an entry with no backedge. Don't
+        // speculate a side-arm read or count a jump passing a slot in place.
+        for at in usize(c.first[h])..<usize(c.end[h]) {
+            let i: Row = m.rows[at]
+            if homes[h].free == 0 || i.kind == JUMP || homes[h].value != NONE {
+                break
+            }
+            for u in m.uses(i.src) {
+                let v = usize(u.value)
+                let regs: u64 = homes[h].free & b.banks[usize(m.bank[v])]
+                if (
+                    regs != 0
+                    && u.fixed == NO_PREG
+                    && s.info[v].spill != NONE
+                    && c.inner[usize(l.def_block[v])] != u32(h)
+                ) {
+                    homes[h].value = u.value
+                    homes[h].reg = prefer(regs, b.clobbers)
+                    break
+                }
+            }
+            if i.kind == EXIT || i.kind == EXIT_REUSE {
+                break
+            }
+        }
+    }
+    return homes
+}

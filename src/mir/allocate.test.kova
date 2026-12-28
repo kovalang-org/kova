@@ -1374,3 +1374,73 @@ fn (f: mut Planned)->refuse_wrong_stores() usize {
     }
     return stores
 }
+
+test "a spilled header operand loads once on each outside jump, never on the backedge" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // The clobber before the fork rules out a whole-function home.
+        var f: Planned = isa.planned(
+            2,
+            [1, 0],
+            [0, 4, 5, 6, 7],
+            [NO_RUN, NO_RUN, NO_RUN, NO_RUN, NO_RUN],
+        )
+        f->row(0, Op.Parameter, NO_RUN, 0)
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: Preg.of(t.arg0) }
+        f->row(0, call_op(), NO_RUN, null)
+        f.m.insts[1].clobbers = f.m.env().class(abi::Class.Gpr)
+        f->row(0, Op.Imm{ bits: 1 }, NO_RUN, 1)
+        f->row(0, Op.Branch{ yes: to(1), no: to(2), cmp: null }, [0, 1], null)
+        f->row(1, Op.Jump{ to: to(3) }, NO_RUN, null)
+        f->row(2, Op.Jump{ to: to(3) }, NO_RUN, null)
+        f->row(3, Op.Branch{ yes: to(3), no: to(4), cmp: null }, [1, 1], null)
+        f->row(4, Op.Ret{ record: null }, NO_RUN, null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        f->expect_check(null)
+        testing::expect(f.x.scan.count(EditKind.Reload) == 2)
+        for at in 4..<6 {
+            let after: Span = f.x.scan.points[at].after
+            testing::expect(after.size == 1)
+            let edit: Edit = f.x.scan.edits[usize(after.start)]
+            testing::expect(edit.kind == EditKind.Reload && edit.a == f.x.scan.uses[1])
+        }
+        // One entry supplies the wrong register. The other entry and the
+        // backedge must not convince the checker that the read is valid.
+        let edge = usize(f.x.scan.points[4].after.start)
+        f.x.scan.edits[edge].a = t.r0
+        if f.x.scan.uses[1] == t.r0 {
+            f.x.scan.edits[edge].a = t.r1
+        }
+        f.x.scan.written = u64.MAX
+        f->expect_check(AllocationFault.WrongOperand)
+    }
+}
+
+test "a loop home cannot borrow a register clobbered on the way back" {
+    for isa in TEST_ISAS {
+        for lane in [WORD, Lane.F64] {
+            var f: Planned = isa.planned(1, [0], [0, 3, 5], [NO_RUN, NO_RUN, NO_RUN])
+            f.m.types[0] = lane
+            let bank: u64 = f.m.env().classes[usize(lane_float(lane))]
+            let r: Preg = f.m.env().first(bank & f.m.env().call_clobbers)
+            f->row(0, Op.Parameter, NO_RUN, 0)
+            f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: r }
+            f->row(0, call_op(), NO_RUN, null)
+            f.m.insts[1].clobbers = bank
+            f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+            f->row(1, call_op(), [0, 1], null)
+            f->row(1, Op.Jump{ to: to(2) }, NO_RUN, null)
+            f->row(2, call_op(), NO_RUN, null)
+            f->row(2, Op.Jump{ to: to(1) }, NO_RUN, null)
+            testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+            f->expect_check(null)
+            testing::expect(f.x.scan.points[2].after.size == 1)
+            testing::expect(f.x.scan.points[3].before.size == 0)
+            f.m.insts[5].clobbers = f.m.env().call_clobbers
+            testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+            f->expect_check(null)
+            testing::expect(f.x.scan.points[2].after.size == 0)
+            testing::expect(f.x.scan.points[3].before.size == 1)
+        }
+    }
+}
