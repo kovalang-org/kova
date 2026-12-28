@@ -15,7 +15,7 @@ fn (s: mut Walk)->worker_change(b: BodyInput, src: diag::Source, a: ast::Arena, 
         s.loans[i].conflict = 0
         let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
         s->tell_change(b, src, a, stmt, at, loan.conflict, loan)
-        if s.reason == 0 {
+        if s.running() {
             for j in 0..<s.group_writes.len() {
                 if s.group_writes[j].statement == at {
                     s.group_writes[j].told = true
@@ -104,7 +104,7 @@ fn (s: mut Walk)->tell_change(
             && s.reports.items[count - 1].line == src.line_col(a.expr(site.place).start).line
         ) {
             // The list was reported before its item.
-            s.reason = 0
+            s.reason = Stop.None
             s.skipped = true
             return
         }
@@ -178,7 +178,7 @@ fn (s: Walk).changed_earlier(path: u32) bool {
 // changes while the task may still run. A change after the `spawn` has met the
 // task's loan already.
 fn (s: mut Walk)->meet_round(b: BodyInput, src: diag::Source, a: ast::Arena) {
-    if s.reason != 0 || s.dead || s.group == null {
+    if !s.running() || s.dead || s.group == null {
         return
     }
     let loop: WalkLoop = s.edges[s.edges.len() - 1]
@@ -205,16 +205,16 @@ fn (s: mut Walk)->meet_round(b: BodyInput, src: diag::Source, a: ast::Arena) {
                 continue
             }
             // Undecided, unless the report below clears it.
-            s.reason = 1750
+            s.reason = Stop.WorkerAccess
             var again: WalkLoan = loan
             again.pass = loop.number
             if loan.worker != 0 && !loan.left && !loan.unsure && loan.until_group == s.group {
                 let stmt: ast::Stmt = a.all_statements()[usize(change.statement)]
                 s->tell_change(b, src, a, stmt, change.statement, change.named, again)
             }
-            if s.reason != 0 {
-                s.reason = 0
-                s->stop(1750)
+            if !s.running() {
+                s.reason = Stop.None
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
             for k in 0..<s.group_writes.len() {
@@ -242,8 +242,8 @@ fn (s: mut Walk)->worker_read(
             loan.worker != 0 && loan.write && !loan.unsure && s.overlap(loan.path, s.origin(s.path))
         ) {
             s->report_worker(b, src, a, loan, e, "read")
-            s.loans[i].read_reported = s.reason == 0
-            return s.reason == 0
+            s.loans[i].read_reported = s.running()
+            return s.running()
         }
     }
     return false
@@ -398,7 +398,7 @@ fn (s: mut Walk)->report_worker(
                 own publication,
                 own repair,
             )
-            s.reason = 0
+            s.reason = Stop.None
             return
         }
         let action: String
@@ -439,7 +439,7 @@ fn (s: mut Walk)->report_worker(
             fix = "make the change ${after}, or ${before}"
         }
     }
-    if s.reason == 1753 {
+    if s.reason == Stop.WorkerWorld {
         let slot: usize = s.root(loan.path)
         let world: u32 = s.locals[slot - 1].world
         if world != 0 && world == s.path_of(src, a, place) {
@@ -451,8 +451,8 @@ fn (s: mut Walk)->report_worker(
                 "`${text}` can't be assigned here: ${message}, and `${arg}` is narrowed from `${text}`, whose world it runs on",
                 "make the change ${after}, and below the last read of `${arg}`",
             )
-            s.reason = 0
-            s->refuse(1753)
+            s.reason = Stop.None
+            s->refuse(Stop.WorkerWorld)
         }
         return
     }
@@ -463,7 +463,7 @@ fn (s: mut Walk)->report_worker(
         "`${text}` can't be ${how} here: ${message}",
         own fix,
     )
-    s.reason = 0
+    s.reason = Stop.None
     // The rest of the statement isn't walked.
     s.skipped = true
 }
@@ -542,7 +542,7 @@ fn (s: mut Walk)->worker_reads_pending(
     write: ?ast::Stmt,
 ) {
     let stuck: ?ast::ExprRef = s.failure.stuck
-    if s.reason != 100 || stuck == null || s.dead {
+    if s.reason != Stop.BlockedAccess || stuck == null || s.dead {
         return
     }
     // To read an item is to read its list.
@@ -610,7 +610,7 @@ fn (s: mut Walk)->worker_conflict(
             how = "borrowed with `mut`"
         }
         ast::ExprKind.Name => {
-            if s.reason != 57 {
+            if !s.reason.cannot_keep_value() {
                 return
             }
             place = arg

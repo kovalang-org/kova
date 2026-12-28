@@ -53,11 +53,11 @@ fn (s: mut Walk)->declared(
                 chosen >= b.types.first_signature()
                 || b.types->installed_signature(chosen).error != null
             ) {
-                return s->stop(302)
+                return s->stop_for(Stop.CallSignature)
             }
             generic = WalkGenericDecl.of(b.types.loaded_declaration(chosen))
         } else if chosen < b.types.first_signature() || chosen >= b.types.written_signatures().end {
-            return s->stop(302)
+            return s->stop_for(Stop.CallSignature)
         }
     } else {
         chosen = slot
@@ -131,8 +131,8 @@ fn (s: mut Walk)->receiver_expr(
                     let label: ?String = b.borrowed_method(declared, name)
                     if label != null {
                         let t: checked::Type = s->expr(mut b, src, a, kind.value, checked::ERR)
-                        if t != declared || s.reason != 0 {
-                            return s->stop(308)
+                        if t != declared || !s.running() {
+                            return s->stop_for(Stop.InvalidOwn)
                         }
                         s->own_receiver(b, t, src, a, object, inner, kind.value, label)
                         return t
@@ -142,14 +142,14 @@ fn (s: mut Walk)->receiver_expr(
                 // receiver. Intrinsics and promoted methods borrow it.
                 let given: checked::Type = s->sink_expr(mut b, src, a, object, checked::ERR, true)
                 let t: checked::Type
-                if s.reason == 55 {
+                if s.reason == Stop.NotOwned {
                     t = s.unmoved.type
                 } else {
                     t = given
                 }
                 let id: ?u32 = t.named_index()
                 if id == null || !b.types.holds(id) || name == "clone" {
-                    return s->stop(308)
+                    return s->stop_for(Stop.InvalidOwn)
                 }
                 let slot: ?u32 = b.method_slot(b.types.row(id).decl(id), name)
                 if slot == null {
@@ -157,8 +157,8 @@ fn (s: mut Walk)->receiver_expr(
                         parser::is_one_of(name, ["format", "hash", "copy"])
                         || b.types.field(id, name) != null
                     )
-                    if s.reason != 0 || known {
-                        return s->stop(308)
+                    if !s.running() || known {
+                        return s->stop_for(Stop.InvalidOwn)
                     }
                     // No function has the name, whoever owns the value.
                     return t
@@ -170,7 +170,7 @@ fn (s: mut Walk)->receiver_expr(
                     || sig.callee.types.params.len() == 0
                     || !sig.callee.types.params[0].owned
                 ) {
-                    return s->stop(308)
+                    return s->stop_for(Stop.InvalidOwn)
                 }
                 let sink: OwnerSink = call_sink(a, call, sig.name)
                 s->argument_stays(b, src, a, kind.value, sink)
@@ -221,7 +221,7 @@ fn (s: mut Walk)->names_expr(
     // A failed condition can give a synthetic bool to keep checking both arms.
     // A missing operand can likewise leave the expected result without a value.
     let reports: usize = s.reports.items.len()
-    let pending: usize = s.pending
+    let pending: Stop = s.pending
     let t: checked::Type = s->resolve_name(mut b, src, a, e, k, want)
     let builtin: bool = s.notes.builtin
     s.notes.builtin = outer
@@ -229,7 +229,7 @@ fn (s: mut Walk)->names_expr(
         builtin
         && s.pending == pending
         && t != checked::ERR
-        && s.reason == 0
+        && s.running()
         && s.reports.items.len() == reports
     ) {
         let name: ?ast::Name = direct_name(a.expr(e))
@@ -282,7 +282,7 @@ fn (s: mut Walk)->resolve_name(
                     }
                     return s->named_function(mut b, src, a, e, text, want, null)
                 }
-                return s->stop(14)
+                return s->stop_for(Stop.UnresolvedName)
             }
             s.path = u32(slot) * 2
             let local: WalkLocal = s.locals[slot - 1]
@@ -341,7 +341,7 @@ fn (s: mut Walk)->resolve_name(
             let narrowed: checked::Type = s.narrow(s.path, local.type)
             if (
                 !writing
-                && s.reason == 0
+                && s.running()
                 && narrowed == checked::VOID
                 && b.spelling_ready(local.type, 0, true)
             ) {
@@ -353,7 +353,7 @@ fn (s: mut Walk)->resolve_name(
                     "`${name}` holds no value here: it is ${diag::an(b.table_type_name(local.type, src))}, and its error is null",
                     "use it only to test its error, as in `if ${name}.error != null { … }`",
                 )
-                return s->settled(b, src, a, e, 1109)
+                return s->settled(b, src, a, e, Stop.Other{ site: 1109 })
             }
             var result: checked::Type = s->read_narrowed(s.path, local.type, narrowed)
             // Where a `mut ?T` is wanted, a `?T!E` lends the optional it holds,
@@ -491,7 +491,7 @@ fn (s: mut Walk)->resolve_name(
                 _ => {}
             }
             if k.colons {
-                return s->stop(304)
+                return s->stop_for(Stop.MarkedMember)
             }
             if name == "length" {
                 let of: ?ast::ExprRef = spread_alone(a, k.object)
@@ -529,11 +529,11 @@ fn (s: mut Walk)->resolve_name(
             }
             if s.events.comparison == null && s.marked_assertion == k.object {
                 s.marked_assertion = null
-                if s.reason == 0 {
+                if s.running() {
                     s->dropped_field(b, src, a, k.object, name, t)
                 }
             }
-            if k.arrow != null && s.reason == 0 {
+            if k.arrow != null && s.running() {
                 return s->marked_field(b, src, a, e, t, writing || s.target == e.index)
             }
             let object: ?checked::ExprId = s.value
@@ -547,7 +547,7 @@ fn (s: mut Walk)->resolve_name(
                     s.path = s->project(parent, key)
                     let error_type: checked::Type = t.union_error().optional()
                     if object == null {
-                        s->missing(1100)
+                        s->missing(Stop.MissingOperand)
                         result = s.narrow(s.path, error_type)
                     } else {
                         result = s->read_value(
@@ -637,7 +637,7 @@ fn (s: mut Walk)->resolve_name(
             if writing && s.target != null {
                 match receiver {
                     ast::ExprKind.MethodCall, ast::ExprKind.Call, ast::ExprKind.PathCall => {
-                        return s->stop(309)
+                        return s->stop_for(Stop.WriteTarget)
                     }
                     _ => {}
                 }
@@ -656,7 +656,7 @@ fn (s: mut Walk)->resolve_name(
                 ) {
                     let root: ?ast::ExprRef = s.lookup_root(a)
                     s->field_rules(b, f.type)
-                    if s.reason == 302 {
+                    if s.reason.may_report_unplaced_call() {
                         s->handle_read(b, src, a, e, t, root)
                     }
                 }
@@ -672,7 +672,7 @@ fn (s: mut Walk)->resolve_name(
                     let slot: usize = s.root(parent)
                     if !s.locals[slot - 1].writable {
                         s.changed_handle = slot
-                        return s->stop(1823)
+                        return s->stop_for(Stop.PointerWrite)
                     }
                     // This changes what the pointer reaches, never the handle: a
                     // read of the field is all that another view of it can end.
@@ -681,12 +681,12 @@ fn (s: mut Walk)->resolve_name(
                     }
                     s->wrote(slot)
                 } else if s.view {
-                    return s->stop(1823)
+                    return s->stop_for(Stop.PointerWrite)
                 }
             }
             if !f.public && !b.sees_source(src, b.types.row(owner).src) {
                 if k.arrow != null || k.colons {
-                    return s->stop(41)
+                    return s->stop_for(Stop.Inaccessible)
                 }
                 return s->failed_field_read(mut b, src, a, e, k.object, k.name, t, writing)
             }
@@ -696,7 +696,7 @@ fn (s: mut Walk)->resolve_name(
                 let item: ?checked::Type = b.types.array_item(f.type)
                 let direct: bool = s.borrow_wrapper != null && want == any
                 if b.c_place(t, f) == null {
-                    s->missing(1115)
+                    s->missing(Stop.PackedBorrow)
                 } else if writing && !s.assigning && !direct {
                     // Lending a whole array to a slice parameter or loop
                     // requires the original storage, not a write-back.
@@ -713,13 +713,13 @@ fn (s: mut Walk)->resolve_name(
                         || aligned == null
                         || aligned.known < aligned.need
                     ) {
-                        s->missing(1115)
+                        s->missing(Stop.PackedBorrow)
                     }
                 }
                 if !writing && (item != null || b.types.record_layout(f.type) != null) {
                     let info: ?WalkAlignment = b.field_alignment(t, f, s.place_alignment(b, object))
                     if info == null || (info.known < info.need && !s.reads_packed(b, a, f.type)) {
-                        s->missing(1115)
+                        s->missing(Stop.PackedBorrow)
                     }
                 }
             }
@@ -775,9 +775,9 @@ fn (s: mut Walk)->resolve_name(
                     name,
                 )
                 // An error inside the conversion comes first.
-                if k.type_args != null && s.reason == 0 && s.reports.items.len() == errors {
+                if k.type_args != null && s.running() && s.reports.items.len() == errors {
                     s->unclaimed_list(src, a, e, a.type_args.get(k.type_args))
-                    s->missing(1128)
+                    s->missing(Stop.Reported)
                 }
                 return to
             }
@@ -787,7 +787,7 @@ fn (s: mut Walk)->resolve_name(
                 if cast == checked::BOOL {
                     return s->stop_told(
                         src,
-                        25,
+                        Stop.Other{ site: 25 },
                         k.callee.start,
                         "operand-type",
                         "there is no conversion to `bool`",
@@ -800,7 +800,7 @@ fn (s: mut Walk)->resolve_name(
                 if s.lookup_site(a) != e {
                     return s->stop_told(
                         src,
-                        25,
+                        Stop.Other{ site: 25 },
                         k.callee.start,
                         "argument-count",
                         "a conversion takes one value, but is given ${args.len()}",
@@ -814,7 +814,7 @@ fn (s: mut Walk)->resolve_name(
                     "a conversion takes one value, but is given ${args.len()}",
                     "write `${name}(x)`",
                 )
-                return s->fail_site(a, 25)
+                return s->fail_site(a, Stop.Other{ site: 25 })
             }
             let f: ?tables::Callee = b.types.callee(name).clone()
             if f == null {
@@ -910,14 +910,21 @@ fn (s: mut Walk)->resolve_name(
                 return s->malformed(a, e)
             }
             if k.module.text(src) == "c" && !b.headers.bound() {
-                return s->unknown_c_name(mut b, src, a, e, a.operands.get(k.args), 27)
+                return s->unknown_c_name(
+                    mut b,
+                    src,
+                    a,
+                    e,
+                    a.operands.get(k.args),
+                    Stop.Other{ site: 27 },
+                )
             }
             if s.notes.enabled && k.module.text(src) == "c" {
                 s.notes->note(src, k.module, NameRole.Use, NameTarget.Prefix, any)
             }
             if k.module.text(src) == "c" && k.value && k.type_args == null {
                 if b.no_c_function(src, k) {
-                    return s->unknown_c_name(mut b, src, a, e, [], 27)
+                    return s->unknown_c_name(mut b, src, a, e, [], Stop.Other{ site: 27 })
                 }
                 s.notes.builtin = true
                 return s->native_address(mut b, src, a, e, k.name.text(src), want)
@@ -949,7 +956,7 @@ fn (s: mut Walk)->resolve_name(
             let imported: bool = binding != null
             if !imported && !path.contains("::") && b.scope.rejected_import(path) == null {
                 module = s->missing_path(mut b, src, k)
-                if s.reason != 0 {
+                if !s.running() {
                     return any
                 }
             } else if binding != path {
@@ -977,7 +984,7 @@ fn (s: mut Walk)->resolve_name(
                     "`ptr::${name}` is no function value: `ptr::` marks each line that follows a raw pointer, so its functions are only called",
                     "call it where the value is needed, as `ptr::${name}(…)`; where a function value is taken, write an anonymous function that calls it",
                 )
-                return s->fail_site(a, 1143)
+                return s->fail_site(a, Stop.Other{ site: 1143 })
             }
             if module == PTR_MODULE && a.unfinished_call(e) {
                 return s->unfinished_arguments(mut b, src, a, e, given, [])
@@ -1023,7 +1030,7 @@ fn (s: mut Walk)->resolve_name(
                     && s->run_address(b, src, a, e, a.operands.get(k.args)[0], want)
                 ) {
                     s.skipped = true
-                    return s->settled(b, src, a, e, 1824)
+                    return s->settled(b, src, a, e, Stop.Address)
                 }
                 let argument: bool = k.name.text(src) == "of" && s.borrow_literal == e.index
                 return s->pointer_expr(mut b, src, a, k, s.pointer_input == e.index || argument)
@@ -1299,10 +1306,10 @@ fn (s: mut Walk)->resolve_name(
                 && name != "format"
             ) {
                 s->result_value(b, src, a, k.object, t)
-                if s.reason == 1128 && b.is_writer(t.union_value()) {
+                if s.reason.statement_recovery() && b.is_writer(t.union_value()) {
                     // The report stands, but whether the call would have ended
                     // the value can't be told, nor what later lines owe it.
-                    s.reason = 28
+                    s.reason = Stop.Other{ site: 28 }
                 }
                 return any
             }
@@ -1346,7 +1353,7 @@ fn (s: mut Walk)->resolve_name(
                                         RADIX_MESSAGE,
                                         tables::RulesEdit.of(a.expr(e), own call),
                                     )
-                                    return s->lookup_failure(a, 1140)
+                                    return s->lookup_failure(a, Stop.Other{ site: 1140 })
                                 }
                             }
                         }
@@ -1440,14 +1447,14 @@ fn (s: mut Walk)->resolve_name(
                     s.view = name == "over"
                     if !s.view {
                         s->store(b, ft, false)
-                        if s.reason == 57 && fitted == ft {
+                        if s.reason.cannot_keep_value() && fitted == ft {
                             s->bytes_owner(b, src, a, args[0], ft)
                         }
                         s.drops->claim()
                     }
                     let operand: ?checked::ExprId = s.value
                     if operand == null || fitted != ft {
-                        s->missing(1101)
+                        s->missing(Stop.Other{ site: 1101 })
                         return t
                     }
                     if s.view {
@@ -1463,7 +1470,7 @@ fn (s: mut Walk)->resolve_name(
                         let bytes: checked::Type = b->resolve_written_name(src, "[]u8")
                         let operand: ?checked::ExprId = s.value
                         if operand == null || bytes == any {
-                            s->missing(1101)
+                            s->missing(Stop.Other{ site: 1101 })
                             return bytes
                         }
                         s->pass_borrow(s.path)
@@ -1477,7 +1484,7 @@ fn (s: mut Walk)->resolve_name(
                 if name == "len" && t == checked::STRING {
                     s.notes.builtin = true
                     if operand == null {
-                        s->missing(1100)
+                        s->missing(Stop.MissingOperand)
                         return checked::USIZE
                     }
                     s->pending_argument(false)
@@ -1504,13 +1511,13 @@ fn (s: mut Walk)->resolve_name(
                                 plain == tables::Plainness.Unknown
                                 || plain == tables::Plainness.Cycle
                             ) {
-                                return s->stop(42)
+                                return s->stop_for(Stop.UnknownPlainness)
                             }
                             return s->copy_error(mut b, src, a, e, k.object, t, args)
                         }
                     }
                     if operand == null {
-                        s->missing(1100)
+                        s->missing(Stop.MissingOperand)
                         return t
                     }
                     let loc: checked::Loc = source_loc(src, s.file, k.name.start)
@@ -1559,9 +1566,9 @@ fn (s: mut Walk)->resolve_name(
                             what = "the number"
                         }
                         if !s->sole_mut(b, src, a, e, args[0], what) {
-                            return s->stop(58)
+                            return s->stop_for(Stop.ArgumentMode)
                         }
-                        return s->settled(b, src, a, e, 58)
+                        return s->settled(b, src, a, e, Stop.ArgumentMode)
                     }
                     _ => {}
                 }
@@ -1592,7 +1599,7 @@ fn (s: mut Walk)->resolve_name(
                 }
                 let operand: ?checked::ExprId = s.value
                 if operand == null {
-                    return s->stop(1100)
+                    return s->stop_for(Stop.MissingOperand)
                 }
                 if name == "wrap" {
                     s->emit(t, checked::ExprKind.WrapConvert{ operand: operand })
@@ -1649,7 +1656,7 @@ fn (s: mut Walk)->resolve_name(
                         "`select` takes two vectors, the lanes where `${x}` is true and those where it is false, but is given ${args.len()}",
                         "write `${x}.select(a, b)`",
                     )
-                    return s->settled(b, src, a, e, 28)
+                    return s->settled(b, src, a, e, Stop.Other{ site: 28 })
                 }
                 s.notes.builtin = true
                 let mask: ?checked::ExprId = s.value
@@ -1660,7 +1667,7 @@ fn (s: mut Walk)->resolve_name(
                 }
                 let other: checked::Type = s->expr(mut b, src, a, args[1], vector)
                 let right: ?checked::ExprId = s.value
-                if s.reason != 0 {
+                if !s.running() {
                     s->misfit(b, src, a, args[1], vector, null)
                 }
                 if right == null || other != vector {
@@ -1677,7 +1684,7 @@ fn (s: mut Walk)->resolve_name(
                         "`${source_of(src, a, k.object)}` is ${diag::an(given)}, ${t.lane_count()} lanes of ${t.lane().fixed_bits()} bits, and `select` is given `${ty}`s, whose comparison gives ${diag::an(wanted)}",
                         "select with a mask of `${ty}`s, as `(a < b).select(a, b)` with `a` and `b` `${ty}`s",
                     )
-                    return s->settled(b, src, a, args[0], 28)
+                    return s->settled(b, src, a, args[0], Stop.Other{ site: 28 })
                 }
                 s.view = false
                 return s->emit(vector, checked::ExprKind.Select{ mask: mask, a: left, b: right })
@@ -1695,7 +1702,7 @@ fn (s: mut Walk)->resolve_name(
                 && !b.display_safe(t, true)
                 && s->mutex_interpolation(b, src, a, k.object, t, RulesFormatUseKey.FormatCall)
             ) {
-                return s->settled(b, src, a, e, 28)
+                return s->settled(b, src, a, e, Stop.Other{ site: 28 })
             }
             if (
                 name == "format"
@@ -1720,7 +1727,7 @@ fn (s: mut Walk)->resolve_name(
                 s->pending_argument(false)
                 s->reserve(s.path, false, s.depth)
                 if s->unmarked_out(b, src, a, e, args[0]) {
-                    return s->settled(b, src, a, e, 58)
+                    return s->settled(b, src, a, e, Stop.ArgumentMode)
                 }
                 let p = tables::ParamType{
                     name: "out",
@@ -1810,7 +1817,7 @@ fn (s: mut Walk)->resolve_name(
                     let attached: ?u32 = b.method_slot(slice, name)
                     if attached != null {
                         if returned != null {
-                            return s->stop(302)
+                            return s->stop_for(Stop.UnplacedCall)
                         }
                         var elements = List<checked::Type>.new()
                         elements->push(item)
@@ -1820,7 +1827,7 @@ fn (s: mut Walk)->resolve_name(
                             // Never replace the collection by a header reference.
                             if k.arrow {
                                 if s.path == 0 || s->lend_items(b, t, as_slice, start) != as_slice {
-                                    return s->stop(1115)
+                                    return s->stop_for(Stop.PlaceBorrow)
                                 }
                             } else {
                                 let original: ?checked::ExprId = s.value
@@ -1855,7 +1862,7 @@ fn (s: mut Walk)->resolve_name(
                 && item != any
             ) {
                 s.notes.builtin = true
-                s->missing(1108)
+                s->missing(Stop.Other{ site: 1108 })
                 return checked::USIZE
             }
             if !t.is_optional() && !t.is_union() {
@@ -1904,8 +1911,8 @@ fn (s: mut Walk)->checked_f32(
         }
         s->emit(target, checked::ExprKind.Convert{ operand: operand, loc: loc })
         let value: ?checked::ExprId = s.value
-        if value == null || s.pending != 0 || s.reason != 0 {
-            return s->stop(1100)
+        if value == null || !s.no_gaps() {
+            return s->stop_for(Stop.MissingOperand)
         }
         if !promote {
             if s.events.enabled {
@@ -2010,21 +2017,25 @@ fn (s: mut Walk)->static_operator(
     match a.expr(arg.strip_parens(a)).kind {
         ast::ExprKind.BorrowMut => {
             if name == "parse" && s->sole_mut(b, src, a, e, arg, "the text") {
-                return s->settled(b, src, a, e, 58)
+                return s->settled(b, src, a, e, Stop.ArgumentMode)
             }
-            return s->stop(58)
+            return s->stop_for(Stop.ArgumentMode)
         }
-        ast::ExprKind.Give => return s->stop(58)
+        ast::ExprKind.Give => return s->stop_for(Stop.ArgumentMode)
         _ => {}
     }
     let got: checked::Type = s->expr(mut b, src, a, arg, want)
     let operand: ?checked::ExprId = s.value
     if got != want || operand == null || s.out.expr(operand).type != want {
-        if s.reason == 11 && t.is_float() && (name == "to_bits" || name == "from_bits") {
+        if (
+            s.reason == Stop.TypeMismatch
+            && t.is_float()
+            && (name == "to_bits" || name == "from_bits")
+        ) {
             s->bits_operand(src, a, arg, t, name, result)
         }
         let given: checked::Type = s.actual
-        if s.reason == 11 && given.is_optional() {
+        if s.reason == Stop.TypeMismatch && given.is_optional() {
             if (
                 !s->lost_proof(b, src, a, arg, given)
                 && s.misfit_depth == s.depth + 1
@@ -2035,14 +2046,24 @@ fn (s: mut Walk)->static_operator(
         } else {
             s->misfit(b, src, a, arg, want, null)
         }
-        s->missing(1100)
+        s->missing(Stop.MissingOperand)
         return result
     }
     s.view = false
     if !copied {
-        return s->advise(mut b, src, a, e, "", null, [], 1114, fn(c: mut Rules) !tables::BodyError {
-            try c->failed_filled(e, want)
-        })
+        return s->advise(
+            mut b,
+            src,
+            a,
+            e,
+            "",
+            null,
+            [],
+            Stop.Other{ site: 1114 },
+            fn(c: mut Rules) !tables::BodyError {
+                try c->failed_filled(e, want)
+            },
+        )
     }
     if name == "filled" {
         s->pending_argument(false)
@@ -2218,7 +2239,7 @@ fn (s: mut Walk)->numeric_conversion(
     if concrete || b.types.parameter_conversion(t, cast) {
         let operand: ?checked::ExprId = s.value
         if operand == null {
-            s->missing(1100)
+            s->missing(Stop.MissingOperand)
             return cast
         }
         if contextual && t == cast {
@@ -2267,10 +2288,10 @@ fn (s: mut Walk)->numeric_conversion(
         if concrete && cast.is_int() {
             // A failed float operation is reported before the conversion
             // can test the value it would have produced.
-            if s.pending == 330 && t.is_float() && s.depth == 1 && s.lone_return {
+            if s.pending.numeric_failure() && t.is_float() && s.depth == 1 && s.lone_return {
                 s->nonfinite_child(src, a, arg, operand, t)
                 if s.reports.items.len() != 0 {
-                    return s->refuse(1910)
+                    return s->refuse(Stop.Nonfinite)
                 }
                 return s->stop(331)
             }
@@ -2300,9 +2321,9 @@ fn (s: mut Walk)->read_field(
     let result: checked::Type
     if object == null {
         if arm == null {
-            s->missing(1100)
+            s->missing(Stop.MissingOperand)
         } else {
-            s->missing(1104)
+            s->missing(Stop.Other{ site: 1104 })
         }
         result = s.narrow(s.path, f.type)
     } else {

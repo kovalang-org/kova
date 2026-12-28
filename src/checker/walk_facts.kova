@@ -244,18 +244,18 @@ fn (f: WalkEvents).operand(site: u32, expr: ?checked::ExprId) bool {
 }
 
 fn (s: mut Walk)->expression_fact(b: BodyInput, site: u32, expr: ?checked::ExprId) {
-    if site == 0 || s.reason != 0 {
+    if site == 0 || !s.running() {
         return
     }
     s.events->finish(site)
     if expr == null || s.events.current == 0 {
-        s->missing(1603)
+        s->missing(Stop.ExpressionFact)
         return
     }
     s->expression_value(b, site, expr)
     // Only a field chain inherits a loan, item or call view. The intent belongs to
     // the written expression, not a hidden operand beneath an unwrap.
-    if s.events.uses[usize(site - 1)].field_view && s.pending == 0 {
+    if s.events.uses[usize(site - 1)].field_view && s.pending == Stop.None {
         let value: checked::ValueRow = s.events.outer_value(site)
         if value.mode == checked::Mode.Value {
             // A call's declared view survives even for a primitive result.
@@ -375,7 +375,7 @@ fn (s: mut Walk)->expression_value(b: BodyInput, site: u32, expr: checked::ExprI
             // f32.checked can inject a conversion at the expression's
             // own site, before its consumer supplies a contextual fit.
             if s.events.uses[usize(site - 1)].expr != k.operand {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             s->injection_fact(b, site, expr)
@@ -391,7 +391,7 @@ fn (s: mut Walk)->expression_value(b: BodyInput, site: u32, expr: checked::ExprI
         }
     }
     if !s.events.operand(site, operand) {
-        s->missing(1606)
+        s->missing(Stop.OperandFact)
         return
     }
     let use: mut WalkUse = mut s.events.uses[usize(site - 1)]
@@ -411,13 +411,13 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
                 && !b.fact_owner(e.type)
                 && !b.is_loaded_slice(e.type)
             ) {
-                s->missing(1610)
+                s->missing(Stop.LiteralFact)
                 return
             }
         }
         checked::ExprKind.Variant, checked::ExprKind.ArrayLit => {
             if !e.constant_array && !s->plain(b, e.type) && !b.fact_owner(e.type) {
-                s->missing(1610)
+                s->missing(Stop.LiteralFact)
                 return
             }
         }
@@ -501,7 +501,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         checked::ExprKind.Try => {
             operand = k.operand
             if !f.operand(site, operand) {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             f.uses[usize(site)].handed = true
@@ -536,7 +536,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.Clone => {
             if !b.fact_owner(e.type) {
-                s->missing(1609)
+                s->missing(Stop.OwnershipFact)
                 return
             }
             f->acquire(site)
@@ -545,7 +545,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         checked::ExprKind.ListStr => {
             f.uses[usize(site)].handed = true
             if !f->taken(site, k.operand) {
-                s->missing(1609)
+                s->missing(Stop.OwnershipFact)
                 return
             }
             f->acquire(site)
@@ -554,7 +554,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         checked::ExprKind.StrLen => operand = k.operand
         checked::ExprKind.Payload => {
             if e.intent.take || f.uses[usize(site - 1)].expr != expr {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
             }
             return
         }
@@ -563,7 +563,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
             // The projection base may also be a temporary call. As for
             // fields, operand_base chooses the operand when it has no place.
             if e.intent.take || !f.operand(site, operand) {
-                s->missing(1609)
+                s->missing(Stop.OwnershipFact)
                 return
             }
             f->projection(site, checked::Step.ErrorArm, b.export_facts, mut value)
@@ -589,7 +589,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.ListIndex => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.object {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -632,7 +632,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.PtrReadBytes => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.ptr {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -642,7 +642,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         checked::ExprKind.PtrTryFillBytes => {
             let seed: u32 = f.after_input(f.after_input(site + 1, k.ptr), k.count)
             if seed == 0 {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = seed - 1
@@ -650,7 +650,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.PtrResize => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.ptr {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -658,7 +658,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.PtrAt => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.ptr {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -670,7 +670,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.PtrAdd => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.ptr {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -686,7 +686,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
                     s.out.foreign_arg_run(k.args),
                 )
             ) {
-                s->missing(1819)
+                s->missing(Stop.Other{ site: 1819 })
                 return
             }
             f->foreign_write_backs(s.out, s.out.foreign_arg_run(k.args))
@@ -694,7 +694,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.ForeignCall => {
             if !f->foreign_arguments(site, site + 1, s.out.foreign_arg_run(k.args)) {
-                s->missing(1819)
+                s->missing(Stop.Other{ site: 1819 })
                 return
             }
             f->foreign_write_backs(s.out, s.out.foreign_arg_run(k.args))
@@ -702,7 +702,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.PtrCopyItems => {
             if !f->foreign_arguments(site, site + 1, s.out.foreign_arg_run(k.args)) {
-                s->missing(1819)
+                s->missing(Stop.Other{ site: 1819 })
                 return
             }
             last = u32(f.uses.len())
@@ -711,7 +711,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
             if k.out == null {
                 f->acquire(site)
             } else if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.out {
-                s->missing(1318)
+                s->missing(Stop.Other{ site: 1318 })
                 return
             }
             last = u32(f.uses.len())
@@ -724,7 +724,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
             // A free call may have already supplied a writable result mode.
             value.mode = f.uses[usize(site - 1)].value.mode
             if !f.operand(site, expr) || !f.call_site(site + 1, expr) {
-                s->missing(1607)
+                s->missing(Stop.CallFact)
                 return
             }
             operand = expr
@@ -733,7 +733,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
             let left: u32 = f.after_input(site + 1, k.mask)
             let right: u32 = f.after_input(left, k.a)
             if right == 0 {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = right - 1
@@ -741,7 +741,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.Format => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.value {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -753,7 +753,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
                 value.mode = checked::Mode.ReadView
             }
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.optional {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -780,7 +780,7 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
         }
         checked::ExprKind.Binary => {
             if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != k.lhs {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
                 return
             }
             last = f.uses[usize(site)].end - 1
@@ -796,12 +796,12 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
             }
         }
         _ => {
-            s->missing(1603)
+            s->missing(Stop.ExpressionFact)
             return
         }
     }
     if last == 0 || !f.operand(last, operand) {
-        s->missing(1606)
+        s->missing(Stop.OperandFact)
         return
     }
     match k {
@@ -822,16 +822,16 @@ fn (s: mut Walk)->compound_value(b: BodyInput, site: u32, expr: checked::ExprId)
 }
 
 fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
-    if site == 0 || s.reason != 0 {
+    if site == 0 || !s.running() {
         return
     }
     let f: mut WalkEvents = mut s.events
     f->finish(site)
-    if s.pending != 0 {
+    if s.pending != Stop.None {
         return
     }
     if s.rows.len() != base + 1 {
-        s->missing(1602)
+        s->missing(Stop.StatementFact)
         return
     }
     if f.current == 0 {
@@ -842,7 +842,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
             WalkEdge.Block => parent.edge.stmts.count += 1
             WalkEdge.Spawn => {}
             _ => {
-                s->missing(1602)
+                s->missing(Stop.StatementFact)
                 return
             }
         }
@@ -853,7 +853,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
     }
     if f.borrowed_temps.len() != 0 {
         if f.borrowed_temps[0] < site {
-            s->missing(1609)
+            s->missing(Stop.OwnershipFact)
             return
         }
         match stmt {
@@ -868,7 +868,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
             checked::Stmt.Call,
             checked::Stmt.Panic => {}
             _ => {
-                s->missing(1609)
+                s->missing(Stop.OwnershipFact)
                 return
             }
         }
@@ -888,7 +888,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
                 }
             }
             if input == 0 || !f.operand(input - 1, stmt.copy.src) {
-                s->missing(1612)
+                s->missing(Stop.AssignmentFact)
             }
             return
         }
@@ -901,7 +901,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
             let from: u32 = f.after_input(site + 1, stmt.to)
             let count: u32 = f.after_input(from, stmt.from)
             if count == 0 || !f.operand(count - 1, stmt.count) {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
             }
             return
         }
@@ -909,7 +909,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
         checked::Stmt.PtrWrite => {
             let input: u32 = f.after_input(site + 1, stmt.ptr)
             if input == 0 || !f.operand(input - 1, stmt.value) {
-                s->missing(1606)
+                s->missing(Stop.OperandFact)
             } else if f->taken(input - 1, stmt.value) && b.export_facts {
                 f.projections->push(WalkProjection{ site: input, step: null, .. })
                 f.cleanup->push(
@@ -921,17 +921,17 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
         }
         checked::Stmt.Block => {
             if usize(site) >= f.uses.len() {
-                s->missing(1733)
+                s->missing(Stop.Other{ site: 1733 })
                 return
             }
             let use: WalkUse = f.uses[usize(site)]
             match use.edge {
                 WalkEdge.Block => {
                     if use.edge.stmts != stmt.stmts || usize(use.end) != f.uses.len() + 1 {
-                        s->missing(1733)
+                        s->missing(Stop.Other{ site: 1733 })
                     }
                 }
-                _ => s->missing(1733)
+                _ => s->missing(Stop.Other{ site: 1733 })
             }
             return
         }
@@ -943,7 +943,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
         }
         checked::Stmt.Lock => {
             if !f.lock_operands(site, stmt.lock_) {
-                s->missing(1736)
+                s->missing(Stop.Other{ site: 1736 })
                 return
             }
             f.cleanup->push(WalkDebt{ site: site, role: checked::PointRole.ScopeEnd, .. })
@@ -951,7 +951,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
         }
         checked::Stmt.Iterate, checked::Stmt.Loop, checked::Stmt.Range, checked::Stmt.Each => {
             if !f->loop_block(site, stmt) {
-                s->missing(1614)
+                s->missing(Stop.LoopFact)
             }
             return
         }
@@ -970,7 +970,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
                 next = f.after_input(next, cond)
             }
             if !f.branch_blocks(s.out, next, stmt.blocks, null) {
-                s->missing(1608)
+                s->missing(Stop.BlockFact)
             }
             return
         }
@@ -1002,7 +1002,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
                 )
             }
             if !f->assignment(site, stmt.assign, owner, local, s.out.step_run(stmt.assign.path)) {
-                s->missing(1612)
+                s->missing(Stop.AssignmentFact)
                 return
             }
             f->end_line(site, false)
@@ -1011,7 +1011,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
         checked::Stmt.Match => {
             let m: checked::Match = stmt.match_
             if !f.branch_blocks(s.out, f.after_input(site + 1, m.subject), m.blocks, m.null_block) {
-                s->missing(1608)
+                s->missing(Stop.BlockFact)
                 return
             }
             return
@@ -1096,24 +1096,24 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
         }
         checked::Stmt.Call => {
             if usize(site) >= f.uses.len() {
-                s->missing(1607)
+                s->missing(Stop.CallFact)
                 return
             }
             let id: ?checked::ExprId = f.uses[usize(site)].expr
             if id == null || !f.call_site(site + 1, id) {
-                s->missing(1607)
+                s->missing(Stop.CallFact)
                 return
             }
             let k: checked::ExprKind = s.out.expr(id).kind
             match k {
                 checked::ExprKind.Call => {
                     if k.call.func != stmt.call.func || k.call.args != stmt.call.args {
-                        s->missing(1606)
+                        s->missing(Stop.OperandFact)
                         return
                     }
                 }
                 _ => {
-                    s->missing(1606)
+                    s->missing(Stop.OperandFact)
                     return
                 }
             }
@@ -1131,7 +1131,7 @@ fn (s: mut Walk)->statement_fact(b: BodyInput, site: u32, base: usize) {
     }
     f->end_line(site, false)
     if !f.operand(site, operand) {
-        s->missing(1606)
+        s->missing(Stop.OperandFact)
         return
     }
 }

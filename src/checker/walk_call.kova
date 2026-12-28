@@ -22,7 +22,7 @@ fn (s: mut Walk)->call(
         return s->private_call(mut b, src, a, e, f, receiver)
     }
     if f.required_header != null && !f.bound_static() {
-        return s->stop(41)
+        return s->stop_for(Stop.Inaccessible)
     }
     let offset = usize(receiver != checked::ERR && !static_call)
     if s.site != null && s.site.call == e.index {
@@ -38,7 +38,17 @@ fn (s: mut Walk)->call(
     }
     if f.iterator_ {
         if s.iteration.depth != s.depth || s.iteration.header == null || f.twin != arrow {
-            return s->misused(mut b, src, a, e, f.slot, receiver, static_call, args, 31)
+            return s->misused(
+                mut b,
+                src,
+                a,
+                e,
+                f.slot,
+                receiver,
+                static_call,
+                args,
+                Stop.Other{ site: 31 },
+            )
         }
         for i, p in f.types.params {
             if (p.writable && (!f.twin || i != 0)) || p.owned {
@@ -64,7 +74,7 @@ fn (s: mut Walk)->call(
         )
     ) {
         if f.on_value == (offset == 1) && s->keyword_arguments(b, src, a, e, f, args, offset) {
-            return s->stop(1911)
+            return s->stop_for(Stop.KeywordArgument)
         }
         if written == null && f.on_value && receiver != checked::ERR {
             s->receiver_count_error(b, src, a, e, f, receiver, static_call, args)
@@ -74,7 +84,7 @@ fn (s: mut Walk)->call(
         }
         // Operators and methods the compiler provides name what they take.
         if (
-            s.reason == 0
+            s.running()
             && written == null
             && f.types.params.len() != args.len() + offset
             && f.on_value == (offset == 1)
@@ -110,12 +120,22 @@ fn (s: mut Walk)->call(
             return s->stop(31)
         }
         if f.on_value != (offset == 1) {
-            return s->misused(mut b, src, a, e, f.slot, receiver, static_call, args, 31)
+            return s->misused(
+                mut b,
+                src,
+                a,
+                e,
+                f.slot,
+                receiver,
+                static_call,
+                args,
+                Stop.Other{ site: 31 },
+            )
         }
         let takes: usize = f.types.params.len() - offset
         return s->stop_told(
             src,
-            31,
+            Stop.Other{ site: 31 },
             a.expr(e).start,
             "argument-count",
             "`${f.short}` takes ${takes} value${array_plural(u64(takes))}, but is given ${args.len()}",
@@ -125,7 +145,7 @@ fn (s: mut Walk)->call(
     if arrow && s.worker_value != null && f.types.ret != null {
         return s->stop_told(
             src,
-            1751,
+            Stop.WorkerResult,
             a.expr(e).start,
             "spawn-place",
             "`${f.short}` gives a value, and a task's result is written at the `}`, where that value would go nowhere",
@@ -155,7 +175,7 @@ fn (s: mut Walk)->call(
             let source: ?u32 = s->stable_world(b, receiver, src, a, e)
             if source == null && !of_cpu {
                 s->unnamed_world(b, src, a, e)
-                return s->stop(1753)
+                return s->stop_for(Stop.WorkerWorld)
             }
             // A `Cpu` has a world that lives on, or it couldn't have been made:
             // where it can't be told which, every world stays as it is.
@@ -257,10 +277,10 @@ fn (s: mut Walk)->call(
             if f.types.params[0].owned {
                 s->ends_receiver(src, a, e)
             }
-            return s->misused(mut b, src, a, e, f.slot, receiver, false, args, 32)
+            return s->misused(mut b, src, a, e, f.slot, receiver, false, args, Stop.CallBinding)
         }
         if arrow && s->constant_receiver(b, src, a, e, receiver) {
-            return s->settled(b, src, a, e, 53)
+            return s->settled(b, src, a, e, Stop.NotWritable)
         }
         // An unrooted view can be borrowed again but cannot supply an owner.
         if !f.types.params[0].owned {
@@ -286,7 +306,7 @@ fn (s: mut Walk)->call(
                 }
             }
             s->store(b, receiver, false)
-            if s.reason == 57 {
+            if s.reason.cannot_keep_value() {
                 let invocation: ast::ExprKind = a.expr(e).kind
                 let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(f.slot)
                 if sig.error == null {
@@ -326,7 +346,7 @@ fn (s: mut Walk)->call(
                 s->reserve(s.path, borrows, s.depth)
                 s->keep_list_call(list)
             }
-            if borrows && s.reason == 0 {
+            if borrows && s.running() {
                 // String.append writes each hole straight to the destination;
                 // the write is active during interpolation, not just pending.
                 let last: usize = s.loans.len() - 1
@@ -391,7 +411,7 @@ fn (s: mut Walk)->call(
         !bindings.valid
         || (offset != 0 && f.type_params.len() == 0 && f.types.params[0].type != receiver)
     ) {
-        return s->stop(32)
+        return s->stop_for(Stop.CallBinding)
     }
     if written != null {
         let list: ast::TypeArgs = a.type_args.get(written)
@@ -488,7 +508,7 @@ fn (s: mut Walk)->call(
             if !p.writable && s->given_wrong(mut b, src, a, e, arg, want) {
                 s.call_items->keep_first(base)
                 s.events.turns->keep_first(turns)
-                return s->settled(b, src, a, e, 1750)
+                return s->settled(b, src, a, e, Stop.WorkerAccess)
             }
             given = s.worker_given(b, src, a, arg, want, p.writable)
         } else {
@@ -518,12 +538,12 @@ fn (s: mut Walk)->call(
             if (
                 want == checked::ERR
                 && (
-                    s.reason != 0
+                    !s.running()
                     || actual == checked::ERR
                     || s.worker_given(b, src, a, arg, actual, p.writable) != given
                 )
             ) {
-                return s->stop(58)
+                return s->stop_for(Stop.ArgumentMode)
             }
         } else if p.writable {
             let node: ast::Expr = a.expr(arg)
@@ -599,7 +619,7 @@ fn (s: mut Walk)->call(
             if s->packed_argument(b, src, a, e, f, arg, want, f.view == u32(j), last) {
                 s.call_items->keep_first(base)
                 s.events.turns->keep_first(turns)
-                s->reported_here(1115)
+                s->reported_here(Stop.PackedBorrow)
                 return checked::ERR
             }
             let outer: ?u32 = s.late_expr
@@ -640,7 +660,7 @@ fn (s: mut Walk)->call(
             if s->sole_mut(b, src, a, e, arg, "the bytes") {
                 s.call_items->keep_first(base)
                 s.events.turns->keep_first(turns)
-                return s->settled(b, src, a, e, 58)
+                return s->settled(b, src, a, e, Stop.ArgumentMode)
             }
             // Byte-order operators read a whole array, not borrowed items.
             match a.expr(arg.strip_parens(a)).kind {
@@ -720,7 +740,7 @@ fn (s: mut Walk)->call(
                 && b.is_loaded_slice(p.type)
                 && s.untyped_argument(b, src, a, arg)
             ) {
-                actual = s->stop(39)
+                actual = s->stop_for(Stop.NumberLiteral)
             } else {
                 // A value of another shape is wrong before it is moved.
                 if want == checked::ERR && p.owned {
@@ -772,7 +792,7 @@ fn (s: mut Walk)->call(
             }
             s.bound_part = parent
             if (
-                s.reason == 1302
+                s.reason == Stop.ChoiceAsValue
                 && args.len() == 1
                 && offset == 0
                 && f.owner == null
@@ -787,64 +807,78 @@ fn (s: mut Walk)->call(
             s->misfit_argument(src, a, arg, actual)
         }
         let unlimited: ?RulesUnlimited
-        if p.name == "io_timed" && f.access.src.in_std() && s.reason == 0 {
+        if p.name == "io_timed" && f.access.src.in_std() && s.running() {
             unlimited = s.unlimited_io(b, src, a, arg, s.value)
         } else {
             unlimited = null
         }
         if unlimited != null {
-            if i + 1 != args.len() || s.reason != 0 || actual != p.type {
+            if i + 1 != args.len() || !s.running() || actual != p.type {
                 return s->stop(328)
             }
             s->untimed_wait(b, src, a, e, arg, actual, unlimited)
-            if s.reason != 0 {
+            if !s.running() {
                 return checked::ERR
             }
         }
-        if s.reason == 58 && s.spawn_depth == s.depth && offset == 0 {
+        if s.reason == Stop.ArgumentMode && s.spawn_depth == s.depth && offset == 0 {
             s->given_capability(mut b, src, a, f, arg)
             return checked::ERR
         }
         if (
             s.reports.items.len() == errors + 1
-            && s.reason == 0
+            && s.running()
             && s->held_before(b, src, a, e, f, args, j, received)
         ) {
             s->refused_writes(src, a, e, args, changes)
             s.call_items->keep_first(base)
             s.events.turns->keep_first(turns)
             // What the reported argument has built so far has no demands.
-            s->missing(1128)
-            s.reason = 1128
+            s->missing(Stop.Reported)
+            s.reason = Stop.Reported
             return checked::ERR
         }
         if (
-            s.reason != 0
+            !s.running()
             && (
-                (s.reason == 52 && s->lost_lent(b, src, a, e, f, args[0..<i], offset, loans))
-                || (s.reason == 52 && s->literal_conflict(b, src, a, e, f, args, j))
-                || (s.reason == 52 && s->callback_conflict(b, src, a, e, f, args, j))
+                (
+                    s.reason == Stop.LoanConflict
+                    && s->lost_lent(b, src, a, e, f, args[0..<i], offset, loans)
+                )
+                || (s.reason == Stop.LoanConflict && s->literal_conflict(b, src, a, e, f, args, j))
+                || (s.reason == Stop.LoanConflict && s->callback_conflict(b, src, a, e, f, args, j))
                 || (
-                    (s.reason == 53 || s.reason == 39)
+                    s.reason.argument_misfit()
                     && p.writable
                     && s->borrow_value(b, src, a, arg, want)
                 )
-                || ((s.reason == 58 || s.reason == 11) && s->kept_borrow(b, src, a, e, arg, f, p))
                 || (
-                    (s.reason == 1115 || s.reason == 309 || s.reason == 11)
+                    (s.reason == Stop.ArgumentMode || s.reason == Stop.TypeMismatch)
+                    && s->kept_borrow(b, src, a, e, arg, f, p)
+                )
+                || (
+                    (
+                        s.reason.borrow_failure()
+                        || s.reason == Stop.WriteTarget
+                        || s.reason == Stop.TypeMismatch
+                    )
                     && p.writable
                     && s->items_misfit(b, src, a, f, p, arg, want)
                 )
                 || (
-                    s.reason == 58
+                    s.reason == Stop.ArgumentMode
                     && s->argument_mode(mut b, src, a, e, arg, f, p, want, args[(i + 1)..])
                 )
                 || (j > 0 && s->union_call(b, src, a, e, f, args[0..<(i + 1)], j))
                 || (j > 0 && s->call_alias(b, src, a, e, f, args, j, errors, changes, received))
-                || (s.reason == 11 && i == 0 && s->swapped_print(mut b, src, a, e, f, args))
-                || (s.reason == 11 && s->held_misfit(b, src, a, e, f, args, i, j))
                 || (
-                    s.reason == 11
+                    s.reason == Stop.TypeMismatch
+                    && i == 0
+                    && s->swapped_print(mut b, src, a, e, f, args)
+                )
+                || (s.reason == Stop.TypeMismatch && s->held_misfit(b, src, a, e, f, args, i, j))
+                || (
+                    s.reason == Stop.TypeMismatch
                     && !p.writable
                     && !s.fits_whole(mut b, src, a, f, bindings, offset, args, i)
                     && (
@@ -858,24 +892,27 @@ fn (s: mut Walk)->call(
                     && written == null
                     && s->unfilled(b, src, a, e, f, generic, bindings, args, i)
                 )
-                || (s.reason == 1911 && s->keyword_arguments(b, src, a, e, f, args, offset))
+                || (
+                    s.reason == Stop.KeywordArgument
+                    && s->keyword_arguments(b, src, a, e, f, args, offset)
+                )
             )
         ) {
             // The failed call has no row. Resume at the next statement.
-            if s.reason == 58 && s.depth != 1 {
+            if s.reason == Stop.ArgumentMode && s.depth != 1 {
                 let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
                 s.failure.told = diag::LineCol{ line: last.line, col: last.col }
             }
             s.call_items->keep_first(base)
             s.events.turns->keep_first(turns)
-            s->missing(1128)
-            s.reason = 1128
+            s->missing(Stop.Reported)
+            s.reason = Stop.Reported
             return checked::ERR
         }
-        if s.reason == 52 {
+        if s.reason == Stop.LoanConflict {
             s->conflict_word(src, a, e, arg, loans, earlier)
         }
-        if s.reason != 0 && p.type == checked::ERR {
+        if !s.running() && p.type == checked::ERR {
             // The parameter's own type is wrong, which says nothing of the value.
             s.last_word.items->clear()
         }
@@ -891,7 +928,7 @@ fn (s: mut Walk)->call(
             }
             // A named list whose items are taken, already told to need `own`.
             if (
-                s.reason == 0
+                s.running()
                 && p.owned
                 && b.is_loaded_slice(p.type)
                 && s.reports.items.len() > errors
@@ -939,7 +976,7 @@ fn (s: mut Walk)->call(
         } else {
             s->declared_item(want, p)
         }
-        if retained && s.reason == 0 {
+        if retained && s.running() {
             s.worker_inputs[s.worker_inputs.len() - 1].retained = true
         }
         if f.view == u32(j) {
@@ -950,7 +987,7 @@ fn (s: mut Walk)->call(
         }
     }
     if (
-        s.reason == 0
+        s.running()
         && offset == 0
         && b.is_from_std(f.access.src)
         && (f.short == "replace" || f.short == "swap")
@@ -981,7 +1018,7 @@ fn (s: mut Walk)->call(
             "`${f.short}` hands out `?mut V`, and here it is `?mut ${b.table_type_name(result.item(), src)}`: a place that may be absent and holds an optional is not built",
             "keep values that aren't optional in the container, or hand out the optional's place by a function that returns `mut V in m`, which the caller tests and sets",
         )
-        return s->refuse(302)
+        return s->refuse(Stop.UnplacedCall)
     }
     if result == checked::ERR && written == null && f.type_params.len() != 0 {
         let told: ?checked::Type = s->missing_type_arguments(mut b, src, a, e, f, generic, bindings)
@@ -1008,12 +1045,7 @@ fn (s: mut Walk)->call(
     }
     // A contextual call finishes after its peer supplies the width. Its
     // receiver and typed arguments have already published their own edges.
-    if (
-        generic.literal != checked::ERR
-        && s.reason == 0
-        && s.pending == 0
-        && s.depth != s.discard_depth
-    ) {
+    if generic.literal != checked::ERR && s.no_gaps() && s.depth != s.discard_depth {
         if !f.on_value {
             s.lifted_call = e.index
         }
@@ -1081,11 +1113,11 @@ fn (s: mut Walk)->writable_argument(
                 } else {
                     t = s->place_call(mut b, src, a, inner, base ?? inner)
                     if b.is_loaded_slice(t) {
-                        return s->stop(302)
+                        return s->stop_for(Stop.UnplacedCall)
                     }
                 }
-                if s.reason != 0 || (want != checked::ERR && t != want) {
-                    return s->stop(302)
+                if !s.running() || (want != checked::ERR && t != want) {
+                    return s->stop_for(Stop.UnplacedCall)
                 }
                 // As for a `let`: only proofs beneath what the call was given end.
                 s->write_place(s.path, WalkWrite.Payload)
@@ -1099,7 +1131,7 @@ fn (s: mut Walk)->writable_argument(
                 s.write_expr = k.value.index
             }
         }
-        _ => return s->stop(58)
+        _ => return s->stop_for(Stop.ArgumentMode)
     }
     let start: usize = s.steps.len()
     // Borrow the place before converting its items. A slice hint must
@@ -1136,8 +1168,8 @@ fn (s: mut Walk)->writable_argument(
     let actual: checked::Type = s->argument(mut b, src, a, arg, hint, p, source)
     s.address_of = addressed
     s.borrow_wrapper = outer
-    if s.reason != 0 || s.path == 0 {
-        return s->stop(1115)
+    if !s.running() || s.path == 0 {
+        return s->stop_for(Stop.PlaceBorrow)
     }
     let slot: usize = s.root(s.path)
     if (
@@ -1145,7 +1177,7 @@ fn (s: mut Walk)->writable_argument(
         && s.locals[slot - 1].owned
         && b.types.is_slice(s.locals[slot - 1].type)
     ) {
-        return s->stop(1115)
+        return s->stop_for(Stop.PlaceBorrow)
     }
     // An installed method's signature can be known while its slice row
     // is still cold. Demand the formal before deciding that a mismatched
@@ -1159,7 +1191,7 @@ fn (s: mut Walk)->writable_argument(
     }
     if part {
         if !b.is_loaded_slice(p.type) || (want != checked::ERR && actual != want) {
-            return s->stop(1115)
+            return s->stop_for(Stop.PlaceBorrow)
         }
         return s->borrow_range(b, actual)
     }
@@ -1172,7 +1204,7 @@ fn (s: mut Walk)->writable_argument(
                     // Convert the reference, not a copy of the value it names.
                     s->reference(start, actual)
                     let ref: ?checked::ExprId = s.value
-                    if ref != null && s.reason == 0 {
+                    if ref != null && s.running() {
                         let result: checked::Type = s->interface_value(want, how, ref, true)
                         let site: u32 = s.events.completed
                         let converted: ?checked::ExprId = s.value
@@ -1187,7 +1219,7 @@ fn (s: mut Walk)->writable_argument(
                 return checked::ERR
             }
             s->wrong_place(b, src, a, arg, actual, want)
-            return s->stop(309)
+            return s->stop_for(Stop.WriteTarget)
         }
         // A nested write finishes before the outer call uses this
         // reference. Neither a move nor a second argument at this depth
@@ -1224,7 +1256,7 @@ fn (s: mut Walk)->lent_string(
     told: usize,
 ) checked::Type {
     if s.child || s.spawn_depth != null || s.poisoned {
-        return s->stop(1115)
+        return s->stop_for(Stop.PlaceBorrow)
     }
     if s.reports.items.len() == told {
         let place: ast::ExprRef = lent_place(a, arg)
@@ -1258,7 +1290,7 @@ fn (s: mut Walk)->lend_items(
 ) checked::Type {
     // Lending keeps the entire place. Its projection modes occupy the
     // consecutive input slots before any subscripts (as in discard_place).
-    if b.export_facts && s.reason == 0 && s.pending == 0 && s.events.completed != 0 {
+    if b.export_facts && s.no_gaps() && s.events.completed != 0 {
         var site: u32 = s.events.completed
         s->fact_proof(actual)
         for i in start..<s.steps.len() {
@@ -1268,7 +1300,7 @@ fn (s: mut Walk)->lend_items(
             }
             site += 1
             if usize(site) > s.events.uses.len() {
-                return s->stop(1115)
+                return s->stop_for(Stop.PlaceBorrow)
             }
             let t: checked::Type = s.events.outer_value(site).source
             s->fact_proof(t)
@@ -1276,11 +1308,11 @@ fn (s: mut Walk)->lend_items(
     }
     s.steps->keep_first(start)
     if slice == checked::ERR || s->fit_value(b, actual, slice, true) != slice {
-        return s->stop(1115)
+        return s->stop_for(Stop.PlaceBorrow)
     }
     let value: ?checked::ExprId = s.value
     if value == null {
-        return s->stop(1115)
+        return s->stop_for(Stop.PlaceBorrow)
     }
     let site: u32 = s.events.completed
     s->injection_fact(b, site, value)
@@ -1307,7 +1339,7 @@ fn (s: mut Walk)->reference(start: usize, t: checked::Type) {
 
 fn (s: mut Walk)->reference_value(start: usize, t: checked::Type, copied: bool) {
     s.write_expr = null
-    if s.reason == 0 && s.path != 0 && s.value != null {
+    if s.running() && s.path != 0 && s.value != null {
         let operand: checked::ExprId = s.value
         let local: u32 = s.locals[s.root(s.path) - 1].index
         var projected: u32 = 0
@@ -1323,13 +1355,13 @@ fn (s: mut Walk)->reference_value(start: usize, t: checked::Type, copied: bool) 
                         || fields.len() == 0
                         || !f->discard_place(usize(site - 1), operand, t, local, fields)
                     ) {
-                        s->missing(1606)
+                        s->missing(Stop.OperandFact)
                     } else {
                         f->destination(f.current, t, local, fields)
                         projected = site
                     }
                 }
-                _ => s->missing(1606)
+                _ => s->missing(Stop.OperandFact)
             }
         }
         let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps[start..])
@@ -1349,11 +1381,11 @@ fn (s: mut Walk)->reference_value(start: usize, t: checked::Type, copied: bool) 
             if s.holds_optional(s.path, t) {
                 s->lent_whole(local)
             }
-        } else if s.events.enabled && s.pending == 0 {
+        } else if s.events.enabled && s.pending == Stop.None {
             s->reference_fact(operand, id)
         }
     } else {
-        s->missing(1115)
+        s->missing(Stop.PlaceBorrow)
     }
     s.steps->keep_first(start)
 }
@@ -1363,7 +1395,7 @@ fn (s: mut Walk)->reference_value(start: usize, t: checked::Type, copied: bool) 
 fn (s: mut Walk)->call_item() {
     let value: ?checked::ExprId = s.value
     if value == null {
-        s->missing(1100)
+        s->missing(Stop.MissingOperand)
     } else {
         s.call_items->push(value)
     }
@@ -1395,7 +1427,7 @@ fn (s: mut Walk)->call_result(
     type_args: checked::Run<checked::Type>,
     result: checked::Type,
 ) checked::Type {
-    if s.reason != 0 || result == checked::ERR {
+    if !s.running() || result == checked::ERR {
         return s->stop(1111)
     }
     let written: checked::Loc = s->location(src, at)
@@ -1581,8 +1613,8 @@ fn (s: mut Walk)->reads_twin(b: BodyInput, e: ast::ExprRef, f: tables::Callee) b
         }
     }
     s.read_arrows->push(e)
-    if s.pending == 0 {
-        s.pending = 32
+    if s.pending == Stop.None {
+        s.pending = Stop.CallBinding
     }
     return true
 }
@@ -1629,7 +1661,7 @@ fn (s: mut Walk)->ends_receiver(src: diag::Source, a: ast::Arena, e: ast::ExprRe
 // The arrows of places that were only read, once the whole body has no other
 // error.
 fn (s: mut Walk)->only_read_arrows(src: diag::Source, a: ast::Arena) {
-    if s.reason != 0 || s.pending != 32 || s.reports.items.len() != 0 {
+    if !s.running() || s.pending != Stop.CallBinding || s.reports.items.len() != 0 {
         return
     }
     for e in s.read_arrows {
@@ -1661,6 +1693,6 @@ fn (s: mut Walk)->only_read_arrows(src: diag::Source, a: ast::Arena) {
         }
     }
     if s.reports.items.len() != 0 {
-        s->refuse(32)
+        s->refuse(Stop.CallBinding)
     }
 }

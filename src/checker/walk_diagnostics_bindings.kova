@@ -53,9 +53,14 @@ fn (s: mut Walk)->leave_block(
     a: ast::Arena,
     block: ast::Stmts,
 ) {
-    let warning: usize = s->hide_locals(base, false)
+    let warning: Stop = s->hide_locals(base, false)
     // An unheld value is an error, not a warning suppressed by earlier errors.
-    if warning != 0 && s.reason == 0 && !s.dead && (warning == 2008 || s.reports.items.len() == 0) {
+    if (
+        warning != Stop.None
+        && s.running()
+        && !s.dead
+        && (warning == Stop.NeedsHold || s.reports.items.len() == 0)
+    ) {
         let stmts: []ast::Stmt = a.stmts(block)
         var next: usize = base
         for i, stmt in stmts {
@@ -67,17 +72,20 @@ fn (s: mut Walk)->leave_block(
                         continue
                     }
                     if next == s.locals.len() || s.locals[next].id != s.names.find(name).index {
-                        s->stop(warning)
+                        s->stop_for(warning)
                         break
                     }
                     let local: WalkLocal = s.locals[next]
                     next += 1
-                    if local.warning(false) == 0 || (!local.held && s.reports.items.len() != 0) {
+                    if (
+                        local.warning(false) == Stop.None
+                        || (!local.held && s.reports.items.len() != 0)
+                    ) {
                         continue
                     }
                     let changed: bool = local.changed_itself()
                     if (d.value == null && (local.held || local.read)) || d.go != null || d.pull {
-                        s->stop(warning)
+                        s->stop_for(warning)
                         break
                     }
                     var row = WalkUnused{
@@ -92,7 +100,7 @@ fn (s: mut Walk)->leave_block(
                     } else if changed {
                         row.writes = s.unread_writes(b, src, a, local, d)
                         if row.writes == null {
-                            s->stop(warning)
+                            s->stop_for(warning)
                             break
                         }
                     }
@@ -102,7 +110,7 @@ fn (s: mut Walk)->leave_block(
             }
         }
         if next != s.locals.len() {
-            s->stop(warning)
+            s->stop_for(warning)
         }
     }
     s->restore_bindings(base)
@@ -110,7 +118,7 @@ fn (s: mut Walk)->leave_block(
 
 fn (s: mut Walk)->restore_bindings(base: usize) {
     s.locals->keep_first(base)
-    if s.reports.items.len() != 0 && s.reason == 0 {
+    if s.reports.items.len() != 0 && s.running() {
         // A recovered declaration can shadow an outer slot. Rebuild only
         // on failure; valid bindings never need a shadow stack.
         for i, local in s.locals {
@@ -173,7 +181,7 @@ fn (s: mut Walk)->binding_warnings(b: mut BodyInput, src: diag::Source, a: ast::
                     pending.changed,
                     pending.run,
                 )
-                if s.reason != 0 {
+                if !s.running() {
                     return
                 }
                 continue
@@ -185,7 +193,7 @@ fn (s: mut Walk)->binding_warnings(b: mut BodyInput, src: diag::Source, a: ast::
         if value != null && row.held != null {
             let held: checked::Type = row.held
             s->unheld_binding(b, src, a, d, value, held)
-            if s.reason != 0 {
+            if !s.running() {
                 return
             }
             continue
@@ -279,7 +287,7 @@ fn (s: mut Walk)->shown_type(
             s.value = bound
             s->annotate_local(mut b, src, a, d, t, checked::ResultPlace.None)
             s.value = outer
-            if s.reason != 0 {
+            if !s.running() {
                 return null
             }
         }
@@ -315,10 +323,10 @@ fn (s: Walk).initializer(back: usize, ordinal: u32) ?checked::ExprId {
 fn (b: BodyInput).misnamed_capability(
     t: checked::Type,
     writable: bool,
-    issue: usize,
+    issue: Stop,
 ) ?tables::RulesCapability {
     let id: ?u32 = t.named_index()
-    if issue == 44 && id != null && b.types.holds(id) && !writable {
+    if issue.may_report_name() && id != null && b.types.holds(id) && !writable {
         return b.types.capability_of(t)
     }
     return null
@@ -333,12 +341,12 @@ fn (s: mut Walk)->refused_name(
     t: checked::Type,
     parameter: bool,
     writable: bool,
-    issue: usize,
+    issue: Stop,
 ) bool {
     let capability: ?tables::RulesCapability = b.misnamed_capability(t, writable, issue)
     // `std` itself has a parameter with the name of a function: `random::seed`.
-    if s.pending != 0 || (src.in_std && parameter) {
-        s->stop(issue)
+    if s.pending != Stop.None || (src.in_std && parameter) {
+        s->stop_for(issue)
         return false
     }
     let text: String = name.text(src)
@@ -351,12 +359,12 @@ fn (s: mut Walk)->refused_name(
             || s.slot(text) != 0
             || b.types.callee(text) != null
         ) {
-            s->stop(issue)
+            s->stop_for(issue)
             return false
         }
         let label: String = b.table_type_name(t, src)
         capability_name_report(mut s.reports, src, name, required, label, parameter)
-    } else if issue == 44 {
+    } else if issue.may_report_name() {
         // Any other issue comes after the spelling, which is right then.
         if parameter {
             check_name(mut s.reports, src, name, "parameter")
@@ -394,7 +402,7 @@ fn (s: mut Walk)->refused_name(
                             || file == null
                             || (!src.in_std && !b.sees_module(src, origin))
                         ) {
-                            s->stop(issue)
+                            s->stop_for(issue)
                             return false
                         }
                         s.reports->add(
@@ -406,7 +414,7 @@ fn (s: mut Walk)->refused_name(
                         )
                     }
                     _ => {
-                        s->stop(issue)
+                        s->stop_for(issue)
                         return false
                     }
                 }
@@ -414,7 +422,7 @@ fn (s: mut Walk)->refused_name(
         }
     }
     if s.reports.items.len() == before {
-        s->stop(issue)
+        s->stop_for(issue)
         return false
     }
     return true
@@ -432,7 +440,7 @@ fn (s: mut Walk)->recover_binding(
     owner: bool,
     writable: bool,
     live: bool,
-    issue: usize,
+    issue: Stop,
     loan: u32,
 ) {
     let before: usize = s.reports.items.len()
@@ -460,7 +468,7 @@ fn (s: mut Walk)->recover_binding(
                 s.failure.told = at
             }
         }
-        s->stop(issue)
+        s->stop_for(issue)
         return
     }
     s->install_binding(s->name_slot(name.text(src)), name.start, t, owner, writable, live, loan)

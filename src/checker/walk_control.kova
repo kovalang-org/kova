@@ -36,17 +36,17 @@ fn (s: mut Walk)->control_expr(
         ast::ExprKind.Interp => {
             let before: usize = s.reports.items.len()
             let result: checked::Type = s->interpolation(mut b, src, a, k.pieces, null, null)
-            if s.reason != 0 && s->later_piece_use(b, src, a, e, k.pieces) {
-                s.reason = 1128
+            if !s.running() && s->later_piece_use(b, src, a, e, k.pieces) {
+                s.reason = Stop.Reported
                 return checked::ERR
             }
-            if s.reason == 0 && s.pending == 1310 && s.reports.items.len() != before {
+            if s.running() && s.pending == Stop.Formatting && s.reports.items.len() != before {
                 // An inferred binding of a rejected string has no type.
                 if s.pointer_cast == e.index && s.cast_type == checked::ERR {
-                    return s->stop(1128)
+                    return s->stop_for(Stop.Reported)
                 }
                 if s.depth != 1 {
-                    return s->stop(1310)
+                    return s->stop_for(Stop.Formatting)
                 }
             }
             return result
@@ -56,10 +56,10 @@ fn (s: mut Walk)->control_expr(
             // assignment recovery when this is the only statement.
             if s.root_stmts.count == 1 && s.final_return(a, e) && b.result != null && !s.iterator_ {
                 choice_value_report(mut s.reports, src, a.expr(e))
-                return s->refuse(1302)
+                return s->refuse(Stop.ChoiceAsValue)
             }
             s.choice = e
-            return s->stop(1302)
+            return s->stop_for(Stop.ChoiceAsValue)
         }
         _ => panic("unexpected expression")
     }
@@ -117,9 +117,13 @@ fn (s: mut Walk)->choice_operand(src: diag::Source, a: ast::Arena, e: ast::ExprR
 // The consumer must still record the write or exit. No expression
 // or statement packet can be published for this rejected operand.
 fn (s: mut Walk)->choice_sink(src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
-    if s.refusal == 0 && (s.pending == 0 || s.pending == 1302) && s->choice_operand(src, a, e) {
-        s.reason = 0
-        s->missing(1302)
+    if (
+        !s.has_refusal()
+        && (s.pending == Stop.None || s.pending == Stop.ChoiceAsValue)
+        && s->choice_operand(src, a, e)
+    ) {
+        s.reason = Stop.None
+        s->missing(Stop.ChoiceAsValue)
     }
 }
 
@@ -142,8 +146,8 @@ fn (s: mut Walk)->choice_return(
         && s.final_return(a, e)
         && s->choice_operand(src, a, input)
     ) {
-        s.reason = 0
-        return s->refuse(1302)
+        s.reason = Stop.None
+        return s->refuse(Stop.ChoiceAsValue)
     }
     return checked::ERR
 }
@@ -156,7 +160,7 @@ fn (s: mut Walk)->control_statement(
     k: ast::ExprKind,
 ) {
     s->syntax_rules(src, a, e, k)
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     s.depth += 1
@@ -210,30 +214,30 @@ fn (s: mut Walk)->loop_or_branch_test(
     // before requiring bool, so a numeric operand keeps its own type.
     let t: checked::Type = s->expr(mut b, src, a, cond, checked::ERR)
     s.test_position = outer
-    if s.reason == 1302 {
+    if s.reason == Stop.ChoiceAsValue {
         s->choice_sink(src, a, cond)
     }
     if s.untyped_stop() {
         s->literal_misfit(b, src, a, cond, checked::BOOL)
     }
-    if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
+    if s.reason.statement_recovery() && s.reports.items.len() != 0 && s.failed_flow_expression() {
         // The blocks are still checked: nothing in them rests on the test.
-        s.reason = 0
+        s.reason = Stop.None
         s.value = null
-        s->missing(1128)
+        s->missing(Stop.Reported)
     }
-    if s.events.borrowed_temps.len() != 0 && s.reason == 0 && s.pending == 0 {
+    if s.events.borrowed_temps.len() != 0 && s.no_gaps() {
         s.events->end_borrowed_inputs(s.events.completed)
     }
     s.drops->finish(temps, true)
     // The error is reported. The blocks are checked whatever the test gives.
-    if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
-        s.reason = 0
+    if s.reason.statement_recovery() && s.reports.items.len() != 0 && s.failed_flow_expression() {
+        s.reason = Stop.None
         return null
     }
     // A diagnostic-only value (for example string addition) has no condition type.
     // Do not cascade a second report.
-    if t != checked::BOOL && s.reason == 0 && s.value != null {
+    if t != checked::BOOL && s.running() && s.value != null {
         s->condition_type(b, src, a, cond, t, loop)
     }
     return s->control_operand(checked::BOOL)
@@ -275,7 +279,7 @@ fn (s: mut Walk)->condition_type(
     }
     let test_: ?String = b.test_comparison(src, a, cond, t)
     if test_ == null {
-        s->stop(11)
+        s->stop_for(Stop.TypeMismatch)
         return
     }
     let message = "${lead}, not ${diag::an(ty)}"
@@ -317,7 +321,7 @@ fn (s: mut Walk)->logical_test(
     if left == checked::ERR {
         // A poisoned literal may need the second comparison to refine
         // or revoke its edit. It has no value and starts no normal fork.
-        if s.reason == 1128 && s.literal_poison != null {
+        if s.reason.statement_recovery() && s.literal_poison != null {
             return s->literal_binary(mut b, src, a, op, rhs)
         }
         if s.untyped_stop() {
@@ -329,7 +333,7 @@ fn (s: mut Walk)->logical_test(
     if left.is_union() {
         return s->result_operator(mut b, src, a, e, left, op, at, lhs, rhs)
     }
-    if s.reason != 0 {
+    if !s.running() {
         return s->stop(18)
     }
     if left != checked::BOOL && is_number_literal(a.expr(rhs).kind) {
@@ -357,7 +361,7 @@ fn (s: mut Walk)->logical_test(
     s->arm(mut fork)
     s->arm(mut fork)
     s->join(fork)
-    if s.reason != 0 {
+    if !s.running() {
         return s->stop(18)
     }
     if right.is_union() {
@@ -450,8 +454,8 @@ fn (s: mut Walk)->not_type(
     operand: ast::ExprRef,
     t: checked::Type,
 ) checked::Type {
-    if s.reason != 0 || t == checked::ERR {
-        return s->stop(11)
+    if !s.running() || t == checked::ERR {
+        return s->stop_for(Stop.TypeMismatch)
     }
     if t.is_union() {
         s->result_value(b, src, a, operand, t)
@@ -464,7 +468,7 @@ fn (s: mut Walk)->not_type(
         if s->optional_operand(b, src, a, "!", operand, t) {
             return s->missing_value(checked::BOOL)
         }
-        return s->stop(11)
+        return s->stop_for(Stop.TypeMismatch)
     }
     let node: ast::Expr = a.expr(operand)
     let x: String = test_spelling(src, a, operand)
@@ -481,7 +485,7 @@ fn (s: mut Walk)->not_type(
             at -= 1
         }
         if at == 0 || src.text[at - 1] != '!' {
-            return s->stop(11)
+            return s->stop_for(Stop.TypeMismatch)
         }
         s->control_edit(
             src,
@@ -498,7 +502,7 @@ fn (s: mut Walk)->not_type(
     } else if b.types.is_known_type(t) && !t.is_union() {
         fix = "give a `bool` here, as a comparison does"
     } else {
-        return s->stop(11)
+        return s->stop_for(Stop.TypeMismatch)
     }
     s.reports->add(src, node.start, "operand-type", own message, own fix)
     return s->missing_value(checked::BOOL)
@@ -507,14 +511,14 @@ fn (s: mut Walk)->not_type(
 // expr clears s.value before dispatch. Each producer now emits its
 // result or records a missing row, so no syntax whitelist is needed.
 fn (s: mut Walk)->control_operand(t: checked::Type) ?checked::ExprId {
-    if s.reason != 0 {
+    if !s.running() {
         return null
     }
     let id: ?checked::ExprId = s.value
     if id != null && s.out.expr(id).type == t {
         return id
     }
-    s->missing(1303)
+    s->missing(Stop.MissingConditionOperand)
     return null
 }
 
@@ -538,7 +542,7 @@ fn is_negation(k: checked::ExprKind) bool {
 
 fn (s: mut Walk)->lift_origin(src: diag::Source, start: u32) {
     let id: ?checked::ExprId = s.value
-    if id != null && s.reason == 0 && s.pending == 0 {
+    if id != null && s.no_gaps() {
         var row: checked::Expr = s.out.expr(id)
         row.origin = s.out->add_loc(s->location(src, start))
         s.out->set_expr(id, row)

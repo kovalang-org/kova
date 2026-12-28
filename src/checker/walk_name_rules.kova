@@ -89,8 +89,8 @@ fn (s: mut Walk)->handle_argument(
     let h: ?WalkHandleField = s.handle_field
     if (
         h == null
-        || s.reason != 302
-        || s.refusal != 0
+        || !s.reason.may_report_unplaced_call()
+        || s.has_refusal()
         || f.type_params.len() != 0
         || b.is_from_std(f.access.src)
     ) {
@@ -148,7 +148,7 @@ fn (s: mut Walk)->handle_pointer(b: BodyInput, src: diag::Source, a: ast::Arena,
             fix = "give C the pointer itself, `${x}`; where C writes one there during the call, pass the field, `mut ${x}`"
         }
         s.reports->add(src, at, "handle-pointer", own message, own fix)
-        s.refusal = 302
+        s.refusal = Stop.HandleAccess
         return
     }
     s.reports->add(
@@ -158,7 +158,7 @@ fn (s: mut Walk)->handle_pointer(b: BodyInput, src: diag::Source, a: ast::Arena,
         "`${x}` is `${holder}`'s pointer, used where it lies: a copy would be a second way into the C object, which `mut` and `lock` on `${name}` can't see",
         "use it in place, in a comparison or as an argument of a `ptr::` call, and test it again where a narrowing is needed; or declare the helper on the handle, `fn (${name}: mut ${holder})->…()`",
     )
-    s.refusal = 302
+    s.refusal = Stop.HandleAccess
 }
 
 // What C keeps in a handle is used where it lies: an `indirect` field isn't
@@ -175,7 +175,7 @@ fn (s: mut Walk)->held_in_place(
     let whole: bool = field != null && field.is_indirect && field.c_written != null
     if (
         src.in_std
-        || s.reason != 0
+        || !s.running()
         || s.base_expr == at
         || s.borrow_wrapper == at
         || s.write_expr == at
@@ -216,7 +216,7 @@ fn (s: mut Walk)->held_in_place(
             )
             s->told(b, src, a, e)
         }
-        s->stop(302)
+        s->stop_for(Stop.HandleAccess)
         return
     }
     if !b.types.reaches_c(t) {
@@ -226,12 +226,12 @@ fn (s: mut Walk)->held_in_place(
     if holder == null {
         return
     }
-    s->stop(302)
+    s->stop_for(Stop.HandleAccess)
     if b.types.pointee(t.base()) != null {
         // An item of a Kova array of pointers is reported with its field.
         if field != null {
             s->handle_read(b, src, a, e, holder, null)
-            if s.refusal == 0 && s.keeps_value(a, e) {
+            if !s.has_refusal() && s.keeps_value(a, e) {
                 s->handle_pointer(b, src, a, e)
             }
         }
@@ -239,7 +239,7 @@ fn (s: mut Walk)->held_in_place(
         let part: String = b.types.first_part(t)
         let root: String = place_name(src, a, e)
         let ty: String = b.table_type_name(holder, src)
-        s.reason = 0
+        s.reason = Stop.None
         s.reports->add(
             src,
             a.expr(e).start,
@@ -248,7 +248,7 @@ fn (s: mut Walk)->held_in_place(
             "use it in place: pass it to a C function, or read the fields wanted, as `${x}.${part}`; or declare the helper on the handle, `fn (${root}: mut ${ty})->…()`",
         )
         s->told(b, src, a, e)
-        s->stop(302)
+        s->stop_for(Stop.HandleAccess)
     }
 }
 
@@ -348,7 +348,7 @@ fn (s: mut Walk)->field_rules(b: BodyInput, t: checked::Type) {
         let row: tables::TypeRow = b.types.row(id)
         // A C function address is a value, not a pointer into the handle.
         if row.pointer && b.types.c_function(t) == null {
-            s->stop(302)
+            s->stop_for(Stop.HandleAccess)
         } else if row.array != null && row.args.len() == 1 {
             s->field_rules(b, row.args[0])
         }
@@ -367,9 +367,19 @@ fn (s: mut Walk)->copy_error(
     args: []ast::ExprRef,
 ) checked::Type {
     let value = LentValue{ expr: object, type: t, .. }
-    return s->advise(mut b, src, a, e, "", value, args, 323, fn(c: mut Rules) !tables::BodyError {
-        try c->failed_copy(e, object)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        value,
+        args,
+        Stop.Other{ site: 323 },
+        fn(c: mut Rules) !tables::BodyError {
+            try c->failed_copy(e, object)
+        },
+    )
 }
 
 fn all_literals(a: ast::Arena, args: []ast::ExprRef) bool {
@@ -427,15 +437,14 @@ fn (s: mut Walk)->string_call_error(
             own fix,
         )
     }
-    return s->refuse(1121)
+    return s->refuse(Stop.StringMethod)
 }
 
 fn (s: Walk).single_receiver(a: ast::Arena) bool {
     return (
         s.depth == 1
         && s.drops.scopes.len() == 1
-        && s.reason == 0
-        && s.pending == 0
+        && s.no_gaps()
         && s.root_stmts.count == 1
         && is_return(a.stmts(s.root_stmts)[0])
     )
@@ -524,10 +533,10 @@ fn (s: mut Walk)->no_value(
     a: ast::Arena,
     e: ast::ExprRef,
 ) checked::Type {
-    if s.reason != 0 || !s->void_call(b, src, a, e) {
+    if !s.running() || !s->void_call(b, src, a, e) {
         return s->stop(1112)
     }
-    return s->settled(b, src, a, e, 1112)
+    return s->settled(b, src, a, e, Stop.Other{ site: 1112 })
 }
 
 // Reports the checked call at `e`, which returns nothing where a value is
@@ -721,9 +730,9 @@ fn (s: mut Walk)->builtin_member(
         s.reports->add(src, node.start, "not-a-value", own message, own fix)
     }
     if s.lookup_root(a) == e {
-        return s->lookup_failure(a, 1137)
+        return s->lookup_failure(a, Stop.Other{ site: 1137 })
     }
-    return s->proven_part(b, src, a, e, 1137)
+    return s->proven_part(b, src, a, e, Stop.Other{ site: 1137 })
 }
 
 // A function the type of `object` doesn't have, or the type written there.
@@ -777,7 +786,7 @@ fn (s: mut Walk)->text_format(
             )
         }
     }
-    return s->settled(b, src, a, e, 28)
+    return s->settled(b, src, a, e, Stop.Other{ site: 28 })
 }
 
 fn (s: mut Walk)->missing_method(
@@ -820,8 +829,18 @@ fn (s: mut Walk)->missing_method(
         value = LentValue{ expr: object, type: t, .. }
     }
     let range: ?ast::Range = s.range_ending(a, e)
-    return s->advise(mut b, src, a, e, "", value, args, 28, fn(c: mut Rules) !tables::BodyError {
-        c.ctx.range_end = range
-        try c->failed_method(e, type)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        value,
+        args,
+        Stop.Other{ site: 28 },
+        fn(c: mut Rules) !tables::BodyError {
+            c.ctx.range_end = range
+            try c->failed_method(e, type)
+        },
+    )
 }

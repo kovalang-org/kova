@@ -227,8 +227,8 @@ struct Walk {
     constants: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
     // The `own` whose value is being read, where that may be a call.
     given_call: ?ast::ExprRef = null,
-    pending: usize = 0,
-    refusal: usize = 0,
+    pending: Stop = Stop.None,
+    refusal: Stop = Stop.None,
     // What came before the first held error is unresolved, or its text is
     // not final: a stop then declines instead of refusing with it.
     unsure: bool = false,
@@ -385,7 +385,7 @@ struct Walk {
     builtins: PackageBuiltins = PackageBuiltins{ .. },
     locals: List<WalkLocal> = List<WalkLocal>.new(),
     slots: List<usize> = List<usize>.new(),
-    reason: usize = 0,
+    reason: Stop = Stop.None,
     // What the stop says if nothing else explains the body.
     last_word: diag::DiagnosticList = diag::DiagnosticList{ .. },
     // The expression that stopped has had its turn to say it.
@@ -535,8 +535,8 @@ fn (s: mut Walk)->start_job(b: mut BodyInput, src: diag::Source, stmts: ast::Stm
     s.literal_poison = null
     s.literals->clear()
     s.value = null
-    s.pending = 0
-    s.refusal = 0
+    s.pending = Stop.None
+    s.refusal = Stop.None
     s.walked = false
     s.warning_only = false
     s.lacks = 0
@@ -550,7 +550,7 @@ fn (s: mut Walk)->start_job(b: mut BodyInput, src: diag::Source, stmts: ast::Stm
     s.lacks = 0
     s.covered->clear()
     s.drops->reset()
-    s.reason = 0
+    s.reason = Stop.None
     s.misfit_depth = 0
     s.last_word.items->clear()
     s.worded = false
@@ -722,7 +722,7 @@ fn (s: mut Walk)->decide(
                 || b.place != checked::ResultPlace.None
                 || b.name != t.name
             ) {
-                s->stop(2100)
+                s->stop_for(Stop.TestHeader)
                 return
             }
             s.c_marked = ast::CcallMark.of(t.marks, src) != null
@@ -764,7 +764,7 @@ fn (s: mut Walk)->decide(
             s.iterator_ = d.value.iterator_
             s.exported = d.value.foreign != null
             if s.iterator_ && b.result != null && b.result.is_union() {
-                s->missing(1702)
+                s->missing(Stop.Other{ site: 1702 })
             }
             // A mark can cover a transitive call. Only direct calls publish
             // foreign metadata here; c_reach checks the marked call graph.
@@ -772,17 +772,17 @@ fn (s: mut Walk)->decide(
             // Only a unique C mark changes the body, even beside #also_mut.
             s.c_marked = ast::CcallMark.of(d.value.marks, src) != null
             if b.twin && (b.view != 0 || !d.value.synthetic_twin || d.value.also_mut(src) == null) {
-                s->missing(1900)
+                s->missing(Stop.Other{ site: 1900 })
             }
             s->parameters_for(b, src, d.value)
-            if s.reason == 0 {
+            if s.running() {
                 s.parameters = s.locals.len()
                 if (
                     block.stmts.count == 1
                     && !s.iterator_
                     && b.params.len() == 0
                     && d.value.owner == null
-                    && s.pending == 0
+                    && s.pending == Stop.None
                 ) {
                     s->outside_task(b, src, a, a.stmts(block.stmts)[0])
                 }
@@ -798,12 +798,12 @@ fn (s: mut Walk)->decide(
                 if s.operator_calls.len() != 0 {
                     s->foreign_operator_reports(src)
                 }
-                if s.reason == 0 && b.result != null && error_only(b.result) && !b.fact_key.test_ {
+                if s.running() && b.result != null && error_only(b.result) && !b.fact_key.test_ {
                     let ret: checked::Type = b.result
                     s->implicit_success(b, src, block.end, ret)
                 }
                 if (
-                    s.reason == 0
+                    s.running()
                     && !s.terminal
                     && !d.value.iterator_
                     && b.result != null
@@ -815,22 +815,22 @@ fn (s: mut Walk)->decide(
             }
         }
         _ => {
-            s.reason = 1
+            s.reason = Stop.Other{ site: 1 }
             return
         }
     }
-    if !s.terminal && s.reason == 0 {
+    if !s.terminal && s.running() {
         s->drop_locals(b, 0, s.locals.len(), 2)
-        if s.reason == 329 {
+        if s.reason.may_report_writer() {
             s->writer_exit(mut b, src, a, block.end, tables::RulesWriterExit.End, null)
         }
     }
-    let warning: usize = s->hide_locals(0, true)
+    let warning: Stop = s->hide_locals(0, true)
     s->only_read_arrows(src, a)
     if (
-        s.reason == 0
+        s.running()
         && !s.poisoned
-        && (warning != 0 || s.discarded_owner)
+        && (warning != Stop.None || s.discarded_owner)
         && s.reports.items.len() == 0
     ) {
         match d {
@@ -849,10 +849,10 @@ fn (s: mut Walk)->decide(
         }
     }
     s.locals->clear()
-    if s.reason == 0 && s.literal_fixes.len() != 0 {
+    if s.running() && s.literal_fixes.len() != 0 {
         s->literal_advice(a)
     }
-    if s.reason == 0 && s.unused.len() != 0 {
+    if s.running() && s.unused.len() != 0 {
         s->binding_warnings(mut b, src, a)
     }
     // The missing mark is an error of its own, beside any the body has.
@@ -870,7 +870,7 @@ fn (s: Walk).slot(name: String) usize {
 }
 
 fn (s: mut Walk)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, block: ast::Block) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     // Loops recurse without an enclosing expression.
@@ -919,7 +919,7 @@ fn (s: mut Walk)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, bloc
             i == 1
             && pull != null
             && pull.written
-            && s.pending == 1315
+            && s.pending == Stop.Pull
             && s.locals.len() > base
             && s.locals[base].type == checked::ERR
         ) {
@@ -929,14 +929,14 @@ fn (s: mut Walk)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, bloc
         }
         if s->statement_rules(a, stmts, i) {
             if short != null {
-                s->stop(304)
+                s->stop_for(Stop.BindingForm)
                 s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
                 break
             }
             short = i
-            short_clear = s.pending == 0 && !s.unsure
+            short_clear = s.pending == Stop.None && !s.unsure
         }
-        if s.reason != 0 {
+        if !s.running() {
             s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
             break
         }
@@ -964,22 +964,25 @@ fn (s: mut Walk)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, bloc
         if !s->foreign_statement(mut b, src, a, stmt) {
             s->statement(mut b, src, a, stmt)
         }
-        if s.reason == 52 && s.edges.len() != 0 {
+        if s.reason == Stop.LoanConflict && s.edges.len() != 0 {
             s->loop_change(b, src, a, stmt)
         }
-        if s.reason == 52 && s.group != null {
+        if s.reason == Stop.LoanConflict && s.group != null {
             s->worker_change(b, src, a, stmt)
         }
-        if (s.reason == 52 || s.reason == 100) && s.reports.items.len() == told {
+        if s.reason.loan_conflict() && s.reports.items.len() == told {
             s->plain_conflict(b, src, a, stmt)
         }
-        if s.reason == 1302 {
+        if s.reason == Stop.ChoiceAsValue {
             s->stray_choice(b, src, a)
         }
-        if s.reason == 60 {
+        if s.reason == Stop.LoopState {
             s->loop_binding(b, src, a, stmt)
         }
-        if (s.reason == 302 || s.reason == 304) && s.refusal == 0 {
+        if (
+            (s.reason.may_report_unplaced_call() || s.reason.may_report_missing_place())
+            && !s.has_refusal()
+        ) {
             s->no_place_statement(src, a, stmt)
         }
         b.types.spot = outer
@@ -987,7 +990,7 @@ fn (s: mut Walk)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, bloc
         let start: StatementStart = s.moved_start ?? StatementStart{ site: site, row: first }
         s.moved_start = null
         s->statement_fact(b, start.site, start.row)
-        if pull != null && i == 1 && s.reason == 0 {
+        if pull != null && i == 1 && s.running() {
             // Count only reads after the null guard for this one binding.
             if s.locals.len() <= base || !s.locals[base].type.is_optional() {
                 s->stop(315)
@@ -995,37 +998,37 @@ fn (s: mut Walk)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, bloc
                 s.locals[base].read = false
             }
         }
-        s.drops->finish(temps, !s.terminal && s.reason == 0)
-        if s.reason != 0 {
+        s.drops->finish(temps, !s.terminal && s.running())
+        if !s.running() {
             s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
             break
         }
         if i != 0 && b.result != null && b.result.is_union() {
             s->try_guard(b, src, a, stmts, i)
-            if s.reason != 0 {
+            if !s.running() {
                 s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
                 break
             }
         }
     }
-    if short != null && s.reason == 0 {
+    if short != null && s.running() {
         s->short_declaration(mut b, src, a, stmts[short])
     }
-    if short != null && s.reason != 0 && s.refusal == 0 && short_clear {
+    if short != null && !s.running() && !s.has_refusal() && short_clear {
         s->short_error(b, src, a, stmts[short], block.stmts.start + u32(short))
     }
-    if s.reason == 0 && s.try_guards.len() != guards {
+    if s.running() && s.try_guards.len() != guards {
         s->report_guards(b, src, a, stmts, guards)
     }
     s.drops.scopes->pop()
-    if !s.terminal && s.reason == 0 {
+    if !s.terminal && s.running() {
         s->drop_locals(b, base, s.locals.len(), 2)
-        if s.reason == 329 {
+        if s.reason.may_report_writer() {
             s->writer_exit(mut b, src, a, block.end, tables::RulesWriterExit.End, null)
         }
     }
     s->restore(mark)
-    if pull != null && s.reason == 0 {
+    if pull != null && s.running() {
         s->pull_report(src, a, pull, base)
     }
     s->close_scope_loans(loans)
@@ -1107,7 +1110,7 @@ fn (s: mut Walk)->expr(
     want: checked::Type,
 ) checked::Type {
     s.path = 0
-    if s.reason != 0 {
+    if !s.running() {
         return checked::ERR
     }
     if s.depth % 16 == 15 && host::stack_low() {
@@ -1150,7 +1153,7 @@ fn (s: mut Walk)->expr(
     let claims: usize = s.drops.claims.len()
     s.drops.result = 0
     s->syntax_rules(src, a, e, k)
-    if s.reason != 0 {
+    if !s.running() {
         s.depth -= 1
         return checked::ERR
     }
@@ -1228,10 +1231,10 @@ fn (s: mut Walk)->expr(
     let value: ?checked::ExprId = s.value
     var actual: checked::Type = t
     var default_wrap = false
-    if value == null && s.reason == 0 {
-        s->missing(1001)
+    if value == null && s.running() {
+        s->missing(Stop.NoExpressionValue)
     }
-    if value != null && t != checked::ERR && s.reason == 0 {
+    if value != null && t != checked::ERR && s.running() {
         var row: checked::Expr = s.out.expr(value)
         // Moving the array or its items ends the static borrow before
         // recording the operand. A borrowed slice still needs backing, and an
@@ -1305,17 +1308,17 @@ fn (s: mut Walk)->expr(
             s.out->set_origin(value, loc)
         }
     }
-    if s.reason == 0 && (t == checked::BOOL || t.is_number()) {
+    if s.running() && (t == checked::BOOL || t.is_number()) {
         s.scalars->push(e.index)
     }
-    if writing && s.reason == 0 {
+    if writing && s.running() {
         s->write_step(k)
     }
-    if s.reason != 0 {
+    if !s.running() {
         s->word_at(b, src, a, e, k, want, moving, t)
         s->stuck_in(a, e)
     }
-    if s.reason == 0 && s.drops.claims.len() != claims {
+    if s.running() && s.drops.claims.len() != claims {
         s.drops->commit(claims)
     }
     // A directly borrowed literal leaves its part loans with the call.
@@ -1337,12 +1340,12 @@ fn (s: mut Walk)->expr(
         let release: usize = s->carry_parts(a, loans, e)
         s->release_at(release, e)
     }
-    if s.inline_move.slot != 0 && s.inline_move.slot <= s.locals.len() && s.reason == 0 {
+    if s.inline_move.slot != 0 && s.inline_move.slot <= s.locals.len() && s.running() {
         s->inline_use(src, a, e, k)
     }
     match k {
         ast::ExprKind.Name, ast::ExprKind.Field => {
-            if s.path != 0 && s.target != e.index && s.reason == 0 {
+            if s.path != 0 && s.target != e.index && s.running() {
                 s.binding_read = false
                 s.addressing = s.address_of != null && projects_from(a, s.address_of, e)
                 // A compound assignment must be able to read the old value,
@@ -1357,13 +1360,13 @@ fn (s: mut Walk)->expr(
                 let used: bool = !backing && (!writing || !s.assigning)
                 if (
                     !s->record_read(s.path, s.base_expr == e.index, used)
-                    && !(s.reason == 0 && b.types.unjudged(t))
+                    && !(s.running() && b.types.unjudged(t))
                     && !s->report_move(b, src, a, e, t, false)
                 ) {
                     s->unready_word(b, src, a, e, t)
                 }
                 s.addressing = false
-                if s.binding_read && !writing && !s.dead && s.reason == 0 {
+                if s.binding_read && !writing && !s.dead && s.running() {
                     s.place_read = a.expr(e).start
                     let root: checked::Type = s.locals[s.root(s.path) - 1].type
                     if root != t {
@@ -1396,19 +1399,19 @@ fn (s: mut Walk)->expr(
     }
     s.view = s.view || parts
     // A value in parentheses that fits nothing keeps its own type.
-    if !inner_fit_result && !(s.reason == 11 && s.misfit_depth == s.depth) {
+    if !inner_fit_result && !(s.reason == Stop.TypeMismatch && s.misfit_depth == s.depth) {
         s.actual = actual
     }
     s->temporary(b, e, k, t)
     s.depth -= 1
     // The fit can borrow an owned result (for example a defaulted String
     // passed as bytes). Finish the input before changing its view mode.
-    if (s.active_place != 0 || s.place_read != null) && !writing && !s.dead && s.reason == 0 {
+    if (s.active_place != 0 || s.place_read != null) && !writing && !s.dead && s.running() {
         let base: bool = s.base_expr == e.index
         s->hidden_read(mut b, a.expr(e).start, k, t, base)
     }
     // Returns and writable iteration retain the path; references replace it.
-    if b.export_facts && (!writing || retained) && site != 0 && value != null && s.reason == 0 {
+    if b.export_facts && (!writing || retained) && site != 0 && value != null && s.running() {
         s->fact_reads(b, value, projection)
     }
     s->expression_fact(b, site, value)
@@ -1447,7 +1450,7 @@ fn (s: mut Walk)->expr(
         && !t.is_optional()
         && t != want.item()
         && b.is_loaded_slice(want.item())
-        && s.reason == 0
+        && s.running()
     ) {
         payload = s->fit_value(b, t, want.item(), true)
     }
@@ -1457,7 +1460,7 @@ fn (s: mut Walk)->expr(
         s.own_items_arg != e.index
         && want == checked::ERR
         && s.borrow_literal == e.index
-        && s.reason == 0
+        && s.running()
     ) {
         target = b->inferred_borrow(s.borrow_formal, payload)
     }
@@ -1471,14 +1474,14 @@ fn (s: mut Walk)->expr(
     let fitted: ?checked::ExprId = s.value
     // A contextual number or null creates the success wrapper in the
     // expression itself, before the sink makes its move decision.
-    if moving && want.is_union() && (lift || is_null_literal(k)) && s.reason == 0 {
+    if moving && want.is_union() && (lift || is_null_literal(k)) && s.running() {
         s->move_plain(mut b, want)
     }
     if (lift || (default_wrap && !want.is_union())) && fit != payload {
         s->lift_origin(src, a.expr(e).start)
     }
     if value != fitted {
-        if b.export_facts && fitted != null && s.reason == 0 {
+        if b.export_facts && fitted != null && s.running() {
             s->fact_reads(b, fitted, 0)
         }
         // Neither parentheses nor `own` reserve an occurrence. A fit
@@ -1544,8 +1547,8 @@ fn (s: mut Walk)->infer(
             if s.tagged != null && (k.op == ast::BinOp.Eq || k.op == ast::BinOp.Ne) {
                 let tag: WalkTag = s.tagged
                 s.tagged = null
-                if s.reason == 0 && !s->tag_compare(b, src, a, e, tag) {
-                    s->stop(329)
+                if s.running() && !s->tag_compare(b, src, a, e, tag) {
+                    s->stop_for(Stop.AuthTagComparison)
                 }
             }
             return t
@@ -1650,10 +1653,10 @@ fn (s: mut Walk)->stuck_in(a: ast::Arena, e: ast::ExprRef) {
 
 // The parser's own error stands at `e`, and nothing more is said of it.
 fn (s: mut Walk)->malformed(a: ast::Arena, e: ast::ExprRef) checked::Type {
-    if s.reason == 0 {
+    if s.running() {
         s.failure.malformed = a.expr(e).end
         s.failure.empty = a.expr(e).start == a.expr(e).end
-        s.failure.settled = s.pending == 0 && !s.unsure
+        s.failure.settled = s.pending == Stop.None && !s.unsure
     }
-    return s->stop(29)
+    return s->stop_for(Stop.MalformedSyntax)
 }

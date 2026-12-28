@@ -18,7 +18,7 @@ fn (s: mut Walk)->failed_type_member(
     word: ast::Name,
     id: u32,
 ) checked::Type {
-    if s.reason != 0 || src.in_std || !b.types.holds(id) {
+    if !s.running() || src.in_std || !b.types.holds(id) {
         return s->stop(19)
     }
     let t: checked::Type = checked::Type.of_named(id)
@@ -42,7 +42,7 @@ fn (s: mut Walk)->failed_type_member(
             "",
             null,
             [],
-            19,
+            Stop.Other{ site: 19 },
             fn(c: mut Rules) !tables::BodyError {
                 try c->unknown_value(object, ty, null)
             },
@@ -68,10 +68,10 @@ fn (s: mut Walk)->failed_type_member(
             "`${named}` has fields, so a value of it is a literal that gives each one",
             "write `${write_fields(named, v.fields, values)}`",
         )
-        return s->proven_part(b, src, a, e, 2200)
+        return s->proven_part(b, src, a, e, Stop.Other{ site: 2200 })
     }
     s->unknown_variant(src, word, ty, variants)
-    return s->proven_part(b, src, a, e, 2200)
+    return s->proven_part(b, src, a, e, Stop.Other{ site: 2200 })
 }
 
 fn (s: mut Walk)->unknown_variant(
@@ -119,7 +119,7 @@ fn (s: mut Walk)->ungranted_constant(
         bounds,
     )
     s.reports->add(src, a.expr(e).start, "type-parameter", own advice.message, own advice.fix)
-    return s->proven_part(b, src, a, e, 2201)
+    return s->proven_part(b, src, a, e, Stop.Other{ site: 2201 })
 }
 
 // A function that is declared, but not for this module to call.
@@ -132,18 +132,18 @@ fn (s: mut Walk)->private_call(
     receiver: checked::Type,
 ) checked::Type {
     if (
-        s.reason != 0
+        !s.running()
         || src.in_std
         || f.access.public
         || f.kind != tables::SignatureKind.Declared
         || (f.access.in_test_file && !b.scope.is_test_file)
         || b.sees_source(src, f.access.src)
     ) {
-        return s->stop(41)
+        return s->stop_for(Stop.Inaccessible)
     }
     let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(f.slot)
     if sig.error != null || sig.operator != null {
-        return s->stop(41)
+        return s->stop_for(Stop.Inaccessible)
     }
     let at: u32
     let on_type: bool
@@ -157,14 +157,14 @@ fn (s: mut Walk)->private_call(
             at = k.name.start
             on_type = true
         }
-        _ => return s->stop(41)
+        _ => return s->stop_for(Stop.Inaccessible)
     }
     if on_type && s->internal_capability(b, src, a, e, f, at) {
-        return s->proven_part(b, src, a, e, 2202)
+        return s->proven_part(b, src, a, e, Stop.Other{ site: 2202 })
     }
     let place: ?PrivatePlace = b.private_place(f.access.src)
     if place == null {
-        return s->stop(41)
+        return s->stop_for(Stop.Inaccessible)
     }
     let owner: ?u32 = f.owner
     let fix: String
@@ -174,7 +174,7 @@ fn (s: mut Walk)->private_call(
     } else if owner != null {
         let list: ?String = b->function_list(src, receiver.named_index() ?? owner)
         if list == null {
-            return s->stop(41)
+            return s->stop_for(Stop.Inaccessible)
         }
         fix = own list
     } else {
@@ -187,7 +187,7 @@ fn (s: mut Walk)->private_call(
         "`${b.shown_function(src, sig)}` has no `pub`, so only its own module, `${place.module}`, can call it",
         own fix,
     )
-    return s->proven_part(b, src, a, e, 2202)
+    return s->proven_part(b, src, a, e, Stop.Other{ site: 2202 })
 }
 
 // A capability's own requirement, called on the type.
@@ -346,12 +346,12 @@ fn (s: mut Walk)->private_literal(
     id: u32,
 ) checked::Type {
     let row: tables::TypeRow = b.types.row(id)
-    if s.reason != 0 || src.in_std || row.c_record != null || row.param || row.iface != null {
-        return s->stop(41)
+    if !s.running() || src.in_std || row.c_record != null || row.param || row.iface != null {
+        return s->stop_for(Stop.Inaccessible)
     }
     let place: ?PrivatePlace = b.private_place(row.src)
     if place == null {
-        return s->stop(41)
+        return s->stop_for(Stop.Inaccessible)
     }
     let t: checked::Type = checked::Type.of_named(id)
     let ty: String = b.table_type_name(t, src)
@@ -361,7 +361,7 @@ fn (s: mut Walk)->private_literal(
     if made != null {
         let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(made)
         if sig.error != null {
-            return s->stop(41)
+            return s->stop_for(Stop.Inaccessible)
         }
         // Reading the signature alone doesn't decode its generic result, which
         // need not be the concrete type of the literal.
@@ -377,7 +377,7 @@ fn (s: mut Walk)->private_literal(
         }
     }
     if hidden == null {
-        return s->stop(41)
+        return s->stop_for(Stop.Inaccessible)
     }
     let message: String
     if from_std {
@@ -387,7 +387,7 @@ fn (s: mut Walk)->private_literal(
             || ty == "std::Instant"
             || ty == "std::Timestamp"
         ) {
-            return s->stop(41)
+            return s->stop_for(Stop.Inaccessible)
         }
         message = "`${ty}` is a type of `std`, whose fields have no `pub`, so only `std` sees them, and it has no literal here"
     } else if javascript::is_module_path(place.module) {
@@ -411,12 +411,12 @@ fn (s: mut Walk)->private_literal(
     } else {
         let list: ?String = b->function_list(src, id)
         if list == null {
-            return s->stop(41)
+            return s->stop_for(Stop.Inaccessible)
         }
         fix = own list
     }
     s.reports->add(src, at, "private-field", own message, own fix)
-    return s->proven_part(b, src, a, e, 2203)
+    return s->proven_part(b, src, a, e, Stop.Other{ site: 2203 })
 }
 
 // `String.over(x)` where `x` is a `String` itself.
@@ -427,7 +427,7 @@ fn (s: mut Walk)->text_already(
     e: ast::ExprRef,
     arg: ast::ExprRef,
 ) checked::Type {
-    if s.reason != 0 {
+    if !s.running() {
         return checked::ERR
     }
     let node: ast::Expr = a.expr(e)
@@ -440,5 +440,5 @@ fn (s: mut Walk)->text_already(
         "`String.over` reads bytes as a `String`, and `${text}` is a `String` already",
         tables::RulesEdit.of(node, text.clone()),
     )
-    return s->proven_part(b, src, a, e, 2207)
+    return s->proven_part(b, src, a, e, Stop.Other{ site: 2207 })
 }

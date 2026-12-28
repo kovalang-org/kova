@@ -70,13 +70,13 @@ fn (s: mut Walk)->foreign_statement(
             } else {
                 s->pointer_call(mut b, src, a, k, true, true)
             }
-            if s.notes.enabled && s.reason == 0 {
+            if s.notes.enabled && s.running() {
                 s.notes->note(src, k.module, NameRole.Use, NameTarget.Prefix, checked::ERR)
                 s.notes->note(src, k.name, NameRole.Use, NameTarget.Builtin, checked::VOID)
             }
-            if s.reason == 1128 {
+            if s.reason.statement_recovery() {
                 // The argument's error is reported, and the body goes on.
-                s.reason = 0
+                s.reason = Stop.None
             }
             return true
         }
@@ -155,10 +155,10 @@ fn (s: mut Walk)->pointer_call(
                 match kind {
                     ast::ExprKind.BorrowMut => {
                         s.address_of = null
-                        if !src.in_std && s.reason == 0 && s->byte_changed(b, src, a, kind.value) {
+                        if !src.in_std && s.running() && s->byte_changed(b, src, a, kind.value) {
                             s.address_of = outer
                             s.skipped = true
-                            return s->settled(b, src, a, args[0], 1824)
+                            return s->settled(b, src, a, args[0], Stop.Address)
                         }
                         // The place is lent here, whatever reads the pointer.
                         let input: ?u32 = s.pointer_input
@@ -169,13 +169,13 @@ fn (s: mut Walk)->pointer_call(
                     ast::ExprKind.Name => {
                         let first: usize = s.steps.len()
                         let item: checked::Type = s->expr(mut b, src, a, args[0], checked::ERR)
-                        if s.reason == 0 && s.tested_name(item) {
+                        if s.running() && s.tested_name(item) {
                             // What a tested optional holds lies in it.
                             s.steps->keep_first(first)
                             s.steps->push(checked::PathStep.Payload)
                             ref = s->address_reference(first, item)
                         } else if (
-                            s.reason != 0
+                            !s.running()
                             || !s.fixed_address(s.path)
                             || (
                                 !b.types.native_storage(item)
@@ -229,16 +229,16 @@ fn (s: mut Walk)->pointer_call(
                 if ref == null {
                     if s->address_refused(mut b, src, a, k.module.start, args[0]) {
                         s.skipped = true
-                        return s->settled(b, src, a, args[0], 1824)
+                        return s->settled(b, src, a, args[0], Stop.Address)
                     }
-                    return s->stop(1824)
+                    return s->stop_for(Stop.Address)
                 }
                 match kind {
                     // A `mut` has met the call's other places already.
                     ast::ExprKind.BorrowMut => {}
                     _ => {
                         if s.address_lent(b, s.path, s.out.expr(ref).type) {
-                            return s->stop(1824)
+                            return s->stop_for(Stop.Address)
                         }
                     }
                 }
@@ -248,7 +248,7 @@ fn (s: mut Walk)->pointer_call(
                 }
                 let pointer: checked::Type = b.types->pointer(item)
                 if pointer == checked::ERR {
-                    return s->stop(1824)
+                    return s->stop_for(Stop.Address)
                 }
                 return s->emit(pointer, checked::ExprKind.PtrOf{ operand: ref })
             }
@@ -307,7 +307,7 @@ fn (s: mut Walk)->pointer_call(
             s.pointer_write = changing
             if write && s->pointer_changed(b, src, a, args[0], "ptr::${name}") {
                 s.skipped = true
-                return s->settled(b, src, a, args[0], 1823)
+                return s->settled(b, src, a, args[0], Stop.PointerWrite)
             }
             let ptr: ?checked::ExprId = s.value
             if (text || name == "read") && b.types.foreign_pointer(t) {
@@ -332,7 +332,7 @@ fn (s: mut Walk)->pointer_call(
                 )
             }
             if bytes {
-                if ptr == null || s.reason != 0 || t == checked::ERR {
+                if ptr == null || !s.running() || t == checked::ERR {
                     return s->stop(1806)
                 }
                 let item: ?checked::Type = b.types.pointee(t.base())
@@ -355,7 +355,7 @@ fn (s: mut Walk)->pointer_call(
                 if s->misfit(b, src, a, args[1], checked::USIZE, null) {
                     return checked::ERR
                 }
-                if count == null || s.reason != 0 || n != checked::USIZE {
+                if count == null || !s.running() || n != checked::USIZE {
                     return s->stop(1808)
                 }
                 if s.nonempty_null(ptr, count) {
@@ -394,7 +394,7 @@ fn (s: mut Walk)->pointer_call(
             }
             if name == "read" {
                 if ptr == null {
-                    s->missing(1807)
+                    s->missing(Stop.Other{ site: 1807 })
                     return item
                 }
                 return s->emit(item, checked::ExprKind.PtrRead{ operand: ptr })
@@ -407,7 +407,12 @@ fn (s: mut Walk)->pointer_call(
             }
             let got: checked::Type = s->expr(mut b, src, a, args[1], want)
             let value: ?checked::ExprId = s.value
-            if write && s.reason == 11 && s.result_evidence() && b.run_item(s.actual) == item {
+            if (
+                write
+                && s.reason == Stop.TypeMismatch
+                && s.result_evidence()
+                && b.run_item(s.actual) == item
+            ) {
                 let items: String = source_of(src, a, args[1])
                 let ptr_: String = source_of(src, a, args[0])
                 s.reports->add(
@@ -420,14 +425,14 @@ fn (s: mut Walk)->pointer_call(
                 s->reported()
                 return checked::ERR
             }
-            if s.reason == 11 && s->misfit(b, src, a, args[1], want, null) {
+            if s.reason == Stop.TypeMismatch && s->misfit(b, src, a, args[1], want, null) {
                 return checked::ERR
             }
-            if got != want || s.reason != 0 {
+            if got != want || !s.running() {
                 return s->stop(1808)
             }
             if ptr == null || value == null {
-                s->missing(1807)
+                s->missing(Stop.Other{ site: 1807 })
                 s.value = null
                 if write {
                     return checked::VOID
@@ -467,7 +472,7 @@ fn (s: mut Walk)->pointer_conversion(
     }
     let from: checked::Type = s->expr(mut b, src, a, args[0], checked::ERR)
     let operand: ?checked::ExprId = s.value
-    if s.reason != 0 || operand == null {
+    if !s.running() || operand == null {
         return s->stop(1821)
     }
     if (
@@ -481,7 +486,7 @@ fn (s: mut Walk)->pointer_conversion(
     ) {
         if s->uncast(mut b, src, a, e, args[0], from, to, want) {
             s.skipped = true
-            return s->settled(b, src, a, e, 1820)
+            return s->settled(b, src, a, e, Stop.Other{ site: 1820 })
         }
         return s->stop(1820)
     }

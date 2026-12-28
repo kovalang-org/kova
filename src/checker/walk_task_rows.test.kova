@@ -14,14 +14,14 @@ test "yield resumes before a bare iterator return" {
     )
     var s = Walk{ out: checked::Bodies.new(), iterator_: true, .. }
     s->yield_item(mut c.input, c.src, c.file.arena, ast::Yield{ start: 0, value: value })
-    testing::expect(!s.terminal && s.reason == 0 && s.rows.len() == 1)
+    testing::expect(!s.terminal && s.running() && s.rows.len() == 1)
     let row: checked::Stmt = s.rows[0]
     match row {
         checked::Stmt.Yield => testing::expect(s.out.expr(row.value).type == checked::BOOL)
         _ => testing::expect(false)
     }
     s->iterator_return(mut c.input, c.src, c.file.arena, ast::Return{ start: 11, value: null, .. })
-    testing::expect(s.terminal && s.reason == 0 && s.rows.len() == 2)
+    testing::expect(s.terminal && s.running() && s.rows.len() == 2)
 }
 
 test "debug literal carries its source prefix and trailing newline" {
@@ -70,7 +70,7 @@ test "iterator capture records only earlier slots and joins repeated uses" {
     s->pass_use(1, false, true, false)
     s->pass_use(1, true, false, false)
     s->pass_use(2, true, false, false)
-    testing::expect(s.reason == 0 && s.iteration.uses.len() == 1)
+    testing::expect(s.running() && s.iteration.uses.len() == 1)
     let uses: checked::Uses = s.iteration.uses[0]
     testing::expect(uses.read && uses.write && !uses.borrow && !uses.move)
 }
@@ -108,7 +108,7 @@ fn iterator_receiver(writable: bool, mode: checked::Mode) {
     s->call_result(c.src, 0, f.slot, 0, checked::Run<checked::Type>{ .. }, checked::STRING)
     let call: ?checked::ExprId = s.value
     s->call_fact(c.input, site, f, call, true)
-    testing::expect(s.pending == 0 && s.events.arguments.len() == 1)
+    testing::expect(s.pending == Stop.None && s.events.arguments.len() == 1)
     let arg: WalkArgument = s.events.arguments[0]
     testing::expect(arg.mode == mode && !arg.lends)
 }
@@ -310,9 +310,9 @@ test "a worker sees previous pass accesses even across a view or nested loop" {
     }
     testing::expect(s.unused_on_pass(1, loop))
     s->read_path(4, false, true)
-    testing::expect(s.reason == 0 && !s.unused_on_pass(1, loop))
+    testing::expect(s.running() && !s.unused_on_pass(1, loop))
     s->invalidate(4, 0)
-    testing::expect(s.reason == 0 && !s.unused_on_pass(2, loop))
+    testing::expect(s.running() && !s.unused_on_pass(2, loop))
 }
 
 test "a list worker owns a record until invocation and a backing until completion" {
@@ -548,7 +548,7 @@ test "a clone in a drain list must be cleared on each back edge" {
     s.locals[0].state.sender = WalkSender.Released
     s->edge()
     let cleared: ?WalkDrainHolder = s.edges[0].holder
-    testing::expect(s.reason == 0 && cleared != null && cleared.drained)
+    testing::expect(s.running() && cleared != null && cleared.drained)
     testing::expect(s.sender_clones[0].kept == 0)
     s.locals[0].state = held
     s->edge()
@@ -596,10 +596,10 @@ test "each nested constant argument keeps its own worker proof" {
     s.worker_constants->push(item)
     s.worker_constants->push(row)
     s->worker_loan(a, 1, item, 0, false, false)
-    testing::expect(s.reason == 0 && s.loans.len() == 0)
+    testing::expect(s.running() && s.loans.len() == 0)
     s.worker_constants->clear()
     s->worker_loan(a, 1, item, 0, false, false)
-    testing::expect(s.reason == 1750)
+    testing::expect(s.reason == Stop.WorkerAccess)
 }
 
 test "worker commit keeps the caller temporary but hands off the guarded backing" {
@@ -723,7 +723,7 @@ test "the next pass meets a task with what its own pass did before the spawn" {
             s.loans[0].pass = 5
             let c: Rules = trial_rules()
             s->meet_round(c.input, c.src, c.file.arena)
-            testing::expect((s.reason == 1750) == (meets && !left))
+            testing::expect((s.reason == Stop.WorkerAccess) == (meets && !left))
         }
     }
 }
@@ -752,16 +752,23 @@ test "a member of a union has one path, and a result goes only to what was reser
         testing::expect(s.overlap(other, path) == shared)
         s.publishing = path
         s->invalidate_place(path, 0, false)
-        testing::expect(s.reason == 0)
+        testing::expect(s.running())
         s->invalidate_place(other, 0, false)
-        testing::expect(s.reason == 1751)
+        testing::expect(s.reason == Stop.WorkerResult)
     }
 }
 
 test "a result for a field of an item reserves that field, and to find another one reads the list" {
     // Read to find an item, read otherwise, and then what a write meets: the
     // field beside it, the field itself, its item and the list.
-    let stops: [_]u32 = [0, 52, 0, 52, 52, 52]
+    let stops: [_]Stop = [
+        Stop.None,
+        Stop.LoanConflict,
+        Stop.None,
+        Stop.LoanConflict,
+        Stop.LoanConflict,
+        Stop.LoanConflict,
+    ]
     for i, stop in stops {
         let c: Rules = trial_rules()
         var s = Walk{ out: checked::Bodies.new(), group: 3, .. }
@@ -776,7 +783,7 @@ test "a result for a field of an item reserves that field, and to find another o
         } else {
             s->invalidate_place([beside, count, item, u32(2)][i - 2], 0, false)
         }
-        if u32(s.reason) != stop {
+        if s.reason != stop {
             panic("row ${i}: stop ${s.reason}")
         }
     }

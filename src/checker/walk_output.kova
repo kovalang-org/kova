@@ -29,8 +29,8 @@ fn (s: mut Walk)->location(src: diag::Source, at: u32) checked::Loc {
     return loc
 }
 
-fn (s: mut Walk)->missing(reason: usize) {
-    if s.pending == 0 {
+fn (s: mut Walk)->missing(reason: Stop) {
+    if s.pending == Stop.None {
         s.pending = reason
         let open: usize = s.drops.scopes.len()
         if open != 0 {
@@ -45,11 +45,11 @@ fn (s: mut Walk)->missing(reason: usize) {
     }
 }
 
-fn (s: mut Walk)->refuse(reason: usize) checked::Type {
-    if s.reason == 0 {
+fn (s: mut Walk)->refuse(reason: Stop) checked::Type {
+    if s.running() {
         s.refusal = reason
     }
-    return s->stop(reason)
+    return s->stop_for(reason)
 }
 
 fn (s: mut Walk)->emit(t: checked::Type, kind: checked::ExprKind) checked::Type {
@@ -87,47 +87,47 @@ fn (s: mut Walk)->attempt(
         s.out->rollback(mark)
         return
     }
-    if s.doubted && s.reason != 0 {
-        s->withdraw(60)
+    if s.doubted && !s.running() {
+        s->withdraw(Stop.LoopState)
     }
     if s.if_let_fix != null && parser_report(src, prior, s.if_let_fix.at, "if-let") == null {
-        s->withdraw(24)
+        s->withdraw(Stop.Other{ site: 24 })
     }
     for i in 0..<s.anon_fixes.len() {
         let issue: ast::Reported = a.reported.get(s.anon_fixes[i].ref)
         let at: ?usize = parser_report(src, prior, issue.at, issue.name)
         if at == null {
-            s->withdraw(1701)
+            s->withdraw(Stop.Other{ site: 1701 })
             break
         }
         s.anon_fixes[i].report = at
     }
     let unexplained: bool = s.unexplained(src, a)
     if unexplained {
-        s.refusal = 0
-        s->stop(29)
+        s.refusal = Stop.None
+        s->stop_for(Stop.UnexplainedError)
     }
     if b.types.prefix_status().error != null {
-        s->withdraw(3)
+        s->withdraw(Stop.DamagedTypeTable)
     }
     // A package error is not a body-local refusal. A complete body with a
     // prior error on its header fails with that error alone; its own errors
     // are reported as any other body's.
-    if s.poisoned && s.reason == 0 {
+    if s.poisoned && s.running() {
         let header = checked::Span{ start: b.span.start, end: block.start + 1 }
         if !error_on_lines(src, prior, header) && !b.rejected_builtin(src, d, prior) {
-            s->withdraw(300)
+            s->withdraw(Stop.Other{ site: 300 })
         }
     }
-    if s.reason == 0 && (s.reports.items.len() != 0 || s.warnings.items.len() != 0) {
+    if s.running() && (s.reports.items.len() != 0 || s.warnings.items.len() != 0) {
         s->finish_reports(b, src, prior)
     }
-    if s.reason == 0 && s.pending != 0 {
-        s->stop(s.pending)
+    if s.running() && s.pending != Stop.None {
+        s->stop_pending()
     }
     // An error printed before the walk explains the refusal by itself.
     var shown = false
-    if s.reason != 0 && s.refusal == 0 && !unexplained {
+    if !s.running() && !s.has_refusal() && !unexplained {
         s->settle_literals(src, a, block.end)
         if s.held_stands(src, a, block) && s.held_above_fall(b, src, a, block) {
             s->literal_advice(a)
@@ -140,10 +140,10 @@ fn (s: mut Walk)->attempt(
             s.refusal = s.reason
         }
     }
-    if s.refusal != 0 {
+    if s.has_refusal() {
         if s.reports.items.len() == 0 && !shown {
             // No recipe explains this stop yet, so nothing is refused.
-            s.refusal = 0
+            s.refusal = Stop.None
         } else {
             s->refused_body(b, src, block)
             if s.refused != null {
@@ -152,7 +152,7 @@ fn (s: mut Walk)->attempt(
             }
         }
     }
-    if s.reason != 0 {
+    if !s.running() {
         s->undecided_body(b, src, a, block, mark, null)
         return
     }
@@ -183,7 +183,7 @@ fn (s: mut Walk)->attempt(
     ) {
         s->facts(mut b, body)
     }
-    if s.reason != 0 {
+    if !s.running() {
         s->undecided_body(b, src, a, block, mark, body)
         return
     }
@@ -250,10 +250,10 @@ fn (s: mut Walk)->mark_unread(src: diag::Source, a: ast::Arena, block: ast::Bloc
 
 // A later finding that the body can't be explained outranks its reports:
 // without them nothing can turn the stop back into a refusal.
-fn (s: mut Walk)->withdraw(reason: usize) {
-    s.refusal = 0
+fn (s: mut Walk)->withdraw(reason: Stop) {
+    s.refusal = Stop.None
     s.reports.items->clear()
-    s->stop(reason)
+    s->stop_for(reason)
 }
 
 // The row a stopped walk leaves. It keeps only the rows and calls it had
@@ -277,7 +277,7 @@ fn (s: mut Walk)->refused_body(b: BodyInput, src: diag::Source, block: ast::Bloc
     if s.walked {
         // The refusal itself is the only stop so far. Rows added while one
         // stands record no demands, so it is lifted until the tree is whole.
-        let refused: usize = mem::replace(mut s.reason, 0)
+        let refused: Stop = mem::replace(mut s.reason, Stop.None)
         let startup: ?checked::Type = b.startup_format()
         if startup != null {
             s.formats->push(startup)
@@ -286,7 +286,7 @@ fn (s: mut Walk)->refused_body(b: BodyInput, src: diag::Source, block: ast::Bloc
         row.stmts = s->root_rows()
         row.formats = s.out->add_types(s.formats)
         row.anons = s->put_anons()
-        if s.reason != 0 {
+        if !s.running() {
             // The tree isn't whole, which says nothing of the errors.
             row = s.stopped_row(src, block)
         }

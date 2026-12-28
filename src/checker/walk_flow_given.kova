@@ -529,9 +529,13 @@ fn (s: Walk).held_pair(
     }
     // Except at a conflict of loans, the value may have been given away
     // before this call. Then only a move in the call itself explains it.
-    match s.reason {
-        52, 51, 57, 100, 308 => {}
-        _ => return null
+    if (
+        !s.reason.loan_conflict()
+        && s.reason != Stop.UnavailableValue
+        && !s.reason.cannot_keep_value()
+        && s.reason != Stop.InvalidOwn
+    ) {
+        return null
     }
     let held: ?List<FlowHeld> = s.held_args(b, src, a, call, f, args, failed)
     if held == null {
@@ -546,7 +550,11 @@ fn (s: Walk).held_pair(
                 continue
             }
             // A value found gone was given away by an argument before it.
-            if mode == RulesHold.Own && s.reason != 52 && x.index + usize(s.reason == 57) > failed {
+            if (
+                mode == RulesHold.Own
+                && s.reason != Stop.LoanConflict
+                && x.index + usize(s.reason.cannot_keep_value()) > failed
+            ) {
                 continue
             }
             for j, y in held {
@@ -566,7 +574,7 @@ fn (s: Walk).held_pair(
                     return null
                 }
                 let state: WalkState = s.locals[s.root(x.place.path) - 1].state
-                if s.reason == 51 && (state.once == 1 || state.unset != 0) {
+                if s.reason == Stop.UnavailableValue && (state.once == 1 || state.unset != 0) {
                     // It never got a value on some path to the call.
                     return null
                 }
@@ -703,9 +711,9 @@ fn (s: mut Walk)->held_before(
         return false
     }
     if s.reports.items[last].name == "moved" {
-        s.reason = 57
+        s.reason = Stop.MovedArgument
     } else {
-        s.reason = 52
+        s.reason = Stop.LoanConflict
     }
     // Of two places. What a view lies in is known only once every argument
     // is right by itself.
@@ -716,7 +724,7 @@ fn (s: mut Walk)->held_before(
         || s.held_view(a, pair.y)
         || !s->held_together(b, src, a, call, f, pair)
     ) {
-        s.reason = 0
+        s.reason = Stop.None
         return false
     }
     s->told_by(last, a.expr(call).start)
@@ -747,7 +755,7 @@ fn (s: mut Walk)->held_misfit(
         ast::ExprKind.Index => {}
         _ => return false
     }
-    s.reason = 52
+    s.reason = Stop.LoanConflict
     let pair: ?FlowPair = s.held_pair(b, src, a, call, f, args, failed)
     if (
         pair == null
@@ -755,7 +763,7 @@ fn (s: mut Walk)->held_misfit(
         || s.held_view(a, pair.y)
         || !s->held_together(b, src, a, call, f, pair)
     ) {
-        s.reason = 11
+        s.reason = Stop.TypeMismatch
         return false
     }
     return true
@@ -959,13 +967,13 @@ fn (s: mut Walk)->report_held(
             let view: ?ast::ExprRef = s.named_view(src, a, y.expr)
             if view != null {
                 // It was in use before the call: the move is what is wrong.
-                let stopped: usize = s.reason
+                let stopped: Stop = s.reason
                 s.path = s.path_of(src, a, view)
                 let i: usize = s.root(s.path) - 1
                 if !s.locals[i].state.invalid {
                     s->changed_views(x.place.path, call)
                 }
-                s.reason = 0
+                s.reason = Stop.None
                 let known: bool = s->report_change(b, src, a, view, false)
                 if !known {
                     s.reason = stopped

@@ -36,7 +36,7 @@ fn (s: mut Walk)->binding_statement(
                 if t == any {
                     t = s->written_local(mut b, src, a, decl, decl.type_name)
                     if t == any {
-                        s->stop(3)
+                        s->stop_for(Stop.WrittenType)
                         s->length_word(src, a, name, decl)
                         return
                     }
@@ -55,8 +55,11 @@ fn (s: mut Walk)->binding_statement(
             if place {
                 s->place_binding(mut b, src, a, decl, t)
                 // The place is reported. Its name stands for anything.
-                if s.reason == 1128 && s->recover_name(b, src, decl.name, true, checked::ERR) {
-                    s.reason = 0
+                if (
+                    s.reason.statement_recovery()
+                    && s->recover_name(b, src, decl.name, true, checked::ERR)
+                ) {
+                    s.reason = Stop.None
                 }
                 return
             }
@@ -64,9 +67,9 @@ fn (s: mut Walk)->binding_statement(
                 return
             }
             if s->packed_view(b, src, a, decl, t) {
-                s->reported_here(1115)
+                s->reported_here(Stop.PackedBorrow)
                 if s->recover_name(b, src, decl.name, false, checked::ERR) {
-                    s.reason = 0
+                    s.reason = Stop.None
                 }
                 return
             }
@@ -110,7 +113,7 @@ fn (s: mut Walk)->binding_statement(
                 // End collection belongs to the binding, after every
                 // initializer and default has made its own type demands.
                 if s.end_proofs.len() != ends {
-                    if s.reason == 0 && !s.view && s.actual == got {
+                    if s.running() && !s.view && s.actual == got {
                         for i in ends..<s.end_proofs.len() {
                             let part: checked::Type = s.end_proofs[i]
                             s->move_plain(mut b, part)
@@ -125,25 +128,28 @@ fn (s: mut Walk)->binding_statement(
                 if t == any && !decl.pull && decl.go == null {
                     s->untyped_literal(b, src, a, decl.value, null, decl)
                 }
-                if s.reason == 11 || s.untyped_stop() {
+                if s.type_misfit() {
                     s.fitting = WalkFitting.Declared
                     s->misfit(b, src, a, decl.value, t, null)
                     s.fitting = WalkFitting.Used
                 }
-                if s.reason == 1128 || (s.reason == 1302 && s->choice_binding(src, a, decl, t)) {
+                if (
+                    s.reason.statement_recovery()
+                    || (s.reason == Stop.ChoiceAsValue && s->choice_binding(src, a, decl, t))
+                ) {
                     // A declared type stands whatever its initializer was.
                     if s->recover_name(b, src, decl.name, decl.mutable, t) {
-                        if s.reason == 1302 {
-                            s->missing(1302)
+                        if s.reason == Stop.ChoiceAsValue {
+                            s->missing(Stop.ChoiceAsValue)
                         }
-                        s.reason = 0
-                    } else if s.reason == 1302 {
+                        s.reason = Stop.None
+                    } else if s.reason == Stop.ChoiceAsValue {
                         // The choice is reported. The name's error waits.
                         s->reported()
                     }
                     return
                 }
-                if got == checked::VOID && s.reason == 0 {
+                if got == checked::VOID && s.running() {
                     s->procedure_binding(b, src, a, decl)
                     return
                 }
@@ -151,7 +157,7 @@ fn (s: mut Walk)->binding_statement(
                     t = got
                 }
             }
-            if s.reason == 0 {
+            if s.running() {
                 if decl.pull && (!t.is_optional() || t.is_union()) {
                     if !s->rejected_pull(b, src, a, decl, t) {
                         return
@@ -165,7 +171,7 @@ fn (s: mut Walk)->binding_statement(
             let loan: u32
             if decl.value != null {
                 // Only the success payload can be a copied view.
-                if s.reason == 0 && !s.dead {
+                if s.running() && !s.dead {
                     if t.is_union() {
                         s->move_plain(mut b, t.union_value())
                     } else {
@@ -173,10 +179,13 @@ fn (s: mut Walk)->binding_statement(
                     }
                 }
                 loan = s->local_loan(b, src, a, decl, t)
-                if s.reason == 306 && s->rejected_slice(b, src, a, decl, decl.value, t) {
-                    s.reason = 0
+                if (
+                    s.reason == Stop.SliceStorage
+                    && s->rejected_slice(b, src, a, decl, decl.value, t)
+                ) {
+                    s.reason = Stop.None
                     if !s->recover_name(b, src, decl.name, decl.mutable, t) {
-                        s->stop(306)
+                        s->stop_for(Stop.SliceStorage)
                     }
                     return
                 }
@@ -205,7 +214,7 @@ fn (s: mut Walk)->binding_statement(
             } else {
                 unlimited = null
             }
-            let issue: usize = s->try_bind(
+            let issue: Stop = s->try_bind(
                 b,
                 decl.name.text(src),
                 decl.name.start,
@@ -215,14 +224,14 @@ fn (s: mut Walk)->binding_statement(
                 decl.value != null,
                 loan,
             )
-            if s.reason != 0 {
+            if !s.running() {
                 return
             }
-            if issue != 0 {
+            if issue != Stop.None {
                 // `x := 1` for a name declared already changes it.
                 let again: bool = decl.go != null && s.slot(decl.name.text(src)) != 0
                 if again {
-                    s->stop(issue)
+                    s->stop_for(issue)
                     return
                 }
                 s->recover_binding(
@@ -237,7 +246,7 @@ fn (s: mut Walk)->binding_statement(
                     issue,
                     loan,
                 )
-                if s.reason != 0 {
+                if !s.running() {
                     return
                 }
             }
@@ -261,7 +270,7 @@ fn (s: mut Walk)->binding_statement(
                 for rest != 0 {
                     let link: WalkOmission = s.field_link(rest)
                     if !s->join_source(s.locals.len(), link.field) {
-                        s->stop(57)
+                        s->stop_for(Stop.ViewEscape)
                         return
                     }
                     rest = link.prior
@@ -301,7 +310,7 @@ fn (s: mut Walk)->binding_statement(
                     s.locals[s.locals.len() - 1].piece = true
                 }
                 if value == null {
-                    s->missing(1502)
+                    s->missing(Stop.Other{ site: 1502 })
                 } else if value == s.narrowed {
                     s.locals[s.locals.len() - 1].world = s.narrowed_world
                     s.locals[s.locals.len() - 1].known_world = true
@@ -374,7 +383,7 @@ fn (s: mut Walk)->binding_statement(
                 }
                 ast::ExprKind.PathCall => {
                     if b.no_c_function(src, target_kind) {
-                        s->unknown_c_name(mut b, src, a, lhs, [], 27)
+                        s->unknown_c_name(mut b, src, a, lhs, [], Stop.Other{ site: 27 })
                         return
                     }
                 }
@@ -415,8 +424,12 @@ fn (s: mut Walk)->binding_statement(
             s.write_expr = null
             s.assigning = false
             s.target = null
-            if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
-                s.reason = 0
+            if (
+                s.reason.statement_recovery()
+                && s.reports.items.len() != 0
+                && s.failed_flow_expression()
+            ) {
+                s.reason = Stop.None
                 s->untyped_let(src, a, written)
                 return
             }
@@ -432,12 +445,12 @@ fn (s: mut Walk)->binding_statement(
                 return
             }
             if op != null && s->pointer_moved(b, src, a, stmt.value, op, target, t) {
-                s.reason = 0
+                s.reason = Stop.None
                 return
             }
             let through: bool = written != lhs
-            let view: bool = s.reason == 0 && s.bare_view(b, target, t, through)
-            if s.reason == 0 && s.is_cleaned(b, src, a, written) {
+            let view: bool = s.running() && s.bare_view(b, target, t, through)
+            if s.running() && s.is_cleaned(b, src, a, written) {
                 s->assigns_cleaned(src, a, stmt.value, written)
                 return
             }
@@ -463,7 +476,7 @@ fn (s: mut Walk)->binding_statement(
                 s->view_sink(mut b, src, a, stmt.value.value, t, true)
                 s.let_value = outer
                 several = s->passed_places(held)
-                if s.reason == 0 && s.view && s.path == 0 {
+                if s.running() && s.view && s.path == 0 {
                     let source: ast::ExprKind = a.expr(stmt.value.value.strip_parens(a)).kind
                     if (
                         s.static_return(b, src, a, source)
@@ -487,8 +500,8 @@ fn (s: mut Walk)->binding_statement(
                         return
                     }
                     s->assigned_misfit(b, src, a, stmt.value, t, target)
-                    if s.reason == 1128 {
-                        s.reason = 0
+                    if s.reason.statement_recovery() {
+                        s.reason = Stop.None
                     }
                     return
                 }
@@ -525,43 +538,49 @@ fn (s: mut Walk)->binding_statement(
                 }
                 let assigned = "${op.symbol()}="
                 if s->time_misuse(b, src, stmt.value.op_start, assigned, op, t, right) {
-                    s->missing(1318)
+                    s->missing(Stop.Other{ site: 1318 })
                     return
                 }
                 func = s->time_assignment(mut b, op, t, right)
                 if func == null {
                     s->assigned_misfit(b, src, a, stmt.value, t, target)
-                    if s.reason == 1128 {
-                        s.reason = 0
+                    if s.reason.statement_recovery() {
+                        s.reason = Stop.None
                     }
                     return
                 }
             } else {
                 s->sink_expr(mut b, src, a, stmt.value.value, t, stmt.value.op == null)
-                if s.reason == 1302 && op == null && target != 0 && (target & 1) == 0 {
+                if (
+                    s.reason == Stop.ChoiceAsValue && op == null && target != 0 && (target & 1) == 0
+                ) {
                     s->choice_sink(src, a, stmt.value.value)
                 }
                 if (
-                    s.reason == 2007
-                    && (op != null || s.pending == 1314)
+                    s.reason == Stop.LiteralUse
+                    && (op != null || s.pending == Stop.LoopNameOrder)
                     && t.is_int()
                     && s.pull_operand(src, a, stmt.value.value, t)
                 ) {
-                    s.reason = 0
+                    s.reason = Stop.None
                     s.value = null
                 }
             }
             s->assigned_misfit(b, src, a, stmt.value, t, target)
-            if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
-                s.reason = 0
+            if (
+                s.reason.statement_recovery()
+                && s.reports.items.len() != 0
+                && s.failed_flow_expression()
+            ) {
+                s.reason = Stop.None
                 if op == null {
                     s->assigned_anyway(target)
                 }
                 return
             }
             s->lost_target(b, src, a, stmt.value.target, target, op != null, proofs)
-            if s.reason == 1128 {
-                s.reason = 0
+            if s.reason.statement_recovery() {
+                s.reason = Stop.None
                 return
             }
             let rhs: ?checked::ExprId = s.value
@@ -591,7 +610,7 @@ fn (s: mut Walk)->binding_statement(
                 }
             }
             if stmt.value.op == null {
-                if t.is_union() && s.reason == 0 {
+                if t.is_union() && s.running() {
                     s->replace_result(b, t, target)
                 }
                 if target != 0 && (target & 1) == 0 && path.count != 0 {
@@ -603,20 +622,20 @@ fn (s: mut Walk)->binding_statement(
                 s->write_place(target, WalkWrite.Payload)
             }
             if (
-                s.reason == 100
+                s.reason == Stop.BlockedAccess
                 && target != 0
                 && s->binding_conflict(b, src, a, target, written, false)
             ) {
-                s.reason = 0
+                s.reason = Stop.None
                 return
             }
-            if target != 0 && s.reason == 0 {
+            if target != 0 && s.running() {
                 s->target_rules(mut b, target, t, src, a, stmt.value, through || view)
             }
             if s->slice_storage(b, t) {
                 let slot: usize = s.root(target)
                 if slot == 0 || target != u32(slot) * 2 || s.locals[slot - 1].state.once != 1 {
-                    s->stop(306)
+                    s->stop_for(Stop.SliceStorage)
                 }
             } else if target != 0 && s.locals[s.root(target) - 1].state.once == 1 {
                 s->slice_ends(
@@ -629,28 +648,28 @@ fn (s: mut Walk)->binding_statement(
                     stmt.value.value,
                 )
             }
-            if s.reason == 306 && s.settled_slice(b, target) {
+            if s.reason == Stop.SliceStorage && s.settled_slice(b, target) {
                 s->slice_word(src, a, written)
             }
             if s.iteration.outline.active && target != 0 {
                 s->pass_use(s.root(target), stmt.value.op != null, true, false)
             }
-            if (target & 1) != 0 && s.reason == 0 && s.locals[s.root(target) - 1].state.once != 0 {
+            if (target & 1) != 0 && s.running() && s.locals[s.root(target) - 1].state.once != 0 {
                 s->once_field_write(b, src, a, stmt.value, target)
                 return
             }
-            if target != 0 && s.reason == 0 {
+            if target != 0 && s.running() {
                 let owner: WalkLocal = s.locals[s.root(target) - 1]
                 if !owner.writable && owner.state.once == 0 {
                     if s.settled_slice(b, target) {
-                        s->stop(306)
+                        s->stop_for(Stop.SliceStorage)
                         s->slice_word(src, a, written)
                         return
                     }
                     // Rejecting a destination skips assign/store, but a non-plain
                     // RHS still tries to take ownership from its parameter.
                     if (
-                        s.reason == 0
+                        s.running()
                         && op == null
                         && s.path != 0
                         && s.root(s.path) <= s.parameters
@@ -658,7 +677,7 @@ fn (s: mut Walk)->binding_statement(
                         && !s->plain(b, t)
                     ) {
                         if !s->borrowed_binding(b, src, a, stmt.value.value, t, true) {
-                            s->stop(55)
+                            s->stop_for(Stop.NotOwned)
                         }
                     }
                     s->immutable(b, src, a, target, a.expr(written).start, null, path.count != 0)
@@ -666,7 +685,7 @@ fn (s: mut Walk)->binding_statement(
                 }
             }
             if (
-                s.reason == 0
+                s.running()
                 && op == null
                 && t == checked::STRING
                 && s.path != 0
@@ -692,7 +711,7 @@ fn (s: mut Walk)->binding_statement(
                 }
             }
             if (
-                s.reason == 0
+                s.running()
                 && target != 0
                 && (target & 1) == 0
                 && s.value != null
@@ -716,10 +735,10 @@ fn (s: mut Walk)->binding_statement(
                 s.drops.scopes[s.drops.scopes.len() - 1].statement,
                 several,
             )
-            if s.reason == 1753 && s.group != null && target != 0 && s.refusal == 0 {
+            if s.reason == Stop.WorkerWorld && s.group != null && target != 0 && !s.has_refusal() {
                 s->worker_world(b, src, a, stmt.value.target, target)
             }
-            if s.reason == 0 && target != 0 && (target & 1) == 0 {
+            if s.running() && target != 0 && (target & 1) == 0 {
                 let slot = usize(target >> 1)
                 let declared: checked::Type = s.locals[slot - 1].type
                 if (
@@ -737,7 +756,7 @@ fn (s: mut Walk)->binding_statement(
                     s.locals[slot - 1].state.present_field = standing.present_field
                 }
             } else if (
-                s.reason == 0
+                s.running()
                 && t.is_optional()
                 && !t.item().is_optional()
                 && s.actual == t.item()
@@ -749,7 +768,7 @@ fn (s: mut Walk)->binding_statement(
                 state.present_field = s->add_proof(state.present_field, target)
                 s->update(slot, state)
             }
-            if s.reason == 0 {
+            if s.running() {
                 let assigned: ?checked::ExprId = s.value
                 s->fact_input(b, assigned)
                 s->assignment_row(src, stmt.value, t, target, path, func, types)
@@ -775,39 +794,31 @@ fn (s: mut Walk)->binding_statement(
             s.marked_drop = outer_mark
             s.void_try = null
             s.discard_depth = outer
-            if marked != null && (s.reason != 0 || value == checked::VOID) {
+            if marked != null && (!s.running() || value == checked::VOID) {
                 s->stop(311)
                 return
             }
             if s.untyped_stop() {
                 if parser::needs_context(stmt.value, a) {
-                    s.reason = 0
+                    s.reason = Stop.None
                     s->unused_expression(mut b, src, a, stmt.value, checked::TYPE_U32, false, null)
                     return
                 }
                 s->untyped_literal(b, src, a, stmt.value, null, null)
             }
-            if s.reason == 1128 {
-                s.reason = 0
-                return
-            }
-            if s.reason == 2009 {
-                // The failed assertion produced no row. Continue at the
-                // next root statement, never publish this job's packet.
-                s.reason = 0
-                s.events.current = 0
-                s->missing(2009)
+            if s.reason.statement_recovery() {
+                s.reason = Stop.None
                 return
             }
             if (
-                s.reason == 0
+                s.running()
                 && value != checked::VOID
                 && (marked != null || !discard || !b.is_discardable(src, value))
             ) {
                 s->unused_expression(mut b, src, a, stmt.value, value, discard, marked)
                 return
             }
-            if s.reason == 0 {
+            if s.running() {
                 s->expression_row(mut b, k, value)
             }
         }
@@ -837,7 +848,7 @@ fn (s: mut Walk)->parameters_for(b: BodyInput, src: diag::Source, f: ast::Fn) {
         s.method = f.name
     }
     for i, p in f.params {
-        if s.reason != 0 {
+        if !s.running() {
             return
         }
         let t: checked::Type = b.params[i]
@@ -848,11 +859,11 @@ fn (s: mut Walk)->parameters_for(b: BodyInput, src: diag::Source, f: ast::Fn) {
         if b.request_types && b.types.has_aliases() {
             s.aliases->written(src, s.next_local, p.type_name)
         }
-        let issue: usize = s->try_bind(b, name, p.name.start, t, owner, mode != null, true, 0)
-        if issue != 0 {
+        let issue: Stop = s->try_bind(b, name, p.name.start, t, owner, mode != null, true, 0)
+        if issue != Stop.None {
             s->recover_binding(b, src, p.name, t, true, owner, mode != null, true, issue, 0)
         }
-        if s.reason != 0 {
+        if !s.running() {
             return
         }
         let id: ?u32 = t.named_index()
@@ -894,7 +905,7 @@ fn (s: mut Walk)->assignment_row(
 ) {
     let value: ?checked::ExprId = s.value
     if value == null || target == 0 {
-        s->missing(1503)
+        s->missing(Stop.Other{ site: 1503 })
         return
     }
     let local: WalkLocal = s.locals[s.root(target) - 1]
@@ -919,7 +930,7 @@ fn (s: mut Walk)->assignment_row(
 fn (s: mut Walk)->expression_row(b: mut BodyInput, k: ast::ExprKind, t: checked::Type) {
     let id: ?checked::ExprId = s.value
     if id == null {
-        s->missing(1504)
+        s->missing(Stop.Other{ site: 1504 })
         return
     }
     if b.export_facts {
@@ -957,10 +968,10 @@ fn (s: mut Walk)->expression_row(b: mut BodyInput, k: ast::ExprKind, t: checked:
                 checked::ExprKind.Format, checked::ExprKind.Interp => {
                     s.rows->push(checked::Stmt.Eval{ value: id })
                 }
-                _ => s->missing(1504)
+                _ => s->missing(Stop.Other{ site: 1504 })
             }
         }
-        _ => s->missing(1504)
+        _ => s->missing(Stop.Other{ site: 1504 })
     }
 }
 
@@ -971,13 +982,13 @@ fn (s: mut Walk)->time_assignment(
     right: checked::Type,
 ) ?u32 {
     let kind: ?ast::Operator = ast::Operator.from_binary(op)
-    if s.reason != 0 || kind == null || (right != checked::TYPE_I64 && !b.time_value(right)) {
-        s->stop(5)
+    if !s.running() || kind == null || (right != checked::TYPE_I64 && !b.time_value(right)) {
+        s->stop_for(Stop.CompoundAssignment)
         return null
     }
     let sig: tables::SignatureRow!tables::RowError = b->time_operator(kind, target, right)
     if sig.error != null || sig.callee.types.ret != target {
-        s->stop(5)
+        s->stop_for(Stop.CompoundAssignment)
         return null
     }
     s.called->push(sig.callee.slot)
@@ -1000,7 +1011,7 @@ fn (s: mut Walk)->assignment_operation(
         if early == null && t.is_lanes() && is_number_literal(a.expr(write.value).kind) {
             s->expr(mut b, src, a, write.value, t)
         }
-        s->stop(5)
+        s->stop_for(Stop.CompoundAssignment)
         return null
     }
     let right: checked::Type
@@ -1012,7 +1023,7 @@ fn (s: mut Walk)->assignment_operation(
     }
     let call: ?WalkOperation = s->operation(mut b, src, a, null, kind, t, right)
     if call == null || call.result != t {
-        s->stop(5)
+        s->stop_for(Stop.CompoundAssignment)
         return null
     }
     s.called->push(call.callee.slot)

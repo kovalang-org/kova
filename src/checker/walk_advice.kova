@@ -439,13 +439,13 @@ fn (s: mut Walk)->advise(
     name: String,
     object: ?LentValue,
     args: []ast::ExprRef,
-    reason: usize,
+    reason: Stop,
     ask: fn(mut Rules) !tables::BodyError,
 ) checked::Type {
     // The value of a constant is no statement of a body, and its errors are
     // reported by its declaration.
-    if src.in_std || s.constant || s.reason != 0 {
-        return s->stop(reason)
+    if src.in_std || s.constant || !s.running() {
+        return s->stop_for(reason)
     }
     var settled: bool = s.lookup_receiver(src, a, e)
     let given: usize = s.reports.items.len()
@@ -483,8 +483,8 @@ fn (s: mut Walk)->advise(
         }
         let t: ?checked::Type = s->alone_type(mut b, src, a, arg)
         s.pointer_input = outer
-        s.reason = 0
-        s.refusal = 0
+        s.reason = Stop.None
+        s.refusal = Stop.None
         if t == null || t == checked::ERR || s.reports.items.len() != before {
             settled = false
         }
@@ -511,17 +511,17 @@ fn (s: mut Walk)->advise(
     }
     if !s->explain(mut b, src, a, a.expr(e).start, name, own values, given, ask) {
         s.reports.items->keep_first(given)
-        return s->stop(reason)
+        return s->stop_for(reason)
     }
     s->on_locked(b, src, a, e)
     if settled && (!s.keeps_type() || s.lookup_root(a) == e) {
         s->left_unheld(b, src, a, e)
         return s->fail_site(a, reason)
     }
-    // Not 1128, after which a declaration would go on: an argument the walk
+    // Not `Stop.Reported`, after which a declaration would go on: an argument the walk
     // left open may have changed what later lines are told.
     s->told(b, src, a, e)
-    return s->stop(reason)
+    return s->stop_for(reason)
 }
 
 // Whether `e` calls C, or means to: an argument of one uses a handle's pointer where it lies.
@@ -610,7 +610,7 @@ fn (s: mut Walk)->left_unheld(b: BodyInput, src: diag::Source, a: ast::Arena, e:
                     let later: usize = times_named(src, a, name, line, s.end)
                     if later == times_named(src, a, name, from, to) {
                         s->unheld_binding(b, src, a, d, made, local.type)
-                        if s.reason != 0 {
+                        if !s.running() {
                             return
                         }
                         s.locals[i].taken = true
@@ -680,7 +680,7 @@ fn (s: mut Walk)->alone_type(
     }
     let before: usize = s.reports.items.len()
     let t: checked::Type = s->expr(mut b, src, a, e, checked::ERR)
-    if s.reason == 0 {
+    if s.running() {
         return t
     }
     if s.reports.items.len() == before {
@@ -691,8 +691,8 @@ fn (s: mut Walk)->alone_type(
         return null
     }
     // Its own error is reported, so its type says nothing more.
-    s.reason = 0
-    s.refusal = 0
+    s.reason = Stop.None
+    s.refusal = Stop.None
     return checked::ERR
 }
 
@@ -735,7 +735,7 @@ fn (s: mut Walk)->unknown_local(
             }
             ast::ExprKind.Field => {
                 if s->qualified_receiver(mut b, src, name, a.expr(e).start) != checked::ERR {
-                    return s->settled(b, src, a, parent, 14)
+                    return s->settled(b, src, a, parent, Stop.UnresolvedName)
                 }
             }
             _ => {}
@@ -755,7 +755,7 @@ fn (s: mut Walk)->unknown_local(
         name,
         null,
         given.args,
-        14,
+        Stop.UnresolvedName,
         fn(c: mut Rules) !tables::BodyError {
             if writing {
                 c.ctx.borrowed_place = e
@@ -766,7 +766,7 @@ fn (s: mut Walk)->unknown_local(
     if at != e && t != checked::ERR {
         // The value lets a condition go on, but it isn't the receiver's.
         s->told(b, src, a, at)
-        return s->stop(14)
+        return s->stop_for(Stop.UnresolvedName)
     }
     return t
 }
@@ -795,7 +795,7 @@ fn (s: mut Walk)->unknown_call(
         "",
         null,
         given.args,
-        26,
+        Stop.Other{ site: 26 },
         fn(c: mut Rules) !tables::BodyError {
             try c->failed_call(e, hint)
         },
@@ -819,7 +819,7 @@ fn (s: mut Walk)->unknown_generic(
         "",
         null,
         given.args,
-        14,
+        Stop.UnresolvedName,
         fn(c: mut Rules) !tables::BodyError {
             try c->failed_function(e, name)
         },
@@ -843,7 +843,7 @@ fn (s: mut Walk)->unknown_path(
         "",
         null,
         given.args,
-        27,
+        Stop.Other{ site: 27 },
         fn(c: mut Rules) !tables::BodyError {
             try c->failed_path(e)
         },
@@ -873,7 +873,7 @@ fn (s: mut Walk)->unknown_c_name(
     a: ast::Arena,
     e: ast::ExprRef,
     args: []ast::ExprRef,
-    reason: usize,
+    reason: Stop,
 ) checked::Type {
     return s->advise(mut b, src, a, e, "", null, args, reason, fn(c: mut Rules) !tables::BodyError {
         try c->failed_c_name(e)
@@ -897,11 +897,21 @@ fn (s: mut Walk)->no_pointer_form(
     if b.scope.rejected_imports() != 0 {
         return s->stop(1803)
     }
-    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !tables::BodyError {
-        if try c->form_of(e) != null {
-            return tables::BodyError.OutsideSlice
-        }
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        args,
+        Stop.Other{ site: 1802 },
+        fn(c: mut Rules) !tables::BodyError {
+            if try c->form_of(e) != null {
+                return tables::BodyError.OutsideSlice
+            }
+        },
+    )
 }
 
 // `ptr::write` or `ptr::copy` where a value is wanted.
@@ -912,20 +922,30 @@ fn (s: mut Walk)->valueless_pointer(
     e: ast::ExprRef,
     args: []ast::ExprRef,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !tables::BodyError {
-        let node: ast::Expr = c.file.arena.expr(e)
-        match node.kind {
-            ast::ExprKind.PathCall => {
-                c->report(
-                    node.start,
-                    "operand-type",
-                    "`ptr::${node.kind.name.text(c.src)}` gives no value",
-                    "call it on a line of its own",
-                )
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        args,
+        Stop.Other{ site: 1802 },
+        fn(c: mut Rules) !tables::BodyError {
+            let node: ast::Expr = c.file.arena.expr(e)
+            match node.kind {
+                ast::ExprKind.PathCall => {
+                    c->report(
+                        node.start,
+                        "operand-type",
+                        "`ptr::${node.kind.name.text(c.src)}` gives no value",
+                        "call it on a line of its own",
+                    )
+                }
+                _ => return tables::BodyError.OutsideSlice
             }
-            _ => return tables::BodyError.OutsideSlice
-        }
-    })
+        },
+    )
 }
 
 // A constant this file may not name: of another module, or of a test file.
@@ -936,9 +956,19 @@ fn (s: mut Walk)->hidden_constant(
     e: ast::ExprRef,
     slot: u32,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, [], 1110, fn(c: mut Rules) !tables::BodyError {
-        try c->failed_constant(e, slot)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        [],
+        Stop.Other{ site: 1110 },
+        fn(c: mut Rules) !tables::BodyError {
+            try c->failed_constant(e, slot)
+        },
+    )
 }
 
 // A variant with fields, called as if it were a function of its type.
@@ -950,9 +980,19 @@ fn (s: mut Walk)->called_variant(
     id: u32,
     args: []ast::ExprRef,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, args, 28, fn(c: mut Rules) !tables::BodyError {
-        try c->failed_variant(e, id)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        args,
+        Stop.Other{ site: 28 },
+        fn(c: mut Rules) !tables::BodyError {
+            try c->failed_variant(e, id)
+        },
+    )
 }
 
 // Too many or too few values for a function that was found.
@@ -983,7 +1023,7 @@ fn (s: mut Walk)->wrong_count(
         "",
         null,
         a.operands.get(args),
-        31,
+        Stop.Other{ site: 31 },
         fn(c: mut Rules) !tables::BodyError {
             try c->failed_count(e, slot, on_value, args)
         },
@@ -1007,7 +1047,7 @@ fn (s: mut Walk)->misused(
     receiver: checked::Type,
     on_type: bool,
     args: []ast::ExprRef,
-    reason: usize,
+    reason: Stop,
 ) checked::Type {
     let object: ?LentValue
     let k: ast::ExprKind = a.expr(e).kind
@@ -1020,7 +1060,7 @@ fn (s: mut Walk)->misused(
             }
         }
         ast::ExprKind.Call, ast::ExprKind.PathCall => object = null
-        _ => return s->stop(reason)
+        _ => return s->stop_for(reason)
     }
     let walked: bool = s.iteration.depth == s.depth && s.iteration.header != null
     return s->advise(

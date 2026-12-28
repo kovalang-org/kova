@@ -15,7 +15,7 @@ fn (s: mut Walk)->move_at(
     explicit: bool,
 ) {
     if (
-        s.reason == 0
+        s.running()
         && !s.view
         && (s.path & 1) != 0
         && b.params.len() == 1
@@ -35,7 +35,7 @@ fn (s: mut Walk)->move_at(
     if s->items_moved(b, src, a, e, t, sink) {
         return
     }
-    if explicit && s.reason == 0 && s.view && sink != null && !s->plain(b, t) {
+    if explicit && s.running() && s.view && sink != null && !s->plain(b, t) {
         let before: usize = s.reports.items.len()
         s->item_sink(b, src, a, e, t, sink)
         if s.reports.items.len() != before {
@@ -43,12 +43,12 @@ fn (s: mut Walk)->move_at(
         }
     }
     if explicit && s.view && s.in_own_items(b) {
-        s->stop(55)
+        s->stop_for(Stop.NotOwned)
         return
     }
     if (
         explicit
-        && s.reason == 0
+        && s.running()
         && s.path != 0
         && (
             s.view
@@ -67,7 +67,7 @@ fn (s: mut Walk)->move_at(
         match s.access_kind(src, a, e.strip_parens(a)) {
             ast::ExprKind.Index, ast::ExprKind.MethodCall => {
                 if !s->held_item(b, src, a, e, t) {
-                    s->stop(308)
+                    s->stop_for(Stop.InvalidOwn)
                 }
                 return
             }
@@ -75,24 +75,29 @@ fn (s: mut Walk)->move_at(
         }
     }
     s->take(b, t, explicit)
-    if s.reason == 55 && s->returned_parameter(b, src, a, e, t) {
-        s.reason = 0
+    if s.reason == Stop.NotOwned && s->returned_parameter(b, src, a, e, t) {
+        s.reason = Stop.None
         s.path = 0
     }
-    if s.reason == 55 {
+    if s.reason == Stop.NotOwned {
         if sink != null {
             if !s->move_stays(b, src, a, e, t, sink) && s.view && !explicit {
                 let before: usize = s.reports.items.len()
                 s->item_sink(b, src, a, e, t, sink)
                 if s.reports.items.len() != before {
-                    s.reason = 0
+                    s.reason = Stop.None
                 }
             }
-            if s.reason == 55 {
+            if s.reason == Stop.NotOwned {
                 s->made_field(b, src, a, e, t, sink)
             }
         }
-        if s.reason == 55 && explicit && t == checked::STRING && s.drops.scopes.len() != 0 {
+        if (
+            s.reason == Stop.NotOwned
+            && explicit
+            && t == checked::STRING
+            && s.drops.scopes.len() != 0
+        ) {
             let stmt: ast::Stmt = (
                 a.all_statements()[usize(s.drops.scopes[s.drops.scopes.len() - 1].statement)]
             )
@@ -107,11 +112,11 @@ fn (s: mut Walk)->move_at(
             }
         }
     }
-    if s.reason == 55 || s.reason == 56 {
+    if s.reason.move_failure() {
         s.unmoved = WalkUnmoved{ path: s.path, view: s.view, type: t }
     }
-    if s.reason == 56 && s->blocked_field(b, src, a, e, t, explicit) {
-        s.reason = 0
+    if s.reason == Stop.PartialMove && s->blocked_field(b, src, a, e, t, explicit) {
+        s.reason = Stop.None
         s.path = 0
     }
 }
@@ -160,7 +165,7 @@ fn (s: mut Walk)->items_moved(
 ) bool {
     let slot: usize = s.root(s.path)
     if (
-        s.reason != 0
+        !s.running()
         || s.view
         || !s.in_own_items(b)
         || s.path != u32(slot) * 2
@@ -171,7 +176,7 @@ fn (s: mut Walk)->items_moved(
     }
     let id: ?u32 = t.named_index()
     if sink == null || id == null {
-        s->stop(55)
+        s->stop_for(Stop.NotOwned)
         return true
     }
     let x: String = s.parameter_name(slot)
@@ -195,7 +200,7 @@ fn (s: mut Walk)->held_item(
     e: ast::ExprRef,
     t: checked::Type,
 ) bool {
-    if s.reason != 0 || !s.view || s->plain(b, t) {
+    if !s.running() || !s.view || s->plain(b, t) {
         return false
     }
     // One item where a run of them goes has the wrong type first.
@@ -613,7 +618,7 @@ fn (s: mut Walk)->parameter_call(
     t: checked::Type,
     callee: u32,
 ) {
-    if s.reason != 0 || s.child || s->plain(b, t) || b.fixed_by != null {
+    if !s.running() || s.child || s->plain(b, t) || b.fixed_by != null {
         return
     }
     if b.types.capability_of(t) != null {

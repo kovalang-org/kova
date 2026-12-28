@@ -265,7 +265,7 @@ fn (s: mut Walk)->arm(f: mut WalkFork) {
 }
 
 fn (s: mut Walk)->arm_from(f: mut WalkFork, start: usize) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     if f.blocks && s.tasks != f.arm_tasks {
@@ -323,7 +323,7 @@ fn (s: mut Walk)->arrival(f: mut WalkFork, limit: usize) {
 // A break crosses any number of unfinished branches. Keep its arrivals
 // apart from those branches, but use the same sparse join for both.
 fn (s: mut Walk)->break_edge() {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let i: usize = s.edges.len() - 1
@@ -359,7 +359,7 @@ fn (s: mut Walk)->join_loop() {
     let exits: WalkFork = loop.exits
     s.edges->pop()
     s.limit = exits.outer
-    if s.reason != 0 {
+    if !s.running() {
         // The walk can go on once it is reported. An outer loop may not
         // count these arrivals as its own.
         s.breaks->keep_first(exits.saved)
@@ -371,7 +371,7 @@ fn (s: mut Walk)->join_loop() {
         s.terminal = exits.arms == 0
         if s.terminal && loop.dead_break && !s.dead {
             // Nothing leaves it, but code after it isn't reported as unreachable.
-            s->stop(61)
+            s->stop_for(Stop.Fallthrough)
             return
         }
     } else {
@@ -416,7 +416,7 @@ fn (s: mut Walk)->join_loop() {
 
 fn (s: mut Walk)->join(f: WalkFork) {
     s->join_tasks(f.tasks, f.apart)
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     s.limit = f.outer
@@ -442,7 +442,7 @@ fn (s: mut Walk)->read_carried(slot: usize) bool {
         return true
     }
     if s.locals[slot - 1].carried_read == u32.MAX {
-        s->stop(60)
+        s->stop_for(Stop.LoopState)
         return false
     }
     s.locals[slot - 1].carried_read = s.loop_number
@@ -465,7 +465,7 @@ fn (s: Walk).repeated_read(slot: usize, read: u32) bool {
 // What `lose_proofs` doesn't compare must be at the end of a pass as it was at
 // the header.
 fn (s: mut Walk)->edge() {
-    if s.reason != 0 || s.dead {
+    if !s.running() || s.dead {
         return
     }
     let loop: WalkLoop = s.edges[s.edges.len() - 1]
@@ -477,7 +477,7 @@ fn (s: mut Walk)->edge() {
     for i in 0..<loop.guards {
         let guard: WalkGuard = s.refinements[i]
         if guard.ended && !guard.settled && guard.read_in >= loop.number {
-            s->stop(40)
+            s->stop_for(Stop.InvalidatedGuard)
             return
         }
     }
@@ -529,7 +529,7 @@ fn (s: mut Walk)->edge() {
                         // A read in the current pass is final. An enclosing
                         // one ends with what was read.
                         if read >= loop.number {
-                            s->stop(60)
+                            s->stop_for(Stop.LoopState)
                             return
                         }
                         outer_read = read
@@ -552,7 +552,7 @@ fn (s: mut Walk)->edge() {
                 back.sender = d.state.sender
             }
             if d.state != back {
-                s->stop(60)
+                s->stop_for(Stop.LoopState)
                 return
             }
         }
@@ -591,10 +591,10 @@ fn (s: mut Walk)->recover_optional(want: checked::Type) checked::Type {
             _ => break
         }
     }
-    if s.reason == 0 {
+    if s.running() {
         s.misfit_depth = s.depth + 1
     }
-    return s->stop(11)
+    return s->stop_for(Stop.TypeMismatch)
 }
 
 fn (b: BodyInput).interface_borrow(t: checked::Type, to: u32) ?RulesBorrowAs {
@@ -722,10 +722,10 @@ fn (s: mut Walk)->fit_value(
                 // A prior missing operand (e.g. an unfinished interpolation)
                 // prevents emitting the view. It is not an item type mismatch.
                 if value == null {
-                    if s.pending != 0 {
-                        return s->stop(s.pending)
+                    if s.pending != Stop.None {
+                        return s->stop_pending()
                     }
-                    return s->stop(11)
+                    return s->stop_for(Stop.TypeMismatch)
                 }
                 // A slice consumes a view of the complete collection, not
                 // the array or list value used to form that view.
@@ -749,14 +749,14 @@ fn (s: mut Walk)->fit_value(
                         }
                     }
                 }
-                s->missing(1010)
+                s->missing(Stop.Other{ site: 1010 })
                 return t
             }
         }
-        if s.reason == 0 {
+        if s.running() {
             s.misfit_depth = s.depth + 1
         }
-        return s->stop(11)
+        return s->stop_for(Stop.TypeMismatch)
     }
     if want == checked::ERR || want == t {
         return t
@@ -767,7 +767,7 @@ fn (s: mut Walk)->fit_value(
     } else if operand != null && s.out.expr(operand).type == t {
         return s->emit(want, checked::ExprKind.Wrap{ operand: operand })
     } else {
-        s->missing(1306)
+        s->missing(Stop.Other{ site: 1306 })
     }
     return want
 }
@@ -849,7 +849,7 @@ fn (s: mut Walk)->equality_type(
                 if item == checked::ERR {
                     // The caller knows the operator.
                     s.misfit_depth = s.depth + 1
-                    return s->stop(37)
+                    return s->stop_for(Stop.ArrayLiteral)
                 }
                 let hint: checked::Type
                 if contextual_operand(a, rhs, 0) {
@@ -864,13 +864,13 @@ fn (s: mut Walk)->equality_type(
                     return left
                 }
                 if b.run_item(right) != item {
-                    if s.reason == 0 && right != checked::ERR {
+                    if s.running() && right != checked::ERR {
                         // Its items have a type of their own, another one.
                         s.actual = right
                         s.misfit_depth = s.depth + 1
-                        return s->stop(11)
+                        return s->stop_for(Stop.TypeMismatch)
                     }
-                    return s->stop(37)
+                    return s->stop_for(Stop.ArrayLiteral)
                 }
                 let view: checked::Type = b->slice_type(item)
                 if view == checked::ERR {
@@ -917,7 +917,7 @@ fn (s: mut Walk)->equality_type(
                 }
                 if right == checked::STRING && b.is_loaded_slice(left) {
                     s.misfit_depth = s.depth + 1
-                    return s->stop(11)
+                    return s->stop_for(Stop.TypeMismatch)
                 }
                 let value: ?checked::ExprId = s.value
                 s->fit(b, right, left)
@@ -994,7 +994,7 @@ fn (s: mut Walk)->dotted_extension(
         }
         _ => return
     }
-    if id == null || s.reason != 0 || s.pending != 0 {
+    if id == null || !s.no_gaps() {
         s->stop(201)
         return
     }
@@ -1071,7 +1071,7 @@ fn (s: mut Walk)->dotted_extension(
         return
     }
     s->control_fix(b, src, node.start, "dotted-extension", own message, own edit)
-    s->refuse(201)
+    s->refuse(Stop.Other{ site: 201 })
 }
 
 fn (s: Walk).narrow(path: u32, t: checked::Type) checked::Type {
@@ -1174,7 +1174,7 @@ fn (s: Walk).place_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
 // Each implicit wrap proves one arm. Storing that evidence alongside
 // the assignment means a join retains it only on unanimous arrivals.
 fn (s: mut Walk)->wrapped(b: BodyInput, slot: usize, t: checked::Type) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let local: WalkLocal = s.locals[slot - 1]
@@ -1234,7 +1234,7 @@ enum WalkWrite implements std::Equality {
 // could depend on which arm wrote the place, rather than assuming either
 // type. Loop back edges also check earlier reads of the killed proof.
 fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     if (
@@ -1243,7 +1243,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         && (path & 1) == 0
         && s.locals[usize(path >> 1) - 1].state.present != 0
     ) {
-        s->stop(40)
+        s->stop_for(Stop.InvalidatedGuard)
         return
     }
     let inside: bool = mode == WalkWrite.Payload || mode == WalkWrite.Optional
@@ -1256,7 +1256,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         && s.events.leaves.contains(s.locals[usize(path >> 1) - 1].index)
     ) {
         s.absent_place = mode == WalkWrite.Replace
-        s->stop(304)
+        s->stop_for(Stop.AbsentPlace)
         return
     }
     // Joined proofs are part of the local state. A write retires only
@@ -1268,7 +1268,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         if (
             s.writable_binding(slot) && (s.locals[slot - 1].state.invalid || !s->read_carried(slot))
         ) {
-            s->stop(100)
+            s->stop_for(Stop.BlockedAccess)
             return
         }
         // A writable name or argument can replace an empty wrapper.
@@ -1285,7 +1285,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
                 && !(entry.field == path && inside)
             ) {
                 if s.unions_meet_inside(entry.field, path) {
-                    s->missing(1115)
+                    s->missing(Stop.UnionOverlap)
                 }
                 var state: WalkState = s.locals[slot - 1].state
                 let before: u32 = state.present_field
@@ -1311,7 +1311,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         return
     }
     if path == 0 {
-        s->stop(40)
+        s->stop_for(Stop.InvalidatedGuard)
         return
     }
     for i in 0..<s.refinements.len() {
@@ -1324,7 +1324,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
             && s.within(path, guard)
             && !(guard == path && (mode == WalkWrite.Replace || mode == WalkWrite.Optional))
         ) {
-            s->stop(40)
+            s->stop_for(Stop.InvalidatedGuard)
             return
         }
         if guard == path {
@@ -1335,12 +1335,12 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
                 continue
             }
             if mode == WalkWrite.Borrow {
-                s->stop(40)
+                s->stop_for(Stop.InvalidatedGuard)
                 return
             }
         }
         if s.unions_meet_inside(guard, path) {
-            s->missing(1115)
+            s->missing(Stop.UnionOverlap)
         }
         if s.within(guard, path) || s.unions_meet(guard, path) {
             s.refinements[i].ended = true
@@ -1397,7 +1397,7 @@ fn (s: mut Walk)->refine_test(
     yes: bool,
     branch: bool,
 ) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let k: ast::ExprKind = a.expr(cond.strip_parens(a)).kind
@@ -1510,7 +1510,7 @@ fn (s: mut Walk)->success(src: diag::Source, a: ast::Arena, e: ast::ExprRef, pat
 // rolls back both the test and writes to the tested place. Keep lexical
 // guards for deeper field tests.
 fn (s: mut Walk)->branch_proofs(mark: usize) {
-    if s.reason != 0 || mark == s.refinements.len() {
+    if !s.running() || mark == s.refinements.len() {
         return
     }
     var kept: usize = mark
@@ -1610,7 +1610,7 @@ fn (s: mut Walk)->branch_choice(
     }
     s->arm(mut fork)
     s->join(fork)
-    if s.reason == 0 && s.pending == 0 {
+    if s.no_gaps() {
         if reorder {
             s.events->order_tests(cuts)
         }
@@ -1648,18 +1648,18 @@ fn (s: mut Walk)->match_choice(
     s->read_places(held)
     // A narrowed result's error read already reported its failure. It
     // supplies no operand or arm proof, but the arms still need checking.
-    let rejected: bool = s.reason == 1136
+    let rejected: bool = s.reason == Stop.ImpossibleError
     let value_id: ?checked::ExprId
     if rejected {
-        s.reason = 0
+        s.reason = Stop.None
         value_id = null
-    } else if s.reason != 0 {
+    } else if !s.running() {
         s->untyped_literal(b, src, a, choice.subject, null, null)
         return checked::ERR
     } else {
         value_id = s->control_operand(t)
     }
-    if b.export_facts && value_id != null && s.events.current != 0 && s.pending == 0 {
+    if b.export_facts && value_id != null && s.events.current != 0 && s.pending == Stop.None {
         let site: u32 = s.events.current + 1
         if (
             usize(site) <= s.events.uses.len()
@@ -1668,7 +1668,7 @@ fn (s: mut Walk)->match_choice(
             s->fact_input(b, value_id)
         }
     }
-    if s.events.enabled && value_id != null && s.pending == 0 && !s->plain(b, t) {
+    if s.events.enabled && value_id != null && s.pending == Stop.None && !s->plain(b, t) {
         s->match_storage(value_id)
     }
     // Subject operands outlive every arm but belong to the surrounding
@@ -1747,7 +1747,7 @@ fn (s: mut Walk)->match_choice(
                         if (
                             s->tuple_variant(mut b, src, a, key, choice.subject, subject, t) != null
                         ) {
-                            return s->settled(b, src, a, e, 24)
+                            return s->settled(b, src, a, e, Stop.Other{ site: 24 })
                         }
                     }
                     ast::PatternKind.Range => {}
@@ -1785,7 +1785,7 @@ fn (s: mut Walk)->match_choice(
                     if rejected {
                         return s->stop(321)
                     }
-                    return s->settled(b, src, a, e, 321)
+                    return s->settled(b, src, a, e, Stop.Other{ site: 321 })
                 }
                 continue
             }
@@ -2044,7 +2044,7 @@ fn (s: mut Walk)->match_choice(
                         covered += 1
                         patterns->alternative(checked::Int128.of_u64(u64(which)))
                     } else if s->arrow_field(src, a, key) {
-                        return s->settled(b, src, a, e, 24)
+                        return s->settled(b, src, a, e, Stop.Other{ site: 24 })
                     } else if s->limit_misfit(b, src, a, key, base) {
                         bad_pattern = true
                         continue
@@ -2089,7 +2089,7 @@ fn (s: mut Walk)->match_choice(
                                     if all && null_at == null && i + 1 == choice.arms.len() {
                                         return s->stop(321)
                                     }
-                                    s->missing(1322)
+                                    s->missing(Stop.PatternRecovery)
                                     some = all
                                     wildcard = all
                                     continue
@@ -2216,13 +2216,13 @@ fn (s: mut Walk)->match_choice(
             if move_null && arm.patterns.len() == 1 {
                 s->hold_proofs(proof_start, mut null_proofs)
             }
-            if s.events.enabled && s.reason == 0 && s.pending == 0 {
+            if s.events.enabled && s.no_gaps() {
                 if shared != null {
                     if move_null {
                         null_cuts->push(s.events.cut())
                     }
                     if !s.events->repeat_arm(shared) {
-                        s->missing(1608)
+                        s->missing(Stop.BlockFact)
                     }
                 }
                 if move_null {
@@ -2240,7 +2240,7 @@ fn (s: mut Walk)->match_choice(
         if s.cases.len() > mark {
             let proof: u32 = s.cases[mark].proof
             s.cases->keep_first(mark)
-            if proof != 0 && s.reason == 0 && !s.terminal {
+            if proof != 0 && s.running() && !s.terminal {
                 let slot: usize = s.root(proof)
                 var state: WalkState = s.locals[slot - 1].state
                 state.present_field = s->refill(state.present_field, proof)
@@ -2300,7 +2300,7 @@ fn (s: mut Walk)->match_choice(
     if optional && (!saw_null || (patterns.values.len() == 0 && choice.arms.len() == 2)) {
         return s->optional_match_error(b, src, a, e, t, saw_null, wildcard)
     }
-    if value_id != null && s.reason == 0 && s.pending == 0 {
+    if value_id != null && s.no_gaps() {
         if null_cuts.len() == 2 {
             null_cuts->push(s.events.cut())
             s.events->order_tests(null_cuts)
@@ -2671,7 +2671,7 @@ fn (s: mut Walk)->format_count(
     }
     let ty: checked::Type = s->expr(mut b, src, a, name, checked::ERR)
     if ty != checked::USIZE {
-        if ty != checked::ERR && s.reason == 0 {
+        if ty != checked::ERR && s.running() {
             bad_format_count(
                 src,
                 a,
@@ -2683,7 +2683,7 @@ fn (s: mut Walk)->format_count(
                 b.table_type_name(ty, src),
             ).report_format(mut s.reports, src)
         }
-        s->missing(1310)
+        s->missing(Stop.Formatting)
         return null
     }
     return s->control_operand(checked::USIZE)
@@ -2768,10 +2768,10 @@ fn (s: mut Walk)->interpolation(
                             debug_prefix == null
                             && s->mutex_interpolation(b, src, a, piece.expr, t, use)
                         ) {
-                            s->missing(1310)
+                            s->missing(Stop.Formatting)
                             continue
                         }
-                        return s->stop(1310)
+                        return s->stop_for(Stop.Formatting)
                     }
                 }
                 if s->bad_spec(b, src, a, piece.expr, t, piece.spec, piece.spec_start) {
@@ -2827,10 +2827,10 @@ fn (s: mut Walk)->interpolation(
                         piece.spec,
                         piece.spec_start,
                     ).report_format(mut s.reports, src)
-                    s->missing(1310)
+                    s->missing(Stop.Formatting)
                     continue
                 }
-                if value != null && s.reason == 0 && s.pending == 0 {
+                if value != null && s.no_gaps() {
                     s->formatted(t)
                     var at: u32 = piece.spec_start
                     if at == 0 {
@@ -2849,11 +2849,11 @@ fn (s: mut Walk)->interpolation(
             }
         }
     }
-    if s.reason != 0 || s.pending != 0 {
+    if !s.no_gaps() {
         // The last hole is not the string. A comparison must never
         // borrow it in place of an interpolation we could not emit.
         s.value = null
-        if destination != null && s.pending == 1323 {
+        if destination != null && s.pending == Stop.RecursiveFormat {
             return checked::VOID
         }
         return checked::STRING

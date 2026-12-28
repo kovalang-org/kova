@@ -217,7 +217,7 @@ fn (s: mut Walk)->named_overlap(write: u32, held: usize) bool {
         return false
     }
     if loan.vague {
-        s->stop(52)
+        s->stop_for(Stop.LoanConflict)
         return false
     }
     return true
@@ -232,7 +232,7 @@ fn (s: mut Walk)->item_meets(write: u32, held: usize) bool {
         if outer.item_slot == s.root(path) {
             path = s->in_source(path, outer, loan)
             if (loan.place == 0 || loan.source != null) && s.overlap(path, loan.path) {
-                s->stop(52)
+                s->stop_for(Stop.LoanConflict)
                 return false
             }
             if loan.place != 0 && s.overlap(path, loan.place) {
@@ -388,7 +388,7 @@ fn (s: mut Walk)->named_access(slot: usize) {
 
 fn (s: mut Walk)->read_path(path: u32, base: bool, used: bool) {
     if !s->record_read(path, base, used) {
-        s->stop(51)
+        s->stop_for(Stop.UnavailableValue)
     }
 }
 
@@ -465,7 +465,7 @@ fn (s: mut Walk)->record_read(path: u32, base: bool, used: bool) bool {
                 let ended: bool = s->end_binding(loan, s.origin(path), true)
                 s.reads_owner = false
                 if !ended {
-                    s->stop(100)
+                    s->stop_for(Stop.BlockedAccess)
                     return false
                 }
                 s.binding_read = true
@@ -474,7 +474,7 @@ fn (s: mut Walk)->record_read(path: u32, base: bool, used: bool) bool {
         for i in 0..<s.loans.len() {
             let loan: WalkLoan = s.loans[i]
             if loan.streaming && s->meets_behind(loan.path, path) {
-                s->stop(100)
+                s->stop_for(Stop.BlockedAccess)
                 return false
             }
         }
@@ -500,12 +500,12 @@ fn (s: mut Walk)->invalidate(path: u32, depth: usize) {
 
 fn (s: mut Walk)->invalidate_place(path: u32, depth: usize, items_only: bool) {
     if s.locals[s.root(path) - 1].frozen_world {
-        s->stop(1753)
+        s->stop_for(Stop.WorkerWorld)
         return
     }
     if s.publishing != 0 && !s.within(path, s.publishing) && !s.within(s.publishing, path) {
         // The result goes somewhere else than what was reserved for it.
-        s->stop(1751)
+        s->stop_for(Stop.WorkerResult)
         return
     }
     s->refilled(path)
@@ -519,11 +519,11 @@ fn (s: mut Walk)->invalidate_place(path: u32, depth: usize, items_only: bool) {
     // A writable name is still there while a call is pending, so what it
     // stands for is compared with the call's other places, too.
     var behind: u32 = s->behind(path)
-    for behind != 0 && depth != 0 && s.reason == 0 {
+    for behind != 0 && depth != 0 && s.running() {
         s->meet_loans(behind, depth, items_only, true)
         behind = s->behind(behind)
     }
-    if depth == 0 && s.reason == 0 {
+    if depth == 0 && s.running() {
         s->invalidate_views(path)
     }
 }
@@ -555,7 +555,7 @@ fn (s: mut Walk)->outside_name(
     e: ast::ExprRef,
 ) u32 {
     var place: u32 = loan
-    for s.reason == 0 {
+    for s.running() {
         let name: usize = s.root(place)
         for held in s.loans {
             if usize(held.binding) == name && held.handed {
@@ -616,7 +616,7 @@ fn (s: mut Walk)->meet_loans(path: u32, depth: usize, items_only: bool, pending:
             continue
         }
         let clashes: bool = s->write_clashes(path, i)
-        if s.reason != 0 {
+        if !s.running() {
             return
         }
         // A pending argument has changed nothing yet: a later one may still
@@ -629,11 +629,11 @@ fn (s: mut Walk)->meet_loans(path: u32, depth: usize, items_only: bool, pending:
                 && (depth != 0 || s->end_binding(prior, path, true))
             )
         ) {
-            if (prior.worker != 0 || prior.part != null) && s.reason == 0 && !prior.unsure {
+            if (prior.worker != 0 || prior.part != null) && s.running() && !prior.unsure {
                 s.loans[i].conflict = path
             }
             // The name can't end because a task reads through it.
-            if prior.binding != 0 && s.reason == 0 {
+            if prior.binding != 0 && s.running() {
                 for j in (i + 1)..<s.loans.len() {
                     let task: WalkLoan = s.loans[j]
                     if task.worker != 0 && !task.unsure && s.argument_overlap(path, task.path) {
@@ -642,14 +642,14 @@ fn (s: mut Walk)->meet_loans(path: u32, depth: usize, items_only: bool, pending:
                     }
                 }
             }
-            if depth > prior.depth && s.reason == 0 {
+            if depth > prior.depth && s.running() {
                 s.loans[i].ended_by = path
                 s.loans[i].ended_as = s.actual
             }
-            if prior.depth == 0 && s.edges.len() != 0 && s.reason == 0 && !prior.unsure {
+            if prior.depth == 0 && s.edges.len() != 0 && s.running() && !prior.unsure {
                 s.edges[s.edges.len() - 1].changed_loan = i + 1
             }
-            s->stop(52)
+            s->stop_for(Stop.LoanConflict)
             return
         }
     }
@@ -761,7 +761,7 @@ fn (s: mut Walk)->write_clashes(path: u32, i: usize) bool {
     }
     let clashes: bool = s.overlap(path, held) || s->item_overlap(path, i)
     if clashes && prior.vague && path != held && s.within(path, held) {
-        s->stop(52)
+        s->stop_for(Stop.LoanConflict)
     }
     return clashes
 }
@@ -787,7 +787,7 @@ fn (s: mut Walk)->carry_parts(a: ast::Arena, start: usize, e: ast::ExprRef) usiz
                 && s.loans[j].item_slot == 0
                 && s.argument_overlap(s.loans[j].path, loan.path)
             ) {
-                s->stop(52)
+                s->stop_for(Stop.LoanConflict)
                 return start
             }
         }
@@ -873,7 +873,7 @@ fn (s: mut Walk)->end_changed(start: usize, call: ?ast::ExprRef) {
 // The writable names over what a call changed. `invalidate_place` has asked
 // before the call whether they may end.
 fn (s: mut Walk)->end_bindings(path: u32, start: usize) {
-    if s.reason != 0 || s.dead {
+    if !s.running() || s.dead {
         return
     }
     for i in 0..<start {
@@ -951,7 +951,7 @@ fn (s: Walk).origin(path: u32) u32 {
 }
 
 fn (s: mut Walk)->reserve(place: u32, write: bool, depth: usize) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let path: u32 = s.origin(place)
@@ -982,9 +982,9 @@ fn (s: mut Walk)->reserve_path(place: u32, path: u32, write: bool, depth: usize,
     }
     if path == 0 {
         if write {
-            s->stop(53)
+            s->stop_for(Stop.NotWritable)
         } else if s.reads_place() {
-            s->stop(52)
+            s->stop_for(Stop.LoanConflict)
         }
         return
     }
@@ -994,7 +994,7 @@ fn (s: mut Walk)->reserve_path(place: u32, path: u32, write: bool, depth: usize,
             s->pass_use(slot, true, true, true)
         }
         if place != path || !s.locals[slot - 1].writable {
-            s->stop(53)
+            s->stop_for(Stop.NotWritable)
             return
         }
         s->invalidate_place(path, depth, items_only)
@@ -1025,13 +1025,13 @@ fn (s: mut Walk)->reserve_path(place: u32, path: u32, write: bool, depth: usize,
                 if prior.worker != 0 && !prior.unsure {
                     s.loans[i].conflict = prior.path
                 }
-                s->stop(52)
+                s->stop_for(Stop.LoanConflict)
                 return
             }
         }
     }
     if !write && s->read_behind(path, depth) {
-        s->stop(52)
+        s->stop_for(Stop.LoanConflict)
         return
     }
     s.loans->push(WalkLoan{ depth: depth, path: path, write: write, items_only: items_only, .. })
@@ -1102,16 +1102,16 @@ fn (s: Walk).reads_place() bool {
 fn (s: mut Walk)->hold_owners(path: u32) usize {
     var root: usize = s->hold_free(path, s.lies_in(path))
     var rest: u32 = s.locals[s.root(path) - 1].state.sources
-    for rest != 0 && s.reason == 0 {
+    for rest != 0 && s.running() {
         let link: WalkOmission = s.field_link(rest)
         root = s->hold_free(path, link.field)
         rest = link.prior
     }
-    if s.reason != 0 {
+    if !s.running() {
         return root
     }
     s->reserve(u32(s.root(path)) * 2, false, s.depth)
-    if s.reason != 0 {
+    if !s.running() {
         return s.root(path)
     }
     s->hold_chain(s.lies_in(path))
@@ -1138,7 +1138,7 @@ fn (s: mut Walk)->hold_free(path: u32, owner: u32) usize {
                 && prior.depth == s.depth
                 && s.argument_overlap(prior.path, u32(root) * 2)
             ) {
-                s->stop(52)
+                s->stop_for(Stop.LoanConflict)
                 return root
             }
         }
@@ -1252,7 +1252,7 @@ fn (l: WalkLocal).owns_path(path: u32) bool {
 }
 
 fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let p: u32 = s.path
@@ -1266,12 +1266,12 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
         if !explicit && p == 0 && s->take_temporary(b) {
             return
         }
-        s->stop(55)
+        s->stop_for(Stop.NotOwned)
         return
     }
     if p == 0 {
         if explicit && !b.types.unjudged(t) {
-            s->stop(55)
+            s->stop_for(Stop.NotOwned)
         }
         return
     }
@@ -1280,7 +1280,7 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
     let borrowed: bool = !local.owns_path(p)
     let whole: bool = p == u32(slot) * 2 && local.state.loan == 0
     if borrowed && !(whole && b.types.unjudged(t)) {
-        s->stop(55)
+        s->stop_for(Stop.NotOwned)
         return
     }
     if local.state.loan != 0 {
@@ -1288,14 +1288,14 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
         // backing. Don't bypass that reservation by taking the failure.
         for i in 0..<s.loans.len() {
             if s.overlap(local.state.loan, s.loans[i].path) {
-                s->stop(52)
+                s->stop_for(Stop.LoanConflict)
                 return
             }
         }
     }
     let read: ?checked::ExprId = s->move_read()
     if read == null {
-        s->missing(1506)
+        s->missing(Stop.Other{ site: 1506 })
         return
     }
     // `.error` is a synthetic projection, not a separately owned field.
@@ -1308,7 +1308,7 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
             checked::ExprKind.ErrorOf => {
                 let root: u32 = u32(slot) * 2
                 if s.parent(p) != root || (local.state.missing != 0 && !s.only_error(root, local)) {
-                    s->stop(56)
+                    s->stop_for(Stop.PartialMove)
                     return
                 }
                 owner = arm.kind.operand
@@ -1380,17 +1380,17 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
                     if (
                         !s.events->move_error(read, owner, local.index, local.state.loan != 0, drop)
                     ) {
-                        s->missing(1609)
+                        s->missing(Stop.OwnershipFact)
                     }
                 }
             }
-            _ => s->missing(1506)
+            _ => s->missing(Stop.Other{ site: 1506 })
         }
     } else {
         var steps = List<checked::Part>.new()
         let field: checked::Type = s.move_path(b, local.type, p, mut steps)
         if field != s.out.expr(read).type || field == checked::ERR {
-            s->stop(56)
+            s->stop_for(Stop.PartialMove)
             return
         }
         let is_indirect: bool = s.events.enabled && b.types.indirect_part(local.type, steps)
@@ -1424,7 +1424,7 @@ fn (s: mut Walk)->local_loan(
     t: checked::Type,
 ) u32 {
     let value: ?ast::ExprRef = decl.value
-    if value == null || s.reason != 0 {
+    if value == null || !s.running() {
         return 0
     }
     // The written place may be too complex for packed_view to name.
@@ -1434,7 +1434,7 @@ fn (s: mut Walk)->local_loan(
         && s.value != null
         && s.reads_copy(b, s.value)
     ) {
-        s->missing(1115)
+        s->missing(Stop.PackedBorrow)
     }
     if s->slice_storage(b, t) {
         return u32(s.locals.len() + 1) * 2
@@ -1471,13 +1471,13 @@ fn (s: mut Walk)->local_loan(
     // hands out, but never another name for a place.
     let names: bool = !decl.mutable && (!decl.pull || handed_out(a, value))
     let loan: u32 = s->store(b, t, names)
-    if s.reason == 57 && decl.mutable && t == checked::STRING {
+    if s.reason.cannot_keep_value() && decl.mutable && t == checked::STRING {
         s->view_variable(b, src, a, decl, value)
     }
-    if s.reason == 57 && decl.mutable {
+    if s.reason.cannot_keep_value() && decl.mutable {
         s->kept_value(b, src, a, value, t, "into `${decl.name.text(src)}`", KeptSink.Var)
     }
-    if s.reason == 57 && names {
+    if s.reason.cannot_keep_value() && names {
         s->view_ends(b, src, a, 0, decl.name.text(src), t, value)
     }
     if loan != 0 {
@@ -1485,7 +1485,7 @@ fn (s: mut Walk)->local_loan(
             s->pass_view()
         } else {
             if s.field_present(s.beside, 0) || s.any_ends_early(s.beside) {
-                s->stop(57)
+                s->stop_for(Stop.ViewEscape)
                 return 0
             }
             // As a `let` that its arms gave different views.
@@ -1535,7 +1535,7 @@ fn (s: Walk).given_type(t: checked::Type) checked::Type {
 
 fn (s: mut Walk)->store(b: BodyInput, t: checked::Type, allow_view: bool) u32 {
     let given: checked::Type = s.given_type(t)
-    if s.reason != 0 || (s.path == 0 && !s.view) || s->plain(b, given) {
+    if !s.running() || (s.path == 0 && !s.view) || s->plain(b, given) {
         return 0
     }
     if s.path == 0 && s->take_temporary(b) {
@@ -1547,12 +1547,12 @@ fn (s: mut Walk)->store(b: BodyInput, t: checked::Type, allow_view: bool) u32 {
         return 0
     }
     if !allow_view || s.path == 0 {
-        s->stop(57)
+        s->stop_for(Stop.ViewEscape)
         return 0
     }
     let loan: u32 = s.origin(s.path)
     if s.ends_early(s.root(loan)) {
-        s->stop(57)
+        s->stop_for(Stop.ViewEscape)
         return 0
     }
     return loan
@@ -1595,11 +1595,11 @@ fn (s: mut Walk)->assign(
     // The places, if several, that the value may lie in.
     several: u32,
 ) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     if target == 0 {
-        s->stop(53)
+        s->stop_for(Stop.NotWritable)
         s->target_word(src, a, write.target)
         return
     }
@@ -1615,7 +1615,7 @@ fn (s: mut Walk)->assign(
         if s.value != null && s.value == s.narrowed && whole {
             let given: u32 = s.narrowed_world
             if !s->world_lives(slot, given) || (s.before_loop(slot) && s.world_left(given)) {
-                s->stop(1753)
+                s->stop_for(Stop.WorkerWorld)
                 return
             }
             known = slot > s.limit
@@ -1629,7 +1629,7 @@ fn (s: mut Walk)->assign(
         } else {
             for i in 0..<s.locals.len() {
                 if s.locals[i].frozen_world {
-                    s->stop(1753)
+                    s->stop_for(Stop.WorkerWorld)
                     return
                 }
             }
@@ -1641,12 +1641,12 @@ fn (s: mut Walk)->assign(
     }
     let first: bool = local.state.once == 1 || (local.state.once != 0 && s.dead)
     if !local.writable && (!whole || (!first && local.once_issue == 0)) {
-        s->stop(53)
+        s->stop_for(Stop.NotWritable)
         return
     }
     let views: bool = whole && !local.writable
     var loan: u32 = s->store(b, t, views)
-    if !views && s.reason == 57 {
+    if !views && s.reason.cannot_keep_value() {
         let into = "into `${source_of(src, a, write.target)}`"
         s->kept_value(b, src, a, write.value, t, into, KeptSink.Owner)
     }
@@ -1660,10 +1660,10 @@ fn (s: mut Walk)->assign(
         places = s.places_of(s.root(loan))
     }
     var sources: u32 = 0
-    if places != 0 && s.reason == 0 {
+    if places != 0 && s.running() {
         let joined: ?u32 = s->outside_places(slot, places)
         if joined == null || s.any_ends_early(places) {
-            s->stop(57)
+            s->stop_for(Stop.ViewEscape)
         } else {
             sources = joined
             loan = target
@@ -1676,14 +1676,14 @@ fn (s: mut Walk)->assign(
             loan = s->outside_name(src, a, slot, loan, write.value)
         }
         if loan == 0 {
-            s->stop(57)
+            s->stop_for(Stop.ViewEscape)
         }
     }
-    if s.reason == 57 && views {
+    if s.reason.cannot_keep_value() && views {
         s->view_ends(b, src, a, slot, source_of(src, a, write.target), t, write.value)
         loan = 0
     }
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     s.drops->transfer()
@@ -1753,7 +1753,7 @@ fn (s: mut Walk)->copies_items(
     if s.actual == checked::STRING && row.args[0] == checked::TYPE_U8 {
         match k {
             ast::ExprKind.Give => {
-                s->stop(58)
+                s->stop_for(Stop.ArgumentMode)
                 return false
             }
             _ => return true
@@ -1803,7 +1803,7 @@ fn (s: mut Walk)->copies_items(
                     _ => {}
                 }
             }
-            s->stop(58)
+            s->stop_for(Stop.ArgumentMode)
             return false
         }
         _ => {}
@@ -1855,17 +1855,17 @@ fn (s: mut Walk)->call_argument(
         }
         ast::ExprKind.BorrowMut => {
             if !p.writable {
-                return s->stop(58)
+                return s->stop_for(Stop.ArgumentMode)
             }
         }
         ast::ExprKind.Give => {
             if !p.owned {
                 if callee == null || p.writable || s.spawn_depth == s.depth {
-                    return s->stop(58)
+                    return s->stop_for(Stop.ArgumentMode)
                 }
                 let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(callee)
                 if sig.error != null {
-                    return s->stop(58)
+                    return s->stop_for(Stop.ArgumentMode)
                 }
                 s->borrowed_mark(src, a, arg, kind.value, sig.name)
                 value = kind.value
@@ -1873,7 +1873,7 @@ fn (s: mut Walk)->call_argument(
         }
         _ => {
             if p.writable {
-                return s->stop(58)
+                return s->stop_for(Stop.ArgumentMode)
             }
         }
     }
@@ -1931,7 +1931,7 @@ fn (s: mut Walk)->call_argument(
     s.borrow_literal = outer
     s.borrow_formal = formal
     s.borrow_depth = outer_depth
-    if (s.reason == 55 || s.reason == 56) && p.owned && call != null && callee != null {
+    if s.reason.move_failure() && p.owned && call != null && callee != null {
         let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(callee)
         if sig.error == null {
             let sink: OwnerSink = call_sink(a, call, sig.name)
@@ -1945,7 +1945,7 @@ fn (s: mut Walk)->call_argument(
             }
         }
     }
-    if s.reason == 0 {
+    if s.running() {
         // Such an `own` has had its report: there are no items to follow.
         let refused: bool = items && taken_place(a, arg) != arg && s.reports.items.len() > told
         let copies: bool = p.owned && !refused && s->copies_items(b, a, arg, actual, p.type)
@@ -1985,13 +1985,13 @@ fn (s: mut Walk)->call_argument(
             s->store(b, actual, false)
             // An `own []T` parameter is no view: it only misses its own word.
             let owner: bool = !s.view && s.in_own_items(b) && s.path == u32(s.root(s.path)) * 2
-            if s.reason == 57 && items && !owner && call != null && callee != null {
+            if s.reason.cannot_keep_value() && items && !owner && call != null && callee != null {
                 let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(callee)
                 if sig.error == null {
                     s->items_view(b, src, a, arg, actual, call_sink(a, call, sig.name), sig.name)
                 }
             }
-            if s.reason == 57 && callee != null {
+            if s.reason.cannot_keep_value() && callee != null {
                 let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(callee)
                 if sig.error == null {
                     let sink: KeptSink
@@ -2004,7 +2004,7 @@ fn (s: mut Walk)->call_argument(
                     if s.view && b.types.capability_of(actual) == null {
                         s->tell(
                             src,
-                            57,
+                            Stop.ViewEscape,
                             a.expr(arg).start,
                             "view-place",
                             "${quoted_source(src, a, arg)} is a view of a value held elsewhere, and `${sig.name}` takes a value to keep",
@@ -2013,13 +2013,16 @@ fn (s: mut Walk)->call_argument(
                     }
                 }
             }
-            if unmarked && s.reason == 0 && s.reports.items.len() == before_store {
+            if unmarked && s.running() && s.reports.items.len() == before_store {
                 s->stop(1011)
             }
             // claim clears result before the caller records the pending
             // home. Don't also unwind this owner if a later argument fails.
             if (
-                s.drops.result != 0 && s.events.completed != 0 && s.events.enabled && s.pending == 0
+                s.drops.result != 0
+                && s.events.completed != 0
+                && s.events.enabled
+                && s.pending == Stop.None
             ) {
                 if s.events.uses[usize(s.events.completed - 1)].owner == WalkOwner.Value {
                     s.drops.stack[s.drops.result - 1].recorded = true
@@ -2062,18 +2065,18 @@ fn (s: mut Walk)->call_argument(
                                 if s->read_only_place(b, src, a, kind.value) {
                                     return checked::ERR
                                 }
-                                return s->stop(53)
+                                return s->stop_for(Stop.NotWritable)
                             }
                             let at: u32 = a.expr(kind.value.strip_parens(a)).start
                             s->immutable(b, src, a, s.path, at, "mut", false)
                         }
-                        _ => s->stop(53)
+                        _ => s->stop_for(Stop.NotWritable)
                     }
                     s->reserve(s.path, false, s.depth)
                 } else {
                     s->reserve(s.path, p.writable, s.depth)
                 }
-                if p.writable && actual.is_optional() && s.reason == 0 && (s.path & 1) == 0 {
+                if p.writable && actual.is_optional() && s.running() && (s.path & 1) == 0 {
                     s.loans[s.loans.len() - 1].replace = (
                         s.locals[s.root(s.path) - 1].state.present != 0
                     )
@@ -2138,7 +2141,7 @@ fn (s: mut Walk)->part(
         // Plain fields are copied into the aggregate before the call.
         if s.path != 0 && !s->plain(b, t) {
             s->reserve(s.path, false, s.borrow_depth)
-            if s.reason == 0 {
+            if s.running() {
                 s.loans[s.loans.len() - 1].part = expr
             }
         }
@@ -2165,7 +2168,7 @@ fn (s: mut Walk)->take_field(
     match row.kind {
         checked::ExprKind.Field => {}
         _ => {
-            s->missing(1505)
+            s->missing(Stop.Other{ site: 1505 })
             return
         }
     }
@@ -2210,7 +2213,7 @@ fn (s: mut Walk)->take_field(
             s.iteration.uses[at].read = s.iteration.prior_read
         }
     }
-    if s.events.enabled && s.pending == 0 {
+    if s.events.enabled && s.pending == Stop.None {
         s->part_fact(id, projection, number, ordinal, steps.len(), is_indirect)
     }
     s->take_demands(id, row.type, projection)
@@ -2404,7 +2407,7 @@ fn (s: mut Walk)->reserve_passed(held: WalkPassed) u32 {
 fn (s: mut Walk)->passed_places(held: WalkPassed) u32 {
     let places: u32 = s->read_places(held)
     if s.field_present(places, 0) {
-        s->stop(57)
+        s->stop_for(Stop.ViewEscape)
     }
     return places
 }
@@ -2418,7 +2421,7 @@ fn (s: mut Walk)->read_places(held: WalkPassed) u32 {
 
 fn (s: mut Walk)->reserve_all(places: u32, depth: usize) {
     var rest: u32 = places
-    for rest != 0 && s.reason == 0 {
+    for rest != 0 && s.running() {
         let link: WalkOmission = s.field_link(rest)
         if link.field != 0 {
             s->reserve(link.field, false, depth)
@@ -2446,7 +2449,7 @@ fn (s: mut Walk)->hand_on(
     loans: usize,
     copied: bool,
 ) {
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     // An iterator reads them in every pass, whatever it gives.
@@ -2457,7 +2460,7 @@ fn (s: mut Walk)->hand_on(
     }
     let unnamed: bool = s.field_present(s.lenders, 0)
     if s.dead || !s.hands_on(e) || (unnamed && s.passed != e.index) {
-        s->stop(57)
+        s->stop_for(Stop.ViewEscape)
         return
     }
     var rest: u32 = s.lenders

@@ -21,7 +21,7 @@ fn (s: Walk).float_number(id: checked::ExprId) ?f64 {
 fn (s: mut Walk)->float_result(t: checked::Type, n: f64) checked::Type {
     let id: ?checked::ExprId = s.value
     if id == null {
-        return s->stop(330)
+        return s->stop_for(Stop.NumericEvaluation)
     }
     s.floats->put(id.index, n)
     return t
@@ -40,21 +40,21 @@ fn (s: mut Walk)->float_failure(
     if (
         (!s.lone_return && !(s.single_read_input() && s.sole_result(a) != null))
         || s.drops.scopes.len() != 1
-        || s.reason != 0
-        || (s.pending != 0 && s.pending != 330)
+        || !s.running()
+        || (s.pending != Stop.None && !s.pending.numeric_failure())
     ) {
-        return s->stop(330)
+        return s->stop_for(Stop.NumericEvaluation)
     }
     if s.depth != 1 {
         if math::is_finite(n) {
-            return s->stop(330)
+            return s->stop_for(Stop.NumericEvaluation)
         }
-        s->missing(330)
+        s->missing(Stop.NumericEvaluation)
         return s->float_result(t, n)
     }
     let root: ?ast::ExprRef = s.sole_result(a)
     if root == null || b.result != t {
-        return s->stop(330)
+        return s->stop_for(Stop.NumericEvaluation)
     }
     let node: ast::Expr = a.expr(root)
     let at: u32
@@ -63,11 +63,11 @@ fn (s: mut Walk)->float_failure(
         ast::ExprKind.Unary => at = node.kind.op_start
         ast::ExprKind.Call => {
             if checked::Type.from_name(node.kind.callee.text(src)) != t {
-                return s->stop(330)
+                return s->stop_for(Stop.NumericEvaluation)
             }
             at = node.kind.callee.start
         }
-        _ => return s->stop(330)
+        _ => return s->stop_for(Stop.NumericEvaluation)
     }
     if math::is_finite(n) {
         s.reports->add(
@@ -80,7 +80,7 @@ fn (s: mut Walk)->float_failure(
     } else {
         s->nonfinite_report(src, node, at, t, n)
     }
-    return s->refuse(1910)
+    return s->refuse(Stop.Nonfinite)
 }
 
 fn (s: mut Walk)->nonfinite_report(
@@ -132,7 +132,7 @@ fn (s: mut Walk)->float_conversion(
                     return s->float_result(t, rounded)
                 }
             }
-            return s->stop(330)
+            return s->stop_for(Stop.NumericEvaluation)
         }
         let magnitude: f64
         if t == checked::TYPE_F32 {
@@ -150,7 +150,7 @@ fn (s: mut Walk)->float_conversion(
     }
     let n: ?f64 = s.float_number(operand)
     if n == null {
-        return s->stop(330)
+        return s->stop_for(Stop.NumericEvaluation)
     }
     if !math::is_finite(n) {
         if !s.named_float(operand, n) {
@@ -185,17 +185,17 @@ fn (s: mut Walk)->float_binary(
         let x: ?f64 = s.float_number(lhs)
         let y: ?f64 = s.float_number(rhs)
         if x == null || y == null {
-            return s->stop(330)
+            return s->stop_for(Stop.NumericEvaluation)
         }
         let result: f64 = float_operation(t, op, x, y)
         if !math::is_finite(result) {
-            if s.depth == 1 && s.let_initializer == e && s.pending == 0 {
+            if s.depth == 1 && s.let_initializer == e && s.pending == Stop.None {
                 let node: ast::Expr = a.expr(e)
                 match node.kind {
                     ast::ExprKind.Binary => {
                         s->nonfinite_report(src, node, node.kind.op_start, t, result)
                     }
-                    _ => return s->stop(330)
+                    _ => return s->stop_for(Stop.NumericEvaluation)
                 }
             } else {
                 return s->float_failure(b, src, a, t, result)
@@ -205,15 +205,15 @@ fn (s: mut Walk)->float_binary(
     }
     // A finite or runtime parent cannot replace its nonfinite operand.
     // Use the two completed values, never a second fold of either tree.
-    if s.pending == 330 && s.depth == 1 && b.result == t && s.sole_result(a) == e {
+    if s.pending.numeric_failure() && s.depth == 1 && b.result == t && s.sole_result(a) == e {
         let k: ast::ExprKind = a.expr(e).kind
         match k {
             ast::ExprKind.Binary => {
                 let before: usize = s.reports.items.len()
                 s->nonfinite_child(src, a, k.lhs, lhs, t)
                 s->nonfinite_child(src, a, k.rhs, rhs, t)
-                if s.reports.items.len() > before && s.reason == 0 {
-                    return s->refuse(1910)
+                if s.reports.items.len() > before && s.running() {
+                    return s->refuse(Stop.Nonfinite)
                 }
             }
             _ => {}
@@ -237,13 +237,13 @@ fn (s: mut Walk)->nonfinite_child(
         ast::ExprKind.Call => at = k.callee.start
         ast::ExprKind.Name, ast::ExprKind.Int, ast::ExprKind.Float => return
         _ => {
-            s->stop(330)
+            s->stop_for(Stop.NumericEvaluation)
             return
         }
     }
     // A deeper failure might be hidden by another finite child.
     if n == null || math::is_finite(n) || s.floats.get(id.index) == null {
-        s->stop(330)
+        s->stop_for(Stop.NumericEvaluation)
         return
     }
     s->nonfinite_report(src, a.expr(e), at, t, n)
@@ -548,8 +548,8 @@ fn (s: mut Walk)->integer_binary(
         ) {
             return t
         }
-        if s.reason != 0 || s.pending != 0 {
-            return s->stop(330)
+        if !s.no_gaps() {
+            return s->stop_for(Stop.NumericEvaluation)
         }
         // The operation still has a type but contributes no folded value.
         // Keep checking siblings; only the completed job can be refused.
@@ -577,7 +577,7 @@ fn (s: mut Walk)->integer_binary(
         if named && s.folds_later {
             return t
         }
-        if over != null && s.reason == 0 && s.pending == 0 {
+        if over != null && s.no_gaps() {
             let value: ?Exact = over.value
             if value != null && named {
                 let text = "${x.text()} ${op.symbol()} ${y.text()}"
@@ -587,9 +587,9 @@ fn (s: mut Walk)->integer_binary(
                 return s->step_error(src, a, e, t, value)
             }
         }
-        return s->stop(330)
+        return s->stop_for(Stop.NumericEvaluation)
     }
-    if !named && e != null && !result.fits(t, s.fits.width()) && s.reason == 0 && s.pending == 0 {
+    if !named && e != null && !result.fits(t, s.fits.width()) && s.no_gaps() {
         // `~0 - 1` and `0 -% 1` are past 32 bits here alone: each is worked out there anew.
         var work = FoldWork.new()
         if work->literal(a, e, Range.of(t, s.fits.width())) == null {
@@ -653,32 +653,6 @@ fn (s: mut Walk)->amount_error(
     return t
 }
 
-// A written amount that the shifted type can't even hold, as in `n << -1`.
-fn (s: mut Walk)->unfit_shift(
-    src: diag::Source,
-    a: ast::Arena,
-    lhs: ast::ExprRef,
-    start: u32,
-    right: ast::ExprRef,
-    op: ast::BinOp,
-    t: checked::Type,
-) bool {
-    if s.reason != 13 || !t.is_int() || (op != ast::BinOp.Shl && op != ast::BinOp.Shr) {
-        return false
-    }
-    let k: ast::ExprKind = a.expr(right.strip_parens(a)).kind
-    match k {
-        ast::ExprKind.Int => {
-            s.reason = 0
-            let amount = Exact.literal(k.magnitude, k.negative)
-            s->amount_error(src, a, lhs, start, right, op, t, amount, false)
-            s->missing_value(t)
-            return true
-        }
-        _ => return false
-    }
-}
-
 fn (s: Walk).single_read_input() bool {
     return s.parameters == 1 && s.locals[0].read && !s.locals[0].writable
 }
@@ -732,7 +706,7 @@ fn (s: mut Walk)->join_steps(
         return
     }
     if s.literal_fixes[last].report + 1 != s.reports.items.len() {
-        s->stop(330)
+        s->stop_for(Stop.LiteralEdit)
         return
     }
     s.reports.items->pop()
@@ -846,7 +820,7 @@ fn (s: mut Walk)->float_negation(
         if s.float_operand(operand, false) {
             return t
         }
-        return s->stop(330)
+        return s->stop_for(Stop.NumericEvaluation)
     }
     if !math::is_finite(n) && (math::is_nan(n) || !s.named_float(operand, n)) {
         return s->float_failure(b, src, a, t, -n)

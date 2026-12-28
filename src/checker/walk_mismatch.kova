@@ -22,13 +22,13 @@ fn (s: mut Walk)->misfit(
     if s.untyped_stop() {
         return s->literal_misfit(b, src, a, e, want)
     }
-    if s.reason != 11 {
+    if s.reason != Stop.TypeMismatch {
         return false
     }
     // An operand that was reported leaves the whole value without a type.
     if s.reported_in(src, a, e) {
         s->missing_value(checked::ERR)
-        s.reason = 0
+        s.reason = Stop.None
         return true
     }
     let from: checked::Type = s.actual
@@ -37,7 +37,7 @@ fn (s: mut Walk)->misfit(
         s.misfit_depth != s.depth + 1
         || s.value == null
         || s.poisoned
-        || s.refusal != 0
+        || s.has_refusal()
         || s.literals.len() != 0
         || !s.result_evidence()
         || from == checked::ERR
@@ -258,7 +258,7 @@ fn (s: mut Walk)->optional_default(
         || s.value == null
         || s.poisoned
         || s.child
-        || s.refusal != 0
+        || s.has_refusal()
         || !s.result_evidence()
         || s.out.expr(s.value).type != given
     ) {
@@ -286,7 +286,7 @@ fn (s: mut Walk)->result_value(
     e: ast::ExprRef,
     from: checked::Type,
 ) {
-    if s.value == null || s.poisoned || s.child || s.refusal != 0 || !s.result_evidence() {
+    if s.value == null || s.poisoned || s.child || s.has_refusal() || !s.result_evidence() {
         s->stop(310)
     } else if !s->lost_proof(b, src, a, e, from) {
         s->result_used(b, src, a, e, from, null)
@@ -450,9 +450,9 @@ fn (s: Walk).bound_by_call(
 fn (s: mut Walk)->reported() {
     // What refuses an anonymous function refuses the body around it.
     if s.child {
-        s.refusal = 1128
+        s.refusal = Stop.Reported
     }
-    s.reason = 1128
+    s.reason = Stop.Reported
     s.skipped = true
     let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
     s.failure.told = diag::LineCol{ line: last.line, col: last.col }
@@ -547,10 +547,10 @@ fn (s: mut Walk)->place_misfit(
 }
 
 fn (s: mut Walk)->index_misfit(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
-    if s.reason == 11 || s.untyped_stop() {
+    if s.type_misfit() {
         let given: checked::Type = s.actual
         if (
-            s.reason == 11
+            s.reason == Stop.TypeMismatch
             && s.misfit_depth == s.depth + 1
             && given == checked::USIZE.optional()
             && !s.reported_in(src, a, e)
@@ -654,9 +654,9 @@ fn (s: mut Walk)->assigned_misfit(
     t: checked::Type,
     target: u32,
 ) bool {
-    let failed: usize = s.reason
+    let failed: Stop = s.reason
     let op: ?ast::BinOp = write.op
-    if (failed != 11 && !s.untyped_stop()) || target == 0 {
+    if !s.type_misfit() || target == 0 {
         return false
     }
     let local: WalkLocal = s.locals[s.root(target) - 1]
@@ -669,7 +669,7 @@ fn (s: mut Walk)->assigned_misfit(
     if first && s.root(target) > s.drops.scopes[s.drops.scopes.len() - 1].base {
         return false
     }
-    if op != null && failed != 11 {
+    if op != null && failed != Stop.TypeMismatch {
         if !t.is_lanes() && !((op == ast::BinOp.Add || op == ast::BinOp.Sub) && b.time_value(t)) {
             return false
         }
@@ -684,9 +684,9 @@ fn (s: mut Walk)->assigned_misfit(
     if first {
         free = true
     } else {
-        s.reason = 0
+        s.reason = Stop.None
         s->write_place(target, WalkWrite.Replace)
-        free = s.reason == 0
+        free = s.running()
         s.reason = failed
     }
     // The value goes to the name as it is; an operator uses it first.
@@ -731,7 +731,7 @@ fn (s: mut Walk)->keep_operand(b: BodyInput, given: checked::Type, hint: checked
     ) {
         return false
     }
-    s.reason = 0
+    s.reason = Stop.None
     s.misfit_depth = 0
     return true
 }
@@ -786,7 +786,7 @@ fn (s: mut Walk)->optional_use(
 ) bool {
     if (
         s.poisoned
-        || s.refusal != 0
+        || s.has_refusal()
         || !s.result_evidence()
         // Whether a proof was lost isn't asked in an anonymous function.
         || (s.child && s.tested_earlier(src, a, e.strip_parens(a), s.path_of(src, a, e)))
@@ -801,7 +801,7 @@ fn (s: mut Walk)->optional_use(
         "`${x}` is ${diag::an(b.table_type_name(t, src))}, which may be null, so ${lacks}",
         "test it for null first, or give a default: `${x} ?? …`",
     )
-    s.reason = 0
+    s.reason = Stop.None
     s.misfit_depth = 0
     if s.child {
         s->reported()
@@ -824,14 +824,14 @@ fn (s: mut Walk)->operand_kind(
         || s.out.expr(s.value).type != right
         || s.poisoned
         || s.child
-        || s.refusal != 0
+        || s.has_refusal()
         || !s.result_evidence()
     ) {
         return false
     }
-    s.reason = 0
+    s.reason = Stop.None
     if !s->operand_fault(b, src, a, e, left, right) {
-        s.reason = 11
+        s.reason = Stop.TypeMismatch
         return false
     }
     s.misfit_depth = 0
@@ -883,10 +883,10 @@ fn (s: mut Walk)->swapped_print(
     }
     let value: ?checked::ExprId = s.value
     let actual: checked::Type = s.actual
-    s.reason = 0
+    s.reason = Stop.None
     let text: checked::Type = s->expr(mut b, src, a, args[1], checked::ERR)
-    let swapped: bool = s.reason == 0 && text == checked::STRING
-    s.reason = 11
+    let swapped: bool = s.running() && text == checked::STRING
+    s.reason = Stop.TypeMismatch
     s.value = value
     s.actual = actual
     if swapped {
@@ -930,7 +930,7 @@ fn (s: mut Walk)->lent_misfit(
             || want != held.item()
             || s.poisoned
             || s.child
-            || s.refusal != 0
+            || s.has_refusal()
             || !s.result_evidence()
             || !b.never_converts(given, held, s.named_value(s.value))
         ) {
@@ -964,13 +964,13 @@ fn (s: mut Walk)->wrong_place(
     want: checked::Type,
 ) bool {
     if (
-        s.reason != 0
+        !s.running()
         || s.child
         || s.spawn_depth != null
         || s.poisoned
         || s.path == 0
         || !s.locals[s.root(s.path) - 1].writable
-        || s.refusal != 0
+        || s.has_refusal()
     ) {
         return false
     }

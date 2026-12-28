@@ -408,7 +408,7 @@ fn operated(op: ast::BinOp, t: checked::Type) checked::Type {
 // partial walks a missing child still allows type checking to continue.
 fn (s: mut Walk)->missing_value(t: checked::Type) checked::Type {
     s.value = null
-    s->missing(1000)
+    s->missing(Stop.Other{ site: 1000 })
     return t
 }
 
@@ -478,7 +478,7 @@ fn (s: mut Walk)->view_sink(
     if needs_path && s.actual != t && s.actual != t.base() && s.path == 0 {
         // The right side of `??` has no place only if it is a constant.
         if !moving {
-            return s->stop(1102)
+            return s->stop_for(Stop.MissingViewOrigin)
         }
         s.view = true
     }
@@ -498,7 +498,7 @@ fn (s: mut Walk)->sink_expr(
     s.moving = moving
     let t: checked::Type = s->expr(mut b, src, a, e, want)
     s.moving = false
-    if moving && s.reason == 0 {
+    if moving && s.running() {
         // Whole-collection views are formed before the move; optional
         // and result injections occur afterwards.
         if s.actual != t && b.is_loaded_slice(t.base()) {
@@ -566,7 +566,7 @@ fn (s: mut Walk)->literal_part(
         s.moving = true
         let t: checked::Type = s->expr(mut b, src, a, e, want)
         s.moving = false
-        if s.borrow_depth == 0 && s.reason == 0 {
+        if s.borrow_depth == 0 && s.running() {
             s->copied_part(mut b, t)
         }
         return t
@@ -602,7 +602,7 @@ fn (s: mut Walk)->types_expr(
             if want.is_optional() {
                 return s->emit(want, checked::ExprKind.Null)
             }
-            return s->unfit(12)
+            return s->unfit(Stop.NullLiteral)
         }
         ast::ExprKind.Int => {
             let t: checked::Type = want.base()
@@ -616,7 +616,7 @@ fn (s: mut Walk)->types_expr(
             if !t.is_int() {
                 let bounds: u8 = b.types.param_numeric_bound(t)
                 if bounds == 0 || k.c != null {
-                    return s->unfit(39)
+                    return s->unfit(Stop.NumberLiteral)
                 }
                 let value = Exact.literal(k.magnitude, k.negative)
                 for member in checked::INTEGERS {
@@ -699,7 +699,7 @@ fn (s: mut Walk)->types_expr(
                     },
                 )
             }
-            return s->unfit(39)
+            return s->unfit(Stop.NumberLiteral)
         }
         ast::ExprKind.Paren => {
             let t: checked::Type = s->expr(mut b, src, a, k.value, want)
@@ -736,18 +736,22 @@ fn (s: mut Walk)->types_expr(
             // What is no number at all has no negative, whatever is wanted.
             let given: checked::Type = s.actual
             if (
-                s.reason == 11
+                s.reason == Stop.TypeMismatch
                 && s.misfit_depth == s.depth + 1
                 && (given == checked::STRING || given == checked::BOOL)
             ) {
-                s.reason = 0
+                s.reason = Stop.None
                 s.misfit_depth = 0
                 if s->unary_fault(b, src, a, e, given) {
                     return s->missing_value(given)
                 }
-                return s->stop(11)
+                return s->stop_for(Stop.TypeMismatch)
             }
-            if s.reason == 11 && s.misfit_depth == s.depth + 1 && given.is_optional() {
+            if (
+                s.reason == Stop.TypeMismatch
+                && s.misfit_depth == s.depth + 1
+                && given.is_optional()
+            ) {
                 let symbol: String
                 if k.op == ast::UnaryOp.Neg {
                     symbol = "-"
@@ -762,7 +766,7 @@ fn (s: mut Walk)->types_expr(
                 }
             }
             if (
-                s.reason == 11
+                s.reason == Stop.TypeMismatch
                 && (given.is_number() || given.named_index() != null)
                 && s->keep_operand(b, given, hint)
             ) {
@@ -858,7 +862,7 @@ fn (s: mut Walk)->types_expr(
                     )
                     if sig.error != null || sig.callee.types.ret != t {
                         if s->negated_point(b, src, a, e, k.operand, t) {
-                            return s->settled(b, src, a, e, 1318)
+                            return s->settled(b, src, a, e, Stop.Other{ site: 1318 })
                         }
                         return s->stop(1318)
                     }
@@ -899,7 +903,7 @@ fn (s: mut Walk)->types_expr(
             if s->unary_fault(b, src, a, e, t) {
                 return s->missing_value(t)
             }
-            return s->stop(16)
+            return s->stop_for(Stop.UnaryOperand)
         }
         ast::ExprKind.Binary => {
             // The parser shares Default with the rejected `catch` spelling.
@@ -1022,7 +1026,7 @@ fn (s: mut Walk)->types_expr(
                 if op.is_comparison() && s->minus_one_test(b, src, a, e, k.rhs, k.lhs, rhs) {
                     return s->missing_value(checked::BOOL)
                 }
-                if untyped && s.reason != 0 {
+                if untyped && !s.running() {
                     return any
                 }
                 if untyped && rhs.is_union() {
@@ -1038,13 +1042,13 @@ fn (s: mut Walk)->types_expr(
                 }
                 s->literal_fact(literal)
                 s.events.completed = right_site
-                if untyped && s.reason == 39 && !rhs.is_number() {
+                if untyped && s.reason == Stop.NumberLiteral && !rhs.is_number() {
                     s.last_word.items->clear()
                     s->beside_word(b, src, a, k.lhs, k.rhs, rhs)
                 }
-                if untyped && s.reason == 0 && s.value != null {
+                if untyped && s.running() && s.value != null {
                     // The operands were checked out of turn.
-                    return s->stop(39)
+                    return s->stop_for(Stop.NumberLiteral)
                 }
             } else {
                 let outer: ?ast::ExprRef = s.error_probe
@@ -1095,7 +1099,7 @@ fn (s: mut Walk)->types_expr(
             }
             let lhs_id: ?checked::ExprId = s.value
             let lhs_path: u32 = s.path
-            if s.reason == 11 && op != ast::BinOp.Default {
+            if s.reason == Stop.TypeMismatch && op != ast::BinOp.Default {
                 // The operand failed the type its context wants, not the
                 // operator, which takes no optional and no result either.
                 let given: checked::Type = s.actual
@@ -1114,7 +1118,7 @@ fn (s: mut Walk)->types_expr(
                 }
             }
             if left == any {
-                if s.reason == 1128 && s.literal_poison != null {
+                if s.reason.statement_recovery() && s.literal_poison != null {
                     let other: ?ast::ExprRef
                     if right_first {
                         other = null
@@ -1131,11 +1135,11 @@ fn (s: mut Walk)->types_expr(
                     }
                     if hint != any && !right_first && is_number_literal(a.expr(k.lhs).kind) {
                         // The place gave a number no type. The right operand decides.
-                        let why: usize = s.reason
+                        let why: Stop = s.reason
                         let depth: usize = s.misfit_depth
-                        s.reason = 0
+                        s.reason = Stop.None
                         s->expr(mut b, src, a, k.rhs, any)
-                        if s.reason != 0 {
+                        if !s.running() {
                             return any
                         }
                         rhs_id = s.value
@@ -1148,7 +1152,7 @@ fn (s: mut Walk)->types_expr(
                                 // The number would take that type, and the operation with it.
                                 s.actual = given
                                 s.misfit_depth = s.depth
-                                return s->stop(11)
+                                return s->stop_for(Stop.TypeMismatch)
                             }
                         }
                         s.reason = why
@@ -1163,7 +1167,7 @@ fn (s: mut Walk)->types_expr(
                     && s.untyped_stop()
                     && is_number_literal(a.expr(k.lhs).kind)
                 ) {
-                    s.reason = 0
+                    s.reason = Stop.None
                     return s->needless_default(
                         mut b,
                         src,
@@ -1178,9 +1182,9 @@ fn (s: mut Walk)->types_expr(
                 if op.is_comparison() {
                     s->untyped_literal(b, src, a, k.lhs, k.rhs, null)
                 }
-                if s.reason == 2007 && !right_first {
+                if s.reason == Stop.LiteralUse && !right_first {
                     if (
-                        s.pending == 1310
+                        s.pending == Stop.Formatting
                         && op == ast::BinOp.Eq
                         && s->failed_text_pair(src, a, k.lhs, k.rhs)
                     ) {
@@ -1205,7 +1209,7 @@ fn (s: mut Walk)->types_expr(
             let takes_null: bool = (
                 op == ast::BinOp.Eq || op == ast::BinOp.Ne || op == ast::BinOp.Default
             )
-            if left.is_optional() && s.reason == 0 && !takes_null {
+            if left.is_optional() && s.running() && !takes_null {
                 // A literal on the left took its type from the right operand.
                 let place: ast::ExprRef
                 if right_first {
@@ -1216,7 +1220,7 @@ fn (s: mut Walk)->types_expr(
                     let other: ast::ExprKind = a.expr(k.rhs.strip_parens(a)).kind
                     if !is_number_literal(other) && !is_null_literal(other) {
                         let right: checked::Type = s->expr(mut b, src, a, k.rhs, any)
-                        if s.reason != 0 {
+                        if !s.running() {
                             return any
                         }
                         if right != any && s->pair_fault(b, src, a, e, left, right) {
@@ -1271,7 +1275,7 @@ fn (s: mut Walk)->types_expr(
             ) {
                 if b.std_name(left) == "List" {
                     // Where a slice goes, a list without a value would be lent.
-                    return s->fail_site(a, 1001)
+                    return s->fail_site(a, Stop.NoExpressionValue)
                 }
                 return s->missing_value(operated(op, left))
             }
@@ -1321,11 +1325,11 @@ fn (s: mut Walk)->types_expr(
                     if want != any && want.base() != left.item() && want.base() != left {
                         // The wrong type is told first, and alone.
                         s.actual = left.item()
-                        return s->stop(11)
+                        return s->stop_for(Stop.TypeMismatch)
                     }
-                    s->stop(57)
+                    s->stop_for(Stop.ViewEscape)
                     s->kept_value(b, src, a, k.lhs, left, "into the value of `??`", KeptSink.Owner)
-                    if s.reason != 0 {
+                    if !s.running() {
                         return left.item()
                     }
                     loaned = false
@@ -1350,7 +1354,7 @@ fn (s: mut Walk)->types_expr(
                     s.lent_part = part
                     if !s->default_sources(b, src, a, k.rhs, lhs_path, e) {
                         let owner: bool = s.path == 0 && !s.view
-                        s->stop(57)
+                        s->stop_for(Stop.ViewEscape)
                         if owner {
                             s->default_word(src, a, k.lhs, k.rhs)
                         }
@@ -1370,7 +1374,7 @@ fn (s: mut Walk)->types_expr(
                             )
                             s.value = alt
                         }
-                        if s.reason != 0 {
+                        if !s.running() {
                             return left.item()
                         }
                         loaned = false
@@ -1382,11 +1386,11 @@ fn (s: mut Walk)->types_expr(
                     // single path could keep a second place borrowed.
                     if (
                         unnamed
-                        && s.reason == 0
+                        && s.running()
                         && !s.static_view(b, src, a, k.rhs)
                         && (s.path != 0 || s.value == null || !s.constant_view(b, s.value))
                     ) {
-                        s->stop(57)
+                        s->stop_for(Stop.ViewEscape)
                         s->temporary_word(b, src, a, e, k.lhs, t)
                         return checked::ERR
                     }
@@ -1403,7 +1407,7 @@ fn (s: mut Walk)->types_expr(
                         )
                     }
                 }
-                if s.reason == 11 {
+                if s.reason == Stop.TypeMismatch {
                     let given: checked::Type = s.actual
                     if given.is_optional() {
                         // One that was never tested has a code of its own.
@@ -1506,22 +1510,22 @@ fn (s: mut Walk)->types_expr(
                     // The right side's own type picks the operation.
                     s->expr_beside(mut b, src, a, k.rhs, left)
                     if s.value == null {
-                        if s.reason == 0 && s.pending != 0 {
+                        if s.running() && s.pending != Stop.None {
                             // It has an error of its own.
                             return s->missing_value(left)
                         }
-                        return s->stop(11)
+                        return s->stop_for(Stop.TypeMismatch)
                     }
                     // Only a declared type scales. Anything else had to be `left`'s type.
                     let given: checked::Type = s.out.expr(s.value).type
                     if (
-                        s.reason == 0
+                        s.running()
                         && given != left
                         && (given.named_index() == null || b.types.param_numeric_bound(given) != 0)
                     ) {
                         s.actual = given
                         s.misfit_depth = s.depth + 1
-                        s->stop(11)
+                        s->stop_for(Stop.TypeMismatch)
                     }
                 } else if !op.is_comparison() && b.time_value(left) {
                     var other: checked::Type = any
@@ -1546,15 +1550,12 @@ fn (s: mut Walk)->types_expr(
                     return any
                 }
                 if (
-                    s.reason == 11
+                    s.reason == Stop.TypeMismatch
                     && s->operand_misfit(b, src, a, op, k.op_start, left, k.lhs, k.rhs)
                 ) {
                     return any
                 }
-                if s->unfit_shift(src, a, k.lhs, k.op_start, k.rhs, op, left) {
-                    return left
-                }
-                if s.reason == 11 {
+                if s.reason == Stop.TypeMismatch {
                     let given: checked::Type = s.actual
                     if given.is_union() && s.misfit_depth == s.depth + 1 && !takes_null {
                         s->result_value(b, src, a, k.rhs, given)
@@ -1591,7 +1592,7 @@ fn (s: mut Walk)->types_expr(
                 s.events.turns->keep_first(turns)
                 rhs_id = s.value
                 if op.is_comparison() {
-                    if s.reason != 0 {
+                    if !s.running() {
                         s->later_operand_use(b, src, a, e, op, left)
                         return any
                     }
@@ -1601,7 +1602,7 @@ fn (s: mut Walk)->types_expr(
             if !left.is_number() && rhs_id != null && b.time_value(left) {
                 let right: checked::Type = s.out.expr(rhs_id).type
                 if s->time_misuse(b, src, k.op_start, op.symbol(), op, left, right) {
-                    return s->settled(b, src, a, e, 1318)
+                    return s->settled(b, src, a, e, Stop.Other{ site: 1318 })
                 }
             }
             if scales && lhs_id != null && rhs_id != null {
@@ -1627,14 +1628,14 @@ fn (s: mut Walk)->types_expr(
                         s.value = rhs_id
                         s.actual = right
                         s.misfit_depth = s.depth + 1
-                        s->stop(11)
+                        s->stop_for(Stop.TypeMismatch)
                         if s->operand_kind(b, src, a, e, left) {
                             return s->missing_value(right)
                         }
                         return any
                     }
                     if right.named_index() == null {
-                        return s->stop(11)
+                        return s->stop_for(Stop.TypeMismatch)
                     }
                     return s->arithmetic_call(
                         mut b,
@@ -1675,7 +1676,7 @@ fn (s: mut Walk)->types_expr(
                             }
                             if compared == checked::STRING.optional() {
                                 s->dotted_extension(b, src, a, e, lhs_id, rhs_id)
-                                if s.reason != 0 {
+                                if !s.running() {
                                     return any
                                 }
                             }
@@ -1710,7 +1711,7 @@ fn (s: mut Walk)->types_expr(
                                 let row: tables::TypeRow = b.types.row(id)
                                 let decl: u32 = row.decl(id)
                                 if !b.types.holds(decl) || row.alias != null {
-                                    return s->stop(1001)
+                                    return s->stop_for(Stop.NoExpressionValue)
                                 }
                                 // Collection equality bypasses declared operators.
                                 // Arrays compare their items via two whole slices.
@@ -1718,7 +1719,7 @@ fn (s: mut Walk)->types_expr(
                                     run_view = compared
                                 } else if !compared.is_optional() && row.array != null {
                                     if row.args.len() != 1 {
-                                        return s->stop(1001)
+                                        return s->stop_for(Stop.NoExpressionValue)
                                     }
                                     let item: checked::Type = row.args[0]
                                     run_view = b->slice_type(item)
@@ -1824,7 +1825,7 @@ fn (s: mut Walk)->types_expr(
                         || s.out.expr(lhs_id).type != compared
                         || s.out.expr(rhs_id).type != compared
                     ) {
-                        return s->stop(1001)
+                        return s->stop_for(Stop.NoExpressionValue)
                     }
                     s.progresses = !s.own_operands(src, a, k.lhs, k.rhs, true)
                     let call: ?WalkOperation = s->operation(
@@ -1838,7 +1839,7 @@ fn (s: mut Walk)->types_expr(
                     )
                     s.progresses = false
                     if call == null || call.result != checked::BOOL {
-                        return s->stop(1001)
+                        return s->stop_for(Stop.NoExpressionValue)
                     }
                     let args: checked::ExprRun = s.out->add_items([lhs_id, rhs_id])
                     return s->operator_call(
@@ -2009,9 +2010,9 @@ fn (s: mut Walk)->types_expr(
                 k.inclusive,
                 k.open,
             )
-            if s.reason == 52 || s.reason == 100 {
+            if s.reason.loan_conflict() {
                 for bound in [k.start, k.end] {
-                    if bound != null && s.refusal == 0 {
+                    if bound != null && !s.has_refusal() {
                         s->later_index_use(b, src, a, e, k.object, bound)
                     }
                 }
@@ -2027,20 +2028,20 @@ fn (s: mut Walk)->types_expr(
                     element = checked::TYPE_F64
                 }
                 if k.items.len() == 0 {
-                    return s->stop(37)
+                    return s->stop_for(Stop.ArrayLiteral)
                 }
             } else {
                 let id: ?u32 = want.base().named_index()
                 if id == null || !b.types.holds(id) {
-                    return s->unfit(37)
+                    return s->unfit(Stop.ArrayLiteral)
                 }
                 let row: tables::TypeRow = b.types.row(id)
                 if row.args.len() != 1 || row.generic == null || !b.types.holds(row.generic) {
-                    return s->unfit(37)
+                    return s->unfit(Stop.ArrayLiteral)
                 }
                 make_array = row.array == null
                 if make_array && !b.types.is_slice(want.base()) {
-                    return s->unfit(37)
+                    return s->unfit(Stop.ArrayLiteral)
                 }
                 // An item of the wrong type is told before the length.
                 miscounted = !make_array && row.array != u64(k.items.len())
@@ -2076,23 +2077,23 @@ fn (s: mut Walk)->types_expr(
                 }
                 s.bound_part = parent
                 s->kept_given(b, src, a, item, "into the array", KeptSink.Owner)
-                if s.reason != 0 {
+                if !s.running() {
                     s->misfit(b, src, a, item, element, null)
                 }
                 if element == any {
-                    if got.is_union() && s.reason == 0 {
+                    if got.is_union() && s.running() {
                         s->result_value(b, src, a, item, got)
                         return any
                     }
                     if !b->inferred_item(got) {
-                        if s.reason == 0 {
-                            s->stop(37)
+                        if s.running() {
+                            s->stop_for(Stop.ArrayLiteral)
                             s->slice_item(b, src, a.expr(item).start, got, items.len())
                         }
                         return any
                     }
                     let cap: ?tables::RulesCapability = b.types.capability_of(got)
-                    if s.reason == 0 && cap != null {
+                    if s.running() && cap != null {
                         s.reports->add(
                             src,
                             a.expr(item).start,
@@ -2106,7 +2107,7 @@ fn (s: mut Walk)->types_expr(
                     element = got
                     leading = i
                     // What it can't hold is told before anything of the item.
-                    if s.reason == 0 {
+                    if s.running() {
                         s.misfit_depth = s.depth + 1
                         for bad in items[..<i] {
                             if s->literal_misfit(b, src, a, bad, got) {
@@ -2116,9 +2117,9 @@ fn (s: mut Walk)->types_expr(
                     }
                 }
                 if got != element {
-                    return s->stop(37)
+                    return s->stop_for(Stop.ArrayLiteral)
                 }
-                if !borrowed && s.path != 0 && s.reason == 0 && !s->plain(b, element) {
+                if !borrowed && s.path != 0 && s.running() && !s->plain(b, element) {
                     s->array_move(b, src, a, item, element)
                 }
                 let v: ?checked::ExprId = s.value
@@ -2141,7 +2142,10 @@ fn (s: mut Walk)->types_expr(
                     s->unmarked(b, src, a, item, "into the array")
                 }
                 s->part(b, item, element, borrowed, i + 1 < items.len())
-                if s.reason == 57 && s->slice_item(b, src, a.expr(item).start, got, items.len()) {
+                if (
+                    s.reason.cannot_keep_value()
+                    && s->slice_item(b, src, a.expr(item).start, got, items.len())
+                ) {
                     return any
                 }
                 s->kept_value(b, src, a, item, element, "into the array", KeptSink.Owner)
@@ -2155,20 +2159,20 @@ fn (s: mut Walk)->types_expr(
                         first += untyped_sites(a, items[j])
                     }
                     if s.value == null {
-                        return s->stop(39)
+                        return s->stop_for(Stop.NumberLiteral)
                     }
                     values->insert_at(j, s.value)
                 }
                 leading = 0
             }
             if element == any {
-                return s->stop(39)
+                return s->stop_for(Stop.NumberLiteral)
             }
             if miscounted {
                 if s.reports.items.len() > first_report {
                     return s->missing_value(want.base())
                 }
-                return s->unfit(37)
+                return s->unfit(Stop.ArrayLiteral)
             }
             if s.reports.items.len() > first_report {
                 s->array_edits(src, a, e, items, first_report)
@@ -2177,7 +2181,7 @@ fn (s: mut Walk)->types_expr(
             if make_array {
                 result = b->array_type(u64(k.items.len()), element)
                 if result == any {
-                    return s->stop(37)
+                    return s->stop_for(Stop.ArrayLiteral)
                 }
             }
             if values.len() != k.items.len() {
@@ -2242,7 +2246,7 @@ fn (s: mut Walk)->types_expr(
             s->reserve(source, false, s.depth)
             s.addressing = false
             s.locating = false
-            if writing && !s.view && source != 0 && s.reason == 0 {
+            if writing && !s.view && source != 0 && s.running() {
                 // A subscript locates the item after the index runs. A
                 // fixed header can be replaced even via its parent.
                 if s.assigning && s.fixed_address(source) {
@@ -2258,7 +2262,7 @@ fn (s: mut Walk)->types_expr(
             if (
                 t == checked::STRING
                 && writing
-                && s.reason == 0
+                && s.running()
                 && !src.in_std
                 && (s.assigning || s.root_writable(src, a, k.object))
             ) {
@@ -2301,7 +2305,7 @@ fn (s: mut Walk)->types_expr(
             s.assigning = assigning
             s->place_misfit(b, src, a, t, k.index)
             if (
-                (s.reason == 52 || s.reason == 100)
+                s.reason.loan_conflict()
                 && !(writing && s->lost_place(b, src, a, k.object, true, held))
             ) {
                 s->index_conflict(b, src, a, e, k.object, k.index, source, writing)
@@ -2331,7 +2335,7 @@ fn (s: mut Walk)->types_expr(
                     || s.locals[slot - 1].owned
                     || s.locals[slot - 1].type != indexed
                 ) {
-                    s->missing(1115)
+                    s->missing(Stop.PlaceBorrow)
                 }
             }
             let at: ?checked::Index = s->item_index(
@@ -2385,7 +2389,7 @@ fn (s: mut Walk)->item_index(
         match literal {
             checked::ExprKind.Int => {
                 if Exact.of_bits(literal.value) >= Exact.of_u64(row.array) {
-                    if src.in_std || s.poisoned || !s.result_evidence() || s.reason != 0 {
+                    if src.in_std || s.poisoned || !s.result_evidence() || !s.running() {
                         s->stop(43)
                         return null
                     }
@@ -2480,7 +2484,7 @@ fn (s: mut Walk)->fit_items(
     // An open own []T formal cannot hint the argument. A view already
     // supplies the exact slice to bind; a collection supplies its item.
     var want: checked::Type = formal
-    if want == checked::ERR && s.reason == 0 {
+    if want == checked::ERR && s.running() {
         if b.is_loaded_slice(t) {
             return t
         }
@@ -2498,8 +2502,8 @@ fn (s: mut Walk)->fit_items(
     let operand: ?checked::ExprId = s.value
     if (
         operand == null
-        && s.reason == 0
-        && s.pending != 0
+        && s.running()
+        && s.pending != Stop.None
         && b.is_loaded_slice(want)
         && s->item(b, t) == s->item(b, want)
     ) {
@@ -2507,18 +2511,18 @@ fn (s: mut Walk)->fit_items(
         return s->missing_value(want)
     }
     if (
-        s.reason != 0
+        !s.running()
         || operand == null
         || id == null
         || !b.types.holds(id)
         || !b.is_loaded_slice(want)
         || s->item(b, t) != s->item(b, want)
     ) {
-        if s.reason == 0 && operand != null && b.is_loaded_slice(want) {
+        if s.running() && operand != null && b.is_loaded_slice(want) {
             // Items of another type, or no items at all.
             s.actual = t
             s.misfit_depth = s.depth + 1
-            return s->stop(11)
+            return s->stop_for(Stop.TypeMismatch)
         }
         return s->stop(1011)
     }
@@ -2589,7 +2593,7 @@ fn (s: mut Walk)->declared_comparison(
 ) checked::Type {
     let form: ?ast::Comparison = ast::Operator.comparison(op)
     if form == null {
-        return s->stop(1001)
+        return s->stop_for(Stop.NoExpressionValue)
     }
     return s->declared_operator(b, src, t, form.base, lhs, rhs, loc, form)
 }
@@ -2613,12 +2617,12 @@ fn (s: mut Walk)->declared_operator(
         || s.out.expr(lhs).type != t
         || (rhs != null && s.out.expr(rhs).type != t)
     ) {
-        return s->stop(1001)
+        return s->stop_for(Stop.NoExpressionValue)
     }
     let result: checked::Type
     if form == null {
         if !s->plain(b, t) {
-            return s->stop(1001)
+            return s->stop_for(Stop.NoExpressionValue)
         }
         result = t
     } else {
@@ -2628,7 +2632,7 @@ fn (s: mut Walk)->declared_operator(
     if d != null {
         let f: tables::Callee = d.callee
         if !b.can_call(src, f) {
-            return s->stop(41)
+            return s->stop_for(Stop.Inaccessible)
         }
         // Applied to its own parameters it would only call itself again.
         if (
@@ -2636,17 +2640,17 @@ fn (s: mut Walk)->declared_operator(
             || f.types.ret != result
             || (!b.fact_key.test_ && b.fact_key.ordinal == f.slot && !s.progresses)
         ) {
-            return s->stop(1001)
+            return s->stop_for(Stop.NoExpressionValue)
         }
         let args: checked::ExprRun
         if rhs == null {
             if f.types.params.len() != 1 {
-                return s->stop(1001)
+                return s->stop_for(Stop.NoExpressionValue)
             }
             args = s.out->add_items([lhs])
         } else {
             if f.types.params.len() != 2 || f.types.params[1].type != t {
-                return s->stop(1001)
+                return s->stop_for(Stop.NoExpressionValue)
             }
             args = s.out->add_items([lhs, rhs])
         }
@@ -2661,7 +2665,7 @@ fn (s: mut Walk)->declared_operator(
             checked::Run<checked::Type>{ .. },
         )
     }
-    return s->stop(1001)
+    return s->stop_for(Stop.NoExpressionValue)
 }
 
 // Whether both operands are parameters, as they are where an operator only
@@ -2709,8 +2713,8 @@ fn (s: mut Walk)->never_null(
     side: ast::ExprRef,
     t: checked::Type,
 ) checked::Type {
-    if s.reason != 0 || b.fixed_by != null || t.is_union() || t == checked::ERR {
-        return s->stop(12)
+    if !s.running() || b.fixed_by != null || t.is_union() || t == checked::ERR {
+        return s->stop_for(Stop.NullLiteral)
     }
     s.idle_tests->push(side.index)
     let proven: bool = s.may_rest_on_proof(s.path_of(src, a, side), t)
@@ -2795,7 +2799,7 @@ fn (s: mut Walk)->operator_call(
     types: checked::Run<checked::Type>,
 ) checked::Type {
     if s.constant {
-        return s->stop(1001)
+        return s->stop_for(Stop.NoExpressionValue)
     }
     s.called->push(f.slot)
     let call = checked::Call{

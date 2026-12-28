@@ -64,7 +64,7 @@ test "optional fit wraps the actual value exactly once" {
         }
     }
     s->fit(c.input, result, result)
-    testing::expect(s.value == wrapped && s.pending == 0 && s.reason == 0)
+    testing::expect(s.value == wrapped && s.no_gaps())
 }
 
 test "erasing a data pointer never drops null or adds a second wrapper" {
@@ -92,7 +92,7 @@ test "erasing a data pointer never drops null or adds a second wrapper" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->emit(raw.optional(), checked::ExprKind.Local{ local: 0 })
     s->fit(c.input, raw.optional(), erased)
-    testing::expect(s.reason == 11)
+    testing::expect(s.reason == Stop.TypeMismatch)
 }
 
 test "a contextual number carries its origin through both layers of an optional success" {
@@ -109,7 +109,7 @@ test "a contextual number carries its origin through both layers of an optional 
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
     let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, result)
-    testing::expect(t == result && s.reason == 0 && s.pending == 0)
+    testing::expect(t == result && s.no_gaps())
     if s.value == null {
         panic("missing result")
     }
@@ -145,7 +145,7 @@ test "breaks bypass unfinished branches and join only live loop exits" {
         testing::expect(s.terminal && s.locals[0].state.present == 0)
         s->join_loop()
         testing::expect(!s.terminal && (s.locals[0].state.present != 0) != zero)
-        testing::expect(s.reason == 0 && s.undo.len() == 0 && s.breaks.len() == 0)
+        testing::expect(s.running() && s.undo.len() == 0 && s.breaks.len() == 0)
     }
 }
 
@@ -161,12 +161,12 @@ test "a divergent loan checks both sources until the last read" {
         s->arm(mut fork)
     }
     s->join(fork)
-    testing::expect(s.reason == 0 && s.origin(6) == 6)
+    testing::expect(s.running() && s.origin(6) == 6)
     testing::expect(s.overlap(2, 6) && s.overlap(4, 6))
     s->invalidate(4, 0)
-    testing::expect(s.reason == 0 && s.locals[2].state.invalid)
+    testing::expect(s.running() && s.locals[2].state.invalid)
     s->read_path(6, false, true)
-    testing::expect(s.reason == 51)
+    testing::expect(s.reason == Stop.UnavailableValue)
 }
 
 test "a loan retired by a back edge cannot be read in another iteration" {
@@ -185,11 +185,11 @@ test "a loan retired by a back edge cannot be read in another iteration" {
         s->invalidate(2, 0)
         s->edge()
         if !early {
-            testing::expect(s.reason == 0)
+            testing::expect(s.running())
             s->rollback(exits.start)
             s->read_path(4, false, true)
         }
-        testing::expect(s.reason == 60)
+        testing::expect(s.reason == Stop.LoopState)
     }
 }
 
@@ -227,12 +227,12 @@ test "a field moved on either live arm cannot be read after the join" {
         other,
         WalkFork{ start: 0, saved: 0, outer: 0, .. },
     )
-    testing::expect(s.reason == 0 && s.field_present(state.missing, 1))
+    testing::expect(s.running() && s.field_present(state.missing, 1))
     testing::expect(s.field_present(state.missing, 3))
     testing::expect(!s.field_present(state.missing, 5))
     s.events.enabled = true
     s->combine(1, before, other, WalkFork{ start: 0, saved: 0, outer: 0, .. })
-    testing::expect(s.pending == 0)
+    testing::expect(s.pending == Stop.None)
 }
 
 test "an item view follows the written payload but not its hidden optional field" {
@@ -305,7 +305,7 @@ test "writing a parent retires its descendants but not its sibling or its payloa
     let fork: WalkFork = s->fork()
     s->write_place(parent, WalkWrite.Payload)
     let surviving: u32 = s.locals[0].state.present_field
-    testing::expect(s.reason == 0 && !s.field_present(surviving, child))
+    testing::expect(s.running() && !s.field_present(surviving, child))
     testing::expect(s.field_present(surviving, parent) && s.field_present(surviving, other))
     s->rollback(fork.start)
     testing::expect(s.locals[0].state.present_field == all)
@@ -349,9 +349,9 @@ test "a short-circuit write cannot recreate the left guard on arrival" {
     s->prove_test(field, 1, false)
     s->guard_arrival(0)
     // The place reads as it is declared, until another test proves it again.
-    testing::expect(s.reason == 0 && s.narrow(field, t) == t)
+    testing::expect(s.running() && s.narrow(field, t) == t)
     s->prove_test(field, 2, false)
-    testing::expect(s.reason == 0 && s.narrow(field, t) == checked::BOOL)
+    testing::expect(s.running() && s.narrow(field, t) == checked::BOOL)
     s->restore(0)
     testing::expect(s.narrow(field, t) == t)
 }
@@ -470,7 +470,7 @@ test "a loop retires a loan on exit but not in a disjoint branch" {
     testing::expect(!s->record_read(4, false, true))
     s.terminal = true
     s->arm(mut branch)
-    testing::expect(s->record_read(4, false, true) && s.reason == 0)
+    testing::expect(s->record_read(4, false, true) && s.running())
 }
 
 test "a bad match keeps later diagnostics and publishes no rows" {
@@ -487,7 +487,7 @@ test "a bad match keeps later diagnostics and publishes no rows" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal != 0 && s.accepted == null && rows.len() == 2)
+    testing::expect(s.has_refusal() && s.accepted == null && rows.len() == 2)
     testing::expect(rows[0].name == "type-mismatch" && rows[0].edit.len() == 1)
     testing::expect(rows[1].name == "incomplete-match" && rows[1].line == 6)
 }
@@ -497,9 +497,9 @@ test "a missing collection operand preserves the first pending fact" {
     let slice: checked::Type = c->i8_slice_type()
     let array: checked::Type = c.input.types->array(0, checked::TYPE_I8)
     var s = Walk{ out: checked::Bodies.new(), .. }
-    s->missing(1607)
+    s->missing(Stop.CallFact)
     s->fit(c.input, array, slice)
-    testing::expect(s.reason == 1607 && s.value == null)
+    testing::expect(s.reason == Stop.CallFact && s.value == null)
 }
 
 test "an exhausted default warns without creating a falling path" {
@@ -565,7 +565,7 @@ test "a returned choice reports the statement rather than checking its blocks" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 1302 && s.reports.items.len() == 1)
+    testing::expect(s.refusal == Stop.ChoiceAsValue && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].name == "if-value")
 }
 
@@ -600,10 +600,10 @@ test "a guard read before replacement matters on re-entry, not on break" {
         s->write_place(2, WalkWrite.Replace)
         if exits {
             s->break_edge()
-            testing::expect(s.reason == 0)
+            testing::expect(s.running())
         } else {
             s->edge()
-            testing::expect(s.reason == 40)
+            testing::expect(s.reason == Stop.InvalidatedGuard)
         }
     }
 }
@@ -638,7 +638,7 @@ test "alternative exits keep just the optional layers they both proved" {
         s->arm(mut fork)
     }
     s->join(fork)
-    testing::expect(s.narrow(2, outer) == inner && s.reason == 0)
+    testing::expect(s.narrow(2, outer) == inner && s.running())
 }
 
 test "checked integer to float injects the conversion at the same site" {
@@ -661,7 +661,7 @@ test "condition mistakes leave the body and later headers checkable" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 4)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 4)
     for i, code in ["endless-loop", "condition-type", "if-value", "condition-type"] {
         testing::expect(s.reports.items[i].name == code)
     }
@@ -678,7 +678,7 @@ test "an arithmetic pattern reports only its first invalid bound" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].name == "pattern-range")
 }
 
@@ -690,7 +690,7 @@ test "negation and parenthesized tests give different comparisons" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 2)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 2)
     testing::expect(s.reports.items[0].name == "operand-type")
     testing::expect(s.reports.items[1].fix == "compare it, as in `if n != 0 {`")
 }
@@ -703,7 +703,7 @@ test "logical tests diagnose only the first bad side, after the right" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 3)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 3)
     testing::expect(s.reports.items[0].fix == "compare it, as in `n != 0`")
     testing::expect(s.reports.items[1].fix == "to test a number, compare it, as in `n == 0`")
     testing::expect(s.reports.items[2].fix == s.reports.items[0].fix)
@@ -736,7 +736,7 @@ test "a callback captures a wrapper and reads its proven payload" {
     s.refinements->push(WalkGuard{ path: 2, .. })
     s.loop_number = 1
     let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
-    testing::expect(result == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(result == checked::BOOL && s.no_gaps())
     testing::expect(s.anons.len() == 1)
     let capture: checked::AnonCapture = s.out.anon_capture_run(s.anons[0].captures)[0]
     testing::expect(s.out.expr(capture.value).type == wrapper)
@@ -753,7 +753,7 @@ test "a range must fit at both written endpoints before exclusion" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 3)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 3)
     testing::expect(s.reports.items[0].name == "literal-range")
     testing::expect(s.reports.items[0].edit[0].text == "1..=255")
     testing::expect(s.reports.items[1].name == "empty-range")
@@ -781,7 +781,7 @@ test "a final pull retains the null exit even if its binding was rejected" {
         c.file = try parser::parse(mut c.src, mut c.diags)
         var w = BodyWorkspace.new()
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
-        testing::expect(w.walk.refusal != 0)
+        testing::expect(w.walk.has_refusal())
         let reports: []diag::Diagnostic = c.diags.items
         testing::expect(reports[reports.len() - 1].name == "missing-return")
         if rejected {
@@ -799,7 +799,7 @@ test "a reversed bit conversion repairs the whole call, not its operand" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 1)
     let issue: diag::Diagnostic = s.reports.items[0]
     testing::expect(issue.name == "type-mismatch" && issue.edit.len() == 1)
     testing::expect(issue.edit[0].text == "f64.from_bits(n)")
@@ -821,7 +821,7 @@ test "an optional read on the null edge retains the complete return path" {
         var w = BodyWorkspace.new()
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
         let reports: []diag::Diagnostic = c.diags.items
-        testing::expect(w.walk.refusal != 0 && reports.len() == 1)
+        testing::expect(w.walk.has_refusal() && reports.len() == 1)
         testing::expect(reports[0].name == "maybe-null")
         testing::expect(reports[0].message == "`x` is a `?u8`, and it may be null here")
     }
@@ -841,7 +841,7 @@ test "a rejected choice still leaves the other path missing its return" {
     var w = BodyWorkspace.new()
     try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
     let reports: []diag::Diagnostic = c.diags.items
-    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(w.walk.has_refusal() && reports.len() == 2)
     testing::expect(reports[0].name == "if-value" && reports[1].name == "missing-return")
 }
 
@@ -858,7 +858,7 @@ test "a failed return fit names the conversion or comparison" {
         var w = BodyWorkspace.new()
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
         let reports: []diag::Diagnostic = c.diags.items
-        testing::expect(w.walk.refusal != 0 && reports.len() == 1)
+        testing::expect(w.walk.has_refusal() && reports.len() == 1)
         testing::expect(reports[0].name == "type-mismatch")
         testing::expect(reports[0].message == "`n` is a `u8`, and a `${ty}` is wanted here")
         let fix: String = reports[0].fix.clone() ?? ""
@@ -877,7 +877,7 @@ test "a non-iterable loop can still run zero passes" {
     var w = BodyWorkspace.new()
     try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
     let reports: []diag::Diagnostic = c.diags.items
-    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(w.walk.has_refusal() && reports.len() == 2)
     testing::expect(reports[0].name == "not-iterable" && reports[1].name == "missing-return")
 }
 
@@ -936,7 +936,7 @@ test "a rejected Some binding still leaves a fallthrough on null" {
     var w = BodyWorkspace.new()
     try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
     let reports: []diag::Diagnostic = c.diags.items
-    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(w.walk.has_refusal() && reports.len() == 2)
     testing::expect(reports[0].name == "some" && reports[1].name == "missing-return")
 }
 
@@ -955,7 +955,7 @@ test "a named format count fails before a conflicting whole-float suffix" {
     var w = BodyWorkspace.new()
     try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
     let reports: []diag::Diagnostic = c.diags.items
-    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(w.walk.has_refusal() && reports.len() == 2)
     testing::expect(reports[0].edit.len() == 0 && reports[1].edit.len() == 1)
 }
 
@@ -973,7 +973,7 @@ test "a rejected nested optional match still checks every exit" {
     var w = BodyWorkspace.new()
     try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
     let reports: []diag::Diagnostic = c.diags.items
-    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(w.walk.has_refusal() && reports.len() == 2)
     testing::expect(reports[0].name == "not-built" && reports[1].name == "missing-return")
 }
 
@@ -1023,7 +1023,7 @@ test "a way out of a group takes back what its tasks write at the end" {
             }
             s->break_edge()
             let after: WalkState = s.locals[0].state
-            testing::expect(s.reason == 0)
+            testing::expect(s.running())
             testing::expect((after.live && !after.maybe) == (scopes == 5))
         }
     }

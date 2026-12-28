@@ -77,13 +77,13 @@ fn (s: mut Walk)->resolve_place(
             (kind ?? actual) == checked::ResultPlace.Whole
             && resolved
             && t.is_union()
-            && s.reason == 0
+            && s.running()
         ) {
             s->untried_place(b, src, a, e, t)
         } else if (
             !resolved
             && place_candidate(a.expr(e).kind)
-            && s.reason == 0
+            && s.running()
             && s.value != null
             && s.path == 0
             && !s.view
@@ -91,7 +91,7 @@ fn (s: mut Walk)->resolve_place(
             // A built-in such as `ptr::read` has no declaration to ask.
             s.unplaced = WalkUnplaced{ call: e, view: false, iterator_: false, .. }
         }
-        s->stop(302)
+        s->stop_for(Stop.UnplacedCall)
     }
     return WalkPlaceValue{ type: t, kind: actual }
 }
@@ -215,7 +215,7 @@ fn (s: mut Walk)->bound_step(
             s.depth += 1
             let object: ast::ExprRef = k.object.strip_parens(a)
             let source: checked::Type = s->bound_path(mut b, src, a, object, bound, t)
-            if s.reason != 0 || b.returned_list(source) == null {
+            if !s.running() || b.returned_list(source) == null {
                 s.depth -= 1
                 return s->stop(1909)
             }
@@ -294,16 +294,16 @@ fn (s: mut Walk)->bound_step(
             // backing are excluded until the subscript is evaluated.
             s->reserve(path, true, 0)
             s->expr(mut b, src, a, k.index, checked::USIZE)
-            if s.reason == 100 && parent == bound.base {
+            if s.reason == Stop.BlockedAccess && parent == bound.base {
                 s->handed_index(b, src, a, bound.base, k.index, path)
-            } else if s.reason == 100 {
+            } else if s.reason == Stop.BlockedAccess {
                 s->index_conflict(b, src, a, e, k.object, k.index, path, true)
             }
             s->release_loans(loans)
             s.path = path
             s.view = true
             let subscript: ?checked::ExprId = s.value
-            if s.reason != 0 || subscript == null {
+            if !s.running() || subscript == null {
                 return s->stop(1909)
             }
             let at: ?checked::Index = s->item_index(
@@ -371,7 +371,7 @@ fn (s: mut Walk)->project_place(
     root: checked::Type,
 ) checked::Type {
     let call: ?checked::ExprId = s.value
-    if s.reason != 0 || call == null {
+    if !s.running() || call == null {
         return checked::ERR
     }
     let h: u32 = s->hidden_place(root, base)
@@ -380,14 +380,14 @@ fn (s: mut Walk)->project_place(
     let ref: u32 = s.events->reserve()
     let bound = WalkBound{ base: base, target: e, site: ref, local: h, borrow: true, .. }
     let t: checked::Type = s->bound_path(mut b, src, a, e, bound, root)
-    if s.reason != 0 {
+    if !s.running() {
         return checked::ERR
     }
     if b.headers.bound() {
         // What C put off its alignment has no address to give.
         let placed: ?WalkPlaced = b.written_place(src, a, e, base, root)
         if placed == null || placed.off() {
-            return s->stop(1115)
+            return s->stop_for(Stop.PlaceBorrow)
         }
     }
     let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps[start..])
@@ -595,7 +595,7 @@ fn (s: mut Walk)->place_store(
                             s->store(b, got, false)
                             let into = "into `${source_of(src, a, write.target)}`"
                             s->kept_value(b, src, a, write.value, got, into, KeptSink.Owner)
-                            if s.reason != 0 {
+                            if !s.running() {
                                 return
                             }
                         }
@@ -648,7 +648,7 @@ fn (s: mut Walk)->place_store(
         s->unplaced_target(src, a, target_expr)
     }
     let call: ?checked::ExprId = s.value
-    if s.reason != 0 || call == null {
+    if !s.running() || call == null {
         return
     }
     // A whole writable result binds directly to the hidden local. A slice
@@ -668,7 +668,7 @@ fn (s: mut Walk)->place_store(
         ..
     }
     let target: checked::Type = s->bound_path(mut b, src, a, bound.target, bound, t)
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let op: ?ast::BinOp = write.op
@@ -754,7 +754,7 @@ fn (s: mut Walk)->place_store(
         s->stop(1909)
         return
     }
-    if value == null || s.reason != 0 {
+    if value == null || !s.running() {
         s->stop(1909)
         return
     }
@@ -882,7 +882,7 @@ fn (s: mut Walk)->bound_collection(
     let site: u32 = s.events->reserve()
     let root: checked::Type = s->place_value(mut b, src, a, base, checked::ResultPlace.Whole)
     let call: ?checked::ExprId = s.value
-    if s.reason != 0 || call == null {
+    if !s.running() || call == null {
         return checked::ERR
     }
     let h: u32 = s->hidden_place(root, base)
@@ -903,7 +903,7 @@ fn (s: mut Walk)->bound_collection(
         // Only the outer PlaceBound carries the foreign write intent.
         s.steps->keep_first(start)
         if (
-            s.reason != 0
+            !s.running()
             || !s.fixed_address(s.path)
             || (b.returned_list(t) == null && s.range_backing(b, t) == null)
         ) {
@@ -919,11 +919,11 @@ fn (s: mut Walk)->bound_collection(
     } else if returned_range(a, e) == null {
         // Do not promote a collection that declares the method itself.
         let item: ?checked::Type = b.returned_list(t)
-        if s.reason != 0 || item == null {
-            return s->stop(302)
+        if !s.running() || item == null {
+            return s->stop_for(Stop.UnplacedCall)
         }
         if promoted != null && s->direct_method(b, t, promoted) != null {
-            return s->stop(302)
+            return s->stop_for(Stop.UnplacedCall)
         }
         let slice: checked::Type = b->slice_type(item)
         result = s->lend_items(b, t, slice, start)
@@ -932,7 +932,7 @@ fn (s: mut Walk)->bound_collection(
         result = s->borrow_range(b, t)
     }
     let value: ?checked::ExprId = s.value
-    if s.reason != 0 || value == null {
+    if !s.running() || value == null {
         return checked::ERR
     }
     s->emit(result, checked::ExprKind.PlaceBound{ local: h, call: call, then: value })

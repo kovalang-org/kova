@@ -21,7 +21,7 @@ fn (s: mut Walk)->bad_spec(
     spec: ast::Spec,
     at: u32,
 ) bool {
-    if at == 0 || s.reason != 0 || t == checked::ERR {
+    if at == 0 || !s.running() || t == checked::ERR {
         return false
     }
     let id: ?u32 = t.named_index()
@@ -51,7 +51,7 @@ fn (s: mut Walk)->bad_spec(
         issue.fix = format_guard(t, guard)
     }
     (own issue).report_format(mut s.reports, src)
-    s->missing(1310)
+    s->missing(Stop.Formatting)
     return true
 }
 
@@ -63,7 +63,7 @@ fn (s: mut Walk)->failed_text_pair(
     l: ast::ExprRef,
     r: ast::ExprRef,
 ) bool {
-    if s.literals.len() != 0 || s.refusal != 0 {
+    if s.literals.len() != 0 || s.has_refusal() {
         return false
     }
     for side in [l, r] {
@@ -83,7 +83,7 @@ fn (s: mut Walk)->failed_text_pair(
             _ => return false
         }
     }
-    s.reason = 0
+    s.reason = Stop.None
     return true
 }
 
@@ -119,7 +119,7 @@ fn (s: mut Walk)->self_format(
     at: u32,
     interp: bool,
 ) bool {
-    if s.parameters != 2 || s.reason != 0 {
+    if s.parameters != 2 || !s.running() {
         return false
     }
     let t: checked::Type = s.locals[0].type
@@ -150,7 +150,7 @@ fn (s: mut Walk)->self_format(
         what,
         b.name,
     )
-    s->missing(1323)
+    s->missing(Stop.RecursiveFormat)
     return true
 }
 
@@ -182,13 +182,17 @@ fn (s: mut Walk)->self_format_call(
                     }
                     s->expr(mut b, src, a, k.object, checked::ERR)
                     s->expr(mut b, src, a, arg.value, checked::ERR)
-                    return s.reason == 0
+                    return s.running()
                 }
                 _ => return false
             }
         }
         _ => return false
     }
+}
+
+fn (s: Walk).can_resume_format() bool {
+    return !s.has_refusal() && (s.pending == Stop.None || s.pending == Stop.Formatting)
 }
 
 // An operand with no usable value fails before format options are read.
@@ -200,32 +204,36 @@ fn (s: mut Walk)->failed_hole(
     e: ast::ExprRef,
     t: checked::Type,
 ) bool {
-    if s.reason == 0 && t.is_union() {
+    if s.running() && t.is_union() {
         s->result_hole(b, src, a, e, t)
         return true
     }
     let node: ast::Expr = a.expr(e)
+    let untyped: bool = (
+        s.reason == Stop.NumberLiteral
+        || (s.reason == Stop.NullLiteral && is_null_literal(node.kind))
+    )
     if s.depth != 1 {
         // Inside a larger value nothing goes on after the literal.
-        if s.reason == 39 || (s.reason == 12 && is_null_literal(node.kind)) {
+        if untyped {
             s->untyped_literal(b, src, a, e, null, null)
         }
         return false
     }
-    if s.refusal != 0 || (s.pending != 0 && s.pending != 1310) {
+    if !s.can_resume_format() {
         return false
     }
     if s->written_number(src, a, e) {
-        s.reason = 0
-        s->missing(1310)
+        s.reason = Stop.None
+        s->missing(Stop.Formatting)
         return true
     }
-    if s.reason == 39 || (s.reason == 12 && is_null_literal(node.kind)) {
+    if untyped {
         if !s->untyped_literal(b, src, a, e, null, null) {
             return false
         }
-        s.reason = 0
-        s->missing(1310)
+        s.reason = Stop.None
+        s->missing(Stop.Formatting)
         return true
     }
     return false
@@ -234,7 +242,10 @@ fn (s: mut Walk)->failed_hole(
 // Reports a whole number that is written, where nothing gives it a type.
 fn (s: mut Walk)->written_number(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
     let node: ast::Expr = a.expr(e)
-    if s.reason != 39 || !scalar_literal_fits(node.kind, checked::TYPE_U32, s.width) {
+    if (
+        s.reason != Stop.NumberLiteral
+        || !scalar_literal_fits(node.kind, checked::TYPE_U32, s.width)
+    ) {
         return false
     }
     let x: String = source_of(src, a, e)
@@ -260,11 +271,11 @@ fn (s: mut Walk)->result_hole(
     if !s->bound_hole(b, src, a, e, t) {
         s->result_value(b, src, a, e, t)
         // The rest of the text is still read.
-        if s.reason == 1128 {
-            s.reason = 0
+        if s.reason.statement_recovery() {
+            s.reason = Stop.None
         }
     }
-    s->missing(1310)
+    s->missing(Stop.Formatting)
 }
 
 fn (s: mut Walk)->bound_hole(
@@ -279,8 +290,7 @@ fn (s: mut Walk)->bound_hole(
     let slot: usize = s.slot(x)
     if (
         s.depth != 1
-        || s.refusal != 0
-        || (s.pending != 0 && s.pending != 1310)
+        || !s.can_resume_format()
         || !b.fact_key.test_
         || slot <= s.parameters
         || s.locals[slot - 1].type != t

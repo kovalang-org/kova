@@ -35,8 +35,9 @@ LIMITS = {
     'record': {'bench/ape': 34, '100k': 270},
     'index': {'bench/ape': 8, '100k': 55},
 }
-# The whole check, with both off.
-CHECK = {'bench/ape': 310, '100k': 3315}
+# The pinned seed compiles `== Stop.None` as a call. Lower CHECK when the
+# seed compares the tag directly (82b2ede8d5).
+CHECK = {'bench/ape': 319, '100k': 3433}
 STORES = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
 # Another build of the same compiler, or another processor, is within this.
 MARGIN = 0.03

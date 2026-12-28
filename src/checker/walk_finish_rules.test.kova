@@ -85,10 +85,10 @@ test "a parameter read but not changed warns only for mut" {
     s.locals[0].read = true
     c.input.fixed_by = "Writer"
     s->parameter_warnings(c.input, c.src, f)
-    testing::expect(s.reason == 0 && s.warnings.items.len() == 0)
+    testing::expect(s.running() && s.warnings.items.len() == 0)
     c.input.fixed_by = null
     s->parameter_warnings(c.input, c.src, f)
-    testing::expect(s.reason == 0 && s.warnings.items.len() == 1)
+    testing::expect(s.running() && s.warnings.items.len() == 1)
     s->finish_reports(c.input, c.src, c.diags.items)
     testing::expect(s.warning_only && s.reports.items.len() == 1)
     let row: diag::Diagnostic = s.reports.items[0]
@@ -221,7 +221,7 @@ test "a pull loop offers an edit only when it preserves comments" {
         c.diags.items->clear()
         c.file = try parser::parse(mut c.src, mut c.diags)
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
-        if w.walk.refusal == 0 {
+        if !w.walk.has_refusal() {
             panic("reason ${w.walk.reason} pending ${w.walk.pending}")
         }
         testing::expect(w.walk.published != null && w.walk.accepted == null)
@@ -351,7 +351,7 @@ test "borrowed callback calls use an indirect callee and a return cannot keep it
             }
         } else if i == 4 {
             testing::expect(
-                s.refusal != 0
+                s.has_refusal()
                 && s.reports.items.len() == 1
                 && s.reports.items[0].name == "callback-escape",
             )
@@ -360,7 +360,7 @@ test "borrowed callback calls use an indirect callee and a return cannot keep it
         } else if i == 2 {
             testing::expect(s.warning_only && s.reports.items[0].name == "unused-own")
         } else {
-            testing::expect(s.refusal != 0 && s.reports.items[0].name == "callback-escape")
+            testing::expect(s.has_refusal() && s.reports.items[0].name == "callback-escape")
         }
     }
 }
@@ -397,7 +397,9 @@ test "a writable return changes its own parameter, never a copy" {
         try s->finish_body(mut c, "fn f(x: mut u32) mut u32 in x {\nreturn ${body}\n}")
         testing::expect((s.accepted != null) == (i != 2))
         if i == 2 {
-            testing::expect(s.refusal == 1906 && s.reports.items[0].name == "place-return")
+            testing::expect(
+                s.refusal == Stop.PlaceReturn && s.reports.items[0].name == "place-return",
+            )
         }
         if i != 2 {
             let id: ?checked::ExprId = s.value
@@ -467,7 +469,7 @@ test "new first reports the outermost nonfinite operation and its exact edit" {
         let text = "fn f() ${result} {\nreturn ${expr}\n}"
         c.input.span.end = u32(text.len())
         try s->finish_body(mut c, text)
-        if s.refusal != 1910 || s.reports.items.len() == 0 {
+        if s.refusal != Stop.Nonfinite || s.reports.items.len() == 0 {
             panic("${expr}: ${s.reason} pending ${s.pending} lone ${s.lone_return}")
         }
     }
@@ -497,7 +499,7 @@ test "single-step integer failures agree with the complete report" {
         let text = "fn f() i32 {\nreturn ${expr}\n}"
         c.input.span.end = u32(text.len())
         try s->finish_body(mut c, text)
-        if s.refusal == 0 || s.reports.items.len() == 0 {
+        if !s.has_refusal() || s.reports.items.len() == 0 {
             panic("${expr}: ${s.reason} pending ${s.pending} lone ${s.lone_return} ")
         }
     }
@@ -520,7 +522,7 @@ test "new first reports a folded shift in a return or a compound update" {
         let text = "fn f(n: u8) u8 {\n${body}\n}"
         c.input.span.end = u32(text.len())
         try s->finish_body(mut c, text)
-        if s.refusal == 0 || s.reports.items.len() == 0 {
+        if !s.has_refusal() || s.reports.items.len() == 0 {
             panic("${body}: ${s.reason} pending ${s.pending} ")
         }
     }
@@ -557,13 +559,13 @@ test "nullable writable bindings lend payloads, never the whole optional" {
     s.locals->push(WalkLocal{ index: 3, start: 0, id: 0, type: checked::BOOL.optional(), .. })
     s.events.leaves->push(3)
     s->write_place(2, WalkWrite.Payload)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s->write_place(2, WalkWrite.Replace)
-    testing::expect(s.reason == 304)
+    testing::expect(s.reason.may_report_missing_place())
     s.events->reset(false)
-    s.reason = 0
+    s.reason = Stop.None
     s->write_place(2, WalkWrite.Borrow)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
 }
 
 test "resuming the source ends a writable binding, including for whole stores" {
@@ -573,7 +575,7 @@ test "resuming the source ends a writable binding, including for whole stores" {
     try s->finish_job(mut c, "fn f(x: mut u32) {\nlet n: mut u32 = mut x\nn.* = 8\nx.* = 9\n}")
     testing::expect(s.accepted != null)
     try s->finish_job(mut c, "fn f(x: mut u32) {\nlet n: mut u32 = mut x\nx.* = 9\nn.* = 8\n}")
-    testing::expect(s.accepted == null && s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.accepted == null && s.has_refusal() && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].name == "borrowed" && s.reports.items[0].line == 3)
 }
 
@@ -591,7 +593,7 @@ test "a read is only offered above a writable name when its own names are bound 
         c.input.result = checked::TYPE_U32
         var s = Walk{ out: checked::Bodies.new(), .. }
         try s->finish_body(mut c, "fn f(x: mut [4]u32) u32 {\n${text}\n}")
-        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.has_refusal() && s.reports.items.len() == 1)
         let fix: String = s.reports.items[0].fix.clone() ?? ""
         if (
             s.reports.items[0].name != "borrowed"
@@ -773,7 +775,7 @@ test "a finite float chain keeps its operators and rejects a nonfinite parent" {
     }
     testing::expect(s.floats.get(value.index) == 7.0)
     try s->finish_body(mut c, "fn f() f64 {\nreturn 1.0 / (2.0 - 2.0)\n}")
-    testing::expect(s.accepted == null && s.reason == 330)
+    testing::expect(s.accepted == null && s.reason.numeric_failure())
 }
 
 test "a free call borrows a later argument and carries its writable mode on the expression" {
@@ -810,9 +812,9 @@ test "only failure cleanup may leave a live writer" {
     s->bind(c.input, "out", 0, checked::STRING, true, false, true, 0)
     s.locals[0].writer = true
     s->unwind(c.input, 0, 6)
-    testing::expect(s.reason == 0 && s.drops.actions.len() == 1)
+    testing::expect(s.running() && s.drops.actions.len() == 1)
     s->unwind(c.input, 0, 4)
-    testing::expect(s.reason == 329)
+    testing::expect(s.reason.may_report_writer())
 }
 
 test "an installed tag calculation is guarded only under comparison" {
@@ -823,17 +825,17 @@ test "an installed tag calculation is guarded only under comparison" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     let e = ast::ExprRef{ index: 1 }
     s->callee_rules(f, c.file.arena, e)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s.comparing = true
     s->callee_rules(f, c.file.arena, e)
-    testing::expect(s.reason == 329)
-    s.reason = 0
+    testing::expect(s.reason.may_report_writer())
+    s.reason = Stop.None
     f.on_value = true
     f.owner = 1
     s->callee_rules(f, c.file.arena, e)
-    testing::expect(s.reason == 0 && s.tagged != null && s.tagged.call == e)
+    testing::expect(s.running() && s.tagged != null && s.tagged.call == e)
     s->callee_rules(f, c.file.arena, e)
-    testing::expect(s.reason == 329)
+    testing::expect(s.reason.may_report_writer())
 }
 
 test "the place below projections is the call, not a separately tried value" {
@@ -967,7 +969,7 @@ test "folded conversions preserve width and do not hide zero divisors" {
     let id: ?checked::ExprId = s.value
     testing::expect(id != null && s.float_number(id) == 16777216.0)
     try s->finish_job(mut c, "fn f() f32 {\nreturn f32(f64.MAX)\n}")
-    testing::expect(s.accepted == null && s.reason == 330)
+    testing::expect(s.accepted == null && s.reason.numeric_failure())
     c.input.result = checked::TYPE_I32
     try s->finish_job(mut c, "fn f() i32 {\nreturn 1 / i32(f64(0.25) + 0.5)\n}")
     testing::expect(s.accepted == null)
@@ -1130,9 +1132,9 @@ test "a named infinity can be narrowed but its conversion is not another name" {
     testing::expect(s.accepted != null)
     c.input.result = checked::TYPE_F64
     try s->finish_body(mut c, "fn f() f64 {\nreturn f64(f32(f64.INF))\n}")
-    testing::expect(s.accepted == null && s.reason == 330)
+    testing::expect(s.accepted == null && s.reason.numeric_failure())
     try s->finish_body(mut c, "fn f() f64 {\nreturn -f64.NAN\n}")
-    testing::expect(s.accepted == null && s.reason == 330)
+    testing::expect(s.accepted == null && s.reason.numeric_failure())
 }
 
 test "a short declaration chooses its replacement at the last write" {
@@ -1209,7 +1211,7 @@ test "a marked worker publishes its value but a dropped call still needs a repor
     let a = ast::Arena.new()
     let e = ast::ExprRef{ index: 1 }
     s->marked_call(f, a, e)
-    testing::expect(s.reason == 0 && s.marked_drop == null)
+    testing::expect(s.running() && s.marked_drop == null)
     s.spawn_depth = null
     s.void_try = e
     s->marked_call(f, a, e)
@@ -1255,7 +1257,7 @@ test "a finite quotient preserves its nonfinite denominator's edit" {
     c.input.result = checked::TYPE_F64
     var s = Walk{ out: checked::Bodies.new(), .. }
     try s->finish_body(mut c, "fn f() f64 {\nreturn 1.0 / (1e300 * 1e300)\n}")
-    testing::expect(s.refusal == 1910 && s.reports.items.len() == 1)
+    testing::expect(s.refusal == Stop.Nonfinite && s.reports.items.len() == 1)
     let edit: diag::Piece = s.reports.items[0].edit[0]
     testing::expect(c.src.text[usize(edit.start)..<usize(edit.end)] == "(1e300 * 1e300)")
 }
@@ -1277,7 +1279,7 @@ test "a colon slice uses range spelling on a checked bound" {
     c.input.params->push(checked::STRING)
     var s = Walk{ out: checked::Bodies.new(), .. }
     try s->finish_body(mut c, "fn text(s: String) String in s {\nreturn s[1:]\n}")
-    testing::expect(s.refusal == 2000 && s.reports.items[0].edit[0].text == "s[1..]")
+    testing::expect(s.refusal == Stop.BodyReports && s.reports.items[0].edit[0].text == "s[1..]")
 }
 
 test "a two-part optional return replaces both operands and keeps the next return" {
@@ -1290,7 +1292,7 @@ test "a two-part optional return replaces both operands and keeps the next retur
         mut c,
         "fn f(x: u32) ?u32 {\nif x > 3 {\nreturn x, true\n}\nreturn 0, false\n}",
     )
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 2)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 2)
     testing::expect(s.reports.items[0].edit[0].text == "return x")
     testing::expect(s.reports.items[1].edit[0].text == "return null")
 }
@@ -1301,7 +1303,7 @@ test "a writable optional is not an optional place" {
     c.input.params->push(checked::TYPE_U32.optional())
     var s = Walk{ out: checked::Bodies.new(), .. }
     try s->finish_body(mut c, "fn f(p: mut ?u32) {\nlet n: ?mut u32 = mut p\nn.* = null\n}")
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].name == "type-mismatch")
     testing::expect(s.reports.items[0].edit[0].text == "mut ?u32")
 }
@@ -1345,7 +1347,7 @@ test "a literal failure names its first step but repairs the whole arithmetic" {
         "(200 + 100) + (250 + 6)",
     ] {
         try s->finish_body(mut c, "fn f() u8 {\nreturn ${text}\n}")
-        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.has_refusal() && s.reports.items.len() == 1)
         testing::expect(s.reports.items[0].name == "literal-range")
         let fix: String = s.reports.items[0].fix.clone() ?? ""
         if i == 0 {
@@ -1373,7 +1375,7 @@ test "a missing writable initializer changes the type only for a read-only sourc
             mut c,
             "fn f(p: ${mode}u32) u32 {\nlet n: mut u32 = p\n${change}return n\n}",
         )
-        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.has_refusal() && s.reports.items.len() == 1)
         testing::expect(s.reports.items[0].name == "mut-type")
         testing::expect(s.reports.items[0].edit[0].text == ["", "mut "][i])
     }

@@ -37,7 +37,7 @@ fn (w: WalkCwanted).takes(b: BodyInput) String {
 // Holds a report just added for the argument `arg`: what follows in the call
 // isn't checked.
 fn (s: mut Walk)->c_reported(b: BodyInput, src: diag::Source, a: ast::Arena, arg: ast::ExprRef) {
-    s->settled(b, src, a, arg, 1818)
+    s->settled(b, src, a, arg, Stop.Other{ site: 1818 })
     s.skipped = true
 }
 
@@ -51,7 +51,7 @@ fn (s: mut Walk)->c_misused(
     arg: ast::ExprRef,
     param: WalkCparam,
 ) bool {
-    if src.in_std || s.child || s.poisoned || s.reason != 0 {
+    if src.in_std || s.child || s.poisoned || !s.running() {
         return false
     }
     let extra: bool = w.prototype == null
@@ -291,7 +291,7 @@ fn (s: mut Walk)->c_context(
         || src.in_std
         || s.child
         || s.poisoned
-        || s.reason != 0
+        || !s.running()
     ) {
         return false
     }
@@ -403,7 +403,7 @@ fn (s: mut Walk)->c_unfit(
         src.in_std
         || s.child
         || s.poisoned
-        || s.reason != 0
+        || !s.running()
         || got == checked::ERR
         || got == checked::VOID
         || got.is_union()
@@ -901,7 +901,7 @@ fn (s: mut Walk)->c_unlent(
         return false
     }
     if t.base() == checked::STRING && path != 0 {
-        s.reason = 0
+        s.reason = Stop.None
         s.reports->add(
             src,
             a.expr(place).start,
@@ -923,7 +923,7 @@ fn (s: mut Walk)->c_unlent(
         && !sliced
         && (param.item == checked::ERR || param.item == checked::VOID || param.item == to)
     ) {
-        s.reason = 0
+        s.reason = Stop.None
         s.reports->add_edit(
             src,
             node.start,
@@ -937,7 +937,7 @@ fn (s: mut Walk)->c_unlent(
         return true
     }
     // Below, the place itself must be one that can change.
-    if s.reason != 0 {
+    if !s.running() {
         return false
     }
     if !sliced && s->optional_buffer(b, src, a, inner, param, s.narrow(path, t), true) {
@@ -1053,7 +1053,7 @@ fn (s: mut Walk)->change_refused(
     cause: String,
 ) bool {
     let slot: usize = s.changed_handle
-    if s.reason != 1823 || slot == 0 || src.in_std || s.child || s.poisoned {
+    if s.reason != Stop.PointerWrite || slot == 0 || src.in_std || s.child || s.poisoned {
         return false
     }
     let local: WalkLocal = s.locals[slot - 1]
@@ -1067,7 +1067,7 @@ fn (s: mut Walk)->change_refused(
             "`${name}` is the data of the `lock` on line ${line}, which only reads it, so it can't be changed: ${cause}",
             "write `lock mut ${name} {` on line ${line}, which may change it",
         )
-        s.reason = 0
+        s.reason = Stop.None
         return true
     }
     if slot <= s.parameters {
@@ -1082,11 +1082,11 @@ fn (s: mut Walk)->change_refused(
             fix = "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut`"
         }
         s.reports->add(src, at, "c-changes", "${cause}, and `${name}` is read-only here", own fix)
-        s.reason = 0
+        s.reason = Stop.None
         return true
     }
     if s->immutable_item(b, src, a, local, name, at, "be changed: ${cause}", true) {
-        s.reason = 0
+        s.reason = Stop.None
         return true
     }
     if !s.declared_let(src, slot) || s.flow_declaration(a, slot) == null {
@@ -1099,7 +1099,7 @@ fn (s: mut Walk)->change_refused(
         "${cause}, and `${name}` is declared with `let`, which is deeply immutable",
         "declare it with `var` on line ${line}: `var ${name}`",
     )
-    s.reason = 0
+    s.reason = Stop.None
     return true
 }
 
@@ -1110,7 +1110,7 @@ fn (s: mut Walk)->c_call_refused(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    why: usize,
+    why: Stop,
 ) checked::Type {
     let alone: bool = s.discard_depth == s.depth
     let native: bool
@@ -1121,7 +1121,7 @@ fn (s: mut Walk)->c_call_refused(
             native = k.module.text(src) == "c"
             args = a.operands.get(k.args)
         }
-        _ => return s->stop(why)
+        _ => return s->stop_for(why)
     }
     return s->advise(mut b, src, a, e, "", null, args, why, fn(c: mut Rules) !tables::BodyError {
         if native && alone {
@@ -1164,26 +1164,36 @@ fn (s: mut Walk)->no_callback(
     let callee: String = w.callee.clone()
     let k: usize = w.index
     let whole: ast::ExprRef = w.call
-    return s->advise(mut b, src, a, arg, "", null, lent, 1837, fn(c: mut Rules) !tables::BodyError {
-        var params = List<RulesCparam>.new()
-        let at: u32 = c.file.arena.expr(whole).start
-        try c->callable_prototype(h, at, callee, f, mut params, true)
-        if k >= params.len() {
-            return tables::BodyError.OutsideSlice
-        }
-        let p: RulesCparam = params[k]
-        match p {
-            RulesCparam.Pointer => {
-                let to: ?checked::Type = p.pointer.to
-                if to != null {
-                    let want: checked::Type = try c->c_pointer(to)
-                    if try c->callback_value(arg, want.optional(), signature) != null {
-                        return
+    return s->advise(
+        mut b,
+        src,
+        a,
+        arg,
+        "",
+        null,
+        lent,
+        Stop.Other{ site: 1837 },
+        fn(c: mut Rules) !tables::BodyError {
+            var params = List<RulesCparam>.new()
+            let at: u32 = c.file.arena.expr(whole).start
+            try c->callable_prototype(h, at, callee, f, mut params, true)
+            if k >= params.len() {
+                return tables::BodyError.OutsideSlice
+            }
+            let p: RulesCparam = params[k]
+            match p {
+                RulesCparam.Pointer => {
+                    let to: ?checked::Type = p.pointer.to
+                    if to != null {
+                        let want: checked::Type = try c->c_pointer(to)
+                        if try c->callback_value(arg, want.optional(), signature) != null {
+                            return
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        try c->c_call_arg(whole, callee, k, arg, params[k])
-    })
+            try c->c_call_arg(whole, callee, k, arg, params[k])
+        },
+    )
 }

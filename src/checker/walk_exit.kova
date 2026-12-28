@@ -42,7 +42,7 @@ fn (s: mut Walk)->exit_statement(
                 }
                 if !s.iterator_ && s.isolated_return() {
                     s->literal_return_error(mut b, src, a, given, want)
-                    if s.reason != 0 {
+                    if !s.running() {
                         return
                     }
                 }
@@ -61,7 +61,7 @@ fn (s: mut Walk)->exit_statement(
                 s.returning = true
                 s.returns_address = false
                 if s->packed_return(b, src, a, given, want) {
-                    s->reported_here(1115)
+                    s->reported_here(Stop.PackedBorrow)
                 } else if b.place != checked::ResultPlace.None {
                     s->place_result(mut b, src, a, given, want)
                 } else if b.view != null {
@@ -80,36 +80,42 @@ fn (s: mut Walk)->exit_statement(
                     several = s->passed_places(held)
                     // Error injection transfers an owner even for a lending return.
                     let actual: checked::Type = s.actual
-                    if s.reason == 0 && want.is_union() && actual == want.union_error() {
+                    if s.running() && want.is_union() && actual == want.union_error() {
                         s->move_plain(mut b, actual)
                     }
                 } else if rejected {
                     s->view_sink(mut b, src, a, given, want, false)
                 } else {
                     s->sink_expr(mut b, src, a, given, want, true)
-                    if s.reason == 1302 && !s.iterator_ {
+                    if s.reason == Stop.ChoiceAsValue && !s.iterator_ {
                         s->choice_sink(src, a, given)
                     }
                 }
                 s.returning = outer
                 s.void_try = null
-                if s.reason == 11 && s.misfit_depth == s.depth + 1 && s.actual.is_union() {
+                if (
+                    s.reason == Stop.TypeMismatch
+                    && s.misfit_depth == s.depth + 1
+                    && s.actual.is_union()
+                ) {
                     s->whole_result(b, src, a, given)
                 }
                 s->misfit(b, src, a, given, want, null)
                 if (
-                    (s.reason == 2007 && s.refused_pattern_return(src, a, given))
+                    (s.reason == Stop.LiteralUse && s.refused_pattern_return(src, a, given))
                     || (
-                        s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression()
+                        s.reason.statement_recovery()
+                        && s.reports.items.len() != 0
+                        && s.failed_flow_expression()
                     )
                 ) {
-                    s.reason = 0
+                    s.reason = Stop.None
                     s.drops->transfer()
                     s->unwind(b, 0, exit)
                     s.terminal = true
                     return
                 }
-                if s.reason != 0 {
+                if !s.running() {
                     return
                 }
                 if s.iterator_ && s.actual.is_union() {
@@ -123,11 +129,11 @@ fn (s: mut Walk)->exit_statement(
                 if b.view == null && !rejected {
                     let actual: checked::Type = s.actual
                     s->move_at(b, src, a, given, actual, false)
-                    if s.reason == 55 {
+                    if s.reason == Stop.NotOwned {
                         s->returned_view(b, src, a, given, actual)
                     }
                 }
-                if marked && s.reason == 0 && s.reports.items.len() == told {
+                if marked && s.running() && s.reports.items.len() == told {
                     let x: String = source_of(src, a, given)
                     let node: ast::Expr = a.expr(stmt.value.value.strip_parens(a))
                     let gave: checked::Type = s.actual
@@ -148,16 +154,19 @@ fn (s: mut Walk)->exit_statement(
                     s->fact_input(b, value)
                 }
                 if value == null || s.out.expr(value).type != want {
-                    s->missing(1402)
+                    s->missing(Stop.Other{ site: 1402 })
                 } else {
                     if s.returns_address && !s->address_returned(b, src, a, given) {
-                        s->stop(1824)
+                        s->stop_for(Stop.Address)
                         return
                     }
                     if b.view != null && b.place == checked::ResultPlace.None {
                         s->view_return(b, src, a, given, value, b.view)
-                        if (s.reason == 0 || s.reason == 1407) && !s.all_in(several, b.view) {
-                            s.reason = 0
+                        if (
+                            (s.running() || s.reason == Stop.ReturnOrigin)
+                            && !s.all_in(several, b.view)
+                        ) {
+                            s.reason = Stop.None
                             if !s->lies_in_two(src, a, given, several, b.view) {
                                 s->stop(62)
                                 return
@@ -192,7 +201,7 @@ fn (s: mut Walk)->exit_statement(
             }
             s.drops->transfer()
             s->unwind(b, 0, exit)
-            if s.reason == 329 {
+            if s.reason.may_report_writer() {
                 let returned: ?String
                 if stmt.value.value != null {
                     returned = source_of(src, a, stmt.value.value).clone()
@@ -208,7 +217,7 @@ fn (s: mut Walk)->exit_statement(
                 s->expr(mut b, src, a, stmt.value.interp, checked::STRING)
                 let message: ?checked::ExprId = s.value
                 if message == null || s.out.expr(message).type != checked::STRING {
-                    s->missing(1408)
+                    s->missing(Stop.Other{ site: 1408 })
                 } else {
                     s.rows->push(
                         checked::Stmt.Panic{
@@ -255,7 +264,7 @@ fn (s: mut Walk)->return_success(src: diag::Source, at: u32, t: checked::Type) {
 
 // Only a lone top-level return can certify the complete report sequence.
 fn (s: Walk).isolated_return() bool {
-    return s.lone_return && s.drops.scopes.len() == 1 && s.pending == 0 && s.reason == 0
+    return s.lone_return && s.drops.scopes.len() == 1 && s.no_gaps()
 }
 
 // A `return` with a value where none goes, or without one where one must be.
@@ -265,7 +274,7 @@ fn (s: mut Walk)->return_value_error(
     a: ast::Arena,
     r: ast::Return,
 ) {
-    if s.child || s.iterator_ || s.reason != 0 || s.poisoned || !s.result_evidence() {
+    if s.child || s.iterator_ || !s.running() || s.poisoned || !s.result_evidence() {
         s->stop(4)
         return
     }
@@ -351,7 +360,7 @@ fn (s: mut Walk)->view_return(
         checked::ExprKind.Ok => row.intent.output = checked::OutputIntent.BorrowSuccess
         _ => row.intent.output = checked::OutputIntent.Borrow
     }
-    if s.events.enabled && s.pending == 0 {
+    if s.events.enabled && s.pending == Stop.None {
         s->read_result_fact(id, row.intent.output)
     }
     // Scalar results travel by value even when an `in` clause gives
@@ -381,14 +390,14 @@ fn (s: mut Walk)->view_return(
                 || s.locals[slot - 1].state.sources != 0
                 || e != e.strip_parens(a)
             ) {
-                s->stop(1407)
+                s->stop_for(Stop.ReturnOrigin)
                 return
             }
         }
         ast::ExprKind.StructLit => {
             // Only a direct literal checked all its fields as return edges.
             if e != e.strip_parens(a) || !s.returned_record(b, a, e, s.actual) {
-                s->stop(1407)
+                s->stop_for(Stop.ReturnOrigin)
                 return
             }
         }
@@ -401,7 +410,7 @@ fn (s: mut Walk)->view_return(
                     match payload.kind {
                         checked::ExprKind.Ok => {
                             if payload.kind.operand == null {
-                                s->stop(1407)
+                                s->stop_for(Stop.ReturnOrigin)
                                 return
                             }
                             payload = s.out.expr(payload.kind.operand)
@@ -411,11 +420,11 @@ fn (s: mut Walk)->view_return(
                     }
                 }
                 if !payload.constant_array {
-                    s->stop(1407)
+                    s->stop_for(Stop.ReturnOrigin)
                     return
                 }
             } else if k.items.len() != 0 || !b.types.is_slice(row.type) {
-                s->stop(1407)
+                s->stop_for(Stop.ReturnOrigin)
                 return
             }
         }
@@ -468,12 +477,12 @@ fn (s: mut Walk)->view_return(
                 return
             }
             if s.locals[slot - 1].owned {
-                s->stop(1407)
+                s->stop_for(Stop.ReturnOrigin)
                 return
             }
         }
         _ => {
-            s->stop(1407)
+            s->stop_for(Stop.ReturnOrigin)
             return
         }
     }

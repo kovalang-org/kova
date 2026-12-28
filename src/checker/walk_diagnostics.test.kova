@@ -25,7 +25,7 @@ test "warning publication preserves insertion order and structured edits" {
     var prior = diag::DiagnosticList{ .. }
     prior->add(src, 0, "format", "reformatted", null)
     s->finish_reports(b, src, prior.items)
-    testing::expect(s.refusal == 0 && s.warning_only && s.warnings.items.len() == 0)
+    testing::expect(!s.has_refusal() && s.warning_only && s.warnings.items.len() == 0)
     let rows: []diag::Diagnostic = s.reports.items
     testing::expect(rows.len() == 2 && rows[0].line == 2 && rows[1].line == 1)
     testing::expect(rows[0].warning && rows[1].warning)
@@ -41,7 +41,7 @@ test "prior errors suppress warnings and body errors take precedence" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.warnings->add(src, 0, "unused-local", "unused", null)
     s->finish_reports(b, src, prior.items)
-    testing::expect(s.reason == 0 && s.refusal == 0 && s.reports.items.len() == 0)
+    testing::expect(s.running() && !s.has_refusal() && s.reports.items.len() == 0)
     testing::expect(
         s.warnings.items.len() == 1
         && s.warnings.items[0].warning
@@ -49,7 +49,7 @@ test "prior errors suppress warnings and body errors take precedence" {
     )
     s.reports->add(src, 0, "missing-return", "missing", null)
     s->finish_reports(b, src, prior.items)
-    testing::expect(s.refusal != 0 && s.reports.items.len() == 1 && !s.reports.items[0].warning)
+    testing::expect(s.has_refusal() && s.reports.items.len() == 1 && !s.reports.items[0].warning)
 }
 
 test "a nested warning follows earlier declarations, not scope exits" {
@@ -122,12 +122,16 @@ test "a nested falling arm keeps its own witness and a new job starts clean" {
     )
     c.file = try parser::parse(mut c.src, mut c.diags)
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 1901 && s.reports.items.len() == 1 && s.reports.items[0].line == 5)
+    testing::expect(
+        s.refusal == Stop.MissingReturn
+        && s.reports.items.len() == 1
+        && s.reports.items[0].line == 5,
+    )
     c.input.result = null
     c.src = diag::Source.init("body.kova", "fn f(x: bool) {\n    let a = x\n    let a = false\n}\n")
     c.file = try parser::parse(mut c.src, mut c.diags)
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 2000 && s.reports.items.len() == 1)
+    testing::expect(s.refusal == Stop.BodyReports && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].message == "`a` is already declared on line 2")
 }
 
@@ -146,7 +150,7 @@ test "invalid declarations still resolve in later initializers and returns" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal == 2000 && rows.len() == 3)
+    testing::expect(s.refusal == Stop.BodyReports && rows.len() == 3)
     testing::expect(rows[0].name == "naming" && rows[0].line == 1)
     testing::expect(rows[1].name == "naming" && rows[1].line == 2)
     testing::expect(rows[2].name == "reserved-name" && rows[2].line == 3)
@@ -182,7 +186,7 @@ test "an unreachable suffix is checked but only its first line warns" {
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
     testing::expect(s.warning_only && rows.len() == 1 && !s.dead)
-    testing::expect(s.pending == 0)
+    testing::expect(s.pending == Stop.None)
     testing::expect(rows[0].name == "unreachable" && rows[0].line == 3)
     testing::expect(rows[0].fix == "remove it, or move it before the `return` on line 2")
 }
@@ -197,7 +201,7 @@ test "a discarded binding reports in place without binding the underscore" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal == 2000 && rows.len() == 2 && s.slot("_") == 0)
+    testing::expect(s.refusal == Stop.BodyReports && rows.len() == 2 && s.slot("_") == 0)
     testing::expect(rows[0].line == 2 && rows[1].line == 3 && rows[1].name == "discard")
     testing::expect(rows[0].fix == "remove the line: the value is not kept")
     testing::expect(
@@ -214,7 +218,7 @@ test "a discard without a tailored repair leaves the earlier report alone" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal != 0 && s.accepted == null && s.refused != null)
+    testing::expect(s.has_refusal() && s.accepted == null && s.refused != null)
     let rows: []diag::Diagnostic = s.reports.items
     testing::expect(rows.len() == 2 && rows[0].line == 2 && rows[0].edit.len() == 1)
     testing::expect(rows[1].name == "discard" && rows[1].line == 3 && rows[1].edit.len() == 0)
@@ -233,7 +237,7 @@ test "context-free discards and bare expressions preserve error order" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal == 2000 && rows.len() == 3)
+    testing::expect(s.refusal == Stop.BodyReports && rows.len() == 3)
     testing::expect(rows[0].name == "discard" && rows[1].name == "unused-value")
     testing::expect(rows[2].name == "discard" && rows[2].fix == "remove the line")
 }
@@ -252,7 +256,7 @@ test "a literal use edits its original report and conflicting uses undo the edit
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal == 2000 && rows.len() == 3 && s.accepted == null)
+    testing::expect(s.refusal == Stop.BodyReports && rows.len() == 3 && s.accepted == null)
     testing::expect(
         rows[0].edit.len() == 0 && rows[0].fix == "write the type, as in `let x: u32 = 5`",
     )
@@ -276,7 +280,7 @@ test "a rejected inner declaration shadows only until its block ends" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal == 2000 && rows.len() == 2 && s.slot("x") == 0)
+    testing::expect(s.refusal == Stop.BodyReports && rows.len() == 2 && s.slot("x") == 0)
     testing::expect(rows[0].message == "`x` is already declared on line 2")
     testing::expect(rows[1].name == "naming" && rows[1].line == 5)
 }
@@ -291,7 +295,7 @@ test "a use in parentheses still says which type the literal needs" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 2000 && s.accepted == null)
+    testing::expect(s.refusal == Stop.BodyReports && s.accepted == null)
     testing::expect(s.reports.items.len() == 1 && s.reports.items[0].edit.len() == 1)
 }
 
@@ -308,7 +312,7 @@ test "shadowing names the active declaration in a nested block" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 2000 && s.reports.items.len() == 1)
+    testing::expect(s.refusal == Stop.BodyReports && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].message == "`a` is already declared on line 3")
 }
 
@@ -380,7 +384,7 @@ test "unused values inherit match wording only inside an arm" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
     let rows: []diag::Diagnostic = s.reports.items
-    testing::expect(s.refusal == 2000 && rows.len() == 3)
+    testing::expect(s.refusal == Stop.BodyReports && rows.len() == 3)
     testing::expect(rows[0].fix == unused_value_fix(true) && rows[1].fix == rows[0].fix)
     testing::expect(rows[2].fix == unused_value_fix(false))
 }
@@ -429,9 +433,9 @@ test "nested foreign calls are reported after the argument checks in entry order
     testing::expect(s.reports.items[0].name == "argument-count")
     testing::expect(s.reports.items[1].name == "operator-foreign-call")
     testing::expect(s.reports.items[1].col == 1 && s.reports.items[2].col == 6)
-    s->refuse(2000)
+    s->refuse(Stop.BodyReports)
     s->foreign_operator_reports(src)
-    testing::expect(s.reason != 0 && s.refusal == 0 && s.reports.items.len() == 3)
+    testing::expect(!s.running() && !s.has_refusal() && s.reports.items.len() == 3)
 }
 
 test "a borrowed item of a returned view is not a write to the backing parameter" {
@@ -492,7 +496,16 @@ test "poisoned comparisons refine a literal without manufacturing a call result"
         c->call_table()
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->diagnostic_job(mut c)
-        testing::expect(s.refusal == [_]usize([2000, 2000, 2000, 14, 2000])[i])
+        testing::expect(
+            s.refusal
+            == [_]Stop([
+                Stop.BodyReports,
+                Stop.BodyReports,
+                Stop.BodyReports,
+                Stop.UnresolvedName,
+                Stop.BodyReports,
+            ])[i],
+        )
         testing::expect(s.reports.items.len() == [_]usize([1, 1, 2, 1, 1])[i])
         testing::expect(s.reports.items[0].edit.len() == [_]usize([0, 1, 0, 1, 0])[i])
     }
@@ -513,7 +526,7 @@ test "sibling formals may revoke the first literal edit" {
     c->call_table()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 2000 && s.reports.items.len() == 1)
+    testing::expect(s.refusal == Stop.BodyReports && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].edit.len() == 0)
 }
 
@@ -530,7 +543,7 @@ test "a misnamed capability keeps its type and later reports stay in order" {
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->diagnostic_job(mut c)
-    testing::expect(s.refusal == 2000 && s.reports.items.len() == 2)
+    testing::expect(s.refusal == Stop.BodyReports && s.reports.items.len() == 2)
     testing::expect(s.reports.items[0].name == "capability-name")
     testing::expect(s.reports.items[0].fix == "rename it `cpu`")
     testing::expect(s.reports.items[1].name == "naming")
@@ -554,7 +567,7 @@ test "an assignment subscript reads the variable it passes with mut" {
     s.assigning = true
     s.write_expr = e.index
     s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
-    testing::expect(s.reason == 0 && s.assigning)
+    testing::expect(s.running() && s.assigning)
     testing::expect(!s.locals[0].read && s.locals[1].read && s.locals[1].changed)
 }
 
@@ -580,7 +593,7 @@ test "a shadowing callback parameter does not capture or consume the outer name"
     s->bind(c.input, "x", 0, checked::BOOL, false, false, true, 0)
     s->add_local(checked::Local{ name: s.out->intern("x"), type: checked::BOOL, .. })
     s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
-    testing::expect(s.reason == 0 && s.reports.items.len() == 1)
+    testing::expect(s.running() && s.reports.items.len() == 1)
     testing::expect(s.reports.items[0].name == "shadowing")
     testing::expect(
         s.reports.items[0].fix

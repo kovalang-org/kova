@@ -18,7 +18,7 @@ test "checked local ordinals survive discard parameters and lexical slot reuse" 
         ast::Decl.Func => s->parameters_for(c.input, c.src, d.value)
         _ => panic("expected a function")
     }
-    testing::expect(s.reason == 0 && s.next_local == 3)
+    testing::expect(s.running() && s.next_local == 3)
     testing::expect(s.locals[s.slot("x") - 1].index == 1)
     testing::expect(s.locals[s.slot("y") - 1].index == 2)
     let x: checked::Local = s.out.local_row(checked::LocalId.of(1))
@@ -31,10 +31,10 @@ test "checked local ordinals survive discard parameters and lexical slot reuse" 
         s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::BOOL, .. })
         testing::expect(s.locals[base].index == u32(i))
         s->read_path(u32(base + 1) * 2, false, true)
-        testing::expect(s->hide_locals(base, false) == 0)
+        testing::expect(s->hide_locals(base, false) == Stop.None)
         s.locals->keep_first(base)
     }
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
 }
 
 test "a move marks the emitted read and a second read cannot commit" {
@@ -44,7 +44,7 @@ test "a move marks the emitted read and a second read cannot commit" {
     s.path = 2
     s->emit(checked::STRING, checked::ExprKind.Local{ local: 0 })
     s->take(c.input, checked::STRING, true)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     let id: ?checked::ExprId = s.value
     if id == null {
         panic("missing move")
@@ -55,7 +55,7 @@ test "a move marks the emitted read and a second read cannot commit" {
         _ => panic("expected a move")
     }
     s->read_path(2, false, true)
-    testing::expect(s.reason == 51)
+    testing::expect(s.reason == Stop.UnavailableValue)
 }
 
 test "a field assignment records the path from its root and only the right-hand value" {
@@ -103,7 +103,7 @@ test "a field assignment records the path from its root and only the right-hand 
         null,
         checked::Run<checked::Type>{ .. },
     )
-    testing::expect(s.pending == 0 && s.rows.len() == 1)
+    testing::expect(s.pending == Stop.None && s.rows.len() == 1)
     let stmt: checked::Stmt = s.rows[0]
     match stmt {
         checked::Stmt.Assign => {
@@ -127,15 +127,15 @@ test "pending receivers allow reads but streaming and iteration writes do not" {
     s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
     s->reserve(2, true, 1)
     s->read_path(2, false, true)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s.loans[0].streaming = true
     s->read_path(2, false, true)
-    testing::expect(s.reason == 100)
-    s.reason = 0
+    testing::expect(s.reason == Stop.BlockedAccess)
+    s.reason = Stop.None
     s.loans->clear()
     s->reserve(2, true, 0)
     s->read_path(2, false, true)
-    testing::expect(s.reason == 100)
+    testing::expect(s.reason == Stop.BlockedAccess)
 }
 
 test "a nested write invalidates stored views only once its arguments complete" {
@@ -147,10 +147,10 @@ test "a nested write invalidates stored views only once its arguments complete" 
     s.loans[0].stable = true
     s->reserve(2, true, 2)
     s->read_path(4, false, true)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s->release_loans(1)
     s->read_path(4, false, true)
-    testing::expect(s.reason == 51)
+    testing::expect(s.reason == Stop.UnavailableValue)
 }
 
 test "taking a field publishes one path in the current body and keeps its sibling live" {
@@ -196,7 +196,7 @@ test "taking a field publishes one path in the current body and keeps its siblin
         s->emit(checked::STRING, checked::ExprKind.Field{ object: root, index: 1, arm: null })
         s->take(c.input, checked::STRING, true)
         s->read_path(left, false, true)
-        testing::expect(s.reason == 0 && s.pending == 0)
+        testing::expect(s.no_gaps())
         let id: ?checked::ExprId = s.value
         if id == null {
             panic("missing move")
@@ -212,7 +212,7 @@ test "taking a field publishes one path in the current body and keeps its siblin
         s->assigned(c, right, checked::STRING, 0)
         s->read_path(right, false, true)
     }
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     testing::expect(s.out.local_row(checked::LocalId.of(0)).parts.count == 0)
     testing::expect(s.out.local_row(checked::LocalId.of(1)).parts.count == 1)
 }
@@ -248,7 +248,7 @@ test "single-assignment reports preserve the first write or the missing path" {
         } else {
             testing::expect(c.diags.items[0].name == "unassigned")
         }
-        if w.walk.refusal == 0 {
+        if !w.walk.has_refusal() {
             panic("${i}: ${w.walk.reason} pending ${w.walk.pending}")
         }
     }
@@ -275,7 +275,7 @@ test "refilling a record restores moved children but not a sibling or a saved br
     s->assigned(c, left, checked::STRING, 0)
     let kept: u32 = s.locals[0].state.missing
     testing::expect(!s.missing_read(kept, left, false) && s.missing_read(kept, right, false))
-    testing::expect(s.missing_read(kept, other, false) && s.reason == 0)
+    testing::expect(s.missing_read(kept, other, false) && s.running())
 }
 
 test "a payload moves its source without taking a contextual wrap" {
@@ -306,7 +306,7 @@ test "a payload moves its source without taking a contextual wrap" {
         panic("missing success")
     }
     testing::expect(!s.out.expr(wrap).intent.take)
-    testing::expect(s.reason == 0 && s.pending == 0 && !s.locals[0].state.live)
+    testing::expect(s.no_gaps() && !s.locals[0].state.live)
     testing::expect(s.out.expr(root).intent.take && s.out.expr(payload).intent.take)
     testing::expect(!s.out.expr(id).intent.take)
 }
@@ -351,7 +351,7 @@ test "moving a variant field preserves the matched projection" {
     if result == null {
         panic("missing result")
     }
-    testing::expect(s.reason == 0 && s.pending == 0)
+    testing::expect(s.no_gaps())
     let k: checked::ExprKind = s.out.expr(result).kind
     match k {
         checked::ExprKind.Taken => {
@@ -385,7 +385,7 @@ test "own moves the named value before an optional binding lifts it" {
     s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
     s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::STRING, .. })
     s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
-    testing::expect(s.reason == 0 && s.pending == 0)
+    testing::expect(s.no_gaps())
     testing::expect(!s.locals[0].state.live && s.locals[1].state.present != 0)
     let id: ?checked::ExprId = s.value
     if id == null {
@@ -457,7 +457,7 @@ test "a taken temporary member has its own unwind duty until transfer" {
     s.view = true
     s.drops.result = 0
     s->store(c.input, checked::STRING, false)
-    if s.pending != 0 || s.reason != 0 || member == null || s.view {
+    if !s.no_gaps() || member == null || s.view {
         panic("expected member move")
     }
     let run: DemandRun = s.demands.exprs[usize(member.index)]
@@ -493,12 +493,12 @@ test "range copy checks inclusive length and preserves destination and backing" 
         s->bind(c.input, "xs", 0, t, false, false, true, 0)
         s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
         if t == dest {
-            testing::expect(s.reason == 0 && s.rows.len() == 0 && s.reports.items.len() == 1)
+            testing::expect(s.running() && s.rows.len() == 0 && s.reports.items.len() == 1)
             testing::expect(s.reports.items[0].name == "run-length")
             testing::expect(s.reports.items[0].edit.len() == 0)
             continue
         }
-        if s.reason != 0 || s.pending != 0 || s.rows.len() != 1 {
+        if !s.no_gaps() || s.rows.len() != 1 {
             panic("missing copy: ${s.reason} pending ${s.pending}")
         }
         let row: checked::Stmt = s.rows[0]
@@ -553,9 +553,7 @@ test "a narrowed error consumes the result, not a separately droppable field" {
             testing::expect(s.origin(4) == 2 && s.origin(s.path) == s.path)
         }
         s->take(c.input, failure, false)
-        testing::expect(
-            s.reason == 0 && s.pending == 0 && !s.locals[1].state.live && s.locals[0].state.live,
-        )
+        testing::expect(s.no_gaps() && !s.locals[1].state.live && s.locals[0].state.live)
         testing::expect(
             s.out.expr(arm).intent.take && s.out.expr(checked::ExprId.of(2)).intent.take,
         )
@@ -590,7 +588,7 @@ test "a later moved read reports the declaration or assignment and cause" {
         }
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
-        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.has_refusal() && s.reports.items.len() == 1)
         let issue: diag::Diagnostic = s.reports.items[0]
         testing::expect(issue.name == "moved" && issue.line == u32(i) + 3)
         if i != 1 {
@@ -613,13 +611,13 @@ test "a subscript may grow the payload but not replace its wrapper or move the l
     s.loans[0].indexing = list
     s.actual = list
     s->invalidate(2, 2)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s->invalidate(2, 0)
-    testing::expect(s.reason == 52)
-    s.reason = 0
+    testing::expect(s.reason == Stop.LoanConflict)
+    s.reason = Stop.None
     s.actual = list.optional()
     s->invalidate(2, 2)
-    testing::expect(s.reason == 52)
+    testing::expect(s.reason == Stop.LoanConflict)
 }
 
 // The pointer in `second(xs, change(ptr::of(xs[1])))` lets C write what `xs` lends.
@@ -682,15 +680,15 @@ test "a writable item aliases every enclosing collection in either argument orde
     s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, item_slot: 2, .. })
     s.loans->push(WalkLoan{ depth: 0, path: 4, write: true, item_slot: 3, .. })
     s->reserve(6, true, 1)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s->reserve(2, false, 1)
-    testing::expect(s.reason == 52)
-    s.reason = 0
+    testing::expect(s.reason == Stop.LoanConflict)
+    s.reason = Stop.None
     s.loans->keep_first(2)
     s->reserve(4, false, 1)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s->reserve(6, true, 1)
-    testing::expect(s.reason == 52)
+    testing::expect(s.reason == Stop.LoanConflict)
 }
 
 test "immutable writes report the parameter or local edit" {
@@ -706,7 +704,7 @@ test "immutable writes report the parameter or local edit" {
         c.input.result = checked::TYPE_U8
         c.file = try parser::parse(mut c.src, mut c.diags)
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
-        testing::expect(c.diags.items.len() == 1 && w.walk.refusal != 0)
+        testing::expect(c.diags.items.len() == 1 && w.walk.has_refusal())
     }
 }
 
@@ -734,7 +732,7 @@ test "only the sole borrower can take an inlined array of parameters" {
         }
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
-        if s.refusal == 0 || s.reports.items.len() != 1 {
+        if !s.has_refusal() || s.reports.items.len() != 1 {
             panic("${i}: ${s.reason} pending ${s.pending}")
         }
         let issue: diag::Diagnostic = s.reports.items[0]
@@ -784,7 +782,7 @@ test "string joins and invalidated views report at the operation, not a later re
         }
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
-        if s.refusal == 0 || s.reports.items.len() != 1 {
+        if !s.has_refusal() || s.reports.items.len() != 1 {
             panic("${i}: ${s.reason} pending ${s.pending}")
         }
         let issue: diag::Diagnostic = s.reports.items[0]
@@ -807,7 +805,7 @@ test "a task scope exports the replacement but not its optional proof" {
     s->wrapped(c.input, 1, t)
     testing::expect(s.narrow(2, t) == checked::BOOL)
     s->end_proof_scope(scope)
-    testing::expect(s.reason == 0 && s.locals[0].changed)
+    testing::expect(s.running() && s.locals[0].changed)
     testing::expect(s.narrow(2, t) == t && s.narrow(4, t) == checked::BOOL)
 }
 
@@ -835,7 +833,7 @@ test "a view escaping its branch only suggests rebinding there for branch-local 
         }
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
-        if s.refusal == 0 || s.reports.items.len() != 1 {
+        if !s.has_refusal() || s.reports.items.len() != 1 {
             panic("${i}: ${s.reason} pending ${s.pending}, ${s.reports.items.len()} reports")
         }
         let issue: diag::Diagnostic = s.reports.items[0]
@@ -850,12 +848,12 @@ test "nested C item writes cannot replace a pending run or alias in one call" {
     s->bind(c.input, "xs", 0, checked::STRING, true, true, true, 0)
     s->reserve_path(2, 2, true, 1, true)
     s->reserve_path(2, 2, true, 2, true)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     s->reserve_path(2, 2, true, 2, true)
-    testing::expect(s.reason == 52)
-    s.reason = 0
+    testing::expect(s.reason == Stop.LoanConflict)
+    s.reason = Stop.None
     s->reserve(2, true, 3)
-    testing::expect(s.reason == 52)
+    testing::expect(s.reason == Stop.LoanConflict)
 }
 
 test "a writable name can end before a disjoint child but not before an active argument" {
@@ -871,9 +869,9 @@ test "a writable name can end before a disjoint child but not before an active a
     s.loans->push(WalkLoan{ depth: 0, path: left, write: true, binding: 3, handed: true, .. })
     let fork: WalkFork = s->fork()
     s->read_path(sibling, false, true)
-    testing::expect(s.reason == 0 && s.locals[1].state.invalid && !s.locals[2].state.invalid)
+    testing::expect(s.running() && s.locals[1].state.invalid && !s.locals[2].state.invalid)
     s->read_path(2, false, true)
-    testing::expect(s.reason == 0 && s.locals[2].state.invalid)
+    testing::expect(s.running() && s.locals[2].state.invalid)
     // The view taken through the ended name is one of what the name stood for.
     let behind: WalkState = s.locals[3].state
     testing::expect(!behind.invalid && s.within(behind.loan, 2))
@@ -882,11 +880,11 @@ test "a writable name can end before a disjoint child but not before an active a
     testing::expect(s.locals[3].state.loan == 6)
     s.loans[1].handed = false
     s->read_path(sibling, false, true)
-    testing::expect(s.reason == 0 && s.locals[2].state.invalid && !s.locals[3].state.invalid)
+    testing::expect(s.running() && s.locals[2].state.invalid && !s.locals[3].state.invalid)
     s->rollback(fork.start)
     s->reserve(6, true, 1)
     s->read_path(2, false, true)
-    testing::expect(s.reason == 100)
+    testing::expect(s.reason == Stop.BlockedAccess)
 }
 
 test "explicit marks need a consumer and non-plain data" {
@@ -902,7 +900,7 @@ test "explicit marks need a consumer and non-plain data" {
         c.input.result = checked::TYPE_U8
         c.file = try parser::parse(mut c.src, mut c.diags)
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags)
-        testing::expect(c.diags.items.len() == 1 && w.walk.refusal != 0)
+        testing::expect(c.diags.items.len() == 1 && w.walk.has_refusal())
     }
 }
 
@@ -925,7 +923,7 @@ test "what an assignment writes meets a writable name only after its right side"
             "fn f(a: mut [4]usize) {\nlet w: mut usize = mut a[0]\n${text}\n}",
         )
         if i < 2 {
-            testing::expect(s.reason == 0 && s.refusal == 0)
+            testing::expect(s.running() && !s.has_refusal())
         } else {
             testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "borrowed")
             testing::expect((s.reports.items[0].col == 1) == (i == 3))
@@ -969,7 +967,7 @@ test "a view read beside a change of its place is refused through a writable nam
         if i < 4 {
             testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "same-value")
         } else {
-            testing::expect(s.reports.items.len() == 0 && s.reason == 0 && s.refusal == 0)
+            testing::expect(s.reports.items.len() == 0 && s.running() && !s.has_refusal())
         }
     }
 }
@@ -1008,7 +1006,7 @@ test "an item of a named view lies in what the view borrows" {
         if i < 2 {
             testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "same-value")
         } else {
-            testing::expect(s.reports.items.len() == 0 && s.reason == 0 && s.refusal == 0)
+            testing::expect(s.reports.items.len() == 0 && s.running() && !s.has_refusal())
         }
     }
 }
@@ -1046,7 +1044,7 @@ test "a call's conflict isn't reported between the members of one C union" {
         c->call_table()
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->bind(c.input, "n", 0, t, true, true, true, 0)
-        s.reason = 52
+        s.reason = Stop.LoanConflict
         let k: ast::ExprKind = c.file.arena.expr(call).kind
         match k {
             ast::ExprKind.Call => {
@@ -1175,10 +1173,10 @@ test "a write through an item meets an inner loop over its list, but not over an
         let written: u32 = s->project(4, name)
         testing::expect(!s->item_overlap(written, 0))
         testing::expect(s->item_overlap(written, 1) == (field == "leaves" || field == "name"))
-        testing::expect(s.reason == 0)
+        testing::expect(s.running())
         s.loans[1].place = 0
         s->item_overlap(written, 1)
-        testing::expect((s.reason == 52) == (field == "leaves" || field == "name"))
+        testing::expect((s.reason == Stop.LoanConflict) == (field == "leaves" || field == "name"))
     }
 }
 
@@ -1203,7 +1201,7 @@ test "a loop's list holds what lies in it, and a list that is only a bound prove
             s.edges->push(WalkLoop{ exits: s->fork(), limit: 0, scopes: 0, guards: 0, .. })
             let paths: [4]u32 = [2, item, name, count]
             s->invalidate_place(paths[written], 1, false)
-            testing::expect((s.reason == 0) == (!vague && written == 3))
+            testing::expect((s.running()) == (!vague && written == 3))
             // What the loop marks is a proven change; the rest only stops.
             let proven: bool = written == 0 || (!vague && written != 3)
             testing::expect((s.edges[0].changed_loan != 0) == proven)
@@ -1221,7 +1219,7 @@ test "a writable iterator ends the views of what it walks, and keeps its borrow"
         s->bind(c.input, "apart", 0, checked::STRING, false, false, true, 4)
         s->reserve(2, write, 1)
         s->end_changed(0, null)
-        testing::expect(s.reason == 0 && s.loans.len() == 1)
+        testing::expect(s.running() && s.loans.len() == 1)
         testing::expect(s.locals[2].state.invalid == write)
         testing::expect(!s.locals[3].state.invalid)
     }
@@ -1253,7 +1251,7 @@ test "only a proof that stood before a task scope and never ended there outlives
     testing::expect(s.narrow(4, t) == checked::BOOL && s.narrow(6, t) == checked::BOOL)
     s->end_proof_scope(inner)
     s->end_proof_scope(outer)
-    testing::expect(s.reason == 0 && s.standing.len() == 0)
+    testing::expect(s.running() && s.standing.len() == 0)
     testing::expect(s.narrow(2, t) == checked::BOOL && s.narrow(8, t) == checked::BOOL)
     testing::expect(s.narrow(4, t) == t && s.narrow(6, t) == t)
     testing::expect(s.locals[0].state.present_field == 0)
@@ -1316,7 +1314,7 @@ test "a change in a loop ends a view for the next pass only if one follows" {
                 mut c,
                 "fn f(q: own String) usize {\nvar p: String = own q\nvar n: usize = 0\n${view}\nfor _ in 0..<2 {\nn += w.len()\nfor _ in 0..<3 {\nn += grow(mut p)\n}\n${last}\n}\nreturn n\n}",
             )
-            testing::expect((s.reason == 60) == (i > 1))
+            testing::expect((s.reason == Stop.LoopState) == (i > 1))
         }
     }
 }
@@ -1421,7 +1419,7 @@ test "a name for a list lends its items to a record that a `let` holds, as a nam
             }
         }
         testing::expect(moved == [usize(0), 0, 0, 0, 2][i])
-        testing::expect((s.refusal != 0) == (i == 4))
+        testing::expect((s.has_refusal()) == (i == 4))
     }
 }
 
@@ -1509,10 +1507,12 @@ test "a stopped walk binds no name, and the recovery binds one with its row" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s->bind(c.input, "a", 0, checked::BOOL, false, false, true, 0)
     s->add_local(checked::Local{ name: s.out->intern("a"), type: checked::BOOL, .. })
-    s->stop(53)
+    s->stop_for(Stop.NotWritable)
     s->bind(c.input, "b", 0, checked::BOOL, false, true, true, 0)
-    testing::expect(s.locals.len() == 1 && s.slot("b") == 0 && s.reason == 53)
-    testing::expect(s->bind_checked(c.input, "b", 0, checked::ERR, false, true, true, 0, true) == 0)
+    testing::expect(s.locals.len() == 1 && s.slot("b") == 0 && s.reason == Stop.NotWritable)
+    testing::expect(
+        s->bind_checked(c.input, "b", 0, checked::ERR, false, true, true, 0, true) == Stop.None,
+    )
     s->add_local(checked::Local{ name: s.out->intern("b"), type: checked::ERR, .. })
     testing::expect(s.slot("b") == 2 && s.locals.len() == usize(s.next_local))
 }
@@ -1544,22 +1544,22 @@ test "a fork that an error left open ends with its statement, and accepts nothin
         s->arm(mut inner)
         s->assigned(c, 2, t, 1)
         s->assigned(c, 6, t, 1)
-        s.reason = 1128
+        s.reason = Stop.Reported
         s->arm(mut inner)
         s->join(inner)
         testing::expect(s.forks == 2 && s.limit == 3 && s.merged.len() == 2)
         if told {
             s->worked_out_again(c.src, 0, "x")
         }
-        s.reason = 0
+        s.reason = Stop.None
         s->close_forks(marks)
-        testing::expect((s.reason == 0) == told)
+        testing::expect((s.running()) == told)
         testing::expect(s.forks == 1 && s.limit == 2 && s.merged.len() == 0)
         for d in s.undo {
             testing::expect(d.slot <= 2)
         }
         // The block of `inside` ends before the outer arm does.
-        s.reason = 0
+        s.reason = Stop.None
         s.locals->pop()
         s->arm(mut outer)
         testing::expect(s.narrow(2, t) == checked::BOOL)
@@ -1589,7 +1589,7 @@ test "a name keeps its declared type when its value is refused" {
             "fn f(q: own String, r: String) usize {\nvar p: String = own q\nlet s: String = ${call}\nreturn ${["s", "s.len()"][i]}\n}",
         )
         testing::expect((s.accepted != null) == (i == 1))
-        testing::expect((s.refusal != 0) == (i == 0))
+        testing::expect((s.has_refusal()) == (i == 0))
         testing::expect(s.reports.items.len() == 2 * usize(i == 0))
         if i == 0 {
             testing::expect(s.reports.items[0].name == "same-value")
@@ -1686,7 +1686,7 @@ test "a writable name ends when a call changes its place, not while the argument
             }
         }
         testing::expect(code == ["", "", "", "same-value", "borrowed", "borrowed"][i])
-        testing::expect(s.reason == 0 || i > 2)
+        testing::expect(s.running() || i > 2)
     }
 }
 

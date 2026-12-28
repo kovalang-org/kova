@@ -45,7 +45,7 @@ test "an array literal passed to an own slice transfers its items" {
     p.owned = true
     let t: checked::Type = s->argument(mut c.input, c.src, c.file.arena, e, slice, p, false)
     let id: ?checked::ExprId = s.value
-    testing::expect(s.reason == 0 && t == slice)
+    testing::expect(s.running() && t == slice)
     if id == null {
         panic("missing slice")
     }
@@ -76,7 +76,7 @@ test "a second assignment target cannot be dropped" {
         }
         _ => panic("expected a function")
     }
-    testing::expect(s.reason != 0)
+    testing::expect(!s.running())
 }
 
 test "an unresolved view source does not turn the result into an owner" {
@@ -149,7 +149,7 @@ test "a timed standard call accepts a wait of unknown origin" {
     s.file = s.out->intern(c.src.name)
     s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
     // Only an `Io` that surely has no time limit is reported.
-    testing::expect(s.reason == 0 && s.reports.items.len() == 0)
+    testing::expect(s.running() && s.reports.items.len() == 0)
 }
 
 test "only exported packets mark writable C array items" {
@@ -173,7 +173,7 @@ test "only exported packets mark writable C array items" {
             WalkEdge.Projected => {}
             _ => panic("foreign argument lost its projection")
         }
-        testing::expect(s.pending == 0 && s.events.injections.len() == 1)
+        testing::expect(s.pending == Stop.None && s.events.injections.len() == 1)
         testing::expect((s.events.outer_value(site).mode == checked::Mode.WriteView) == exported)
         testing::expect(s.events.uses[usize(site - 1)].writable_items == exported)
     }
@@ -218,7 +218,7 @@ test "assigning a payload narrows only the stable field on that branch" {
     s.drops.scopes->push(WalkScope{ base: 0, temps: 0, statement: 0, .. })
     let fork: WalkFork = s->fork()
     s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     let path: u32 = s->project(2, s.names.find("flag").index)
     testing::expect(s.narrow(path, flag) == checked::BOOL)
     s->rollback(fork.start)
@@ -244,7 +244,7 @@ test "a matching operator outside its module still needs public access" {
     s.file = s.out->intern(c.src.name)
     s->bind(c.input, "x", 0, t, false, false, true, 0)
     s->expr(mut c.input, c.src, c.file.arena, e, t)
-    testing::expect(s.reason == 41 && s.called.len() == 0)
+    testing::expect(s.reason == Stop.Inaccessible && s.called.len() == 0)
 }
 
 test "a view call keeps its declared mode even for a primitive optional result" {
@@ -274,7 +274,7 @@ test "a view call keeps its declared mode even for a primitive optional result" 
         let call: ?checked::ExprId = s.value
         s->call_fact(c.input, site, f, call, late)
         s->expression_fact(c.input, parent, call)
-        testing::expect(s.pending == 0 && s.reason == 0)
+        testing::expect(s.no_gaps())
         testing::expect(s.events.outer_value(parent).mode == checked::Mode.ReadView)
     }
 }
@@ -289,7 +289,7 @@ test "a read of a coalesced optional locates the wrap, not its payload" {
     s->bind(c.input, "y", 1, checked::TYPE_U32, false, false, true, 0)
     s->expr(mut c.input, c.src, c.file.arena, e, t)
     let id: ?checked::ExprId = s.value
-    testing::expect(s.reason == 0 && id != null)
+    testing::expect(s.running() && id != null)
     if id != null {
         let row: checked::Expr = s.out.expr(id)
         testing::expect(row.origin != null)
@@ -307,7 +307,7 @@ test "catch is not an optional default" {
     s.file = s.out->intern(c.src.name)
     s->bind(c.input, "x", 0, checked::TYPE_U32.optional(), false, false, true, 0)
     s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
-    testing::expect(s.reason != 0)
+    testing::expect(!s.running())
 }
 
 test "an inferred borrowed argument checks a default directly" {
@@ -319,7 +319,7 @@ test "an inferred borrowed argument checks a default directly" {
     let p: tables::ParamType = call_param(checked::TYPE_U32, false)
     s->argument(mut c.input, c.src, c.file.arena, e, checked::ERR, p, false)
     let id: ?checked::ExprId = s.value
-    testing::expect(s.reason == 0 && id != null)
+    testing::expect(s.running() && id != null)
     if id != null {
         testing::expect(s.out.expr(id).origin == null)
     }
@@ -375,7 +375,7 @@ test "a recovered slice field cannot turn a local view into an owned record" {
     s->bind(c.input, "buf", 0, checked::TYPE_I8, true, true, true, 0)
     s->bind(c.input, "piece", 1, slice, false, false, true, 2)
     s->sink_expr(mut c.input, c.src, c.file.arena, e, saved, true)
-    testing::expect(s.reason != 0)
+    testing::expect(!s.running())
 }
 
 test "only exported facts preserve a raw source through a field read" {
@@ -409,13 +409,17 @@ test "only exported facts preserve a raw source through a field read" {
     )
     c.input.export_facts = false
     s->expression_value(c.input, 1, field)
-    testing::expect(s.pending == 0 && s.events.uses[0].value.backing == checked::Backing.Place)
+    testing::expect(
+        s.pending == Stop.None && s.events.uses[0].value.backing == checked::Backing.Place,
+    )
     testing::expect(s.events.projections[0].target == null)
 
     s.events.projections->clear()
     c.input.export_facts = true
     s->expression_value(c.input, 1, field)
-    testing::expect(s.pending == 0 && s.events.uses[0].value.backing == checked::Backing.RawSource)
+    testing::expect(
+        s.pending == Stop.None && s.events.uses[0].value.backing == checked::Backing.RawSource,
+    )
     let projection: WalkProjection = s.events.projections[0]
     testing::expect(projection.previous && projection.target == checked::PlaceId{ index: 7 })
 }
@@ -429,7 +433,7 @@ test "a collection borrowed into an optional slice proves the binding present" {
     s.file = s.out->intern(c.src.name)
     s->bind(c.input, "a", 0, array, false, false, true, 0)
     s->view_sink(mut c.input, c.src, c.file.arena, e, maybe, true)
-    testing::expect(s.reason == 0 && s.path == 2)
+    testing::expect(s.running() && s.path == 2)
     s->bind(c.input, "maybe", 1, maybe, true, false, true, 2)
     s->wrapped(c.input, 2, maybe)
     testing::expect(s.locals[1].state.present != 0)
@@ -466,7 +470,7 @@ fn check_capability_method(name: String, owner: String) !parser::Error {
         } else {
             s->bind(c.input, "io_x", 0, t, false, false, true, 0)
         }
-        testing::expect(s.reason == 0)
+        testing::expect(s.running())
         if parameter {
             s.parameters = 1
         }
@@ -485,7 +489,7 @@ fn check_capability_method(name: String, owner: String) !parser::Error {
             null,
             WalkGenericDecl{ .. },
         )
-        testing::expect((s.reason == 0) == parameter)
+        testing::expect((s.running()) == parameter)
     }
 }
 
@@ -518,7 +522,7 @@ test "a mutable optional argument writes after later arguments read the payload"
     s.locals[0].state.present = 1
     let p: tables::ParamType = call_param(t, true)
     s->writable_argument(mut c.input, c.src, c.file.arena, arg, t, p, false, false)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     testing::expect(s.locals[0].state.present != 0)
     s->release_loans(0)
     testing::expect(s.locals[0].state.present == 0)
@@ -551,7 +555,7 @@ test "only the outer spawned call takes a fully constructed record" {
         s.file = s.out->intern(c.src.name)
         s->argument(mut c.input, c.src, c.file.arena, e, t, call_param(t, false), false)
         let id: ?checked::ExprId = s.value
-        if id == null || s.reason != 0 {
+        if id == null || !s.running() {
             panic("missing record")
         }
         let k: checked::ExprKind = s.out.expr(id).kind
@@ -589,7 +593,7 @@ test "a function parameter of an anonymous function is a borrowed callback" {
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
     s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
-    testing::expect(s.reason == 0 && s.pending == 0 && s.anons.len() == 1)
+    testing::expect(s.no_gaps() && s.anons.len() == 1)
     let body: checked::Body = s.out.body(s.anons[0].body)
     testing::expect(s.out.local(body, 0).callback)
 }
@@ -632,7 +636,7 @@ test "a string length argument does not retain the indexed receiver's place" {
     s.file = s.out->intern(c.src.name)
     s->bind(c.input, "texts", 0, array, false, true, true, 0)
     let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::USIZE)
-    testing::expect(s.reason == 0 && t == checked::USIZE)
+    testing::expect(s.running() && t == checked::USIZE)
     testing::expect(!s.view && s.path == 0)
 }
 
@@ -648,7 +652,7 @@ test "writes through nested loop items invalidate earlier and later collection v
     s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, item_slot: 3, .. })
     s.loans->push(WalkLoan{ depth: 0, path: 6, write: true, item_slot: 4, .. })
     s->invalidate(8, 0)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     testing::expect(s.locals[4].state.invalid && s.locals[1].state.invalid)
 }
 
@@ -671,7 +675,7 @@ test "a callback inherits the source name of an earlier hidden place" {
     s.file = s.out->intern(c.src.name)
     s->hidden_place(checked::BOOL, e)
     s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
-    testing::expect(s.reason == 0 && s.anons.len() == 1)
+    testing::expect(s.running() && s.anons.len() == 1)
     let body: checked::Body = s.out.body(s.anons[0].body)
     testing::expect(
         String.over(s.out.text(s.out.local(body, 0).name)) == source_of(c.src, c.file.arena, e),
@@ -722,7 +726,7 @@ test "a null transferred to a worker gets a pending home even without a source o
             ..
         },
     )
-    testing::expect(s.reason == 0 && s.events.arguments[0].pending)
+    testing::expect(s.running() && s.events.arguments[0].pending)
     testing::expect(s.events.outer_value(3).mode == checked::Mode.Value)
     testing::expect(s.events.projections.len() == 1 && s.events.projections[0].site == 3)
 }
@@ -740,10 +744,10 @@ test "an array projected from a packed C field cannot supply stable backing" {
     s->bind(c.input, "p", 0, t, false, false, true, 0)
     // A read copies it. A view that the call gives back would outlive the copy.
     s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
-    testing::expect(s.reason == 0 && s.pending == 0)
+    testing::expect(s.no_gaps())
     s.lending_literal = e.index
     s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
-    testing::expect(s.pending == 1115)
+    testing::expect(s.pending.borrow_failure())
 }
 
 test "transferring an empty array to an own slice ends its static backing before facts" {
@@ -760,7 +764,7 @@ test "transferring an empty array to an own slice ends its static backing before
     var p: tables::ParamType = call_param(slice, false)
     p.owned = true
     let t: checked::Type = s->argument(mut c.input, c.src, c.file.arena, e, slice, p, false)
-    testing::expect(s.reason == 0 && t == slice)
+    testing::expect(s.running() && t == slice)
     let input: WalkUse = s.events.uses[1]
     testing::expect(input.value.source == array)
     testing::expect(!input.static_borrow && input.value.mode == checked::Mode.Value)
@@ -806,7 +810,7 @@ test "a borrowed String in a C export cannot be turned into an own parameter" {
         }
         var s = Walk{ out: checked::Bodies.new(), .. }
         s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
-        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.has_refusal() && s.reports.items.len() == 1)
         let issue: diag::Diagnostic = s.reports.items[0]
         testing::expect(issue.name == "move-parameter" && issue.edit.len() == 1)
         let fix: String = issue.fix.clone() ?? ""
@@ -858,7 +862,7 @@ fn erred_key_argument(owned: bool) !parser::Error {
     var p: tables::ParamType = call_param(key_type, false)
     p.owned = true
     s->call_argument(mut c.input, c.src, c.file.arena, arg, key_type, p, false, slot, call)
-    testing::expect(s.reports.items.len() == 0 && s.reason == 0)
+    testing::expect(s.reports.items.len() == 0 && s.running())
 }
 
 test "a callback forwards the result lender as a read place" {
@@ -895,7 +899,7 @@ test "a callback forwards the result lender as a read place" {
         },
     )
     s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
-    testing::expect(s.reason == 0)
+    testing::expect(s.running())
     testing::expect(s.events.lexical.len() == 1)
     testing::expect(s.events.lexical[0].type.mode == checked::Mode.ReadPlace)
 }
@@ -905,7 +909,7 @@ test "a worker cannot retain a collection while its writable item is live" {
     s.locals->push(WalkLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
     s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, item_slot: 2, .. })
     s->retain_worker(2, false, 1)
-    testing::expect(s.reason != 0)
+    testing::expect(!s.running())
 }
 
 test "a moved field needs its own non-plain witness, not its record's" {
@@ -981,7 +985,7 @@ test "an equality locates the coalesced operand it wraps, not the wrap" {
     s->bind(c.input, "y", 1, checked::TYPE_U32, false, false, true, 0)
     s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
     let id: ?checked::ExprId = s.value
-    testing::expect(s.reason == 0 && id != null && s.compared == null)
+    testing::expect(s.running() && id != null && s.compared == null)
     if id != null {
         let equality: checked::ExprKind = s.out.expr(id).kind
         match equality {

@@ -4,8 +4,17 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::tables
 
-fn (s: mut Walk)->stop(why: usize) checked::Type {
-    if s.reason == 0 {
+fn (s: mut Walk)->stop(site: u16) checked::Type {
+    return s->stop_for(Stop.Other{ site: site })
+}
+
+fn (s: mut Walk)->stop_pending() checked::Type {
+    let pending: Stop = s.pending
+    return s->stop_for(pending)
+}
+
+fn (s: mut Walk)->stop_for(why: Stop) checked::Type {
+    if s.running() {
         s.reason = why
         s.last_word.items->clear()
         s.worded = false
@@ -23,14 +32,14 @@ fn (s: mut Walk)->bind(
     live: bool,
     loan: u32,
 ) {
-    let issue: usize = s->try_bind(b, name, start, t, owner, writable, live, loan)
-    if issue != 0 {
-        s->stop(issue)
+    let issue: Stop = s->try_bind(b, name, start, t, owner, writable, live, loan)
+    if issue != Stop.None {
+        s->stop_for(issue)
     }
 }
 
-// Returns why the name can't be bound, or 0. `refused_name` turns that into a
-// report.
+// Returns why the name can't be bound, or `Stop.None`. `refused_name`
+// turns the failure into a report.
 fn (s: mut Walk)->try_bind(
     b: BodyInput,
     name: String,
@@ -40,7 +49,7 @@ fn (s: mut Walk)->try_bind(
     writable: bool,
     live: bool,
     loan: u32,
-) usize {
+) Stop {
     return s->bind_checked(b, name, start, t, owner, writable, live, loan, false)
 }
 
@@ -54,21 +63,21 @@ fn (s: mut Walk)->bind_checked(
     live: bool,
     loan: u32,
     recovery: bool,
-) usize {
+) Stop {
     // A name goes in together with its row, which a stopped walk doesn't
     // write. The declaration's own recovery binds the name after that.
-    if s.reason != 0 && !recovery {
+    if !s.running() && !recovery {
         return s.reason
     }
     if name == "_" {
         if owner && t.is_union() && b.is_writer(t.union_value()) {
-            s->stop(329)
+            s->stop_for(Stop.UnfinishedWriter)
         }
-        return 0
+        return Stop.None
     }
     let named: ?u32 = t.named_index()
     if named != null && !b.types.holds(named) {
-        return 44
+        return Stop.UnknownBindingType
     }
     // Checking std itself uses file rows rather than an installed prefix.
     let cap: ?tables::RulesCapability
@@ -87,10 +96,10 @@ fn (s: mut Walk)->bind_checked(
     if cap != null {
         if cap == tables::RulesCapability.Capability {
             if name != cap.word() {
-                return 44
+                return Stop.InvalidName
             }
         } else if word != cap.word() {
-            return 44
+            return Stop.InvalidName
         }
     } else if (
         // A failed initializer leaves open whether the name says what it is.
@@ -98,7 +107,7 @@ fn (s: mut Walk)->bind_checked(
         || !(ast::is_snake_case(name) || is_js_wrapper_name(b.name))
         || checked::Type.from_name(name) != null
     ) {
-        return 44
+        return Stop.InvalidName
     }
     let callee: ?tables::Callee = b.types.callee(name)
     if callee != null {
@@ -110,11 +119,11 @@ fn (s: mut Walk)->bind_checked(
             || b.fact_key.test_
             || b.name != "random::PredictableGenerator.new"
         ) {
-            return 44
+            return Stop.InvalidName
         }
         let sig: ?tables::SignatureRow = b.types.package_signature(callee.slot)
         if sig == null || sig.name != "random::seed" {
-            return 44
+            return Stop.InvalidName
         }
     }
     let id: u32 = s->name_slot(name)
@@ -123,7 +132,7 @@ fn (s: mut Walk)->bind_checked(
         || (t == checked::ERR && !parameter && !recovery)
         || t == checked::VOID
     ) {
-        return 2
+        return Stop.Other{ site: 2 }
     }
     // Inside std the caller has no such obligation.
     var payload: checked::Type = t
@@ -141,7 +150,7 @@ fn (s: mut Walk)->bind_checked(
             || writer_id == null
             || !b.types.holds(b.types.row(writer_id).decl(writer_id))
         ) {
-            return 329
+            return Stop.UnfinishedWriter
         }
     }
     s->install_binding(id, start, t, owner, writable, live, loan)
@@ -151,7 +160,7 @@ fn (s: mut Walk)->bind_checked(
             s.optional_writer = true
         }
     }
-    return 0
+    return Stop.None
 }
 
 // The number of a name, which has a slot from then on.
@@ -200,32 +209,32 @@ fn (l: WalkLocal).changed_itself() bool {
     return l.changed && !l.only_locked
 }
 
-fn (local: WalkLocal).warning(parameter: bool) usize {
+fn (local: WalkLocal).warning(parameter: bool) Stop {
     if local.once_issue != 0 {
-        return 0
+        return Stop.None
     }
     // Inspecting the error of a held value does not move it.
     if local.held && !local.taken {
-        return 2008
+        return Stop.NeedsHold
     }
     if !local.read && (local.owned || !local.changed) {
-        return 63
+        return Stop.UnusedBinding
     }
     if local.writable && !local.changed_itself() && !(parameter && local.owned && local.taken) {
-        return 64
+        return Stop.UnchangedBinding
     }
-    return 0
+    return Stop.None
 }
 
 // Keep the rows live until the caller has prepared any warnings.
-fn (s: mut Walk)->hide_locals(base: usize, parameters: bool) usize {
+fn (s: mut Walk)->hide_locals(base: usize, parameters: bool) Stop {
     if s.sender_clones.len() != 0 && base < s.locals.len() {
         s->retire_clones(base)
     }
-    var warning: usize = 0
+    var warning: Stop = Stop.None
     for i in base..<s.locals.len() {
         let local: WalkLocal = s.locals[i]
-        if warning == 0 || (local.held && !local.taken) {
+        if warning == Stop.None || (local.held && !local.taken) {
             warning = local.warning(parameters)
         }
         s.slots[usize(local.id)] = 0

@@ -22,7 +22,7 @@ fn (s: mut Walk)->place_result(
         match k {
             ast::ExprKind.Null => {}
             _ => {
-                s->stop(1906)
+                s->stop_for(Stop.PlaceReturn)
                 return
             }
         }
@@ -76,14 +76,14 @@ fn (s: mut Walk)->place_result(
             return
         }
         if got != want || s.place_expr != null || s.path == 0 || !s.view || s.actual.is_union() {
-            s->stop(1906)
+            s->stop_for(Stop.PlaceReturn)
             return
         }
-        if s.events.enabled && head.projections > 1 && s.reason == 0 {
+        if s.events.enabled && head.projections > 1 && s.running() {
             for i in (site + 1)..<(site + head.projections) {
                 let use: mut WalkUse = mut s.events.uses[i]
                 if use.injection != 0 || use.value.backing != checked::Backing.Place {
-                    s->missing(1908)
+                    s->missing(Stop.Other{ site: 1908 })
                     return
                 }
                 use.value.mode = checked::Mode.WritePlace
@@ -99,12 +99,12 @@ fn (s: mut Walk)->place_result(
     }
     s.write_expr = null
     let value: ?checked::ExprId = s.value
-    if s.pending != 0 {
-        s->stop(s.pending)
+    if s.pending != Stop.None {
+        s->stop_pending()
         return
     }
-    if s.reason != 0 || value == null {
-        s->stop(1906)
+    if !s.running() || value == null {
+        s->stop_for(Stop.PlaceReturn)
         return
     }
     if want.is_union() {
@@ -118,7 +118,7 @@ fn (s: mut Walk)->place_result(
                     actual != want.union_error()
                     || ((s.path != 0 || s.view) && !s->plain(b, actual))
                 ) {
-                    s->stop(1906)
+                    s->stop_for(Stop.PlaceReturn)
                 }
                 return
             }
@@ -135,12 +135,12 @@ fn (s: mut Walk)->place_result(
                         && s.run_local(result.operand) != null
                     )
                 ) {
-                    s->stop(1906)
+                    s->stop_for(Stop.PlaceReturn)
                     return
                 }
             }
             _ => {
-                s->stop(1906)
+                s->stop_for(Stop.PlaceReturn)
                 return
             }
         }
@@ -160,7 +160,7 @@ fn (s: mut Walk)->place_result(
                     s->place_error(b, src, a, e, want, root)
                 }
             } else {
-                s->stop(1906)
+                s->stop_for(Stop.PlaceReturn)
             }
             return
         }
@@ -170,14 +170,14 @@ fn (s: mut Walk)->place_result(
         )
         if local.index != b.view || (s.actual != want && !lifted) {
             if want.is_union() || (call && local.index == b.view) {
-                s->stop(1906)
+                s->stop_for(Stop.PlaceReturn)
             } else {
                 s->place_error(b, src, a, e, want, slot)
             }
             return
         }
         if !local.writable || local.owned {
-            s->stop(1906)
+            s->stop_for(Stop.PlaceReturn)
             return
         }
         if s.iterator_ {
@@ -216,7 +216,7 @@ fn (s: mut Walk)->place_result(
     s.out->set_expr(value, row)
     if s.events.enabled && !call {
         if site >= s.events.uses.len() || s.events.uses[site].expr != value {
-            s->missing(1908)
+            s->missing(Stop.Other{ site: 1908 })
             return
         }
         let link: u32 = s.events.uses[site].injection
@@ -229,7 +229,7 @@ fn (s: mut Walk)->place_result(
                 && !want.is_union()
                 && !(fit.adjustment == checked::Adjustment.Unwrap && fit.inner == 0 && place)
             ) {
-                s->missing(1908)
+                s->missing(Stop.Other{ site: 1908 })
                 return
             }
             // The result and its operand share a site. Below the outer fit,
@@ -260,14 +260,14 @@ fn (s: mut Walk)->place_result(
                 }
             }
             if end > s.events.uses.len() {
-                s->missing(1908)
+                s->missing(Stop.Other{ site: 1908 })
                 return
             }
             let leaf: bool = s.events.leaves.contains(s.locals[s.root(s.path) - 1].index)
             for i in first..<end {
                 let use: mut WalkUse = mut s.events.uses[i]
                 if use.value.backing != checked::Backing.Place {
-                    s->missing(1908)
+                    s->missing(Stop.Other{ site: 1908 })
                     return
                 }
                 var opened: u32 = use.injection
@@ -277,7 +277,7 @@ fn (s: mut Walk)->place_result(
                 if opened != 0 {
                     let unwrap: mut WalkInjection = mut s.events.injections[usize(opened - 1)]
                     if unwrap.adjustment != checked::Adjustment.Unwrap || unwrap.inner != 0 {
-                        s->missing(1908)
+                        s->missing(Stop.Other{ site: 1908 })
                         return
                     }
                     unwrap.value.mode = checked::Mode.WritePlace
@@ -384,15 +384,14 @@ fn (s: mut Walk)->maybe_return(
     let view: ?u32 = b.view
     let item: ?String = b.warning_spelling(src, want.item())
     if (
-        s.reason != 0
-        || s.pending != 0
+        !s.no_gaps()
         || !s.final_return(a, e)
         || s.actual != want
         || item == null
         || view == null
         || s.slot_of(view) == 0
     ) {
-        s->stop(1906)
+        s->stop_for(Stop.PlaceReturn)
         return
     }
     let name: String = s.parameter_name(s.slot_of(view))
@@ -403,7 +402,7 @@ fn (s: mut Walk)->maybe_return(
         "`${source_of(src, a, e)}` is a `?mut ${item}`, a place that may be absent, not a place that holds a `?${item}`, so `${b.name}` can't hand it out as `mut ?${item} in ${name}`",
         "hand out the place or none: make the result `?mut ${item} in ${name}`",
     )
-    s->refuse(1906)
+    s->refuse(Stop.PlaceReturn)
 }
 
 // A local may own a copy or only name the place reached by its initializer.
@@ -492,17 +491,16 @@ fn (s: mut Walk)->place_error(
                 && s.drops.scopes[0].statement + 1 == s.root_stmts.start + s.root_stmts.count
             )
         )
-        || s.reason != 0
-        || s.pending != 0
+        || !s.no_gaps()
         || view == null
         || s.slot_of(view) == 0
     ) {
-        s->stop(1906)
+        s->stop_for(Stop.PlaceReturn)
         return
     }
     let t: ?String = b.warning_spelling(src, want)
     if t == null {
-        s->stop(1906)
+        s->stop_for(Stop.PlaceReturn)
         return
     }
     let target: usize = s.slot_of(view)
@@ -512,7 +510,7 @@ fn (s: mut Walk)->place_error(
     let start: u32 = a.expr(e).start
     if slot == target {
         if !want.is_optional() || want.item() != s.actual || b.place != checked::ResultPlace.Whole {
-            s->stop(1906)
+            s->stop_for(Stop.PlaceReturn)
             return
         }
         let item: String = t[1..]
@@ -530,7 +528,7 @@ fn (s: mut Walk)->place_error(
         } else if slot > s.parameters {
             let local: ?String = s.local_place_origin(b, src, a, slot, target)
             if local == null {
-                s->stop(1906)
+                s->stop_for(Stop.PlaceReturn)
                 return
             }
             why = own local
@@ -554,7 +552,7 @@ fn (s: mut Walk)->place_error(
                 }
                 ast::ExprKind.MethodCall => {
                     if !s.view {
-                        s->stop(1906)
+                        s->stop_for(Stop.PlaceReturn)
                         return
                     }
                     why = "a read-only view the call returns, which nothing changes through"
@@ -563,7 +561,7 @@ fn (s: mut Walk)->place_error(
                     why = "a new value, which lies in no parameter"
                 }
                 _ => {
-                    s->stop(1906)
+                    s->stop_for(Stop.PlaceReturn)
                     return
                 }
             }
@@ -596,7 +594,7 @@ fn (s: mut Walk)->place_error(
         )
     }
     if other == 0 {
-        s->refuse(1906)
+        s->refuse(Stop.PlaceReturn)
     }
 }
 
@@ -618,7 +616,7 @@ fn (s: mut Walk)->place_binding(
         || d.value == null
         || declared.is_union()
     ) {
-        s->stop(304)
+        s->stop_for(Stop.BindingForm)
         return
     }
     let arg: ast::ExprKind = a.expr(d.value).kind
@@ -637,7 +635,7 @@ fn (s: mut Walk)->place_binding(
     }
     if missing {
         if d.place == null || e != e.strip_parens(a) {
-            s->stop(304)
+            s->stop_for(Stop.BindingForm)
             return
         }
         if s->unwritable_initializer(mut b, src, a, d, e, declared) {
@@ -646,7 +644,7 @@ fn (s: mut Walk)->place_binding(
     }
     if !missing && !d.pull {
         if s->packed_let(b, src, a, d, e, declared) || s->named_bytes(b, src, a, e, declared) {
-            s->reported_here(1115)
+            s->reported_here(Stop.PlaceBorrow)
             return
         }
     }
@@ -658,7 +656,7 @@ fn (s: mut Walk)->place_binding(
     var kind: checked::ResultPlace = checked::ResultPlace.Whole
     if d.pull {
         if !call {
-            s->stop(304)
+            s->stop_for(Stop.BindingForm)
             return
         }
         kind = checked::ResultPlace.Maybe
@@ -691,8 +689,8 @@ fn (s: mut Walk)->place_binding(
         if kind == checked::ResultPlace.None {
             if missing {
                 s->missing_place(b, src, d, declared, got)
-            } else if s.reason == 0 && !s->value_binding(mut b, src, a, d, e, got) {
-                s->stop(302)
+            } else if s.running() && !s->value_binding(mut b, src, a, d, e, got) {
+                s->stop_for(Stop.UnplacedCall)
             }
             return
         }
@@ -749,9 +747,9 @@ fn (s: mut Walk)->place_binding(
         s.write_expr = null
         s.borrow_wrapper = outer
         if hint != checked::ERR && s.actual != hint {
-            s->stop(304)
+            s->stop_for(Stop.BindingForm)
         }
-        if s.reason == 0 && s->worked_out(b, src, a, d, e, got) {
+        if s.running() && s->worked_out(b, src, a, d, e, got) {
             // `mut x ?? y` moves nothing: neither side is what is wrong.
             let told: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1].clone()
             var only_moves = true
@@ -780,7 +778,7 @@ fn (s: mut Walk)->place_binding(
     }
     let maybe: bool = kind == checked::ResultPlace.Maybe
     if (
-        s.reason != 0
+        !s.running()
         || got == checked::ERR
         || got.is_union()
         || slice != b.is_loaded_slice(got)
@@ -788,7 +786,7 @@ fn (s: mut Walk)->place_binding(
         || s.path == 0
         || s.value == null
     ) {
-        s->stop(304)
+        s->stop_for(Stop.BindingForm)
         return
     }
     // A second name for a present place borrows the payload, not
@@ -809,7 +807,7 @@ fn (s: mut Walk)->place_binding(
                     || (s.path & 1) != 0
                     || !s.events.leaves.contains(s.locals[s.root(s.path) - 1].index)
                 ) {
-                    s->stop(304)
+                    s->stop_for(Stop.BindingForm)
                     return
                 }
                 mode = WalkWrite.Payload
@@ -835,7 +833,7 @@ fn (s: mut Walk)->place_binding(
     if !call && base == null && !s.locals[s.root(s.path) - 1].writable {
         if binding_root(src, a, e) == null {
             if !s->read_only_place(b, src, a, e) && !s->worked_out(b, src, a, d, e, got) {
-                s->stop(53)
+                s->stop_for(Stop.NotWritable)
             }
             return
         }
@@ -866,7 +864,7 @@ fn (s: mut Walk)->place_binding(
         || (!infer && !d.pull && (declared != got || d.place == null || d.place.maybe != maybe))
     ) {
         s->place_declaration_error(b, src, a, d, e, got, maybe)
-        if s.reason != 0 {
+        if !s.running() {
             return
         }
     } else if infer && b.request_types {
@@ -875,16 +873,16 @@ fn (s: mut Walk)->place_binding(
         } else {
             s->annotate_local(mut b, src, a, d, got, kind)
         }
-        if s.reason != 0 {
+        if !s.running() {
             return
         }
     }
     let name: String = d.name.text(src)
-    let issue: usize = s->try_bind(b, name, d.name.start, got, false, true, true, 0)
-    if issue != 0 {
+    let issue: Stop = s->try_bind(b, name, d.name.start, got, false, true, true, 0)
+    if issue != Stop.None {
         s->recover_binding(b, src, d.name, got, false, false, true, true, issue, 0)
     }
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     s.loans[s.loans.len() - 1].binding = u32(s.locals.len())
@@ -1144,7 +1142,7 @@ fn (s: mut Walk)->place_declaration_error(
 ) {
     let ty: ?String = b.insertion_type(src, got, 0)
     if ty == null || b.types.has_aliases() || d.value == null {
-        s->stop(304)
+        s->stop_for(Stop.BindingForm)
         return
     }
     let actual: String
@@ -1172,7 +1170,7 @@ fn (s: mut Walk)->place_declaration_error(
         return
     }
     if d.type_name == null {
-        s->stop(304)
+        s->stop_for(Stop.BindingForm)
         return
     }
     var at: u32 = d.type_name.start
@@ -1247,7 +1245,13 @@ fn (s: mut Walk)->worked_out(
     if what == null {
         return false
     }
-    if s.pending != 0 || d.value == null || d.pull || t.is_union() || !b.display_ready(t, 0) {
+    if (
+        s.pending != Stop.None
+        || d.value == null
+        || d.pull
+        || t.is_union()
+        || !b.display_ready(t, 0)
+    ) {
         return false
     }
     let x: String = source_of(src, a, e)
@@ -1270,7 +1274,7 @@ fn (s: mut Walk)->worked_out(
         "`mut` after a `let`'s `=` is followed by a place the function can change: a `var`, a `mut` parameter or a field or an item of one; `${x}` is ${what}, which nothing else names",
         own fix,
     )
-    s->refuse(304)
+    s->refuse(Stop.BindingForm)
     return true
 }
 
@@ -1292,7 +1296,7 @@ fn (s: mut Walk)->value_binding(
         || t.is_union()
         || d.value == null
         || d.pull
-        || s.pending != 0
+        || s.pending != Stop.None
     ) {
         return false
     }
@@ -1432,17 +1436,17 @@ fn (s: mut Walk)->missing_place(
     let place: ?ast::Place = d.place
     if (
         place == null
-        || s.reason != 0
+        || !s.running()
         || got == checked::ERR
         || got == checked::VOID
         || !s->recover_name(b, src, d.name, true, declared)
     ) {
-        s->stop(304)
+        s->stop_for(Stop.BindingForm)
         return
     }
     if declared != got && (!declared.is_optional() || declared.item() != got) {
         if !b.display_ready(got, 0) || !b.display_ready(declared, 0) {
-            s->stop(304)
+            s->stop_for(Stop.BindingForm)
             return
         }
         let actual: String = b.table_type_name(got, src)
@@ -1483,7 +1487,7 @@ fn (s: mut Walk)->packed_binding(
         _ => return false
     }
     let id: ?u32 = root.named_index()
-    if s.reason != 0 || id == null || !b.types.holds(id) {
+    if !s.running() || id == null || !b.types.holds(id) {
         return false
     }
     let field: ?u32 = b.types.field(id, name)
@@ -1500,7 +1504,7 @@ fn (s: mut Walk)->packed_binding(
     if (
         text == null
         || (d.place != null && (d.place.maybe || declared != t))
-        || s->bind_checked(b, local, d.name.start, t, false, true, true, 0, true) != 0
+        || s->bind_checked(b, local, d.name.start, t, false, true, true, 0, true) != Stop.None
     ) {
         return false
     }
@@ -1533,7 +1537,7 @@ fn (s: mut Walk)->rejected_slice(
         || s.value == null
         || !b.is_loaded_slice(t)
         || s.out.expr(s.value).type != t
-        || s.pending != 0
+        || s.pending != Stop.None
         || s.reports.items.len() != 0
     ) {
         return false
@@ -1641,10 +1645,10 @@ fn (s: mut Walk)->maybe_binding(
         || d.mutable
         || d.pull
         || got.depth() != 1
-        || s.pending != 0
-        || s->bind_checked(b, name, d.name.start, got, false, true, true, 0, true) != 0
+        || s.pending != Stop.None
+        || s->bind_checked(b, name, d.name.start, got, false, true, true, 0, true) != Stop.None
     ) {
-        s->stop(304)
+        s->stop_for(Stop.BindingForm)
         return
     }
     s->add_local(
@@ -1675,7 +1679,7 @@ fn (s: mut Walk)->maybe_argument(
         || p.name == "_"
         || s.dead
         || s.child
-        || s.pending != 0
+        || s.pending != Stop.None
     ) {
         return false
     }
@@ -1708,7 +1712,7 @@ fn (s: mut Walk)->maybe_argument(
     }
     let x: String = source_of(src, a, e)
     s->place_value(mut b, src, a, e, checked::ResultPlace.Maybe)
-    if s.reason == 0 && s.pending == 0 {
+    if s.no_gaps() {
         s.reports->add(
             src,
             a.expr(e).start,
@@ -1716,9 +1720,9 @@ fn (s: mut Walk)->maybe_argument(
             "`${x}` is a `?mut ${item}`, a place that may be absent, not a place that holds a `?${item}`, so it can't be borrowed as the `mut ?${item}` that `${f.short}` takes for `${p.name}`",
             "bind it and test it first, as in `let y: ?mut ${item} = mut ${x}`, then `if y == null { ${s.null_leave(b, "y")} }`, then pass `mut y` to a `mut ${item}` parameter",
         )
-        s.reason = 1128
+        s.reason = Stop.Reported
     } else {
-        s->stop(302)
+        s->stop_for(Stop.UnplacedCall)
     }
     return true
 }
@@ -1733,7 +1737,7 @@ fn (s: mut Walk)->absent_argument(
     f: tables::Callee,
     param: String,
 ) bool {
-    if !s.absent_lent || s.reason != 304 {
+    if !s.absent_lent || !s.reason.may_report_missing_place() {
         return false
     }
     s.absent_lent = false
@@ -1767,6 +1771,6 @@ fn (s: mut Walk)->absent_argument(
         "`${x}` is a `?mut ${item}`, a place that may be absent, not a place that holds a `?${item}`, so it can't be borrowed as the `mut ?${item}` that `${callee}` takes for ${param}",
         own fix,
     )
-    s->reported_here(304)
+    s->reported_here(Stop.AbsentPlace)
     return true
 }

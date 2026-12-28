@@ -167,21 +167,21 @@ fn (s: mut Walk)->worker_slice(
     let value: ?checked::ExprId = s.value
     let id: ?u32 = owner.named_index()
     if (
-        s.reason != 0
+        !s.running()
         || (owner != checked::STRING && (id == null || !b.types.holds(id)))
         || value == null
         || (p.writable && owner == checked::STRING)
         || owner.is_optional()
         || (want != checked::ERR && s->item(b, owner) != s->item(b, want))
     ) {
-        return s->stop(1750)
+        return s->stop_for(Stop.WorkerAccess)
     }
     let t: checked::Type
     if want == checked::ERR {
         // As in a direct call, a String can supply known bytes but cannot bind T.
         t = b->inferred_borrow(p.type, owner)
         if t == checked::ERR {
-            return s->stop(1750)
+            return s->stop_for(Stop.WorkerAccess)
         }
     } else {
         t = want
@@ -203,7 +203,7 @@ fn (s: mut Walk)->worker_slice(
     } else if b.types.default_list(owner) {
         s->emit(t, checked::ExprKind.AsSlice{ operand: value })
     } else {
-        return s->stop(1750)
+        return s->stop_for(Stop.WorkerAccess)
     }
     let view: ?checked::ExprId = s.value
     s->expression_fact(b, site, view)
@@ -231,7 +231,7 @@ fn (s: mut Walk)->task_group(
         ast::ExprKind.Name => {}
         ast::ExprKind.Call => {
             let t: checked::Type = s->expr(mut b, src, a, cap, checked::ERR)
-            if s.reason != 0 || !t.is_number() {
+            if !s.running() || !t.is_number() {
                 s->unnamed_header(b, src, a, g, t)
                 return
             }
@@ -273,7 +273,7 @@ fn (s: mut Walk)->task_group(
     let cap_path: u32 = s.path
     let id: ?u32 = ty.named_index()
     let value: ?checked::ExprId = s.value
-    if s.reason == 0 && ty.is_number() {
+    if s.running() && ty.is_number() {
         let text: String = source_of(src, a, cap)
         let t: String = b.types.type_name(ty)
         s.reports->add(
@@ -289,8 +289,8 @@ fn (s: mut Walk)->task_group(
         s->invalid_group(mut b, src, a, g)
         return
     }
-    if s.reason != 0 || id == null || !b.types.holds(id) || value == null {
-        if s.reason == 0 && id == null && value != null {
+    if !s.running() || id == null || !b.types.holds(id) || value == null {
+        if s.running() && id == null && value != null {
             s->no_capability(b, src, a, g, ty)
         }
         s->stop(1720)
@@ -306,7 +306,7 @@ fn (s: mut Walk)->task_group(
     if capability == tables::RulesCapability.Capability {
         // No interface conversion in this case; reserve the operand alone.
         if header_slot != 0 {
-            s->missing(1725)
+            s->missing(Stop.Other{ site: 1725 })
         }
         header = value
     } else {
@@ -389,7 +389,7 @@ fn (s: mut Walk)->unnamed_header(
     t: checked::Type,
 ) {
     // It stands before whatever its own names don't find.
-    if s.reason == 0 || s.failure.told != null {
+    if s.running() || s.failure.told != null {
         let ty: String
         if t == checked::ERR {
             ty = ""
@@ -491,7 +491,7 @@ fn (s: mut Walk)->group_block(
     let loans: usize = s.loans.len()
     if header != null {
         s->reserve(cap_path, false, 0)
-        if s.reason == 0 {
+        if s.running() {
             s.loans[loans].worker = g.cap.index + 1
         }
     }
@@ -524,10 +524,10 @@ fn (s: mut Walk)->group_block(
     s.loans->keep_first(loans)
     if s.unmet {
         // No pass after the change is known to meet the task.
-        s->stop(1750)
+        s->stop_for(Stop.WorkerAccess)
     }
     s.unmet = unmet
-    if s.reason != 0 || header == null {
+    if !s.running() || header == null {
         return
     }
     let end: checked::Loc = source_loc(src, s.file, g.body.end)
@@ -691,7 +691,7 @@ fn (s: mut Walk)->spawn_line(
     if write != null {
         destination = s->worker_destination(mut b, src, a, group, write)
         if destination == 0 {
-            s->stop(1751)
+            s->stop_for(Stop.WorkerResult)
             return
         }
     } else {
@@ -701,7 +701,7 @@ fn (s: mut Walk)->spawn_line(
     s.worker_slots->clear()
     if write != null {
         s->bind_indices(mut b, src, a, write)
-        if s.reason != 0 {
+        if !s.running() {
             return
         }
     }
@@ -731,19 +731,19 @@ fn (s: mut Walk)->spawn_line(
     // The worker owns its result until publication, not the parent expression.
     s.drops->transfer()
     let value: ?checked::ExprId = s.value
-    if s.reason == 100 || s.reason == 57 || s.reason == 52 {
+    if s.reason.loan_conflict() || s.reason.cannot_keep_value() {
         if write != null && !s.worker_once() && s.loans[destination - 1].worker == 0 {
             // In a loop the place of its result is taken for the arguments, too.
             let told: usize = s.reports.items.len()
             if told == 0 && s->given_result_place(src, a, target, write) {
-                s.reason = 0
-                s->refuse(1751)
+                s.reason = Stop.None
+                s->refuse(Stop.WorkerResult)
                 s.spawn_depth = null
                 return
             }
         }
         s->worker_reads_pending(b, src, a, sp, write)
-        if s.reason != 0 {
+        if !s.running() {
             s->worker_conflict(b, src, a, target)
         }
         s.spawn_depth = null
@@ -751,28 +751,28 @@ fn (s: mut Walk)->spawn_line(
     }
     s.spawn_depth = null
     if (
-        s.reason == 1128
+        s.reason.statement_recovery()
         && write == null
         && s.reports.items.len() != 0
         && s.failed_flow_expression()
     ) {
         // The spawn is reported. The block goes on without its task.
-        s.reason = 0
-        s->missing(1128)
+        s.reason = Stop.None
+        s->missing(Stop.Reported)
         return
     }
-    if s.view && s.reason == 0 {
+    if s.view && s.running() {
         let callee: ast::ExprKind = a.expr(target).kind
         match callee {
             ast::ExprKind.Call => {
                 spawn_view_report(mut s.reports, src, a.expr(target).start, callee.callee.text(src))
-                s->missing(1731)
+                s->missing(Stop.Other{ site: 1731 })
             }
             _ => s->stop(1731)
         }
         return
     }
-    if s.reason != 0 {
+    if !s.running() {
         return
     }
     let result_cap: ?tables::RulesCapability = b.worker_capability(t)
@@ -784,7 +784,7 @@ fn (s: mut Walk)->spawn_line(
             result_cap,
             source_of(src, a, target),
         )
-        s->refuse(1732)
+        s->refuse(Stop.Other{ site: 1732 })
         return
     }
     let gives: checked::Type
@@ -837,7 +837,7 @@ fn (s: mut Walk)->spawn_line(
                         t,
                     )
                 }
-                s->missing(1728)
+                s->missing(Stop.Other{ site: 1728 })
             }
             _ => s->stop(1728)
         }
@@ -901,7 +901,7 @@ fn (s: mut Walk)->spawn_line(
                     checked::ExprKind.Payload => {}
                     _ => {
                         if !copied {
-                            s->stop(1750)
+                            s->stop_for(Stop.WorkerAccess)
                             return
                         }
                     }
@@ -972,7 +972,7 @@ fn (s: mut Walk)->spawn_line(
                 && !(from == tables::Has.Yes && s.made_outside(input.path, group))
             )
             if unnamed && (from != tables::Has.Yes || !s->short_item(b, src, a, target, i, input)) {
-                s->stop(1750)
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
             let item: bool = (
@@ -980,17 +980,17 @@ fn (s: mut Walk)->spawn_line(
             )
             if !item && !unnamed {
                 s->worker_loan(a, group, arg, input.path, writable, cap)
-                if s.reason != 0 {
+                if !s.running() {
                     // Recover only an actual short loan. Continue to check
                     // the publication and later uses of its destination.
                     if (
-                        s.reason != 1750
+                        s.reason != Stop.WorkerAccess
                         || sent != formal
                         || !s->short_loan(b, src, a, target, i, group, input, kind, cap, call.func)
                     ) {
                         return
                     }
-                    s.reason = 0
+                    s.reason = Stop.None
                 }
                 if (
                     s.group_scope == 2
@@ -1001,7 +1001,7 @@ fn (s: mut Walk)->spawn_line(
                     s.loans[start].repeated_sender = s.edges.len() != 0
                 }
             }
-            if s.reason == 0 {
+            if s.running() {
                 for j in 0..<s.loans.len() {
                     // What a loop froze for its items may already be there.
                     let kept: bool = (
@@ -1036,12 +1036,12 @@ fn (s: mut Walk)->spawn_line(
             return
         }
         // Only the proof of threads fails: the worker is checked on.
-        s->missing(1732)
+        s->missing(Stop.Other{ site: 1732 })
     }
     let publication: ?checked::StmtId
     if write != null {
         if s->given_result_place(src, a, target, write) {
-            s->refuse(1751)
+            s->refuse(Stop.WorkerResult)
             return
         }
         let publish: usize = s.called.len()
@@ -1068,13 +1068,13 @@ fn (s: mut Walk)->spawn_line(
         }
         let told: usize = s.reports.items.len()
         publication = s->publish_worker(mut b, src, a, write, gives, destination)
-        if publication == null && s.reason == 0 && s.reports.items.len() != told {
+        if publication == null && s.running() && s.reports.items.len() != told {
             // The place doesn't take what the task gives.
-            s->missing(1128)
+            s->missing(Stop.Reported)
             return
         }
         if publication == null {
-            s->stop(1751)
+            s->stop_for(Stop.WorkerResult)
             return
         }
         // The task's copies of the indexes are taken when it is handed over.
@@ -1142,13 +1142,13 @@ fn (s: mut Walk)->retain_worker(path: u32, write: bool, group: u32) {
         for i in 0..<s.loans.len() {
             let loan: WalkLoan = s.loans[i]
             if loan.write && loan.item_slot != 0 && s.argument_overlap(loan.path, origin) {
-                s->stop(1750)
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
         }
     }
     s->reserve(path, write, 0)
-    if s.reason == 0 {
+    if s.running() {
         s.loans[s.loans.len() - 1].until_group = group
         s.loans[s.loans.len() - 1].task = s.tasks
     }
@@ -1336,7 +1336,7 @@ fn (s: mut Walk)->worker_loan(
         }
     }
     if path == 0 || s.group_scope == 0 {
-        s->stop(1750)
+        s->stop_for(Stop.WorkerAccess)
         return
     }
     let slot: usize = s.root(path)
@@ -1358,30 +1358,30 @@ fn (s: mut Walk)->worker_loan(
         // A view can expire before the join; retain the original owner,
         // following a read-only item back to its collection if needed.
         if write || cap || l.state.sources != 0 || !s->retain_origin(a, path, group, once) {
-            s->stop(1750)
+            s->stop_for(Stop.WorkerAccess)
         }
         return
     }
     if !once && (write || !s->worker_kept(a, path, cap)) {
-        s->stop(1750)
+        s->stop_for(Stop.WorkerAccess)
         return
     }
     match operand {
         checked::ExprKind.Ref => {
             if !write || operand.copied || operand.local != local {
-                s->stop(1750)
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
         }
         checked::ExprKind.BorrowedSlice => {
             if !write {
-                s->stop(1750)
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
         }
         checked::ExprKind.Local => {
             if write || operand.local != local {
-                s->stop(1750)
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
         }
@@ -1397,19 +1397,19 @@ fn (s: mut Walk)->worker_loan(
         // What a test proved present, lent as an optional again.
         checked::ExprKind.Wrap => {
             if cap || write {
-                s->stop(1750)
+                s->stop_for(Stop.WorkerAccess)
                 return
             }
         }
         _ => {
-            s->stop(1750)
+            s->stop_for(Stop.WorkerAccess)
             return
         }
     }
     let row: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + local))
     if write {
         if !row.mutable || row.lock_ != null {
-            s->stop(1750)
+            s->stop_for(Stop.WorkerAccess)
             return
         }
         // A group opened inside a lock or mutable iteration joins before
@@ -1426,11 +1426,11 @@ fn (s: mut Walk)->worker_loan(
             if !item {
                 let named: u32 = s.named_by(slot)
                 if named == 0 || (path & 1) != 0 || !s.writable_binding(slot) {
-                    s->stop(1750)
+                    s->stop_for(Stop.WorkerAccess)
                     return
                 }
                 s->retain_worker(path, true, group)
-                if s.reason == 0 {
+                if s.running() {
                     s->retain_named(named, true, group)
                 }
                 return
@@ -1507,7 +1507,7 @@ fn (s: mut Walk)->worker_item(
             }
         }
         s->reserve(path, write, 0)
-        if s.reason == 0 {
+        if s.running() {
             // The item stays lent in the rest of its pass, also after the
             // branch the task starts in.
             s.loans[s.loans.len() - 1].until_group = group

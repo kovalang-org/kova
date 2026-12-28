@@ -93,8 +93,8 @@ fn (s: mut Walk)->require_c_mark(
             "${subject} calls C (`${written}`), but can't carry a `#c(…)` mark",
             "move the C call into a named `fn` that carries `#c(…)`; use `#c(thread_bound)` if unsure",
         )
-        if alone && s.pending == 0 {
-            s->refuse(1816)
+        if alone && s.pending == Stop.None {
+            s->refuse(Stop.Other{ site: 1816 })
         }
         return
     }
@@ -113,7 +113,7 @@ fn (s: mut Walk)->require_c_mark(
         "add on the line above: ${ast::CHOOSE}",
     )
     if alone {
-        s->refuse(1816)
+        s->refuse(Stop.Other{ site: 1816 })
         s.refusal = s.reason
     }
 }
@@ -321,7 +321,7 @@ fn (s: mut Walk)->foreign_place(
         if base != null {
             s->bound_collection(mut b, src, a, place, base, null, true)
             s->unplaced_argument(src, a)
-            if s.reason != 0 {
+            if !s.running() {
                 return null
             }
             return s.value
@@ -339,7 +339,7 @@ fn (s: mut Walk)->foreign_place(
             }
             let t: checked::Type = s->place_call(mut b, src, a, place, place)
             s->unplaced_argument(src, a)
-            if s.reason != 0 || !s.fixed_address(s.path) || !s->plain(b, t) {
+            if !s.running() || !s.fixed_address(s.path) || !s->plain(b, t) {
                 return null
             }
             s->write_place(s.path, WalkWrite.Borrow)
@@ -355,7 +355,7 @@ fn (s: mut Walk)->foreign_place(
     }
     let got: checked::Type = s->expr(mut b, src, a, place, checked::ERR)
     s.borrow_wrapper = outer
-    if s.reason != 0 || s.value == null || s.path == 0 {
+    if !s.running() || s.value == null || s.path == 0 {
         return null
     }
     let k: checked::ExprKind = s.out.expr(s.value).kind
@@ -518,7 +518,7 @@ fn (s: mut Walk)->foreign_place(
         _ => return null
     }
     s->write_place(s.path, mode)
-    if s.reason != 0 {
+    if !s.running() {
         return null
     }
     if s.locals[s.root(s.path) - 1].writable {
@@ -589,7 +589,7 @@ fn (s: mut Walk)->foreign_items(b: mut BodyInput, t: checked::Type, write: bool)
     }
     // A check-only packet has no exported writable-items intent. The
     // borrow itself was reserved before forming the items operand.
-    if write && b.export_facts && s.events.enabled && s.pending == 0 {
+    if write && b.export_facts && s.events.enabled && s.pending == Stop.None {
         if site == 0 || !s.events.operand(site - 1, s.value) {
             return null
         }
@@ -629,9 +629,9 @@ fn (s: mut Walk)->c_string(b: BodyInput, value: checked::ExprId) ?checked::Forei
     if text == null {
         return null
     }
-    let f: mut WalkEvents = mut s.events
-    let site: u32 = f.completed
-    if f.enabled && site != 0 && s.reason == 0 && s.pending == 0 {
+    let site: u32 = s.events.completed
+    if s.events.enabled && site != 0 && s.no_gaps() {
+        let f: mut WalkEvents = mut s.events
         let field = checked::ValueRow{
             source: checked::STRING,
             mode: checked::Mode.ReadView,
@@ -710,7 +710,7 @@ fn (s: mut Walk)->c_argument(
     s.pointer_input = outer
     s.pointer_write = changing
     let value: ?checked::ExprId = s.value
-    if s.reason != 0 || value == null {
+    if !s.running() || value == null {
         if s->c_changed(b, src, a, w, arg) {
             s->c_reported(b, src, a, arg)
         } else if !param.pointer && !extra {
@@ -876,7 +876,7 @@ fn (s: mut Walk)->callback_typed(
     }
     let want: checked::Type = pointer.optional()
     let got: checked::Type = s->expr(mut b, src, a, arg, want)
-    if s.reason == 0 && got != want {
+    if s.running() && got != want {
         return s->stop(1812)
     }
     return got
@@ -892,7 +892,7 @@ fn (s: mut Walk)->c_call(
     args: []ast::ExprRef,
 ) checked::Type {
     if !b.headers.bound() || b.types.is_given_io(src, name) {
-        return s->c_call_refused(mut b, src, a, whole, 1810)
+        return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1810 })
     }
     let slot: ?u32 = b.headers.c().functions.get(name)
     if slot == null && args.len() == 1 && s.discard_depth != s.depth {
@@ -907,7 +907,7 @@ fn (s: mut Walk)->c_call(
         }
     }
     if slot == null {
-        return s->c_call_refused(mut b, src, a, whole, 1812)
+        return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1812 })
     }
     let fun: c_table::Function = b.headers.c().table.functions()[usize(slot)].value
     if a.unfinished_call(whole) {
@@ -919,7 +919,7 @@ fn (s: mut Walk)->c_call(
         || args.len() < fun.params.len
         || (!fun.variadic && args.len() != fun.params.len)
     ) {
-        return s->c_call_refused(mut b, src, a, whole, 1814)
+        return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1814 })
     }
     let params: c_table::TypeRun = fun.params
     let ret: c_table::TypeId = fun.result
@@ -941,7 +941,7 @@ fn (s: mut Walk)->c_call(
     }
     if s->own_memcpy(b, src, a, whole, name, args, values) {
         s.skipped = true
-        return s->settled(b, src, a, whole, 1812)
+        return s->settled(b, src, a, whole, Stop.Other{ site: 1812 })
     }
     let text: checked::Text = s.out->intern(name)
     s->header_name(mut b, name)
@@ -976,7 +976,7 @@ fn (s: mut Walk)->native_call(
     for i in 0..<params.len {
         let param: ?WalkCparam = b->c_param(src, params, i)
         if param == null {
-            return s->c_call_refused(mut b, src, a, whole, 1817)
+            return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1817 })
         }
         formals->push(param)
     }
@@ -984,13 +984,13 @@ fn (s: mut Walk)->native_call(
     if params.len == 0 && s.discard_depth != s.depth && b.types.in_job() {
         result = b->declared_result(src, ret)
         if result == checked::ERR {
-            return s->c_call_refused(mut b, src, a, whole, 1814)
+            return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1814 })
         }
     } else {
         result = b->c_result(ret, s.discard_depth == s.depth)
     }
     if result != null && b.types.held_only(result) {
-        return s->c_call_refused(mut b, src, a, whole, 1814)
+        return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1814 })
     }
     if result == null || (result == checked::VOID && s.discard_depth != s.depth) {
         if result != null && name != "" {
@@ -1001,10 +1001,10 @@ fn (s: mut Walk)->native_call(
             }
             if !src.in_std && !s.child {
                 s->returns_nothing(src, a, whole, "c::${name}")
-                return s->settled(b, src, a, whole, 1814)
+                return s->settled(b, src, a, whole, Stop.Other{ site: 1814 })
             }
         }
-        return s->c_call_refused(mut b, src, a, whole, 1814)
+        return s->c_call_refused(mut b, src, a, whole, Stop.Other{ site: 1814 })
     }
     let callee: String
     if name == "" {
@@ -1025,7 +1025,7 @@ fn (s: mut Walk)->native_call(
             index: i,
             prototype: prototype.written_for(i < formals.len()),
         }
-        if s.reason == 0 && s->c_refused(mut b, src, a, w, args, arg, param) {
+        if s.running() && s->c_refused(mut b, src, a, w, args, arg, param) {
             return checked::ERR
         }
         if param.signature != null {
@@ -1089,7 +1089,7 @@ fn (s: mut Walk)->native_call(
                 let t: checked::Type = s->expr(mut b, src, a, arg, hint)
                 let local: ?checked::ExprId = s.value
                 if (
-                    s.reason != 0
+                    !s.running()
                     || local == null
                     || t.depth() > 1
                     || (t.base() != pointer && !b.runtime_callback(t, param.signature))
@@ -1156,7 +1156,7 @@ fn (s: mut Walk)->native_call(
                 s.pointer_input = outer
                 if ref == null {
                     s->union_operands(b, src, a, whole, name, formals, args[0..=i])
-                    if s.refusal == 0 && s->c_unlent(mut b, src, a, w, arg, param) {
+                    if !s.has_refusal() && s->c_unlent(mut b, src, a, w, arg, param) {
                         s->c_reported(b, src, a, arg)
                     }
                     return s->stop(1818)
@@ -1183,7 +1183,7 @@ fn (s: mut Walk)->native_call(
             }
             _ => value = s->c_argument(mut b, src, a, arg, param, w)
         }
-        if value == null || s.reason != 0 {
+        if value == null || !s.running() {
             s->union_operands(b, src, a, whole, name, formals, args[0..=i])
             return s->stop(1818)
         }
@@ -1510,7 +1510,7 @@ fn (s: mut Walk)->field_address(
     s.write_expr = place.index
     let item: checked::Type = s->expr(mut b, src, a, place, checked::ERR)
     if (
-        s.reason != 0
+        !s.running()
         || (!b.types.native_storage(item) && !b.callback_handle(item))
         || s.path == 0
         || s.steps.len() == first

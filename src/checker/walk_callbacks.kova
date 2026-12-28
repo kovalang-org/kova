@@ -36,16 +36,16 @@ fn (s: mut Walk)->callback(
         id = target.named_index()
     }
     let generic: ?u32 = p.type.named_index()
-    if s.pending != 0 {
+    if s.pending != Stop.None {
         // An error that waits for the loop to close needs the rest of the
         // pass, and an anonymous function changes nothing around it.
-        if s.reason == 0 && !inferred && s.waits_for_loop() {
+        if s.running() && !inferred && s.waits_for_loop() {
             return s->missing_value(target)
         }
-        return s->stop(s.pending)
+        return s->stop_pending()
     }
     if (
-        s.reason != 0
+        !s.running()
         // Anonymous bodies do not inherit the enclosing operator's lines.
         || (src.in_std && b.operator_body())
         || (anon.reported != null && (inferred || !s.recover_syntax || s.child))
@@ -103,7 +103,7 @@ fn (s: mut Walk)->callback(
             continue
         }
         let pt: checked::Type = s->written_part(mut b, src, x.type_name)
-        if s.reason != 0 {
+        if !s.running() {
             return checked::ERR
         }
         let mode: tables::ParamMode
@@ -130,7 +130,7 @@ fn (s: mut Walk)->callback(
         ret = b.types.row(id).args[params.len()]
     } else if repair == null && anon.ret != null {
         let result_type: checked::Type = s->written_part(mut b, src, anon.ret)
-        if s.reason != 0 {
+        if !s.running() {
             return checked::ERR
         }
         if (
@@ -253,7 +253,7 @@ fn (s: mut Walk)->callback(
         let name: String = x.name.text(src)
         let writable: bool = shape.modes[i] == tables::ParamMode.Mut
         let owner: bool = shape.modes[i] == tables::ParamMode.Own
-        let issue: usize = child->try_bind(
+        let issue: Stop = child->try_bind(
             b,
             name,
             x.name.start,
@@ -263,7 +263,7 @@ fn (s: mut Walk)->callback(
             true,
             0,
         )
-        if issue != 0 {
+        if issue != Stop.None {
             child->recover_binding(
                 b,
                 src,
@@ -277,7 +277,7 @@ fn (s: mut Walk)->callback(
                 0,
             )
         }
-        if child.reason != 0 {
+        if !child.running() {
             break
         }
         let callback: bool = (
@@ -306,29 +306,31 @@ fn (s: mut Walk)->callback(
     // this body holds. What the call adds is judged as for any argument.
     child->settle_literals(src, a, anon.body.end)
     let stands: bool = (
-        child.reason != 0
-        && child.refusal == 0
+        !child.running()
+        && !child.has_refusal()
         && !child.again
         && child.held_stands(src, a, anon.body)
         && child.held_above_fall(b, src, a, anon.body)
     )
-    if child.reason == 0 && ret != null && error_only(ret) {
+    if child.running() && ret != null && error_only(ret) {
         child->implicit_success(b, src, anon.body.end, ret)
     }
-    if !child.terminal && child.reason == 0 {
+    if !child.terminal && child.running() {
         child->drop_locals(b, 0, child.locals.len(), 2)
     }
     let missing: bool = ret != null && !error_only(ret) && !child.terminal
-    let known: bool = child.pending == 0 || (!child.unsure && child.reports.items.len() != 0)
-    if child.reason == 0 && known && s.settles_captures(child, outer) {
+    let known: bool = (
+        child.pending == Stop.None || (!child.unsure && child.reports.items.len() != 0)
+    )
+    if child.running() && known && s.settles_captures(child, outer) {
         if !src.in_std {
             child->require_c_mark(b, src, a, anon.body, e.start)
         }
-        if child.reason == 0 && !child.self_contained_reports() {
-            child->refuse(1742)
+        if child.running() && !child.self_contained_reports() {
+            child->refuse(Stop.Other{ site: 1742 })
         }
     }
-    if child.pending != 0 || !child.self_contained_reports() || child.foreign_call != null {
+    if child.pending != Stop.None || !child.self_contained_reports() || child.foreign_call != null {
         child->stop(1742)
     }
     for i in 0..<child.locals.len() {
@@ -340,10 +342,12 @@ fn (s: mut Walk)->callback(
         } else if !l.writable {
             // The callback signature fixes mut and own; only its borrowed
             // parameters can trigger an unused-parameter warning.
-            let notice: usize = l.warning(true)
-            if notice != 0 && notice != 63 {
+            let notice: Stop = l.warning(true)
+            if notice != Stop.None && notice != Stop.UnusedBinding {
                 child->stop(1743)
-            } else if notice == 63 && child.reports.items.len() == 0 && child.reason == 0 {
+            } else if (
+                notice == Stop.UnusedBinding && child.reports.items.len() == 0 && child.running()
+            ) {
                 for at, given in a.anon_params.get(anon.params) {
                     if child.names.find(given.name.text(src)).index == l.id {
                         child->unread_callback(b, src, a, anon, at, shape)
@@ -352,13 +356,13 @@ fn (s: mut Walk)->callback(
             }
         }
     }
-    if child.reason == 0 && child.unused.len() != 0 {
+    if child.running() && child.unused.len() != 0 {
         child->binding_warnings(mut b, src, a)
     }
     if missing {
         let result_id: ?u32 = t.named_index()
         if (
-            child.reason == 0
+            child.running()
             && result_id != null
             && child.reports.items.len() == 0
             && ret != null
@@ -381,7 +385,7 @@ fn (s: mut Walk)->callback(
         child->stop(1742)
     }
     let body: ?checked::BodyId
-    if child.reason == 0 {
+    if child.running() {
         body = child.out->add_body(
             checked::Body{
                 locals: checked::Run<checked::Local>{
@@ -410,7 +414,7 @@ fn (s: mut Walk)->callback(
     b.result = result
     b.fact_key = key
     s.doubted = s.doubted || child.doubted
-    if child.reason != 0 {
+    if !child.running() {
         // What it stopped at may rest on a proof that a later pass loses.
         for slot in 0..<s.locals.len() {
             if child.locals[slot].read && child.locals[slot].state.present != 0 {
@@ -430,26 +434,26 @@ fn (s: mut Walk)->callback(
         s.loop_reports.items->append(own child.loop_reports.items)
         return s->missing_value(t)
     }
-    if child.refusal != 0 && child.reports.items.len() != 0 && s.settles_captures(child, outer) {
+    if child.has_refusal() && child.reports.items.len() != 0 && s.settles_captures(child, outer) {
         // What refuses the anonymous function refuses the body around it.
         s.reports.items->append(own child.reports.items)
         s.skipped = s.skipped || child.skipped
         return s->refuse(child.refusal)
     }
-    if stands && s.reason == 0 && s.settles_captures(child, outer) {
+    if stands && s.running() && s.settles_captures(child, outer) {
         let first: diag::Diagnostic = child.reports.items[child.first_held()]
         if call != null && s.told_first(b, src, a, call, false) {
             s.failure.told = diag::LineCol{ line: first.line, col: first.col }
         }
         s.reports.items->append(own child.reports.items)
-        return s->stop(child.reason)
+        return s->stop_for(child.reason)
     }
-    if child.reason != 0 || body == null {
+    if !child.running() || body == null {
         // Its reports stay behind: what it told is not told here.
-        if child.reason == 1128 {
-            child.reason = 1742
+        if child.reason.statement_recovery() {
+            child.reason = Stop.Other{ site: 1742 }
         }
-        s->stop(child.reason)
+        s->stop_for(child.reason)
         if !s.again {
             s->child_word(child)
         }
@@ -508,7 +512,7 @@ fn (s: mut Walk)->callback(
         }
         if parent.once && l.state.once == 1 && l.once_issue == 0 && !l.state.live {
             s->unset_capture(b, src, a, child.captured_unset, slot, e.start)
-            if s.reason != 0 {
+            if !s.running() {
                 return checked::ERR
             }
         } else if (
@@ -535,18 +539,18 @@ fn (s: mut Walk)->callback(
             return checked::ERR
         }
         if !s->record_read(path, false, true) {
-            if s.reason == 100 {
+            if s.reason == Stop.BlockedAccess {
                 s->captured_held(b, src, a, anon, path)
             } else if !s->moved_capture(b, src, a, e, call, slot + 1) {
-                s->stop(51)
+                s->stop_for(Stop.UnavailableValue)
             }
         }
         s->pass_borrow(path)
         // A captured view holds its entire backing binding for the call,
         // including siblings of the field that supplied the view.
         let root: usize = s->hold_owners(s.origin(path))
-        if s.reason != 0 {
-            if s.reason == 52 && s.loans.len() != 0 {
+        if !s.running() {
+            if s.reason == Stop.LoanConflict && s.loans.len() != 0 {
                 let last: usize = s.loans.len() - 1
                 let prior: WalkLoan = s.loans[last]
                 if prior.depth == s.depth && prior.write && s.root(prior.path) == root {
@@ -1276,7 +1280,7 @@ fn (s: mut Walk)->callback_inference_error(
     generic: checked::Type,
 ) bool {
     let label: ?String = b.callback_label(src, f.slot)
-    if s.reason != 0 || label == null {
+    if !s.running() || label == null {
         return false
     }
     for i, q in f.type_params {
