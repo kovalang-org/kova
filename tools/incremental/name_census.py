@@ -144,8 +144,18 @@ def heads(text):
             yield m.start(2) + field.start(1), m.start(2) + field.end(1), 'field-head'
         if m[1] != b'enum':
             continue
-        for arm in re.finditer(rb'(?m)^    (\w+)(?:,| \{)', m[2]):
-            yield m.start(2) + arm.start(1), m.start(2) + arm.end(1), 'variant-head'
+        # Only commas outside payloads and mark arguments start another variant.
+        depth = 0
+        at_head = True
+        for offset, part in tokens(m[2]):
+            if at_head and re.fullmatch(WORD, part):
+                start = m.start(2) + offset
+                yield start, start + len(part), 'variant-head'
+            if part in (b'{', b'(', b'['):
+                depth += 1
+            elif part in (b'}', b')', b']'):
+                depth -= 1
+            at_head = depth == 0 and part == b','
 
 
 def scan(path, text, table, counts, exceptions=(), show=None, std=False, complete=None):

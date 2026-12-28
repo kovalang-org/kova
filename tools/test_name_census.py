@@ -6,14 +6,36 @@ from tempfile import TemporaryDirectory
 import re
 import unittest
 
-from incremental.name_census import census
+from incremental.name_census import census, heads
 
 
 class MemberTargets(unittest.TestCase):
+    def test_marks_leave_member_heads_at_the_name(self):
+        source = b'''#key("kind")
+enum Choice {
+    Outline #value("outline"),
+    // Ignored #value("ignored"),
+    Some
+    #value("some") {
+        count: u32 #key("count"),
+    },
+    Last #value("last")
+}
+'''
+        self.assertEqual(sorted((source[start:end], kind) for start, end, kind in heads(source)), [
+            (b'Last', 'variant-head'), (b'Outline', 'variant-head'), (b'Some', 'variant-head'),
+            (b'count', 'field-head'),
+        ])
+
+    def test_only_the_first_mark_matters_to_the_head(self):
+        source = b'enum Choice {\n    First #value("one") #value("two"),\n    Last\n}\n'
+        self.assertEqual([source[start:end] for start, end, _ in heads(source)], [b'First', b'Last'])
+
     def test_a_use_is_not_a_declaration(self):
         source = '''enum Choice {
-    Some {
-        count: u32,
+    Some #value("some") {
+        count:
+    Some #key("n"),
     },
 }
 
@@ -31,9 +53,10 @@ fn make() Choice {
             (root / 'a.kova').write_text(source)
             # The census requires a complete dump, even when only checking member destinations.
             complete = {m.start(): f'src/a.kova:{m.start()}-{m.end()} uses : -'.encode()
-                        for m in re.finditer(r'\b(?:Choice|Some|count|u32|Empty|make)\b', source)}
-            for kind, word in [('variant', 'Some'), ('field', 'count')]:
-                at = source.rindex(word)
+                        for m in re.finditer(r'\b(?:Choice|Some|count|Empty|make)\b', source)}
+            for kind, word, at in [('variant', 'Some', source.index('Some #key')),
+                                   ('variant', 'Some', source.rindex('Some')),
+                                   ('field', 'count', source.rindex('count'))]:
                 row = f'src/a.kova:{at}-{at + len(word)} uses {kind} {word} src/a.kova:'
                 checks = {kind.encode()}
                 rows = complete.copy()
