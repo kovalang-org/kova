@@ -632,18 +632,27 @@ fn (w: mut BodyLowering)->copy_object_with_padding(
     try w->copy_record(m, dest, source, value, extent, padding)
 }
 
+// `covered` marks padding with zero, ordinary bytes with one and the first byte of each vector
+// register with 16. The latter is a barrier to merging across field boundaries.
 fn (w: mut BodyLowering)->record_lanes(
     m: checked::Module,
     ty: checked::ValueType,
     base: u32,
     bounds: mut [65]bool,
-    covered: mut [65]bool,
+    covered: mut [65]u8,
 ) !LowerFault {
     let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, ty)
     if layout.error != null {
         return LowerFault.BadPlan
     }
     if layout == null {
+        return
+    }
+    if ty.source.is_lanes() && layout.is_home() {
+        let size = u32(layout.extent(w.graph.width).size)
+        for k in 0..<(size / 16) {
+            mark_lane(mut bounds, mut covered, base + k * 16, 16)
+        }
         return
     }
     if ty.source.is_optional() {
@@ -665,6 +674,29 @@ fn (w: mut BodyLowering)->record_lanes(
         }
     }
     let decl: ?checked::TypeDecl = m.declaration(ty.source)
+    if layout.is_home() && decl != null && decl.array != null {
+        let bytes: checked::Layout = layout.extent(w.graph.width)
+        // An array is copied in whole words, including its padding. Look at one item in isolation:
+        // only vector boundaries may split those words, not a narrow last field.
+        mark_extent(mut bounds, mut covered, base, bytes)
+        let count: u64 = decl.array
+        if count != 0 && bytes.size / count >= 16 {
+            let stride = u32(bytes.size / count)
+            let item = checked::ValueType{ source: m.field_run(decl.fields)[0].type, .. }
+            var item_bounds = [65]bool.filled(false)
+            var item_bytes = [65]u8.filled(0)
+            try w->record_lanes(m, item, 0, mut item_bounds, mut item_bytes)
+            for offset in 0..<stride {
+                if item_bytes[usize(offset)] == 16 {
+                    for i in 0..<u32(count) {
+                        let at: u32 = base + i * stride + offset
+                        mark_lane(mut bounds, mut covered, at, 16)
+                    }
+                }
+            }
+        }
+        return
+    }
     if layout.is_home() && decl != null && decl.slice == null && field_wise(m, decl) {
         let view: bool = ty.mode == checked::Mode.ReadView || ty.mode == checked::Mode.WriteView
         for i in 0..<decl.fields.count {
@@ -699,26 +731,38 @@ fn (w: mut BodyLowering)->copy_record(
     padding: Padding,
 ) !LowerFault {
     let decl: ?checked::TypeDecl = m.declaration(ty.source)
-    if w.graph.compact_copies || decl == null || !field_wise(m, decl) {
+    let array: bool = decl != null && decl.array != null && decl.array <= u64(extent.size / 16)
+    if w.graph.compact_copies || decl == null || (!array && !field_wise(m, decl)) {
         w->copy_bytes(dest, source, extent)
         return
     }
     var bounds = [65]bool.filled(false)
-    var covered = [65]bool.filled(false)
+    var covered = [65]u8.filled(0)
     try w->record_lanes(m, ty, 0, mut bounds, mut covered)
+    if array && !covered.contains(16) {
+        w->copy_bytes(dest, source, extent)
+        return
+    }
     var word: u32 = extent.alignment
     if word > 8 {
         word = 8
     }
     var at: u32 = 0
     for at < extent.size {
+        // A vector field keeps its full register width even when its alignment is one byte. The
+        // whole-word test below also stops a preceding scalar from taking its first bytes.
+        if covered[usize(at)] == 16 {
+            w->copy_lane(dest, source, at, Lane.Vec)
+            at += 16
+            continue
+        }
         var next: u32 = at + 1
         for next < extent.size && !bounds[usize(next)] {
             next += 1
         }
         var whole: bool = at % word == 0
         for b in at..<(at + word) {
-            if b >= extent.size || !covered[usize(b)] {
+            if b >= extent.size || covered[usize(b)] != 1 {
                 whole = false
             }
         }
@@ -732,10 +776,10 @@ fn (w: mut BodyLowering)->copy_record(
             }
         }
         let lane = Lane.Int{ bits: u8(width * 8), signed: false }
-        if covered[usize(at)] {
+        if covered[usize(at)] != 0 {
             // Written over the padding after it, as construction writes it.
             var gap: u32 = at + width
-            for gap < extent.size && !covered[usize(gap)] {
+            for gap < extent.size && covered[usize(gap)] == 0 {
                 gap += 1
             }
             let value: ValueId = w.graph->read_at(lane, source, at)
@@ -755,7 +799,7 @@ fn (w: mut BodyLowering)->copy_record(
 }
 
 // A scalar covers one lane, a wider value one lane per word.
-fn mark_extent(bounds: mut [65]bool, covered: mut [65]bool, at: u32, bytes: checked::Layout) {
+fn mark_extent(bounds: mut [65]bool, covered: mut [65]u8, at: u32, bytes: checked::Layout) {
     var width: u32 = u32(bytes.align)
     if width > 8 {
         width = 8
@@ -766,11 +810,14 @@ fn mark_extent(bounds: mut [65]bool, covered: mut [65]bool, at: u32, bytes: chec
 }
 
 // Mark `len` bytes from `at` as one lane.
-fn mark_lane(bounds: mut [65]bool, covered: mut [65]bool, at: u32, len: u32) {
+fn mark_lane(bounds: mut [65]bool, covered: mut [65]u8, at: u32, len: u32) {
     bounds[usize(at)] = true
     bounds[usize(at + len)] = true
     for b in at..<(at + len) {
-        covered[usize(b)] = true
+        covered[usize(b)] = 1
+    }
+    if len == 16 {
+        covered[usize(at)] = 16
     }
 }
 
