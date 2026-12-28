@@ -275,15 +275,15 @@ A later goal: kernels and firmware ([Goals](README.md#goals)). Nothing here is b
 
 ## Open questions
 
-### Question 340: the most bytes a value may take
+### Question 340: the most bytes a value may take (built as A, provisional)
 
 A type's size is the sum of its fields' sizes, so a plain tree 47 levels deep, or a long array, asks for more bytes than any machine has. Past 2^64 bytes, the compiler can't even count it. C refuses past 2^60 (clang) or 2^63 (gcc). `type-too-big` reports the first type that is too big, once.
 ```kova
 struct Big {
-    items: [4611686018427387904]u64,   // 2^65 bytes   A, B, C: type-too-big
+    items: [4611686018427387904]u64,   // 2^65 bytes   A, B, C, D: type-too-big
 }
 struct Fits {
-    bytes: [1125899906842623]u8,       // 2^50 − 1     A, C: fits   B: type-too-big
+    bytes: [1125899906842623]u8,       // 2^50 − 1     A, C: fits   B, D: type-too-big
 }
 ```
 - **A: under 2^50 bytes (1 PiB)** (recommended). This is Go's limit on a 64-bit target.
@@ -293,7 +293,11 @@ struct Fits {
   + refuses what can't be mapped here  − 5-level paging (2^56) and other targets differ
 - **C: under 2^60 bytes**. This is clang's limit.
   + refuses only what C refuses  − one C compiler's number; gcc's differs
-Why A: one number for every 64-bit target, the same as Go's, and no machine holds a value near it. The limit refuses types no program could make. It is not a memory budget. On `browser-wasm`, whose sizes have 32 bits, the limit is 2^31 bytes, more than an `isize` counts there.
+- **D: under 2^31 bytes (2 GiB) on every target**. This is what [Core](compiler/core.md) can address in one value today.
+  + one answer at the type, even for a `List` item whose native enum tag is wider than its C tag
+  − rejects working programs, even one that only passes a `?Ptr<c::struct_big>` to a C struct with a 2 GiB array
+
+Why A: naming a type need not allocate it. Report a target limit where code needs a value it cannot address. On `browser-wasm` all options require less than 2^31 bytes, so the size fits an `isize`.
 Confidence: high on having a limit, medium on the number (B would be safe).
 Easiest to reverse: any of them.
 
