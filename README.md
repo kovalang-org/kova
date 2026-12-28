@@ -125,7 +125,7 @@ Running `kova check --apply=string-join shout.kova` applies the fix automaticall
 
 ## Benchmarks
 
-Kova 0.3.0 on an AMD Ryzen 5 8600G (12 logical CPUs) running Fedora 43.
+Kova 0.3.2 on an AMD Ryzen 5 8600G (12 logical CPUs) running Fedora 43. kjq was measured with Kova 0.3.0.
 
 ### Real Programs
 
@@ -153,12 +153,12 @@ Run is 25 conversions of the [Pro Git](https://github.com/progit/progit) book in
 
 | Program | Language | Compile | Run |
 | --- | --- | --- | --- |
-| [**kmark**](https://github.com/kovalang-org/kmark) | Kova | **0.080 s** (1x) | **0.335 s** (1x) |
-| [bmd](https://github.com/anomalyco/blood/tree/dev/apps/bmd) | Blood | 5.38 s (68x) | 0.432 s (1.29x) |
-| [md4c](https://github.com/mity/md4c) | C | 2.01 s (25x) | 0.672 s (2.00x) |
-| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Rust | 4.82 s (60x) | 0.731 s (2.18x) |
-| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (97x) | 0.847 s (2.52x) |
-| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (7.12x) | 1.53 s (4.56x) |
+| [**kmark**](https://github.com/kovalang-org/kmark) | Kova | **0.069 s** (1x) | **0.323 s** (1x) |
+| [bmd](https://github.com/anomalyco/blood/tree/dev/apps/bmd) | Blood | 5.38 s (78x) | 0.432 s (1.34x) |
+| [md4c](https://github.com/mity/md4c) | C | 2.01 s (29x) | 0.672 s (2.08x) |
+| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Rust | 4.82 s (70x) | 0.731 s (2.26x) |
+| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (112x) | 0.847 s (2.62x) |
+| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (8.21x) | 1.53 s (4.74x) |
 
 #### Terminal Emulation
 
@@ -166,12 +166,12 @@ Run is the geometric mean of all 12 workloads in [vtebench](https://github.com/a
 
 | Program | Language | Compile | Run |
 | --- | --- | --- | --- |
-| [**kvt**](https://github.com/kovalang-org/kvt) | Kova | **0.064 s** (1x) | **0.079 s** (1x) |
-| [blood-vt](https://github.com/anomalyco/blood/tree/dev/pkg/vt) | Blood | 4.73 s (74x) | 0.106 s (1.35x) |
-| [libghostty-vt](https://github.com/ghostty-org/ghostty) | Zig | 34.9 s (547x) | 0.133 s (1.69x) |
-| [foot](https://codeberg.org/dnkl/foot) | C | 2.22 s (35x) | 0.242 s (3.08x) |
-| [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal) | Rust | 7.12 s (112x) | 0.284 s (3.61x) |
-| [cvt](https://github.com/charmbracelet/cvt) | Go | 1.36 s (21x) | 1.01 s (13x) |
+| [**kvt**](https://github.com/kovalang-org/kvt) | Kova | **0.057 s** (1x) | **0.076 s** (1x) |
+| [blood-vt](https://github.com/anomalyco/blood/tree/dev/pkg/vt) | Blood | 4.73 s (83x) | 0.106 s (1.40x) |
+| [libghostty-vt](https://github.com/ghostty-org/ghostty) | Zig | 34.9 s (610x) | 0.133 s (1.77x) |
+| [foot](https://codeberg.org/dnkl/foot) | C | 2.22 s (39x) | 0.242 s (3.21x) |
+| [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal) | Rust | 7.12 s (124x) | 0.284 s (3.76x) |
+| [cvt](https://github.com/charmbracelet/cvt) | Go | 1.36 s (24x) | 1.01 s (13x) |
 
 ### Build Performance
 
@@ -179,10 +179,10 @@ This benchmark spawns 16 concurrent git worktrees of a 50K-line program using al
 
 | | Kova | C++ | Rust | Zig | Go | Blood |
 | --- | --- | --- | --- | --- | --- | --- |
-| Wall time | **4.92 s**<br>(1x) | 252 s<br>(51x) | 68.6 s<br>(14x) | 101 s<br>(20x) | 411 s<br>(84x) | 43.0 s<br>(8.73x) |
-| CPU time | **49.2 s**<br>(1x) | 2,860 s<br>(58x) | 778 s<br>(16x) | 1,130 s<br>(23x) | 4,640 s<br>(94x) | 483 s<br>(9.83x) |
-| Peak memory | **0.592 GiB**<br>(1x) | 11.9 GiB<br>(20x) | 4.65 GiB<br>(7.87x) | 2.37 GiB<br>(4.01x) | 4.98 GiB<br>(8.43x) | 4.42 GiB<br>(7.47x) |
-| Disk (uncompressed) | **37.3 MiB**<br>(1x) | 962 MiB<br>(26x) | 2,140 MiB<br>(57x) | 10,200 MiB<br>(273x) | 6,490 MiB<br>(174x) | 1,930 MiB<br>(52x) |
+| Wall time | **4.69 s**<br>(1x) | 252 s<br>(54x) | 68.6 s<br>(15x) | 101 s<br>(21x) | 411 s<br>(88x) | 43.0 s<br>(9.16x) |
+| CPU time | **44.5 s**<br>(1x) | 2,860 s<br>(64x) | 778 s<br>(17x) | 1,130 s<br>(25x) | 4,640 s<br>(104x) | 483 s<br>(11x) |
+| Peak memory | **0.826 GiB**<br>(1x) | 11.9 GiB<br>(14x) | 4.65 GiB<br>(5.64x) | 2.37 GiB<br>(2.87x) | 4.98 GiB<br>(6.04x) | 4.42 GiB<br>(5.35x) |
+| Disk (uncompressed) | **40.7 MiB**<br>(1x) | 962 MiB<br>(24x) | 2,140 MiB<br>(53x) | 10,200 MiB<br>(250x) | 6,490 MiB<br>(160x) | 1,930 MiB<br>(47x) |
 
 For methodology and reproduction steps, see [SWARM-HEADLINE.md](bench/results/SWARM-HEADLINE.md) and [bench/build_compare/REPORT.md](bench/build_compare/REPORT.md#50k-development-loop).
 
@@ -192,8 +192,8 @@ This benchmark takes the geometric mean across 9 workloads run on one CPU (`sort
 
 | | Kova | C | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- | --- |
-| Wall time | **1x** | 1.09x | 1.15x | 1.03x | 1.01x | 1.55x |
-| Peak memory | 1x | 1.57x | 1.67x | 1.59x | **0.72x** | 2.00x |
+| Wall time | **1x** | 1.11x | 1.17x | 1.04x | 1.03x | 1.57x |
+| Peak memory | 1x | 1.58x | 1.68x | 1.59x | **0.72x** | 1.95x |
 
 For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE.md).
 

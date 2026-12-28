@@ -12,11 +12,11 @@ Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: 
 
 ## Results
 
-Kova 0.3.0 on 27 December 2026: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
+kmark and kvt with Kova 0.3.2 on 28 December 2026, kjq with Kova 0.3.0 and all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
 
 | Program | Language | Implementation | Build wall | Build CPU | CPU/wall | Build speed | Run wall | Run CPU | Run speed | Correct |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Markdown to HTML | Kova | kmark | 0.07964 | 0.1035 | 1.30 | 25.2× | 0.3355 | 0.3304 | 2× | 1 / 1 |
+| Markdown to HTML | Kova | kmark | 0.06907 | 0.09237 | 1.34 | 29× | 0.3229 | 0.3182 | 2.08× | 1 / 1 |
 | Markdown to HTML | Blood | bmd | 5.381 | 10.72 | 1.99 | 0.373× | 0.4324 | 0.4278 | 1.55× | 1 / 1 |
 | Markdown to HTML | C | md4c | 2.006 | 1.978 | 0.99 | 1× | 0.6723 | 0.6663 | 1× | 1 / 1 |
 | Markdown to HTML | Rust | pulldown-cmark+simd | 4.817 | 5.498 | 1.14 | 0.416× | 0.7308 | 0.7243 | 0.92× | 1 / 1 |
@@ -27,7 +27,7 @@ Kova 0.3.0 on 27 December 2026: AMD Ryzen 5 8600G, Fedora 43, median of three re
 | JSON filtering | Blood | bjq | 16.08 | 34.47 | 2.14 | 0.756× | 0.1796 | 0.1777 | ≤ 2.06× | 32 / 38 |
 | JSON filtering | C | jq | 12.15 | 12.29 | 1.01 | 1× | 0.3691 | 0.367 | 1× | 37 / 38 |
 | JSON filtering | Go | gojq | 1.058 | 3.24 | 3.06 | 11.5× | 0.3719 | 0.3688 | ≤ 0.993× | 37 / 38 |
-| Terminal emulation | Kova | kvt | 0.06376 | 0.07808 | 1.22 | 34.8× | 0.0787 | 0.07834 | 3.08× | 12 / 12 |
+| Terminal emulation | Kova | kvt | 0.0572 | 0.06939 | 1.21 | 38.8× | 0.07552 | 0.07518 | 3.21× | 12 / 12 |
 | Terminal emulation | Blood | blood-vt | 4.731 | 9.6 | 2.03 | 0.469× | 0.106 | 0.1055 | 2.29× | 12 / 12 |
 | Terminal emulation | Zig | libghostty-vt | 34.87 | 52.8 | 1.51 | 0.0636× | 0.1334 | 0.1328 | 1.81× | 12 / 12 |
 | Terminal emulation | C | foot | 2.217 | 2.689 | 1.21 | 1× | 0.2421 | 0.2412 | 1× | 12 / 12 |
