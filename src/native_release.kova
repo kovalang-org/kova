@@ -572,11 +572,6 @@ fn (d: mut ReleaseDemand)->run_passes(
                 return NativeFault.Verify{ row: job.row, fault: change.error }
             }
             let edited: bool = change
-            if clock != null {
-                // Specialisation can promote the callee first.
-                let elapsed: u64 = clock() - started - (d.report.ns - nested)
-                d.report->record(i, pass, edited, elapsed, counts)
-            }
             if pass == core::Pass.Promote {
                 promoted = edited
             } else if pass == core::Pass.Inline {
@@ -596,6 +591,47 @@ fn (d: mut ReleaseDemand)->run_passes(
                     try job.verify_edit(mut d.audit.inputs, d.audit.layouts)
                 }
                 indexed = false
+                if (
+                    pass == core::Pass.Inline
+                    && config.passes.has(core::Pass.Memory)
+                    && config.passes.has(core::Pass.SimplifyAfterPromote)
+                    && config.simplify.known_joins
+                    && job.graph.inst_rows().len() <= usize(store.large_ops)
+                    && opt::memory_candidate(job.graph, false)
+                    && opt::aggregate_join_candidate(job.graph)
+                ) {
+                    // Expose writes before memory numbering. Threading one test can put its
+                    // successor on a single incoming path; allow one more round.
+                    var again = opt::Simplify.new()
+                    again.require_threading = true
+                    for _ in 0..<2 {
+                        try job.index(sig.inputs, mut ix)
+                        if (
+                            !again->run(
+                                job.graph,
+                                mut job.payloads,
+                                mut ix,
+                                sig.inputs,
+                                config.simplify,
+                                false,
+                                mut next,
+                                mut counts.simplify,
+                            )
+                        ) {
+                            indexed = true
+                            break
+                        }
+                        mem::swap(mut job.graph, mut next)
+                        if d.audit != null {
+                            try job.verify_edit(mut d.audit.inputs, d.audit.layouts)
+                        }
+                    }
+                }
+            }
+            if clock != null {
+                // Specialisation can promote the callee first.
+                let elapsed: u64 = clock() - started - (d.report.ns - nested)
+                d.report->record(i, pass, edited, elapsed, counts)
             }
             if d.recorder != null {
                 d.recorder->stage(job, pass.name(), edited)

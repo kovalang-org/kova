@@ -1,0 +1,135 @@
+import std
+import std::testing
+
+const REJECT: u64 = 1_000_000
+
+struct Record<T> {
+    code: u32,
+    index: u32,
+    payload: T,
+}
+
+enum StepError implements std::Error {
+    Missing,
+}
+
+fn (r: Record<T: std::Clone>).decode() ?Record<T> {
+    if (r.code & 3) == 0 {
+        return null
+    }
+    return Record<T>{ code: r.code >> 2, index: r.index, payload: r.payload.clone() }
+}
+
+fn (r: Record<T: std::Clone>).parse() Record<T>!StepError {
+    let decoded: ?Record<T> = r.decode()
+    if decoded == null {
+        return StepError.Missing
+    }
+    return decoded
+}
+
+fn (r: Record<T: std::Clone>).normalize() Record<T>!StepError {
+    var row: Record<T> = try r.parse()
+    row.code += 1
+    return row
+}
+
+fn (r: Record<T: std::Clone>).prepare() Record<T>!StepError {
+    var row: Record<T> = try r.normalize()
+    row.code *= 2
+    return row
+}
+
+fn total_short(rows: []Record<[3]u64>) u64 {
+    var sum: u64 = 0
+    for row in rows {
+        let made: Record<[3]u64>!StepError = row.prepare()
+        if made.error != null {
+            sum += REJECT
+            continue
+        }
+        sum += u64(made.code) + made.payload[usize(made.index)]
+    }
+    return sum
+}
+
+fn total_long(rows: []Record<[25]u64>) u64 {
+    var sum: u64 = 0
+    for row in rows {
+        let made: Record<[25]u64>!StepError = row.prepare()
+        if made.error != null {
+            sum += REJECT
+            continue
+        }
+        sum += u64(made.code) + made.payload[usize(made.index)]
+    }
+    return sum
+}
+
+// Change the word that is read, and its neighbour, after the copy.
+fn total_changed(rows: []Record<[7]u64>) u64 {
+    var sum: u64 = 0
+    for row in rows {
+        let made: Record<[7]u64>!StepError = row.prepare()
+        if made.error != null {
+            sum += REJECT
+            continue
+        }
+        var mine: Record<[7]u64> = made
+        mine.payload[usize(mine.index)] += 100
+        mine.payload[(usize(mine.index) + 1) % 7] = 9
+        sum += u64(mine.code) + mine.payload[usize(mine.index)]
+        sum += mine.payload[(usize(mine.index) + 1) % 7]
+        sum += row.payload[usize(row.index)]
+    }
+    return sum
+}
+
+fn kept(rows: []Record<[7]u64>) List<Record<[7]u64>> {
+    var out = List<Record<[7]u64>>.new()
+    for row in rows {
+        let made: Record<[7]u64>!StepError = row.prepare()
+        if made.error == null {
+            out->push(made)
+        }
+    }
+    return out
+}
+
+test "a struct passed through optional and error results keeps its fields and every rejection" {
+    let short: [_]Record<[3]u64> = [
+        Record<[3]u64>{ code: 5, index: 0, payload: [10, 20, 30] },
+        Record<[3]u64>{ code: 8, index: 1, payload: [40, 50, 60] },
+        Record<[3]u64>{ code: 15, index: 2, payload: [70, 80, 90] },
+    ]
+    // Codes 4 and 8, words 10 and 90, one rejection.
+    testing::expect(total_short(short) == 112 + REJECT)
+    testing::expect(total_short(short[1..<2]) == REJECT)
+    testing::expect(total_short(short[..<1]) == 14)
+    testing::expect(total_short([]) == 0)
+}
+
+test "the last word of a struct longer than three cache lines" {
+    var words = [25]u64.filled(1)
+    words[24] = 77
+    let long: [_]Record<[25]u64> = [
+        Record<[25]u64>{ code: 4, index: 24, payload: words },
+        Record<[25]u64>{ code: 7, index: 24, payload: words },
+        Record<[25]u64>{ code: 7, index: 0, payload: words },
+    ]
+    testing::expect(total_long(long) == REJECT + (4 + 77) + (4 + 1))
+}
+
+test "changing the copy leaves the source alone, and a struct moved whole is complete" {
+    let rows: [_]Record<[7]u64> = [
+        Record<[7]u64>{ code: 5, index: 6, payload: [1, 2, 3, 4, 5, 6, 7] },
+        Record<[7]u64>{ code: 4, index: 0, payload: [1, 2, 3, 4, 5, 6, 7] },
+        Record<[7]u64>{ code: 9, index: 2, payload: [1, 2, 3, 4, 5, 6, 7] },
+    ]
+    testing::expect(total_changed(rows) == (4 + 107 + 9 + 7) + REJECT + (6 + 103 + 9 + 3))
+    let out: List<Record<[7]u64>> = kept(rows)
+    testing::expect(out.len() == 2 && out[0].code == 4 && out[1].code == 6)
+    testing::expect(out[0].index == 6 && out[1].index == 2)
+    testing::expect(out[0].payload == [1, 2, 3, 4, 5, 6, 7])
+    testing::expect(out[1].payload == [1, 2, 3, 4, 5, 6, 7])
+}

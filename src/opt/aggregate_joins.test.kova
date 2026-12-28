@@ -1,0 +1,51 @@
+import std::testing
+import kova_compiler::core
+
+// Splicing can leave a narrow presence tag inside a wider zero store, followed by a pointer select.
+// Two non-null addresses must not compare equal by their nullness.
+test "a partially zeroed optional threads only a test against null" {
+    for against_null in [true, false] {
+        var b = PassGraph.of([Lane.Bool], WORD)
+        let slot: ValueId = memory_slot(mut b.g, 16)
+        let none: ValueId = b.g->emit(Lane.Ptr, Op.Pnull)
+        let other: ValueId = memory_slot(mut b.g, 16)
+        let miss: BlockId = b.g->block([])
+        let hit: BlockId = b.g->block([])
+        let join: BlockId = b.g->block([])
+        let yes: BlockId = b.g->block([])
+        let no: BlockId = b.g->block([])
+        b->branch(FIRST, miss, hit)
+        b->begin(miss)
+        b.g->write_at(slot, 8, b->word(0))
+        b->jump(join, [])
+        b->begin(hit)
+        b.g->write_at(slot, 10, b->literal(Lane.Bool, 1))
+        b->jump(join, [])
+        b->begin(join)
+        let tag: ValueId = b.g->read_at(Lane.Bool, slot, 10)
+        let ptr: ValueId = b.g->emit(Lane.Ptr, Op.Select{ cond: tag, yes: slot, no: none })
+        var rhs: ValueId = other
+        if against_null {
+            rhs = none
+        }
+        b->branch(b->compare(Comparison.Ne, ptr, rhs), yes, no)
+        b->begin(yes)
+        b->ret(b->word(1))
+        b->begin(no)
+        b->ret(b->word(0))
+        let out: Simplified = try b->simplify(SimplifyParts{ known_joins: true, .. }, false)
+        if against_null {
+            testing::expect(out.counts.threaded == 2)
+            let entry: Term = out.b.g.term_at(core::ENTRY)
+            match entry {
+                Term.Branch => {
+                    testing::expect(out.b.constant(out.b.returned(entry.yes)) == 0)
+                    testing::expect(out.b.constant(out.b.returned(entry.no)) == 1)
+                }
+                _ => panic("the result still depends on the input")
+            }
+        } else {
+            testing::expect(out.counts.threaded == 0)
+        }
+    }
+}

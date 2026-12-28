@@ -7,6 +7,30 @@ import kova_compiler::core
 
 const MAX_TEST_OPS: usize = 12
 
+// Screen before building an index. A fill may set the tag read in a short join test several blocks
+// later. The threading walk, not this screen, must prove the value on each incoming edge.
+pub fn aggregate_join_candidate(g: core::Graph) bool {
+    var filled = false
+    var tested = false
+    for b in g.block_rows() {
+        for row in g.inst_rows()[usize(b.insts.start)..<b.insts.end()] {
+            match row.op {
+                Op.MemFill => filled = true
+                Op.Load => {
+                    if usize(b.insts.count) <= MAX_TEST_OPS && g.lane(result_of(row)) == Lane.Bool {
+                        tested = true
+                    }
+                }
+                _ => {}
+            }
+            if filled && tested {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 // A branch edge taken: its condition and the side.
 struct EdgeTest {
     cond: ValueId,
@@ -804,7 +828,19 @@ fn (s: Simplify).join_bits(
     }
     let r: ValueId = s.value(v)
     let ty: Lane = g.lane(r)
-    if !small_int(ty) {
+    if ty == Lane.Ptr {
+        // Pointer results represent nullness only. A comparison below must have a literal null
+        // operand; neither a comparison of two addresses nor a conversion can read this as bits.
+        if !s.aggregate_joins {
+            return null
+        }
+        if s.is_null(g, ix, r) {
+            return 0
+        }
+        if s.root(g, ix, r).in_slot(g, 0) {
+            return 1
+        }
+    } else if !small_int(ty) {
         return null
     }
     let lit: ?u64 = s.literal(g, ix, r)
@@ -825,7 +861,15 @@ fn (s: Simplify).join_bits(
     match op {
         Op.Compare => {
             let t: Lane = g.lane(op.pair[0])
-            if !small_int(t) {
+            if t == Lane.Ptr {
+                if (
+                    !s.aggregate_joins
+                    || (op.kind != Comparison.Eq && op.kind != Comparison.Ne)
+                    || (!s.is_null(g, ix, op.pair[0]) && !s.is_null(g, ix, op.pair[1]))
+                ) {
+                    return null
+                }
+            } else if !small_int(t) {
                 return null
             }
             let x: ?u64 = s.join_bits(g, p, ix, j, op.pair[0], fuel - 1)
@@ -849,6 +893,9 @@ fn (s: Simplify).join_bits(
             return s.join_bits(g, p, ix, j, op.no, fuel - 1)
         }
         Op.Convert => {
+            if ty == Lane.Ptr || g.lane(op.value) == Lane.Ptr {
+                return null
+            }
             let x: ?u64 = s.join_bits(g, p, ix, j, op.value, fuel - 1)
             if x == null {
                 return null
@@ -892,12 +939,13 @@ fn (s: Simplify).join_load(
     disp: u32,
     ty: Lane,
 ) ?u64 {
-    let lane: ?Root = s.closed_lane(g, ix, pointer, disp, ty.bytes(g.width))
+    let lane: ?Root = s.join_lane(g, ix, pointer, disp, ty.bytes(g.width))
     if lane == null {
         return null
     }
     // The join itself must contain no writes. From the incoming edge, stop at the first possible
-    // clobber or an ambiguous path.
+    // clobber or an ambiguous path. Only skip a write if disjointness is proved; an unknown alias
+    // kills the fact even when its offset and stored type happen to match.
     var at: BlockId = j.from
     var fuel: usize = 24
     for _ in 0..<MAX_STEPS {
@@ -917,7 +965,23 @@ fn (s: Simplify).join_load(
                     if !s.may_alias(g, ix, dest, stored.bytes(g.width), lane, ty.bytes(g.width)) {
                         continue
                     }
-                    if stored != ty || !dest.exact || !dest.slot || dest.offset != lane.offset {
+                    if (
+                        s.aggregate_joins
+                        && dest.exact
+                        && dest.slot
+                        && dest.id == lane.id
+                        && dest.range(stored.bytes(g.width)).holds(lane.range(ty.bytes(g.width)))
+                        && s.literal(g, ix, op.value) == 0
+                    ) {
+                        return 0
+                    }
+                    if (
+                        stored != ty
+                        || !dest.exact
+                        || !dest.slot
+                        || dest.id != lane.id
+                        || dest.offset != lane.offset
+                    ) {
                         return null
                     }
                     return s.literal(g, ix, op.value)
@@ -951,7 +1015,11 @@ fn (s: Simplify).join_load(
                     }
                     return null
                 }
-                // A closed slot has no markers and cannot reach a call.
+                Op.Lifetime, Op.Call, Op.CallIndirect, Op.ForeignCall, Op.RuntimeCall => {
+                    if ix.slot_use(lane.id) != SlotUse.Closed {
+                        return null
+                    }
+                }
                 _ => {}
             }
         }
@@ -1033,13 +1101,18 @@ fn (s: mut Simplify)->skippable_join(
             let op: Op = row.op
             match op {
                 Op.Iconst, Op.SlotAddr, Op.PtrAdd, Op.Convert, Op.Select => {}
+                Op.Pnull => {
+                    if !s.aggregate_joins {
+                        return Skip{ .. }
+                    }
+                }
                 Op.Compare => {
                     if g.lane(op.pair[0]).is_float() {
                         return Skip{ .. }
                     }
                 }
                 Op.Load => {
-                    if s.closed_lane(g, ix, op.pointer, op.disp, g.lane_bytes(r)) == null {
+                    if s.join_lane(g, ix, op.pointer, op.disp, g.lane_bytes(r)) == null {
                         return Skip{ .. }
                     }
                 }
@@ -1165,11 +1238,13 @@ fn (s: mut Simplify)->note_under(g: Graph, ix: Index, at: BlockId, v: ValueId) {
     s.under[usize(v.index)] = u
 }
 
-fn (s: Simplify).closed_lane(g: Graph, ix: Index, pointer: ValueId, disp: u32, bytes: u32) ?Root {
+// Outside splice cleanup an unexposed slot may have escaped. The backward walk then stops at calls
+// and lifetime markers, even if no store explicitly names the slot.
+fn (s: Simplify).join_lane(g: Graph, ix: Index, pointer: ValueId, disp: u32, bytes: u32) ?Root {
     let lane: Root = s.place(g, ix, pointer, disp)
     if (
         !lane.in_slot(g, bytes)
-        || ix.slot_use(lane.id) != SlotUse.Closed
+        || (!s.aggregate_joins && ix.slot_use(lane.id) != SlotUse.Closed)
         || g.slot_rows()[usize(lane.id)].exposed
     ) {
         return null

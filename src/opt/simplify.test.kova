@@ -486,16 +486,21 @@ enum TagWrite implements std::Equality {
     Disjoint,
     Deep,
     ReadOut,
+    CallBefore,
+    CallAfter,
+    Marker,
+    Alias,
     UsedAfter,
 }
 
-// A zeroed closed home's tag is tested at a join, with `write` after the fill on that edge. Returns
-// what the arm the edge threads to returns (1 present, 0 absent), or null when it still goes
-// through the test.
+// A zeroed home's tag is tested at a join, with `write` after the fill on that edge. Returns what
+// the arm the edge threads to returns (1 present, 0 absent), or null when it still goes through the
+// test.
 fn (write: TagWrite).known_tag() ?u64!core::Fault {
     let byte: Lane = core::STATUS
     var b = PassGraph.of([Lane.Bool], WORD)
-    let base: ValueId = memory_slot(mut b.g, 16)
+    let slot: core::SlotId = b.g->add_slot(core::SlotRow{ size: 16, alignment: 8, stored: 0, .. })
+    let base: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
     let tag: ValueId = b->address(base, b->word(8))
     let other: ValueId = memory_slot(mut b.g, 16)
     let miss: BlockId = b.g->block([])
@@ -505,9 +510,18 @@ fn (write: TagWrite).known_tag() ?u64!core::Fault {
     let absent: BlockId = b.g->block([])
     b->branch(FIRST, miss, hit)
     b->begin(miss)
+    if write == TagWrite.CallBefore {
+        b->call(0, [base], 1)
+    }
     b.g->fill_at(base, 0, b->literal(byte, 0), 16)
     match write {
-        TagWrite.None, TagWrite.UsedAfter => {}
+        TagWrite.None, TagWrite.UsedAfter, TagWrite.CallBefore => {}
+        TagWrite.CallAfter => b->call(0, [base], 1)
+        TagWrite.Marker => b.g->effect(Op.Lifetime{ slot: slot, live: true })
+        TagWrite.Alias => {
+            let dest: ValueId = b.g->emit(Lane.Ptr, Op.Select{ cond: FIRST, yes: tag, no: other })
+            b.g->write_at(dest, 0, b->literal(Lane.Bool, 1))
+        }
         TagWrite.SameType => b.g->write_at(tag, 0, b->literal(Lane.Bool, 1))
         TagWrite.Narrower => b.g->write_at(tag, 0, b->literal(byte, 1))
         TagWrite.CopyIn => b.g->copy_at(base, 0, other, 0, 16)
@@ -562,6 +576,10 @@ test "a known tag threads its join only when nothing between may change it" {
     testing::expect(try TagWrite.SameType.known_tag() == 1)
     testing::expect(try TagWrite.Disjoint.known_tag() == 0)
     testing::expect(try TagWrite.ReadOut.known_tag() == 0)
+    testing::expect(try TagWrite.CallBefore.known_tag() == 0)
+    testing::expect(try TagWrite.CallAfter.known_tag() == null)
+    testing::expect(try TagWrite.Marker.known_tag() == null)
+    testing::expect(try TagWrite.Alias.known_tag() == null)
     testing::expect(try TagWrite.Narrower.known_tag() == null)
     testing::expect(try TagWrite.CopyIn.known_tag() == null)
     testing::expect(try TagWrite.NonzeroFill.known_tag() == null)
