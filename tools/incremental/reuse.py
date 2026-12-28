@@ -142,6 +142,7 @@ BODIES = re.compile(r'^reuse: \d+ bodies checked, ', re.M)
 WORK = re.compile(r'/kova-objects-[0-9a-f]+(?:/\.work-[0-9a-f]+)?')  # where C is compiled and linked, which a linker's error names
 # How many calls fit on the stack isn't the program's: where it begins differs from run to run of one binary.
 OVERFLOW = re.compile(r'(panic: stack overflow at .*(?:\n +in .*)*)')
+RECHECK = 'reuse: recheck after marks\n'
 FIRST = re.compile(r'^reuse: index: ', re.M)
 AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constant|literal|member|new|said)\b ?(.*)$', re.M)
 
@@ -348,7 +349,7 @@ class Runner:
     def stored(self, way):
         return [path for path in sorted(self.stores[way].rglob('*')) if path.is_file()]
 
-    def run(self, edit, *, way=None, fill=False):
+    def run(self, edit, *, way=None, fill=False, mark_rounds=None):
         """Clean, or reusing by `way`. `fill`: in the directory whose build fills the store."""
         root = self.first if fill or edit.here else self.other
         command = edit.by or self.command
@@ -360,6 +361,8 @@ class Runner:
         cwd = root / edit.cwd
         (cwd / '.git').write_text(f'gitdir: {self.git}\n')
         env = self.env | (switches(self.stores[way], way) if reuse else switches(self.stores['record'], on=False))
+        if mark_rounds is not None:
+            env['KOVA_INTERNAL_TIDY'] = str(mark_rounds)
         if reuse and self.program.limits:
             env['KOVA_INTERNAL_REUSE_MIN'] = '1'
         if command in ('check', 'build') and not reuse and self.program.proves:
@@ -390,7 +393,7 @@ class Runner:
         return Result(parts, ''.join(REPORT.findall(err)))
 
 
-def index_unlike(runner, edit):
+def index_unlike(runner, edit, report):
     """What in the index that a slice just left isn't as a check of the whole program leaves it, but for the largest type,
     of which a slice only knows that there was one, and `LIVE`: a slice leaves it on a body that nothing leads to any
     more, as each later change of what it holds is followed, and may not know of one that is led to now, which a later
@@ -410,7 +413,10 @@ def index_unlike(runner, edit):
     runner.stores['index'] = own.parent / 'store-whole'
     runner.stores['index'].mkdir()
     try:
-        runner.run(edit, way='index')
+        # A recheck can use another worktree's index of the marked text without writing one.
+        # Compare the index that was actually written, not a later repair of the same input.
+        written, _, after = report.rpartition('reuse: index: written')
+        runner.run(edit, way='index', mark_rounds=written.count(RECHECK) if RECHECK in after else None)
         if not runner.stored('index'):
             return ['a check of the whole program leaves no index']
         whole, path = left()
@@ -502,11 +508,19 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     wrong = []
     # A check that finds no index is a first one, and says of the index that it leaves instead.
     # One that ends before its bodies, as at a dependency that isn't there, has nothing to say.
-    checks = BODIES.search(clean.report) and has_package(edit.files)
-    said = counts['full'] + counts['sliced']
-    # A build says it of each of its programs.
-    if checks and (command == 'check' or not edit.alone) and (said != 1 if command == 'check' else not said) and (edit.one_body or not FIRST.search(reused.report)):
-        wrong.append('it must say once that it checked a slice, or everything and why: ' + (reused.report.strip() or 'nothing'))
+    # Adding marks starts another indexed check, unlike growing a slice within one check.
+    # A build says how it went for each of its programs, so it can have several verdicts.
+    if (command == 'check' or not edit.alone) and has_package(edit.files):
+        passes = clean.report.split(RECHECK)
+        reused_passes = reused.report.split(RECHECK)
+        if len(passes) != len(reused_passes):
+            wrong.append(f'expected {len(passes)} checks, got {len(reused_passes)}')
+        for first, later in zip(passes, reused_passes):
+            if not BODIES.search(first) or (not edit.one_body and FIRST.search(later)):
+                continue
+            said = len(FULL.findall(later)) + len(SLICE.findall(later))
+            if not said or (command == 'check' and said != 1):
+                wrong.append('it must say once that it checked a slice, or everything and why: ' + (later.strip() or 'nothing'))
     # A slice with a part left out says what the program doesn't, and is right to give up at that.
     if before is not None and not os.environ.get('KOVA_LANE_DROP') and re.search(r'^reuse: full: said (?!refused)', reused.report, re.M):
         wrong += unfound(clean, reused.report, before, edit.files)
@@ -675,7 +689,7 @@ class Lanes:
         if edit.renew and not what and command == 'check' and way == 'index' and not merged:
             wrong.append('the slice must leave an index')
         if merged:
-            wrong += index_unlike(runner, edit)
+            wrong += index_unlike(runner, edit, reused.report)
             counts['merged'] = 1
         # Such a build is a clean one, so nothing else shows it. Where that has no image either, the program is why.
         if clean.parts['exit'] == 0:

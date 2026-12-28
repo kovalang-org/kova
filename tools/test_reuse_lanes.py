@@ -186,6 +186,14 @@ class ReuseLanesTest(unittest.TestCase):
         for report in ('', part + whole, 'reuse: index: written\n'):
             self.assertIn('it must say once', faults(report))
         self.assertEqual(faults('reuse: index: written\n', one_body=False), '')
+        # One verdict per check, even if the first pass wrote an index before adding marks.
+        clean = 'reuse: 30 bodies checked, 0 skipped\n'
+        twice = clean + reuse.RECHECK + clean
+        marked = part + 'reuse: index: written\n' + reuse.RECHECK
+        self.assertEqual(faults(marked + part, clean=twice, one_body=False), '')
+        self.assertIn('it must say once', faults(marked, clean=twice, one_body=False))
+        self.assertIn('it must say once', faults(part + part + reuse.RECHECK, clean=twice))
+        self.assertIn('expected 2 checks', faults(part, clean=twice))
         # It ended before its bodies.
         self.assertEqual(faults('', 1, clean=''), '')
         # A file without a package keeps nothing.
