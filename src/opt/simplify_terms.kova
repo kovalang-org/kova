@@ -206,7 +206,7 @@ fn (s: mut Simplify)->thread_bool_branches(g: Graph, p: Payloads, ix: Index) {
             continue
         }
         let arg: ValueId = p.values(args)[join.k]
-        let known: ?bool = s.edge_literal(g, ix, b, arg)
+        let known: ?bool = s.edge_literal(g, p, ix, b, arg)
         let next: Term
         if known != null {
             let target: BlockId
@@ -328,6 +328,47 @@ fn (s: mut Simplify)->branch_to(
     return Term.Branch{ cond: cond, yes: yes, no: no }
 }
 
+// A spliced return can supply a literal to a continuation parameter.
+// Joining the blocks substitutes it only after branch decisions are made.
+fn (s: Simplify).branch_bits(g: Graph, p: Payloads, ix: Index, cond: ValueId) ?u64 {
+    var v: ValueId = s.value(cond)
+    for _ in 0..<MAX_STEPS {
+        let d: Def = ix.definition(v) ?? core::Def{ .. }
+        if d.order != 0 || v.index < s.inputs {
+            return s.literal(g, ix, v)
+        }
+        let preds: []BlockId = ix.preds(d.block)
+        if preds.len() == 0 || preds.len() > 2 {
+            return null
+        }
+        var term: Term = g.term_at(preds[0])
+        if preds.len() == 2 {
+            // Both inputs come only from one fork. If it now jumps to
+            // the join, that jump carries the only remaining argument.
+            let a: []BlockId = ix.preds(preds[0])
+            let b: []BlockId = ix.preds(preds[1])
+            if a.len() != 1 || b.len() != 1 || a[0] != b[0] {
+                return null
+            }
+            let chosen: ?Term = s.terms[usize(a[0].index)]
+            if chosen == null {
+                return null
+            }
+            term = chosen
+        }
+        match term {
+            Term.Jump => {
+                if term.to != d.block {
+                    return null
+                }
+                v = s.value(p.values(term.args)[usize(v.index - g.basic(d.block).params.start)])
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
 fn (s: mut Simplify)->decide(g: Graph, p: Payloads, ix: Index, b: BlockId, old: Term) Term {
     match old {
         Term.Switch => {
@@ -352,7 +393,7 @@ fn (s: mut Simplify)->decide(g: Graph, p: Payloads, ix: Index, b: BlockId, old: 
         }
         Term.Branch => {
             if s.parts.branches {
-                let bits: ?u64 = s.literal(g, ix, old.cond)
+                let bits: ?u64 = s.branch_bits(g, p, ix, old.cond)
                 if bits != null {
                     s.counts.resolved += 1
                     let to: BlockId
@@ -1271,8 +1312,8 @@ fn (s: mut Simplify)->forward(g: Graph, to: BlockId) BlockId {
 
 // The value `v` has at the end of `b`, when it is a `bool` literal or the
 // condition of a branch every path to `b` takes one way.
-fn (s: Simplify).edge_literal(g: Graph, ix: Index, b: BlockId, v: ValueId) ?bool {
-    let lit: ?u64 = s.literal(g, ix, v)
+fn (s: Simplify).edge_literal(g: Graph, p: Payloads, ix: Index, b: BlockId, v: ValueId) ?bool {
+    let lit: ?u64 = s.branch_bits(g, p, ix, v)
     if lit != null {
         return (lit & 1) != 0
     }
