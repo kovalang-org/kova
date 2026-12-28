@@ -775,7 +775,7 @@ class Layout(Images):
         rows = [(body, 'dev'), *((fixtures / name, 'dev') for name in ('wide_record', 'large_array', 'many_arguments',
                                                                        'many_arguments_mixed'))]
         self.pairs(rows)
-        for name, message in (('wide_layout', b'has a value of more than 2 GiB'),
+        for name, message in (('wide_layout', b'has a value of 2 GiB or more'),
                               ('wide_frame', b'needs a stack frame of more than 2 GiB')):
             source, cwd = fixtures / name, out / f'wide-{name}'
             arg, banner = self.fixture(source, source)

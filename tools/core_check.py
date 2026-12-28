@@ -1810,7 +1810,7 @@ def layout(check):
     # slots add up past it is found only once the body is built. Both are the
     # target's limit, reported as the user's error: not a cast failure, wrong
     # offsets or an internal error.
-    for name, limit in (('wide_layout', b'`big` has a value of more than 2 GiB'),
+    for name, limit in (('wide_layout', b'`big` has a value of 2 GiB or more'),
                         ('wide_frame', b'`big` needs a stack frame of more than 2 GiB')):
         source = ROOT / 'tools/core_cases' / name
         path = out / ('wide-' + name)
