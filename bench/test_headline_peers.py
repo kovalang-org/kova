@@ -14,11 +14,17 @@ class Refresh(unittest.TestCase):
         self.base.pop('peers', None)
         self.live = copy.deepcopy(self.base)
         self.live['config']['lanes'] = list(h.LANES[:2])
+        for package in self.live['prepare']['packages'].values():
+            for lane in h.LANES[2:]:
+                del package['lanes'][lane]
         for row in self.live['results'].values():
+            for lane in h.LANES[2:]:
+                del row['checks'][lane], row['spread'][0][lane]
             row['samples'] = [s for s in row['samples'] if s['lane'] in h.LANES[:2]]
         self.row = next(iter(self.live['results'].values()))
 
     def test_only_control_and_kova_live(self):
+        self.assertIn('two programs', h.render(self.live))
         result = peers.refresh(self.base, self.live)
         self.assertEqual(h.medians(result, 'wall_ns'), h.medians(self.base, 'wall_ns'))
         page = h.render(result)
@@ -32,10 +38,14 @@ class Refresh(unittest.TestCase):
         self.assertIsNone(peers.refresh(self.base, self.live))
 
     def test_dont_chain_drift(self):
-        anchor = peers.control(self.base)
-        anchor[next(iter(anchor))] *= .95
-        self.base['peers'] = dict(control=anchor)
-        self.assertIsNone(peers.refresh(self.base, self.live))
+        first = copy.deepcopy(self.live)
+        for data, factor in ((first, 1.006), (self.live, 1.012)):
+            for sample in next(iter(data['results'].values()))['samples']:
+                if sample['lane'] == peers.CONTROL:
+                    sample['wall_ns'] *= factor
+        refreshed = peers.refresh(self.base, first)
+        self.assertEqual(refreshed['peers']['control'], peers.control(self.base))
+        self.assertIsNone(peers.refresh(refreshed, self.live))
 
     def test_missing_round(self):
         self.row['samples'].pop()
