@@ -286,6 +286,8 @@ On x86-64 Linux, `--candidate KOVA` takes the path to the native compiler binary
 
 `core-acceptance` runs the shape probes in both tiers with lowered verification, without an LLVM oracle. It requires the checked-heap tests and programs, sanitized system-linked tests and C hosts. The downloadable `acceptance.jsonl` records the compiler digest, arguments and backend report for each action.
 
+Its [zero-cost step](../zero_cost/check.py) compares two ways of doing the same work in release builds for Linux x86-64 and arm64. Run it alone with `python3 tools/zero_cost/check.py "$KOVA"` and QEMU user mode (`qemu-user`, version 8.1 or newer). Each program runs the idiom (`a`) or its hand-written twin (`b`). QEMU traces one instruction per block; subtracting a shorter run removes startup and setup. The answers must agree between twins and change with the trip count. Each longer run must add at least 1,000 instructions so a folded loop cannot pass on startup noise. If the idiom costs over 2% more, fix the compiler, not the idiom. There is no stored count to refresh.
+
 For single-lane diagnostics, `main --candidate KOVA --only LANE` also works from a linked checkout and accepts `--at` on a topic commit. The lane must test the candidate. The shared lock and detached checkout still apply.
 
 `verdicts.json` maps each lane to its compiler lines under `compilers` (empty if none). The lane's section in `REPORT.md` shows the same SHA-256 and `--version` output, including on failure or reuse. A lane with two compilers lists both. The driver checks the digests again before accepting a run. The terminal summary names the lanes that used the candidate. Run the driver tests with `python3 tools/test.py fast --only py-gate`.

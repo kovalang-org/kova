@@ -185,7 +185,10 @@ def setup(directory, *, archive=False):
                            env=dict(os.environ, **BREW_ENV))
             output('GITHUB_PATH', str(LINUXBREW / 'opt/openssl@3/bin'))
         subprocess.run(['sudo', 'apt-get', 'update', '-qq'], check=True)
-        subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', '--no-install-recommends', *PACKAGES], check=True)
+        packages = PACKAGES
+        if only == 'core-acceptance' or not only and os.environ.get('SHARD') == 'suites' and os.environ['TIER'] == 'full':
+            packages = [*packages, 'qemu-user']
+        subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', '--no-install-recommends', *packages], check=True)
         subprocess.run(['sudo', 'tee', '/etc/apparmor.d/bwrap'], input=BWRAP_PROFILE, text=True,
                        stdout=subprocess.DEVNULL, check=True)
         subprocess.run(['sudo', 'apparmor_parser', '--replace', '/etc/apparmor.d/bwrap'], check=True)

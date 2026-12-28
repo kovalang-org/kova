@@ -923,7 +923,7 @@ def plan(cfg):
             ('std-pack', 'Python native case pass with verified candidate packs'),
             ('std-pack-diff', 'images with packed code against images from source, and what release callers are told of it'),
             ('release-compile', 'ordinary release compilations, chunks of 24; lowered verification'),
-            ('core-acceptance', 'executed shape probes in both tiers with lowered verification'),
+            ('core-acceptance', 'shape probes in both tiers with lowered verification; release instruction pairs'),
             ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
             ('facts-probes', 'ownership and native probes, and random programs by `check` and by `check` with the facts a build reads'),
@@ -2020,7 +2020,7 @@ def route_checks(g, kova, checks, runs, check_paths):
             if jobs > 1:
                 argv.extend(['--jobs', str(jobs)])
             timings = g.tmp / 'facts-native/native-probes.tsv' if lane == 'facts-probes' and mode == 'native' else None
-            receipt = {'core-acceptance': acceptance / 'acceptance.jsonl', 'core-lox': lox_receipt}.get(lane, timings)
+            receipt = {'core_acceptance.py': acceptance / 'acceptance.jsonl', 'core_lox.py': lox_receipt}.get(script, timings)
             prepare = partial(checked_runtime, g, lane, kova) if lane == 'core-lox' else None
             step = g.run(lane, mode, argv, kind=kind, cpus=jobs, prepare=prepare, evidence=(receipt,) if receipt else ())
             errors = step.errors()
@@ -2031,7 +2031,7 @@ def route_checks(g, kova, checks, runs, check_paths):
                     shutil.copy2(timings, g.artifacts / lane / 'probes.tsv')
             if not errors and lane == 'core':
                 errors = verdicts.core(step.summary, kova, kova, g.tools['clang'])
-            if not errors and lane == 'core-acceptance':
+            if not errors and script == 'core_acceptance.py':
                 import core_acceptance
                 errors = core_acceptance.validate(receipt, g.identities[kova][0], g.root)
             if not errors and lane == 'core-lox':
@@ -2052,7 +2052,10 @@ def route_checks(g, kova, checks, runs, check_paths):
             ('core-acceptance', 'core_acceptance.py', ['--kova', kova, '--out', acceptance]),
             ('core-lox', 'core_lox.py', [kova, lox_work, lox_receipt])):
         if lane in runs:
-            checks[lane] = partial(scripts, lane, [('run', script, args, 'cases', 1)])
+            commands = [('run', script, args, 'cases', 1)]
+            if lane == 'core-acceptance':
+                commands.append(('zero-cost', 'zero_cost/check.py', [kova], 'cases', 1))
+            checks[lane] = partial(scripts, lane, commands)
     if 'facts' in runs:
         checks['facts'] = partial(facts_census, g, check_paths)
     if 'facts-value' in runs:

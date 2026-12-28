@@ -395,7 +395,7 @@ LANE_PATHS = {
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
     'core': r'tools/core_(?:(?:check|casebook|computed|programs)\.py$|cases/)',
-    'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
+    'core-acceptance': r'tools/(?:core_acceptance\.(?:py|json)$|zero_cost/)',
     'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
     'facts': r'(?:tools/(?:facts_check|gate/(?:check_cases|run_cases|chunks))\.py$|bench/(?:build_cost|scoreboard_inputs)\.py$)',
     **dict.fromkeys(('facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
