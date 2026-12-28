@@ -120,11 +120,13 @@ def no_huge_pages():
 
 def helper_heap():
     """How often the heap of a run's helper asked for huge pages, and gave memory back. Each request is made to take
-    20 ms, so what loading frees is free for longer than the 10 ms after which mimalloc gives it back by default."""
+    20 ms, so what loading frees is free for longer than the 10 ms after which mimalloc gives it back by default.
+    glibc's own heap, the range that `brk` moves the end of, isn't counted: on arm64 glibc asks for huge pages there
+    when it grows by 2 MiB, which the random start of that range decides."""
     # A test that ends, in the package for this run alone: the others' tests all sleep.
     ends = pkg / 'src/ends.test.kova'
     ends.write_text('import std::testing\n\ntest "ends" {\n    testing::expect(minutes() == 5)\n}\n')
-    out = subprocess.run(['strace', '-ff', '-o', work / 'trace', '-e', 'trace=execve,madvise',
+    out = subprocess.run(['strace', '-ff', '-o', work / 'trace', '-e', 'trace=execve,madvise,brk',
                           '-e', 'inject=madvise:delay_exit=20000', kova, 'test', '--name=ends'],
                          cwd=pkg, env=env, capture_output=True, text=True)
     ends.unlink()
@@ -132,7 +134,9 @@ def helper_heap():
     traces = [path.read_text() for path in work.glob('trace.*')]
     helpers = [trace for trace in traces if '--internal-native-helper' in trace]
     assert len(helpers) == 1, traces
-    return helpers[0].count('MADV_HUGEPAGE'), helpers[0].count('MADV_DONTNEED')
+    ends_of_brk = [int(end, 16) for end in re.findall(r'^brk\(.*= (0x[0-9a-f]+)', helpers[0], re.MULTILINE)]
+    asked = [int(at, 16) for at in re.findall(r'^madvise\((0x[0-9a-f]+), .*MADV_HUGEPAGE', helpers[0], re.MULTILINE)]
+    return (sum(not min(ends_of_brk) <= at < max(ends_of_brk) for at in asked), helpers[0].count('MADV_DONTNEED'))
 
 
 def ended(p, status, within=10):
