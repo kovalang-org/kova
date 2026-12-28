@@ -1,4 +1,5 @@
 import std::testing
+import kova_compiler::checked
 
 test "release simplifies after promotion with join and boolean threading" {
     let release = Config.release()
@@ -17,20 +18,29 @@ test "release simplifies after promotion with join and boolean threading" {
     try config->parse("simplify.known-joins,simplify.branch-bools")
     testing::expect(config.simplify.known_joins && config.simplify.branch_bools)
     testing::expect(!config.simplify.fold)
-    // The receipt reserves bit zero; cleanup is bit seven.
+    // The receipt reserves bit zero; cleanup is bit eight.
     testing::expect(config.passes.bits == 0x100)
     try config->parse("promote")
     testing::expect(!config.passes.has(Pass.SimplifyAfterPromote))
 }
 
 test "each optimiser switch round trips alone in the lane header" {
-    // One pass word, 28 flags and the absent out-of-line name.
-    for i in 1..<29 {
-        var header = [120]u8.filled(0)
+    let m = checked::Module.new()
+    let blank = List<u8>.filled(Config{ .. }.receipt_words(null).len(), 0)
+    let empty: String = tape_digest("lane", blank, m)
+    // Between the pass word and the absent name, each flag must affect the digest.
+    for i in 1..<(blank.len() / 4 - 1) {
+        var header: List<u8> = blank.clone()
         header[4 * i] = 1
         let config: ?Config = Config.from_receipt(header)
         testing::expect(config != null && config.receipt_words(null) == header)
+        testing::expect(tape_digest("lane", header, m) != empty)
     }
+    let named: List<u8> = Config{ .. }.receipt_words("callee")
+    let other: List<u8> = Config{ .. }.receipt_words("caller")
+    testing::expect(Config.from_receipt(named) == Config{ .. })
+    testing::expect(tape_digest("lane", named, m) != empty)
+    testing::expect(tape_digest("lane", named, m) != tape_digest("lane", other, m))
 }
 
 test "each simplify name selects only its receipt word" {
@@ -49,7 +59,7 @@ test "each simplify name selects only its receipt word" {
         "dead",
     ] {
         try config->parse("simplify.${name}")
-        var header = [120]u8.filled(0)
+        var header = List<u8>.filled(Config{ .. }.receipt_words(null).len(), 0)
         header[1] = 1
         header[4 * (3 + i)] = 1
         testing::expect(config.receipt_words(null) == header)
@@ -65,7 +75,8 @@ test "short lane headers need all rules but ignore an incomplete switch tail" {
     let short = Config{ passes: full.passes, literal_switches: true, simplify: full.simplify, .. }
     testing::expect(Config.from_receipt(bytes[..<55]) == null)
     testing::expect(Config.from_receipt(bytes[..<56]) == short)
-    testing::expect(Config.from_receipt(bytes[..<115]) == short)
-    testing::expect(Config.from_receipt(bytes[..<116]) == full)
+    let end: usize = full.receipt_words(null).len() - 4
+    testing::expect(Config.from_receipt(bytes[..<(end - 1)]) == short)
+    testing::expect(Config.from_receipt(bytes[..<end]) == full)
     testing::expect(Config.from_receipt(bytes) == full)
 }

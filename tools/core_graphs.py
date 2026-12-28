@@ -147,8 +147,8 @@ VERIFIED, GRAPH, VALUE = range(3)
 def raw_frames(data):
     """Yield each frame's join key, kind, part bytes (graph or value) and index bytes."""
     data = memoryview(data)
-    if data[:4] != b'CGI3':
-        raise ValueError('missing CGI3 header')
+    if data[:4] != b'CGI4':
+        raise ValueError('missing CGI4 header')
     offset = 4
     while offset + 4 <= len(data):
         size, = unpack_from('<I', data, offset)
@@ -165,7 +165,7 @@ def raw_frames(data):
             break
         yield (lane, ordinal), kind, (data[start:split], data[split:end])
         offset = end
-    raise ValueError(f'incomplete CGI3 frame at offset {offset}')
+    raise ValueError(f'incomplete CGI4 frame at offset {offset}')
 
 
 def row_differences(receipt, before, after):
@@ -206,7 +206,7 @@ def row_differences(receipt, before, after):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--rows-for', type=Path, metavar='TSV',
-                        help='compare CGI3 row files, keyed by this core graph receipt')
+                        help='compare CGI4 row files, keyed by this core graph receipt')
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     args = parser.parse_args()

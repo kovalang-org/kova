@@ -18,9 +18,9 @@ The ordered tape records roots and call edges, image entries, constants and reci
 
 ## Replaying graph and index rows
 
-Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI3` fixture holds the receipt's neutral rows: what each digest in the TSV stands for, in a form another implementation can write byte for byte. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
+Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI4` fixture holds the receipt's neutral rows: what each digest in the TSV stands for, in a form another implementation can write byte for byte. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
 
-After the four bytes `CGI3` come frames, then a zero word. Each frame is little-endian `u32` words: the size of the rest of the frame, the lane, the receipt ordinal, the kind, the size of the part, then the part and, for kind 0 only, the index rows. The lane and ordinal join the frame to its TSV row; the lane header's frame has ordinal `0xffffffff`. Frames follow the TSV's row order.
+After the four bytes `CGI4` come frames, then a zero word. Each frame is little-endian `u32` words: the size of the rest of the frame, the lane, the receipt ordinal, the kind, the size of the part, then the part and, for kind 0 only, the index rows. The lane and ordinal join the frame to its TSV row; the lane header's frame has ordinal `0xffffffff`. Frames follow the TSV's row order.
 
 | Kind | TSV row | Part |
 |---|---|---|

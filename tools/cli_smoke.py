@@ -1160,11 +1160,17 @@ fn main() {
     raw = (work / 'base.cgi').read_bytes()
     assert core_graphs.row_differences(base, raw, (work / 'same.cgi').read_bytes()) == []
     try:
+        core_graphs.row_differences(base, raw, b'CGI3' + raw[4:])
+    except ValueError as err:
+        assert 'missing CGI4 header' in str(err), err
+    else:
+        raise AssertionError('CGI3 receipt with a different lane header accepted')
+    try:
         core_graphs.row_differences(base, raw, raw[:-1])
     except ValueError as err:
-        assert 'incomplete CGI3' in str(err), err
+        assert 'incomplete CGI4' in str(err), err
     else:
-        raise AssertionError('truncated CGI3 receipt accepted')
+        raise AssertionError('truncated CGI4 receipt accepted')
 
     for label, changed in (('opcode', original.replace('a ^ b', 'a & b')),
                            ('operand order', original.replace('a ^ b', 'b ^ a'))):
