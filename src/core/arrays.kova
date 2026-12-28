@@ -461,13 +461,15 @@ fn (w: mut BodyLowering)->offset_item(base: ValueId, index: ValueId, stride: u32
     return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
 }
 
-// The address of one checked item, for both reads and assignment destinations.
+// The address of one checked item, for both reads and assignment destinations. A receipt lets later
+// passes read the item again instead of a copy, so an item in `raw` memory gets none.
 fn (w: mut BodyLowering)->checked_item(
     b: checked::Bodies,
     run: RunLayout,
     base: ValueId,
     index: ValueId,
     loc: checked::Loc,
+    raw: bool,
 ) ValueId!LowerFault {
     let count: ?u64 = run.inline_count
     let stride: ?u32 = run.stride
@@ -478,7 +480,7 @@ fn (w: mut BodyLowering)->checked_item(
     let guard: ?BlockId = w->check(b, Predicate.Index{ pair: [index, limit] }, loc)
     let items: ValueId = w->run_items(run, base)
     let pointer: ValueId = w->offset_item(items, index, stride)
-    if guard != null {
+    if guard != null && !raw {
         let backing: Backing
         if count != null {
             backing = Backing.Array{ count: u32(count) }
@@ -525,12 +527,14 @@ fn (w: mut BodyLowering)->array_item(
                 return null
             }
             let index: ValueId = try w->lane_of(w.graph.word(), value)
+            let raw: bool = try raw_item(m, body, frame.occurrence)
             let pointer: ValueId = try w->checked_item(
                 m.bodies,
                 frame.run,
                 base,
                 index,
                 frame.index.loc,
+                raw,
             )
             w->remember_pointee(frame.occurrence, pointer)
             let v: Repr
@@ -540,11 +544,58 @@ fn (w: mut BodyLowering)->array_item(
                 let fact: checked::ValueRow = try value_of(m.bodies, body, frame.occurrence)
                 let input = checked::ValueType{ source: fact.source, mode: fact.mode }
                 let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
-                v = try w->read_item(m, plan, ty, frame.run.item, pointer, true)
+                v = try w->read_item(m, plan, ty, frame.run.item, pointer, !raw)
             }
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, v)
         }
         _ => return LowerFault.BadFacts
+    }
+}
+
+// Whether the indexed read at `site` finds its item in raw memory: the item is part of an array,
+// and that array, through any fields and outer arrays, part of what a raw pointer points to. An
+// item of a list or slice lies in the program's own storage, wherever the list itself is.
+fn raw_item(m: checked::Module, body: Lowered, site: checked::OccId) bool!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var value: checked::ValueRow = try value_of(m.bodies, body, site)
+    for {
+        match value.backing {
+            checked::Backing.None => return false
+            checked::Backing.RawSource => return true
+            checked::Backing.Place => {}
+        }
+        var id: checked::PlaceId = value.place
+        for {
+            let place: checked::Place = rows.place(body.facts, id)
+            let p: checked::Projection
+            match place {
+                checked::Place.Projected => p = place.projection
+                _ => return false
+            }
+            match p.step {
+                checked::Step.Indirection, checked::Step.RawItem => return true
+                checked::Step.Item, checked::Step.ItemAny => {
+                    let result: ?checked::OccId = p.result
+                    if result == null {
+                        return true
+                    }
+                    let base = checked::OccId{ index: result.index + 1 }
+                    let run: checked::ValueRow = try value_of(m.bodies, body, base)
+                    let decl: ?checked::TypeDecl = m.declaration(run.source)
+                    if decl == null || decl.array == null {
+                        return false
+                    }
+                }
+                _ => {}
+            }
+            match p.base {
+                checked::ProjectionBase.Place => id = p.base.place
+                checked::ProjectionBase.Operand => {
+                    value = try value_of(m.bodies, body, p.base.operand)
+                    break
+                }
+            }
+        }
     }
 }
 
