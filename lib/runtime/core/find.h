@@ -218,9 +218,10 @@ static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, siz
 // The search for one byte (`kova_find_byte`), and for any of three, the low three of `set` (one
 // of them repeated for two, all three the same for one), under `os::regex_skip` and
 // `os::regex_skip_back`: the stretches a regex's DFA would step through in a state that every
-// character but those bytes leads back to. Every load is an aligned block of 16 bytes (32 in
-// `kova_find_any_wide_run`) that holds a byte of the range, its bytes outside the range masked
-// off (`arch/<processor>/find_byte.h` says why); a sanitized build, or a processor with no
+// character but those bytes leads back to. Every load holds a byte of the range and is an aligned
+// block of 16 bytes (32 in `kova_find_any_wide_run`), or a forward search's first 16 bytes where
+// they are in one page; its bytes outside the range are masked off
+// (`arch/<processor>/find_byte.h` says why); a sanitized build, or a processor with no
 // `kova_find_set_eq`, takes the C library's `memchr` or a loop.
 static inline __attribute__((unused)) int kova_find_in_set(uint8_t x, uint32_t set) {
     return x == (uint8_t)set || x == (uint8_t)(set >> 8) || x == (uint8_t)(set >> 16);
@@ -257,15 +258,23 @@ static __attribute__((noinline, cold, unused)) size_t kova_find_last_any_ask(con
 static inline __attribute__((unused, always_inline)) size_t kova_find_any_n(const uint8_t *items, size_t count, uint32_t set, int n) {
     enum { L = KOVA_FIND_LANE_BITS };
     const kova_find_set w = kova_find_set_of((uint8_t)set, (uint8_t)(set >> 8), (uint8_t)(set >> 16));
-    const size_t skip = (uintptr_t)items & 15;
-    const uint8_t *at = items - skip;
-    // The first block: its bytes before `items` shifted out, those past the end masked.
-    uint64_t mask = kova_find_set16(at, w, n) >> (skip * L);
-    size_t done = 16 - skip;
+    // The first 16 bytes with one load where they are in one page, so that a short range costs the
+    // same wherever it starts; else the first block, its bytes before `items` shifted out. Those
+    // past the end are masked. The next block is aligned either way.
+    uint64_t mask;
+    size_t done = 16;
+    if (__builtin_expect(((uintptr_t)items & 4095) <= 4096 - 16, 1)) {
+        mask = kova_find_eqs_mask(kova_find_set_eq_any(items, w, n));
+    } else {
+        const size_t skip = (uintptr_t)items & 15;
+        mask = kova_find_set16(items - skip, w, n) >> (skip * L);
+        done -= skip;
+    }
     if (count < done) mask &= ((uint64_t)1 << (count * L)) - 1;
     if (mask != 0) return (size_t)__builtin_ctzll(mask) / L;
     if (count <= done) return count;
-    at += 16;
+    const uint8_t *at = (const uint8_t *)(((uintptr_t)items + 16) & ~(uintptr_t)15);
+    done = (size_t)(at - items);
     // Four whole blocks at a time, one test for all 64 bytes, to the end or, in a range that
     // goes on for 128 bytes past its first `KOVA_FIND_WIDE_FROM`, to there (`to`), and then on
     // with the processor's wider blocks where it has them; one test of the loop's end either
@@ -420,7 +429,7 @@ static inline __attribute__((unused)) size_t kova_find_any(const uint8_t *items,
 // `count` when there is none. `items` may be NULL when `count` is 0.
 //
 // Where the range holds 16 bytes, the first 16 are one load inside it, with nothing to mask: most
-// of a JSON document's strings end there, and an aligned block costs a dozen instructions more.
+// of a JSON document's strings end there, and the page test and the mask cost a dozen instructions.
 static inline __attribute__((unused)) size_t kova_find_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b) {
 #ifdef KOVA_FIND_LANE_BITS
     const uint32_t set = (uint32_t)a | (uint32_t)b << 8;

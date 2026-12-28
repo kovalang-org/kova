@@ -9,12 +9,14 @@
 // (`kova_find_pair`, under `core/find.h`). Self-contained: `core/find_test.c` compiles it with
 // `core/find.h` alone.
 //
-// Every load of the byte search is an aligned block of 16 bytes (32 with AVX2) that holds at
-// least one byte of the range, so none crosses into a page the range doesn't touch: the bytes
-// before the start and past the end it reads lie in the first and the last byte's own blocks,
-// and their matches are masked off. Those reads are outside the object, which AddressSanitizer
-// reports and ThreadSanitizer may take for a race, so a sanitized build, or a target with no
-// SSE2, calls the C library's `memchr`, which the sanitizers check by the range alone.
+// Every load of the byte search holds at least one byte of the range, and is an aligned block of
+// 16 bytes (32 with AVX2) or 16 bytes in one page, so none crosses into a page the range doesn't
+// touch: the bytes before the start and past the end it reads lie in the first and the last
+// byte's own pages, and their matches are masked off. Those reads are outside the object, which
+// AddressSanitizer reports and ThreadSanitizer may take for a race, so a sanitized build, or a
+// target with no SSE2, calls the C library's `memchr`, which the sanitizers check by the range
+// alone. Valgrind lets an aligned load pass a block's end, but reports the unaligned one where
+// text ends a block of C's own `malloc`; it doesn't see the blocks of Kova's heap.
 
 #include <stddef.h>
 #include <stdint.h>

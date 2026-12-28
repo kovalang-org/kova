@@ -11,10 +11,11 @@
 // each: narrowing each 16-bit pair of lanes by 4 bits (`shrn`) gives 4 bits a byte in 64, and a
 // byte's index is the first set bit's over 4.
 //
-// As on x86-64, every load of the byte search is an aligned 16-byte block that holds at least
-// one byte of the range, so none crosses into a page the range doesn't touch, and its matches
-// outside the range are masked off; a sanitized build, which would report those reads, calls
-// the C library's `memchr`.
+// As on x86-64, every load of the byte search holds at least one byte of the range, and is an
+// aligned 16-byte block or 16 bytes in one 4 KiB page, so none crosses into a page the range
+// doesn't touch, and its matches outside the range are masked off; a sanitized build, which
+// would report those reads, calls the C library's `memchr`. Memory tagging, in a process that
+// turns it on, stops an unaligned load that passes the end of a block of C's own `malloc`.
 
 #include <stddef.h>
 #include <stdint.h>

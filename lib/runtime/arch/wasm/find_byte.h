@@ -3,8 +3,9 @@
 // last): `i8x16.bitmask` gathers a compare's lanes into one bit each. Written with the C compiler's
 // vector types. Self-contained: `core/find_test.c` compiles it with `core/find.h` alone.
 //
-// Every load of the byte search is an aligned 16-byte block that holds at least one byte of the range,
-// so none passes the end of the memory, whose size is a multiple of 64 KiB.
+// Every load of the byte search holds at least one byte of the range, and is an aligned 16-byte block
+// or 16 bytes in one 4 KiB page, so none passes the end of the memory, whose size is a multiple of
+// 64 KiB.
 
 #include <stddef.h>
 #include <stdint.h>
