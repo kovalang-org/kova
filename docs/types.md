@@ -230,4 +230,4 @@ test "slices" {
 
 - For a slice, `=` copies into a range; compound assignments such as `buf[..<n] += xs` are `run-op`. Change individual items in a loop instead.
 - A float slice's `sum()` accumulates eight partial sums (item `i` into partial `i % 8`), then combines them by halving. This fixed order may round differently from a left-to-right loop. See also `kova doc simd-vectors`.
-- An `own []T` parameter takes the items of an owned array or list, not its storage. Pass the whole run onward, as `List<T>.from(items)` does. You can read individual items, but you can't take or change individual items, borrow them with `mut`, or bind the run to a `let`. For concrete plain data use `[]T`, not `own []T`.
+- An `own []T` parameter takes the items of an owned array or list, not its storage. From a borrowed list, array or slice it copies plain items; for items that own data, pass `xs.clone()`. Pass the whole run onward, as `List<T>.from(items)` does. You can read individual items, but you can't take or change individual items, borrow them with `mut`, or bind the run to a `let`. For concrete plain data use `[]T`, not `own []T`.
