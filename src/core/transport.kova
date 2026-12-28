@@ -2,6 +2,7 @@
 //! still uses ordinary addresses and result homes.
 
 import std::mem
+import kova_compiler::target
 
 // The bound shape of a private entry: its logical shape with any transported homes replaced by
 // lanes. A generated entry can use an untransported shape.
@@ -238,6 +239,31 @@ fn (g: mut Graph)->store_leaf(base: ValueId, leaf: TransportLeaf, value: ValueId
     g->write_at(base, leaf.offset, value)
 }
 
+// Stores a result lane over the padding after it too, so that a wide read of the home (a copy of an
+// aggregate) finds one whole value instead of old bytes beside a new tag.
+fn (g: mut Graph)->store_result(base: ValueId, home: TransportHome, k: usize, value: ValueId) {
+    let leaf: TransportLeaf = home.parts.leaves[k]
+    let lane: Lane = leaf.lane
+    if (
+        leaf.offset % 8 != 0
+        || leaf.offset + 8 > home.size
+        || g.width != target::Width.Bits64
+        || !lane.widens_arm()
+        || lane.bytes(g.width) == 8
+    ) {
+        g->store_leaf(base, leaf, value)
+        return
+    }
+    for j, other in home.parts.leaves[0..<home.parts.count] {
+        if j != k && other.offset / 8 == leaf.offset / 8 {
+            g->store_leaf(base, leaf, value)
+            return
+        }
+    }
+    let wide: ValueId = g->emit(Lane.Int{ bits: 64, signed: false }, Op.Convert{ value: value })
+    g->write_at(base, leaf.offset, wide)
+}
+
 // Load the argument lanes before the call, then store each result lane as it is extracted. A scalar
 // result keeps `keep` on the calls-only path.
 fn (g: mut Graph)->transport_call<M: Remap>(
@@ -277,11 +303,11 @@ fn (g: mut Graph)->transport_call<M: Remap>(
     let op = Op.Call{ call: p->add_call(bound) }
     if result != null && dest != null {
         let first: ValueId = g->emit(result.parts.leaves[0].lane, op)
-        g->store_leaf(dest, result.parts.leaves[0], first)
+        g->store_result(dest, result, 0, first)
         for k in 1..<result.parts.count {
             let leaf: TransportLeaf = result.parts.leaves[k]
             let value: ValueId = g->emit(leaf.lane, Op.CallLane{ call: first, lane: u8(k) })
-            g->store_leaf(dest, leaf, value)
+            g->store_result(dest, result, k, value)
         }
     } else if keep != null {
         g.insts->push(Inst{ result: keep, op: op })

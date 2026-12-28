@@ -6,8 +6,9 @@ import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::target
 
-const MAX_TRANSPORT_LEAVES: usize = 3
-// Of those, how many may be as wide as a pointer or wider.
+// Results can use four caller-clobbered registers. Arguments compete with other live inputs.
+const MAX_TRANSPORT_LEAVES: usize = 4
+// Of an argument's, how many may be as wide as a pointer or wider.
 const MAX_TRANSPORT_WORDS: usize = 2
 
 struct TransportLeaf {
@@ -70,7 +71,7 @@ fn (p: mut Plan)->plan_transport(
     let start: u32 = p.transport.homes.next()
     let result_home: ?TransportHome
     if has_home {
-        result_home = try p.transport_home(m, result)
+        result_home = try p.transport_result(m, result)
         // The hidden result address is in the logical parameters too.
         p.transport.homes->add(null)
     } else {
@@ -144,13 +145,26 @@ fn (p: mut Plan)->transport_shape(
 }
 
 fn (p: Plan).transport_home(m: checked::Module, ty: checked::ValueType) ?TransportHome!PlanFault {
+    return try p.transport_for(m, ty, false)
+}
+
+fn (p: Plan).transport_result(m: checked::Module, ty: checked::ValueType) ?TransportHome!PlanFault {
+    return try p.transport_for(m, ty, p.width == target::Width.Bits64)
+}
+
+// `wide`: up to four leaves, and arms of unequal widths at one offset share the wider lane.
+fn (p: Plan).transport_for(
+    m: checked::Module,
+    ty: checked::ValueType,
+    wide: bool,
+) ?TransportHome!PlanFault {
     let l: ?ValueLayout = try p.value_layout(m, ty)
     if l == null || !l.is_home() {
         return null
     }
     let bytes: checked::Layout = l.extent(p.width)
-    let parts: ?TransportParts = try p.transport_parts(m, ty)
-    if parts == null || !parts.travels(p.width) {
+    let parts: ?TransportParts = try p.transport_parts(m, ty, wide)
+    if parts == null || !parts.travels(p.width, wide) {
         return null
     }
     return TransportHome{ size: u32(bytes.size), alignment: u32(bytes.align), parts: parts }
@@ -184,7 +198,11 @@ enum TransportRead {
     Sort,
 }
 
-fn (p: Plan).transport_parts(m: checked::Module, ty: checked::ValueType) ?TransportParts!PlanFault {
+fn (p: Plan).transport_parts(
+    m: checked::Module,
+    ty: checked::ValueType,
+    wide: bool,
+) ?TransportParts!PlanFault {
     var work = List<TransportRead>.new()
     var arms = List<TransportParts>.new()
     arms->push(TransportParts{ .. })
@@ -254,7 +272,7 @@ fn (p: Plan).transport_parts(m: checked::Module, ty: checked::ValueType) ?Transp
             TransportRead.EndArm => {
                 let nested: TransportParts = arms[top]
                 arms->pop()
-                if !arms[top - 1]->merge(nested, p.width) {
+                if !arms[top - 1]->merge(nested, p.width, wide) {
                     return null
                 }
             }
@@ -384,14 +402,20 @@ fn (a: TransportLeaf).offset_before(b: TransportLeaf) bool {
     return a.offset < b.offset
 }
 
-fn (p: TransportParts).travels(width: target::Width) bool {
+fn (p: TransportParts).travels(width: target::Width, wide: bool) bool {
+    if p.count == 0 || p.count > MAX_TRANSPORT_LEAVES {
+        return false
+    }
+    if wide {
+        return true
+    }
     var words: usize = 0
     for leaf in p.leaves[0..<p.count] {
         if leaf.lane.bytes(width) >= word_bytes(width) {
             words += 1
         }
     }
-    return p.count > 0 && p.count <= MAX_TRANSPORT_LEAVES && words <= MAX_TRANSPORT_WORDS
+    return p.count <= 3 && words <= MAX_TRANSPORT_WORDS
 }
 
 fn (p: mut TransportParts)->add(leaf: TransportLeaf) bool {
@@ -403,7 +427,7 @@ fn (p: mut TransportParts)->add(leaf: TransportLeaf) bool {
     return true
 }
 
-fn (p: mut TransportParts)->merge(arm: TransportParts, width: target::Width) bool {
+fn (p: mut TransportParts)->merge(arm: TransportParts, width: target::Width, wide: bool) bool {
     for x in arm.leaves[0..<arm.count] {
         var shared: bool = false
         for k in 0..<p.count {
@@ -414,14 +438,18 @@ fn (p: mut TransportParts)->merge(arm: TransportParts, width: target::Width) boo
             ) {
                 continue
             }
-            if x.offset != y.offset || x.lane.bytes(width) != y.lane.bytes(width) {
+            if x.offset != y.offset || (!wide && x.lane.bytes(width) != y.lane.bytes(width)) {
                 return false
             }
             if x.lane != y.lane {
-                p.leaves[k].lane = Lane.Int{ bits: u8(x.lane.bytes(width) * 8), signed: false }
+                var bytes: u32 = x.lane.bytes(width)
+                if y.lane.bytes(width) > bytes {
+                    bytes = y.lane.bytes(width)
+                }
+                p.leaves[k].lane = Lane.Int{ bits: u8(bytes * 8), signed: false }
             }
             shared = true
-            break
+            // A wider arm must not straddle a second leaf.
         }
         if !shared && !p->add(x) {
             return false
