@@ -22,11 +22,13 @@ returns 1 on a mismatch). The axes are where native lowering declined valid prog
 - view-returning std calls (`Map.get` of a scalar, `->at(k)->push`, `mut ->get`) in and out of
   `lock`;
 - a view returned from inside a loop (`?String in x`, `?Rec in b` through a user iterator);
+- vector operations in a loop (one seed in four): wrapping, bitwise and compares, on constants from
+  before the loop or written in place, the item, earlier results, and one value as both operands;
 - value types: `??u64`, `String!E` with a borrowed success and `try`, `?String!E` in `for let`,
   a `[]u64` view result, interfaces (read and `mut`), `for let` over `?Rec` pops.
 
 A run checks and tests each program (`kova test --release --internal-checked-heap .`, again under
-`--sanitize=thread` if it spawns, and `kova run --release .` if it has a `main`), and sorts it:
+`--sanitize=thread` if it spawns, as development code if it has vectors, and `kova run --release .` if it has a `main`), and sorts it:
 
 - pass: every assertion held;
 - FINDING: a wrong value, a panic, a sanitizer or checking-heap report, a signal, a timeout, or a
@@ -947,6 +949,79 @@ class ValueUnit:
         raise KeyError(w)
 
 
+VECTORS = {"u8": 16, "i8": 16, "u16": 8, "i16": 8, "u32": 4, "i32": 4}
+WRAPPING = {"+%": lambda a, b: a + b, "-%": lambda a, b: a - b,
+            "&": lambda a, b: a & b, "|": lambda a, b: a | b, "^": lambda a, b: a ^ b}
+COMPARES = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
+            "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
+
+
+@dataclass
+class VectorUnit:
+    """Vector operations in a loop, on its item, constants from before the loop or written in place, and earlier results."""
+    lane: str
+    xs: tuple           # whole vectors
+    before: tuple       # the constants defined before the loop
+    steps: tuple        # (operator, left, right), an operand: ("x" | "before" | "place" | "step", index or value)
+
+    def tags(self):
+        return {"unit": "vector:" + self.lane, "inner": "-", "outer": "-", "context": "plain",
+                "acts": [op for op, _, _ in self.steps], "reads_outer": False, "state": [],
+                "equal": any(a == b for _, a, b in self.steps)}
+
+    def decls(self):
+        return set()
+
+    def state_decl(self, name):
+        return ""
+
+    def params(self, name):
+        return [("lanes", f"[]{self.lane}")]
+
+    def setup(self, name):
+        return [f"let lanes: [_]{self.lane} = [{', '.join(map(str, self.xs))}]"], ["lanes"]
+
+    def body(self, name):
+        n = VECTORS[self.lane]
+        ty = f"{self.lane}x{n}"
+
+        def text(o):
+            return {"x": "x", "before": f"c{o[1]}", "place": f"{ty}.filled({o[1]})", "step": f"v{o[1]}"}[o[0]]
+
+        used = sorted({o[1] for _, *pair in self.steps for o in pair if o[0] == "before"})
+        L = ['var d = ""', *(f"let c{i} = {ty}.filled({self.before[i]})" for i in used),
+             f"var acc = {ty}.filled(0)", "var at: usize = 0", "for at < lanes.len() {",
+             f"    let x = {ty}.load(lanes[at..<(at + {n})])", "    acc = acc ^ x"]
+        for i, (op, a, b) in enumerate(self.steps):
+            value = f"{text(a)} {op} {text(b)}"
+            if op in COMPARES:
+                value = f"({value}).select(x, {ty}.filled(1))"
+            L += [f"    let v{i}: {ty} = {value}", f"    acc = (acc +% acc) ^ v{i}"]
+        return [*L, f"    at += {n}", "}", 'd->append("${acc}")']
+
+    def expected(self):
+        bits, n = int(self.lane[1:]), VECTORS[self.lane]
+
+        def wrap(v):
+            v &= (1 << bits) - 1
+            return v - (1 << bits) if self.lane[0] == "i" and v >> (bits - 1) else v
+
+        acc = [0] * n
+        for at in range(0, len(self.xs), n):
+            x, done = self.xs[at:at + n], []
+            acc = [wrap(p ^ q) for p, q in zip(acc, x)]
+            for op, *pair in self.steps:
+                a, b = ({"x": lambda _: x, "before": lambda i: [self.before[i]] * n, "place": lambda c: [c] * n,
+                         "step": lambda i: done[i]}[o[0]](o[1]) for o in pair)
+                if op in COMPARES:
+                    v = [q if COMPARES[op](s, t) else 1 for s, t, q in zip(a, b, x)]
+                else:
+                    v = [wrap(WRAPPING[op](s, t)) for s, t in zip(a, b)]
+                done.append(v)
+                acc = [wrap(wrap(p + p) ^ q) for p, q in zip(acc, v)]
+        return f"[{', '.join(map(str, acc))}]"
+
+
 # ---------------------------------------------------------------------------------------------
 # Programs
 
@@ -961,6 +1036,9 @@ class Prog:
 
     def spawns(self):
         return any(getattr(u, "context", "") == "spawn" for u in self.units)
+
+    def vectors(self):
+        return any(isinstance(u, VectorUnit) for u in self.units)
 
     def io(self, u):
         return getattr(u, "context", "") == "spawn"
@@ -1058,6 +1136,32 @@ def gen_value(r, d):
     return ValueUnit(d, what, src, extra)
 
 
+def gen_vector(r):
+    lane = r.pick(list(VECTORS))
+    bits = int(lane[1:])
+    low = -(1 << (bits - 1)) if lane[0] == "i" else 0
+    high = low + (1 << bits) - 1
+
+    def number():
+        return r.pick([low, low + 1, 0, 1, 34, high // 2, high - 1, high, low + r.below(1 << bits), low + r.below(1 << bits)])
+
+    steps = []
+
+    def operand():
+        kind = r.pick(["x", "before", "before", "place", "step"])
+        if kind == "step" and not steps:
+            kind = "before"
+        return (kind, {"x": lambda: 0, "before": lambda: r.below(3), "place": number,
+                       "step": lambda: r.below(len(steps))}[kind]())
+
+    for _ in range(2 + r.below(5)):
+        a = operand()
+        op = r.pick([*WRAPPING, *COMPARES])
+        steps.append((op, a, a if r.below(100) < 20 else operand()))
+    xs = tuple(number() for _ in range(VECTORS[lane] * (1 + r.below(3))))
+    return VectorUnit(lane, xs, tuple(number() for _ in range(3)), tuple(steps))
+
+
 def program(seed):
     r = Random(seed)
     n = 1 + (r.below(100) < 30)
@@ -1068,6 +1172,10 @@ def program(seed):
         units.append(gen_loop(r, d) if x < 65 else gen_find(r, d) if x < 80 else gen_value(r, d))
     placement = ["test" if r.below(100) < 25 else "fn" for _ in units]
     main = n == 1 and placement[0] == "fn" and r.below(100) < 12
+    if seed % 4 == 0:
+        # Its own numbers, so that the units before it stay as they were.
+        units.append(gen_vector(Random(seed ^ 0x7665_6374_6F72)))
+        placement.append("fn")
     return Prog(units, placement, main)
 
 
@@ -1165,7 +1273,7 @@ def write_package(pkg, files):
         (pkg / 'src' / name).write_text(text)
 
 
-def check_and_run(kova, pkg, env, files, spawns, has_main, route, known, facts=None):
+def check_and_run(kova, pkg, env, files, spawns, has_main, route, known, facts=None, vectors=False):
     actions = []
 
     def invoke(argv):
@@ -1194,6 +1302,8 @@ def check_and_run(kova, pkg, env, files, spawns, has_main, route, known, facts=N
     runs = [["test", "--release", "--internal-checked-heap", *flags, "."]]
     if spawns:
         runs.append(["test", "--release", "--sanitize=thread", *flags, "."])
+    if vectors:
+        runs.append(["test", *flags, "."])  # development code selects vector constants its own way
     if has_main:
         runs.append(["run", "--release", *flags, "."])
     for argv in runs:
@@ -1252,7 +1362,8 @@ def attempt(kova, scratch, prog, route, known, facts=None):
     else:
         pkg = scratch.take()
     try:
-        return check_and_run(kova, pkg, scratch.env, render(prog), prog.spawns(), prog.main, route, known, facts)
+        return check_and_run(kova, pkg, scratch.env, render(prog), prog.spawns(), prog.main, route, known, facts,
+                             prog.vectors())
     finally:
         if facts is None:
             scratch.give(pkg)
@@ -1297,6 +1408,12 @@ def smaller(prog):
                 yield put(replace(u, outer=False))
             if len(u.prefixes) > 1:
                 yield put(replace(u, prefixes=u.prefixes[:1]))
+        if isinstance(u, VectorUnit):
+            n = VECTORS[u.lane]
+            if len(u.steps) > 1:
+                yield put(replace(u, steps=u.steps[:-1]))
+            if len(u.xs) > n:
+                yield put(replace(u, xs=u.xs[:n]))
 
 
 def minimise(kova, scratch, prog, route, known, sig, budget=40):
