@@ -703,8 +703,12 @@ fn (c: FitsClaim).bears(g: Graph, _: Payloads, ix: Index, _: WordIdentity, t: Te
 fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
     match op {
         Op.Arithmetic => {
-            let l: ?u64 = s.literal(g, ix, op.pair[0])
-            let r: ?u64 = s.literal(g, ix, op.pair[1])
+            let a: ValueId = s.value(op.pair[0])
+            let b: ValueId = s.value(op.pair[1])
+            let left: ?Op = s.def_op(g, ix, a)
+            let right: ?Op = s.def_op(g, ix, b)
+            let l: ?u64 = constant_bits(left)
+            let r: ?u64 = constant_bits(right)
             if ty.is_float() {
                 if l == null || r == null {
                     return null
@@ -720,8 +724,14 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
                     return Fold.Rewrite{ op: rotl }
                 }
             }
+            if op.kind == Arithmetic.Sub || op.kind == Arithmetic.Add {
+                let rest: ?Fold = s.cancel(op.kind, a, b, left, right)
+                if rest != null {
+                    return rest
+                }
+            }
             // The count of `xs[i..<(i + 16)]` is 16.
-            let apart: ?u64 = ix.difference(g, op.kind, [s.value(op.pair[0]), s.value(op.pair[1])])
+            let apart: ?u64 = ix.difference(g, op.kind, [a, b])
             if apart != null {
                 return konst(ty, apart)
             }
@@ -937,6 +947,41 @@ fn (s: Simplify).fold_vector(
         }
         null, _ => return null
     }
+}
+
+fn (s: Simplify).cancel(kind: Arithmetic, a: ValueId, b: ValueId, left: ?Op, right: ?Op) ?Fold {
+    // Cancel values modulo the lane width. The checks are separate terminators and still see their
+    // original operands, even if nobody needs the result.
+    match left {
+        Op.Arithmetic => {
+            if kind == Arithmetic.Sub && left.kind == Arithmetic.Add {
+                if s.value(left.pair[0]) == b {
+                    return Fold.Value{ value: s.value(left.pair[1]) }
+                }
+                if s.value(left.pair[1]) == b {
+                    return Fold.Value{ value: s.value(left.pair[0]) }
+                }
+            }
+            if kind == Arithmetic.Add && left.kind == Arithmetic.Sub && s.value(left.pair[1]) == b {
+                return Fold.Value{ value: s.value(left.pair[0]) }
+            }
+        }
+        null, _ => {}
+    }
+    match right {
+        Op.Arithmetic => {
+            if right.kind == Arithmetic.Sub {
+                if kind == Arithmetic.Sub && s.value(right.pair[0]) == a {
+                    return Fold.Value{ value: s.value(right.pair[1]) }
+                }
+                if kind == Arithmetic.Add && s.value(right.pair[1]) == a {
+                    return Fold.Value{ value: s.value(right.pair[0]) }
+                }
+            }
+        }
+        null, _ => {}
+    }
+    return null
 }
 
 // `(x << k) | (x >> (w - k))` of an unsigned `x` is a rotation left by `k`: each shift's literal
