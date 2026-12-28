@@ -1,3 +1,4 @@
+import std::testing
 import kova_compiler::core
 
 // The upper word of `a * b`.
@@ -227,6 +228,59 @@ test "signed division of arbitrary words" {
                 xs->push(seed)
             }
             division->check(seed, xs)
+        }
+    }
+}
+
+test "only powers of two with normal reciprocals replace floating division" {
+    let f = FloatWidth.Single
+    let d = FloatWidth.Double
+    testing::expect(f.exact_reciprocal(0x4000_0000) == 0x3f00_0000)
+    testing::expect(f.exact_reciprocal(0x8080_0000) == 0xfe80_0000)
+    testing::expect(f.exact_reciprocal(0x7f00_0000) == null)
+    testing::expect(f.exact_reciprocal(0x4000_0001) == null)
+    testing::expect(f.exact_reciprocal(0x0040_0000) == null)
+    testing::expect(f.exact_reciprocal(0x8000_0000) == null)
+    testing::expect(d.exact_reciprocal(0xbfe0_0000_0000_0000) == 0xc000_0000_0000_0000)
+    testing::expect(d.exact_reciprocal(0x7fe0_0000_0000_0000) == null)
+    testing::expect(d.exact_reciprocal(0x4000_0000_0000_0001) == null)
+    testing::expect(d.exact_reciprocal(0x0008_0000_0000_0000) == null)
+}
+
+test "division by two uses a floating multiply only on x86-64" {
+    var g = core::Graph.new(NATIVE)
+    g->start([Lane.F64, Lane.Ptr])
+    let two: ValueId = g->emit(Lane.F64, core::Op.Fconst{ bits: 0x4000_0000_0000_0000 })
+    let half: ValueId = g->emit(
+        Lane.F64,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Div,
+            pair: [value_at(0), two],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    g->end(core::Term.Ret{ value: half })
+    for isa in [Isa.X8664, Isa.Arm64] {
+        let m: Func = select_graph(
+            g,
+            core::Payloads.new(),
+            [Lane.F64, Lane.Ptr],
+            Lane.F64,
+            isa,
+            Options{ scalar_float: true, .. },
+        )
+        var operation: ?FloatOp = null
+        for i in m.insts {
+            match i.op {
+                Op.FloatAlu => operation = i.op.kind
+                _ => {}
+            }
+        }
+        if isa == Isa.X8664 {
+            testing::expect(operation == FloatOp.Mul)
+        } else {
+            testing::expect(operation == FloatOp.Div)
         }
     }
 }
