@@ -74,9 +74,9 @@ import json, os, pathlib, sys
 def counts(n):
     return dict(expected=n, exported=n, validated=n, rows=0, actions=0)
 
-release = sys.argv[1] != 'check'
-assert not release or '--internal-verify-lowered' in sys.argv
-report = dict(input=os.getcwd(), counts=dict(checked=counts(1), specialized=counts(int(release))),
+builds = sys.argv[1] != 'check'
+assert not builds or '--internal-verify-lowered' in sys.argv
+report = dict(input=os.getcwd(), counts=dict(checked=counts(1), specialized=counts(int(builds))),
               profile=dict(check_cpu_ns=0, obligation_bodies=1, obligation_edges=3, obligation_transitions=2))
 (pathlib.Path(os.environ['KOVA_INTERNAL_FACTS_CENSUS']) / 'body.json').write_text(json.dumps(report))
 ''')
@@ -84,16 +84,16 @@ report = dict(input=os.getcwd(), counts=dict(checked=counts(1), specialized=coun
         self.digest = hashlib.sha256(kova.read_bytes()).hexdigest()
         with patch.object(facts, 'SHARED_HOST', False):
             command = facts.value_command(kova, self.work)
-        command[command.index('0..199')] = '11..11'  # spawns, so it also needs the thread sanitizer
+        command[command.index('0..199')] = '12..12'  # spawns and has vectors: sanitizer and development tests
         subprocess.run(command, check=True, capture_output=True)
-        self.seed = self.work / 'reports/11'
+        self.seed = self.work / 'reports/12'
         self.actions = self.seed / 'actions.json'
         self.results = self.work / 'value-fuzz/results.tsv'
         self.validate()
 
     def validate(self, rc=0):
         with redirect_stdout(io.StringIO()):
-            facts.summarize_rows(facts.value_reports(self.work, self.digest, self.runtime, rc, [11]),
+            facts.summarize_rows(facts.value_reports(self.work, self.digest, self.runtime, rc, [12]),
                                  'value', specialized=True)
 
     def test_exact_inventory_and_subject(self):
@@ -101,14 +101,18 @@ report = dict(input=os.getcwd(), counts=dict(checked=counts(1), specialized=coun
             list(facts.value_reports(self.work, self.digest, self.runtime, 0))
         for digest, runtime in [('other', self.runtime), (self.digest, self.work)]:
             with self.assertRaisesRegex(ValueError, 'wrong facts compiler'):
-                list(facts.value_reports(self.work, digest, runtime, 0, [11]))
+                list(facts.value_reports(self.work, digest, runtime, 0, [12]))
         receipt = facts.read_json(self.actions)
         receipt['actions'][1]['argv'].remove('--internal-verify-lowered')
         self.actions.write_text(json.dumps(receipt))
         with self.assertRaisesRegex(ValueError, 'expected'):
             self.validate()
-        receipt['actions'].pop()
         receipt['actions'][1]['argv'].insert(1, '--internal-verify-lowered')
+        receipt['actions'].pop()
+        self.actions.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, 'expected .*internal-verify-lowered'):
+            self.validate()
+        receipt['actions'].pop()
         self.actions.write_text(json.dumps(receipt))
         with self.assertRaisesRegex(ValueError, 'sanitize'):
             self.validate()
@@ -119,7 +123,7 @@ report = dict(input=os.getcwd(), counts=dict(checked=counts(1), specialized=coun
         for invalid in ['{', '{"counts":{},' + original[1:], original.replace('"exported": 1', '"exported": 0'),
                         original.replace('"obligation_bodies": 1', '"obligation_bodies": true'),
                         original.replace('"obligation_bodies": 1', '"obligation_bodies": 0'),
-                        original.replace('/11"', '/12"')]:
+                        original.replace('/12"', '/11"')]:
             path.write_text(invalid)
             with self.assertRaises(ValueError):
                 self.validate()

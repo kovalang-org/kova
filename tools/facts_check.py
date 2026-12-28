@@ -478,6 +478,8 @@ def value_reports(scratch, digest, runtime, status, seeds=range(200)):
         expected = [['check', '.'], ['test', *release, '--internal-checked-heap', '.']]
         if prog.spawns():
             expected.append(['test', *release, '--sanitize=thread', '.'])
+        if prog.vectors():
+            expected.append(['test', '--internal-verify-lowered', '.'])
         if prog.main:
             expected.append(['run', *release, '.'])
         outcome = 'pass\tpass'
@@ -493,7 +495,7 @@ def value_reports(scratch, digest, runtime, status, seeds=range(200)):
             report = invocation_report(work / str(index), source)
             if not report['counts']['checked']['validated']:
                 raise ValueError(f'seed {seed}: empty checked inventory for {argv}')
-            # Diagnostic checks discard concrete copies. Every release action
+            # Diagnostic checks discard concrete copies. Every test or run
             # in this generator reaches specialized bodies, even for one unit.
             if index and not report['counts']['specialized']['validated']:
                 raise ValueError(f'seed {seed}: empty specialized inventory for {argv}')
