@@ -365,17 +365,16 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
         && m.leaf()
         && (!w.unwind || !m.has_panic())
     )
-    // `stack` moves `sp` by two 12-bit immediates, a realigned frame's by up
-    // to the alignment more.
-    if size + alignment >= (1 << 24) {
-        w.gap = "a stack frame of 16 MiB or more"
-        return EmitError.Unsupported
-    }
     var homes: u64 = top
     var incoming: u64 = top
+    var frame_bytes: u64 = size + alignment - ARM_STACK_ALIGNMENT
     if w.unwind {
         homes = size
         incoming = align_up(caller_sp, 16)
+        frame_bytes += incoming
+    }
+    if frame_offset(frame_bytes) == null || frame_offset(w.frame.slab) == null {
+        return EmitError.FrameLimit
     }
     fit(mut w.slot_offsets, slots, 0)
     for k in 0..<slots {
@@ -1016,7 +1015,7 @@ fn (cmp: FloatCompare).arm_cond() abi::ArmCondition {
 // the page `sp` is in.
 fn (w: mut ArmEmitter)->reserve(size: u64) {
     if size < ARM_PAGE {
-        w->stack(abi::ArmArith.Sub, size)
+        w->stack(-i64(size))
         return
     }
     let pages: u64 = size & ~(ARM_PAGE - 1)
@@ -1047,24 +1046,18 @@ fn (w: mut ArmEmitter)->reserve(size: u64) {
         }
     }
     if size != pages {
-        w->stack(abi::ArmArith.Sub, size - pages)
+        w->stack(-i64(size - pages))
         w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, abi::ARM_ZR, abi::ARM_SP, 0)
     }
 }
 
-// `sp` moved down (`Sub`) or up (`Add`) by a frame of under 16 MiB.
-fn (w: mut ArmEmitter)->stack(op: abi::ArmArith, size: u64) {
-    if (size >> 12) != 0 {
-        w.e->arith_imm(op, abi::ArmWidth.X, abi::ARM_SP, abi::ARM_SP, u32(size >> 12), true)
-    }
-    if (size & 0xfff) != 0 {
-        w.e->arith_imm(op, abi::ArmWidth.X, abi::ARM_SP, abi::ARM_SP, u32(size & 0xfff), false)
+fn (w: mut ArmEmitter)->stack(delta: i64) {
+    if delta != 0 {
+        w->add_imm(abi::ARM_SP, abi::ARM_SP, delta)
     }
 }
 
-// `rd = rn + value`: below 16 MiB as one or two 12-bit immediates, so
-// either may be `sp`; past that through x16, and neither may be `sp`,
-// which the register form reads as the zero register.
+// `rd = rn + value`: one or two 12-bit immediates, else through x16.
 fn (w: mut ArmEmitter)->add_imm(rd: abi::ArmReg, rn: abi::ArmReg, value: i64) {
     let op: abi::ArmArith
     let magnitude: u64
@@ -1086,10 +1079,11 @@ fn (w: mut ArmEmitter)->add_imm(rd: abi::ArmReg, rn: abi::ArmReg, value: i64) {
         }
         return
     }
-    if rd == abi::ARM_SP || rn == abi::ARM_SP {
-        panic("internal compiler error: arm64: an offset from sp past 16 MiB")
-    }
     w.e->imm(xr(16), u64.wrap(value))
+    if rd == abi::ARM_SP || rn == abi::ARM_SP {
+        w.e->add_sp(rd, rn, xr(16))
+        return
+    }
     w.e->arith(abi::ArmArith.Add, abi::ArmWidth.X, rd, rn, xr(16), abi::ArmShift.Lsl, 0)
 }
 
@@ -1414,7 +1408,7 @@ fn (w: mut ArmEmitter)->keep(how: abi::ArmAccess, regs: []u8) {
     }
     let size = u64(16 * regs.len())
     if how == abi::ArmAccess.Store {
-        w->stack(abi::ArmArith.Sub, size)
+        w->stack(-i64(size))
     }
     for k in 0..<regs.len() {
         let at = i64(16 * k)
@@ -1431,7 +1425,7 @@ fn (w: mut ArmEmitter)->keep(how: abi::ArmAccess, regs: []u8) {
         }
     }
     if how != abi::ArmAccess.Store {
-        w->stack(abi::ArmArith.Add, size)
+        w->stack(i64(size))
     }
 }
 
@@ -3264,14 +3258,15 @@ fn (w: mut ArmEmitter)->inst(
         }
         Op.StackRecord => {
             if frame.realigned && !w.unwind {
+                // A wide argument offset needs x16 for the add.
                 w.e->memory(
                     abi::ArmAccess.Load,
                     abi::ArmSize.B8,
-                    xr(16),
+                    xr(17),
                     abi::ARM_FP,
                     i64(frame.caller_sp),
                 )
-                w->add_imm(dst, xr(16), i64(op.offset))
+                w->add_imm(dst, xr(17), i64(op.offset))
             } else {
                 w->add_imm(dst, abi::ARM_FP, i64(frame.top) + i64(op.offset))
             }
@@ -3605,11 +3600,11 @@ fn (w: mut ArmEmitter)->ret(
             abi::ARM_SP,
             i64(frame.outgoing),
         )
-        w->stack(abi::ArmArith.Add, frame.size)
+        w->stack(i64(frame.size))
     } else {
         w.e->mov_sp(abi::ARM_SP, abi::ARM_FP)
         w.e->pair(true, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, abi::ARM_SP, 0)
-        w->stack(abi::ArmArith.Add, frame.top)
+        w->stack(i64(frame.top))
     }
     w.e->ret()
 }
@@ -3641,7 +3636,7 @@ fn (w: mut ArmEmitter)->enter_fixed(frame: ArmFrame, out: mut image::Packet<imag
         w.e->imm(xr(15), reserve / 16)
         w->call(named(mut out, "C", "__chkstk"))
     }
-    w->stack(abi::ArmArith.Sub, reserve)
+    w->stack(-i64(reserve))
     if frame.realigned {
         w->add_imm(xr(16), abi::ARM_SP, i64(frame.alignment - 1))
         let bits = u32(ctz64(frame.alignment))
