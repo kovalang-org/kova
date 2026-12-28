@@ -420,6 +420,9 @@ fn (d: mut ReleaseDemand)->optimise(
     try d->run_passes(mut job, mut store, demanded, ReleaseStage.Finish)
 }
 
+// Loops around loops unrolled in one body, three dimensions and one more.
+const FIXED_NESTING: usize = 3
+
 // A copy starts from the promoted graph. The serial pass that assigns its entry stops just after
 // specialisation, before any inter-body reads.
 fn (d: mut ReleaseDemand)->run_passes(
@@ -459,6 +462,7 @@ fn (d: mut ReleaseDemand)->run_passes(
         var promoted: bool = job.promoted ?? false
         var spliced = false
         var forwarded = false
+        var fixed = false
         var snapshots = false
         for i, pass in core::Pass.all() {
             if prepare && pass == core::Pass.Specialise {
@@ -470,6 +474,7 @@ fn (d: mut ReleaseDemand)->run_passes(
                     !spliced
                     || (
                         pass != core::Pass.PromoteAfterInline
+                        && pass != core::Pass.UnrollFixed
                         && pass != core::Pass.Memory
                         && pass != core::Pass.SimplifyAfterPromote
                     )
@@ -487,7 +492,7 @@ fn (d: mut ReleaseDemand)->run_passes(
             let skip: bool
             match pass {
                 core::Pass.Promote => skip = job.promoted != null
-                core::Pass.PromoteAfterInline => skip = !spliced && !forwarded
+                core::Pass.PromoteAfterInline => skip = !spliced && !forwarded && !fixed
                 core::Pass.SimplifyAfterPromote => {
                     // With no preceding producer selected, simplify is a standalone pass rather
                     // than cleanup after an edit.
@@ -495,6 +500,7 @@ fn (d: mut ReleaseDemand)->run_passes(
                         !promoted
                         && !spliced
                         && !forwarded
+                        && !fixed
                         && (
                             config.passes.has(core::Pass.Promote)
                             || config.passes.has(core::Pass.Inline)
@@ -505,6 +511,7 @@ fn (d: mut ReleaseDemand)->run_passes(
                 core::Pass.Specialise => skip = stage == ReleaseStage.Finish
                 core::Pass.Inline => skip = !demanded
                 core::Pass.ForwardSnapshots => skip = !snapshots
+                core::Pass.UnrollFixed => skip = !opt::unroll_fixed_candidate(job.graph)
                 core::Pass.Memory => skip = !opt::memory_candidate(job.graph, config.memory_all)
                 core::Pass.Switches => skip = !opt::switches_candidate(job.graph)
                 core::Pass.Select => {
@@ -579,6 +586,8 @@ fn (d: mut ReleaseDemand)->run_passes(
                 job.remaining.slots -= counts.inline.slot_bytes
             } else if pass == core::Pass.Memory {
                 forwarded = edited
+            } else if pass == core::Pass.UnrollFixed {
+                fixed = edited
             }
             if edited {
                 job.edited = true
@@ -942,6 +951,49 @@ fn (d: mut ReleaseDemand)->pass(
                 calls.prototypes->push(calls.shapes->copy_shape(work.imported, u32(k)))
             }
             return spliced
+        }
+        core::Pass.UnrollFixed => {
+            var work = opt::UnrollFixed.new()
+            totals.fixed = work->run(g, mut p, mut ix, sig.inputs, mut next)
+            if totals.fixed == 0 {
+                return false
+            }
+            // Fold the copies here: promotion takes a slot only at offsets already literal. Folded,
+            // they may leave the loop around them innermost and small.
+            var spare = core::Graph.new(g.width)
+            for _ in 0..<FIXED_NESTING {
+                let fault: ?core::Fault = ix->index(next, p, sig.inputs)
+                if fault != null {
+                    return fault
+                }
+                var fold = opt::Simplify.new()
+                if fold->run(
+                    next,
+                    mut p,
+                    mut ix,
+                    sig.inputs,
+                    config.simplify,
+                    false,
+                    mut spare,
+                    mut totals.simplify,
+                ) {
+                    mem::swap(mut next, mut spare)
+                }
+                if !work.again {
+                    break
+                }
+                let after: ?core::Fault = ix->index(next, p, sig.inputs)
+                if after != null {
+                    return after
+                }
+                let more: u32 = work->run(next, mut p, mut ix, sig.inputs, mut spare)
+                if more == 0 {
+                    break
+                }
+                totals.fixed += more
+                mem::swap(mut next, mut spare)
+            }
+            return true
         }
         core::Pass.Memory => {
             return opt::run_memory_values(

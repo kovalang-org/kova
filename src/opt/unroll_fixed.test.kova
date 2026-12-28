@@ -1,0 +1,424 @@
+import std::testing
+import kova_compiler::core
+
+// `for i = start; i KIND bound; i += step { store i at input 0; if leave { ... } }`, which returns
+// what `after` picks.
+struct CountedLoop {
+    lane: Lane = WORD,
+    kind: Comparison = Comparison.Lt,
+    // The bound is the test's left side.
+    swapped: bool = false,
+    start: u64 = 0,
+    bound: u64 = 4,
+    step: u64 = 1,
+    down: bool = false,
+    // Stores in each trip.
+    stores: u32 = 1,
+    // Checks of the counter in each trip, which it decides.
+    checks: u32 = 1,
+    // Tests of input 1 in each trip, the same every time.
+    repeats: u32 = 0,
+    // Mix the counter with an input in both orders.
+    mix: bool = false,
+    // Leave on a set input 1 from the body: null for no such way out.
+    leaves: ?Leave = null,
+}
+
+enum Leave {
+    // To a block of its own that returns.
+    Return,
+    // To a block the loop's end also reaches, which takes the total from either.
+    Argument,
+    // The same, and the block after reads the counter itself.
+    Counter,
+    // To the loop's own end, which reads the total.
+    End,
+    // By two tests to one block that returns the counter.
+    Shared,
+}
+
+// Return `out` if `i` is a number no trip has.
+fn (b: mut PassGraph)->check_counter(lane: Lane, i: ValueId, out: ?u64) {
+    let failed: BlockId = b.g->block([])
+    let passed: BlockId = b.g->block([])
+    b->branch(b->compare(Comparison.Eq, i, b->literal(lane, 77)), failed, passed)
+    b->begin(failed)
+    if out == null {
+        b->ret(null)
+    } else {
+        b->ret(b->word(out))
+    }
+    b->begin(passed)
+}
+
+fn (l: CountedLoop).build() PassGraph {
+    var b = PassGraph.of([Lane.Ptr, Lane.Bool, WORD], WORD)
+    let header: BlockId = b.g->block([l.lane, WORD])
+    let body: BlockId = b.g->block([])
+    let latch: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    let away: BlockId
+    match l.leaves {
+        null, Leave.End => away = exit
+        _ => away = b.g->block([])
+    }
+    let done: BlockId = b.g->block([WORD])
+    let bound: ValueId = b->literal(l.lane, l.bound)
+    b->jump(header, [b->literal(l.lane, l.start), b->word(0)])
+    b->begin(header)
+    let i: ValueId = b.param(header, 0)
+    let total: ValueId = b.param(header, 1)
+    let more: ValueId
+    if l.swapped {
+        more = b->compare(l.kind, bound, i)
+    } else {
+        more = b->compare(l.kind, i, bound)
+    }
+    b->branch(more, body, exit)
+    b->begin(body)
+    for k in 0..<l.stores {
+        b.g->write_at(FIRST, k * 8, i)
+    }
+    for _ in 0..<l.checks {
+        b->check_counter(l.lane, i, 7)
+    }
+    for _ in 0..<l.repeats {
+        b->compare(Comparison.Eq, SECOND, b->literal(Lane.Bool, 0))
+    }
+    if l.mix {
+        let input = ValueId{ index: 2 }
+        b->math(Arithmetic.Add, input, i)
+        b->math(Arithmetic.Add, i, input)
+    }
+    let leave: ?Leave = l.leaves
+    match leave {
+        null => b->jump(latch, [])
+        Leave.End => b->branch(SECOND, exit, latch)
+        Leave.Shared => {
+            let more_ways: BlockId = b.g->block([])
+            b->branch(SECOND, away, more_ways)
+            b->begin(more_ways)
+            b->branch(b->compare(Comparison.Eq, total, b->word(6)), away, latch)
+        }
+        _ => b->branch(SECOND, away, latch)
+    }
+    b->begin(latch)
+    let kind: Arithmetic
+    if l.down {
+        kind = Arithmetic.Sub
+    } else {
+        kind = Arithmetic.Add
+    }
+    let next: ValueId = b->math(kind, i, b->literal(l.lane, l.step))
+    b->jump(header, [next, b->math(Arithmetic.Add, total, b->word(3))])
+    b->begin(exit)
+    b->jump(done, [total])
+    if away != exit {
+        b->begin(away)
+        match leave {
+            Leave.Return, Leave.Shared => b->ret(i)
+            null, _ => b->jump(done, [total])
+        }
+    }
+    b->begin(done)
+    match leave {
+        Leave.Counter => b->ret(b->math(Arithmetic.Add, total, b.param(done, 0)))
+        null, _ => b->ret(b.param(done, 0))
+    }
+    return b
+}
+
+// The copies, folded: how many loops went, or null if none.
+fn (b: mut PassGraph)->written_out() ?Simplified!core::Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    if !unroll_fixed_candidate(b.g) {
+        return null
+    }
+    var pass = UnrollFixed.new()
+    var out = Graph.new(b.g.width)
+    if pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out) == 0 {
+        return null
+    }
+    try out.verify_local(b.p, b.sig, [], mut ix)
+    ix->analyse(out, b.p)
+    testing::expect(!ix.has_loop())
+    b.g = own out
+    return try b->simplified()
+}
+
+// The literals stored, in order.
+fn (b: PassGraph).stored() List<u64> {
+    var out = List<u64>.new()
+    for row in b.g.inst_rows() {
+        let op: Op = row.op
+        match op {
+            Op.Store => out->push(b.constant(op.value) ?? 999)
+            _ => {}
+        }
+    }
+    return out
+}
+
+fn (l: CountedLoop).expect_trips(items: []u64) !core::Fault {
+    var b: PassGraph = l.build()
+    let out: ?Simplified = try b->written_out()
+    if out == null {
+        panic("the loop stayed")
+    }
+    testing::expect(out.b.stored()[0..] == items)
+    testing::expect(out.b.constant(out.b.returned(core::ENTRY)) == 3 * u64(items.len()))
+}
+
+fn (l: CountedLoop).stays() bool!core::Fault {
+    var b: PassGraph = l.build()
+    return (try b->written_out()) == null
+}
+
+test "a loop of literal trips becomes them in order, with the counter a literal" {
+    let byte: Lane = sized(false, 8)
+    let small: Lane = sized(true, 8)
+    let minus: u64 = small.extend(0xff)
+    try CountedLoop{ .. }.expect_trips([0, 1, 2, 3])
+    try CountedLoop{ start: 3, bound: 3, .. }.expect_trips([])
+    try CountedLoop{ kind: Comparison.Le, start: 2, .. }.expect_trips([2, 3, 4])
+    try CountedLoop{ kind: Comparison.Ne, bound: 6, step: 3, .. }.expect_trips([0, 3])
+    try CountedLoop{ kind: Comparison.Gt, swapped: true, bound: 2, .. }.expect_trips([0, 1])
+    let down = CountedLoop{ kind: Comparison.Gt, start: 6, bound: 0, step: 2, down: true, .. }
+    try down.expect_trips([6, 4, 2])
+    // Signed order, and a counter that ends the loop by wrapping.
+    try CountedLoop{ lane: small, start: minus, bound: 2, .. }.expect_trips([minus, 0, 1])
+    let wraps = CountedLoop{ lane: byte, kind: Comparison.Ge, start: 253, bound: 250, .. }
+    try wraps.expect_trips([253, 254, 255])
+}
+
+test "a loop of too many trips, or with too much left of them, stays" {
+    try CountedLoop{ bound: 8, .. }.expect_trips([0, 1, 2, 3, 4, 5, 6, 7])
+    testing::expect(try CountedLoop{ bound: 9, .. }.stays())
+    // It never ends.
+    testing::expect(try CountedLoop{ kind: Comparison.Ge, bound: 0, .. }.stays())
+    // Two trips of the stores and one sum, the total's.
+    let most: u32 = FIXED_MAX_COST / 2 - 1
+    let checks: u32 = most / FIXED_FOLD_SHARE + 1
+    testing::expect(!(try CountedLoop{ bound: 2, stores: most, checks: checks, .. }.stays()))
+    testing::expect(try CountedLoop{ bound: 2, stores: most + 1, checks: checks, .. }.stays())
+    // What is the same in each trip counts once.
+    let rest: u32 = FIXED_MAX_COST - 2 * 8
+    testing::expect(!(try CountedLoop{ bound: 8, repeats: rest, .. }.stays()))
+    testing::expect(try CountedLoop{ bound: 8, repeats: rest + 1, .. }.stays())
+}
+
+test "a loop whose counter folds too little of each trip stays" {
+    testing::expect(try CountedLoop{ bound: 2, checks: 0, .. }.stays())
+    testing::expect(try CountedLoop{ checks: 0, leaves: Leave.Return, .. }.stays())
+    // The stores and the total's sum are what a trip keeps.
+    let most: u32 = FIXED_FOLD_SHARE - 1
+    testing::expect(!(try CountedLoop{ stores: most, .. }.stays()))
+    testing::expect(try CountedLoop{ stores: most + 1, .. }.stays())
+    testing::expect(try CountedLoop{ stores: most - 1, mix: true, .. }.stays())
+    testing::expect(!(try CountedLoop{ stores: most + 1, checks: 2, .. }.stays()))
+}
+
+test "a loop left from its body is written out if no value of it is read past it" {
+    testing::expect(!(try CountedLoop{ leaves: Leave.Return, .. }.stays()))
+    testing::expect(!(try CountedLoop{ leaves: Leave.Argument, .. }.stays()))
+    testing::expect(try CountedLoop{ leaves: Leave.Counter, .. }.stays())
+    testing::expect(try CountedLoop{ leaves: Leave.End, .. }.stays())
+    testing::expect(try CountedLoop{ leaves: Leave.Shared, .. }.stays())
+    // Left at its test only, the last pass's value is the one.
+    try CountedLoop{ .. }.expect_trips([0, 1, 2, 3])
+}
+
+test "a body's loops share one bound on what they leave" {
+    let most: u32 = FIXED_MAX_COST / 2 - 1
+    let l = CountedLoop{ bound: 2, stores: most, checks: most / FIXED_FOLD_SHARE + 1, .. }
+    var pass = UnrollFixed.new()
+    for left in [_]u32([1, 1, 0]) {
+        var b: PassGraph = l.build()
+        var ix = Index.new()
+        try b.g.verify_local(b.p, b.sig, [], mut ix)
+        var out = Graph.new(b.g.width)
+        testing::expect(pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out) == left)
+    }
+}
+
+test "the inner loop is written out first, and the one around it asked for next" {
+    for outer in [WORD, sized(false, 8)] {
+        var b = PassGraph.of([Lane.Ptr, outer], null)
+        let around: BlockId = b.g->block([outer])
+        let before: BlockId = b.g->block([])
+        let header: BlockId = b.g->block([WORD])
+        let body: BlockId = b.g->block([])
+        let after: BlockId = b.g->block([])
+        let exit: BlockId = b.g->block([])
+        b->jump(around, [b->literal(outer, 0)])
+        b->begin(around)
+        let i: ValueId = b.param(around, 0)
+        b->branch(b->compare(Comparison.Lt, i, b->literal(outer, 3)), before, exit)
+        b->begin(before)
+        b->jump(header, [b->word(0)])
+        b->begin(header)
+        let j: ValueId = b.param(header, 0)
+        b->branch(b->compare(Comparison.Lt, j, b->word(2)), body, after)
+        b->begin(body)
+        b->check_counter(outer, i, null)
+        b->check_counter(WORD, j, null)
+        b.g->write_at(FIRST, 0, i)
+        b.g->write_at(FIRST, 8, j)
+        b->jump(header, [b->math(Arithmetic.Add, j, b->word(1))])
+        b->begin(after)
+        b->jump(around, [b->math(Arithmetic.Add, i, b->literal(outer, 1))])
+        b->begin(exit)
+        b->ret(null)
+        var pass = UnrollFixed.new()
+        for again in [true, false] {
+            var ix = Index.new()
+            try b.g.verify_local(b.p, b.sig, [], mut ix)
+            var out = Graph.new(b.g.width)
+            testing::expect(pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out) == 1)
+            testing::expect(pass.again == again)
+            b.g = own out
+        }
+        let folded: Simplified = try b->simplified()
+        testing::expect(folded.b.stored()[0..] == [0, 0, 0, 1, 1, 0, 1, 1, 2, 0, 2, 1])
+    }
+}
+
+test "the counter from an earlier loop decides no check for a later loop" {
+    var b = PassGraph.of([Lane.Ptr], WORD)
+    let first: BlockId = b.g->block([WORD])
+    let body: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    let second: BlockId = b.g->block([WORD])
+    let next: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    let zero: ValueId = b->word(0)
+    let one: ValueId = b->word(1)
+    b->jump(first, [zero])
+    b->begin(first)
+    let i: ValueId = b.param(first, 0)
+    b->branch(b->compare(Comparison.Lt, i, one), body, exit)
+    b->begin(body)
+    b->check_counter(WORD, i, 7)
+    b->jump(first, [b->math(Arithmetic.Add, i, one)])
+    b->begin(exit)
+    b->jump(second, [zero])
+    b->begin(second)
+    let j: ValueId = b.param(second, 0)
+    b->branch(b->compare(Comparison.Lt, j, one), next, done)
+    b->begin(next)
+    b->check_counter(WORD, i, 7)
+    b.g->write_at(FIRST, 0, j)
+    b->jump(second, [b->math(Arithmetic.Add, j, one)])
+    b->begin(done)
+    b->ret(j)
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var pass = UnrollFixed.new()
+    var out = Graph.new(b.g.width)
+    testing::expect(pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out) == 1)
+    try out.verify_local(b.p, b.sig, [], mut ix)
+}
+
+test "leaving one loop can enter a second loop through its only entry jump" {
+    for trips in [_]u64([2, 0]) {
+        var b = PassGraph.of([Lane.Bool], WORD)
+        let first: BlockId = b.g->block([WORD])
+        let body: BlockId = b.g->block([])
+        let latch: BlockId = b.g->block([])
+        let exit: BlockId = b.g->block([])
+        let entry: BlockId = b.g->block([])
+        let second: BlockId = b.g->block([WORD])
+        let next: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        let zero: ValueId = b->word(0)
+        let one: ValueId = b->word(1)
+        b->jump(first, [zero])
+        b->begin(first)
+        let i: ValueId = b.param(first, 0)
+        b->branch(b->compare(Comparison.Lt, i, b->word(trips)), body, exit)
+        b->begin(body)
+        b->check_counter(WORD, i, 7)
+        b->branch(FIRST, entry, latch)
+        b->begin(latch)
+        b->jump(first, [b->math(Arithmetic.Add, i, one)])
+        b->begin(exit)
+        b->ret(zero)
+        b->begin(entry)
+        b->jump(second, [zero])
+        b->begin(second)
+        let j: ValueId = b.param(second, 0)
+        b->branch(b->compare(Comparison.Lt, j, b->word(3)), next, done)
+        b->begin(next)
+        b->check_counter(WORD, j, 7)
+        b->jump(second, [b->math(Arithmetic.Add, j, one)])
+        b->begin(done)
+        b->ret(j)
+        var ix = Index.new()
+        try b.g.verify_local(b.p, b.sig, [], mut ix)
+        var pass = UnrollFixed.new()
+        var out = Graph.new(b.g.width)
+        let count: u32 = pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out)
+        try out.verify_local(b.p, b.sig, [], mut ix)
+        testing::expect(count == 2 || (trips == 0 && count == 1))
+    }
+}
+
+test "a copied address needs its own check and receipt, and calls stay in loops" {
+    for split in [false, true] {
+        for calls in [false, true] {
+            var b = PassGraph.of([Lane.Ptr, WORD], null)
+            let header: BlockId = b.g->block([WORD])
+            let body: BlockId = b.g->block([])
+            let exit: BlockId = b.g->block([])
+            let count: ValueId = b->word(4)
+            let pred = Predicate.Index{ pair: [SECOND, count] }
+            var guard: BlockId = core::ENTRY
+            if split {
+                guard = b->guard(pred)
+            }
+            b->jump(header, [b->word(0)])
+            b->begin(header)
+            let i: ValueId = b.param(header, 0)
+            b->branch(b->compare(Comparison.Lt, i, count), body, exit)
+            b->begin(body)
+            if !split {
+                guard = b->guard(pred)
+            }
+            let offset: ValueId = b->math(Arithmetic.Mul, SECOND, b->word(8))
+            let pointer: ValueId = b->address(FIRST, offset)
+            b.g->add_item(
+                ItemBounds{
+                    pointer: pointer,
+                    guard: guard,
+                    stride: 8,
+                    backing: Backing.Array{ count: 4 },
+                },
+            )
+            b.g->write_at(pointer, 0, i)
+            b->check_counter(WORD, i, null)
+            if calls {
+                b->call(0, [], 5)
+            }
+            b->jump(header, [b->math(Arithmetic.Add, i, b->word(1))])
+            b->begin(exit)
+            b->ret(null)
+            var ix = Index.new()
+            try b.g.verify_local(b.p, b.sig, [], mut ix)
+            var pass = UnrollFixed.new()
+            var out = Graph.new(b.g.width)
+            let count_out: u32 = pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out)
+            if split || calls {
+                testing::expect(count_out == 0)
+            } else {
+                testing::expect(count_out == 1 && out.item_rows().len() == 4)
+                try out.verify_local(b.p, b.sig, [], mut ix)
+                for k, item in out.item_rows() {
+                    for prev in out.item_rows()[0..<k] {
+                        testing::expect(item.guard != prev.guard && item.pointer != prev.pointer)
+                    }
+                }
+            }
+        }
+    }
+}
