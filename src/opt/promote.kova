@@ -140,6 +140,7 @@ struct SlotCells {
 
 // Reusable promotion workspace for one active pipeline body at a time.
 pub struct Promotion {
+    removed_address: bool = false,
     left: usize = PROMOTE_LIMIT,
     slots: List<SlotCells> = List<SlotCells>.new(),
     at_inst: List<u32> = List<u32>.new(),
@@ -192,6 +193,7 @@ pub fn (s: mut Promotion)->run(
     out: mut core::Graph,
     total: mut PromoteCounts,
 ) bool {
+    s.removed_address = false
     let slots: usize = g.slot_rows().len()
     if slots == 0 {
         return false
@@ -222,6 +224,35 @@ pub fn (s: mut Promotion)->run(
         }
     }
     return false
+}
+
+// A removed context can turn a pointer load into a direct slot address.
+// Only the rewritten uses tell whether it now stays private. Check once:
+// even a private context could have passed its pointer on to a call or join.
+pub fn (s: mut Promotion)->run_release(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    slice_values: bool,
+    layouts: SliceLayouts,
+    after_inline: bool,
+    out: mut core::Graph,
+    total: mut PromoteCounts,
+) bool!core::Fault {
+    let edited: bool = s->run(g, mut p, mut ix, inputs, slice_values, layouts, mut out, mut total)
+    if !edited || !after_inline || !s.removed_address || !ix.has_loop() {
+        return edited
+    }
+    let fault: ?core::Fault = ix->index(out, p, inputs)
+    if fault != null {
+        return fault
+    }
+    var next = Graph.new(g.width)
+    if s->run(out, mut p, mut ix, inputs, slice_values, layouts, mut next, mut total) {
+        mem::swap(mut out, mut next)
+    }
+    return true
 }
 
 fn (s: mut Promotion)->promote_cells(
@@ -1201,6 +1232,12 @@ fn (s: mut Promotion)->emit_cells(
             if at != PROMOTE_NONE {
                 let access: AccessRow = s.accesses[usize(at)]
                 if !s->rewrite_cell(mut w, mut undo, inst, access) {
+                    if access.kind == CellAccess.Store && !s.keep[usize(access.slot)] {
+                        let root: ?u32 = ix.slot_root(stored_value(inst.op))
+                        if root != null && g.slot_rows()[usize(root)].size <= 8 {
+                            s.removed_address = true
+                        }
+                    }
                     continue
                 }
             }
@@ -1271,7 +1308,7 @@ fn (s: mut Promotion)->rewrite_cell(
                     }
                     w->bind(inst.result ?? reaching, result)
                 } else {
-                    let value: ValueId = committed_store(w.m, inst.op)
+                    let value: ValueId = w.m.value(stored_value(inst.op))
                     let next: ValueId
                     if view {
                         next = view_cell(mut w.g, value, cell.lane)
@@ -1331,11 +1368,11 @@ fn (s: mut Promotion)->rewrite_cell(
                         mut w.g,
                         cell.read_cell(),
                         cell.lane,
-                        committed_store(w.m, inst.op),
+                        w.m.value(stored_value(inst.op)),
                         x.span.start - cell.span.start,
                     )
                 } else if x.lane == cell.lane && x.span.size == cell.span.size {
-                    value = committed_store(w.m, inst.op)
+                    value = w.m.value(stored_value(inst.op))
                 } else {
                     value = w.g->emit(cell.lane, lane_literal(cell.lane, x.cell_bits(cell)))
                 }
@@ -1347,9 +1384,9 @@ fn (s: mut Promotion)->rewrite_cell(
     return keep
 }
 
-fn committed_store(m: core::Remapping, op: Op) ValueId {
+fn stored_value(op: Op) ValueId {
     match op {
-        Op.Store => return m.value(op.value)
+        Op.Store => return op.value
         _ => panic("not a store")
     }
 }

@@ -22,13 +22,14 @@ fn (b: mut PassGraph)->promoted() Promoted!core::Fault {
     var pass = Promotion.new()
     var out = Graph.new(NATIVE)
     var counts = PromoteCounts{ .. }
-    let changed: bool = pass->run(
+    let changed: bool = try pass->run_release(
         b.g,
         mut b.p,
         mut ix,
         b.sig.inputs,
         true,
         SliceKey{},
+        true,
         mut out,
         mut counts,
     )
@@ -383,4 +384,56 @@ test "promotion folds a cleanup flag at a join that simplify alone cannot" {
         }
     }
     testing::expect(calls == 1)
+}
+
+enum CaptureUse implements std::Equality {
+    Private,
+    Call,
+    Store,
+    Select,
+    Parameter,
+}
+
+test "removing a loop context exposes its word only if no other address use escapes" {
+    for use in [
+        CaptureUse.Private,
+        CaptureUse.Call,
+        CaptureUse.Store,
+        CaptureUse.Select,
+        CaptureUse.Parameter,
+    ] {
+        var b = PassGraph.of([Lane.Bool, Lane.Ptr, WORD], WORD)
+        let cell: ValueId = memory_slot(mut b.g, 8)
+        let context: ValueId = memory_slot(mut b.g, 8)
+        b.g->write_at(cell, 0, THIRD)
+        b.g->write_at(context, 0, cell)
+        let body: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        b->jump(body, [])
+        b->begin(body)
+        let ptr: ValueId = b.g->read_at(Lane.Ptr, context, 0)
+        match use {
+            CaptureUse.Private => {}
+            CaptureUse.Call => b->call(0, [cell], 1)
+            CaptureUse.Store => b.g->write_at(SECOND, 0, cell)
+            CaptureUse.Select => b.g->emit(Lane.Ptr, Op.Select{ cond: FIRST, yes: ptr, no: SECOND })
+            CaptureUse.Parameter => {
+                let next: BlockId = b.g->block([Lane.Ptr])
+                b->jump(next, [ptr])
+                b->begin(next)
+            }
+        }
+        let value: ValueId = b.g->read_at(WORD, ptr, 0)
+        b.g->write_at(ptr, 0, THIRD)
+        b->branch(FIRST, body, done)
+        b->begin(done)
+        b->ret(value)
+        let out: Promoted = try b->promoted()
+        testing::expect(out.changed)
+        if use == CaptureUse.Private {
+            testing::expect(out.b.g.slot_rows().len() == 0)
+        } else {
+            testing::expect(out.b.g.slot_rows().len() == 1)
+        }
+    }
 }
