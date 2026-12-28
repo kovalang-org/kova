@@ -214,6 +214,10 @@ struct Prologue {
 pub struct Emitter {
     // Address of counter zero for just this body in a recording build.
     pub counter_base: u32,
+    // Another layout for measuring, 0 for the one shipped (`image::pad_code`).
+    pub layout_seed: u64 = 0,
+    // Where in a fetch line that starts the body.
+    phase: usize = 0,
     counted: List<bool>,
     // Check each body's allocation (`Allocator.check`) before emitting it.
     pub check: bool,
@@ -250,6 +254,8 @@ pub struct Emitter {
 pub fn Emitter.new() Emitter {
     return Emitter{
         counter_base: 0,
+        layout_seed: 0,
+        phase: 0,
         counted: List<bool>.new(),
         check: false,
         reporting: false,
@@ -586,6 +592,10 @@ pub fn (w: mut Emitter)->x86_fragment(
     }
     let loops: []LoopAlign = x.inner_loops()
     w->shorten(m, loops)
+    w.phase = 0
+    if w.layout_seed != 0 && w.keeps_run(loops, m.insts.len()) {
+        w.phase = usize(image::line_offset(w.layout_seed, image::spelling_hash(spelling)))
+    }
     let body_alignment: u64 = w->pad_loops(loops, m.insts.len())
     for k in 0..<w.prologue.panics.len() {
         let at: u32 = u32(w.addresses[usize(w.prologue.panics[k].inst)])
@@ -673,6 +683,7 @@ pub fn (w: mut Emitter)->x86_fragment(
         pc,
         cold,
         0,
+        u8(w.phase),
     )
 }
 
@@ -3067,6 +3078,29 @@ fn padded(pads: []Pad, off: usize, starts: bool) usize {
     return off + by
 }
 
+// The length of a loop's straight run.
+fn (w: Emitter).run_bytes(l: LoopAlign, insts: usize) usize {
+    var end: usize = w.e.code.len()
+    // The column may be longer than this body, with another one's rows.
+    if usize(l.run_end) < insts {
+        end = w.addresses[usize(l.run_end)]
+    }
+    return end - w.addresses[usize(l.first)]
+}
+
+// Whether `pad_loops` will keep a run inside one fetch line.
+fn (w: Emitter).keeps_run(loops: []LoopAlign, insts: usize) bool {
+    for l in loops {
+        if l.first >= w.cold {
+            return false
+        }
+        if l.run_end != NONE && w.run_bytes(l, insts) <= usize(FETCH_LINE) {
+            return true
+        }
+    }
+    return false
+}
+
 // Pads the loops' tops once the body is encoded, so that each straight
 // run's length is known: a top is aligned to 16 bytes within its skip,
 // and a run that fits a fetch line but would cross one starts the next.
@@ -3084,7 +3118,7 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
             break
         }
         let at: usize = w.addresses[usize(l.first)]
-        let top: usize = at + shift
+        let top: usize = w.phase + at + shift
         var pad: usize = 0
         if l.skip != Skip.None {
             let skip: usize = usize(align_up(u64(top), CODE_ALIGNMENT)) - top
@@ -3093,14 +3127,10 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
             }
         }
         if l.run_end != NONE {
-            var end: usize = w.e.code.len()
-            // The column may be longer than this body, with another one's rows.
-            if usize(l.run_end) < insts {
-                end = w.addresses[usize(l.run_end)]
-            }
-            if end - at <= line {
+            let run: usize = w.run_bytes(l, insts)
+            if run <= line {
                 fits = true
-                if (top + pad) % line + (end - at) > line {
+                if (top + pad) % line + run > line {
                     pad = usize(align_up(u64(top), FETCH_LINE)) - top
                 }
             }
