@@ -104,9 +104,13 @@ def kova_run(data, suite):
 def reuse(folder, data, inputs):
     previous = load(folder, 'machine')
     base = previous.get('peers', previous)
-    for key in ('cpu', 'affinity', 'repeats', 'sources'):
+    for key in ('cpu', 'affinity', 'repeats'):
         if base[key] != data[key]:
             raise ValueError(f'--peers: different {key}')
+    # A Kova program may move to a newer version of itself: its peers' sources and the inputs may not.
+    if any(base['sources'].get(n) != data['sources'].get(n)
+           for n in base['sources'].keys() | data['sources'].keys() if n not in SUITES):
+        raise ValueError('--peers: different sources')
     for name, command in commands(LANES.keys() - SUITES.keys()).items():
         if base['commands'].get(name) != command:
             raise ValueError(f'--peers: different commands for {name}')

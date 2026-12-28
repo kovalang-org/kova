@@ -12,7 +12,7 @@ Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: 
 
 ## Results
 
-kmark and kvt with Kova 0.3.2 on 28 December 2026, kjq with Kova 0.3.0 and all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
+kmark, kjq and kvt with Kova 0.3.2 on 28 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
 
 | Program | Language | Implementation | Build wall | Build CPU | CPU/wall | Build speed | Run wall | Run CPU | Run speed | Correct |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ kmark and kvt with Kova 0.3.2 on 28 December 2026, kjq with Kova 0.3.0 and all o
 | Markdown to HTML | Rust | pulldown-cmark+simd | 4.817 | 5.498 | 1.14 | 0.416× | 0.7308 | 0.7243 | 0.92× | 1 / 1 |
 | Markdown to HTML | Zig | md4x | 7.744 | 8.645 | 1.12 | 0.259× | 0.847 | 0.8404 | 0.794× | 1 / 1 |
 | Markdown to HTML | Go | goldmark | 0.5673 | 1.207 | 2.13 | 3.54× | 1.53 | 1.517 | 0.44× | 1 / 1 |
-| JSON filtering | Kova | kjq | 0.1846 | 0.316 | 1.71 | 65.8× | 0.04959 | 0.04869 | 7.44× | 38 / 38 |
+| JSON filtering | Kova | kjq | 0.2327 | 0.4065 | 1.75 | 52.2× | 0.02848 | 0.02777 | 13× | 38 / 38 |
 | JSON filtering | Rust | jaq | 23.72 | 52.87 | 2.23 | 0.512× | 0.174 | 0.1726 | 2.12× | 38 / 38 |
 | JSON filtering | Blood | bjq | 16.08 | 34.47 | 2.14 | 0.756× | 0.1796 | 0.1777 | ≤ 2.06× | 32 / 38 |
 | JSON filtering | C | jq | 12.15 | 12.29 | 1.01 | 1× | 0.3691 | 0.367 | 1× | 37 / 38 |
@@ -63,7 +63,7 @@ podman run --rm --userns=keep-id --pids-limit=-1 --security-opt label=disable -v
 | `--peers DIR` | Time only Kova in the selected suites after checking against the reference or all terminal voters. Read a complete run (`.json` or `.json.gz`) from `DIR`; keep unselected suites unchanged. For example: `--peers bench/results/build-vs-run --only kmark kvt` |
 | `--apps DIR` | Take kmark, kjq and kvt from the Git checkouts in `DIR`, at the commits in [sources.json](sources.json), instead of fetching them |
 
-The output directory must not exist. A timed run writes `release.json` (the chart's figures, labelled with the date and toolchains), `machine.json` (the environment, versions and build commands) and `kmark.json`, `kjq.json` and `kvt.json` (the checks, every sample, and the load and free memory around each repeat). Those three are written after every repeat, `release.json` only when all are done, so a run that fails keeps what it had measured. A run to publish is taken without the container on one idle machine, and its whole directory is committed under `bench/results/`. Results come from one run unless `--peers` combines dated readings on the same machine with matching CPU model, affinity, repeats, pinned sources, peer build commands and test cases. A repeat on another computer tests whether the effect carries over; it doesn't replace one point of a run.
+The output directory must not exist. A timed run writes `release.json` (the chart's figures, labelled with the date and toolchains), `machine.json` (the environment, versions and build commands) and `kmark.json`, `kjq.json` and `kvt.json` (the checks, every sample, and the load and free memory around each repeat). Those three are written after every repeat, `release.json` only when all are done, so a run that fails keeps what it had measured. A run to publish is taken without the container on one idle machine, and its whole directory is committed under `bench/results/`. Results come from one run unless `--peers` combines dated readings on the same machine with matching CPU model, affinity, repeats, sources of the peers, their build commands and test cases. A repeat on another computer tests whether the effect carries over; it doesn't replace one point of a run.
 
 ## From checkout to executable
 
