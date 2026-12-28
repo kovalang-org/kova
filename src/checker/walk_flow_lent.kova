@@ -15,16 +15,30 @@ struct LentFrom {
     given: ?String = null,
 }
 
+// Both arms of `??` and several fields can lead back to the same binding.
+// Counting visits across all paths bounds both the work and the stack.
+const LENT_VISITS: usize = 256
+
+struct LentSearch {
+    start: ast::ExprRef,
+    visits: usize = 0,
+}
+
+fn (search: mut LentSearch)->visit() bool {
+    search.visits += 1
+    return search.visits <= LENT_VISITS
+}
+
 // Null where the text doesn't show it, as for a view chosen by an `if`.
 fn (s: Walk).lent_from(
     b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    depth: usize,
+    search: mut LentSearch,
 ) ?LentFrom {
     let x: ast::ExprRef = e.strip_parens(a)
-    if depth == 16 {
+    if !search->visit() {
         return null
     }
     let k: ast::ExprKind = s.access_kind(src, a, x)
@@ -51,7 +65,7 @@ fn (s: Walk).lent_from(
             }
             let items: ?ast::ExprRef = s.item_collection(src, a, slot)
             if items != null {
-                return s.lent_by(b, src, a, items, depth)
+                return s.lent_by(b, src, a, items, mut search)
             }
             let d: ?ast::Local = s.flow_declaration(a, slot)
             if d == null || d.value == null || d.pull || l.writable {
@@ -62,15 +76,18 @@ fn (s: Walk).lent_from(
             match held {
                 ast::ExprKind.Name, ast::ExprKind.Field => {}
                 ast::ExprKind.StructLit => {
-                    return s.lent_literal(b, src, a, given, l.type, depth + 1)
+                    return s.lent_literal(b, src, a, given, l.type, mut search)
                 }
                 ast::ExprKind.Binary => {
                     if held.op != ast::BinOp.Default {
                         return null
                     }
-                    let left: ?LentFrom = s.lent_by(b, src, a, held.lhs, depth + 1)
-                    let right: ?LentFrom = s.lent_by(b, src, a, held.rhs, depth + 1)
-                    if left == null || right == null {
+                    let left: ?LentFrom = s.lent_by(b, src, a, held.lhs, mut search)
+                    if left == null {
+                        return null
+                    }
+                    let right: ?LentFrom = s.lent_by(b, src, a, held.rhs, mut search)
+                    if right == null {
                         return null
                     }
                     if left.text == right.text {
@@ -84,8 +101,8 @@ fn (s: Walk).lent_from(
                     }
                 }
             }
-            var from: ?LentFrom = s.lent_by(b, src, a, d.value, depth)
-            if from == null || from.root == 0 || depth != 0 {
+            var from: ?LentFrom = s.lent_by(b, src, a, d.value, mut search)
+            if from == null || from.root == 0 || x != search.start {
                 return from
             }
             let init: ast::ExprRef = d.value.strip_parens(a)
@@ -110,7 +127,7 @@ fn (s: Walk).lent_from(
                     ast::ExprKind.Field => base = part.object.strip_parens(a)
                     ast::ExprKind.Index => base = part.object.strip_parens(a)
                     ast::ExprKind.Name => break
-                    _ => return s.lent_from(b, src, a, base, depth + 1)
+                    _ => return s.lent_from(b, src, a, base, mut search)
                 }
             }
             let slot: usize = s.slot(source_of(src, a, base))
@@ -121,23 +138,23 @@ fn (s: Walk).lent_from(
             if (l.owned && l.state.loan == 0) || l.lock_data || slot <= s.parameters {
                 return whole_place(src, a, x, slot)
             }
-            return s.lent_from(b, src, a, base, depth + 1)
+            return s.lent_from(b, src, a, base, mut search)
         }
-        ast::ExprKind.Slice => return s.lent_by(b, src, a, k.object, depth)
-        ast::ExprKind.Try => return s.lent_from(b, src, a, k.value, depth + 1)
+        ast::ExprKind.Slice => return s.lent_by(b, src, a, k.object, mut search)
+        ast::ExprKind.Try => return s.lent_from(b, src, a, k.value, mut search)
         ast::ExprKind.Call => {
             let given: ?ast::ExprRef = s.lent_argument(b, src, a, x)
             if given == null {
                 return null
             }
-            return s.lent_by(b, src, a, given, depth)
+            return s.lent_by(b, src, a, given, mut search)
         }
         ast::ExprKind.MethodCall => {
             let given: ?ast::ExprRef = s.lent_receiver(b, src, a, x)
             if given == null {
                 return null
             }
-            return s.lent_by(b, src, a, given, depth)
+            return s.lent_by(b, src, a, given, mut search)
         }
         _ => return null
     }
@@ -150,7 +167,7 @@ fn (s: Walk).lent_by(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    depth: usize,
+    search: mut LentSearch,
 ) ?LentFrom {
     let x: ast::ExprRef = e.strip_parens(a)
     let k: ast::ExprKind = a.expr(x).kind
@@ -165,7 +182,7 @@ fn (s: Walk).lent_by(
     if made {
         return made_there(src, a, x)
     }
-    return s.lent_from(b, src, a, x, depth + 1)
+    return s.lent_from(b, src, a, x, mut search)
 }
 
 // What a struct literal that a `let` holds is a view of: the places its fields lie in.
@@ -175,10 +192,10 @@ fn (s: Walk).lent_literal(
     a: ast::Arena,
     e: ast::ExprRef,
     t: checked::Type,
-    depth: usize,
+    search: mut LentSearch,
 ) ?LentFrom {
     let id: ?u32 = t.named_index()
-    if depth == 16 || id == null || !b.types.holds(id) {
+    if !search->visit() || id == null || !b.types.holds(id) {
         return null
     }
     let k: ast::ExprKind = a.expr(e).kind
@@ -199,8 +216,10 @@ fn (s: Walk).lent_literal(
                 let lent: ?LentFrom
                 match a.expr(part).kind {
                     ast::ExprKind.String, ast::ExprKind.Null => continue
-                    ast::ExprKind.StructLit => lent = s.lent_literal(b, src, a, part, ft, depth + 1)
-                    _ => lent = s.lent_from(b, src, a, part, depth + 1)
+                    ast::ExprKind.StructLit => {
+                        lent = s.lent_literal(b, src, a, part, ft, mut search)
+                    }
+                    _ => lent = s.lent_from(b, src, a, part, mut search)
                 }
                 if lent == null {
                     return null
@@ -320,12 +339,13 @@ fn (s: mut Walk)->returned_view(
     if text.starts_with("try ") {
         return false
     }
+    var search = LentSearch{ start: x, .. }
     let copy: ?String
     let from: ?LentFrom
     let k: ast::ExprKind = a.expr(x).kind
     match k {
         ast::ExprKind.StructLit => {
-            let parts: ?LentParts = s.lent_parts(b, src, a, x, t)
+            let parts: ?LentParts = s.lent_parts(b, src, a, x, t, mut search)
             if parts == null {
                 return false
             }
@@ -342,7 +362,7 @@ fn (s: mut Walk)->returned_view(
             if k.op != ast::BinOp.Default || t != checked::STRING {
                 return false
             }
-            var first: ?LentFrom = s.lent_from(b, src, a, k.lhs, 0)
+            var first: ?LentFrom = s.lent_from(b, src, a, k.lhs, mut search)
             if first == null || first.root == 0 {
                 return false
             }
@@ -357,11 +377,15 @@ fn (s: mut Walk)->returned_view(
                 tables::Has.No => copy = null
                 _ => return false
             }
-            from = s.lent_from(b, src, a, x, 0)
+            from = s.lent_from(b, src, a, x, mut search)
         }
     }
+    // Running out of search leaves the view known, but not what it lies in.
+    if from == null && search.visits <= LENT_VISITS {
+        return false
+    }
     // A place is moved out of, which says more than that it is a view of itself.
-    if from == null || from.text == "`${text}`" {
+    if from != null && from.text == "`${text}`" {
         return false
     }
     let word: String
@@ -389,7 +413,15 @@ fn (s: mut Walk)->returned_view(
         rest = "${diag::an(name)} has no copy, so no copy stands in for it: move what it is a view of instead"
     }
     let fix: String
-    let root: usize = from.root
+    let origin: String
+    let root: usize
+    if from == null {
+        origin = ""
+        root = 0
+    } else {
+        origin = " of ${from.text}"
+        root = from.root
+    }
     if (
         root != 0
         && root <= s.parameters
@@ -401,7 +433,7 @@ fn (s: mut Walk)->returned_view(
             return false
         }
         fix = "${views}: `${header}`; or ${rest}"
-    } else if from.given != null {
+    } else if from != null && from.given != null {
         fix = "${word} the place itself, which gives it up: `${word} ${from.given}`; or ${rest}"
     } else {
         fix = own rest
@@ -410,7 +442,7 @@ fn (s: mut Walk)->returned_view(
         src,
         a.expr(e).start,
         "view-return",
-        "`${b.name}` ${gives} an owner, and `${text}` is a view of ${from.text}",
+        "`${b.name}` ${gives} an owner, and `${text}` is a view${origin}",
         own fix,
     )
     s.reason = Stop.None
@@ -483,6 +515,7 @@ fn (s: Walk).lent_parts(
     a: ast::Arena,
     e: ast::ExprRef,
     t: checked::Type,
+    search: mut LentSearch,
 ) ?LentParts {
     let id: ?u32 = t.named_index()
     if id == null || !b.types.holds(id) {
@@ -517,7 +550,8 @@ fn (s: Walk).lent_parts(
                     ast::ExprKind.Name => {}
                     _ => return null
                 }
-                let lent: ?LentFrom = s.lent_from(b, src, a, part, 0)
+                search.start = part
+                let lent: ?LentFrom = s.lent_from(b, src, a, part, mut search)
                 if lent == null || (found != null && found.text != lent.text) {
                     return null
                 }
