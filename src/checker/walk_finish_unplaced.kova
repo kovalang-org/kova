@@ -6,16 +6,47 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
 import kova_compiler::tables
+import std
+
+enum Unplaced implements std::Equality {
+    Value,
+    View,
+    Iterator,
+    ViewIterator,
+    // The place may be absent, and nothing tests it.
+    Maybe,
+    // `(try f())`: the place is gone once `try` in parentheses gives its value.
+    Kept,
+}
 
 struct WalkUnplaced {
     call: ast::ExprRef,
-    // The result is a read-only view, not a new value.
-    view: bool,
-    iterator_: bool,
-    // The place may be absent, and nothing tests it.
-    maybe: bool = false,
-    // `(try f())`: the place is gone once `try` in parentheses gives its value.
-    kept: bool = false,
+    kind: Unplaced,
+}
+
+fn Unplaced.result(view: bool, iterator_: bool) Unplaced {
+    if iterator_ {
+        if view {
+            return Unplaced.ViewIterator
+        }
+        return Unplaced.Iterator
+    }
+    if view {
+        return Unplaced.View
+    }
+    return Unplaced.Value
+}
+
+fn (k: Unplaced).is_view() bool {
+    return k == Unplaced.View || k == Unplaced.ViewIterator
+}
+
+fn (k: Unplaced).is_iterator() bool {
+    return k == Unplaced.Iterator || k == Unplaced.ViewIterator
+}
+
+fn (k: Unplaced).is_result() bool {
+    return k != Unplaced.Maybe && k != Unplaced.Kept
 }
 
 fn (u: WalkUnplaced).tried(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
@@ -70,7 +101,7 @@ fn (s: mut Walk)->no_place_statement(src: diag::Source, a: ast::Arena, stmt: ast
                 return
             }
             let u: ?WalkUnplaced = s.unplaced_call()
-            if u == null || !u.kept {
+            if u == null || u.kind != Unplaced.Kept {
                 return
             }
             let tried: ?ast::ExprRef = u.tried(a, target)
@@ -87,14 +118,14 @@ fn (s: mut Walk)->no_place_statement(src: diag::Source, a: ast::Arena, stmt: ast
         }
         ast::Stmt.For => {
             let u: ?WalkUnplaced = s.unplaced_call()
-            if u == null || (!u.kept && !u.iterator_) {
+            if u == null || (u.kind != Unplaced.Kept && !u.kind.is_iterator()) {
                 return
             }
             let h: ast::ForHeader = stmt.value.header
             match h {
                 ast::ForHeader.Each => {
                     let x: ast::Each = h.value
-                    if u.iterator_ {
+                    if u.kind.is_iterator() {
                         s->unplaced_yield(src, a, u, x, stmt.value.body)
                         return
                     }
@@ -259,7 +290,7 @@ fn (s: mut Walk)->no_twin(src: diag::Source, a: ast::Arena, u: WalkUnplaced) boo
     let k: ast::ExprKind = a.expr(u.call).kind
     match k {
         ast::ExprKind.MethodCall => {
-            if !u.view || !k.arrow {
+            if !u.kind.is_view() || !k.arrow {
                 return false
             }
             s->only_read(src, a, k.name, k.object)
@@ -359,7 +390,7 @@ fn (b: BodyInput).only_reads(k: checked::ExprKind) bool {
 
 fn (s: mut Walk)->unplaced_argument(src: diag::Source, a: ast::Arena) {
     let u: ?WalkUnplaced = s.unplaced_call()
-    if u == null || s->no_twin(src, a, u) || u.view || u.iterator_ || u.maybe || u.kept {
+    if u == null || s->no_twin(src, a, u) || u.kind != Unplaced.Value {
         return
     }
     let x: String = source_of(src, a, u.call)
@@ -374,7 +405,11 @@ fn (s: mut Walk)->unplaced_argument(src: diag::Source, a: ast::Arena) {
 
 fn (s: mut Walk)->unplaced_pull(src: diag::Source, a: ast::Arena, d: ast::Local) {
     let u: ?WalkUnplaced = s.unplaced_call()
-    if u == null || d.value == null || s->no_twin(src, a, u) || u.view || u.maybe || u.kept {
+    if u == null || d.value == null || s->no_twin(src, a, u) {
+        return
+    }
+    // A fresh iterator is a value too.
+    if u.kind != Unplaced.Value && u.kind != Unplaced.Iterator {
         return
     }
     let x: String = source_of(src, a, u.call)
@@ -400,11 +435,11 @@ fn (s: mut Walk)->unplaced_pull(src: diag::Source, a: ast::Arena, d: ast::Local)
 
 fn (s: mut Walk)->unplaced_items(src: diag::Source, a: ast::Arena, x: ast::Each) {
     let u: ?WalkUnplaced = s.unplaced_call()
-    if u == null || u.maybe || u.kept || s->no_twin(src, a, u) {
+    if u == null || !u.kind.is_result() || s->no_twin(src, a, u) {
         return
     }
     let text: String = source_of(src, a, u.call)
-    if u.iterator_ {
+    if u.kind.is_iterator() {
         // The writable half of an iterator reads this loop as if it had `mut`.
         if (
             x.mut_ == null
@@ -420,7 +455,7 @@ fn (s: mut Walk)->unplaced_items(src: diag::Source, a: ast::Arena, x: ast::Each)
             "the items of `${text}` are given by an iterator, which reads what it walks, so `mut` has nothing to change",
             "remove the `mut`, and build what should change in the loop's body",
         )
-    } else if !u.view {
+    } else if u.kind == Unplaced.Value {
         s->unplaced_report(
             src,
             a.expr(u.call).start,
@@ -433,11 +468,11 @@ fn (s: mut Walk)->unplaced_items(src: diag::Source, a: ast::Arena, x: ast::Each)
 
 fn (s: mut Walk)->unplaced_target(src: diag::Source, a: ast::Arena, target: ast::ExprRef) {
     let u: ?WalkUnplaced = s.unplaced_call()
-    if u == null || u.kept || s->no_twin(src, a, u) || u.view {
+    if u == null || u.kind == Unplaced.Kept || s->no_twin(src, a, u) || u.kind.is_view() {
         return
     }
     let x: String = source_of(src, a, u.call)
-    if u.maybe {
+    if u.kind == Unplaced.Maybe {
         if target.strip_parens(a) == u.call {
             return
         }
@@ -466,13 +501,13 @@ fn (s: mut Walk)->unplaced_return(
     want: checked::Type,
 ) {
     let u: ?WalkUnplaced = s.unplaced_call()
-    if u == null || u.maybe || u.kept || b.view == null || s.slot_of(b.view) == 0 {
+    if u == null || !u.kind.is_result() || b.view == null || s.slot_of(b.view) == 0 {
         return
     }
     let x: String = source_of(src, a, u.call)
     let name: String = s.parameter_name(s.slot_of(b.view))
     let what: String
-    if u.view {
+    if u.kind.is_view() {
         what = "a read-only view the call returns"
     } else {
         what = "a value the call gives"
