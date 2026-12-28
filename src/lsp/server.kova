@@ -1,0 +1,369 @@
+//! The event loop alone owns open texts, request ids and stdout. The reader
+//! and each worker send one event per message or completed job. Returning
+//! from the task group stops the reader and any running child processes.
+import std
+import std::env
+import std::json
+import std::process
+import std::serde
+import std::time
+
+enum Event {
+    Message {
+        body: String,
+    },
+    Finished {
+        target: String,
+        output: String,
+    },
+    End,
+}
+
+struct Server {
+    projects: List<Project> = List<Project>.new(),
+    initialized: bool = false,
+    shutdown: bool = false,
+    watch: bool = false,
+    watching: bool = false,
+    config: bool = false,
+    settings: u64 = 0,
+    progress: bool = false,
+    support: Support = Support{ .. },
+    platform: String = "",
+}
+
+fn (s: Server).find(target: String) ?usize {
+    for i in 0..<s.projects.len() {
+        if s.projects[i].target == target {
+            return i
+        }
+    }
+    return null
+}
+
+fn (s: mut Server)->document(method: String, params: json::Value, now: std::Duration, io: std::Io) {
+    let doc: ?json::Value = params.get("textDocument")
+    if doc == null {
+        return
+    }
+    let uri: String = string(doc, "uri")
+    let path: ?String = file_path(uri)
+    if path == null {
+        return
+    }
+    if !path.ends_with(".kova") && !path.ends_with("/kova.toml") && !path.ends_with("/c.h") {
+        return
+    }
+    var found: ?usize = null
+    for i in 0..<s.projects.len() {
+        if s.projects[i].open.contains(path) {
+            found = i
+            break
+        }
+    }
+    if found == null {
+        if method != "textDocument/didOpen" {
+            return
+        }
+        let target: String = s.target_for(path, io)
+        found = s->project(own target)
+    }
+    for i in 0..<s.projects.len() {
+        if method == "textDocument/didOpen" {
+            s.projects[i]->clear_display(path, io)
+            if i != found && s.projects[i].busy() {
+                s.projects[i].seen->put(path.clone(), 0)
+            }
+        }
+        if method == "textDocument/didChange" && s.projects[i].typing.path != path {
+            s.projects[i]->flush(io)
+        }
+    }
+    if !s.watching && method != "textDocument/didChange" {
+        s.projects[found].disk_changed = true
+    }
+    s.projects[found]->update(method, path, uri, doc, params, now, io)
+    if method != "textDocument/didChange" && (path.ends_with("/kova.toml") || !s.watching) {
+        s->regroup(now, io)
+    }
+}
+
+fn (p: mut Project)->update(
+    method: String,
+    path: String,
+    uri: String,
+    doc: json::Value,
+    params: json::Value,
+    now: std::Duration,
+    io: std::Io,
+) {
+    if method == "textDocument/didSave" && p.typing.path == path {
+        p->flush(io)
+    }
+    if method == "textDocument/didClose" {
+        p.open->remove(path)
+        p->closed(path, io)
+    } else if method != "textDocument/didSave" {
+        let v: ?json::Value = doc.get("version")
+        if v == null {
+            return
+        }
+        let version: ?i32 = i32.parse(v.number() ?? "")
+        if version == null {
+            return
+        }
+        var text: String = ""
+        if method == "textDocument/didChange" {
+            let changes: ?json::Value = params.get("contentChanges")
+            if changes == null {
+                return
+            }
+            match changes {
+                json::Value.List => {
+                    if changes.items.len() == 0 {
+                        return
+                    }
+                    let change: json::Value = changes.items[changes.items.len() - 1]
+                    let value: ?json::Value = change.get("text")
+                    if change.get("range") != null || value == null || value.text() == null {
+                        return
+                    }
+                    text = string(change, "text").clone()
+                }
+                _ => return
+            }
+        } else {
+            let value: ?json::Value = doc.get("text")
+            if value == null || value.text() == null {
+                return
+            }
+            text = string(doc, "text").clone()
+        }
+
+        if method == "textDocument/didChange" {
+            // Never release a held answer for a superseded buffer.
+            p.deferred = null
+            p.typing->edit(path, p.open.at(path).text, text, now)
+        } else if p.typing.path == path {
+            p.deferred = null
+            p.typing = Typing{ .. }
+        }
+        p.open->put(
+            path.clone(),
+            Document{
+                uri: uri.clone(),
+                version: version,
+                text: own text,
+                revision: p.revision + 1,
+            },
+        )
+    }
+    p->changed(now, method != "textDocument/didChange")
+}
+
+fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) bool {
+    let m: json::Value!serde::DocumentError = json::deserialize<json::Value>(own body)
+    if m.error != null {
+        fail("null", -32700, "Parse error", io)
+        return true
+    }
+    let method: String = string(m, "method")
+    let key: ?json::Value = m.get("id")
+    var id: String = "null"
+    if key != null {
+        id = "${key}"
+    }
+    let empty = json::Value.Null
+    let params: json::Value = m.get("params") ?? empty
+    if (
+        string(m, "jsonrpc") != "2.0"
+        || (key != null && key.text() == null && key.number() == null && !key.is_null())
+    ) {
+        fail("null", -32600, "Invalid request", io)
+        return true
+    }
+    if method == "exit" && key == null {
+        return false
+    }
+    if method == "" && (m.get("result") != null || m.get("error") != null) {
+        if !s.shutdown {
+            s->response(m, now, io)
+        }
+        return true
+    }
+    if !s.initialized && method != "initialize" && method != "" {
+        if key != null {
+            fail(id, -32002, "Server not initialized", io)
+        }
+        return true
+    }
+    if method == "" || s.shutdown || (method == "initialize" && s.initialized) {
+        if method == "" || m.get("id") != null {
+            fail(id, -32600, "Invalid request", io)
+        }
+    } else if m.get("id") != null {
+        match method {
+            "initialize" => {
+                s.initialized = true
+                s->initialize(id, params, io)
+            }
+            "textDocument/formatting", "textDocument/codeAction" => {
+                if !s.watching {
+                    s->regroup(now, io)
+                }
+                s->enqueue(id, method, params, now, io)
+            }
+            "workspace/executeCommand" => s->execute(id, params, now, io)
+            "shutdown" => {
+                for i in 0..<s.projects.len() {
+                    s.projects[i]->cancel("", io)
+                    s.projects[i]->end_progress(io)
+                }
+                s.shutdown = true
+                reply(id, "null", io)
+            }
+            _ => fail(id, -32601, "Method not found", io)
+        }
+    } else {
+        match method {
+            "initialized" => s->register(io)
+            "workspace/didChangeWatchedFiles" => {
+                s->regroup(now, io)
+                s->invalidate(now)
+            }
+            "workspace/didChangeConfiguration" => s->configure(io)
+            "$/cancelRequest" => {
+                let cancel: ?json::Value = params.get("id")
+                if cancel != null {
+                    for i in 0..<s.projects.len() {
+                        s.projects[i]->cancel("${cancel}", io)
+                    }
+                }
+            }
+            "textDocument/didOpen",
+            "textDocument/didChange",
+            "textDocument/didClose",
+            "textDocument/didSave" => s->document(method, params, now, io)
+            _ => {}
+        }
+    }
+    return true
+}
+
+pub fn serve(io: std::Io) u8 {
+    let terminate = std::Stop.on([std::Signal.Terminate, std::Signal.Interrupt], io)
+    return run(io.until(terminate))
+}
+
+fn run(io: std::Io) u8 {
+    let exe: String!std::IoError = process::executable(io)
+    if exe.error != null {
+        return 1
+    }
+    let worker: ?String = env::get("KOVA_INTERNAL_LSP_WORKER", io)
+    var cmd = process::Command.new(own worker ?? own exe, ["--internal-lsp-worker"])
+    cmd.own_group = true
+    let events = std::Channel<Event>.new(16)
+    var server = Server{ .. }
+    let stop = std::Stop.new()
+    let io_jobs: std::Io = io.until(stop)
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        spawn reader(events.sender, io)
+        for {
+            let now: std::Duration = time::monotonic(io) - start
+            var wake: ?std::Duration = null
+            if !server.shutdown {
+                var i: usize = 0
+                for i < server.projects.len() {
+                    if server.projects[i].open.len() == 0 {
+                        server.projects[i]->retire(io)
+                        if !server.projects[i].busy() {
+                            server.projects->remove_at(i)
+                            continue
+                        }
+                    } else {
+                        let release: ?std::Duration = server.projects[i]->deadline(now, io)
+                        if release != null && (wake == null || release < wake) {
+                            wake = release
+                        }
+                        let job: ?Job = server.projects[i]->prepare(
+                            now,
+                            server.platform,
+                            server.progress,
+                            io,
+                        )
+                        if job != null {
+                            spawn run_worker(cmd, own job, events.sender, io_jobs)
+                        } else if !server.projects[i].busy() {
+                            let due: ?std::Duration = server.projects[i].schedule.due
+                            if due != null && (wake == null || due < wake) {
+                                wake = due
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            let event: ?Event = next_event(events.receiver, wake, start, io)
+            if event == null {
+                if io.cancelled() {
+                    return 1
+                }
+                continue
+            }
+            let at: std::Duration = time::monotonic(io) - start
+            match event {
+                Event.End => return 0
+                Event.Message => {
+                    if !server->message(own event.body, at, io) {
+                        if server.shutdown {
+                            return 0
+                        }
+                        return 1
+                    }
+                    if server.shutdown {
+                        stop.request()
+                    }
+                }
+                Event.Finished => {
+                    let i: ?usize = server.find(event.target)
+                    if i != null && !server.shutdown {
+                        server->finished(i, own event.output, at, io)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The reader sends End at EOF. We keep a sender for later workers, so
+// channel closure is not the termination condition.
+fn next_event(
+    from: std::Receiver<Event>,
+    wake: ?std::Duration,
+    start: std::Instant,
+    io: std::Io,
+) ?Event {
+    if wake == null {
+        return from.receive(io)
+    }
+    let now: std::Duration = time::monotonic(io) - start
+    if wake <= now {
+        return null
+    }
+    return from.receive(io.within(wake - now))
+}
+
+// A nested package or path dependency can also appear as a disk input
+// to another check. That check never owns the editor's copy.
+fn (s: mut Server)->finished(index: usize, output: own String, now: std::Duration, io: std::Io) {
+    for i in 0..<s.projects.len() {
+        if i != index {
+            for file in s.projects[i].open.entries() {
+                s.projects[index].seen->put(file.key.clone(), 0)
+            }
+        }
+    }
+    s.projects[index]->finished(own output, now, io)
+}

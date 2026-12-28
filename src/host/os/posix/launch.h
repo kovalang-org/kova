@@ -167,6 +167,19 @@ int32_t kovac_host_exec(const uint8_t *words, size_t words_len, size_t count) {
 // An exit code has 8 bits, which `main` returns whole.
 void kovac_host_end_as_program(void) {}
 
+// Unlike a command in a pipeline, a server must unwind on EPIPE. If
+// stdout fills, a client closing stdin must still let the server stop.
+int32_t kovac_host_lsp_write(const uint8_t *text, size_t len) {
+    struct pollfd fds[] = {{STDOUT_FILENO, POLLOUT, 0}, {STDIN_FILENO, 0, 0}};
+    int ready = poll(fds, 2, 100);
+    if (ready < 0) return errno == EINTR ? 0 : -1;
+    if (ready == 0) return 0;
+    if (!(fds[0].revents & POLLOUT)) return -1;
+    const ssize_t n = write(STDOUT_FILENO, text, len < PIPE_BUF ? len : PIPE_BUF);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    return n > 0 ? (int32_t)n : -1;
+}
+
 void kovac_host_write_stderr(const uint8_t *text, size_t text_len) {
     while (text_len > 0) {
         const ssize_t n = write(STDERR_FILENO, text, text_len);

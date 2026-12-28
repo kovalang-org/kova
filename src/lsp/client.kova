@@ -1,0 +1,165 @@
+import std
+import std::json
+import kova_compiler::package
+import kova_compiler::diag
+
+struct Support {
+    versioned: bool = false,
+    literals: bool = false,
+    related: bool = false,
+}
+
+fn enabled(v: json::Value, keys: []String) bool {
+    if keys.len() == 0 {
+        return v.boolean() ?? false
+    }
+    let child: ?json::Value = v.get(keys[0])
+    return child != null && enabled(child, keys[1..])
+}
+
+fn ask(id: String, method: String, params: String, io: std::Io) {
+    write(
+        "{\"jsonrpc\":\"2.0\",\"id\":${encode(id)},\"method\":${encode(method)},\"params\":${params}}",
+        io,
+    )
+}
+
+fn (s: mut Server)->initialize(id: String, params: json::Value, io: std::Io) {
+    let caps: ?json::Value = params.get("capabilities")
+    if caps != null {
+        s.watch = enabled(caps, ["workspace", "didChangeWatchedFiles", "dynamicRegistration"])
+        s.config = enabled(caps, ["workspace", "configuration"])
+        s.progress = enabled(caps, ["window", "workDoneProgress"])
+        s.support.related = enabled(
+            caps,
+            ["textDocument", "publishDiagnostics", "relatedInformation"],
+        )
+        let text: ?json::Value = caps.get("textDocument")
+        if text != null {
+            let action: ?json::Value = text.get("codeAction")
+            s.support.literals = action != null && action.get("codeActionLiteralSupport") != null
+        }
+        s.support.versioned = enabled(caps, ["workspace", "workspaceEdit", "documentChanges"])
+    }
+    reply(
+        id,
+        r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":1,"save":true},"documentFormattingProvider":true,"codeActionProvider":true,"executeCommandProvider":{"commands":["kova.fetchDependencies"]}}}"#,
+        io,
+    )
+}
+
+fn (s: mut Server)->configure(io: std::Io) {
+    if s.config {
+        s.settings += 1
+        ask(
+            "settings:${s.settings}",
+            "workspace/configuration",
+            "{\"items\":[{\"section\":\"kova\"}]}",
+            io,
+        )
+    }
+}
+
+fn (s: mut Server)->register(io: std::Io) {
+    if s.watch {
+        var watchers: String = ""
+        for glob in ["**/*.kova", "**/kova.toml", "**/c.h"] {
+            add(mut watchers, "{\"globPattern\":${encode(glob)}}")
+        }
+        ask(
+            "watch",
+            "client/registerCapability",
+            "{\"registrations\":[{\"id\":\"kova-files\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[${watchers}]}}]}",
+            io,
+        )
+    }
+    s->configure(io)
+}
+
+fn (s: mut Server)->invalidate(now: std::Duration) {
+    for i in 0..<s.projects.len() {
+        s.projects[i].disk_changed = true
+        s.projects[i]->changed(now, true)
+    }
+}
+
+fn (s: mut Server)->response(m: json::Value, now: std::Duration, io: std::Io) {
+    let id: String = string(m, "id")
+    let result: ?json::Value = m.get("result")
+    if id == "watch" {
+        s.watching = result != null
+    } else if id == "settings:${s.settings}" && result != null {
+        let settings: ?json::Value = result.item(0)
+        if settings != null && string(settings, "target") != s.platform {
+            s.platform = string(settings, "target").clone()
+            s->invalidate(now)
+        }
+    } else if result != null && id.starts_with("check:") {
+        let i: ?usize = s.find(id.trim_prefix("check:"))
+        if i != null && s.projects[i].progress_pending {
+            s.projects[i].progress_pending = false
+            s.projects[i].progress = true
+            notify(
+                "$/progress",
+                "{\"token\":${encode(id)},\"value\":{\"kind\":\"begin\",\"title\":\"Checking Kova\"}}",
+                io,
+            )
+        }
+    }
+}
+
+fn (p: mut Project)->end_progress(io: std::Io) {
+    p.progress_pending = false
+    if p.progress {
+        let token = "check:${p.target}"
+        notify("$/progress", "{\"token\":${encode(token)},\"value\":{\"kind\":\"end\"}}", io)
+        p.progress = false
+    }
+}
+
+fn (a: Answer).missing() bool {
+    return !a.checked && a.missing_dependency
+}
+
+fn (s: mut Server)->execute(id: String, params: json::Value, now: std::Duration, io: std::Io) {
+    let args: ?json::Value = params.get("arguments")
+    if string(params, "command") == "kova.fetchDependencies" && args != null {
+        let target: ?json::Value = args.item(0)
+        if target != null {
+            let index: ?usize = s.find(target.text() ?? "")
+            if index != null && !s.projects[index].fixture() {
+                let ticket: Ticket = s.projects[index]->ticket(s.watching, now)
+                s.projects[index].waiting->push(
+                    Request{ id: id.clone(), method: "fetch", path: "", ticket: ticket, .. },
+                )
+                return
+            }
+        }
+    }
+    fail(id, -32602, "Expected a target with missing dependencies", io)
+}
+
+// Fetch only on an explicit command for a target which reported missing pins.
+// A normal development check here could rewrite source under the editor.
+fn fetch(target: String, manifest: own ?String, io: std::Io) bool {
+    var diags = diag::DiagnosticList{ .. }
+    let root: ?package::Manifest!std::IoError
+    if manifest != null {
+        root = package::parse(
+            target,
+            diag::Source.init("kova.toml", own manifest),
+            package::Whose.Own,
+            mut diags,
+            io,
+        )
+    } else {
+        root = package::read_manifest(target, mut diags, io)
+    }
+    if root.error != null || root == null {
+        return false
+    }
+    var pins = package::Pins.new()
+    let resolved: package::Resolved!std::IoError = (own root).resolve(mut pins, mut diags, io)
+    (own pins).finish(io)
+    return resolved.error == null && diags.items.len() == 0
+}

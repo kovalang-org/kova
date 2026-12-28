@@ -1,0 +1,116 @@
+import std::testing
+import std
+
+test "the pause tracks the last check, capped at 100 ms" {
+    var s = Schedule{ .. }
+    testing::expect(!s->begin(0ms))
+    s->change(0ms, true)
+    testing::expect(s->begin(0ms))
+    s->finish(23ms)
+    s->change(40ms, false)
+    s->change(60ms, false)
+    testing::expect(!s->begin(82ms))
+    testing::expect(s->begin(83ms))
+    s->finish(5s)
+    s->change(6s, false)
+    testing::expect(!s->begin(6099ms))
+    testing::expect(s->begin(6100ms))
+}
+
+test "continuous typing cannot postpone a check past one second" {
+    var s = Schedule{ pause: 100ms, .. }
+    for i in 0..<100 {
+        s->change(10ms * i64(i), false)
+        testing::expect(!s->begin(10ms * i64(i)))
+    }
+    testing::expect(s->begin(1s))
+}
+
+test "edits during a check make one immediate successor and never overlap" {
+    var s = Schedule{ pause: 100ms, .. }
+    s->change(0ms, true)
+    testing::expect(s->begin(0ms))
+    s->change(10ms, false)
+    s->change(999ms, false)
+    testing::expect(!s->begin(1s))
+    s->finish(1s)
+    testing::expect(s->begin(1s))
+    s->finish(2s)
+    testing::expect(!s->begin(4s))
+}
+
+test "a file URI quotes bytes, not code points" {
+    testing::expect(file_path("file:///a%20b/%23%F0%9F%8C%8D.kova") == "/a b/#🌍.kova")
+    testing::expect(file_uri("/a b/#🌍.kova") == "file:///a%20b/%23%F0%9F%8C%8D.kova")
+    testing::expect(file_path("untitled:1") == null)
+    testing::expect(file_path("file:///a%") == null)
+    testing::expect(file_path("file:///a%00.kova") == null)
+}
+
+test "a later request for fresh disk inputs does not delay an earlier answer" {
+    var s = Schedule{ .. }
+    let first: Ticket = s->ticket(1, true, 0ms)
+    let same: Ticket = s->ticket(1, true, 1ms)
+    testing::expect(s->begin(1ms))
+    let later: Ticket = s->ticket(1, true, 2ms)
+    testing::expect(!s.ready(first))
+    s->finish(10ms)
+    testing::expect(s.ready(first) && s.ready(same) && !s.ready(later))
+    testing::expect(s->begin(10ms))
+    s->finish(20ms)
+    testing::expect(s.ready(later))
+    let cached: Ticket = s->ticket(1, false, 21ms)
+    testing::expect(s.ready(cached) && !s->begin(21ms))
+}
+
+test "partial words are quiet until half a second after the last edit" {
+    for pause in [100ms, 200ms, 300ms] {
+        var typing = Typing{ .. }
+        let word: String = "score"
+        for i in 0..<word.len() {
+            let now: std::Duration = pause * i64(i)
+            typing->edit("a", word[..<i], word[..<(i + 1)], now)
+            testing::expect(typing.holds("a", 0, false, now + pause))
+        }
+        testing::expect(typing.holds("a", 0, false, pause * 4 + 499ms))
+        testing::expect(!typing.holds("a", 0, false, pause * 4 + 500ms))
+    }
+}
+
+test "Enter releases the preceding line and only new errors on the edited line wait" {
+    var typing = Typing{ .. }
+    let prefix: String = "\n".repeat(10)
+    let after: String = "\n".repeat(40)
+    let typo = "${prefix}scor${after}"
+    typing->edit("a", "${prefix}score${after}", typo, 1s)
+    testing::expect(typing.holds("a", 10, false, 1s))
+    testing::expect(!typing.holds("a", 50, false, 1s))
+    testing::expect(!typing.holds("b", 10, false, 1s))
+    testing::expect(!typing.holds("a", 10, true, 1s))
+    typing->edit("a", typo, "${prefix}scor\n${after}", 1100ms)
+    testing::expect(!typing.holds("a", 10, false, 1100ms))
+    typing->edit("a", "xy\r\nabc", "x\r\nabc", 1200ms)
+    testing::expect(typing.holds("a", 0, false, 1200ms))
+}
+
+test "a paste and its undo hold only the last edited line, not the common tail" {
+    var t = Typing{ .. }
+    let old = "a\nb\nc\nd\n"
+    let pasted = "a\nB\nC\nD\nd\n"
+    t->edit("a", old, pasted, 0ms)
+    testing::expect(t.holds("a", 3, false, 499ms))
+    testing::expect(!t.holds("a", 1, false, 499ms))
+    t->edit("a", pasted, old, 400ms)
+    testing::expect(t.holds("a", 2, false, 899ms))
+    testing::expect(!t.holds("a", 2, false, 900ms))
+    t->edit("a", old, old, 1s)
+    testing::expect(!t.holds("a", 4, false, 1s))
+}
+
+test "file schemes are case insensitive, percent escapes name bytes" {
+    testing::expect(file_path("FILE://LOCALHOST/a%2Bb%3F.kova") == "/a+b?.kova")
+    testing::expect(file_path("file:///a%ff.kova") == null)
+    testing::expect(file_path("file:///a?other.kova") == null)
+    testing::expect(file_path("file://example.com/a.kova") == null)
+    testing::expect(file_path(file_uri("/a/%20.kova")) == "/a/%20.kova")
+}

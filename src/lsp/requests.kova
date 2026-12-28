@@ -1,0 +1,321 @@
+//! A request waits for a check of its input, not for the editor to go quiet.
+//! The queue and the single worker slot belong to a target, not a feature.
+import std
+import std::json
+import std::mem
+import std::serde
+
+struct Request {
+    id: String,
+    method: String,
+    path: String,
+    ticket: Ticket,
+    range: List<u32> = List<u32>.new(),
+}
+
+fn number(v: json::Value, key: String) ?u32 {
+    let x: ?json::Value = v.get(key)
+    if x == null {
+        return null
+    }
+    return u32.parse(x.number() ?? "")
+}
+
+fn position(point: ?json::Value, r: mut List<u32>) bool {
+    if point == null {
+        return false
+    }
+    let line: ?u32 = number(point, "line")
+    let column: ?u32 = number(point, "character")
+    if line == null || column == null {
+        return false
+    }
+    r->push(line)
+    r->push(column)
+    return true
+}
+
+fn wants_fixes(params: json::Value) bool {
+    let context: ?json::Value = params.get("context")
+    if context == null {
+        return true
+    }
+    let only: ?json::Value = context.get("only")
+    if only == null {
+        return true
+    }
+    match only {
+        json::Value.List => {
+            for kind in only.items {
+                if kind.text() == "quickfix" {
+                    return true
+                }
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+// One freshness rule for every feature. Without file watching even a
+// request for unchanged text marks a possible change to closed files.
+fn (p: mut Project)->ticket(watching: bool, now: std::Duration) Ticket {
+    if !watching {
+        p.disk_changed = true
+    }
+    return p.schedule->ticket(p.revision, !p.fixture() && (!watching || p.failed), now)
+}
+
+fn (s: mut Server)->enqueue(
+    id: String,
+    method: String,
+    params: json::Value,
+    now: std::Duration,
+    io: std::Io,
+) {
+    let doc: ?json::Value = params.get("textDocument")
+    if doc == null {
+        fail(id, -32602, "Expected textDocument", io)
+        return
+    }
+    let path: ?String = file_path(string(doc, "uri"))
+    if path == null {
+        reply(id, "null", io)
+        return
+    }
+    for i in 0..<s.projects.len() {
+        if s.projects[i].open.contains(path) {
+            let ticket: Ticket = s.projects[i]->ticket(s.watching, now)
+            if (
+                method == "textDocument/codeAction"
+                && (s.projects[i].fixture() || !wants_fixes(params))
+            ) {
+                reply(id, "[]", io)
+                return
+            }
+            var req = Request{
+                id: id.clone(),
+                method: method.clone(),
+                path: path.clone(),
+                ticket: ticket,
+                ..
+            }
+            if method == "textDocument/codeAction" {
+                let r: ?json::Value = params.get("range")
+                if (
+                    r == null
+                    || !position(r.get("start"), mut req.range)
+                    || !position(r.get("end"), mut req.range)
+                ) {
+                    fail(id, -32602, "Expected range", io)
+                    return
+                }
+            }
+            s.projects[i].waiting->push(own req)
+            return
+        }
+    }
+    reply(id, "null", io)
+}
+
+fn (p: mut Project)->cancel(id: String, io: std::Io) {
+    var i: usize = 0
+    for i < p.waiting.len() {
+        if id == "" || id == p.waiting[i].id {
+            fail(p.waiting[i].id, -32800, "Request cancelled", io)
+            p.waiting->remove_at(i)
+        } else {
+            i += 1
+        }
+    }
+    if p.active != null && p.active.id != "" && (id == "" || id == p.active.id) {
+        fail(p.active.id, -32800, "Request cancelled", io)
+        p.active.id = ""
+        p.stop.request()
+    }
+}
+
+fn (p: mut Project)->next(now: std::Duration, platform: String, io: std::Io) ?String {
+    // Answer obsolete requests even while a worker runs or typing continues.
+    for p.waiting.len() != 0 && p.waiting[0].ticket.revision != p.revision {
+        fail(p.waiting[0].id, -32801, "Content modified", io)
+        p.waiting->drop_first(1)
+    }
+    if p.busy() {
+        return null
+    }
+    for p.waiting.len() != 0 && p.schedule.ready(p.waiting[0].ticket) {
+        let req: Request = p.waiting->remove_at(0)
+        if req.method == "fetch" {
+            if p.failed || p.answer == null || !p.answer.missing() {
+                fail(req.id, -32602, "No missing dependencies", io)
+                continue
+            }
+            p.active = own req
+            return "fetch"
+        }
+        var job: String = "format"
+        if req.method == "textDocument/codeAction" {
+            if p.failed || p.answer == null {
+                fail(req.id, -32603, "Check failed", io)
+                continue
+            }
+            if !p.support.literals || !p.answer.doubtful_at(req) {
+                reply(req.id, p.actions(req, p.answer), io)
+                continue
+            }
+            job = "fixes"
+        }
+        let place = Place{ path: req.path.clone(), range: req.range.clone() }
+        p.active = own req
+        return p.request(job, platform, own place)
+    }
+    if p.schedule->begin(now) {
+        p.disk_changed = false
+        p.seen->clear()
+        for entry in p.open.entries() {
+            p.seen->put(entry.key.clone(), entry.value.revision)
+        }
+        return p.request("check", platform, null)
+    }
+    return null
+}
+
+struct Formatted implements serde::Deserialize {
+    text: ?String #key("text"),
+}
+
+struct Fixes implements serde::Deserialize {
+    fixes: List<Fix> #key("fixes"),
+}
+
+struct Fix implements serde::Deserialize {
+    title: String #key("title"),
+    edits: List<Edit> #key("edits"),
+}
+
+fn (p: mut Project)->respond(output: own String, io: std::Io) {
+    let req: ?Request = mem::replace(mut p.active, null)
+    if req == null || req.id == "" {
+        return
+    }
+    if req.ticket.revision != p.revision {
+        fail(req.id, -32801, "Content modified", io)
+        return
+    }
+    if req.method == "fetch" {
+        if output == "ok" {
+            reply(req.id, "null", io)
+        } else {
+            fail(req.id, -32603, "Could not fetch dependencies", io)
+        }
+        return
+    }
+    if req.method == "textDocument/formatting" {
+        let result: Formatted!serde::DocumentError = json::deserialize<Formatted>(own output)
+        if result.error == null {
+            if result.text == null {
+                reply(req.id, "[]", io)
+            } else {
+                reply(req.id, formatting(p.open.at(req.path).text, result.text), io)
+            }
+            return
+        }
+    } else {
+        let result: Fixes!serde::DocumentError = json::deserialize<Fixes>(own output)
+        if result.error == null {
+            var actions: String = ""
+            for fix in result.fixes {
+                let action: String = p.action(fix.title, fix.edits)
+                if action == "" {
+                    fail(req.id, -32603, "Invalid edits", io)
+                    return
+                }
+                add(mut actions, action)
+            }
+            reply(req.id, "[${actions}]", io)
+            return
+        }
+    }
+    fail(req.id, -32603, "Invalid worker answer", io)
+}
+
+fn before(r: List<u32>, other: List<u32>) bool {
+    return r[2] < other[0] || (r[2] == other[0] && r[3] < other[1])
+}
+
+fn (problem: Problem).matches(req: Request) bool {
+    return (
+        problem.path == req.path
+        && !before(problem.range, req.range)
+        && !before(req.range, problem.range)
+    )
+}
+
+fn (a: Answer).doubtful_at(req: Request) bool {
+    for problem in a.errors {
+        if problem.doubtful && problem.matches(req) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (p: Project).actions(req: Request, a: Answer) String {
+    var actions: String = ""
+    for problem in a.errors {
+        if p.support.literals && problem.edits.len() > 0 && problem.matches(req) {
+            let action: String = p.action(problem.fix ?? problem.message, problem.edits)
+            if action != "" {
+                add(mut actions, action)
+            }
+        }
+    }
+    if a.missing() {
+        let command = "{\"title\":\"Fetch dependencies\",\"command\":\"kova.fetchDependencies\",\"arguments\":[${encode(p.target)}]}"
+        if p.support.literals {
+            add(
+                mut actions,
+                "{\"title\":\"Fetch dependencies\",\"kind\":\"quickfix\",\"command\":${command}}",
+            )
+        } else {
+            add(mut actions, command)
+        }
+    }
+    return "[${actions}]"
+}
+
+fn (p: Project).action(title: String, edits: List<Edit>) String {
+    var groups = Map<String, String>.new()
+    for edit in edits {
+        if !valid_range(edit.range) || !p.current(edit.path) {
+            return ""
+        }
+        var items: String = groups->remove(edit.path) ?? ""
+        add(mut items, encode(TextEdit{ range: span(edit.range), text: edit.text.clone() }))
+        groups->put(edit.path.clone(), own items)
+    }
+    var changes: String = ""
+    for group in groups.entries() {
+        let doc: ?Document = p.open.get(group.key)
+        var uri: String = file_uri(group.key)
+        var version: String = "null"
+        if doc != null {
+            uri = doc.uri.clone()
+            version = "${doc.version}"
+        }
+        if p.support.versioned {
+            add(
+                mut changes,
+                "{\"textDocument\":{\"uri\":${encode(uri)},\"version\":${version}},\"edits\":[${group.value}]}",
+            )
+        } else {
+            add(mut changes, "${encode(uri)}:[${group.value}]")
+        }
+    }
+    var edit = "{\"changes\":{${changes}}}"
+    if p.support.versioned {
+        edit = "{\"documentChanges\":[${changes}]}"
+    }
+    return "{\"title\":${encode(title)},\"kind\":\"quickfix\",\"edit\":${edit}}"
+}

@@ -1,0 +1,183 @@
+import std
+import std::ascii
+import std::fs
+import std::hex
+import std::path
+import std::utf8
+
+fn file_path(uri: String) ?String {
+    if (
+        uri.len() < 6
+        || !ascii::equal_ignore_case(uri[..<6], "file:/")
+        || uri.contains("?")
+        || uri.contains("#")
+    ) {
+        return null
+    }
+    var raw: String = uri[5..].clone()
+    if raw.len() >= 12 && ascii::equal_ignore_case(raw[..<12], "//localhost/") {
+        raw = raw[11..].clone()
+    } else if raw.starts_with("///") {
+        raw = raw[2..].clone()
+    } else if raw.starts_with("//") {
+        return null
+    }
+    var p: String = ""
+    var i: usize = 0
+    for i < raw.len() {
+        if raw[i] == '%' {
+            if raw.len() - i < 3 {
+                return null
+            }
+            let b: ?u8 = u8.parse_hex(raw[(i + 1)..<(i + 3)])
+            if b == null {
+                return null
+            }
+            p->push(b)
+            i += 3
+        } else {
+            p->push(raw[i])
+            i += 1
+        }
+    }
+    if !utf8::is_valid(p) || p.contains("\x00") {
+        return null
+    }
+    if p.len() > 3 && path::is_absolute(p[1..]) && p[2] == ':' {
+        return path::clean(p[1..])
+    }
+    return path::clean(p)
+}
+
+fn file_uri(p: String) String {
+    var uri: String = "file://"
+    if !p.starts_with("/") {
+        uri->push('/')
+    }
+    for b in p.bytes() {
+        if (
+            ascii::is_letter(b)
+            || ascii::is_digit(b)
+            || b == '/'
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        ) {
+            uri->push(b)
+        } else {
+            uri->push('%')
+            uri->append(ascii::upper(hex::encode([b])))
+        }
+    }
+    return uri
+}
+
+fn (s: Server).target_for(p: String, io: std::Io) String {
+    // Fixtures can be formatted on request but never checked.
+    if p.contains("/testdata/") {
+        return p.clone()
+    }
+    if path::basename(p) == "kova.toml" || path::basename(p) == "c.h" {
+        return path::dirname(p).clone()
+    }
+    for dir in path::ancestors(path::dirname(p)) {
+        let index: ?usize = s.find(dir)
+        let file: String = path::resolve("kova.toml", dir)
+        if (index != null && s.projects[index].open.contains(file)) || exists(file, io) {
+            let rel: String = p[dir.len()..].trim_prefix("/")
+            if rel.starts_with("src/") || rel.starts_with("cmd/") {
+                return dir.clone()
+            }
+            break
+        }
+    }
+    if p.ends_with(".test.kova") {
+        return "${p.trim_suffix(".test.kova")}.kova"
+    }
+    return p.clone()
+}
+
+fn exists(file: String, io: std::Io) bool {
+    let st: ?fs::Stat!std::IoError = fs::stat(file, io)
+    return st.error == null && st != null
+}
+
+fn (s: mut Server)->project(target: own String) usize {
+    let index: usize = s.find(target) ?? s.projects.len()
+    if index == s.projects.len() {
+        s.projects->push(
+            Project{ target: own target, stop: std::Stop.new(), support: s.support, .. },
+        )
+    }
+    return index
+}
+
+struct Move {
+    path: String,
+    from: usize,
+    to: String,
+}
+
+// Opening an unsaved manifest, or changing branches, can turn a standalone
+// file into a package member and vice versa. Decide all moves before changing
+// the open sets, so the result is independent of the order files were opened.
+fn (s: mut Server)->regroup(now: std::Duration, io: std::Io) {
+    var moves = List<Move>.new()
+    for i in 0..<s.projects.len() {
+        for file in s.projects[i].open.entries() {
+            let target: String = s.target_for(file.key, io)
+            if target != s.projects[i].target {
+                moves->push(Move{ path: file.key.clone(), from: i, to: own target })
+            }
+        }
+    }
+    for move in moves {
+        let to: usize = s->project(move.to.clone())
+        let from: usize = move.from
+        var doc: ?Document = s.projects[from].open->remove(move.path)
+        if doc == null {
+            continue
+        }
+        s.projects[from]->closed(move.path, io)
+        s.projects[from]->changed(now, true)
+        s.projects[to]->changed(now, true)
+        doc.revision = s.projects[to].revision
+        s.projects[to].open->put(move.path.clone(), own doc)
+    }
+}
+
+fn (p: mut Project)->closed(path: String, io: std::Io) {
+    p->clear_display(path, io)
+    if p.typing.path == path {
+        p.deferred = null
+        p.typing = Typing{ .. }
+    }
+    // Even an open followed by a close within one check invalidates it.
+    p.seen->put(path.clone(), 0)
+}
+
+// Don't let an older target clear a newer publication, even if its next
+// check fails or the file is no longer among its inputs.
+fn (p: mut Project)->clear_display(path: String, io: std::Io) {
+    let display: ?Display = p.published->remove(path)
+    if display != null {
+        publish(display.uri, "", "", io)
+    }
+}
+
+fn (p: Project).fixture() bool {
+    return p.target.contains("/testdata/")
+}
+
+fn (p: mut Project)->changed(now: std::Duration, urgent: bool) {
+    p.revision += 1
+    // An edit can never use the result of a superseded request. A check,
+    // in contrast, still has answers for the other files and must finish.
+    if p.active != null && p.active.method != "fetch" {
+        p.stop.request()
+    }
+    if !p.fixture() {
+        p.schedule->change(now, urgent)
+    }
+}

@@ -49,6 +49,9 @@ int32_t kovac_host_exec(const uint8_t *words, size_t words_len, size_t count);
 size_t kovac_host_errno_name(int32_t err, uint8_t *out, size_t out_len);
 // errno's value: 0 ENOENT, 1 EACCES, 2 ENOTDIR, 3 EAGAIN.
 int32_t kovac_host_errno_code(int32_t which);
+// A server must reap its children on a broken pipe. Bytes written, 0 to
+// retry after checking cancellation, -1 when the client has gone away.
+int32_t kovac_host_lsp_write(const uint8_t *text, size_t len);
 // Writes `text` to standard error with `write` alone.
 void kovac_host_write_stderr(const uint8_t *text, size_t text_len);
 _Noreturn void kovac_host_exit(int32_t status);

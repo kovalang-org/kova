@@ -66,6 +66,12 @@ int32_t kovac_host_exec(const uint8_t *words, size_t words_len, size_t count) {
     return ENOSYS;
 }
 
+int32_t kovac_host_lsp_write(const uint8_t *text, size_t len) {
+    DWORD wrote;
+    const DWORD chunk = len < 1u << 20 ? (DWORD)len : 1u << 20;
+    return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, chunk, &wrote, NULL) && wrote ? (int32_t)wrote : -1;
+}
+
 void kovac_host_write_stderr(const uint8_t *text, size_t text_len) {
     const HANDLE to = GetStdHandle(STD_ERROR_HANDLE);
     DWORD mode;

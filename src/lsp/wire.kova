@@ -1,0 +1,155 @@
+import std
+import std::ascii
+import std::fs
+import std::json
+import std::serde
+import kova_compiler::host
+
+fn string(v: json::Value, key: String) String in v {
+    let x: ?json::Value = v.get(key)
+    if x == null {
+        return ""
+    }
+    return x.text() ?? ""
+}
+
+fn encode(s: serde::Serialize) String {
+    let text: String!serde::SerializeError = json::serialize(s)
+    if text.error != null {
+        return "null"
+    }
+    return text
+}
+
+// Both stdout::print and FileWriter.stdout end the process on a broken
+// pipe. Let the event loop observe EOF and clean up its workers instead.
+fn write(body: String, io: std::Io) {
+    let packet = "Content-Length: ${body.len()}\r\n\r\n${body}"
+    var at: usize = 0
+    for at < packet.len() && !io.cancelled() {
+        let n: i32 = host::write_lsp(packet[at..])
+        if n < 0 {
+            return
+        }
+        at += usize(n)
+    }
+}
+
+fn reply(id: String, result: String, io: std::Io) {
+    write("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}", io)
+}
+
+fn fail(id: String, code: i32, message: String, io: std::Io) {
+    write(
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${encode(message)}}}",
+        io,
+    )
+}
+
+fn notify(method: String, params: String, io: std::Io) {
+    write("{\"jsonrpc\":\"2.0\",\"method\":${encode(method)},\"params\":${params}}", io)
+}
+
+// After a short count the previous body's tail can precede the next
+// header. Look for the field at the end of the line's name, not byte 0.
+fn content_length(header: String) ?usize {
+    var length: ?usize = null
+    for line in header.lines() {
+        let parts: ?std::Cut = line.cut_last(":")
+        if parts != null && ascii::lower(parts.before.trim()).ends_with("content-length") {
+            if length != null {
+                return null
+            }
+            length = usize.parse(parts.after.trim())
+        }
+    }
+    return length
+}
+
+// A long count can eat some or all of the next header. A bare line
+// ending inside a JSON string is illegal; a quoted "Content-Length: ..."
+// in a document therefore can't be mistaken for the start of a frame.
+fn overrun(body: String, from: usize, complete: bool) ?usize {
+    var at: usize = from
+    for at < body.len() {
+        let end: ?usize = body[at..].index_of("\n")
+        if end == null && !complete {
+            break
+        }
+        let stop: usize = at + (end ?? body[at..].len())
+        let line: String = body[at..<stop].trim_end()
+        let close: ?usize = line.last_index_of("}")
+        if close != null {
+            let tail: String = line[(close + 1)..].trim_start()
+            if tail != "" && tail.len() <= 64 {
+                let lower: String = ascii::lower(tail)
+                if "content-length:".starts_with(lower) || content_length(tail) != null {
+                    return at + line.len() - tail.len()
+                }
+            }
+        }
+        at = stop + 1
+    }
+    return null
+}
+
+fn frame(input: mut fs::FileReader, pending: mut String, io: std::Io) ?String!std::IoError {
+    var length: ?usize = null
+    var buf: [8192]u8 = [8192]u8.filled(0)
+    var scan: usize = 0
+    for {
+        if length == null {
+            let split: ?usize = pending.index_of("\r\n\r\n")
+            if split != null {
+                length = content_length(pending[..<split]) ?? 0
+                pending.* = pending[(split + 4)..].clone()
+            } else if pending.len() > 8192 {
+                pending.* = pending[(pending.len() - 8192)..].clone()
+            }
+        }
+        if length != null {
+            var n: usize = length
+            if pending.len() < n {
+                n = pending.len()
+            }
+            let next: ?usize = overrun(pending[..<n], scan, n == length)
+            if next != null {
+                pending.* = pending[next..].clone()
+                return ""
+            }
+            if n == length {
+                let body: String = pending[..<n].clone()
+                pending.* = pending[n..].clone()
+                return body
+            }
+            // Only a split field can start in an earlier chunk.
+            if n > 66 {
+                scan = n - 66
+            }
+        }
+        let chunk: ?[]u8 = try input->read(mut buf, io)
+        if chunk == null {
+            return null
+        }
+        pending->append(String.over(chunk))
+    }
+}
+
+fn reader(events: std::Sender<Event>, io: std::Io) {
+    var input = fs::FileReader.stdin(io)
+    var pending: String = ""
+    for {
+        let body: ?String!std::IoError = frame(mut input, mut pending, io)
+        if body.error != null || body == null {
+            break
+        }
+        let sent: !std::ChannelError = events.send(Event.Message{ body: own body }, io)
+        if sent.error != null {
+            return
+        }
+    }
+    let done: !std::ChannelError = events.send(Event.End, io)
+    if done.error != null {
+        return
+    }
+}

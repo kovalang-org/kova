@@ -2,8 +2,8 @@
 id: cli
 title: The kova Command
 section: tooling
-summary: kova init, add, check, test, run and build, dev vs --release, flags, exit codes, and what a build writes
-aliases: [cli, commands, init, build, run, check, test, format, formatter, release, debug, sanitize, asan, tsan, seed, apply, flags, exit code, library, cc]
+summary: kova init, add, check, test, run, build and lsp, dev vs --release, flags, exit codes, and what a build writes
+aliases: [cli, lsp, language server, commands, init, build, run, check, test, format, formatter, release, debug, sanitize, asan, tsan, seed, apply, flags, exit code, library, cc]
 section_aliases:
   flags: ["cli#sanitize"]
   build-outputs: ["modules#module-files"]
@@ -12,6 +12,7 @@ section_aliases:
 # The kova Command
 
 - [Commands](#commands): `kova --help` lists commands; `kova doc` starts the guides.
+- [Editors](#editors): Run `kova lsp` in a trusted folder.
 - [Init](#init): Start a package with `kova init`.
 - [Add](#add): Record a Git or local dependency with `kova add`.
 - [Targets](#targets): Name a package, a target inside it, or a standalone `.kova` file.
@@ -34,12 +35,23 @@ kova test  [flags] [path…]            select, list or run tests
 kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program
 kova build [flags] [path] [--out-dir=DIR]  check, then write a program or C library
 kova doc   [flags] [name]             read language guides and API docs
+kova lsp                             serve editors over stdin and stdout
 kova version                         print the version and commit of the compiler (also --version)
 ```
 
-`kova --help`, `kova -h` and `kova help` print usage on stdout and exit 0. To ask for a command's usage, put the command after any of these forms (`kova help test`), or put `--help` or `-h` after the command (`kova test --help`). `add`, `build` and `doc` have usage of their own: `kova build --help` lists the platforms this machine builds for. With no command, an unknown command or a missing required argument, Kova prints usage on stderr and exits 2. Other usage errors print one line with a correction, not the usage page.
+`kova --help`, `kova -h` and `kova help` print usage on stdout and exit 0. To ask for a command's usage, put the command after any of these forms (`kova help test`), or put `--help` or `-h` after the command (`kova test --help`). `add`, `build`, `doc` and `lsp` have usage of their own: `kova build --help` lists the platforms this machine builds for. With no command, an unknown command or a missing required argument, Kova prints usage on stderr and exits 2. Other usage errors print one line with a correction, not the usage page.
 
 `kova version` prints the release and the commit the compiler was built from, as `kova 0.1.0 (commit 1a2b3c4d5e6f)`, with `, modified` after the commit when it was built from sources with uncommitted changes. A bug report names both.
+
+## Editors
+
+Set your editor’s language server command to `kova lsp`. If it asks separately, the executable is `kova`, the argument is `lsp` and the transport is stdio. Start it only in a folder you trust: checks can read dependencies and C headers outside the folder and start the C compiler.
+
+Checks use cached dependencies only. If one is missing, choose **Fetch dependencies** from the quick fixes. This runs Git to fill the cache, then checks the package again.
+
+The server reads open files from the editor, including unsaved changes. It reports errors and warnings as you type. New errors on the line you’re editing wait until you pause for half a second, edit another line or save. Quick fixes and document formatting return edits to the editor; the server never rewrites your source. Formatting changes layout, not types. Only local `file:` documents are supported.
+
+If the package needs another platform, set `kova.target` in an editor that supports workspace configuration. Use a value accepted by `--target`, such as `linux-arm64`. By default the compiler selects the platform as for `kova check`.
 
 ## Init
 

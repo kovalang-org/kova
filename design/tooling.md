@@ -13,10 +13,18 @@ Part of the [design brief](README.md). Related: [Builds](build.md#compilation) (
 - **A name a fix binds is written nowhere else in its function**, so an applied fix never causes `shadowing` and a reader never meets two meanings of one name: `let b_ptr2 = …` where the function declares a `b_ptr` further down.
 - **A fix for an unknown name offers the nearest names by spelling, at most three**, never the whole set it chose from: one close name is what the writer needs, and a list that grows with `std` tells nothing. Rust and Go do the same.
 
+### Editors
+
+- **`kova lsp` speaks the Language Server Protocol over standard input and output.** Open `file:` documents come from the editor, in full, until closed. Positions count UTF-16 units. Errors are pushed; an empty list clears them. Formatting and quick fixes return edits, never write source. Formatting does not insert types: it must work without a successful check.
+- **One fresh compiler process per check, at most one at a time per target.** The compiler already knows how to reuse a check from disk. Keeping another model of the program in memory would cost memory and give two answers to keep in agreement. The server keeps the open texts and the last answer. A failed worker leaves the last diagnostics in place.
+- **After a pause as long as the last check, up to 100 ms, or one second of continuous typing, check again.** A running check finishes: cancelling on each key could prevent any check finishing. Show its diagnostics for files whose text still matches, then check queued changes immediately. An unchanged file can show an error for one check after another file fixed it. An edit requires the whole input still to match.
+- **Hold new errors on the line being typed for 500 ms after the last edit.** Otherwise a half-typed word can flash a different error on every key. Moving to another line or saving ends the pause. Errors elsewhere, errors that clear, and quick fixes need not wait. This changes only what is shown, not when the compiler runs.
+- **Ask the editor to watch files.** Without watching, refresh on open, save and requests too. The `kova.target` setting supplies the optional platform. Starting a server trusts the folder just as running a check does, but a check fetches no dependencies. Fetching requires an explicit command.
+
 ### Formatting
 
 - **One formatter, no options, built into the compiler.** A file's layout depends only on its code and a fixed width of 100 columns; it ignores how the writer broke lines. The same code written by two agents is the same text, and a reader learns one form. The writer keeps comments, and one blank line between statements, or between constants in a row, where it left any; other declarations are always one blank line apart.
-- **In development mode, each command that checks a file formats it first and rewrites it if needed.** Formatting is the one fix the compiler can apply alone, so an agent never spends a retry on it. The command lists the files it rewrote, since the agent's copy of them is stale.
+- **In development mode, each of `check`, `test`, `run` and `build` that checks a file formats it first and rewrites it if needed.** Formatting is the one fix the compiler can apply alone, so an agent never spends a retry on it. The command lists the files it rewrote, since the agent's copy of them is stale.
 - **The formatter never changes meaning.** Before writing it confirms the new text parses to the same tree with the same comments. A file that doesn't parse is left alone, and so is one whose new text fails that check: a mistake in the formatter never stops a program from being checked, built or tested.
 - **A rewritten file is replaced whole or not at all.** Every source rewrite and every file `kova build` writes goes to a temporary file that is synced and renamed over the old one, so a crash or a full disk leaves the old file, never a truncated one.
 - **A file `kova` can't read or write is reported with its path, the operation and a fix**, as other command-line errors are, with no diagnostic code: the writer fixes the machine, not the program.
@@ -72,10 +80,11 @@ kova test  [flags] [path…] [--name=NAME]… [--list] [--no-cache]
 kova run   [flags] [path] [-- args…]
 kova build [flags] [path] [--out-dir=DIR] [--target=OS-ARCH]
 kova doc   [flags] [name]
+kova lsp
 kova version
 ```
 
-- **Eight commands, one job each.** `check`, `test`, `run` and `build` work on a [target](#targets); `init` and `add` write a package's files; `doc` reads documentation; `version` prints the compiler's version. There is no `fmt`, since every check formats; no `clean`, since outputs sit in one folder and the machine cache keeps its own quota and hashes each dependency it uses; and no `install`, `remove` or watch mode.
+- **Nine commands, one job each.** `check`, `test`, `run` and `build` work on a [target](#targets); `init` and `add` write a package's files; `doc` reads documentation; `lsp` serves editors; `version` prints the compiler's version. There is no `fmt`, since `kova check` formats; no `clean`, since outputs sit in one folder and the machine cache keeps its own quota and hashes each dependency it uses; and no `install`, `remove` or watch mode.
 - **`kova run` runs a program.** Its output and exit status are the program's; Kova's diagnostics go to standard error; the program sees its own name as its first argument, and the caller's working directory as its own. Go has both `go run` and `go build`, and so does Kova ([Run paths](compiler/build.md#run-paths)).
 - **The program's arguments follow `--`, always:** `kova run -- in.txt`, `kova run cmd/migrate -- --dry-run`, `kova run hello.kova -- in.txt`. The separator keeps the compiler's flags and target apart from the program's arguments without looking at which files exist.
 - **`kova build` writes what its target produces** into [`kova-out/`](#build-outputs): the package's program or [C library](c-abi.md#building-and-linking), and each program in its `cmd/`. A Kova library with none of these has nothing to write: `build` checks it, says that a Kova library is used through `[deps]`, and exits 0.

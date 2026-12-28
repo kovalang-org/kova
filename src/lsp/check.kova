@@ -1,0 +1,391 @@
+import std
+import std::json
+import std::mem
+import std::process
+import std::serde
+
+struct Answer implements serde::Deserialize {
+    checked: bool #key("checked"),
+    missing_dependency: bool = false #key("missing_dependency"),
+    reason: ?String = null #key("reason"),
+    errors: List<Problem> #key("errors"),
+}
+
+struct Problem implements serde::Deserialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+    name: String #key("name"),
+    warning: bool #key("warning"),
+    message: String #key("message"),
+    fix: ?String = null #key("fix"),
+    related: List<Related> #key("related"),
+    edits: List<Edit> #key("edits"),
+    doubtful: bool = false #key("doubtful"),
+}
+
+struct Related implements serde::Deserialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+    message: String #key("message"),
+}
+
+struct Edit implements serde::Deserialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+    text: String #key("text"),
+}
+
+fn valid_range(r: List<u32>) bool {
+    if r.len() != 4 || r[0] > r[2] || (r[0] == r[2] && r[1] > r[3]) {
+        return false
+    }
+    for n in r {
+        if n > 2147483647 {
+            return false
+        }
+    }
+    return true
+}
+
+fn (a: Answer).valid() bool {
+    for problem in a.errors {
+        if !valid_range(problem.range) {
+            return false
+        }
+        for r in problem.related {
+            if !valid_range(r.range) {
+                return false
+            }
+        }
+        for edit in problem.edits {
+            if !valid_range(edit.range) {
+                return false
+            }
+        }
+    }
+    return a.checked || a.reason != null
+}
+
+fn span(r: List<u32>) Range {
+    return Range{
+        start: Point{ line: r[0], character: r[1] },
+        end: Point{ line: r[2], character: r[3] },
+    }
+}
+
+fn add(items: mut String, item: String) {
+    if items.len() != 0 {
+        items->push(',')
+    }
+    items->append(item)
+}
+
+fn (p: Problem).diagnostic(project: Project) String {
+    var message: String = p.message.clone()
+    if p.fix != null {
+        message->append("\n")
+        message->append(p.fix)
+    }
+    var severity: u8 = 1
+    if p.warning {
+        severity = 2
+    }
+    var related: String = ""
+    for r in p.related {
+        if !project.support.related || !project.current(r.path) {
+            continue
+        }
+        add(
+            mut related,
+            "{\"location\":{\"uri\":${encode(file_uri(r.path))},\"range\":${encode(span(r.range))}},\"message\":${encode(r.message)}}",
+        )
+    }
+    return "{\"range\":${encode(span(p.range))},\"severity\":${severity},\"code\":${encode(p.name)},\"source\":\"kova\",\"message\":${encode(message)},\"relatedInformation\":[${related}]}"
+}
+
+struct Document {
+    uri: String,
+    version: i32,
+    text: String,
+    revision: u64,
+}
+
+struct Project {
+    target: String,
+    open: Map<String, Document> = Map<String, Document>.new(),
+    schedule: Schedule = Schedule{ .. },
+    revision: u64 = 0,
+    disk_changed: bool = false,
+    seen: Map<String, u64> = Map<String, u64>.new(),
+    published: Map<String, Display> = Map<String, Display>.new(),
+    typing: Typing = Typing{ .. },
+    deferred: ?Deferred = null,
+    answer: ?Answer = null,
+    failed: bool = false,
+    waiting: List<Request> = List<Request>.new(),
+    active: ?Request = null,
+    stop: std::Stop,
+    support: Support,
+    progress_pending: bool = false,
+    progress: bool = false,
+}
+
+struct Input implements serde::Serialize {
+    job: String #key("job"),
+    target: String #key("target"),
+    platform: ?String = null #key("platform"),
+    files: List<Buffer> = List<Buffer>.new() #key("open"),
+    at: ?Place = null #key("at"),
+}
+
+struct Buffer implements serde::Serialize {
+    path: String #key("path"),
+    text: String #key("text"),
+}
+
+struct Place implements serde::Serialize {
+    path: String #key("path"),
+    range: List<u32> #key("range"),
+}
+
+fn (p: Project).request(job: String, platform: String, at: own ?Place) String {
+    var input = Input{ job: job.clone(), target: p.target.clone(), at: own at, .. }
+    if platform != "" {
+        input.platform = platform.clone()
+    }
+    for entry in p.open.entries() {
+        input.files->push(Buffer{ path: entry.key.clone(), text: entry.value.text.clone() })
+    }
+    return encode(input)
+}
+
+fn publish(uri: String, version: String, diagnostics: String, io: std::Io) {
+    notify(
+        "textDocument/publishDiagnostics",
+        "{\"uri\":${encode(uri)},${version}\"diagnostics\":[${diagnostics}]}",
+        io,
+    )
+}
+
+// An open buffer must still have the same lifetime and revision. A path
+// read from disk must have stayed closed, with no intervening disk event.
+fn (p: Project).current(path: String) bool {
+    let doc: ?Document = p.open.get(path)
+    if doc != null {
+        return p.seen.get(path) == doc.revision
+    }
+    return !p.seen.contains(path) && !p.disk_changed
+}
+
+fn (p: mut Project)->complete(output: own String, now: std::Duration, io: std::Io) {
+    let answer: Answer!serde::DocumentError = json::deserialize<Answer>(own output)
+    if answer.error != null || !answer.valid() {
+        if !p.failed {
+            notify(
+                "window/logMessage",
+                "{\"type\":1,\"message\":\"Kova check failed; keeping the last diagnostics until the next edit.\"}",
+                io,
+            )
+        }
+        p.failed = true
+        return
+    }
+    p.failed = false
+    if !answer.checked && answer.reason != null {
+        notify("window/logMessage", "{\"type\":2,\"message\":${encode(answer.reason)}}", io)
+    }
+    var grouped = Map<String, List<usize>>.new()
+    for file in p.published.entries() {
+        grouped->put(file.key.clone(), List<usize>.new())
+    }
+    for file in p.open.entries() {
+        grouped->put(file.key.clone(), List<usize>.new())
+    }
+    for i in 0..<answer.errors.len() {
+        let path: String = answer.errors[i].path
+        var indices: List<usize> = grouped->remove(path) ?? List<usize>.new()
+        indices->push(i)
+        grouped->put(path.clone(), own indices)
+    }
+    for file in grouped.entries() {
+        if !p.current(file.key) {
+            continue
+        }
+        let doc: ?Document = p.open.get(file.key)
+        let uri: String
+        var version: String = ""
+        if doc != null {
+            uri = doc.uri.clone()
+            version = "\"version\":${doc.version},"
+        } else if p.published.contains(file.key) {
+            uri = p.published.at(file.key).uri.clone()
+        } else {
+            uri = file_uri(file.key)
+        }
+        p->show(file.key, own uri, own version, answer, file.value, now, io)
+    }
+    p.answer = own answer
+}
+
+fn (p: mut Project)->show(
+    path: String,
+    uri: own String,
+    version: own String,
+    answer: Answer,
+    indices: []usize,
+    now: std::Duration,
+    io: std::Io,
+) {
+    var visible: String = ""
+    if answer.missing() && version != "" {
+        visible = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"severity":1,"code":"missing-dependency","source":"kova","message":"A dependency is not in the cache. Fetch dependencies to check this package."}"#
+    }
+    let previous: ?Display = p.published->remove(path)
+    var display = Display{ uri: own uri, .. }
+    var held: String = ""
+    var keys = Set<String>.new()
+    for i in indices {
+        let problem: Problem = answer.errors[i]
+        let line: u32 = problem.range[0]
+        let key = "${line}:${problem.name}:${problem.message}"
+        let shown: bool = previous != null && previous.keys.contains(key)
+        if p.typing.holds(path, line, shown, now) {
+            add(mut held, problem.diagnostic(p))
+            keys->add(own key)
+        } else {
+            add(mut visible, problem.diagnostic(p))
+            if version != "" {
+                display.keys->add(own key)
+            }
+        }
+    }
+    publish(display.uri, version, visible, io)
+    if path == p.typing.path {
+        p.deferred = null
+        if held != "" {
+            if visible != "" {
+                add(mut held, visible)
+            }
+            for key in display.keys.items() {
+                keys->add(key.clone())
+            }
+            p.deferred = Deferred{
+                version: own version,
+                diagnostics: own held,
+                display: Display{ uri: display.uri.clone(), keys: own keys },
+            }
+        }
+    }
+    if visible != "" {
+        p.published->put(path.clone(), own display)
+    }
+}
+
+fn (p: mut Project)->flush(io: std::Io) {
+    let deferred: ?Deferred = mem::replace(mut p.deferred, null)
+    if deferred != null {
+        publish(deferred.display.uri, deferred.version, deferred.diagnostics, io)
+        p.published->put(p.typing.path.clone(), own deferred.display)
+    }
+    p.typing = Typing{ .. }
+}
+
+fn (p: mut Project)->deadline(now: std::Duration, io: std::Io) ?std::Duration {
+    if p.deferred == null {
+        return null
+    }
+    if now < p.typing.until {
+        return p.typing.until
+    }
+    p->flush(io)
+    return null
+}
+
+fn (p: mut Project)->retire(io: std::Io) {
+    p->cancel("", io)
+    for display in p.published.values() {
+        publish(display.uri, "", "", io)
+    }
+    p.published->clear()
+    p->end_progress(io)
+}
+
+struct Job {
+    target: String,
+    request: String,
+    stop: std::Stop,
+    manifest: ?String = null,
+}
+
+fn (p: Project).busy() bool {
+    return p.active != null || p.schedule.started != null
+}
+
+fn (p: mut Project)->prepare(
+    now: std::Duration,
+    platform: String,
+    progress: bool,
+    io: std::Io,
+) ?Job {
+    let request: ?String = p->next(now, platform, io)
+    if request == null {
+        return null
+    }
+    if p.stop.requested() {
+        p.stop = std::Stop.new()
+    }
+    var job = Job{ target: p.target.clone(), request: own request, stop: p.stop.after(0ms), .. }
+    if job.request == "fetch" {
+        let doc: ?Document = p.open.get("${p.target}/kova.toml")
+        if doc != null {
+            job.manifest = doc.text.clone()
+        }
+    } else if progress && p.schedule.checks == 1 && p.schedule.started != null {
+        let token = "check:${p.target}"
+        ask(token, "window/workDoneProgress/create", "{\"token\":${encode(token)}}", io)
+        p.progress_pending = true
+    }
+    return job
+}
+
+fn (p: mut Project)->finished(output: own String, now: std::Duration, io: std::Io) {
+    if p.active != null {
+        if p.active.method == "fetch" {
+            p.schedule->change(now, true)
+        }
+        p->respond(own output, io)
+    } else {
+        p->end_progress(io)
+        p.schedule->finish(now)
+        if p.open.len() != 0 {
+            p->complete(own output, now, io)
+        }
+    }
+}
+
+// Never send Finished through the job's own stop. Even a cancelled or
+// unresponsive worker must release its slot before the next check starts.
+fn run_worker(cmd: process::Command, job: own Job, events: std::Sender<Event>, io: std::Io) {
+    let io_work: std::Io = io.until(job.stop).within(300s)
+    var output: String = ""
+    if job.request == "fetch" {
+        if fetch(job.target, own job.manifest, io_work) {
+            output = "ok"
+        }
+    } else {
+        let result: process::Output!std::IoError = cmd.run(
+            process::Stdin.Bytes{ bytes: own job.request },
+            io_work,
+        )
+        if result.error == null && result.exit == process::Exit.Exited{ code: 0 } {
+            output = own result.stdout
+        }
+    }
+    let sent: !std::ChannelError = events.send(
+        Event.Finished{ target: own job.target, output: own output },
+        io,
+    )
+    if sent.error != null {
+        return
+    }
+}
