@@ -22,9 +22,9 @@ const UNROLL_MAX_INSTS: u32 = 48
 const UNROLL_MAX_LOOPS: usize = 8
 const UNROLL_UNSET: u32 = u32.MAX
 
-// Whether `g` may have a loop to unroll, before building an index: in
-// block order, a fatal overflow check, then a jump that adds to the
-// counter it passes back to a trip test.
+// Screen before indexing. An increment returned to a trip test, and
+// either a fatal overflow check in the loop or a second counter stepping
+// down. As for unrolling, this can miss loops in an unusual block order.
 pub fn unroll_candidate(g: core::Graph, p: core::Payloads) bool {
     var last_check: ?u32 = null
     for b in g.block_rows() {
@@ -36,7 +36,7 @@ pub fn unroll_candidate(g: core::Graph, p: core::Payloads) bool {
                 }
             }
             Term.Jump => {
-                if last_check != null && term.args.count != 0 {
+                if term.args.count != 0 && (last_check != null || term.args.count > 1) {
                     if steps_counter(g, p, b, term.to, term.args, last_check) {
                         return true
                     }
@@ -54,11 +54,16 @@ fn steps_counter(
     b: Basic,
     to: BlockId,
     args: core::Run<ValueId>,
-    check: u32,
+    check: ?u32,
 ) bool {
     let head: Basic = g.basic(to)
-    if check < head.insts.start || check > b.insts.start {
+    if head.insts.start > b.insts.start {
         return false
+    }
+    if check == null || check < head.insts.start {
+        if args.count < 2 || !steps_down(g, head, b) {
+            return false
+        }
     }
     let term: ?Term = head.term
     let cond: ValueId
@@ -89,6 +94,24 @@ fn steps_counter(
                 )
             }
             _ => return false
+        }
+    }
+    return false
+}
+
+fn steps_down(g: Graph, head: Basic, latch: Basic) bool {
+    for row in g.inst_rows()[usize(latch.insts.start)..<latch.insts.end()] {
+        let op: Op = row.op
+        match op {
+            Op.Arithmetic => {
+                if (
+                    op.kind == Arithmetic.Sub
+                    && op.pair[0].index -% head.params.start < head.params.count
+                ) {
+                    return true
+                }
+            }
+            _ => {}
         }
     }
     return false
@@ -259,6 +282,7 @@ fn (c: UnrollCopy).block(b: BlockId) BlockId {
 }
 
 pub struct Unroll {
+    stride: ?Stride = null,
     loops: List<UnrollLoop> = List<UnrollLoop>.new(),
     loop_blocks: List<BlockId> = List<BlockId>.new(),
     members: List<BlockId> = List<BlockId>.new(),
@@ -293,15 +317,18 @@ fn (u: Unroll).member(b: BlockId) bool {
 }
 
 // `g`, indexed by `ix`, with its candidate loops unrolled into `out`,
-// sharing `p`. Returns whether it had one; `unrolled` counts them.
+// sharing `p`. If none qualify, try strength reduction on one loop
+// instead. `unrolled` counts only the loops copied.
 pub fn (u: mut Unroll)->run(
     g: core::Graph,
     p: mut core::Payloads,
-    ix: core::Index,
+    ix: mut core::Index,
     inputs: u32,
     out: mut core::Graph,
     unrolled: mut u32,
 ) bool {
+    u.stride = null
+    ix->analyse(g, p)
     u.loops->clear()
     u.loop_blocks->clear()
     for b in ix.rpo() {
@@ -319,6 +346,11 @@ pub fn (u: mut Unroll)->run(
         }
     }
     if u.loops.len() == 0 {
+        let stride: ?Stride = u.stride
+        if stride != null {
+            stride.write(g, mut p, ix, inputs, mut out)
+            return true
+        }
         return false
     }
     unrolled.* += u32(u.loops.len())
@@ -463,8 +495,10 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     if pre == latch || ix.dominates(header, pre) {
         return
     }
-    match g.term_at(pre) {
-        Term.Jump => {}
+    let entry: core::Run<ValueId>
+    let incoming: Term = g.term_at(pre)
+    match incoming {
+        Term.Jump => entry = incoming.args
         _ => return
     }
     let back: Term = g.term_at(latch)
@@ -570,6 +604,14 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     }
     if ix.constant(g, one) != 1 {
         return
+    }
+    if (
+        u.stride == null
+        && head.params.count > 1
+        && g.is_word(g.lane(counter))
+        && ix.constant(g, p.values(entry)[usize(trip.counter)]) == 0
+    ) {
+        u.stride = u.walk(g, p, ix, header, pre, cond, trip, next, entry, back_args)
     }
     // Reverse postorder: ranks are distinct.
     for i in 1..<u.members.len() {

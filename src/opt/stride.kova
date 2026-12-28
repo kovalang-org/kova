@@ -1,0 +1,221 @@
+//! A pointer can replace a counted loop's index if its only other job
+//! is already done by a second induction variable counting down.
+
+import std::mem
+import kova_compiler::core
+
+struct Stride {
+    header: BlockId,
+    pre: BlockId,
+    counter: ValueId,
+    remaining: ValueId,
+    cond: ValueId,
+    next: ValueId,
+    kind: Comparison,
+    base: ValueId,
+    bytes: u64,
+}
+
+fn stride_product(g: Graph, ix: Index, v: ValueId, index: ValueId) ?u64 {
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Arithmetic => {
+            if (
+                op.kind == Arithmetic.Mul
+                && op.pair[0] == index
+                && op.checked_at == null
+                && op.overflow_at == null
+            ) {
+                return ix.constant(g, op.pair[1])
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
+fn (u: Unroll).walk(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    header: BlockId,
+    pre: BlockId,
+    cond: ValueId,
+    trip: TripTest,
+    next: ValueId,
+    entry: core::Run<ValueId>,
+    back: core::Run<ValueId>,
+) ?Stride {
+    let params: core::Run<ValueId> = g.basic(header).params
+    let index = ValueId{ index: params.start + trip.counter }
+    // At the header, i + remaining = bound. Both start in range and
+    // the backedge runs only for i < bound, so neither update wraps.
+    var remaining: ?ValueId = null
+    for i, arg in p.values(entry) {
+        if arg != trip.bound {
+            continue
+        }
+        let down = ValueId{ index: params.start + u32(i) }
+        let sub: ?Op = ix.op(g, p.values(back)[i])
+        match sub {
+            Op.Arithmetic => {
+                if (
+                    sub.kind == Arithmetic.Sub
+                    && sub.pair[0] == down
+                    && ix.constant(g, sub.pair[1]) == 1
+                ) {
+                    remaining = down
+                    break
+                }
+            }
+            null, _ => {}
+        }
+    }
+    if remaining == null {
+        return null
+    }
+    let step: ?Op = ix.op(g, next)
+    match step {
+        Op.Arithmetic => {
+            if step.checked_at != null {
+                return null
+            }
+        }
+        null, _ => return null
+    }
+    if ix.uses(next) != 1 || ix.uses(cond) != 1 {
+        return null
+    }
+    var base: ?ValueId = null
+    var bytes: u64 = 0
+    // Count every use, including edges and receipts. Beyond the trip
+    // test and update, accept only single-use products feeding the same
+    // base and stride. No rewritten address may be an item witness.
+    var accounted: u32 = 2
+    for b in u.members {
+        let block: Basic = g.basic(b)
+        for row in g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+            let op: Op = row.op
+            match op {
+                Op.PtrAdd => {
+                    let scale: ?u64 = stride_product(g, ix, op.pair[1], index)
+                    if scale == null {
+                        continue
+                    }
+                    if ix.uses(op.pair[1]) != 1 {
+                        return null
+                    }
+                    if base == null {
+                        base = op.pair[0]
+                        let def: ?Def = ix.definition(op.pair[0])
+                        if def != null && !ix.dominates(def.block, pre) {
+                            return null
+                        }
+                        bytes = scale
+                    } else if base != op.pair[0] || bytes != scale {
+                        return null
+                    }
+                    for item in g.item_rows() {
+                        if row.result == item.pointer {
+                            return null
+                        }
+                    }
+                    accounted += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    if base == null || accounted != ix.uses(index) {
+        return null
+    }
+    var kind = Comparison.Eq
+    if trip.kind == Comparison.Lt {
+        kind = Comparison.Ne
+    }
+    return Stride{
+        header: header,
+        pre: pre,
+        counter: index,
+        remaining: remaining,
+        cond: cond,
+        next: next,
+        kind: kind,
+        base: base,
+        bytes: bytes,
+    }
+}
+
+// PtrAdd and unchecked multiplication wrap at word width. The pointer
+// can step beyond the last read, but no read, check or branch moves.
+fn (s: Stride).write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out: mut Graph) {
+    let target: Graph = mem::replace(mut out, Graph.new(g.width))
+    var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    w->parameter_lane(s.counter, Lane.Ptr)
+    let ptr: ValueId = w.m.value(s.counter)
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let block: Basic = g.basic(b)
+        for i in usize(block.insts.start)..<block.insts.end() {
+            let row: Inst = g.inst_rows()[i]
+            let r: ?ValueId = row.result
+            if r != null {
+                if r == s.cond {
+                    let zero: ValueId = w.g->emit(g.word(), Op.Iconst{ bits: 0 })
+                    let check_trip: ValueId = w.g->emit(
+                        Lane.Bool,
+                        Op.Compare{ kind: s.kind, pair: [w.m.value(s.remaining), zero] },
+                    )
+                    w->bind(r, check_trip)
+                    continue
+                }
+                if r == s.next {
+                    let by: ValueId = w.g->emit(g.word(), Op.Iconst{ bits: s.bytes })
+                    let add: ValueId = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [ptr, by] })
+                    w->bind(r, add)
+                    continue
+                }
+                let op: Op = row.op
+                match op {
+                    Op.PtrAdd => {
+                        if stride_product(g, ix, op.pair[1], s.counter) != null {
+                            w->bind(r, ptr)
+                            continue
+                        }
+                    }
+                    Op.Arithmetic => {
+                        if stride_product(g, ix, r, s.counter) != null {
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            w->write(g, mut p, r, row.op)
+        }
+        let term: Term = g.term_at(b)
+        if b == s.pre {
+            match term {
+                Term.Jump => {
+                    var args = List<ValueId>.new()
+                    for v in p.values(term.args) {
+                        args->push(w.m.value(v))
+                    }
+                    args[usize(s.counter.index - g.basic(s.header).params.start)] = w.m.value(
+                        s.base,
+                    )
+                    w.g->end(Term.Jump{ to: w.m.block(s.header), args: p->add_values(args[0..]) })
+                    continue
+                }
+                _ => {}
+            }
+        }
+        w->end(mut p, term, [])
+    }
+    out.* = (own w).finish(g, [], [])
+}

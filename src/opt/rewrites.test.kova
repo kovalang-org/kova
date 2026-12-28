@@ -380,7 +380,7 @@ fn test_unroll(ty: Lane, step: u64) ?Graph!core::Fault {
     var pass = Unroll.new()
     var out = Graph.new(NATIVE)
     var count: u32 = 0
-    if !pass->run(g, mut p, ix, sig.inputs, mut out, mut count) {
+    if !pass->run(g, mut p, mut ix, sig.inputs, mut out, mut count) {
         return null
     }
     testing::expect(count == 1)
@@ -476,5 +476,52 @@ test "forwarding through a shared jump does not duplicate its arguments" {
     try out.verify_local(p, sig, [], mut ix)
     for b in out.block_rows() {
         testing::expect(b.params.count == 0)
+    }
+}
+
+test "a reverse counter frees the forward index for a pointer only if all its uses agree" {
+    for extra in [false, true] {
+        var g = Graph.new(NATIVE)
+        var p = Payloads.new()
+        g->start([WORD, Lane.Ptr])
+        let bound = ValueId{ index: 0 }
+        let base = ValueId{ index: 1 }
+        let zero: ValueId = g->emit(WORD, Op.Iconst{ bits: 0 })
+        let header: BlockId = g->block([WORD, WORD])
+        let body: BlockId = g->block([])
+        let exit: BlockId = g->block([])
+        g->end(Term.Jump{ to: header, args: p->add_values([zero, bound]) })
+        g->begin(header)
+        let i = ValueId{ index: g.basic(header).params.start }
+        let left = ValueId{ index: i.index + 1 }
+        let more: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [i, bound] })
+        g->end(Term.Branch{ cond: more, yes: body, no: exit })
+        g->begin(body)
+        let stride: ValueId = g->emit(WORD, Op.Iconst{ bits: 24 })
+        let offset: ValueId = lane_binary(mut g, WORD, Arithmetic.Mul, i, stride)
+        let at: ValueId = g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
+        g->write_at(at, 0, left)
+        if extra {
+            g->write_at(at, 8, i)
+        }
+        let one: ValueId = g->emit(WORD, Op.Iconst{ bits: 1 })
+        let next: ValueId = lane_binary(mut g, WORD, Arithmetic.Add, i, one)
+        let down: ValueId = lane_binary(mut g, WORD, Arithmetic.Sub, left, one)
+        g->end(Term.Jump{ to: header, args: p->add_values([next, down]) })
+        g->begin(exit)
+        g->end(Term.Ret{ value: left })
+        var ix = Index.new()
+        let sig = core::Signature{ inputs: 2, result: WORD }
+        try g.verify_local(p, sig, [], mut ix)
+        var pass = Unroll.new()
+        var out = Graph.new(NATIVE)
+        var count: u32 = 0
+        testing::expect(unroll_candidate(g, p))
+        let edited: bool = pass->run(g, mut p, mut ix, sig.inputs, mut out, mut count)
+        testing::expect(edited != extra && count == 0)
+        if edited {
+            try out.verify_local(p, sig, [], mut ix)
+            testing::expect(out.lane(ValueId{ index: out.basic(header).params.start }) == Lane.Ptr)
+        }
     }
 }
