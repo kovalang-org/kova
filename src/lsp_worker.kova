@@ -32,6 +32,9 @@ struct WorkerRequest implements serde::Deserialize {
 }
 
 struct WorkerAt implements serde::Deserialize {
+    layout_only: bool = false #key("layout_only"),
+    format: bool = false #key("format"),
+    calls: List<String> = List<String>.new() #key("calls"),
     path: String #key("path"),
     range: List<u32> = List<u32>.new() #key("range"),
 }
@@ -50,6 +53,7 @@ struct WorkerFixes implements serde::Serialize {
 }
 
 struct WorkerFix implements serde::Serialize {
+    sources: List<lsp::NameSource> = List<lsp::NameSource>.new() #key("sources"),
     title: String #key("title"),
     name: String #key("error"),
     edits: List<WorkerEdit> #key("edits"),
@@ -67,6 +71,7 @@ struct WorkerIndex implements serde::Serialize {
 
 struct WorkerCheck implements serde::Serialize {
     missing_dependency: bool = false #key("missing_dependency"),
+    clean: ?String = null #key("clean"),
     checked: bool = false #key("checked"),
     reason: ?String = null #key("reason"),
     errors: List<WorkerError> = List<WorkerError>.new() #key("errors"),
@@ -119,8 +124,18 @@ fn lsp_worker(io: std::Io) u8 {
     // Match a document once, by identity, but answer at the editor's spelling.
     request.target = editor_path(request.target, io)
     var files = Map<String, OpenText>.new()
+    var conflict = false
     for let file = request.opened->pop_first() {
-        files->put(editor_path(file.path, io), own file)
+        let key: String = editor_path(file.path, io)
+        let other: ?OpenText = files.get(key)
+        if other != null {
+            conflict = conflict || other.text != file.text
+            // For syntax-only jobs prefer the exact document requested.
+            if request.at != null && request.at.path == other.path {
+                continue
+            }
+        }
+        files->put(own key, own file)
     }
     if request.at != null {
         request.at.path = editor_path(request.at.path, io)
@@ -143,31 +158,62 @@ fn lsp_worker(io: std::Io) u8 {
     if request.job != "check" && request.job != "fixes" && request.job != "tidy" {
         return 2
     }
+    if conflict {
+        if request.job == "check" {
+            return worker_answer(
+                WorkerCheck{ reason: "Two open paths have different text for the same file.", .. },
+                io,
+            )
+        }
+        if request.job == "fixes" {
+            return worker_answer(WorkerFixes{ .. }, io)
+        }
+    }
+    if request.job == "tidy" && request.at != null && (request.at.layout_only || conflict) {
+        var layout = WorkerTidy{ .. }
+        if request.at.format {
+            layout->layout(files, request.at)
+        }
+        return worker_answer(layout, io)
+    }
     var pins = package::Pins.new()
     pins.offline = true
+    var actions = WorkerFixes{ .. }
     var tidy = WorkerTidy{ .. }
-    let answer: WorkerCheck!std::IoError = request.check_open(files, mut pins, mut tidy, io)
+    let answer: WorkerCheck!std::IoError = request.check_open(
+        files,
+        mut pins,
+        mut tidy,
+        mut actions,
+        io,
+    )
     let missing: bool = pins.missing
     (own pins).finish(io)
     if request.job == "tidy" {
+        if request.at != null && request.at.format && tidy.edits.len() == 0 {
+            tidy->layout(files, request.at)
+        }
         return worker_answer(tidy, io)
     }
     if request.job == "fixes" {
-        var actions = WorkerFixes{ .. }
+        // Keep a local quick fix ahead of a package-wide rewrite.
+        var local = WorkerFixes{ .. }
         if answer.error == null {
             for e in answer.errors {
                 if e.edits.len() != 0 {
-                    actions.fixes->push(
+                    local.fixes->push(
                         WorkerFix{
                             title: e.fix.clone() ?? e.message.clone(),
                             name: e.name.clone(),
                             edits: e.edits.clone(),
+                            ..
                         },
                     )
                 }
             }
         }
-        return worker_answer(actions, io)
+        local.fixes->append(own actions.fixes)
+        return worker_answer(local, io)
     }
     if answer.error != null {
         let failure = host::FileFailure.at(
@@ -209,7 +255,11 @@ fn (r: WorkerRequest).format_open(files: Map<String, OpenText>, io: std::Io) ?St
         }
         text = own disk
     }
-    var src = diag::Source.init(r.at.path.clone(), own text)
+    return format_text(r.at.path, own text)
+}
+
+fn format_text(path: String, text: own String) ?String {
+    var src = diag::Source.init(path.clone(), own text)
     var reports = diag::DiagnosticList{ .. }
     var lexed: lexer::Lexed = lexer::tokenize(src.text)
     let declared: parser::Habits = parser::declared_habits(src.text, lexed.tokens)
@@ -233,6 +283,7 @@ fn (r: WorkerRequest).check_open(
     files: Map<String, OpenText>,
     pins: mut package::Pins,
     tidy: mut WorkerTidy,
+    actions: mut WorkerFixes,
     io: std::Io,
 ) WorkerCheck!std::IoError {
     if r.names && store::cache_path("lsp", io) == r.target {
@@ -327,10 +378,18 @@ fn (r: WorkerRequest).check_open(
         }
     }
     var trial: CheckTrial = own prepared
+    if r.job == "fixes" && r.at != null {
+        for file in r.at.calls {
+            let full: String = editor_path(file, io)
+            if path::within(full, dir) {
+                wanted->push(full.trim_prefix(dir).trim_prefix("/").clone())
+            }
+        }
+    }
     if wanted.len() != 0 {
         trial.input.names_of = checker::NamesOf.Files{ names: own wanted }
     }
-    if r.job == "tidy" {
+    if r.job == "tidy" || (r.job == "check" && r.at != null) {
         if r.at == null || !files.contains(r.at.path) || !path::within(r.at.path, dir) {
             return WorkerCheck{ .. }
         }
@@ -338,7 +397,8 @@ fn (r: WorkerRequest).check_open(
         if t.opened == null || !t.opened.contains(name) || !name.ends_with(".kova") {
             return WorkerCheck{ .. }
         }
-        trial.input.tidy = true
+        trial.input.tidy = r.job == "tidy"
+        trial.input.collect_types = r.job == "check"
         trial.input.tidy_file = name.clone()
     }
     trial.input.skip_format = true
@@ -365,17 +425,39 @@ fn (r: WorkerRequest).check_open(
             if r.job == "tidy" && r.at != null {
                 let file: ?OpenText = files.get(r.at.path)
                 if file != null {
-                    tidy->answer(file, trial.input.tidy_file, snapshot, result.rewrites)
+                    tidy->answer(
+                        file,
+                        trial.input.tidy_file,
+                        snapshot,
+                        result.rewrites,
+                        r.at.format,
+                    )
                 }
                 return WorkerCheck{ .. }
             }
             if r.job == "fixes" {
+                if r.at != null && r.at.calls.len() != 0 && r.at.range.len() == 4 {
+                    snapshot.call_actions(dir, files, r.at, mut actions)
+                }
                 if r.at == null || !snapshot->try_at(r.at, mut trial, io) {
                     return WorkerCheck{ .. }
                 }
+                trial.input.names_of = checker::NamesOf.Nobody
             }
             suggest_std_matches(mut snapshot.diags, trial.assets.prefix, build_for.is_browser(), io)
+            // Only a check that asked for local types in this whole file can
+            // rule out a rewrite. Missing types aren't ordinary diagnostics.
+            var clean: ?String = null
+            if trial.input.collect_types && trial.input.tidy_file != null && r.at != null {
+                let src: ?diag::Source = snapshot.source_named(trial.input.tidy_file)
+                if (
+                    src != null && src.inferred_types == null && snapshot.marks(src.name).len() == 0
+                ) {
+                    clean = files.at(r.at.path).path.clone()
+                }
+            }
             return WorkerCheck{
+                clean: own clean,
                 checked: true,
                 errors: snapshot.worker_errors(dir, trial.input.local.found, files, io),
                 names: snapshot.worker_names(
@@ -559,11 +641,33 @@ fn (snapshot: FixSnapshot).worker_errors(
     return out
 }
 
+fn (answer: mut WorkerTidy)->layout(files: Map<String, OpenText>, at: WorkerAt) {
+    let file: ?OpenText = files.get(at.path)
+    if file != null && at.path.ends_with(".kova") {
+        let text: ?String = format_text(file.path, file.text.clone())
+        if text != null {
+            answer->replace(file, own text)
+        }
+    }
+}
+
+fn (answer: mut WorkerTidy)->replace(file: OpenText, text: own String) {
+    let src = diag::Source.init(file.path.clone(), file.text.clone())
+    answer.edits->push(
+        WorkerEdit{
+            path: file.path.clone(),
+            range: worker_range(src, 0, u32(file.text.len())),
+            text: own text,
+        },
+    )
+}
+
 fn (answer: mut WorkerTidy)->answer(
     file: OpenText,
     name: ?String,
     snapshot: FixSnapshot,
     rewrites: []SourceRewrite,
+    format: bool,
 ) {
     for d in snapshot.diags {
         if d.file == name && d.source_index < snapshot.sources.len() {
@@ -581,15 +685,13 @@ fn (answer: mut WorkerTidy)->answer(
     // All passes refer to different texts. Give the editor one replacement
     // against the document it sent, never ranges from a later check.
     for change in rewrites {
-        if change.name == name {
-            let src = diag::Source.init(file.path.clone(), file.text.clone())
-            answer.edits->push(
-                WorkerEdit{
-                    path: file.path.clone(),
-                    range: worker_range(src, 0, u32(file.text.len())),
-                    text: change.text.clone(),
-                },
-            )
+        if change.name == name && change.before == file.text {
+            // A separate format edit in a save participant creates another undo stop.
+            var text: ?String = null
+            if format {
+                text = format_text(file.path, change.text.clone())
+            }
+            answer->replace(file, own text ?? change.text.clone())
             return
         }
     }

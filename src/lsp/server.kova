@@ -85,6 +85,14 @@ fn (s: mut Server)->document(method: String, params: json::Value, now: std::Dura
     if !s.watching && method != "textDocument/didChange" {
         s.projects[found].disk_changed = true
     }
+    // A watched save doesn't change the buffer. Flush the typing hold,
+    // but don't invalidate a sibling save or repeat the current check.
+    if s.watching && method == "textDocument/didSave" && path.ends_with(".kova") {
+        if s.projects[found].typing.path == path {
+            s.projects[found]->flush(io)
+        }
+        return
+    }
     s.projects[found]->update(method, path, uri, doc, params, now, io)
     if s.projects[found].library {
         let copy: ?Document = s.projects[found].open.get(path)
@@ -246,7 +254,12 @@ fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) b
             "initialized" => s->register(io)
             "workspace/didChangeWatchedFiles" => {
                 s->regroup(now, io)
-                s->invalidate(now)
+                for p in mut s.projects {
+                    if !p.buffered(params.get("changes")) {
+                        p.disk_changed = true
+                        p->changed(now, true)
+                    }
+                }
             }
             "workspace/didChangeConfiguration" => s->configure(io)
             "$/cancelRequest" => {
@@ -265,6 +278,26 @@ fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) b
         }
     }
     return true
+}
+
+// A delayed notification of the previous save must not cancel this save.
+// Only this project's open texts shadow the corresponding files on disk.
+fn (p: Project).buffered(changes: ?json::Value) bool {
+    if changes == null {
+        return false
+    }
+    match changes {
+        json::Value.List => {
+            for event in changes.items {
+                let path: ?String = file_path(string(event, "uri"))
+                if path == null || !path.ends_with(".kova") || !p.open.contains(path) {
+                    return false
+                }
+            }
+            return changes.items.len() != 0
+        }
+        _ => return false
+    }
 }
 
 pub fn serve(io: std::Io) u8 {

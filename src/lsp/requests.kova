@@ -10,6 +10,8 @@ struct Request {
     method: String,
     path: String,
     ticket: Ticket,
+    format: bool = false,
+    rewrite: bool = false,
     range: List<u32> = List<u32>.new(),
 }
 
@@ -35,19 +37,20 @@ fn position(point: ?json::Value, r: mut List<u32>) bool {
     return true
 }
 
-fn wants_fixes(params: json::Value) bool {
+fn wants(params: json::Value, action: String) bool {
     let context: ?json::Value = params.get("context")
     if context == null {
-        return true
+        return action == "quickfix"
     }
     let only: ?json::Value = context.get("only")
     if only == null {
-        return true
+        return action == "quickfix"
     }
     match only {
         json::Value.List => {
             for kind in only.items {
-                if kind.text() == "quickfix" {
+                let prefix: String = kind.text() ?? ""
+                if prefix == action || action.starts_with("${prefix}.") {
                     return true
                 }
             }
@@ -133,15 +136,29 @@ fn (s: mut Server)->enqueue(
             }
             // Symbols depend only on this buffer. Reuse a current check,
             // but don't schedule one or force bodies on later edits.
+            let tidy: bool = (
+                method == "textDocument/codeAction"
+                && s.support.literals
+                && path.ends_with(".kova")
+                && wants(params, "source.fixAll.kova")
+            )
+            let rewrite: bool = (
+                method == "textDocument/codeAction" && wants(params, "refactor.rewrite")
+            )
             let ticket: Ticket
-            if outline {
+            if tidy && s.watching {
+                if s.projects[i].schedule.due != null {
+                    s.projects[i].schedule.due = now
+                }
+                ticket = s.projects[i]->ticket(true, now)
+            } else if outline || tidy || (s.watching && method == "textDocument/formatting") {
                 ticket = Ticket{ revision: s.projects[i].revision, check: 0 }
             } else {
                 ticket = s.projects[i]->ticket(s.watching, now)
             }
             if (
                 method == "textDocument/codeAction"
-                && (s.projects[i].fixture() || !wants_fixes(params))
+                && (s.projects[i].fixture() || (!tidy && !rewrite && !wants(params, "quickfix")))
             ) {
                 reply(id, "[]", io)
                 return
@@ -151,9 +168,13 @@ fn (s: mut Server)->enqueue(
                 method: method.clone(),
                 path: path.clone(),
                 ticket: ticket,
+                rewrite: rewrite,
                 ..
             }
-            if method == "textDocument/codeAction" {
+            if tidy {
+                req.method = "tidy"
+                req.format = enabled(params, ["kovaFormat"])
+            } else if method == "textDocument/codeAction" {
                 let r: ?json::Value = params.get("range")
                 if (
                     r == null
@@ -172,6 +193,8 @@ fn (s: mut Server)->enqueue(
             }
             if cached {
                 reply(id, s.projects[i].name_result(req, s.opened_copies, io), io)
+            } else if tidy || method == "textDocument/formatting" {
+                s.projects[i].waiting->insert_at(0, own req)
             } else {
                 s.projects[i].waiting->push(own req)
             }
@@ -215,7 +238,7 @@ fn (p: mut Project)->next(
     for p.waiting.len() != 0 && p.schedule.ready(p.waiting[0].ticket) {
         let req: Request = p.waiting->remove_at(0)
         if req.method == "textDocument/documentSymbol" {
-            let place = Place{ path: req.path.clone(), range: List<u32>.new() }
+            let place = Place{ path: req.path.clone(), range: List<u32>.new(), .. }
             p.active = own req
             return p.request("outline", platform, own place)
         }
@@ -232,18 +255,46 @@ fn (p: mut Project)->next(
             return "fetch"
         }
         var job: String = "format"
-        if req.method == "textDocument/codeAction" {
+        var calls = List<String>.new()
+        var layout_only = false
+        if req.method == "tidy" {
+            layout_only = (
+                req.ticket.check != 0
+                && !p.failed
+                && p.answered == p.revision
+                && p.answer != null
+                && p.answer.clean == req.path
+            )
+            if layout_only && !req.format {
+                reply(req.id, "[]", io)
+                continue
+            }
+            job = "tidy"
+        } else if req.method == "textDocument/codeAction" {
             if p.failed || p.answer == null {
                 fail(req.id, -32603, "Check failed", io)
                 continue
             }
-            if !p.support.literals || !p.answer.doubtful_at(req) {
+            if p.support.literals {
+                calls = p.answer.call_files()
+            }
+            if calls.len() == 0 && req.rewrite {
+                reply(req.id, "[]", io)
+                continue
+            }
+            if calls.len() == 0 && (!p.support.literals || !p.answer.doubtful_at(req)) {
                 reply(req.id, p.actions(req, p.answer), io)
                 continue
             }
             job = "fixes"
         }
-        let place = Place{ path: req.path.clone(), range: req.range.clone() }
+        let place = Place{
+            layout_only: layout_only,
+            format: req.format,
+            calls: own calls,
+            path: req.path.clone(),
+            range: req.range.clone(),
+        }
         p.active = own req
         return p.request(job, platform, own place)
     }
@@ -264,6 +315,20 @@ fn (p: mut Project)->next(
         for entry in p.open.entries() {
             p.seen->put(entry.key.clone(), entry.value.revision)
         }
+        var path: String = p.typing.path.clone()
+        if p.waiting.len() != 0 && p.waiting[0].method == "tidy" {
+            path = p.waiting[0].path.clone()
+        }
+        // A type probe forces this file in the slice. Never displace a
+        // different file requested for name resolution.
+        if (
+            path.ends_with(".kova")
+            && p.open.contains(path)
+            && (p.coverage.len() == 0 || (p.coverage.len() == 1 && p.coverage.contains(path)))
+        ) {
+            let place = Place{ path: own path, range: List<u32>.new(), .. }
+            return p.request("check", platform, own place)
+        }
         return p.request("check", platform, null)
     }
     return null
@@ -273,11 +338,16 @@ struct Formatted implements serde::Deserialize {
     text: ?String #key("text"),
 }
 
+struct Tidy implements serde::Deserialize {
+    edits: List<Edit> #key("edits"),
+}
+
 struct Fixes implements serde::Deserialize {
     fixes: List<Fix> #key("fixes"),
 }
 
 struct Fix implements serde::Deserialize {
+    sources: List<NameSource> = List<NameSource>.new() #key("sources"),
     title: String #key("title"),
     edits: List<Edit> #key("edits"),
 }
@@ -307,6 +377,23 @@ fn (p: mut Project)->respond(output: own String, io: std::Io) {
             reply(req.id, "[${out}]", io)
             return
         }
+    } else if req.method == "tidy" {
+        let result: Tidy!serde::DocumentError = json::deserialize<Tidy>(own output)
+        if result.error == null {
+            for edit in result.edits {
+                if edit.path != req.path {
+                    fail(req.id, -32603, "Invalid tidy destination", io)
+                    return
+                }
+            }
+            let action: String = p.action(
+                "Fill in missing marks and types",
+                "source.fixAll.kova",
+                result.edits,
+            )
+            reply(req.id, "[${action}]", io)
+            return
+        }
     } else if req.method == "textDocument/formatting" {
         let result: Formatted!serde::DocumentError = json::deserialize<Formatted>(own output)
         if result.error == null {
@@ -322,7 +409,18 @@ fn (p: mut Project)->respond(output: own String, io: std::Io) {
         if result.error == null {
             var actions: String = ""
             for fix in result.fixes {
-                let action: String = p.action(fix.title, fix.edits)
+                if req.rewrite && fix.sources.len() == 0 {
+                    continue
+                }
+                if !p.fresh(fix.sources, io) {
+                    fail(req.id, -32801, "Content modified", io)
+                    return
+                }
+                var kind = "quickfix"
+                if req.rewrite {
+                    kind = "refactor.rewrite"
+                }
+                let action: String = p.action(fix.title, kind, fix.edits)
                 if action == "" {
                     fail(req.id, -32603, "Invalid edits", io)
                     return
@@ -348,6 +446,34 @@ fn (problem: Problem).matches(req: Request) bool {
     )
 }
 
+// The last diagnostics narrow the search. The worker resolves the calls
+// against the current signature, including in unopened files.
+fn (a: Answer).call_files() List<String> {
+    var paths = Set<String>.new()
+    for e in a.errors {
+        if call_error(e.name) {
+            paths->add(e.path.clone())
+        }
+    }
+    var files = List<String>.new()
+    for path in paths.items() {
+        files->push(path.clone())
+    }
+    return files
+}
+
+pub fn call_error(name: String) bool {
+    return (
+        name == "missing-arrow"
+        || name == "extra-arrow"
+        || name == "missing-mut"
+        || name == "extra-mut"
+        || name == "own-missing"
+        || name == "own-param"
+        || name == "own-plain"
+    )
+}
+
 fn (a: Answer).doubtful_at(req: Request) bool {
     for problem in a.errors {
         if problem.doubtful && problem.matches(req) {
@@ -361,7 +487,7 @@ fn (p: Project).actions(req: Request, a: Answer) String {
     var actions: String = ""
     for problem in a.errors {
         if p.support.literals && problem.edits.len() > 0 && problem.matches(req) {
-            let action: String = p.action(problem.fix ?? problem.message, problem.edits)
+            let action: String = p.action(problem.fix ?? problem.message, "quickfix", problem.edits)
             if action != "" {
                 add(mut actions, action)
             }
@@ -381,10 +507,13 @@ fn (p: Project).actions(req: Request, a: Answer) String {
     return "[${actions}]"
 }
 
-fn (p: Project).action(title: String, edits: List<Edit>) String {
+fn (p: Project).action(title: String, kind: String, edits: List<Edit>) String {
+    if edits.len() == 0 {
+        return ""
+    }
     var groups = Map<String, String>.new()
     for edit in edits {
-        if !valid_range(edit.range) || !p.current(edit.path) {
+        if !valid_range(edit.range) || (kind != "source.fixAll.kova" && !p.current(edit.path)) {
             return ""
         }
         var items: String = groups->remove(edit.path) ?? ""
@@ -413,5 +542,5 @@ fn (p: Project).action(title: String, edits: List<Edit>) String {
     if p.support.versioned {
         edit = "{\"documentChanges\":[${changes}]}"
     }
-    return "{\"title\":${encode(title)},\"kind\":\"quickfix\",\"edit\":${edit}}"
+    return "{\"title\":${encode(title)},\"kind\":${encode(kind)},\"edit\":${edit}}"
 }

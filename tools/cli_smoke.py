@@ -135,6 +135,13 @@ def editor_worker(kova, work, env):
     error, = ask()['errors']
     assert error['path'] == str(other) and 'missing' in error['message'], error
     assert ask('format', at=dict(path=str(real)))['text'] == 'fn main() {\n    missing()\n}\n'
+    # Two names for one file can have different unsaved buffers. Never
+    # format the link with its referent's text, or the other way round.
+    files[real] = 'fn disk(){}'
+    assert ask('format', at=dict(path=str(other)))['text'] == 'fn main() {\n    missing()\n}\n'
+    assert ask('format', at=dict(path=str(real)))['text'] == 'fn disk() {}\n'
+    assert not ask()['checked']
+    assert not ask('tidy', at=dict(path=str(other)))['edits']
     folder = work / 'app.kova'
     folder.mkdir()
     files = {folder / 'kova.toml': manifest, folder / 'src/a.kova': 'fn main(){missing()}'}
@@ -221,6 +228,70 @@ def editor_worker(kova, work, env):
     progress = ask('tidy', standalone, at=at)
     assert progress['edits'] and 'put(mut v0,' in progress['edits'][0]['text'], progress
     assert not standalone.exists() and before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+    # Select by signature, not spelling. Calls in separate bodies exercise
+    # both prose-only removals and safe edits. A later read needs a decision.
+    files = {standalone: """struct Bag { n: u32 }
+fn (b: mut Bag)->add() { b.n += 1 }
+fn (b: Bag).get() u32 { return b.n }
+fn grow(x: mut Bag) { x->add() }
+fn read(x: Bag) u32 { return x.n }
+fn take(s: own String) String { return s }
+fn see(s: String) usize { return s.len() }
+fn f(x: mut Bag) u32 { return read(mut x) }
+fn g(s: own String) usize { return see(own s) }
+fn h(s: own String) String { return take(s) }
+fn j(b: Bag) u32 { return b->get() }
+fn k(b: Bag) { grow(b) }
+fn a() { var b = Bag{ n: 0 }
+    grow(b)
+    grow(b)
+    b.add()
+}
+fn later(s: own String) usize { let y = take(s)
+    return s.len() + y.len()
+}
+"""}
+    for line, expected in enumerate([['->'], ['.'], ['mut ', 'mut '], [''], ['own s'], ['s']], 1):
+        selection = dict(at, calls=[str(standalone)], range=[line, 4, line, 4])
+        action, = [f for f in ask('fixes', standalone, at=selection)['fixes'] if f['error'] == 'calls']
+        assert [e['text'] for e in action['edits']] == expected, action
+        assert ('1 left:' in action['title']) == (line in (3, 5)), action
+
+    # A mode is a token, not a fixed distance from the method or argument.
+    files[standalone] = files[standalone].replace('b->get()', 'b -> get()').replace('read(mut x)', 'read(mut\tx)')
+    for line, mark in [(2, '.'), (4, '')]:
+        selection = dict(at, calls=[str(standalone)], range=[line, 4, line, 4])
+        action, = [f for f in ask('fixes', standalone, at=selection)['fixes'] if f['error'] == 'calls']
+        edit, = action['edits']
+        assert edit['text'] == mark, action
+    files[standalone] = ('fn grow(x: mut List<u32>) {x->push(1)}\n'
+                         + ''.join(f'fn a{i}(x: mut List<u32>) {{grow(x)}}\n' for i in range(300)))
+    selection = dict(at, calls=[str(standalone)], range=[1, 30, 1, 30])
+    local, bulk = ask('fixes', standalone, at=selection)['fixes']
+    assert local['error'] == 'missing-mut' and bulk['title'] == 'Update 300 calls to match'
+    assert len(bulk['edits']) == 300
+
+    # Replacing a mark is not the same as deleting it. An owning parameter
+    # needs a decision about the borrowed string, not just removal of mut.
+    files[standalone] = ('fn take(s: own String) String {return s}\n'
+                         'fn change(s: mut String) {s->append("!")}\n'
+                         'fn borrow(s: mut String) String {return take(mut s)}\n'
+                         'fn move(s: own String) String {return take(s)}\n'
+                         'fn update(s: own String) {change(own s)}\n')
+    for line, mark in enumerate(['own s', 'mut ']):
+        selection = dict(at, calls=[str(standalone)], range=[line, 4, line, 4])
+        action, = [f for f in ask('fixes', standalone, at=selection)['fixes'] if f['error'] == 'calls']
+        assert [e['text'] for e in action['edits']] == [mark], action
+        assert ('1 left: ownership needs review' in action['title']) == (line == 0), action
+
+    # The check can rule out a second check, but not if a local needs its type.
+    files[standalone] = 'fn size(s: String) usize {let b = s.bytes()\nreturn b.len()}\n'
+    assert not ask(target=standalone, at=at).get('clean')
+    files[standalone] = files[standalone].replace('b =', 'b: []u8 =')
+    assert ask(target=standalone, at=at)['clean'] == at['path']
+    layout = ask('format', standalone, at=at)['text']
+    assert layout and ask('tidy', standalone, at=dict(at, format=True))['edits'][0]['text'] == layout
 
     # An explicit selection stays narrow even with automatic marks enabled.
     original = (ROOT / 'tests/cases/tooling/dev_tidy/src/main.kova').read_bytes()

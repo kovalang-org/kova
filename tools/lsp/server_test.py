@@ -22,6 +22,12 @@ def worker():
     root = Path(job['target'])
     texts = {Path(d['path']).name: d['text'] for d in job['open']}
     text = texts.get('a.kova', '')
+    if text == 'clean':
+        with (root / 'jobs').open('a') as log:
+            print(job['job'], file=log)
+        if job['job'] == 'check':
+            print(json.dumps(dict(checked=True, clean=job['open'][0]['path'], errors=[])))
+            return
     if text.startswith('names'):
         assert job['job'] == 'check'
         if not job.get('names'):
@@ -78,6 +84,9 @@ def worker():
             sleep(.01)
     if text.startswith('typing'):
         sleep(1)
+    if job['job'] == 'tidy':
+        print(json.dumps(dict(edits=[dict(path=job['at']['path'], range=[0, 0, 0, 1], text='x')], left=0)))
+        return
     if job['job'] == 'format':
         print(json.dumps(dict(text='top\nformatted\nbottom\n' if text.startswith('top') else 'formatted')))
         return
@@ -138,7 +147,7 @@ def run(exe, root, mode):
         if mode != 'legacy':
             caps['textDocument'] = dict(codeAction=dict(codeActionLiteralSupport=dict(
                 codeActionKind=dict(valueSet=['quickfix']))), publishDiagnostics=dict(relatedInformation=True))
-        if mode == 'names':
+        if mode in ('names', 'save'):
             caps['workspace']['didChangeWatchedFiles'] = dict(dynamicRegistration=True)
             caps['textDocument'].update(hover=dict(contentFormat=['markdown']),
                                         documentSymbol=dict(hierarchicalDocumentSymbolSupport=True))
@@ -146,10 +155,22 @@ def run(exe, root, mode):
         providers = read()['result']['capabilities']
         assert providers['codeActionProvider']
         send('initialized')
-        if mode == 'names':
+        if mode in ('names', 'save'):
             assert all(providers[k + 'Provider'] for k in ('hover', 'definition', 'documentSymbol'))
             assert read()['id'] == 'watch'
             client.frame(json.dumps(dict(jsonrpc='2.0', id='watch', result=None)).encode())
+            if mode == 'save':
+                opened(a, 'clean')
+                diagnostics()
+                for i in range(2):
+                    send('textDocument/codeAction', id=i, params=dict(textDocument=dict(uri=a),
+                         context=dict(only=['source.fixAll.kova'], diagnostics=[])))
+                    assert read()['result'] == []
+                    send('textDocument/didSave', params=dict(textDocument=dict(uri=a)))
+                send('unknown', id=3)
+                assert read()['id'] == 3
+                assert (root / 'jobs').read_text().splitlines() == ['check']
+                return
             opened(b, 'other')
             diagnostics()
             source = 'names Pair\nleft: u32\np: ?Pair\nok\np.left\nEmpty\nget\nget\nxyz'
@@ -249,8 +270,18 @@ def run(exe, root, mode):
             pos = dict(line=0, character=0)
             send('textDocument/codeAction', id=1, params=dict(textDocument=dict(uri=a),
                  range=dict(start=pos, end=pos), context=dict(only=['source'], diagnostics=[])))
-            assert read()['result'] == []
-            assert diagnostics()['uri'] == a  # Any request refreshes without file watching.
+            action, = read()['result']
+            assert action['kind'] == 'source.fixAll.kova'
+            edit, = action['edit']['documentChanges']
+            assert edit['textDocument'] == dict(uri=a, version=1)
+            change('blocked')
+            wait_worker()
+            send('textDocument/codeAction', id=2, params=dict(textDocument=dict(uri=a),
+                 range=dict(start=pos, end=pos), context=dict(only=['source.fixAll.kova'], diagnostics=[])))
+            change('newer')
+            assert read()['error']['code'] == -32801
+            release.touch()
+            assert diagnostics()['version'] == 3
             return
         if mode == 'reopen':
             opened(a, 'blocked')
@@ -512,7 +543,7 @@ if __name__ == '__main__':
     else:
         modes = ['session', 'cancel', 'exit', 'eof', 'disconnect', 'backpressure', 'death', 'terminate',
                  'manifest', 'move', 'switch', 'missing', 'format', 'wire', 'settings', 'fixture',
-                 'legacy', 'nested', 'invalid', 'filter', 'refresh', 'reopen', 'names', 'name-race']
+                 'legacy', 'nested', 'invalid', 'filter', 'save', 'refresh', 'reopen', 'names', 'name-race']
         for mode in (['typing'] if '--typing' in sys.argv else modes):
             with TemporaryDirectory() as folder:
                 root = Path(folder).resolve()

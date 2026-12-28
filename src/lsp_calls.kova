@@ -1,0 +1,343 @@
+//! A signature edit leaves no history in the server. Join the current mode
+//! errors to their calls by syntax and to their functions by resolution.
+import std::path
+import kova_compiler::ast
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::lsp
+import kova_compiler::parser
+
+struct CallFile {
+    errors: Map<u32, usize> = Map<u32, usize>.new(),
+    names: Map<u32, u32> = Map<u32, u32>.new(),
+}
+
+struct CallMark {
+    reason: String,
+    source: usize,
+    callee: u32,
+    piece: ?diag::Piece = null,
+}
+
+struct Calls {
+    selected: bool = false,
+    marks: List<CallMark> = List<CallMark>.new(),
+}
+
+fn (at: WorkerAt).touches(src: diag::Source, first: u32, end: u32) bool {
+    let r: List<u32> = worker_range(src, first, end)
+    return (
+        (r[0] < at.range[2] || (r[0] == at.range[2] && r[1] <= at.range[3]))
+        && (r[2] > at.range[0] || (r[2] == at.range[0] && r[3] >= at.range[1]))
+    )
+}
+
+fn (s: FixSnapshot).call_actions(
+    dir: String,
+    files: Map<String, OpenText>,
+    at: WorkerAt,
+    out: mut WorkerFixes,
+) {
+    if s.names == null {
+        return
+    }
+    var parts = Map<String, CallFile>.new()
+    for i, d in s.diags {
+        if (
+            !lsp::call_error(d.name) || d.external_line != null || d.source_index >= s.sources.len()
+        ) {
+            continue
+        }
+        let src: diag::Source = s.sources[d.source_index]
+        if (
+            !src.editable()
+            || s.unparsed.contains(d.file)
+            || src.name != d.file
+            || usize(d.line) > src.line_starts.len()
+        ) {
+            continue
+        }
+        if !parts.contains(d.file) {
+            parts->put(d.file.clone(), CallFile{ .. })
+        }
+        parts->at(d.file).errors->put(src.line_starts[usize(d.line - 1)] + d.col - 1, i)
+    }
+    for n in s.names.names {
+        if n.declaration != null && parts.contains(n.file) {
+            let d: checker::NameDeclaration = s.names.declarations[usize(n.declaration)]
+            if d.kind == checker::DeclarationKind.Function && !d.in_std && d.start != null {
+                parts->at(n.file).names->put(n.start, n.declaration)
+            }
+        }
+    }
+    let current: String = at.path.trim_prefix(dir).trim_prefix("/")
+    if !parts.contains(current) {
+        parts->put(current.clone(), CallFile{ .. })
+    }
+    var signatures = Set<u32>.new()
+    var calls = Map<u32, Calls>.new()
+    for entry in parts.entries() {
+        let src: ?diag::Source = s.source_named(entry.key)
+        if src != null {
+            entry.value.collect(src, s.diags, at, entry.key == current, mut signatures, mut calls)
+        }
+    }
+    for entry in calls.entries() {
+        let decl: checker::NameDeclaration = s.names.declarations[usize(entry.key)]
+        let src: ?diag::Source = s.source_named(decl.file)
+        if src == null || decl.start == null || !src.editable() {
+            continue
+        }
+        if !entry.value.selected && (decl.file != current || !signatures.contains(decl.start)) {
+            continue
+        }
+        entry.value.offer(s.sources, src, dir, files, mut out)
+    }
+}
+
+fn (part: CallFile).collect(
+    src: diag::Source,
+    errors: []diag::Diagnostic,
+    at: WorkerAt,
+    here: bool,
+    signatures: mut Set<u32>,
+    calls: mut Map<u32, Calls>,
+) {
+    var input: diag::Source = src.clone()
+    var lexed: lexer::Lexed = lexer::tokenize(input.text)
+    var reports = diag::DiagnosticList{ .. }
+    let file: ast::File!parser::Error = parser::parse_in(
+        mut input,
+        mut lexed.tokens,
+        mut reports,
+        parser::Habits.all(),
+    )
+    if file.error != null || reports.items.len() != 0 {
+        return
+    }
+    if here {
+        for d in file.decls {
+            match d {
+                ast::Decl.Func => {
+                    if at.touches(src, d.value.start, d.value.open) {
+                        signatures->add(d.value.name.start)
+                    }
+                }
+                ast::Decl.Interface => {
+                    for f in d.value.fns {
+                        if at.touches(src, f.start, f.end) {
+                            signatures->add(f.name.start)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for e in file.arena.all_exprs() {
+        let k: ast::ExprKind = e.kind
+        let name: u32
+        let args: ast::Run<ast::ExprRef>
+        var receiver: ?ast::ExprRef = null
+        match k {
+            ast::ExprKind.Call => {
+                name = k.callee.start
+                args = k.args
+            }
+            ast::ExprKind.PathCall => {
+                name = k.name.start
+                args = k.args
+            }
+            ast::ExprKind.MethodCall => {
+                name = k.name.start
+                args = k.args
+                receiver = k.object
+            }
+            _ => continue
+        }
+        let id: ?u32 = part.names.get(name)
+        if id == null {
+            continue
+        }
+        var points = List<u32>.new()
+        if receiver != null {
+            points->push(name)
+            points->push(file.arena.expr(receiver.strip_parens(file.arena)).start)
+        }
+        for arg in file.arena.operands.get(args) {
+            points->push(file.arena.expr(arg).start)
+        }
+        for point in points {
+            let i: ?usize = part.errors.get(point)
+            if i == null {
+                continue
+            }
+            let d: diag::Diagnostic = errors[i]
+            let arrow: bool = d.name == "missing-arrow" || d.name == "extra-arrow"
+            if arrow != (name == point) {
+                continue
+            }
+            if !calls.contains(id) {
+                calls->put(id, Calls{ .. })
+            }
+            if here && at.touches(src, e.start, e.end) {
+                calls->at(id).selected = true
+            }
+            var reason = "mark needs review"
+            if d.name == "own-missing" || d.uncertain_move {
+                reason = "ownership needs review"
+            } else if d.name == "missing-mut" || d.name == "missing-arrow" {
+                reason = "a writable value is needed"
+            }
+            calls->at(id).marks->push(
+                CallMark{
+                    reason: own reason,
+                    source: d.source_index,
+                    callee: name,
+                    piece: call_piece(src, d, point, file, receiver),
+                },
+            )
+        }
+    }
+}
+
+fn call_piece(
+    src: diag::Source,
+    d: diag::Diagnostic,
+    at: u32,
+    file: ast::File,
+    receiver: ?ast::ExprRef,
+) ?diag::Piece {
+    if d.uncertain_move || d.verify_edit != diag::VerifyEdit.None {
+        return null
+    }
+    if automatic(d.name, d.edit, d.verify_edit, src) == Automatic.Mark {
+        return d.edit[0].clone()
+    }
+    // The checker gives some removals in words only. Remove the operator
+    // itself, not a reconstructed call or any intervening comments.
+    let pos = usize(at)
+    if d.name == "extra-arrow" && receiver != null {
+        let end: u32 = file.arena.expr(receiver).end
+        if end < at {
+            for token in lexer::tokenize(src.text[usize(end)..<pos]).tokens {
+                if token.tag == lexer::Tag.Arrow {
+                    let op: u32 = end + token.start
+                    return diag::Piece{ start: op, end: op + 2, text: ".", .. }
+                }
+            }
+        }
+    }
+    if d.name == "extra-mut" && src.text[pos..].starts_with("mut") {
+        let rest: String = src.text[(pos + 3)..]
+        var end: u32 = at + 3
+        if rest.starts_with(" ") || rest.starts_with("\t") {
+            end += 1
+        }
+        return diag::Piece{ start: at, end: end, text: "", .. }
+    }
+    if d.name == "missing-mut" && d.edit.len() == 1 {
+        let p: diag::Piece = d.edit[0]
+        if (
+            p.file == null
+            && p.start == at
+            && p.end == at + 4
+            && p.text == "mut "
+            && src.text[pos..].starts_with("own ")
+        ) {
+            return p.clone()
+        }
+    }
+    if (d.name == "own-param" || d.name == "own-plain") && d.edit.len() == 1 {
+        let p: diag::Piece = d.edit[0]
+        let old: String = src.text[usize(p.start)..<usize(p.end)]
+        if p.file == null && (old == "own ${p.text}" || old == "(own ${p.text})") {
+            return p.clone()
+        }
+    }
+    return null
+}
+
+fn (calls: Calls).offer(
+    sources: []diag::Source,
+    declaration: diag::Source,
+    dir: String,
+    files: Map<String, OpenText>,
+    out: mut WorkerFixes,
+) {
+    var by_file = Map<usize, List<CallMark>>.new()
+    for mark in calls.marks {
+        if !by_file.contains(mark.source) {
+            by_file->put(mark.source, List<CallMark>.new())
+        }
+        by_file->at(mark.source)->push(mark.clone())
+    }
+    var fix = WorkerFix{ title: "", name: "calls", edits: List<WorkerEdit>.new(), .. }
+    var count: usize = 0
+    var left: usize = 0
+    var reasons = Set<String>.new()
+    fix.sources->push(
+        lsp::NameSource{
+            path: document_name(path::resolve(declaration.name, dir), files),
+            digest: lsp::text_digest(declaration.text),
+        },
+    )
+    for entry in by_file.entries() {
+        let src: diag::Source = sources[entry.key]
+        var marks = Marks{ file: entry.key, .. }
+        for mark in entry.value {
+            if mark.piece != null {
+                marks.pieces->push(mark.piece.clone())
+            }
+        }
+        marks->separate(src)
+        var kept = Set<u32>.new()
+        for piece in marks.pieces {
+            kept->add(piece.start)
+        }
+        // A call with two errors is one call. Don't apply half its edits.
+        var skipped = Set<u32>.new()
+        for mark in entry.value {
+            if mark.piece == null || !kept.contains(mark.piece.start) {
+                skipped->add(mark.callee)
+                reasons->add(mark.reason.clone())
+            }
+        }
+        let file: String = document_name(path::resolve(src.name, dir), files)
+        var updated = Set<u32>.new()
+        for mark in entry.value {
+            if mark.piece != null && !skipped.contains(mark.callee) {
+                updated->add(mark.callee)
+                fix.edits->push(
+                    WorkerEdit{
+                        path: file.clone(),
+                        range: worker_range(src, mark.piece.start, mark.piece.end),
+                        text: mark.piece.text.clone(),
+                    },
+                )
+            }
+        }
+        count += updated.len()
+        left += skipped.len()
+        if src.name != declaration.name {
+            fix.sources->push(lsp::NameSource{ path: own file, digest: lsp::text_digest(src.text) })
+        }
+    }
+    if count == 0 {
+        return
+    }
+    var noun = "calls"
+    if count == 1 {
+        noun = "call"
+    }
+    fix.title = "Update ${count} ${noun} to match"
+    if left != 0 {
+        var why = List<String>.new()
+        for reason in reasons.items() {
+            why->push(reason.clone())
+        }
+        fix.title->append(" (${left} left: ${why.join("; ")})")
+    }
+    out.fixes->push(own fix)
+}
