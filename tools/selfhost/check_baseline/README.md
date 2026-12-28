@@ -46,7 +46,11 @@ Retired `tooling/report`: the sample now counts code points for padding and test
 
 Retired `c-abi/err_c_left_out_header` and `c-abi/err_c_left_out_nested`: the fix now covers header-only packages and external SDKs.
 
-The retained checks cover 461 cases.
+Updated 129 fixture digests after verifying the old digests, names, modes and links, and matching each changed input byte for byte with the formatter's output or, for four files it cannot parse, checking that only comment lines changed and their words match. No recorded output changed.
+
+Retired `tooling/err_format_first_line` and `tooling/err_apply_in_copy`: the first intentionally leaves code unformatted and the second records a repaired file whose comment now breaks elsewhere.
+
+The retained checks cover 459 cases.
 
 ## Reading the index
 
@@ -54,12 +58,12 @@ The retained checks cover 461 cases.
 
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
-| Explicit `tests.txt` check | 3 | 15 |
-| Default release check | 37 | 402 |
+| Explicit `tests.txt` check | 3 | 13 |
+| Default release check | 37 | 400 |
 | Formatter writes | 16 | 0 |
-| Format probe | 452 | 0 |
+| Format probe | 450 | 0 |
 
-All 508 equality results and 417 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 506 equality results and 413 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -72,10 +76,10 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 
 ## Cross-checks
 
-- All 18 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 439 default checks, 246 succeed silently. The other 193 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
-- Only `tooling/err_format_first_line` reports a format diagnostic. The other 451 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
-- `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
+- All 16 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
+- Of 437 default checks, 246 succeed silently. The other 191 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
+- All 450 format probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 
 There is no update command. A mismatch needs investigation against the fixture and the independent expectation, not a new recording of the implementation being tested.

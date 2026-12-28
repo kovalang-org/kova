@@ -23,12 +23,13 @@ Part of the [design brief](README.md). Related: [Builds](build.md#compilation) (
 
 ### Formatting
 
-- **One formatter, no options, built into the compiler.** A file's layout depends only on its code and a fixed width of 100 columns; it ignores how the writer broke lines. The same code written by two agents is the same text, and a reader learns one form. The writer keeps comments, and one blank line between statements, or between constants in a row, where it left any; other declarations are always one blank line apart.
+- **One formatter, no options, built into the compiler.** A file's layout depends only on its code and a fixed width of 100 columns; it ignores how the writer broke lines. The same code written by two agents is the same text, and a reader learns one form. The writer keeps the words of comments, and one blank line between statements, or between constants in a row, where it left any; other declarations are always one blank line apart.
 - **In development mode, each of `check`, `test`, `run` and `build` that checks a file formats it first and rewrites it if needed.** The command lists the files it rewrote, since the agent's copy of them is stale.
-- **The formatter never changes meaning.** Before writing it confirms the new text parses to the same tree with the same comments. A file that doesn't parse is left alone, and so is one whose new text fails that check: a mistake in the formatter never stops a program from being checked, built or tested.
+- **The formatter never changes meaning.** Before writing it confirms the new text parses to the same tree with the same words in its comments. A file that doesn't parse is left alone, and so is one whose new text fails that check: a mistake in the formatter never stops a program from being checked, built or tested.
 - **A rewritten file is replaced whole or not at all.** Every source rewrite and every file `kova build` writes goes to a temporary file that is synced and renamed over the old one, so a crash or a full disk leaves the old file, never a truncated one.
 - **A file `kova` can't read or write is reported with its path, the operation and a fix**, as other command-line errors are, with no diagnostic code: the writer fixes the machine, not the program.
 - **Nothing is aligned in columns.** Field types, `=` signs and trailing comments follow what is on their own line, so a longer name changes one line of a diff, not its neighbours.
+- **Comment lines are filled to the same 100 columns**, indentation included: a line break inside a paragraph means nothing, so nobody wraps one by hand and an edit leaves no ragged line. A code span stays on one line if it can. A break that may mean something stays: a blank `//` line, a list, a table, an indented or fenced example, licence lines, a comment whose lines have the shape of code. A `Word:`, such as `Note:`, starts a paragraph, and so does a link alone on its line. In doubt the lines stay as written, since a paragraph left ragged costs less than an example run together. A trailing comment never wraps.
 - **A block always breaks**: `{` ends its line, each statement has its own, `}` starts the last. An empty block is `{}`.
 - **A `struct` or `enum` declaration has one field or variant to a line**, and a variant's fields are one to a line too.
 - **A `match` always breaks across its outer braces, and the formatter owns arm braces.** A single simple statement that fits stays inline, `Op.Add => return 1`; a wrapped statement, a block statement or several statements take `{ … }`; an empty arm is `Pattern => {}`. Grouped alternatives follow the list rule below, the last ending in `=>`.
@@ -247,6 +248,7 @@ test "a stale handle panics on write" panics "the handle is stale" {  // passes 
 
 - `check` rewrites source files: an agent's remembered copy goes stale, and a command named `check` has a side effect.
 - Nothing lines up in columns, so field types and runs of trailing comments are ragged.
+- Changing a word in a comment can move the rest of its paragraph in the diff, and two short lines meant to stay apart need a blank `//` between them.
 - A written type is source. A changed result type costs an error, with its edit, at each local that holds it. A stale type in a dependency breaks a build its user can't edit; the fix is another version. Two branches that each change a type can merge cleanly and not check.
 - A very long expression nested several levels deep formats as a staircase; it wants a `let`.
 - A file with any syntax error isn't formatted until the error is fixed.
@@ -272,6 +274,7 @@ test "a stale handle panics on write" panics "the handle is stale" {  // passes 
 | A line-width setting, as `rustfmt`'s `max_width` | Two widths are two forms to learn, and changing it rewrites every file. |
 | A formatter with no width, where the writer chooses line breaks, as `gofmt` and `zig fmt` | Line breaks stay each agent's style, so the same code isn't the same text. |
 | A `check` that only reports formatting, with a separate `fmt` command, as `cargo fmt` | A retry for every slip, and a second command to remember. |
+| Leaving the line breaks of comments to the writer, as `gofmt`, `rustfmt` and Prettier | One file mixes widths, and every edit to a comment ends in wrapping it again by hand. |
 | Aligning field types, `=` and trailing comments in columns, as `gofmt` | One longer name changes every line around it in a diff. |
 | Every operator of a broken expression at one indent, as `rustfmt` | Flatter, but hides which operator binds tighter. |
 | A one-statement block on one line, `if c { return x }` | A change to the body would touch the condition's line in a diff, and crossing the width would reflow it. |

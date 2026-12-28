@@ -1,0 +1,451 @@
+//! Fills the paragraphs of a run of `//` lines. A break inside a paragraph means nothing, so a
+//! paragraph has one layout for a width. A break that may mean something stays: a list, a table, an
+//! example, code commented out. Lines kept once read the same way the next time, and a fill keeps a
+//! marker with the word before it where they fit.
+
+import std
+import std::ascii
+
+enum LineKind implements std::Equality {
+    // Ends a paragraph.
+    Blank,
+    Prose,
+    // Prose that starts a paragraph of its own, such as `Note: …`.
+    Label,
+    // A link alone, which is a paragraph.
+    Link,
+    // Kept, with the lines after it up to a blank one.
+    Kept,
+    // Also keeps the lines of the paragraph above it.
+    Code,
+    // Opens or closes a fenced block, which may hold blank lines.
+    Fence,
+}
+
+struct Line {
+    // Offsets in the run: of the slashes, of the text after them, and of its end.
+    start: usize,
+    body: usize,
+    end: usize,
+    next: usize,
+    kind: LineKind,
+}
+
+fn read_line(text: String, start: usize) Line {
+    var first: usize = start
+    for text[first] == ' ' || text[first] == '\t' {
+        first += 1
+    }
+    var stop: usize = first
+    for stop < text.len() && text[stop] != '\n' {
+        stop += 1
+    }
+    var end: usize = stop
+    for text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' {
+        end -= 1
+    }
+    var body: usize = first + 2
+    if (
+        body < end
+        && (text[body] == '/' || text[body] == '!')
+        && (body + 1 == end || text[body + 1] == ' ')
+    ) {
+        body += 1
+    }
+    return Line{
+        start: first,
+        body: body,
+        end: end,
+        next: stop + 1,
+        kind: line_kind(text[body..<end]),
+    }
+}
+
+fn line_kind(body: String) LineKind {
+    if body.len() == 0 {
+        return LineKind.Blank
+    }
+    if body[0] != ' ' || body.len() == 1 || is_space(body[1]) || body.contains("\r") {
+        return LineKind.Kept
+    }
+    let line: String = body[1..]
+    if line.starts_with("```") || line.starts_with("~~~") {
+        return LineKind.Fence
+    }
+    let word: String = line[..<word_end(line, 0)]
+    if keeps_line(word) {
+        return LineKind.Kept
+    }
+    if is_aligned(line) || is_code(line, word) {
+        return LineKind.Code
+    }
+    if is_label(word) {
+        return LineKind.Label
+    }
+    if word.len() == line.len() && word.contains("://") {
+        return LineKind.Link
+    }
+    return LineKind.Prose
+}
+
+fn word_end(text: String, from: usize) usize {
+    var end: usize = from
+    for end < text.len() && !is_space(text[end]) {
+        end += 1
+    }
+    return end
+}
+
+fn is_space(c: u8) bool {
+    return c == ' ' || c == '\n' || c == '\t' || c == '\r'
+}
+
+// Whether a line that starts with `word` isn't prose: an item, a heading, a quote, a table or a
+// rule.
+fn keeps_line(word: String) bool {
+    match word[0] {
+        '-', '*', '+' => return word.len() == 1 || word[1] == word[0]
+        '#', '>', '|', '=', '~', '_' => return word.len() == 1 || !ascii::is_letter(word[1])
+        '/' => return word.starts_with("//")
+        '`' => return word.starts_with("```")
+        '0'..='9' => {
+            var i: usize = 1
+            for i < word.len() && ascii::is_digit(word[i]) {
+                i += 1
+            }
+            return i + 1 == word.len() && (word[i] == '.' || word[i] == ')')
+        }
+        _ => return word.starts_with("•")
+    }
+}
+
+// Whether a paragraph opens a licence, whose lines name one holder or one tag each.
+fn is_licence(line: String) bool {
+    for mark in ["copyright", "spdx-", "licensed "] {
+        if line.len() >= mark.len() && ascii::equal_ignore_case(line[..<mark.len()], mark) {
+            return true
+        }
+    }
+    return false
+}
+
+// `Note:`, `TODO(name):`.
+fn is_label(word: String) bool {
+    return (
+        word.len() > 2
+        && word[word.len() - 1] == ':'
+        && word[0] >= 'A'
+        && word[0] <= 'Z'
+        && ascii::is_letter(word[1])
+    )
+}
+
+// Whether a gap inside the line lines it up with others.
+fn is_aligned(line: String) bool {
+    for i in 1..<line.len() {
+        if line[i] == '\t' || (line[i] == ' ' && line[i - 1] == ' ') {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the whole line has the shape of a statement, in Kova or a language like it.
+fn is_code(line: String, word: String) bool {
+    if line == ".." || word == "^" || word == "&" || word == "??" {
+        return true
+    }
+    let last: u8 = line[line.len() - 1]
+    match line[0] {
+        '{', '}', '@' => return true
+        ')', ']' => return line.len() <= 3
+        _ => {}
+    }
+    match last {
+        '{', '}', '(', '[' => return true
+        _ => {}
+    }
+    if is_call(line) {
+        return true
+    }
+    if line.contains(" => ") || line.contains(" := ") || word == "&&" || word == "||" {
+        return true
+    }
+    if word.ends_with(",") && line.contains(" = ") && !line.contains("`") {
+        return true
+    }
+    if last == ';' && (line.contains(" = ") || ends_call(line[..<(line.len() - 1)])) {
+        return true
+    }
+    if word.len() == line.len() {
+        return false
+    }
+    let rest: String = line[(word.len() + 1)..]
+    let second: String = rest[..<word_end(rest, 0)]
+    if second.len() <= 3 && second[second.len() - 1] == '=' {
+        return true
+    }
+    match word {
+        "if", "for", "while", "switch" => return rest[0] == '('
+        "from" => return rest.contains(" import ")
+        "let", "var", "const", "pub", "static", "type" => {
+            return second.ends_with(":") || rest.contains(" = ") || last == ';'
+        }
+        "return", "try", "import", "own", "mut", "await", "throw", "break", "continue" => {
+            return (
+                is_call(rest)
+                || last == ';'
+                || (second.len() == rest.len() && last != '.' && last != ',')
+            )
+        }
+        _ => return false
+    }
+}
+
+// `a.b(c, d)`, with `;` or `,` after it or not: the parenthesis after the name closes at the end.
+fn is_call(line: String) bool {
+    var end: usize = line.len()
+    if line[end - 1] == ';' || line[end - 1] == ',' {
+        end -= 1
+    }
+    if end < 3 || line[end - 1] != ')' || !(ascii::is_letter(line[0]) || line[0] == '_') {
+        return false
+    }
+    var depth: usize = 0
+    for i in 0..<end {
+        match line[i] {
+            '(' => depth += 1
+            ')' => {
+                if depth == 0 {
+                    return false
+                }
+                depth -= 1
+                if depth == 0 && i + 1 < end && line[i + 1] == ' ' {
+                    return false
+                }
+            }
+            ' ' => {
+                if depth == 0 {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return depth == 0
+}
+
+// Whether `text` ends in a parenthesis that opens right after a name, as a call's does.
+fn ends_call(text: String) bool {
+    if !text.ends_with(")") {
+        return false
+    }
+    var depth: usize = 0
+    var i: usize = text.len()
+    for i > 0 {
+        i -= 1
+        if text[i] == ')' {
+            depth += 1
+        } else if text[i] == '(' {
+            depth -= 1
+            if depth == 0 {
+                return i > 0 && text[i - 1] != ' '
+            }
+        }
+    }
+    return false
+}
+
+// Prints a run of comment lines at the current indent.
+fn (p: mut Printer)->prose(text: String) {
+    let indent: u32 = p.line_indent
+    var at: usize = 0
+    var kept = false
+    var fenced = false
+    for at < text.len() {
+        let line: Line = read_line(text, at)
+        if line.kind == LineKind.Fence {
+            fenced = !fenced
+            kept = true
+        } else if line.kind == LineKind.Blank && !fenced {
+            kept = false
+        } else if line.kind == LineKind.Kept || line.kind == LineKind.Code {
+            kept = true
+        }
+        let prose: bool = line.kind == LineKind.Prose || line.kind == LineKind.Label
+        if prose && is_licence(text[(line.body + 1)..<line.end]) {
+            kept = true
+        }
+        if kept || !prose {
+            p->bytes(text[line.start..<line.end])
+            p->newline(indent)
+            at = line.next
+            continue
+        }
+        var last: Line = line
+        // Whether each line is one word: a list of names.
+        var names: bool = is_word(text, line)
+        var single = true
+        at = line.next
+        for at < text.len() {
+            let more: Line = read_line(text, at)
+            if more.kind == LineKind.Code {
+                kept = true
+            }
+            if (
+                (more.kind != LineKind.Prose && more.kind != LineKind.Code)
+                || text[more.start..<more.body] != text[line.start..<line.body]
+            ) {
+                break
+            }
+            last = more
+            names = names && is_word(text, more)
+            single = false
+            at = more.next
+            if kept {
+                break
+            }
+        }
+        let end: usize = last.end
+        // Prose ends in neither `,` nor `;`.
+        if (names && !single) || text[end - 1] == ',' || text[end - 1] == ';' {
+            kept = true
+        }
+        if kept {
+            at = line.start
+            for at < end {
+                let same: Line = read_line(text, at)
+                p->bytes(text[same.start..<same.end])
+                p->newline(indent)
+                at = same.next
+            }
+            continue
+        }
+        p->fill(text[line.start..<end], line.body - line.start)
+    }
+}
+
+fn is_word(text: String, line: Line) bool {
+    return word_end(text, line.body + 1) >= line.end
+}
+
+// Prints one paragraph whose lines each start with `marker` bytes of slashes.
+fn (p: mut Printer)->fill(text: String, marker: usize) {
+    let indent: u32 = p.line_indent
+    let prefix: usize = usize(indent) + marker + 1
+    var room: usize = 0
+    if usize(p.width) > prefix {
+        room = usize(p.width) - prefix
+    }
+    p->bytes(text[..<marker])
+    var word: ?[2]usize = next_word(text, marker, marker)
+    var fresh = true
+    for word != null {
+        // `last` ends the words that stay on one line with this one.
+        let unit: Unit = unit_at(text, marker, word, room)
+        if !fresh && usize(p.col) + 1 + unit.width > usize(p.width) {
+            p->newline(indent)
+            p->bytes(text[..<marker])
+        }
+        fresh = false
+        for word != null && word[0] <= unit.last {
+            p->byte(' ')
+            let piece: String = text[word[0]..<word[1]]
+            p.out->append(piece)
+            p.col += u32(columns(piece))
+            word = next_word(text, marker, word[1])
+        }
+    }
+    p->newline(indent)
+}
+
+// The next word of a paragraph at or after `from`, past the slashes of a line that starts there.
+fn next_word(text: String, marker: usize, from: usize) ?[2]usize {
+    var at: usize = from
+    for at < text.len() && is_space(text[at]) {
+        at += 1
+        if text[at - 1] == '\n' {
+            for is_space(text[at]) {
+                at += 1
+            }
+            at += marker
+        }
+    }
+    if at == text.len() {
+        return null
+    }
+    return [at, word_end(text, at)]
+}
+
+// Characters, not bytes.
+fn columns(text: String) usize {
+    var n: usize = 0
+    for c in text.bytes() {
+        if (c & 0xc0) != 0x80 {
+            n += 1
+        }
+    }
+    return n
+}
+
+struct Unit {
+    // Where its last word starts.
+    last: usize,
+    width: usize,
+}
+
+// The words from `first` that share a line: a code span, unless it is wider than `room`, and any
+// word after it that would keep a line it started.
+fn unit_at(text: String, marker: usize, first: [2]usize, room: usize) Unit {
+    let word: String = text[first[0]..<first[1]]
+    var unit = Unit{ last: first[0], width: columns(word) }
+    var end: usize = first[1]
+    if opens_span(word) {
+        var width: usize = unit.width
+        var at: usize = first[1]
+        for {
+            let more: ?[2]usize = next_word(text, marker, at)
+            if more == null {
+                break
+            }
+            let part: String = text[more[0]..<more[1]]
+            width += 1 + columns(part)
+            if width > room {
+                break
+            }
+            at = more[1]
+            if opens_span(part) {
+                unit = Unit{ last: more[0], width: width }
+                end = at
+                break
+            }
+        }
+    }
+    for {
+        let more: ?[2]usize = next_word(text, marker, end)
+        if more == null {
+            return unit
+        }
+        let part: String = text[more[0]..<more[1]]
+        if !keeps_line(part) && !is_label(part) {
+            return unit
+        }
+        let width: usize = unit.width + 1 + columns(part)
+        if width > room {
+            return unit
+        }
+        unit = Unit{ last: more[0], width: width }
+        end = more[1]
+    }
+}
+
+// Whether `word` has an odd number of backticks, so it opens or closes a span.
+fn opens_span(word: String) bool {
+    var odd = false
+    for c in word.bytes() {
+        if c == '`' {
+            odd = !odd
+        }
+    }
+    return odd
+}

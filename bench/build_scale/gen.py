@@ -117,7 +117,8 @@ def sources(size, seed):
         files[name] = (text, test)
     main = root_source(files)
     if total < size:
-        main += "\n" + "// Reserved for another evaluation stage.\n" * (size - total - 1)
+        # Preserve the requested line count even when the formatter refills prose.
+        main += "\n" + "//\n" * (size - total - 1)
     yield "main.kova", main
     for name, (text, test) in files.items():
         yield f"{name}/stages.kova", text

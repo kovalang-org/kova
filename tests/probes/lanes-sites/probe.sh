@@ -17,6 +17,6 @@ for tier in dev release; do
     python3 -B "$output" "$work/$tier.out" rows --detail "panic: " >"$work/$tier.lines"
 done
 cmp "$work/dev.lines" "$work/release.lines"
-grep -Fxq '      panic: integer overflow at lanes_sites.test.kova:40:30' "$work/release.lines"
-grep -Fxq '      panic: index 4 is out of range for a length of 4 at lanes_sites.test.kova:37:25' "$work/release.lines"
+grep -Fxq '      panic: integer overflow at lanes_sites.test.kova:39:30' "$work/release.lines"
+grep -Fxq '      panic: index 4 is out of range for a length of 4 at lanes_sites.test.kova:36:25' "$work/release.lines"
 python3 -B "$output" "$work/release.out" counts 2 2

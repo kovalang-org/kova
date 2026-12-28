@@ -427,6 +427,14 @@ class Matrix(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_wrapped_description(self):
+        from run import materialize
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'probe.kova').write_text('// expect: accept a long\n// description\nimport std\n')
+            work = materialize(root, root / 'work', lambda: False)
+            self.assertEqual((work / 'probe/expect').read_text(), 'accept a long description\nprobe=probe\n')
+
     def test_batch_frame_requires_order_and_accepts_non_utf8_output(self):
         record = {'index': 0, 'status': 1, 'codes': ['syntax'], 'output': [255]}
         line = json.dumps(record) + '\n'

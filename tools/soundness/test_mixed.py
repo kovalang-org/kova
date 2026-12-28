@@ -20,7 +20,7 @@ STANDIN = r'''
 import os, re, sys, time
 from pathlib import Path
 lines = Path('src/m.test.kova').read_text().split('\n')
-marks = {int(l.split()[-1]): i for i, l in enumerate(lines, 1) if l.startswith('// function ')}
+marks = {int(l.split()[-1]): i for i, l in enumerate(lines, 1) if l.startswith('// # function ')}
 if os.environ.get('STANDIN') == 'refuses' and marks:
     print(*(f'src/m.test.kova:{at + 1}:1: error[moved]: no' for at in marks.values()), sep='\n')
     raise SystemExit(1)

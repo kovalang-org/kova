@@ -74,8 +74,8 @@ def observe(result, options):
 # from 2dabda44b17ed670bff1783f3aec3f1e72bf2d24 at source 535aabdc6cc8.
 # Pin the generated package, not just the generator or the final score.
 SCALE = {
-    10_000: (12, 14159273347287839628, 'ae2ad16fd9442c6407c088f6db80926fc0784e6ff601be47bee235a13c23f7f8'),
-    100_000: (120, 5166201319252618644, '4467766ba61a534da7e27bf7532fd781acfd3d47f4caa9ccc030bfe00d85e381'),
+    10_000: (12, 14159273347287839628, '2d76bcf2b4350d6941819360494e028770f5c38358232d7bb91c628f878c1911'),
+    100_000: (120, 5166201319252618644, '88f809a73ae364989c707aca8297ab42b5508d5a9c7738380fc8a341b3eedfec'),
 }
 
 
@@ -166,7 +166,7 @@ def scale_receipts():
 # main programs and bench/set check their own answers and exit silently.
 # Cross-checked with the same LLVM probe as scale. Pin the ordered groups
 # (including which tests get a second LLVM pass) and every fixture file.
-ITERATION_DIGEST = 'edc636fdc34b4a299605273aabfac516ac01be7f2b829b7cbe9b4d70a1b1292e'
+ITERATION_DIGEST = 'bb7e4d38dcab00e3ab935cb962d557d25a18b36a9ae8b422c1c178c3b73f7068'
 ITERATION_RECEIPT = f'core casebook: iteration source={ITERATION_DIGEST} commands=238 native+LLVM'
 
 
@@ -199,7 +199,7 @@ COMPUTED = {
         'moves': (404, 0, '5cb30978215fe18fc5778ec52178274757431ab7d584ecb865ed26679d9e43dc'),
     },
     'asan-lifetimes': {
-        'lifetimes': (1, 75, 'fbabc35b2d59a180c2478b9827ffeeca3ba65bd289c562686d99fd34c5e70c44'),
+        'lifetimes': (1, 75, '759e64ecf00c57f1a7f5ce639503d15dc9f67635e1014ed4880ec50ad47ce08e'),
     },
     'c-calls': {
         'callees': (528, 0, '40c813be598201f5052702573a40475152e25a45d11c28fae885b30bf2f9cfb1'),
@@ -524,7 +524,7 @@ class Iteration(Images):
 # Written snapshots and the frozen benchmark manifest, checked against the
 # same LLVM probe as scale. The generated LOC tree includes an empty file
 # and a generated Zig file that must not be counted.
-WORKLOADS_DIGEST = '7d720b4ddde5f7e2239ea6e5748b7de9ea92384d7b47f133d6bc84273f83caae'
+WORKLOADS_DIGEST = '04b73d3165e7b70ea5532a3ef442bdc3f9dab8b6fb098f387ede14a967a86d66'
 WORKLOADS_RECEIPT = f'core casebook: workloads source={WORKLOADS_DIGEST} commands=98 native+LLVM'
 LOC_TREE = 'fec8eb3f71cd84fa100e24107e842e5efc14e2a3265dbadc8f84e934c48523b2'
 
@@ -612,7 +612,7 @@ class Workloads(Images):
 # Reviewed against the written snapshots, fixture assertions and the frozen
 # benchmark scoreboard at 535aabdc6cc8. The digest covers whole packages,
 # including the snapshots and the declarations of tests without snapshots.
-COLLECTIONS_DIGEST = '4e4aa11cf98fd7f6aefefb12cda49caf952a9c74f6a7cdcbc75aefafd9d9aad9'
+COLLECTIONS_DIGEST = 'be54a2cce0d3bb41bdb8c90c60e58a12fdb5f027357e7efe80e9d9b63fd3db57'
 COLLECTIONS_RECEIPT = f'core casebook: collections source={COLLECTIONS_DIGEST} commands=78 native+LLVM'
 
 
@@ -701,7 +701,7 @@ def panics(source, tier, status=134):
 
 # Reviewed line by line against docs/types.md: each program checks its own answers, or ends at the one check its input
 # fails. The computed programs cover the same operations over many more operands.
-SCALAR_DIGEST = '4c5231ac843aec01a62a4f9568aa176782519b21348b6aec8492365a22fd63f4'
+SCALAR_DIGEST = '3c60927c9be041b372c891018e8c7f3f4856f7b1823029884d2eaddd6aefba63'
 SCALAR_RECEIPT = f'core casebook: scalar source={SCALAR_DIGEST} commands=71 native+LLVM'
 SCALAR_STATUS = {'scalar': 0, 'gap': 6, 'float_remainder_gap': 0, 'pass': 0, 'overflow': -6, 'float_narrow': -6, 'bounds': -6}
 
@@ -748,7 +748,7 @@ class Numeric(Images):
 
 # These programs move large or many values and check each one where it arrives. `wide_layout` holds 5,000,000,000
 # bytes in one object; the two arrays of `wide_frame` fit alone, but their 2,400,000,000 bytes pass a frame's 2 GiB.
-LAYOUT_DIGEST = '7ee01026624c194c6b481bc0fa9a8052cae91ac39ce49e6927257e2475bb796c'
+LAYOUT_DIGEST = '2b4e4dd2ba4d9139602200243b60512e1fe3592e17448940297f6309ed60b864'
 LAYOUT_RECEIPT = f'core casebook: layout source={LAYOUT_DIGEST} commands=93 native+LLVM'
 LARGE_BODY = 'd75e05a533506094923b33d2eab7d732e3fd9c3b9cc7aa8ea370e03ae103074e'
 
@@ -797,7 +797,7 @@ class Layout(Images):
 
 # Each fixture checks for itself what its places hold, and fails if one is wrong. A pass is therefore the stated result,
 # but only for what the fixture checks: core_computed.py's `places` computes its values apart from any compiler.
-PLACES_DIGEST = 'b14e9e3ee24dc9a92e2f04d6dc18c15bf58ca4385f4224cd19e794aac3f75c61'
+PLACES_DIGEST = '9842c09e13665e644fe1cb3095e1ed92fad04db557cf1bbf3bd894f862f1c9bd'
 PLACES_RECEIPT = f'core casebook: places source={PLACES_DIGEST} commands=269 native+LLVM'
 
 
@@ -837,7 +837,7 @@ class Places(Images):
 
 # Each fixture checks for itself which owners are dropped, and when, and a snapshot or the source states what the others
 # print. core_computed.py's `owners` computes every drop of its values apart from any compiler.
-OWNERSHIP_DIGEST = '1b3e288120e2e38f8224477fb40ede724a146c5b939c20dcb9f2439a54febfa4'
+OWNERSHIP_DIGEST = '6e2716967d525ca4b19b39bf969596864c5b782eb447a3926f084d99a18c74fa'
 OWNERSHIP_RECEIPT = f'core casebook: ownership source={OWNERSHIP_DIGEST} commands=184 native+LLVM'
 
 

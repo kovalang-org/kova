@@ -17,7 +17,7 @@ for tier in dev release; do
     python3 -B "$output" "$work/$tier.out" counts 1 2
     python3 -B "$output" "$work/$tier.out" rows --detail "panic: " >"$work/$tier.lines"
     grep -Fx "pass  sites.test.kova \"values through grafted variants\"" "$work/$tier.lines"
-    grep -Fx "      panic: c: 2000 is too big at sites.kova:8:9" "$work/$tier.lines"
-    grep -Fx "      panic: starts_with([]): a run holds at least one item at sites.kova:22:12" "$work/$tier.lines"
+    grep -Fx "      panic: c: 2000 is too big at sites.kova:7:9" "$work/$tier.lines"
+    grep -Fx "      panic: starts_with([]): a run holds at least one item at sites.kova:21:12" "$work/$tier.lines"
 done
 cmp "$work/dev.lines" "$work/release.lines"

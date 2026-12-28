@@ -143,12 +143,18 @@ export interface Library {
 
     deep(n: number): number;
 
-    /** Words that JavaScript keeps, as the function's name and a parameter's, which still differ from the others. */
+    /**
+     * Words that JavaScript keeps, as the function's name and a parameter's, which still differ from
+     * the others.
+     */
     delete(new_: number, class__: number, class_: number): number;
 
     add_all(counter: Counter, whys: string[]): void;
 
-    /** The regular expression has a lock, and the stop could wake a task, so the module has the code of waits. */
+    /**
+     * The regular expression has a lock, and the stop could wake a task, so the module has the code of
+     * waits.
+     */
     has_digit(text: string): boolean;
 
     /** Holds an exported *\/ comment's end. */
@@ -160,10 +166,7 @@ export interface Library {
     square(side: number): Square;
 }
 
-/**
- * A count that JavaScript holds.
- * Free it.
- */
+/** A count that JavaScript holds. Free it. */
 export class Counter {
     #private;
     private constructor();

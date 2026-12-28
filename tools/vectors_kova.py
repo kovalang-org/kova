@@ -8,6 +8,8 @@ bytes."""
 
 import os
 
+import kova_comments
+
 VECTORS = [
     ("f32", 4), ("f32", 8), ("f64", 2), ("f64", 4),
     ("i8", 16), ("i8", 32), ("u8", 16), ("u8", 32),
@@ -58,7 +60,7 @@ def vector(lane, n):
     ]
     out = f"// `{t}`: {n} `{lane}` lanes.\n\n"
     for doc, head in fns:
-        out += wrap(doc) + head + " {\n" + BODY + "}\n\n"
+        out += f"// {doc}\n" + head + " {\n" + BODY + "}\n\n"
     return out
 
 
@@ -75,7 +77,7 @@ def mask(bits, n):
     ]
     out = f"// `{m}`: what a comparison of {of} gives, {n} lanes.\n\n"
     for doc, head in fns:
-        out += wrap(doc)
+        out += f"// {doc}\n"
         if ".to_bits(" in head:
             out += '// Also: "to_bitmask", "movemask", "_mm_movemask_epi8".\n'
         out += head + " {\n" + BODY + "}\n\n"
@@ -83,23 +85,13 @@ def mask(bits, n):
         f"Picks each lane from `a` where `m`'s lane is true and from `b` where it is false. "
         f"`a` and `b` must have the same vector type ({of})."
     )
-    out += wrap(select_doc) + f"#compiler\npub fn (m: {m}).select<V: std::Vector>(a: V, b: V) V\n\n"
+    out += f"// {select_doc}\n" + f"#compiler\npub fn (m: {m}).select<V: std::Vector>(a: V, b: V) V\n\n"
     return out
 
 
-def wrap(text, width=100):
-    lines, line = [], "//"
-    for word in text.split():
-        if len(line) + 1 + len(word) > width:
-            lines.append(line)
-            line = "//"
-        line += " " + word
-    lines.append(line)
-    return "\n".join(lines) + "\n"
-
-
 def main():
-    text = HEAD + "\n" + "".join(vector(l, n) for l, n in VECTORS) + "".join(mask(b, n) for b, n in MASKS)
+    functions = [vector(l, n) for l, n in VECTORS] + [mask(b, n) for b, n in MASKS]
+    text = kova_comments.fill(HEAD + "\n" + "".join(functions))
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "std", "vectors", "vectors.kova")
     with open(path, "w") as f:
         f.write(text.rstrip("\n") + "\n")

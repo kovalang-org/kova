@@ -18,5 +18,5 @@ for tier in dev release; do
     python3 -B "$output" "$work/$tier.out" rows --detail "panic: " >"$work/$tier.lines"
 done
 cmp "$work/dev.lines" "$work/release.lines"
-grep -Fxq '      panic: integer overflow at lanes_variants.test.kova:56:38' "$work/release.lines"
+grep -Fxq '      panic: integer overflow at lanes_variants.test.kova:55:38' "$work/release.lines"
 python3 -B "$output" "$work/release.out" counts 2 1

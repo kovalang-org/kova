@@ -33,7 +33,8 @@ def materialize(probes, work, stopped):
             row = work / src.stem
             row.mkdir()
             source = src.read_bytes()
-            first = source.decode().split('\n', 1)[0]
+            # The description after the verdict can wrap onto more comment lines.
+            first = source.decode().replace('\n// ', ' ').split('\n', 1)[0]
             m = re.match(r"//\s*expect:\s*((?:accept|reject|either|panic)(?:\[[a-z0-9,|-]+\])?)\s*(.*)", first)
             if not m:
                 sys.exit(f"{src}: first line is not `// expect: accept|reject|either|panic …`")

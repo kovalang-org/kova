@@ -45,6 +45,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kova_comments  # noqa: E402
 import pinned  # noqa: E402
 import unicode_tables  # noqa: E402
 
@@ -391,6 +392,8 @@ def main():
                 **exhaustive(go)}
     stale = []
     for path, text in want.items():
+        if path.suffix == ".kova" and not path.name.endswith(".test.kova"):
+            text = kova_comments.fill(text)
         if args.check:
             if not path.exists() or path.read_text() != text:
                 stale.append(str(path.relative_to(ROOT)))

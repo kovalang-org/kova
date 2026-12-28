@@ -207,8 +207,8 @@ pub fn try_save(path: String, text: String, io: std::Io) bool!std::IoError {
 import std
 import std::fs
 
-// Puts `bytes` in `dir` as the segment `name` and removes the segments `old`. Once it returns,
-// a crash keeps the new segment and none of the old; before, the new one is whole or missing.
+// Puts `bytes` in `dir` as the segment `name` and removes the segments `old`. Once it returns, a
+// crash keeps the new segment and none of the old; before, the new one is whole or missing.
 pub fn compact(dir: String, name: String, bytes: []u8, old: []String, io: std::Io) !std::IoError {
     var to = try fs::FileWriter.open("${dir}/${name}.tmp", fs::IfExists.Truncate, io)
     try to->write(bytes, io)

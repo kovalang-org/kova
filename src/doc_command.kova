@@ -43,7 +43,7 @@ fn std_index_in(dir: String, modules: ?[]String, io: std::Io) DocSearchIndex!std
         }
     }
     var builder = DocSearchBuilder{ previews: false, .. }
-    builder->index_modules(ws.modules, false)
+    builder->index_modules(ws.modules, ModuleIndex.Suggestions)
     return builder->finish()
 }
 
@@ -1456,7 +1456,7 @@ fn (ws: DocWorkspace).render_search(
     io: std::Io,
 ) bool!std::IoError {
     var builder = DocSearchBuilder{ .. }
-    builder->index_modules(ws.modules, true)
+    builder->index_modules(ws.modules, ModuleIndex.Local)
     var local: DocSearchIndex = builder->finish()
     local.for_page = ws.for_page
     let base: ?DocSearchIndex = assets.search_index
@@ -1507,14 +1507,20 @@ pub fn (assets: DocAssets).build_search_index(io: std::Io) DocSearchIndex!std::I
     }
     var ws = DocWorkspace{ .. }
     try assets.load_std_embedded(mut ws, io)
-    builder->index_modules(ws.modules, false)
+    builder->index_modules(ws.modules, ModuleIndex.Library)
     return builder->finish()
 }
 
-fn (builder: mut DocSearchBuilder)->index_modules(modules: []ModuleDoc, local: bool) {
+enum ModuleIndex implements std::Equality {
+    Local,
+    Library,
+    Suggestions,
+}
+
+fn (builder: mut DocSearchBuilder)->index_modules(modules: []ModuleDoc, index: ModuleIndex) {
     var preview = ""
     for m in modules {
-        if local && m.is_std {
+        if index == ModuleIndex.Local && m.is_std {
             continue
         }
         let short: String = m.path.trim_prefix("std::")
@@ -1531,12 +1537,7 @@ fn (builder: mut DocSearchBuilder)->index_modules(modules: []ModuleDoc, local: b
             } else {
                 kind = "module"
             }
-            let summary: String
-            if m.overview.comments.len() > 0 {
-                summary = m.overview.comments[0].clone()
-            } else {
-                summary = ""
-            }
+            let summary: String = opening(m.overview.comments)
             builder->add(
                 SearchDocument{
                     target: label.clone(),
@@ -1571,26 +1572,17 @@ fn (builder: mut DocSearchBuilder)->index_modules(modules: []ModuleDoc, local: b
             var names = List<String>.from([e.name.clone()])
             if m.is_std {
                 aliases = api_aliases(key)
-                for line in e.comments {
-                    if !line.starts_with("Also: ") {
-                        continue
-                    }
-                    // Double quotes mark foreign spellings. Backticks are Kova links.
-                    var quoted = false
-                    for part in line.split("\"") {
-                        if quoted {
-                            aliases->push(part.clone())
-                            names->push(search_final_name(part).clone())
-                        }
-                        quoted = !quoted
+                for i, line in e.comments {
+                    if line.starts_with("Also: ") {
+                        add_aliases(e.comments[i..], mut aliases, mut names)
                     }
                 }
             }
             let lead: String
-            if e.comments.len() > 0 {
-                lead = e.comments[0].clone()
+            if index == ModuleIndex.Suggestions {
+                lead = opening(e.comments)
             } else {
-                lead = ""
+                lead = search_lead(e.comments)
             }
             let kind: String
             if m.internal {
@@ -1620,6 +1612,78 @@ fn (builder: mut DocSearchBuilder)->index_modules(modules: []ModuleDoc, local: b
             )
         }
     }
+}
+
+// Double quotes mark foreign spellings. A line break can fall inside one.
+fn add_aliases(lines: []String, aliases: mut List<String>, names: mut List<String>) {
+    var end: usize = 1
+    for end < lines.len() {
+        let line: String = lines[end]
+        if line.len() == 0 || line.starts_with("Also: ") {
+            break
+        }
+        end += 1
+    }
+    let text: String = lines[..<end].join(" ")
+    var quoted = false
+    for part in text.split("\"") {
+        if quoted {
+            aliases->push(part.clone())
+            names->push(search_final_name(part).clone())
+        }
+        quoted = !quoted
+    }
+}
+
+fn first_paragraph(lines: []String) String {
+    var text = ""
+    for line in lines {
+        if line.len() == 0 {
+            break
+        }
+        if text.len() != 0 {
+            text->append(" ")
+        }
+        text->append(line)
+    }
+    return text
+}
+
+// Search gives extra weight to about a line of text. Give each entry the same space, however long
+// its first sentence or short its first line, ending at a word boundary.
+fn search_lead(lines: []String) String {
+    let text: String = first_paragraph(lines)
+    if text.len() <= 80 {
+        return text
+    }
+    var end: usize = 80
+    for end > 0 && text[end] != ' ' {
+        end -= 1
+    }
+    return text[..<end].clone()
+}
+
+// The sentences a doc comment opens with, as many as 100 bytes hold and at least one, on one line
+// wherever the comment's lines break.
+fn opening(lines: []String) String {
+    let text: String = first_paragraph(lines)
+    var end: usize = 0
+    for i in 2..<text.len() {
+        if (
+            text[i - 2] == '.'
+            && text[i - 1] == ' '
+            && (text[i] == '`' || (text[i] >= 'A' && text[i] <= 'Z'))
+        ) {
+            if end != 0 && i - 1 > 100 {
+                break
+            }
+            end = i - 1
+        }
+    }
+    if end == 0 || text.len() <= 100 {
+        return text
+    }
+    return text[..<end].clone()
 }
 
 fn replace_separators(text: String, separators: String) String {

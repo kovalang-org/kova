@@ -71,6 +71,7 @@ import sys
 from bisect import bisect_left
 from pathlib import Path
 
+import kova_comments
 import pinned
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -808,9 +809,9 @@ def render_word_blocks(word):
 def render(t):
     """Each generated file's text, by its path."""
     return {
-        UNICODE_OUT: head(f'// Unicode {VERSION} tables of `std::unicode`: each code point\'s category and properties,\n'
-                          '// and the full case mappings.\n') + render_unicode(t),
-        REGEX_OUT: render_regex(t),
+        UNICODE_OUT: kova_comments.fill(head(f'// Unicode {VERSION} tables of `std::unicode`: each code point\'s category and properties,\n'
+                          '// and the full case mappings.\n') + render_unicode(t)),
+        REGEX_OUT: kova_comments.fill(render_regex(t)),
         RUNTIME_OUT: render_runtime(t),
     }
 

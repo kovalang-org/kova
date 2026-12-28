@@ -33,6 +33,7 @@ import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kova_comments  # noqa: E402
 from unicode_tables import VERSION, fetch  # noqa: E402  (the files and their pins, not their reading)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -559,6 +560,7 @@ def main():
     args = parser.parse_args()
     stale = []
     for path, text in files().items():
+        text = kova_comments.fill(text)
         if args.check:
             if not path.exists() or path.read_text(encoding='utf-8') != text:
                 stale.append(str(path.relative_to(ROOT)))

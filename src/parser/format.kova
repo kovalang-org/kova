@@ -1,6 +1,6 @@
-//! The formatter builds a document from the syntax tree, tokens and comments, and prints
-//! it in 100 columns. Comments and blank lines between statements preserve writer layout.
-//! The tree gives the structure; taking one token at a time keeps comments in order.
+//! The formatter builds a document from the syntax tree, tokens and comments, and prints it in 100
+//! columns. Blank lines between statements and the words of comments are the writer's. The tree
+//! gives the structure; taking one token at a time keeps comments in order.
 
 import std
 import std::mem
@@ -68,8 +68,8 @@ pub fn layout_replacement(text: String, indent: u32, std_source: bool) ?String {
     return shown[usize(indent)..].clone()
 }
 
-// Renders a formatted expression flat for a fix, keeping fenced string newlines and
-// shortening blocks whose statements could not share a line.
+// Renders a formatted expression flat for a fix, keeping fenced string newlines and shortening
+// blocks whose statements could not share a line.
 pub fn one_line(text: String) String {
     if !text.contains("\n") {
         return text.clone()
@@ -316,13 +316,39 @@ fn (f: mut Formatter)->list(docs: own List<Doc>) Doc {
     return f->save_stage(Layout.List, own docs)
 }
 
+// Takes a comment, with the lines right below it if it has a line of its own.
 fn (f: mut Formatter)->comment_doc(c: lexer::Comment) Doc {
+    let own_line: bool = f.newline_before(c.start)
     f.last_end = c.end
     f.ci += 1
+    if own_line {
+        for f.ci < f.lexed.comments.len() {
+            let below: lexer::Comment = f.lexed.comments[f.ci]
+            if !is_line_break(f.src.text[usize(f.last_end)..<usize(below.start)]) {
+                break
+            }
+            f.last_end = below.end
+            f.ci += 1
+        }
+        return Doc.Prose{ start: c.start, end: f.last_end }
+    }
     return Doc.Comment{
         start: c.start,
         end: c.start + u32(trim_comment(f.src.text[usize(c.start)..<usize(c.end)]).len()),
     }
+}
+
+// Whether `gap` is one newline and the next line's indentation.
+fn is_line_break(gap: String) bool {
+    if gap.len() == 0 || gap[0] != '\n' {
+        return false
+    }
+    for c in gap[1..].bytes() {
+        if c != ' ' && c != '\t' {
+            return false
+        }
+    }
+    return true
 }
 
 fn trim_comment(text: String) String in text {
@@ -345,7 +371,12 @@ fn (f: mut Formatter)->pending_before(out: mut List<Doc>, start: u32) {
     for f.has_pending(start) {
         let c: lexer::Comment = f.lexed.comments[f.ci]
         if f.newline_before(c.start) {
-            out->push(Doc.Hardline)
+            // A blank line between runs keeps them separate on the next pass too.
+            if f.ci > 0 && f.lexed.comments[f.ci - 1].end == f.last_end {
+                f.line_before(mut out, c.start, Gap.Keep)
+            } else {
+                out->push(Doc.Hardline)
+            }
         }
         out->push(f->comment_doc(c))
     }
@@ -1169,7 +1200,9 @@ fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !F
                 groups->push(TypeGroup.Source{ kept: keep })
                 if keep {
                     parents->push(own cur)
-                    cur = List<Doc>.from([Doc.Softline])
+                    cur = f->stage()
+                    f->trailing(mut cur)
+                    cur->push(Doc.Softline)
                 }
             }
         } else if c == ')' || t.tag == Tag.Rparen {
@@ -1466,8 +1499,8 @@ enum BlockWork {
     },
 }
 
-// Block frames can exhaust the initial stack even within the parser's nesting
-// limit. Resume with the same formatter and borrowed arena, passing only IDs.
+// Block frames can exhaust the initial stack even within the parser's nesting limit. Resume with
+// the same formatter and borrowed arena, passing only IDs.
 enum FormatNode {
     Block {
         stmts: ast::Stmts,
@@ -2044,8 +2077,8 @@ fn (f: mut Formatter)->wrap_broken(contents: Doc) Doc {
     )
 }
 
-// Whether a comment in `inner` needs the parentheses `e` has around it. One inside
-// brackets doesn't, nor one inside a method chain that gets parentheses of its own.
+// Whether a comment in `inner` needs the parentheses `e` has around it. One inside brackets
+// doesn't, nor one inside a method chain that gets parentheses of its own.
 fn (f: Formatter).comment_needs_parens(a: ast::Arena, e: ast::ExprRef, inner: ast::ExprRef) bool {
     let start: u32 = a.expr(e).start
     let value: ast::Expr = a.expr(inner)
@@ -2598,6 +2631,7 @@ fn (f: mut Formatter)->struct_lit(
     let was: bool = f->bracketed()
     let open: doc::Doc = try f->token(Tag.Lbrace)
     var body: List<Doc> = f->stage()
+    f->trailing(mut body)
     for i in 0..<count {
         body->push(Doc.Line)
         if i == fields.len() {
@@ -2838,7 +2872,9 @@ fn (f: mut Formatter)->open_paren(a: ast::Arena, e: ast::ExprRef) ParenFrame!For
             open = Doc.Byte{ value: '(' }
         }
     }
-    var body = List<Doc>.from([Doc.Softline])
+    var body: List<Doc> = f->stage()
+    f->trailing(mut body)
+    body->push(Doc.Softline)
     var extra: usize = 0
     for {
         let p: ast::ExprKind = a.expr(inner).kind
@@ -2923,6 +2959,7 @@ fn (f: mut Formatter)->bracket_list_of<T>(
     var body: List<Doc> = f->stage()
     for i, element in items {
         if i == 0 {
+            f->trailing(mut body)
             body->push(Doc.Softline)
         } else {
             body->push(Doc.Line)
@@ -3470,8 +3507,8 @@ pub interface SurfaceSink {
     fn (s: mut Self)->function(fun: ast::Fn, start: u32, end: u32, text: String) !FormatError
 }
 
-// Documentation shows the public surface. Editors also need private names
-// and the individual fields of an enum variant.
+// Documentation shows the public surface. Editors also need private names and the individual fields
+// of an enum variant.
 pub enum Surface implements std::Equality {
     Public,
     All,
@@ -3498,8 +3535,8 @@ pub fn surface(
             if scope == Surface.Public {
                 return result.error
             }
-            // Recovery can leave one declaration out of step with its tokens.
-            // The next one seeks to its own start, independent of this one.
+            // Recovery can leave one declaration out of step with its tokens. The next one seeks to
+            // its own start, independent of this one.
             f.docs->clear()
         }
     }
@@ -3717,9 +3754,9 @@ pub enum Outcome {
     Bug,
 }
 
-// Whether an already formatted file could get an inferred local annotation.
-// Only skip initializers whose syntax gives the type, not calls that merely
-// look like constructors: a static method can return a different type.
+// Whether an already formatted file could get an inferred local annotation. Only skip initializers
+// whose syntax gives the type, not calls that merely look like constructors: a static method can
+// return a different type.
 pub fn may_insert_local_types(src: diag::Source, arena: ast::Arena) bool {
     for s in arena.all_statements() {
         match s {
@@ -3763,8 +3800,8 @@ fn no_local_annotation(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) bo
             return typed_literal(e, arena, src) != null
         }
         ast::ExprKind.StructLit => {
-            // A fielded literal has exactly the written type. The checker
-            // recognizes it at the front of the initializer on one line.
+            // A fielded literal has exactly the written type. The checker recognizes it at the
+            // front of the initializer on one line.
             let n: ast::Name = k.value.type_name
             let text: String = n.text(src)
             let end: usize = usize(n.start) + text.len()
@@ -3848,20 +3885,63 @@ pub fn (w: mut FormatWorkspace)->checked(
     return Outcome.Changed{ src: own new_src, file: own new_file, lexed: own new_lexed }
 }
 
+// Compares the words of the comments, as a fill moves the breaks between them.
 fn same_comments(a: String, ca: []lexer::Comment, b: String, cb: []lexer::Comment) bool {
-    if ca.len() != cb.len() {
-        return false
-    }
-    for i, x in ca {
-        let y: lexer::Comment = cb[i]
-        if (
-            trim_comment(a[usize(x.start)..<usize(x.end)])
-            != trim_comment(b[usize(y.start)..<usize(y.end)])
-        ) {
+    var x = CommentPlace{ .. }
+    var y = CommentPlace{ .. }
+    for {
+        let c: ?String = x->next(a, ca)
+        if c != y->next(b, cb) {
             return false
         }
+        if c == null {
+            return true
+        }
     }
-    return true
+}
+
+fn comment_space(byte: u8) bool {
+    return byte == ' ' || byte == '\t' || byte == '\r'
+}
+
+struct CommentPlace {
+    at: u32 = 0,
+    i: usize = 0,
+}
+
+// The next word, skipping the comment markers and whitespace between words.
+fn (p: mut CommentPlace)->next(text: String, comments: []lexer::Comment) ?String in text {
+    for p.i < comments.len() {
+        let c: lexer::Comment = comments[p.i]
+        if p.at < c.start + 2 {
+            p.at = c.start + 2
+            if (
+                p.at < c.end
+                && (text[usize(p.at)] == '/' || text[usize(p.at)] == '!')
+                && (p.at + 1 == c.end || comment_space(text[usize(p.at + 1)]))
+            ) {
+                p.at += 1
+            }
+        }
+        let start: u32 = p.at
+        for p.at < c.end {
+            let byte: u8 = text[usize(p.at)]
+            if comment_space(byte) {
+                break
+            }
+            p.at += 1
+        }
+        let end: u32 = p.at
+        if p.at == c.end {
+            p.i += 1
+        } else {
+            p.at += 1
+        }
+        if start < end {
+            return text[usize(start)..<usize(end)]
+        }
+    }
+    return null
 }
 
 struct ExprPair {
@@ -3892,8 +3972,8 @@ struct CompareText {
     after: diag::Source,
 }
 
-// Compare syntax in one source, ignoring parentheses and allowing a null-left equality to turn.
-// A bad expression never matches, even when both links name the same node.
+// Compare syntax in one source, ignoring parentheses and allowing a null-left equality to turn. A
+// bad expression never matches, even when both links name the same node.
 pub fn same_expr(src: diag::Source, arena: ast::Arena, a: ast::ExprRef, b: ast::ExprRef) bool {
     var c = Compare{ .. }
     c->expr(a, b)
@@ -4435,8 +4515,8 @@ fn (c: mut Compare)->pending(
     }
     let s: ast::Pending = a.pending.get(x)
     let t: ast::Pending = b.pending.get(y)
-    // same_file compared the imports. Even a misplaced import must be visible
-    // to the same declarations on both sides.
+    // same_file compared the imports. Even a misplaced import must be visible to the same
+    // declarations on both sides.
     if s.kind != t.kind || s.import_count != t.import_count {
         return false
     }
@@ -5470,6 +5550,7 @@ fn (f: mut Formatter)->expr_lists(
         }
         if cur.mode != ArgMode.Hug {
             if cur.at == 0 {
+                f->trailing(mut cur.body)
                 cur.body->push(Doc.Softline)
             } else {
                 cur.body->push(Doc.Line)

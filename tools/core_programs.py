@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import random
 import re
 
+import kova_comments
 from core_computed import (BOOL, F32, F64, INTS, MIX, SCALARS, Array, Fault, Float, Int, Launch, Program, Record, Stream, bits_of,
                            digest, fill, filled, float_text, laid, leaves, made, mix, model_bits, record_functions, replaced, scalar, seeded, WORD)
 
@@ -690,7 +691,7 @@ def lifetimes(seed=1996):
     The sanitizer names the memory: poisoned by hand for a block that has ended, a frame that has returned, or a freed
     block of the heap. It also names the access and its size."""
     rng = random.Random(seed)
-    body = LIFETIMES.splitlines()
+    body = kova_comments.fill(LIFETIMES).splitlines()
     for bits in (8, 16, 32, 64):
         body += [f'    if s.p{bits} != null {{', '        if write {', f'            ptr::write(s.p{bits}, 1)', '            return "written"', '        }',
                  f'        return "${{ptr::read(s.p{bits})}}"', '    }']
