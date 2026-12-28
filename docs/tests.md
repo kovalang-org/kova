@@ -140,7 +140,7 @@ A failed check panics; the report names the line of the call.
 
 | Call | Passes when | On failure shows |
 |---|---|---|
-| `testing::expect(c)` | `c` is true | `expect failed` only, unless `c` is a comparison |
+| `testing::expect(c)` | `c` is true | `expect failed: ` followed by the condition as written, including `&&` or `||` |
 | `testing::expect(a == b)`, or `!=`, `<`, `<=`, `>`, `>=` | the comparison holds | the condition, then each side's text and value as a literal |
 | `testing::expect(r.error == want)` | `r` holds the error `want` | `null` for a value, or the other error |
 | `testing::expect_near(got, want, tol)` | `got == want` or `abs(got - want) <= tol` (`f64`); a NaN fails | both values and the difference |
