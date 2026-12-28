@@ -138,6 +138,62 @@ test "an order comparison clears its result early only when neither input uses i
     }
 }
 
+test "checked sums and differences keep unsigned bytes and words extended" {
+    for bits in [_]u8([8, 16]) {
+        for signed in [false, true] {
+            let lane = Lane.Int{ bits: bits, signed: signed }
+            let inputs: [2]Lane = [lane, lane]
+            for kind in [core::Arithmetic.Add, core::Arithmetic.Sub] {
+                var g = core::Graph.new(NATIVE)
+                var p = core::Payloads.new()
+                g->start([lane, lane, Lane.Ptr])
+                let pair: [2]ValueId = [value_at(0), value_at(1)]
+                let checked: BlockId = guard(
+                    mut g,
+                    mut p,
+                    core::ENTRY,
+                    core::Predicate.Fits{ kind: kind, pair: pair },
+                )
+                let result: ValueId = g->emit(
+                    lane,
+                    core::Op.Arithmetic{
+                        kind: kind,
+                        pair: pair,
+                        checked_at: checked,
+                        overflow_at: null,
+                    },
+                )
+                g->end(core::Term.Ret{ value: result })
+                var m: Func = select_graph(g, p, inputs, lane, Isa.X8664, RELEASE)
+                for i in 0..<m.insts.len() {
+                    let inst: Inst = m.insts[i]
+                    match inst.op {
+                        Op.ExitAlu => {
+                            let at = usize(inst.src.start)
+                            m.operands[at].fixed = x86(X86_RAX)
+                            m.operands[at + 1].fixed = x86(X86_RCX)
+                            m.insts[i].dst = pinned(x86(X86_RAX), result)
+                        }
+                        _ => {}
+                    }
+                }
+                let code: List<u8> = emitted(g, p, m, Mode.Full)
+                // The narrow operation on AL or AX supplies carry for JB or overflow for JO.
+                let op: u8 = 0x28 * u8(kind == core::Arithmetic.Sub)
+                let jcc: u8 = 0x70 + 2 * u8(!signed)
+                if bits == 8 {
+                    testing::expect(find(code, [op, 0xc8, jcc], 0) != null)
+                } else {
+                    testing::expect(find(code, [0x66, op + 1, 0xc8, jcc], 0) != null)
+                }
+                // Only signed results need an extension after the overflow branch.
+                let ext: u8 = 0xb6 + u8(bits == 16) + 8 * u8(signed)
+                testing::expect((find(code, [0x0f, ext], 0) != null) == signed)
+            }
+        }
+    }
+}
+
 test "a float comparison returns a full bool without extending AL" {
     var g = core::Graph.new(NATIVE)
     let p = core::Payloads.new()
