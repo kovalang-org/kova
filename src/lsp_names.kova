@@ -1,0 +1,267 @@
+//! Translate the winning check's source offsets before its texts go away.
+import std
+import std::fs
+import std::hex
+import std::path
+import std::time
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::lsp
+import kova_compiler::package
+import kova_compiler::std_assets
+import kova_compiler::store
+import kova_compiler::tables
+
+fn (r: WorkerRequest).requested(name: String) bool {
+    if !r.names || !name.ends_with(".kova") {
+        return false
+    }
+    if r.names_of == null {
+        return true
+    }
+    for file in r.names_of {
+        if file == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn role_of(role: checker::NameRole) String {
+    match role {
+        checker::NameRole.Declaration => return "declaration"
+        checker::NameRole.Use => return "use"
+        checker::NameRole.Unresolved => return "unresolved"
+    }
+}
+
+fn copies_for(library: ?StdInputs, io: std::Io) ?String {
+    let cache: ?String = store::cache_path("lsp", io)
+    if cache == null || library == null {
+        return null
+    }
+    let producer: ?CacheProducer = cache_producer(library.build, library.digest, io)
+    if producer == null {
+        return null
+    }
+    let key: store::Key = producer.key(host::running_target(), "std sources")
+    return "${cache}/${hex::encode(key)}"
+}
+
+// Keep the view for a week after its compiler last used it. Touch the
+// directory, not the files an editor is watching. Sweep at most daily.
+fn trim_copies(root: String, io: std::Io) !std::IoError {
+    let now: std::Timestamp = time::now(io)
+    let current: ?fs::Stat = try fs::lstat(root, io)
+    if current != null && current.mtime >= now - 86400s {
+        return
+    }
+    if current != null && current.kind == fs::Kind.Dir {
+        try fs::set_mtime(root, now, io)
+    }
+    let parent: String = path::dirname(root)
+    let entries: ?List<fs::DirEntry> = try fs::readdir(parent, io)
+    if entries == null {
+        return
+    }
+    for e in entries {
+        if (
+            e.kind != fs::Kind.Dir
+            || e.name.len() != 64
+            || e.name == path::basename(root)
+            || hex::decode(e.name.bytes()).error != null
+        ) {
+            continue
+        }
+        let old = "${parent}/${e.name}"
+        let st: ?fs::Stat = try fs::lstat(old, io)
+        if st != null && st.mtime < now - 7 * 86400s {
+            try fs::remove_tree(old, io)
+        }
+    }
+}
+
+// Never give the editor a path inside the installation. Publish whole files,
+// so two editors following a definition at once can share the same copy.
+fn std_copy(name: String, root: String, io: std::Io) ?diag::Source!std::IoError {
+    let dir: ?String = std_assets::source_dir(io)
+    if dir == null || !name.starts_with("std/") || path::clean(name) != name {
+        return null
+    }
+    let dest = "${root}/${name}"
+    let text: String = try package::read_file("${dir}/${name.trim_prefix("std/")}", io)
+    let st: ?fs::Stat = try fs::lstat(dest, io)
+    if st != null && st.kind != fs::Kind.File {
+        return null
+    }
+    let existing: String!std::IoError = package::read_file(dest, io)
+    if existing.error != null || existing != text || (st != null && (st.mode & 0o222) != 0) {
+        try fs::mkdir(path::dirname(dest), io)
+        var draft = try fs::Draft.open_mode(dest, 0o444, io)
+        let written: !std::IoError = draft->write(text.bytes(), io)
+        if written.error != null {
+            (own draft).discard()
+            return written.error
+        }
+        try (own draft).finish(io)
+        // A replacement inherits the old mode, even after a manual edit.
+        if st != null {
+            try fs::chmod(dest, 0o444, io)
+        }
+    }
+    return diag::Source.init(own dest, own text)
+}
+
+fn locate(
+    d: checker::NameDeclaration,
+    src: diag::Source,
+    file: String,
+    out: mut lsp::Declaration,
+    digests: mut Map<String, String>,
+) {
+    if d.start == null {
+        return
+    }
+    let offset: u32 = d.start
+    // A signature can carry a module-qualified name. The text has just the identifier.
+    var end: usize = usize(offset)
+    for end < src.text.len() && tables::is_name_byte(src.text[end]) {
+        end += 1
+    }
+    if end == usize(offset) {
+        return
+    }
+    if !digests.contains(file) {
+        digests->put(file.clone(), lsp::text_digest(src.text))
+    }
+    out.digest = digests.at(file).clone()
+    out.path = file.clone()
+    out.range = worker_range(src, offset, u32(end))
+}
+
+fn (snapshot: FixSnapshot).worker_names(
+    dir: String,
+    deps: []package::Found,
+    files: Map<String, OpenText>,
+    wanted: checker::NamesOf,
+    library: ?StdInputs,
+    io: std::Io,
+) ?lsp::Names {
+    var out = lsp::Names{ .. }
+    var indices = Map<String, usize>.new()
+    match wanted {
+        checker::NamesOf.Files => {
+            for name in wanted.names {
+                indices->put(name.clone(), out.files.len())
+                out.files->push(
+                    lsp::NamedFile{ path: document_name(path::resolve(name, dir), files), .. },
+                )
+            }
+        }
+        _ => return null
+    }
+    if snapshot.names == null {
+        return out
+    }
+    var sources = Map<String, usize>.new()
+    for i, src in snapshot.sources {
+        if !src.in_std || wanted.wants(src.name) {
+            sources->put(src.name.clone(), i)
+        }
+    }
+    var digests = Map<String, String>.new()
+    var copies = Map<String, diag::Source>.new()
+    let cache: ?String = copies_for(library, io)
+    for d in snapshot.names.declarations {
+        var item = lsp::Declaration{ kind: d.kind.label(), .. }
+        if d.in_std && d.start != null && cache != null {
+            if copies.len() == 0 && trim_copies(cache, io).error != null {}
+            if !copies.contains(d.file) {
+                let source: ?diag::Source!std::IoError = std_copy(d.file, cache, io)
+                if source.error == null && source != null {
+                    copies->put(d.file.clone(), own source)
+                }
+            }
+            let src: ?diag::Source = copies.get(d.file)
+            if src != null {
+                locate(d, src, src.name, mut item, mut digests)
+            }
+        } else if !d.in_std && sources.contains(d.file) {
+            let src: diag::Source = snapshot.sources[sources.at(d.file)]
+            locate(
+                d,
+                src,
+                document_name(diagnostic_path(dir, d.file, deps), files),
+                mut item,
+                mut digests,
+            )
+        }
+        out.declarations->push(own item)
+    }
+    for row in snapshot.names.names {
+        let src: diag::Source = snapshot.sources[sources.at(row.file)]
+        let i: usize = indices.at(row.file)
+        out.files[i].names->push(
+            lsp::Name{
+                range: worker_range(src, row.start, row.end),
+                role: role_of(row.role),
+                declaration: row.declaration,
+                type: row.type.clone(),
+            },
+        )
+    }
+    return out
+}
+
+// Check the installed library as a library, never an excerpt as a program.
+// An edited copy or a copy from a different compiler has no answer.
+fn (r: WorkerRequest).library_names(files: Map<String, OpenText>, io: std::Io) WorkerCheck {
+    let empty = WorkerCheck{ checked: true, .. }
+    let dir: ?String = std_assets::source_dir(io)
+    let library: ?StdInputs = installed_inputs(false, io)
+    let root: ?String = copies_for(library, io)
+    if dir == null || root == null {
+        return empty
+    }
+    var names = List<String>.new()
+    for entry in files.entries() {
+        if path::within(entry.key, root) && r.requested(entry.value.path) {
+            let name: String = entry.key.trim_prefix(root).trim_prefix("/")
+            if name.starts_with("std/") {
+                let original: String!std::IoError = package::read_file(
+                    "${dir}/${name.trim_prefix("std/")}",
+                    io,
+                )
+                if original.error == null && original == entry.value.text {
+                    names->push(name.clone())
+                }
+            }
+        }
+    }
+    if names.len() == 0 {
+        return empty
+    }
+    let wanted = checker::NamesOf.Files{ names: own names }
+    var p = StdCheck{
+        dir: dir.clone(),
+        build_for: host::running_target(),
+        names_of: wanted.clone(),
+        ..
+    }
+    var said = ""
+    let result: ?ApplySnapshot!host::FileFailure = p->diagnose_apply(
+        ApplyFormatting.Off,
+        false,
+        mut said,
+        io,
+    )
+    if result.error != null || result == null {
+        return empty
+    }
+    return WorkerCheck{
+        checked: true,
+        names: result.checked.worker_names(root, [], files, wanted, library, io),
+        ..
+    }
+}

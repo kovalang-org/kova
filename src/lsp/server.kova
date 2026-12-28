@@ -7,6 +7,7 @@ import std::json
 import std::process
 import std::serde
 import std::time
+import kova_compiler::store
 
 enum Event {
     Message {
@@ -20,6 +21,8 @@ enum Event {
 }
 
 struct Server {
+    copies: ?String = null,
+    opened_copies: Map<String, String> = Map<String, String>.new(),
     projects: List<Project> = List<Project>.new(),
     initialized: bool = false,
     shutdown: bool = false,
@@ -71,7 +74,7 @@ fn (s: mut Server)->document(method: String, params: json::Value, now: std::Dura
     for i in 0..<s.projects.len() {
         if method == "textDocument/didOpen" {
             s.projects[i]->clear_display(path, io)
-            if i != found && s.projects[i].busy() {
+            if i != found && !s.projects[found].library {
                 s.projects[i].seen->put(path.clone(), 0)
             }
         }
@@ -83,6 +86,15 @@ fn (s: mut Server)->document(method: String, params: json::Value, now: std::Dura
         s.projects[found].disk_changed = true
     }
     s.projects[found]->update(method, path, uri, doc, params, now, io)
+    if s.projects[found].library {
+        let copy: ?Document = s.projects[found].open.get(path)
+        if copy == null {
+            s.opened_copies->remove(path)
+        } else {
+            s.opened_copies->put(path.clone(), text_digest(copy.text))
+        }
+        return
+    }
     if method != "textDocument/didChange" && (path.ends_with("/kova.toml") || !s.watching) {
         s->regroup(now, io)
     }
@@ -143,6 +155,7 @@ fn (p: mut Project)->update(
         if method == "textDocument/didChange" {
             // Never release a held answer for a superseded buffer.
             p.deferred = null
+            p->edited(path, text)
             p.typing->edit(path, p.open.at(path).text, text, now)
         } else if p.typing.path == path {
             p.deferred = null
@@ -207,7 +220,11 @@ fn (s: mut Server)->message(body: own String, now: std::Duration, io: std::Io) b
                 s.initialized = true
                 s->initialize(id, params, io)
             }
-            "textDocument/formatting", "textDocument/codeAction" => {
+            "textDocument/formatting",
+            "textDocument/codeAction",
+            "textDocument/hover",
+            "textDocument/definition",
+            "textDocument/documentSymbol" => {
                 if !s.watching {
                     s->regroup(now, io)
                 }
@@ -264,7 +281,7 @@ fn run(io: std::Io) u8 {
     var cmd = process::Command.new(own worker ?? own exe, ["--internal-lsp-worker"])
     cmd.own_group = true
     let events = std::Channel<Event>.new(16)
-    var server = Server{ .. }
+    var server = Server{ copies: store::cache_path("lsp", io), .. }
     let stop = std::Stop.new()
     let io_jobs: std::Io = io.until(stop)
     let start: std::Instant = time::monotonic(io)
@@ -291,6 +308,7 @@ fn run(io: std::Io) u8 {
                             now,
                             server.platform,
                             server.progress,
+                            server.opened_copies,
                             io,
                         )
                         if job != null {
@@ -359,7 +377,7 @@ fn next_event(
 // to another check. That check never owns the editor's copy.
 fn (s: mut Server)->finished(index: usize, output: own String, now: std::Duration, io: std::Io) {
     for i in 0..<s.projects.len() {
-        if i != index {
+        if i != index && !s.projects[i].library {
             for file in s.projects[i].open.entries() {
                 s.projects[index].seen->put(file.key.clone(), 0)
             }

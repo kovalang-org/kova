@@ -41,6 +41,7 @@ class Client:
         self.process, self.root, self.watch = process, root, watch
         self.buffer = bytearray()
         self.pending = {}
+        self.answers = {}
         self.serial = 0
         self.watchers = []
         self.shown = {}
@@ -62,6 +63,12 @@ class Client:
         self.pending[self.serial] = method
         self.send(method=method, params=params, id=self.serial)
         return self.serial
+
+    def names(self, file, line, character):
+        params = dict(textDocument=dict(uri=file.as_uri()), position=dict(line=line, character=character))
+        ids = [self.request('textDocument/' + method, **params) for method in ('hover', 'definition')]
+        self.pump(60, lambda: all(i in self.answers for i in ids))
+        return tuple(self.answers.pop(i)['result'] for i in ids)
 
     def receive(self, deadline):
         while True:
@@ -94,6 +101,8 @@ class Client:
             sent = self.pending.pop(msg['id'], None)
             if not sent or ('result' in msg) == ('error' in msg):
                 raise ValueError(f'unexpected or duplicate reply: {msg}')
+            if sent in ('textDocument/hover', 'textDocument/definition'):
+                self.answers[msg['id']] = msg
             if sent == 'initialize':
                 caps = msg['result']['capabilities']
                 sync = caps['textDocumentSync']

@@ -60,10 +60,28 @@ fn wants_fixes(params: json::Value) bool {
 // One freshness rule for every feature. Without file watching even a
 // request for unchanged text marks a possible change to closed files.
 fn (p: mut Project)->ticket(watching: bool, now: std::Duration) Ticket {
-    if !watching {
+    if !watching && !p.library {
         p.disk_changed = true
     }
-    return p.schedule->ticket(p.revision, !p.fixture() && (!watching || p.failed), now)
+    return p.schedule->ticket(
+        p.revision,
+        !p.fixture() && ((!watching && !p.library) || p.failed),
+        now,
+    )
+}
+
+// A check for another pane can be in flight. Its coverage says nothing
+// about the table we already have for this revision.
+fn (p: Project).has_names(path: String) bool {
+    if p.failed || p.answered != p.revision || p.answer == null || p.answer.names == null {
+        return false
+    }
+    for file in p.answer.names.files {
+        if file.path == path {
+            return true
+        }
+    }
+    return false
 }
 
 fn (s: mut Server)->enqueue(
@@ -85,6 +103,27 @@ fn (s: mut Server)->enqueue(
     }
     for i in 0..<s.projects.len() {
         if s.projects[i].open.contains(path) {
+            if s.projects[i].library && !name_request(method) {
+                reply(id, "null", io)
+                return
+            }
+            var cached = false
+            if name_request(method) {
+                if s.projects[i].fixture() || !path.ends_with(".kova") {
+                    reply(id, "null", io)
+                    return
+                }
+                s.projects[i].focus = path.clone()
+                cached = (s.watching || s.projects[i].library) && s.projects[i].has_names(path)
+                if (
+                    !cached
+                    && (
+                        !s.projects[i].coverage.contains(path) || s.projects[i].schedule.due != null
+                    )
+                ) {
+                    s.projects[i].schedule->change(now, true)
+                }
+            }
             let ticket: Ticket = s.projects[i]->ticket(s.watching, now)
             if (
                 method == "textDocument/codeAction"
@@ -111,7 +150,19 @@ fn (s: mut Server)->enqueue(
                     return
                 }
             }
-            s.projects[i].waiting->push(own req)
+            if (
+                name_request(method)
+                && method != "textDocument/documentSymbol"
+                && !position(params.get("position"), mut req.range)
+            ) {
+                fail(id, -32602, "Expected position", io)
+                return
+            }
+            if cached {
+                reply(id, s.projects[i].name_result(req, s.opened_copies, io), io)
+            } else {
+                s.projects[i].waiting->push(own req)
+            }
             return
         }
     }
@@ -135,7 +186,12 @@ fn (p: mut Project)->cancel(id: String, io: std::Io) {
     }
 }
 
-fn (p: mut Project)->next(now: std::Duration, platform: String, io: std::Io) ?String {
+fn (p: mut Project)->next(
+    now: std::Duration,
+    platform: String,
+    copies: Map<String, String>,
+    io: std::Io,
+) ?String {
     // Answer obsolete requests even while a worker runs or typing continues.
     for p.waiting.len() != 0 && p.waiting[0].ticket.revision != p.revision {
         fail(p.waiting[0].id, -32801, "Content modified", io)
@@ -146,6 +202,10 @@ fn (p: mut Project)->next(now: std::Duration, platform: String, io: std::Io) ?St
     }
     for p.waiting.len() != 0 && p.schedule.ready(p.waiting[0].ticket) {
         let req: Request = p.waiting->remove_at(0)
+        if name_request(req.method) {
+            reply(req.id, p.name_result(req, copies, io), io)
+            continue
+        }
         if req.method == "fetch" {
             if p.failed || p.answer == null || !p.answer.missing() {
                 fail(req.id, -32602, "No missing dependencies", io)
@@ -171,6 +231,17 @@ fn (p: mut Project)->next(now: std::Duration, platform: String, io: std::Io) ?St
         return p.request(job, platform, own place)
     }
     if p.schedule->begin(now) {
+        // Force bodies only where someone is reading, not in every open tab.
+        p.coverage->clear()
+        if p.open.contains(p.focus) {
+            p.coverage->add(p.focus.clone())
+        }
+        for req in p.waiting {
+            if name_request(req.method) {
+                p.coverage->add(req.path.clone())
+            }
+        }
+        p.checking = p.revision
         p.disk_changed = false
         p.seen->clear()
         for entry in p.open.entries() {

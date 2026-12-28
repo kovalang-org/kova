@@ -22,6 +22,41 @@ def worker():
     root = Path(job['target'])
     texts = {Path(d['path']).name: d['text'] for d in job['open']}
     text = texts.get('a.kova', '')
+    if text.startswith('names'):
+        assert job['job'] == 'check'
+        if not job.get('names'):
+            print(json.dumps(dict(checked=True, errors=[])))
+            return
+        path = str(root / 'src/a.kova')
+        if job['names_of'] == [str(root / 'src/b.kova')]:
+            (root / 'started').write_text(str(os.getpid()))
+            while not (root / 'release').exists():
+                sleep(.01)
+            print(json.dumps(dict(checked=True, errors=[], names=dict(files=[], declarations=[]))))
+            return
+        assert job['names_of'] == [path]
+        field = dict(name='left', kind='field', range=[1, 0, 1, 9], name_range=[1, 0, 1, 4], children=[])
+        outline = dict(name='Pair', kind='type', range=[0, 0, 2, 0], name_range=[0, 6, 0, 10], children=[field])
+        decls = [dict(path=path, range=field['name_range'], kind='field', head='left: u32', doc='First item.'),
+                 dict(path=path, range=[2, 0, 2, 1], kind='parameter', head='p: ?Pair', doc=''),
+                 dict(path=None, range=None, kind='variant', head='Empty', doc='')]
+        rows = [dict(range=[4, 2, 4, 6], role='use', declaration=0, type='u32'),
+                dict(range=[4, 0, 4, 1], role='use', declaration=1, type='Pair'),
+                dict(range=[5, 0, 5, 5], role='use', declaration=2, type='Choice')]
+        for i, kind in enumerate(('function', 'method', 'local')):
+            head = ('fn get<T>(item: T) T', 'fn (s: Box<T>).get() T', '  ')[i]
+            decls.append(dict(path=None, range=None, kind=kind, head=head, doc=''))
+            rows.append(dict(range=[6 + i, 0, 6 + i, 3], role='use', declaration=3 + i,
+                             type='u32' if i < 2 else None))
+        errors = []
+        if 'bad' in text:
+            errors.append(dict(path=path, range=[3, 0, 3, 3], name='oops', message='bad',
+                               warning=False, related=[], edits=[]))
+            rows = [dict(range=[4, 0, 4, 1], role='unresolved', declaration=None, type=None)]
+            decls = []
+        files = [dict(path=path, names=sorted(rows, key=lambda row: row['range']), outline=[outline])]
+        print(json.dumps(dict(checked=True, errors=errors, names=dict(files=files, declarations=decls))))
+        return
     if text in ('disk', 'disk-wait'):
         job['open'].append(dict(path=str(root / 'src' / 'nested' / 'src' / 'lib.kova')))
     if text == 'missing':
@@ -104,9 +139,98 @@ def run(exe, root, mode):
         if mode != 'legacy':
             caps['textDocument'] = dict(codeAction=dict(codeActionLiteralSupport=dict(
                 codeActionKind=dict(valueSet=['quickfix']))), publishDiagnostics=dict(relatedInformation=True))
+        if mode == 'names':
+            caps['workspace']['didChangeWatchedFiles'] = dict(dynamicRegistration=True)
+            caps['textDocument'].update(hover=dict(contentFormat=['markdown']),
+                                        documentSymbol=dict(hierarchicalDocumentSymbolSupport=True))
         send('initialize', id=0, params=dict(capabilities=caps))
-        assert read()['result']['capabilities']['codeActionProvider']
+        providers = read()['result']['capabilities']
+        assert providers['codeActionProvider']
         send('initialized')
+        if mode == 'names':
+            assert all(providers[k + 'Provider'] for k in ('hover', 'definition', 'documentSymbol'))
+            assert read()['id'] == 'watch'
+            client.frame(json.dumps(dict(jsonrpc='2.0', id='watch', result=None)).encode())
+            opened(b, 'other')
+            diagnostics()
+            source = 'names Pair\nleft: u32\np: ?Pair\nok\np.left\nEmpty\nget\nget\nxyz'
+            opened(a, source)
+            diagnostics()
+            diagnostics()
+
+            def request(kind, line=4, col=3, check=False):
+                send('textDocument/' + kind, id=1, params=dict(textDocument=dict(uri=a),
+                     position=dict(line=line, character=col)))
+                if check:
+                    diagnostics()
+                    diagnostics()
+                return read()['result']
+
+            field = request('hover', check=True)
+            assert field['contents'] == dict(kind='markdown', value='```kova\nleft: u32\n```\n\nFirst item.')
+            assert request('hover', col=6) is None
+            dest = request('definition')
+            assert dest['uri'] == a and dest['range']['start'] == dict(line=1, character=0)
+            assert request('definition', 5, 1) is None
+            assert 'Empty' in request('hover', 5, 1)['contents']['value']
+            param = request('hover', col=0)
+            assert 'Here: Pair' in param['contents']['value']
+            symbol, = request('documentSymbol')
+            assert symbol['kind'] == 23 and symbol['children'][0]['selectionRange'] == dest['range']
+            for line in (6, 7):
+                assert 'u32' in request('hover', line, 1)['contents']['value']
+            assert request('hover', 8, 1) is None
+            # Switching tabs doesn't supersede the checked text in a split view.
+            send('textDocument/hover', id=7, params=dict(textDocument=dict(uri=b),
+                                                       position=dict(line=0, character=0)))
+            wait_worker()
+            assert request('definition') == dest
+            release.touch()
+            diagnostics()
+            diagnostics()
+            assert read()['id'] == 7
+            assert request('definition', check=True) == dest
+            broken = source.replace('ok', 'bad')
+            change(broken)
+            assert request('hover', check=True) == field
+            assert request('hover', col=0) == param
+            change(broken.replace('bad', 'bad!'))
+            assert request('definition', check=True) == dest
+            # Same use and declaration, but no longer in the same scope.
+            change(broken.replace('bad', 'if bad {'))
+            assert request('definition', check=True) is None
+            change(source)
+            assert request('definition', check=True) == dest
+            change(broken.replace('left:', 'right:'))
+            assert request('hover', check=True) is None
+            assert request('definition') is None
+            change(broken.replace('p.left', ' p.left'))
+            assert request('hover', col=0, check=True) is None
+            return
+        if mode == 'name-race':
+            opened(a, 'blocked')
+            wait_worker()
+            pos = dict(textDocument=dict(uri=a), position=dict(line=4, character=2))
+            send('textDocument/hover', id=1, params=pos)
+            send('textDocument/definition', id=2, params=pos)
+            send('$/cancelRequest', params=dict(id=1))
+            assert read()['error']['code'] == -32800
+            change('names Pair\nleft: u32\np: ?Pair\nok\np.left\nEmpty')
+            assert read()['error']['code'] == -32801
+            send('textDocument/hover', id=3, params=pos)
+            send('textDocument/definition', id=4, params=pos)
+            release.touch()
+            replies = {}
+            while len(replies) < 2:
+                msg = read()
+                if 'id' in msg:
+                    assert msg['id'] not in replies
+                    replies[msg['id']] = msg['result']
+                else:
+                    assert msg['params']['version'] == 2
+            assert 'left: u32' in replies[3]['contents']['value']
+            assert replies[4]['range']['start'] == dict(line=1, character=0)
+            return
         if mode == 'refresh':
             opened(a, 'disk-wait')
             wait_worker()
@@ -389,7 +513,7 @@ if __name__ == '__main__':
     else:
         modes = ['session', 'cancel', 'exit', 'eof', 'disconnect', 'backpressure', 'death', 'terminate',
                  'manifest', 'move', 'switch', 'missing', 'format', 'wire', 'settings', 'fixture',
-                 'legacy', 'nested', 'invalid', 'filter', 'refresh', 'reopen']
+                 'legacy', 'nested', 'invalid', 'filter', 'refresh', 'reopen', 'names', 'name-race']
         for mode in (['typing'] if '--typing' in sys.argv else modes):
             with TemporaryDirectory() as folder:
                 root = Path(folder).resolve()

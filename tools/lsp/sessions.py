@@ -1,6 +1,7 @@
-"""Replay edits against kova lsp. The oracle sees only files and kova check's text output."""
+"""Replay edits against kova lsp. Compare with clean diagnostics and name rows."""
 
 import argparse
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import random
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from client import editor, watches
+from names_test import compare_rows
 
 
 MAIN = 'src/a.kova'
@@ -170,8 +172,24 @@ class Session:
                     break
         except TimeoutError as error:
             raise AssertionError(f'check: {expected}\nlsp: {error}') from error
+        self.compare_names()
         self.unchanged()
         return expected
+
+    def compare_names(self):
+        # A fresh target, before any CLI check can format it or leave an index.
+        with TemporaryDirectory(dir=self.root.parent) as folder:
+            root = Path(folder)
+            for name, text in self.disk.items():
+                write(root / name, text)
+            opened = [dict(path=str(root / name), text=text) for name, text in self.opened.items()]
+            job = dict(job='check', target=str(root), open=opened, names=True)
+            data = subprocess.check_output([self.kova, '--internal-lsp-worker'], input=json.dumps(job).encode())
+            table = json.loads(data).get('names')
+            if table:
+                for f in table['files']:
+                    file = self.root / Path(f['path']).relative_to(root)
+                    compare_rows(self.client, root, table, file, f['names'])
 
 
 def replay(s, rng):

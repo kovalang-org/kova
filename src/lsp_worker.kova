@@ -10,6 +10,7 @@ import std::serde
 import std::stdout
 import std::utf8
 import kova_compiler::ast
+import kova_compiler::lsp
 import kova_compiler::lexer
 import kova_compiler::parser
 import kova_compiler::tables
@@ -18,11 +19,14 @@ import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::package
 import kova_compiler::target
+import kova_compiler::store
 
 struct WorkerRequest implements serde::Deserialize {
     job: String #key("job"),
     target: String #key("target"),
     platform: ?String = null #key("platform"),
+    names: bool = false #key("names"),
+    names_of: ?List<String> = null #key("names_of"),
     opened: List<OpenText> #key("open"),
     at: ?WorkerAt = null #key("at"),
 }
@@ -61,6 +65,7 @@ struct WorkerCheck implements serde::Serialize {
     checked: bool = false #key("checked"),
     reason: ?String = null #key("reason"),
     errors: List<WorkerError> = List<WorkerError>.new() #key("errors"),
+    names: ?lsp::Names = null #key("names"),
     index: WorkerIndex = WorkerIndex{ .. } #key("index"),
 }
 
@@ -209,6 +214,9 @@ fn (r: WorkerRequest).check_open(
     pins: mut package::Pins,
     io: std::Io,
 ) WorkerCheck!std::IoError {
+    if r.names && store::cache_path("lsp", io) == r.target {
+        return r.library_names(files, io)
+    }
     var resolved = ResolvedTarget{ dir: r.target.clone(), root: r.target.clone(), .. }
     let st: ?fs::Stat = try fs::stat(r.target, io)
     if r.target.ends_with(".kova") && (st == null || st.kind != fs::Kind.Dir) {
@@ -217,12 +225,16 @@ fn (r: WorkerRequest).check_open(
         resolved.stem = path::basename(r.target).trim_suffix(".kova").trim_suffix(".test").clone()
     }
     let dir: String = resolved.dir
+    var wanted = List<String>.new()
     var opened = Map<String, String>.new()
     for file in files.entries() {
         if path::within(file.key, dir) {
             let name: String = file.key.trim_prefix(dir).trim_prefix("/")
             // A fixture alone must not create a module or a program.
             if !package::module_fixture_path(name) {
+                if r.requested(file.value.path) {
+                    wanted->push(name.clone())
+                }
                 opened->put(name.clone(), file.value.text.clone())
             }
         }
@@ -294,6 +306,9 @@ fn (r: WorkerRequest).check_open(
         }
     }
     var trial: CheckTrial = own prepared
+    if wanted.len() != 0 {
+        trial.input.names_of = checker::NamesOf.Files{ names: own wanted }
+    }
     trial.input.skip_format = true
     trial.input.batch = true
     var kept = CheckIndex{ .. }
@@ -324,6 +339,14 @@ fn (r: WorkerRequest).check_open(
             return WorkerCheck{
                 checked: true,
                 errors: snapshot.worker_errors(dir, trial.input.local.found, files, io),
+                names: snapshot.worker_names(
+                    dir,
+                    trial.input.local.found,
+                    files,
+                    trial.input.names_of,
+                    library,
+                    io,
+                ),
                 index: WorkerIndex{ found: kept.found, written: kept.written },
                 ..
             }

@@ -1,0 +1,111 @@
+//! A check can stop partway through a body. Carry forward only resolved
+//! rows still at the same place, never an outline or a whole old answer.
+import std::mem
+import std::ascii
+
+// Recovery is for a typo, not for a different scope, a changed declaration,
+// or text swallowed by a string or comment. Keep one damaged line through
+// repeated checks, and never recover the line itself.
+struct Typo {
+    path: String,
+    line: u32,
+}
+
+fn typo_fragment(part: String) bool {
+    for b in part.bytes() {
+        if !ascii::is_letter(b) && !ascii::is_digit(b) && b != '_' && b != '!' {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: mut Project)->edited(path: String, text: String) {
+    let old: String = p.open.at(path).text
+    if p.answer == null || p.answer.names == null || old == text {
+        return
+    }
+    let edit: Change = difference(old, text)
+    let line = u32(text[..<edit.start].count("\n"))
+    if (
+        !typo_fragment(old[edit.start..<edit.previous])
+        || !typo_fragment(text[edit.start..<edit.end])
+        || (p.typo != null && (p.typo.path != path || p.typo.line != line))
+    ) {
+        p.answer.names = null
+        p.typo = null
+        return
+    }
+    p.typo = Typo{ path: path.clone(), line: line }
+}
+
+fn ends_before(a: List<u32>, b: List<u32>) bool {
+    return a[2] < b[0] || (a[2] == b[0] && a[3] <= b[1])
+}
+
+fn (rows: mut Names)->recover(old: Names, typo: Typo, errors: []Problem) bool {
+    var recovered = false
+    var copied = Map<u32, u32>.new()
+    for file in mut rows.files {
+        if file.path != typo.path {
+            continue
+        }
+        // An unreachable body can stop at the same mistake but report it as a warning.
+        var broken = false
+        for e in errors {
+            if e.path == file.path && e.range[0] == typo.line {
+                broken = true
+                break
+            }
+        }
+        if !broken {
+            continue
+        }
+        for previous in old.files {
+            if previous.path != file.path {
+                continue
+            }
+            var fresh: List<Name> = mem::replace(mut file.names, List<Name>.new())
+            for n in previous.names {
+                if n.role == "unresolved" || n.range[0] <= typo.line {
+                    continue
+                }
+                for fresh.len() != 0 && ends_before(fresh[0].range, n.range) {
+                    file.names->push(fresh->remove_at(0))
+                }
+                let overlaps: bool = fresh.len() != 0 && !ends_before(n.range, fresh[0].range)
+                if overlaps && (fresh[0].role != "unresolved" || fresh[0].range != n.range) {
+                    continue
+                }
+                var to: ?u32 = null
+                if n.declaration != null {
+                    let d: Declaration = old.declarations[usize(n.declaration)]
+                    if d.path == file.path && d.range != null && d.range[0] == typo.line {
+                        continue
+                    }
+                    if !copied.contains(n.declaration) {
+                        copied->put(n.declaration, u32(rows.declarations.len()))
+                        rows.declarations->push(d.clone())
+                    }
+                    to = copied.at(n.declaration)
+                }
+                if overlaps {
+                    fresh->drop_first(1)
+                }
+                recovered = true
+                file.names->push(
+                    Name{
+                        range: n.range.clone(),
+                        role: "recovered",
+                        declaration: to,
+                        type: n.type.clone(),
+                    },
+                )
+            }
+            for let n = fresh->pop_first() {
+                file.names->push(own n)
+            }
+        }
+    }
+    return recovered
+}

@@ -1,0 +1,255 @@
+//! The worker's places are already UTF-16, in the editor's text.
+import std
+import std::hex
+import std::serde
+import kova_compiler::package
+import kova_compiler::store
+
+pub struct Names implements serde::Serialize, serde::Deserialize {
+    pub files: List<NamedFile> = List<NamedFile>.new() #key("files"),
+    pub declarations: List<Declaration> = List<Declaration>.new() #key("declarations"),
+}
+
+pub struct NamedFile implements serde::Serialize, serde::Deserialize {
+    pub path: String #key("path"),
+    pub names: List<Name> = List<Name>.new() #key("names"),
+    pub outline: List<Outline> = List<Outline>.new() #key("outline"),
+}
+
+pub struct Name implements serde::Serialize, serde::Deserialize {
+    pub range: List<u32> #key("range"),
+    pub role: String #key("role"),
+    pub declaration: ?u32 #key("declaration"),
+    pub type: ?String #key("type"),
+}
+
+pub struct Declaration implements serde::Serialize, serde::Deserialize {
+    pub path: ?String = null #key("path"),
+    pub range: ?List<u32> = null #key("range"),
+    pub kind: String #key("kind"),
+    pub digest: ?String = null #key("digest"),
+    pub head: String = "" #key("head"),
+    pub doc: String = "" #key("doc"),
+}
+
+pub struct Outline implements serde::Serialize, serde::Deserialize {
+    pub range: List<u32> #key("range"),
+    pub name_range: List<u32> #key("name_range"),
+    pub name: String #key("name"),
+    pub kind: String #key("kind"),
+    pub children: List<Outline> = List<Outline>.new() #key("children"),
+}
+
+fn (rows: Names).valid() bool {
+    for d in rows.declarations {
+        if (d.range == null) != (d.path == null) || (d.range != null && !valid_range(d.range)) {
+            return false
+        }
+    }
+    for file in rows.files {
+        for n in file.names {
+            if (
+                !valid_range(n.range)
+                || (n.declaration != null && usize(n.declaration) >= rows.declarations.len())
+            ) {
+                return false
+            }
+        }
+        if !valid_outline(file.outline) {
+            return false
+        }
+    }
+    return true
+}
+
+fn valid_outline(items: []Outline) bool {
+    for item in items {
+        if (
+            !valid_range(item.range)
+            || !valid_range(item.name_range)
+            || !valid_outline(item.children)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn name_request(method: String) bool {
+    return (
+        method == "textDocument/hover"
+        || method == "textDocument/definition"
+        || method == "textDocument/documentSymbol"
+    )
+}
+
+fn symbol_kind(kind: String) u8 {
+    match kind {
+        "module" => return 2
+        "method" => return 6
+        "field" => return 8
+        "enum" => return 10
+        "interface" => return 11
+        "function", "test" => return 12
+        "constant" => return 14
+        "variant" => return 22
+        "type", "struct" => return 23
+        "type-parameter" => return 26
+        _ => return 13
+    }
+}
+
+fn symbols(items: []Outline, uri: String, nested: bool, out: mut String) {
+    for item in items {
+        let label = "\"name\":${encode(item.name)},\"kind\":${symbol_kind(item.kind)}"
+        let selection: String = encode(span(item.name_range))
+        if nested {
+            var children = ""
+            symbols(item.children, uri, nested, mut children)
+            add(
+                mut out,
+                "{${label},\"range\":${encode(span(item.range))},\"selectionRange\":${selection},\"children\":[${children}]}",
+            )
+        } else {
+            add(mut out, "{${label},\"location\":{\"uri\":${encode(uri)},\"range\":${selection}}}")
+            symbols(item.children, uri, nested, mut out)
+        }
+    }
+}
+
+fn (file: NamedFile).at(place: List<u32>) ?Name in file {
+    var lo: usize = 0
+    var hi: usize = file.names.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        let n: Name = file.names[mid]
+        if n.range[0] > place[0] || (n.range[0] == place[0] && n.range[1] > place[1]) {
+            hi = mid
+        } else if n.range[2] < place[0] || (n.range[2] == place[0] && n.range[3] <= place[1]) {
+            lo = mid + 1
+        } else {
+            return n
+        }
+    }
+    return null
+}
+
+fn (n: Name).hover(d: ?Declaration, markdown: bool) String {
+    var code = ""
+    var doc = ""
+    if d != null {
+        code = d.head.trim().clone()
+        doc = d.doc.trim().clone()
+    }
+    if n.type != null && n.type.trim() != "" {
+        if code == "" {
+            code = n.type.clone()
+        } else if d != null {
+            let local: bool = d.kind == "local" || d.kind == "parameter"
+            let call: bool = (d.kind == "function" || d.kind == "method") && n.role == "use"
+            if (
+                (local && !code.ends_with(": ${n.type}")) || (call && !code.ends_with(" ${n.type}"))
+            ) {
+                code->append("\n// Here: ${n.type}")
+            }
+        }
+    }
+    if code == "" && doc == "" {
+        return "null"
+    }
+    var kind = "plaintext"
+    if markdown {
+        kind = "markdown"
+        if code != "" {
+            var fence = "```"
+            for code.contains(fence) {
+                fence->push('`')
+            }
+            code = "${fence}kova\n${code}\n${fence}"
+        }
+    }
+    if doc != "" {
+        if code != "" {
+            code->append("\n\n")
+        }
+        code->append(doc)
+    }
+    return "{\"contents\":{\"kind\":\"${kind}\",\"value\":${encode(code)}},\"range\":${encode(span(n.range))}}"
+}
+
+pub fn text_digest(text: String) String {
+    return hex::encode(store::blake3(text.bytes()))
+}
+
+// File events can trail a request, and a cache is outside the workspace.
+// A second request without watchers can also have scheduled a refresh
+// while this one was running. Check the actual destination in either case.
+fn (p: Project).matches(d: Declaration, copies: Map<String, String>, io: std::Io) bool {
+    if d.path == null {
+        return true
+    }
+    if p.open.contains(d.path) {
+        return p.current(d.path)
+    }
+    if d.digest == null {
+        return false
+    }
+    let open: ?String = copies.get(d.path)
+    if open != null {
+        return open == d.digest
+    }
+    if p.seen.contains(d.path) {
+        return false
+    }
+    let text: String!std::IoError = package::read_file(d.path, io)
+    return text.error == null && text_digest(text) == d.digest
+}
+
+fn (p: Project).name_result(req: Request, copies: Map<String, String>, io: std::Io) String {
+    if (
+        p.failed
+        || p.answer == null
+        || !p.answer.checked
+        || p.answer.names == null
+        || !p.current(req.path)
+    ) {
+        return "null"
+    }
+    let rows: Names = p.answer.names
+    for file in rows.files {
+        if file.path != req.path {
+            continue
+        }
+        if req.method == "textDocument/documentSymbol" {
+            var out = ""
+            symbols(file.outline, p.open.at(req.path).uri, p.support.nested, mut out)
+            return "[${out}]"
+        }
+        let n: ?Name = file.at(req.range)
+        if n == null || n.role == "unresolved" {
+            return "null"
+        }
+        if n.declaration == null {
+            if req.method == "textDocument/hover" {
+                return n.hover(null, p.support.markdown)
+            }
+            return "null"
+        }
+        let d: Declaration = rows.declarations[usize(n.declaration)]
+        if !p.matches(d, copies, io) {
+            return "null"
+        }
+        if req.method == "textDocument/hover" {
+            return n.hover(d, p.support.markdown)
+        }
+        if d.path != null && d.range != null {
+            let doc: ?Document = p.open.get(d.path)
+            var uri: String = file_uri(d.path)
+            if doc != null {
+                uri = doc.uri.clone()
+            }
+            return "{\"uri\":${encode(uri)},\"range\":${encode(span(d.range))}}"
+        }
+    }
+    return "null"
+}

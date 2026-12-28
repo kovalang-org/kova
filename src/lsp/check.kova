@@ -5,6 +5,7 @@ import std::process
 import std::serde
 
 struct Answer implements serde::Deserialize {
+    names: ?Names = null #key("names"),
     checked: bool #key("checked"),
     missing_dependency: bool = false #key("missing_dependency"),
     reason: ?String = null #key("reason"),
@@ -63,7 +64,7 @@ fn (a: Answer).valid() bool {
             }
         }
     }
-    return a.checked || a.reason != null
+    return (a.checked || a.reason != null) && (a.names == null || a.names.valid())
 }
 
 fn span(r: List<u32>) Range {
@@ -111,6 +112,7 @@ struct Document {
 }
 
 struct Project {
+    library: bool = false,
     target: String,
     open: Map<String, Document> = Map<String, Document>.new(),
     schedule: Schedule = Schedule{ .. },
@@ -120,6 +122,11 @@ struct Project {
     published: Map<String, Display> = Map<String, Display>.new(),
     typing: Typing = Typing{ .. },
     deferred: ?Deferred = null,
+    checking: u64 = 0,
+    answered: u64 = 0,
+    focus: String = "",
+    typo: ?Typo = null,
+    coverage: Set<String> = Set<String>.new(),
     answer: ?Answer = null,
     failed: bool = false,
     waiting: List<Request> = List<Request>.new(),
@@ -134,6 +141,8 @@ struct Input implements serde::Serialize {
     job: String #key("job"),
     target: String #key("target"),
     platform: ?String = null #key("platform"),
+    names: bool = false #key("names"),
+    names_of: List<String> = List<String>.new() #key("names_of"),
     files: List<Buffer> = List<Buffer>.new() #key("open"),
     at: ?Place = null #key("at"),
 }
@@ -150,6 +159,12 @@ struct Place implements serde::Serialize {
 
 fn (p: Project).request(job: String, platform: String, at: own ?Place) String {
     var input = Input{ job: job.clone(), target: p.target.clone(), at: own at, .. }
+    if job == "check" && p.coverage.len() != 0 {
+        input.names = true
+        for path in p.coverage.items() {
+            input.names_of->push(path.clone())
+        }
+    }
     if platform != "" {
         input.platform = platform.clone()
     }
@@ -178,7 +193,7 @@ fn (p: Project).current(path: String) bool {
 }
 
 fn (p: mut Project)->complete(output: own String, now: std::Duration, io: std::Io) {
-    let answer: Answer!serde::DocumentError = json::deserialize<Answer>(own output)
+    var answer: Answer!serde::DocumentError = json::deserialize<Answer>(own output)
     if answer.error != null || !answer.valid() {
         if !p.failed {
             notify(
@@ -191,8 +206,16 @@ fn (p: mut Project)->complete(output: own String, now: std::Duration, io: std::I
         return
     }
     p.failed = false
+    p.answered = p.checking
     if !answer.checked && answer.reason != null {
         notify("window/logMessage", "{\"type\":2,\"message\":${encode(answer.reason)}}", io)
+    }
+    if p.library {
+        // These are read-only views, not standalone programs.
+        if p.checking == p.revision {
+            p.answer = own answer
+        }
+        return
     }
     var grouped = Map<String, List<usize>>.new()
     for file in p.published.entries() {
@@ -223,6 +246,23 @@ fn (p: mut Project)->complete(output: own String, now: std::Duration, io: std::I
             uri = file_uri(file.key)
         }
         p->show(file.key, own uri, own version, answer, file.value, now, io)
+    }
+    if p.checking != p.revision {
+        // Only diagnostics can use a superseded check. Preserve the names
+        // that have been invalidated against every intervening edit.
+        answer.names = null
+        if p.answer != null {
+            answer.names = mem::replace(mut p.answer.names, null)
+        }
+    } else if (
+        !answer.checked
+        || answer.names == null
+        || p.answer == null
+        || p.answer.names == null
+        || p.typo == null
+        || !answer.names->recover(p.answer.names, p.typo, answer.errors)
+    ) {
+        p.typo = null
     }
     p.answer = own answer
 }
@@ -325,9 +365,10 @@ fn (p: mut Project)->prepare(
     now: std::Duration,
     platform: String,
     progress: bool,
+    copies: Map<String, String>,
     io: std::Io,
 ) ?Job {
-    let request: ?String = p->next(now, platform, io)
+    let request: ?String = p->next(now, platform, copies, io)
     if request == null {
         return null
     }

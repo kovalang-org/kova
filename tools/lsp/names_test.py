@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Compare seeded requests in the compiler with a direct names check: names_test.py KOVA."""
+import json
+import os
+from pathlib import Path
+from random import Random
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from client import editor, path as uri_path
+
+
+def span(r):
+    return dict(start=dict(line=r[0], character=r[1]), end=dict(line=r[2], character=r[3]))
+
+
+def places(exe):
+    with TemporaryDirectory() as folder:
+        file = Path(folder).resolve() / 'main.kova'
+        text = '''import std::math
+
+fn main() {
+    let x: u32 = 3
+    if math::min(x, 2) == 0 {
+        panic("oops 😀 ${x}")
+    }
+}
+'''
+        job = dict(job='check', target=str(file), open=[dict(path=str(file), text=text)], names=True)
+        answer = json.loads(subprocess.check_output([exe, '--internal-lsp-worker'], input=json.dumps(job).encode()))
+        assert not answer['errors'], answer['errors']
+        table = answer['names']
+        rows = {tuple(n['range']): n for n in table['files'][0]['names']}
+        x = rows[5, 25, 5, 26]
+        assert x['type'] == 'u32'
+        assert table['declarations'][x['declaration']]['range'] == [3, 8, 3, 9]
+        call = table['declarations'][rows[4, 13, 4, 16]['declaration']]
+        dest = Path(call['path'])
+        if os.name == 'posix':
+            assert not dest.stat().st_mode & 0o222, dest
+        line, col, _, end = call['range']
+        assert dest.read_text().splitlines()[line][col:end] == 'min'
+        assert not file.exists()
+        return dest
+
+
+def compare(exe, path):
+    root = Path(__file__).resolve().parents[2]
+    file = root / path
+    # Every name is a line away from its place on disk.
+    text = '// Unsaved 😀\n' + file.read_text()
+    job = dict(job='check', target=str(root), open=[dict(path=str(file), text=text)], names=True)
+    answer = json.loads(subprocess.check_output([exe, '--internal-lsp-worker'], input=json.dumps(job).encode()))
+    errors = [e for e in answer['errors'] if not e['warning']]
+    assert answer['checked'] and not errors, errors[:1]
+    table = answer['names']
+    rows = table['files'][0]['names']
+    sample = Random(42).sample(rows, 200)
+    with editor(exe, root, True) as client:
+        client.notify('textDocument/didOpen', textDocument=dict(uri=file.as_uri(), version=1, text=text))
+        compare_rows(client, root, table, file, sample)
+    print(f'{path}: {len(sample)} hovers and definitions match')
+
+
+def compare_rows(client, root, table, file, sample):
+    for row in sample:
+        at = span(row['range'])
+        index = row['declaration']
+        d = table['declarations'][index] if index is not None else {}
+        hover, got = client.names(file, *row['range'][:2])
+        shown = d.get('head') or row['type'] or d.get('doc')
+        if shown:
+            assert hover and hover['range'] == at and shown in hover['contents']['value'], (hover, row, d)
+        else:
+            assert hover is None, (hover, row)
+        expected = None
+        if d.get('path'):
+            dest = Path(d['path'])
+            if dest.is_relative_to(root):
+                dest = client.root / dest.relative_to(root)
+            expected = dict(uri=dest.as_uri(), range=span(d['range']))
+        assert got == expected, (got, expected, row)
+
+
+def copies(exe):
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Independent processes publishing the same copy. Subsequent hits don't rewrite it.
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(places, [exe, exe])
+    assert a == b
+    before = a.stat()
+    source = a.read_bytes()
+    assert places(exe).stat().st_ino == before.st_ino
+    a.chmod(0o644)
+    a.write_bytes(source[:20])
+    assert places(exe).read_bytes() == source
+    cache = a.parents[3]
+    expired = cache / ('a' * 64)
+    expired.mkdir()
+    (expired / '.unpublished.draft').touch()
+    os.utime(expired, (1, 1))
+    os.utime(a.parents[2], (1, 1))
+    places(exe)
+    assert not expired.exists()
+
+
+def navigation(exe, case):
+    with TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        file = root / 'src/main.kova'
+        file.parent.mkdir()
+        (root / 'kova.toml').write_text('name = "sample"\nversion = "0.1.0"\n')
+        lib = file.with_name('lib.kova')
+        lib.write_text('pub fn value() u32 {\n    return 1\n}\n')
+        text = '''import std::math
+
+fn main() {
+    let x: u32 = value()
+    if math::min(x, 2) == 0 {
+        panic("oops 😀 ${x}")
+    }
+}
+'''
+        with editor(exe, root, True) as c:
+            def opened(f, source):
+                c.notify('textDocument/didOpen', textDocument=dict(uri=f.as_uri(), version=1, text=source))
+
+            opened(file, text)
+            assert c.names(file, 3, 17)[1]['uri'] == lib.as_uri()
+            if case == 'deleted':
+                lib.unlink()  # The file event hasn't arrived yet.
+                assert c.names(file, 3, 17) == (None, None)
+                return
+            for pos in [(2, 0), (3, 0), (3, 15), (4, 23), (5, 17)]:
+                assert c.names(file, *pos) == (None, None), pos
+            assert c.names(file, 5, 25)[0]['contents']['value'] == 'u32'
+            hover, dest = c.names(file, 4, 13)
+            assert hover['contents']['value'] == 'u32'
+            copy = uri_path(dest['uri'])
+            source = copy.read_text()
+            line = dest['range']['start']['line'] + 1
+            if case == 'permissions':
+                copy.chmod(0o644)
+                c.notify('textDocument/didSave', textDocument=dict(uri=file.as_uri()))
+                c.names(file, 4, 13)
+                assert not copy.stat().st_mode & 0o222
+                return
+            opened(copy, source)
+            if case == 'inside':
+                col = source.splitlines()[line].index('b')
+                hover, definition = c.names(copy, line, col)
+                assert hover and hover['contents']['value'] == 'T', hover
+                assert definition['uri'] == copy.as_uri() and definition['range']['start']['line'] == line - 1
+                assert c.names(file, 4, 13)[1] == dest
+            c.notify('textDocument/didChange', textDocument=dict(uri=copy.as_uri(), version=2),
+                     contentChanges=[dict(text='\n' + source)])
+            assert c.names(file, 4, 13) == (None, None)
+            assert c.names(copy, line, 7) == (None, None)
+            c.notify('textDocument/didClose', textDocument=dict(uri=copy.as_uri()))
+            assert c.names(file, 4, 13)[1] == dest
+
+
+def bodies(exe):
+    text = '''struct Parcel {
+    n: u32,
+}
+
+fn (b: Parcel).read() u32 {
+    return b.n
+}
+
+fn id<T>(x: own T) T {
+    return x
+}
+
+fn half(x: u32) u32 {
+    return x / 2
+}
+
+fn unwrap(a: ?Parcel) u32 {
+    if a != null {
+        let y: u32 = half(a.read()) + half(1)
+        return id(a.read() + y)
+    }
+    return 0
+}
+'''
+    with TemporaryDirectory() as folder:
+        file = Path(folder).resolve() / 'main.kova'
+        with editor(exe, file.parent, True) as c:
+            c.notify('textDocument/didOpen', textDocument=dict(uri=file.as_uri(), version=1, text=text))
+
+            def change(source, version):
+                c.notify('textDocument/didChange', textDocument=dict(uri=file.as_uri(), version=version),
+                         contentChanges=[dict(text=source)])
+
+            def shows(line, col, kind, declaration):
+                hover, dest = c.names(file, line, col)
+                assert hover and hover['contents']['value'] == kind, (line, col, hover)
+                assert dest['range']['start']['line'] == declaration, dest
+
+            shows(16, 10, '?Parcel', 16)
+            shows(19, 15, 'u32', 8)
+            shows(19, 18, 'Parcel', 16)
+            shows(19, 20, 'u32', 4)
+            assert c.names(file, 19, 19) == (None, None)  # dot
+            assert c.names(file, 19, 27) == (None, None)  # plus
+            assert c.names(file, 19, 8) == (None, None)  # return
+            broken = text.replace('half(a', 'hlff(a')
+            change(broken, 2)
+            shows(19, 20, 'u32', 4)
+            change(broken.replace('if a != null', 'if a == null'), 3)
+            assert c.names(file, 19, 20) == (None, None)
+            change(text, 4)
+            shows(19, 18, 'Parcel', 16)
+
+
+if __name__ == '__main__':
+    binary = Path(sys.argv[1]).resolve()
+    with TemporaryDirectory() as cache:
+        os.environ['XDG_CACHE_HOME'] = cache
+        bodies(binary)
+        copies(binary)
+        for case in ('deleted', 'permissions', 'inside', 'edited'):
+            navigation(binary, case)
+        for name in ('src/lexer/lexer.kova', 'src/check_command.kova'):
+            compare(binary, name)
