@@ -140,11 +140,23 @@ struct Project {
     progress: bool = false,
 }
 
+pub enum WorkerJob implements serde::Serialize, serde::Deserialize, std::Equality {
+    Check #value("check"),
+    Fixes #value("fixes"),
+    Tidy #value("tidy"),
+    Format #value("format"),
+    Outline #value("outline"),
+    References #value("references"),
+    Symbols #value("symbols"),
+    Rename #value("rename"),
+    PrepareRename #value("prepareRename"),
+}
+
 struct Input implements serde::Serialize {
     roots: List<String> = List<String>.new() #key("roots"),
     query: String = "" #key("query"),
     cursor: ?Cursor = null #key("cursor"),
-    job: String #key("job"),
+    job: WorkerJob #key("job"),
     target: String #key("target"),
     platform: ?String = null #key("platform"),
     names: bool = false #key("names"),
@@ -166,13 +178,11 @@ struct Place implements serde::Serialize {
     range: List<u32> #key("range"),
 }
 
-fn (p: Project).request(job: String, platform: String, at: own ?Place) String {
-    var input = Input{ job: job.clone(), target: p.target.clone(), at: own at, .. }
-    if job == "check" {
+fn (p: Project).request(job: WorkerJob, platform: String, at: own ?Place) Work {
+    var input = Input{ job: job, target: p.target.clone(), at: own at, .. }
+    if job == WorkerJob.Check {
         input.cursor = p.cursor.clone()
-    }
-    if job == "check" && p.coverage.len() != 0 {
-        input.names = true
+        input.names = p.coverage.len() != 0
         for path in p.coverage.items() {
             input.names_of->push(path.clone())
         }
@@ -181,7 +191,9 @@ fn (p: Project).request(job: String, platform: String, at: own ?Place) String {
         input.platform = platform.clone()
     }
     let syntax_only: bool = (
-        job == "outline" || job == "format" || (input.at != null && input.at.layout_only)
+        job == WorkerJob.Outline
+        || job == WorkerJob.Format
+        || (input.at != null && input.at.layout_only)
     )
     for entry in p.open.entries() {
         if syntax_only && input.at != null && entry.key != input.at.path {
@@ -189,7 +201,7 @@ fn (p: Project).request(job: String, platform: String, at: own ?Place) String {
         }
         input.files->push(Buffer{ path: entry.key.clone(), text: entry.value.text.clone() })
     }
-    return encode(input)
+    return Work.Request{ body: encode(input) }
 }
 
 fn publish(uri: String, version: String, diagnostics: String, io: std::Io) {
@@ -368,11 +380,19 @@ fn (p: mut Project)->retire(io: std::Io) {
     p->end_progress(io)
 }
 
+enum Work {
+    Fetch {
+        manifest: ?String,
+    },
+    Request {
+        body: String,
+    },
+}
+
 struct Job {
     target: String,
-    request: String,
+    work: Work,
     stop: std::Stop,
-    manifest: ?String = null,
 }
 
 fn (p: Project).busy() bool {
@@ -386,25 +406,20 @@ fn (p: mut Project)->prepare(
     copies: Map<String, String>,
     io: std::Io,
 ) ?Job {
-    let request: ?String = p->next(now, platform, copies, io)
-    if request == null {
+    let work: ?Work = p->next(now, platform, copies, io)
+    if work == null {
         return null
     }
     if p.stop.requested() {
         p.stop = std::Stop.new()
     }
-    var job = Job{ target: p.target.clone(), request: own request, stop: p.stop.after(0ms), .. }
-    if job.request == "fetch" {
-        let doc: ?Document = p.open.get("${p.target}/kova.toml")
-        if doc != null {
-            job.manifest = doc.text.clone()
-        }
-    } else if progress && p.schedule.checks == 1 && p.schedule.started != null {
+    // Only a check sets started. Queued requests, including fetch, run between checks.
+    if progress && p.schedule.checks == 1 && p.schedule.started != null {
         let token = "check:${p.target}"
         ask(token, "window/workDoneProgress/create", "{\"token\":${encode(token)}}", io)
         p.progress_pending = true
     }
-    return job
+    return Job{ target: p.target.clone(), work: own work, stop: p.stop.after(0ms) }
 }
 
 fn (p: mut Project)->finished(output: own String, now: std::Duration, io: std::Io) {
@@ -427,17 +442,20 @@ fn (p: mut Project)->finished(output: own String, now: std::Duration, io: std::I
 fn run_worker(cmd: process::Command, job: own Job, events: std::Sender<Event>, io: std::Io) {
     let io_work: std::Io = io.until(job.stop).within(300s)
     var output: String = ""
-    if job.request == "fetch" {
-        if fetch(job.target, own job.manifest, io_work) {
-            output = "ok"
+    match job.work {
+        Work.Fetch => {
+            if fetch(job.target, own job.work.manifest, io_work) {
+                output = "ok"
+            }
         }
-    } else {
-        let result: process::Output!std::IoError = cmd.run(
-            process::Stdin.Bytes{ bytes: own job.request },
-            io_work,
-        )
-        if result.error == null && result.exit == process::Exit.Exited{ code: 0 } {
-            output = own result.stdout
+        Work.Request => {
+            let result: process::Output!std::IoError = cmd.run(
+                process::Stdin.Bytes{ bytes: own job.work.body },
+                io_work,
+            )
+            if result.error == null && result.exit == process::Exit.Exited{ code: 0 } {
+                output = own result.stdout
+            }
         }
     }
     let sent: !std::ChannelError = events.send(

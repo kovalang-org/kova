@@ -14,7 +14,7 @@ struct Searches {
 struct SearchRequest {
     id: String,
     input: String,
-    job: String,
+    job: WorkerJob,
     target: String,
     include: bool,
 }
@@ -36,12 +36,12 @@ pub struct Hit implements serde::Serialize, serde::Deserialize {
     pub score: u32 = 0 #key("score"),
 }
 
-fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: std::Io) {
-    var input = Input{ query: string(params, "query").clone(), job: "symbols", target: "", .. }
+fn (s: mut Server)->search(id: String, job: WorkerJob, params: json::Value, io: std::Io) {
+    var input = Input{ query: string(params, "query").clone(), job: job, target: "", .. }
     if s.platform != "" {
         input.platform = s.platform.clone()
     }
-    if method != "workspace/symbol" {
+    if job != WorkerJob.Symbols {
         let doc: ?json::Value = params.get("textDocument")
         var point = List<u32>.new()
         if doc == null || !position(params.get("position"), mut point) {
@@ -52,8 +52,7 @@ fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: 
         for p in s.projects {
             if file != null && p.open.contains(file) && !p.fixture() {
                 input.target = p.target.clone()
-                input.job = method.trim_prefix("textDocument/").clone()
-                if input.job == "rename" {
+                if job == WorkerJob.Rename {
                     input.query = string(params, "newName").clone()
                 }
                 input.at = Place{ path: file.clone(), range: own point, .. }
@@ -61,7 +60,7 @@ fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: 
             }
         }
         if input.at == null {
-            if method == "textDocument/references" {
+            if job == WorkerJob.References {
                 reply(id, "null", io)
             } else {
                 fail(id, -32803, "Rename needs an open Kova source file.", io)
@@ -99,7 +98,7 @@ fn (s: mut Server)->search(id: String, method: String, params: json::Value, io: 
         SearchRequest{
             id: id.clone(),
             input: encode(input),
-            job: input.job.clone(),
+            job: job,
             target: input.target.clone(),
             include: enabled(params, ["context", "includeDeclaration"]),
         },
@@ -112,7 +111,11 @@ fn (s: mut Searches)->start() ?Job {
     }
     s.running = true
     s.stop = std::Stop.new()
-    return Job{ target: "", request: s.queue[0].input.clone(), stop: s.stop.after(0ms), .. }
+    return Job{
+        target: "",
+        work: Work.Request{ body: s.queue[0].input.clone() },
+        stop: s.stop.after(0ms),
+    }
 }
 
 fn (s: mut Searches)->cancel(id: String, changed: bool, io: std::Io) {
@@ -152,7 +155,7 @@ fn (s: mut Searches)->finish(output: own String, projects: []Project, io: std::I
         fail(req.id, -32801, "Content modified", io)
         return
     }
-    if req.job == "rename" || req.job == "prepareRename" {
+    if req.job == WorkerJob.Rename || req.job == WorkerJob.PrepareRename {
         if !answer.complete {
             fail(req.id, -32803, answer.reason, io)
             return
@@ -161,12 +164,12 @@ fn (s: mut Searches)->finish(output: own String, projects: []Project, io: std::I
             fail(req.id, -32803, "There is no Kova name here to rename.", io)
             return
         }
-        if req.job == "prepareRename" && valid_range(answer.hits[0].range) {
+        if req.job == WorkerJob.PrepareRename && valid_range(answer.hits[0].range) {
             reply(req.id, encode(span(answer.hits[0].range)), io)
             return
         }
         for p in projects {
-            if p.target == req.target && req.job == "rename" {
+            if p.target == req.target && req.job == WorkerJob.Rename {
                 var edits = List<Edit>.new()
                 for hit in answer.hits {
                     edits->push(

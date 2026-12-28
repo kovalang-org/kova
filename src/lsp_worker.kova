@@ -25,7 +25,7 @@ struct WorkerRequest implements serde::Deserialize {
     roots: List<String> = List<String>.new() #key("roots"),
     query: String = "" #key("query"),
     cursor: ?lsp::Cursor = null #key("cursor"),
-    job: String #key("job"),
+    job: lsp::WorkerJob #key("job"),
     target: String #key("target"),
     platform: ?String = null #key("platform"),
     names: bool = false #key("names"),
@@ -145,60 +145,59 @@ fn lsp_worker(io: std::Io) u8 {
         request.at.path = editor_path(request.at.path, io)
     }
     var search = Search{ .. }
-    if (
-        request.job == "references"
-        || request.job == "symbols"
-        || request.job == "rename"
-        || request.job == "prepareRename"
-    ) {
-        if conflict {
-            search.answer.changed = true
-        } else {
-            search->run(own request, files, io)
+    match request.job {
+        lsp::WorkerJob.References,
+        lsp::WorkerJob.Symbols,
+        lsp::WorkerJob.Rename,
+        lsp::WorkerJob.PrepareRename => {
+            if conflict {
+                search.answer.changed = true
+            } else {
+                search->run(own request, files, io)
+            }
+            if search.renaming && search.target == null {
+                search->partial("There is no written Kova declaration here to rename.")
+            }
+            if search.renaming && (!search.answer.complete || search.answer.changed) {
+                search.answer.hits->clear()
+            }
+            return worker_answer(search.answer, io)
         }
-        if search.renaming && search.target == null {
-            search->partial("There is no written Kova declaration here to rename.")
+        lsp::WorkerJob.Outline => {
+            if request.at == null || !files.contains(request.at.path) {
+                return 2
+            }
+            let file: OpenText = files.at(request.at.path)
+            var out = lsp::PackedNames{ .. }
+            out.files->push(lsp::PackedFile{ path: file.path.clone(), .. })
+            let part = HeadFile{ outline: 0, .. }
+            part.describe(diag::Source.init(file.path.clone(), file.text.clone()), [], mut out)
+            return worker_answer(out.files[0], io)
         }
-        if search.renaming && (!search.answer.complete || search.answer.changed) {
-            search.answer.hits->clear()
+        lsp::WorkerJob.Format => {
+            let answer = WorkerFormat{ text: request.format_open(files, io) }
+            return worker_answer(answer, io)
         }
-        return worker_answer(search.answer, io)
-    }
-    if request.job == "outline" {
-        if request.at == null || !files.contains(request.at.path) {
-            return 2
+        lsp::WorkerJob.Check => {
+            if conflict {
+                let reason = "Two open paths have different text for the same file."
+                return worker_answer(WorkerCheck{ reason: reason, .. }, io)
+            }
         }
-        let file: OpenText = files.at(request.at.path)
-        var out = lsp::PackedNames{ .. }
-        out.files->push(lsp::PackedFile{ path: file.path.clone(), .. })
-        let part = HeadFile{ outline: 0, .. }
-        part.describe(diag::Source.init(file.path.clone(), file.text.clone()), [], mut out)
-        return worker_answer(out.files[0], io)
-    }
-    if request.job == "format" {
-        let answer = WorkerFormat{ text: request.format_open(files, io) }
-        return worker_answer(answer, io)
-    }
-    if request.job != "check" && request.job != "fixes" && request.job != "tidy" {
-        return 2
-    }
-    if conflict {
-        if request.job == "check" {
-            return worker_answer(
-                WorkerCheck{ reason: "Two open paths have different text for the same file.", .. },
-                io,
-            )
+        lsp::WorkerJob.Fixes => {
+            if conflict {
+                return worker_answer(WorkerFixes{ .. }, io)
+            }
         }
-        if request.job == "fixes" {
-            return worker_answer(WorkerFixes{ .. }, io)
+        lsp::WorkerJob.Tidy => {
+            if request.at != null && (request.at.layout_only || conflict) {
+                var layout = WorkerTidy{ .. }
+                if request.at.format {
+                    layout->layout(files, request.at)
+                }
+                return worker_answer(layout, io)
+            }
         }
-    }
-    if request.job == "tidy" && request.at != null && (request.at.layout_only || conflict) {
-        var layout = WorkerTidy{ .. }
-        if request.at.format {
-            layout->layout(files, request.at)
-        }
-        return worker_answer(layout, io)
     }
     var pins = package::Pins.new()
     pins.offline = true
@@ -214,13 +213,13 @@ fn lsp_worker(io: std::Io) u8 {
     )
     let missing: bool = pins.missing
     (own pins).finish(io)
-    if request.job == "tidy" {
+    if request.job == lsp::WorkerJob.Tidy {
         if request.at != null && request.at.format && tidy.edits.len() == 0 {
             tidy->layout(files, request.at)
         }
         return worker_answer(tidy, io)
     }
-    if request.job == "fixes" {
+    if request.job == lsp::WorkerJob.Fixes {
         // Keep a local quick fix ahead of a package-wide rewrite.
         var local = WorkerFixes{ .. }
         if answer.error == null {
@@ -331,7 +330,11 @@ fn (r: WorkerRequest).check_open(
             let name: String = file.key.trim_prefix(dir).trim_prefix("/")
             // A fixture alone must not create a module or a program.
             if !package::module_fixture_path(name) {
-                if r.cursor != null && r.cursor.path == file.value.path && r.job == "check" {
+                if (
+                    r.cursor != null
+                    && r.cursor.path == file.value.path
+                    && r.job == lsp::WorkerJob.Check
+                ) {
                     cursor = worker_cursor(name, file.value.text, r.cursor.position)
                 }
                 if r.requested(file.value.path) {
@@ -492,7 +495,7 @@ fn (r: WorkerRequest).check_open(
             trial.input.names_of = checker::NamesOf.Word{ word: search.word.clone() }
         }
     }
-    if r.job == "fixes" && r.at != null {
+    if r.job == lsp::WorkerJob.Fixes && r.at != null {
         for file in r.at.calls {
             let full: String = editor_path(file, io)
             if path::within(full, dir) {
@@ -503,7 +506,7 @@ fn (r: WorkerRequest).check_open(
     if wanted.len() != 0 || cursor != null {
         trial.input.names_of = checker::NamesOf.Files{ names: own wanted, cursor: own cursor }
     }
-    if r.job == "tidy" || (r.job == "check" && r.at != null) {
+    if r.job == lsp::WorkerJob.Tidy || (r.job == lsp::WorkerJob.Check && r.at != null) {
         if r.at == null || !files.contains(r.at.path) || !path::within(r.at.path, dir) {
             return WorkerCheck{ .. }
         }
@@ -511,8 +514,8 @@ fn (r: WorkerRequest).check_open(
         if t.opened == null || !t.opened.contains(name) || !name.ends_with(".kova") {
             return WorkerCheck{ .. }
         }
-        trial.input.tidy = r.job == "tidy"
-        trial.input.collect_types = r.job == "check"
+        trial.input.tidy = r.job == lsp::WorkerJob.Tidy
+        trial.input.collect_types = r.job == lsp::WorkerJob.Check
         trial.input.tidy_file = name.clone()
     }
     trial.input.skip_format = true
@@ -561,7 +564,7 @@ fn (r: WorkerRequest).check_open(
                 }
                 return WorkerCheck{ checked: true, .. }
             }
-            if r.job == "tidy" && r.at != null {
+            if r.job == lsp::WorkerJob.Tidy && r.at != null {
                 let file: ?OpenText = files.get(r.at.path)
                 if file != null {
                     tidy->answer(
@@ -574,7 +577,7 @@ fn (r: WorkerRequest).check_open(
                 }
                 return WorkerCheck{ .. }
             }
-            if r.job == "fixes" {
+            if r.job == lsp::WorkerJob.Fixes {
                 if r.at != null && r.at.calls.len() != 0 && r.at.range.len() == 4 {
                     snapshot.call_actions(dir, files, r.at, mut actions)
                 }
