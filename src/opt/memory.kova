@@ -112,6 +112,9 @@ pub fn run_memory_values(
     ) {
         return false
     }
+    for k in m.redirected {
+        m.candidate[k] = true
+    }
     var keep: List<bool> = m->mark(g, p, ix, mut local)
     // Don't build a home twice if a reader keeps its original writes alive.
     var undone = false
@@ -316,6 +319,7 @@ struct MemJoin {
 }
 
 struct MemoryPass {
+    redirected: List<usize> = List<usize>.new(),
     privacy: PrivateSlots,
     demanded: bool,
     floor: usize = 0,
@@ -1073,7 +1077,18 @@ fn (m: mut MemoryPass)->walk(
             let inst: Inst = g.inst_rows()[i]
             let op: Op = inst.op
             match op {
+                Op.PtrAdd => {
+                    let reach: u32 = m.privacy.reach(i)
+                    if reach != 0 {
+                        try m->forward_item(g, ix, i, op.pair[0], reach, mut counts)
+                    }
+                }
                 Op.Load => {
+                    // An isolated indexed read has no other use. Never number it as independent of
+                    // a store through its underlying slot.
+                    if i > 0 && m.privacy.reach(i - 1) != 0 {
+                        continue
+                    }
                     if m.promotes(ix, op.pointer) {
                         continue
                     }
@@ -1611,8 +1626,13 @@ fn (m: mut MemoryPass)->sink(
             let act: MemAct = m.acts[i]
             match op {
                 Op.PtrAdd => {
-                    if ix.constant(g, op.pair[1]) == null {
-                        scan->use(ix, op.pair[0])
+                    match act {
+                        MemAct.Source => scan->use(ix, act.src)
+                        _ => {
+                            if ix.constant(g, op.pair[1]) == null {
+                                scan->use(ix, op.pair[0])
+                            }
+                        }
                     }
                 }
                 Op.Load => {
@@ -2072,6 +2092,18 @@ fn (m: mut MemoryPass)->emit(
                 }
                 MemAct.Source => {
                     match op {
+                        Op.PtrAdd => {
+                            let base: ValueId = offset_address(
+                                mut w.g,
+                                w.m.value(act.src),
+                                act.delta,
+                            )
+                            let ptr: ValueId = w.g->emit(
+                                Lane.Ptr,
+                                Op.PtrAdd{ pair: [base, w.m.value(op.pair[1])] },
+                            )
+                            w->bind(result_of(inst), ptr)
+                        }
                         Op.Load => {
                             let r: ValueId = result_of(inst)
                             let value: core::ValueId = w.g->read_at(
@@ -2559,6 +2591,7 @@ fn (l: mut MemLive)->inst(m: mut MemoryPass, g: Graph, p: Payloads, ix: Index, i
             l->value(m, g, ix, act.src)
             match op {
                 Op.MemCopy => l->address(g, ix, op.dest)
+                Op.PtrAdd => l->value(m, g, ix, op.pair[1])
                 _ => {}
             }
         }
@@ -2683,4 +2716,44 @@ fn (d: mut MemoryDeep)->value(deep: []bool, v: ValueId) ValueId {
 
 fn (d: MemoryDeep).block(b: BlockId) BlockId {
     return d.based.block(b)
+}
+
+// Keep the exact same index and stride. Every link must cover all the bytes in reach, still be
+// current, and allow a later read of its source. copy_of rejects entries killed by writes and calls
+// that may clobber either side. Rebase the address alone; keep any receipt and its bounds check.
+fn (m: mut MemoryPass)->forward_item(
+    g: Graph,
+    ix: Index,
+    i: usize,
+    base: ValueId,
+    size: u32,
+    counts: mut MemoryCounts,
+) !MemoryLimit {
+    let dest: MemRoot = m.root(g, ix, base)
+    if !dest.slot || !dest.exact || !m.privacy.slots[dest.id] || g.slot_rows()[dest.id].exposed {
+        return
+    }
+    var at: MemRoot = dest
+    for _ in 0..<MAX_CHASE {
+        let e: ?MemEntry = try m->copy_of(at, size)
+        if e == null {
+            break
+        }
+        let w: Content = e.what
+        match w {
+            Content.Copy => {
+                let delta: u32 = u32(at.offset - e.root.offset)
+                at = w.root.at(delta)
+                m.acts[i] = MemAct.Source{ src: w.src, delta: w.delta + delta, root: at }
+            }
+            _ => break
+        }
+    }
+    match m.acts[i] {
+        MemAct.Source => {
+            m.redirected->push(dest.id)
+            counts.sources += 1
+        }
+        _ => {}
+    }
 }

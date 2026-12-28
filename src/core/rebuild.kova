@@ -701,11 +701,14 @@ pub fn (w: mut Rewriter)->end(p: mut Payloads, term: Term, args: []Run<ValueId>)
 // `item_lanes` replaces (per input receipt; empty for none).
 pub fn (w: own Rewriter).finish(old: Graph, discharged: []bool, item_lanes: []?Backing) Graph {
     var g: Graph = own w.g
+    var proved = List<[2]u32>.new()
     for k, item in old.item_rows() {
-        if discharged.len() != 0 && discharged[usize(item.guard.index)] {
+        let pointer: ?ValueId = w.m.bound(item.pointer)
+        if pointer == null {
             continue
         }
-        if w.m.bound(item.pointer) == null {
+        if discharged.len() != 0 && discharged[usize(item.guard.index)] {
+            proved->push([pointer.index, item.stride])
             continue
         }
         var kept: ItemBounds = item
@@ -717,7 +720,32 @@ pub fn (w: own Rewriter).finish(old: Graph, discharged: []bool, item_lanes: []?B
         }
         g->add_item(kept.mapped(w.m))
     }
+    if proved.len() != 0 {
+        g->mark_reread(proved[0..])
+    }
     return g
+}
+
+// Let the copies out of `places`, addresses and the bytes a receipt vouches for there, say
+// themselves that their source can be read again: the receipt that told later passes so is about to
+// go.
+pub fn (g: mut Graph)->mark_reread(places: [][2]u32) {
+    for inst in mut g.insts {
+        match inst.op {
+            Op.MemCopy => {
+                if inst.op.disp != 0 || inst.op.from_disp != 0 {
+                    continue
+                }
+                for place in places {
+                    if inst.op.source.index == place[0] && inst.op.bytes <= place[1] {
+                        inst.op.snapshot = true
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // An instruction without operands written at the end of a block that dominates its uses and stays

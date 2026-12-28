@@ -257,6 +257,9 @@ pub fn summarise_access(
 // end of the scan.
 struct PrivateSlots {
     slots: List<bool>,
+    // Per instruction: how far past its base a computed address of `private_read` reaches (0: any
+    // other instruction; empty: no such address).
+    reads: List<u32> = List<u32>.new(),
     operands: List<ValueId> = List<ValueId>.new(),
 }
 
@@ -268,7 +271,35 @@ fn PrivateSlots.collect(g: Graph, p: Payloads, ix: Index, resolver: AccessLookup
     var s = PrivateSlots.start(g)
     for b in ix.rpo() {
         let range: core::Run<Inst> = g.basic(b).insts
-        for row in g.inst_rows()[usize(range.start)..<range.end()] {
+        for i in usize(range.start)..<range.end() {
+            let row: Inst = g.inst_rows()[i]
+            match row.op {
+                Op.PtrAdd => {
+                    if (
+                        ix.slot_root(row.op.pair[0]) != null
+                        && ix.constant(g, row.op.pair[1]) == null
+                        && i + 1 < range.end()
+                    ) {
+                        let reach: ?u32 = private_read(
+                            g,
+                            p,
+                            ix,
+                            b,
+                            result_of(row),
+                            row.op.pair[1],
+                            g.inst_rows()[i + 1],
+                        )
+                        if reach != null {
+                            if s.reads.len() == 0 {
+                                s.reads = List<u32>.filled(g.inst_rows().len(), 0)
+                            }
+                            s.reads[i] = reach
+                            continue
+                        }
+                    }
+                }
+                _ => {}
+            }
             let access: Access
             match row.op {
                 Op.Call => access = resolver.access(p.call(row.op.call).callee)
@@ -279,6 +310,67 @@ fn PrivateSlots.collect(g: Graph, p: Payloads, ix: Index, resolver: AccessLookup
         s->note_term(p, ix, g.term_at(b))
     }
     return s
+}
+
+// The bytes past its base that the address `ptr`, `by` into a slot, can reach, when all it does is
+// feed `next`, the load right behind it. Such an address does not expose the slot. The tests on the
+// way in bound the offset, whether or not this read still has a check of its own: a second read at
+// one index has lost it.
+fn private_read(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    ptr: ValueId,
+    by: ValueId,
+    next: Inst,
+) ?u32 {
+    if g.traced() {
+        return null
+    }
+    let load: Op = next.op
+    let bytes: u64
+    match load {
+        Op.Load => {
+            if load.pointer != ptr {
+                return null
+            }
+            bytes = u64(load.disp) + u64(g.lane_bytes(result_of(next)))
+        }
+        _ => return null
+    }
+    if ix.uses(ptr) != 1 {
+        var receipts: u32 = 0
+        for item in g.item_rows() {
+            if item.pointer == ptr {
+                let backing: Backing = item.backing
+                match backing {
+                    Backing.Array => receipts += 1
+                    _ => return null
+                }
+            }
+        }
+        if ix.uses(ptr) != 1 + receipts {
+            return null
+        }
+    }
+    let offset: ?core::Range = core::Facts.at(g, p, ix, b).range(g, p, ix, by)
+    if (
+        offset == null
+        || offset.lo != core::Num.of(0)
+        || offset.hi > core::Num.of(u64(u32.MAX) - bytes)
+    ) {
+        return null
+    }
+    return u32(offset.hi.word() + bytes)
+}
+
+// How far the address instruction `i` makes can reach (`private_read`), or 0.
+fn (s: PrivateSlots).reach(i: usize) u32 {
+    if s.reads.len() == 0 {
+        return 0
+    }
+    return s.reads[i]
 }
 
 fn (s: PrivateSlots).has(slot: u32) bool {
