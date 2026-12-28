@@ -30,42 +30,57 @@ fn folded_image(
         let row: []u8 = try tables::object_at(objects, [], offset, tables::row_kind("checked.Expr"))
         var r = tables::In{ form: tables::RefForm.Image, .. }
         let t: checked::Type = try r->type(row)
-        let tag: u8 = try r->byte(row)
+        let tag: ?tables::ExprTag = checked::of_tag(tables::EXPR_TAGS, u64(try r->byte(row)))
+        if tag == null {
+            return null
+        }
         let kind: checked::ExprKind
         match tag {
-            0 => {
+            tables::ExprTag.Int => {
                 kind = checked::ExprKind.Int{
                     value: checked::Int128{ low: try r->wide(row), high: try r->wide(row) },
                 }
             }
-            1 => kind = checked::ExprKind.String{ text: out->intern(try r->text(row)) }
-            22 => kind = checked::ExprKind.Float{ bits: try r->wide(row) }
-            23 => {
+            tables::ExprTag.String => {
+                kind = checked::ExprKind.String{ text: out->intern(try r->text(row)) }
+            }
+            tables::ExprTag.Float => kind = checked::ExprKind.Float{ bits: try r->wide(row) }
+            tables::ExprTag.ParamFloat => {
                 kind = checked::ExprKind.ParamFloat{
                     f64_bits: try r->wide(row),
                     f32_bits: try r->wide(row),
                 }
             }
-            24 => {
+            tables::ExprTag.TypeConstant => {
                 let which = usize(try r->byte(row))
                 if which >= checked::TYPE_CONSTS.len() {
                     return tables::RowError.Malformed
                 }
                 kind = checked::ExprKind.TypeConstant{ which: checked::TYPE_CONSTS[which] }
             }
-            25 => kind = checked::ExprKind.Bool{ value: try r->flag(row) }
-            46 => kind = checked::ExprKind.Null
-            62 => kind = checked::ExprKind.PtrNull
-            12, 20, 30, 31, 32, 33, 35, 41, 42, 44, 47 => {
+            tables::ExprTag.Bool => kind = checked::ExprKind.Bool{ value: try r->flag(row) }
+            tables::ExprTag.Null => kind = checked::ExprKind.Null
+            tables::ExprTag.PtrNull => kind = checked::ExprKind.PtrNull
+            tables::ExprTag.ArrayLit,
+            tables::ExprTag.WrapConvert,
+            tables::ExprTag.Neg,
+            tables::ExprTag.Not,
+            tables::ExprTag.BitNot,
+            tables::ExprTag.Binary,
+            tables::ExprTag.Convert,
+            tables::ExprTag.Field,
+            tables::ExprTag.StructLit,
+            tables::ExprTag.Variant,
+            tables::ExprTag.Wrap => {
                 let arm: u32
-                if tag == 44 {
+                if tag == tables::ExprTag.Variant {
                     arm = try r->word(row)
                 } else {
                     arm = 0
                 }
                 let n: usize
                 let op: usize
-                if tag == 33 {
+                if tag == tables::ExprTag.Binary {
                     op = usize(try r->byte(row))
                     if op >= checked::BIN_OPS.len() {
                         return tables::RowError.Malformed
@@ -74,8 +89,10 @@ fn folded_image(
                     op = 0
                 }
                 match tag {
-                    12, 42, 44 => n = try r->count(row)
-                    33 => n = 2
+                    tables::ExprTag.ArrayLit,
+                    tables::ExprTag.StructLit,
+                    tables::ExprTag.Variant => n = try r->count(row)
+                    tables::ExprTag.Binary => n = 2
                     _ => n = 1
                 }
                 if !frame.children && n != 0 {
@@ -98,17 +115,21 @@ fn folded_image(
                     items->push(id)
                 }
                 match tag {
-                    12 => kind = checked::ExprKind.ArrayLit{ items: out->add_items(items) }
-                    20 => kind = checked::ExprKind.WrapConvert{ operand: items[0] }
-                    30 => {
+                    tables::ExprTag.ArrayLit => {
+                        kind = checked::ExprKind.ArrayLit{ items: out->add_items(items) }
+                    }
+                    tables::ExprTag.WrapConvert => {
+                        kind = checked::ExprKind.WrapConvert{ operand: items[0] }
+                    }
+                    tables::ExprTag.Neg => {
                         kind = checked::ExprKind.Neg{
                             operand: items[0],
                             loc: try r->folded_loc(row, mut out),
                         }
                     }
-                    31 => kind = checked::ExprKind.Not{ operand: items[0] }
-                    32 => kind = checked::ExprKind.BitNot{ operand: items[0] }
-                    33 => {
+                    tables::ExprTag.Not => kind = checked::ExprKind.Not{ operand: items[0] }
+                    tables::ExprTag.BitNot => kind = checked::ExprKind.BitNot{ operand: items[0] }
+                    tables::ExprTag.Binary => {
                         kind = checked::ExprKind.Binary{
                             op: checked::BIN_OPS[op],
                             lhs: items[0],
@@ -116,20 +137,20 @@ fn folded_image(
                             loc: try r->folded_loc(row, mut out),
                         }
                     }
-                    35 => {
+                    tables::ExprTag.Convert => {
                         kind = checked::ExprKind.Convert{
                             operand: items[0],
                             loc: try r->folded_loc(row, mut out),
                         }
                     }
-                    41 => {
+                    tables::ExprTag.Field => {
                         let idx: u32 = try r->word(row)
                         if try r->flag(row) {
                             return null
                         }
                         kind = checked::ExprKind.Field{ object: items[0], index: idx, arm: null }
                     }
-                    42 => {
+                    tables::ExprTag.StructLit => {
                         kind = checked::ExprKind.StructLit{
                             fields: out->add_items(items),
                             loc: try r->folded_loc(row, mut out),
@@ -137,7 +158,7 @@ fn folded_image(
                             borrowed: try r->flag(row),
                         }
                     }
-                    44 => {
+                    tables::ExprTag.Variant => {
                         let loc: ?checked::Loc
                         if try r->flag(row) {
                             loc = try r->folded_loc(row, mut out)
@@ -151,7 +172,7 @@ fn folded_image(
                             borrowed: try r->flag(row),
                         }
                     }
-                    47 => kind = checked::ExprKind.Wrap{ operand: items[0] }
+                    tables::ExprTag.Wrap => kind = checked::ExprKind.Wrap{ operand: items[0] }
                     _ => return tables::RowError.Malformed
                 }
             }
