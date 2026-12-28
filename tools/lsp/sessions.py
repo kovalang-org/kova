@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from client import editor, watches
-from names_test import compare_rows
+from names_test import compare_rows, unpack
 
 
 MAIN = 'src/a.kova'
@@ -187,7 +187,7 @@ class Session:
             data = subprocess.check_output([self.kova, '--internal-lsp-worker'], input=json.dumps(job).encode())
             table = json.loads(data).get('names')
             if table:
-                for f in table['files']:
+                for f in unpack(table)['files']:
                     file = self.root / Path(f['path']).relative_to(root)
                     compare_rows(self.client, root, table, file, f['names'])
 

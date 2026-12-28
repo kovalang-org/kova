@@ -5,31 +5,110 @@ import std::serde
 import kova_compiler::package
 import kova_compiler::store
 
-pub struct Names implements serde::Serialize, serde::Deserialize {
-    pub files: List<NamedFile> = List<NamedFile>.new() #key("files"),
-    pub declarations: List<Declaration> = List<Declaration>.new() #key("declarations"),
+// A file can have thousands of rows but only a few hundred types and
+// a handful of source files. Send each string once. Keep indices local
+// to the message: typo recovery can combine rows from different answers.
+pub struct PackedNames implements serde::Serialize, serde::Deserialize {
+    pub files: List<PackedFile> = List<PackedFile>.new() #key("files"),
+    pub declarations: List<PackedDeclaration> = List<PackedDeclaration>.new() #key("declarations"),
+    pub sources: List<NameSource> = List<NameSource>.new() #key("sources"),
+    pub types: List<String> = List<String>.new() #key("types"),
 }
 
-pub struct NamedFile implements serde::Serialize, serde::Deserialize {
+pub struct NameSource implements serde::Serialize, serde::Deserialize {
     pub path: String #key("path"),
-    pub names: List<Name> = List<Name>.new() #key("names"),
+    pub digest: String #key("digest"),
+}
+
+pub struct PackedFile implements serde::Serialize, serde::Deserialize {
+    pub path: String #key("path"),
+    // Four range coordinates, role, declaration and type (one-based, zero if absent).
+    pub names: List<List<u32>> = List<List<u32>>.new() #key("names"),
     pub outline: List<Outline> = List<Outline>.new() #key("outline"),
 }
 
-pub struct Name implements serde::Serialize, serde::Deserialize {
-    pub range: List<u32> #key("range"),
-    pub role: String #key("role"),
-    pub declaration: ?u32 #key("declaration"),
-    pub type: ?String #key("type"),
-}
-
-pub struct Declaration implements serde::Serialize, serde::Deserialize {
-    pub path: ?String = null #key("path"),
+pub struct PackedDeclaration implements serde::Serialize, serde::Deserialize {
+    pub source: ?usize = null #key("source"),
     pub range: ?List<u32> = null #key("range"),
     pub kind: String #key("kind"),
-    pub digest: ?String = null #key("digest"),
     pub head: String = "" #key("head"),
     pub doc: String = "" #key("doc"),
+}
+
+struct Names implements serde::Deserialize {
+    files: List<NamedFile> = List<NamedFile>.new(),
+    declarations: List<Declaration> = List<Declaration>.new(),
+}
+
+struct NamedFile {
+    path: String,
+    names: List<Name> = List<Name>.new(),
+    outline: List<Outline>,
+}
+
+struct Name {
+    range: List<u32>,
+    role: String,
+    declaration: ?u32 = null,
+    type: ?String = null,
+}
+
+struct Declaration {
+    path: ?String = null,
+    range: ?List<u32>,
+    kind: String,
+    digest: ?String = null,
+    head: String,
+    doc: String,
+}
+
+fn Names.deserialize(d: mut serde::Deserializer) Names!serde::DeserializeError {
+    var wire = try PackedNames.deserialize(mut d)
+    var rows = Names{ .. }
+    for let item = wire.declarations->pop_first() {
+        var decl = Declaration{
+            range: own item.range,
+            kind: own item.kind,
+            head: own item.head,
+            doc: own item.doc,
+            ..
+        }
+        if item.source != null {
+            if item.source >= wire.sources.len() {
+                return serde::invalid("Unknown declaration source")
+            }
+            let src: NameSource = wire.sources[item.source]
+            decl.path = src.path.clone()
+            decl.digest = src.digest.clone()
+        }
+        rows.declarations->push(own decl)
+    }
+    let roles: [_]String = ["unresolved", "declaration", "use"]
+    for let part = wire.files->pop_first() {
+        var file = NamedFile{ path: own part.path, outline: own part.outline, .. }
+        var names: List<List<u32>> = own part.names
+        file.names->reserve(names.len())
+        for let values = names->pop_first() {
+            var r: List<u32> = own values
+            if r.len() != 7 || usize(r[4]) >= roles.len() || usize(r[6]) > wire.types.len() {
+                return serde::invalid("Invalid name row")
+            }
+            let role: String = roles[usize(r[4])]
+            let target: u32 = r[5]
+            let t: u32 = r[6]
+            r->keep_first(4)
+            var name = Name{ range: own r, role: role.clone(), .. }
+            if target != 0 {
+                name.declaration = target - 1
+            }
+            if t != 0 {
+                name.type = wire.types[usize(t - 1)].clone()
+            }
+            file.names->push(own name)
+        }
+        rows.files->push(own file)
+    }
+    return rows
 }
 
 pub struct Outline implements serde::Serialize, serde::Deserialize {
@@ -101,7 +180,11 @@ fn symbol_kind(kind: String) u8 {
 
 fn symbols(items: []Outline, uri: String, nested: bool, out: mut String) {
     for item in items {
-        let label = "\"name\":${encode(item.name)},\"kind\":${symbol_kind(item.kind)}"
+        var name: String = item.name.clone()
+        if item.kind == "test" {
+            name = "test \"${item.name}\""
+        }
+        let label = "\"name\":${encode(name)},\"kind\":${symbol_kind(item.kind)}"
         let selection: String = encode(span(item.name_range))
         if nested {
             var children = ""
@@ -139,7 +222,10 @@ fn (n: Name).hover(d: ?Declaration, markdown: bool) String {
     var doc = ""
     if d != null {
         code = d.head.trim().clone()
-        doc = d.doc.trim().clone()
+        // Leading spaces can introduce a Markdown code example.
+        if d.doc.trim() != "" {
+            doc = d.doc.clone()
+        }
     }
     if n.type != null && n.type.trim() != "" {
         if code == "" {

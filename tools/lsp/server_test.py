@@ -37,25 +37,24 @@ def worker():
         assert job['names_of'] == [path]
         field = dict(name='left', kind='field', range=[1, 0, 1, 9], name_range=[1, 0, 1, 4], children=[])
         outline = dict(name='Pair', kind='type', range=[0, 0, 2, 0], name_range=[0, 6, 0, 10], children=[field])
-        decls = [dict(path=path, range=field['name_range'], kind='field', head='left: u32', doc='First item.'),
-                 dict(path=path, range=[2, 0, 2, 1], kind='parameter', head='p: ?Pair', doc=''),
-                 dict(path=None, range=None, kind='variant', head='Empty', doc='')]
-        rows = [dict(range=[4, 2, 4, 6], role='use', declaration=0, type='u32'),
-                dict(range=[4, 0, 4, 1], role='use', declaration=1, type='Pair'),
-                dict(range=[5, 0, 5, 5], role='use', declaration=2, type='Choice')]
+        decls = [dict(source=0, range=field['name_range'], kind='field', head='left: u32', doc='First item.'),
+                 dict(source=0, range=[2, 0, 2, 1], kind='parameter', head='p: ?Pair', doc=''),
+                 dict(source=None, range=None, kind='variant', head='Empty', doc='')]
+        types = ['u32', 'Pair', 'Choice']
+        rows = [[4, 0, 4, 1, 2, 2, 2], [4, 2, 4, 6, 2, 1, 1], [5, 0, 5, 5, 2, 3, 3]]
         for i, kind in enumerate(('function', 'method', 'local')):
             head = ('fn get<T>(item: T) T', 'fn (s: Box<T>).get() T', '  ')[i]
-            decls.append(dict(path=None, range=None, kind=kind, head=head, doc=''))
-            rows.append(dict(range=[6 + i, 0, 6 + i, 3], role='use', declaration=3 + i,
-                             type='u32' if i < 2 else None))
+            decls.append(dict(source=None, range=None, kind=kind, head=head, doc=''))
+            rows.append([6 + i, 0, 6 + i, 3, 2, 4 + i, 1 if i < 2 else 0])
         errors = []
         if 'bad' in text:
             errors.append(dict(path=path, range=[3, 0, 3, 3], name='oops', message='bad',
                                warning=False, related=[], edits=[]))
-            rows = [dict(range=[4, 0, 4, 1], role='unresolved', declaration=None, type=None)]
+            rows = [[4, 0, 4, 1, 0, 0, 0]]
             decls = []
-        files = [dict(path=path, names=sorted(rows, key=lambda row: row['range']), outline=[outline])]
-        print(json.dumps(dict(checked=True, errors=errors, names=dict(files=files, declarations=decls))))
+        files = [dict(path=path, names=rows, outline=[outline])]
+        print(json.dumps(dict(checked=True, errors=errors, names=dict(files=files, declarations=decls,
+                              sources=[dict(path=path, digest='')], types=types))))
         return
     if text in ('disk', 'disk-wait'):
         job['open'].append(dict(path=str(root / 'src' / 'nested' / 'src' / 'lib.kova')))

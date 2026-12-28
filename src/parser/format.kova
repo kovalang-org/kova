@@ -3456,7 +3456,7 @@ pub enum SurfaceKind {
     Builtin,
 }
 
-// Receives formatted public declarations and members, in source order.
+// Receives formatted declarations and members, in source order.
 pub interface SurfaceSink {
     fn (s: mut Self)->add(
         kind: SurfaceKind,
@@ -3470,156 +3470,199 @@ pub interface SurfaceSink {
     fn (s: mut Self)->function(fun: ast::Fn, start: u32, end: u32, text: String) !FormatError
 }
 
-// Gives the sink the public surface, without comments, bodies or the column limit.
+// Documentation shows the public surface. Editors also need private names
+// and the individual fields of an enum variant.
+pub enum Surface implements std::Equality {
+    Public,
+    All,
+}
+
+// Gives the sink declarations without comments, bodies or the column limit.
 pub fn surface(
     src: own diag::Source,
     lexed: own lexer::Lexed,
     file: ast::File,
+    scope: Surface,
     sink: mut SurfaceSink,
 ) !FormatError {
     var f = Formatter.init(own src, own lexed)
     f.lexed.comments->clear()
     f.flat_members = true
     for d in file.decls {
-        let at: ?u32 = public_start(d)
+        let at: ?u32 = surface_start(d, scope)
         if at == null {
             continue
         }
-        let foreign: ?ast::ForeignSide = foreign_side(d)
-        let js: bool = is_for_js(d)
-        var modifiers: usize = 0
-        if decl_public(d) {
-            modifiers += 1
-        }
-        if js {
-            modifiers += 2
-        }
-        if foreign != null {
-            for _ in foreign.header.words().split(" ") {
-                modifiers += 1
+        let result: !FormatError = f->surface_decl(file, d, at, scope, mut sink)
+        if result.error != null {
+            if scope == Surface.Public {
+                return result.error
             }
-        }
-        try f->seek(at, modifiers)
-        let start: u32 = f.next().start
-        var head = List<Doc>.new()
-        try f->decl_prefix(mut head, decl_public(d), foreign, js)
-        match d {
-            ast::Decl.Struct => {
-                let st: ast::Struct = d.value
-                try f->type_head(
-                    mut head,
-                    Tag.KwStruct,
-                    st.params,
-                    st.implements_,
-                    st.conditions,
-                    false,
-                )
-                let line: String = f->surface_line(own head)
-                try sink->add(SurfaceKind.Struct, null, st.name, start, st.end + 1, st.marks, line)
-                for field in st.fields {
-                    if !field.public {
-                        continue
-                    }
-                    try f->seek(field.name.start, 1)
-                    let field_start: u32 = f.next().start
-                    head = List<Doc>.new()
-                    try f->field_item(file.arena, mut head, field)
-                    let field_line: String = f->surface_line(own head)
-                    try sink->add(
-                        SurfaceKind.Field,
-                        st.name.text(f.src).clone(),
-                        field.name,
-                        field_start,
-                        f.last_end,
-                        [],
-                        field_line,
-                    )
-                }
-            }
-            ast::Decl.Enum => {
-                let en: ast::Enum = d.value
-                try f->type_head(
-                    mut head,
-                    Tag.KwEnum,
-                    en.params,
-                    en.implements_,
-                    en.conditions,
-                    false,
-                )
-                let line: String = f->surface_line(own head)
-                try sink->add(SurfaceKind.Enum, null, en.name, start, en.end + 1, [], line)
-                for variant in en.variants {
-                    try f->seek(variant.name.start, 0)
-                    head = List<Doc>.new()
-                    try f->variant_item(file.arena, mut head, variant)
-                    let item: String = f->surface_line(own head)
-                    try sink->add(
-                        SurfaceKind.Variant,
-                        en.name.text(f.src).clone(),
-                        variant.name,
-                        variant.name.start,
-                        f.last_end,
-                        [],
-                        item,
-                    )
-                }
-            }
-            ast::Decl.Interface => {
-                let it: ast::Interface = d.value
-                try f->interface_head(mut head, it)
-                let line: String = f->surface_line(own head)
-                try sink->add(SurfaceKind.Interface, null, it.name, start, it.end + 1, [], line)
-                for fun in it.fns {
-                    try f->seek(fun.start, 0)
-                    head = List<Doc>.new()
-                    try f->fn_head(mut head, fun)
-                    let item: String = f->surface_line(own head)
-                    try sink->add(
-                        SurfaceKind.Requirement,
-                        it.name.text(f.src).clone(),
-                        fun.name,
-                        fun.start,
-                        f.last_end,
-                        [],
-                        item,
-                    )
-                }
-            }
-            ast::Decl.Alias => {
-                try f->alias_decl(mut head, d.value)
-                let line: String = f->surface_line(own head)
-                try sink->add(SurfaceKind.Alias, null, d.value.name, start, f.last_end, [], line)
-            }
-            ast::Decl.Const => {
-                head->push(try f->const_decl(file.arena, d.value))
-                let line: String = f->surface_line(own head)
-                try sink->add(SurfaceKind.Const, null, d.value.name, start, f.last_end, [], line)
-            }
-            ast::Decl.Builtin => {
-                try f->builtin_decl(mut head, d.value)
-                let line: String = f->surface_line(own head)
-                try sink->add(SurfaceKind.Builtin, null, d.value.name, start, f.last_end, [], line)
-            }
-            ast::Decl.Func => {
-                let fun: ast::Fn = d.value
-                try f->fn_head(mut head, fun)
-                let end: u32
-                if fun.bodyless {
-                    end = fun.end
-                } else {
-                    end = fun.end + 1
-                }
-                let line: String = f->surface_line(own head)
-                try sink->function(fun, start, end, line)
-            }
-            ast::Decl.Test => return FormatError.Mismatch
+            // Recovery can leave one declaration out of step with its tokens.
+            // The next one seeks to its own start, independent of this one.
+            f.docs->clear()
         }
     }
 }
 
-// Of what a reader outside the module can use: other Kova code, or JavaScript.
-fn public_start(d: ast::Decl) ?u32 {
-    if !decl_public(d) && !is_for_js(d) {
+fn (f: mut Formatter)->surface_decl(
+    file: ast::File,
+    d: ast::Decl,
+    at: u32,
+    scope: Surface,
+    sink: mut SurfaceSink,
+) !FormatError {
+    let foreign: ?ast::ForeignSide = foreign_side(d)
+    let js: bool = is_for_js(d)
+    var modifiers: usize = 0
+    if decl_public(d) {
+        modifiers += 1
+    }
+    if js {
+        modifiers += 2
+    }
+    if foreign != null {
+        for _ in foreign.header.words().split(" ") {
+            modifiers += 1
+        }
+    }
+    try f->seek(at, modifiers)
+    let start: u32 = f.next().start
+    var head = List<Doc>.new()
+    try f->decl_prefix(mut head, decl_public(d), foreign, js)
+    match d {
+        ast::Decl.Struct => {
+            let st: ast::Struct = d.value
+            try f->type_head(
+                mut head,
+                Tag.KwStruct,
+                st.params,
+                st.implements_,
+                st.conditions,
+                false,
+            )
+            let line: String = f->surface_line(own head)
+            try sink->add(SurfaceKind.Struct, null, st.name, start, st.end + 1, st.marks, line)
+            try f->surface_fields(file.arena, st.name, st.fields, scope, mut sink)
+        }
+        ast::Decl.Enum => {
+            let en: ast::Enum = d.value
+            try f->type_head(mut head, Tag.KwEnum, en.params, en.implements_, en.conditions, false)
+            let line: String = f->surface_line(own head)
+            try sink->add(SurfaceKind.Enum, null, en.name, start, en.end + 1, [], line)
+            for variant in en.variants {
+                try f->seek(variant.name.start, 0)
+                head = List<Doc>.new()
+                let first: usize = f.ti
+                try f->variant_item(file.arena, mut head, variant)
+                let item: String = f->surface_line(own head)
+                try sink->add(
+                    SurfaceKind.Variant,
+                    en.name.text(f.src).clone(),
+                    variant.name,
+                    variant.name.start,
+                    f.last_end,
+                    [],
+                    item,
+                )
+                if scope == Surface.All && variant.fields.len() > 0 {
+                    f.ti = first
+                    try f->surface_fields(file.arena, variant.name, variant.fields, scope, mut sink)
+                }
+            }
+        }
+        ast::Decl.Interface => {
+            let it: ast::Interface = d.value
+            try f->interface_head(mut head, it)
+            let line: String = f->surface_line(own head)
+            try sink->add(SurfaceKind.Interface, null, it.name, start, it.end + 1, [], line)
+            for fun in it.fns {
+                try f->seek(fun.start, 0)
+                head = List<Doc>.new()
+                try f->fn_head(mut head, fun)
+                let item: String = f->surface_line(own head)
+                try sink->add(
+                    SurfaceKind.Requirement,
+                    it.name.text(f.src).clone(),
+                    fun.name,
+                    fun.start,
+                    f.last_end,
+                    [],
+                    item,
+                )
+            }
+        }
+        ast::Decl.Alias => {
+            try f->alias_decl(mut head, d.value)
+            let line: String = f->surface_line(own head)
+            try sink->add(SurfaceKind.Alias, null, d.value.name, start, f.last_end, [], line)
+        }
+        ast::Decl.Const => {
+            head->push(try f->const_decl(file.arena, d.value))
+            let line: String = f->surface_line(own head)
+            try sink->add(SurfaceKind.Const, null, d.value.name, start, f.last_end, [], line)
+        }
+        ast::Decl.Builtin => {
+            try f->builtin_decl(mut head, d.value)
+            let line: String = f->surface_line(own head)
+            try sink->add(SurfaceKind.Builtin, null, d.value.name, start, f.last_end, [], line)
+        }
+        ast::Decl.Func => {
+            let fun: ast::Fn = d.value
+            let end: u32
+            if fun.bodyless {
+                end = fun.end
+            } else {
+                end = fun.end + 1
+            }
+            let rendered: !FormatError = f->fn_head(mut head, fun)
+            if rendered.error != null {
+                // An incomplete signature still has a known prefix and body span.
+                if scope == Surface.All {
+                    try sink->function(fun, start, end, "")
+                }
+                return rendered.error
+            }
+            let line: String = f->surface_line(own head)
+            try sink->function(fun, start, end, line)
+        }
+        ast::Decl.Test => return FormatError.Mismatch
+    }
+}
+
+fn (f: mut Formatter)->surface_fields(
+    a: ast::Arena,
+    parent: ast::Name,
+    fields: []ast::Field,
+    scope: Surface,
+    sink: mut SurfaceSink,
+) !FormatError {
+    for field in fields {
+        var modifiers: usize = 0
+        if field.public {
+            modifiers = 1
+        } else if scope == Surface.Public {
+            continue
+        }
+        try f->seek(field.name.start, modifiers)
+        let start: u32 = f.next().start
+        var head = List<Doc>.new()
+        try f->field_item(a, mut head, field)
+        let line: String = f->surface_line(own head)
+        try sink->add(
+            SurfaceKind.Field,
+            parent.text(f.src).clone(),
+            field.name,
+            start,
+            f.last_end,
+            [],
+            line,
+        )
+    }
+}
+
+fn surface_start(d: ast::Decl, scope: Surface) ?u32 {
+    if scope == Surface.Public && !decl_public(d) && !is_for_js(d) {
         return null
     }
     match d {

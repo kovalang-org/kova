@@ -129,6 +129,8 @@ pub struct NamesTable {
     // By file in the order of the program, and in each by place.
     pub names: List<Name> = List<Name>.new(),
     pub declarations: List<NameDeclaration> = List<NameDeclaration>.new(),
+    // The worker needs the written heads but not another parse of their bodies.
+    pub bodies: Map<String, List<[2]u32>> = Map<String, List<[2]u32>>.new(),
 }
 
 // Join the readers before deciding whether the walk stands. A stopped walk can
@@ -427,21 +429,40 @@ fn (a: NameRow).before(b: NameRow) bool {
 // declarations are open: what is read here is read for no body.
 fn names_table(
     _: cells::Declarations,
-    files: mut List<NameSink>,
+    files: []NameSink,
     units: []tables::Unit,
     types: mut tables::TypeStore,
 ) NamesTable!tables::BodyError {
     var out = NamesTable{ .. }
     var functions = Map<u32, u32>.new()
     var sites = Map<NameSite, u32>.new()
-    for k, file in mut files {
+    var slots = Map<NameSite, u32>.new()
+    for sig in types.package_signatures() {
+        let source: tables::SourceRef = sig.callee.access.src
+        let index: ?u32 = source.declaration_unit()
+        if (
+            index != null
+            && files[usize(index)].enabled
+            && sig.name_start.written()
+            && !sig.callee.twin
+        ) {
+            slots->put(
+                NameSite{ src: source, start: sig.name_start.at(), kind: DeclarationKind.Function },
+                sig.callee.slot,
+            )
+        }
+    }
+    for k, file in files {
         if !file.enabled {
             continue
         }
         let src: diag::Source = units[k].src
         let here = tables::SourceRef.File{ index: u32(k) }
-        file->merge(src)
-        for row in file.rows {
+        var combined = NameSink{ file: src.name.clone(), enabled: true, .. }
+        combined->declarations(units[k], here, slots, types)
+        combined->take_names(src, file)
+        combined->merge(src)
+        for row in combined.rows {
             let word: String = src.text[usize(row.start)..<usize(row.end)]
             var to: ?u32 = null
             var role: NameRole = row.role
@@ -565,6 +586,15 @@ fn names_table(
                     type: own shown,
                 },
             )
+        }
+    }
+    for entry in sites.entries() {
+        let index: ?u32 = entry.key.src.declaration_unit()
+        if index != null {
+            let u: tables::Unit = units[usize(index)]
+            if !out.bodies.contains(u.src.name) {
+                out.bodies->put(u.src.name.clone(), body_spans(u))
+            }
         }
     }
     return out

@@ -28,11 +28,11 @@ fn (r: WorkerRequest).requested(name: String) bool {
     return false
 }
 
-fn role_of(role: checker::NameRole) String {
+fn role_of(role: checker::NameRole) u32 {
     match role {
-        checker::NameRole.Declaration => return "declaration"
-        checker::NameRole.Use => return "use"
-        checker::NameRole.Unresolved => return "unresolved"
+        checker::NameRole.Declaration => return 1
+        checker::NameRole.Use => return 2
+        checker::NameRole.Unresolved => return 0
     }
 }
 
@@ -117,8 +117,9 @@ fn locate(
     d: checker::NameDeclaration,
     src: diag::Source,
     file: String,
-    out: mut lsp::Declaration,
-    digests: mut Map<String, String>,
+    out: mut lsp::PackedDeclaration,
+    sources: mut List<lsp::NameSource>,
+    indices: mut Map<String, usize>,
 ) {
     if d.start == null {
         return
@@ -132,11 +133,11 @@ fn locate(
     if end == usize(offset) {
         return
     }
-    if !digests.contains(file) {
-        digests->put(file.clone(), lsp::text_digest(src.text))
+    if !indices.contains(file) {
+        indices->put(file.clone(), sources.len())
+        sources->push(lsp::NameSource{ path: file.clone(), digest: lsp::text_digest(src.text) })
     }
-    out.digest = digests.at(file).clone()
-    out.path = file.clone()
+    out.source = indices.at(file)
     out.range = worker_range(src, offset, u32(end))
 }
 
@@ -147,69 +148,123 @@ fn (snapshot: FixSnapshot).worker_names(
     wanted: checker::NamesOf,
     library: ?StdInputs,
     io: std::Io,
-) ?lsp::Names {
-    var out = lsp::Names{ .. }
+) ?lsp::PackedNames {
+    var out = lsp::PackedNames{ .. }
     var indices = Map<String, usize>.new()
     match wanted {
         checker::NamesOf.Files => {
             for name in wanted.names {
                 indices->put(name.clone(), out.files.len())
                 out.files->push(
-                    lsp::NamedFile{ path: document_name(path::resolve(name, dir), files), .. },
+                    lsp::PackedFile{ path: document_name(path::resolve(name, dir), files), .. },
                 )
             }
         }
         _ => return null
     }
-    if snapshot.names == null {
-        return out
-    }
+    var parts = Map<String, HeadFile>.new()
     var sources = Map<String, usize>.new()
     for i, src in snapshot.sources {
         if !src.in_std || wanted.wants(src.name) {
             sources->put(src.name.clone(), i)
         }
     }
-    var digests = Map<String, String>.new()
+    for entry in indices.entries() {
+        parts->put(
+            out.files[entry.value].path.clone(),
+            HeadFile{ source: sources.get(entry.key), outline: entry.value, .. },
+        )
+    }
+    var destinations = Map<String, usize>.new()
     var copies = Map<String, diag::Source>.new()
     let cache: ?String = copies_for(library, io)
-    for d in snapshot.names.declarations {
-        var item = lsp::Declaration{ kind: d.kind.label(), .. }
-        if d.in_std && d.start != null && cache != null {
-            if copies.len() == 0 && trim_copies(cache, io).error != null {}
-            if !copies.contains(d.file) {
-                let source: ?diag::Source!std::IoError = std_copy(d.file, cache, io)
-                if source.error == null && source != null {
-                    copies->put(d.file.clone(), own source)
+    if snapshot.names != null {
+        for d in snapshot.names.declarations {
+            var item = lsp::PackedDeclaration{ kind: d.kind.label(), .. }
+            if d.in_std && d.start != null && cache != null {
+                if copies.len() == 0 && trim_copies(cache, io).error != null {}
+                if !copies.contains(d.file) {
+                    let source: ?diag::Source!std::IoError = std_copy(d.file, cache, io)
+                    if source.error == null && source != null {
+                        copies->put(d.file.clone(), own source)
+                    }
                 }
+                let src: ?diag::Source = copies.get(d.file)
+                if src != null {
+                    locate(d, src, src.name, mut item, mut out.sources, mut destinations)
+                }
+            } else if !d.in_std && sources.contains(d.file) {
+                let src: diag::Source = snapshot.sources[sources.at(d.file)]
+                locate(
+                    d,
+                    src,
+                    document_name(diagnostic_path(dir, d.file, deps), files),
+                    mut item,
+                    mut out.sources,
+                    mut destinations,
+                )
             }
-            let src: ?diag::Source = copies.get(d.file)
-            if src != null {
-                locate(d, src, src.name, mut item, mut digests)
+            if (
+                item.source != null
+                && d.start != null
+                && d.kind != checker::DeclarationKind.Local
+                && d.kind != checker::DeclarationKind.TypeParameter
+            ) {
+                let path: String = out.sources[item.source].path
+                if !parts.contains(path) {
+                    var part = HeadFile{ .. }
+                    if d.in_std {
+                        part.library = d.file.clone()
+                    } else {
+                        part.source = sources.get(d.file)
+                    }
+                    parts->put(path.clone(), own part)
+                }
+                parts->at(path).wanted->put(d.start, out.declarations.len())
             }
-        } else if !d.in_std && sources.contains(d.file) {
-            let src: diag::Source = snapshot.sources[sources.at(d.file)]
-            locate(
-                d,
-                src,
-                document_name(diagnostic_path(dir, d.file, deps), files),
-                mut item,
-                mut digests,
+            out.declarations->push(own item)
+        }
+        var types = Map<String, u32>.new()
+        for row in snapshot.names.names {
+            let src: diag::Source = snapshot.sources[sources.at(row.file)]
+            let i: usize = indices.at(row.file)
+            var values: List<u32> = worker_range(src, row.start, row.end)
+            values->push(role_of(row.role))
+            var target: u32 = 0
+            if row.declaration != null {
+                target = row.declaration + 1
+            }
+            values->push(target)
+            var t: u32 = 0
+            if row.type != null {
+                if !types.contains(row.type) {
+                    out.types->push(row.type.clone())
+                    types->put(row.type.clone(), u32(out.types.len()))
+                }
+                t = types.at(row.type)
+            }
+            values->push(t)
+            out.files[i].names->push(own values)
+        }
+    }
+    for entry in parts.entries() {
+        let part: HeadFile = entry.value
+        if part.source != null {
+            let src: diag::Source = snapshot.sources[part.source]
+            if snapshot.names != null && snapshot.names.bodies.contains(src.name) {
+                part.describe(src, snapshot.names.bodies.at(src.name), mut out)
+            } else {
+                part.describe(src, [], mut out)
+            }
+        } else if part.library != null {
+            part.describe(copies.at(part.library), [], mut out)
+        } else if files.contains(entry.key) {
+            part.describe(
+                diag::Source.init(entry.key.clone(), files.at(entry.key).text.clone()),
+                [],
+                mut out,
             )
         }
-        out.declarations->push(own item)
-    }
-    for row in snapshot.names.names {
-        let src: diag::Source = snapshot.sources[sources.at(row.file)]
-        let i: usize = indices.at(row.file)
-        out.files[i].names->push(
-            lsp::Name{
-                range: worker_range(src, row.start, row.end),
-                role: role_of(row.role),
-                declaration: row.declaration,
-                type: row.type.clone(),
-            },
-        )
     }
     return out
 }

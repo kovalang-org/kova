@@ -101,7 +101,7 @@ class Client:
             sent = self.pending.pop(msg['id'], None)
             if not sent or ('result' in msg) == ('error' in msg):
                 raise ValueError(f'unexpected or duplicate reply: {msg}')
-            if sent in ('textDocument/hover', 'textDocument/definition'):
+            if sent in ('textDocument/hover', 'textDocument/definition', 'textDocument/documentSymbol'):
                 self.answers[msg['id']] = msg
             if sent == 'initialize':
                 caps = msg['result']['capabilities']
@@ -150,12 +150,12 @@ class Client:
                 break
             self.dispatch(msg)
 
-    def start(self):
+    def start(self, **text_capabilities):
         workspace = dict(configuration=True)
         if self.watch:
             workspace['didChangeWatchedFiles'] = dict(dynamicRegistration=True, relativePatternSupport=True)
         capabilities = dict(workspace=workspace, window=dict(workDoneProgress=True),
-                            textDocument=dict(synchronization=dict(didSave=True),
+                            textDocument=dict(**text_capabilities, synchronization=dict(didSave=True),
                                               publishDiagnostics=dict(versionSupport=True)))
         self.request('initialize', processId=os.getpid(), rootUri=self.root.as_uri(), capabilities=capabilities)
         self.pump(10, lambda: not self.pending)
@@ -179,12 +179,12 @@ class Client:
 
 
 @contextmanager
-def editor(kova, root, watch):
+def editor(kova, root, watch, **text_capabilities):
     with subprocess.Popen([kova, 'lsp'], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           start_new_session=True) as process:
         client = Client(process, root, watch)
         try:
-            client.start()
+            client.start(**text_capabilities)
             yield client
             client.finish()
         finally:

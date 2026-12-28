@@ -189,6 +189,13 @@ fn last(xs: []u32) ?u32 {
 
 type Amount = u32
 
+pub enum Shipment {
+    Empty,
+    Sent {
+        weight: u32,
+    },
+}
+
 const COUNT: usize = 2
 
 pub interface Figure extends face::Shape {
@@ -432,6 +439,11 @@ def wrong_rows(text, source):
         return text.index(left + right) + len(left)
 
     if source == BROKEN:
+        for name in ('bad: fn', 'n: Amount'):
+            at = source.index(name)
+            want = f'declares local {name.split(":")[0]} {ROWS}:{at} : -'
+            if rows.get(at) != want:
+                yield f'at {name!r}: expected {want}, got {rows.get(at)}'
         for mark in ('|Amount) Missing', '|Missing =', '|Amount = Amount(1)', '|Amount(1)', '|MissingBound',
                      'Pair{ |area: null, a:', 'area: null, |a: 1', '|missing: null', 'gone = Pair{ |a:', 'gone.|a}',
                      'dropped = Reply<u32>.|Right', 'Right{ |part: 9', 'Pair{ |a: 3 }', 'a: 4, |a: 5'):
@@ -477,7 +489,26 @@ def wrong_rows(text, source):
     count = target('constant', 'COUNT', 'const |COUNT:', 'usize')
     amount = target('type', 'Amount', 'type |Amount =', 'u32')
     parcel = target('type', 'Parcel', 'struct |Parcel<', 'Parcel<u32>')
+    for mark, kind, name, ty in [
+            ('fn |first<', 'fn', 'app::use::first', '-'),
+            ('first<T>(|xs:', 'local', 'xs', '[]T'),
+            ('type |Amount =', 'type', 'Amount', '-'),
+            ('enum |Shipment', 'type', 'Shipment', '-'),
+            ('Shipment {\n    |Empty,', 'variant', 'Empty', '-'),
+            ('|Sent {', 'variant', 'Sent', '-'),
+            ('|weight:', 'field', 'weight', '-'),
+            ('const |COUNT:', 'constant', 'COUNT', '-'),
+            ('interface |Figure', 'type', 'Figure', '-'),
+            ('Self).|label', 'fn', 'label', '-'),
+            ('struct |Parcel', 'type', 'Parcel', '-'),
+            ('|value: Item,', 'field', 'value', '-'),
+            ('apply(small, fn(|x: u32) u32 {', 'local', 'x', 'u32')]:
+        want = target(kind, name, mark, ty, 'declares')
+        got = rows.get(offset(mark))
+        if got != want:
+            yield f'at {mark!r}: expected {want}, got {got}'
     for mark, want in [
+            ('in |xs {\n    return xs', target('local', 'xs', 'first<T>(|xs:', '[]T')),
             ('Answer.|Left =>', target('variant', 'Left', '|Left {', 'Reply<u32>')),
             ('NotFound => return r.|part', target('field', 'part', '|part: T,', 'u32')),
             ('own tree.|value', target('field', 'value', '|value: String,', 'String')),
@@ -487,8 +518,8 @@ def wrong_rows(text, source):
             ('tree.|value.len()', target('field', 'value', '|value: String,', 'String')),
             ('result = p.|area', target('field', 'area', '|area: ?u32', '?u32')),
             ('p.|area = null', target('field', 'area', '|area: ?u32', '?u32')),
-            ('= Reply<u32>.|Empty', target('variant', 'Empty', '|Empty,', 'Reply<u32>')),
-            ('Reply<u32>.|Empty =>', target('variant', 'Empty', '|Empty,', 'Reply<u32>')),
+            ('= Reply<u32>.|Empty', target('variant', 'Empty', 'Reply<T> {\n    |Empty,', 'Reply<u32>')),
+            ('Reply<u32>.|Empty =>', target('variant', 'Empty', 'Reply<T> {\n    |Empty,', 'Reply<u32>')),
             ('Reply<T>.|Left{', target('variant', 'Left', '|Left {', 'Reply<T>')),
             ('Reply<u32>.|Left =>', target('variant', 'Left', '|Left {', 'Reply<u32>')),
             ('Reply<u32>.|Right{', target('variant', 'Right', '|Right {', 'Reply<u32>')),

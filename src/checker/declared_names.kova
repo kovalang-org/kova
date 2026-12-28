@@ -1,0 +1,243 @@
+//! Fill in declarations even when a head or body couldn't be checked. The walk's
+//! rows go last so a successful binding supplies its type and identity.
+import kova_compiler::ast
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::tables
+
+fn (s: mut NameSink)->declare(
+    src: diag::Source,
+    here: tables::SourceRef,
+    name: ast::Name,
+    kind: DeclarationKind,
+) {
+    if name.text(src) != "_" {
+        s->note(
+            src,
+            name,
+            NameRole.Declaration,
+            NameTarget.Written{ src: here, start: cells::Place.of(name.start), kind: kind },
+            checked::ERR,
+        )
+    }
+}
+
+fn (s: mut NameSink)->binding(src: diag::Source, name: ast::Name, t: checked::Type) {
+    if name.text(src) != "_" {
+        s->note(src, name, NameRole.Declaration, NameTarget.Local{ start: name.start }, t)
+    }
+}
+
+fn (s: mut NameSink)->function_declarations(
+    src: diag::Source,
+    here: tables::SourceRef,
+    f: ast::Fn,
+    slots: Map<NameSite, u32>,
+    types: tables::TypeStore,
+) {
+    if f.synthetic_twin || f.is_compiler(src) {
+        return
+    }
+    for p in f.type_params {
+        s->declare(src, here, p.name, DeclarationKind.TypeParameter)
+    }
+    let slot: ?u32 = slots.get(
+        NameSite{ src: here, start: f.name.start, kind: DeclarationKind.Function },
+    )
+    if f.operator == null {
+        if slot != null {
+            s->note(
+                src,
+                f.name,
+                NameRole.Declaration,
+                NameTarget.Function{ slot: slot },
+                checked::ERR,
+            )
+        } else {
+            s->declare(src, here, f.name, DeclarationKind.Function)
+        }
+    }
+    let sig: ?tables::SignatureRow
+    if slot != null {
+        sig = types.package_signature(slot)
+    } else {
+        sig = null
+    }
+    let view: ?ast::Name = f.view
+    if view != null && view.text(src) != "_" {
+        s->note(src, view, NameRole.Unresolved, NameTarget.Unknown, checked::ERR)
+    }
+    for i, p in f.params {
+        var t: checked::Type = checked::ERR
+        if sig != null && i < sig.callee.types.params.len() {
+            t = sig.callee.types.params[i].type
+            if view != null && sig.callee.view == u32(i) && p.name.text(src) != "_" {
+                s->note(src, view, NameRole.Use, NameTarget.Local{ start: p.name.start }, t)
+            }
+        }
+        s->binding(src, p.name, t)
+    }
+}
+
+// Only a unique method of this very declaration can be the end named in the mark.
+fn (s: mut NameSink)->used_up_names(
+    src: diag::Source,
+    here: tables::SourceRef,
+    st: ast::Struct,
+    types: tables::TypeStore,
+) {
+    for mark in st.marks {
+        if mark.name.text(src) != "used_up" {
+            continue
+        }
+        for arg in mark.args {
+            if arg.text != null {
+                continue
+            }
+            var slot: ?u32 = null
+            for sig in types.package_signatures() {
+                let f: tables::Callee = sig.callee
+                if !f.on_value || f.owner == null || f.short != arg.name.text(src) || f.twin {
+                    continue
+                }
+                let row: tables::TypeRow = types.row(f.owner)
+                if (
+                    row.src == here
+                    && row.name_start.written()
+                    && row.name_start.at() == st.name.start
+                ) {
+                    if slot != null {
+                        slot = null
+                        break
+                    }
+                    slot = f.slot
+                }
+            }
+            if slot != null {
+                s->note(
+                    src,
+                    arg.name,
+                    NameRole.Use,
+                    NameTarget.Function{ slot: slot },
+                    checked::ERR,
+                )
+            } else {
+                s->note(src, arg.name, NameRole.Unresolved, NameTarget.Unknown, checked::ERR)
+            }
+        }
+    }
+}
+
+fn (s: mut NameSink)->declarations(
+    u: tables::Unit,
+    here: tables::SourceRef,
+    slots: Map<NameSite, u32>,
+    types: tables::TypeStore,
+) {
+    let src: diag::Source = u.src
+    for d in u.file.decls {
+        match d {
+            ast::Decl.Struct => {
+                s->declare(src, here, d.value.name, DeclarationKind.Type)
+                for p in d.value.params {
+                    s->declare(src, here, p.name, DeclarationKind.TypeParameter)
+                }
+                for field in d.value.fields {
+                    s->declare(src, here, field.name, DeclarationKind.Field)
+                }
+                if src.in_std {
+                    s->used_up_names(src, here, d.value, types)
+                }
+            }
+            ast::Decl.Enum => {
+                s->declare(src, here, d.value.name, DeclarationKind.Type)
+                for p in d.value.params {
+                    s->declare(src, here, p.name, DeclarationKind.TypeParameter)
+                }
+                for v in d.value.variants {
+                    s->declare(src, here, v.name, DeclarationKind.Variant)
+                    for field in v.fields {
+                        s->declare(src, here, field.name, DeclarationKind.Field)
+                    }
+                }
+            }
+            ast::Decl.Interface => {
+                s->declare(src, here, d.value.name, DeclarationKind.Type)
+                for f in d.value.fns {
+                    s->function_declarations(src, here, f, slots, types)
+                }
+            }
+            ast::Decl.Func => s->function_declarations(src, here, d.value, slots, types)
+            ast::Decl.Test => {
+                for p in d.value.params {
+                    s->binding(src, p.name, checked::ERR)
+                }
+            }
+            ast::Decl.Alias => s->declare(src, here, d.value.name, DeclarationKind.Type)
+            ast::Decl.Const => s->declare(src, here, d.value.name, DeclarationKind.Constant)
+            ast::Decl.Builtin => {}
+        }
+    }
+    let a: ast::Arena = u.file.arena
+    for stmt in a.all_statements() {
+        match stmt {
+            ast::Stmt.Local => s->binding(src, stmt.value.name, checked::ERR)
+            ast::Stmt.For => {
+                let h: ast::ForHeader = stmt.value.header
+                match h {
+                    ast::ForHeader.Each => {
+                        if h.value.position != null {
+                            s->binding(src, h.value.position, checked::ERR)
+                        }
+                        s->binding(src, h.value.item, checked::ERR)
+                    }
+                    ast::ForHeader.Range => s->binding(src, h.value.counter, checked::ERR)
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for expr in a.all_exprs() {
+        match expr.kind {
+            ast::ExprKind.Anon => {
+                for p in a.anon_params.get(expr.kind.value.params) {
+                    s->binding(src, p.name, checked::ERR)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// A slice can leave bodies unread. Include those too, but never a synthetic
+// twin or the missing close of an unfinished block.
+fn body_spans(u: tables::Unit) List<[2]u32> {
+    var spans = List<[2]u32>.new()
+    var after: u32 = 0
+    for d in u.file.decls {
+        let span: [2]u32
+        match d {
+            ast::Decl.Func => {
+                if d.value.bodyless || d.value.local != null || d.value.synthetic_twin {
+                    continue
+                }
+                span = [d.value.open, d.value.end]
+            }
+            ast::Decl.Test => span = [d.value.open, d.value.end]
+            _ => continue
+        }
+        if (
+            span[0] >= after
+            && span[0] < span[1]
+            && usize(span[1]) < u.src.text.len()
+            && u.src.text[usize(span[0])] == '{'
+            && u.src.text[usize(span[1])] == '}'
+        ) {
+            spans->push(span)
+            after = span[1] + 1
+        }
+    }
+    return spans
+}

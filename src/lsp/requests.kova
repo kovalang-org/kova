@@ -107,24 +107,38 @@ fn (s: mut Server)->enqueue(
                 reply(id, "null", io)
                 return
             }
+            let outline: bool = method == "textDocument/documentSymbol"
             var cached = false
             if name_request(method) {
                 if s.projects[i].fixture() || !path.ends_with(".kova") {
                     reply(id, "null", io)
                     return
                 }
-                s.projects[i].focus = path.clone()
-                cached = (s.watching || s.projects[i].library) && s.projects[i].has_names(path)
-                if (
-                    !cached
-                    && (
-                        !s.projects[i].coverage.contains(path) || s.projects[i].schedule.due != null
-                    )
-                ) {
-                    s.projects[i].schedule->change(now, true)
+                cached = (
+                    (outline || s.watching || s.projects[i].library)
+                    && s.projects[i].has_names(path)
+                )
+                if !outline {
+                    s.projects[i].focus = path.clone()
+                    if (
+                        !cached
+                        && (
+                            !s.projects[i].coverage.contains(path)
+                            || s.projects[i].schedule.due != null
+                        )
+                    ) {
+                        s.projects[i].schedule->change(now, true)
+                    }
                 }
             }
-            let ticket: Ticket = s.projects[i]->ticket(s.watching, now)
+            // Symbols depend only on this buffer. Reuse a current check,
+            // but don't schedule one or force bodies on later edits.
+            let ticket: Ticket
+            if outline {
+                ticket = Ticket{ revision: s.projects[i].revision, check: 0 }
+            } else {
+                ticket = s.projects[i]->ticket(s.watching, now)
+            }
             if (
                 method == "textDocument/codeAction"
                 && (s.projects[i].fixture() || !wants_fixes(params))
@@ -151,9 +165,7 @@ fn (s: mut Server)->enqueue(
                 }
             }
             if (
-                name_request(method)
-                && method != "textDocument/documentSymbol"
-                && !position(params.get("position"), mut req.range)
+                name_request(method) && !outline && !position(params.get("position"), mut req.range)
             ) {
                 fail(id, -32602, "Expected position", io)
                 return
@@ -202,6 +214,11 @@ fn (p: mut Project)->next(
     }
     for p.waiting.len() != 0 && p.schedule.ready(p.waiting[0].ticket) {
         let req: Request = p.waiting->remove_at(0)
+        if req.method == "textDocument/documentSymbol" {
+            let place = Place{ path: req.path.clone(), range: List<u32>.new() }
+            p.active = own req
+            return p.request("outline", platform, own place)
+        }
         if name_request(req.method) {
             reply(req.id, p.name_result(req, copies, io), io)
             continue
@@ -237,7 +254,7 @@ fn (p: mut Project)->next(
             p.coverage->add(p.focus.clone())
         }
         for req in p.waiting {
-            if name_request(req.method) {
+            if name_request(req.method) && req.method != "textDocument/documentSymbol" {
                 p.coverage->add(req.path.clone())
             }
         }
@@ -282,7 +299,15 @@ fn (p: mut Project)->respond(output: own String, io: std::Io) {
         }
         return
     }
-    if req.method == "textDocument/formatting" {
+    if req.method == "textDocument/documentSymbol" {
+        let file: PackedFile!serde::DocumentError = json::deserialize<PackedFile>(own output)
+        if file.error == null && valid_outline(file.outline) {
+            var out = ""
+            symbols(file.outline, p.open.at(req.path).uri, p.support.nested, mut out)
+            reply(req.id, "[${out}]", io)
+            return
+        }
+    } else if req.method == "textDocument/formatting" {
         let result: Formatted!serde::DocumentError = json::deserialize<Formatted>(own output)
         if result.error == null {
             if result.text == null {

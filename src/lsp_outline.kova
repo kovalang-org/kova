@@ -1,0 +1,278 @@
+//! The check keeps source offsets, not syntax trees. Read just the files
+//! containing requested names, including installed sources and unprojected tests.
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::lsp
+import kova_compiler::parser
+
+struct HeadFile {
+    source: ?usize = null,
+    library: ?String = null,
+    outline: ?usize = null,
+    wanted: Map<u32, usize> = Map<u32, usize>.new(),
+}
+
+struct Head {
+    lead: u32,
+    end: u32,
+    text: String = "",
+    doc: String = "",
+}
+
+struct Heads implements parser::SurfaceSink {
+    src: diag::Source,
+    wanted: Map<u32, usize>,
+    outlining: bool,
+    items: Map<u32, Head> = Map<u32, Head>.new(),
+}
+
+fn (h: mut Heads)->record(
+    kind: ApiKind,
+    name: ast::Name,
+    lead: u32,
+    end: u32,
+    marks: []ast::Mark,
+    text: String,
+) {
+    if !h.wanted.contains(name.start) {
+        if h.outlining {
+            h.items->put(name.start, Head{ lead: lead, end: end, .. })
+        }
+        return
+    }
+    let comments: DocComments = declaration_comments(h.src, lead, marks)
+    h.items->put(
+        name.start,
+        Head{
+            lead: lead,
+            end: end,
+            text: declaration_head(h.src, kind, name.text(h.src), text),
+            doc: comments.lines.join("\n"),
+        },
+    )
+}
+
+fn (h: mut Heads)->add(
+    kind: parser::SurfaceKind,
+    _: ?String,
+    name: ast::Name,
+    lead: u32,
+    end: u32,
+    marks: []ast::Mark,
+    text: String,
+) !parser::FormatError {
+    h->record(api_kind(kind), name, lead, end, marks, text)
+}
+
+fn (h: mut Heads)->function(f: ast::Fn, lead: u32, end: u32, text: String) !parser::FormatError {
+    h->record(ApiKind.Function, f.name, lead, end, f.marks, text)
+}
+
+fn (part: HeadFile).describe(source: diag::Source, skips: [][2]u32, out: mut lsp::PackedNames) {
+    var src: diag::Source = source.clone()
+    if part.library != null {
+        src.in_std = true
+        if !part.library.trim_prefix("std/").contains("/") {
+            src.module = "std"
+        }
+    }
+    var lexed: lexer::Lexed = lexer::tokenize_skipping(src.text, skips)
+    // The normal parser reports an unfinished fence instead of reading the
+    // file. In the editor, keep the declarations before that last token.
+    if lexed.tokens.len() >= 2 {
+        let last: usize = lexed.tokens.len() - 2
+        let tag: lexer::Tag = lexed.tokens[last].tag
+        if tag == lexer::Tag.UnterminatedFencedString || tag == lexer::Tag.ForeignString {
+            lexed.tokens[last].tag = lexer::Tag.Invalid
+        }
+    }
+    var diags = diag::DiagnosticList{ .. }
+    var workspace = parser::ParseWorkspace.new()
+    let library: bool = src.in_std
+    let file: ast::File!parser::Error = workspace->parse(
+        mut src,
+        mut lexed.tokens,
+        mut diags,
+        library,
+        parser::Habits.all(),
+    )
+    if file.error != null {
+        return
+    }
+    var heads = Heads{
+        src: own src,
+        wanted: part.wanted.clone(),
+        outlining: part.outline != null,
+        ..
+    }
+    // A recovered tree need not match the tokens. Never make the outline
+    // depend on the formatter being able to consume it.
+    let rendered: !parser::FormatError = parser::surface(
+        heads.src.clone(),
+        lexed.clone(),
+        file,
+        parser::Surface.All,
+        mut heads,
+    )
+    if rendered.error != null {}
+    if part.outline != null {
+        heads.outline(file, lexed.tokens, mut out.files[part.outline].outline)
+    }
+    for entry in part.wanted.entries() {
+        let head: ?Head = heads.items.get(entry.key)
+        if head == null {
+            continue
+        }
+        let i: usize = entry.value
+        out.declarations[i].head = head.text.clone()
+        out.declarations[i].doc = head.doc.clone()
+    }
+}
+
+fn (h: Heads).symbol(kind: String, name: ast::Name, lead: u32, end: u32) lsp::Outline {
+    let text: String = name.text(h.src)
+    let head: ?Head = h.items.get(name.start)
+    let last: u32 = name.start + u32(text.len())
+    let range: List<u32>
+    if head != null {
+        range = worker_range(h.src, head.lead, head.end)
+    } else {
+        var stop: u32 = end
+        if stop < last {
+            stop = last
+        }
+        if usize(stop) > h.src.text.len() {
+            stop = u32(h.src.text.len())
+        }
+        range = worker_range(h.src, lead, stop)
+    }
+    return lsp::Outline{
+        range: own range,
+        name_range: worker_range(h.src, name.start, last),
+        name: text.clone(),
+        kind: kind.clone(),
+        ..
+    }
+}
+
+fn (h: Heads).fields(fields: []ast::Field, item: mut lsp::Outline) {
+    for field in fields {
+        if (
+            !field.name.spelling.is_source_span(
+                field.name.start,
+                field.name.start + u32(field.name.text(h.src).len()),
+            )
+        ) {
+            continue
+        }
+        item.children->push(h.symbol("field", field.name, field.name.start, field.mark_at))
+    }
+}
+
+fn (h: Heads).method(f: ast::Fn) lsp::Outline {
+    var end: u32 = f.end
+    if !f.bodyless {
+        end += 1
+    }
+    var item: lsp::Outline = h.symbol("function", f.name, f.start, end)
+    if f.owner != null {
+        item.kind = "method"
+        let owner: String = ast::attachment_base(f.owner.text(h.src))
+        if owner != "Self" {
+            item.name = "${owner}.${item.name}"
+        }
+    }
+    return item
+}
+
+fn (h: Heads).outline(file: ast::File, tokens: []lexer::Token, items: mut List<lsp::Outline>) {
+    var token: usize = 0
+    for d in file.decls {
+        match d {
+            ast::Decl.Struct => {
+                var item: lsp::Outline = h.symbol(
+                    "struct",
+                    d.value.name,
+                    d.value.start,
+                    d.value.end + 1,
+                )
+                h.fields(d.value.fields, mut item)
+                items->push(own item)
+            }
+            ast::Decl.Enum => {
+                var item: lsp::Outline = h.symbol(
+                    "enum",
+                    d.value.name,
+                    d.value.start,
+                    d.value.end + 1,
+                )
+                for v in d.value.variants {
+                    var end: u32 = v.name.spelling.end
+                    if v.fields.len() != 0 {
+                        end = v.fields[v.fields.len() - 1].mark_at
+                    }
+                    var variant: lsp::Outline = h.symbol("variant", v.name, v.name.start, end)
+                    h.fields(v.fields, mut variant)
+                    item.children->push(own variant)
+                }
+                items->push(own item)
+            }
+            ast::Decl.Interface => {
+                var item: lsp::Outline = h.symbol(
+                    "interface",
+                    d.value.name,
+                    d.value.start,
+                    d.value.end + 1,
+                )
+                for f in d.value.fns {
+                    item.children->push(h.method(f))
+                }
+                items->push(own item)
+            }
+            ast::Decl.Func => {
+                if d.value.operator == null && !d.value.is_compiler(h.src) {
+                    items->push(h.method(d.value))
+                }
+            }
+            ast::Decl.Const => {
+                items->push(
+                    h.symbol(
+                        "constant",
+                        d.value.name,
+                        d.value.start,
+                        h.src.line_span(d.value.name.start)[1],
+                    ),
+                )
+            }
+            ast::Decl.Alias => {
+                items->push(
+                    h.symbol(
+                        "type",
+                        d.value.name,
+                        d.value.start,
+                        h.src.line_span(d.value.name.start)[1],
+                    ),
+                )
+            }
+            ast::Decl.Test => {
+                let t: ast::Test = d.value
+                for token < tokens.len() && tokens[token].start < t.name_start {
+                    token += 1
+                }
+                if token < tokens.len() && tokens[token].start == t.name_start {
+                    items->push(
+                        lsp::Outline{
+                            range: worker_range(h.src, t.start, t.end + 1),
+                            name_range: worker_range(h.src, t.name_start, tokens[token].end),
+                            name: t.name.clone(),
+                            kind: "test",
+                            ..
+                        },
+                    )
+                }
+            }
+            ast::Decl.Builtin => {}
+        }
+    }
+}
