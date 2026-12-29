@@ -13,8 +13,9 @@ import scoreboard_inputs as inputs
 # One row per workload: the single-input `*-main` programs with a qualified hand-written C port.
 ROWS = tuple(keys[0] for _, name, keys in inputs.packages()
              if keys == [f'{name}-main'] and name in inputs.HANDWRITTEN)
-LANES = ('native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go')
-NAMES = {'native': 'Kova', 'c-handwritten': 'C', 'cpp': 'C++', 'rust': 'Rust', 'zig-port': 'Zig', 'go': 'Go'}
+LANES = ('native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go', 'blood')
+NAMES = {'native': 'Kova', 'c-handwritten': 'C', 'cpp': 'C++', 'rust': 'Rust', 'zig-port': 'Zig', 'go': 'Go',
+         'blood': 'Blood'}
 # The lanes of a receipt that doesn't list its own (config `lanes`): one from before C++ and Zig joined.
 FIRST_LANES = ('native', 'c-handwritten', 'rust', 'go')
 WORDS = {2: 'two', 3: 'three', 4: 'four', 5: 'five', 6: 'six', 7: 'seven'}
@@ -27,6 +28,8 @@ CHECKS = {
     'zig-port': 'Zig, built ReleaseSafe, checks integer overflow, bounds, unwrapped nulls, narrowing conversions, '
                 'access to an inactive union field and division by zero.',
     'go': 'Go checks bounds, nil pointers and division by zero; integer overflow wraps.',
+    'blood': 'Blood checks bounds, integer overflow, shift amounts and division by zero; narrowing integer '
+             'conversions wrap.',
     'c-handwritten': 'C checks nothing.',
     'cpp': 'C++ checks nothing either: libstdc++\'s assertions (`_GLIBCXX_ASSERTIONS`) are off, as in an ordinary '
            'release build.',
@@ -49,7 +52,7 @@ SMALL_RSS_KIB = 4 * 1024
 # What a headline run calls, with what provides it: it refuses to start without one, rather than publish a page short a
 # lane.
 TOOLS = {'clang': 'Clang', 'clang++': 'Clang', 'cargo': 'Rust with Cargo', 'rustc': 'Rust with Cargo', 'go': 'Go',
-         'zig': 'Zig', 'cc': 'a C compiler as cc', 'readelf': 'GNU binutils', 'nm': 'GNU binutils',
+         'zig': 'Zig', 'blood': 'Blood', 'cc': 'a C compiler as cc', 'readelf': 'GNU binutils', 'nm': 'GNU binutils',
          'lscpu': 'util-linux', 'uptime': 'procps'}
 # A plain machine keeps no CPU free for timing: other work on more than this share of its CPUs (the 1-minute load
 # average, less the run itself) competes for caches, memory bandwidth and the timing CPU, so the page warns.
@@ -352,6 +355,8 @@ def builds(prep, lanes):
                 text = '`kova build --release`'
             elif lane in ('c-handwritten', 'cpp'):
                 text = f'`{b["build"][0]} ' + ' '.join(b['build'][4:]) + '`'
+            elif lane == 'blood':
+                text = f'`BLOOD_CPU={env["BLOOD_CPU"]} BLOOD_CC={env["BLOOD_CC"]} blood build --release`'
             elif lane == 'zig-port':
                 text = '`' + ' '.join(b['build'][:4]) + '`'
             elif lane == 'rust':
@@ -365,7 +370,7 @@ def builds(prep, lanes):
 def linking(lanes):
     """How the programs are linked, which sets their memory baseline."""
     static = [NAMES[lane] for lane in lanes if lane in ('native', 'zig-port', 'go')]
-    dynamic = [NAMES[lane] for lane in lanes if lane in ('c-handwritten', 'cpp', 'rust')]
+    dynamic = [NAMES[lane] for lane in lanes if lane in ('c-handwritten', 'cpp', 'rust', 'blood')]
     return (f'{listed(static)} programs are linked statically; {listed(dynamic)} programs load the C library '
             '(and C++ its standard library) at startup, which adds to their baseline. ')
 
@@ -443,7 +448,7 @@ def render(data):
                 'that rotates from round to round, and checks each output.')]
     if peers := data.get('peers'):
         parts[-1] = (f'Kova and C were checked and timed in this session, alternating for {conf["reps"]} rounds. '
-                     f'C++, Rust, Zig and Go use the samples from {peers["date"][:10]} (`{peers["git"]}`). '
+                     f'{listed(others[1:])} use the samples from {peers["date"][:10]} (`{peers["git"]}`). '
                      'Each C median stayed within 1% of that session. Comparisons across sessions are not paired; '
                      'treat differences of a few percent as ties.')
     host = data.get('host') or {}
@@ -490,7 +495,7 @@ def render(data):
         lines += [f'- {NAMES[lane]}: {command}' + ('' if keys == every else f' ({rows_text(keys, every)})')
                   for command, keys in commands.items()]
     names = dict(tools, zig=f'zig {tools.get("zig")}' + (f' (LLVM {tools["zig_llvm"]})' if 'zig_llvm' in tools else ''))
-    toolchain = ', '.join(names[k] for k in ('clang', 'libstdc++', 'rustc', 'cargo', 'go', 'zig', 'ldd') if k in tools)
+    toolchain = ', '.join(names[k] for k in ('clang', 'libstdc++', 'rustc', 'cargo', 'go', 'zig', 'blood', 'ldd') if k in tools)
     isolation = ('plain machine: pinned to that CPU, other work not kept off it' if plain else
                  'shared host, bench mode (isolated CPU, cache and memory bandwidth)' if host.get('isolated') else
                  'shared host, CPU affinity only, no bench mode') if host else '—'
@@ -514,7 +519,9 @@ def render(data):
               f'release default; {listed([NAMES[lane] for lane in defaults])} by their toolchains\' defaults '
               f'({", ".join(dict.fromkeys(TARGET[lane] for lane in defaults))}), which some of the commands above '
               'also state' + ('; Zig, which targets the building machine\'s CPU by default, by `-Dcpu=baseline`.'
-                              if 'zig-port' in lanes else '.'),
+                              if 'zig-port' in lanes else '.')
+              + (' Blood uses `BLOOD_CPU=generic` instead of its x86-64-v3 default and the same Clang as C.'
+                 if 'blood' in lanes else ''),
               '- Go runs with `GOMAXPROCS=1`, what Go itself picks on the one CPU the programs run on; its garbage '
               'collector\'s work still counts, as CPU time includes every thread.',
               f'- Toolchains: {toolchain}.',

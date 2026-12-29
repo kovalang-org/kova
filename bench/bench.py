@@ -825,8 +825,8 @@ def main():
                    'exclusive session: 3 rounds with a repeat over 3%% spread, 2 for Lox full inputs, 1 for loc/200000 '
                    'and builds (--reps sets all)')
     p.add_argument('--headline-peers', type=Path, help='refresh Kova and C from a stored headline; rerun all on drift')
-    p.add_argument('--headline', action='store_true', help='the rows and lanes the project README quotes '
-                   '(Kova, hand-written C, Rust, Go), runtime only, timed live in one exclusive session, '
+    p.add_argument('--headline', action='store_true', help='the headline workloads in all languages, '
+                   'runtime only, timed live in one exclusive session, '
                    f'{headline_summary.REPS} rounds; writes HEADLINE.md')
     mode_ = p.add_mutually_exclusive_group()
     mode_.add_argument('--quiet', action='store_true', help='time in one exclusive measure-quiet session')
@@ -929,7 +929,7 @@ def main():
                 save(out / 'receipt.json', data)
                 (out / 'HEADLINE.md').write_text(headline_summary.render(data))
                 return 0
-        print('No comparable headline; measuring all six languages.', flush=True)
+        print('No comparable headline; measuring all languages.', flush=True)
     code = session(out, conf, args, previous)
     if args.headline_peers and not code and peers.fingerprint(conf) != conf['fingerprint']:
         raise SystemExit('bench: headline inputs changed during the run')

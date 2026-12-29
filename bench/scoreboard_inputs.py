@@ -550,7 +550,7 @@ def marked(name, changed):
 def lane_name(lane):
     """A lane as reports name it. The frozen reference's key, `clang`, would read as C: it is Kova's own programs,
     compiled to C by Kova's earlier back end and then by Clang."""
-    names = {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast', 'cpp': 'C++', 'zig-port': 'Zig ReleaseSafe',
+    names = {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast', 'cpp': 'C++', 'zig-port': 'Zig ReleaseSafe', 'blood': 'Blood',
              UNCHECKED_LANE: 'Kova checks off'}
     return names.get(lane, lane)
 
@@ -647,7 +647,8 @@ def tools(timing_cpu=TIMING_CPU):
         except (OSError, sp.SubprocessError):
             pass
     for tool, flag in [('zig', 'version'), ('go', 'version'), ('rustc', '--version'), ('cargo', '--version'),
-                       ('ldd', '--version'), ('clang', '--version'), ('clang++', '--version'), ('cc', '--version')]:
+                       ('blood', '--version'), ('ldd', '--version'),
+                       ('clang', '--version'), ('clang++', '--version'), ('cc', '--version')]:
         if shutil.which(tool):
             result[tool] = capture(tool, flag).splitlines()[0]
     if shutil.which('zig'):
@@ -737,6 +738,11 @@ def port(package, src, lane):
         env.update(go_offline_env(), GOCACHE=str(package.parent.parent / 'go-cache'))
         exe = dest / 'program'
         cmd = ['go', 'build', '-p', '2', '-trimpath', '-o', str(exe), '.']
+    elif lane == 'blood':
+        # Blood defaults to x86-64-v3 and may load a different libLLVM. Use the recorded Clang.
+        env.update(BLOOD_CPU='generic', BLOOD_CC='clang', HOME=str(dest))
+        exe = dest / 'program'
+        cmd = ['blood', 'build', '--release', '-o', str(exe)]
     elif lane == 'cpp':
         exe = dest / 'program'
         cmd = ['clang++', '-o', str(exe), str(src / 'main.cpp'), *CXX_FLAGS]
@@ -826,7 +832,7 @@ def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted)
                     b.update(seed=seed, entropy='getrandom8')
             else:
                 b = port(package, src, lane)
-                # C++'s std::hash and Zig's hash maps take no random seed.
+                # C++, Zig and Blood's hash maps take no random seed.
                 if graph and lane == 'go':
                     b.update(seed=seed * 2, entropy='aux')
                 elif graph and lane == 'rust':

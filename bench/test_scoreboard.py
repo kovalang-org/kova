@@ -205,7 +205,7 @@ class ScoreboardTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'failed quiet oracle'):
             inputs.oracle(row, 'go', b'')
         # Every port prints the checksum, on set and json too: only a Kova main may check it inside.
-        for lane in ('cpp', 'zig-port'):
+        for lane in ('cpp', 'zig-port', 'blood'):
             self.assertEqual(inputs.oracle(row, lane, b'25154809613445\n'), 9_000_000)
             for r in (row, set_row):
                 with self.assertRaisesRegex(ValueError, 'failed quiet oracle'):

@@ -92,6 +92,9 @@ class HeadlineTest(unittest.TestCase):
                 self.assertNotIn('[profile', (BENCH / name / 'rust/Cargo.toml').read_text())
                 for source in (BENCH / name / 'rust').rglob('*.rs'):
                     self.assertNotRegex(source.read_text(), r'\bunsafe\b')
+                blood = (BENCH / name / 'blood/main.blood').read_text()
+                self.assertNotIn('@overflow(wrap)', blood)
+                self.assertTrue((BENCH / name / 'blood/package.blood').is_file())
                 # libstdc++'s assertions stay off, as the page says.
                 self.assertNotIn('_GLIBCXX', (BENCH / name / 'cpp/main.cpp').read_text())
                 # Zig's checks stay on: no file turns them off, and the program allocates from smp_allocator, not
@@ -172,7 +175,7 @@ class HeadlineTest(unittest.TestCase):
         # A receipt without `lanes` is one of the first four-lane runs (the published one renders unchanged); a newer
         # one lists its lanes, and every table, figure and paragraph follows them.
         data = receipt()
-        data['config']['lanes'] = list(headline.LANES)
+        data['config']['lanes'] = ['native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go']
         data['prepare']['tools'].update({'libstdc++': 'libstdc++ 15 (20260722)', 'zig_llvm': '22.1.8'})
         for key, factor in (('nbody-main', 1), ('sort-main', 100)):
             result = data['results'][key]
@@ -223,8 +226,26 @@ class HeadlineTest(unittest.TestCase):
         data['config']['smoke'] = True
         self.assertIn('| `sort-main` | pass | pass | pass | pass | pass | pass |', headline.render(data))
 
+    def test_blood_build_and_receipt(self):
+        data = receipt()
+        data['config'].update(lanes=[*headline.FIRST_LANES, 'blood'], smoke=True)
+        data['prepare']['tools']['blood'] = 'blood 0.0.26'
+        with TemporaryDirectory() as tmp, mock.patch.object(board.inputs, 'logged') as run, \
+                mock.patch.object(board.inputs, 'binary', side_effect=lambda exe, **kw: kw):
+            for name, package in data['prepare']['packages'].items():
+                dest = Path(tmp) / name
+                dest.mkdir()
+                package['lanes']['blood'] = board.inputs.port(dest, BENCH / name / 'blood', 'blood')
+                self.assertEqual(run.call_args.args[0][:4], ['blood', 'build', '--release', '-o'])
+                self.assertEqual(run.call_args.kwargs['env']['BLOOD_CPU'], 'generic')
+                self.assertEqual(run.call_args.kwargs['env']['BLOOD_CC'], 'clang')
+        text = headline.render(data)
+        self.assertIn('- Blood: `BLOOD_CPU=generic BLOOD_CC=clang blood build --release`', text)
+        self.assertIn('Blood checks bounds', text)
+        self.assertIn('blood 0.0.26', text)
+
     def test_every_lane_leads_about_equally_often(self):
-        # Three rounds of six lanes: rotating within a row alone, the last three would never run first. Each row
+        # Three rounds of seven lanes: rotating within a row alone, the last four would never run first. Each row
         # continues the rotation where the previous one ended.
         lanes = list(headline.LANES)
         prep = dict(rows={key: dict(package='p', kind='quiet', argv=[]) for key in headline.ROWS},
@@ -246,7 +267,7 @@ class HeadlineTest(unittest.TestCase):
                 board.measure(Path(d), key, conf, prep, 0)
         first = [order[i] for i in range(0, len(order), len(lanes))]
         self.assertEqual(len(first), 27)
-        self.assertEqual(sorted(first.count(lane) for lane in lanes), [4, 4, 4, 5, 5, 5])
+        self.assertEqual(sorted(first.count(lane) for lane in lanes), [3, 4, 4, 4, 4, 4, 4])
 
     def test_system_shares_from_another_cpu_are_not_compared(self):
         data = receipt()
@@ -343,6 +364,8 @@ class HeadlineTest(unittest.TestCase):
         self.assertEqual(tools['cargo'].split()[1], pins['RUST'])
         self.assertEqual(tools['clang'].split()[2], pins['LLVM'])
         self.assertEqual(tools['zig'], pins['ZIG'])
+        if 'blood' in tools:
+            self.assertEqual(tools['blood'].split()[1], pins['BLOOD'])
         # A receipt with a C++ lane names its libstdc++ by release and snapshot date; the image checks that its
         # package defines that date.
         if 'clang++' in tools:
@@ -418,7 +441,7 @@ class HeadlineRunTest(unittest.TestCase):
             board.main()
         return board.read(out / 'config.json'), run, timing, stderr.getvalue()
 
-    def test_headline_times_nine_rows_six_lanes_in_one_quiet_session(self):
+    def test_headline_times_nine_rows_seven_lanes_in_one_quiet_session(self):
         with TemporaryDirectory() as d:
             out = Path(d) / 'run'
             conf, run, timing, _ = self.run_main(out, '--headline', '--hold-tests')
@@ -426,12 +449,12 @@ class HeadlineRunTest(unittest.TestCase):
             self.assertEqual((conf['compile_only'], conf['runtime_only'], conf['cached'], conf['reps'], conf['quiet'],
                               conf['full'], board.mode(conf)), ([], True, False, 3, True, False, 'headline'))
             # The receipt names its lanes, so that the page renders from them.
-            self.assertEqual(conf['lanes'], ['native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go'])
+            self.assertEqual(conf['lanes'], ['native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go', 'blood'])
             run.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
             timing.assert_called_once_with(
                 [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out], None)
         self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, {}, 'm', None),
-                         (['c-handwritten', 'cpp', 'rust', 'zig-port', 'go'],
+                         (['c-handwritten', 'cpp', 'rust', 'zig-port', 'go', 'blood'],
                           dict(keys={}, cached={}, live={}, drift={})))
         with TemporaryDirectory() as d:
             out = Path(d) / 'run'

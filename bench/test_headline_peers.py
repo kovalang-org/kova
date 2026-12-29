@@ -12,6 +12,8 @@ class Refresh(unittest.TestCase):
     def setUp(self):
         self.base = read_receipt(Path(__file__).parent / 'results/headline.json.gz')
         self.base.pop('peers', None)
+        # Exercise refresh with the published lane set even before the next publication.
+        self.enterContext(patch.object(h, 'LANES', h.receipt_lanes(self.base)))
         self.live = copy.deepcopy(self.base)
         self.live['config']['lanes'] = list(h.LANES[:2])
         for package in self.live['prepare']['packages'].values():
