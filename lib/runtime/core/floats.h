@@ -434,16 +434,16 @@ KOVA_FN double kova_parse_f64(kova_string s) {
     bool dropped = false;
     const uint8_t *int_at = p;
     const size_t ints = kova_parse_digits(&p, end, &m, &sig, &dropped);
-    bool ok = ints > 0;
     const uint8_t *frac_at = p;
     size_t fracs = 0;
     if (p < end && *p == '.') {
         frac_at = ++p;
         fracs = kova_parse_digits(&p, end, &m, &sig, &dropped);
-        ok = fracs > 0;
     }
+    // A digit on either side of the point is enough.
+    if (ints == 0 && fracs == 0) return __builtin_nan("");
     int64_t exp = 0;
-    if (ok && p < end && (*p == 'e' || *p == 'E')) {
+    if (p < end && (*p == 'e' || *p == 'E')) {
         p++;
         const bool neg = p < end && *p == '-';
         if (p < end && (*p == '-' || *p == '+')) p++;
@@ -451,10 +451,10 @@ KOVA_FN double kova_parse_f64(kova_string s) {
         for (; p < end && *p >= '0' && *p <= '9'; p++) {
             if (exp < 1000000000000000) exp = exp * 10 + (*p - '0');
         }
-        ok = p > digits;
+        if (p == digits) return __builtin_nan("");
         if (neg) exp = -exp;
     }
-    if (!ok || p != end) return __builtin_nan("");
+    if (p != end) return __builtin_nan("");
     const int64_t e = exp - (int64_t)fracs + (sig > 19 ? (int64_t)(sig - 19) : 0);
     double v;
 // `defined`: an unknown name reads as 0 in `#if`, so without `<float.h>` the test would pass.
