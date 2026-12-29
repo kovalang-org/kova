@@ -109,6 +109,7 @@ pub struct Caller implements std::Equality {
 pub struct Rules implements std::Equality {
     pub recursive: bool = false,
     pub once: bool = false,
+    pub nested: bool = false,
 }
 
 pub struct InlineCounts implements std::Equality {
@@ -817,7 +818,19 @@ pub fn (s: mut Inline)->run(
     })
     if s.planned.len() == 0 && resolver.specialising() {
         for k in 0..<s.top {
-            s->reconsider(k, 0, 0, g, mut p, mut ix, store, mut resolver, mut budget, mut counts)
+            s->reconsider(
+                k,
+                0,
+                0,
+                rules.nested,
+                g,
+                mut p,
+                mut ix,
+                store,
+                mut resolver,
+                mut budget,
+                mut counts,
+            )
         }
     }
     s->emit(g, mut p, ix, caller, store, mut out)
@@ -1664,12 +1677,13 @@ fn composed(
 }
 
 // Plan newly enabled edits inside the splice of cut `k`, not a second walk of the expanded caller:
-// a call of the variant whose code an actual reveals. All draw from the caller's existing growth
-// budget.
+// a call of the variant whose code an actual reveals, or a unique direct call that the outer loop
+// makes hot. All draw from the caller's existing growth budget.
 fn (s: mut Inline)->reconsider(
     k: usize,
     depth: u32,
     level: usize,
+    single: bool,
     g: Graph,
     p: mut Payloads,
     ix: mut Index,
@@ -1690,7 +1704,8 @@ fn (s: mut Inline)->reconsider(
             break
         }
     }
-    if !any {
+    let direct: bool = single && cut.hot && cut.call.splices_once(resolver)
+    if !any && !direct {
         return
     }
     let inner: usize = level + 1
@@ -1717,7 +1732,13 @@ fn (s: mut Inline)->reconsider(
         let hot: bool = cut.hot || (loops.len() != 0 && loops[usize(b.index)])
         let basic: Basic = v.g.basic(b)
         for pos in usize(basic.insts.start)..<basic.insts.end() {
-            match v.g.inst_rows()[pos].op {
+            let op: Op = v.g.inst_rows()[pos].op
+            match op {
+                Op.Call => {
+                    if direct && resolver.called_once(v.p.call(op.call).callee) {
+                        pending->push(Pending{ block: b, inst: u32(pos), hot: hot })
+                    }
+                }
                 Op.CallIndirect => pending->push(Pending{ block: b, inst: u32(pos), hot: hot })
                 _ => {}
             }
@@ -1775,6 +1796,7 @@ fn (s: mut Inline)->reconsider(
             usize(first_child) + c,
             depth + 1,
             inner,
+            false,
             g,
             mut p,
             mut ix,
@@ -1804,6 +1826,12 @@ fn (s: mut Inline)->nested_call(
     let v: Variant = store.variant(frame.variant)
     let op: Op = v.g.inst_rows()[usize(item.inst)].op
     match op {
+        Op.Call => {
+            let row: core::CallRow = v.p.call(op.call)
+            let args: core::Run<ValueId> = s->keep_args(v.p.values(row.args))
+            let site: ?core::SiteId = composed(mut p, parent_site, v.p, row.site)
+            return Call{ target: Code.Entry{ id: row.callee }, args: args, site: site, shape: null }
+        }
         Op.CallIndirect => {
             let row: core::CallRow = v.p.call(op.call)
             let prototype: ?u32 = row.prototype
