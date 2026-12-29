@@ -17,6 +17,8 @@ pub struct Access implements std::Equality {
     pub memory: MemoryEffect = MemoryEffect.Unknown,
     // Pointer lanes only read through, not written, observed or retained.
     pub reads: u64 = 0,
+    // Pointer lanes used only for memory accesses, including writes, never retained.
+    pub local: u64 = 0,
 }
 
 pub fn (a: Access).reads_arg(lane: usize) bool {
@@ -40,16 +42,25 @@ pub fn (a: Access).bytes() List<u8> {
     }
     var out = List<u8>.from([effect])
     out->append(u64.to_little_endian(a.reads))
+    out->append(u64.to_little_endian(a.local))
     return out
 }
 
 // Null for what `bytes` doesn't write.
 pub fn Access.of_bytes(bytes: []u8) ?Access {
-    if bytes.len() != 9 || usize(bytes[0]) >= EFFECTS.len() {
+    if (bytes.len() != 9 && bytes.len() != 17) || usize(bytes[0]) >= EFFECTS.len() {
         return null
     }
     // Every field by name: a new one can't be forgotten here.
-    return Access{ memory: EFFECTS[usize(bytes[0])], reads: u64.from_little_endian(bytes[1..<9]) }
+    var local: u64 = 0
+    if bytes.len() == 17 {
+        local = u64.from_little_endian(bytes[9..<17])
+    }
+    return Access{
+        memory: EFFECTS[usize(bytes[0])],
+        reads: u64.from_little_endian(bytes[1..<9]),
+        local: local,
+    }
 }
 
 pub interface AccessLookup {
@@ -112,6 +123,7 @@ struct Summary {
 fn (s: mut Summary)->reject_input(root: ValueId) {
     if root.index < s.inputs {
         s.value.memory = MemoryEffect.Unknown
+        s.value.local &= ~access_bit(usize(root.index))
         s.value.reads &= ~access_bit(usize(root.index))
     }
 }
@@ -142,7 +154,9 @@ fn (s: mut Summary)->write(g: Graph, ix: Index, dest: ValueId) {
         s.value = Access{ .. }
     } else if !s.result || root.index != 0 {
         s.value.memory = MemoryEffect.Unknown
-        s->reject_input(root)
+        if root.index < s.inputs {
+            s.value.reads &= ~access_bit(usize(root.index))
+        }
     }
 }
 
@@ -173,6 +187,7 @@ pub fn summarise_access(
     for k in first..<math::min(usize(inputs - 1), 64) {
         if g.lane(ValueId{ index: u32(k) }) == Lane.Ptr {
             s.value.reads |= access_bit(k)
+            s.value.local |= access_bit(k)
         }
     }
     var operands = List<ValueId>.new()

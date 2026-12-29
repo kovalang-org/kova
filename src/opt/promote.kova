@@ -64,6 +64,7 @@ enum CellAccess implements std::Equality {
         source: ValueId,
         disp: u32,
     },
+    ColdCall,
     Bulk,
     Marker,
     Input {
@@ -134,6 +135,7 @@ struct SlotCells {
 
 // Reusable promotion workspace for one active pipeline body at a time.
 pub struct Promotion {
+    cold: ?Materialisation = null,
     removed_address: bool = false,
     left: usize = PROMOTE_LIMIT,
     slots: List<SlotCells> = List<SlotCells>.new(),
@@ -163,6 +165,7 @@ pub fn Promotion.new() Promotion {
 // At most 128 KiB per column survives, including List's growth slack. Test the columns before
 // clearing their live lengths.
 fn (s: mut Promotion)->recycle() {
+    s.cold = null
     core::reset_column(mut s.slots, 32)
     core::reset_column(mut s.at_inst, 4)
     core::reset_column(mut s.accesses, 64)
@@ -199,7 +202,7 @@ pub fn (s: mut Promotion)->run(
     }
     ix->analyse(g, p)
     for i in 0..<slots {
-        if ix.slot_use(u32(i)) != core::SlotUse.Escaping {
+        if s.cold != null || ix.slot_use(u32(i)) != core::SlotUse.Escaping {
             fill_pass_column(mut s.slots, slots, SlotCells{ .. })
             fill_pass_column(mut s.at_inst, insts, PROMOTE_NONE)
             let changed: bool = s->promote_cells(
@@ -286,19 +289,43 @@ fn (s: mut Promotion)->plan_cells(
     out: mut Graph,
     counts: mut PromoteCounts,
 ) bool!PromotionLimit {
-    s.repoint->repoint_cells(g, p, ix, inputs)
+    if s.cold == null {
+        s.repoint->repoint_cells(g, p, ix, inputs)
+    }
     if header_values {
         s.repoint.header_receipts(g, p, ix, mut s.item_lanes)
+    }
+    let cold: ?Materialisation = s.cold
+    if cold != null {
+        // Only the selected slot participates in this second pass.
+        for i in 0..<s.slots.len() {
+            s.slots[i].blocked = i != usize(cold.slot)
+        }
     }
     s->collect(g, p, ix)
     if !try s->discover(g.traced(), mut counts) {
         return false
     }
     try s->place(g, ix, mut counts)
+    if cold != null {
+        // A temporary fully defined on each iteration has no loop-carried traffic to save. Use the
+        // actual placement, not a count of accesses.
+        var carried: bool = false
+        for b in ix.rpo() {
+            if ix.header(b) && s.params[usize(b.index)].len != 0 {
+                carried = true
+                break
+            }
+        }
+        if !carried {
+            counts.params = 0
+            return false
+        }
+    }
     fill_pass_column(mut s.keep, s.slots.len(), false)
     var edited: bool = false
     for i, slot in s.slots {
-        s.keep[i] = ix.slot_use(u32(i)) == core::SlotUse.Escaping || slot.blocked
+        s.keep[i] = (ix.slot_use(u32(i)) == core::SlotUse.Escaping && cold == null) || slot.blocked
         if s.keep[i] || slot.first == PROMOTE_NONE {
             continue
         }
@@ -312,6 +339,9 @@ fn (s: mut Promotion)->plan_cells(
         }
         // Write-only literal stores need no SSA definitions.
         edited = edited || slot.cells.count == 0
+    }
+    if cold != null {
+        s.keep[usize(cold.slot)] = true
     }
     if !edited {
         return false
@@ -356,7 +386,7 @@ fn (s: mut Promotion)->access(
     pinned: bool,
 ) {
     let root: ?u32 = ix.slot_root(ptr)
-    if root == null || ix.slot_use(root) == core::SlotUse.Escaping {
+    if root == null || (ix.slot_use(root) == core::SlotUse.Escaping && s.cold == null) {
         return
     }
     let size_of_slot: u64 = u64(g.slot_rows()[usize(root)].size)
@@ -433,8 +463,10 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                 }
                 Op.Store => {
                     let lane: Lane = g.lane(op.value)
+                    // Write-only bytes can be observed at the call. Give literal and widened stores
+                    // ordinary cells too; untouched padding stays in memory.
                     let bits: ?u64 = cell_literal(g, ix, op.value)
-                    if bits != null {
+                    if bits != null && s.cold == null {
                         s->access(
                             g,
                             ix,
@@ -450,7 +482,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                         continue
                     }
                     let source: ?ValueId = widened_cell(g, ix, op.value)
-                    if source != null {
+                    if source != null && s.cold == null {
                         s->access(
                             g,
                             ix,
@@ -512,6 +544,22 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                         kind = CellAccess.Bulk
                     }
                     s->access(g, ix, b, i, op.dest, op.disp, op.bytes, null, kind, false)
+                }
+                Op.Call => {
+                    let cold: ?Materialisation = s.cold
+                    if cold != null && cold.call == i {
+                        let root: u32 = cold.slot
+                        s->record(
+                            i,
+                            AccessRow{
+                                block: b,
+                                slot: root,
+                                span: CellSpan{ start: 0, size: g.slot_rows()[usize(root)].size },
+                                kind: CellAccess.ColdCall,
+                                ..
+                            },
+                        )
+                    }
                 }
                 Op.Lifetime => {
                     if ix.slot_use(op.slot.index) != core::SlotUse.Escaping {
@@ -809,7 +857,11 @@ fn (s: mut Promotion)->other_writes(slot: mut SlotCells) bool!PromotionLimit {
         at = x.next
         let kind: CellAccess = x.kind
         match kind {
-            CellAccess.Load, CellAccess.Store, CellAccess.Input, CellAccess.Marker => continue
+            CellAccess.Load,
+            CellAccess.Store,
+            CellAccess.Input,
+            CellAccess.ColdCall,
+            CellAccess.Marker => continue
             CellAccess.Bulk => {
                 slot.blocked = true
                 return true
@@ -1042,7 +1094,9 @@ fn (s: mut Promotion)->place(g: Graph, ix: Index, counts: mut PromoteCounts) !Pr
             let mark: u8 = work.marks[usize(x.block.index)]
             // A partial write reads the rest of the cell before defining it.
             let write: bool = x.kind != CellAccess.Load
-            if !(write && x.span.covers(cell.span)) && mark == 0 {
+            if (
+                (x.kind == CellAccess.ColdCall || !(write && x.span.covers(cell.span))) && mark == 0
+            ) {
                 work->mark(x.block, CELL_LIVE)
                 work.live->push(x.block)
             }
@@ -1065,6 +1119,11 @@ fn (s: mut Promotion)->place(g: Graph, ix: Index, counts: mut PromoteCounts) !Pr
             }
         }
         s.cells[k].zero = (work.marks[0] & CELL_LIVE) != 0
+        if s.cells[k].zero && s.cold != null {
+            // A call must never see a fabricated initial value.
+            s.cells[k].kept = true
+            continue
+        }
         if s.cells[k].zero && (work.marks[0] & CELL_DEF) == 0 {
             work.defs->push(core::ENTRY)
         }
@@ -1219,6 +1278,33 @@ fn (s: mut Promotion)->emit_cells(
             let at: u32 = s.at_inst[i]
             if at != PROMOTE_NONE {
                 let access: AccessRow = s.accesses[usize(at)]
+                if access.kind == CellAccess.ColdCall {
+                    let slot: SlotCells = s.slots[usize(access.slot)]
+                    let cold: ?Materialisation = s.cold
+                    if !slot.blocked && cold != null {
+                        let addr: ValueId = w.m.value(cold.base)
+                        for k in usize(slot.cells.start)..<slot.cells.end() {
+                            let cell: Cell = s.cells[k]
+                            if !cell.kept {
+                                w.g->write_at(addr, cell.span.start, cell.read_cell())
+                            }
+                        }
+                        w->write(g, mut p, inst.result, inst.op)
+                        if cold.reload {
+                            for k in usize(slot.cells.start)..<slot.cells.end() {
+                                let cell: Cell = s.cells[k]
+                                if !cell.kept {
+                                    s->define_cell(
+                                        mut undo,
+                                        u32(k),
+                                        w.g->read_at(cell.lane, addr, cell.span.start),
+                                    )
+                                }
+                            }
+                        }
+                        continue
+                    }
+                }
                 if !s->rewrite_cell(mut w, mut undo, inst, access) {
                     if access.kind == CellAccess.Store && !s.keep[usize(access.slot)] {
                         let root: ?u32 = ix.slot_root(stored_value(inst.op))

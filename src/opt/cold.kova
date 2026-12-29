@@ -1,0 +1,166 @@
+//! Promote one loop-carried record across its only escaping use. The call sees the original slot;
+//! promotion treats it as both a read and a definition.
+
+import kova_compiler::core
+
+// Small records only: materialising a wide record at a call and carrying its cells around the loop
+// can cost more than the original memory accesses.
+fn small_record(slot: core::SlotRow) bool {
+    return slot.size >= 12 && slot.size <= 32 && !slot.bounded
+}
+
+// Bound the extra indexing and placement work to small frames.
+pub fn cold_candidate(g: core::Graph) bool {
+    if (
+        g.slot_rows().len() > usize(core::MAX_PARAMS)
+        || g.traced()
+        || g.sanitizer != core::Sanitizer.None
+    ) {
+        return false
+    }
+    for r in g.slot_rows() {
+        if small_record(r) {
+            return true
+        }
+    }
+    return false
+}
+
+struct Materialisation {
+    slot: u32,
+    call: usize,
+    base: ValueId,
+    reload: bool,
+}
+
+// Count all uses of a slot address and its constant projections against the uses we can rewrite.
+// Even one unaccounted use (including a jump argument) disqualifies it.
+struct AddressUses {
+    uses: usize = 0,
+    seen: usize = 0,
+    call: usize = usize.MAX,
+    base: ?ValueId = null,
+    reload: bool = false,
+    loop: usize = 0,
+    reject: bool = false,
+}
+
+pub fn promote_at_call(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    resolver: AccessLookup,
+    out: mut core::Graph,
+    counts: mut PromoteCounts,
+) bool {
+    var pass = Promotion.new()
+    pass.cold = materialisation(g, p, mut ix, resolver)
+    return pass.cold != null && pass->run(g, mut p, mut ix, inputs, false, mut out, mut counts)
+}
+
+fn materialisation(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: mut core::Index,
+    resolver: AccessLookup,
+) ?Materialisation {
+    if g.traced() || g.sanitizer != core::Sanitizer.None {
+        return null
+    }
+    ix->analyse(g, p)
+    if !ix.has_loop() {
+        return null
+    }
+    var left: usize = PROMOTE_LIMIT
+    let depth: ?List<u16> = ix.loop_depth(mut left)
+    if depth == null {
+        return null
+    }
+    var slots = List<AddressUses>.filled(g.slot_rows().len(), AddressUses{ .. })
+    for i, r in g.slot_rows() {
+        slots[i].reject = !small_record(r) || ix.slot_use(u32(i)) != core::SlotUse.Escaping
+    }
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            let row: core::Inst = g.inst_rows()[i]
+            let op: Op = row.op
+            var addr: ?ValueId = null
+            match op {
+                Op.SlotAddr => {
+                    if row.result != null {
+                        slots[usize(op.slot.index)].uses += usize(ix.uses(row.result))
+                    }
+                }
+                Op.PtrAdd => {
+                    if row.result != null {
+                        let r: ?u32 = ix.slot_root(row.result)
+                        if r != null {
+                            slots[usize(r)].seen += 1
+                            slots[usize(r)].uses += usize(ix.uses(row.result))
+                        }
+                    }
+                }
+                Op.Lifetime => slots[usize(op.slot.index)].reject = true
+                Op.Load => addr = op.pointer
+                Op.Store => addr = op.pointer
+                Op.Call => {
+                    let call: core::CallRow = p.call(op.call)
+                    for k, v in p.values(call.args) {
+                        let root: ?u32 = ix.slot_root(v)
+                        if root == null || slots[usize(root)].reject {
+                            continue
+                        }
+                        let j = usize(root)
+                        if slots[j].base != null || ix.slot_offset(g, v) != 0 {
+                            slots[j].reject = true
+                            continue
+                        }
+                        // A terminal call is the slot's last observer (check the rest of this block
+                        // below). On rejoining paths no address may survive.
+                        let term: core::Term = g.term_at(b)
+                        let rejoin: bool = p.successor(term, 0) != null
+                        if rejoin && (resolver.access(call.callee).local & access_bit(k)) == 0 {
+                            slots[j].reject = true
+                            continue
+                        }
+                        let preds: []BlockId = ix.preds(b)
+                        if depth[usize(b.index)] != 0 {
+                            if preds.len() != 1 || p.successor(g.term_at(preds[0]), 1) == null {
+                                slots[j].reject = true
+                                continue
+                            }
+                        }
+                        slots[j].base = v
+                        slots[j].call = i
+                        slots[j].reload = rejoin
+                        slots[j].seen += 1
+                    }
+                }
+                _ => {}
+            }
+            if addr != null {
+                let root: ?u32 = ix.slot_root(addr)
+                if root == null || slots[usize(root)].reject {
+                    continue
+                }
+                let j = usize(root)
+                slots[j].seen += 1
+                if depth[usize(b.index)] > 0 {
+                    slots[j].loop += 1
+                }
+                if slots[j].call < i && slots[j].call >= usize(run.start) && !slots[j].reload {
+                    slots[j].reject = true
+                }
+            }
+        }
+    }
+    for i, x in slots {
+        // At most one record per function: limit extra live ranges at loop headers.
+        if !x.reject && x.base != null && x.seen == x.uses && x.loop >= 4 {
+            return Materialisation{ slot: u32(i), call: x.call, base: x.base, reload: x.reload }
+        }
+    }
+    return null
+}

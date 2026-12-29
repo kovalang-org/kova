@@ -1,0 +1,157 @@
+import std::testing
+import kova_compiler::core
+
+struct MutatingCall implements AccessLookup {}
+
+fn (_: MutatingCall).access(_: u32) Access {
+    return Access{ local: 1, .. }
+}
+
+test "a conditional mutator sees the current record and feeds the loop back" {
+    // Mutable, unknown, escaped field, partial initialisation, second call, loop-local.
+    for mode in 0..<6 {
+        var b = PassGraph.of([Lane.Bool, WORD, Lane.Ptr], WORD)
+        let slot: ValueId = memory_slot(mut b.g, 16)
+        let head: BlockId = b.g->block([])
+        let slow: BlockId = b.g->block([])
+        let join: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        b.g->write_at(slot, 0, SECOND)
+        if mode != 3 {
+            b.g->write_at(slot, 8, SECOND)
+        }
+        if mode == 2 {
+            let field: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [slot, b->word(8)] })
+            b.g->write_at(THIRD, 0, field)
+        }
+        b->jump(head, [])
+        b->begin(head)
+        if mode == 5 {
+            b.g->write_at(slot, 0, SECOND)
+            b.g->write_at(slot, 8, SECOND)
+        }
+        let x: ValueId = b.g->read_at(WORD, slot, 0)
+        let y: ValueId = b.g->read_at(WORD, slot, 8)
+        b.g->write_at(slot, 0, y)
+        b.g->write_at(slot, 8, x)
+        b->branch(FIRST, slow, join)
+        b->begin(slow)
+        b->call(0, [slot], 1)
+        if mode == 4 {
+            b->call(0, [slot], 2)
+        }
+        b->jump(join, [])
+        b->begin(join)
+        b->branch(FIRST, head, done)
+        b->begin(done)
+        b->ret(b.g->read_at(WORD, slot, 0))
+        var ix = Index.new()
+        try b.g.verify_local(b.p, b.sig, [], mut ix)
+        var out = Graph.new(NATIVE)
+        var counts = PromoteCounts{ .. }
+        let changed: bool
+        if mode == 1 {
+            changed = promote_at_call(
+                b.g,
+                mut b.p,
+                mut ix,
+                b.sig.inputs,
+                MemoryCalls{},
+                mut out,
+                mut counts,
+            )
+        } else {
+            changed = promote_at_call(
+                b.g,
+                mut b.p,
+                mut ix,
+                b.sig.inputs,
+                MutatingCall{},
+                mut out,
+                mut counts,
+            )
+        }
+        testing::expect(changed == (mode == 0 || mode == 3))
+        if !changed {
+            continue
+        }
+        try out.verify_local(b.p, b.sig, [], mut ix)
+        testing::expect(counts.cells == 2 - u32(mode == 3))
+        if mode == 0 {
+            for i, inst in out.inst_rows() {
+                match inst.op {
+                    Op.Call => {
+                        for j in 1..<3 {
+                            match out.inst_rows()[i - j].op {
+                                Op.Store => {}
+                                _ => testing::expect(false)
+                            }
+                            match out.inst_rows()[i + j].op {
+                                Op.Load => {}
+                                _ => testing::expect(false)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+test "a final call gets the literal field too, without touching padding or reloading" {
+    for later in [false, true] {
+        var b = PassGraph.of([Lane.Bool, WORD], WORD)
+        let slot: ValueId = memory_slot(mut b.g, 24)
+        b.g->write_at(slot, 0, SECOND)
+        b.g->write_at(slot, 16, b->word(42))
+        let head: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        b->jump(head, [])
+        b->begin(head)
+        for _ in 0..<2 {
+            let value: ValueId = b.g->read_at(WORD, slot, 0)
+            b.g->write_at(slot, 0, value)
+        }
+        b->branch(FIRST, head, done)
+        b->begin(done)
+        b->call(0, [slot], 1)
+        if later {
+            b->ret(b.g->read_at(WORD, slot, 0))
+        } else {
+            b->ret(SECOND)
+        }
+        var ix = Index.new()
+        try b.g.verify_local(b.p, b.sig, [], mut ix)
+        var out = Graph.new(NATIVE)
+        var counts = PromoteCounts{ .. }
+        let changed: bool = promote_at_call(
+            b.g,
+            mut b.p,
+            mut ix,
+            b.sig.inputs,
+            MemoryCalls{},
+            mut out,
+            mut counts,
+        )
+        testing::expect(changed == !later)
+        if !changed {
+            continue
+        }
+        try out.verify_local(b.p, b.sig, [], mut ix)
+        var stores: usize = 0
+        var calls: usize = 0
+        for row in out.inst_rows() {
+            match row.op {
+                Op.Load => testing::expect(false)
+                Op.Store => {
+                    testing::expect(calls == 0 && row.op.disp == u32(stores * 16))
+                    stores += 1
+                }
+                Op.Call => calls += 1
+                _ => {}
+            }
+        }
+        testing::expect(stores == 2 && calls == 1)
+    }
+}
