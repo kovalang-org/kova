@@ -751,7 +751,107 @@ static void joins(void) {
     kova_word_lock_drop(&kova_program_cpu.lock);
 }
 
+// Each row is one expected getrandom on the current fill's buffer. A negative
+// result injects errno. Only a sibling on the sole worker can release a wait.
+static uint8_t draw[1024 * 1024], refused[2];
+static int resume_fill[2];
+static const struct draw_step {
+    size_t offset, count;
+    unsigned flags;
+    ssize_t result;
+    bool wait;
+} draws[] = {
+    {0, 1, GRND_NONBLOCK, -ENOSYS, false},
+    {0, 2, GRND_NONBLOCK, -EPERM, false},
+    {0, 3, GRND_NONBLOCK, 0, false},
+    {0, 4, GRND_NONBLOCK, -EAGAIN, false},
+    {0, 4, 0, -EFAULT, false},
+    {0, 5, GRND_NONBLOCK, -EAGAIN, false},
+    {0, 5, 0, -EAGAIN, false},
+    {0, 255, GRND_NONBLOCK, 255, false},
+    {0, 256, GRND_NONBLOCK, 256, false},
+    {0, 257, 0, 1, false},
+    {1, 256, 0, -EINTR, false},
+    {1, 256, 0, 256, false},
+    {0, 16, GRND_NONBLOCK, 3, false},
+    {3, 13, GRND_NONBLOCK, -EINTR, false},
+    {3, 13, GRND_NONBLOCK, -EAGAIN, false},
+    {3, 13, 0, 13, true},
+    {0, sizeof draw, 0, sizeof draw, true},
+};
+static size_t next_draw;
+ssize_t __real_getrandom(void *, size_t, unsigned);
+ssize_t __wrap_getrandom(void *p, size_t n, unsigned flags) {
+    if (p == refused) {
+        errno = n == 1 ? EINTR : 0;
+        return -1;
+    }
+    if ((uintptr_t)p - (uintptr_t)draw >= sizeof draw) return __real_getrandom(p, n, flags);
+    assert(next_draw < sizeof draws / sizeof *draws);
+    const struct draw_step *s = &draws[next_draw++];
+    assert(p == draw + s->offset && n == s->count && flags == s->flags);
+    assert(flags ? kova_io_current != NULL : !kova_io_native_active());
+    if (s->wait) {
+        char c;
+        assert(read(resume_fill[0], &c, 1) == 1);
+    }
+    if (s->result <= 0) {
+        errno = s->result == 0 ? EINTR : (int)-s->result;
+        return s->result == 0 ? 0 : -1;
+    }
+    memset(p, s->offset ? 2 : 1, s->result);
+    return s->result;
+}
+
+static void fill(void *arg) {
+    const size_t n = *(size_t *)arg;
+    memset(draw, 0, n);
+    assert(kova_sys_entropy(draw, n) == 0);
+    const size_t prefix = n == 16 ? 3 : n == 257 ? 1 : n;
+    for (size_t i = 0; i < n; i++) assert(draw[i] == (i < prefix ? 1 : 2));
+}
+
+static void resume(void *unused) {
+    (void)unused;
+    assert(write(resume_fill[1], "x", 1) == 1);
+}
+
+static void entropy_edges(void *unused) {
+    (void)unused;
+    assert(kova_sys_entropy(draw, 0) == 0);
+    assert(kova_sys_entropy(draw, 1) == ENOSYS);
+    assert(kova_sys_entropy(draw, 2) == EPERM);
+    assert(kova_sys_entropy(draw, 3) == EIO);
+    assert(kova_sys_entropy(draw, 4) == EFAULT);
+    assert(kova_sys_entropy(draw, 5) == EAGAIN);
+    assert(kova_sys_entropy(refused, 1) == EINTR); // Persistent interruption.
+    assert(kova_sys_entropy(refused, 2) == EIO); // Failure without errno.
+    for (size_t n = 255; n <= 257; n++) fill(&n);
+}
+
+static void entropy(void) {
+    struct kova_group g;
+    root_open(&g);
+    spawn(&g, entropy_edges, NULL);
+    kova_group_end(&g);
+
+    assert(pipe(resume_fill) == 0);
+    size_t sizes[] = {16, sizeof draw};
+    for (size_t i = 0; i < 2; i++) {
+        root_open(&g);
+        spawn(&g, fill, &sizes[i]);
+        kova_io_after_accept(site);
+        assert(g.io_worker->parked != NULL);
+        spawn(&g, resume, NULL);
+        kova_group_end(&g);
+    }
+    close(resume_fill[0]);
+    close(resume_fill[1]);
+    assert(next_draw == sizeof draws / sizeof *draws);
+}
+
 int main(void) {
+    entropy();
     notified();
     simulated_stop_set();
     stop_batch();

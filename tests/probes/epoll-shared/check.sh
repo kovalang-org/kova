@@ -18,7 +18,7 @@ for mode in "${modes[@]}"; do
     esac
     timeout -k 2s 90s clang -std=gnu11 -O2 -Wall -Wextra -Werror -fstack-clash-protection \
         -fno-optimize-sibling-calls -ffp-contract=off -DKOVA_INTERNAL_IO_EPOLL -I"$fixture/../../../lib" \
-        "$fixture/waits.c" ${flags[@]+"${flags[@]}"} -Wl,--wrap=epoll_wait,--wrap=poll -pthread -lm -o waits
+        "$fixture/waits.c" ${flags[@]+"${flags[@]}"} -Wl,--wrap=epoll_wait,--wrap=poll,--wrap=getrandom -pthread -lm -o waits
     timeout -k 2s 15s ./waits
     echo "PASS $mode shared waits"
 done
