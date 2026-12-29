@@ -78,40 +78,24 @@ fn (s: Walk).writer_advice(
         _ => return null
     }
     let row_id: ?u32 = t.union_value().named_index()
-    if (
-        row_id == null
-        || !b.types.holds(row_id)
-        || !b.imported_io_error(t)
-        || !b.stable_qualifiers(text)
-    ) {
+    if row_id == null || !b.types.holds(row_id) || !b.stable_qualifiers(text) {
         return null
     }
-    let row: tables::TypeRow = b.types.row(row_id)
+    let mark: ?tables::UsedUp = b.writer_mark(row_id)
+    let ty: ?String = b.insertion_type(src, t.union_value(), 0)
+    if mark == null || ty == null || (!on_value && !text.starts_with("${ty}.")) {
+        return null
+    }
     let header: ?String = b.pass_header(src, t)
-    if (
-        row.used_up == null
-        || row.generic != null
-        || (!on_value && !text.starts_with("${row.name}."))
-    ) {
+    let name: ?String = s.fresh_name(b, src, b.writer_base(row_id))
+    if name == null {
         return null
     }
-    let mark: tables::UsedUp!tables::RowError = b.types.used_up_mark(row.used_up)
-    let base: String = ast::to_snake_case(tables::last_name(row.name))
-    let name: String
-    if s.slot(base) != 0 {
-        name = "${base}2"
-    } else {
-        name = own base
+    var site: WriterSite = b.writer_site(false)
+    if header != null && header.len() != 0 {
+        site.result = t
     }
-    if mark.error != null || !s.free_advice_name(b, src, name) {
-        return null
-    }
-    // Extra bindings in the ending instructions can need their own annotations. Never publish only
-    // the first part of that repair.
-    let binding: bool = has_name(mark.fix, "let")
-    if has_name(mark.fix, "var") || (binding && header == null) {
-        return null
-    }
+    let end: String = s.writer_end(mut b, src, row_id, mark, name, site)
     let message: String = mark.dropped_writer_message(text)
     if header == null {
         if b.result == null || !b.result.is_union() || b.fact_key.test_ || s.child {
@@ -121,58 +105,44 @@ fn (s: Walk).writer_advice(
         if wrap == null {
             return null
         }
-        let ty: String = b.table_type_name(t, src)
-        let words: String = own mark.fix_without_try ?? own mark.fix
-        let end: String = tables::used_up_fill(words, name, 0)
-        let fix = "bind it, `let ${name}: ${ty} = ${text}`, then ${wrap.lead} `if ${name}.error != null { ${wrap.leave} }`, then end it: ${end}"
+        let full: ?String = b.insertion_type(src, t, 0)
+        if full == null {
+            return null
+        }
+        let fix = "bind it, `let ${name}: ${full} = ${text}`, then ${wrap.lead} `if ${name}.error != null { ${wrap.leave} }`, then end it: ${end}"
         return tables::WriterAdvice{ fix: own fix, message: own message }
     }
-    var fix: String = mark.writer_binding(name, "try ${text}", header)
+    var fix: String = "bind it, `let ${name} = try ${text}`${header}, then end it: ${end}"
     if on_value {
-        let ty: ?String = b.insertion_type(src, t.union_value(), 0)
-        if ty == null {
-            return null
-        }
         fix = fix.replace_all("`let ${name} = ", "`let ${name}: ${ty} = ")
-    }
-    if binding {
-        let at: ?usize = fix.index_of(" = try (own ${name}).finish(io)`")
-        if at == null {
-            return null
-        }
-        let annotated: ?String = s.finish_binding(mut b, src, row_id, true, fix, at)
-        if annotated == null {
-            return null
-        }
-        fix = own annotated
     }
     return tables::WriterAdvice{ fix: own fix, message: own message }
 }
 
 // How to end a dropped writer, whatever makes it. The line that would bind it may need an
 // annotation, or an error type this function doesn't return.
-fn (b: BodyInput).plain_writer_advice(text: String, t: checked::Type) ?tables::WriterAdvice {
+fn (s: Walk).plain_writer_advice(
+    b: mut BodyInput,
+    src: diag::Source,
+    text: String,
+    t: checked::Type,
+) ?tables::WriterAdvice {
     let id: ?u32 = t.base().named_index()
     if id == null || !b.types.holds(id) {
         return null
     }
-    let decl: u32 = b.types.row(id).decl(id)
-    if !b.types.holds(decl) {
-        return null
-    }
-    let marked: ?tables::ObjectRef = b.types.row(decl).used_up
-    if marked == null {
-        return null
-    }
-    let mark: tables::UsedUp!tables::RowError = b.types.used_up_mark(marked)
-    if mark.error != null {
+    let mark: ?tables::UsedUp = b.writer_mark(id)
+    if mark == null {
         return null
     }
     let message: String = mark.dropped_writer_message(text)
-    let words: String = own mark.fix_without_try ?? own mark.fix
-    let end: String = tables::used_up_fill(words, "y", 0)
+    let y: ?String = s.fresh_name(b, src, "y")
+    if y == null {
+        return null
+    }
+    let end: String = s.writer_end(mut b, src, id, mark, y, b.writer_site(false))
     return tables::WriterAdvice{
-        fix: "bind it, as in `let y = …`, then end it: ${end}",
+        fix: "bind it, as in `let ${y} = …`, then end it: ${end}",
         message: own message,
     }
 }
@@ -192,7 +162,7 @@ fn (s: Walk).tried_writer(
     let operand: checked::ExprId
     match k {
         checked::ExprKind.Try => operand = k.operand
-        checked::ExprKind.Call => return b.plain_writer_advice(source_of(src, a, e), t)
+        checked::ExprKind.Call => return s.plain_writer_advice(mut b, src, source_of(src, a, e), t)
         _ => return null
     }
     let call: String

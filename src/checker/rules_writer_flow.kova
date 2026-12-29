@@ -3,16 +3,16 @@ import kova_compiler::checked
 import kova_compiler::parser
 import kova_compiler::tables
 
-pub fn (c: mut Rules)->used_up_of(t: checked::Type) ?tables::ObjectRef!tables::BodyError {
+fn writer_type_id(t: checked::Type) ?u32 {
     var inner: checked::Type = t
-    for {
-        let next: ?checked::Type = tables::narrowed_type(inner)
-        if next == null {
-            break
-        }
+    for let next = tables::narrowed_type(inner) {
         inner = next
     }
-    let s: ?u32 = inner.named_index()
+    return inner.named_index()
+}
+
+pub fn (c: mut Rules)->used_up_of(t: checked::Type) ?tables::ObjectRef!tables::BodyError {
+    let s: ?u32 = writer_type_id(t)
     if s == null {
         return null
     }
@@ -21,19 +21,12 @@ pub fn (c: mut Rules)->used_up_of(t: checked::Type) ?tables::ObjectRef!tables::B
 }
 
 pub fn (c: mut Rules)->value_name(t: checked::Type) String!tables::BodyError {
-    var inner: checked::Type = t
-    for {
-        let next: ?checked::Type = tables::narrowed_type(inner)
-        if next == null {
-            break
-        }
-        inner = next
-    }
-    let i: ?u32 = inner.named_index()
+    let i: ?u32 = writer_type_id(t)
     if i == null {
         return tables::BodyError.PrefixDamage
     }
-    let base: String = ast::to_snake_case(tables::last_name((try c->table_type_at(i)).name))
+    let decl: u32 = (try c->table_type_at(i)).decl(i)
+    let base: String = ast::to_snake_case(tables::last_name((try c->table_type_at(decl)).name))
     return try c.fresh_named(base)
 }
 
@@ -60,7 +53,7 @@ pub fn (c: mut Rules)->read_used_up(
         where = ""
     }
     let message: String = u.read_writer_message(x, field)
-    let end: String = try c->end_words(t, y)
+    let end: String = try c->end_words(t, y, c.current_result())
     let fix: String = "bind it, `let ${y} = ${x}`, and read `${y}.${field}` in place of `${x}.${field}`; then end it${where}: ${end}"
     c->report(c.file.arena.expr(e).start, "unfinished-writer", own message, own fix)
     return true
@@ -71,13 +64,12 @@ pub fn (c: mut Rules)->bind_and_end(
     t: checked::Type,
     header: String,
 ) ?String!tables::BodyError {
-    let mark: ?tables::ObjectRef = try c->used_up_of(t)
-    if mark == null {
+    if try c->used_up_of(t) == null {
         return null
     }
-    let u: tables::UsedUp = try c.used_up_mark(mark)
     let y: String = try c->value_name(t)
-    return u.writer_binding(y, value, header)
+    let end: String = try c->end_words(t, y, t)
+    return "bind it, `let ${y} = ${value}`${header}, then end it: ${end}"
 }
 
 pub fn (c: mut Rules)->bind_test_and_end(
@@ -103,20 +95,26 @@ pub fn (c: mut Rules)->bind_test_and_end(
         let leave: String = try c->guard_leave(y, RulesGuardLeave.ErrorValue)
         tested = "test its error, `if ${y}.error != null { ${leave} }`"
     }
-    let end: String = try c->end_words(t, y)
+    let end: String = try c->end_words(t, y, r)
     return "bind it, `let ${y} = ${value}`, then ${tested}, then end it: ${end}"
 }
 
-pub fn (c: mut Rules)->end_words(t: checked::Type, x: String) String!tables::BodyError {
+fn (c: mut Rules)->end_words(
+    t: checked::Type,
+    x: String,
+    result: ?checked::Type,
+) String!tables::BodyError {
     let mark: ?tables::ObjectRef = try c->used_up_of(t)
     if mark == null {
         return tables::BodyError.WrongDeclaration
     }
     let u: tables::UsedUp = try c.used_up_mark(mark)
-    if !try c->passes_io_error() && u.fix_without_try != null {
-        return tables::used_up_fill(u.fix_without_try, x, 0)
+    let id: ?u32 = writer_type_id(t)
+    if id == null {
+        return tables::BodyError.WrongDeclaration
     }
-    return tables::used_up_fill(u.fix, x, 0)
+    let site = WriterSite{ result: result, test_: c.input.fact_key.test_ && !c.ctx.anon, .. }
+    return c.input->marked_end(c.src, id, u, x, site)
 }
 
 pub fn (c: mut Rules)->report_ended(

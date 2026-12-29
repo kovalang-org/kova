@@ -1,7 +1,254 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
 import kova_compiler::tables
 
-fn writer_stream_fix(template: String, x: String, name: String, inner: tables::UsedUp) String {
-    let ended: String = tables::used_up_fill(inner.fix, name, 0)
-    let with_y: String = template.replace_all("{y}", name)
-    return tables::used_up_fill(with_y, x, 0).replace_all("{stream}", ended)
+// The declaration carries the mark and the short name; the instance supplies finish's arguments.
+fn (b: BodyInput).writer_mark(id: u32) ?tables::UsedUp {
+    let decl: u32 = b.types.row(id).decl(id)
+    if !b.types.holds(decl) {
+        return null
+    }
+    let ref: ?tables::ObjectRef = b.types.row(decl).used_up
+    if ref == null {
+        return null
+    }
+    let mark: tables::UsedUp!tables::RowError = b.types.used_up_mark(ref)
+    if mark.error != null {
+        return null
+    }
+    return mark
+}
+
+fn (b: BodyInput).writer_base(id: u32) String {
+    let decl: u32 = b.types.row(id).decl(id)
+    return ast::to_snake_case(tables::last_name(b.types.row(decl).name))
+}
+
+// Look up the end method only when reporting a writer. A constructor's error need not be the error
+// of finish. For a writer over a stream, finish returns the receiver's stream argument.
+fn (b: mut BodyInput)->finish_type(id: u32) ?checked::Type {
+    let row: tables::TypeRow = b.types.row(id)
+    let slot: ?u32 = b.method_slot(row.decl(id), "finish")
+    if slot == null {
+        return null
+    }
+    let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
+    if sig.error != null {
+        return null
+    }
+    let f: tables::Callee = sig.callee
+    let ret: ?checked::Type = f.types.ret
+    if ret == null || !ret.is_union() {
+        return null
+    }
+    if f.type_params.len() != row.args.len() {
+        return null
+    }
+    let g = WalkBindings{ args: row.args.clone(), .. }
+    if b.types->demand_type(ret) == checked::ERR {
+        return null
+    }
+    let result: checked::Type = g.applied(mut b, f, ret)
+    if !result.is_union() {
+        return null
+    }
+    return result
+}
+
+// For a dropped constructor the proposed repair can also change the function's result. Check finish
+// against that proposed header, not against the error the constructor happened to return.
+struct WriterSite {
+    result: ?checked::Type,
+    test_: bool,
+    exit: bool = false,
+}
+
+fn (b: BodyInput).writer_site(exit: bool) WriterSite {
+    return WriterSite{ result: b.result, test_: b.fact_key.test_, exit: exit }
+}
+
+// A callback has its own I/O parameter and does not inherit a test's error exit.
+fn (s: Walk).writer_end(
+    b: mut BodyInput,
+    src: diag::Source,
+    id: u32,
+    u: tables::UsedUp,
+    x: String,
+    site: WriterSite,
+) String {
+    let here = WriterSite{ result: site.result, test_: site.test_ && !s.child, exit: site.exit }
+    let end: String = b->marked_end(src, id, u, x, here)
+    if !end.contains(".finish(io)") {
+        return end
+    }
+    for offset in 0..<s.locals.len() {
+        let i: usize = s.locals.len() - 1 - offset
+        let local: WalkLocal = s.locals[i]
+        if local.id != 0 && b.worker_capability(local.type) == tables::RulesCapability.Io {
+            let name: String = s.parameter_name(i + 1)
+            if s.slot(name) == i + 1 {
+                return end.replace_all(".finish(io)", ".finish(${name})")
+            }
+        }
+    }
+    return "${end}; for `finish`, pass in `io: std::Io`"
+}
+
+fn (b: mut BodyInput)->marked_end(
+    src: diag::Source,
+    id: u32,
+    u: tables::UsedUp,
+    x: String,
+    site: WriterSite,
+) String {
+    var fix = WriterFix{ .. }
+    var words: String = b->end_steps(src, id, u, x, site, mut fix)
+    for path in fix.imports {
+        words->append("; add `${tables::import_statement(path)}`")
+    }
+    return words
+}
+
+// The steps are one edit: even a name introduced only by the advice is taken at the next step.
+struct WriterFix {
+    names: List<String> = List<String>.new(),
+    imports: List<String> = List<String>.new(),
+}
+
+fn (b: mut BodyInput)->end_steps(
+    src: diag::Source,
+    id: u32,
+    u: tables::UsedUp,
+    x: String,
+    site: WriterSite,
+    plan: mut WriterFix,
+) String {
+    plan.names->push(x.clone())
+    let finish: ?checked::Type = b->finish_type(id)
+    if finish == null {
+        return tables::used_up_fill(u.fix, x, 0)
+    }
+    let result: ?checked::Type = site.result
+    let tries: bool = (
+        site.test_
+        || (result != null && result.is_union() && result.union_error() == finish.union_error())
+    )
+    let value: checked::Type = finish.union_value()
+    let stream: ?u32 = value.named_index()
+    // Only descend into a stream argument of this instance. Its own mark and error decide how to
+    // end it, independently of the writer around it.
+    if (
+        u.fix_stream != null
+        && stream != null
+        && b.types.row(id).args.len() != 0
+        && b.types.row(id).args[0] == value
+        && b.is_writer(value)
+    ) {
+        let words: ?String = b->writer_stream_end(
+            src,
+            stream,
+            u.fix_stream,
+            x,
+            site,
+            finish,
+            tries,
+            mut plan,
+        )
+        if words != null {
+            return words
+        }
+    }
+    if !tries && u.fix_without_try != null {
+        let err: String = (
+            b.reach_type(src, finish.union_error(), 0, mut plan.imports)
+            ?? b.table_type_name(finish.union_error(), src)
+        )
+        let words: String = u.fix_without_try.replace_all("{error}", err)
+        let fix: String = b.finish_binding(src, words, x, finish, mut plan)
+        if site.exit {
+            return "${fix}, as `${b.name}` returns no `${err}` for a `try` to pass up"
+        }
+        return fix
+    }
+    return b.finish_binding(src, u.fix, x, value, mut plan)
+}
+
+// A method call does not spell its result type. Annotate only the binding supplied by the mark,
+// before combining it with other suggestions that can themselves contain bindings.
+fn (b: BodyInput).finish_binding(
+    src: diag::Source,
+    words: String,
+    x: String,
+    t: checked::Type,
+    plan: mut WriterFix,
+) String {
+    let fix: String = tables::used_up_fill(words, x, 0)
+    let open: ?usize = fix.index_of("`let ")
+    if open == null {
+        return fix
+    }
+    let offset: ?usize = fix[(open + 5)..].index_of(" = ")
+    let ty: ?String = b.reach_type(src, t, 0, mut plan.imports)
+    if offset == null {
+        return fix
+    }
+    let at: usize = open + 5 + offset
+    let base: String = fix[(open + 5)..<at]
+    let name: String = b.writer_name(src, base, plan)
+    let tail: String = fix[at..].replace_all("`${base}.error`", "`${name}.error`")
+    var annotation: String = ""
+    if ty != null {
+        annotation = ": ${ty}"
+    }
+    return "${fix[..<(open + 5)]}${name}${annotation}${tail}"
+}
+
+fn (b: BodyInput).writer_name(src: diag::Source, base: String, plan: WriterFix) String {
+    var name: String = base.clone()
+    var n: usize = 2
+    for (
+        plan.names.contains(name) || source_mentions(src, b.span, name) || b.scope.has_binding(name)
+    ) {
+        name = "${base}${n}"
+        n += 1
+    }
+    return name
+}
+
+fn (b: mut BodyInput)->writer_stream_end(
+    src: diag::Source,
+    stream: u32,
+    template: String,
+    x: String,
+    site: WriterSite,
+    finish: checked::Type,
+    tries: bool,
+    plan: mut WriterFix,
+) ?String {
+    let inner: ?tables::UsedUp = b.writer_mark(stream)
+    let ty: ?String = b.reach_type(src, finish.union_value(), 0, mut plan.imports)
+    if inner == null || ty == null {
+        return null
+    }
+    let name: String = b.writer_name(src, b.writer_base(stream), plan)
+    let write: String
+    if tries {
+        write = "`let ${name}: ${ty} = try (own ${x}).finish(io)`"
+    } else {
+        let ret: ?String = b.reach_type(src, finish, 0, mut plan.imports)
+        if ret == null {
+            return null
+        }
+        write = "`let ${name}: ${ret} = (own ${x}).finish(io)` and test `${name}.error`"
+    }
+    let drop = "`let ${name}: ${ty} = (own ${x}).discard()`"
+    let nested = WriterSite{ result: site.result, test_: site.test_, .. }
+    let end: String = b->end_steps(src, stream, inner, name, nested, mut plan)
+    return (
+        template
+        .replace_all("{finish}", write)
+        .replace_all("{discard}", drop)
+        .replace_all("{stream}", end)
+    )
 }

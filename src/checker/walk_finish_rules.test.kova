@@ -1386,3 +1386,52 @@ test "a missing writable initializer changes the type only for a read-only sourc
         testing::expect(s.reports.items[0].edit[0].text == ["", "mut "][i])
     }
 }
+
+test "a marked local type uses its finish signature for both forms of the advice" {
+    for pass in [true, false] {
+        var c: Rules = trial_rules()
+        c.input->only_home(tables::Home.of(c.src))
+        let origin = tables::SourceRef.File{ index: 0 }
+        let err: checked::Type = c.input.types->append(
+            tables::TypeRow{ name: "SendError", src: origin, .. },
+        )
+        let owner: u32 = c.input.types.len()
+        let sink: checked::Type = c.input.types->append(
+            tables::TypeRow{ name: "Sink", src: origin, used_up: tables::ObjectRef{ id: 0 }, .. },
+        )
+        c.input.types->add_used_up(
+            cells::Declarations.new(),
+            tables::UsedUp{
+                ends: List<String>.from(["finish"]),
+                what: "a sink",
+                lost: "writes would be lost",
+                fix: "`try (own {x}).finish(io)`",
+                fix_without_try: "`let ended = (own {x}).finish(io)`, then test `ended.error`",
+                ..
+            },
+        )
+        var row: tables::SignatureRow = dispatch_row(
+            0,
+            owner,
+            "finish",
+            tables::SignatureKind.Declared,
+            0,
+        )
+        row.callee.types.ret = checked::TYPE_U32.error_union(err)
+        c.input.types->add_signature(cells::Declarations.new(), own row)
+        try c->index_methods(cells::Declarations.new())
+        let mark: tables::UsedUp = try c.used_up_mark(tables::ObjectRef{ id: 0 })
+        let finish: ?checked::Type = c.input->finish_type(sink.named_index() ?? u32.MAX)
+        testing::expect(finish == checked::TYPE_U32.error_union(err))
+        if pass {
+            c.input.result = checked::VOID.error_union(err)
+        }
+        let site: WriterSite = c.input.writer_site(true)
+        let fix: String = c.input->marked_end(c.src, owner, mark, "out", site)
+        if pass {
+            testing::expect(fix.contains("`try (own out).finish(io)`"))
+        } else {
+            testing::expect(fix.contains("`let ended: u32!SendError = (own out).finish(io)`"))
+        }
+    }
+}

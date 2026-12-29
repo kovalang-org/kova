@@ -85,65 +85,28 @@ fn (s: mut Walk)->writer_report(
         s->stop_for(Stop.UnfinishedWriter)
         return
     }
-    let row: tables::TypeRow = b.types.row(id)
-    let decl: u32 = row.decl(id)
-    if !b.types.holds(decl) {
-        s->stop_for(Stop.UnfinishedWriter)
-        return
-    }
-    let mark: ?tables::ObjectRef = b.types.row(decl).used_up
-    if mark == null {
-        s->stop_for(Stop.UnfinishedWriter)
-        return
-    }
-    let u: tables::UsedUp!tables::RowError = b.types.used_up_mark(mark)
-    if u.error != null {
+    let u: ?tables::UsedUp = b.writer_mark(id)
+    if u == null {
         s->stop_for(Stop.UnfinishedWriter)
         return
     }
     let x: String = s.parameter_name(slot)
+    var y: String = "y"
     let value: ?String
     if (
         moved == null && returned != null && !u.fix.starts_with("`return ") && has_name(returned, x)
     ) {
-        if !s.free_advice_name(b, src, "y") {
+        let fresh: ?String = s.fresh_name(b, src, "y")
+        if fresh == null {
             s->stop_for(Stop.UnfinishedWriter)
             return
         }
+        y = own fresh
         value = returned.clone()
     } else {
         value = null
     }
-    let tries: bool = (
-        b.fact_key.test_
-        || (b.result != null && b.result.is_union() && b.imported_io_error(b.result))
-    )
-    let stream_fix: ?String
-    if tries && u.fix_stream != null && row.args.len() != 0 && b.is_writer(row.args[0]) {
-        let stream: ?u32 = row.args[0].named_index()
-        if stream == null || !b.types.holds(stream) {
-            s->stop_for(Stop.UnfinishedWriter)
-            return
-        }
-        let inner: tables::TypeRow = b.types.row(stream)
-        if inner.used_up == null || inner.generic != null {
-            s->stop_for(Stop.UnfinishedWriter)
-            return
-        }
-        let ending: tables::UsedUp!tables::RowError = b.types.used_up_mark(inner.used_up)
-        let name: String = ast::to_snake_case(tables::last_name(inner.name))
-        if (
-            ending.error != null
-            || !s.callback_name_free(b, src, name)
-            || has_name(ending.fix, "let")
-        ) {
-            s->stop_for(Stop.UnfinishedWriter)
-            return
-        }
-        stream_fix = writer_stream_fix(u.fix_stream, x, name, ending)
-    } else {
-        stream_fix = null
-    }
+    let end: String = s.writer_end(mut b, src, id, u, x, b.writer_site(true))
     let advice: tables::WriterAdvice!tables::BodyError = u.exit_advice(
         src,
         x,
@@ -155,10 +118,8 @@ fn (s: mut Walk)->writer_report(
         exit,
         moved,
         value,
-        "y",
-        tries,
-        "`${b.name}`",
-        stream_fix,
+        y,
+        end,
     )
     if advice.error != null {
         s->stop_for(Stop.UnfinishedWriter)
@@ -169,120 +130,11 @@ fn (s: mut Walk)->writer_report(
     // Neither requires a diagnostic trial.
     if value != null {
         let name: ?String = scalar_spelling(s.actual)
-        if name == null || !fix.contains("`let y = ${value}`") {
+        if name == null || !fix.contains("`let ${y} = ${value}`") {
             s->stop_for(Stop.UnfinishedWriter)
             return
         }
-        fix = fix.replace_all("`let y = ", "`let y: ${name} = ")
-    }
-    if fix.contains("`let ") {
-        let binding: ?usize
-        if tries {
-            binding = fix.index_of(" = try (own ${x}).finish(io)`")
-        } else {
-            binding = fix.index_of(" = (own ${x}).finish(io)`")
-        }
-        if binding != null {
-            let annotated: ?String = s.finish_binding(mut b, src, id, tries, fix, binding)
-            if annotated == null {
-                s->stop_for(Stop.UnfinishedWriter)
-                return
-            }
-            if (
-                live == wraps
-                || (
-                    local.type.is_union()
-                    && wraps == 1
-                    && exit == tables::RulesWriterExit.Return
-                    && s.writer_guard(src, a, x)
-                )
-            ) {
-                fix = own annotated
-            } else if exit != tables::RulesWriterExit.Return || s.drops.scopes.len() != 1 {
-                // A containing statement can establish a narrowing after the exit, when the advice
-                // is annotated again. At a top-level return the guard is prose only; no type can be
-                // inferred.
-                s->stop_for(Stop.UnfinishedWriter)
-                return
-            }
-        } else if value == null {
-            s->stop_for(Stop.UnfinishedWriter)
-            return
-        }
+        fix = fix.replace_all("`let ${y} = ", "`let ${y}: ${name} = ")
     }
     s.reports->add(src, at, "unfinished-writer", own advice.message, own fix)
-}
-
-// The mark supplies this binding verbatim. A later local or function of that name does not prevent
-// typing it in the current scope.
-fn (s: Walk).finish_binding(
-    b: mut BodyInput,
-    src: diag::Source,
-    id: u32,
-    tried: bool,
-    fix: String,
-    binding: usize,
-) ?String {
-    let open: ?usize = fix[..<binding].last_index_of("`let ")
-    if open == null || s.slot("io") == 0 || s.slot(fix[(open + 5)..<binding]) != 0 {
-        return null
-    }
-    let t: ?checked::Type = b.finish_type(id, tried)
-    if t == null || b.types->demand_type(t) == checked::ERR {
-        return null
-    }
-    let result: ?String = b.insertion_type(src, t, 0)
-    if result == null {
-        return null
-    }
-    return "${fix[..<binding]}: ${result}${fix[binding..]}"
-}
-
-fn (b: BodyInput).finish_type(id: u32, tried: bool) ?checked::Type {
-    let row: tables::TypeRow = b.types.row(id)
-    let decl: u32 = row.decl(id)
-    let slot: ?u32 = b.method_slot(decl, "finish")
-    if slot == null {
-        return null
-    }
-    let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
-    if sig.error != null {
-        return null
-    }
-    let f: tables::Callee = sig.callee
-    let ret: ?checked::Type = f.types.ret
-    if ret == null || !ret.is_union() || !b.imported_io_error(ret) {
-        return null
-    }
-    var t: checked::Type = ret.union_value()
-    if f.type_params.len() != 0 {
-        if row.args.len() != 1 || f.type_params.len() != 1 || f.type_params[0] != t {
-            return null
-        }
-        t = row.args[0]
-    }
-    if !tried {
-        t = t.error_union(ret.union_error())
-    }
-    return t
-}
-
-// A return in `if x.error != null || ...` can still owe an end. The proposed binding is typed after
-// the if, where x is known successful.
-fn (s: Walk).writer_guard(src: diag::Source, a: ast::Arena, x: String) bool {
-    if s.drops.scopes.len() != 2 {
-        return false
-    }
-    let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[0].statement)]
-    let guard: ?ResultGuard = single_guard(a, stmt)
-    if guard == null {
-        return false
-    }
-    let k: ast::ExprKind = a.expr(guard.cond.strip_parens(a)).kind
-    match k {
-        ast::ExprKind.Binary => {
-            return k.op == ast::BinOp.Or && error_test(src, a, k.lhs, x, ast::BinOp.Ne)
-        }
-        _ => return false
-    }
 }
