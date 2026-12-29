@@ -8,16 +8,16 @@ static _Thread_local void *tagged;
 enum { prefix_len = 40171, finished_len = prefix_len + 1 };
 static _Thread_local void *builder;
 static _Thread_local size_t builder_cap;
-// The builder's first block holds the prefix and its NUL. The runtime starts a block with
-// malloc, though realloc(NULL) is one too.
+// A plain interpolation reserves the finished string; a formatted one starts with the prefix.
 static int builder_starts(const void *p, size_t size) {
-    return p == NULL && size == prefix_len + 1 && builder == NULL;
+    return p == NULL && (size == prefix_len + 1 || size == finished_len + 1) && builder == NULL;
 }
 static void *track_builder(void *next, size_t size, int first) {
     if (next != NULL) {
         builder = next;
         builder_cap = size;
-        if (first) (void)write(2, "builder allocated\n", 18);
+        if (first && size == finished_len + 1) (void)write(2, "builder reserved\n", 17);
+        else if (first) (void)write(2, "builder allocated\n", 18);
         else (void)write(2, "builder grew\n", 13);
     }
     return next;

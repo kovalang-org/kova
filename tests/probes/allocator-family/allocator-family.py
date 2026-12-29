@@ -63,7 +63,10 @@ with tempfile.TemporaryDirectory(prefix='allocator-family-', dir=os.environ.get(
 
     expect_free_trace(b'paired free\n')
     prefix = 'é' + 'x' * (40171 - len('é'.encode()))
-    entry.write_text(f'''import std
+    # Each failed piece must leave no buffer. On success a plain interpolation reserves
+    # the whole string; a field with a width grows the prefix for the last byte and NUL.
+    for spec, allocation in (('', b'builder reserved\n'), (':>1', b'builder allocated\nbuilder grew\n')):
+        entry.write_text(f'''import std
 
 enum Fault implements std::Error {{
     Missing,
@@ -78,7 +81,7 @@ fn segment(fail: bool) String!Fault {{
 
 fn interpolate(fail: bool) usize!Fault {{
     let earlier: String = "{text}".clone()
-    let made: String = "{prefix}${{try segment(fail)}}"
+    let made: String = "{prefix}${{try segment(fail){spec}}}"
     return earlier.len() + made.len()
 }}
 
@@ -96,9 +99,7 @@ fn main() u8 {{
     return 0
 }}
 ''')
-    # Every piece is evaluated before appending, so a failed piece leaves no
-    # buffer. Success grows it for the last byte and its NUL, then frees it.
-    expect_free_trace(b'paired free\nbuilder allocated\nbuilder grew\nbuilder terminated\nbuilder freed\npaired free\n')
+        expect_free_trace(b'paired free\n' + allocation + b'builder terminated\nbuilder freed\npaired free\n')
 print('allocator family: both native tiers agree on growth, termination and try cleanup order')
 
 with tempfile.TemporaryDirectory(prefix='list-clone-', dir=os.environ.get('TMPDIR', '/var/tmp')) as tmp:
