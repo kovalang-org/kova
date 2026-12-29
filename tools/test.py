@@ -271,7 +271,8 @@ ROUTES = (
           ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
-    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api', 'std-docs', 'facts-witnesses'})),
+    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'),
+          fast=frozenset({'api', 'std-docs', 'facts-witnesses', 'std-pack-diff'})),
     # A message that suggests names of std shows them as `std: `. The search ranks a word by how many of std's
     # declarations and their docs hold it, so any of those lines can change which names it finds.
     Route('std names', r'(?:lib/std/.*|src/(?:doc_search|std_suggestions))\.kova$', case_text=('  std: `',)),
@@ -292,7 +293,7 @@ ROUTES = (
     Route('link or std I/O', r'src/(?:link/|native_link|native/(?:static_)?link)|'
           r'lib/std/(?:net|io|fs|task|process)\b', gate=RUNTIME_LANES),
     Route('lowering, optimiser or native', KOVA_NATIVE + r'|src/(?:host|hosted|store)/',
-          gate=frozenset({'native-probes'})),
+          fast=frozenset({'std-pack-diff'}), gate=frozenset({'native-probes'})),
     # Disassembly, optimiser reports and allocation traces depend on the whole pipeline, including inlined std code.
     Route('generated code', r'src/(?:core|opt|mir)/|lib/std/(?:(?:mem|os|ptr)/|(?:format|slice|string)\.kova$)',
           probes=('allocator-family', 'c-float-hoist', 'condition-branches', 'copied-struct-item', 'copy-widths',
@@ -468,6 +469,9 @@ HOST_PASSES = lane_passes(NATIVE[host_target()]) if host_target() in NATIVE else
 # `fast`'s fixed self-checking programs: a regression set, the same seeds each run. Known declines pass.
 FAST_VALUE_SEEDS = '0..199'
 FAST_VALUE_JOBS = 6
+# What `fast` compares with the std packs and without: packages whose tests link much of std's code, and `hello`, a
+# program, for the images `build` and `run` make. `full` runs every case.
+PACK_SAMPLE = ('hello', 'http_panics', 'release_std_shared_bodies', 'tls12')
 FAST_MIXED = ('--seed', '1', '--count', '24', '--modes', 'test')  # functions of each area
 # The routes' `hand` checks, each sampling or sweeping cases the change didn't touch: what it covers, where the
 # scheduled main run covers it, the --only step that runs it in `fast`, and what that runs. fast notes the ones the
@@ -639,7 +643,7 @@ PYTHON_ONLY = {python_step(folder): folder for folder in python_suites(None, ful
 NATIVE_STEPS = {
     'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes',
     'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'lsp', 'difftest',
-    'core', 'probes', 'std-check', 'std-docs', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS,
+    'core', 'probes', 'std-check', 'std-docs', 'std-pack-diff', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS,
 }
 FAST_ONLY = sorted({
     *NATIVE_STEPS, *PYTHON_ONLY, *LINTS, 'private-refs', 'probe-c', 'cread-archive', 'runtime-conformance',
@@ -1149,6 +1153,18 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(where), '--mode=check',
              f'--jobs={CASE_JOBS}', f'--report={report}'], prepare=stage,
             validate=partial(check_cases.validate, report, selected))
+    if only == 'std-pack-diff' or (only is None and 'std-pack-diff' in extra):
+        pack_report, pack_where = scratch / 'std-pack-diff.jsonl', scratch / 'std-pack-diff-cases'
+        pack_cases = {name: path for name, path in catalogue().items() if name in PACK_SAMPLE}
+
+        def stage_packs():
+            stage_cases(pack_cases, pack_where, sorted(pack_cases))
+
+        add('std-pack-diff', extra.get('std-pack-diff', '--only=std-pack-diff') + ': ' + ', '.join(sorted(pack_cases)),
+            [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(pack_where), '--mode=check',
+             f'--jobs={CASE_JOBS}', f'--report={pack_report}'], prepare=stage_packs,
+            env={'KOVA_INTERNAL_STD_PACK_DIFF': '1'},
+            validate=partial(pack_verdict, pack_report, pack_cases, dev, scratch / 'std-pack-diff.log'))
     if only in SUPPLEMENTAL and not scoped_paths:
         notes.append('no executable cases routed; rerun this command with --filter=CASE')
     if only == 'cases' and not cases and not cross_cases:
@@ -1238,6 +1254,18 @@ def target_verdict(target, report, names, missing, lines, qemu=True, python_runn
     lines = judged.getvalue().splitlines()
     print(''.join(f'  {line}\n' for line in lines if not line.startswith('FAIL')), end='', flush=True)
     return [line for line in lines if failed and line.startswith('FAIL')] or (['FAIL ' + lines[0]] if failed else [])
+
+
+def pack_verdict(report, paths, kova, log, lines):
+    """What `full`'s std-pack-diff judges, over these cases: packs that were used, and told alike."""
+    import check_cases
+    import chunks
+    import verdicts
+    failures = check_cases.validate(report, paths, lines, pack_compiler=kova)
+    if failures:
+        return failures
+    with log.open(errors='replace') as matched:  # `lines` holds only the summary's
+        return verdicts.pack_diff(matched, chunks.case_rows(report, paths), [])
 
 
 def check_api(kova):

@@ -348,9 +348,10 @@ class Fast(unittest.TestCase):
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         # Both compilers named: which one `fast` picks turns on how many test files src/mir has.
-        checks = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core', 'probes'}
+        checks = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core', 'probes', 'std-pack-diff'}
         planned, notes = steps(changed, compiler_mode='release')
         self.assertEqual(set(planned) - set(t.LINTS), checks | {'record-cost'})
+        self.assertLessEqual(set(t.PACK_SAMPLE), t.case_paths(t.ROOT).keys())
         planned, notes = steps(changed, compiler_mode='development')
         self.assertEqual(set(planned) - set(t.LINTS), checks)
         self.assertTrue(all(n.startswith(('not run: ', 'development compiler: ')) for n in notes), notes)
@@ -608,7 +609,7 @@ class Fast(unittest.TestCase):
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
                                          'selfhost-units', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'std-check',
-                                         'std-docs', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm', 'api', 'core', 'probes'])
+                                         'std-docs', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm', 'api', 'core', 'probes', 'std-pack-diff'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
@@ -768,7 +769,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'record-cost', 'mixed-fuzz', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'record-cost', 'mixed-fuzz', 'probes', 'std-pack-diff'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1158,6 +1159,7 @@ class Fast(unittest.TestCase):
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 '--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.kova): hello)",
             f"  step probes: tests/probes/run.py '--timings=<scratch>/probes.tsv' '<scratch>/bootstrap/dev/bin/kova' --filter={','.join(probes)} --tier=full (probes: {', '.join(probes)})",
+            "  step std-pack-diff: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/std-pack-diff-cases' --mode=check --jobs=3 '--report=<scratch>/std-pack-diff.jsonl' (lowering, optimiser or native (src/opt/a.kova): hello)",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
@@ -1664,7 +1666,8 @@ class FastCheckout(unittest.TestCase):
         self.enterContext(patch.object(t.dev_compiler, 'provision'))
         self.enterContext(patch.object(t.Commands, 'call', self.command))
         self.enterContext(patch.object(t.shutil, 'which', return_value='/bin/qemu'))
-        self.enterContext(patch.object(t, 'target_verdict', return_value=[]))
+        for verdict in ('target_verdict', 'pack_verdict'):
+            self.enterContext(patch.object(t, verdict, return_value=[]))
 
     def write(self, name, text=''):
         path = self.root / name
@@ -1779,8 +1782,9 @@ class FastSelection(FastCheckout):
             ('guide.md', [], []), ('tools/helper.py', ['py-tools'], []),
             ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
              ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
-            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'facts-witnesses', 'compiler-build', 'compiler-tests'],
-             ['cases', 'std-check', 'std-docs', 'facts-witnesses', 'compiler-build', 'compiler-tests']),
+            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'std-pack-diff', 'facts-witnesses', 'compiler-build',
+                                  'compiler-tests'],
+             ['cases', 'std-check', 'std-docs', 'std-pack-diff', 'facts-witnesses', 'compiler-build', 'compiler-tests']),
             ('lib/runtime/object.c', ['cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
             with self.subTest(path=path):
@@ -1880,8 +1884,10 @@ class FastSelection(FastCheckout):
         for path, extra, dev in (
             ('checker/rules_moves.kova', ['mixed-fuzz'], ['mixed-fuzz']),
             ('parser/new.kova', ['mixed-fuzz', 'selfhost'], ['mixed-fuzz']),
-            ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', ['cases'], ['cases']),
-            ('native_link.kova', ['core', 'cli-smoke', 'playground'], ['core', 'cli-smoke', 'playground']),
+            ('mir/allocate.kova', ['core', 'std-pack-diff'], ['core', 'std-pack-diff']),
+            ('target/target.kova', ['cases', 'std-pack-diff'], ['cases', 'std-pack-diff']),
+            ('native_link.kova', ['core', 'cli-smoke', 'playground', 'std-pack-diff'],
+             ['core', 'cli-smoke', 'playground', 'std-pack-diff']),
             ('check_report.kova', ['core', 'cli-smoke', 'mixed-fuzz', 'playground'],
              ['core', 'cli-smoke', 'mixed-fuzz', 'playground']),
         ):
