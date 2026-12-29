@@ -7,8 +7,40 @@ test "a pack's record keeps every effect and lane, and refuses what isn't one" {
             testing::expect(Access.of_bytes(access.bytes()) == access)
         }
     }
+    // A pack without confinement facts can still describe a read, but proves no local lane.
+    let old: ?Access = Access.of_bytes([1, 1, 0, 0, 0, 0, 0, 0, 0])
+    testing::expect(old != null && old.local == 0 && old.reads_arg(0))
     testing::expect(Access.of_bytes([]) == null)
     testing::expect(Access.of_bytes([3, 0, 0, 0, 0, 0, 0, 0, 0]) == null)
+}
+
+struct ForwardedAccess implements AccessLookup {
+    effects: Access,
+}
+
+fn (r: ForwardedAccess).access(_: u32) Access {
+    return r.effects
+}
+
+test "a stored field address escapes through a chain of direct calls" {
+    for leak in [false, true] {
+        var effects = Access{ .. }
+        for depth in 0..<3 {
+            var b = PassGraph.of([Lane.Ptr, Lane.Ptr, WORD], WORD)
+            let field: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [FIRST, b->word(8)] })
+            if depth != 0 {
+                b->call(0, [field, SECOND], 1)
+            } else if leak {
+                b.g->write_at(SECOND, 0, field)
+            }
+            b->ret(b.g->read_at(WORD, field, 0))
+            var ix = Index.new()
+            try b.g.verify_local(b.p, b.sig, [], mut ix)
+            let resolver = ForwardedAccess{ effects: effects }
+            effects = summarise_access(b.g, b.p, ix, 3, false, resolver)
+            testing::expect(((effects.local & 1) != 0) == !leak)
+        }
+    }
 }
 
 test "writing through a pointer does not let the callee keep it" {
