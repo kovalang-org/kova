@@ -96,6 +96,100 @@ fn main(args: []String, io: std::Io) u8!csv::ReadError {
 - The first nonblank row sets the width. `rows->accept_uneven_rows()` pads missing cells and drops extra cells only if all are empty. This can hide a truncated last row. Even strict reading can't detect a cut inside unquoted text.
 - Errors give physical line and byte from one. A timeout or cancellation can resume with fresh `io`. Syntax and permanent stream errors repeat: don't retry them.
 
+## Uploads and downloads
+
+An HTTP request body is already a reader. Parse it directly rather than reading the upload into a string first. `decompress_body` limits the whole decoded upload to 1 MiB, even for plain CSV. Use one deadline for all rows. Answer 408 yourself when it expires: HTTP knows its own idle timeout, not the handler's deadline. Pass other body errors back to HTTP so an oversized upload gets a 413 rather than a CSV syntax error.
+
+```kova
+import std
+import std::csv
+import std::http
+
+pub fn upload(
+    req: own http::Request,
+    timeout: std::Duration,
+    io: std::Io,
+) http::Response!std::IoError {
+    try req->decompress_body(1 << 20)
+    let io_upload: std::Io = io.within(timeout)
+    var rows = csv::Reader<http::Body>.new(own req.body, ',')
+    var count: usize = 0
+    for {
+        let row: ?csv::Row!csv::ReadError = rows->read_row(io_upload)
+        if row.error != null {
+            match row.error.fault {
+                csv::Fault.Io => {
+                    if row.error.fault.cause == std::IoError.TimedOut {
+                        return http::Response.empty(408)
+                    }
+                    return row.error.fault.cause
+                }
+                _ => return http::Response.text(400, "Invalid CSV")
+            }
+        }
+        if row == null {
+            return http::Response.text(200, "rows: ${count}\n")
+        }
+        count += 1
+    }
+}
+```
+
+Test the two limits separately. The handler takes its timeout as the routes' application value.
+
+```kova test
+import std
+import std::http
+import std::httptest
+import std::testing
+
+test "CSV upload limits" (sim: testing::World) {
+    var routes = http::Routes<std::Duration>.new()
+    routes->add(http::Method.Post, "/", upload)
+    let small = http::ClientRequest.text(http::Method.Post, "http://example.test/", "a,b\n")
+    let large = http::ClientRequest.text(
+        http::Method.Post,
+        "http://example.test/",
+        "x".repeat((1 << 20) + 1),
+    )
+    testing::expect((try httptest::call(routes, 30s, small, sim.io())).body == "rows: 1\n")
+    testing::expect((try httptest::call(routes, 0s, small, sim.io())).status == 408)
+    testing::expect((try httptest::call(routes, 30s, large, sim.io())).status == 413)
+}
+```
+
+For CSV text you already have, give the string to `stream::MemoryReader`. To return a small CSV, write into a `stream::MemoryWriter` and finish the CSV writer before taking the bytes. The 1 MiB output limit includes quoting and line endings. A write past it can fail at `finish` when CSV flushes the last rows.
+
+```kova
+import std
+import std::csv
+import std::http
+import std::stream
+
+pub fn read_names(text: own String, io: std::Io) List<String>!csv::ReadError {
+    let source = stream::MemoryReader.from_string(own text)
+    var rows = csv::Reader<stream::MemoryReader>.new(own source, ',')
+    let header: csv::Header = try rows->read_header(io)
+    let column: usize = try header.column("name")
+    var result = List<String>.new()
+    for let row = try rows->read_row(io) {
+        result->push(row.field(column).clone())
+    }
+    return result
+}
+
+pub fn download(names: []String, io: std::Io) http::Response!csv::WriteError {
+    let sink = stream::MemoryWriter.new(1 << 20)
+    var out = csv::Writer<stream::MemoryWriter>.new(own sink, ',')
+    try out->write_row(["name"], io)
+    for name in names {
+        try out->write_row([name], io)
+    }
+    var body: stream::MemoryWriter = try (own out).finish(io)
+    return http::Response.bytes(200, "text/csv", body->take_bytes())
+}
+```
+
 ## Filter
 
 Look up a column once. `header.column` needs exactly one match. The header owns its names. A row borrows arbitrary bytes until the next read; clone a cell to keep it. Indices start at zero. Without a header, skip `read_header` and call `read_row` from the start.

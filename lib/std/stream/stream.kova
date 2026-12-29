@@ -1,5 +1,8 @@
 // Operations over any byte stream.
 import std
+import std::math
+import std::mem
+import std::os
 
 // Read exactly n bytes from a stream, where n is `buf.len()`, and return the filled buffer. An
 // empty buffer succeeds without reading. Otherwise, end of stream before the first byte gives null;
@@ -19,4 +22,81 @@ pub fn read_exact(from: mut std::Reader, buf: mut []u8, io: std::Io) ?[]u8!std::
         filled += piece.len()
     }
     return buf
+}
+
+// A byte stream over a string or list it owns. Reads in order, without changing the input.
+pub struct MemoryReader implements std::Reader {
+    source: Source,
+    at: usize,
+}
+
+// Keep either allocation as is: converting a list to a string can need room for a trailing zero.
+enum Source {
+    Text {
+        text: String,
+    },
+    Bytes {
+        bytes: List<u8>,
+    },
+}
+
+fn (source: Source).view() []u8 in source {
+    match source {
+        Source.Text => return source.text.bytes()
+        Source.Bytes => return source.bytes
+    }
+}
+
+// Takes `text` without copying it. For a view, pass `text[start..].clone()`.
+pub fn MemoryReader.from_string(text: own String) MemoryReader {
+    return MemoryReader{ source: Source.Text{ text: own text }, at: 0 }
+}
+
+// Takes `bytes` without copying them. For a slice, pass `bytes[start..].clone()`.
+pub fn MemoryReader.from_list(bytes: own List<u8>) MemoryReader {
+    return MemoryReader{ source: Source.Bytes{ bytes: own bytes }, at: 0 }
+}
+
+// Fills as much of `buf` as fits and returns that prefix, or null at the end. An empty buffer
+// panics. A stopped `io` gives `Cancelled` or `TimedOut` without advancing, even at the end.
+#must_use
+pub fn (r: mut MemoryReader)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("r->read(mut buf, io) needs a nonempty buffer: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    try std::IoError.of(os::stopped(io.stop()))
+    let left: []u8 = r.source.view()[r.at..]
+    if left.len() == 0 {
+        return null
+    }
+    let n: usize = math::min(left.len(), buf.len())
+    buf[..<n] = left[..<n]
+    r.at += n
+    return buf[..<n]
+}
+
+// Collects writes in a byte list. `take_bytes` empties it for the next writes.
+pub struct MemoryWriter implements std::Writer {
+    bytes: List<u8>,
+    limit: usize,
+}
+
+// Holds at most `limit` bytes at a time. Zero allows only empty writes.
+pub fn MemoryWriter.new(limit: usize) MemoryWriter {
+    return MemoryWriter{ bytes: List<u8>.new(), limit: limit }
+}
+
+// Appends all of `bytes` or nothing. A stopped `io` gives `Cancelled` or `TimedOut` even for an
+// empty write. Otherwise a write past the limit gives `TooLarge`. A later write can still succeed.
+pub fn (w: mut MemoryWriter)->write(bytes: []u8, io: std::Io) !std::IoError {
+    try std::IoError.of(os::stopped(io.stop()))
+    if bytes.len() > w.limit - w.bytes.len() {
+        return std::IoError.TooLarge
+    }
+    w.bytes->append_copies(bytes)
+}
+
+// Gives the bytes without copying them, leaving the writer empty with the same limit.
+pub fn (w: mut MemoryWriter)->take_bytes() List<u8> {
+    return mem::replace(mut w.bytes, List<u8>.new())
 }

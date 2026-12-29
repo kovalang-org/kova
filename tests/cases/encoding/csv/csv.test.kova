@@ -1,6 +1,7 @@
 import std
 import std::csv
 import std::serde
+import std::stream
 import std::testing
 
 struct One implements std::Reader {
@@ -198,12 +199,13 @@ test "misplaced quotes and bad encodings" (io: std::Io) {
     testing::expect((try r->read_header(io)).names()[0] == "5\" pipe")
 }
 
-struct Sink implements std::Writer {
-    data: String = "",
+fn output(sep: u8) csv::Writer<stream::MemoryWriter> {
+    return csv::Writer<stream::MemoryWriter>.new(stream::MemoryWriter.new(usize.MAX), sep)
 }
 
-fn (s: mut Sink)->write(bytes: []u8, _: std::Io) !std::IoError {
-    s.data->append(String.over(bytes))
+fn written(out: own csv::Writer<stream::MemoryWriter>, io: std::Io) String!csv::WriteError {
+    var sink: stream::MemoryWriter = try (own out).finish(io)
+    return String.from(sink->take_bytes())
 }
 
 struct Export implements serde::Serialize {
@@ -214,7 +216,7 @@ struct Export implements serde::Serialize {
 }
 
 test "write by name and recover after a bad value" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ';')
+    var out: csv::Writer<stream::MemoryWriter> = output(';')
     try out->write_row(["name", "amount", "ID", "note"], io)
     try out->write(Export{ id: 42, amount: 1.25, name: "a;b", note: "hi" }, io)
     let bad: !csv::WriteError = out->write(Export{ id: 1, amount: 3.0, name: "\xff", .. }, io)
@@ -224,14 +226,14 @@ test "write by name and recover after a bad value" (io: std::Io) {
     )
     try out->write(Export{ id: 7, amount: -3.5, name: "=2+2", .. }, io)
     try out->write_row(["\xef\xbb\xbf", "q\"", "\r\n", "\xff"], io)
-    let sink: Sink = try (own out).finish(io)
+    let sink: String = try written(own out, io)
     testing::expect(
-        sink.data
+        sink
         == "name;amount;ID;note\n\"a;b\";1.25;42;hi\n=2+2;-3.5;7;\n\"\xef\xbb\xbf\";\"q\"\"\";\"\r\n\";\xff\n",
     )
-    var single = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var single: csv::Writer<stream::MemoryWriter> = output(',')
     try single->write_row([""], io)
-    testing::expect((try (own single).finish(io)).data == "\"\"\n")
+    testing::expect((try written(own single, io)) == "\"\"\n")
 }
 
 test "width errors leave the next row readable" (io: std::Io) {
@@ -328,7 +330,7 @@ test "a panic in a cell reader drops the reader and header" (
 test "random byte rows round trip across blocks and refills" (io: std::Io) {
     var seed: u64 = 4968
     for sep in [',', ';', '\t', '\x00'] {
-        var out = csv::Writer<Sink>.new(Sink{ .. }, sep)
+        var out: csv::Writer<stream::MemoryWriter> = output(sep)
         var original = List<List<String>>.new()
         for _ in 0..<400 {
             var cells = List<String>.new()
@@ -344,8 +346,8 @@ test "random byte rows round trip across blocks and refills" (io: std::Io) {
             try out->write_row(cells, io)
             original->push(own cells)
         }
-        let sink: Sink = try (own out).finish(io)
-        var reader = csv::Reader<One>.new(One{ data: own sink.data, split: 31, .. }, sep)
+        let sink: String = try written(own out, io)
+        var reader = csv::Reader<One>.new(One{ data: own sink, split: 31, .. }, sep)
         for cells in original {
             let row: ?csv::Row = try reader->read_row(io)
             if row == null {
@@ -408,26 +410,26 @@ test "name matching and raw bytes versus struct text" (io: std::Io) {
 }
 
 test "zero cells cannot be written" (io: std::Io) panics "CSV: expected at least one cell" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row([], io)
     (own out).discard()
 }
 
 test "a change of width panics" (io: std::Io) panics "CSV: expected 2 cells" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["a", "b"], io)
     try out->write_row(["a"], io)
     (own out).discard()
 }
 
 test "a struct needs names" (io: std::Io) panics "CSV: write the column names" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write(Export{ id: 42, amount: 2.5, name: "Lee", .. }, io)
     (own out).discard()
 }
 
 test "a field cannot be silently dropped" (io: std::Io) panics "CSV: missing column amount" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["ID", "name"], io)
     try out->write(Export{ id: 42, amount: 2.5, name: "Lee", .. }, io)
     (own out).discard()
@@ -447,7 +449,7 @@ test "column guesses are local and checked even when record types change" (io: s
     let lines = "id,other,text,other\n1,x,A,y\n2,x,B,y\n3,x,C,y\n"
     var r = csv::Reader<One>.new(One{ data: lines.clone(), split: 200, .. }, ',')
     let h: csv::Header = try r->read_header(io)
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["id", "text", "extra"], io)
     for let row = try r->read_row(io) {
         if row.line() == 3 {
@@ -456,8 +458,8 @@ test "column guesses are local and checked even when record types change" (io: s
             try out->write(try row.read<Pair>(h), io)
         }
     }
-    let sink: Sink = try (own out).finish(io)
-    testing::expect(sink.data == "id,text,extra\n1,A,default\n2,,\n3,C,default\n")
+    let sink: String = try written(own out, io)
+    testing::expect(sink == "id,text,extra\n1,A,default\n2,,\n3,C,default\n")
 }
 
 test "wide records and quoted masks keep cell and error positions" (io: std::Io) {
@@ -529,10 +531,10 @@ test "raw cells cannot form a file signature across a separator" (io: std::Io) {
     for sep in [',', u8(0xff), u8(0xfe), u8(0xef), u8(0xbb), u8(0xbf)] {
         for first in ["\xff\xfe", "\xfe\xff", "\xff", "\xfe", "\xef", "\xef\xbb", ""] {
             for second in ["\xfe", "\xff", "\xbb\xbf", "\xbf", "x"] {
-                var out = csv::Writer<Sink>.new(Sink{ .. }, sep)
+                var out: csv::Writer<stream::MemoryWriter> = output(sep)
                 try out->write_row([first.clone(), second.clone()], io)
-                let sink: Sink = try (own out).finish(io)
-                var r = csv::Reader<One>.new(One{ data: own sink.data, .. }, sep)
+                let sink: String = try written(own out, io)
+                var r = csv::Reader<One>.new(One{ data: own sink, .. }, sep)
                 let row: ?csv::Row = try r->read_row(io)
                 testing::expect(row != null && row.field(0) == first && row.field(1) == second)
             }
@@ -557,7 +559,7 @@ struct Exact implements serde::Serialize, serde::Deserialize {
 }
 
 test "number text is not limited to the range of a float" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["amount"], io)
     for text in ["1e400", "-0.100000000000000000000001", "5E+9999999999999999"] {
         try out->write(Exact{ amount: Decimal{ text: text.clone() } }, io)
@@ -569,11 +571,9 @@ test "number text is not limited to the range of a float" (io: std::Io) {
             == csv::WriteError.Value{ name: "amount", cause: serde::SerializeError.NumberRange },
         )
     }
-    let sink: Sink = try (own out).finish(io)
-    testing::expect(
-        sink.data == "amount\n1e400\n-0.100000000000000000000001\n5E+9999999999999999\n",
-    )
-    var r: csv::Reader<One> = input(sink.data)
+    let sink: String = try written(own out, io)
+    testing::expect(sink == "amount\n1e400\n-0.100000000000000000000001\n5E+9999999999999999\n")
+    var r: csv::Reader<One> = input(sink)
     let h: csv::Header = try r->read_header(io)
     for let row = try r->read_row(io) {
         testing::expect((try row.read<Exact>(h)).amount.text == row.field(0))
@@ -597,27 +597,26 @@ struct Entry implements serde::Serialize {
 }
 
 test "a gap switches to header order without rewriting the prefix" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, '2')
+    var out: csv::Writer<stream::MemoryWriter> = output('2')
     try out->write_row(["label", "count", "note", "tail"], io)
     let entry = Entry{ label: "\xef\xbb\xbfHi", count: -12, tail: "a\"b", .. }
     try out->write(entry, io)
     try out->write(Entry{ label: "ok", count: 0, note: "full", tail: "end" }, io)
     try out->write(entry, io)
-    let result: Sink = try (own out).finish(io)
+    let result: String = try written(own out, io)
     let line = "\"\xef\xbb\xbfHi\"2\"-12\"22\"a\"\"b\"\n"
-    testing::expect(result.data == "label2count2note2tail\n${line}ok202full2end\n${line}")
+    testing::expect(result == "label2count2note2tail\n${line}ok202full2end\n${line}")
 
-    var swapped = csv::Writer<Sink>.new(Sink{ .. }, '2')
+    var swapped: csv::Writer<stream::MemoryWriter> = output('2')
     try swapped->write_row(["tail", "note", "count", "label"], io)
     try swapped->write(Entry{ label: "end", count: 22, tail: "\xef\xbb\xbfHi", .. }, io)
     testing::expect(
-        (try (own swapped).finish(io)).data
-        == "tail2note2count2label\n\"\xef\xbb\xbfHi\"22\"22\"2end\n",
+        (try written(own swapped, io)) == "tail2note2count2label\n\"\xef\xbb\xbfHi\"22\"22\"2end\n",
     )
 }
 
 test "a failed row can grow the buffer but cannot flush its prefix" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["label", "count", "note", "tail"], io)
     try out->write(Entry{ label: "a", count: i64.MIN, note: "hi", tail: "there" }, io)
     for note in ["full", ""] {
@@ -634,7 +633,7 @@ test "a failed row can grow the buffer but cannot flush its prefix" (io: std::Io
     try out->write_row(["1", "2", "3", "4"], io)
     try out->write(Entry{ label: "b", count: 12, tail: "done", .. }, io)
     testing::expect(
-        (try (own out).finish(io)).data
+        (try written(own out, io))
         == "label,count,note,tail\na,-9223372036854775808,hi,there\n1,2,3,4\nb,12,,done\n",
     )
 }
@@ -644,38 +643,38 @@ struct Blank implements serde::Serialize {
 }
 
 test "one empty field and one omitted field each make a visible row" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["label"], io)
     try out->write(Blank{ label: "" }, io)
     try out->write(Blank{ .. }, io)
-    testing::expect((try (own out).finish(io)).data == "label\n\"\"\n\"\"\n")
+    testing::expect((try written(own out, io)) == "label\n\"\"\n\"\"\n")
 }
 
 test "only requested names must be unique" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["id", "unused", "unused"], io)
     try out->write(OnlyId{ id: u64.MAX }, io)
-    testing::expect((try (own out).finish(io)).data == "id,unused,unused\n18446744073709551615,,\n")
+    testing::expect((try written(own out, io)) == "id,unused,unused\n18446744073709551615,,\n")
 }
 
 test "a matching next column may still be ambiguous" (
     io: std::Io,
 ) panics "CSV: repeated column id" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["id", "other", "id"], io)
     try out->write(OnlyId{ id: 1 }, io)
     (own out).discard()
 }
 
 test "a reordered field may still be ambiguous" (io: std::Io) panics "CSV: repeated column id" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["id", "text", "id", "extra"], io)
     try out->write(Pair{ name: "name", id: 1, .. }, io)
     (own out).discard()
 }
 
 test "a reordered field cannot be dropped" (io: std::Io) panics "CSV: missing column id" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["extra", "text"], io)
     try out->write(Pair{ name: "name", id: 1, .. }, io)
     (own out).discard()
@@ -694,14 +693,14 @@ fn (v: Repeat).serialize(s: mut serde::Serializer) !serde::SerializeError {
 }
 
 test "cannot repeat a prefix field after a gap" (io: std::Io) panics "CSV: field a written twice" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["a", "b", "c"], io)
     try out->write(Repeat{ again: "a" }, io)
     (own out).discard()
 }
 
 test "cannot repeat an empty reordered field" (io: std::Io) panics "CSV: field c written twice" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["a", "b", "c"], io)
     try out->write(Repeat{ again: "c" }, io)
     (own out).discard()
@@ -711,28 +710,28 @@ test "end_row quotes a sole empty cell even at the flush boundary" (io: std::Io)
     let large: String = "y".repeat(70000)
     for left in 0..<9 {
         let pad: String = "p".repeat(65535 - left)
-        var single = csv::Writer<Sink>.new(Sink{ .. }, ',')
+        var single: csv::Writer<stream::MemoryWriter> = output(',')
         try single->write_row([pad.clone()], io)
         try single->write_cell("", io)
         try single->end_row(io)
         try single->write_cell("\xef\xbb\xbftext", io)
         try single->end_row(io)
-        let one: Sink = try (own single).finish(io)
-        testing::expect(one.data == "${pad}\n\"\"\n\"\xef\xbb\xbftext\"\n")
-        var two = csv::Writer<Sink>.new(Sink{ .. }, ',')
+        let one: String = try written(own single, io)
+        testing::expect(one == "${pad}\n\"\"\n\"\xef\xbb\xbftext\"\n")
+        var two: csv::Writer<stream::MemoryWriter> = output(',')
         try two->write_row([pad[1..].clone(), ""], io)
         try two->write_cell("", io)
         try two->write_cell(large, io)
         try two->end_row(io)
-        let both: Sink = try (own two).finish(io)
-        testing::expect(both.data == "${pad[1..]},\n,${large}\n")
+        let both: String = try written(own two, io)
+        testing::expect(both == "${pad[1..]},\n,${large}\n")
     }
 }
 
 test "a stopped cell can resume and the first row gives names" (io: std::Io) {
     let stop = std::Stop.new()
     stop.request()
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_cell("text", io)
     let failed: !csv::WriteError = out->write_cell("id", io.until(stop))
     testing::expect(failed.error == csv::WriteError.Io{ cause: std::IoError.Cancelled })
@@ -740,8 +739,8 @@ test "a stopped cell can resume and the first row gives names" (io: std::Io) {
     try out->write_cell("extra", io)
     try out->end_row(io)
     try out->write(Pair{ name: "Lee, Jo", id: 7, .. }, io)
-    let sink: Sink = try (own out).finish(io)
-    testing::expect(sink.data == "text,id,extra\n\"Lee, Jo\",7,default\n")
+    let sink: String = try written(own out, io)
+    testing::expect(sink == "text,id,extra\n\"Lee, Jo\",7,default\n")
 }
 
 struct Full implements std::Writer {
@@ -769,13 +768,13 @@ test "only end_row flushes and a stream failure is never retried" (io: std::Io) 
 }
 
 test "end_row needs a cell" (io: std::Io) panics "CSV: call write_cell before end_row" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->end_row(io)
     (own out).discard()
 }
 
 test "end_row checks width" (io: std::Io) panics "CSV: expected 2 cells" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["id", "text"], io)
     try out->write_cell("1", io)
     try out->end_row(io)
@@ -783,35 +782,35 @@ test "end_row checks width" (io: std::Io) panics "CSV: expected 2 cells" {
 }
 
 test "finish needs end_row" (io: std::Io) panics "CSV: call end_row first" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_cell("id", io)
     try (own out).finish(io)
 }
 
 test "write_row needs end_row" (io: std::Io) panics "CSV: call end_row first" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_cell("id", io)
     try out->write_row(["1"], io)
     (own out).discard()
 }
 
 test "write needs end_row" (io: std::Io) panics "CSV: call end_row first" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_cell("id", io)
     try out->write(OnlyId{ id: 1 }, io)
     (own out).discard()
 }
 
 test "end_row quotes an empty cell only once with a non-ASCII separator" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, 0xef)
+    var out: csv::Writer<stream::MemoryWriter> = output(0xef)
     try out->write_cell("", io)
     try out->end_row(io)
-    let sink: Sink = try (own out).finish(io)
-    testing::expect(sink.data == "\"\"\n")
+    let sink: String = try written(own out, io)
+    testing::expect(sink == "\"\"\n")
 }
 
 test "end_row rejects extra cells" (io: std::Io) panics "CSV: expected 1 cells, got 2" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["id"], io)
     try out->write_cell("1", io)
     try out->write_cell("2", io)
@@ -822,7 +821,7 @@ test "end_row rejects extra cells" (io: std::Io) panics "CSV: expected 1 cells, 
 test "a stopped end_row keeps the encoded bytes for retry" (io: std::Io) {
     let stop = std::Stop.new()
     stop.request()
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["a", "b"], io)
     try out->write_cell("\xff\xfe", io)
     try out->write_cell("\x80,\"\r\n", io)
@@ -830,12 +829,12 @@ test "a stopped end_row keeps the encoded bytes for retry" (io: std::Io) {
     testing::expect(failed.error == csv::WriteError.Io{ cause: std::IoError.Cancelled })
     try out->end_row(io)
     try out->write_row(["ok", ""], io)
-    let sink: Sink = try (own out).finish(io)
-    testing::expect(sink.data == "a,b\n\"\xff\xfe\",\"\x80,\"\"\r\n\"\nok,\n")
+    let sink: String = try written(own out, io)
+    testing::expect(sink == "a,b\n\"\xff\xfe\",\"\x80,\"\"\r\n\"\nok,\n")
 }
 
 test "cells replace the uncommitted prefix of a failed struct" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_row(["label", "count", "tail"], io)
     let bad: !csv::WriteError = out->write(Entry{ label: "lost", count: 7, tail: "\xff", .. }, io)
     testing::expect(bad.error != null)
@@ -843,11 +842,11 @@ test "cells replace the uncommitted prefix of a failed struct" (io: std::Io) {
     try out->write_cell("7", io)
     try out->write_cell("\xff", io)
     try out->end_row(io)
-    testing::expect((try (own out).finish(io)).data == "label,count,tail\nkept,7,\xff\n")
+    testing::expect((try written(own out, io)) == "label,count,tail\nkept,7,\xff\n")
 }
 
 test "timeout before the first cell or end accepts nothing" (io: std::Io) {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     let cell: !csv::WriteError = out->write_cell("lost", io.within(0s))
     testing::expect(cell.error == csv::WriteError.Io{ cause: std::IoError.TimedOut })
     try out->write_cell("", io)
@@ -857,13 +856,13 @@ test "timeout before the first cell or end accepts nothing" (io: std::Io) {
     testing::expect(end.error == cell.error)
     try out->end_row(io)
     try out->write(OnlyId{ id: 1 }, io)
-    testing::expect((try (own out).finish(io)).data == ",id,\n,1,\n")
+    testing::expect((try written(own out, io)) == ",id,\n,1,\n")
 }
 
 test "a requested name must be unique in a cell header" (
     io: std::Io,
 ) panics "CSV: repeated column id" {
-    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    var out: csv::Writer<stream::MemoryWriter> = output(',')
     try out->write_cell("id", io)
     try out->write_cell("id", io)
     try out->end_row(io)

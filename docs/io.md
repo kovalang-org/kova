@@ -103,6 +103,12 @@ test "rows" (sim: testing::World) {
 }
 ```
 
+## Streams in memory
+
+When a function needs a `std::Reader`, `stream::MemoryReader.from_string(own text)` or `stream::MemoryReader.from_list(own bytes)` takes the input without copying it. For a `std::Writer`, `stream::MemoryWriter.new(limit)` collects up to `limit` bytes. A write past it returns `TooLarge` and adds nothing. `out->take_bytes()` gives the list without copying and leaves the writer empty with the same limit.
+
+See [CSV uploads and downloads](csv-files.md#uploads-and-downloads). For a whole buffer, use `gzip::compress` directly. For lines of plain text already in a string, use `text.lines()`.
+
 ## Time
 
 - `time::now(io) std::Timestamp`: calendar time, UTC. `time::monotonic(io) std::Instant`: steady clock, measure with it. `time::sleep(d, io) !std::IoError`. Sleeps and deadlines use the monotonic clock.
