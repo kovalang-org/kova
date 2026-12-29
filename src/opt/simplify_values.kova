@@ -1043,8 +1043,7 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
     }
 }
 
-// Counts that are one count in every lane: their union is that count, and a shift by them is one by
-// it.
+// Simplify a vector operation when its input is a comparison or a repeated scalar.
 fn (s: Simplify).fold_vector(
     g: Graph,
     ix: Index,
@@ -1055,6 +1054,12 @@ fn (s: Simplify).fold_vector(
     var operand: ValueId = s.value(pair[1])
     let all: core::VectorKind
     match kind {
+        core::VectorKind.Bits => {
+            if lane.fixed_bytes() == 1 {
+                return s.byte_signs(g, ix, operand)
+            }
+            return null
+        }
         // A select is (yes & mask) | (no & ~mask). Drop either zero arm.
         core::VectorKind.BitAnd, core::VectorKind.Except => {
             operand = s.value(pair[0])
@@ -1104,6 +1109,52 @@ fn (s: Simplify).fold_vector(
         }
         null, _ => return null
     }
+}
+
+// Only replace the reduction: another use of the comparison needs all eight bits of each lane.
+fn (s: Simplify).byte_signs(g: Graph, ix: Index, mask: ValueId) ?Fold {
+    let cmp: ?Op = s.def_op(g, ix, mask)
+    match cmp {
+        Op.Vector => {
+            let strict: bool = cmp.kind == core::VectorKind.Lt
+            if (!strict && cmp.kind != core::VectorKind.Le) || cmp.lane.fixed_bytes() != 1 {
+                return null
+            }
+            // Unsigned: 127 < x or 128 <= x. Signed: x < 0 or x <= -1.
+            let signed: bool = cmp.lane.is_signed_int()
+            let bound: ValueId = s.value(cmp.pair[usize(signed)])
+            let limit: u8
+            if signed {
+                limit = 0 -% u8(!strict)
+            } else {
+                limit = 128 - u8(strict)
+            }
+            if s.splat_byte(g, ix, bound) != limit {
+                return null
+            }
+            let x: ValueId = s.value(cmp.pair[usize(!signed)])
+            let op = Op.Vector{ kind: core::VectorKind.ByteSigns, lane: cmp.lane, pair: [x, x] }
+            return Fold.Rewrite{ op: op }
+        }
+        null, _ => return null
+    }
+}
+
+fn (s: Simplify).splat_byte(g: Graph, ix: Index, v: ValueId) ?u8 {
+    let op: ?Op = s.def_op(g, ix, v)
+    match op {
+        Op.Vector => {
+            if op.kind == core::VectorKind.Splat && op.lane.fixed_bytes() == 1 {
+                let bits: ?u64 = s.literal(g, ix, op.pair[0])
+                if bits != null {
+                    return u8.wrap(bits)
+                }
+            }
+        }
+        Op.Iconst => return 0
+        null, _ => {}
+    }
+    return null
 }
 
 fn (s: Simplify).cancel(kind: Arithmetic, a: ValueId, b: ValueId, left: ?Op, right: ?Op) ?Fold {
