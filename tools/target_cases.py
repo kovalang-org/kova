@@ -118,7 +118,10 @@ def run_env(target):
     program, *words = TARGETS[target].split()
     if shutil.which(program) is None:
         return None
-    return {RUNNER: ' '.join([node() if program == 'node' else program, *words])}
+    env = {RUNNER: ' '.join([node() if program == 'node' else program, *words])}
+    if target == 'browser-wasm':
+        env['KOVA_INTERNAL_VERIFY_LOWERED'] = '1'
+    return env
 
 
 def node():

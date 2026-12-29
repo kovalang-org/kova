@@ -112,7 +112,8 @@ def main(kova, report, sampled):
                              f'--seeds={target_cases.DIFFTEST_SEEDS}'], cwd=ROOT).returncode == 0,
              programs(kova),
              pages(kova),
-             subprocess.run([sys.executable, '-B', 'tools/playground/smoke.py', kova], cwd=ROOT).returncode == 0,
+             subprocess.run([sys.executable, '-B', 'tools/playground/smoke.py', kova], cwd=ROOT,
+                            env=os.environ | target_cases.run_env(TARGET)).returncode == 0,
              subprocess.run([sys.executable, '-B', 'tools/runtime_conformance.py', TARGET], cwd=ROOT).returncode == 0]
     return int(not all(parts))
 

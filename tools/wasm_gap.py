@@ -16,8 +16,8 @@ sys.path.insert(0, str(ROOT / 'bench'))
 from build_vs_run import builds  # noqa: E402
 
 # Gzip bytes and percent saved by -O3. A smaller module can still have a wider gap.
-GAPS = {'json': (22002, 6.52), 'lru': (10010, 9.01), 'sieve': (6346, 14.07),
-        'library': (8982, 7.63), 'kvt': (102618, 7.85), 'playground': (4860776, 3.30)}
+GAPS = {'json': (21760, 5.77), 'lru': (9878, 7.89), 'sieve': (6328, 14.05),
+        'library': (8952, 7.33), 'kvt': (97729, 3.62), 'playground': (4661659, -0.49)}
 
 # --all-features can introduce imports that WebKit rejects.
 FEATURES = ['--enable-' + name for name in ('multivalue', 'simd', 'bulk-memory', 'nontrapping-float-to-int',

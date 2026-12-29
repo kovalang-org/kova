@@ -1,0 +1,580 @@
+// Give the most frequently used values low, repeatable numbers. Two reads of a local need the same
+// number only if a write can reach both. Keep the graph of local operands, not a second copy of the
+// instruction stream: ordinary instructions neither read nor write a local.
+import std::math
+import std::mem
+import kova_compiler::image
+import kova_compiler::link::wasm
+import kova_compiler::mir
+
+const FRAME_READ: u8 = 0xfe
+const FORWARD: u8 = 0xff
+const JOIN: u8 = 0
+
+// Bound the worker's scratch even for generated functions. Stop recording before allocating a large
+// graph. The ordinary numbering is always complete and still valid on its own.
+const MOST_NODES: usize = 32_768
+const MOST_WEBS: usize = 4096
+
+fn (c: Code).recording() bool {
+    return (
+        c.optimise
+        && c.sharing.nodes.len() < MOST_NODES
+        && c.sharing.labels.len() < MOST_NODES
+        && c.sharing.args.len() < MOST_NODES
+    )
+}
+
+struct Node {
+    op: u8 = JOIN,
+    prev: u32 = NONE,
+    other: u32 = NONE,
+    local: u32 = NONE,
+    at: u32 = 0,
+    // Byte after the operand, or the fixup number for a hidden read.
+    end: u32 = 0,
+    source: u32 = NONE,
+    next_read: u32 = NONE,
+    seen: u32 = NONE,
+    web: u32 = NONE,
+}
+
+fn (n: Node).writes() bool {
+    return n.op == LOCAL_SET || n.op == LOCAL_TEE
+}
+
+struct Label {
+    loop_head: u32 = NONE,
+    alternate: u32 = NONE,
+    exit: u32 = NONE,
+}
+
+struct Conflict {
+    read: u32,
+    write: u32,
+}
+
+struct Web {
+    t: wasm::ValueType,
+    count: u32 = 0,
+    slot: u32 = NONE,
+    zero: bool = false,
+}
+
+struct Sharing {
+    nodes: List<Node> = List<Node>.new(),
+    labels: List<Label> = List<Label>.new(),
+    here: u32 = 0,
+
+    args: List<u32> = List<u32>.new(),
+    types: List<wasm::ValueType> = List<wasm::ValueType>.new(),
+    reads: List<u32> = List<u32>.new(),
+    entry: List<u32> = List<u32>.new(),
+    work: List<u32> = List<u32>.new(),
+    parent: List<u32> = List<u32>.new(),
+    conflicts: List<Conflict> = List<Conflict>.new(),
+    webs: List<Web> = List<Web>.new(),
+    stride: usize = 0,
+    graph: List<u64> = List<u64>.new(),
+    order: List<u64> = List<u64>.new(),
+    used: List<u32> = List<u32>.new(),
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (s: mut Sharing)->start(params: []wasm::ValueType) {
+    s.nodes->clear()
+    s.nodes->push(Node{ .. })
+    s.here = 0
+    s.labels->clear()
+    s.labels->push(Label{ .. })
+    s.args->clear()
+    s.types->clear()
+    if params.len() <= MOST_WEBS {
+        s.types->append(params)
+    }
+}
+
+fn (s: mut Sharing)->operand(op: u8, local: u32, at: usize, end: usize) {
+    var n = Node{ op: op, prev: s.here, local: local, at: u32(at), end: u32(end), .. }
+    // Reads never stop another read's search, so link past them directly.
+    if n.writes() {
+        let p: Node = s.nodes[s.nodes.len() - 1]
+        if (p.op == LOCAL_GET || p.op == LOCAL_TEE) && p.end == n.at {
+            n.source = u32(s.nodes.len() - 1)
+        }
+        s.here = u32(s.nodes.len())
+    }
+    s.nodes->push(n)
+}
+
+// A jump reads all its arguments before writing any parameter. Remember which of those stack values
+// are straight copies, including a get folded into a tee.
+fn (s: mut Sharing)->argument(local: bool) {
+    var from: u32 = NONE
+    if local {
+        from = u32(s.nodes.len() - 1)
+        let op: u8 = s.nodes[usize(from)].op
+        if op != LOCAL_GET && op != LOCAL_TEE {
+            panic("missing local jump argument")
+        }
+    }
+    s.args->push(from)
+}
+
+fn (s: mut Sharing)->parameter() {
+    let from: ?u32 = s.args->pop()
+    if from == null {
+        panic("missing jump argument")
+    }
+    s.nodes[usize(s.here)].source = from
+}
+
+// Each join has at most two predecessors. A loop has a permanent join at its head so back edges can
+// arrive after the last visible use. NONE denotes no fallthrough.
+fn (s: mut Sharing)->join(a: u32, b: u32) u32 {
+    if a == NONE || a == b {
+        return b
+    }
+    if b == NONE {
+        return a
+    }
+    s.nodes->push(Node{ prev: a, other: b, .. })
+    return u32(s.nodes.len() - 1)
+}
+
+fn (s: mut Sharing)->control(op: u8) {
+    match op {
+        BLOCK => s.labels->push(Label{ .. })
+        LOOP => {
+            s.nodes->push(Node{ prev: s.here, .. })
+            s.here = u32(s.nodes.len() - 1)
+            s.labels->push(Label{ loop_head: s.here, .. })
+        }
+        IF => s.labels->push(Label{ alternate: s.here, .. })
+        ELSE => {
+            let top: ?Label = s.labels->pop()
+            if top == null {
+                panic("else without if")
+            }
+            var label: Label = top
+            label.exit = s->join(label.exit, s.here)
+            s.here = label.alternate
+            label.alternate = NONE
+            s.labels->push(label)
+        }
+        END => {
+            let label: ?Label = s.labels->pop()
+            if label == null {
+                panic("end without block")
+            }
+            s.here = s->join(label.exit, s->join(label.alternate, s.here))
+        }
+        UNREACHABLE, RETURN => s.here = NONE
+        DROP, SELECT, CALL, CALL_INDIRECT => {}
+        _ => panic("unrecorded control or local instruction ${op}")
+    }
+}
+
+fn (c: mut Code)->jump(op: u8, depth: u32) {
+    c.bytes->push(op)
+    c->target_depth(depth)
+    if op == BR {
+        c.sharing.here = NONE
+    }
+}
+
+fn (c: mut Code)->target_depth(depth: u32) {
+    c->number(depth)
+    if !c.recording() {
+        return
+    }
+    c.sharing->branch(depth)
+}
+
+fn (s: mut Sharing)->branch(depth: u32) {
+    let i: usize = s.labels.len() - 1 - usize(depth)
+    let head: u32 = s.labels[i].loop_head
+    if head == NONE {
+        s.labels[i].exit = s->join(s.labels[i].exit, s.here)
+    } else {
+        let prev: u32 = s->join(s.nodes[usize(head)].prev, s.here)
+        s.nodes[usize(head)].prev = prev
+    }
+}
+
+fn root(parent: mut []u32, id: u32) u32 {
+    var x: u32 = id
+    for parent[usize(x)] != x {
+        let next: u32 = parent[usize(parent[usize(x)])]
+        parent[usize(x)] = next
+        x = next
+    }
+    return x
+}
+
+fn (s: mut Sharing)->unite(a: u32, b: u32) {
+    let x: u32 = root(mut s.parent, a)
+    s.parent[usize(x)] = root(mut s.parent, b)
+}
+
+// Trace one name at a time. On meeting an earlier walk, unite the reads: they see the same
+// definitions from here back. Thus each (name, node) is visited only once.
+fn (s: mut Sharing)->trace_reads() bool {
+    refill(mut s.reads, s.types.len(), NONE)
+    refill(mut s.entry, s.types.len(), NONE)
+    s.parent->clear()
+    s.conflicts->clear()
+    s.work->clear()
+    for i in 0..<s.nodes.len() {
+        s.parent->push(u32(i))
+        let n: Node = s.nodes[i]
+        if n.op != JOIN && !n.writes() {
+            s.nodes[i].next_read = s.reads[usize(n.local)]
+            s.reads[usize(n.local)] = u32(i)
+        }
+    }
+    // A name live throughout a function may visit every write. Bound both work and the list of
+    // interference pairs, independently of the eventual number of webs.
+    var fuel: usize = 250_000
+    for x in 0..<s.types.len() {
+        let t: wasm::ValueType = s.types[x]
+        var read: u32 = s.reads[x]
+        for read != NONE {
+            var at: u32 = s.nodes[usize(read)].prev
+            for at != NONE || s.work.len() != 0 {
+                if at == NONE {
+                    at = s.work->pop() ?? NONE
+                }
+                if fuel == 0 {
+                    return false
+                }
+                fuel -= 1
+                let n: Node = s.nodes[usize(at)]
+                // The upper half stamps the visit with the current name. Both indices fit in 16
+                // bits by the bounds on nodes and original locals.
+                if (n.seen >> 16) == u32(x) {
+                    s->unite(read, n.seen & 0xffff)
+                    at = NONE
+                    continue
+                }
+                s.nodes[usize(at)].seen = (u32(x) << 16) | read
+                if at == 0 {
+                    s.entry[x] = read
+                } else if n.local != NONE {
+                    if usize(n.local) == x {
+                        s->unite(read, at)
+                        at = NONE
+                        continue
+                    }
+                    if s.types[usize(n.local)] == t {
+                        s.conflicts->push(Conflict{ read: read, write: at })
+                    }
+                } else if n.other != NONE {
+                    s.work->push(n.other)
+                }
+                at = n.prev
+            }
+            read = s.nodes[usize(read)].next_read
+        }
+    }
+    return true
+}
+
+fn (s: mut Sharing)->split(params: u32) bool {
+    if !s->trace_reads() {
+        return false
+    }
+    s.webs->clear()
+    for i in 0..<s.nodes.len() {
+        let n: Node = s.nodes[i]
+        if n.op == JOIN {
+            continue
+        }
+        let r = usize(root(mut s.parent, u32(i)))
+        if s.nodes[r].web == NONE {
+            if s.webs.len() == MOST_WEBS {
+                return false
+            }
+            s.nodes[r].web = u32(s.webs.len())
+            s.webs->push(Web{ t: s.types[usize(n.local)], .. })
+        }
+        let w: u32 = s.nodes[r].web
+        s.nodes[i].web = w
+        s.webs[usize(w)].count += 1
+    }
+    s.stride = (s.webs.len() + 63) / 64
+    refill(mut s.graph, s.stride * s.webs.len(), u64(0))
+    s.parent->clear()
+    for i in 0..<s.webs.len() {
+        s.parent->push(u32(i))
+    }
+    for x in 0..<s.entry.len() {
+        if s.entry[x] != NONE {
+            let w = usize(s.nodes[usize(s.entry[x])].web)
+            if x < usize(params) {
+                s.webs[w].slot = u32(x)
+            } else {
+                s.webs[w].zero = true
+            }
+        }
+    }
+    return true
+}
+
+fn (s: mut Sharing)->edge(a: usize, b: usize) {
+    s.graph[a * s.stride + b / 64] |= u64(1) << u64(b % 64)
+    s.graph[b * s.stride + a / 64] |= u64(1) << u64(a % 64)
+}
+
+fn (s: Sharing).adjacent(a: usize, b: usize) bool {
+    return (s.graph[a * s.stride + b / 64] & (u64(1) << u64(b % 64))) != 0
+}
+
+fn (s: mut Sharing)->interfere(params: usize) {
+    for i in 0..<s.conflicts.len() {
+        let pair: Conflict = s.conflicts[i]
+        let a: u32 = s.nodes[usize(pair.read)].web
+        let write: Node = s.nodes[usize(pair.write)]
+        if write.source == NONE || s.nodes[usize(write.source)].web != a {
+            s->edge(usize(a), usize(write.web))
+        }
+    }
+    // Only initial zeros need explicit edges at entry. Parameters already have distinct numbers,
+    // and neither merging nor colouring gives one of those to an initial zero.
+    for i in params..<s.entry.len() {
+        if s.entry[i] == NONE {
+            continue
+        }
+        for j in params..<i {
+            if s.entry[j] != NONE && s.types[i] == s.types[j] {
+                s->edge(
+                    usize(s.nodes[usize(s.entry[i])].web),
+                    usize(s.nodes[usize(s.entry[j])].web),
+                )
+            }
+        }
+    }
+}
+
+// A jump can push several arguments before popping any. If a copy goes away the source must survive
+// the intervening stores too. A swap is not a pair of redundant copies.
+fn (s: mut Sharing)->protect_copies() bool {
+    var fuel: usize = 250_000
+    for i in 0..<s.nodes.len() {
+        let from: u32 = s.nodes[i].source
+        if from == NONE {
+            continue
+        }
+        let a: Node = s.nodes[usize(from)]
+        if i - usize(from) > fuel {
+            return false
+        }
+        fuel -= i - usize(from)
+        for j in (usize(from) + 1)..<i {
+            let b: Node = s.nodes[j]
+            if b.writes() {
+                if a.local == b.local {
+                    s.nodes[i].source = NONE
+                    break
+                }
+                s->edge(usize(a.web), usize(b.web))
+            }
+        }
+    }
+    return true
+}
+
+// Contract into b by adding a's neighbours on both sides. The old edges can stay: future merges
+// consider only roots, and a merged vertex has no independent colour.
+fn (s: mut Sharing)->merge(from: u32, to: u32) {
+    let a = usize(root(mut s.parent, from))
+    let b = usize(root(mut s.parent, to))
+    if a == b || s.adjacent(a, b) {
+        return
+    }
+    let x: Web = s.webs[a]
+    let y: Web = s.webs[b]
+    if (x.slot != NONE && (y.slot != NONE || y.zero)) || (x.zero && y.slot != NONE) {
+        return
+    }
+    for k in 0..<s.stride {
+        var extra: u64 = s.graph[a * s.stride + k] & ~s.graph[b * s.stride + k]
+        for extra != 0 {
+            s->edge(b, k * 64 + usize(math::trailing_zeros(extra)))
+            extra &= extra - 1
+        }
+    }
+    s.parent[a] = u32(b)
+    s.webs[b].count += x.count
+    s.webs[b].slot = math::min(x.slot, y.slot)
+    s.webs[b].zero = x.zero || y.zero
+}
+
+fn (s: mut Sharing)->colour(params: u32) {
+    for i in 0..<s.nodes.len() {
+        let n: Node = s.nodes[i]
+        if n.source != NONE {
+            s->merge(s.nodes[usize(n.source)].web, n.web)
+        }
+    }
+    // Sort on decreasing use count, breaking ties by first occurrence, not the arbitrary
+    // representative chosen when contracting a copy.
+    s.order->clear()
+    refill(mut s.used, s.webs.len(), NONE)
+    for i in 0..<s.webs.len() {
+        let w: u32 = root(mut s.parent, u32(i))
+        if s.webs[usize(w)].slot == NONE && s.used[usize(w)] == NONE {
+            s.used[usize(w)] = u32(i)
+            s.order->push((u64(u32.MAX - s.webs[usize(w)].count) << 32) | u64(i))
+        }
+    }
+    s.order->sort()
+    s.types->keep_first(usize(params))
+    refill(mut s.used, usize(params), NONE)
+    for key in s.order {
+        let id: u32 = root(mut s.parent, u32.wrap(key))
+        let w: Web = s.webs[usize(id)]
+        for k in 0..<s.stride {
+            var word: u64 = s.graph[usize(id) * s.stride + k]
+            for word != 0 {
+                let slot: u32 = s.webs[k * 64 + usize(math::trailing_zeros(word))].slot
+                if slot != NONE {
+                    s.used[usize(slot)] = id
+                }
+                word &= word - 1
+            }
+        }
+        var slot: usize = 0
+        if w.zero {
+            slot = usize(params)
+        }
+        for slot < s.types.len() && (s.types[slot] != w.t || s.used[slot] == id) {
+            slot += 1
+        }
+        if slot == s.types.len() {
+            s.types->push(w.t)
+            s.used->push(NONE)
+        }
+        s.webs[usize(id)].slot = u32(slot)
+    }
+    for i in 0..<s.webs.len() {
+        s.webs[i].slot = s.webs[usize(root(mut s.parent, u32(i)))].slot
+    }
+}
+
+fn (s: Sharing).slot(n: Node) u32 {
+    return s.webs[usize(n.web)].slot
+}
+
+// Collapse chains from the last store back, preserving the stack effect of each link.
+fn (s: mut Sharing)->collapse() {
+    var i: usize = s.nodes.len()
+    for i > 0 {
+        i -= 1
+        let n: Node = s.nodes[i]
+        if n.source == NONE || s.slot(n) != s.slot(s.nodes[usize(n.source)]) {
+            continue
+        }
+        if n.op == LOCAL_SET {
+            let a = usize(n.source)
+            if s.nodes[a].op == LOCAL_GET {
+                s.nodes[a].op = DROP
+            } else {
+                s.nodes[a].op = LOCAL_SET
+            }
+        }
+        s.nodes[i].op = DROP
+    }
+}
+
+// Fixups are ordered. The source trail names calls by ordinal, so moving their fixups also moves
+// their source positions. A hidden read consumes no instruction bytes.
+fn (s: mut Sharing)->rewrite(bytes: []u8, rows: mut mir::Sections) {
+    s.bytes->clear()
+    var done: usize = 0
+    var field: usize = 0
+    var set: u32 = NONE
+    var last: usize = 0
+    for i in 0..<(s.nodes.len() + 1) {
+        var n = Node{ at: u32(bytes.len()), .. }
+        if i < s.nodes.len() {
+            n = s.nodes[i]
+            if n.op == JOIN {
+                continue
+            }
+        }
+        let at = usize(n.at)
+        for field < rows.fixup_count() {
+            var f: image::Fixup = rows.field(field)
+            if f.offset > u64(at) {
+                break
+            }
+            f.offset = u64(s.bytes.len() + (usize(f.offset) - done))
+            rows->set_field(field, f)
+            field += 1
+            set = NONE
+        }
+        if at > done {
+            s.bytes->append(bytes[done..<at])
+            set = NONE
+        }
+        if n.op == JOIN {
+            break
+        }
+        if n.op == FRAME_READ || n.op == FORWARD {
+            var f: image::Fixup = rows.field(usize(n.end))
+            if n.op == FRAME_READ {
+                f.addend = i64(s.slot(n))
+            } else {
+                f.addend = (i64(s.slot(n)) << 32) | (f.addend & 0xffff_ffff)
+            }
+            rows->set_field(usize(n.end), f)
+            done = at
+            continue
+        }
+        done = usize(n.end)
+        if n.op == DROP {
+            continue
+        }
+        let slot: u32 = s.slot(n)
+        if n.op == LOCAL_GET && set == slot {
+            s.bytes[last] = LOCAL_TEE
+            set = NONE
+            continue
+        }
+        set = NONE
+        if n.op == LOCAL_SET {
+            last = s.bytes.len()
+            set = slot
+        }
+        s.bytes->push(n.op)
+        wasm::put_unsigned(mut s.bytes, u64(slot))
+    }
+}
+
+fn (c: mut Code)->share(check: bool) {
+    if !c.recording() || c.local_count() > MOST_WEBS || c.bytes.len() > MOST_BYTES {
+        return
+    }
+    if check && !c.record_matches() {
+        panic("wasm local graph disagrees with the instructions")
+    }
+    let s: mut Sharing = mut c.sharing
+    if s.labels.len() != 0 || s.args.len() != 0 {
+        panic("incomplete local graph")
+    }
+    s.types->append(c.locals[0..])
+    if !s->split(c.params) || !s->protect_copies() {
+        return
+    }
+    s->interfere(usize(c.params))
+    s->colour(c.params)
+    if check && !s.valid_slots(c.params) {
+        panic("wasm local sharing changed a reaching definition")
+    }
+    s->collapse()
+    s->rewrite(c.bytes, mut c.rows)
+    c.locals->clear()
+    c.locals->append(s.types[usize(c.params)..])
+    mem::swap(mut c.bytes, mut s.bytes)
+}

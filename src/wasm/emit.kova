@@ -47,6 +47,7 @@ pub struct Emitter {
     frame: u32 = 0,
     caller: u32 = 0,
     site_local: u32 = 0,
+    pub verify_locals: bool = false,
     pub optimise: bool = false,
     pub trim_places: bool = false,
     // Every place is a text: the checking heap prints, compares and sorts the places of blocks,
@@ -143,14 +144,8 @@ pub fn (e: mut Emitter)->fragment(
             Step.Body => e->body(g, p, ix, inputs, names, mut pool, mut out, step.block)
             Step.Condition => e->condition(g, p, ix, step.block, step.negate)
             Step.Arguments => e->arguments(g, p, ix, step.block)
-            Step.Branch => {
-                e.code->op(BR)
-                e.code->number(step.depth)
-            }
-            Step.BranchIf => {
-                e.code->op(BR_IF)
-                e.code->number(step.depth)
-            }
+            Step.Branch => e.code->jump(BR, step.depth)
+            Step.BranchIf => e.code->jump(BR_IF, step.depth)
             Step.Table => e->table(g, p, ix, step.block, step.depths)
             Step.Leave => e->ends(g, p, ix, mut out, step.block, i + 1 == steps)
             Step.Done => e->give_back_all(g, step.block)
@@ -161,6 +156,9 @@ pub fn (e: mut Emitter)->fragment(
         e.code->op(UNREACHABLE)
     }
     e.code->op(END)
+    if e.optimise {
+        e.code->share(e.verify_locals)
+    }
     if e.code.size() > MOST_BYTES || e.code.local_count() > MOST_LOCALS {
         return Limit.Function
     }
@@ -179,7 +177,7 @@ fn (e: mut Emitter)->body(
 ) {
     let row: core::Basic = g.basic(block)
     e.current = block
-    e->parameters(g, row, [])
+    e->parameters(g, row)
     for at in row.insts.start..<(row.insts.start + row.insts.count) {
         let inst: core::Inst = g.inst(core::InstId{ index: at })
         let op: core::Op = inst.op
@@ -274,20 +272,10 @@ fn (e: mut Emitter)->symbol(
 }
 
 // Gives the parameters of a block their locals, unless a jump to it did.
-fn (e: mut Emitter)->parameters(g: core::Graph, row: core::Basic, args: []core::ValueId) {
+fn (e: mut Emitter)->parameters(g: core::Graph, row: core::Basic) {
     for i in 0..<row.params.count {
         let v = core::ValueId{ index: row.params.start + i }
         if e.homes.of(v) == Home.Local && e.places[usize(v.index)] == NONE {
-            // Transfer before reading anything: another argument can read the same local, which
-            // would otherwise give it back. Only one parameter can take it.
-            if e.optimise && args.len() != 0 {
-                let arg: core::ValueId = args[usize(i)]
-                if e.homes.of(arg) == Home.Local && e.homes.ends(arg, e.current, e.place) {
-                    e.places[usize(v.index)] = e.places[usize(arg.index)]
-                    e.homes->keep(arg)
-                    continue
-                }
-            }
             e.places[usize(v.index)] = e.code->local(value_type(g.lane(v)))
         }
     }
@@ -676,40 +664,30 @@ fn (e: mut Emitter)->arguments(
         core::Term.Jump => {
             let to: core::Basic = g.basic(term.to)
             let args: []core::ValueId = p.values(term.args)
-            e->parameters(g, to, args)
+            e->parameters(g, to)
             for i, v in args {
                 let param = core::ValueId{ index: to.params.start + u32(i) }
                 if param != v && e.homes.of(param) == Home.Local {
-                    if e.shared(param, v) {
-                        // On a back edge the two can already coincide by ordinary reuse. The
-                        // argument still ends here unless we transferred it above.
-                        e->local_of(v)
-                    } else {
-                        e->value(g, p, ix, v)
+                    e->value(g, p, ix, v)
+                    if e.code.recording() {
+                        e.code.sharing->argument(e.homes.of(v) == Home.Local)
                     }
                 }
             }
             for k in 0..<args.len() {
                 let i: usize = args.len() - 1 - k
                 let param = core::ValueId{ index: to.params.start + u32(i) }
-                if (
-                    param != args[i] && e.homes.of(param) == Home.Local && !e.shared(param, args[i])
-                ) {
+                if param != args[i] && e.homes.of(param) == Home.Local {
                     e.code->set(e.places[usize(param.index)])
+                    if e.code.recording() {
+                        e.code.sharing->parameter()
+                    }
                 }
             }
         }
         _ => panic("arguments without a jump")
     }
     e->release(g)
-}
-
-fn (e: Emitter).shared(param: core::ValueId, v: core::ValueId) bool {
-    return (
-        e.optimise
-        && e.homes.of(v) == Home.Local
-        && e.places[usize(param.index)] == e.places[usize(v.index)]
-    )
 }
 
 fn (e: mut Emitter)->table(
@@ -750,24 +728,24 @@ fn (c: mut Code)->switch(lane: core::Lane, keys: []u64, depths: []u32) {
             c->get(number)
             c->constant(lane, span)
             c->op(I64_GT_U)
-            c->op(BR_IF)
-            c->number(other)
+            c->jump(BR_IF, other)
             c->get(number)
             c->op(I32_WRAP_I64)
             c->give_back(t, number)
         }
-        c->op(BR_TABLE)
+        c.bytes->push(BR_TABLE)
         c->number(u32(span) + 1)
         var next: usize = 0
         for k in 0..<(span + 1) {
             if lane.extend(keys[next]) -% low == k {
-                c->number(depths[next])
+                c->target_depth(depths[next])
                 next += 1
             } else {
-                c->number(other)
+                c->target_depth(other)
             }
         }
-        c->number(other)
+        c->target_depth(other)
+        c.sharing.here = NONE
     } else {
         let number: u32 = c->local(t)
         c->set(number)
@@ -775,11 +753,9 @@ fn (c: mut Code)->switch(lane: core::Lane, keys: []u64, depths: []u32) {
             c->get(number)
             c->constant(lane, key)
             c->compare(core::Comparison.Eq, lane)
-            c->op(BR_IF)
-            c->number(depths[i])
+            c->jump(BR_IF, depths[i])
         }
-        c->op(BR)
-        c->number(other)
+        c->jump(BR, other)
         c->give_back(t, number)
     }
 }

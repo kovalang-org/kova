@@ -1,0 +1,347 @@
+import std::hex
+import std::testing
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::link::wasm
+
+const INT: wasm::ValueType = wasm::ValueType.I32
+
+fn sharing(params: []wasm::ValueType, locals: usize) Code {
+    var c = Code.new()
+    c.optimise = true
+    c->start(params, [])
+    for _ in 0..<locals {
+        c->local(INT)
+    }
+    return c
+}
+
+fn (c: mut Code)->checked() {
+    c->op(END)
+    c->share(true)
+}
+
+test "a back edge inside a block keeps the last visible read alive" {
+    var c: Code = sharing([INT], 1)
+    c->open(LOOP, null)
+    c->get(0)
+    c->op(DROP)
+    c->open(BLOCK, null)
+    c->constant(core::Lane.Ptr, 7)
+    c->set(1)
+    c->jump(BR, 1)
+    c->op(END)
+    c->op(END)
+    c->checked()
+    testing::expect(hex::encode(c.bytes) == "034020001a0240410721010c010b0b0b")
+}
+
+test "table targets include the default past an unreachable write" {
+    var c: Code = sharing([INT], 2)
+    c->open(BLOCK, null)
+    c->open(BLOCK, null)
+    c->constant(core::Lane.Ptr, 2)
+    c->set(1)
+    c->get(0)
+    c->switch(WORD, [0], [0, 1])
+    c->op(UNREACHABLE)
+    c->set(2)
+    c->op(END)
+    c->get(1)
+    c->op(DROP)
+    c->op(RETURN)
+    c->op(END)
+    c->get(0)
+    c->op(DROP)
+    c->checked()
+    testing::expect(c.sharing.types.len() == 2)
+}
+
+test "a local still has its initial zero on the path that skips its write" {
+    var c: Code = sharing([INT], 2)
+    c->constant(core::Lane.Ptr, 12)
+    c->set(1)
+    c->get(0)
+    c->open(IF, null)
+    c->constant(core::Lane.Ptr, 5)
+    c->set(2)
+    c->op(END)
+    c->get(2)
+    c->op(DROP)
+    c->checked()
+    testing::expect(c.sharing.types.len() == 3)
+}
+
+test "swapped arguments cannot both disappear across the intervening store" {
+    var c: Code = sharing([INT, INT], 0)
+    c->open(LOOP, null)
+    c->get(0)
+    c.sharing->argument(true)
+    c->get(1)
+    c.sharing->argument(true)
+    c->set(0)
+    c.sharing->parameter()
+    c->set(1)
+    c.sharing->parameter()
+    c->jump(BR, 0)
+    c->op(END)
+    c->checked()
+    testing::expect(hex::encode(c.bytes) == "034020002001210021010c000b0b")
+}
+
+test "two call results stay distinct and an empty copy exposes a tee" {
+    var c: Code = sharing([], 3)
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    c->call(try out->name("app", "two"), [], [INT, INT])
+    c->set(0)
+    c->set(1)
+    c->get(1)
+    c->set(2)
+    c->get(2)
+    c->get(0)
+    c->op(I32_ADD)
+    c->op(DROP)
+    c->checked()
+    testing::expect(hex::encode(c.bytes) == "102100220120006a1a0b")
+}
+
+test "a frame and two inherited calls at the same boundary retain their reads" {
+    var c: Code = sharing([INT], 2)
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    let name: image::Name = try out->name("app", "callee")
+    c->get(0)
+    c->set(1)
+    c->constant(core::Lane.Ptr, 1)
+    c->set(2)
+    c->frame(2)
+    c->get(2)
+    c->inherited_call(name, 11, 0)
+    c->inherited_call(name, 33, 0)
+    c->get(1)
+    c->checked()
+    testing::expect(hex::encode(c.bytes) == "4101220120000b")
+    for i in 0..<3 {
+        testing::expect(c.rows.field(i).offset == 4)
+    }
+    testing::expect(c.rows.field(0).addend == 1)
+    testing::expect(c.rows.field(1).addend == 11 && c.rows.field(2).addend == 33)
+}
+
+test "a function too large to colour keeps its original locals and bytes" {
+    var c: Code = sharing([INT], 4096)
+    c->get(0)
+    c->set(4096)
+    c->op(END)
+    c->share(true)
+    testing::expect(c.locals.len() == 4096 && hex::encode(c.bytes) == "20002180200b")
+}
+
+test "running out of graph space partway through a function leaves later instructions alone" {
+    var c: Code = sharing([INT], 1)
+    for _ in 0..<(MOST_NODES / 2) {
+        c->get(0)
+        c->set(1)
+    }
+    c->get(1)
+    c->op(DROP)
+    c->op(END)
+    testing::expect(!c.recording())
+    c->share(true)
+    testing::expect(c.locals.len() == 1 && c.bytes.len() == MOST_NODES * 2 + 2)
+}
+
+test "a longer operand shrinks before a fixup and a new set and get fuse" {
+    var c: Code = sharing([], 130)
+    c->constant(core::Lane.Ptr, 4)
+    c->set(129)
+    c->get(129)
+    c->set(1)
+    c->get(129)
+    c->op(DROP)
+    c->address(0, false)
+    c->op(DROP)
+    c->op(END)
+    c->share(true)
+    testing::expect(hex::encode(c.bytes) == "410422001a411a0b" && c.rows.field(0).offset == 6)
+}
+
+test "lane zero in a byte swap is not an unreachable instruction" {
+    var c: Code = sharing([INT, INT], 0)
+    let lane = core::Lane.Int{ bits: 64, signed: false }
+    c->constant(lane, 1)
+    c->byte_swap(lane)
+    c->op(DROP)
+    c->get(1)
+    c->op(DROP)
+    c->checked()
+    let bytes: []u8 = c.bytes[0..]
+    testing::expect(hex::encode(bytes[(bytes.len() - 4)..]) == "20011a0b")
+}
+
+test "the decoder rejects a lane recorded as control and a raw local" {
+    var c: Code = sharing([INT], 0)
+    c->wide_op(SIMD, I64X2_EXTRACT)
+    c->op(0)
+    c->get(0)
+    c->op(END)
+    testing::expect(!c.record_matches())
+    c->start([INT], [])
+    c->raw([LOCAL_GET, 0])
+    c->op(END)
+    testing::expect(!c.record_matches())
+}
+
+test "the verifier rejects a write over a live parameter even without a conflict edge" {
+    var c: Code = sharing([INT], 1)
+    c->constant(core::Lane.Ptr, 4)
+    c->set(1)
+    c->get(0)
+    c->op(END)
+    let s: mut Sharing = mut c.sharing
+    s.types->append(c.locals[0..])
+    testing::expect(s->split(c.params))
+    s->colour(c.params)
+    testing::expect(!s.valid_slots(c.params))
+}
+
+test "even constant jump arguments cannot grow the recording beyond its bound" {
+    var c: Code = sharing([], 0)
+    for _ in 0..<MOST_NODES {
+        c->constant(core::Lane.Ptr, 1)
+        c.sharing->argument(false)
+    }
+    testing::expect(!c.recording())
+}
+
+test "the verifier distinguishes simultaneous live entries" {
+    var c: Code = sharing([], 2)
+    c->get(0)
+    c->get(1)
+    c->op(I32_ADD)
+    c->op(DROP)
+    c->op(END)
+    let s: mut Sharing = mut c.sharing
+    s.types->append(c.locals[0..])
+    testing::expect(s->split(0))
+    s->colour(0)
+    testing::expect(!s.valid_slots(0))
+}
+
+test "all four-way moves, including repeated operands and tees" {
+    // Eight bits choose the sources, four choose whether each goes through a temporary.
+    for pattern in 0..<4096 {
+        var c: Code = sharing([INT, INT, INT, INT], 4)
+        var locals: [8]u32 = [1, 2, 3, 4, 0, 0, 0, 0]
+        var want: [4]u32 = [0, 0, 0, 0]
+        for i in 0..<4 {
+            let src = u32((pattern >> (2 * i)) & 3)
+            want[i] = src + 1
+            c->get(src)
+            if ((pattern >> (8 + i)) & 1) != 0 {
+                c->set(u32(i) + 4)
+                c->get(u32(i) + 4)
+            }
+            c.sharing->argument(true)
+        }
+        for i in 0..<4 {
+            c->set(u32(3 - i))
+            c.sharing->parameter()
+        }
+        for i in 0..<4 {
+            c->get(u32(i))
+        }
+        c->checked()
+        // Run the rewritten bytes independently. All local numbers here fit in one byte.
+        var stack = List<u32>.new()
+        var pos: usize = 0
+        for pos < c.bytes.len() - 1 {
+            let slot = usize(c.bytes[pos + 1])
+            match c.bytes[pos] {
+                LOCAL_GET => stack->push(locals[slot])
+                LOCAL_SET => locals[slot] = stack->pop() ?? NONE
+                LOCAL_TEE => locals[slot] = stack[stack.len() - 1]
+                _ => panic("unknown instruction")
+            }
+            pos += 2
+        }
+        testing::expect(stack.len() == 4)
+        for i in 0..<4 {
+            if stack[i] != want[i] {
+                panic("move ${pattern} result ${i}: ${stack[i]} not ${want[i]}")
+            }
+        }
+    }
+}
+
+test "an inner loop can change a zero first read on the next outer turn" {
+    var c: Code = sharing([INT], 2)
+    c->open(LOOP, null)
+    c->get(1)
+    c->op(DROP)
+    c->open(BLOCK, null)
+    c->open(LOOP, null)
+    c->constant(core::Lane.Ptr, 7)
+    c->set(1)
+    c->get(0)
+    c->switch(WORD, [0, 1, 3, 4], [0, 2, 1, 0, 2])
+    c->op(END)
+    c->op(END)
+    c->constant(core::Lane.Ptr, 4)
+    c->set(2)
+    c->jump(BR, 0)
+    c->op(END)
+    c->checked()
+    testing::expect(c.local_count() == 3)
+}
+
+test "a call hole, frame and inherited call precede an inline diagnostic" {
+    var c: Code = sharing([INT], 130)
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    let name: image::Name = try out->name("app", "callee")
+    c->constant(core::Lane.Ptr, 4)
+    c->set(130)
+    c->call(name, [], [])
+    c->frame(130)
+    c->inherited_call(name, 9, 0)
+    c->placed_call(name, 17, [LOCAL_GET, END, BR_TABLE], 1, 0)
+    c->diagnostic([LOCAL_SET, UNREACHABLE], 2, 0)
+    c->op(DROP)
+    c->get(130)
+    c->op(DROP)
+    c->checked()
+    for i in 0..<4 {
+        testing::expect(c.rows.field(i).offset == 5)
+    }
+    testing::expect(c.rows.field(1).addend == 1 && c.rows.field(2).addend == 9)
+    testing::expect(c.rows.field(4).offset == 17)
+}
+
+test "exhausting liveness work leaves the local numbers and fixups alone" {
+    var c: Code = sharing([], 1025)
+    for i in 0..<1025 {
+        c->constant(core::Lane.Ptr, 4)
+        c->set(u32(i))
+    }
+    c->frame(1024)
+    for i in 0..<1025 {
+        c->get(u32(i))
+        c->op(DROP)
+    }
+    c->op(END)
+    let original: usize = c.bytes.len()
+    let frame: image::Fixup = c.rows.field(0)
+    c->share(true)
+    testing::expect(c.bytes.len() == original && c.locals.len() == 1025)
+    testing::expect(c.rows.field(0).offset == frame.offset && c.rows.field(0).addend == 1024)
+}
+
+test "many independent writes to one local stop at the web limit" {
+    var c: Code = sharing([], 1)
+    for _ in 0..<(MOST_WEBS + 1) {
+        c->constant(core::Lane.Ptr, 4)
+        c->set(0)
+    }
+    c->checked()
+    testing::expect(c.sharing.webs.len() <= MOST_WEBS)
+    testing::expect(c.bytes.len() == 4 * (MOST_WEBS + 1) + 1)
+}

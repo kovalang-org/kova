@@ -11,6 +11,7 @@ A program for a page (`browser-wasm`) goes through the same check, plan, transla
 | `emit.kova`, `call.kova`, `memory.kova` | One function: its instructions, calls and panics, loads, stores and copies. |
 | `scalar.kova`, `vector.kova` | One operation on numbers, checks included, or on 128 bits. |
 | `code.kova` | The bytes, the locals, and the names to fill in. |
+| `share.kova` | Which values can have the same local number in release. |
 | `object.kova` | All fragments as one object. |
 
 ## Control flow
@@ -27,9 +28,16 @@ One scan over each block, from its end, gives each value one home.
 
 A value gives its local back to a later value of its type after its last read in the order the blocks are written. A read on the stack counts where its user stands, and an address made again reads its base there too. If the nearest loop header that dominates the last read differs from the one for the definition, we wait until all the blocks the definition dominates are written. Another turn might read the value again. This also keeps some values longer than necessary: a loop header can dominate an exit from the loop. So a long run of `if`s or a `match` with thousands of arms needs few locals: a browser's first compiler takes memory for each local in each open block.
 
-In release a jump that reads a local for the last time can give it straight to one target parameter that has no local yet. Decide this before reading any argument, as two may read the same value. Read all remaining arguments before writing any parameter, so even a swap on a loop's back edge works. This needs no table of pairs of values. Of free locals prefer the lowest among the first 64, found with one bit mask per type. That makes similar instruction sequences compress together even when all the indices already fit in one byte.
+A jump reads all its arguments before writing any parameter, so a swap on a loop's back edge works. Giving each value its own local would simplify the writer but could exceed the browser's limit. And though a browser's optimising compiler can remove copies, its first compiler, which runs a page's first seconds, gives each local a place in memory and copies there and back.
 
-The alternative was one local for each value, which is simpler. A browser's optimising compiler can remove copies, but its first compiler, which runs a page's first seconds, gives each local a place in memory and copies there and back.
+**In release the numbers are chosen again for the whole function.** Giving the most used values low numbers helps even where every index fits in a byte: similar sequences then compress together. The writer records local operands and the control edges between them as it goes, including the reads that a frame check or a deferred call can add later. Only when checking lowered code, `verify_share.kova` independently decodes the bytes and fixups and compares the resulting graph with the recording. It then walks back afresh from every read to check the chosen numbers without using the recorded conflicts.
+
+- Walk back from a read to every write of that local that can reach it. Follow both arms of a join, including back edges. Where walks for the same local meet they share the work from there on. All the reads and writes linked this way must get one number; they form a *web*. Unconnected uses of the same number can now part ways.
+- A write between a definition and a read must not get that value's number, unless it copies the value itself. Keep these conflicts as bit sets. For each copy, join the two webs if they don't conflict and their entry values allow it. For a jump, also protect the source against every write between reading it and setting the parameter: removing the copy would remove its temporary place on the stack.
+- Entry values keep their parameter numbers, or need a non-parameter local if they depend on the initial zero. Colour the remaining webs in decreasing order of use count, ties by first occurrence. Take the first number of the right type that no conflicting web has, adding a local if necessary.
+- Rewrite the operands and remove copies within one number, keeping any value the stack still needs. A `set` and `get` brought together can become `tee`. Move fixups with the instructions; the source trail follows calls by their order, which doesn't change.
+
+The original numbers stand if the work would grow too large: 32,768 nodes, open labels or pending arguments, over 4,096 original locals or webs, more than 250,000 steps tracing reads or checking copies, or a fragment’s instruction bytes including diagnostic payloads over the function size limit. That bounds the conflict matrix at 2 MiB per worker.
 
 **Integers under 32 bits are held extended by their own sign,** as in native registers and as C passes them, so a call or a callback needs no repair.
 
@@ -162,7 +170,7 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 ## Size and speed
 
-**The goal is for a browser release build never to need `wasm-opt`.** That means `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup on any program we track. Today it still saves 7.9% on a terminal emulator's core and 3.3% on the compiler for the playground.
+**The goal is for a browser release build never to need `wasm-opt`.** That means `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup on any program we track. Today it still saves 3.6% on a terminal emulator's core, but makes the compiler for the playground 0.5% larger after gzip. Sharing locals across a whole function cut the gzip sizes by 4.8% and 4.3% respectively.
 
 - **Why:** a second tool is one more thing to install and to wait for. On a 19 MB build of the playground's compiler `-O3` took 33 s and 170 s of CPU. It also sees less than we do: which memory can't overlap and which paths are cold is gone from the module. A general cleanup can even do harm. `precompute-propagate` copies a vector constant to each of its uses, and with it the terminal core runs 18% more instructions on one log.
 - **Not zero:** it will always find some bytes. The last few percent would cost more code and compile time than they save.

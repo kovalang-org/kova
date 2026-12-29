@@ -10,7 +10,6 @@
 // linker fills has no bytes there, only a fixup at its place.
 
 import std
-import std::math
 import kova_compiler::core
 import kova_compiler::image
 import kova_compiler::link::wasm
@@ -163,9 +162,7 @@ pub struct Code {
     locals: List<wasm::ValueType> = List<wasm::ValueType>.new(),
     // By type, the locals given back.
     free: [5]List<u32>,
-    // In release prefer the lowest free numbers: similar code then compresses alike, independent of
-    // the order that earlier values gave back their locals.
-    low: [5]u64 = [0, 0, 0, 0, 0],
+    sharing: Sharing = Sharing{ .. },
     optimise: bool = false,
     // The local that the instruction before `set_end` sets.
     set_end: usize = 0,
@@ -197,7 +194,9 @@ pub fn (c: mut Code)->start(params: []wasm::ValueType, results: []wasm::ValueTyp
     c.locals->clear()
     for i in 0..<c.free.len() {
         c.free[i]->clear()
-        c.low[i] = 0
+    }
+    if c.optimise {
+        c.sharing->start(params)
     }
     c.params = u32(params.len())
     c.set_end = 0
@@ -206,6 +205,9 @@ pub fn (c: mut Code)->start(params: []wasm::ValueType, results: []wasm::ValueTyp
 }
 
 pub fn (c: mut Code)->op(code: u8) {
+    if code <= LOCAL_TEE && c.recording() {
+        c.sharing->control(code)
+    }
     c.bytes->push(code)
 }
 
@@ -226,7 +228,7 @@ pub fn (c: mut Code)->raw(bytes: []u8) {
 
 // Opens a `block`, `loop` or `if`, which leaves `result` or nothing.
 pub fn (c: mut Code)->open(code: u8, result: ?wasm::ValueType) {
-    c.bytes->push(code)
+    c->op(code)
     if result == null {
         c.bytes->push(NOTHING)
     } else {
@@ -285,24 +287,30 @@ pub fn (c: mut Code)->get(local: u32) {
             at -= 1
         }
         c.bytes[at] = LOCAL_TEE
+        if c.recording() {
+            c.sharing.nodes[usize(c.sharing.here)].op = LOCAL_TEE
+        }
         c.set_end = 0
         return
     }
-    c->op(LOCAL_GET)
-    c->local_number(local)
+    c->local_op(LOCAL_GET, local)
 }
 
 // A value that was given no local must not get into a module.
-fn (c: mut Code)->local_number(local: u32) {
+fn (c: mut Code)->local_op(op: u8, local: u32) {
     if usize(local) >= c.local_count() {
         panic("local ${local} of ${c.local_count()} is read or set")
     }
+    let at: usize = c.bytes.len()
+    c.bytes->push(op)
     c->number(local)
+    if c.recording() {
+        c.sharing->operand(op, local, at, c.bytes.len())
+    }
 }
 
 pub fn (c: mut Code)->set(local: u32) {
-    c->op(LOCAL_SET)
-    c->local_number(local)
+    c->local_op(LOCAL_SET, local)
     c.set_end = c.bytes.len()
     c.set_local = local
 }
@@ -310,11 +318,6 @@ pub fn (c: mut Code)->set(local: u32) {
 // A local for a value of type `t`: one given back, or a new one. It holds anything at first.
 pub fn (c: mut Code)->local(t: wasm::ValueType) u32 {
     let row: usize = type_row(t)
-    let mask: u64 = c.low[row]
-    if mask != 0 {
-        c.low[row] = mask & (mask - 1)
-        return u32(math::trailing_zeros(mask))
-    }
     let given: ?u32 = c.free[row]->pop()
     if given != null {
         return given
@@ -325,10 +328,6 @@ pub fn (c: mut Code)->local(t: wasm::ValueType) u32 {
 
 // Nothing reads `local`, of type `t`, any more.
 pub fn (c: mut Code)->give_back(t: wasm::ValueType, local: u32) {
-    if c.optimise && local < 64 {
-        c.low[type_row(t)] |= u64(1) << u64(local)
-        return
-    }
     c.free[type_row(t)]->push(local)
 }
 
@@ -425,6 +424,9 @@ fn (c: mut Code)->placed_call(name: image::Name, t: u32, text: []u8, line: u32, 
 }
 
 fn (c: mut Code)->inherited_call(name: image::Name, t: u32, local: u32) {
+    if c.recording() {
+        c.sharing->operand(FORWARD, local, c.bytes.len(), c.rows.fixup_count())
+    }
     if local >= c.params {
         panic("a call forwards a missing place")
     }
@@ -453,6 +455,9 @@ pub fn (c: mut Code)->stack_pointer(code: u8) {
 
 // Here `local` has the address of the function's frame.
 fn (c: mut Code)->frame(local: u32) {
+    if c.recording() {
+        c.sharing->operand(FRAME_READ, local, c.bytes.len(), c.rows.fixup_count())
+    }
     c->fixup(FixupKind.Frame, 0, local)
 }
 
