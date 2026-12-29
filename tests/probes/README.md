@@ -59,6 +59,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | The object for Windows, linked by `lld-link` and read back; nothing runs | `windows-object` |
 | `std`, and what a page can run of `bench/`, as modules: every graph, of 32-bit words, verified after every pass, and every module taken by node; nothing runs | `page-modules` |
 | Release calls to loops in a page: kept inside another loop in roots and single-site callers, still inlined elsewhere | `page-loops` |
+| The line each kind of panic prints in a page's program: long line and column numbers, places that `std`, tasks and the checking heap are given, and equal bytes from equal builds | `page-panics` |
 | Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
 | A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
 | `browser::Events`: listeners, queue pressure, waking tasks and closing views | `page-events` |

@@ -30,6 +30,9 @@ pub enum FixupKind implements std::Equality {
     // Where the function has its frame's address, in the local that the addend names: a program
     // with tasks compares it with the stack's end.
     Frame,
+    // A pointer to a shared diagnostic. The addend counts the bytes of text at the fixup, followed
+    // by two u32s: line and column, or zeros for a plain text.
+    Diagnostic,
 }
 
 const FIXUP_KINDS: [_]FixupKind = [
@@ -40,6 +43,7 @@ const FIXUP_KINDS: [_]FixupKind = [
     FixupKind.FunctionAddress,
     FixupKind.DataAddress,
     FixupKind.Frame,
+    FixupKind.Diagnostic,
 ]
 
 pub fn (k: FixupKind).tag() u16 {
@@ -51,6 +55,7 @@ pub fn (k: FixupKind).tag() u16 {
         FixupKind.FunctionAddress => return 5
         FixupKind.DataAddress => return 6
         FixupKind.Frame => return 7
+        FixupKind.Diagnostic => return 8
     }
 }
 
@@ -153,6 +158,8 @@ pub struct Code {
     set_end: usize = 0,
     set_local: u32 = 0,
     rows: mir::Sections,
+    // Inline diagnostic payloads go into data, not the final function.
+    diagnostics: usize = 0,
     // Of each call its place in the source, if `traced`.
     traced: bool = false,
     trail: wasm::Trail,
@@ -170,6 +177,7 @@ pub fn Code.new() Code {
 // Starts a function of this type.
 pub fn (c: mut Code)->start(params: []wasm::ValueType, results: []wasm::ValueType) {
     c.bytes->clear()
+    c.diagnostics = 0
     c.types->clear()
     c.type_starts->clear()
     c.type_starts->push(0)
@@ -374,6 +382,15 @@ pub fn (c: mut Code)->address(symbol: u32, function: bool) {
     }
 }
 
+fn (c: mut Code)->diagnostic(text: []u8, line: u32, col: u32) {
+    c->op(I32_CONST)
+    c->fixup(FixupKind.Diagnostic, 0, u32(text.len()))
+    c.bytes->append(text)
+    c.bytes->append(u32.to_little_endian(line))
+    c.bytes->append(u32.to_little_endian(col))
+    c.diagnostics += text.len() + 8
+}
+
 pub fn (c: mut Code)->stack_pointer(code: u8) {
     c->op(code)
     c->fixup(FixupKind.StackPointer, 0, 0)
@@ -387,7 +404,7 @@ fn (c: mut Code)->frame(local: u32) {
 // The bytes of the function in a module, at most: a field has five or fewer, and the check of the
 // frame 26.
 fn (c: Code).size() usize {
-    return 26 + c.bytes.len() + 5 * (2 * c.rows.fixup_count() + c.locals.len())
+    return 26 + c.bytes.len() - c.diagnostics + 5 * (2 * c.rows.fixup_count() + c.locals.len())
 }
 
 fn (c: Code).local_count() usize {

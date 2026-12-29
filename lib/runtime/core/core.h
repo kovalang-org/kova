@@ -120,10 +120,37 @@ KOVA_COLD kova_invariant_trap(void) {
 // a panic of its own is a bug in it; NULL in every other program.
 KOVA_STATE void (*kova_panic_first)(void);
 
+#ifdef __wasm__
+// The three unsigned LEBs in a source place (the wasm object writer's `diagnostic`).
+static inline size_t kova_place_number(const uint8_t **p) {
+    size_t n = 0;
+    for (unsigned shift = 0;; shift += 7) {
+        const uint8_t byte = *(*p)++;
+        n |= (size_t)(byte & 127) << shift;
+        if (byte < 128) return n;
+    }
+}
+#endif
+
 KOVA_FN void kova_panic_line(struct kova_sys_part reason, const char *at) {
     if (kova_panic_first != NULL) kova_panic_first();
     struct kova_diag *d = &kova_panic_diag;
     if (d->failed) return;
+#ifdef __wasm__
+    // Untraced code passes a record. The runtime's own places, traced calls and every place under
+    // the checking heap, which reads them too, are UTF-8.
+    if (at != NULL && (uint8_t)*at == 0xff) {
+        const uint8_t *p = (const uint8_t *)at + 1;
+        const char *file = at - kova_place_number(&p);
+        char line[KOVA_DIAG_DIGITS], column[KOVA_DIAG_DIGITS];
+        const size_t row = kova_place_number(&p);
+        const size_t col = kova_place_number(&p);
+        KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), reason, kova_diag_text(" at "),
+                         kova_diag_text(file), kova_diag_text(":"), kova_diag_uint(line, row),
+                         kova_diag_text(":"), kova_diag_uint(column, col), kova_diag_text("\n"));
+        return;
+    }
+#endif
     KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), reason,
                      kova_diag_text(at != NULL ? " at " : ""),
                      kova_diag_text(at != NULL ? at : ""), kova_diag_text("\n"));
@@ -148,6 +175,10 @@ KOVA_COLD kova_panic_parts(struct kova_sys_part reason, const char *at) {
 KOVA_COLD kova_panic_here(const char *reason, const char *at) {
     kova_panic_parts(kova_diag_text(reason), at);
 }
+
+#ifdef __wasm__
+KOVA_RT_COLD kova_integer_overflow(const char *at) { kova_panic_here("integer overflow", at); }
+#endif
 
 KOVA_RT_COLD kova_panic(const char *reason, const char *at) { kova_panic_here(reason, at); }
 // The runtime's own calls go to the private one. Where generated code has a convention of its own

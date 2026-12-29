@@ -161,7 +161,7 @@ ROUTES = (
     Route('browser std imports', r'lib/std/.*\.kova$', lines=r'\s*import\b',
           probes=('page-std',), gate=frozenset({'native-probes'})),
     Route('how a page is made', r'src/(?:(?:(?:link/)?wasm|js|browser)/|(?:page_tests|page_run|build_page)\.kova$|package/page_files\.kova$)|lib/runtime/os/browser/',
-          probes=('page-c', 'page-calls', 'page-handles', 'page-library', 'page-memory', 'page-modules', 'page-promises', 'page-run', 'page-tests', 'page-waits', 'page-words', 'wasm-operators'),
+          probes=('page-c', 'page-calls', 'page-handles', 'page-library', 'page-memory', 'page-modules', 'page-panics', 'page-promises', 'page-run', 'page-tests', 'page-waits', 'page-words', 'wasm-operators'),
           gate=frozenset({'native-probes'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
     Route('case runner', r'tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',

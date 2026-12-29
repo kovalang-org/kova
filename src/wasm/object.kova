@@ -15,6 +15,10 @@ struct Target {
 
 struct Maker {
     object: wasm::Object,
+    diagnostics: wasm::Body,
+    diagnostic_symbol: u32 = NONE,
+    diagnostic_names: link::Names,
+    diagnostic_offsets: List<u32> = List<u32>.new(),
     names: link::Names,
     // What C takes of Kova's own names.
     aliases: link::ObjectNames,
@@ -41,6 +45,8 @@ pub fn image_object(
 ) wasm::Object {
     var m = Maker{
         object: wasm::Object.new(name),
+        diagnostics: wasm::Body.new(),
+        diagnostic_names: link::Names.new(),
         names: link::Names.new(),
         aliases: aliases.clone(),
         checks_frames: linked_elsewhere && has_tasks(packet),
@@ -54,6 +60,9 @@ pub fn image_object(
     for f in packet.rows.fragments() {
         m->define(packet, f, first, others, mut body)
         first += packet.rows.sections(f).len()
+    }
+    if m.diagnostic_symbol != NONE {
+        m.object->define_data(m.diagnostic_symbol, 0, m.diagnostics)
     }
     return m.object
 }
@@ -210,6 +219,13 @@ fn (m: mut Maker)->define(
             let at = usize(x.offset)
             body.bytes->append(bytes[done..<at])
             done = at
+            if kind == FixupKind.Diagnostic {
+                let end: usize = at + usize(x.addend)
+                done = end + 8
+                let offset: u32 = m->diagnostic(bytes[at..<end], bytes[end..<done])
+                body->put_field(wasm::Field.MemoryAddrSleb, m.diagnostic_symbol, i32(offset))
+                continue
+            }
             if kind == FixupKind.Pointer {
                 // Its four bytes hold nothing.
                 done += 4
@@ -233,6 +249,36 @@ fn (m: mut Maker)->define(
             m.object->define_data(symbol, section.alignment_log, body)
         }
     }
+}
+
+// One segment for all fixed reasons, paths and places. A place starts with a byte that can't start
+// a UTF-8 text, then the distance back to its path, line and column as unsigned LEBs. Only the
+// runtime's panic printer reads these; a call still passes one pointer.
+fn (m: mut Maker)->diagnostic(text: []u8, position: []u8) u32 {
+    if m.diagnostic_symbol == NONE {
+        m.diagnostic_symbol = m.object->data("", wasm::Binding.Local)
+    }
+    let id = usize(m.diagnostic_names->intern([], text))
+    if id == m.diagnostic_offsets.len() {
+        m.diagnostic_offsets->push(u32(m.diagnostics.bytes.len()))
+        m.diagnostics.bytes->append(text)
+        m.diagnostics.bytes->push(0)
+    }
+    let file: u32 = m.diagnostic_offsets[id]
+    let line = u32.from_little_endian(position[..<4])
+    if line == 0 {
+        return file
+    }
+    let place = usize(m.diagnostic_names->intern(u32.to_little_endian(file), position))
+    if place == m.diagnostic_offsets.len() {
+        let here = u32(m.diagnostics.bytes.len())
+        m.diagnostic_offsets->push(here)
+        m.diagnostics.bytes->push(0xff)
+        wasm::put_unsigned(mut m.diagnostics.bytes, u64(here - file))
+        wasm::put_unsigned(mut m.diagnostics.bytes, u64(line))
+        wasm::put_unsigned(mut m.diagnostics.bytes, u64(u32.from_little_endian(position[4..])))
+    }
+    return m.diagnostic_offsets[place]
 }
 
 // Where the function starts in its section, after the types.

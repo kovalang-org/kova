@@ -242,7 +242,7 @@ export async function run(library, { development, log = () => {} }) {
     console.error = (...words) => wrote.push(words.join(" "));
     try {
         const panic = throws(() => table.at(3), "Panic", "out of range");
-        is(panic.message.includes("table.kova:"), true, panic.message);
+        is(panic.message, "index 3 is out of range for a length of 3 at src/table.kova:318:17");
         is(wrote.length, 1);
         is(wrote[0].includes(`panic: ${panic.message}`), true);
         is(wrote[0].includes("in at"), development, wrote[0]);
@@ -254,6 +254,10 @@ export async function run(library, { development, log = () => {} }) {
         is(second.at(2), 3);
         throws(() => second.deep(100_000_000), "Panic", "");
         throws(() => second.at(2), "Error", "panicked");
+        const overflow = await instantiate();
+        const full = overflow.new_counter(0xffffffff);
+        const failure = throws(() => overflow.add(full, 1, "one"), "Panic", "integer overflow");
+        is(failure.message, "integer overflow at src/table.kova:232:19");
     } finally {
         console.error = error;
     }
