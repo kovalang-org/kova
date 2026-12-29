@@ -1,7 +1,8 @@
 //! combine-loads: read a word assembled from its bytes, `u64(b[0]) | (u64(b[1]) << 8) | …`, as one
 //! load once nothing between the byte reads can write or fail, and a big-endian one as that load's
 //! byte swap. Byte runs of a short literal length compared for equality only are compared word by
-//! word instead of calling the runtime.
+//! word instead of calling the runtime. A lexicographic comparison of two u32 fields, high half
+//! first, can compare the two words instead.
 //!
 //! A `CombineLoads` is a pass owner reused across bodies: its per-instruction columns stay empty
 //! until a body has a word or a compare. Decisions are in input IDs until the rebuild.
@@ -20,10 +21,11 @@ const MAX_TREE: usize = 32
 pub struct CombineCounts implements std::Equality {
     pub words: u32 = 0,
     pub compares: u32 = 0,
+    pub orders: u32 = 0,
 }
 
-// Screen before building an index: a runtime byte-run compare, or two byte reads each widened by
-// the next instruction to a 2, 4 or 8-byte word, as lowering writes `u64(b[k])`.
+// Screen before building an index: a boolean select, a byte-run compare, or two byte reads widened
+// by the next instruction to a 2, 4 or 8-byte word, as lowering writes `u64(b[k])`.
 pub fn combine_candidate(g: core::Graph, p: core::Payloads) bool {
     let insts: []Inst = g.inst_rows()
     if insts.len() < 2 {
@@ -32,6 +34,11 @@ pub fn combine_candidate(g: core::Graph, p: core::Payloads) bool {
     for inst in insts {
         let op: Op = inst.op
         match op {
+            Op.Select => {
+                if g.lane(op.yes) == Lane.Bool {
+                    return true
+                }
+            }
             Op.RuntimeCall => {
                 if p.call(op.call).callee == core::RUNTIME_BYTES_EQUAL {
                     return true
@@ -138,6 +145,11 @@ struct Side {
 }
 
 pub struct CombineLoads {
+    // Per instruction, at the first load of each pair. Several comparisons may use one pair.
+    pinned: List<bool> = List<bool>.new(),
+    pairs: List<PairRead> = List<PairRead>.new(),
+    // Comparisons, in the order the rebuild visits them.
+    orders: List<OrderRead> = List<OrderRead>.new(),
     // Per instruction: a word's inner value, which goes. Empty until a word is found.
     drop: List<bool> = List<bool>.new(),
     // Per instruction: the word an `|` reads instead.
@@ -170,6 +182,8 @@ pub fn (c: mut CombineLoads)->run(
     counts: mut CombineCounts,
 ) bool {
     ix->analyse(g, p)
+    c.pairs->clear()
+    c.orders->clear()
     c.drop->clear()
     c.word->clear()
     c->find_compares(g, p, ix)
@@ -180,6 +194,15 @@ pub fn (c: mut CombineLoads)->run(
             let inst: Inst = g.inst_rows()[i]
             let op: Op = inst.op
             match op {
+                Op.Select => {
+                    if (
+                        g.lane(op.yes) == Lane.Bool
+                        && c->ordered(g, p, ix, i, op.cond, op.yes, op.no)
+                    ) {
+                        counts.orders += 1
+                    }
+                    continue
+                }
                 Op.Arithmetic => {
                     if op.kind != Arithmetic.BitOr {
                         continue
@@ -208,8 +231,8 @@ pub fn (c: mut CombineLoads)->run(
             ) {
                 continue
             }
-            if c.drop.len() == 0 {
-                c.drop = List<bool>.filled(g.inst_rows().len(), false)
+            if c.word.len() == 0 {
+                c->prepare_drops(g)
                 c.word = List<?Word>.filled(g.inst_rows().len(), null)
             }
             for v in c.tree {
@@ -220,9 +243,10 @@ pub fn (c: mut CombineLoads)->run(
             counts.words += 1
         }
     }
-    if c.drop.len() == 0 && c.compares == 0 {
+    if c.word.len() == 0 && c.orders.len() == 0 && c.compares == 0 {
         return false
     }
+    var next: usize = 0
     let target: Graph = mem::replace(mut out, Graph.new(g.width))
     var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
     for b in ix.rpo() {
@@ -235,6 +259,43 @@ pub fn (c: mut CombineLoads)->run(
         let block: Basic = g.basic(b)
         for i in usize(block.insts.start)..<block.insts.end() {
             let inst: Inst = g.inst_rows()[i]
+            if c.pairs.len() != 0 && c.pairs[i].count != 0 {
+                let lo: ValueId = result_of(inst)
+                let hi: ValueId = result_of(g.inst_rows()[i + 1])
+                let lane: Lane = core::WIDE
+                let op: Op = inst.op
+                let word: ValueId
+                match op {
+                    Op.Load => {
+                        word = w.g->emit(
+                            lane,
+                            Op.Load{ disp: op.disp, pointer: w.m.value(op.pointer) },
+                        )
+                    }
+                    _ => panic("missing low half")
+                }
+                // Each order removes one use of the low half and two of the high half: equality and
+                // the tie-breaking choice. Rebuild any half still used elsewhere.
+                c.pairs[i].word = word
+                if ix.uses(lo) > c.pairs[i].count {
+                    w->bind(lo, extract_lane(mut w.g, word, lane, 0, g.lane(lo)))
+                }
+                if ix.uses(hi) > 2 * c.pairs[i].count {
+                    w->bind(hi, extract_lane(mut w.g, word, lane, 4, g.lane(hi)))
+                }
+                continue
+            }
+            if next < c.orders.len() && c.orders[next].index == i {
+                let ord: OrderRead = c.orders[next]
+                next += 1
+                let x: ValueId = c.pairs[ord.lhs].word
+                let y: ValueId = c.pairs[ord.rhs].word
+                w->bind(
+                    result_of(inst),
+                    w.g->emit(Lane.Bool, Op.Compare{ kind: ord.kind, pair: [x, y] }),
+                )
+                continue
+            }
             if c.compares != 0 {
                 let at: At = c.at[i]
                 match at {
@@ -814,4 +875,171 @@ fn defined(ix: Index, v: ValueId) Def {
         panic("a value outside the index")
     }
     return def
+}
+
+// In a little-endian word the high half orders the word unless it ties. A pair consists of
+// consecutive reads in one block, through the same pointer, of adjacent unsigned fields. The
+// replacement is at the first read, not at the comparison: neither a speculative read nor a reload
+// of something that may have changed.
+fn pair_start(g: Graph, ix: Index, lo: ValueId, hi: ValueId) ?usize {
+    let a: ?Op = ix.op(g, lo)
+    let b: ?Op = ix.op(g, hi)
+    match a {
+        Op.Load => {
+            match b {
+                Op.Load => {
+                    if a.pointer != b.pointer || u64(a.disp) + 4 != u64(b.disp) {
+                        return null
+                    }
+                }
+                null, _ => return null
+            }
+        }
+        null, _ => return null
+    }
+    let first: Def = defined(ix, lo)
+    let last: Def = defined(ix, hi)
+    if first.block != last.block || first.order + 1 != last.order {
+        return null
+    }
+    return inst_position(g, ix, lo)
+}
+
+fn (c: mut CombineLoads)->prepare_drops(g: Graph) {
+    if c.drop.len() == 0 {
+        c.drop = List<bool>.filled(g.inst_rows().len(), false)
+    }
+}
+
+struct OrderRead {
+    index: usize,
+    kind: Comparison,
+    lhs: usize,
+    rhs: usize,
+}
+
+struct PairRead {
+    count: u32 = 0,
+    word: ValueId = ValueId{ index: u32.MAX },
+}
+
+fn (c: mut CombineLoads)->ordered(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    i: usize,
+    guard: ValueId,
+    yes: ValueId,
+    no: ValueId,
+) bool {
+    if ix.uses(guard) != 1 || ix.uses(yes) != 1 || ix.uses(no) != 1 {
+        return false
+    }
+    // Inequality can still be written as an equality tested against false.
+    var check: ValueId = guard
+    let outer: ?Op = ix.op(g, guard)
+    match outer {
+        Op.Compare => {
+            if (
+                outer.kind == Comparison.Eq
+                && g.lane(outer.pair[0]) == Lane.Bool
+                && ix.constant(g, outer.pair[1]) == 0
+            ) {
+                check = outer.pair[0]
+                if ix.uses(check) != 1 {
+                    return false
+                }
+            }
+        }
+        null, _ => return false
+    }
+    let cond: ?Op = ix.op(g, check)
+    let top: [2]ValueId
+    let hi: ValueId
+    let lo: ValueId
+    match cond {
+        Op.Compare => {
+            top = cond.pair
+            if cond.kind != Comparison.Ne && cond.kind != Comparison.Eq {
+                return false
+            }
+            if (cond.kind == Comparison.Ne) == (guard == check) {
+                hi = yes
+                lo = no
+            } else {
+                hi = no
+                lo = yes
+            }
+        }
+        null, _ => return false
+    }
+    let half: Lane = g.lane(top[0])
+    if half != unsigned_bytes(4) {
+        return false
+    }
+    let high: ?Op = ix.op(g, hi)
+    let kind: Comparison
+    match high {
+        Op.Compare => {
+            if (
+                high.pair[0] != top[0]
+                || high.pair[1] != top[1]
+                || (high.kind != Comparison.Lt && high.kind != Comparison.Gt)
+            ) {
+                return false
+            }
+            kind = high.kind
+        }
+        null, _ => return false
+    }
+    let low: ?Op = ix.op(g, lo)
+    let bottom: [2]ValueId
+    match low {
+        Op.Compare => {
+            if low.kind != kind || g.lane(low.pair[0]) != half {
+                return false
+            }
+            bottom = low.pair
+        }
+        null, _ => return false
+    }
+    let x: ?usize = pair_start(g, ix, bottom[0], top[0])
+    let y: ?usize = pair_start(g, ix, bottom[1], top[1])
+    if x == null || y == null || x == y || x + 1 == y || y + 1 == x {
+        return false
+    }
+    if c.pairs.len() == 0 {
+        c->prepare_drops(g)
+        c.pairs = List<PairRead>.filled(g.inst_rows().len(), PairRead{ .. })
+        c.pinned = ix.shape_uses_after(g, p, [], [])
+    }
+    // No changes to definitions a proof re-reads, nor a wider access on an item receipt.
+    for v in [bottom[0], bottom[1], top[0], top[1]] {
+        if c.pinned[usize(v.index)] {
+            return false
+        }
+    }
+    for at in [x, y] {
+        let op: Op = g.inst_rows()[at].op
+        match op {
+            Op.Load => {
+                if c.pinned[usize(op.pointer.index)] {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        if c.drop[at] || c.pairs[at + 1].count != 0 {
+            return false
+        }
+    }
+    for at in [x, y] {
+        c.pairs[at].count += 1
+        c.drop[at + 1] = true
+    }
+    for v in [guard, check, hi, lo] {
+        c.drop[inst_position(g, ix, v)] = true
+    }
+    c.orders->push(OrderRead{ index: i, kind: kind, lhs: x, rhs: y })
+    return true
 }

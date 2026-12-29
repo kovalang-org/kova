@@ -1042,3 +1042,74 @@ test "a 64-bit value where a 32-bit word belongs is refused" {
         }
     }
 }
+
+// Compare two records by their second field, then their first. Keep an independent use of the two
+// fields as well, so replacing the reads must keep both halves available.
+fn records_in_order(
+    width: target::Width,
+    half: Lane,
+    gap: u32,
+    write: bool,
+    invert: bool,
+) PassGraph {
+    var b: PassGraph = passing(width, [core::WIDE, core::WIDE], half)
+    b.g.checked = false
+    let slot: ValueId = memory_slot(mut b.g, SLOT_BYTES)
+    zero_fill(mut b.g, slot, SLOT_BYTES)
+    b.g->write_at(slot, 0, FIRST)
+    b.g->write_at(slot, 16, SECOND)
+    let step: u32 = half.bytes(width) + gap
+    let a: ValueId = b.g->read_at(half, slot, 0)
+    if write {
+        b.g->write_at(slot, 0, SECOND)
+    }
+    let x: ValueId = b.g->read_at(half, slot, step)
+    let z: ValueId = b.g->read_at(half, slot, 16)
+    let y: ValueId = b.g->read_at(half, slot, 16 + step)
+    let tie: ValueId = b->compare(Comparison.Eq, x, y)
+    let by_high: ValueId = b->compare(Comparison.Lt, x, y)
+    let by_low: ValueId = b->compare(Comparison.Lt, a, z)
+    let less: ValueId
+    if invert {
+        let zero: ValueId = b->literal(Lane.Bool, 0)
+        let different: ValueId = b->compare(Comparison.Eq, tie, zero)
+        less = b.g->emit(Lane.Bool, Op.Select{ cond: different, yes: by_high, no: by_low })
+    } else {
+        less = b.g->emit(Lane.Bool, Op.Select{ cond: tie, yes: by_low, no: by_high })
+    }
+    let bit: ValueId = b.g->emit(half, Op.Convert{ value: less })
+    let both: ValueId = b->math(Arithmetic.BitXor, a, x)
+    b->ret(b->math(Arithmetic.BitXor, bit, both))
+    return b
+}
+
+test "adjacent unsigned fields sort as one word, including ties and shared fields" {
+    var rng = random::PredictableGenerator.new(81723)
+    for width in [NARROW, NATIVE] {
+        for bytes in [u32(1), 2] {
+            var small: PassGraph = records_in_order(width, unsigned_bytes(bytes), 0, false, false)
+            testing::expect((try small->after(Stage.CombineLoads)) == null)
+        }
+        let bytes: u32 = 4
+        let half: Lane = unsigned_bytes(bytes)
+        var cases = List<List<u64>>.new()
+        for _ in 0..<128 {
+            let x: u64 = rng->next_u64()
+            let y: u64 = rng->next_u64()
+            cases->push(List<u64>.from([x, y]))
+            cases->push(List<u64>.from([x, x ^ (y & half.mask())]))
+            cases->push(List<u64>.from([x, x]))
+        }
+        for invert in [false, true] {
+            var b: PassGraph = records_in_order(width, half, 0, false, invert)
+            testing::expect(combine_candidate(b.g, b.p))
+            try b->keeps(Stage.CombineLoads, cases)
+        }
+        var padded: PassGraph = records_in_order(width, half, bytes, false, false)
+        var changed: PassGraph = records_in_order(width, half, 0, true, false)
+        var signed: PassGraph = records_in_order(width, sized(true, u8(bytes * 8)), 0, false, false)
+        testing::expect((try padded->after(Stage.CombineLoads)) == null)
+        testing::expect((try changed->after(Stage.CombineLoads)) == null)
+        testing::expect((try signed->after(Stage.CombineLoads)) == null)
+    }
+}
