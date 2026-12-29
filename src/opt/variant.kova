@@ -106,7 +106,7 @@ pub struct Variant {
     pub end_homes: List<u32> = List<u32>.new(),
     // Per formal, the words the body reads and writes directly through it (a load, store, copy or
     // fill at a fixed offset): what a splice onto a caller's slot turns into values.
-    pub homes: List<u32> = List<u32>.new(),
+    pub homes: List<HomeCost> = List<HomeCost>.new(),
     // Branches and switches on a formal, or on a fixed-offset read through one: a literal actual
     // there decides them.
     pub tests: List<FormalTest> = List<FormalTest>.new(),
@@ -459,6 +459,11 @@ fn (s: mut Store)->keep_graph(
         }
     }
     direct_accesses(g, ix, formals, mut v.homes)
+    // With only direct stores, each word accounts for one use of the result pointer. Any other use
+    // (including passing it on or indexing it) can keep the address live.
+    if formals != 0 && v.homes[0].words != uses.first_uses {
+        v.homes[0].pairs = null
+    }
     v->formal_tests(g, p, ix, formals)
     // Size the copy and charge the graph budget in the same walk. A giant static literal can fit
     // the instruction limit, not this cap.
@@ -539,6 +544,7 @@ enum Home implements std::Equality {
 // Ordinary closed slots keep their marker-free form so later passes can still promote them.
 struct Uses {
     site: ValueId,
+    first_uses: u32 = 0,
     // The block being visited, and the nearest common dominator of the blocks that use `site` so
     // far.
     at: BlockId = core::ENTRY,
@@ -618,6 +624,9 @@ fn (u: mut Uses)->visit(g: Graph, p: Payloads, ix: Index, inst: Inst, operands: 
 }
 
 fn (u: mut Uses)->use(ix: Index, v: ValueId) {
+    if v.index == 0 {
+        u.first_uses += 1
+    }
     if v != u.site {
         return
     }
@@ -658,14 +667,30 @@ fn words_of(g: Graph, bytes: u32) u32 {
     return math::max((bytes + word - 1) / word, 1)
 }
 
+// A result can become scalar values when its producer only stores fields and its consumer only
+// loads them. Count the displaced operands of those accesses until another use intervenes.
+pub struct HomeCost {
+    words: u32 = 0,
+    pairs: ?u32 = 0,
+}
+
+fn (h: mut HomeCost)->add(count: u32, disp: ?u32) {
+    h.words += count
+    if disp == null {
+        h.pairs = null
+    } else if disp != 0 && h.pairs != null {
+        h.pairs += 1
+    }
+}
+
 // Words accessed directly through each formal (`Variant.homes`).
-fn direct_accesses(g: Graph, ix: Index, formals: u32, words: mut List<u32>) {
-    words->clear()
+fn direct_accesses(g: Graph, ix: Index, formals: u32, homes: mut List<HomeCost>) {
+    homes->clear()
     if formals == 0 {
         return
     }
     for _ in 0..<formals {
-        words->push(0)
+        homes->push(HomeCost{ .. })
     }
     var roots = List<u32>.filled(g.lane_rows().len(), NONE)
     for i in 0..<usize(formals) {
@@ -678,6 +703,7 @@ fn direct_accesses(g: Graph, ix: Index, formals: u32, words: mut List<u32>) {
             let op: Op = inst.op
             let pointer: ValueId
             let count: u32
+            var disp: ?u32 = null
             match op {
                 Op.PtrAdd => {
                     if ix.constant(g, op.pair[1]) != null && inst.result != null {
@@ -690,6 +716,9 @@ fn direct_accesses(g: Graph, ix: Index, formals: u32, words: mut List<u32>) {
                     count = 1
                 }
                 Op.Store => {
+                    if op.pointer.index == 0 {
+                        disp = op.disp
+                    }
                     pointer = op.pointer
                     count = 1
                 }
@@ -700,7 +729,7 @@ fn direct_accesses(g: Graph, ix: Index, formals: u32, words: mut List<u32>) {
                 Op.MemCopy => {
                     let src: u32 = roots[usize(op.source.index)]
                     if src < formals {
-                        words[usize(src)] += words_of(g, op.bytes)
+                        homes[usize(src)]->add(words_of(g, op.bytes), null)
                     }
                     pointer = op.dest
                     count = words_of(g, op.bytes)
@@ -709,7 +738,7 @@ fn direct_accesses(g: Graph, ix: Index, formals: u32, words: mut List<u32>) {
             }
             let root: u32 = roots[usize(pointer.index)]
             if root < formals {
-                words[usize(root)] += count
+                homes[usize(root)]->add(count, disp)
             }
         }
     }

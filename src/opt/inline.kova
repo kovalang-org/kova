@@ -71,6 +71,8 @@ pub fn (k: CopyKey).text() String {
 // What the pass asks of the image being optimised: the variants calls may splice, the calls' and
 // bodies' facts, and where its decisions go.
 pub interface Resolver {
+    // The first argument is the address of the result.
+    fn (r: Self).result_home(entry: u32) bool
     // The variant of `callee` a call may splice, null if none. `once`: the call may splice a body
     // the program calls only there, at any size.
     fn (r: mut Self)->resolve(callee: Code, once: bool, store: Store) ?VariantId
@@ -331,7 +333,7 @@ struct Homes {
     roots: List<u32> = List<u32>.new(),
     // The byte offset into its slot of an address `roots` names, or UNSET.
     offsets: List<u32> = List<u32>.new(),
-    words: List<u32> = List<u32>.new(),
+    costs: List<HomeCost> = List<HomeCost>.new(),
     escapes: List<u32> = List<u32>.new(),
     // The literal a slot's bytes at an offset and width hold, where the caller writes them once,
     // with a literal.
@@ -656,8 +658,12 @@ pub fn (s: mut Inline)->run(
             if s.planned.len() != 0 && !planned {
                 continue
             }
-            let is_small: bool = planned || store.small(price, v.blocks())
             let spliced_once: bool = single && hot && call.splices_once(resolver)
+            var placement: i64 = price
+            if !planned && !spliced_once && price > store.small_ops {
+                placement = s.placement_price(price, call, v, resolver)
+            }
+            let is_small: bool = planned || store.small(price, v.blocks())
             let class: Class
             if price <= 0 && v.slot_bytes == 0 {
                 class = Class.Shrinks
@@ -667,10 +673,11 @@ pub fn (s: mut Inline)->run(
                 class = Class.Cold
             }
             if (
-                !is_small
+                !planned
+                && !store.small(placement, v.blocks())
                 && !spliced_once
                 && !(
-                    store.large(price, v.blocks())
+                    store.large(placement, v.blocks())
                     && (
                         hot
                         || (wrapper && b == core::ENTRY)
@@ -685,7 +692,7 @@ pub fn (s: mut Inline)->run(
                         target: call.target,
                         variant: callee,
                         reason: Reason.Placement,
-                        cost: Cost.Price{ insts: price },
+                        cost: Cost.Price{ insts: placement },
                     },
                 )
                 continue
@@ -1075,11 +1082,11 @@ fn (s: Inline).price(
                 continue
             }
             if i < v.homes.len() {
-                removed += i64(v.homes[i])
+                removed += i64(v.homes[i].words)
             }
             // The caller's own reads and writes go too once this call is the slot's only other use.
             if h.escapes[usize(slot)] == 1 {
-                removed += i64(h.words[usize(slot)])
+                removed += i64(h.costs[usize(slot)].words)
             }
         }
         // Arms a literal actual decides go with their tests.
@@ -1094,6 +1101,36 @@ fn (s: Inline).price(
         }
     }
     return i64(v.insts()) - removed
+}
+
+// admission_size counts a literal and an add for each displaced operand. A splice can remove those
+// addresses on both sides of a private result. Let it pass the placement limit, but don't spend
+// that saving on more splices or change their order: a result may still need its slot after
+// cleanup.
+fn (s: Inline).placement_price(price: i64, call: Call, v: Variant, resolver: Resolver) i64 {
+    let args: []ValueId = s.call_args(call)
+    if args.len() == 0 || v.homes.len() == 0 {
+        return price
+    }
+    let slot: ?u32 = s.homes.root(args[0])
+    if slot == null || s.homes.escapes[usize(slot)] != 1 {
+        return price
+    }
+    let reads: HomeCost = s.homes.costs[usize(slot)]
+    let writes: HomeCost = v.homes[0]
+    if reads.words == 0 || reads.pairs == null || writes.pairs == null {
+        return price
+    }
+    let target: Code = call.target
+    match target {
+        Code.Entry => {
+            if resolver.result_home(target.id) {
+                return price - 2 * (i64(reads.pairs) + i64(writes.pairs))
+            }
+        }
+        _ => {}
+    }
+    return price
 }
 
 fn (h: Homes).root(v: ValueId) ?u32 {
@@ -1131,7 +1168,7 @@ fn (h: Homes).literal(g: Graph, ix: Index, t: FormalTest, arg: ValueId) ?u64 {
 // The caller's slots' direct accesses and other uses (`Homes`).
 fn (s: mut Inline)->find_homes(g: Graph, p: Payloads, ix: Index) {
     let slots: usize = g.slot_rows().len()
-    s.homes.words = List<u32>.filled(slots, 0)
+    s.homes.costs = List<HomeCost>.filled(slots, HomeCost{ .. })
     s.homes.escapes = List<u32>.filled(slots, 0)
     s.homes.literals = Map<Place, Written>.new()
     if slots == 0 {
@@ -1174,16 +1211,16 @@ fn (s: mut Inline)->find_homes(g: Graph, p: Payloads, ix: Index) {
                         s.homes->escape(op.pair[0])
                     }
                 }
-                Op.Load => s.homes->access(op.pointer, 1)
+                Op.Load => s.homes->access(op.pointer, 1, op.disp)
                 Op.Store => {
-                    s.homes->access(op.pointer, 1)
+                    s.homes->access(op.pointer, 1, null)
                     s.homes->escape(op.value)
                     s.homes->written(g, ix, op.pointer, op.disp, op.value)
                 }
-                Op.MemFill => s.homes->access(op.dest, words_of(g, op.bytes))
+                Op.MemFill => s.homes->access(op.dest, words_of(g, op.bytes), null)
                 Op.MemCopy => {
-                    s.homes->access(op.dest, words_of(g, op.bytes))
-                    s.homes->access(op.source, words_of(g, op.bytes))
+                    s.homes->access(op.dest, words_of(g, op.bytes), null)
+                    s.homes->access(op.source, words_of(g, op.bytes), null)
                 }
                 Op.Lifetime => {}
                 _ => {
@@ -1210,10 +1247,10 @@ fn (h: mut Homes)->escape(v: ValueId) {
     }
 }
 
-fn (h: mut Homes)->access(pointer: ValueId, count: u32) {
+fn (h: mut Homes)->access(pointer: ValueId, count: u32, disp: ?u32) {
     let slot: ?u32 = h.root(pointer)
     if slot != null {
-        h.words[usize(slot)] += count
+        h.costs[usize(slot)]->add(count, disp)
     }
 }
 

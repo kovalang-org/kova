@@ -12,6 +12,7 @@ struct Kept implements Resolver {
     variants: List<VariantId> = List<VariantId>.new(),
     requests: u32 = 0,
     producer: bool = false,
+    result: bool = false,
     once: bool = false,
     nested: bool = false,
 }
@@ -34,6 +35,10 @@ fn (_: mut Kept)->admission(_: Admission) {}
 
 fn (_: Kept).target() Code {
     return Code.Entry{ id: 99 }
+}
+
+fn (r: Kept).result_home(_: u32) bool {
+    return r.result
 }
 
 fn (r: Kept).called_once(entry: u32) bool {
@@ -540,6 +545,89 @@ test "a rare large callee splices only into a producer it keeps within the large
     }
 }
 
+fn result_writer(escape: bool) PassGraph {
+    var leaf: PassGraph = entry_body([Lane.Ptr], null)
+    leaf->many_words(82)
+    leaf.g->write_at(FIRST, 8, leaf->word(7))
+    if escape {
+        leaf->call(1, [FIRST], 9)
+    }
+    leaf->ret(null)
+    return leaf
+}
+
+fn (b: mut PassGraph)->read_result(escape: bool) {
+    let arg: ValueId = memory_slot(mut b.g, 16)
+    b->call(0, [arg], 7)
+    if escape {
+        b->call(1, [arg], 8)
+    }
+    b.g->read_at(WORD, arg, 8)
+}
+
+test "only a private result gets credit for displaced addresses on both sides" {
+    for escape in [false, true] {
+        let leaf: PassGraph = result_writer(escape)
+        var s = Splices.new()
+        try s->keep(leaf, false)
+        // Call and argument, two accesses, and two address pairs: both pairs are needed.
+        s.store.small_ops = i64(leaf.g.admission_size()) - 8
+        for result in [true, false] {
+            s.kept.result = result
+            var b: PassGraph = entry_body([], null)
+            b->next_block()
+            b->read_result(false)
+            b->ret(null)
+            testing::expect((try s->splice(b)).changed == (result && !escape))
+        }
+        // Even the callee's address alone would suffice here, but another call sees the slot.
+        s.store.small_ops = i64(leaf.g.admission_size()) - 5
+        var b: PassGraph = entry_body([], null)
+        b->next_block()
+        b->read_result(true)
+        b->ret(null)
+        testing::expect(!(try s->splice(b)).changed)
+    }
+}
+
+test "result addresses do not buy more copies of a large callee" {
+    var s = Splices.new()
+    let id: ?VariantId = try result_writer(false).kept_at(mut s.store, false, 100)
+    if id == null {
+        panic("large callee not kept")
+    }
+    s.kept.variants->push(id)
+    s.kept.result = true
+    var b: PassGraph = entry_body([], null)
+    b->next_block()
+    b->read_result(false)
+    b->ret(null)
+    testing::expect((try s->splice(b)).counts.growth == 1)
+}
+
+test "a displaced result does not move a rare large splice ahead of the producer size check" {
+    var s = Splices.new()
+    try s->keep(result_writer(false), false)
+    s.kept.result = true
+    var b: PassGraph = entry_body([Lane.Bool], null)
+    b->many_words(180)
+    let head: BlockId = b->next_block()
+    let side: BlockId = b.g->block([])
+    let latch: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    b->branch(FIRST, side, latch)
+    b->begin(side)
+    b->read_result(false)
+    b->jump(latch, [])
+    b->begin(latch)
+    b->branch(FIRST, head, exit)
+    b->begin(exit)
+    b->ret(null)
+    testing::expect((try s->splice(b)).changed)
+    s.kept.producer = true
+    testing::expect(!(try s->splice(b)).changed)
+}
+
 test "a callee past the small size splices where its reads go with an argument home" {
     // Past the small size as rows: 85 reads through the parameter.
     var leaf: PassGraph = entry_body([Lane.Ptr], WORD)
@@ -551,7 +639,7 @@ test "a callee past the small size splices where its reads go with an argument h
     var s = Splices.new()
     testing::expect(!s.store.within_small(leaf.g))
     let kept: VariantId = try s->keep(leaf, false)
-    testing::expect(s.store.variant(kept).homes == [85])
+    testing::expect(s.store.variant(kept).homes[0].words == 85)
     for home in [true, false] {
         // Not in the entry block, so the wrapper rule doesn't apply.
         var b: PassGraph = entry_body([Lane.Ptr], WORD)
