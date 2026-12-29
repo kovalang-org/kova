@@ -8,6 +8,10 @@ cd "$3"
 cp "$here/main.kova" app.kova
 "$kova" build --release --internal-symbols --out-dir=. app.kova
 [[ $(./app) == 12 ]]
+# An array that comes first in its struct starts where the struct does, and its bounds receipt must still name the array.
+# Only the verifier sees the difference.
+cp "$here/../../cases/native/aggregate_arm_destination/arms.test.kova" .
+"$kova" test --release --no-cache --internal-verify-lowered arms.test.kova
 objdump -d --no-show-raw-insn app > app.asm
 # Each `by_*` finds a 512-byte struct and reads one item of its array. It reads the item where the struct lies, so its
 # frame has no room for a copy.
