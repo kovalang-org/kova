@@ -12,7 +12,7 @@ Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: 
 
 ## Results
 
-kmark, kjq and kvt with Kova 0.3.2 on 28 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
+kmark, kjq and kvt with Kova 0.3.2 on 28 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. The Blood results were measured with 0.0.19; the pins now build 0.0.26. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
 
 | Program | Language | Implementation | Build wall | Build CPU | CPU/wall | Build speed | Run wall | Run CPU | Run speed | Correct |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

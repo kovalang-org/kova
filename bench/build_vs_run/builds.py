@@ -55,7 +55,7 @@ CONFIGURE = {
     'jq': './configure --with-oniguruma=builtin --disable-docs --disable-shared',
     'foot': 'make configure',
 }
-PACKAGES = {'bmd': ['apps/bmd', 'pkg/md', 'pkg/ansi'], 'bjq': ['apps/bjq', 'pkg/regex'],
+PACKAGES = {'bmd': ['apps/bmd', 'pkg/md', 'pkg/ansi', 'pkg/html'], 'bjq': ['apps/bjq', 'pkg/regex'],
             'blood-vt': ['pkg/vt', 'pkg/ui/tokens']}
 WARM = {'go': 'go build std', 'blood': 'blood build --release',
         'zig': 'zig build -j4', 'zig-0.17': 'zig build -j4 -Doptimize=ReleaseFast'}

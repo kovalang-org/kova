@@ -385,7 +385,7 @@ def terminal_checks(work, programs, voters=None):
 KNOWN = {
     'jq': {'defs'},
     'gojq': {'reduce'},
-    'bjq': {'upto', 'ex-implode', 'reduce', 'repeat', 'from', 'pyramid'},
+    'bjq': {'from'},
     'cvt': {'unicode'},
 }
 
