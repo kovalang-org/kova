@@ -35,7 +35,7 @@ Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T
 - `math::widening_mul(a, b)` returns all 128 bits of the product of two `u64`s as a `math::Product`. Its `low` field is `a *% b`; `high` is the upper 64 bits.
 - `math::leading_zeros(x)`, `math::trailing_zeros(x)` and `math::count_ones(x)` return a `usize`. They count bits within the integer's width, including the sign bit: `math::count_ones(i8(-1))` is `8`. For zero both zero counts give the width and `count_ones` gives `0`.
 - `math::rotate_left(x, n)` and `math::rotate_right(x, n)` rotate an integer's bits; `n` has `x`'s type and is taken modulo the width, so `0` and the width give `x` back and nothing panics. By shifts, `(x << n) | (x >> (64 - n))` panics at `n == 0`.
-- Floats are IEEE with no checks: dividing by zero gives an infinity or NaN. Float `%` is C's `fmod`.
+- Floats are IEEE with no checks: dividing by zero gives an infinity or NaN. Float `%` is C's `fmod`. Multiplying by `1.0` may leave a signalling NaN unchanged, so don't rely on it to quiet one.
 - Test NaN with `math::is_nan(x)`; `x != x` and `x == f64.NAN` are `nan-test`.
 - Constants: integers have `T.MIN` and `T.MAX`; `f32` and `f64` have `MAX`, `EPSILON`, `INF` and `NAN`. Negative infinity is `-f64.INF`; there is no `f64.MIN`. Constant arithmetic that isn't finite, as `1.0 / 0.0`, is `not-finite`.
 - Floats have no `std::Hash`, so they can't be `Map` keys or `Set` items.
