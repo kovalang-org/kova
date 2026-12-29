@@ -1,27 +1,33 @@
-# Reads `objdump -d --no-show-raw-insn` of one function. Finds its last backward branch (the
-# loop) and splits the loop's code into straight-line runs at branches and their targets.
-# Fails when a run reads or writes the frame (`(%rbp)`) and calls nothing: a value of the
-# loop kept in memory on a path without a call.
-# Addresses compare as hex strings of one width, as POSIX awk reads no hex.
-function pad(x) { while (length(x) < 16) x = "0" x; return x }
+# Reads `objdump -d --no-show-raw-insn` of one function. Check every straight-line run in a
+# loop: a frame access without a call there means a loop value was kept in memory. A rare
+# call can follow the return and jump back to rejoin the loop, so an address interval would
+# include the epilogue and could miss part of the loop.
 $1 ~ /^[0-9a-f]+:$/ {
-    addr = pad(substr($1, 1, length($1) - 1))
-    n++; at[n] = addr; text[n] = $0; op[n] = $2
-    target[n] = ""
-    if ($2 ~ /^j/ && $3 ~ /^[0-9a-f]+$/) target[n] = pad($3)
+    addr = substr($1, 1, length($1) - 1)
+    n++; row[addr] = n; text[n] = $0; op[n] = $2
+    if ($2 ~ /^j/ && $3 ~ /^[0-9a-f]+$/) target[n] = $3
+}
+# Can a path from this instruction come back to start? Stamp the search with its starting row.
+function cycles(i, start) {
+    while (i && i <= n && seen[i] != start) {
+        seen[i] = start
+        if (i in target && cycles(row[target[i]], start)) return 1
+        if (op[i] ~ /^(jmp|ret|ud2)/) return 0
+        i++
+    }
+    return i == start
 }
 END {
-    for (i = 1; i <= n; i++) if (target[i] != "" && target[i] < at[i]) { top = target[i]; bottom = at[i] }
-    if (bottom == "") { print "no loop found"; exit 1 }
-    for (i = 1; i <= n; i++) if (target[i] != "" && target[i] >= top && target[i] <= bottom) leader[target[i]] = 1
-    bad = 0; frame = 0; called = 0
+    for (i in target) leader[row[target[i]]] = 1
     for (i = 1; i <= n; i++) {
-        if (at[i] < top || at[i] > bottom) continue
-        if (leader[at[i]]) { if (frame && !called) bad = 1; frame = 0; called = 0 }
-        if (text[i] ~ /\(%rbp\)/) { frame = 1; line = text[i] }
+        if (!cycles(i, i)) continue
+        loop = 1
+        if (text[i] ~ /\(%rbp\)/) frame = text[i]
         if (op[i] ~ /^call/) called = 1
-        if (op[i] ~ /^j/) { if (frame && !called) bad = 1; frame = 0; called = 0 }
-        if (bad) { print "frame access on a path without a call:" line; exit 1 }
+        if (op[i] ~ /^j/ || (i + 1) in leader) {
+            if (frame && !called) { print "frame access on a path without a call:" frame; exit 1 }
+            frame = ""; called = 0
+        }
     }
-    if (frame && !called) { print "frame access on a path without a call:" line; exit 1 }
+    if (!loop) { print "no loop found"; exit 1 }
 }
