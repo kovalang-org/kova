@@ -1,3 +1,4 @@
+import std
 import std::testing
 import kova_compiler::core
 
@@ -113,5 +114,52 @@ test "an indexed source needs the last byte, the right edge and permission to re
         var counts = MemoryCounts{ .. }
         try run_memory(b.g, mut b.p, true, mut counts)
         testing::expect(counts.sources == 0)
+    }
+}
+
+enum IndexedUse implements std::Equality {
+    Read,
+    EndSource,
+    ExposeCopy,
+    WriteItem,
+}
+
+test "only an isolated read of a private copy can follow its source within its lifetime" {
+    for use in [
+        IndexedUse.Read,
+        IndexedUse.EndSource,
+        IndexedUse.ExposeCopy,
+        IndexedUse.WriteItem,
+    ] {
+        var b = PassGraph.of([Lane.Ptr, WORD, WORD], WORD)
+        let slot: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 80, alignment: 8, stored: 0, .. },
+        )
+        let source: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+        let copy: core::SlotId = b.g->add_slot(
+            core::SlotRow{
+                size: 80,
+                alignment: 8,
+                exposed: use == IndexedUse.ExposeCopy,
+                stored: 0,
+                ..
+            },
+        )
+        let dest: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: copy })
+        memory_copy(mut b.g, source, FIRST, 80)
+        memory_copy(mut b.g, dest, source, 80)
+        if use == IndexedUse.EndSource {
+            b.g->effect(Op.Lifetime{ slot: slot, live: false })
+        }
+        b->guard(Predicate.Index{ pair: [SECOND, b->word(10)] })
+        let ptr: ValueId = b->address(dest, b->math(Arithmetic.Mul, SECOND, b->word(8)))
+        let item: ValueId = b.g->read_at(WORD, ptr, 0)
+        if use == IndexedUse.WriteItem {
+            b.g->write_at(ptr, 0, THIRD)
+        }
+        b->ret(item)
+        var counts = MemoryCounts{ .. }
+        try run_memory(b.g, mut b.p, true, mut counts)
+        testing::expect(counts.sources == u32(use == IndexedUse.Read))
     }
 }
