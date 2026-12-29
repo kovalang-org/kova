@@ -77,6 +77,11 @@ def receipt(work, names, repeats):
     return data
 
 
+def origin(name):
+    """The pinned source a program is built from."""
+    return 'blood' if name in builds.PACKAGES else name.split('+')[0]
+
+
 def label(data):
     """What the chart's reader needs to know of the run: its date, repeats and toolchains."""
     base = data.get('peers', data)
@@ -86,6 +91,8 @@ def label(data):
     date = base['started'][:10]
     if 'peers' in data:
         date = 'Peers ' + date
+        for name, started in base.get('refreshed', {}).items():
+            date += f', {name} {started[:10]}'
         for suite, run in data['kova_runs'].items():
             toolchains += f"; {suite}: {run['version']} on {run['started'][:10]}"
     return (f"{date}, {'rough, one repeat' if data['rough'] else 'median of three repeats'}. "
@@ -110,10 +117,12 @@ def kova_run(data, suite):
                 sha256=data['kova_sha256'])
 
 
-def reuse(folder, data, inputs):
+def reuse(folder, data, inputs, fresh=frozenset()):
+    """The stored results, with `data` naming their peers. A peer keeps its samples only if its compiler, source and
+    command are the same; those in `fresh` are measured again."""
     previous = load(folder, 'machine')
     base = previous.get('peers', previous)
-    for key in ('cpu', 'affinity', 'repeats', 'kernel', 'tools', 'warm'):
+    for key in ('cpu', 'affinity', 'repeats', 'kernel', 'warm'):
         if base[key] != data[key]:
             raise ValueError(f'--peers: different {key}')
     if base['versions']['cc'] != data['versions']['cc']:
@@ -128,13 +137,20 @@ def reuse(folder, data, inputs):
         if (base['dirty'] or sp.call(['git', 'diff', '--quiet', base['commit'], '--', *paths], cwd=builds.HERE)
                 or capture('git', '-C', builds.HERE, 'ls-files', '--others', '--', *paths)):
             raise ValueError('--peers: cannot verify original drivers and recordings')
-    # A Kova program may move to a newer version of itself: its peers' sources and the inputs may not.
-    if any(base['sources'].get(n) != data['sources'].get(n)
-           for n in base['sources'].keys() | data['sources'].keys() if n not in SUITES):
-        raise ValueError('--peers: different sources')
-    for name, command in commands(LANES.keys() - SUITES.keys()).items():
+    # Kova programs and fresh peers may move to newer versions. What a kept peer or an input uses may not.
+    kept = LANES.keys() - SUITES.keys() - fresh
+    for key, used in (('tools', lambda n: LANES[n][0]), ('sources', origin)):
+        movable = ({used(n) for n in fresh} | SUITES.keys()) - {used(n) for n in kept}
+        if any(base[key].get(n) != data[key].get(n) for n in (base[key].keys() | data[key].keys()) - movable):
+            raise ValueError(f'--peers: different {key}')
+    for name, command in commands(kept).items():
         if base['commands'].get(name) != command:
             raise ValueError(f'--peers: different commands for {name}')
+    if fresh:
+        base = dict(base, tools=data['tools'], commands=base['commands'] | commands(fresh),
+                    sources=base['sources'] | {origin(n): data['sources'][origin(n)] for n in fresh},
+                    versions=base['versions'] | {LANES[n][0]: data['versions'][LANES[n][0]] for n in fresh},
+                    refreshed=base.get('refreshed', {}) | {n: data['started'] for n in sorted(fresh)})
     stored = {suite: load(folder, suite) for suite in SUITES}
     data['peers'] = base
     data['kova_runs'] = {}
@@ -165,7 +181,13 @@ def publish(out, work, checked, repeats, peers=None):
         # Paths in the receipt are relative to the reproducible input trees, never the host.
         text = json.dumps({k: c._asdict() for k, c in cases.items()}, default=str)
         inputs[suite] = json.loads(text.replace(str(work), '$WORK').replace(str(CACHE), '$CACHE'))
-    stored = reuse(peers, data, inputs) if peers else {}
+    fresh = {name for programs, _, _ in checked.values() for name in programs} - SUITES.keys()
+    stored = reuse(peers, data, inputs, fresh) if peers else {}
+    for suite, result in stored.items():
+        for name, check in (checked[suite][2] if suite in checked else {}).items():
+            kept = name not in checked[suite][0]
+            if kept and set(check['wrong']) != set(result['programs'][name]['check']['wrong']):
+                raise ValueError(f'--peers: different answers from {name}')
     save(out / 'machine.json', data)
     for suite in stored.keys() - checked.keys():
         save(out / f'{suite}.json', stored[suite])
@@ -223,7 +245,8 @@ def main():
     parser.add_argument('--kova', type=measured, help='the kova to measure, built as released (tools/kova_at.py --release-exact)')
     parser.add_argument('--apps', type=Path, help='directory with Git checkouts of kmark, kjq and kvt to build instead '
                         'of fetching them; the revisions stay those of sources.json')
-    parser.add_argument('--peers', type=Path, metavar='DIR', help='time only Kova, reusing peers from a complete run')
+    parser.add_argument('--peers', type=Path, metavar='DIR', help='time only Kova and the peers that --only '
+                        'names, reusing the others from a complete run')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='only build and compare outputs')
     mode.add_argument('--rough', action='store_true', help='one repeat instead of three')
@@ -231,10 +254,12 @@ def main():
                         help='suites (commonmark, jq, terminal) or implementations')
     args = parser.parse_args()
     selected = select(args.only, args.check)
+    fresh = set(args.only or ()) - SUITES.keys() - GROUPS.keys()
     if args.peers:
         if args.check:
             parser.error('--peers is for timing, not --check')
-        selected = select(selected, True)  # Check each selected Kova program against its reference or voters.
+        # Check each selected program against its reference or voters.
+        selected = select(selected.keys() | fresh, True)
     if (platform.system(), platform.machine()) != ('Linux', 'x86_64'):
         parser.error('the pinned toolchains are for x86-64 Linux')
     if args.output.exists():
@@ -257,7 +282,7 @@ def main():
             screens = None
             if suite == 'kvt':
                 key = screen_key(work)
-                screens = saved_screens(args.peers, key)
+                screens = None if fresh.intersection(names) else saved_screens(args.peers, key)
                 if screens:
                     print('kvt: reusing terminal votes', flush=True)
                     names = ['kvt']
@@ -273,7 +298,7 @@ def main():
             if args.check:
                 check_regressions(checks)
             if args.peers:
-                programs = {suite: programs[suite]}
+                programs = {n: cmd for n, cmd in programs.items() if n == suite or n in fresh}
             checked[suite] = programs, cases, checks
         args.output.mkdir(parents=True)
         if args.check:

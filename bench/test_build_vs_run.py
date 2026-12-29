@@ -181,6 +181,30 @@ class Peers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'sources'):
             run.reuse(self.folder, self.current, {})
 
+    def test_refresh_one_language(self):
+        fresh = {'bmd', 'bjq', 'blood-vt'}
+        self.current.update(tools=dict(TOOLS, blood=['new']), sources=dict(SOURCES, blood=['new']))
+        self.current['versions']['blood'] = ['blood new']
+        with self.assertRaisesRegex(ValueError, 'tools'):
+            run.reuse(self.folder, dict(self.current), {}, fresh - {'bmd'})  # a kept peer has the old compiler
+        run.reuse(self.folder, self.current, {}, fresh)
+        peers = self.current['peers']
+        self.assertEqual([peers['started'], *(peers[k]['blood'] for k in ('tools', 'sources', 'versions'))],
+                         ['2026-12-27', ['new'], ['new'], ['blood new']])
+        self.assertEqual(peers['refreshed'], dict.fromkeys(sorted(fresh), '2026-12-28'))
+        self.assertTrue(label(self.current).startswith(
+            'Peers 2026-12-27, bjq 2026-12-28, blood-vt 2026-12-28, bmd 2026-12-28, rough'), label(self.current))
+        for change in (dict(sources=dict(SOURCES, vtebench=['new'])), dict(tools=dict(TOOLS, go=['new']))):
+            with self.assertRaises(ValueError):  # an input, another language's compiler
+                run.reuse(self.folder, dict(self.current, **change), {}, fresh)
+
+    def test_a_kept_peer_must_answer_as_before(self):
+        checks = {'kvt': dict(wrong={}), 'foot': dict(wrong={'a': 'screen'})}
+        checked = {'kvt': ({'kvt': ['exe']}, {'a': Case()}, checks)}
+        with (patch.object(run, 'receipt', return_value=self.current),
+              self.assertRaisesRegex(ValueError, 'answers from foot')):
+            run.publish(self.folder / 'out', self.folder, checked, 1, self.folder)
+
     def test_refuse_unlike_runs(self):
         for field, value in [('cpu', 'other'), ('affinity', [1]), ('repeats', 3), ('sources', {}), ('commands', {}),
                              ('kernel', 'other'), ('tools', {})]:
