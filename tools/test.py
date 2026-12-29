@@ -363,7 +363,7 @@ GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runti
                   'ownership-fuzz', 'value-fuzz', 'lsp', 'tls-suites', 'bench', 'runtime-conformance')
 FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'mixed-fuzz', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k',
-             'std-pack', 'std-pack-diff')
+             'std-pack', 'std-pack-diff', 'wasm-gap')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
@@ -409,6 +409,7 @@ LANE_PATHS = {
     **dict.fromkeys(('facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
     **dict.fromkeys(('linux-arm64', 'linux-arm64-16k', 'macos-arm64'),
                     r'(?:tools/(?:target_cases|remote_run)\.py$|tests/targets/)'),
+    'wasm-gap': r'tools/wasm_gap\.py$',
     'browser-wasm': r'(?:tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$|tests/targets/browser)',
 }
 # ─────────────────────────────────────────────────────────────────────────────────────────────

@@ -2220,12 +2220,14 @@ class GatePlan(unittest.TestCase):
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
         self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, mixed-fuzz, facts-matrix, release-compile, facts-probes, facts, '
                                     'sanitized-runtime, written-static, core-acceptance, core-lox, hand-probes, '
-                                    'tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
+                                    'tls-suites, native-accept, linux-arm64-16k, wasm-gap, bench, facts-value, '
                                     'runtime-conformance, build-pairs, lsp, std-pack, std-pack-diff')
 
-    def test_dry_run_selects_hand_probes_only_in_full(self):
-        self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
-        self.assertTrue(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False, full=True)))
+    def test_dry_run_selects_hand_probes_and_wasm_gap_only_in_full(self):
+        for full in (False, True):
+            plan = self.print_plan(False, full=full)
+            for lane in ('hand-probes', 'wasm-gap'):
+                self.assertEqual(any(line.startswith(f'  run   {lane} ') for line in plan), full)
 
     def test_without_a_route_to_the_mac_the_target_lanes_are_not_run_here(self):
         self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST=''))

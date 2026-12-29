@@ -186,8 +186,11 @@ def setup(directory, *, archive=False):
             output('GITHUB_PATH', str(LINUXBREW / 'opt/openssl@3/bin'))
         subprocess.run(['sudo', 'apt-get', 'update', '-qq'], check=True)
         packages = PACKAGES
-        if only == 'core-acceptance' or not only and os.environ.get('SHARD') == 'suites' and os.environ['TIER'] == 'full':
+        full_suites = not only and os.environ.get('SHARD') == 'suites' and os.environ['TIER'] == 'full'
+        if only == 'core-acceptance' or full_suites:
             packages = [*packages, 'qemu-user']
+        if only == 'wasm-gap' or full_suites:
+            packages = [*packages, 'brotli']
         subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', '--no-install-recommends', *packages], check=True)
         subprocess.run(['sudo', 'tee', '/etc/apparmor.d/bwrap'], input=BWRAP_PROFILE, text=True,
                        stdout=subprocess.DEVNULL, check=True)

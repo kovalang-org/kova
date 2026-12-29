@@ -12,7 +12,7 @@ from unittest.mock import patch
 from build_vs_run.builds import CONFIGURE, LANES, PACKAGES, SOURCES, SUITES, TOOLS
 from build_vs_run.checks import Case, KNOWN, check_regressions, examples, own_tests, stopped, values, without_dialect
 from build_vs_run.measure import LANGUAGE, chart, compile_time, costs, timed_run
-from build_vs_run import run
+from build_vs_run import builds, run
 from build_vs_run.run import label, select
 
 
@@ -98,6 +98,21 @@ class Launch(unittest.TestCase):
     def test_a_failed_build_stops_the_run_with_its_output(self):
         with self.assertRaisesRegex(ValueError, '(?s)exited 3.*the reason'):
             self.build('echo the reason; exit 3')
+
+
+class Cache(unittest.TestCase):
+    def test_another_run_publishes_while_unpacking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'tool'
+
+            def extract(args):
+                (Path(args[4]) / 'tool').write_text('second')
+                dest.mkdir()
+                (dest / 'tool').write_text('first')
+
+            with patch.object(builds.pinned, 'fetch'), patch.object(builds, 'run', extract):
+                builds.unpack('url', 'sha', dest)
+            self.assertEqual((dest / 'tool').read_text(), 'first')
 
 
 class Scope(unittest.TestCase):

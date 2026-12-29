@@ -711,7 +711,7 @@ STAGES = (
                               'core', 'native-probes', 'facts-probes', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'hand-probes', 'tls-suites', 'native-accept',
-                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'browser-wasm', 'bench', 'difftest', 'check-docs', 'facts-value',
+                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'browser-wasm', 'wasm-gap', 'bench', 'difftest', 'check-docs', 'facts-value',
                               'runtime-conformance', 'c-table-parity', 'build-pairs', 'lsp', *STD_CASES)),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
@@ -922,6 +922,7 @@ def plan(cfg):
             ('build-pairs', 'reuse of an unchanged executable, and builds after an edit against fresh ones'),
             ('std-pack', 'Python native case pass with verified candidate packs'),
             ('std-pack-diff', 'images with packed code against images from source, and what release callers are told of it'),
+            ('wasm-gap', 'gzip savings from wasm-opt -O3 on six browser release builds'),
             ('release-compile', 'ordinary release compilations, chunks of 24; lowered verification'),
             ('core-acceptance', 'shape probes in both tiers with lowered verification; release instruction pairs'),
             ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),
@@ -1014,7 +1015,7 @@ def unlinked(cfg, lanes):
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
 CANDIDATE_LANES = {
-    'kova-check', 'difftest', 'browser-wasm', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
+    'kova-check', 'difftest', 'browser-wasm', 'wasm-gap', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
     'native-accept', 'bench', 'tls-suites', 'build-pairs', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'mixed-fuzz', 'lsp', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
@@ -1391,6 +1392,11 @@ def batch(g):
             g.check, 'difftest', [sys.executable, ROOT / 'tools/difftest.py', kova,
                                   '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}', *flags], cwd=ROOT,
             validate=lambda lines, p=pattern: [verdicts.require(lines, p, candidates='difftest:')])
+    if 'wasm-gap' in runs:
+        checks['wasm-gap'] = partial(
+            g.check, 'wasm-gap', [sys.executable, '-B', ROOT / 'tools/wasm_gap.py', kova], cwd=ROOT, cpus=CASE_JOBS,
+            validate=lambda lines: [verdicts.require(lines, rf'wasm-gap: {name}\s+.*%')
+                                    for name in ('json', 'lru', 'sieve', 'library', 'kvt', 'playground')])
     if 'browser-wasm' in runs:
         checks['browser-wasm'] = partial(
             g.check, 'browser-wasm', [sys.executable, '-B', ROOT / 'tools/browser_lane.py', kova,

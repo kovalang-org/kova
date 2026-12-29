@@ -1,4 +1,5 @@
 """Fresh release builds. Only the last command in build() is measured."""
+import errno
 import json
 import os
 import re
@@ -67,13 +68,22 @@ def run(args, **kw):
     sp.run(args, check=True, stdout=sp.DEVNULL, **kw)
 
 
+def publish(tree, dest):
+    # Only complete trees reach this name. Keep the first if two runs fetched the same pin.
+    try:
+        tree.rename(dest)
+    except OSError as error:
+        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+
+
 def unpack(url, sha, dest, strip=1):
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         file = pinned.fetch(url, sha, Path(tmp) / 'archive')
         tree = Path(tmp) / 'tree'
         tree.mkdir()
         run(['tar', '-xf', file, '-C', tree, f'--strip-components={strip}'])
-        tree.rename(dest)
+        publish(tree, dest)
 
 
 def source(name):
@@ -97,7 +107,7 @@ def source(name):
                         raise SystemExit(f'cannot fetch {name} at {rev} from {url}')
                     time.sleep(pause)
                 run(['git', 'checkout', '-q', '--detach', rev], cwd=tree)
-                tree.rename(dest)
+                publish(tree, dest)
     return dest
 
 
@@ -116,7 +126,7 @@ def compiler(tool):
                 unpack(url, sha, src)
                 run([src / 'install.sh', f'--prefix={tmp}/install', '--disable-ldconfig',
                      '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu'])
-                (Path(tmp) / 'install').rename(dest)
+                publish(Path(tmp) / 'install', dest)
         else:
             unpack(url, sha, dest, int(tool != 'blood'))
     return dest / 'bin' if tool in ('go', 'rust', 'node') else dest

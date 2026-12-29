@@ -135,7 +135,7 @@ SUMMARY = re.compile(
     rf'facts census:|CLI smoke:|lsp:|difftest:|{BROWSER_PREFIXES}|'
     r'tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|known_answers:|ordinary:|mixed:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
-    r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
+    r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|wasm-gap:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
 # The compiler met something it can't check yet. The program may be right, so no
 # snapshot may record it and no log may hold it.
