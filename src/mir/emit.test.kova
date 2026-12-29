@@ -1240,7 +1240,7 @@ fn check_packed_compare(same: bool) {
 
 // f(n): while i != 100 { if i & 1 == 0 { x = i + 3 } else { x = i + 5 }; i = x + 1 }. Two arms meet
 // in the latch.
-fn (isa: Isa).two_arms() List<u8> {
+fn (isa: Isa).two_arms(swap: bool) List<u8> {
     var g = core::Graph.new(NATIVE)
     var p = core::Payloads.new()
     g->start([WORD])
@@ -1255,8 +1255,13 @@ fn (isa: Isa).two_arms() List<u8> {
     g->end(jump(mut p, head, [value_at(0)]))
     g->begin(head)
     let end: ValueId = word(mut g, 100)
-    let over: ValueId = compared(mut g, EQ, i, end)
-    g->end(branch(over, done, body))
+    if swap {
+        let more: ValueId = compared(mut g, core::Comparison.Ne, i, end)
+        g->end(branch(more, body, done))
+    } else {
+        let over: ValueId = compared(mut g, EQ, i, end)
+        g->end(branch(over, done, body))
+    }
     g->begin(body)
     let one: ValueId = word(mut g, 1)
     let low: ValueId = arith(mut g, core::Arithmetic.BitAnd, i, one)
@@ -1281,17 +1286,23 @@ fn (isa: Isa).two_arms() List<u8> {
 test "each arm that ends a loop's pass tests the loop itself" {
     // Only the first test falls through into the body. Both copies must branch back to that same
     // point on inequality, not fall into whatever follows the arm.
-    let code: List<u8> = Isa.X8664.two_arms()
+    let code: List<u8> = Isa.X8664.two_arms(false)
+    testing::expect(code == Isa.X8664.two_arms(true))
     var tests: usize = 0
     var body: usize = 0
+    var exit: usize = 0
     for at in 0..<(code.len() - 5) {
         if code[at] == 0x48 && code[at + 1] == 0x83 && code[at + 3] == 100 {
             if tests == 0 {
                 testing::expect(code[at + 4] == 0x74)
                 body = at + 6
+                exit = body + usize(code[at + 5])
             } else {
                 testing::expect(code[at + 4] == 0x75)
                 testing::expect(at + 6 + usize(code[at + 5]) == body + 256)
+                if tests == 2 {
+                    testing::expect(at + 6 == exit)
+                }
             }
             tests += 1
         }
@@ -1299,16 +1310,21 @@ test "each arm that ends a loop's pass tests the loop itself" {
     }
     testing::expect(tests == 3)
     tests = 0
-    let words: List<u32> = arm_words(Isa.Arm64.two_arms())
+    let words: List<u32> = arm_words(Isa.Arm64.two_arms(false))
+    testing::expect(words == arm_words(Isa.Arm64.two_arms(true)))
     for k, w in words {
         if (w & 0xffff_fc1f) == 0xf101_901f {
             let encoded: u32 = words[k + 1]
             if tests == 0 {
                 testing::expect((encoded & 0xff00_001f) == 0x5400_0000)
                 body = k + 2
+                exit = k + 1 + usize((encoded >> 5) & 0x7ffff)
             } else {
                 testing::expect((encoded & 0xff00_001f) == 0x5400_0001)
                 testing::expect(k + 1 + usize((encoded >> 5) & 0x7ffff) == body + (1 << 19))
+                if tests == 2 {
+                    testing::expect(k + 2 == exit)
+                }
             }
             tests += 1
         }
@@ -1348,4 +1364,47 @@ test "only a hot, nonempty arm with its frame settled can repeat a short test" {
     testing::expect(!f.m.turns(to(1), 9, Outcome.Full, 10, false, false))
     f.m.insts[7].op = Op.Branch{ yes: to(1), no: to(4), cmp: null }
     testing::expect(!f.m.turns(to(2), 9, Outcome.Full, 10, false, false))
+}
+
+test "a bare jump back to a test must not skip the frame it makes" {
+    // The test is earlier in the layout, but this isn't a loop. Its sum writes a saved register,
+    // the first use of the frame. The jump must still go to the prologue before that sum.
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start([WORD])
+    let x: ValueId = value_at(0)
+    let early: BlockId = g->block([])
+    let head: BlockId = g->block([WORD])
+    let arg: ValueId = value_at(g.basic(head).params.start)
+    let yes: BlockId = g->block([])
+    let no: BlockId = g->block([])
+    let arm: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    let done: ValueId = compared(mut g, EQ, x, zero)
+    g->end(branch(done, early, arm))
+    g->begin(early)
+    g->end(core::Term.Ret{ value: x })
+    g->begin(head)
+    let sum: ValueId = add(mut g, arg, 3)
+    let limit: ValueId = word(mut g, 100)
+    let small: ValueId = compared(mut g, LT, sum, limit)
+    g->end(branch(small, yes, no))
+    g->begin(yes)
+    g->end(core::Term.Ret{ value: sum })
+    g->begin(no)
+    g->end(core::Term.Ret{ value: arg })
+    g->begin(arm)
+    let step: ValueId = add(mut g, x, 7)
+    g->end(jump(mut p, head, [step]))
+    for isa in TEST_ISAS {
+        var m: Func = select_graph(g, p, [WORD], WORD, isa, Options{ .. })
+        for i in 0..<m.insts.len() {
+            if m.insts[i].defines(sum) {
+                m.insts[i].dst = pinned(Preg.of(isa.test_regs().saved), sum)
+            }
+        }
+        let plain: List<u8> = emitted(g, p, m, Mode.Full)
+        m.laid = true
+        testing::expect(emitted(g, p, m, Mode.Full) == plain)
+    }
 }

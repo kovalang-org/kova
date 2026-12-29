@@ -698,10 +698,24 @@ test "every block of any flow is laid out once, the entry first" {
     }
 }
 
-test "placing a call last follows jumps through empty blocks but not a second way in" {
-    // Both the fork and the call reach the join through an empty block. Another path into
-    // the call makes this something other than the body of an if.
-    for shared in [false, true] {
+enum CallPath implements std::Equality {
+    Optional,
+    Shared,
+    Always,
+    Returns,
+    OtherExit,
+    OtherBypass,
+}
+
+test "only a call between a fork and its join goes last, even through empty blocks" {
+    for path in [
+        CallPath.Optional,
+        CallPath.Shared,
+        CallPath.Always,
+        CallPath.Returns,
+        CallPath.OtherExit,
+        CallPath.OtherBypass,
+    ] {
         var g = core::Graph.new(NATIVE)
         var p = core::Payloads.new()
         g->start([WORD])
@@ -710,31 +724,43 @@ test "placing a call last follows jumps through empty blocks but not a second wa
         let body: BlockId = g->block([])
         let past: BlockId = g->block([])
         let join: BlockId = g->block([])
+        let other: BlockId = g->block([])
         let zero: ValueId = word(mut g, 0)
         let small: ValueId = compared(mut g, EQ, x, zero)
-        g->end(branch(small, via, past))
+        match path {
+            CallPath.Always => g->end(jump(mut p, via, []))
+            CallPath.OtherBypass => g->end(branch(small, via, other))
+            _ => g->end(branch(small, via, past))
+        }
         g->begin(via)
         g->end(jump(mut p, body, []))
         g->begin(body)
         call_with(mut g, mut p, x)
-        g->end(jump(mut p, past, []))
+        match path {
+            CallPath.Returns => g->end(ret())
+            CallPath.OtherExit => g->end(jump(mut p, other, []))
+            _ => g->end(jump(mut p, past, []))
+        }
         g->begin(past)
         g->end(jump(mut p, join, []))
         g->begin(join)
-        if shared {
-            g->end(branch(small, body, join))
+        if path == CallPath.Shared {
+            g->end(branch(small, body, other))
         } else {
-            g->end(ret())
+            add(mut g, x, 1)
+            g->end(jump(mut p, other, []))
         }
+        g->begin(other)
+        g->end(ret())
         var l: Layout = laid_out(g, p)
+        // Isolate the last placement step from the loop order chosen for the shared body.
         l.order->clear()
-        l.order->append([0, body.index, join.index])
-        let inputs = core::VerifyInputs.new(NATIVE)
-        l->calls_last(g, p, inputs)
-        if shared {
-            l.expect_order([core::ENTRY, body, join])
+        l.order->append([0, body.index, join.index, other.index])
+        l->calls_last(g, p, core::VerifyInputs.new(NATIVE))
+        if path == CallPath.Optional {
+            l.expect_order([core::ENTRY, join, other, body])
         } else {
-            l.expect_order([core::ENTRY, join, body])
+            l.expect_order([core::ENTRY, body, join, other])
         }
     }
 }
