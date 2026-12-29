@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# needs: find node
+# needs: git node
 # x86-64-only: every host writes the same bytes, and other machines need no node
 # variants: std dev release
-# `std` and the packages in `bench/` for a page in the browser: every graph, whose words have 32 bits, is verified
+# `std` and the tracked packages in `bench/` for a page in the browser: every graph, whose words have 32 bits, is verified
 # after every pass, and node takes every module. A program without tasks has nothing of theirs. Nothing runs.
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
@@ -20,9 +20,11 @@ if [ "$4" = std ]; then
 else
     mode=()
     [ "$4" = dev ] || mode=(--release)
-    find "$here/../../../bench" -name kova.toml -printf '%h\n' | sort > "$3/packages"
+    bench="$here/../../../bench"
+    git -C "$bench" ls-files -z -- '*/kova.toml' > "$3/packages"
     [ -s "$3/packages" ]
-    while read -r package; do
+    while IFS= read -r -d '' manifest; do
+        package="$bench/${manifest%/*}"
         # A page lacks what some of them use, as arguments.
         "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out/$(basename -- "$(dirname -- "$package")")" "$package" 2> "$3/said" ||
             grep -qE "error\[target-lacks\]|isn't built for .browser-wasm" "$3/said" ||
