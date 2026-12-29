@@ -153,6 +153,19 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 `send` and `next` wait as a stream does. The wake is a microtask, not an immediate call into the scheduler: the event may have fired inside a call from Kova. That microtask reads the address only if the task still waits. `send` and `next` ask `kova_page_running` for the task's number, by which the queue knows its readers. The only synchronous entry that runs the program's code is `kova_page_filter`, kept by the call that installs the test of `Listen.only`. It may run inside a call from a task, with JavaScript between, which can't be suspended: so it runs as the page's calls do, on no task's stack. It may also grow the memory, so the script makes its views of it anew before the call that it interrupted writes a result. A panic there must end the program explicitly: the browser catches a listener's exceptions and continues dispatch.
 
+## Size and speed
+
+**A release build for a browser never needs `wasm-opt`.** On every program we track, `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup. This is a goal (planned): on a terminal emulator's core it saves 14%, on the compiler for the playground 16%.
+
+- **Why:** a second tool is one more thing to install and to wait for. `-O3` takes 33 s and 170 s of CPU on the playground's compiler. It also sees less than we do: which memory can't overlap and which paths are cold is gone from the module. A general cleanup can even do harm. `precompute-propagate` copies a vector constant to each of its uses, and with it the terminal core runs 18% more instructions on one log.
+- **Not zero:** it will always find some bytes. The last few percent would cost more code and compile time than they save.
+- **Tracked:** the playground's compiler, a terminal emulator's core, `json`, `lru` and `sieve` of `bench/`, and a library with two exports. A large program alone hides a fixed cost that is most of a small one. Brotli is reported beside gzip, as the two can disagree about what a change is worth.
+- **`wasm-opt` stays a measuring tool.** No build of ours runs it, and no user installs it.
+- **Release only.** A development build pays nothing for this, and a release optimisation has to be worth its compile time, as on [every target](optimiser.md).
+- **Programs with C are apart:** [Emscripten links them](#a-program-with-c) and runs `wasm-opt` itself in an optimised link.
+
+We don't write a general `wasm-opt` of our own. It would have to accept any module and find out again what the graph already says.
+
 ## Limits
 
 More than 7,654,321 bytes of code or 50,000 locals (parameters included) in one function and a frame that can't fit the stack are `target-limit` errors that name the function. The browser can run out of memory below these limits: the cost of a local depends on how many branches the function has.
