@@ -285,43 +285,66 @@ test "division by two uses a floating multiply only on x86-64" {
     }
 }
 
-test "a nonnegative signed dividend needs no rounding bias" {
+test "signed division needs the rounding bias even when only minus one can be negative" {
     let byte = Lane.Int{ bits: 8, signed: false }
-    let int = Lane.Int{ bits: 32, signed: true }
-    var g = core::Graph.new(NATIVE)
-    g->start([byte, Lane.Ptr])
-    let wide: ValueId = g->emit(int, core::Op.Convert{ value: value_at(0) })
-    let eight: ValueId = g->emit(int, core::Op.Iconst{ bits: 8 })
-    var x: ValueId = wide
-    for kind in [core::Arithmetic.Div, core::Arithmetic.Rem] {
-        x = g->emit(
-            int,
-            core::Op.Arithmetic{
-                kind: kind,
-                pair: [x, eight],
-                checked_at: null,
-                overflow_at: null,
-            },
-        )
-    }
-    g->end(core::Term.Ret{ value: x })
-    for isa in [Isa.X8664, Isa.Arm64] {
-        let m: Func = select_graph(
-            g,
-            core::Payloads.new(),
-            [byte],
-            int,
-            isa,
-            Options.of(true, false, false, false),
-        )
-        for i in m.insts {
-            match i.op {
-                Op.Alu => panic("a redundant rounding bias")
-                _ => {}
+    let int = Lane.Int{ bits: 64, signed: true }
+    for offset in [_]u64([0, 1]) {
+        for kind in [core::Arithmetic.Div, core::Arithmetic.Rem] {
+            var g = core::Graph.new(NATIVE)
+            g->start([byte, Lane.Ptr])
+            let wide: ValueId = g->emit(int, core::Op.Convert{ value: value_at(0) })
+            var x: ValueId = wide
+            if offset != 0 {
+                let one: ValueId = g->emit(int, core::Op.Iconst{ bits: offset })
+                x = g->emit(
+                    int,
+                    core::Op.Arithmetic{
+                        kind: core::Arithmetic.Sub,
+                        pair: [wide, one],
+                        checked_at: null,
+                        overflow_at: null,
+                    },
+                )
             }
-        }
-        for v in 0..<256 {
-            testing::expect(m.evaluate(u64(v), x) == u64(v) / 8 % 8)
+            let eight: ValueId = g->emit(int, core::Op.Iconst{ bits: 8 })
+            let result: ValueId = g->emit(
+                int,
+                core::Op.Arithmetic{
+                    kind: kind,
+                    pair: [x, eight],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+            g->end(core::Term.Ret{ value: result })
+            for isa in [Isa.X8664, Isa.Arm64] {
+                let m: Func = select_graph(
+                    g,
+                    core::Payloads.new(),
+                    [byte],
+                    int,
+                    isa,
+                    Options.of(true, false, false, false),
+                )
+                if offset == 0 {
+                    for i in m.insts {
+                        match i.op {
+                            Op.Alu => panic("a redundant rounding bias")
+                            _ => {}
+                        }
+                    }
+                }
+                for v in 0..<256 {
+                    let a: i64 = i64(v) - i64(offset)
+                    let want: i64
+                    if kind == core::Arithmetic.Div {
+                        want = a / 8
+                    } else {
+                        want = a % 8
+                    }
+                    testing::expect(m.evaluate(u64(v), result) == u64.wrap(want))
+                }
+            }
         }
     }
 }
