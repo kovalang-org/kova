@@ -45,14 +45,16 @@ def link(tmp, shared):
 
 
 def share_cache(case, tmp, shared):
+    """Return whether the case shares caches rather than testing a private one."""
     for file in ('tests.txt', 'runs.txt'):
         for line in lines(case / file):
             for word in words(line):
                 if variable(word):
                     key, value = plain(word).split('=', 1)
                     if key == 'KOVA_CACHE_MIB' or (key in ('HOME', 'XDG_CACHE_HOME') and value):
-                        return
+                        return False
     link(tmp, shared)
+    return True
 
 
 def warmups(cases, mode):

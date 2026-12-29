@@ -41,6 +41,7 @@ import build_windows
 import windows_lane
 import target_cases  # also puts tools/gate on the path
 from chunks import case_filter, case_rows, select, stage_cases
+import case_watch
 import written_cases
 
 TOOLS = Path(__file__).resolve().parent
@@ -93,7 +94,12 @@ def passes(compiler, what, store, names):
                                   f'--jobs={os.cpu_count()}', f'--report={report}'], env=env)
             if ran.returncode not in (0, 1) or not report.is_file():
                 sys.exit(f'the case runner stopped (exit {ran.returncode})')
-            yield case_rows(report, names)
+            rows = case_rows(report, names)
+            for name, row in rows.items():
+                cpu = row['timing']['cpu_us']
+                if cpu >= case_watch.CPU_US // 2:
+                    print(f'{target}: {what}: {mode}: {name}: {cpu / 1e6:.2f} CPU seconds', flush=True)
+            yield rows
 
 
 def note(kova, store, out, names):

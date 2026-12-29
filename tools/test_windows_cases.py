@@ -147,6 +147,23 @@ class Rows(unittest.TestCase):
                 windows_run.main(root, root / 'results')
             self.assertEqual(len((root / 'results').read_text().splitlines()), 4)
 
+    def test_pass_logs_cases_from_half_the_cpu_budget(self):
+        compiler = SimpleNamespace(kova='kova', env={}, target=SimpleNamespace(name='windows-arm64'))
+        half = windows_cases.case_watch.CPU_US // 2
+        rows = {name: dict(timing=dict(cpu_us=cpu)) for name, cpu in [('quiet', half - 1), ('slow', half)]}
+
+        def report(argv, env):
+            Path(argv[-1].removeprefix('--report=')).touch()
+            return SimpleNamespace(returncode=0)
+
+        with (patch.object(target_cases, 'case_paths'), patch.object(windows_cases, 'stage_cases'),
+              patch.object(windows_cases, 'case_rows', return_value=rows), patch('subprocess.run', report),
+              TemporaryDirectory() as store, redirect_stdout(io.StringIO()) as output):
+            list(windows_cases.passes(compiler, 'answer', Path(store), rows))
+        self.assertNotIn('quiet', output.getvalue())
+        for mode in windows_cases.MODES:
+            self.assertIn(f'windows-arm64: answer: {mode}: slow: {half / 1e6:.2f} CPU seconds', output.getvalue())
+
     def test_a_case_is_as_its_worst_mode(self):
         rows = [dict(case='a', status=status) for status in ('pass', 'fail', 'decline', 'not-run')]
         self.assertEqual(windows_cases.worse(rows)['status'], 'fail')

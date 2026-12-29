@@ -51,11 +51,73 @@ class WrittenCases(unittest.TestCase):
         actions.pop()
         self.assertTrue(verdict())
 
-    def test_verified_written_program_requires_static_build_and_execution(self):
-        self.fixture(('main', 'exit: 7\n'))
+    def test_windows_reuses_only_matching_builds_not_runs(self):
+        lines = ['main first', '--internal-checked-heap main second', 'CC=other main third', 'main last']
+        self.fixture(*[(line, f'exit: {i}\n') for i, line in enumerate(lines)])
+        builds, runs = [], []
 
         def command(argv, cwd, env, **kwargs):
             if argv[0] == 'kova':
+                product = Path(argv[2].removeprefix('--out-dir=')) / 'main.exe'
+                product.touch()
+                builds.append(str(product))
+                return 0, b'', b''
+            runs.append(argv[-2:])
+            return len(runs) - 1, b'', b''
+
+        with patch.dict('os.environ', KOVA_INTERNAL_RUNNER='relay'), patch('case_program.command', command):
+            row, _, message = written.run('kova', self.case, self.work, self.root, 'windows-x86_64')
+        self.assertEqual(row['status'], 'pass', message)
+        first, heap, cc = builds
+        self.assertEqual(runs, [[first, 'first'], [heap, 'second'], [cc, 'third'], [first, 'last']])
+
+    def test_reuse_requires_unchanged_inputs_and_products(self):
+        self.fixture(*[('main ' + arg, 'stderr:\n| warning\nexit: 0\n')
+                       for arg in ('keep', 'edit', 'replace', 'delete', 'last')])
+        builds = []
+        compiler = self.root / 'compiler'
+        compiler.write_text("""#!/bin/sh
+file=${2#--out-dir=}/main
+cat > "$file" <<'END'
+#!/bin/sh
+case $1 in
+    edit) echo changed > main.kova;;
+    replace) mv "$0" "$0.old"; touch "$0";;
+    delete) rm "$0";;
+esac
+END
+chmod +x "$file"
+echo warning >&2
+""")
+        compiler.chmod(0o755)
+        with patch('written_cases.link', side_effect=lambda path: builds.append(path) or 'musl'):
+            row, _, message = written.run(str(compiler), self.case, self.work, self.root)
+        self.assertEqual(row['status'], 'pass', message)
+        self.assertEqual(len(builds), 4)
+
+    def test_cache_case_retries_every_build_including_failures(self):
+        self.fixture(*[('KOVA_CACHE_MIB=1 main', 'exit: 0\n')] * 3)
+        builds = []
+
+        def command(argv, cwd, env, **kwargs):
+            if argv[0] == 'kova':
+                builds.append(argv)
+                if len(builds) > 1:
+                    return 1, b'', b'broken rebuild'
+                (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
+            return 0, b'', b''
+
+        with patch('case_program.command', command), patch('written_cases.link', return_value='musl'):
+            row, _, message = written.run('kova', self.case, self.work, self.root)
+        self.assertEqual(row['status'], 'fail', message)
+        self.assertEqual(message.count('broken rebuild'), 2)
+
+    def test_verified_written_program_requires_static_build_and_execution(self):
+        self.fixture(('main', 'exit: 7\n'), ('main', 'exit: 7\n'))
+
+        def command(argv, cwd, env, **kwargs):
+            if argv[0] == 'kova':
+                self.assertFalse(hasattr(self, 'product'))
                 self.assertEqual(argv[1:3], ['build', '--internal-verify-lowered'])
                 self.product = Path(argv[3].removeprefix('--out-dir=')) / 'main'
                 self.product.touch()
@@ -75,7 +137,7 @@ class WrittenCases(unittest.TestCase):
             return check_cases.validate(report, {'example': self.case}, lines, 'written-static', verify_lowered=True)
 
         self.assertEqual(errors(), [])
-        action, = actions
+        first, action = actions
         for field in ('compiler_flags', 'exit', 'link'):
             value = action.pop(field)
             self.assertTrue(errors(), field)
@@ -84,8 +146,8 @@ class WrittenCases(unittest.TestCase):
             action['compiler_flags'].append(flag)
             self.assertTrue(errors(), flag)
             action['compiler_flags'].pop()
-        action['link'] = 'glibc_linked'
-        row['written_static']['actions'].update(musl=0, glibc_linked=1)
+        first['link'] = action['link'] = 'glibc_linked'
+        row['written_static']['actions'].update(musl=0, glibc_linked=2)
         self.assertIn('unexpected dynamic executable', errors()[0])
         src = self.case / 'src'
         src.mkdir()
@@ -100,8 +162,8 @@ class WrittenCases(unittest.TestCase):
         module = src / 'link.kova'
         module.write_text('import c\n')
         self.assertEqual(errors(), [])
-        action['link'] = 'musl'
-        row['written_static']['actions'].update(musl=1, glibc_linked=0)
+        first['link'] = action['link'] = 'musl'
+        row['written_static']['actions'].update(musl=2, glibc_linked=0)
         self.assertIn('unexpected static executable', errors()[0])
         module.unlink()
         self.assertEqual(errors(), [])

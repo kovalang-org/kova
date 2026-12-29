@@ -1,11 +1,13 @@
-"""Written-static pass: build each eligible run, then execute the file it produced."""
+"""Written-static pass: build each program, then execute it for each eligible run."""
 
 from collections import Counter
 from functools import cached_property
+import hashlib
 import mmap
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import sys
 import tomllib
@@ -152,6 +154,21 @@ def sets_release(case):
     return any(b'\n[release]' in path.read_bytes() for path in case.rglob('kova.toml'))
 
 
+def contents(root):
+    """A run can rewrite the case, its executable or the diagnostics replayed with it."""
+    files = {}
+    for path in root.rglob('*'):
+        mode = path.lstat().st_mode
+        if stat.S_ISREG(mode):
+            with path.open('rb') as source:
+                files[path] = mode, hashlib.file_digest(source, 'sha256').digest()
+        elif stat.S_ISDIR(mode):
+            files[path] = mode
+        else:
+            return None  # In particular, don't assume a link's target is unchanged.
+    return files
+
+
 class Written(run_cases.Case):
     unjudged = False  # Build and run everything, whatever comes of it: the runs are judged another time.
     developed = False  # A development build is held to a release build's snapshot.
@@ -161,10 +178,36 @@ class Written(run_cases.Case):
         return run_cases.copy_case(self.case, Path(self.env['TMPDIR']) / 'dev-copy' / self.name)
 
     def build_program(self, flags, env):
+        # One case, target and mode per pass. Variables on a run line reach the compiler too.
+        options = (*self.release(flags), *self.runtime(flags), *self.target_flags, *flags)
+        launch, linkage, compiler_flags = self.program(options, env)
+        if linkage:
+            self.counts[linkage] += 1
+            if self.verify_lowered:
+                self.actions[-1].update(link=linkage, compiler_flags=compiler_flags)
+        return launch
+
+    def program(self, options, env):
+        key = options, frozenset(env.items())
+        reuse = (self.reuse and '--no-cache' not in options and env.get('KOVA_CACHE') != '0'
+                 and env.get('KOVA_INTERNAL_REUSE') == 'off')
+        inputs = contents(self.cwd) if reuse else None
+        if key in self.programs:
+            before, folder, products, result = self.programs[key]
+            if inputs == before and contents(folder) == products:
+                return result
+            del self.programs[key]
+        folder, result = self.compile_program(options, env)
+        # A development build may itself have rewritten the sources.
+        if inputs is not None and inputs == contents(self.cwd) and (products := contents(folder)):
+            self.programs[key] = inputs, folder, products, result
+        return result
+
+    def compile_program(self, options, env):
         number = sum(self.counts[key] for key in ('passed', 'failed', 'declined', 'skipped'))
         dest = Path(self.env['TMPDIR']) / f'written-{number}' / 'output'
         dest.mkdir(parents=True)
-        argv = [self.kova, 'build', f'--out-dir={dest}', *self.release(flags), *self.runtime(flags), *self.target_flags, *flags, self.target]
+        argv = [self.kova, 'build', f'--out-dir={dest}', *options, self.target]
         code, out, err = program.command(self.compiler_argv(argv), self.cwd, env)
         if code == 125:
             match = re.search(rb'^(?:.+:\d+:\d+: )?native build blocked(?: in .+)?: .+$', err, re.M)
@@ -184,6 +227,7 @@ class Written(run_cases.Case):
             raise ValueError(f'expected a Windows executable, got {files[0].name}')
         program_file = str(files[0])
         launch = [program_file, files[0].name]  # What to execute, and its arguments from the name on.
+        linkage = None
         if self.emulated:
             # As `kova run` starts it: the words of the command, and qemu-user by way of `kova`, with the program's name.
             runner = os.environ['KOVA_INTERNAL_RUNNER'].split()
@@ -192,14 +236,12 @@ class Written(run_cases.Case):
                 launch = [self.kova, self.kova, '--internal-exec-qemu', *runner, '-0', files[0].name, program_file]
         elif not self.target_flags:
             linkage = link(files[0])
-            self.counts[linkage] += 1
-            if self.verify_lowered:
-                self.actions[-1]['link'] = linkage
         report = ''
         if err:
             report = dest.parent / 'build.stderr'
             report.write_bytes(err)
-        return [sys.executable, '-I', '-S', '-c', LAUNCH, report, *launch]
+        command = [sys.executable, '-I', '-S', '-c', LAUNCH, report, *launch]
+        return dest.parent, (command, linkage, self.actions[-1].get('compiler_flags'))
 
     @cached_property
     def sets_release(self):
@@ -302,6 +344,7 @@ class Written(run_cases.Case):
             self.execute_tests(lane, tests)
         failures = []
         declined_run = False
+        self.programs = {}
         for line, flags, args, wanted in runs(text, self.run_lines(), native):
             if wanted is None or self.leaves(line):
                 counts['skipped'] += 1
@@ -390,9 +433,10 @@ def run(kova, case, work, shared, target=None, *, verify_lowered=False, unjudged
         tests = list(target_tests(case, text, target)) if target else []
         if tests or b'\nrun: ' in text or (target and has_hosts(case, text)):
             env = case_files.environment(case, tmp, cc)
-            case_cache.share_cache(case, tmp, shared)
+            shared_cache = case_cache.share_cache(case, tmp, shared)
             job = Written(kova, case, work, env, actions, verify_lowered=verify_lowered)
             job.unjudged = unjudged
+            job.reuse = shared_cache and text.count(b'\nrun: ') > 1
             if heap:
                 job.mode = 'checked-heap'
             if development and not job.dev:
