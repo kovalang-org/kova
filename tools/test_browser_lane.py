@@ -15,9 +15,10 @@ class BrowserLane(unittest.TestCase):
         for tool in ('node', 'firefox', 'emcc'):
             def which(name, tool=tool, **_):
                 return None if name == tool else f'/bin/{name}'
-            with self.subTest(tool), patch('shutil.which', which), redirect_stdout(io.StringIO()) as said:
-                self.assertEqual(browser_lane.main('kova', 'report', sampled=False), 1)
-                self.assertEqual(said.getvalue(), f'FAIL: browser-wasm: this machine lacks {tool}\n')
+            for sampled in (True, False):
+                with self.subTest(tool=tool, sampled=sampled), patch('shutil.which', which), redirect_stdout(io.StringIO()) as said:
+                    self.assertEqual(browser_lane.main('kova', 'report', sampled), 1)
+                    self.assertEqual(said.getvalue(), f'FAIL: browser-wasm: this machine lacks {tool}\n')
 
     def test_cleanup_does_not_follow_a_replaced_profile(self):
         with TemporaryDirectory(dir='/tmp') as tmp:

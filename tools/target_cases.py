@@ -222,17 +222,43 @@ def blockers(row):
     return row.get('blockers') or [row.get('first_blocker') or '']
 
 
-def unbuilt(rows, missing):
-    """The cases of `rows` not built for want of a tool of `missing` this host lacks, each with the tool: `kova`
-    refuses them ("not yet") naming it, as "there is no `clang` on the PATH". They count as not run, never as a
-    pass or a failure: on a host with the tool they build."""
+# C library headers used by cases and supplied by Emscripten, not by Kova's C reader.
+# A new name fails closed: check it with the SDK before adding it here.
+BROWSER_LIBC = {
+    'ctype.h', 'dirent.h', 'errno.h', 'fcntl.h', 'math.h', 'netinet/in.h', 'poll.h', 'pthread.h', 'signal.h',
+    'spawn.h', 'stdio.h', 'stdlib.h', 'string.h', 'sys/epoll.h', 'sys/file.h', 'sys/socket.h', 'sys/stat.h',
+    'sys/sysmacros.h', 'sys/wait.h', 'time.h', 'unistd.h',
+}
+
+
+def needs_tool(reason, tool):
+    if tool == 'emcc' and (header := re.fullmatch(r"error\[c-header\]: '(.+)' not found", reason)):
+        return header[1] in BROWSER_LIBC
+    return reason.startswith('error[not-supported]: ') and f'no `{tool}` on the PATH' in reason
+
+
+def classify_unbuilt(rows, missing, exceptions):
+    """A missing tool must explain every refusal except those already allowed for the case.
+    A test can need the SDK while the program in the same package simply needs files."""
+    if not missing:
+        return {}
     found = {}
     for name, row in rows.items():
-        # Emscripten brings a page's C headers too, and `kova` then says which one it didn't find.
-        tool = next((t for t in missing if all(f'no `{t}` on the PATH' in why or t == 'emcc' and 'error[c-header]' in why
-                                                for why in blockers(row))), None)
-        if row['status'] == 'decline' and tool:
-            found[name] = tool
+        if row['status'] != 'decline':
+            continue
+        reasons = set(map(cause, blockers(row)))
+        allowed = exceptions.declines if 'emcc' in missing and name not in exceptions.names() else set()
+        reasons -= allowed
+        for tool in missing:
+            if reasons and all(needs_tool(reason, tool) for reason in reasons):
+                # Ordinary declines use the first error of each build. A missing SDK must not mask a later one.
+                later = (why for why in row.get('later_errors', ()) if cause(why) not in allowed)
+                if error := next((why for why in later if not needs_tool(cause(why), tool)), None):
+                    row.update(status='fail', failure=error)
+                else:
+                    row['status'] = 'not-run'
+                    found[name] = tool
+                break
     return found
 
 
@@ -371,6 +397,8 @@ def judge(target, rows, exceptions, expected, *, skipped=(), qemu=False):
                 problems.append(f'FAIL {name}: passes on {target}; delete its exception line')
         elif status == 'fail' and (name in exceptions.failing or name in exceptions.either or emulated):
             continue
+        elif status == 'fail' and 'failure' in row:
+            problems.append(f"FAIL {name}: {row['failure']}")
         elif status == 'decline':
             # On a native target only its qemu exceptions may decline, and only under emulation.
             eligible = emulated if PASSES[target].target in NATIVE else name not in named
@@ -402,9 +430,7 @@ def check(target, report, *, qemu=False, scope=None, sampled=False, missing=(), 
         print(f'FAIL: {target}: {e}', file=out)
         return 1
     exceptions = read_exceptions(target)
-    excused = unbuilt(rows, missing)
-    for name in excused:
-        rows[name]['status'] = 'not-run'
+    excused = classify_unbuilt(rows, missing, exceptions)
     skipped = {n for n in expected & paths.keys() if not runnable(PASSES[target], paths[n], qemu)}
     problems = judge(target, rows, exceptions, expected, skipped=skipped | excused.keys(), qemu=qemu)
     if target == 'browser-wasm' and (sampled or scope is None):
@@ -420,7 +446,9 @@ def check(target, report, *, qemu=False, scope=None, sampled=False, missing=(), 
     print(tally(target, rows, exceptions, sampled, qemu=qemu), file=out)
     for tool in sorted(set(excused.values())):
         names = sorted(name for name, t in excused.items() if t == tool)
-        print(f"not run: {len(names)} case(s) build with `{tool}`, which isn't on the PATH here: {', '.join(names)}",
+        hint = ("; install Emscripten: https://emscripten.org/docs/getting_started/downloads.html"
+                if tool == 'emcc' else '')
+        print(f"not run: {len(names)} case(s) build with `{tool}`, which isn't on the PATH here{hint}: {', '.join(names)}",
               file=out)
     for line in problems:
         print(line, file=out)

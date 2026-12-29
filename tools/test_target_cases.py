@@ -190,9 +190,65 @@ class Check(unittest.TestCase):
         self.assertEqual(tc.cross_c_tools({'CC': 'ccache gcc'}), ['clang', 'ld.lld'])
         self.assertEqual(tc.missing_cross_c_tools(env={'PATH': self.tmp.name}), ['clang', 'ld.lld'])
         self.assertEqual(tc.missing_cross_c_tools('browser-wasm', {'PATH': self.tmp.name}), ['emcc'])
-        header = {'status': 'decline', 'first_blocker': "c.h:1:1: error[c-header]: 'stdio.h' not found"}
-        self.assertEqual(tc.unbuilt({'a': header}, ['emcc']), {'a': 'emcc'})
-        self.assertEqual(tc.unbuilt({'a': header}, ['clang']), {})
+
+    def test_an_absent_sdk_cannot_explain_a_missing_builtin_or_a_failed_test(self):
+        self.path.with_name('browser-wasm.txt').write_text('')
+        report = rows(a='decline', b='fail')
+        report['a']['first_blocker'] = "c.h:1:1: error[c-header]: 'stdint.h' not found"
+        report['b']['blockers'] = ["c.h:1:1: error[c-header]: 'unistd.h' not found"]
+        status, text = self.check(report, 'browser-wasm', scope='ab', missing=['emcc'])
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL a: decline error[c-header]: 'stdint.h' not found", text)
+        self.assertIn('FAIL b:', text)
+        self.assertNotIn('not run:', text)
+
+    def test_a_missing_sdk_excuses_only_its_own_headers_and_compiler(self):
+        self.path.with_name('browser-wasm.txt').write_text('decline a page has no files\n')
+        files = "main.kova:2:4: error[target-lacks]: `fs::stat` isn't available on `browser-wasm`: a page has no files"
+        header = "c.h:3:10: error[c-header]: 'unistd.h' not found"
+        compiler = 'error[not-supported]: a program with C for a browser builds with Emscripten, and there is no `emcc` on the PATH'
+        report = rows(a='decline', b='decline', c='decline')
+        report['a'].update(first_blocker=files, blockers=[files, header])
+        report['b']['first_blocker'] = compiler
+        report['c']['first_blocker'] = files
+        status, text = self.check(report, 'browser-wasm', scope='abc', missing=['emcc'])
+        self.assertEqual(status, 0, text)
+        self.assertIn('1 declined, 0 excepted, 0 failed, 2 not run', text)
+        self.assertEqual(text.count('not run:'), 1)
+        self.assertEqual(text.count('install Emscripten'), 1)
+        self.assertIn(': a, b', text)
+        self.assertIn("FAIL a: decline error[c-header]: 'unistd.h' not found", self.check(report, 'browser-wasm', scope='abc')[1])
+
+        typo = "c.h:1:1: error[c-header]: 'uniistd.h' not found"
+        report['a']['blockers'].append(typo)
+        report['b']['first_blocker'] = typo
+        for missing in ([], ['emcc']):
+            status, text = self.check(report, 'browser-wasm', scope='abc', missing=missing)
+            self.assertEqual(status, 1)
+            for name in 'ab':
+                self.assertIn(f"FAIL {name}: decline error[c-header]: 'uniistd.h' not found", text)
+
+    def test_only_the_missing_sdk_verdict_checks_errors_after_the_first_refusal(self):
+        self.path.with_name('browser-wasm.txt').write_text('decline a page has no files\n')
+        files = "error[target-lacks]: `fs::stat` isn't available on `browser-wasm`: a page has no files"
+        mistake = 'main.kova:2:5: error[type-mismatch]: x'
+        report = rows(a='decline')
+        report['a'].update(first_blocker=files, blockers=[files], later_errors=[mistake])
+        self.assertEqual(self.check(report, 'browser-wasm', scope='a', missing=['emcc'])[0], 0)
+        report['a']['blockers'].append("error[c-header]: 'unistd.h' not found")
+        status, text = self.check(report, 'browser-wasm', scope='a', missing=['emcc'])
+        self.assertEqual(status, 1)
+        self.assertIn('FAIL a: ' + mistake, text)
+        self.assertIn('1 failed, 0 not run', text)
+
+    def test_a_named_failure_cannot_decline_for_a_generally_accepted_reason(self):
+        self.path.with_name('browser-wasm.txt').write_text('fail a: wrong size\ndecline a page has no files\n')
+        report = rows(a='decline')
+        files = "error[target-lacks]: `fs::stat` isn't available on `browser-wasm`: a page has no files"
+        report['a'].update(first_blocker=files, blockers=[files, "error[c-header]: 'unistd.h' not found"])
+        status, text = self.check(report, 'browser-wasm', scope='a', missing=['emcc'])
+        self.assertEqual(status, 1)
+        self.assertIn('FAIL a: decline a page has no files', text)
 
 
 class NativeProbes(unittest.TestCase):

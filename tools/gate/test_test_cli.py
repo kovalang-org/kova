@@ -1474,6 +1474,8 @@ class FastRun(unittest.TestCase):
     def test_tally_reads_the_counts_each_check_reports(self):
         for lines, tally in [(['cases: 12 cases, 1 failed'], '11/12'),
                              (['check cases: 6 of 800 cases (filter: hello), 0 failed'], '6/6'),
+                             (['browser-wasm cases: 3 cases, 0 failed',
+                               'browser-wasm outcomes: 1 passed, 2 not yet, 0 failed, 0 not run'], None),
                              (['Ran 7 tests in 0.2s', 'OK'], '7 tests'),
                              (['Ran 2 tests in 0.2s', 'OK', 'check_docs: 3 files, 10 blocks checked, 0 failed'], '10 blocks'),
                              (['checker-size: 9 lines, +2 against main; +0.0% since the last clean-up, at most 9'], '9 lines, +2 against main'),

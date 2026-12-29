@@ -285,6 +285,16 @@ echo warning >&2
         written.target_refusal(1, b'error: invalid build\n' + gap)
         written.target_refusal(134, gap)
 
+    def test_a_browser_decline_keeps_later_errors_for_the_missing_sdk_check(self):
+        self.fixture(('main', 'exit: 0\n'))
+        gap = b'error[target-lacks]: no files'
+        mistake = b'main.kova:2:5: error[type-mismatch]: x'
+        with patch('case_program.command', return_value=(1, b'', gap + b'\n' + mistake)):
+            row, _, message = written.run('kova', self.case, self.work, self.root, 'browser-wasm')
+        self.assertEqual(row['status'], 'decline', message)
+        self.assertEqual(row['blockers'], [gap.decode()])
+        self.assertEqual(row['later_errors'], [mistake.decode()])
+
     def test_windows_build_failure_is_not_an_absent_case(self):
         self.fixture(('main', 'exit: 0\n'))
         for target in ('windows-x86_64', 'windows-arm64'):

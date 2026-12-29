@@ -1333,8 +1333,8 @@ def tally(lines):
     """A step's summary lines in a few words: what passed of what ran; None if they don't say."""
     text = '\n'.join(lines)
     for pattern, render in (
-            (r'\S+ outcomes: (\d+) passed, (\d+) not yet, (\d+) failed',
-             lambda m: f'{m[1]} passed, {m[2]} not yet, {m[3]} known wrong' if m[3] != '0' else f'{m[1]} passed, {m[2]} not yet'),
+            # target_verdict already printed the judged counts. Raw outcomes include missing tools as declines.
+            (r'\S+ outcomes:', lambda m: None),
             (r'cases: (\d+)(?: of \d+)? cases?\b.*?, (\d+) failed', lambda m: f'{int(m[1]) - int(m[2])}/{m[1]}'),
             (r'difftest: (\d+) seeds', lambda m: f'{m[1]} seeds'),
             (r'value-fuzz: generator \S+, seeds \S+: (\d+) programs, (\d+) passed, (\d+) declined',

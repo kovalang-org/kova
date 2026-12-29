@@ -119,12 +119,16 @@ def target_tests(case, text, target, *, native=None):
         raise ValueError('unconsumed test snapshot')
 
 
-def target_refusal(code, output):
+def target_refusal(code, output, later=None):
     if code != 1:
         return
-    first = re.search(rb'^(?:[^:\n]+:\d+:\d+: )?(error(?:\[[-\w]+\])?: [^\n]*)', output, re.M)
+    errors = re.finditer(rb'^(?:[^:\n]+:\d+:\d+: )?(error(?:\[[-\w]+\])?: [^\n]*)', output, re.M)
+    first = next(errors, None)
     if first and re.fullmatch(rb"error\[(?:not-supported|target-limit|target-lacks|not-built)\]: .*"
                               rb"|error\[c-header\]: '.+' not found", first[1]):
+        # The first error decides a decline. Keep the rest for the stricter missing-SDK verdict.
+        if later is not None:
+            later.extend(error[0].decode(errors='replace') for error in errors)
         raise Decline(first[0].decode(errors='replace'))
 
 
@@ -214,7 +218,7 @@ class Written(run_cases.Case):
             if match:
                 raise Decline(match[0].removeprefix(b'native build blocked: ').decode(errors='replace'))
         if self.target_flags:
-            target_refusal(code, err)
+            target_refusal(code, err, self.later_errors)
         if code or self.windows and re.search(rb'^(?:.*:\d+:\d+: )?error(?:\[.*?\])?: ', out + err, re.M):
             raise ValueError(f'build failed ({code}): {out + err!r}')
         files = list(dest.iterdir())
@@ -270,7 +274,7 @@ class Written(run_cases.Case):
                     shown = re.sub(rb'^ *qemu: uncaught target signal \d+ \(.*\)(?: - core dumped)?(?:\n|\Z)',
                                    b'', shown, flags=re.M)
                 try:
-                    target_refusal(code, shown)
+                    target_refusal(code, shown, self.later_errors)
                 except Decline as exc:
                     self.counts['declined'] += 1
                     lane.setdefault('blockers', []).append(str(exc))
@@ -442,7 +446,10 @@ def run(kova, case, work, shared, target=None, *, verify_lowered=False, unjudged
             if development and not job.dev:
                 # A development build may rewrite its sources.
                 job.dev, job.cwd, job.developed = True, job.copy, True
+            job.later_errors = [] if target == 'browser-wasm' else None
             job.execute(lane, text, target, tests)
+            if job.later_errors:
+                row['later_errors'] = job.later_errors
     except (OSError, ValueError) as exc:
         row['status'], lane['status'] = 'fail', 'failed'
         message = f'FAIL {case.name}: {exc}'
