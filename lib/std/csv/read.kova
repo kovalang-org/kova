@@ -122,11 +122,7 @@ fn unescape(data: mut []u8) usize {
     for to < data.len() && data[to] != '"' {
         to +%= 1
     }
-    return compact(mut data, to)
-}
-
-fn compact(data: mut []u8, quote: usize) usize {
-    var to: usize = quote +% 1
+    to +%= 1
     var from: usize = to +% 1
     for from < data.len() {
         let b: u8 = data[from]
@@ -221,7 +217,7 @@ fn (s: mut Scan)->finish(row: mut Window, at: usize, lf: bool) bool!ReadError {
 
 // A plain row needs one start per cell and a sentinel. Keep unused bits for the next row. If the
 // record straddles a refill, is too wide or needs error handling, restart at the same cursor with
-// advance. Neither fast path changes data or commits the cursor before it knows the row is valid.
+// advance. Both leave the unread bytes and cursor intact until the row is valid.
 fn (s: mut Scan)->plain(row: mut Window) bool {
     let width: usize = row.fields.len()
     if width != s.width || width > 64 || s.end - s.pos < 32 {
@@ -513,19 +509,17 @@ fn mask64(a: u8x32, b: u8x32, ch: u8) u64 {
 // closes must precede a delimiter or an open. Fall back on anything else (including literal quotes
 // in ordinary text). Only use the block through its last complete cell or the first outside LF.
 fn (s: mut Scan)->indexed(row: mut Window) bool {
-    let data: []u8 = row.data[..<s.end]
     let base: usize = s.pos
     var p: usize = base
     var line: u64 = s.line
     var line_at: usize = p
     var index: usize = 0
-    var changed: u64 = 0
-    if s.width > 64 {
-        return false
-    }
-    for data.len() -% p >= 64 {
-        let a = u8x32.load(data[p..<(p +% 32)])
-        let b = u8x32.load(data[(p +% 32)..<(p +% 64)])
+    let width: usize = row.fields.len()
+    // Decode into the consumed prefix of the window. Each 64-byte block needs up to 32 more bytes
+    // on both sides for whole-vector copies. Without room, restart on the untouched input.
+    for s.end -% p >= 96 && p -% base +% 96 <= base {
+        let a = u8x32.load(row.data[p..<(p +% 32)])
+        let b = u8x32.load(row.data[(p +% 32)..<(p +% 64)])
         let quotes: u64 = mask64(a, b, '"')
         let lf: u64 = mask64(a, b, '\n')
         let sep: u64 = mask64(a, b, s.sep)
@@ -537,6 +531,7 @@ fn (s: mut Scan)->indexed(row: mut Window) bool {
         inside ^= inside << 16
         inside ^= inside << 32
         let ends: u64 = lf & ~inside
+        var embedded: u64 = lf & inside
         var cuts: u64 = (lf | sep) & ~inside
         if cuts == 0 {
             return false
@@ -555,33 +550,47 @@ fn (s: mut Scan)->indexed(row: mut Window) bool {
         if (bad & used) != 0 {
             return false
         }
-        let escaped: u64 = open & (close << 1)
+        // Copy once, then overwrite from the second quote of each doubled pair. Each skipped byte
+        // increases the distance (origin) from input to output. Restart that distance at the next
+        // block: the gap between blocks belongs to no field.
+        var escaped: u64 = open & (close << 1) & used
+        let offset: usize = p -% base
+        a.store(mut row.data[offset..<(offset +% 32)])
+        b.store(mut row.data[(offset +% 32)..<(offset +% 64)])
         var first: usize = p
-        var rest: u64 = used
+        var origin: usize = base
         for cuts != 0 {
             let through: u64 = cuts ^ (cuts -% 1)
             let at: usize = p +% math::trailing_zeros(cuts)
-            let cell: u64 = rest & through
-            let q: usize = usize((cell & open) != 0)
-            if index >= row.fields.len() {
+            let q: usize = usize(row.data[first] == '"')
+            if index >= width {
                 return false
             }
+            let start: usize = first -% origin +% q
+            for (escaped & through) != 0 {
+                var from: usize = p +% math::trailing_zeros(escaped) +% 1
+                escaped &= escaped -% 1
+                origin +%= 1
+                // The next run overwrites any excess. With no more pairs, copy to block end.
+                let until: usize = p +% math::trailing_zeros(escaped)
+                for from < until {
+                    let to: usize = from -% origin
+                    let run = u8x32.load(row.data[from..<(from +% 32)])
+                    run.store(mut row.data[to..<(to +% 32)])
+                    from +%= 32
+                }
+            }
             row.fields[index] = Field{
-                start: u32(first -% base +% q),
-                end: u32(at -% base -% q),
+                start: u32(start),
+                end: u32(at -% origin -% q),
                 line: line,
                 byte: first -% line_at +% 1,
             }
-            if (escaped & cell) != 0 {
-                // Reuse the plain-row scratch for the first doubled quote relative to the cell.
-                row.starts[index] = p +% math::trailing_zeros(escaped & cell) -% first -% 2
-                changed |= u64(1) << u64(index)
+            if (embedded & through) != 0 {
+                line +%= u64(math::count_ones(embedded & through))
+                line_at = p +% 64 -% math::leading_zeros(embedded & through)
+                embedded &= ~through
             }
-            if (lf & cell) != 0 {
-                line +%= u64(math::count_ones(lf & cell))
-                line_at = p +% 64 -% math::leading_zeros(lf & cell)
-            }
-            rest &= ~through
             first = at +% 1
             cuts &= cuts -% 1
             index +%= 1
@@ -590,19 +599,9 @@ fn (s: mut Scan)->indexed(row: mut Window) bool {
             if index != s.width || first == base +% 1 {
                 return false
             }
-            for changed != 0 {
-                let i: usize = math::trailing_zeros(changed)
-                let f: Field = row.fields[i]
-                let n: usize = compact(
-                    mut row.data[(base +% usize(f.start))..<(base +% usize(f.end))],
-                    row.starts[i],
-                )
-                row.fields[i].end = f.start +% u32(n)
-                changed &= changed -% 1
-            }
             row.plain_line = 0
-            row.base = base
-            s.line = line
+            row.base = 0
+            s.line = line + 1
             s.pos = first
             s.marks = Marks{ next: first, .. }
             return true

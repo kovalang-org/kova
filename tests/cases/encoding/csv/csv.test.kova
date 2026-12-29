@@ -464,9 +464,15 @@ test "wide records and quoted masks keep cell and error positions" (io: std::Io)
     }
     for i in 0..<70 {
         let prefix: String = "x".repeat(i)
-        let tail: String = "x".repeat(80)
+        // Leave room on both sides of the row for block copies, then move a doubled quote across
+        // the block boundary. A later error still refers to the original input.
+        let pad: String = "x".repeat(192)
         var rows = csv::Reader<One>.new(
-            One{ data: "text,id\n\"${prefix}\"\"a\n,b\",bad\n\"ok\"x,${tail}\n", split: 500, .. },
+            One{
+                data: "${pad},text,id\n\"a\"\"b\"\"c\",\"${prefix}\"\"a\n,b\",bad\n\"ok\"x,${pad}\n",
+                split: 600,
+                ..
+            },
             ',',
         )
         let h: csv::Header = try rows->read_header(io)
@@ -474,11 +480,44 @@ test "wide records and quoted masks keep cell and error positions" (io: std::Io)
         if row == null {
             panic("missing row")
         }
-        testing::expect(row.field(0) == "${prefix}\"a\n,b" && row.field(1) == "bad")
+        testing::expect(row.field(2) == "bad" && row.field(1) == "${prefix}\"a\n,b")
+        testing::expect(row.field(0) == "a\"b\"c")
         let bad: Pair!csv::ReadError = row.read<Pair>(h)
         testing::expect(bad.error != null && bad.error.line == 3 && bad.error.byte == 5)
         let quote: ?csv::Row!csv::ReadError = rows->read_row(io)
         testing::expect(quote.error == csv::ReadError{ line: 4, byte: 5, fault: csv::Fault.Quote })
+    }
+}
+
+test "doubled quotes are removed without touching unread input" (io: std::Io) {
+    // The reader writes shortened cells over rows already read, in blocks that may pass the end of
+    // a cell. Move a row through the start and the end of its 64 KiB window. The doubled quote ends
+    // just before a block does, and the literal quote after it has the row read again from its
+    // start.
+    let cell: String = "0123456789".repeat(6)
+    for i in 0..<300 {
+        var before: usize = i + 1
+        if i >= 200 {
+            before = 65180 + i
+        }
+        var r = csv::Reader<One>.new(
+            One{
+                data: "${"p".repeat(before)},\n\"${cell[1..]}\"\"\",5\"x\n\"a\"\"b\",${cell}${cell}\n",
+                split: 100000,
+                ..
+            },
+            ',',
+        )
+        let first: ?csv::Row = try r->read_row(io)
+        testing::expect(first != null && first.field(0).len() == before)
+        let second: ?csv::Row = try r->read_row(io)
+        testing::expect(
+            second != null && second.field(0) == "${cell[1..]}\"" && second.field(1) == "5\"x",
+        )
+        let third: ?csv::Row = try r->read_row(io)
+        testing::expect(
+            third != null && third.field(0) == "a\"b" && third.field(1) == "${cell}${cell}",
+        )
     }
 }
 
