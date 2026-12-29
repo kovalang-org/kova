@@ -76,6 +76,7 @@ fn (out: mut Writer<W>)->drain(io: std::Io) !WriteError {
 
 // Write the remaining rows and return the stream.
 pub fn (out: own Writer<W>).finish(io: std::Io) W!WriteError {
+    out.between_rows()
     try out->drain(io)
     return out.stream
 }
@@ -95,8 +96,50 @@ fn (out: Writer<W>).check(io: std::Io) !WriteError {
     }
 }
 
+fn (out: Writer<W>).between_rows() {
+    if out.record.open_cells != 0 {
+        panic("CSV: call end_row first")
+    }
+}
+
+// Add one borrowed cell of bytes. Nothing reaches the stream until `end_row`. A stop before the
+// call accepts nothing; retry that cell with fresh `io`.
+pub fn (out: mut Writer<W>)->write_cell(cell: String, io: std::Io) !WriteError {
+    try out.check(io)
+    if out.record.open_cells == 0 {
+        out.record.output.cursor = out.used
+        out.record.naming = out.record.names.len() == 0
+    }
+    // Only the column names must outlive the row, as for write_row.
+    if out.record.naming {
+        out.record.names->push(cell.clone())
+    }
+    out.record.output->encode([], cell, out.record.open_cells == 0, false)
+    out.record.open_cells += 1
+}
+
+// End a row built with `write_cell`. No cells or a change of width panics. A stream failure sticks.
+pub fn (out: mut Writer<W>)->end_row(io: std::Io) !WriteError {
+    try out.check(io)
+    let count: usize = out.record.open_cells
+    if count == 0 {
+        panic("CSV: call write_cell before end_row")
+    }
+    if count != out.record.names.len() {
+        panic("CSV: expected ${out.record.names.len()} cells, got ${count}")
+    }
+    // Just a separator means one unquoted empty cell. Quote it to avoid a blank line.
+    if out.record.output.cursor == out.used + 1 {
+        out.record.output.cursor = out.used
+        out.record.output->encode([], "", true, true)
+    }
+    out.record.open_cells = 0
+    try out->commit_row(io)
+}
+
 // Write one row of bytes, quoting as needed. A zero width or a change of width panics.
 pub fn (out: mut Writer<W>)->write_row(cells: []String, io: std::Io) !WriteError {
+    out.between_rows()
     try out.check(io)
     if cells.len() == 0 {
         panic("CSV: expected at least one cell")
@@ -198,6 +241,7 @@ fn (s: mut Output)->encode(cells: []String, single: String, first: bool, sole: b
 // Write a flat struct in header order. A missing or ambiguous column for a key panics. Null, an
 // omitted field and empty text all write the same empty cell.
 pub fn (out: mut Writer<W>)->write(v: serde::Serialize, io: std::Io) !WriteError {
+    out.between_rows()
     try out.check(io)
     if out.record.names.len() == 0 {
         panic("CSV: write the column names with write_row before writing a struct")
@@ -240,11 +284,14 @@ struct Record implements serde::Serializer {
     known: usize = 0,
     // Columns before prefix are already in buf. Only an out-of-order suffix needs storage.
     prefix: usize = 0,
-    staged: bool = false,
+    // Cells encoded by write_cell past the last committed row.
+    open_cells: usize = 0,
     cells: List<Cell> = List<Cell>.new(),
     number: String = "",
     at: usize = 0,
     left: usize = 0,
+    naming: bool = false,
+    staged: bool = false,
     started: bool = false,
     done: bool = false,
     pending: bool = false,

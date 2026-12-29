@@ -123,7 +123,6 @@ fn main(io: std::Io) u8!csv::WriteError {
     }
     var out = csv::Writer<fs::FileWriter>.new(fs::FileWriter.stdout(io), ',')
     try out->write_row(header.names(), io)
-    var cells = List<String>.new()
     for {
         let row: ?csv::Row!csv::ReadError = rows->read_row(io)
         if row.error != null {
@@ -135,11 +134,10 @@ fn main(io: std::Io) u8!csv::WriteError {
             break
         }
         if row.field(status) == "paid" {
-            cells->clear()
             for i in 0..<row.len() {
-                cells->push(row.field(i).clone())
+                try out->write_cell(row.field(i), io)
             }
-            try out->write_row(cells, io)
+            try out->end_row(io)
         }
     }
     try (own out).finish(io)
@@ -147,7 +145,34 @@ fn main(io: std::Io) u8!csv::WriteError {
 }
 ```
 
+`write_cell` borrows the cell only for the call and preserves its bytes, just like `write_row`. `end_row` checks the width. The writer holds the whole row in memory until it ends. End it before `write_row`, `write` or `finish`; `discard` can drop an unfinished row. A stop before a call accepts nothing: retry that call with fresh `io`. A stream error during a flush sticks: discard the writer, don't send the row again. This applies to `write_row` too.
+
 LF and CRLF can mix; the final line end is optional. Blank lines are skipped; `""` is one empty cell. A lone CR outside quotes fails. Inside quotes, separators and line ends are data and `""` means one quote. `5" pipe` is text; `1, "Smith"` and `"a" x` fail. An initial UTF-8 mark is skipped; save UTF-16 as UTF-8 first. Limit: 16 MiB per row including 24 bytes per cell.
+
+## Merge columns
+
+Given matching rows from two readers, write the first row's columns followed by the second row's. Neither row needs a copy. Write the combined header in the same order.
+
+```kova
+import std
+import std::csv
+import std::fs
+
+pub fn merge(
+    out: mut csv::Writer<fs::FileWriter>,
+    left: csv::Row,
+    right: csv::Row,
+    io: std::Io,
+) !csv::WriteError {
+    for i in 0..<left.len() {
+        try out->write_cell(left.field(i), io)
+    }
+    for i in 0..<right.len() {
+        try out->write_cell(right.field(i), io)
+    }
+    try out->end_row(io)
+}
+```
 
 ## Export
 

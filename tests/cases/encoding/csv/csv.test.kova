@@ -706,3 +706,167 @@ test "cannot repeat an empty reordered field" (io: std::Io) panics "CSV: field c
     try out->write(Repeat{ again: "c" }, io)
     (own out).discard()
 }
+
+test "end_row quotes a sole empty cell even at the flush boundary" (io: std::Io) {
+    let large: String = "y".repeat(70000)
+    for left in 0..<9 {
+        let pad: String = "p".repeat(65535 - left)
+        var single = csv::Writer<Sink>.new(Sink{ .. }, ',')
+        try single->write_row([pad.clone()], io)
+        try single->write_cell("", io)
+        try single->end_row(io)
+        try single->write_cell("\xef\xbb\xbftext", io)
+        try single->end_row(io)
+        let one: Sink = try (own single).finish(io)
+        testing::expect(one.data == "${pad}\n\"\"\n\"\xef\xbb\xbftext\"\n")
+        var two = csv::Writer<Sink>.new(Sink{ .. }, ',')
+        try two->write_row([pad[1..].clone(), ""], io)
+        try two->write_cell("", io)
+        try two->write_cell(large, io)
+        try two->end_row(io)
+        let both: Sink = try (own two).finish(io)
+        testing::expect(both.data == "${pad[1..]},\n,${large}\n")
+    }
+}
+
+test "a stopped cell can resume and the first row gives names" (io: std::Io) {
+    let stop = std::Stop.new()
+    stop.request()
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_cell("text", io)
+    let failed: !csv::WriteError = out->write_cell("id", io.until(stop))
+    testing::expect(failed.error == csv::WriteError.Io{ cause: std::IoError.Cancelled })
+    try out->write_cell("id", io)
+    try out->write_cell("extra", io)
+    try out->end_row(io)
+    try out->write(Pair{ name: "Lee, Jo", id: 7, .. }, io)
+    let sink: Sink = try (own out).finish(io)
+    testing::expect(sink.data == "text,id,extra\n\"Lee, Jo\",7,default\n")
+}
+
+struct Full implements std::Writer {
+    calls: usize = 0,
+}
+
+fn (s: mut Full)->write(_: []u8, _: std::Io) !std::IoError {
+    s.calls += 1
+    return std::IoError.NoSpace
+}
+
+test "only end_row flushes and a stream failure is never retried" (io: std::Io) {
+    var out = csv::Writer<Full>.new(Full{ .. }, ',')
+    try out->write_cell("x".repeat(70000), io)
+    try out->write_cell("y", io)
+    let failed: !csv::WriteError = out->end_row(io)
+    testing::expect(failed.error == csv::WriteError.Io{ cause: std::IoError.NoSpace })
+    let cell: !csv::WriteError = out->write_cell("z", io)
+    let row: !csv::WriteError = out->write_row(["a", "b"], io)
+    testing::expect(cell.error == failed.error && row.error == failed.error)
+    testing::expect((own out).discard().calls == 1)
+    var partial = csv::Writer<Full>.new(Full{ .. }, ',')
+    try partial->write_cell("x".repeat(70000), io)
+    testing::expect((own partial).discard().calls == 0)
+}
+
+test "end_row needs a cell" (io: std::Io) panics "CSV: call write_cell before end_row" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->end_row(io)
+    (own out).discard()
+}
+
+test "end_row checks width" (io: std::Io) panics "CSV: expected 2 cells" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["id", "text"], io)
+    try out->write_cell("1", io)
+    try out->end_row(io)
+    (own out).discard()
+}
+
+test "finish needs end_row" (io: std::Io) panics "CSV: call end_row first" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_cell("id", io)
+    try (own out).finish(io)
+}
+
+test "write_row needs end_row" (io: std::Io) panics "CSV: call end_row first" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_cell("id", io)
+    try out->write_row(["1"], io)
+    (own out).discard()
+}
+
+test "write needs end_row" (io: std::Io) panics "CSV: call end_row first" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_cell("id", io)
+    try out->write(OnlyId{ id: 1 }, io)
+    (own out).discard()
+}
+
+test "end_row quotes an empty cell only once with a non-ASCII separator" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, 0xef)
+    try out->write_cell("", io)
+    try out->end_row(io)
+    let sink: Sink = try (own out).finish(io)
+    testing::expect(sink.data == "\"\"\n")
+}
+
+test "end_row rejects extra cells" (io: std::Io) panics "CSV: expected 1 cells, got 2" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["id"], io)
+    try out->write_cell("1", io)
+    try out->write_cell("2", io)
+    try out->end_row(io)
+    (own out).discard()
+}
+
+test "a stopped end_row keeps the encoded bytes for retry" (io: std::Io) {
+    let stop = std::Stop.new()
+    stop.request()
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["a", "b"], io)
+    try out->write_cell("\xff\xfe", io)
+    try out->write_cell("\x80,\"\r\n", io)
+    let failed: !csv::WriteError = out->end_row(io.until(stop))
+    testing::expect(failed.error == csv::WriteError.Io{ cause: std::IoError.Cancelled })
+    try out->end_row(io)
+    try out->write_row(["ok", ""], io)
+    let sink: Sink = try (own out).finish(io)
+    testing::expect(sink.data == "a,b\n\"\xff\xfe\",\"\x80,\"\"\r\n\"\nok,\n")
+}
+
+test "cells replace the uncommitted prefix of a failed struct" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["label", "count", "tail"], io)
+    let bad: !csv::WriteError = out->write(Entry{ label: "lost", count: 7, tail: "\xff", .. }, io)
+    testing::expect(bad.error != null)
+    try out->write_cell("kept", io)
+    try out->write_cell("7", io)
+    try out->write_cell("\xff", io)
+    try out->end_row(io)
+    testing::expect((try (own out).finish(io)).data == "label,count,tail\nkept,7,\xff\n")
+}
+
+test "timeout before the first cell or end accepts nothing" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    let cell: !csv::WriteError = out->write_cell("lost", io.within(0s))
+    testing::expect(cell.error == csv::WriteError.Io{ cause: std::IoError.TimedOut })
+    try out->write_cell("", io)
+    try out->write_cell("id", io)
+    try out->write_cell("", io)
+    let end: !csv::WriteError = out->end_row(io.within(0s))
+    testing::expect(end.error == cell.error)
+    try out->end_row(io)
+    try out->write(OnlyId{ id: 1 }, io)
+    testing::expect((try (own out).finish(io)).data == ",id,\n,1,\n")
+}
+
+test "a requested name must be unique in a cell header" (
+    io: std::Io,
+) panics "CSV: repeated column id" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_cell("id", io)
+    try out->write_cell("id", io)
+    try out->end_row(io)
+    try out->write(OnlyId{ id: 1 }, io)
+    (own out).discard()
+}
