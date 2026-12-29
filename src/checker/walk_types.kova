@@ -887,16 +887,7 @@ fn (s: mut Walk)->types_expr(
                     return s->arithmetic_fault(mut b, src, a, e, key, false, operand, null)
                 }
                 s.progresses = progresses
-                let made: checked::Type = s->declared_operator(
-                    b,
-                    src,
-                    t,
-                    ast::Operator.Neg,
-                    operand,
-                    null,
-                    loc,
-                    null,
-                )
+                let made: checked::Type = s->declared_negation(b, src, t, operand, loc)
                 s.progresses = false
                 return made
             }
@@ -1817,45 +1808,12 @@ fn (s: mut Walk)->types_expr(
                         return s->time_binary(mut b, compared, form.base, lhs_id, rhs_id, loc, form)
                     }
                 }
-                if b.types.generic_operand(compared) {
-                    let form: ?ast::Comparison = ast::Operator.comparison(op)
-                    if (
-                        form == null
-                        || s.out.expr(lhs_id).type != compared
-                        || s.out.expr(rhs_id).type != compared
-                    ) {
-                        return s->stop_for(Stop.NoExpressionValue)
-                    }
-                    s.progresses = !s.own_operands(src, a, k.lhs, k.rhs, true)
-                    let call: ?WalkOperation = s->operation(
-                        mut b,
-                        src,
-                        a,
-                        e,
-                        form.base,
-                        compared,
-                        compared,
-                    )
-                    s.progresses = false
-                    if call == null || call.result != checked::BOOL {
-                        return s->stop_for(Stop.NoExpressionValue)
-                    }
-                    let args: checked::ExprRun = s.out->add_items([lhs_id, rhs_id])
-                    return s->operator_call(
-                        b,
-                        call.callee,
-                        args,
-                        call.result,
-                        loc,
-                        form,
-                        false,
-                        call.args,
-                    )
-                }
                 s.progresses = !s.own_operands(src, a, k.lhs, k.rhs, true)
                 let made: checked::Type = s->declared_comparison(
-                    b,
+                    mut b,
                     src,
+                    a,
+                    e,
                     compared,
                     op,
                     lhs_id,
@@ -2584,12 +2542,13 @@ fn (s: mut Walk)->static_text(bytes: String) checked::Type {
     return checked::STRING
 }
 
-// Written comparisons evaluate in source order. `>` and `<=` reverse the parameter assignment, not
-// the argument run. Only a monomorphic package declaration needs neither generic binding nor prefix
-// signature loading.
+// Compare through the interface signature for package and installed types alike. Reversal changes
+// the parameter assignment, not the order in which the operands run.
 fn (s: mut Walk)->declared_comparison(
-    b: BodyInput,
+    b: mut BodyInput,
     src: diag::Source,
+    a: ast::Arena,
+    e: ?ast::ExprRef,
     t: checked::Type,
     op: ast::BinOp,
     lhs: checked::ExprId,
@@ -2597,21 +2556,23 @@ fn (s: mut Walk)->declared_comparison(
     loc: checked::Loc,
 ) checked::Type {
     let form: ?ast::Comparison = ast::Operator.comparison(op)
-    if form == null {
+    if form == null || s.out.expr(lhs).type != t || s.out.expr(rhs).type != t {
         return s->stop_for(Stop.NoExpressionValue)
     }
-    return s->declared_operator(b, src, t, form.base, lhs, rhs, loc, form)
+    let call: ?WalkOperation = s->operation(mut b, src, a, e, form.base, t, t)
+    if call == null || call.result != checked::BOOL {
+        return s->stop_for(Stop.NoExpressionValue)
+    }
+    let args: checked::ExprRun = s.out->add_items([lhs, rhs])
+    return s->operator_call(b, call.callee, args, call.result, loc, form, false, call.args)
 }
 
-fn (s: mut Walk)->declared_operator(
+fn (s: mut Walk)->declared_negation(
     b: BodyInput,
     src: diag::Source,
     t: checked::Type,
-    op: ast::Operator,
-    lhs: checked::ExprId,
-    rhs: ?checked::ExprId,
+    operand: checked::ExprId,
     loc: checked::Loc,
-    form: ?ast::Comparison,
 ) checked::Type {
     let id: ?u32 = t.named_index()
     if (
@@ -2619,58 +2580,29 @@ fn (s: mut Walk)->declared_operator(
         || (b.fixed_by != null && !s.progresses)
         || !b.types.holds(id)
         || b.types.row(id).generic != null
-        || s.out.expr(lhs).type != t
-        || (rhs != null && s.out.expr(rhs).type != t)
+        || s.out.expr(operand).type != t
+        || !s->plain(b, t)
     ) {
         return s->stop_for(Stop.NoExpressionValue)
     }
-    let result: checked::Type
-    if form == null {
-        if !s->plain(b, t) {
-            return s->stop_for(Stop.NoExpressionValue)
-        }
-        result = t
-    } else {
-        result = checked::BOOL
+    let d: ?tables::DeclaredOperator = b.types.operator_on(ast::Operator.Neg, t)
+    if d == null {
+        return s->stop_for(Stop.NoExpressionValue)
     }
-    let d: ?tables::DeclaredOperator = b.types.operator_on(op, t)
-    if d != null {
-        let f: tables::Callee = d.callee
-        if !b.can_call(src, f) {
-            return s->stop_for(Stop.Inaccessible)
-        }
-        // Applied to its own parameters it would only call itself again.
-        if (
-            f.type_params.len() != 0
-            || f.types.ret != result
-            || (!b.fact_key.test_ && b.fact_key.ordinal == f.slot && !s.progresses)
-        ) {
-            return s->stop_for(Stop.NoExpressionValue)
-        }
-        let args: checked::ExprRun
-        if rhs == null {
-            if f.types.params.len() != 1 {
-                return s->stop_for(Stop.NoExpressionValue)
-            }
-            args = s.out->add_items([lhs])
-        } else {
-            if f.types.params.len() != 2 || f.types.params[1].type != t {
-                return s->stop_for(Stop.NoExpressionValue)
-            }
-            args = s.out->add_items([lhs, rhs])
-        }
-        return s->operator_call(
-            b,
-            f,
-            args,
-            result,
-            loc,
-            form,
-            false,
-            checked::Run<checked::Type>{ .. },
-        )
+    let f: tables::Callee = d.callee
+    if !b.can_call(src, f) {
+        return s->stop_for(Stop.Inaccessible)
     }
-    return s->stop_for(Stop.NoExpressionValue)
+    if (
+        f.type_params.len() != 0
+        || f.types.ret != t
+        || f.types.params.len() != 1
+        || (!b.fact_key.test_ && b.fact_key.ordinal == f.slot && !s.progresses)
+    ) {
+        return s->stop_for(Stop.NoExpressionValue)
+    }
+    let args: checked::ExprRun = s.out->add_items([operand])
+    return s->operator_call(b, f, args, t, loc, null, false, checked::Run<checked::Type>{ .. })
 }
 
 // Whether both operands are parameters, as they are where an operator only applies itself again. A

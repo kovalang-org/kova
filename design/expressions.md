@@ -311,6 +311,16 @@ if hit != null {
 
 ## Open questions
 
+### Question 361: Which line makes a comparison public? (built as A, provisional)
+
+Given `pub enum Level implements std::Order`, what must the module write for another module to use `a < b`? The same choice applies to a written `==` for `std::Equality`.
+
+- **A: The type's line** (recommended) — `fn (a: Level) < (b: Level) bool` suffices. The type promises the comparison once, but the function alone doesn't say who can use it.
+- **B: Both lines** — require `pub fn (a: Level) < (b: Level) bool` on a public type. This reads like any other public function, but repeats a promise that generic code already relies on.
+
+Why A: a reader can tell from the type alone whether to compare two values or pass them to `math::max`. Go likewise needs no second declaration to make a type's order available outside its package, though it doesn't let a type define `<`. See `tests/cases/expressions/module_order`.
+Confidence: high unless a program needs a public type whose order is private. Easiest to reverse: A; B would need one edit at each declaration, none at calls.
+
 ### Deferred until a program needs it
 
 100. **Numbers wider than 64 bits.** The number types stop at `u64`, `i64` and `f64`, as Go's do. Few programs need more: a hash's 64×64→128 multiply, which Go writes with `bits.Mul64`, and crypto. They are left out, and adding them later changes nothing else:
