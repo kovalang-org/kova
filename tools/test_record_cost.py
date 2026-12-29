@@ -13,6 +13,11 @@ class RecordCost(unittest.TestCase):
             line, over = record_cost.judge('p', 1000, on, 100)
             self.assertEqual((over, 'FAILED' in line, 'lower the limit' in line), (fails, fails, lower), line)
 
+    def test_a_small_cost_must_clear_the_next_lower_limit_before_recommending_a_cut(self):
+        for cost, lower in ((7.6, False), (6.9, False), (6.4, True)):
+            line, _ = record_cost.judge('p', 313, 313 + cost, 8)
+            self.assertEqual('lower the limit' in line, lower, line)
+
     def test_a_faster_check_that_records_the_same_passes(self):
         self.assertFalse(record_cost.judge('p', 500, 600, 100)[1])
 

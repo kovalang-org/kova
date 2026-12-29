@@ -84,7 +84,8 @@ def judge(name, off, on, limit):
     margin = limit * MARGIN + off * VARIES
     if cost > limit + margin:
         return f'{line}: FAILED, a first check records more, or at a higher cost, than it did', True
-    if cost < limit - margin:
+    # Recommend a cut only if the measurement clears the next lower whole million by the margin.
+    if cost + margin < limit - 1:
         return f'{line}: lower the limit to {cost:.0f}', False
     return line, False
 
