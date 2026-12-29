@@ -132,6 +132,9 @@ pub struct ArmEmitter {
     pub unwind: bool = false,
     locals: abi::ArmReg = abi::ARM_FP,
     returns: List<usize> = List<usize>.new(),
+    // The body starts without its frame: by block, where it makes it (`late_frame`).
+    bare: bool = false,
+    late: List<u8> = List<u8>.new(),
     // What the last body refused (`EmitError.Unsupported`) uses that this back end doesn't build,
     // in the writer's words.
     pub gap: String,
@@ -215,6 +218,7 @@ pub fn (w: mut ArmEmitter)->end_body() {
     keep_pushed(mut w.nears, 16, 0, mut w.retain)
     keep_pushed(mut w.floats, 16, 0, mut w.retain)
     keep(mut w.addresses, 8, mut w.retain)
+    keep(mut w.late, 1, mut w.retain)
     keep(mut w.slot_offsets, 8, mut w.retain)
     keep_pushed(mut w.saves, 16, 0, mut w.retain)
     if w.unwind {
@@ -383,6 +387,25 @@ pub fn (w: mut ArmEmitter)->arm64_fragment(
     if mode == Mode.Full && trace_none(m.trace) && m.sanitize == core::Sanitizer.None {
         w.cold = m.cold
     }
+    var kept: u64 = 0
+    for saved in w.saves {
+        kept |= reg_bit(saved.reg)
+    }
+    // Large frames are probed with registers a later block may hold values in.
+    w.bare = (
+        mode == Mode.Full
+        && !frameless
+        && !candidate
+        && !protected
+        && !realigned
+        && !w.unwind
+        && !m.c_entry()
+        && trace_none(m.trace)
+        && m.sanitize == core::Sanitizer.None
+        && m.quad_inputs.len() == 0
+        && frame_bytes < 4096
+        && m.late_frame(x, kept, mut w.late)
+    )
     var done: bool = try w->encode(p, m, x, frame, false, b, mut pool, mut out)
     if !done {
         done = try w->encode(p, m, x, frame, true, b, mut pool, mut out)
@@ -467,7 +490,7 @@ fn (w: mut ArmEmitter)->encode(
     w.returns->clear()
     if w.unwind && !frame.frameless {
         w->enter_fixed(frame, mut out)
-    } else if !frame.frameless {
+    } else if !frame.frameless && !w.bare {
         if frame.realigned {
             // `sp` rounded down from the frame's size below the caller's is at most the alignment
             // less 16 further: that much more is reserved, each page probed, and `sp` rounded back
@@ -483,22 +506,7 @@ fn (w: mut ArmEmitter)->encode(
         } else {
             w->reserve(frame.size)
         }
-        // `stp` reaches 504 bytes from `sp`; past that the record's address goes through x16.
-        if frame.outgoing <= ARM_MAX_PAIR {
-            w.e->pair(
-                false,
-                abi::ArmPair.Offset,
-                abi::ARM_FP,
-                abi::ARM_LR,
-                abi::ARM_SP,
-                i64(frame.outgoing),
-            )
-            w->add_imm(abi::ARM_FP, abi::ARM_SP, i64(frame.outgoing))
-        } else {
-            w->add_imm(xr(16), abi::ARM_SP, i64(frame.outgoing))
-            w.e->pair(false, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, xr(16), 0)
-            w.e->mov(abi::ArmWidth.X, abi::ARM_FP, xr(16))
-        }
+        w->record(frame)
     }
     if frame.realigned && !w.unwind {
         w.e->memory(
@@ -509,7 +517,7 @@ fn (w: mut ArmEmitter)->encode(
             i64(frame.caller_sp),
         )
     }
-    if !w.unwind {
+    if !w.unwind && !w.bare {
         w->saved(abi::ArmAccess.Store)
     }
     // The sanitizer's entry hooks, with the inputs kept around them: every argument register but
@@ -552,11 +560,24 @@ fn (w: mut ArmEmitter)->encode(
     fit(mut w.addresses, ni, 0)
     // The instruction before was written as a pair with this one (`pair`).
     var paired = false
+    var here: ArmFrame = frame
+    here.frameless = frame.frameless || w.bare
+    // The block's place in the control flow.
+    var place: usize = 0
     for n in 0..<ni {
         let i: Inst = m.insts[n]
         let point: Point = x.scan.points[n]
         w.addresses[n] = w.e.at()
         w.at_inst = u32(n)
+        if w.bare && n != 0 && m.insts[n - 1].block != i.block {
+            place += 1
+            here.frameless = w.late[place] == BARE
+            if w.late[place] == FRAMED {
+                w->reserve(frame.size)
+                w->record(frame)
+                w->saved(abi::ArmAccess.Store)
+            }
+        }
         if paired {
             paired = false
             w->edits(m, x, point.after)
@@ -610,7 +631,7 @@ fn (w: mut ArmEmitter)->encode(
             vdst,
             src,
             pairs,
-            frame,
+            here,
             b,
             mut quad,
             mut pool,
@@ -2050,8 +2071,13 @@ fn (w: mut ArmEmitter)->fuse_jumps(m: Func, x: Allocator) {
         let bit: bool = is_bit_test(word_at(w.e.code, w.jumps[k].at))
         var hops: u32 = 0
         for hops < 4 {
-            let on: ?BlockId = m.onward(x, w.jumps[k].to)
+            let target: BlockId = w.jumps[k].to
+            let on: ?BlockId = m.onward(x, target)
             if on == null || (bit && !w.bit_reaches(m, w.jumps[k].inst, on)) {
+                break
+            }
+            // A jump alone in MIR can still make the frame before joining a framed path.
+            if w.bare && w.late[usize(x.live.cfg.index[usize(target.index)])] == FRAMED {
                 break
             }
             w.jumps[k].to = on
@@ -3516,7 +3542,9 @@ fn (w: mut ArmEmitter)->ret(
         return
     }
     w.s.end = w.e.at()
-    w->saved(abi::ArmAccess.Load)
+    if !frame.frameless {
+        w->saved(abi::ArmAccess.Load)
+    }
     if frame.frameless {} else if frame.realigned {
         w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, xr(16), abi::ARM_FP, i64(frame.caller_sp))
         w.e->pair(true, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, abi::ARM_FP, 0)
@@ -3537,6 +3565,26 @@ fn (w: mut ArmEmitter)->ret(
         w->stack(i64(frame.top))
     }
     w.e->ret()
+}
+
+// The frame record of the caller's `x29` and `x30`, above the outgoing area.
+fn (w: mut ArmEmitter)->record(frame: ArmFrame) {
+    // `stp` reaches 504 bytes from `sp`; past that the record's address goes through x16.
+    if frame.outgoing <= ARM_MAX_PAIR {
+        w.e->pair(
+            false,
+            abi::ArmPair.Offset,
+            abi::ARM_FP,
+            abi::ARM_LR,
+            abi::ARM_SP,
+            i64(frame.outgoing),
+        )
+        w->add_imm(abi::ARM_FP, abi::ARM_SP, i64(frame.outgoing))
+    } else {
+        w->add_imm(xr(16), abi::ARM_SP, i64(frame.outgoing))
+        w.e->pair(false, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, xr(16), 0)
+        w.e->mov(abi::ArmWidth.X, abi::ARM_FP, xr(16))
+    }
 }
 
 // A panic path in an otherwise frameless leaf makes a frame of its own. Where every such frame

@@ -238,6 +238,9 @@ pub struct Emitter {
     addresses: List<usize>,
     slot_offsets: List<i32>,
     prologue: Prologue,
+    // The body starts without its frame: by block, where it makes it (`late_frame`).
+    bare: bool = false,
+    late: List<u8> = List<u8>.new(),
     pic: bool,
     hosted: bool,
     // Homes and spills are below `rbp`, or above `rsp` in an over-aligned frame whose base is fixed
@@ -277,6 +280,8 @@ pub fn Emitter.new() Emitter {
         addresses: List<usize>.new(),
         slot_offsets: List<i32>.new(),
         prologue: Prologue{ .. },
+        bare: false,
+        late: List<u8>.new(),
         pic: false,
         hosted: false,
         home_base: X86_RBP,
@@ -305,6 +310,7 @@ pub fn (w: mut Emitter)->end_body() {
     keep(mut w.saved, 8, mut w.retain)
     keep_pushed(mut w.pads, 24, 0, mut w.retain)
     keep(mut w.addresses, 8, mut w.retain)
+    keep(mut w.late, 1, mut w.retain)
     keep(mut w.slot_offsets, 4, mut w.retain)
     keep_pushed(mut w.prologue.panics, 12, 0, mut w.retain)
     keep_pushed(mut w.prologue.saves, 12, 0, mut w.retain)
@@ -539,8 +545,23 @@ pub fn (w: mut Emitter)->x86_fragment(
     ) {
         w.cold = m.cold
     }
+    // Large frames are probed with registers a later block may hold values in.
+    w.bare = (
+        mode == Mode.Full
+        && !frameless
+        && !candidate
+        && !protected
+        && !m.fixed_base
+        && !m.c_entry()
+        && trace_none(m.trace)
+        && m.sanitize == core::Sanitizer.None
+        && w.counter_base == 0
+        && w.prologue.caller_frame == null
+        && size < PAGE
+        && m.late_frame(x, kept, mut w.late)
+    )
     w.prologue.framed = !frameless
-    if !frameless {
+    if !frameless && !w.bare {
         let caller_frame: ?i32 = w.prologue.caller_frame
         if caller_frame != null {
             w->enter_realigned(size, alignment, caller_frame)
@@ -552,10 +573,8 @@ pub fn (w: mut Emitter)->x86_fragment(
             w.e->alu_imm(abi::X86Alu.And, x86_reg(X86_RSP), -i32(alignment), abi::X86Width.Qword)
         }
     }
-    for k in 0..<w.prologue.saves.len() {
-        let save: image::SavedReg = w.prologue.saves[k]
-        w->saved_reg(false, save)
-        w.prologue.saves[k].end = u32(w.e.code.len())
+    if !w.bare {
+        w->save_kept()
     }
     // The frame setup leaves the caller's PC at [rbp+8], realigned or not.
     if m.sanitize == core::Sanitizer.Thread {
@@ -574,7 +593,7 @@ pub fn (w: mut Emitter)->x86_fragment(
         fill_list(mut w.counted, g.block_rows().len(), false)
     }
     w.s.begin = w.e.code.len()
-    w->insts(p, m, x, outcome, frameless, protected, b, mut pool, mut out)
+    w->insts(p, m, x, outcome, size, frameless, protected, b, mut pool, mut out)
     if w.counter_base != 0 {
         for i, block in g.block_rows() {
             // Removed blocks have no terminator and cannot execute.
@@ -684,6 +703,14 @@ pub fn (w: mut Emitter)->x86_fragment(
         0,
         u8(w.phase),
     )
+}
+
+fn (w: mut Emitter)->save_kept() {
+    for k in 0..<w.prologue.saves.len() {
+        let save: image::SavedReg = w.prologue.saves[k]
+        w->saved_reg(false, save)
+        w.prologue.saves[k].end = u32(w.e.code.len())
+    }
 }
 
 // Where the body's cold part starts, or its end.
@@ -1855,7 +1882,8 @@ fn (w: mut Emitter)->insts(
     m: Func,
     x: Allocator,
     outcome: Outcome,
-    frameless: bool,
+    framed: i32,
+    leaf: bool,
     protected: bool,
     b: core::Bindings,
     pool: mut Constants,
@@ -1880,6 +1908,9 @@ fn (w: mut Emitter)->insts(
     }
     fit(mut w.addresses, m.insts.len(), 0)
     var cold_tables: usize = 0
+    var frameless: bool = leaf || w.bare
+    // The block's place in the control flow.
+    var place: usize = 0
     for n, inst in m.insts {
         if w.reporting && block != inst.block.index {
             w.report->block(block, start, w.e.code.len(), spill_weight(depths[usize(block)]))
@@ -1895,6 +1926,14 @@ fn (w: mut Emitter)->insts(
         }
         let point: Point = x.scan.points[n]
         w.addresses[n] = w.e.code.len()
+        if w.bare && n != 0 && m.insts[n - 1].block != inst.block {
+            place += 1
+            frameless = w.late[place] == BARE
+            if w.late[place] == FRAMED {
+                w->enter(framed)
+                w->save_kept()
+            }
+        }
         if w.counter_base != 0 && m.blocks[usize(inst.block.index)] == u32(n) {
             w->count_block(inst.block)
         }
@@ -2770,9 +2809,11 @@ fn (w: mut Emitter)->insts(
                         result,
                     )
                 }
-                for k in 0..<w.prologue.saves.len() {
-                    let save: image::SavedReg = w.prologue.saves[k]
-                    w->saved_reg(true, save)
+                if !frameless {
+                    for k in 0..<w.prologue.saves.len() {
+                        let save: image::SavedReg = w.prologue.saves[k]
+                        w->saved_reg(true, save)
+                    }
                 }
                 let caller_frame: ?i32 = w.prologue.caller_frame
                 if frameless {

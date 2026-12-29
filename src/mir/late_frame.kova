@@ -1,0 +1,140 @@
+//! A body whose frame waits until a path needs it (shrink-wrapping): a path that returns before
+//! then runs without one, as a leaf does.
+
+// A block of a body with a late frame. `FRAMED`: it runs inside the frame. `INNER`: so does a block
+// before it. A framed block that isn't inner makes the frame.
+const BARE: u8 = 0
+const FRAMED: u8 = 1
+const INNER: u8 = 2
+
+// Whether body `m` returns somewhere without its frame, and by block of its control flow which make
+// it. Once made it stays until the return, and a block is entered with it or without, never both:
+// where a block's ways in disagree, the bare ones make the frame earlier. `kept`: the registers the
+// body saves.
+fn (m: Func).late_frame(x: Allocator, kept: u64, blocks: mut List<u8>) bool {
+    let c: Cfg = x.live.cfg
+    let n: usize = c.ids.len()
+    if n < 2 || m.wants_frame(x, kept, 0, usize(c.end[0])) {
+        return false
+    }
+    fit(mut blocks, n, BARE)
+    paint(mut blocks[0..<n], BARE)
+    var work = List<u32>.new()
+    for k in 1..<n {
+        if m.wants_frame(x, kept, usize(c.first[k]), usize(c.end[k])) {
+            blocks[k] = FRAMED
+            work->push(u32(k))
+        }
+    }
+    for {
+        for let k = work->pop() {
+            for to in c.successors(usize(k)) {
+                let old: u8 = blocks[usize(to)]
+                blocks[usize(to)] = FRAMED | INNER
+                if old == BARE {
+                    work->push(to)
+                }
+            }
+        }
+        for k in 0..<n {
+            if blocks[k] != BARE {
+                continue
+            }
+            for to in c.successors(k) {
+                if (blocks[usize(to)] & INNER) != 0 {
+                    if k == 0 {
+                        return false
+                    }
+                    blocks[k] = FRAMED
+                    work->push(u32(k))
+                    break
+                }
+            }
+        }
+        if work.len() == 0 {
+            break
+        }
+    }
+    var makes: u32 = 0
+    var returns = false
+    for k in 0..<n {
+        if blocks[k] == FRAMED {
+            makes += 1
+        } else if blocks[k] == BARE {
+            match m.insts[usize(c.end[k]) - 1].op {
+                Op.Ret => returns = true
+                _ => {}
+            }
+        }
+    }
+    return returns && makes <= MAX_MAKES
+}
+
+// Each place that makes the frame repeats its code.
+const MAX_MAKES: u32 = 4
+
+// Whether one of the instructions `from..<to`, with the moves around them, reads or writes the
+// stack or a kept register, or calls. A panic makes a frame of its own.
+fn (m: Func).wants_frame(x: Allocator, kept: u64, from: usize, to: usize) bool {
+    for n in from..<to {
+        let i: Inst = m.insts[n]
+        if !m.runs_bare(i.op) {
+            return true
+        }
+        let point: Point = x.scan.points[n]
+        var written: u64 = i.clobbers
+        match i.op {
+            Op.Panic => written = 0
+            _ => {}
+        }
+        if point.def != NO_PREG {
+            written |= reg_bit(point.def)
+        }
+        for run in [point.before, point.after] {
+            for k in usize(run.start)..<usize(run.end()) {
+                let e: Edit = x.scan.edits[k]
+                match e.kind {
+                    EditKind.Reload, EditKind.Spill, EditKind.Save, EditKind.Argument => return true
+                    EditKind.Move => {}
+                    EditKind.Swap => written |= reg_bit(u8(e.data))
+                    EditKind.Remat => {
+                        if !m.runs_bare(m.insts[usize(e.data)].op) {
+                            return true
+                        }
+                    }
+                }
+                written |= reg_bit(e.a)
+            }
+        }
+        if (written & kept) != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+fn (m: Func).runs_bare(op: Op) bool {
+    match op {
+        Op.StackParameter,
+        Op.StackRecord,
+        Op.StackArg,
+        Op.StackCopy,
+        Op.Zero,
+        Op.Address,
+        Op.Lifetime,
+        Op.SanitizerAccess,
+        Op.SetSite,
+        Op.Call,
+        Op.ForeignCall,
+        Op.RuntimeCall,
+        Op.CallIndirect,
+        Op.HashSeed,
+        Op.Count => return false
+        Op.Load => return op.mem.slot == null
+        Op.Store => return op.mem.slot == null
+        _ => {
+            let mem: ?Memory = m.memory_read(op)
+            return mem == null || mem.slot == null
+        }
+    }
+}

@@ -1,0 +1,164 @@
+import std::testing
+import kova_compiler::core
+import kova_compiler::image
+
+test "a call and a bare path that join must both make the frame" {
+    for isa in TEST_ISAS {
+        var f: Planned = isa.planned(0, [], [0, 1, 2, 3, 5, 6], List<[2]u32>.filled(6, NO_RUN))
+        f->row(0, Op.Branch{ yes: to(1), no: to(2), cmp: null }, NO_RUN, null)
+        f->row(1, Op.Ret{ record: null }, NO_RUN, null)
+        f->row(2, Op.Branch{ yes: to(3), no: to(4), cmp: null }, NO_RUN, null)
+        f->row(3, call_op(), NO_RUN, null)
+        f->row(3, Op.Jump{ to: to(5) }, NO_RUN, null)
+        f->row(4, Op.Jump{ to: to(5) }, NO_RUN, null)
+        f->row(5, Op.Ret{ record: null }, NO_RUN, null)
+        f.x.body = f.x.input->classify(f.m, f.m.env(), 0, Mode.Full)
+        f.x.live.cfg->build(f.x.input, f.x.body)
+        f.x.scan.points = List<Point>.filled(7, EMPTY_POINT)
+        var blocks = List<u8>.new()
+        testing::expect(f.m.late_frame(f.x, 0, mut blocks))
+        testing::expect(blocks == [BARE, BARE, BARE, FRAMED, FRAMED, FRAMED | INNER])
+        if isa == Isa.Arm64 {
+            var w = ArmEmitter.new()
+            w.bare = true
+            w.late = blocks.clone()
+            w->jump(to(4), null)
+            w->fuse_jumps(f.m, f.x)
+            testing::expect(w.jumps[0].to == to(4))
+            w.bare = false
+            w->fuse_jumps(f.m, f.x)
+            testing::expect(w.jumps[0].to == to(5))
+        }
+        // If even the early return needs the frame, there is no bare return.
+        f.m.insts[1].clobbers = reg_bit(isa.test_regs().saved)
+        testing::expect(!f.m.late_frame(f.x, f.m.insts[1].clobbers, mut blocks))
+        f.m.insts[1].clobbers = 0
+        // A loop back to the split now needs the frame before the split, not on each trip.
+        f.m.insts[5].op = Op.Jump{ to: to(2) }
+        f.x.body = f.x.input->classify(f.m, f.m.env(), 0, Mode.Full)
+        f.x.live.cfg->build(f.x.input, f.x.body)
+        f.m.insts[5].clobbers = reg_bit(isa.test_regs().saved)
+        testing::expect(!f.m.late_frame(f.x, f.m.insts[5].clobbers, mut blocks))
+    }
+}
+
+test "a frame covers folded stack operands, spills and writes to either end of a swap" {
+    for isa in TEST_ISAS {
+        let regs: TestRegs = isa.test_regs()
+        let kept: u64 = reg_bit(regs.saved)
+        var f: Planned = isa.planned(0, [], [0], [NO_RUN])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, null)
+        f->row(0, Op.Address{ slot: SlotId{ index: 0 } }, NO_RUN, null)
+        for edit in [
+            EditKind.Reload.edit(regs.r0, 0),
+            EditKind.Spill.edit(regs.r0, 0),
+            EditKind.Save.edit(regs.r0, 0),
+            EditKind.Argument.edit(regs.r0, 0),
+            EditKind.Remat.edit(regs.r0, 1),
+            EditKind.Move.edit(regs.saved, u32(regs.r0)),
+            EditKind.Swap.edit(regs.r0, u32(regs.saved)),
+        ] {
+            for p in [point([0, 1], NO_RUN, NO_PREG), point(NO_RUN, [0, 1], NO_PREG)] {
+                f->plan([p], [], [], [edit], [])
+                testing::expect(f.m.wants_frame(f.x, kept, 0, 1))
+            }
+        }
+        f->plan([point(NO_RUN, NO_RUN, regs.saved)], [], [], [], [])
+        testing::expect(f.m.wants_frame(f.x, kept, 0, 1))
+        f->plan([EMPTY_POINT], [], [], [], [])
+        testing::expect(!f.m.wants_frame(f.x, kept, 0, 1))
+        let mem = Memory{ ty: WORD, slot: SlotId{ index: 0 }, .. }
+        f.m.memories->push(mem)
+        testing::expect(!f.m.runs_bare(Op.Load{ mem: mem }))
+        testing::expect(!f.m.runs_bare(Op.Store{ mem: mem }))
+        testing::expect(!f.m.runs_bare(Op.ExitBounds{ failure: to(1), mem: 0 }))
+    }
+}
+
+test "both emitters count the frame plan against retained workspace" {
+    var x = Emitter.new()
+    var a = ArmEmitter.new()
+    x.late = List<u8>.filled(WORKSPACE_BYTES + 1, BARE)
+    a.late = List<u8>.filled(WORKSPACE_BYTES + 1, BARE)
+    x->end_body()
+    a->end_body()
+    testing::expect(x.late.len() == 0 && a.late.len() == 0)
+}
+
+test "a late frame needs a bare return and at most four setups" {
+    let isa = Isa.Arm64
+    let kept: u64 = reg_bit(isa.test_regs().saved)
+    var starts = List<u32>.new()
+    for i in 0..<11 {
+        starts->push(u32(i))
+    }
+    var f: Planned = isa.planned(0, [], starts, List<[2]u32>.filled(11, NO_RUN))
+    for i in 0..<u32(5) {
+        f->row(i, Op.Branch{ yes: to(i + 6), no: to(i + 1), cmp: null }, NO_RUN, null)
+    }
+    for i in 5..<u32(11) {
+        f->row(i, Op.Ret{ record: null }, NO_RUN, null)
+    }
+    f.x.body = f.x.input->classify(f.m, f.m.env(), 0, Mode.Full)
+    f.x.live.cfg->build(f.x.input, f.x.body)
+    f.x.scan.points = List<Point>.filled(11, EMPTY_POINT)
+    var blocks = List<u8>.new()
+    for i in 6..<11 {
+        f.m.insts[i].clobbers = kept
+        testing::expect(f.m.late_frame(f.x, kept, mut blocks) == (i < 10))
+    }
+    // Make the frame once instead, before the first split.
+    f.m.insts[0].clobbers = kept
+    testing::expect(!f.m.late_frame(f.x, kept, mut blocks))
+}
+
+test "a call on one arm still makes one entry frame for Windows unwinding" {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start([WORD, Lane.Ptr])
+    let slow: BlockId = g->block([])
+    let fast: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    let cond: ValueId = compared(mut g, LT, zero, value_at(0))
+    g->end(branch(cond, slow, fast))
+    g->begin(fast)
+    g->end(core::Term.Ret{ value: value_at(0) })
+    g->begin(slow)
+    let call: ValueId = call_with(mut g, mut p, value_at(0))
+    let value: ValueId = add(mut g, call, 1)
+    g->end(core::Term.Ret{ value: value })
+    var bindings = core::Bindings.new()
+    bindings->open(core::BindingSpace.Private)
+    bindings->add(core::BindingSpace.Private, "test", "callee")
+    for isa in TEST_ISAS {
+        var m: Func = select_graph(g, p, [WORD], WORD, isa, Options{ .. })
+        for tables in [false, true] {
+            m.fixed_base = tables && isa == Isa.X8664
+            let out: image::Packet<image::Image> = fragment_with_bindings(
+                g,
+                p,
+                m,
+                Mode.Full,
+                tables,
+                bindings,
+            )
+            let sections: []image::Section = out.rows.sections(out.rows.fragments()[0])
+            let code: []u8 = out.bytes(sections[0].bytes)
+            testing::expect(
+                (sections[sections.len() - 1].permissions == image::Permissions.Frames) == tables,
+            )
+            if isa == Isa.X8664 {
+                testing::expect((code[0] == 0x55) == tables)  // push rbp
+            } else {
+                var records: usize = 0
+                for i, inst in arm_words(code) {
+                    if inst == 0x910003fd {  // mov x29, sp
+                        testing::expect((i == 1) == tables)
+                        records += 1
+                    }
+                }
+                testing::expect(records == 1)
+            }
+        }
+    }
+}
