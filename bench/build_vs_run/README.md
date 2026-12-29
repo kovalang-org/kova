@@ -8,7 +8,7 @@ How fast do real programs compile, and how fast do they run? `run.py` measures t
 | JSON filtering | 38 filters from jaq, zq and Blood | jq, jaq, gojq, bjq, kjq |
 | Terminal core | 12 vtebench workloads | foot, libvterm, alacritty_terminal, cvt, libghostty-vt, Blood vt, kvt, kvt+wasm |
 
-Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: a point at (4, 0.5) builds in a quarter of the wall time and takes twice as long to run. There is no combined ranking.
+Each result has two axes, **run speed** across and **build speed** up. C is 1.00 on both: a point at (0.5, 4) takes twice as long to run and builds in a quarter of the wall time. There is no combined ranking.
 
 ## Results
 
