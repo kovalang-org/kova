@@ -17,7 +17,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import ROOT, capture, measured  # noqa: E402
 from build_vs_run import builds  # noqa: E402
-from build_vs_run.builds import CACHE, CONFIGURE, LANES, SOURCES, SUITES, TOOLS, WARM  # noqa: E402
+from build_vs_run.builds import CACHE, CONFIGURE, KOVA_LANES, LANES, SOURCES, SUITES, TOOLS, WARM  # noqa: E402
 from scoreboard_inputs import digest  # noqa: E402
 from build_vs_run.checks import check_regressions, jq_checks, markdown_checks, one_cpu, terminal_checks  # noqa: E402
 from build_vs_run.measure import LANGUAGE, chart, measure  # noqa: E402
@@ -42,7 +42,7 @@ def select(only, check):
 def versions(work, names):
     queries = {'cc': ['cc --version', 'ld --version', 'make --version', 'cmake --version'],
                'blood': ['blood --version', 'clang --version'], 'go': ['go version'],
-               'rust': ['rustc --version', 'cargo --version'], 'kova': ['kova version']}
+               'rust': ['rustc --version', 'cargo --version'], 'kova': ['kova version'], 'node': ['node --version']}
     result = {}
     for tool in sorted({'cc', *(LANES[n][0] for n in names)}):
         env = builds.environment(tool, work / 'versions')
@@ -138,7 +138,7 @@ def reuse(folder, data, inputs, fresh=frozenset()):
                 or capture('git', '-C', builds.HERE, 'ls-files', '--others', '--', *paths)):
             raise ValueError('--peers: cannot verify original drivers and recordings')
     # Kova programs and fresh peers may move to newer versions. What a kept peer or an input uses may not.
-    kept = LANES.keys() - SUITES.keys() - fresh
+    kept = LANES.keys() - KOVA_LANES - fresh
     for key, used in (('tools', lambda n: LANES[n][0]), ('sources', origin)):
         movable = ({used(n) for n in fresh} | SUITES.keys()) - {used(n) for n in kept}
         if any(base[key].get(n) != data[key].get(n) for n in (base[key].keys() | data[key].keys()) - movable):
@@ -181,7 +181,7 @@ def publish(out, work, checked, repeats, peers=None):
         # Paths in the receipt are relative to the reproducible input trees, never the host.
         text = json.dumps({k: c._asdict() for k, c in cases.items()}, default=str)
         inputs[suite] = json.loads(text.replace(str(work), '$WORK').replace(str(CACHE), '$CACHE'))
-    fresh = {name for programs, _, _ in checked.values() for name in programs} - SUITES.keys()
+    fresh = {name for programs, _, _ in checked.values() for name in programs} - KOVA_LANES
     stored = reuse(peers, data, inputs, fresh) if peers else {}
     for suite, result in stored.items():
         for name, check in (checked[suite][2] if suite in checked else {}).items():
@@ -231,7 +231,7 @@ def saved_screens(folder, key):
     if check.get('screen_key') != key:
         return None
     screens = check['screens']
-    names = set(SUITES['kvt']) - {'kvt'}
+    names = set(SUITES['kvt']) - KOVA_LANES
     cases = result['cases']
     if (set(screens) != {case + suffix for case in cases for suffix in ['', *(f'.{i}' for i in range(1, 9))]}
             or any(set(outputs) != names for outputs in screens.values())):
@@ -254,7 +254,7 @@ def main():
                         help='suites (commonmark, jq, terminal) or implementations')
     args = parser.parse_args()
     selected = select(args.only, args.check)
-    fresh = set(args.only or ()) - SUITES.keys() - GROUPS.keys()
+    fresh = set(args.only or ()) - KOVA_LANES - GROUPS.keys()
     if args.peers:
         if args.check:
             parser.error('--peers is for timing, not --check')
@@ -285,7 +285,7 @@ def main():
                 screens = None if fresh.intersection(names) else saved_screens(args.peers, key)
                 if screens:
                     print('kvt: reusing terminal votes', flush=True)
-                    names = ['kvt']
+                    names = [n for n in names if n in KOVA_LANES]
             for name in names:
                 builds.prepare(work, name)
                 programs[name], _ = builds.build(work, name)
@@ -298,7 +298,7 @@ def main():
             if args.check:
                 check_regressions(checks)
             if args.peers:
-                programs = {n: cmd for n, cmd in programs.items() if n == suite or n in fresh}
+                programs = {n: cmd for n, cmd in programs.items() if n in KOVA_LANES or n in fresh}
             checked[suite] = programs, cases, checks
         args.output.mkdir(parents=True)
         if args.check:

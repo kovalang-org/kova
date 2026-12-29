@@ -6,7 +6,7 @@ How fast do real programs compile, and how fast do they run? `run.py` measures t
 | --- | --- | --- |
 | Markdown to HTML | cmark's Pro Git benchmark | md4c, cmark, pulldown-cmark (default and SIMD), comrak, markdown-rs, goldmark, md4x, bmd, kmark |
 | JSON filtering | 38 filters from jaq, zq and Blood | jq, jaq, gojq, bjq, kjq |
-| Terminal core | 12 vtebench workloads | foot, libvterm, alacritty_terminal, cvt, libghostty-vt, Blood vt, kvt |
+| Terminal core | 12 vtebench workloads | foot, libvterm, alacritty_terminal, cvt, libghostty-vt, Blood vt, kvt, kvt+wasm |
 
 Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: a point at (4, 0.5) builds in a quarter of the wall time and takes twice as long to run. There is no combined ranking.
 
@@ -110,6 +110,8 @@ We check stdout against [jq](https://github.com/jqlang/jq) (MIT) and require suc
 One input differs from upstream: `unicode` omits [316 code points](unicode-dropped.txt) whose width or joining differs across terminals. A one-cell disagreement can move every later line. Removing the same characters for everyone keeps the rest of the screen comparable.
 
 We compare visible text at eight cuts in the first unit and at the end of the full input. A cut advances to the next escape, line boundary or end. Ignore the cursor and styles. The most common screen among the non-Kova implementations wins; ties count, but at least two must agree. One mismatch makes that input wrong. During timing `-q` skips the final text dump. kvt lets output wait and never reads what has scrolled out of the scrollback by the time the screen is read; with `-q` it still reads the rest before it exits.
+
+`kvt+wasm` is the same kvt compiled to WebAssembly: its npm package, which has the API of `@xterm/headless`, in the Node.js of [tools.json](tools.json). The [driver](drivers/kvt+wasm/) selects kvt's own character widths, as the package defaults to those of xterm.js. The build is the package's own: Kova, `wasm-opt` and a JavaScript bundle. npm installs its tools outside the timer. A run includes the start of Node.js. Like kvt it is measured with `--kova` and never votes; the chart shows only the faster of the two.
 
 ## From samples to a point
 

@@ -23,8 +23,9 @@ KOVA = APPS = None  # run.py's --kova and --apps
 SUITES = {
     'kmark': 'cmark md4c pulldown-cmark pulldown-cmark+simd comrak markdown-rs goldmark md4x bmd kmark'.split(),
     'kjq': 'jq jaq gojq bjq kjq'.split(),
-    'kvt': 'foot libvterm alacritty_terminal cvt libghostty-vt blood-vt kvt'.split(),
+    'kvt': 'foot libvterm alacritty_terminal cvt libghostty-vt blood-vt kvt kvt+wasm'.split(),
 }
+KOVA_LANES = {*SUITES, 'kvt+wasm'}  # measured with --kova; the rest are peers
 # compiler, command, executable, optional arguments
 CARGO = 'cargo build --locked --offline --release'
 LANES = {
@@ -48,6 +49,7 @@ LANES = {
     'libghostty-vt': ('zig-0.17', 'zig build -j4 -Doptimize=ReleaseFast', 'zig-out/bin/vt'),
     'blood-vt': ('blood', 'blood build --release vtdump.main -o vtdump', 'vtdump'),
     **{n: ('kova', f'kova build --release cmd/{n}', f'kova-out/release/{n}') for n in SUITES},
+    'kvt+wasm': ('node', 'node build.mjs', 'vt'),
 }
 CONFIGURE = {
     'cmark': 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF',
@@ -117,14 +119,15 @@ def compiler(tool):
                 (Path(tmp) / 'install').rename(dest)
         else:
             unpack(url, sha, dest, int(tool != 'blood'))
-    return dest / 'bin' if tool in ('go', 'rust') else dest
+    return dest / 'bin' if tool in ('go', 'rust', 'node') else dest
 
 
 def environment(tool, cache):
     # Nothing of the user's, and nothing an earlier build could have left in /tmp.
     tmp = cache / 'tmp'
     tmp.mkdir(exist_ok=True, parents=True)
-    return dict(PATH=f'{compiler(tool)}:/usr/bin:/bin', LC_ALL='C', TZ='UTC', HOME=str(cache), TMPDIR=str(tmp),
+    path = f'{compiler(tool)}:{KOVA.parent}' if tool == 'node' else compiler(tool)
+    return dict(PATH=f'{path}:/usr/bin:/bin', LC_ALL='C', TZ='UTC', HOME=str(cache), TMPDIR=str(tmp),
                 GOCACHE=str(cache / 'go'), GOMODCACHE=str(CACHE / 'modules'), GOFLAGS='-buildvcs=false',
                 GOWORK='off', GOTOOLCHAIN='local', GOMAXPROCS='4', ZIG_GLOBAL_CACHE_DIR=str(cache / 'zig'),
                 CARGO_HOME=str(CACHE / 'crates'), CARGO_BUILD_JOBS='4')
@@ -188,6 +191,9 @@ def prepare(work, name):
     if tool == 'rust':
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             run(['cargo', 'fetch', '--locked'], cwd=project, env=environment(tool, Path(tmp)))
+    if tool == 'node':
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            run(['npm', 'ci', '--no-audit', '--no-fund'], cwd=project / 'upstream/js', env=environment(tool, Path(tmp)))
 
 
 def build(work, name, measure=None):

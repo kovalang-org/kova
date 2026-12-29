@@ -17,7 +17,8 @@ from build_vs_run.checks import ENV, one_cpu
 
 LIMIT = 120
 TITLES = {'kmark': 'Markdown to HTML', 'kjq': 'JSON filtering', 'kvt': 'Terminal emulation'}
-LANGUAGE = {'cc': 'C', 'rust': 'Rust', 'go': 'Go', 'zig': 'Zig', 'zig-0.17': 'Zig', 'blood': 'Blood', 'kova': 'Kova'}
+LANGUAGE = {'cc': 'C', 'rust': 'Rust', 'go': 'Go', 'zig': 'Zig', 'zig-0.17': 'Zig', 'blood': 'Blood', 'kova': 'Kova',
+            'node': 'Kova'}  # Kova compiled to WebAssembly
 
 
 def compile_time(argv, cwd, env, exe):

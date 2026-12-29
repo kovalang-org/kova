@@ -16,7 +16,7 @@ import tempfile
 import termios
 from typing import NamedTuple
 
-from build_vs_run.builds import HERE, run, source
+from build_vs_run.builds import HERE, KOVA_LANES, run, source
 from scoreboard_inputs import digest
 
 ENV = dict(PATH='/usr/bin:/bin', HOME='/nonexistent', LC_ALL='C.UTF-8', TZ='UTC')
@@ -363,7 +363,7 @@ def terminal_checks(work, programs, voters=None):
             # two screens can tie, and a failed voter is not a vote for any answer.
             if voters is not None:
                 outputs.update(voters[path.name])
-            screens[path.name] = {n: h for n, h in outputs.items() if n != 'kvt'}
+            screens[path.name] = {n: h for n, h in outputs.items() if n not in KOVA_LANES}
             votes = Counter(h for h in screens[path.name].values() if len(h) == 64)
             most = max(votes.values(), default=0)
             if most < 2:
