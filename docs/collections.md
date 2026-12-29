@@ -166,7 +166,7 @@ pub struct Job implements std::Order {
     pub name: String,
 }
 
-pub fn (a: Job) < (b: Job) bool {
+fn (a: Job) < (b: Job) bool {
     return a.due < b.due
 }
 

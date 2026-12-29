@@ -50,6 +50,7 @@ Operators, tightest first:
 - **A declared type opts into `==` on its type line with `implements std::Equality`, whether it declares the operator or the compiler writes it from the fields.** The compiler-written operator compares the same variant and equal fields; a type that needs another meaning, such as a map, declares `fn (a: T) == (b: T) bool` for its own type `T`. A [conditional conformance](generics.md#interfaces-and-generics) names the instances that compare: a `Pair<A, B>` needs its fields to compare, but an `Id<T>` that holds only an index doesn't need `T` to compare.
 - **`<` on two `String`s compares bytes:** the first byte that differs decides, and a prefix comes first. Over UTF-8 that is code-point order, so `"Zebra" < "apple"`: a stable order for sorting and keys, not an alphabetical one, which is library work.
 - **A declared type opts into order with `implements std::Order` and declares `fn (a: T) < (b: T) bool` for its own type `T`.** `<` asks the boolean question “does `a` come before `b`?”, not a three-way comparison; `std::Order` doesn't grant `==`. Numbers and `String` have built-in order.
+- **On a public type, `implements std::Order` or `implements std::Equality` makes the comparison public.** The operator needs no `pub`. A reader can tell from `pub enum Level implements std::Order` alone that any module can compare two levels with `<` or pass them to `math::max`.
 - **A comparison whose answer is known from types and constants is an error**, which states the answer: `u < 0` for an unsigned `u` and `x < f64.NAN` are always false. A test that cannot change its answer misleads the reader about what the program checks. Only a value compared with a bound of its type or a NaN counts: two constants compared, `if BUF_SIZE > 4096`, compile, as a program switches on its configuration by them (Go allows it; C's `#if`).
 - **Declared comparisons read two values of the same type and return `bool`.** They can read owners as well as plain data. A value uses its type's `==` even as a field or inside an optional, so comparing a larger value doesn't change what equality means for its parts.
 - **`!=`, `<=`, `>` and `>=` derive from `==` and `<`, and can't be declared separately.** For a declared comparison, `a != b` negates `a == b`; `a <= b`, `a > b` and `a >= b` use `!(b < a)`, `b < a` and `!(a < b)` on the evaluated operands. A declaration of a derived form gets an error naming the base operator, so the two can't disagree.
@@ -255,6 +256,7 @@ if hit != null {
 | `==` defined by the compiler alone for every type, as in Go | A list or a map needs its own, and a field-by-field meaning is silently wrong for some types |
 | `==` on built-in types only, with a named method for declared types, as Java's `equals` | Two spellings chosen by the type. A string's `==` costs its length anyway |
 | The names `std::Eq` and `std::Ord`, or `std::Equatable` and `std::Comparable` | Abbreviations and adjectives, where `std`'s other interfaces are `std::Error`, `std::Hash`, `std::Format` |
+| Require `pub` on `<` and `==` as well as on the type | The operator would read like any other public function, but `pub` would repeat the promise generic code already relies on. |
 | `std::Order` extending `std::Equality`, as Rust's `Ord: Eq` | Saves `& std::Equality` in sorted containers, but reversing it later breaks every body that uses `==` under `std::Order` alone; the other way round only leaves redundant bounds. The dry run's tree map ordered its key and never used `==` |
 | Compiler-written `==` on a generic type only when its type arguments compare, as with Rust's `derive` | `Id<Node>` would need `Node` to compare even if it holds only an index. Derive from the actual fields so an ID type needn't write `==` and `hash` by hand |
 | Arithmetic through interfaces like Rust's `Add` and `Div` | `Duration / i64` and `Duration / Duration` need different right operands and results, so a single method in an interface would need `Div<Rhs, Output>` and an arithmetic constraint model |
@@ -310,16 +312,6 @@ if hit != null {
 - **`_` as an inner array length, `[_][_]u8`**, once it is settled which inner literal's length counts.
 
 ## Open questions
-
-### Question 361: Which line makes a comparison public? (built as A, provisional)
-
-Given `pub enum Level implements std::Order`, what must the module write for another module to use `a < b`? The same choice applies to a written `==` for `std::Equality`.
-
-- **A: The type's line** (recommended) — `fn (a: Level) < (b: Level) bool` suffices. The type promises the comparison once, but the function alone doesn't say who can use it.
-- **B: Both lines** — require `pub fn (a: Level) < (b: Level) bool` on a public type. This reads like any other public function, but repeats a promise that generic code already relies on.
-
-Why A: a reader can tell from the type alone whether to compare two values or pass them to `math::max`. Go likewise needs no second declaration to make a type's order available outside its package, though it doesn't let a type define `<`. See `tests/cases/expressions/module_order`.
-Confidence: high unless a program needs a public type whose order is private. Easiest to reverse: A; B would need one edit at each declaration, none at calls.
 
 ### Deferred until a program needs it
 

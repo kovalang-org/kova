@@ -174,6 +174,8 @@ Only `std` can attach interfaces to built-in types with `builtin` declarations (
 
 `std::Order` grants `<`, `<=`, `>` and `>=`. Integers, floats and `String` have it. For a struct or enum, name `implements std::Order` and write `fn (a: Key) < (b: Key) bool`, true when `a` comes before `b`. Order does not grant equality: use `T: std::Order & std::Equality` if you need both.
 
+On a public type, `implements std::Order` or `implements std::Equality` lets every module use the corresponding comparisons, even in another package. You don't need `pub` on the operator function.
+
 ## Hash
 
 `std::Hash` grants `.hash() u64`; keys in `Map` and values in `Set` need it. Integers, `bool` and `String` have it; floats do not. A struct or enum names `implements std::Equality, std::Hash` (`missing-interface` if equality is omitted). The compiler hashes the fields (and enum tag) when it also derives equality and the fields are hashable. If you write equality by hand, also write `fn (a: Key).hash() u64` (`missing-function`). Equal values must have the same hash. For cryptographic hashes, see `crypto::Sha256`.
