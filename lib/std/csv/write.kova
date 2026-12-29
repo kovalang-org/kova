@@ -37,8 +37,6 @@ fn (e: WriteError).format(out: mut String) {
 )
 pub struct Writer<W: std::Writer> {
     stream: W,
-    sep: u8,
-    buf: List<u8>,
     used: usize = 0,
     record: Record,
     failed: ?std::IoError = null,
@@ -47,11 +45,17 @@ pub struct Writer<W: std::Writer> {
 // Own the stream and write rows separated by LF. A quote, CR or LF as separator panics.
 pub fn Writer<W>.new(stream: own W, separator: u8) Writer<W> {
     check_separator(separator)
+    var special = [256]bool.filled(false)
+    special[usize(separator)] = true
+    special[usize('"')] = true
+    special[usize('\n')] = true
+    special[usize('\r')] = true
     return Writer<W>{
         stream: own stream,
-        sep: separator,
-        buf: List<u8>.filled(65536, 0),
-        record: Record{ .. },
+        record: Record{
+            output: Output{ special: special, sep: separator, buf: List<u8>.filled(65536, 0), .. },
+            ..
+        },
         ..
     }
 }
@@ -61,7 +65,7 @@ fn (out: mut Writer<W>)->drain(io: std::Io) !WriteError {
         return WriteError.Io{ cause: out.failed }
     }
     if out.used != 0 {
-        let sent: !std::IoError = out.stream->write(out.buf[..<out.used], io)
+        let sent: !std::IoError = out.stream->write(out.record.output.buf[..<out.used], io)
         if sent.error != null {
             out.failed = sent.error
             return WriteError.Io{ cause: sent.error }
@@ -103,7 +107,14 @@ pub fn (out: mut Writer<W>)->write_row(cells: []String, io: std::Io) !WriteError
     if out.record.names.len() != cells.len() {
         panic("CSV: expected ${out.record.names.len()} cells, got ${cells.len()}")
     }
-    out.used = encode(mut out.buf, out.used, out.sep, cells)
+    out.record.output.cursor = out.used
+    out.record.output->encode(cells, "", true, cells.len() == 1)
+    try out->commit_row(io)
+}
+
+fn (out: mut Writer<W>)->commit_row(io: std::Io) !WriteError {
+    out.record.output.buf[out.record.output.cursor - 1] = '\n'
+    out.used = out.record.output.cursor
     if out.used >= 65536 {
         try out->drain(io)
     }
@@ -129,43 +140,59 @@ fn signature(text: String, sep: u8) bool {
     )
 }
 
-fn encode(buf: mut List<u8>, used: usize, sep: u8, cells: []String) usize {
-    var at: usize = used
-    for i, f in cells {
-        if buf.len() -% at < f.len() * 2 + 3 {
-            var larger = List<u8>.filled((at + f.len() + 2) * 2, 0)
-            larger[..<at] = buf[..<at]
-            buf.* = own larger
+fn (s: mut Output)->grow(used: usize, size: usize) {
+    var larger = List<u8>.filled(size, 0)
+    larger[..<used] = s.buf[..<used]
+    s.buf = own larger
+}
+
+// Encode a whole text row or one borrowed field, leaving a separator after every cell.
+fn (s: mut Output)->encode(cells: []String, single: String, first: bool, sole: bool) {
+    var at: usize = s.cursor
+    let sep: u8 = s.sep
+    var i: usize = 0
+    for {
+        let f: String
+        if cells.len() == 0 {
+            f = single
+        } else {
+            f = cells[i]
+        }
+        if s.buf.len() -% at < f.len() * 2 + 3 {
+            s->grow(at, (at + f.len() + 2) * 2)
         }
         let start: usize = at
-        var quote: bool = (cells.len() == 1 && f.len() == 0) || (i == 0 && signature(f, sep))
+        var quote: bool = i == 0 && first && ((sole && f.len() == 0) || signature(f, sep))
         for b in f.bytes() {
-            if b == sep || b == '"' || b == '\n' || b == '\r' {
+            if s.special[usize(b)] {
                 quote = true
                 break
             }
-            buf[at] = b
+            s.buf[at] = b
             at +%= 1
         }
         if quote {
-            buf[start] = '"'
+            s.buf[start] = '"'
             at = start +% 1
             for b in f.bytes() {
-                buf[at] = b
+                s.buf[at] = b
                 at +%= 1
                 if b == '"' {
-                    buf[at] = b
+                    s.buf[at] = b
                     at +%= 1
                 }
             }
-            buf[at] = '"'
+            s.buf[at] = '"'
             at +%= 1
         }
-        buf[at] = sep
+        s.buf[at] = sep
         at +%= 1
+        i +%= 1
+        if i >= cells.len() {
+            break
+        }
     }
-    buf[at -% 1] = '\n'
-    return at
+    s.cursor = at
 }
 
 // Write a flat struct in header order. A missing or ambiguous column for a key panics. Null, an
@@ -175,7 +202,9 @@ pub fn (out: mut Writer<W>)->write(v: serde::Serialize, io: std::Io) !WriteError
     if out.record.names.len() == 0 {
         panic("CSV: write the column names with write_row before writing a struct")
     }
-    out.record->reset()
+    // Only commit the new cursor after serialize succeeds. Even a row that grows the buffer cannot
+    // flush a partial value or overwrite bytes of a previous row.
+    out.record->reset(out.used)
     let result: !serde::SerializeError = v.serialize(mut out.record)
     if result.error != null {
         var name: String = ""
@@ -187,24 +216,33 @@ pub fn (out: mut Writer<W>)->write(v: serde::Serialize, io: std::Io) !WriteError
     if !out.record.done {
         panic("CSV: expected a complete struct")
     }
-    out.used = encode(mut out.buf, out.used, out.sep, out.record.cells)
-    if out.used >= 65536 {
-        try out->drain(io)
-    }
+    out.record->complete()
+    try out->commit_row(io)
 }
 
-// Stage one struct before emitting bytes: a bad field cannot leave a partial row.
-enum Column implements std::Equality {
-    Unknown,
-    Unique,
-    Written,
+struct Cell {
+    text: String = "",
+    unique: bool = false,
+    written: bool = false,
+}
+
+struct Output {
+    special: [256]bool,
+    sep: u8,
+    buf: List<u8>,
+    cursor: usize = 0,
 }
 
 struct Record implements serde::Serializer {
+    output: Output,
     names: List<String> = List<String>.new(),
-    cells: List<String> = List<String>.new(),
-    columns: List<Column> = List<Column>.new(),
-    next: usize = 0,
+    // Names before known have been checked for uniqueness once for this header.
+    known: usize = 0,
+    // Columns before prefix are already in buf. Only an out-of-order suffix needs storage.
+    prefix: usize = 0,
+    staged: bool = false,
+    cells: List<Cell> = List<Cell>.new(),
+    number: String = "",
     at: usize = 0,
     left: usize = 0,
     started: bool = false,
@@ -212,22 +250,24 @@ struct Record implements serde::Serializer {
     pending: bool = false,
 }
 
-fn (s: mut Record)->reset() {
-    if s.cells.len() == 0 {
-        s.cells = List<String>.filled(s.names.len(), "")
-        s.columns = List<Column>.filled(s.names.len(), Column.Unknown)
-    }
-    for i in 0..<s.cells.len() {
-        s.cells[i]->clear()
-        if s.columns[i] == Column.Written {
-            s.columns[i] = Column.Unique
-        }
-    }
+fn (s: mut Record)->reset(start: usize) {
+    s.output.cursor = start
     s.at = s.names.len()
-    s.next = 0
+    s.prefix = 0
+    s.staged = false
     s.started = false
     s.done = false
     s.pending = false
+}
+
+fn (s: mut Record)->complete() {
+    for i in s.prefix..<s.names.len() {
+        if s.staged {
+            s.output->encode([], s.cells[i].text, i == 0, s.names.len() == 1)
+        } else {
+            s.output->encode([], "", i == 0, s.names.len() == 1)
+        }
+    }
 }
 
 fn (s: mut Record)->begin_struct(fields: usize) !serde::SerializeError {
@@ -242,28 +282,61 @@ fn (s: mut Record)->field(key: String) !serde::SerializeError {
     if !s.started || s.pending || s.done || s.left == 0 {
         panic("CSV: unexpected field in serialize")
     }
-    var index: usize = s.next
-    if index >= s.names.len() || s.columns[index] == Column.Unknown || s.names[index] != key {
-        index = s.names.len()
-        for i, name in s.names {
-            if name == key {
-                if index != s.names.len() {
-                    panic("CSV: repeated column ${key}")
-                }
-                index = i
-            }
-        }
-        if index == s.names.len() {
-            panic("CSV: missing column ${key} in first row")
+    if !s.staged && s.prefix < s.known && s.names[s.prefix] == key {
+        s.at = s.prefix
+    } else {
+        s->locate(key)
+    }
+    s.pending = true
+}
+
+fn (s: Record).column(key: String) usize {
+    // After a gap or a swap the remaining keys often follow each other again.
+    if s.staged {
+        let next: usize = s.at + 1
+        if next < s.names.len() && s.cells[next].unique && s.names[next] == key {
+            return next
         }
     }
-    s.next = index +% 1
-    if s.columns[index] == Column.Written {
-        panic("CSV: field ${key} written twice")
+    var index: usize = s.names.len()
+    for i, name in s.names {
+        if name == key {
+            if index != s.names.len() {
+                panic("CSV: repeated column ${key}")
+            }
+            index = i
+        }
+    }
+    if index == s.names.len() {
+        panic("CSV: missing column ${key} in first row")
+    }
+    return index
+}
+
+fn (s: mut Record)->locate(key: String) {
+    let index: usize = s.column(key)
+    if index == s.known {
+        s.known += 1
     }
     s.at = index
-    s.pending = true
-    s.columns[index] = Column.Written
+    if !s.staged {
+        if index == s.prefix {
+            return
+        }
+        if s.cells.len() == 0 {
+            s.cells = List<Cell>.filled(s.names.len(), Cell{ .. })
+        }
+        for i in s.prefix..<s.cells.len() {
+            s.cells[i].text->clear()
+            s.cells[i].written = false
+        }
+        s.staged = true
+    }
+    if index < s.prefix || s.cells[index].written {
+        panic("CSV: field ${key} written twice")
+    }
+    s.cells[index].unique = true
+    s.cells[index].written = true
 }
 
 fn (s: mut Record)->end_struct() !serde::SerializeError {
@@ -283,7 +356,12 @@ fn (s: mut Record)->value() !serde::SerializeError {
 
 fn (s: mut Record)->put(text: String) !serde::SerializeError {
     try s->value()
-    s.cells[s.at]->append(text)
+    if s.staged {
+        s.cells[s.at].text->append(text)
+    } else {
+        s.output->encode([], text, s.prefix == 0, s.names.len() == 1)
+        s.prefix +%= 1
+    }
 }
 
 fn (s: mut Record)->write_null() !serde::SerializeError {
@@ -291,18 +369,71 @@ fn (s: mut Record)->write_null() !serde::SerializeError {
 }
 
 fn (s: mut Record)->write_bool(v: bool) !serde::SerializeError {
-    try s->value()
-    s.cells[s.at]->append("${v}")
+    if v {
+        try s->put("true")
+    } else {
+        try s->put("false")
+    }
 }
 
 fn (s: mut Record)->write_int(v: i64) !serde::SerializeError {
-    try s->value()
-    s.cells[s.at]->append("${v}")
+    if v < 0 {
+        try s->integer(0 -% u64.wrap(v), true)
+    } else {
+        try s->integer(u64(v), false)
+    }
 }
 
 fn (s: mut Record)->write_uint(v: u64) !serde::SerializeError {
+    try s->integer(v, false)
+}
+
+fn (s: mut Record)->integer(magnitude: u64, negative: bool) !serde::SerializeError {
+    // A sign or digit separator needs the ordinary quoting check.
     try s->value()
-    s.cells[s.at]->append("${v}")
+    if s.staged || s.output.sep == '-' || (s.output.sep >= '0' && s.output.sep <= '9') {
+        s.number->clear()
+        if negative {
+            s.number->append("-")
+        }
+        s.number->append("${magnitude}")
+        s->put_number()
+        return
+    }
+    // At most 20 bytes including the sign, then a separator.
+    if s.output.buf.len() - s.output.cursor < 21 {
+        s.output->grow(s.output.cursor, s.output.buf.len() * 2)
+    }
+    var at: usize = s.output.cursor
+    if negative {
+        s.output.buf[at] = '-'
+        at +%= 1
+    }
+    var n: u64 = magnitude
+    for n >= 10 {
+        n /= 10
+        at +%= 1
+    }
+    s.output.cursor = at +% 2
+    s.output.buf[at +% 1] = s.output.sep
+    n = magnitude
+    for n >= 10 {
+        s.output.buf[at] = '0' +% u8(n % 10)
+        n /= 10
+        at -%= 1
+    }
+    s.output.buf[at] = '0' +% u8(n)
+    s.prefix +%= 1
+}
+
+// Reuse one spelling for numbers that need the general quoting rules.
+fn (s: mut Record)->put_number() {
+    if s.staged {
+        s.cells[s.at].text->append(s.number)
+    } else {
+        s.output->encode([], s.number, s.prefix == 0, s.names.len() == 1)
+        s.prefix +%= 1
+    }
 }
 
 fn (s: mut Record)->write_f32(v: f32) !serde::SerializeError {
@@ -310,7 +441,9 @@ fn (s: mut Record)->write_f32(v: f32) !serde::SerializeError {
         return serde::SerializeError.NumberRange
     }
     try s->value()
-    s.cells[s.at]->append("${v}")
+    s.number->clear()
+    s.number->append("${v}")
+    s->put_number()
 }
 
 fn (s: mut Record)->write_f64(v: f64) !serde::SerializeError {
@@ -318,7 +451,9 @@ fn (s: mut Record)->write_f64(v: f64) !serde::SerializeError {
         return serde::SerializeError.NumberRange
     }
     try s->value()
-    s.cells[s.at]->append("${v}")
+    s.number->clear()
+    s.number->append("${v}")
+    s->put_number()
 }
 
 fn (s: mut Record)->write_number_text(text: String) !serde::SerializeError {

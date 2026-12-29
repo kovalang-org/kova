@@ -545,3 +545,121 @@ test "padding counts toward the row budget" (io: std::Io) {
     let row: ?csv::Row!csv::ReadError = r->read_row(io)
     testing::expect(row.error != null && row.error.fault == csv::Fault.RowTooLong)
 }
+
+struct Entry implements serde::Serialize {
+    label: String #key("label"),
+    count: i64 #key("count"),
+    note: ?String = null #key("note", omit_null),
+    tail: String #key("tail"),
+}
+
+test "a gap switches to header order without rewriting the prefix" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, '2')
+    try out->write_row(["label", "count", "note", "tail"], io)
+    let entry = Entry{ label: "\xef\xbb\xbfHi", count: -12, tail: "a\"b", .. }
+    try out->write(entry, io)
+    try out->write(Entry{ label: "ok", count: 0, note: "full", tail: "end" }, io)
+    try out->write(entry, io)
+    let result: Sink = try (own out).finish(io)
+    let line = "\"\xef\xbb\xbfHi\"2\"-12\"22\"a\"\"b\"\n"
+    testing::expect(result.data == "label2count2note2tail\n${line}ok202full2end\n${line}")
+
+    var swapped = csv::Writer<Sink>.new(Sink{ .. }, '2')
+    try swapped->write_row(["tail", "note", "count", "label"], io)
+    try swapped->write(Entry{ label: "end", count: 22, tail: "\xef\xbb\xbfHi", .. }, io)
+    testing::expect(
+        (try (own swapped).finish(io)).data
+        == "tail2note2count2label\n\"\xef\xbb\xbfHi\"22\"22\"2end\n",
+    )
+}
+
+test "a failed row can grow the buffer but cannot flush its prefix" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["label", "count", "note", "tail"], io)
+    try out->write(Entry{ label: "a", count: i64.MIN, note: "hi", tail: "there" }, io)
+    for note in ["full", ""] {
+        var entry = Entry{ label: "\"".repeat(70000), count: -7, tail: "\xff", .. }
+        if note != "" {
+            entry.note = note.clone()
+        }
+        let bad: !csv::WriteError = out->write(entry, io)
+        testing::expect(
+            bad.error
+            == csv::WriteError.Value{ name: "tail", cause: serde::SerializeError.InvalidText },
+        )
+    }
+    try out->write_row(["1", "2", "3", "4"], io)
+    try out->write(Entry{ label: "b", count: 12, tail: "done", .. }, io)
+    testing::expect(
+        (try (own out).finish(io)).data
+        == "label,count,note,tail\na,-9223372036854775808,hi,there\n1,2,3,4\nb,12,,done\n",
+    )
+}
+
+struct Blank implements serde::Serialize {
+    label: ?String = null #key("label", omit_null),
+}
+
+test "one empty field and one omitted field each make a visible row" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["label"], io)
+    try out->write(Blank{ label: "" }, io)
+    try out->write(Blank{ .. }, io)
+    testing::expect((try (own out).finish(io)).data == "label\n\"\"\n\"\"\n")
+}
+
+test "only requested names must be unique" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["id", "unused", "unused"], io)
+    try out->write(OnlyId{ id: u64.MAX }, io)
+    testing::expect((try (own out).finish(io)).data == "id,unused,unused\n18446744073709551615,,\n")
+}
+
+test "a matching next column may still be ambiguous" (
+    io: std::Io,
+) panics "CSV: repeated column id" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["id", "other", "id"], io)
+    try out->write(OnlyId{ id: 1 }, io)
+    (own out).discard()
+}
+
+test "a reordered field may still be ambiguous" (io: std::Io) panics "CSV: repeated column id" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["id", "text", "id", "extra"], io)
+    try out->write(Pair{ name: "name", id: 1, .. }, io)
+    (own out).discard()
+}
+
+test "a reordered field cannot be dropped" (io: std::Io) panics "CSV: missing column id" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["extra", "text"], io)
+    try out->write(Pair{ name: "name", id: 1, .. }, io)
+    (own out).discard()
+}
+
+struct Repeat implements serde::Serialize {
+    again: String,
+}
+
+fn (v: Repeat).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->begin_struct(3)
+    try serde::write_field(mut s, "a", "")
+    try serde::write_field(mut s, "c", "")
+    try serde::write_field(mut s, v.again, "")
+    try s->end_struct()
+}
+
+test "cannot repeat a prefix field after a gap" (io: std::Io) panics "CSV: field a written twice" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["a", "b", "c"], io)
+    try out->write(Repeat{ again: "a" }, io)
+    (own out).discard()
+}
+
+test "cannot repeat an empty reordered field" (io: std::Io) panics "CSV: field c written twice" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["a", "b", "c"], io)
+    try out->write(Repeat{ again: "c" }, io)
+    (own out).discard()
+}
