@@ -16,6 +16,8 @@ The executable interface is `PROGRAM LANE ROW N`. Each kept call reads the clock
 
 The destinations are `/dev/null`, a fresh or truncated tmpfs file and a blocking pipe drained by `cat`. The check parses **all** records (from the trace for `/dev/null`, from the captured output otherwise), compares values including the complete ID sequence (unordered for `many`) and requires each UTC timestamp to fall within the run at millisecond precision. JSON uses the native field layout, including Kova’s `fields` object and Rust’s `fields` object and shared span. The text check accepts the different level spellings, quoting, key order and zap's JSON suffix. The pipe reader copies to tmpfs for checks and to `/dev/null` for timing; its CPU time and memory aren't charged to the logger. For timing, the driver pins the reader to a different CPU when available. To reproduce the single-CPU setup below, run `taskset -c 5 python3 bench/log/run.py` with an available CPU number. With one CPU it runs `cat` at idle priority, so the reader does not routinely preempt a runnable writer. For each kept row `pipe-normal` repeats the first pass for Kova, phuslu and spdlog with a normal-priority reader on the writer's CPU. The last output column counts involuntary context switches per process. Pipe wall time includes stalls, not a guarantee of a continuously runnable reader.
 
+`overrides.kova` is separate from the round: it replaces every shared field on each line, to check that such lines keep their cost. Its header gives the commands.
+
 ## Libraries and differences
 
 - Kova `--release`: `std::log` with typed fields, a nested `fields` object, `with` for shared fields and an I/O task group for `many`. It escapes strings and resolves duplicate keys. It caches the calendar prefix, not the time. On a slow pipe the logger can time out and lose a line; this is not a durability test.
@@ -26,7 +28,7 @@ The destinations are `/dev/null`, a fresh or truncated tmpfs file and a blocking
 
 ## Measurements
 
-Kova `12a8519176`, Ryzen 5 8600G, Linux 7.2.13 x86-64. The writer and reader share CPU 5. One-minute load 1.95 → 1.61. Three passes through the lanes per row and destination. Wall runs from resuming the child before exec through exit. `wait4` counts total CPU across threads. Each process makes 200,000 calls except 10 million skipped calls and 1,024 kept calls for Quill immediate flush.
+Kova `f360c0a869` with this tree’s standard library, Ryzen 5 8600G, Linux 7.2.13 x86-64. The writer and reader share CPU 5. One-minute load 2.79 → 1.93. Three passes through the lanes per row and destination. Wall runs from resuming the child before exec through exit. `wait4` counts total CPU across threads. Each process makes 200,000 calls except 10 million skipped calls and 1,024 kept calls for Quill immediate flush.
 
 All 153 checks passed. Each synchronous logger and immediate flush made 256 successful writes for 256 kept lines, none on skip. Kova used `pwritev2` on null and pipes. On tmpfs each kept Kova check also made one unsuccessful `pwritev2` probe (`EOPNOTSUPP`), then used `write`. The first retry uses a duplicate of stderr. No other write failures. One startup poll per Rust process, no other polls. Buffered Quill used 5–9 writes. The bare write is a 110-byte preformatted buffer without a clock read; its CPU is not a component to subtract from another row.
 
@@ -36,37 +38,37 @@ All 153 checks passed. Each synchronous logger and immediate flush made 256 succ
 
 | Row | `/dev/null` | tmpfs | Pipe |
 | --- | ---: | ---: | ---: |
-| json | 787 / 704 spdlog | 1064 / 1043 spdlog | 977 / 861 spdlog |
-| shared | 806 / 701 spdlog | 1117 / 1046 spdlog | 1015 / 874 spdlog |
-| text | 815 / 674 spdlog | 1067 / 991 spdlog | 996 / 828 spdlog |
-| skip | 82.98 / 0.89 tracing | 82.78 / 0.89 microjson | 82.85 / 0.89 tracing |
-| many | 783 / 725 phuslu | 1050 / 1088 phuslu | 993 / 899 phuslu |
+| json | 762 / 704 spdlog | 1047 / 1025 spdlog | 954 / 862 spdlog |
+| shared | 783 / 699 spdlog | 1076 / 1048 spdlog | 1040 / 917 spdlog |
+| text | 795 / 679 spdlog | 1047 / 979 spdlog | 949 / 821 spdlog |
+| skip | 79.49 / 0.91 tracing | 82.40 / 0.93 tracing | 82.41 / 0.94 microjson |
+| many | 798 / 756 phuslu | 1044 / 1086 spdlog | 1020 / 923 phuslu |
 
-By CPU, **0 wins, 2 ties and 13 losses**. Kova has the lowest median peak RSS throughout, 520–676 KiB. Each cell below names the fastest synchronous peer by CPU and gives **Kova / peer CPU**. Lower is better. Ties use the unrounded ratio from 0.95 through 1.05.
+By CPU, **0 wins, 3 ties and 12 losses**. Kova has the lowest median peak RSS throughout, 540–676 KiB. Each cell below names the fastest synchronous peer by CPU and gives **Kova / peer CPU**. Lower is better. Ties use the unrounded ratio from 0.95 through 1.05.
 
 | Row | `/dev/null` | tmpfs | Pipe |
 | --- | ---: | ---: | ---: |
-| json | spdlog 1.12 (loss) | spdlog 1.02 (tie) | spdlog 1.13 (loss) |
-| shared | spdlog 1.15 (loss) | spdlog 1.07 (loss) | spdlog 1.16 (loss) |
-| text | spdlog 1.21 (loss) | spdlog 1.08 (loss) | spdlog 1.21 (loss) |
-| skip | microjson 92.81 (loss) | microjson 93.09 (loss) | microjson 93.05 (loss) |
-| many | phuslu 1.08 (loss) | phuslu 0.97 (tie) | phuslu 1.09 (loss) |
+| json | spdlog 1.08 (loss) | spdlog 1.02 (tie) | spdlog 1.11 (loss) |
+| shared | spdlog 1.12 (loss) | spdlog 1.03 (tie) | spdlog 1.13 (loss) |
+| text | spdlog 1.17 (loss) | spdlog 1.07 (loss) | spdlog 1.16 (loss) |
+| skip | tracing 87.54 (loss) | tracing 88.49 (loss) | microjson 88.01 (loss) |
+| many | phuslu 1.06 (loss) | spdlog 0.96 (tie) | phuslu 1.10 (loss) |
 
 For the two leading kept-line loggers: CPU ratios **Kova / phuslu** (typed fields and escaping), then **Kova / spdlog** (no general escaping or merging). On text, phuslu parses JSON back into console output.
 
 | Row | `/dev/null` | tmpfs | Pipe |
 | --- | ---: | ---: | ---: |
-| json | 1.061 / 1.117 | 0.969 / 1.020 | 1.069 / 1.135 |
-| shared | 1.079 / 1.150 | 0.988 / 1.068 | 1.097 / 1.163 |
-| text | 0.639 / 1.210 | 0.640 / 1.077 | 0.677 / 1.205 |
-| skip | 11.622 / 19.070 | 11.579 / 18.441 | 11.604 / 18.642 |
-| many | 1.083 / 1.029 | 0.969 / 0.964 | 1.094 / 1.053 |
+| json | 1.026 / 1.083 | 0.960 / 1.022 | 1.050 / 1.107 |
+| shared | 1.046 / 1.122 | 0.956 / 1.027 | 1.070 / 1.134 |
+| text | 0.613 / 1.169 | 0.606 / 1.068 | 0.637 / 1.158 |
+| skip | 10.939 / 18.001 | 11.073 / 17.653 | 11.118 / 17.890 |
+| many | 1.060 / 1.017 | 0.956 / 0.962 | 1.096 / 1.046 |
 
 ### Where the CPU goes
 
-* **Kept lines:** on null Kova uses 3,597 user instructions per JSON line vs phuslu's 2,737 and spdlog's 3,633. Shared fields add 531 instructions. Text takes 4,141 vs spdlog's 3,179. On a separate release build with `--internal-symbols`, `perf record -e cycles:u` on null puts 11–16% of kept samples in `Logger.emit`, 7% of JSON samples in float conversion (`kova_shortest`) and 8% of shared samples in map iteration.
-* **Skipped calls:** on null Kova takes 93× the fastest Rust macro and 12× phuslu. The three fields are built before `debug` checks the level and dropped afterwards. `field` and `Encoder.write_text` account for 34% of samples. Kova executes 1,246 instructions vs Rust's 20. With `if logger.enabled(log::Level.Debug)` around field construction and the call, Kova takes **0.28 vs 82.76 CPU ns/call** (6 instructions). The threshold is fixed; the compiler can simplify the loop. This separate `guard` control is not ranked.
-* **Pipe:** Kova uses `pwritev2(RWF_NOWAIT)` for bounded waiting. The counters do not isolate the syscall cost. With an idle reader Kova takes 3,599 user instructions per JSON line vs 3,597 on null.
+* **Kept lines:** on null Kova uses 3,224 user instructions per JSON line vs phuslu's 2,737 and spdlog's 3,633. Shared fields add 315 instructions. Text takes 3,526 vs spdlog's 3,179. On a separate release build with `--internal-symbols`, `perf record -e cycles:u` on null puts 13% of kept samples in `Logger.emit`, 8% of JSON samples in float conversion (`kova_shortest`) and 5% of shared samples in map iteration.
+* **Skipped calls:** on null Kova takes 88× the fastest Rust macro and 11× phuslu. The three fields are built before `debug` checks the level and dropped afterwards. `field` and `Encoder.write_text` account for 36% of samples. Kova executes 1,038 instructions vs Rust's 20. With `if logger.enabled(log::Level.Debug)` around field construction and the call, Kova takes **0.28 vs 79.26 CPU ns/call** (6 instructions). The threshold is fixed; the compiler can simplify the loop. This separate `guard` control is not ranked.
+* **Pipe:** Kova uses `pwritev2(RWF_NOWAIT)` for bounded waiting. The counters do not isolate the syscall cost. With an idle reader Kova takes 3,226 user instructions per JSON line vs 3,224 on null.
 
 ### Pipe scheduling control
 
@@ -74,10 +76,10 @@ The main results use `chrt -i 0 cat` for every lane. Here is the first pass pair
 
 | Row | Kova | phuslu | spdlog |
 | --- | ---: | ---: | ---: |
-| json | 1990 / 51,547 → 956 / 3 | 1833 / 45,303 → 881 / 513 | 1800 / 46,835 → 839 / 4 |
-| shared | 2035 / 52,342 → 987 / 6 | 1858 / 45,969 → 895 / 268 | 1779 / 48,235 → 848 / 5 |
-| text | 2063 / 52,708 → 982 / 4 | 2699 / 61,054 → 1465 / 646 | 1745 / 45,728 → 821 / 5 |
-| many | 1978 / 51,629 → 955 / 5 | 1798 / 44,789 → 871 / 248 | 1206 / 12,925 → 907 / 401 |
+| json | 1965 / 50,985 → 940 / 4 | 1804 / 44,624 → 888 / 573 | 1831 / 47,431 → 833 / 3 |
+| shared | 2132 / 52,081 → 996 / 4 | 1963 / 46,115 → 954 / 384 | 1887 / 46,869 → 891 / 3 |
+| text | 1966 / 50,898 → 934 / 5 | 2806 / 63,818 → 1461 / 456 | 1758 / 45,373 → 807 / 5 |
+| many | 1956 / 51,477 → 949 / 2 | 1800 / 44,355 → 877 / 595 | 1324 / 14,917 → 942 / 400 |
 
 ### All lanes
 
@@ -89,64 +91,64 @@ spdlog uses a known-safe format string. Kova and the other synchronous loggers t
 
 | Row | Lane | `/dev/null` | tmpfs | Pipe | Null cycles / instructions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| raw | write | 398 / 397 (388–403) / 1520 | 714 / 712 (684–718) / 1328 | 544 / 525 (521–542) / 1464 | 167 / 46.57 |
-| json | kova | 787 / 785 (780–786) / 676 | 1064 / 1061 (1056–1071) / 672 | 977 / 954 (935–956) / 664 | 1280 / 3597 |
-| json | phuslu | 744 / 740 (737–767) / 9892 | 1103 / 1095 (1093–1107) / 10040 | 918 / 892 (881–896) / 9960 | 1235 / 2737 |
-| json | zerolog | 937 / 932 (923–944) / 6456 | 1339 / 1330 (1315–1331) / 6576 | 1123 / 1097 (1087–1100) / 6496 | 2000 / 5374 |
-| json | zap | 1263 / 1256 (1256–1303) / 11744 | 1685 / 1674 (1664–1680) / 11768 | 1469 / 1441 (1441–1447) / 11572 | 3161 / 8296 |
-| json | slog | 2189 / 2179 (2165–2190) / 11828 | 2645 / 2634 (2602–2635) / 11940 | 2402 / 2373 (2371–2386) / 11872 | 6624 / 18106 |
-| json | tracing | 1544 / 1540 (1524–1552) / 2700 | 1920 / 1914 (1912–1967) / 2732 | 1745 / 1719 (1715–1758) / 2684 | 4510 / 15142 |
-| json | microjson | 923 / 921 (920–923) / 2540 | 1292 / 1288 (1280–1300) / 2576 | 1146 / 1123 (1121–1133) / 2584 | 2127 / 6639 |
-| json | spdlog | 704 / 703 (701–706) / 4376 | 1043 / 1040 (1018–1051) / 4528 | 861 / 841 (839–845) / 4528 | 1281 / 3633 |
-| shared | kova | 806 / 804 (803–811) / 540 | 1117 / 1114 (1112–1124) / 648 | 1015 / 987 (981–991) / 648 | 1359 / 4128 |
-| shared | phuslu | 750 / 745 (740–765) / 9960 | 1138 / 1128 (1122–1130) / 9972 | 928 / 900 (895–909) / 10036 | 1257 / 2782 |
-| shared | zerolog | 933 / 928 (923–930) / 6456 | 1368 / 1359 (1349–1363) / 6564 | 1135 / 1106 (1100–1114) / 6576 | 2013 / 5430 |
-| shared | zap | 1291 / 1286 (1261–1293) / 11768 | 1705 / 1694 (1694–1713) / 11896 | 1470 / 1438 (1438–1466) / 11560 | 3237 / 8414 |
-| shared | slog | 2197 / 2189 (2173–2234) / 11888 | 2647 / 2632 (2629–2657) / 11960 | 2411 / 2378 (2336–2384) / 11960 | 6665 / 18228 |
-| shared | tracing | 2204 / 2198 (2182–2239) / 2604 | 2680 / 2672 (2663–2673) / 2552 | 2459 / 2424 (2419–2440) / 2632 | 7032 / 22568 |
-| shared | microjson | 1116 / 1113 (1101–1136) / 2612 | 1542 / 1537 (1533–1553) / 2588 | 1364 / 1325 (1321–1340) / 2552 | 2841 / 8320 |
-| shared | spdlog | 701 / 699 (696–707) / 4528 | 1046 / 1043 (1040–1053) / 4552 | 874 / 849 (848–851) / 4392 | 1273 / 3657 |
-| text | kova | 815 / 813 (809–820) / 520 | 1067 / 1064 (1062–1069) / 540 | 996 / 982 (975–983) / 660 | 1384 / 4141 |
-| text | phuslu | 1281 / 1273 (1268–1285) / 11952 | 1676 / 1664 (1659–1673) / 11828 | 1489 / 1450 (1449–1465) / 11732 | 3176 / 9082 |
-| text | zerolog | 5707 / 5685 (5684–5714) / 12504 | 6119 / 6090 (6024–6123) / 12376 | 5905 / 5863 (5860–5874) / 12472 | 20159 / 64051 |
-| text | zap | 1495 / 1487 (1473–1502) / 11824 | 1894 / 1884 (1880–1896) / 11960 | 1656 / 1633 (1631–1646) / 11896 | 3945 / 9688 |
-| text | slog | 1293 / 1287 (1280–1296) / 6568 | 1675 / 1666 (1654–1673) / 6648 | 1485 / 1462 (1448–1469) / 6576 | 3271 / 9141 |
-| text | tracing | 1086 / 1083 (1065–1090) / 2528 | 1448 / 1444 (1429–1445) / 2536 | 1278 / 1262 (1250–1270) / 2604 | 2758 / 9052 |
-| text | spdlog | 674 / 672 (669–687) / 4452 | 991 / 988 (979–997) / 4544 | 828 / 815 (808–821) / 4372 | 1182 / 3179 |
-| skip | kova | 82.98 / 82.76 (82.56–83.01) / 660 | 82.78 / 82.57 (82.40–82.74) / 676 | 82.85 / 82.61 (82.03–82.64) / 540 | 323 / 1246 |
-| skip | phuslu | 7.15 / 7.12 (7.11–7.18) / 6136 | 7.16 / 7.13 (7.10–7.14) / 6196 | 7.15 / 7.12 (7.06–7.14) / 6136 | 27.17 / 101 |
-| skip | zerolog | 7.15 / 7.12 (7.10–7.17) / 6320 | 7.15 / 7.12 (7.11–7.68) / 6324 | 7.14 / 7.11 (7.09–7.33) / 6264 | 27.17 / 114 |
-| skip | zap | 56.18 / 55.94 (55.23–56.18) / 11608 | 55.50 / 55.26 (55.03–56.07) / 11324 | 56.90 / 56.65 (56.55–56.73) / 11688 | 215 / 896 |
-| skip | slog | 17.36 / 17.30 (17.29–17.36) / 6388 | 17.44 / 17.39 (17.29–17.67) / 6456 | 17.36 / 17.28 (17.26–17.50) / 6456 | 67.19 / 147 |
-| skip | tracing | 0.89 / 0.89 (0.89–0.90) / 2608 | 0.90 / 0.89 (0.89–0.91) / 2560 | 0.89 / 0.89 (0.89–0.90) / 2528 | 3.29 / 20.03 |
-| skip | microjson | 0.90 / 0.89 (0.88–0.97) / 2512 | 0.89 / 0.89 (0.88–0.97) / 2616 | 0.89 / 0.89 (0.89–0.98) / 2560 | 3.29 / 20.03 |
-| skip | spdlog | 4.35 / 4.34 (4.32–4.52) / 4260 | 4.49 / 4.48 (4.41–4.55) / 4268 | 4.45 / 4.43 (4.43–4.46) / 4132 | 16.87 / 58.27 |
-| many | kova | 783 / 781 (780–781) / 648 | 1050 / 1047 (1045–1051) / 544 | 993 / 955 (954–963) / 600 | 1266 / 3597 |
-| many | phuslu | 725 / 720 (715–724) / 9840 | 1088 / 1080 (1078–1097) / 9908 | 899 / 873 (871–885) / 9844 | 1188 / 2737 |
-| many | zerolog | 927 / 922 (920–933) / 6392 | 1352 / 1344 (1326–1345) / 6456 | 1121 / 1094 (1082–1096) / 6440 | 1988 / 5375 |
-| many | zap | 1294 / 1287 (1274–1299) / 11948 | 1696 / 1686 (1681–1711) / 11752 | 1471 / 1443 (1443–1476) / 11956 | 3201 / 8349 |
-| many | slog | 2201 / 2193 (2191–2268) / 11960 | 2650 / 2636 (2625–2659) / 12088 | 2410 / 2380 (2365–2392) / 12068 | 6706 / 18191 |
-| many | tracing | 1599 / 1593 (1592–1618) / 3876 | 2005 / 1998 (1978–2013) / 3860 | 1852 / 1826 (1819–1856) / 3868 | 4595 / 15281 |
-| many | microjson | 995 / 991 (984–991) / 2956 | 1368 / 1363 (1346–1379) / 2892 | 1210 / 1185 (1184–1210) / 2880 | 2252 / 6674 |
-| many | spdlog | 761 / 758 (758–760) / 4628 | 1090 / 1086 (1084–1090) / 4648 | 927 / 907 (906–908) / 4644 | 1347 / 3681 |
-| guard | kova | 0.28 / 0.28 (0.27–0.28) / 676 | 0.27 / 0.27 (0.27–0.28) / 672 | 0.28 / 0.27 (0.27–0.27) / 676 | 1.01 / 6.00 |
+| raw | write | 388 / 387 (385–387) / 1396 | 681 / 679 (677–689) / 1396 | 546 / 527 (520–528) / 1456 | 166 / 46.58 |
+| json | kova | 762 / 760 (750–761) / 596 | 1047 / 1043 (1033–1051) / 596 | 954 / 932 (930–940) / 648 | 1187 / 3224 |
+| json | phuslu | 746 / 740 (735–745) / 9976 | 1095 / 1087 (1075–1112) / 9976 | 913 / 888 (874–888) / 9952 | 1247 / 2737 |
+| json | zerolog | 926 / 919 (917–923) / 6392 | 1333 / 1324 (1318–1333) / 6456 | 1110 / 1084 (1077–1112) / 6496 | 1962 / 5375 |
+| json | zap | 1280 / 1273 (1243–1283) / 11820 | 1688 / 1678 (1674–1678) / 11704 | 1475 / 1446 (1435–1457) / 11560 | 3176 / 8332 |
+| json | slog | 2166 / 2157 (2152–2171) / 11888 | 2594 / 2579 (2566–2583) / 12216 | 2358 / 2326 (2325–2344) / 11832 | 6561 / 18089 |
+| json | tracing | 1549 / 1544 (1541–1555) / 2688 | 1913 / 1906 (1895–1923) / 2668 | 1748 / 1721 (1716–1751) / 2764 | 4522 / 15145 |
+| json | microjson | 927 / 923 (916–926) / 2552 | 1293 / 1289 (1274–1293) / 2644 | 1138 / 1114 (1111–1125) / 2612 | 2156 / 6639 |
+| json | spdlog | 704 / 701 (694–704) / 4324 | 1025 / 1021 (1020–1046) / 4452 | 862 / 842 (833–843) / 4408 | 1292 / 3633 |
+| shared | kova | 783 / 781 (773–805) / 664 | 1076 / 1072 (1072–1097) / 664 | 1040 / 1011 (996–1023) / 648 | 1266 / 3539 |
+| shared | phuslu | 753 / 746 (740–750) / 10024 | 1131 / 1121 (1118–1129) / 10036 | 975 / 945 (934–954) / 9952 | 1262 / 2782 |
+| shared | zerolog | 936 / 929 (925–936) / 6568 | 1383 / 1373 (1368–1402) / 6580 | 1180 / 1150 (1142–1157) / 6444 | 2000 / 5431 |
+| shared | zap | 1284 / 1275 (1275–1281) / 11560 | 1730 / 1718 (1699–1797) / 11564 | 1567 / 1533 (1509–1536) / 11752 | 3220 / 8411 |
+| shared | slog | 2197 / 2188 (2168–2207) / 11696 | 2622 / 2608 (2606–2695) / 12088 | 2506 / 2469 (2441–2477) / 11764 | 6659 / 18267 |
+| shared | tracing | 2171 / 2165 (2157–2178) / 2524 | 2678 / 2670 (2640–2737) / 2552 | 2567 / 2528 (2519–2572) / 2604 | 6892 / 22575 |
+| shared | microjson | 1108 / 1104 (1101–1105) / 2608 | 1586 / 1579 (1535–1595) / 2516 | 1442 / 1399 (1394–1410) / 2616 | 2825 / 8327 |
+| shared | spdlog | 699 / 696 (691–703) / 4400 | 1048 / 1044 (1038–1088) / 4524 | 917 / 891 (891–895) / 4540 | 1268 / 3657 |
+| text | kova | 795 / 792 (777–811) / 600 | 1047 / 1042 (1034–1042) / 648 | 949 / 934 (932–934) / 544 | 1241 / 3526 |
+| text | phuslu | 1298 / 1291 (1281–1333) / 11760 | 1738 / 1719 (1713–1730) / 11960 | 1490 / 1467 (1461–1479) / 11904 | 3188 / 9037 |
+| text | zerolog | 5700 / 5676 (5620–5777) / 12548 | 6042 / 6015 (5997–6069) / 12472 | 5868 / 5825 (5795–5834) / 12332 | 20004 / 63932 |
+| text | zap | 1480 / 1471 (1454–1486) / 11828 | 1905 / 1893 (1873–1936) / 11704 | 1671 / 1644 (1625–1704) / 11640 | 3905 / 9667 |
+| text | slog | 1285 / 1277 (1277–1315) / 6648 | 1678 / 1667 (1660–1683) / 6580 | 1488 / 1466 (1447–1472) / 6520 | 3275 / 9191 |
+| text | tracing | 1085 / 1082 (1070–1095) / 2600 | 1454 / 1449 (1439–1457) / 2560 | 1270 / 1253 (1244–1282) / 2564 | 2750 / 9053 |
+| text | spdlog | 679 / 677 (675–681) / 4364 | 979 / 975 (975–985) / 4536 | 821 / 807 (806–808) / 4544 | 1186 / 3179 |
+| skip | kova | 79.49 / 79.26 (79.07–79.41) / 660 | 82.40 / 82.15 (81.68–83.27) / 676 | 82.41 / 82.20 (79.13–82.24) / 660 | 310 / 1038 |
+| skip | phuslu | 7.29 / 7.25 (7.12–7.28) / 6264 | 7.45 / 7.42 (7.40–7.44) / 6200 | 7.43 / 7.39 (7.35–7.47) / 6184 | 27.18 / 101 |
+| skip | zerolog | 7.22 / 7.17 (7.11–7.38) / 6200 | 7.45 / 7.41 (7.38–7.42) / 6264 | 7.49 / 7.45 (7.44–7.47) / 6324 | 27.17 / 114 |
+| skip | zap | 56.15 / 55.90 (55.13–56.33) / 11532 | 57.98 / 57.67 (57.66–57.84) / 11684 | 57.95 / 57.68 (57.61–57.77) / 11240 | 216 / 891 |
+| skip | slog | 17.61 / 17.54 (17.29–17.63) / 6456 | 18.10 / 18.04 (17.96–18.11) / 6456 | 18.05 / 17.95 (17.93–18.06) / 6392 | 67.21 / 147 |
+| skip | tracing | 0.91 / 0.91 (0.89–0.97) / 2564 | 0.93 / 0.93 (0.92–0.94) / 2604 | 1.00 / 1.00 (0.94–1.02) / 2596 | 3.29 / 20.03 |
+| skip | microjson | 0.91 / 0.91 (0.89–0.93) / 2560 | 0.94 / 0.93 (0.93–0.98) / 2540 | 0.94 / 0.93 (0.93–0.94) / 2568 | 3.29 / 20.03 |
+| skip | spdlog | 4.42 / 4.40 (4.36–4.51) / 4300 | 4.67 / 4.65 (4.48–4.69) / 4196 | 4.62 / 4.59 (4.59–4.63) / 4256 | 16.92 / 58.27 |
+| many | kova | 798 / 796 (795–798) / 544 | 1044 / 1040 (1033–1043) / 596 | 1020 / 985 (949–989) / 540 | 1188 / 3224 |
+| many | phuslu | 756 / 751 (746–753) / 9824 | 1096 / 1088 (1086–1103) / 9848 | 923 / 898 (877–908) / 9844 | 1193 / 2737 |
+| many | zerolog | 962 / 955 (952–966) / 6432 | 1342 / 1333 (1314–1337) / 6452 | 1156 / 1131 (1084–1131) / 6316 | 1972 / 5376 |
+| many | zap | 1324 / 1318 (1316–1342) / 11880 | 1732 / 1720 (1699–1726) / 11700 | 1538 / 1510 (1477–1534) / 11768 | 3175 / 8343 |
+| many | slog | 2308 / 2297 (2287–2314) / 11960 | 2602 / 2587 (2582–2593) / 11960 | 2493 / 2462 (2461–2465) / 12212 | 6732 / 18277 |
+| many | tracing | 1694 / 1687 (1640–1698) / 3900 | 2003 / 1994 (1962–2003) / 3916 | 1882 / 1854 (1832–1884) / 3856 | 4626 / 15281 |
+| many | microjson | 1035 / 1031 (1026–1034) / 2960 | 1360 / 1355 (1343–1357) / 2852 | 1260 / 1234 (1232–1257) / 2848 | 2251 / 6674 |
+| many | spdlog | 785 / 782 (775–813) / 4628 | 1086 / 1081 (1079–1096) / 4696 | 963 / 942 (941–957) / 4628 | 1347 / 3681 |
+| guard | kova | 0.28 / 0.28 (0.28–0.30) / 676 | 0.28 / 0.28 (0.28–0.28) / 520 | 0.28 / 0.28 (0.28–0.28) / 716 | 1.00 / 6.00 |
 
 ### Quill with immediate flush
 
 | Row | Lane | `/dev/null` | tmpfs | Pipe | Null cycles / instructions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| json | quill | 532910 / 75642 (74804–76514) / 4944 | 532512 / 76063 (75456–76247) / 5036 | 533989 / 76227 (76096–78256) / 4948 | 15830 / 11553 |
-| shared | quill | 532325 / 75641 (75076–77371) / 5064 | 532961 / 75979 (74898–77597) / 5060 | 533818 / 76521 (76163–76686) / 5016 | 15788 / 11571 |
-| text | quill | 531411 / 73133 (71941–74508) / 4900 | 532763 / 75639 (74361–76326) / 5040 | 533935 / 76770 (76531–77280) / 5032 | 15049 / 10679 |
-| skip | quill | 1.38 / 1.36 (1.35–1.52) / 4692 | 1.44 / 1.42 (1.40–1.44) / 4644 | 1.40 / 1.38 (1.37–1.44) / 4776 | 5.06 / 23.27 |
-| many | quill | 72695 / 72102 (71828–72322) / 5908 | 72983 / 72404 (72353–72683) / 5924 | 72876 / 71797 (71667–71979) / 5924 | 8748 / 10328 |
+| json | quill | 532681 / 75743 (74895–76365) / 4964 | 532346 / 76031 (74385–76067) / 5016 | 533431 / 75226 (75115–79104) / 5048 | 15811 / 11633 |
+| shared | quill | 533140 / 75779 (74226–77911) / 5024 | 532616 / 74275 (73993–80090) / 5056 | 533701 / 78535 (75735–79509) / 5080 | 15969 / 11587 |
+| text | quill | 532103 / 74477 (72134–75221) / 5056 | 533580 / 76494 (76288–77641) / 4964 | 532861 / 77949 (76416–78024) / 5028 | 15579 / 10812 |
+| skip | quill | 1.42 / 1.40 (1.35–1.46) / 4776 | 1.47 / 1.45 (1.43–1.50) / 4692 | 1.50 / 1.48 (1.45–1.52) / 4692 | 5.18 / 23.27 |
+| many | quill | 72951 / 71936 (71197–72385) / 5924 | 73078 / 72395 (72378–73184) / 5924 | 72926 / 71835 (71628–71908) / 5908 | 8383 / 10319 |
 
 ### Quill asynchronous and buffered
 
 | Row | Lane | `/dev/null` | tmpfs | Pipe | Null cycles / instructions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| json | async | 255 / 253 (252–253) / 15636 | 308 / 306 (303–309) / 15596 | 295 / 275 (275–277) / 17036 | 813 / 3349 |
-| shared | async | 264 / 262 (257–263) / 15640 | 323 / 321 (321–322) / 16640 | 309 / 286 (281–286) / 16972 | 827 / 3356 |
-| text | async | 218 / 216 (212–217) / 15228 | 250 / 248 (243–248) / 15304 | 242 / 229 (228–235) / 16236 | 668 / 2596 |
-| skip | async | 1.45 / 1.43 (1.36–1.48) / 4784 | 1.39 / 1.37 (1.37–1.45) / 4692 | 1.41 / 1.38 (1.38–1.39) / 4812 | 5.10 / 23.27 |
-| many | async | 310 / 307 (304–316) / 24884 | 363 / 360 (355–374) / 24956 | 346 / 326 (324–327) / 24868 | 857 / 3407 |
+| json | async | 265 / 263 (259–264) / 15596 | 315 / 312 (311–317) / 16520 | 299 / 279 (275–286) / 16700 | 826 / 3349 |
+| shared | async | 263 / 261 (258–268) / 15492 | 328 / 326 (320–340) / 16596 | 321 / 296 (294–301) / 17132 | 830 / 3356 |
+| text | async | 217 / 216 (212–217) / 15120 | 246 / 244 (240–246) / 15332 | 242 / 228 (227–232) / 16284 | 671 / 2601 |
+| skip | async | 1.44 / 1.42 (1.38–1.50) / 4628 | 1.46 / 1.44 (1.37–1.48) / 4756 | 1.46 / 1.44 (1.43–1.44) / 4768 | 5.11 / 23.27 |
+| many | async | 330 / 326 (314–328) / 24948 | 363 / 360 (360–361) / 24964 | 360 / 338 (338–339) / 24964 | 874 / 3412 |

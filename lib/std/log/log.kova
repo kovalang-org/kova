@@ -169,7 +169,7 @@ fn (line: mut Line)->pair(f: Field, json: bool) {
         }
         Value.Integer => line->integer(f.value.n, f.value.negative)
         Value.Float => line->float(f.value.n, f.value.single)
-        Value.Small => line->fragment(String.over(f.value.bytes[..<f.value.size]), json)
+        Value.Small => line->fragment(String.over(f.value.text.bytes[..<f.value.text.size]), json)
         Value.Json => line->fragment(f.value.text, json)
     }
 }
@@ -185,35 +185,57 @@ fn (line: mut Line)->fragment(s: String, json: bool) {
 }
 
 fn (line: mut Line)->text_field(body: String) {
-    if !bare(body) {
-        line->put("\"")
-        line->put(body)
-        line->put("\"")
-    } else if body.contains("\\") {
-        line->put(body.replace_all("\\\\", "\\"))
-    } else {
-        line->put(body)
+    match spelling(body) {
+        Spelling.Bare => line->put(body)
+        Spelling.Backslashes => line->put(body.replace_all("\\\\", "\\"))
+        Spelling.Quoted => {
+            line->put("\"")
+            line->put(body)
+            line->put("\"")
+        }
     }
 }
 
-fn bare(body: String) bool {
+enum Spelling {
+    Bare,
+    Backslashes,
+    Quoted,
+}
+
+// The body is already escaped: the only literal ASCII whitespace left is space.
+fn spelling(body: String) Spelling {
+    if body.len() == 0 {
+        return Spelling.Quoted
+    }
+    var form = Spelling.Bare
+    var wide = false
     var i: usize = 0
     for i < body.len() {
-        if body[i] == '=' {
-            return false
+        let b: u8 = body[i]
+        if b == '=' || b == ' ' {
+            return Spelling.Quoted
         }
-        if body[i] == '\\' {
+        if b >= 0x80 {
+            wide = true
+        } else if b == '\\' {
             i += 1
             if body[i] != '\\' {
-                return false
+                return Spelling.Quoted
             }
+            form = Spelling.Backslashes
         }
         i += 1
     }
-    for word in body.words() {
-        return word.len() == body.len()
+    if wide {
+        for word in body.words() {
+            if word.len() == body.len() {
+                return form
+            }
+            break
+        }
+        return Spelling.Quoted
     }
-    return false
+    return form
 }
 
 fn (line: mut Line)->float(v: f64, single: bool) {
@@ -282,12 +304,15 @@ fn (log: Logger).emit(level: Level, message: String, fields: []Field, io: std::I
         line->put("  ")
         line->string(message, false)
     }
+    // Until a later field has supplied a value, no key ahead can have been written yet.
+    var replaced = false
     var first = true
     for entry in log.shared.entries() {
         line->separator(json, first)
         first = false
         let i: ?usize = last(fields, entry.key)
         if i != null {
+            replaced = true
             line->pair(fields[i], json)
         } else {
             line->put(entry.value)
@@ -295,8 +320,11 @@ fn (log: Logger).emit(level: Level, message: String, fields: []Field, io: std::I
     }
     for i, f in fields {
         if (
-            (log.shared.len() != 0 && log.shared.contains(f.key))
-            || last(fields[..<i], f.key) != null
+            replaced
+            && (
+                (log.shared.len() != 0 && log.shared.contains(f.key))
+                || last(fields[..<i], f.key) != null
+            )
         ) {
             continue
         }
@@ -304,6 +332,7 @@ fn (log: Logger).emit(level: Level, message: String, fields: []Field, io: std::I
         first = false
         let j: ?usize = last(fields[(i + 1)..], f.key)
         if j != null {
+            replaced = true
             line->pair(fields[i + 1 + j], json)
         } else {
             line->pair(f, json)
