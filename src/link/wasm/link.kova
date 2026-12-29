@@ -10,11 +10,12 @@
 // function has one type in all objects, whether or not anything calls it: a call of another type is
 // a trap when it is reached.
 //
-// Functions and types are written in the order of the objects and of what is in each, data too
-// within one alignment; imports and the table's functions as they are met from the exports on. So
-// equal inputs give equal bytes.
+// Types and functions start in input order, as does data within each alignment. Grouping functions
+// preserves input order within each group. Imports and table slots follow the traversal from the
+// exports. Equal inputs give equal bytes.
 
 import std
+import std::math
 import kova_compiler::image
 import kova_compiler::link
 
@@ -29,6 +30,8 @@ pub struct Options {
     pub maximum_pages: ?u32 = null,
     // Whether the module names its functions, for a debugger and for traces.
     pub names: bool = false,
+    // Group functions by type from this many live definitions on.
+    pub group_at: ?usize = null,
 }
 
 // Names that the linker defines, unless an object does.
@@ -393,19 +396,58 @@ fn (l: mut Linker)->reach_symbol(objects: []Object, object: u32, symbol: u32) !R
     return Refusal.Undefined{ object: o.name.clone(), name: o.text(o.symbols[usize(symbol)].name) }
 }
 
+// A u32 length has 0 to 32 leading zeros. Fewer means a larger body, before relocation.
+const SIZE_GROUPS: usize = 33
+
+fn (l: Linker).code_group(objects: []Object, c: ChunkRef) usize {
+    let f: Function = objects[usize(c.object)].functions[usize(c.index)]
+    return (
+        usize(l.type_id(c.object, f.type_index)) * SIZE_GROUPS
+        + math::leading_zeros(f.chunk.bytes.len)
+    )
+}
+
+// Keep one-byte call indices. Count by type and size, then fill each group in input order.
+fn (l: mut Linker)->group_code(objects: []Object) {
+    let first: usize = 128 - math::min(usize(128), l.imports.len())
+    if first >= l.code.len() {
+        return
+    }
+    let original: List<ChunkRef> = l.code[first..].clone()
+    var next = List<usize>.filled(l.kinds.len() * SIZE_GROUPS, 0)
+    for c in original {
+        next[l.code_group(objects, c)] += 1
+    }
+    var at: usize = first
+    for i in 0..<next.len() {
+        let count: usize = next[i]
+        next[i] = at
+        at += count
+    }
+    for c in original {
+        let id: usize = l.code_group(objects, c)
+        let i: usize = next[id]
+        next[id] += 1
+        l.code[i] = c
+        l.indices[l.functions[usize(c.object)] + usize(c.index)] = u32(l.imports.len() + i)
+    }
+}
+
 // Gives each function its index, each piece of data its address, and from them each symbol its
 // number.
 fn (l: mut Linker)->place(objects: []Object, options: Options) !Refusal {
-    var next = u32(l.imports.len())
     for i, o in objects {
         for k in 0..<o.functions.len() {
             let row: usize = l.functions[i] + k
             if l.indices[row] != NONE {
-                l.indices[row] = next
-                next += 1
+                l.indices[row] = u32(l.imports.len() + l.code.len())
                 l.code->push(ChunkRef{ object: u32(i), index: u32(k), is_data: false })
             }
         }
+    }
+    let minimum: ?usize = options.group_at
+    if minimum != null && l.code.len() >= minimum {
+        l->group_code(objects)
     }
     var at: u64 = align_up(u64(options.stack_size), 4)
     if at > u64(u32.MAX) {

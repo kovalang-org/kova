@@ -369,6 +369,69 @@ test "locals of one type that stand together are written once" {
     testing::expect(hex(o.view(o.functions[0].chunk.bytes)) == "03027f017c017f0b")
 }
 
+// One import and 127 getters have one-byte indices. After them, `act` comes first by type, then
+// `run` by size. The two constants stay in order. Compare with that order as input.
+fn grouped_program(ordered: bool) Object {
+    var o = Object.new("order.o")
+    let action: u32 = o->function_type([], [])
+    let getter: u32 = o->function_type([], [ValueType.I32])
+    let page: u32 = o->import_function("page", action, "js", "page")
+    for i in 0..<127 {
+        let f: u32 = o->function("f${i}", getter, Binding.Global)
+        o->define_function(f, constant(i64(i)))
+        o->export_function(f, "f${i}")
+    }
+    let run: u32 = o->function("run", getter, Binding.Global)
+    let other: u32 = o->function("other", getter, Binding.Global)
+    let last: u32 = o->function("last", getter, Binding.Global)
+    let act: u32 = o->function("act", action, Binding.Local)
+    o->export_function(last, "last")
+    o->export_function(run, "run")
+    o->export_function(other, "other")
+    var call = Body.new()
+    call.bytes->append([0, 0x10])
+    call->put_field(Field.FunctionIndexLeb, page, 0)
+    call.bytes->push(0x0b)
+    if ordered {
+        o->define_function(act, call)
+    } else {
+        o->define_function(other, constant(7))
+        o->define_function(last, constant(8))
+    }
+    // run: act(); return &act
+    var body = Body.new()
+    body.bytes->append([0, 0x10])
+    body->put_field(Field.FunctionIndexLeb, act, 0)
+    body.bytes->push(0x41)
+    body->put_field(Field.TableIndexSleb, act, 0)
+    body.bytes->push(0x0b)
+    var trail = Trail.new()
+    trail->start("run")
+    trail->call("order.kova", 3, 1)
+    trail->call("order.kova", 4, 5)
+    body.trail->append(trail.bytes[0..])
+    o->define_function(run, body)
+    if ordered {
+        o->define_function(other, constant(7))
+        o->define_function(last, constant(8))
+    } else {
+        o->define_function(act, call)
+    }
+    return o
+}
+
+test "grouping by type and size moves calls, table entries, exports, names and source places together" {
+    let objects: [_]Object = [grouped_program(false)]
+    let expected: List<u8> = try link_objects([grouped_program(true)], with_names())
+    var options: Options = with_names()
+    let original: List<u8> = try link_objects(objects, options)
+    testing::expect(hex(original) != hex(expected))
+    options.group_at = 132
+    testing::expect(hex(try link_objects(objects, options)) == hex(original))
+    options.group_at = 131
+    testing::expect(hex(try link_objects(objects, options)) == hex(expected))
+}
+
 test "a source map says where each call is once its fields are short" {
     var o = Object.new("calls.o")
     let action: u32 = o->function_type([], [])
