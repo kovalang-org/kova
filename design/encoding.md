@@ -41,7 +41,7 @@ let order = try json::deserialize<Order>(own text)
 - **The marks are the compiler's.** An unknown mark is `unknown-mark`, and another language's form (`#rename`, `#serde(…)`, `#[serde(…)]`, `#skip`, `#default`, `#flatten`, `#tag`, `omit_default`, `with:`) is named in the error. `#library::name` is kept free for marks a library may declare later.
 - **The functions are written during compilation, never into the repo.** The signature is known in the declaration pass, so callers are checked against it; the body is written the first time a build reaches it, as ordinary Kova in its type's file (its imports, its module, private fields), and checked by the ordinary checker. A field written with a type alias needs no extra import for the alias's target: the compiler resolves it where the alias is declared. `kova doc --src Order.serialize` shows the written body. A type whose marks or field types have an error gets no body.
 - **An error in written code is the compiler's bug** (`written-bug`): shown once, at the type, naming the function and the line it wrote; the way around it is a hand-written function.
-- **The written code is one call a field**, `serde::write_field(mut s, "qty", v.qty)` and `serde::read_field<T>(mut d, "qty")`, each using the value's own function, so `std` holds one function for every type, not an instance a type ([the shape](#the-shape-of-a-types-two-functions)). A `u8`, bytes and a map are read in place by a helper and written by their shape. When a helper takes a typed scalar reader, the compiler passes `T.deserialize`.
+- **The writer calls the field's own `serialize` directly** after `s->field("qty")`, so it needn't pass each value through an interface ([the shape](#the-shape-of-a-types-two-functions)). It uses `serde::write_field` when the receiver may be null or the method is private to another module. The reader calls `serde::read_field<T>(mut d, "qty")`. A `u8`, bytes and a map are read in place by a helper and written by their shape. When a helper takes a typed scalar reader, the compiler passes `T.deserialize`.
 
 ## The walk: `std::serde`
 
@@ -125,9 +125,12 @@ fn Line.deserialize(d: mut serde::Deserializer) Line!serde::DeserializeError {
 
 fn (v: Line).serialize(s: mut serde::Serializer) !serde::SerializeError {
     try s->begin_struct(3)
-    try serde::write_field(mut s, "sku", v.sku)
-    try serde::write_field(mut s, "qty", v.qty)
-    try serde::write_field(mut s, "tags", v.tags)
+    try s->field("sku")
+    try v.sku.serialize(mut s)
+    try s->field("qty")
+    try v.qty.serialize(mut s)
+    try s->field("tags")
+    try v.tags.serialize(mut s)
     try s->end_struct()
 }
 ```
@@ -135,7 +138,7 @@ fn (v: Line).serialize(s: mut serde::Serializer) !serde::SerializeError {
 - A field with a default is given by the literal's `..` and set after it where its key was read; a `?T = null` and a `serde::Presence` are their slots.
 - `omit_null`: the count is `9 + usize(v.note != null)` and the field written under `if v.note != null`.
 - An enum with fields reads its tag first, `serde::tag(mut d, "type")`, so a late tag is found, then a `match` on it, an arm a variant; a value no variant has is `UnknownTag`.
-- Measured on a 300-type project, every type reached, in a release build of `kova`: a type's two functions cost `kova check` 0.34 ms and 0.21 MiB, and 703 lines of development C. A batch of 20,000 records written and read back 20 times (`--release`) takes 1.36 s, against 1.39 s with two calls a field (the key, then the value).
+- In an earlier compiler that emitted C and used `write_field` for every serializable field, measured on a 300-type project with every type reached: a type's two functions cost `kova check` 0.34 ms and 0.21 MiB, and 703 lines of development C. A batch of 20,000 records written and read back 20 times (`--release`) takes 1.36 s, against 1.39 s with two calls a field (the key, then the value).
 
 ## `std::json`
 
@@ -365,7 +368,7 @@ Why A: formatting is for display; `json::serialize` is the fallible wire API. Co
 
 ### Question 317: one helper writes a field, its value any `serde::Serialize`
 
-A type's `serialize`, written or by hand, writes each field's key and value in one call; the question is that call's shape.
+A hand-written `serialize` can write each field's key and value in one call; the question is that call's shape.
 ```kova
 try serde::write_field(mut s, "id", v.id)        // A: any type that implements serde::Serialize
 try serde::field_u64(mut s, "id", v.id)          // B: a helper a built-in type; a struct's field two calls
