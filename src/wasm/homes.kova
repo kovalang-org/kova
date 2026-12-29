@@ -54,6 +54,8 @@ struct Position {
 
 pub struct Homes {
     optimise: bool = false,
+    // A panic or call can read the caller's place without naming its graph input.
+    inherits: bool = false,
     positions: List<Position> = List<Position>.new(),
     rows: List<Uses> = List<Uses>.new(),
     lanes: List<CallResult> = List<CallResult>.new(),
@@ -133,6 +135,7 @@ struct Reader {
 }
 
 pub fn (h: mut Homes)->build(g: core::Graph, p: core::Payloads, ix: core::Index, s: Structure) {
+    h.inherits = false
     // The order of siblings need not be that of their instructions or of reverse postorder.
     refill(mut h.positions, g.block_rows().len(), Position{ .. })
     for i, step in s.steps {
@@ -216,7 +219,9 @@ fn (h: mut Homes)->term(g: core::Graph, p: core::Payloads, ix: core::Index, bloc
             }
         }
         core::Term.Panic => {
-            let reason: core::PanicReason = p.panic_payload(term.payload).reason
+            let panic_row: core::PanicRow = p.panic_payload(term.payload)
+            h.inherits = h.inherits || own_place(p, panic_row.site, false) == null
+            let reason: core::PanicReason = panic_row.reason
             match reason {
                 core::PanicReason.Message, core::PanicReason.InlineMessage => {}
                 core::PanicReason.Dynamic => h->reads(reason.address, by)
@@ -487,7 +492,7 @@ fn (h: mut Homes)->operands(
                 h->reads(op.byte, by)
             }
         }
-        core::Op.Call => h->reads_all(p, op.call, by)
+        core::Op.Call => h->private_args(p, op.call, by)
         core::Op.RuntimeCall => {
             let copy: ?Copy = constant_copy(g, p, ix, op.call)
             if copy != null {
@@ -498,7 +503,7 @@ fn (h: mut Homes)->operands(
         }
         core::Op.ForeignCall => h->reads_all(p, op.call, by)
         core::Op.CallIndirect => {
-            h->reads_all(p, op.call, by)
+            h->private_args(p, op.call, by)
             h->reads(op.code, by)
         }
         core::Op.Select => {
@@ -537,6 +542,11 @@ fn (h: mut Homes)->copies(dest: core::ValueId, source: core::ValueId, bytes: u32
         h->reads(dest, by)
         h->reads(source, by)
     }
+}
+
+fn (h: mut Homes)->private_args(p: core::Payloads, call: core::CallId, by: Reader) {
+    h.inherits = h.inherits || own_place(p, p.call(call).site, true) == null
+    h->reads_all(p, call, by)
 }
 
 fn (h: mut Homes)->reads_all(p: core::Payloads, call: core::CallId, by: Reader) {

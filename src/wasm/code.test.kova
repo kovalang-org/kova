@@ -2,7 +2,9 @@ import std::hex
 import std::testing
 import kova_compiler::core
 import kova_compiler::image
+import kova_compiler::link
 import kova_compiler::link::wasm
+import kova_compiler::mir
 
 fn started() Code {
     var c = Code.new()
@@ -23,6 +25,13 @@ test "a value set and read at once stays on the stack" {
     c->get(1)
     c->get(2)
     testing::expect(hex::encode(c.bytes) == "22ac02210220012002")
+    // A deferred call has no bytes yet but still separates a set and get.
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    c.bytes->clear()
+    c->set(1)
+    c->inherited_call(try out->name("kova", "app::callee"), 0, 0)
+    c->get(1)
+    testing::expect(hex::encode(c.bytes) == "21012001")
     // One `set` can't become two.
     c.bytes->clear()
     c->set(1)
@@ -65,18 +74,18 @@ test "a fragment has its types, its locals and its instructions" {
     c->address(c->text("hi"), false)
     c->op(DROP)
     c->op(END)
-    c->finish(mut out, try out->name("kova", "app::f"), false)
+    c->finish(mut out, try out->name("kova", "app::f"), false, false)
     let f: image::Fragment = out.rows.fragments()[0]
     let code: image::Section = out.rows.sections(f)[0]
-    testing::expect(hex::encode(out.bytes(code.bytes)) == "017f0000017f01017c1011411a0b")
+    testing::expect(hex::encode(out.bytes(code.bytes)) == "017f0000017f0001017c1011411a0b")
     testing::expect(out.bytes(out.rows.sections(f)[1].bytes) == "hi\0".bytes())
     let own_range: ?image::Range = out.rows.symbols(f)[0].range()
-    testing::expect(own_range != null && own_range.offset == 6 && own_range.size == 8)
+    testing::expect(own_range != null && own_range.offset == 7 && own_range.size == 8)
     var said = ""
     for x in out.rows.fixups(f) {
         said->append(" ${x.kind}@${x.offset}+${x.addend}")
     }
-    testing::expect(said == " 2@10+3 3@11+0 6@12+0")
+    testing::expect(said == " 2@11+3 3@12+0 6@13+0")
 }
 
 test "release reuses low locals first and starts each function empty" {
@@ -95,4 +104,71 @@ test "release reuses low locals first and starts each function empty" {
     c->give_back(t, 63)
     c->start([], [])
     testing::expect(c->local(t) == 0)
+}
+
+// Compare with spelling the final calls by hand. Even a stray diagnostic changes the module.
+fn calls_before_definition(deferred: bool, omit: bool) List<u8>!wasm::Refusal {
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    var c: Code = started()
+    let callee: image::Name = mir::named(mut out, "kova", "app::callee")
+    var params = List<wasm::ValueType>.new()
+    if !omit {
+        params->push(wasm::ValueType.I32)
+    }
+    if deferred {
+        c->placed_call(callee, 0, "here.kova", 42, 1)
+        c->inherited_call(callee, 0, 0)
+    } else {
+        if !omit {
+            c->diagnostic("here.kova", 42, 1)
+        }
+        c->call(callee, params, [])
+        if !omit {
+            c->get(0)
+        }
+        c->call(callee, params, [])
+    }
+    c->op(END)
+    c->finish(mut out, mir::named(mut out, "kova", "app::entry"), true, false)
+    c->start(params, [])
+    c->op(END)
+    c->finish(mut out, callee, false, deferred && omit)
+    let obj: wasm::Object = image_object("app", out, link::ObjectNames.new(), [], false)
+    return try wasm::link_objects([obj], wasm::Options{ .. })
+}
+
+test "the definition decides both literal and inherited places before the records are made" {
+    for omit in [true, false] {
+        let expected: List<u8> = try calls_before_definition(false, omit)
+        testing::expect(
+            hex::encode(try calls_before_definition(true, omit)) == hex::encode(expected),
+        )
+    }
+}
+
+test "a shortened definition needs a deferred call of the right type, never an address" {
+    for kind in [FixupKind.Call, FixupKind.FunctionAddress, FixupKind.PlacedCall] {
+        var out = image::Packet<image::Image>.new(image::Image.new())
+        var c: Code = started()
+        let callee: image::Name = mir::named(mut out, "kova", "app::callee")
+        if kind == FixupKind.Call {
+            c->get(0)
+            c->call(callee, [wasm::ValueType.I32], [])
+        } else if kind == FixupKind.FunctionAddress {
+            c->address(c->imported(callee), true)
+            c->op(DROP)
+        } else {
+            // Even after removing the place this call expects a parameter.
+            c->get(0)
+            let t: u32 = c->type_of([wasm::ValueType.I32, wasm::ValueType.I32], [])
+            c->placed_call(callee, t, "here.kova", 1, 1)
+        }
+        c->op(END)
+        c->finish(mut out, mir::named(mut out, "kova", "app::entry"), true, false)
+        c->start([], [])
+        c->op(END)
+        c->finish(mut out, callee, false, true)
+        let obj: ?wasm::Object = checked_object("app", out, link::ObjectNames.new(), [], false)
+        testing::expect(obj == null)
+    }
 }

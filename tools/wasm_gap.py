@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / 'bench'))
 from build_vs_run import builds  # noqa: E402
 
 # Gzip savings in percent. Leave half a percentage point for small changes in the input.
-GAPS = {'json': 6.50, 'lru': 7.98, 'sieve': 13.39, 'library': 7.53, 'kvt': 9.30, 'playground': 9.16}
+GAPS = {'json': 6.12, 'lru': 7.98, 'sieve': 13.39, 'library': 7.53, 'kvt': 7.41, 'playground': 6.51}
 SLACK = 0.5
 
 # --all-features can introduce imports that WebKit rejects.

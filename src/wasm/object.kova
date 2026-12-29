@@ -11,6 +11,7 @@ import kova_compiler::link::wasm
 struct Target {
     symbol: u32 = NONE,
     offset: u64 = 0,
+    omit_place: bool = false,
 }
 
 struct Maker {
@@ -43,6 +44,20 @@ pub fn image_object(
     others: []wasm::Object,
     linked_elsewhere: bool,
 ) wasm::Object {
+    let obj: ?wasm::Object = checked_object(name, packet, aliases, others, linked_elsewhere)
+    if obj == null {
+        panic("a call or address needs a different type than its definition")
+    }
+    return obj
+}
+
+fn checked_object(
+    name: String,
+    packet: image::Packet<image::Image>,
+    aliases: link::ObjectNames,
+    others: []wasm::Object,
+    linked_elsewhere: bool,
+) ?wasm::Object {
     var m = Maker{
         object: wasm::Object.new(name),
         diagnostics: wasm::Body.new(),
@@ -58,7 +73,9 @@ pub fn image_object(
     var body = wasm::Body.new()
     var first: usize = 0
     for f in packet.rows.fragments() {
-        m->define(packet, f, first, others, mut body)
+        if !m->define(packet, f, first, others, mut body) {
+            return null
+        }
         first += packet.rows.sections(f).len()
     }
     if m.diagnostic_symbol != NONE {
@@ -127,6 +144,9 @@ fn (m: mut Maker)->declare(packet: image::Packet<image::Image>, f: image::Fragme
             panic("`${panic_name(packet.elf_name(name))}` is defined twice in the image")
         }
         m.named[id] = m.at(packet, f, first, range)
+        if m.named[id].omit_place && (is_export(packet, symbol) || m.shared(packet, name) != null) {
+            panic("an externally visible definition cannot omit the caller's place")
+        }
         if is_export(packet, symbol) {
             let shown: String = (
                 m.shared(packet, name) ?? String.over(packet.bytes(name.spelling)).clone()
@@ -183,10 +203,12 @@ fn (m: Maker).at(
     range: image::Range,
 ) Target {
     let symbol: u32 = m.sections[first + usize(range.section)]
-    if packet.rows.sections(f)[usize(range.section)].permissions == image::Permissions.Code {
-        return Target{ symbol: symbol, .. }
+    let section: image::Section = packet.rows.sections(f)[usize(range.section)]
+    if section.permissions == image::Permissions.Code {
+        let bytes: []u8 = packet.bytes(section.bytes)
+        return Target{ symbol: symbol, omit_place: bytes[usize(range.offset) - 1] != 0, .. }
     }
-    return Target{ symbol: symbol, offset: range.offset }
+    return Target{ symbol: symbol, offset: range.offset, .. }
 }
 
 fn (m: mut Maker)->define(
@@ -195,7 +217,7 @@ fn (m: mut Maker)->define(
     first: usize,
     others: []wasm::Object,
     body: mut wasm::Body,
-) {
+) bool {
     let fixups: []image::Fixup = packet.rows.fixups(f)
     for i, section in packet.rows.sections(f) {
         if section.permissions == image::Permissions.Frames {
@@ -220,17 +242,19 @@ fn (m: mut Maker)->define(
             body.bytes->append(bytes[done..<at])
             done = at
             if kind == FixupKind.Diagnostic {
-                let end: usize = at + usize(x.addend)
-                done = end + 8
-                let offset: u32 = m->diagnostic(bytes[at..<end], bytes[end..<done])
-                body->put_field(wasm::Field.MemoryAddrSleb, m.diagnostic_symbol, i32(offset))
+                done += usize(x.addend) + 8
+                m->put_diagnostic(bytes, at, usize(x.addend), mut body)
                 continue
             }
-            if kind == FixupKind.Pointer {
+            if kind == FixupKind.PlacedCall {
+                done += usize(x.addend >> 32) + 8
+            } else if kind == FixupKind.Pointer {
                 // Its four bytes hold nothing.
                 done += 4
             }
-            m->field(packet, f, first, others, bytes, kind, x, mut body)
+            if !m->field(packet, f, first, others, bytes, kind, x, mut body) {
+                return false
+            }
         }
         body.bytes->append(bytes[done..])
         if section.permissions == image::Permissions.Code {
@@ -249,6 +273,13 @@ fn (m: mut Maker)->define(
             m.object->define_data(symbol, section.alignment_log, body)
         }
     }
+    return true
+}
+
+fn (m: mut Maker)->put_diagnostic(bytes: []u8, at: usize, length: usize, body: mut wasm::Body) {
+    let end: usize = at + length
+    let offset: u32 = m->diagnostic(bytes[at..<end], bytes[end..<(end + 8)])
+    body->put_field(wasm::Field.MemoryAddrSleb, m.diagnostic_symbol, i32(offset))
 }
 
 // One segment for all fixed reasons, paths and places. A place starts with a byte that can't start
@@ -299,17 +330,17 @@ fn (m: mut Maker)->field(
     kind: FixupKind,
     x: image::Fixup,
     body: mut wasm::Body,
-) {
+) bool {
     match kind {
         FixupKind.StackPointer => {
             body->put_field(wasm::Field.GlobalIndexLeb, wasm::STACK_POINTER, 0)
-            return
+            return true
         }
         FixupKind.IndirectCall => {
             let t: u32 = m.object->encoded_type(type_at(bytes, usize(x.addend)))
             body->put_field(wasm::Field.TypeIndexLeb, t, 0)
             body->put_field(wasm::Field.TableNumberLeb, wasm::FUNCTION_TABLE, 0)
-            return
+            return true
         }
         FixupKind.Frame => {
             if m.checks_frames {
@@ -317,7 +348,7 @@ fn (m: mut Maker)->field(
             } else {
                 body->check_frame(u32(x.addend))
             }
-            return
+            return true
         }
         _ => {}
     }
@@ -332,9 +363,29 @@ fn (m: mut Maker)->field(
     } else {
         panic("a symbol without a place or a name")
     }
-    if kind == FixupKind.Call {
+    let deferred: bool = kind == FixupKind.PlacedCall || kind == FixupKind.InheritedCall
+    // Neither an address nor a caller with a fixed argument list can use a shorter type.
+    if to.omit_place && !deferred {
+        return false
+    }
+    if deferred || kind == FixupKind.Call {
+        let actual: ?[]u8 = m.object.call_type(to.symbol)
+        let expected: []u8 = type_at(bytes, usize(u32.wrap(x.addend)))
+        if actual == null || !call_matches(expected, actual, to.omit_place) {
+            return false
+        }
+        if !to.omit_place && kind == FixupKind.PlacedCall {
+            body.bytes->push(I32_CONST)
+            m->put_diagnostic(bytes, usize(x.offset), usize(x.addend >> 32), mut body)
+        } else if !to.omit_place && kind == FixupKind.InheritedCall {
+            body.bytes->push(LOCAL_GET)
+            wasm::put_unsigned(mut body.bytes, u64(x.addend >> 32))
+        }
+        if deferred {
+            body.bytes->push(CALL)
+        }
         body->put_field(wasm::Field.FunctionIndexLeb, to.symbol, 0)
-        return
+        return true
     }
     let function: bool = m.object.is_function(to.symbol)
     var addend: i64 = i64(to.offset)
@@ -354,6 +405,7 @@ fn (m: mut Maker)->field(
         field = wasm::Field.MemoryAddrSleb
     }
     body->put_field(field, to.symbol, i32(addend))
+    return true
 }
 
 // if frame < stack_end { overflows() }
@@ -420,16 +472,36 @@ fn type_in(objects: []wasm::Object, function: String) ?[]u8 in objects {
 // then so for its results.
 fn type_at(bytes: []u8, at: usize) []u8 in bytes {
     var end: usize = at
-    for _ in 0..<2 {
-        var count: usize = 0
-        var shift: usize = 0
-        for bytes[end] >= 128 {
-            count |= usize(bytes[end] & 127) << shift
-            shift += 7
-            end += 1
-        }
-        count |= usize(bytes[end]) << shift
-        end += 1 + count
-    }
+    type_lanes_at(bytes, mut end)
+    type_lanes_at(bytes, mut end)
     return bytes[at..<end]
+}
+
+fn type_lanes_at(bytes: []u8, end: mut usize) []u8 in bytes {
+    var count: usize = 0
+    var shift: usize = 0
+    for bytes[end] >= 128 {
+        count |= usize(bytes[end] & 127) << shift
+        shift += 7
+        end.* += 1
+    }
+    count |= usize(bytes[end]) << shift
+    end.* += 1 + count
+    return bytes[(end - count)..<end]
+}
+
+fn call_matches(expected: []u8, actual: []u8, omit: bool) bool {
+    if !omit {
+        return expected == actual
+    }
+    var a: usize = 0
+    var b: usize = 0
+    let given: []u8 = type_lanes_at(expected, mut a)
+    let taken: []u8 = type_lanes_at(actual, mut b)
+    return (
+        given.len() == taken.len() + 1
+        && given[taken.len()] == wasm::ValueType.I32.code()
+        && given[..<taken.len()] == taken
+        && expected[a..] == actual[b..]
+    )
 }

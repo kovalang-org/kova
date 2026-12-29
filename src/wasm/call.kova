@@ -56,24 +56,31 @@ fn known(id: ?u32) u32 {
     return id
 }
 
-// Pushes the source place of a call or panic: the graph's, or the one that this function was given.
-fn (e: mut Emitter)->site(p: core::Payloads, at: ?core::SiteId, relayed: bool) {
+// A call relays some places that a panic names directly. A missing place is inherited too.
+fn own_place(p: core::Payloads, at: ?core::SiteId, call: bool) ?core::Site {
     if at != null {
         let site: core::Site = p.site(at)
-        if !site.inherited && !(relayed && site.relayed) {
-            if !e.code.traced && !e.text_places {
-                e.code->diagnostic(p.data(site.file), site.line, site.col)
-                return
-            }
-            var text = String.over(p.data(site.file)).clone()
-            if site.line != 0 {
-                text->append(":${site.line}:${site.col}")
-            }
-            e.code->address(e.code->text(text), false)
-            return
+        if !site.inherited && !(call && site.relayed) {
+            return site
         }
     }
-    e.code->get(e.site_local)
+    return null
+}
+
+// Pushes the source place of a call or panic: the graph's, or the one that this function was given.
+fn (e: mut Emitter)->site(p: core::Payloads, at: ?core::SiteId, relayed: bool) {
+    let site: ?core::Site = own_place(p, at, relayed)
+    if site == null {
+        e.code->get(e.site_local)
+    } else if !e.code.traced && !e.text_places {
+        e.code->diagnostic(p.data(site.file), site.line, site.col)
+    } else {
+        var text = String.over(p.data(site.file)).clone()
+        if site.line != 0 {
+            text->append(":${site.line}:${site.col}")
+        }
+        e.code->address(e.code->text(text), false)
+    }
 }
 
 // The place of the call that is written next, for a trace, or none if it isn't one of this
@@ -148,6 +155,7 @@ fn (e: mut Emitter)->call(
         }
         _ => panic("not a call")
     }
+    e->shape_type(inputs.shapes, proto)
     var record: ?ResultStore = null
     if proto.foreign {
         record = e->c_arguments(g, p, ix, inputs.shapes, proto, p.values(row.args))
@@ -155,9 +163,20 @@ fn (e: mut Emitter)->call(
         for v in p.values(row.args) {
             e->value(g, p, ix, v)
         }
-        e->site(p, row.site, true)
+        if callee != null && e.trim_places {
+            // The definition may come later. The object writer puts the place and call together.
+            let t: u32 = e.code->type_of(e.params, e.results)
+            let site: ?core::Site = own_place(p, row.site, true)
+            if site != null {
+                e.code->placed_call(callee, t, p.data(site.file), site.line, site.col)
+            } else {
+                e.code->inherited_call(callee, t, e.site_local)
+            }
+            callee = null
+        } else {
+            e->site(p, row.site, true)
+        }
     }
-    e->shape_type(inputs.shapes, proto)
     e->trace(p, row.site)
     match op {
         core::Op.CallIndirect => {

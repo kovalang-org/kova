@@ -5,9 +5,9 @@
 //! (`mir`) is used: `control.kova` orders and nests the blocks, `homes.kova` says where each value
 //! is, `emit.kova` writes the instructions, and `object.kova` makes the object.
 // The bytes of one function while they are written, and its places to fill. A fragment's code
-// section holds, in this order: the types of functions that the code names, its own first; its
-// locals' types; its instructions. A field that the linker fills has no bytes there, only a fixup
-// at its place.
+// section holds, in this order: the types of functions that the code names, its own first; a byte
+// for whether it omits the caller's place; its locals' types; its instructions. A field that the
+// linker fills has no bytes there, only a fixup at its place.
 
 import std
 import std::math
@@ -34,6 +34,10 @@ pub enum FixupKind implements std::Equality {
     // A pointer to a shared diagnostic. The addend counts the bytes of text at the fixup, followed
     // by two u32s: line and column, or zeros for a plain text.
     Diagnostic,
+    // Private calls: the low word of the addend names the full type, as for Call. The high word
+    // gives the length as for Diagnostic, or the number of the local to forward.
+    PlacedCall,
+    InheritedCall,
 }
 
 const FIXUP_KINDS: [_]FixupKind = [
@@ -45,6 +49,8 @@ const FIXUP_KINDS: [_]FixupKind = [
     FixupKind.DataAddress,
     FixupKind.Frame,
     FixupKind.Diagnostic,
+    FixupKind.PlacedCall,
+    FixupKind.InheritedCall,
 ]
 
 pub fn (k: FixupKind).tag() u16 {
@@ -57,6 +63,8 @@ pub fn (k: FixupKind).tag() u16 {
         FixupKind.DataAddress => return 6
         FixupKind.Frame => return 7
         FixupKind.Diagnostic => return 8
+        FixupKind.PlacedCall => return 9
+        FixupKind.InheritedCall => return 10
     }
 }
 
@@ -401,6 +409,37 @@ pub fn (c: mut Code)->address(symbol: u32, function: bool) {
 fn (c: mut Code)->diagnostic(text: []u8, line: u32, col: u32) {
     c->op(I32_CONST)
     c->fixup(FixupKind.Diagnostic, 0, u32(text.len()))
+    c->place_bytes(text, line, col)
+}
+
+fn (c: mut Code)->placed_call(name: image::Name, t: u32, text: []u8, line: u32, col: u32) {
+    c.rows->fixup(
+        c.bytes.len(),
+        c.rows->import_name(name),
+        FixupKind.PlacedCall.tag(),
+        (i64(text.len()) << 32) | i64(t),
+    )
+    c->place_bytes(text, line, col)
+    // The fixup also supplies the two opcodes, beyond the two fields counted by size().
+    c.diagnostics -= 2
+}
+
+fn (c: mut Code)->inherited_call(name: image::Name, t: u32, local: u32) {
+    if local >= c.params {
+        panic("a call forwards a missing place")
+    }
+    c.rows->fixup(
+        c.bytes.len(),
+        c.rows->import_name(name),
+        FixupKind.InheritedCall.tag(),
+        (i64(local) << 32) | i64(t),
+    )
+    // The ten bytes allowed for a fixup cover both opcodes, the local (under 50000) and the call
+    // index. No bytes separate the previous set from the next get yet.
+    c.set_end = 0
+}
+
+fn (c: mut Code)->place_bytes(text: []u8, line: u32, col: u32) {
     c.bytes->append(text)
     c.bytes->append(u32.to_little_endian(line))
     c.bytes->append(u32.to_little_endian(col))
@@ -428,11 +467,17 @@ fn (c: Code).local_count() usize {
 }
 
 // The function's fragment, once its last `end` is written.
-fn (c: mut Code)->finish(out: mut image::Packet<image::Image>, name: image::Name, exported: bool) {
-    let body: usize = c.types.len()
+fn (c: mut Code)->finish(
+    out: mut image::Packet<image::Image>,
+    name: image::Name,
+    exported: bool,
+    omit: bool,
+) {
+    let body: usize = c.types.len() + 1
     var whole = List<u8>.new()
     whole->reserve(c.types.len() + c.bytes.len() + 16)
     whole->append(c.types[0..])
+    whole->push(u8(omit))
     wasm::put_locals(mut whole, c.locals)
     c.rows->move_fixups(whole.len())
     whole->append(c.bytes[0..])
