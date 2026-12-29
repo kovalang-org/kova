@@ -1,5 +1,6 @@
 // Linux's part of reading and writing what may wait (`os/posix/streams.h`).
 #include <linux/magic.h>
+#include <sys/sysmacros.h>
 #include <sys/vfs.h>
 
 // The libc headers expose these only under _GNU_SOURCE.
@@ -16,7 +17,6 @@ KOVA_SYS bool kova_sys_pipe_stoppable(const struct kova_stop *stop) {
 }
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
-#include <sys/sysmacros.h>
 
 // CUSE can answer TCGETS. Admit devpts and the permanent tty core
 // devices, not arbitrary character devices or re-registerable tty drivers.
@@ -40,6 +40,31 @@ KOVA_SYS bool kova_sys_kernel_tty(int fd, dev_t dev) {
 }
 #endif
 
+static int kova_private_stream(int fd, int access) {
+    // Only follow the kernel's fd links, not ordinary paths in a chroot
+    // without procfs. Reopening can fail even when reading the original fd
+    // is permitted (e.g. an inherited pipe owned by another user).
+    const int dir = kova_fd_above_stdio(open("/proc/self/fd", O_PATH | O_DIRECTORY | O_CLOEXEC));
+    if (dir < 0) return -1;
+    struct statfs fs;
+    int copy = -1;
+    if (fstatfs(dir, &fs) == 0) {
+        if (fs.f_type != PROC_SUPER_MAGIC) errno = EOPNOTSUPP;
+        else {
+            char entry[3 * sizeof(int) + 1];
+            snprintf(entry, sizeof entry, "%d", fd);
+            copy = kova_fd_above_stdio(openat(dir, entry, access | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
+        }
+    }
+    const int open_error = errno;
+    close(dir);
+    if (copy < 0) {
+        errno = open_error;
+        return -1;
+    }
+    return copy;
+}
+
 // Readiness reserves no bytes. Use a per-call nonblocking read where the
 // kernel supports it, without acquiring another reader or changing the OFD.
 // Named FIFOs and older kernels need a private description; keep it only for
@@ -58,31 +83,84 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
         return -1;
     }
 
-    // Only follow the kernel's fd links, not ordinary paths in a chroot
-    // without procfs. Reopening can fail even when reading the original fd
-    // is permitted (e.g. an inherited pipe owned by another user).
-    const int dir = kova_fd_above_stdio(open("/proc/self/fd", O_PATH | O_DIRECTORY | O_CLOEXEC));
-    if (dir < 0) return -1;
-    struct statfs fs;
-    int reader = -1;
-    if (fstatfs(dir, &fs) == 0) {
-        if (fs.f_type != PROC_SUPER_MAGIC) errno = EOPNOTSUPP;
-        else {
-            char entry[3 * sizeof(int) + 1];
-            snprintf(entry, sizeof entry, "%d", fd);
-            reader = kova_fd_above_stdio(openat(dir, entry, O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-        }
-    }
-    const int open_error = errno;
-    close(dir);
-    if (reader < 0) {
-        errno = open_error;
-        return -1;
-    }
+    const int reader = kova_private_stream(fd, O_RDONLY);
+    if (reader < 0) return -1;
     *stopped = (uint8_t)kova_stop_reason(stop);
     const ssize_t got = *stopped == 0 ? read(reader, into, count) : -1;
     const int read_error = errno;
     close(reader);
     errno = read_error;
     return got;
+}
+
+ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
+
+// Offset -1 preserves the position and O_APPEND.
+static ssize_t kova_log_nowait(int fd, const uint8_t *items, size_t count) {
+    const struct iovec iov = {(void *)items, count};
+    return pwritev2(fd, &iov, 1, -1, RWF_NOWAIT);
+}
+
+// A regular file that refused NOWAIT gets plain writes for the rest of this
+// monotonic second. A dup2 to a full pipe in that window can block a write.
+// The hint carries no other state, so relaxed atomics suffice.
+KOVA_STATE uint64_t kova_log_file_until;
+
+// The fallback has a stable descriptor for both classification and epoll
+// retirement. A dup2 during a wait must not change which fd we disarm.
+static ssize_t kova_log_retry(int fd, const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at, uint64_t file_until) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (file_until && S_ISREG(st.st_mode)) __atomic_store_n(&kova_log_file_until, file_until, __ATOMIC_RELAXED);
+    for (;;) {
+        ssize_t n;
+        if (S_ISREG(st.st_mode)) {
+            // Even a first write can give EAGAIN on disk. Don't poll for space.
+            n = write(fd, items, count);
+            if (n < 0 && errno == EAGAIN) return -1;
+        } else if (S_ISSOCK(st.st_mode)) {
+            n = send(fd, items, count, MSG_DONTWAIT | MSG_NOSIGNAL);
+        } else {
+            n = kova_log_nowait(fd, items, count);
+            if (n < 0 && (errno == EOPNOTSUPP || errno == ENOSYS || errno == EPERM || errno == EINVAL)) {
+                const int flags = fcntl(fd, F_GETFL);
+                if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY || (flags & O_PATH)) return -1;
+                if (flags & O_NONBLOCK) n = write(fd, items, count);
+                else {
+                    const int copy = kova_private_stream(fd, O_WRONLY);
+                    if (copy < 0) return -1;
+                    n = write(copy, items, count);
+                    const int e = errno;
+                    close(copy);
+                    errno = e;
+                }
+            }
+        }
+        if (n >= 0) return n;
+        if (errno == EINTR && !kova_stop_reason(stop)) continue;
+        if (errno != EAGAIN || kova_stop_reason(stop)) return -1;
+#ifdef KOVA_INTERNAL_IO_EPOLL
+        if (kova_io_native_active()) {
+            kova_io_park_fds(&fd, 1, EPOLLOUT, NULL, stop, UINT64_MAX, true, at);
+            if (kova_stop_reason(stop)) return -1;
+            continue;
+        }
+#endif
+        if (kova_wait_on(&(struct kova_sys_ready){fd, POLLOUT}, 1, stop, at)) return -1;
+    }
+}
+
+KOVA_SYS int64_t kova_sys_log(const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at) {
+    const uint64_t until = __atomic_load_n(&kova_log_file_until, __ATOMIC_RELAXED);
+    const bool file = until && kova_sys_monotonic() < until;
+    const ssize_t n = file ? write(STDERR_FILENO, items, count) : kova_log_nowait(STDERR_FILENO, items, count);
+    if (n >= 0) return n;
+    if (errno != EAGAIN && errno != EINTR && errno != EOPNOTSUPP && errno != ENOSYS && errno != EPERM && errno != EINVAL) return -1;
+    const uint64_t file_until = !file && errno == EOPNOTSUPP
+        ? (kova_sys_monotonic() / 1000000000 + 1) * 1000000000 : 0;
+    const int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0) return -1;
+    const ssize_t written = kova_log_retry(fd, items, count, stop, at, file_until);
+    close(fd);
+    return written;
 }

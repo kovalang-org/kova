@@ -1,0 +1,243 @@
+// A field is its key and one JSON value. The common scalars fit in the value itself; neither
+// borrowing the caller's bytes nor allocating a String is necessary.
+import std::base64
+import std::json
+import std::math
+import std::os
+import std::serde
+import std::utf8
+
+// A named value made by `field`. Safe to keep after the value goes away.
+pub struct Field {
+    key: String,
+    value: Value,
+}
+
+// Keeps the value without borrowing it. Non-finite numbers become null, broken UTF-8 becomes U+FFFD
+// and a value over 4096 encoded bytes becomes the string "[cut]". A serialization error becomes
+// null. Don't pass secrets, including in a struct.
+pub fn field(key: own String, value: serde::Serialize) Field {
+    var writer = Encoder{ .. }
+    let result: !serde::SerializeError = value.serialize(mut writer)
+    if writer.cut {
+        writer.value = Value.Json{ text: "\"[cut]\"" }
+    } else if result.error != null {
+        writer.value = Value.Null
+    } else if writer.out.len() != 0 {
+        writer.value = Value.Json{ text: own writer.out }
+    }
+    if !plain(key) {
+        let escaped: String = quoted(key)
+        return Field{ key: escaped[1..<(escaped.len() - 1)].clone(), value: own writer.value }
+    }
+    return Field{ key: own key, value: own writer.value }
+}
+
+// Only a root scalar can wait for the level check before formatting. For a short text keep the
+// quoted bytes inline. All other values are a complete JSON fragment.
+enum Value {
+    Null,
+    Bool {
+        yes: bool,
+    },
+    Integer {
+        negative: bool,
+        n: u64,
+    },
+    Float {
+        n: f64,
+        single: bool,
+    },
+    Small {
+        bytes: [24]u8,
+        size: usize,
+    },
+    Json {
+        text: String,
+    },
+}
+
+// A completed value needs a comma before the next key or item; an opening delimiter and a key
+// don't. Serialize supplies matching closes and one root.
+struct Encoder implements serde::Serializer {
+    value: Value = Value.Null,
+    out: String = "",
+    cut: bool = false,
+    comma: bool = false,
+    depth: usize = 0,
+}
+
+fn (w: mut Encoder)->put(text: String) !serde::SerializeError {
+    if text.len() > 4096 - w.out.len() {
+        w.cut = true
+        return serde::SerializeError.UnsupportedValue
+    }
+    w.out->append(text)
+}
+
+fn (w: mut Encoder)->atom(text: String) !serde::SerializeError {
+    if w.comma {
+        try w->put(",")
+    }
+    w.comma = true
+    try w->put(text)
+}
+
+fn (w: mut Encoder)->write_null() !serde::SerializeError {
+    if w.depth != 0 {
+        try w->atom("null")
+    }
+}
+
+fn (w: mut Encoder)->write_bool(v: bool) !serde::SerializeError {
+    if w.depth == 0 {
+        w.value = Value.Bool{ yes: v }
+    } else if v {
+        try w->atom("true")
+    } else {
+        try w->atom("false")
+    }
+}
+
+fn (w: mut Encoder)->write_int(v: i64) !serde::SerializeError {
+    if w.depth != 0 {
+        try w->atom("${v}")
+    } else if v < 0 {
+        w.value = Value.Integer{ negative: true, n: u64(-(v + 1)) + 1 }
+    } else {
+        w.value = Value.Integer{ negative: false, n: u64(v) }
+    }
+}
+
+fn (w: mut Encoder)->write_uint(v: u64) !serde::SerializeError {
+    if w.depth == 0 {
+        w.value = Value.Integer{ negative: false, n: v }
+    } else {
+        try w->atom("${v}")
+    }
+}
+
+fn (w: mut Encoder)->write_f32(v: f32) !serde::SerializeError {
+    if !math::is_finite(v) {
+        try w->write_null()
+    } else if w.depth == 0 {
+        w.value = Value.Float{ n: f64(v), single: true }
+    } else {
+        try w->atom("${v}")
+    }
+}
+
+fn (w: mut Encoder)->write_f64(v: f64) !serde::SerializeError {
+    if !math::is_finite(v) {
+        try w->write_null()
+    } else if w.depth == 0 {
+        w.value = Value.Float{ n: v, single: false }
+    } else {
+        try w->atom("${v}")
+    }
+}
+
+fn (w: mut Encoder)->write_number_text(text: String) !serde::SerializeError {
+    if !json::is_number(text) {
+        return serde::SerializeError.NumberRange
+    }
+    try w->atom(text)
+}
+
+// Printable ASCII needs neither decoding nor escaping.
+fn plain(s: String) bool {
+    for b in s.bytes() {
+        if b < 0x20 || b >= 0x7f || b == '"' || b == '\\' {
+            return false
+        }
+    }
+    return true
+}
+
+// Escape DEL, C1 and the Unicode line separators too. JSON itself allows these literally, but
+// terminals and line-oriented collectors interpret them.
+fn quoted(s: String) String {
+    var out = "\""
+    for cp in utf8::code_points(s) {
+        if cp < 0x20 || cp == u32('"') || cp == u32('\\') {
+            json::escaped(mut out, u8(cp))
+        } else if (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029 {
+            out->append("\\u")
+            os::append_hex_byte(mut out, u8(cp >> 8))
+            os::append_hex_byte(mut out, u8.wrap(cp))
+        } else {
+            utf8::push(mut out, cp)
+        }
+    }
+    out->append("\"")
+    return out
+}
+
+fn (w: mut Encoder)->write_text(v: String) !serde::SerializeError {
+    if v.len() > 4094 {
+        w.cut = true
+        return serde::SerializeError.UnsupportedValue
+    }
+    if w.depth == 0 && v.len() <= 22 && plain(v) {
+        var bytes = [24]u8.filled(0)
+        bytes[0] = '"'
+        bytes[1..<(1 + v.len())] = v
+        bytes[1 + v.len()] = '"'
+        w.value = Value.Small{ bytes: bytes, size: v.len() + 2 }
+    } else {
+        try w->atom(quoted(v))
+    }
+}
+
+fn (w: mut Encoder)->write_bytes(v: []u8) !serde::SerializeError {
+    if v.len() > 3070 {
+        w.cut = true
+        return serde::SerializeError.UnsupportedValue
+    }
+    try w->write_text(base64::encode(v))
+}
+
+fn (w: mut Encoder)->open(start: String) !serde::SerializeError {
+    if w.depth == 64 {
+        return serde::SerializeError.Depth
+    }
+    w.depth += 1
+    try w->atom(start)
+    w.comma = false
+}
+
+fn (w: mut Encoder)->close(end: String) !serde::SerializeError {
+    w.depth -= 1
+    try w->put(end)
+    w.comma = true
+}
+
+fn (w: mut Encoder)->field(key: String) !serde::SerializeError {
+    try w->write_text(key)
+    try w->put(":")
+    w.comma = false
+}
+
+fn (w: mut Encoder)->begin_struct(_: usize) !serde::SerializeError {
+    try w->open("{")
+}
+
+fn (w: mut Encoder)->end_struct() !serde::SerializeError {
+    try w->close("}")
+}
+
+fn (w: mut Encoder)->begin_map(_: usize) !serde::SerializeError {
+    try w->open("{")
+}
+
+fn (w: mut Encoder)->end_map() !serde::SerializeError {
+    try w->close("}")
+}
+
+fn (w: mut Encoder)->begin_list(_: usize) !serde::SerializeError {
+    try w->open("[")
+}
+
+fn (w: mut Encoder)->end_list() !serde::SerializeError {
+    try w->close("]")
+}

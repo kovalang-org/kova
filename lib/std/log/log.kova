@@ -1,0 +1,359 @@
+// `std::log`: one line per event on standard error. Make a logger in main, pass it on and add
+// shared fields with `with`. In tests, read the lines with `sim.stderr()`.
+import std
+import std::os
+import std::time
+
+// In increasing order of severity. No level ends the program.
+pub enum Level implements std::Equality, std::Order {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+// Reads exactly "debug", "info", "warn" or "error".
+pub fn Level.parse(text: String) ?Level {
+    for level in [Level.Debug, Level.Info, Level.Warn, Level.Error] {
+        if text == level.name() {
+            return level
+        }
+    }
+    return null
+}
+
+fn (level: Level).name() String {
+    match level {
+        Level.Debug => return "debug"
+        Level.Info => return "info"
+        Level.Warn => return "warn"
+        Level.Error => return "error"
+    }
+}
+
+fn (a: Level) < (b: Level) bool {
+    match a {
+        Level.Debug => return b != Level.Debug
+        Level.Info => return b == Level.Warn || b == Level.Error
+        Level.Warn => return b == Level.Error
+        Level.Error => return false
+    }
+}
+
+// Text for a person, Json for a collector. Both use UTC and escape line breaks.
+pub enum Form implements std::Equality {
+    Text,
+    Json,
+}
+
+// Settings and shared fields. Tasks can use the same logger or different ones: a line doesn't mix
+// with another logger's. A failed write never fails the caller. After at most a second waiting for
+// room in a pipe, drop lines until one gets through with a lost count.
+pub struct Logger {
+    least: Level,
+    form: Form,
+    shared: Map<String, String>,
+}
+
+// Keeps events at `least` and above, in `form`.
+pub fn Logger.new(least: Level, form: Form) Logger {
+    return Logger{ least: least, form: form, shared: Map<String, String>.new() }
+}
+
+// A new logger with these fields too, on every line. A repeated key keeps its first place and last
+// value, including when a line replaces a shared field.
+pub fn (log: Logger).with(fields: own []Field) Logger {
+    var shared: Map<String, String> = log.shared.clone()
+    let added = List<Field>.from(own fields)
+    for f in added {
+        var pair = Line.new()
+        pair->pair(f, log.form == Form.Json)
+        shared->put(f.key.clone(), pair.text().clone())
+    }
+    return Logger{ least: log.least, form: log.form, shared: own shared }
+}
+
+// Whether the logger keeps this level. Guard expensive arguments: they run even when a call to
+// `debug`, `info`, `warn` or `error` would skip the event.
+pub fn (log: Logger).enabled(level: Level) bool {
+    return level >= log.least
+}
+
+// Diagnostic detail. Use a fixed message and `[]` for no fields.
+pub fn (log: Logger).debug(message: String, fields: []Field, io: std::Io) {
+    log.emit(Level.Debug, message, fields, io)
+}
+
+// What the program did.
+pub fn (log: Logger).info(message: String, fields: []Field, io: std::Io) {
+    log.emit(Level.Info, message, fields, io)
+}
+
+// A problem the program got past.
+pub fn (log: Logger).warn(message: String, fields: []Field, io: std::Io) {
+    log.emit(Level.Warn, message, fields, io)
+}
+
+// Lost work. The call doesn't stop the program.
+pub fn (log: Logger).error(message: String, fields: []Field, io: std::Io) {
+    log.emit(Level.Error, message, fields, io)
+}
+
+// A short line stays on the stack. Only a long one needs a growable buffer.
+struct Line {
+    buf: [512]u8,
+    more: List<u8>,
+    n: usize = 0,
+}
+
+fn Line.new() Line {
+    return Line{ buf: [512]u8.filled(0), more: List<u8>.new(), .. }
+}
+
+fn (line: Line).text() String in line {
+    if line.n <= line.buf.len() {
+        return String.over(line.buf[..<line.n])
+    }
+    return String.over(line.more)
+}
+
+fn (line: mut Line)->put(s: String) {
+    let start: usize = line.n
+    line.n += s.len()
+    if line.n <= line.buf.len() {
+        line.buf[start..<line.n] = s
+        return
+    }
+    if start <= line.buf.len() {
+        line.more->append(line.buf[..<start])
+    }
+    line.more->append(s.bytes())
+}
+
+fn (line: mut Line)->string(s: String, json: bool) {
+    if !plain(s) {
+        let escaped: String = quoted(s)
+        if json {
+            line->put(escaped)
+        } else {
+            line->put(escaped[1..<(escaped.len() - 1)])
+        }
+        return
+    }
+    if json {
+        line->put("\"")
+    }
+    line->put(s)
+    if json {
+        line->put("\"")
+    }
+}
+
+fn (line: mut Line)->pair(f: Field, json: bool) {
+    if json {
+        line->put("\"")
+        line->put(f.key)
+        line->put("\":")
+    } else {
+        line->text_field(f.key)
+        line->put("=")
+    }
+    match f.value {
+        Value.Null => line->put("null")
+        Value.Bool => {
+            if f.value.yes {
+                line->put("true")
+            } else {
+                line->put("false")
+            }
+        }
+        Value.Integer => line->integer(f.value.n, f.value.negative)
+        Value.Float => line->float(f.value.n, f.value.single)
+        Value.Small => line->fragment(String.over(f.value.bytes[..<f.value.size]), json)
+        Value.Json => line->fragment(f.value.text, json)
+    }
+}
+
+// Only a top-level string loses its quotes in text. A doubled backslash can stand alone; all other
+// JSON escapes need their quotes.
+fn (line: mut Line)->fragment(s: String, json: bool) {
+    if !json && s[0] == '"' {
+        line->text_field(s[1..<(s.len() - 1)])
+    } else {
+        line->put(s)
+    }
+}
+
+fn (line: mut Line)->text_field(body: String) {
+    if !bare(body) {
+        line->put("\"")
+        line->put(body)
+        line->put("\"")
+    } else if body.contains("\\") {
+        line->put(body.replace_all("\\\\", "\\"))
+    } else {
+        line->put(body)
+    }
+}
+
+fn bare(body: String) bool {
+    var i: usize = 0
+    for i < body.len() {
+        if body[i] == '=' {
+            return false
+        }
+        if body[i] == '\\' {
+            i += 1
+            if body[i] != '\\' {
+                return false
+            }
+        }
+        i += 1
+    }
+    for word in body.words() {
+        return word.len() == body.len()
+    }
+    return false
+}
+
+fn (line: mut Line)->float(v: f64, single: bool) {
+    if line.n <= line.buf.len() - 32 {
+        let n: usize = os::log_float(mut line.buf[line.n..], v, single)
+        line.n += n
+        return
+    }
+    var buf = [32]u8.filled(0)
+    let n: usize = os::log_float(mut buf, v, single)
+    line->put(String.over(buf[..<n]))
+}
+
+fn (line: mut Line)->integer(v: u64, negative: bool) {
+    var buf = [21]u8.filled(0)
+    var i: usize = 21
+    var n: u64 = v
+    for {
+        i -= 1
+        buf[i] = '0' + u8(n % 10)
+        n /= 10
+        if n == 0 {
+            break
+        }
+    }
+    if negative {
+        i -= 1
+        buf[i] = '-'
+    }
+    line->put(String.over(buf[i..]))
+}
+
+fn last(fields: []Field, key: String) ?usize {
+    var i: usize = fields.len()
+    for i != 0 {
+        i -= 1
+        if fields[i].key == key {
+            return i
+        }
+    }
+    return null
+}
+
+fn (log: Logger).emit(level: Level, message: String, fields: []Field, io: std::Io) {
+    if !log.enabled(level) {
+        return
+    }
+    let json: bool = log.form == Form.Json
+    var line = Line.new()
+    // Room to prepend a loss count, even if the previous write stopped mid-line.
+    line.n = 32
+    if json {
+        line->put("{\"time\":\"")
+    }
+    stamp(mut line.buf[line.n..<(line.n + 24)], time::now(io))
+    line.n += 24
+    if json {
+        line->put("\",\"level\":\"")
+        line->put(level.name())
+        line->put("\",\"message\":")
+        line->string(message, true)
+        line->put(",\"fields\":{")
+    } else {
+        line->put(" ")
+        line->put(level.name())
+        line->put("  ")
+        line->string(message, false)
+    }
+    var first = true
+    for entry in log.shared.entries() {
+        line->separator(json, first)
+        first = false
+        let i: ?usize = last(fields, entry.key)
+        if i != null {
+            line->pair(fields[i], json)
+        } else {
+            line->put(entry.value)
+        }
+    }
+    for i, f in fields {
+        if (
+            (log.shared.len() != 0 && log.shared.contains(f.key))
+            || last(fields[..<i], f.key) != null
+        ) {
+            continue
+        }
+        line->separator(json, first)
+        first = false
+        let j: ?usize = last(fields[(i + 1)..], f.key)
+        if j != null {
+            line->pair(fields[i + 1 + j], json)
+        } else {
+            line->pair(f, json)
+        }
+    }
+    if json {
+        line->put("}}")
+    }
+    line->put("\n")
+    if line.n <= line.buf.len() {
+        os::log_write(io.world(), io.stop(), mut line.buf[..<line.n], json)
+    } else {
+        os::log_write(io.world(), io.stop(), mut line.more[0..], json)
+    }
+}
+
+fn two(out: mut []u8, at: usize, n: u32) {
+    out[at] = '0' + u8(n / 10)
+    out[at + 1] = '0' + u8(n % 10)
+}
+
+fn stamp(out: mut []u8, t: std::Timestamp) {
+    let second: i64 = t.unix_seconds()
+    if !os::log_stamp(mut out, second, false) {
+        let dt: time::DateTime = time::DateTime.from(t, 0s)
+        two(mut out, 0, u32(dt.year) / 100)
+        two(mut out, 2, u32(dt.year) % 100)
+        out[4] = '-'
+        two(mut out, 5, u32(dt.month))
+        out[7] = '-'
+        two(mut out, 8, u32(dt.day))
+        out[10] = 'T'
+        two(mut out, 11, u32(dt.hour))
+        out[13] = ':'
+        two(mut out, 14, u32(dt.minute))
+        out[16] = ':'
+        two(mut out, 17, u32(dt.second))
+        out[19] = '.'
+        os::log_stamp(mut out, second, true)
+    }
+    let ms: u32 = u32(t.subsecond() / 1ms)
+    out[20] = '0' + u8(ms / 100)
+    two(mut out, 21, ms % 100)
+    out[23] = 'Z'
+}
+
+fn (line: mut Line)->separator(json: bool, first: bool) {
+    if !json {
+        line->put("  ")
+    } else if !first {
+        line->put(",")
+    }
+}

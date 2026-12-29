@@ -17,3 +17,8 @@ KOVA_RT uint8_t kova_native_os_file_write_ref(void *stop, int32_t *fd, const str
 KOVA_RT uint8_t kova_native_os_tty_write_ref(void *stop, int32_t fd, const struct kova_native_bytes *bytes, const char *at) { return 4; }
 
 #pragma GCC diagnostic pop
+
+// A system without files may still print to a console.
+KOVA_SYS int64_t kova_sys_log(const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at) {
+    return kova_os_print_write((void *)stop, true, items, count, at) == 0 ? (int64_t)count : -1;
+}

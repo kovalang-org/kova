@@ -124,6 +124,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 - `files-and-os`: files, lines, compressed data, directories, paths, flags, environment, processes, terminals
 - `json-and-serde`: structs and enums to and from JSON, optional fields, dynamic JSON, wire tests
 - `csv-files`: read, filter and write CSV rows and structs
+- `logging`: levels, JSON and text on standard error, shared fields and slow readers
 - `regular-expressions`: making a pattern once, whole or part matches, groups by name, replacing, a tokenizer
 - `http-tls`: HTTP routes, JSON bodies, streaming, serving, testing handlers, the client
 
@@ -135,7 +136,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 
 - **Core**: `std` (`Io`, `Duration`, `Instant`, `Timestamp`, `IoError`, `HandleMap`, `Channel`, `Mutex`, heaps, readers, writers, interfaces `Equality` `Order` `Hash` `Format` `Error` `Cleanup`), `mem`, `math`, `simd`, `stack` (is the call stack low?)
 - **Text and encoding**: `ascii` `utf8` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `gzip` `zlib` `raw_deflate` `zstd` `serde` `json` `csv`
-- **I/O and OS**: `stdout` `stderr` `time` `fs` `path` `env` `flags` `process` `tty`
+- **I/O and OS**: `stdout` `stderr` `log` `time` `fs` `path` `env` `flags` `process` `tty`
 - **Network and security**: `net` (TCP) `http` `httptest` `tls` (client) `x509` `crypto` `random`
 - **A web page**: `browser` (elements, the address, kept text; only for `browser-wasm`)
 - **C and testing**: `ptr` (raw pointers, C strings), `testing`

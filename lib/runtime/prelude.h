@@ -143,6 +143,7 @@
 #include "core/locks.h"
 #include "core/sim_process.h"
 #include "core/streams.h"
+#include "core/log.h"
 #include "core/terminal.h"
 #include "core/net.h"
 #include "core/process.h"

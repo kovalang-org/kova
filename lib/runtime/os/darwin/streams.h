@@ -102,9 +102,18 @@ KOVA_SYS bool kova_sys_pipe_stoppable(const struct kova_stop *stop) {
 
 // A `read` the watcher ends at the stop: -1 with `errno` `EINTR` then, and the caller waits again
 // through the stop, which gives its reason. Without a watcher, a plain `read`.
-KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const struct kova_stop *stop, uint8_t *stopped) {
+static ssize_t kova_pipe_transfer(int fd, void *into, const uint8_t *out, size_t count, const struct kova_stop *stop, uint8_t *stopped) {
     pthread_once(&kova_pipe_reads_once, kova_pipe_read_start);
-    if (kova_pipe_reads.wakeup.os[0] == 0) return read(fd, into, count);
+    sigset_t mask;
+    if (kova_pipe_reads.wakeup.os[0] == 0 || (out != NULL &&
+        (!kova_pipe_read_signal_ours() || pthread_sigmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, SIGURG)))) {
+        if (out == NULL) return read(fd, into, count);
+        // Without an interruptible write, use only a ready atomic piece.
+        struct pollfd p = {fd, POLLOUT, 0};
+        if (poll(&p, 1, 0) > 0) return write(fd, out, count > PIPE_BUF ? PIPE_BUF : count);
+        errno = EAGAIN;
+        return -1;
+    }
     struct kova_pipe_read r = {.thread = pthread_self(), .stop = stop, .waiter = {.wakeup = kova_pipe_reads.wakeup}};
     // Linked before the stop's chain is, so a request that the check below misses finds the read
     // on the list once its wake reaches the watcher.
@@ -117,7 +126,7 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
     pthread_mutex_unlock(&kova_pipe_reads.lock);
     *stopped = (uint8_t)kova_wait_begin(&r.waiter, stop);
     ssize_t n = -1;
-    if (*stopped == 0) n = read(fd, into, count);
+    if (*stopped == 0) n = out == NULL ? read(fd, into, count) : write(fd, out, count);
     const int e = errno;
     pthread_mutex_lock(&kova_pipe_reads.lock);
     *r.link = r.next;
@@ -126,4 +135,41 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
     kova_wait_end(&r.waiter);
     errno = e;
     return n;
+}
+
+KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const struct kova_stop *stop, uint8_t *stopped) {
+    return kova_pipe_transfer(fd, into, NULL, count, stop, stopped);
+}
+
+// Use the same interruption as a pipe read, without changing flags shared with our parent.
+KOVA_SYS int64_t kova_sys_log(const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at) {
+    (void)at;
+    const int fd = STDERR_FILENO;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    ssize_t n;
+    if (S_ISSOCK(st.st_mode)) n = send(fd, items, count, MSG_DONTWAIT);
+    else if (S_ISREG(st.st_mode)) n = write(fd, items, count);
+    else {
+        uint8_t stopped = 0;
+        // Even after cancellation try ready bytes. Allow the watcher to interrupt a race
+        // with another writer that took the space between poll and write.
+        struct kova_stop probe = {.until = kova_sys_monotonic() + 1000000, .due = KOVA_TIMED_OUT};
+        // A stop can take SIGURG away even during a write. Don't depend on
+        // interruption for ordinary pipe backpressure. Keep the watcher for
+        // a writer in another process racing the readiness check.
+        if (S_ISFIFO(st.st_mode)) {
+            struct pollfd p = {fd, POLLOUT, 0};
+            if (poll(&p, 1, 0) <= 0) return 0;
+            if (count > PIPE_BUF) count = PIPE_BUF;
+        }
+        if (kova_stop_reason(stop)) {
+            struct pollfd p = {fd, POLLOUT, 0};
+            if (poll(&p, 1, 0) <= 0) return -1;
+            stop = &probe;
+        }
+        n = kova_pipe_transfer(fd, NULL, items, count, stop, &stopped);
+        if (stopped) return -1;
+    }
+    return n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : n;
 }

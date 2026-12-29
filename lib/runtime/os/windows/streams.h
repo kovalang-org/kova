@@ -384,3 +384,29 @@ KOVA_RT uint8_t kova_native_os_tty_write_ref(void *stop, int32_t fd, const struc
     CloseHandle(out);
     return e == 0 ? 0 : kova_os_failure(e);
 }
+
+KOVA_SYS int64_t kova_sys_log(const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at) {
+    HANDLE h = kova_file_handle(2);
+    if (h == NULL) return -1;
+    if (GetFileType(h) != FILE_TYPE_PIPE)
+        return kova_os_print_write(NULL, true, items, count, at) == 0 ? (int64_t)count : -1;
+    // A cancelled oversized WriteFile needn't say how much the reader saw. Write
+    // only the available prefix, then let the shared wait retry a pipe with no room.
+    // Another process may take the room first: the call must still be stoppable.
+    struct kova_claim *turn = &kova_std_claims[2];
+    if (kova_claim_take(turn, false, stop, at)) return -1;
+    FILE_PIPE_LOCAL_INFORMATION room;
+    IO_STATUS_BLOCK io;
+    const bool known = NT_SUCCESS(NtQueryInformationFile(h, &io, &room, sizeof room, FilePipeLocalInformation));
+    if (known && count > room.WriteQuotaAvailable) count = room.WriteQuotaAvailable;
+    // Only an already stopped caller (including recovery after loss) gets a probe.
+    // An active caller has the remainder of its normal deadline, even on a slow pipe.
+    struct kova_stop probe = {.until = kova_sys_monotonic() + 1000000, .due = KOVA_TIMED_OUT};
+    if (kova_stop_reason(stop)) stop = &probe;
+    struct kova_std_call c = {.h = h, .out = items, .count = (DWORD)(count < KOVA_CALL_MAX ? count : KOVA_CALL_MAX)};
+    int64_t n = 0;
+    if (stop == &probe && !known) n = -1;
+    else if (count != 0) n = kova_std_call(&c, stop, at) == 0 ? (int64_t)c.o.done : -1;
+    kova_claim_give(turn);
+    return n;
+}

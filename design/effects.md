@@ -266,6 +266,19 @@ The network:
 - **`(own conn).split()` gives a read half and a write half**, each for a task of its own. Dropping the write half ends the stream for the peer, and the socket closes once both halves are dropped.
 - **On a simulated world, a listener opened at a name makes the name exist there** for the listener's life. A test's peer at `example.com` is `net::Listener.open("example.com:80", io)`, with no separate API for hosts. The same line would fail on the real network.
 
+### Logging
+
+```kova
+let logger = log::Logger.new(log::Level.Info, log::Form.Json)
+let job = logger.with([log::field("job", id)])
+job.warn("retry", [log::field("attempt", attempt)], io)
+```
+
+- **A logger is settings and shared fields, not a global or a stream.** `main` picks `Form.Text` for people or `Form.Json` for collectors, and a minimum of `Level.Debug`, `Info`, `Warn` or `Error`, in that order. `Level.parse` reads the four lower-case names. Each level has one call (`debug`, `info`, `warn`, `error`), not a general write beside them. None fails the caller or ends the program. Standard error leaves routing and rotation to the caller of the program, and `io` makes the effect visible.
+- **A fixed message and a slice of fields**, `[]` for none. `field` calls `serde::Serialize` immediately; no borrow survives it. Logging a struct includes any member later added to it. Numbers and booleans can wait until a line is kept to become text. Arguments run even below the minimum: guard costly ones with `logger.enabled(level)`. `with` prepares fields once for the new logger without changing the old. A repeated key keeps its first place and last value. A line's own fields can replace a shared one, never the envelope: JSON puts them under `fields` beside `time`, `level` and `message`.
+- **One line per call**, `time::now(io)` in UTC with three digits after the second. Both forms escape control bytes and replace broken UTF-8; a non-finite float or failed serialization gives `null`. In text a key or string value is bare unless empty or containing whitespace, `"`, `=` or a control byte. A backslash alone needs no quotes. Lists and structs stay JSON. A value past 4096 encoded bytes becomes `"[cut]"`. That bounds one field, not the message or the number of fields. A test reads `sim.stderr()` on the simulated clock.
+- **All loggers share the stream's turn, not the work of encoding.** As for `stderr::print`, a stopped `io` still tries ready bytes. Waiting for the turn and for room in a pipe has one deadline, at most a second and shortened by the caller's stop ([Concurrency](concurrency.md#kept-open)). A failure counts a lost line. Until one gets through, try without waiting for room. That next line reports the count as `lost` outside the fields, after a fresh newline if the previous write was cut. A loss at exit has no later report. This keeps a stalled collector from holding every request, at the cost of losing lines even when the reader is a paused pager. No queue, background task or shutdown drain. Writes to a disk or console can still block; unrelated writers don't share the turn.
+
 ### Command-line flags
 
 - **`std::flags` reads command-line conventions, not a program's schema.** The caller decides which flags exist, parses values into its own types, enforces rules across flags and writes its own help. A hand-written loop over `args` gets the conventions wrong (`--blur=2`, grouped short flags, `--`), and a schema would put each flag's name and its handling in two places.
@@ -515,7 +528,6 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 - **Failure injection on a simulated world**, `testing::fail_next(…)`, if tests show a need that a fake peer and a test's own `std::Writer` can't meet. A storage engine that tests power loss doesn't meet that trigger: it puts the disk behind an interface of its own and drops what wasn't synced there, as SQLite's test VFS does.
 - **Converting calendar fields back to a timestamp in a zone.** A daylight-saving gap or overlap has no single default answer.
 - **A constant `std::Timestamp`**, which needs a literal for one, **calendar arithmetic such as adding a month, and a date with no time.** Rust's `std` has none of these.
-- **`log`, structured logging to standard error.** The name is kept for it.
 - **A buffered reader that lends its stream for writes or gives it back**, when a line protocol over TLS needs it.
 - **`parser->next_flag(mut positionals)` beside `next()`**, if real programs ask for it.
 - **Reserving only the bare capability names**, so that `io_timeout` could be a number, if cases keep hitting the rule. Loosening later breaks nothing.

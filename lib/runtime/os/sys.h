@@ -144,6 +144,10 @@ KOVA_SYS void kova_sys_wait(const struct kova_sys_wakeup *w, const struct kova_s
 // microseconds (`CLOCK_UPTIME_RAW` ticks as finely but stops while the system sleeps). Windows:
 // `QueryPerformanceCounter`, which counts then.
 KOVA_SYS uint64_t kova_sys_monotonic(void);
+
+// A write to standard error: bytes written, zero for not ready, negative for failure.
+// Try even with a stopped capability; never wait for room past its deadline.
+KOVA_SYS int64_t kova_sys_log(const uint8_t *items, size_t count, const struct kova_stop *stop, const char *at);
 // The calendar's time: whole seconds since 1970-01-01T00:00:00Z, rounded down, into `*seconds`;
 // the nanoseconds past them, the result. Linux and macOS: `CLOCK_REALTIME`.
 KOVA_SYS uint32_t kova_sys_wall(int64_t *seconds);

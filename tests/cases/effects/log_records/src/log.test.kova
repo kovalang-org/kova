@@ -1,0 +1,142 @@
+import std
+import std::json
+import std::log
+import std::random
+import std::serde
+import std::testing
+
+test "levels and a stopped caller" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(log::Level.parse("info") == log::Level.Info)
+    testing::expect(log::Level.parse("WARN") == null)
+    let logger = log::Logger.new(log::Level.Info, log::Form.Text)
+    testing::expect(!logger.enabled(log::Level.Debug))
+    logger.debug("skipped", [], io)
+    sim.set_now(testing::simulated_start() + 100ms + 900us)
+    let stop = std::Stop.new()
+    stop.request()
+    let child: log::Logger = logger.with([log::field("request", u32(7))])
+    child.warn("payment failed", [log::field("attempt", u32(1))], io.until(stop))
+    logger.error("a\nb", [log::field("x\t", "\x00\r\n")], io.within(0s))
+    testing::expect(
+        sim.stderr()
+        == "2026-01-01T00:00:00.100Z warn  payment failed  request=7  attempt=1\n2026-01-01T00:00:00.100Z error  a\\nb  \"x\\t\"=\"\\u0000\\r\\n\"\n",
+    )
+}
+
+struct Data implements serde::Serialize {
+    ok: bool #key("ok"),
+    numbers: List<i64> #key("numbers"),
+}
+
+test "first position and last value across shared and local fields" (sim: testing::World) {
+    let logger = log::Logger.new(log::Level.Debug, log::Form.Json)
+    let parent: log::Logger = logger.with([log::field("id", "old"), log::field("time", true)])
+    let child: log::Logger = parent.with([log::field("id", "new"), log::field("level", f64.INF)])
+    let data = Data{ ok: true, numbers: List<i64>.from([i64.MIN, 2]) }
+    child.debug(
+        "a\n\xff",
+        [
+            log::field("id", u64.MAX),
+            log::field("\xff", "first"),
+            log::field("data", data),
+            log::field("\xfe", "a\xff"),
+            log::field("nan", f64.NAN),
+        ],
+        sim.io(),
+    )
+    parent.info("unchanged", [], sim.io())
+    testing::expect(
+        sim.stderr()
+        == "{\"time\":\"2026-01-01T00:00:00.000Z\",\"level\":\"debug\",\"message\":\"a\\n�\",\"fields\":{\"id\":18446744073709551615,\"time\":true,\"level\":null,\"�\":\"a�\",\"data\":{\"ok\":true,\"numbers\":[-9223372036854775808,2]},\"nan\":null}}\n{\"time\":\"2026-01-01T00:00:00.000Z\",\"level\":\"info\",\"message\":\"unchanged\",\"fields\":{\"id\":\"old\",\"time\":true}}\n",
+    )
+}
+
+test "a cut value is still JSON" (sim: testing::World) {
+    let logger = log::Logger.new(log::Level.Info, log::Form.Json)
+    let fits: String = "x".repeat(4094)
+    let child: log::Logger = logger.with([log::field("fits", fits)])
+    child.info(
+        "limits",
+        [log::field("cut", "${fits}x"), log::field("escaped", "\n".repeat(2050))],
+        sim.io(),
+    )
+    let got: json::Value = try json::deserialize<json::Value>(sim.stderr())
+    testing::expect(got.get("message") == json::Value.Text{ value: "limits" })
+    testing::expect(
+        sim.stderr().ends_with("\"fits\":\"${fits}\",\"cut\":\"[cut]\",\"escaped\":\"[cut]\"}}\n"),
+    )
+}
+
+fn emit(logger: log::Logger, big: String, i: u64, io: std::Io) {
+    logger.info(big, [log::field("task", i)], io)
+}
+
+test "tasks write whole lines" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let logger = log::Logger.new(log::Level.Info, log::Form.Json)
+    let big: String = "data".repeat(4096)
+    taskgroup (io) {
+        for i in 0..<32 {
+            spawn emit(logger, big, u64(i), io)
+        }
+    }
+    let text: String = sim.stderr()
+    var count: usize = 0
+    for line in text.lines() {
+        let parsed: json::Value = try json::deserialize<json::Value>(line.clone())
+        testing::expect(parsed.get("message") == json::Value.Text{ value: big.clone() })
+        count += 1
+    }
+    testing::expect(count == 32)
+}
+
+fn decimal(value: serde::Serialize) String {
+    let encoded: String!serde::SerializeError = json::serialize(value)
+    if encoded.error != null {
+        return "null"
+    }
+    return encoded
+}
+
+test "the same float decimals as JSON" (sim: testing::World) {
+    let logger = log::Logger.new(log::Level.Info, log::Form.Json)
+    var randoms = random::PredictableGenerator.new(42)
+    var want = ""
+    for _ in 0..<4096 {
+        let bits: u64 = randoms->next_u64()
+        let a = f32.from_bits(u32.wrap(bits))
+        let b = f64.from_bits(bits)
+        logger.info("v", [log::field("a", a), log::field("b", b)], sim.io())
+        want->append(
+            "{\"time\":\"2026-01-01T00:00:00.000Z\",\"level\":\"info\",\"message\":\"v\",\"fields\":{\"a\":${decimal(a)},\"b\":${decimal(b)}}}\n",
+        )
+    }
+    testing::expect(sim.stderr() == want)
+}
+
+test "text quotes strings only when needed" (sim: testing::World) {
+    let parent = log::Logger.new(log::Level.Info, log::Form.Text)
+    let child: log::Logger = parent.with([log::field("path", ".")])
+    let words = List<String>.from(["a", "b"])
+    child.info(
+        "values",
+        [
+            log::field("empty", ""),
+            log::field("two", "a b"),
+            log::field("wide", "a　b"),
+            log::field("quote", "a\"b"),
+            log::field("equals", "a=b"),
+            log::field("control", "\t"),
+            log::field("dir", "C:\\tmp\\"),
+            log::field("file", "C:\\two words"),
+            log::field("list", words),
+            log::field("data", Data{ ok: true, numbers: List<i64>.new() }),
+        ],
+        sim.io(),
+    )
+    testing::expect(
+        sim.stderr()
+        == "2026-01-01T00:00:00.000Z info  values  path=.  empty=\"\"  two=\"a b\"  wide=\"a　b\"  quote=\"a\\\"b\"  equals=\"a=b\"  control=\"\\t\"  dir=C:\\tmp\\  file=\"C:\\\\two words\"  list=[\"a\",\"b\"]  data={\"ok\":true,\"numbers\":[]}\n",
+    )
+}
