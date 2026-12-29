@@ -1,3 +1,4 @@
+import std::math
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
@@ -580,10 +581,35 @@ fn (s: mut Walk)->types_expr(
     a: ast::Arena,
     e: ast::ExprRef,
     k: ast::ExprKind,
-    want: checked::Type,
+    expected: checked::Type,
     borrowed: bool,
 ) checked::Type {
     let any: checked::Type = checked::ERR
+    var want: checked::Type = expected
+    // An interface borrows the result, but gives neither a number nor array items a type. Check the
+    // shape first: typing the items can't make an array serializable.
+    let iface: ?u32 = expected.named_index()
+    if borrowed && iface != null && b.interface_type(expected) {
+        match k {
+            ast::ExprKind.ArrayLit => {
+                if !b.takes_array(iface) {
+                    return s->unfit(Stop.ArrayLiteral)
+                }
+                want = any
+            }
+            ast::ExprKind.Float, ast::ExprKind.Unary, ast::ExprKind.Binary, ast::ExprKind.Paren => {
+                if s.float_alone(b, src, a, e) {
+                    if b.interface_borrow(checked::TYPE_F64, iface) == null {
+                        return s->unfit(Stop.NumberLiteral)
+                    }
+                    want = checked::TYPE_F64
+                } else {
+                    want = any
+                }
+            }
+            _ => {}
+        }
+    }
     match k {
         ast::ExprKind.Span => {
             let nanos: Exact = Exact.literal(k.nanos, k.negative)
@@ -639,15 +665,7 @@ fn (s: mut Walk)->types_expr(
             return s->emit(t, checked::ExprKind.Int{ value: bits })
         }
         ast::ExprKind.Float => {
-            var t: checked::Type = want.base()
-            // An interface gives no numeric width. The normal borrow fit must still prove that f64
-            // supplies its witness.
-            if borrowed {
-                let id: ?u32 = want.named_index()
-                if id != null && b.types.holds(id) && b.types.row(id).iface != null {
-                    t = checked::TYPE_F64
-                }
-            }
+            let t: checked::Type = want.base()
             let digits: String = src.spelling(k.digits)
             if t.is_float() {
                 let value: f64
@@ -821,7 +839,7 @@ fn (s: mut Walk)->types_expr(
                     return s->integer_unary(src, a, e, t, operand, false)
                 }
                 if t.is_float() {
-                    return s->float_negation(b, src, a, t, operand)
+                    return s->float_negation(src, a, e, t, operand)
                 }
                 if t.named_index() != null && !s.constant && !s.runtime_number(operand) {
                     return s->parameter_negation(mut b, src, a, e, t, operand)
@@ -919,15 +937,6 @@ fn (s: mut Walk)->types_expr(
             // The operation produces a value before its consumer wraps it. An optional target must
             // not lift either operand independently.
             var hint: checked::Type = want.base()
-            if hint != any && b.interface_type(hint) {
-                // An interface borrows the result and says nothing of the operands. Literals alone,
-                // one with a point, are `f64` there.
-                if s.float_alone(b, src, a, e) {
-                    hint = checked::TYPE_F64
-                } else {
-                    hint = any
-                }
-            }
             var wanted: checked::Type = any
             if hint.is_number() && op.is_arithmetic() {
                 wanted = hint
@@ -1829,8 +1838,36 @@ fn (s: mut Walk)->types_expr(
             } else {
                 numeric = 0
             }
-            // What a reported operand works out to says nothing more.
             let told: bool = s.reported_in(src, a, e)
+            // Naming a computed NaN would leave an illegal comparison. Only replace the whole
+            // expression when both operands are constants: the other side may have effects.
+            if told && left.is_float() && op.is_comparison() {
+                let x: ?f64 = s.float_number(lhs_id)
+                let y: ?f64 = s.float_number(rhs_id)
+                if math::is_nan(x ?? 0.0) || math::is_nan(y ?? 0.0) {
+                    let answer = "${op == ast::BinOp.Ne}"
+                    let message = "this comparison is always ${answer}, since an operand is NaN"
+                    s->drop_inner(src, a.expr(e))
+                    if x != null && y != null {
+                        s->control_fix(
+                            b,
+                            src,
+                            k.op_start,
+                            "fixed-comparison",
+                            own message,
+                            tables::RulesEdit.of(a.expr(e), own answer),
+                        )
+                    } else {
+                        s.reports->add(
+                            src,
+                            k.op_start,
+                            "fixed-comparison",
+                            own message,
+                            "change what the test checks, or keep evaluating the other operand and use `${answer}` as the answer",
+                        )
+                    }
+                }
+            }
             if (
                 !told
                 && (left.is_float() || (numeric & tables::FLOAT_BOUND) != 0)
@@ -1933,7 +1970,7 @@ fn (s: mut Walk)->types_expr(
                 return s->integer_binary(src, a, e, k.lhs, k.op_start, result, k.rhs, op, lhs, rhs)
             }
             if result.is_float() {
-                return s->float_binary(b, src, a, e, result, op, lhs, rhs)
+                return s->float_binary(src, a, e, result, op, lhs, rhs)
             }
             return result
         }
@@ -1985,7 +2022,7 @@ fn (s: mut Walk)->types_expr(
                     element = checked::TYPE_F64
                 }
                 if k.items.len() == 0 {
-                    return s->stop_for(Stop.ArrayLiteral)
+                    return s->unfit(Stop.ArrayLiteral)
                 }
             } else {
                 let id: ?u32 = want.base().named_index()
@@ -2035,6 +2072,11 @@ fn (s: mut Walk)->types_expr(
                 s.bound_part = parent
                 s->kept_given(b, src, a, item, "into the array", KeptSink.Owner)
                 if !s.running() {
+                    // A nested array of untyped numbers needs one type for the whole array.
+                    if element == any && s.untyped_stop() && array_literal(a, item) {
+                        s.misfit_depth = s.depth
+                        return any
+                    }
                     s->misfit(b, src, a, item, element, null)
                 }
                 if element == any {
@@ -2123,7 +2165,7 @@ fn (s: mut Walk)->types_expr(
                 leading = 0
             }
             if element == any {
-                return s->stop_for(Stop.NumberLiteral)
+                return s->unfit(Stop.NumberLiteral)
             }
             if miscounted {
                 if s.reports.items.len() > first_report {

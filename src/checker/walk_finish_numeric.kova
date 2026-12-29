@@ -27,46 +27,19 @@ fn (s: mut Walk)->float_result(t: checked::Type, n: f64) checked::Type {
     return t
 }
 
-// A nonfinite parent supersedes its operands. Keep the folded value for that decision, but never
-// publish an unreported child (a finite parent or a runtime operand can hide it). A narrowing
-// failure has no value.
+// Report at the operation, wherever it stands. Keep its value so a nonfinite parent can replace the
+// report with one edit for the whole expression. A narrowing failure has no value.
 fn (s: mut Walk)->float_failure(
-    b: BodyInput,
     src: diag::Source,
-    a: ast::Arena,
+    node: ast::Expr,
     t: checked::Type,
     n: f64,
 ) checked::Type {
-    if (
-        (!s.lone_return && !(s.single_read_input() && s.sole_result(a) != null))
-        || s.drops.scopes.len() != 1
-        || !s.running()
-        || (s.pending != Stop.None && !s.pending.numeric_failure())
-    ) {
-        return s->stop_for(Stop.NumericEvaluation)
-    }
-    if s.depth != 1 {
-        if math::is_finite(n) {
-            return s->stop_for(Stop.NumericEvaluation)
-        }
-        s->missing(Stop.NumericEvaluation)
-        return s->float_result(t, n)
-    }
-    let root: ?ast::ExprRef = s.sole_result(a)
-    if root == null || b.result != t {
-        return s->stop_for(Stop.NumericEvaluation)
-    }
-    let node: ast::Expr = a.expr(root)
     let at: u32
     match node.kind {
         ast::ExprKind.Binary => at = node.kind.op_start
         ast::ExprKind.Unary => at = node.kind.op_start
-        ast::ExprKind.Call => {
-            if checked::Type.from_name(node.kind.callee.text(src)) != t {
-                return s->stop_for(Stop.NumericEvaluation)
-            }
-            at = node.kind.callee.start
-        }
+        ast::ExprKind.Call => at = node.kind.callee.start
         _ => return s->stop_for(Stop.NumericEvaluation)
     }
     if math::is_finite(n) {
@@ -77,19 +50,9 @@ fn (s: mut Walk)->float_failure(
             f32_message(n),
             "correct the value, or keep it an `f64`",
         )
-    } else {
-        s->nonfinite_report(src, node, at, t, n)
+        return s->refuse(Stop.Nonfinite)
     }
-    return s->refuse(Stop.Nonfinite)
-}
-
-fn (s: mut Walk)->nonfinite_report(
-    src: diag::Source,
-    node: ast::Expr,
-    at: u32,
-    t: checked::Type,
-    n: f64,
-) {
+    s->drop_inner(src, node)
     let ty: String = tables::SPELLINGS[usize(t.word())]
     let name: String = float_name(n, ty)
     let edit = diag::Piece{ start: node.start, end: node.end, text: name.clone(), .. }
@@ -101,14 +64,15 @@ fn (s: mut Walk)->nonfinite_report(
         "write `${name}`",
         List<diag::Piece>.from([own edit]),
     )
+    return s->float_result(t, n)
 }
 
 // Conversions are constant only when their source already has a value. Round an integer directly to
 // the target width, not via a wider float.
 fn (s: mut Walk)->float_conversion(
-    b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
+    e: ast::ExprRef,
     t: checked::Type,
     from: checked::Type,
     operand: checked::ExprId,
@@ -154,14 +118,14 @@ fn (s: mut Walk)->float_conversion(
     }
     if !math::is_finite(n) {
         if !s.named_float(operand, n) {
-            return s->float_failure(b, src, a, t, n)
+            return s->float_failure(src, a.expr(e), t, n)
         }
         return s->float_result(t, n)
     }
     if t == checked::TYPE_F32 {
         let value: ?f32 = f32.checked(n)
         if value == null {
-            return s->float_failure(b, src, a, t, n)
+            return s->float_failure(src, a.expr(e), t, n)
         }
         return s->float_result(t, f64(value))
     }
@@ -171,7 +135,6 @@ fn (s: mut Walk)->float_conversion(
 // Every completed float binary either has a finite result or a proven runtime input. Unknown
 // conversions are not runtime evidence.
 fn (s: mut Walk)->float_binary(
-    b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
@@ -189,64 +152,11 @@ fn (s: mut Walk)->float_binary(
         }
         let result: f64 = float_operation(t, op, x, y)
         if !math::is_finite(result) {
-            if s.depth == 1 && s.let_initializer == e && s.pending == Stop.None {
-                let node: ast::Expr = a.expr(e)
-                match node.kind {
-                    ast::ExprKind.Binary => {
-                        s->nonfinite_report(src, node, node.kind.op_start, t, result)
-                    }
-                    _ => return s->stop_for(Stop.NumericEvaluation)
-                }
-            } else {
-                return s->float_failure(b, src, a, t, result)
-            }
+            return s->float_failure(src, a.expr(e), t, result)
         }
-        s->float_result(t, result)
-    }
-    // A finite or runtime parent cannot replace its nonfinite operand. Use the two completed
-    // values, never a second fold of either tree.
-    if s.pending.numeric_failure() && s.depth == 1 && b.result == t && s.sole_result(a) == e {
-        let k: ast::ExprKind = a.expr(e).kind
-        match k {
-            ast::ExprKind.Binary => {
-                let before: usize = s.reports.items.len()
-                s->nonfinite_child(src, a, k.lhs, lhs, t)
-                s->nonfinite_child(src, a, k.rhs, rhs, t)
-                if s.reports.items.len() > before && s.running() {
-                    return s->refuse(Stop.Nonfinite)
-                }
-            }
-            _ => {}
-        }
+        return s->float_result(t, result)
     }
     return t
-}
-
-fn (s: mut Walk)->nonfinite_child(
-    src: diag::Source,
-    a: ast::Arena,
-    e: ast::ExprRef,
-    id: checked::ExprId,
-    t: checked::Type,
-) {
-    let n: ?f64 = s.float_number(id)
-    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
-    let at: u32
-    match k {
-        ast::ExprKind.Binary => at = k.op_start
-        ast::ExprKind.Call => at = k.callee.start
-        ast::ExprKind.Name, ast::ExprKind.Int, ast::ExprKind.Float => return
-        _ => {
-            s->stop_for(Stop.NumericEvaluation)
-            return
-        }
-    }
-    // A deeper failure might be hidden by another finite child.
-    if n == null || math::is_finite(n) || s.floats.get(id.index) == null {
-        s->stop_for(Stop.NumericEvaluation)
-        return
-    }
-    s->nonfinite_report(src, a.expr(e), at, t, n)
 }
 
 // A folded named operand keeps an enclosing failure out of the literal-only diagnostic, even
@@ -393,7 +303,10 @@ fn (s: mut Walk)->integer_conversion(
             if n != null {
                 let bits: ?checked::Int128 = float_to_int(n, t, s.width)
                 if bits == null {
-                    if s.folds_later {
+                    // Naming the nonfinite operand would still leave an invalid conversion.
+                    if !math::is_finite(n) && s.reported_in(src, a, e) {
+                        s->drop_inner(src, a.expr(e))
+                    } else if s.folds_later {
                         return t
                     }
                     if wrap {
@@ -653,10 +566,6 @@ fn (s: mut Walk)->amount_error(
     return t
 }
 
-fn (s: Walk).single_read_input() bool {
-    return s.parameters == 1 && s.locals[0].read && !s.locals[0].writable
-}
-
 fn named_step(a: ast::Arena, e: ast::ExprRef) bool {
     var next: ast::ExprRef = e
     for {
@@ -809,9 +718,9 @@ fn (s: Walk).named_float(operand: checked::ExprId, n: f64) bool {
 }
 
 fn (s: mut Walk)->float_negation(
-    b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
+    e: ast::ExprRef,
     t: checked::Type,
     operand: checked::ExprId,
 ) checked::Type {
@@ -823,7 +732,7 @@ fn (s: mut Walk)->float_negation(
         return s->stop_for(Stop.NumericEvaluation)
     }
     if !math::is_finite(n) && (math::is_nan(n) || !s.named_float(operand, n)) {
-        return s->float_failure(b, src, a, t, -n)
+        return s->float_failure(src, a.expr(e), t, -n)
     }
     return s->float_result(t, -n)
 }
