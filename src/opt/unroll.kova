@@ -343,11 +343,25 @@ fn (c: mut UnrollCopy)->write(
                 continue
             }
             let op: Op
-            if ahead != null && result == ahead.next {
-                let by: ValueId = w.g->emit(g.lane(ahead.next), Op.Iconst{ bits: ahead.by })
+            if (
+                ahead != null
+                && result != null
+                && (result == ahead.next || c.values[usize(result.index)].index != UNROLL_UNSET)
+            ) {
+                // The step advances past this copy. A prebound sum starts at copy zero.
+                let base: ValueId
+                let offset: u64
+                if result == ahead.next {
+                    base = ahead.counter
+                    offset = ahead.by
+                } else {
+                    base = c.value(result)
+                    offset = ahead.by - 1
+                }
+                let by: ValueId = w.g->emit(g.lane(result), Op.Iconst{ bits: offset })
                 op = Op.Arithmetic{
                     kind: Arithmetic.Add,
-                    pair: [ahead.counter, by],
+                    pair: [base, by],
                     checked_at: null,
                     overflow_at: null,
                 }
@@ -854,6 +868,62 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     u.loops->push(l)
 }
 
+// A scaled row plus the counter advances by one too. Bind later copies to the first sum so their
+// offsets can fold into addresses. Only plain adds wrap freely, and only blocks on every path to
+// the latch provide a value on entry to the next copy.
+fn (u: mut Unroll)->share_indices(g: Graph, ix: Index, l: UnrollLoop, counter: ValueId) {
+    for b in u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()] {
+        if !ix.dominates(b, l.latch) {
+            continue
+        }
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for row in g.inst_rows()[usize(run.start)..<run.end()] {
+            let sum: ?ValueId = row.result
+            let op: Op = row.op
+            match op {
+                Op.Arithmetic => {
+                    if (
+                        sum == null
+                        || op.kind != Arithmetic.Add
+                        || op.checked_at != null
+                        || op.overflow_at != null
+                    ) {
+                        continue
+                    }
+                    if (
+                        (op.pair[0] == counter && u.fixed_product(g, ix, l, op.pair[1]))
+                        || (op.pair[1] == counter && u.fixed_product(g, ix, l, op.pair[0]))
+                    ) {
+                        for k in 1..<u.copies.len() {
+                            u.copies[k].values[usize(sum.index)] = u.copies[0].value(sum)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn (u: Unroll).fixed_product(g: Graph, ix: Index, l: UnrollLoop, base: ValueId) bool {
+    let prod: ?Op = ix.op(g, base)
+    match prod {
+        Op.Arithmetic => {
+            if prod.kind != Arithmetic.Mul {
+                return false
+            }
+            for v in prod.pair {
+                let at: ?Def = ix.definition(v)
+                if at != null && u.loop_has(l, at.block) && ix.constant(g, v) == null {
+                    return false
+                }
+            }
+            return true
+        }
+        null, _ => return false
+    }
+}
+
 // The test of the trip count, the copies and the way on to the loop as written, before loop `at`'s
 // header.
 fn (u: mut Unroll)->write_unrolled(
@@ -909,6 +979,9 @@ fn (u: mut Unroll)->write_unrolled(
             CopyEdges{ header: l.header, inside: l.inside, latch: l.latch, to: to, pass: last },
             Ahead{ counter: counter, next: l.next, by: u64(k) + 1, cond: l.cond },
         )
+        if k == 0 {
+            u->share_indices(g, ix, l, ValueId{ index: head.start + l.counter })
+        }
         if !last {
             for q in 0..<carried.len() {
                 u.copies[k + 1].values[usize(head.start) + q] = carried[q]
