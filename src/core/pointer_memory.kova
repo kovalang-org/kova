@@ -192,6 +192,21 @@ fn (w: mut BodyLowering)->pointer_memory_next(
             }
             let n: ValueId = try w->lane_of(w.graph.word(), value)
             let extent: Extent = try w->pointer_extent(m, ty)
+            // Keep a fixed move whole, including when the ranges may overlap. In particular,
+            // development builds need not call the runtime for a single item.
+            let count: checked::ExprKind = m.bodies.expr(kind.count).kind
+            match count {
+                checked::ExprKind.Int => {
+                    if extent.size == 0 || count.value.low == 0 {
+                        return null
+                    }
+                    if count.value.low <= u64(u32.MAX) / u64(extent.size) {
+                        w->fixed_move(first, second, u32(count.value.low) * extent.size)
+                        return null
+                    }
+                }
+                _ => {}
+            }
             let bytes: ValueId = w->pointer_bytes(n, extent.size)
             w->move_bytes(first, second, bytes)
         }
@@ -358,6 +373,24 @@ fn (w: mut BodyLowering)->try_fill_bytes(
     w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, bytes)
     w.graph->close(done)
     return uniform
+}
+
+// A single scalar, or one vector and a scalar tail, can use the indexed addresses directly. Read
+// both parts before writing either: a move may overlap its source.
+fn (w: mut BodyLowering)->fixed_move(to: ValueId, from: ValueId, bytes: u32) {
+    let tail: u32 = bytes % 16
+    if bytes < 32 && (tail == 1 || tail == 2 || tail == 4 || tail == 8) {
+        let lane = Lane.Int{ bits: u8(tail * 8), signed: false }
+        if bytes == tail {
+            w->copy_lane(to, from, 0, lane)
+        } else {
+            let end: ValueId = w.graph->read_at(lane, from, 16)
+            w->copy_lane(to, from, 0, Lane.Vec)
+            w.graph->write_at(to, 16, end)
+        }
+        return
+    }
+    w.graph->copy_at(to, 0, from, 0, bytes)
 }
 
 fn (w: mut BodyLowering)->move_bytes(to: ValueId, from: ValueId, bytes: ValueId) {
