@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/phuslu/log v1.0.140
 	github.com/rs/zerolog v1.35.1
+	github.com/sirupsen/logrus v1.10.2
 	go.uber.org/zap v1.28.0
 )
 

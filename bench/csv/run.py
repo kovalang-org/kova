@@ -147,7 +147,7 @@ if __name__ == '__main__':
     elif not sys.argv[1:]:
         inputs.OUT.mkdir(exist_ok=True)
         inputs.sources()
-        for kind, command in [('build', ['./build.sh']), ('measure', [sys.executable, 'run.py', '--run'])]:
+        for kind, command in [('build', ['./build.sh']), ('measure-quiet', [sys.executable, 'run.py', '--run'])]:
             prefix = ['../../tools/heavy.sh', kind, '--'] if SHARED_HOST else []
             subprocess.run(prefix + command, check=True)
     else:

@@ -10,6 +10,7 @@ import (
 
 	"github.com/phuslu/log"
 	"github.com/rs/zerolog"
+	"github.com/sirupsen/logrus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -25,6 +26,19 @@ func main() {
 	}
 	var run func(int, int)
 	switch os.Args[1] {
+	case "logrus":
+		l := logrus.New()
+		l.SetFormatter(&logrus.JSONFormatter{TimestampFormat: layout, DisableHTMLEscape: true})
+		l.SetNoLock() // One writer.
+		level := logrus.InfoLevel
+		if row == "skip" {
+			level = logrus.DebugLevel
+		}
+		run = func(start, end int) {
+			for id := start; id < end; id++ {
+				l.WithFields(logrus.Fields{"path": path, "id": id, "ms": float64(id) + 0.25}).Log(level, "served")
+			}
+		}
 	case "phuslu":
 		l := log.Logger{Level: log.InfoLevel, TimeLocation: time.UTC}
 		if row == "shared" {
