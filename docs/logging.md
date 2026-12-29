@@ -83,35 +83,45 @@ fn main(io: std::Io) {
 
 ## One request
 
-Pass a logger between tasks as `logger: log::Logger`. `with` gives a new logger; a helper that uses the parent instead silently leaves out the id. Arguments run even below the minimum, so put expensive work **inside** the `enabled` check.
+The HTTP server gives the handler and `record` the same random id (`kova doc http-tls#serving`). Use the same field name in both. `with` gives a new logger. Pass it to helpers so their lines include the id too. Arguments run even below the minimum, so put expensive work **inside** the `enabled` check.
 
 ```kova
 import std
+import std::http
 import std::log
-import std::time
 
-fn main(io: std::Io) {
-    let logger = log::Logger.new(log::Level.Info, log::Form.Json)
-    let request: log::Logger = logger.with([log::field("request", u64(7))])
-    let start: std::Instant = time::monotonic(io)
+pub fn items(req: http::Request, logger: log::Logger, io: std::Io) http::Response!std::IoError {
+    let request: log::Logger = logger.with([log::field("request", req.id)])
     request.info("started", [], io)
-    let status: u32 = serve(request, List<u32>.from([3, 1]), io)
-    let elapsed: std::Duration = time::monotonic(io) - start
-    let ms: f64 = f64(elapsed / 1ns) / 1000000.0
-    request.info("finished", [log::field("status", status), log::field("ms", ms)], io)
+    let ids = List<u32>.from([3, 1])
+    lookup(request, ids, io)
+    return http::Response.json(200, ids)
 }
 
-fn serve(logger: log::Logger, ids: List<u32>, io: std::Io) u32 {
+fn lookup(logger: log::Logger, ids: List<u32>, io: std::Io) {
     if logger.enabled(log::Level.Debug) {
         var sorted: List<u32> = ids.clone()
         sorted[0..]->sort()
         logger.debug("lookup", [log::field("ids", sorted)], io)
     }
-    return 200
+}
+
+pub fn record(e: http::Exchange, logger: log::Logger, io: std::Io) {
+    let ms: f64 = f64(e.elapsed / 1ns) / 1000000.0
+    logger.info(
+        "exchange",
+        [
+            log::field("request", e.id),
+            log::field("status", e.status),
+            log::field("ms", ms),
+            log::field("fault", e.server_fault),
+        ],
+        io,
+    )
 }
 ```
 
-`elapsed / 1ms` drops the fraction. Divide nanoseconds by `1000000.0` for fractional milliseconds.
+`e.server_fault` says why a handler failed, and is null otherwise: `std` prints nothing itself, so leave it out and the cause is lost. `e.elapsed / 1ms` drops the fraction. Divide nanoseconds by `1000000.0` for fractional milliseconds.
 
 ## Tests
 

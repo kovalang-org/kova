@@ -203,45 +203,72 @@ pub fn csv(req: own http::Request, rows: List<String>, io: std::Io) http::Respon
 - The app type must be `std::AnyThread`: mutable state goes behind a `std::Mutex` (`kova doc concurrency#mutexes`).
 - `http::Limits{ .. }` takes the defaults: `head_time` 10s, `head_size` 64 KiB, `body_idle` 30s, `write_time` 30s, `grace` 10s. Each bounds one step (a head, an idle body read, a write), never the whole exchange; for a total limit a handler narrows its own `io` with `io.within(d)` (`kova doc io#deadlines`).
 - On `shutdown`, `serve` stops accepting and closes idle connections; in-flight handlers keep `io` for `grace`.
-- `record` observes an `http::Exchange` after each attempted exchange: `method`, `escaped_path`, `pattern`, `status`, `received` and `sent` (payload bytes), `elapsed`, `complete`, and `server_fault`. The method, path, pattern and final status can be absent. `http::report_faults_to_stderr` prints only server faults; `std` prints nothing else.
+- `record` observes an `http::Exchange` after each attempted exchange: `id`, `method`, `escaped_path`, `pattern`, `status`, `received` and `sent` (payload bytes), `elapsed`, `complete`, and `server_fault`. The method, path, pattern and final status can be absent. `http::report_faults_to_stderr` prints only server faults; `std` prints nothing else.
+
+Use `req.id` in the handler and `e.id` in `record` to find the lines for one request (`kova doc logging#one-request`). The server makes a fresh random id even if it refuses the request, can't parse its head or loses the client. It doesn't add the id to the response. A client's own id is untrusted text: read `req.headers.first("x-request-id")` and log it separately if needed. The server's id is an identifier, not a secret.
 
 ```kova
 import std
 import std::http
+import std::log
 import std::net
+
+struct App {
+    state: std::Mutex<State>,
+    log: log::Logger,
+}
 
 struct State {
     visits: u64,
 }
 
-fn record_visit(_: http::Request, app: std::Mutex<State>, _: std::Io) http::Response!std::IoError {
+fn record_visit(req: http::Request, app: App, io: std::Io) http::Response!std::IoError {
     let visits: u64
-    lock mut app {
-        app.visits += 1
-        visits = app.visits
+    lock mut app.state {
+        app.state.visits += 1
+        visits = app.state.visits
     }
+    let request: log::Logger = app.log.with([log::field("request", req.id)])
+    request.info("visit", [log::field("count", visits)], io)
     return http::Response.text(200, "${visits}")
+}
+
+fn record(e: http::Exchange, app: App, io: std::Io) {
+    app.log.info(
+        "exchange",
+        [
+            log::field("request", e.id),
+            log::field("status", e.status),
+            log::field("fault", e.server_fault),
+        ],
+        io,
+    )
 }
 
 pub fn serve_until_signal(address: String, io: std::Io) !std::IoError {
     var listener = try net::Listener.open(address, io)
-    let app = std::Mutex<State>.new(State{ visits: 0 })
-    var routes = http::Routes<std::Mutex<State>>.new()
+    let app = App{
+        state: std::Mutex<State>.new(State{ visits: 0 }),
+        log: log::Logger.new(log::Level.Info, log::Form.Text),
+    }
+    var routes = http::Routes<App>.new()
     routes->add(http::Method.Post, "/visits", record_visit)
     let shutdown = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
     let limits = http::Limits{ grace: 30s, .. }
-    http::serve(mut listener, routes, app, limits, shutdown, http::report_faults_to_stderr, io)
+    http::serve(mut listener, routes, app, limits, shutdown, record, io)
 }
 ```
 
-The handler borrows the mutex, and only the `lock mut` block accesses the state. Copy the count out so the lock is released before the response is made.
+The handler borrows the mutex, and only the `lock mut` block accesses the state. Copy the count out so the lock is released before logging or making the response.
 
 ## Testing Handlers
 
 `httptest::call(routes, app, request, io)` borrows `app` and serves one `http::ClientRequest` through the table as `serve` would, with the same routing and limits. It gives an `httptest::Recorded`: `status`, `headers`, `body`, and the `exchange` record.
 
-- With `sim.io()` it runs in memory. The URL must be `http://` (its host is never looked up). A handler that fails shows up as status 500, with the error's text in `got.exchange.server_fault`.
+- With `sim.io()` it runs in memory. The world's seed makes `got.exchange.id` repeatable. The URL must be `http://` (its host is never looked up). A handler that fails shows up as status 500, with the error's text in `got.exchange.server_fault`.
 - `httptest::call_and_leave(routes, app, request, bytes, io)` reads `bytes` of the answer and disconnects, for handlers that must notice a client leaving.
+
+In a simulated world, starting `http::serve` or running `httptest::call` or `httptest::call_and_leave` draws 16 bytes from the world's random stream. This changes later draws through the same `io`. The server gives each connection its own stream in accept order. More requests on one connection don't change the ids on another or draw more bytes from the world.
 
 ## Testing Clients
 

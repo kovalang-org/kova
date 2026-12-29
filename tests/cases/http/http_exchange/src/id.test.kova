@@ -1,0 +1,114 @@
+import std
+import std::http
+import std::httptest
+import std::log
+import std::net
+import std::random
+import std::testing
+
+fn logged(req: http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    testing::expect(req.headers.first("x-request-id") == "client")
+    testing::expect(req.id != "client" && req.id != "")
+    let logger = log::Logger.new(log::Level.Info, log::Form.Text)
+    let request: log::Logger = logger.with([log::field("request", req.id)])
+    request.info("handling", [], io)
+    return http::Response.empty(204)
+}
+
+fn log_exchange(e: http::Exchange, app: App, io: std::Io) {
+    let logger = log::Logger.new(log::Level.Info, log::Form.Text)
+    logger.info("exchange", [log::field("request", e.id)], io)
+    remember(e, app, io)
+}
+
+fn send_pipeline(address: String, stop: std::Stop, io: std::Io) !std::IoError {
+    var conn = try net::Connection.open(address, io)
+    let get = "GET / HTTP/1.1\r\nhost: shop\r\nx-request-id: client\r\n\r\n"
+    try conn->write("${get}${get}bad\r\n", io)
+    var input = std::BufferedReader<net::Connection>.new(own conn)
+    for _ in 0..<2 {
+        testing::expect(try input->read_line(4096, io) == "HTTP/1.1 204 No Content")
+        testing::expect(try input->read_line(4096, io) == "")
+    }
+    try expect_empty_answer(mut input, "HTTP/1.1 400 Bad Request", io)
+    stop.request()
+}
+
+test "handler and recorder share an id per request, even on one connection" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let app = App{ records: std::Mutex<List<http::Exchange>>.new(List<http::Exchange>.new()) }
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/", logged)
+    taskgroup (io) {
+        spawn http::serve(mut listener, table, app, http::Limits{ .. }, stop, log_exchange, io)
+        try spawn send_pipeline(address, stop, io)
+    }
+    let prefix = "2026-01-01T00:00:00.000Z info  "
+    var expected = ""
+    lock app.records {
+        testing::expect(app.records.len() == 3)
+        testing::expect(app.records[2].method == null && app.records[2].escaped_path == null)
+        for i, e in app.records {
+            testing::expect(e.id != "")
+            for j in 0..<i {
+                testing::expect(e.id != app.records[j].id)
+            }
+            if i < 2 {
+                expected->append("${prefix}handling  request=${e.id}\n")
+            }
+            expected->append("${prefix}exchange  request=${e.id}\n")
+        }
+    }
+    testing::expect(sim.stderr() == expected)
+}
+
+fn simulated_id(seed: u64) String!std::IoError {
+    let sim = testing::World.new(seed)
+    let app = App{ records: std::Mutex<List<http::Exchange>>.new(List<http::Exchange>.new()) }
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/", logged)
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop/")
+    request.headers->put("x-request-id", "client")
+    let got: httptest::Recorded = try httptest::call(table, app, request, sim.io())
+    testing::expect(sim.stderr().ends_with("handling  request=${got.exchange.id}\n"))
+    return got.exchange.id.clone()
+}
+
+test "httptest replays the id from the world's seed" {
+    let id: String = try simulated_id(7)
+    testing::expect(id == (try simulated_id(7)))
+    testing::expect(id != (try simulated_id(8)))
+}
+
+fn miss_twice(address: String, stop: std::Stop, io: std::Io) !std::IoError {
+    for _ in 0..<2 {
+        try refusal(address, "GET / HTTP/1.1\r\nhost: shop\r\n\r\n", "HTTP/1.1 404 Not Found", io)
+    }
+    stop.request()
+}
+
+test "connections get distinct ids without drawing again from the world" {
+    let sim = testing::World.new(7)
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let stop = std::Stop.new()
+    let app = App{ records: std::Mutex<List<http::Exchange>>.new(List<http::Exchange>.new()) }
+    let table = http::Routes<App>.new()
+    taskgroup (io) {
+        spawn http::serve(mut listener, table, app, http::Limits{ .. }, stop, remember, io)
+        try spawn miss_twice(address, stop, io)
+    }
+    lock app.records {
+        testing::expect(app.records.len() == 2)
+        testing::expect(app.records[0].id != "" && app.records[1].id != "")
+        testing::expect(app.records[0].id != app.records[1].id)
+    }
+    let control = testing::World.new(7)
+    var seed = [16]u8.filled(0)
+    random::fill(mut seed, control.io())
+    testing::expect(random::token(io) == random::token(control.io()))
+}
