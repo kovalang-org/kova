@@ -1,0 +1,139 @@
+import std
+import std::csv
+import std::fs
+import std::serde
+import std::stderr
+import std::stdout
+
+struct City implements serde::Deserialize {
+    population: ?i64 #key("Population"),
+    latitude: f64 #key("Latitude"),
+}
+
+struct Play implements serde::Deserialize {
+    offscore: i64 #key("offscore"),
+    defscore: i64 #key("defscore"),
+}
+
+struct Item implements serde::Deserialize, serde::Serialize {
+    id: i64 #key("id"),
+    status: String #key("status"),
+    name: String #key("name"),
+    note: String #key("note"),
+    unit: String #key("unit"),
+    amount: i64 #key("amount"),
+}
+
+struct Totals {
+    rows: usize,
+    total: i64,
+}
+
+fn read(file: own fs::FileReader, args: []String, io: std::Io) Totals!csv::ReadError {
+    var rows = csv::Reader<fs::FileReader>.new(own file, ',')
+    let header: csv::Header = try rows->read_header(io)
+    let filter: bool = args[1] == "filter"
+    let count: bool = args[1] == "count"
+    let lengths: bool = args[1] == "lengths"
+    var column: usize = 0
+    if filter {
+        column = try header.column(args[3])
+    }
+    var n: usize = 0
+    var total: i64 = 0
+    for {
+        let row: ?csv::Row = try rows->read_row(io)
+        if row == null {
+            break
+        }
+        n += 1
+        if count {
+            total += i64(row.len())
+        } else if lengths {
+            for i in 0..<row.len() {
+                total += i64(row.field(i).len())
+            }
+        } else if filter {
+            total += i64(row.field(column) == args[4])
+        } else if args[3] == "cities" {
+            let city: City = try row.read<City>(header)
+            total += (city.population ?? 0) + i64(city.latitude * 1000.0)
+        } else if args[3] == "nfl" {
+            let play: Play = try row.read<Play>(header)
+            total += play.offscore + play.defscore
+        } else {
+            let item: Item = try row.read<Item>(header)
+            total += item.id + item.amount
+        }
+    }
+    return Totals{ rows: n, total: total }
+}
+
+fn parse_item(cells: []String) Item {
+    let id: ?i64 = i64.parse(cells[0])
+    let amount: ?i64 = i64.parse(cells[5])
+    if id == null || amount == null {
+        panic("invalid item")
+    }
+    return Item{
+        id: id,
+        status: cells[1].clone(),
+        name: cells[2].clone(),
+        note: cells[3].clone(),
+        unit: cells[4].clone(),
+        amount: amount,
+    }
+}
+
+fn write(file: own fs::FileWriter, args: []String, io: std::Io) Totals!csv::WriteError {
+    let pairs: ?usize = usize.parse(args[3])
+    if pairs == null {
+        panic("invalid pair count")
+    }
+    var out = csv::Writer<fs::FileWriter>.new(own file, ',')
+    try out->write_row(args[4..<10], io)
+    var n: usize = 0
+    var total: i64 = 0
+    if args[1] == "write-struct" {
+        let items: [_]Item = [parse_item(args[10..<16]), parse_item(args[16..<22])]
+        for _ in 0..<pairs {
+            for record in items {
+                try out->write(record, io)
+                n += 1
+                total += record.id + record.amount
+            }
+        }
+    } else {
+        for _ in 0..<pairs {
+            try out->write_row(args[10..<16], io)
+            try out->write_row(args[16..<22], io)
+            n += 2
+            total += 12
+        }
+    }
+    try (own out).finish(io)
+    return Totals{ rows: n, total: total }
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args[1] == "write" || args[1] == "write-struct" {
+        let result: Totals!csv::WriteError = write(
+            try fs::FileWriter.open(args[2], fs::IfExists.Truncate, io),
+            args,
+            io,
+        )
+        if result.error != null {
+            stderr::print("${result.error}\n", io)
+            return 1
+        }
+        try stdout::print("${result.rows} ${result.total}\n", io)
+    } else {
+        let result: Totals!csv::ReadError = read(try fs::FileReader.open(args[2], io), args, io)
+        if result.error != null {
+            stderr::print("${result.error}\n", io)
+            return 1
+        }
+        try stdout::print("${result.rows} ${result.total}\n", io)
+    }
+    return 0
+}
