@@ -147,7 +147,8 @@ class Result:
 def check(kova, package, funcs, timeout=TIMEOUT):
     files = write(package, funcs)
     try:
-        ran = subprocess.run([kova, 'check', '.'], cwd=package, env=dict(os.environ, KOVA_CACHE='0', LC_ALL='C'), stdout=-1, stderr=-1, timeout=timeout, text=True, errors='replace')
+        # Without its edits to the files: `owners` couldn't tell whose the errors are.
+        ran = subprocess.run([kova, 'check', '.'], cwd=package, env=dict(os.environ, KOVA_CACHE='0', LC_ALL='C', KOVA_INTERNAL_TIDY='0'), stdout=-1, stderr=-1, timeout=timeout, text=True, errors='replace')
         status, out, err = ran.returncode, ran.stdout, ran.stderr
     except subprocess.TimeoutExpired:
         status, out, err = None, '', ''
