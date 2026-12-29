@@ -259,6 +259,11 @@ __attribute__((noinline)) static void *kova_heap_refill(uint32_t i) {
     return p;
 }
 
+#ifdef KOVA_PLAIN_HEAP
+// At -Os Clang folds large allocations and the size lookup into malloc. Without them,
+// both calls with known sizes in the binary trees benchmark fit V8's inlining budget.
+__attribute__((minsize))
+#endif
 void *malloc(size_t n) {
     if (n > KOVA_HEAP_SMALL) return kova_heap_large(n, KOVA_RUN_HEADER);
     const uint32_t i = kova_heap_size_index(n);

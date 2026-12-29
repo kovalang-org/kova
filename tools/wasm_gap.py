@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bench'))
 from build_vs_run import builds  # noqa: E402
 
-# Gzip savings in percent. Leave half a percentage point for small changes in the input.
-GAPS = {'json': 6.12, 'lru': 7.98, 'sieve': 13.39, 'library': 7.53, 'kvt': 7.41, 'playground': 6.51}
-SLACK = 0.5
+# Gzip bytes and percent saved by -O3. A smaller module can still have a wider gap.
+GAPS = {'json': (22038, 6.58), 'lru': (10010, 9.01), 'sieve': (6346, 14.07),
+        'library': (8982, 7.63), 'kvt': (102618, 7.85), 'playground': (5039660, 6.52)}
 
 # --all-features can introduce imports that WebKit rejects.
 FEATURES = ['--enable-' + name for name in ('multivalue', 'simd', 'bulk-memory', 'nontrapping-float-to-int',
@@ -47,16 +47,17 @@ def sizes(path):
 
 def report(name, before, after):
     gap = 100 * (before[1] - after[1]) / before[1]
-    stored = GAPS[name]
-    limit = round(stored + SLACK, 2)
+    size, stored = GAPS[name]
+    # Allow 1% in bytes and half a percentage point in savings.
+    size_limit, gap_limit = size + size // 100, round(stored + 0.5, 2)
     counts = ' '.join(f'{n:10}' for n in (*before, *after))
-    print(f'wasm-gap: {name:10}{counts} {gap:9.2f}% {limit:6.2f}%', flush=True)
-    if gap > limit:
-        print(f'FAIL {name}: gzip gap {gap:.6f}% exceeds {limit:.2f}%; investigate the wider gap with '
+    print(f'wasm-gap: {name:10}{counts} {gap:9.2f}% {size:11} {stored:9.2f}%', flush=True)
+    if before[1] > size_limit or gap > gap_limit:
+        print(f'FAIL {name}: gzip {before[1]} bytes (limit {size_limit}), gap {gap:.6f}% (limit {gap_limit:.2f}%); run '
               f'python3 tools/wasm_gap.py "$KOVA" --only {name}', flush=True)
         return False
     if round(gap, 2) < stored:
-        print(f'wasm-gap: lower GAPS[{name!r}] in tools/wasm_gap.py from {stored:.2f} to {gap:.2f}', flush=True)
+        print(f'wasm-gap: lower GAPS[{name!r}][1] in tools/wasm_gap.py from {stored:.2f} to {gap:.2f}', flush=True)
     return True
 
 
@@ -72,7 +73,8 @@ def main():
     opt = builds.compiler('binaryen') / 'bin/wasm-opt'
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
-        print('wasm-gap: program         raw    gzip -9  Brotli 11    -O3 raw    gzip -9  Brotli 11   gzip gap   limit', flush=True)
+        print('wasm-gap: program         raw    gzip -9  Brotli 11    -O3 raw    gzip -9  Brotli 11'
+              '   gzip gap   stored gz  stored gap', flush=True)
         for name in [args.only] if args.only else GAPS:
             original = build(kova, name, Path(tmp) / name)
             optimized = original.with_name('optimized.wasm')

@@ -162,14 +162,18 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 ## Size and speed
 
-**A release build for a browser never needs `wasm-opt`.** On every program we track, `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup. This is a goal (planned): on a terminal emulator's core and on the compiler for the playground it saves about 9%.
+**The goal is for a browser release build never to need `wasm-opt`.** That means `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup on any program we track. Today it still saves 7.9% on a terminal emulator's core and 6.5% on the compiler for the playground.
 
 - **Why:** a second tool is one more thing to install and to wait for. On a 19 MB build of the playground's compiler `-O3` took 33 s and 170 s of CPU. It also sees less than we do: which memory can't overlap and which paths are cold is gone from the module. A general cleanup can even do harm. `precompute-propagate` copies a vector constant to each of its uses, and with it the terminal core runs 18% more instructions on one log.
 - **Not zero:** it will always find some bytes. The last few percent would cost more code and compile time than they save.
-- **Tracked:** the playground's compiler, a terminal emulator's core, `json`, `lru` and `sieve` of `bench/`, and a library with two exports. A large program alone hides a fixed cost that is most of a small one. Brotli is reported beside gzip, as the two can disagree about what a change is worth.
+- **Tracked:** the playground's compiler, a terminal emulator's core, `json`, `lru` and `sieve` of `bench/`, and a library with two exports. A large program alone hides a fixed cost that is most of a small one. [The comparison](../../tools/wasm_gap.py) tracks the gzip size as well as the savings: the download can shrink while `-O3` shrinks its own output even more. Brotli is reported beside gzip, as the two can disagree about what a change is worth.
 - **`wasm-opt` stays a measuring tool.** No build of ours runs it, and no user installs it.
 - **Release only.** A development build pays nothing for this, and a release optimisation has to be worth its compile time, as on [every target](optimiser.md).
 - **Programs with C are apart:** [Emscripten links them](#a-program-with-c) and runs `wasm-opt` itself in an optimised link.
+
+**Clang builds the [browser runtime](build.md#implementation) for release with `-Os`, not the `-O2` of native builds.** In a small program most of the functions a visitor downloads can belong to the runtime. `-Oz` saves more bytes but slowed both sorting and number conversion in WebKit. Only `malloc` asks for minimum size. Keeping the code for large allocations and the size lookup out of its body lets V8 inline both allocations of known size in `bench/trees`. With `-Os` alone only one fit, and Chrome ran the program more slowly.
+
+The development runtime and the one object of `std`'s C that both modes share keep `-O2`. In a program hashing with SHA-1, `-Os` saved about 20 bytes compressed with gzip and `-Oz` made hashing slower.
 
 We don't write a general `wasm-opt` of our own. It would have to accept any module and find out again what the graph already says.
 

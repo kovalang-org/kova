@@ -36,7 +36,7 @@ BROWSER = 'browser-wasm'
 # What every browser since 2023 runs (Safari 16.4 was the last), and no thread, no 64-bit memory and no exception.
 BROWSER_CPU = ['--target=wasm32-unknown-unknown', '-mcpu=mvp', '-mbulk-memory', '-msign-ext', '-mnontrapping-fptoint',
                '-mmutable-globals', '-msimd128']
-BROWSER_MODES = {'dev': ['-O2', '-DKOVA_TRACE=1'], 'release': ['-O2', '-DKOVA_PLAIN_HEAP=1']}
+BROWSER_MODES = {'dev': ['-O2', '-DKOVA_TRACE=1'], 'release': ['-Os', '-DKOVA_PLAIN_HEAP=1']}
 # Don't let the host include paths needed to link the writer leak into target C.
 C_ENV = dict(PATH=os.environ['PATH'], LC_ALL='C', SOURCE_DATE_EPOCH='0')
 if os.name == 'nt':
