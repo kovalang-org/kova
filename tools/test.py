@@ -293,12 +293,13 @@ ROUTES = (
           r'lib/std/(?:net|io|fs|task|process)\b', gate=RUNTIME_LANES),
     Route('lowering, optimiser or native', KOVA_NATIVE + r'|src/(?:host|hosted|store)/',
           gate=frozenset({'native-probes'})),
-    # Disassembly and allocation traces depend on the whole lowering pipeline, including inlined std code.
+    # Disassembly, optimiser reports and allocation traces depend on the whole pipeline, including inlined std code.
     Route('generated code', r'src/(?:core|opt|mir)/|lib/std/(?:(?:mem|os|ptr)/|(?:format|slice|string)\.kova$)',
-          probes=('allocator-family', 'condition-branches', 'copy-widths', 'float-compare-branch', 'frame-sharing',
-                  'inline-operator-trace', 'inline-optional-miss', 'inline-record-loop', 'memory-private', 'memory-sources',
-                  'nullable-wide-borrow', 'registers-cold-call', 'run-stores', 'scalar-sqrt', 'selection-shapes',
-                  'selection-sub-offset', 'static-symbols', 'view-array-loop', 'wasm-operators')),
+          probes=('allocator-family', 'c-float-hoist', 'condition-branches', 'copy-widths', 'field-compare',
+                  'float-compare-branch', 'frame-sharing', 'inline-operator-trace', 'inline-optional-miss',
+                  'inline-record-loop', 'lookup-tables', 'memory-private', 'memory-sources', 'nullable-wide-borrow',
+                  'registers-cold-call', 'run-stores', 'scalar-sqrt', 'selection-shapes', 'selection-sub-offset',
+                  'static-symbols', 'view-array-loop', 'wasm-operators')),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',

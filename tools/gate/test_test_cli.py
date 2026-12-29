@@ -836,6 +836,18 @@ class Fast(unittest.TestCase):
                 self.assertLessEqual({'allocator-family', 'frame-sharing', 'selection-sub-offset', 'wasm-operators'},
                                      set(filters.removeprefix('--filter=').split(',')))
 
+    def test_generated_code_route_accounts_for_probes_of_the_output(self):
+        # Ignore platform comments that mention objdump. Heap probes define an interposer in C,
+        # sometimes inside the script that runs it.
+        observes = re.compile(r'(?m)^(?!\s*#).*\b(?:objdump|KOVA_INTERNAL_OPT_REPORT)\b'
+                              r'|^void \*?(?:__wrap_)?(?:malloc|calloc|realloc|free)\(')
+        root = t.ROOT / 'tests/probes'
+        found = {path.relative_to(root).parts[0] for path in root.glob('*/**/*')
+                 if path.suffix in {'.sh', '.py', '.c'} and observes.search(path.read_text())}
+        routed = next(route.probes for route in t.ROUTES if route.why == 'generated code')
+        # These check wipes and allocation in the crypto and password hash lanes.
+        self.assertEqual(found - set(routed), {'crypto-key-wipe', 'password-kdf'})
+
     def test_probe_inputs_follow_the_expanded_selection(self):
         def plan(*names):
             diff = Diff(tuple(f'tests/probes/{name}/probe.sh' for name in names))
