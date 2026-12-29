@@ -295,11 +295,11 @@ ROUTES = (
           gate=frozenset({'native-probes'})),
     # Disassembly, optimiser reports and allocation traces depend on the whole pipeline, including inlined std code.
     Route('generated code', r'src/(?:core|opt|mir)/|lib/std/(?:(?:mem|os|ptr)/|(?:format|slice|string)\.kova$)',
-          probes=('allocator-family', 'c-float-hoist', 'condition-branches', 'copy-widths', 'field-compare',
-                  'float-compare-branch', 'frame-sharing', 'inline-operator-trace', 'inline-optional-miss',
-                  'inline-record-loop', 'lookup-tables', 'memory-private', 'memory-sources', 'nullable-wide-borrow',
-                  'registers-cold-call', 'run-stores', 'scalar-sqrt', 'selection-shapes', 'selection-sub-offset',
-                  'static-symbols', 'view-array-loop', 'wasm-operators')),
+          probes=('allocator-family', 'c-float-hoist', 'condition-branches', 'copied-struct-item', 'copy-widths',
+                  'field-compare', 'float-compare-branch', 'frame-sharing', 'inline-operator-trace',
+                  'inline-optional-miss', 'inline-record-loop', 'lookup-tables', 'memory-private', 'memory-sources',
+                  'nullable-wide-borrow', 'registers-cold-call', 'run-stores', 'scalar-sqrt', 'selection-shapes',
+                  'selection-sub-offset', 'static-symbols', 'view-array-loop', 'wasm-operators')),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
