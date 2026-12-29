@@ -12,22 +12,22 @@ Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: 
 
 ## Results
 
-kmark, kjq and kvt with Kova 0.3.2 and bmd, bjq and Blood vt with Blood 0.0.26 on 29 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
+Kova 0.3.3 and Blood 0.0.26 on 29 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
 
 | Program | Language | Implementation | Build wall | Build CPU | CPU/wall | Build speed | Run wall | Run CPU | Run speed | Correct |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Markdown to HTML | Kova | kmark | 0.07144 | 0.09741 | 1.36 | 28.1× | 0.3252 | 0.3204 | 2.07× | 1 / 1 |
+| Markdown to HTML | Kova | kmark | 0.06832 | 0.09402 | 1.38 | 29.4× | 0.3165 | 0.3116 | 2.12× | 1 / 1 |
 | Markdown to HTML | Blood | bmd | 3.28 | 6.221 | 1.90 | 0.612× | 0.4308 | 0.4263 | 1.56× | 1 / 1 |
 | Markdown to HTML | C | md4c | 2.006 | 1.978 | 0.99 | 1× | 0.6723 | 0.6663 | 1× | 1 / 1 |
 | Markdown to HTML | Rust | pulldown-cmark+simd | 4.817 | 5.498 | 1.14 | 0.416× | 0.7308 | 0.7243 | 0.92× | 1 / 1 |
 | Markdown to HTML | Zig | md4x | 7.744 | 8.645 | 1.12 | 0.259× | 0.847 | 0.8404 | 0.794× | 1 / 1 |
 | Markdown to HTML | Go | goldmark | 0.5673 | 1.207 | 2.13 | 3.54× | 1.53 | 1.517 | 0.44× | 1 / 1 |
-| JSON filtering | Kova | kjq | 0.2043 | 0.3743 | 1.83 | 59.5× | 0.02851 | 0.02782 | 12.9× | 38 / 38 |
+| JSON filtering | Kova | kjq | 0.1784 | 0.3658 | 2.05 | 68.1× | 0.02732 | 0.02659 | 13.5× | 38 / 38 |
 | JSON filtering | Rust | jaq | 23.72 | 52.87 | 2.23 | 0.512× | 0.174 | 0.1726 | 2.12× | 38 / 38 |
 | JSON filtering | Blood | bjq | 14.91 | 30.73 | 2.06 | 0.815× | 0.06285 | 0.06174 | 5.87× | 37 / 38 |
 | JSON filtering | C | jq | 12.15 | 12.29 | 1.01 | 1× | 0.3691 | 0.367 | 1× | 37 / 38 |
 | JSON filtering | Go | gojq | 1.058 | 3.24 | 3.06 | 11.5× | 0.3719 | 0.3688 | ≤ 0.993× | 37 / 38 |
-| Terminal emulation | Kova | kvt | 0.06629 | 0.07421 | 1.12 | 33.4× | 0.07628 | 0.07591 | 3.17× | 12 / 12 |
+| Terminal emulation | Kova | kvt | 0.07878 | 0.1151 | 1.46 | 28.1× | 0.0192 | 0.01898 | 12.6× | 12 / 12 |
 | Terminal emulation | Blood | blood-vt | 4.541 | 8.795 | 1.94 | 0.488× | 0.1192 | 0.1187 | 2.03× | 12 / 12 |
 | Terminal emulation | Zig | libghostty-vt | 34.87 | 52.8 | 1.51 | 0.0636× | 0.1334 | 0.1328 | 1.81× | 12 / 12 |
 | Terminal emulation | C | foot | 2.217 | 2.689 | 1.21 | 1× | 0.2421 | 0.2412 | 1× | 12 / 12 |
@@ -109,7 +109,7 @@ We check stdout against [jq](https://github.com/jqlang/jq) (MIT) and require suc
 
 One input differs from upstream: `unicode` omits [316 code points](unicode-dropped.txt) whose width or joining differs across terminals. A one-cell disagreement can move every later line. Removing the same characters for everyone keeps the rest of the screen comparable.
 
-We compare visible text at eight cuts in the first unit and at the end of the full input. A cut advances to the next escape, line boundary or end. Ignore the cursor and styles. The most common screen among the non-Kova implementations wins; ties count, but at least two must agree. One mismatch makes that input wrong. During timing `-q` skips the final text dump.
+We compare visible text at eight cuts in the first unit and at the end of the full input. A cut advances to the next escape, line boundary or end. Ignore the cursor and styles. The most common screen among the non-Kova implementations wins; ties count, but at least two must agree. One mismatch makes that input wrong. During timing `-q` skips the final text dump. kvt lets output wait and never reads what has scrolled out of the scrollback by the time the screen is read; with `-q` it still reads the rest before it exits.
 
 ## From samples to a point
 
