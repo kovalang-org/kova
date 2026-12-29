@@ -794,21 +794,42 @@ fn (l: Layout).likely(
     if (l.ways[y] > 1) != (l.ways[n] > 1) {
         return l.ways[y] <= 1
     }
-    let yes_calls: bool = has_call(g, p, yes)
-    if yes_calls != has_call(g, p, no) {
+    let yes_calls: bool = has_call(g, p, yes, [], null)
+    if yes_calls != has_call(g, p, no, [], null) {
         return !yes_calls
     }
     return !is_exception(g, defs, cond)
 }
 
-// Whether the machine block `b` starts holds a call.
-fn has_call(g: core::Graph, p: core::Payloads, b: u32) bool {
+// Whether the machine block `b` starts calls a function of the program. Without shape rows, calls
+// to the runtime or C count too.
+fn has_call(
+    g: core::Graph,
+    p: core::Payloads,
+    b: u32,
+    prototypes: []u32,
+    shapes: ?[]core::Shape,
+) bool {
     var cur = usize(b)
     for {
         let x: core::Basic = g.block_rows()[cur]
         for k in usize(x.insts.start)..<x.insts.end() {
-            if p.effect_of(g.inst_rows()[k].op) == core::Effect.Call {
+            let op: core::Op = g.inst_rows()[k].op
+            if p.effect_of(op) != core::Effect.Call {
+                continue
+            }
+            if shapes == null {
                 return true
+            }
+            match op {
+                core::Op.Call => return true
+                core::Op.CallIndirect => {
+                    let id: u32 = verified_id(p.call(op.call).prototype)
+                    if !shapes[usize(prototypes[usize(id)])].foreign {
+                        return true
+                    }
+                }
+                _ => {}
             }
         }
         let t: core::Term = last_term(g, cur)
@@ -877,6 +898,71 @@ fn literal_test(g: core::Graph, defs: []u32, cond: ValueId) ?LiteralTest {
             _ => return null
         }
     }
+}
+
+// Move the body of an `if` without an `else` that calls a function of the program behind all other
+// blocks: it mostly isn't run, and then the test falls through to what follows.
+pub fn (l: mut Layout)->calls_last(g: core::Graph, p: core::Payloads, inputs: core::VerifyInputs) {
+    let n: usize = l.order.len()
+    if n < 3 {
+        return
+    }
+    fill(mut l.ways, l.forward.len(), 0)
+    for to in l.succ {
+        l.ways[usize(to)] += 1
+    }
+    l.work->clear()
+    var kept: usize = 0
+    var k: usize = 0
+    for k < n {
+        l.order[kept] = l.order[k]
+        kept += 1
+        if k + 2 < n && l.skips_call(g, p, inputs, l.order[k], l.order[k + 1], l.order[k + 2]) {
+            l.work->push(l.order[k + 1])
+            k += 1
+        }
+        k += 1
+    }
+    for b in l.work {
+        l.order[kept] = b
+        kept += 1
+    }
+}
+
+// Whether `b` branches to `body` or past it to `join`, `body` calls and goes on to `join`, and
+// nothing else leads to `body`.
+fn (l: Layout).skips_call(
+    g: core::Graph,
+    p: core::Payloads,
+    inputs: core::VerifyInputs,
+    b: u32,
+    body: u32,
+    join: u32,
+) bool {
+    if l.ways[usize(body)] != 1 {
+        return false
+    }
+    let fork: core::Term = last_term(g, usize(l.last[usize(b)]))
+    match fork {
+        core::Term.Branch => {
+            let yes: u32 = l.to(fork.yes)
+            let no: u32 = l.to(fork.no)
+            if !((yes == body && no == join) || (yes == join && no == body)) {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let end: core::Term = last_term(g, usize(l.last[usize(body)]))
+    match end {
+        core::Term.Jump => {
+            if l.to(end.to) != join {
+                return false
+            }
+        }
+        _ => return false
+    }
+    return has_call(g, p, body, inputs.prototypes[0..], inputs.shapes.rows[0..])
 }
 
 // Move the blocks that aren't in `hot` behind the others, each part in the order it had. An id that

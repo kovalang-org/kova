@@ -1,3 +1,4 @@
+import std
 import std::testing
 import kova_compiler::core
 
@@ -527,6 +528,68 @@ fn block_range(first: u32, last: u32) BlockRange {
     return BlockRange{ first: first, last: last, .. }
 }
 
+enum BodyCall implements std::Equality {
+    Direct,
+    Runtime,
+    Indirect,
+    Foreign,
+}
+
+// entry(x): x < 7 ? body : join; body: a call -> join. Whether the body goes behind the join.
+fn (kind: BodyCall).body_goes_last(swap: bool) bool {
+    var inputs = core::VerifyInputs.new(NATIVE)
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start([WORD, Lane.Ptr])
+    let x: ValueId = value_at(0)
+    let body: BlockId = g->block([])
+    let join: BlockId = g->block([])
+    let seven: ValueId = word(mut g, 7)
+    let small: ValueId = compared(mut g, LT, x, seven)
+    if swap {
+        g->end(branch(small, join, body))
+    } else {
+        g->end(branch(small, body, join))
+    }
+    g->begin(body)
+    match kind {
+        BodyCall.Direct => call_with(mut g, mut p, x)
+        BodyCall.Runtime => {
+            let row = core::CallRow{ args: p->add_values([x]), .. }
+            g->emit(WORD, core::Op.RuntimeCall{ call: p->add_call(row) })
+        }
+        BodyCall.Indirect, BodyCall.Foreign => {
+            inputs.prototypes->push(1)
+            inputs.shapes.rows->push(core::Shape{ .. })
+            inputs.shapes.rows->push(core::Shape{ foreign: kind == BodyCall.Foreign, .. })
+            let row = core::CallRow{ prototype: 0, .. }
+            g->emit(WORD, core::Op.CallIndirect{ code: value_at(1), call: p->add_call(row) })
+        }
+    }
+    g->end(jump(mut p, join, []))
+    g->begin(join)
+    g->end(ret())
+    var l: Layout = laid_out(g, p)
+    l.expect_order([core::ENTRY, body, join])
+    l->calls_last(g, p, inputs)
+    let last: bool = l.order[2] == body.index
+    if last {
+        l.expect_order([core::ENTRY, join, body])
+    } else {
+        l.expect_order([core::ENTRY, body, join])
+    }
+    return last
+}
+
+test "the body of an if that calls the program goes last, one that calls the runtime or C stays" {
+    for swap in [false, true] {
+        testing::expect(BodyCall.Direct.body_goes_last(swap))
+        testing::expect(!BodyCall.Runtime.body_goes_last(swap))
+        testing::expect(BodyCall.Indirect.body_goes_last(swap))
+        testing::expect(!BodyCall.Foreign.body_goes_last(swap))
+    }
+}
+
 test "the blocks a profile doesn't list go last, each part in its order" {
     var l = Layout.new()
     l.order->append([0, 3, 1, 4, 2])
@@ -593,6 +656,9 @@ test "every block of any flow is laid out once, the entry first" {
             if d->below(4) != 0 {
                 add(mut g, value_at(0), 1)
             }
+            if d->below(4) == 0 {
+                call_with(mut g, mut p, value_at(0))
+            }
             let yes = BlockId{ index: u32((b + d->below(2 * near) + n * 4 - near) % n) }
             let no = BlockId{ index: u32((b + 1 + d->below(2) * d->below(n)) % n) }
             let how: usize = d->below(16)
@@ -618,6 +684,7 @@ test "every block of any flow is laid out once, the entry first" {
         for b in 0..<n {
             testing::expect(times[b] == u32(usize(l.forward[b].index) == b))
         }
+        l->calls_last(g, p, core::VerifyInputs.new(NATIVE))
         let counts: [_]BlockRange = [block_range(0, u32(n - 1))]
         l->cold_last(counts)
         l->weighted_chains(g)

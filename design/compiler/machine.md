@@ -304,6 +304,8 @@ Where neither side of a branch comes next, one side takes a second jump. In a la
 
 A block with no instructions or parameters whose jump passes no arguments is passed through: a jump, branch or switch to it goes where it jumps, and it isn't laid out. Such a block has no edits, since its jump uses no value. A chain longer than eight, or a cycle (`loop {}`), stays.
 
+Last, over the whole body and not only its loops: the body of an `if` without an `else` that calls a function of the program goes behind all other blocks, so the test falls through to what follows. It mostly doesn't run: to grow, to flush, to report. A body that calls only the runtime or C stays, since that says nothing. A function with recorded counts is laid out by them instead, and this step is passed over.
+
 Placement itself copies nothing. After full allocation, the emitter can replace a jump back with another copy of the test it goes to. This saves a jump per pass when several arms lead back to the same test. The original stays for entry and for other ways in.
 
 The copy takes at most seven machine IR instructions, including the branch. It can move, load, calculate addresses, do simple integer arithmetic or compare, and follow jumps to the very next block. One arm of the branch must originally fall through. The emitter repeats the allocator's moves, spills and reloads too, and chooses the fall-through anew at the copy. A path still waiting to set up its frame keeps the jump. Calls, checks, sanitizer hooks and trace sites are not copied.
