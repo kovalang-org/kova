@@ -12,23 +12,23 @@ Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: 
 
 ## Results
 
-kmark, kjq and kvt with Kova 0.3.2 on 28 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. The Blood results were measured with 0.0.19; the pins now build 0.0.26. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
+kmark, kjq and kvt with Kova 0.3.2 and bmd, bjq and Blood vt with Blood 0.0.26 on 29 December 2026, all others on 27 December: AMD Ryzen 5 8600G, Fedora 43, median of three repeats. Times are seconds. Speed compares **wall time** against C (1×); higher is faster. ≤ marks a CPU limit reached on at least one test. Build CPU/wall shows how much work overlapped: 2 means about two CPUs busy on average.
 
 | Program | Language | Implementation | Build wall | Build CPU | CPU/wall | Build speed | Run wall | Run CPU | Run speed | Correct |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Markdown to HTML | Kova | kmark | 0.06907 | 0.09237 | 1.34 | 29× | 0.3229 | 0.3182 | 2.08× | 1 / 1 |
-| Markdown to HTML | Blood | bmd | 5.381 | 10.72 | 1.99 | 0.373× | 0.4324 | 0.4278 | 1.55× | 1 / 1 |
+| Markdown to HTML | Kova | kmark | 0.07144 | 0.09741 | 1.36 | 28.1× | 0.3252 | 0.3204 | 2.07× | 1 / 1 |
+| Markdown to HTML | Blood | bmd | 3.28 | 6.221 | 1.90 | 0.612× | 0.4308 | 0.4263 | 1.56× | 1 / 1 |
 | Markdown to HTML | C | md4c | 2.006 | 1.978 | 0.99 | 1× | 0.6723 | 0.6663 | 1× | 1 / 1 |
 | Markdown to HTML | Rust | pulldown-cmark+simd | 4.817 | 5.498 | 1.14 | 0.416× | 0.7308 | 0.7243 | 0.92× | 1 / 1 |
 | Markdown to HTML | Zig | md4x | 7.744 | 8.645 | 1.12 | 0.259× | 0.847 | 0.8404 | 0.794× | 1 / 1 |
 | Markdown to HTML | Go | goldmark | 0.5673 | 1.207 | 2.13 | 3.54× | 1.53 | 1.517 | 0.44× | 1 / 1 |
-| JSON filtering | Kova | kjq | 0.2327 | 0.4065 | 1.75 | 52.2× | 0.02848 | 0.02777 | 13× | 38 / 38 |
+| JSON filtering | Kova | kjq | 0.2043 | 0.3743 | 1.83 | 59.5× | 0.02851 | 0.02782 | 12.9× | 38 / 38 |
 | JSON filtering | Rust | jaq | 23.72 | 52.87 | 2.23 | 0.512× | 0.174 | 0.1726 | 2.12× | 38 / 38 |
-| JSON filtering | Blood | bjq | 16.08 | 34.47 | 2.14 | 0.756× | 0.1796 | 0.1777 | ≤ 2.06× | 32 / 38 |
+| JSON filtering | Blood | bjq | 14.91 | 30.73 | 2.06 | 0.815× | 0.06285 | 0.06174 | 5.87× | 37 / 38 |
 | JSON filtering | C | jq | 12.15 | 12.29 | 1.01 | 1× | 0.3691 | 0.367 | 1× | 37 / 38 |
 | JSON filtering | Go | gojq | 1.058 | 3.24 | 3.06 | 11.5× | 0.3719 | 0.3688 | ≤ 0.993× | 37 / 38 |
-| Terminal emulation | Kova | kvt | 0.0572 | 0.06939 | 1.21 | 38.8× | 0.07552 | 0.07518 | 3.21× | 12 / 12 |
-| Terminal emulation | Blood | blood-vt | 4.731 | 9.6 | 2.03 | 0.469× | 0.106 | 0.1055 | 2.29× | 12 / 12 |
+| Terminal emulation | Kova | kvt | 0.06629 | 0.07421 | 1.12 | 33.4× | 0.07628 | 0.07591 | 3.17× | 12 / 12 |
+| Terminal emulation | Blood | blood-vt | 4.541 | 8.795 | 1.94 | 0.488× | 0.1192 | 0.1187 | 2.03× | 12 / 12 |
 | Terminal emulation | Zig | libghostty-vt | 34.87 | 52.8 | 1.51 | 0.0636× | 0.1334 | 0.1328 | 1.81× | 12 / 12 |
 | Terminal emulation | C | foot | 2.217 | 2.689 | 1.21 | 1× | 0.2421 | 0.2412 | 1× | 12 / 12 |
 | Terminal emulation | Rust | alacritty_terminal | 7.116 | 22.96 | 3.23 | 0.311× | 0.2841 | 0.2831 | 0.852× | 12 / 12 |

@@ -85,7 +85,7 @@ The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of 
 
 [Headline run](README.md#headline-run) · [Summary](../results/SWARM-HEADLINE.md). Ratios compare each language with Kova at the same width.
 
-The lanes ran in 4 runs on the same host, not all on the same day or from the same checkout of this repository: run 1, Go and Rust (and Kova with the earlier compiler `4a37c1496` (ReleaseFast): run 3's cells replace those), started 2026-12-15 11:40 at checkout `4a37c1496865`, 37 minutes; run 2, Zig and C++, started 2026-12-15 12:19 at checkout `4a37c1496865`, 47 minutes; run 3, Kova, started 2026-12-28 21:53 at checkout `bf75ad9b12d7`, 1.1 minutes; run 4, Blood, started 2026-12-24 16:59 at checkout `1168fe08dbe3`, 6.8 minutes; headline runs (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `bf75ad9b1` (release), built from its bootstrap seed, at benchmark checkout `bf75ad9b12d7`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; c++ (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1); cmake version 3.31.11; Ninja 1.13.1; Blood 0.0.19 with clang version 21.1.8 (Fedora 21.1.8-6.fc43); git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 2.9% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
+The lanes ran in 4 runs on the same host, not all on the same day or from the same checkout of this repository: run 1, Go and Rust (and Kova with the earlier compiler `4a37c1496` (ReleaseFast): run 3's cells replace those), started 2026-12-15 11:40 at checkout `4a37c1496865`, 37 minutes; run 2, Zig and C++, started 2026-12-15 12:19 at checkout `4a37c1496865`, 47 minutes; run 3, Kova, started 2026-12-28 21:53 at checkout `bf75ad9b12d7`, 1.1 minutes; run 4, Blood, started 2026-12-29 16:34 at checkout `097a98d8668e`, 6.2 minutes; headline runs (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `bf75ad9b1` (release), built from its bootstrap seed, at benchmark checkout `bf75ad9b12d7`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; c++ (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1); cmake version 3.31.11; Ninja 1.13.1; Blood 0.0.26 with clang version 21.1.8 (Fedora 21.1.8-6.fc43); git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 4.1% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
 
 ### 1k: development loop
 
@@ -152,13 +152,13 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 | Rust | 1 | 18.649 · 16.255× | 18.750 | 18.649 [18.575, 18.750] | 34.666 [34.597, 34.853] · 21.048× | 390.746 [388.613, 398.594] · 4.025× | 336.477 [333.562, 337.344] · 3.737× | 193 | 3.012 | 0.767 |
 | Zig | 1 | 25.729 · 22.426× | 25.788 | 25.729 [25.729, 25.788] | 47.186 [46.828, 47.304] · 28.650× | 912.523 [911.812, 914.066] · 9.401× | 178.730 [178.305, 185.801] · 1.985× | 140 | 1.906 | 1.188 |
 | Go | 1 | 25.976 · 22.642× | 26.368 | 25.976 [25.808, 26.368] | 263.969 [261.967, 268.773] · 160.272× | 816.957 [767.324, 819.918] · 8.416× | 358.469 [346.457, 359.605] · 3.981× | 139 | 2.163 | 0.673 |
-| Blood | 1 | 12.103 · 10.549× | 12.471 | 12.103 [12.064, 12.471] | 24.303 [24.295, 24.830] · 14.756× | 387.750 [384.824, 389.570] · 3.995× | 333.750 [331.195, 335.125] · 3.707× | 297 | 1.093 | 0.537 |
+| Blood | 1 | 10.202 · 8.892× | 10.531 | 10.202 [10.100, 10.531] | 20.852 [20.689, 21.417] · 12.660× | 351.230 [350.789, 352.168] · 3.618× | 325.109 [324.605, 326.246] · 3.611× | 353 | 1.099 | 0.439 |
 | Kova | 16 | 4.486 | 4.680 | 4.693 [4.488, 4.710] | 44.535 [44.278, 45.125] | 933.258 [910.230, 940.105] | 845.586 [834.074, 864.625] | 12,274 | 0.068 | 0.203 |
 | C++ | 16 | 251.269 · 56.018× | 253.029 | 251.556 [249.378, 253.293] | 2,857.830 [2,841.925, 2,865.634] · 64.170× | 12,372.883 [11,307.477, 12,568.172] · 13.258× | 12,208.973 [11,140.457, 12,453.672] · 14.438× | 229 | 38.333 | 10.055 |
 | Rust | 16 | 67.981 · 15.156× | 68.733 | 68.637 [68.630, 68.849] | 778.120 [776.967, 780.190] · 17.472× | 5,457.176 [5,079.715, 5,508.098] · 5.847× | 4,766.695 [4,503.527, 4,772.340] · 5.637× | 839 | 12.280 | 2.783 |
 | Zig | 16 | 100.200 · 22.338× | 101.825 | 100.546 [99.937, 101.882] | 1,125.248 [1,122.071, 1,137.287] · 25.266× | 13,649.160 [13,474.145, 13,796.727] · 14.625× | 2,426.816 [2,420.758, 2,513.219] · 2.870× | 573 | 7.930 | 4.618 |
 | Go | 16 | 409.042 · 91.192× | 413.507 | 411.042 [410.284, 414.226] | 4,635.052 [4,623.378, 4,678.405] · 104.076× | 9,666.125 [9,554.457, 10,548.199] · 10.357× | 5,103.859 [4,843.430, 5,195.332] · 6.036× | 140 | 38.073 | 15.487 |
-| Blood | 16 | 42.071 · 9.379× | 42.958 | 42.978 [42.510, 43.018] | 483.253 [480.224, 486.422] · 10.851× | 5,403.812 [5,087.406, 5,570.098] · 5.790× | 4,523.535 [4,382.605, 4,739.289] · 5.350× | 1,340 | 8.193 | 1.554 |
+| Blood | 16 | 37.601 · 8.383× | 38.875 | 38.875 [38.484, 39.180] | 423.272 [419.168, 424.698] · 9.504× | 4,361.969 [4,358.723, 4,564.949] · 4.674× | 3,991.414 [3,969.578, 4,262.027] · 4.720× | 1,482 | 9.089 | 1.180 |
 
 Kova at K=16: 1 of 48 worktree adds retried (1 retry), on the task's clock.
 
@@ -167,8 +167,6 @@ C++ at K=16: 2 of 48 worktree adds retried (2 retries), on the task's clock.
 Zig at K=16: 1 of 48 worktree adds retried (1 retry), on the task's clock.
 
 Go at K=16: 2 of 48 worktree adds retried (2 retries), on the task's clock.
-
-Blood at K=16: 4 of 48 worktree adds retried (4 retries), on the task's clock.
 
 ### 50k: release build at the end
 
@@ -179,13 +177,13 @@ Blood at K=16: 4 of 48 worktree adds retried (4 retries), on the task's clock.
 | Rust | 1 | 11.756 [11.678, 11.821] | 82.423 [82.115, 82.547] · 189.662× | 974.969 [974.875, 978.973] · 4.457× | 972.508 [972.496, 974.539] · 4.696× | 11.753 |
 | Zig | 1 | 120.547 [119.464, 122.322] | 119.949 [118.833, 121.629] · 276.011× | 2,759.320 [2,729.656, 2,769.688] · 12.614× | 2,747.203 [2,717.551, 2,756.922] · 13.265× | 120.542 |
 | Go | 1 | 0.133 [0.133, 0.139] | 0.238 [0.233, 0.248] · 0.547× | 64.059 [63.336, 64.383] · 0.293× | 56.645 [56.488, 57.469] · 0.274× | 0.129 |
-| Blood | 1 | 4.581 [4.578, 4.589] | 23.241 [23.119, 23.317] · 53.479× | 462.328 [456.078, 462.379] · 2.114× | 405.188 [398.773, 405.344] · 1.956× | 4.578 |
+| Blood | 1 | 4.155 [4.091, 4.179] | 20.336 [19.964, 20.384] · 46.794× | 396.234 [392.070, 396.469] · 1.811× | 362.828 [358.609, 362.941] · 1.752× | 4.153 |
 | Kova | 16 | 1.126 [1.111, 1.158] | 12.039 [12.008, 12.144] | 2,117.344 [2,107.328, 2,170.859] | 1,930.270 [1,900.574, 1,960.984] | 1.005 |
 | C++ | 16 | 100.105 [98.866, 100.786] | 1,155.666 [1,155.363, 1,161.654] · 95.990× | 15,509.223 [15,228.582, 16,085.953] · 7.325× | 15,417.867 [15,155.262, 16,027.926] · 7.987× | 99.853 |
 | Rust | 16 | 140.236 [140.149, 140.360] | 1,634.478 [1,633.699, 1,634.703] · 135.761× | 10,556.074 [10,491.082, 10,666.613] · 4.986× | 10,537.461 [10,468.652, 10,646.031] · 5.459× | 139.488 |
 | Zig (killed, out of memory, in 3 of 3 rounds) | 16 | — | — | — | — | — |
 | Go | 16 | 0.481 [0.478, 0.487] | 5.037 [4.975, 5.061] · 0.418× | 666.051 [658.020, 674.738] · 0.315× | 632.305 [622.918, 645.012] · 0.328× | 0.437 |
-| Blood | 16 | 49.669 [49.468, 49.737] | 570.402 [568.902, 571.111] · 47.378× | 6,665.066 [6,392.031, 6,669.078] · 3.148× | 5,780.633 [5,505.684, 5,815.867] · 2.995× | 48.911 |
+| Blood | 16 | 43.454 [43.356, 43.483] | 494.189 [493.281, 495.293] · 41.048× | 5,070.543 [4,993.422, 5,480.418] · 2.395× | 4,855.512 [4,714.461, 5,165.367] · 2.515× | 42.713 |
 
 ### 50k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -198,17 +196,17 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 | Rust | 1 | 1.773 | 136.293 | 138.066 · 34.316× | 62.074 · 136.648× | — | — | 145.797 |
 | Zig | 1 | 2.164 | 766.941 | 769.105 · 191.156× | 932.317 · 2052.379× | 0.000 · 0.000× | 0.000 · 0.000× | 121.090 |
 | Go | 1 | 1.969 | 5.008 | 6.977 · 1.734× | 5.222 · 11.496× | 403.652 · 906.447× | 55.388 · 369.273× | 5.008 |
-| Blood | 1 | 2.156 | 218.961 | 221.117 · 54.957× | 113.435 · 249.714× | 14.805 · 33.246× | 2.132 · 14.217× | 203.059 |
+| Blood | 1 | 2.156 | 4.055 | 6.211 · 1.544× | 0.907 · 1.997× | 69.379 · 155.798× | 41.006 · 273.383× | 4.297 |
 | Kova | 16 | 2.160 | 1.863 | 4.023 | 0.454 | 6.172 | 2.150 | 3.727 |
 | C++ | 16 | 2.219 | 66.434 | 68.652 · 17.063× | 12.963 · 28.537× | — | — | 65.395 |
 | Rust | 16 | 1.773 | 136.289 | 138.062 · 34.315× | 62.328 · 137.207× | — | — | 145.797 |
 | Zig | 16 | — | — | — | — | — | — | — |
 | Go | 16 | 1.969 | 5.008 | 6.977 · 1.734× | 5.222 · 11.496× | 6,459.770 · 1046.646× | 887.441 · 412.837× | 5.008 |
-| Blood | 16 | 2.156 | 218.982 | 221.139 · 54.963× | 112.949 · 248.643× | 222.598 · 36.066× | 29.452 · 13.701× | 203.051 |
+| Blood | 16 | 2.156 | 4.055 | 6.211 · 1.544× | 0.903 · 1.989× | 1,105.062 · 179.048× | 641.348 · 298.355× | 4.297 |
 
 ### 50k: tests run per test command (median [min, max] of all)
 
-Each tool's default replays passing tests its own way, so the lanes' test commands run different numbers of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that takes no real `Io` and whose code is unchanged, `cargo test` none. Kova's replays and those of Go with `-trimpath` are machine-wide, so a new worktree replays what the main checkout passed. Zig can replay the whole test executable's run, not individual modules. CTest reruns every test. `blood test` replays a test whose reachable code is unchanged, from the worktree's own store, so a new worktree runs every test once.
+Each tool's default replays passing tests its own way, so the lanes' test commands run different numbers of tests: `go test` replays a package whose test binary and inputs are unchanged, `kova test` a test that takes no real `Io` and whose code is unchanged, `cargo test` none. Kova's replays and those of Go with `-trimpath` are machine-wide, so a new worktree replays what the main checkout passed. Zig can replay the whole test executable's run, not individual modules. CTest reruns every test. `blood test` replays a test whose reachable code is unchanged, from a store for each worktree, so a new worktree runs every test once.
 
 | Lane | K | First run in the worktree | After a leaf edit | After a core edit | After a signature edit |
 | --- | --- | --- | --- | --- | --- |
@@ -237,7 +235,7 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 | Rust | 50k | 3.012 / 5.718 | 0.764 / 1.372 | 0.766 / 1.368 | 0.839 / 1.758 |
 | Zig | 50k | 1.906 / 3.716 | 1.187 / 2.153 | 1.198 / 2.195 | 1.188 / 2.180 |
 | Go | 50k | 2.163 / 22.920 | 0.594 / 5.430 | 2.083 / 22.189 | 2.176 / 22.894 |
-| Blood | 50k | 1.093 / 4.660 | 0.526 / 0.855 | 0.587 / 1.104 | 0.585 / 1.297 |
+| Blood | 50k | 1.099 / 4.574 | 0.431 / 0.695 | 0.501 / 0.925 | 0.480 / 1.081 |
 
 ### Kova floor per task
 

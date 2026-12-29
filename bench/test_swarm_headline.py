@@ -773,11 +773,6 @@ class StoreTest(unittest.TestCase):
         self.assertNotIn('ot read', page(data))
         self.assertIn('| 12.0', page(data).split('### After the development loops')[1])
 
-    def test_published_blood_has_no_compressed_total_after_the_edits(self):
-        data = swarm_report.published()
-        s = swarm_report.stats(swarm_report.group(data['cells'])['blood', '50k', 16])
-        self.assertEqual((s['dev_total_here'], len(s['total_here'])), ([], 3))
-
 
 class OthersTest(unittest.TestCase):
     def test_other_processes_are_the_top_level_groups_less_the_scope(self):

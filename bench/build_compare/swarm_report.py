@@ -1101,17 +1101,16 @@ def caveats(test, counted=False, tuned=' Rows marked tuned use one of them.', ex
            'worktree configures it on the clock, then builds only the test target in the test loop. Later commands '
            'reuse the build tree. CTest reruns every test, with one process per test, and there is no ccache.']
           if 'cpp' in extra else []),
-        *(['- **Blood runs as installed, with its store in the worktree.** The program is one package, a file and a '
+        *(['- **Blood runs as installed, with a store per worktree.** The program is one package, a file and a '
            'namespace per module, with each module\'s tests in a `_tests.blood` file beside it, as Blood\'s guide lays a project out. '
            'Blood checks and compiles by definition, so an edit costs the definitions it affects, not the module. '
            + ('`blood test` (its default unoptimised build) reruns only the tests that reach an edited function and '
               'replays the rest. It checks only what the tests reach, which here is all but the few lines of `main`. '
               if test else 'The build loop runs `blood build --dev`, its unoptimised build. ')
-           + 'Results are kept in `.blood` in each worktree, so a new worktree checks the whole program'
-           + (' and runs every test' if test else '') + ' once; compiled objects are also shared '
-           'through the user cache. `.blood` also holds copies of the installed standard library\'s data, 42 MiB each: one for the tests, one for '
-           'the build. They count as each worktree\'s disk; where the filesystem can clone files (btrfs) they share '
-           'their extents, which a total read together counts once. The release build is `blood build --release`: the system\'s Clang at `-O3`, '
+           + 'Results are kept in a store for each worktree, so a new worktree checks the whole program'
+           + (' and runs every test' if test else '') + ' once. Since 0.0.23 the stores are in the user cache, beside '
+           'the compiled objects that worktrees share, so they count as machine-level disk, not as the worktree\'s. '
+           'The release build is `blood build --release`: the system\'s Clang at `-O3`, '
            'for x86-64-v3, with overflow checks on. Settings left at their defaults: the background daemon is off (it '
            'serves `blood check` and `blood build`, not `blood test`), and so are LTO and profile-guided optimisation.']
           if 'blood' in extra else []),
@@ -1326,8 +1325,8 @@ def tables(data):
         if counts := ran(data, size):
             replays = (REPLAYS + (' Zig can replay the whole test executable\'s run, not individual modules.'
                                   if 'zig' in extra else '') + (' CTest reruns every test.' if 'cpp' in extra else '')
-                       + (' `blood test` replays a test whose reachable code is unchanged, from the worktree\'s own '
-                          'store, so a new worktree runs every test once.' if 'blood' in extra else ''))
+                       + (' `blood test` replays a test whose reachable code is unchanged, from a store for each '
+                          'worktree, so a new worktree runs every test once.' if 'blood' in extra else ''))
             out.append(f'### {size}: tests run per test command (median [min, max] of all)\n\n{replays}\n\n{counts}\n')
     if kinds := edits(data, generated):
         out.append(f'### {STEPS[data["loop"]].capitalize()} by edit kind at K=1 (median wall s / CPU s)\n\n{kinds}\n')

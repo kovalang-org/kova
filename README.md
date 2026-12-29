@@ -6,7 +6,7 @@
 <a href="bench/build_vs_run/README.md">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/results/build-vs-run/chart-dark.svg">
-  <img src="bench/results/build-vs-run/chart-light.svg" width="640" alt="Compile speed against run speed of JSON filters written in Kova, C, Rust, Go and Blood, relative to jq. kjq, written in Kova, compiles 52x faster than jq and runs 13x faster. The times are in the first table under Benchmarks.">
+  <img src="bench/results/build-vs-run/chart-light.svg" width="640" alt="Compile speed against run speed of JSON filters written in Kova, C, Rust, Go and Blood, relative to jq. kjq, written in Kova, compiles 60x faster than jq and runs 13x faster. The times are in the first table under Benchmarks.">
 </picture>
 </a>
 </p>
@@ -131,13 +131,13 @@ Run is the geometric mean of 38 filters: 30 from [jaq](https://github.com/01mf02
 
 | Program | Language | Compile | Run[^wrong] | Correct / 38 |
 | --- | --- | --- | --- | --- |
-| [**kjq**](https://github.com/kovalang-org/kjq) | Kova | **0.233 s** (1x) | **0.028 s** (1x) | 38 |
-| [jaq](https://github.com/01mf02/jaq) | Rust | 23.7 s (102x) | 0.174 s (6.11x) | 38 |
-| [bjq](https://github.com/anomalyco/blood/tree/dev/apps/bjq) | Blood | 16.1 s (69x) | 0.180 s (6.31x) | 32 |
-| [jq](https://github.com/jqlang/jq) | C | 12.2 s (52x) | 0.369 s (13x) | 37 |
-| [gojq](https://github.com/itchyny/gojq) | Go | 1.06 s (4.55x) | 0.372 s (13x) | 37 |
+| [**kjq**](https://github.com/kovalang-org/kjq) | Kova | **0.204 s** (1x) | **0.029 s** (1x) | 38 |
+| [jaq](https://github.com/01mf02/jaq) | Rust | 23.7 s (116x) | 0.174 s (6.10x) | 38 |
+| [bjq](https://github.com/anomalyco/blood/tree/dev/apps/bjq) | Blood | 14.9 s (73x) | 0.063 s (2.20x) | 37 |
+| [jq](https://github.com/jqlang/jq) | C | 12.2 s (59x) | 0.369 s (13x) | 37 |
+| [gojq](https://github.com/itchyny/gojq) | Go | 1.06 s (5.18x) | 0.372 s (13x) | 37 |
 
-[^wrong]: A wrong answer costs at least the slowest correct time for that test, so skipping hard tests doesn't help. If we only count the 31 tests everyone gets right, kjq is still the fastest: 5.0x faster than bjq and 14x faster than jq.
+[^wrong]: A wrong answer costs at least the slowest correct time for that test, so skipping hard tests doesn't help. If we only count the 35 tests everyone gets right, kjq is still the fastest: 2.1x faster than bjq and 13x faster than jq.
 
 #### Markdown to HTML
 
@@ -145,12 +145,12 @@ Run is 25 conversions of the [Pro Git](https://github.com/progit/progit) book in
 
 | Program | Language | Compile | Run |
 | --- | --- | --- | --- |
-| [**kmark**](https://github.com/kovalang-org/kmark) | Kova | **0.069 s** (1x) | **0.323 s** (1x) |
-| [bmd](https://github.com/anomalyco/blood/tree/dev/apps/bmd) | Blood | 5.38 s (78x) | 0.432 s (1.34x) |
-| [md4c](https://github.com/mity/md4c) | C | 2.01 s (29x) | 0.672 s (2.08x) |
-| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Rust | 4.82 s (70x) | 0.731 s (2.26x) |
-| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (112x) | 0.847 s (2.62x) |
-| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (8.21x) | 1.53 s (4.74x) |
+| [**kmark**](https://github.com/kovalang-org/kmark) | Kova | **0.071 s** (1x) | **0.325 s** (1x) |
+| [bmd](https://github.com/anomalyco/blood/tree/dev/apps/bmd) | Blood | 3.28 s (46x) | 0.431 s (1.32x) |
+| [md4c](https://github.com/mity/md4c) | C | 2.01 s (28x) | 0.672 s (2.07x) |
+| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Rust | 4.82 s (67x) | 0.731 s (2.25x) |
+| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (108x) | 0.847 s (2.60x) |
+| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (7.94x) | 1.53 s (4.70x) |
 
 #### Terminal Emulation
 
@@ -158,12 +158,12 @@ Run is the geometric mean of all 12 workloads in [vtebench](https://github.com/a
 
 | Program | Language | Compile | Run |
 | --- | --- | --- | --- |
-| [**kvt**](https://github.com/kovalang-org/kvt) | Kova | **0.057 s** (1x) | **0.076 s** (1x) |
-| [blood-vt](https://github.com/anomalyco/blood/tree/dev/pkg/vt) | Blood | 4.73 s (83x) | 0.106 s (1.40x) |
-| [libghostty-vt](https://github.com/ghostty-org/ghostty) | Zig | 34.9 s (610x) | 0.133 s (1.77x) |
-| [foot](https://codeberg.org/dnkl/foot) | C | 2.22 s (39x) | 0.242 s (3.21x) |
-| [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal) | Rust | 7.12 s (124x) | 0.284 s (3.76x) |
-| [cvt](https://github.com/charmbracelet/cvt) | Go | 1.36 s (24x) | 1.01 s (13x) |
+| [**kvt**](https://github.com/kovalang-org/kvt) | Kova | **0.066 s** (1x) | **0.076 s** (1x) |
+| [blood-vt](https://github.com/anomalyco/blood/tree/dev/pkg/vt) | Blood | 4.54 s (69x) | 0.119 s (1.56x) |
+| [libghostty-vt](https://github.com/ghostty-org/ghostty) | Zig | 34.9 s (526x) | 0.133 s (1.75x) |
+| [foot](https://codeberg.org/dnkl/foot) | C | 2.22 s (33x) | 0.242 s (3.17x) |
+| [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal) | Rust | 7.12 s (107x) | 0.284 s (3.72x) |
+| [cvt](https://github.com/charmbracelet/cvt) | Go | 1.36 s (21x) | 1.01 s (13x) |
 
 ### Build Performance
 
@@ -171,10 +171,10 @@ This benchmark spawns 16 concurrent git worktrees of a 50K-line program using al
 
 | | Kova | C++ | Rust | Zig | Go | Blood |
 | --- | --- | --- | --- | --- | --- | --- |
-| Wall time | **4.69 s**<br>(1x) | 252 s<br>(54x) | 68.6 s<br>(15x) | 101 s<br>(21x) | 411 s<br>(88x) | 43.0 s<br>(9.16x) |
-| CPU time | **44.5 s**<br>(1x) | 2,860 s<br>(64x) | 778 s<br>(17x) | 1,130 s<br>(25x) | 4,640 s<br>(104x) | 483 s<br>(11x) |
-| Peak memory | **0.826 GiB**<br>(1x) | 11.9 GiB<br>(14x) | 4.65 GiB<br>(5.64x) | 2.37 GiB<br>(2.87x) | 4.98 GiB<br>(6.04x) | 4.42 GiB<br>(5.35x) |
-| Disk (uncompressed) | **40.7 MiB**<br>(1x) | 962 MiB<br>(24x) | 2,140 MiB<br>(53x) | 10,200 MiB<br>(250x) | 6,490 MiB<br>(160x) | 1,930 MiB<br>(47x) |
+| Wall time | **4.69 s**<br>(1x) | 252 s<br>(54x) | 68.6 s<br>(15x) | 101 s<br>(21x) | 411 s<br>(88x) | 38.9 s<br>(8.28x) |
+| CPU time | **44.5 s**<br>(1x) | 2,860 s<br>(64x) | 778 s<br>(17x) | 1,130 s<br>(25x) | 4,640 s<br>(104x) | 423 s<br>(9.50x) |
+| Peak memory | **0.826 GiB**<br>(1x) | 11.9 GiB<br>(14x) | 4.65 GiB<br>(5.64x) | 2.37 GiB<br>(2.87x) | 4.98 GiB<br>(6.04x) | 3.90 GiB<br>(4.72x) |
+| Disk (uncompressed) | **40.7 MiB**<br>(1x) | 962 MiB<br>(24x) | 2,140 MiB<br>(53x) | 10,200 MiB<br>(250x) | 6,490 MiB<br>(160x) | 642 MiB<br>(16x) |
 
 For methodology and reproduction steps, see [SWARM-HEADLINE.md](bench/results/SWARM-HEADLINE.md) and [bench/build_compare/REPORT.md](bench/build_compare/REPORT.md#50k-development-loop).
 
