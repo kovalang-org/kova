@@ -1,0 +1,547 @@
+import std
+import std::csv
+import std::serde
+import std::testing
+
+struct One implements std::Reader {
+    data: String,
+    at: usize = 0,
+    stop: ?usize = null,
+    split: usize = 0,
+}
+
+fn (r: mut One)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if r.at == r.stop {
+        r.stop = null
+        return std::IoError.TimedOut
+    }
+    if io.cancelled() {
+        return std::IoError.Cancelled
+    }
+    if r.at == r.data.len() {
+        return null
+    }
+    if r.split > 0 {
+        var n: usize = 0
+        for n < buf.len() && r.at < r.data.len() {
+            buf[n] = r.data[r.at]
+            n += 1
+            r.at += 1
+            if r.at == r.split {
+                break
+            }
+        }
+        return buf[..<n]
+    }
+    buf[0] = r.data[r.at]
+    r.at += 1
+    return buf[..<1]
+}
+
+fn input(text: String) csv::Reader<One> {
+    return csv::Reader<One>.new(One{ data: text.clone(), .. }, ',')
+}
+
+test "one byte reads across BOM, CRLF and quotes" (io: std::Io) {
+    var r: csv::Reader<One> = input(
+        "\xef\xbb\xbf\r\n\"status\",other,other\n\n\"a\"\"b,\r\nc\nd\",,\xff\r\n ok ,z,",
+    )
+    let h: csv::Header = try r->read_header(io)
+    testing::expect(try h.column("status") == 0)
+    let dup: usize!csv::ReadError = h.column("other")
+    testing::expect(
+        dup.error
+        == csv::ReadError{ line: 2, byte: 16, fault: csv::Fault.Repeated{ name: "other" } },
+    )
+    let missing: usize!csv::ReadError = h.column("Status")
+    testing::expect(
+        missing.error
+        == csv::ReadError{ line: 2, byte: 1, fault: csv::Fault.Missing{ name: "Status" } },
+    )
+    let a: ?csv::Row = try r->read_row(io)
+    testing::expect(a != null)
+    if a != null {
+        testing::expect(
+            a.len() == 3
+            && a.field(0) == "a\"b,\r\nc\nd"
+            && a.field(1) == ""
+            && a.field(2) == "\xff",
+        )
+    }
+    let b: ?csv::Row = try r->read_row(io)
+    testing::expect(b != null)
+    if b != null {
+        testing::expect(b.field(0) == " ok " && b.field(2) == "")
+    }
+    testing::expect(try r->read_row(io) == null)
+}
+
+fn fails(text: String, want: csv::ReadError, io: std::Io) {
+    var r: csv::Reader<One> = input(text)
+    for {
+        let next: ?csv::Row!csv::ReadError = r->read_row(io)
+        if next.error != null {
+            testing::expect(next.error == want)
+            let again: ?csv::Row!csv::ReadError = r->read_row(io)
+            testing::expect(again.error == want)
+            return
+        }
+        if next == null {
+            panic("wanted failure")
+        }
+    }
+}
+
+test "a stopped read resumes inside the quote" (io: std::Io) {
+    var r = csv::Reader<One>.new(One{ data: "\"abc\",xy\r\nnext,row", stop: 2, .. }, ',')
+    let stop: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(
+        stop.error
+        == csv::ReadError{ line: 1, byte: 3, fault: csv::Fault.Io{ cause: std::IoError.TimedOut } },
+    )
+    let first: ?csv::Row = try r->read_row(io)
+    testing::expect(first != null)
+    if first != null {
+        let keep: csv::Row = first.clone()
+        let second: ?csv::Row = try r->read_row(io)
+        testing::expect(second != null)
+        if second != null {
+            testing::expect(second.field(0) == "next")
+        }
+        testing::expect(keep.field(0) == "abc" && keep.field(1) == "xy")
+    }
+}
+
+test "every split, including partial signature and doubled quote" (io: std::Io) {
+    let data = "\xef\xbb\xbf\"a,b\",\"he said \"\"hi\"\"\"\r\n\"a\r\nb\nc\rd\",x\n,\na,"
+    for i in 1..=data.len() {
+        var r = csv::Reader<One>.new(One{ data: data.clone(), split: i, .. }, ',')
+        let h: csv::Header = try r->read_header(io)
+        testing::expect(h.names()[0] == "a,b" && h.names()[1] == "he said \"hi\"")
+        let a: ?csv::Row = try r->read_row(io)
+        testing::expect(a != null && a.field(0) == "a\r\nb\nc\rd")
+        let b: ?csv::Row = try r->read_row(io)
+        testing::expect(b != null && b.field(0) == "" && b.field(1) == "")
+        let c: ?csv::Row = try r->read_row(io)
+        testing::expect(c != null && c.field(0) == "a" && c.field(1) == "")
+        testing::expect(try r->read_row(io) == null)
+    }
+}
+
+struct Date implements serde::Deserialize {
+    text: String,
+}
+
+fn Date.deserialize(d: mut serde::Deserializer) Date!serde::DeserializeError {
+    let value: String = try d->read_text()
+    if value == "bad" {
+        return serde::invalid("expected a date")
+    }
+    return Date{ text: own value }
+}
+
+struct Sale implements serde::Deserialize {
+    id: i32 #key("ID"),
+    amount: f64 #key("amount"),
+    name: String #key("name"),
+    note: ?String #key("note"),
+    date: Date #key("date"),
+    other: u32 = 7 #key("other"),
+}
+
+struct Schema {
+    header: csv::Header,
+}
+
+fn schema(r: mut csv::Reader<One>, io: std::Io) Schema!csv::ReadError {
+    return Schema{ header: try r->read_header(io) }
+}
+
+test "struct values outlive a read and custom failures consume one row" (io: std::Io) {
+    var r: csv::Reader<One> = input(
+        "name,ID,amount,note,date,x,x\nAda,-1,1.25,,today,1,2\nB,2,1,,bad,3,4\nC,3,2,,ok,,",
+    )
+    let h: Schema = try schema(mut r, io)
+    let first: ?csv::Row = try r->read_row(io)
+    if first == null {
+        panic("missing row")
+    }
+    let saved: csv::Row = first.clone()
+    let v: Sale = try first.read<Sale>(h.header)
+    let second: ?csv::Row = try r->read_row(io)
+    if second == null {
+        panic("missing row")
+    }
+    let bad: Sale!csv::ReadError = second.read<Sale>(h.header)
+    testing::expect(bad.error != null && bad.error.line == 3 && bad.error.byte == 8)
+    let third: ?csv::Row = try r->read_row(io)
+    testing::expect(third != null && (try third.read<Sale>(h.header)).id == 3)
+    testing::expect(
+        v.id == -1
+        && v.name == "Ada"
+        && v.note == null
+        && v.amount == 1.25
+        && v.date.text == "today"
+        && v.other == 7,
+    )
+    testing::expect((try saved.read<Sale>(h.header.clone())).name == "Ada")
+}
+
+test "misplaced quotes and bad encodings" (io: std::Io) {
+    fails("a, \"x\"", csv::ReadError{ line: 1, byte: 4, fault: csv::Fault.Quote }, io)
+    fails("\"a\n\" x", csv::ReadError{ line: 2, byte: 2, fault: csv::Fault.Quote }, io)
+    fails("a\rb", csv::ReadError{ line: 1, byte: 3, fault: csv::Fault.BareCr }, io)
+    fails("\"a\r\nb", csv::ReadError{ line: 2, byte: 2, fault: csv::Fault.Unclosed }, io)
+    fails("\xff\xfe", csv::ReadError{ line: 1, byte: 1, fault: csv::Fault.Utf16 }, io)
+    fails("\xfe\xff", csv::ReadError{ line: 1, byte: 1, fault: csv::Fault.Utf16 }, io)
+    var r: csv::Reader<One> = input("5\" pipe")
+    testing::expect((try r->read_header(io)).names()[0] == "5\" pipe")
+}
+
+struct Sink implements std::Writer {
+    data: String = "",
+}
+
+fn (s: mut Sink)->write(bytes: []u8, _: std::Io) !std::IoError {
+    s.data->append(String.over(bytes))
+}
+
+struct Export implements serde::Serialize {
+    id: u64 #key("ID"),
+    amount: f64 #key("amount"),
+    name: String #key("name"),
+    note: ?String = null #key("note", omit_null),
+}
+
+test "write by name and recover after a bad value" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ';')
+    try out->write_row(["name", "amount", "ID", "note"], io)
+    try out->write(Export{ id: 42, amount: 1.25, name: "a;b", note: "hi" }, io)
+    let bad: !csv::WriteError = out->write(Export{ id: 1, amount: 3.0, name: "\xff", .. }, io)
+    testing::expect(
+        bad.error
+        == csv::WriteError.Value{ name: "name", cause: serde::SerializeError.InvalidText },
+    )
+    try out->write(Export{ id: 7, amount: -3.5, name: "=2+2", .. }, io)
+    try out->write_row(["\xef\xbb\xbf", "q\"", "\r\n", "\xff"], io)
+    let sink: Sink = try (own out).finish(io)
+    testing::expect(
+        sink.data
+        == "name;amount;ID;note\n\"a;b\";1.25;42;hi\n=2+2;-3.5;7;\n\"\xef\xbb\xbf\";\"q\"\"\";\"\r\n\";\xff\n",
+    )
+    var single = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try single->write_row([""], io)
+    testing::expect((try (own single).finish(io)).data == "\"\"\n")
+}
+
+test "width errors leave the next row readable" (io: std::Io) {
+    var r: csv::Reader<One> = input("a,b\n1\n2,3,\n4,5\n6\n7,8,,\n9,10,x\n11,12")
+    let h: csv::Header = try r->read_header(io)
+    testing::expect(h.names().len() == 2)
+    let short: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(
+        short.error
+        == csv::ReadError{ line: 2, byte: 2, fault: csv::Fault.Width{ expected: 2, got: 1 } },
+    )
+    let long: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(
+        long.error
+        == csv::ReadError{ line: 3, byte: 5, fault: csv::Fault.Width{ expected: 2, got: 3 } },
+    )
+    let good: ?csv::Row = try r->read_row(io)
+    testing::expect(good != null && good.line() == 4)
+    r->accept_uneven_rows()
+    let padded: ?csv::Row = try r->read_row(io)
+    testing::expect(padded != null && padded.field(1) == "")
+    let trimmed: ?csv::Row = try r->read_row(io)
+    testing::expect(trimmed != null && trimmed.len() == 2 && trimmed.field(1) == "8")
+    let extra: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(extra.error != null)
+    let last: ?csv::Row = try r->read_row(io)
+    testing::expect(last != null && last.field(1) == "12")
+}
+
+struct Price implements serde::Deserialize {
+    x: f64 #key("price"),
+    y: f32 #key("small"),
+}
+
+struct Integer implements serde::Deserialize {
+    n: i32 #key("price"),
+}
+
+test "fractions without a leading zero are floats only" (io: std::Io) {
+    var r: csv::Reader<One> = input(
+        "price,small\n.5,-.5\n-.5,.5\n5.,1\n.,1\n-.,1\n.e5,1\n1,.e5\n.05e+1,-.05E1",
+    )
+    let h: csv::Header = try r->read_header(io)
+    for i in 0..<8 {
+        let row: ?csv::Row = try r->read_row(io)
+        if row == null {
+            panic("missing row")
+        }
+        let value: Price!csv::ReadError = row.read<Price>(h)
+        if i >= 2 && i <= 6 {
+            testing::expect(value.error != null)
+        } else {
+            testing::expect(value.error == null)
+            if value.error == null {
+                if i == 1 {
+                    testing::expect(value.x == -0.5 && value.y == 0.5)
+                } else {
+                    testing::expect(value.x == 0.5 && value.y == -0.5)
+                }
+            }
+            let integer: Integer!csv::ReadError = row.read<Integer>(h)
+            testing::expect(integer.error != null)
+        }
+    }
+}
+
+struct Broken implements serde::Deserialize {
+    n: i64,
+}
+
+fn Broken.deserialize(d: mut serde::Deserializer) Broken!serde::DeserializeError {
+    let x: i64 = try d->read_int()
+    panic("bad custom reader: ${x}")
+}
+
+struct Bad implements serde::Deserialize {
+    price: Broken #key("price"),
+}
+
+test "a panic in a cell reader drops the reader and header" (
+    io: std::Io,
+) panics "bad custom reader: 7" {
+    var r: csv::Reader<One> = input("price\n7")
+    let h: csv::Header = try r->read_header(io)
+    for let row = try r->read_row(io) {
+        try row.read<Bad>(h)
+    }
+}
+
+test "random byte rows round trip across blocks and refills" (io: std::Io) {
+    var seed: u64 = 4968
+    for sep in [',', ';', '\t', '\x00'] {
+        var out = csv::Writer<Sink>.new(Sink{ .. }, sep)
+        var original = List<List<String>>.new()
+        for _ in 0..<400 {
+            var cells = List<String>.new()
+            for _ in 0..<5 {
+                var text = ""
+                seed = (seed * 48271) % 2147483647
+                for _ in 0..<usize(seed % 100) {
+                    seed = (seed * 48271) % 2147483647
+                    text->push(u8(seed % 256))
+                }
+                cells->push(own text)
+            }
+            try out->write_row(cells, io)
+            original->push(own cells)
+        }
+        let sink: Sink = try (own out).finish(io)
+        var reader = csv::Reader<One>.new(One{ data: own sink.data, split: 31, .. }, sep)
+        for cells in original {
+            let row: ?csv::Row = try reader->read_row(io)
+            if row == null {
+                panic("missing row")
+            }
+            for i, text in cells {
+                testing::expect(row.field(i) == text)
+            }
+        }
+        testing::expect(try reader->read_row(io) == null)
+    }
+}
+
+test "row budget charges both bytes and cells" (io: std::Io) {
+    let part: String = "x".repeat(16 * 1024 * 1024 - 49)
+    var r = csv::Reader<One>.new(One{ data: "a,b\n,${part}\r\n,${part}x", split: 8, .. }, ',')
+    let h: csv::Header = try r->read_header(io)
+    testing::expect(h.names().len() == 2)
+    let ok: ?csv::Row = try r->read_row(io)
+    testing::expect(ok != null && ok.field(1) == part)
+    let bad: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(bad.error != null && bad.error.fault == csv::Fault.RowTooLong)
+    let again: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(again.error != null && again.error.fault == csv::Fault.RowTooLong)
+}
+
+struct Label implements serde::Deserialize {
+    text: String #key("text"),
+}
+
+struct Nested implements serde::Deserialize {
+    inner: Label #key("text"),
+}
+
+test "name matching and raw bytes versus struct text" (io: std::Io) {
+    var empty: csv::Reader<One> = input("\r\n")
+    let none: csv::Header!csv::ReadError = empty->read_header(io)
+    testing::expect(none.error != null && none.error.fault == csv::Fault.NoHeader)
+    var r: csv::Reader<One> = input("text\n\xff\nok")
+    let h: csv::Header = try r->read_header(io)
+    let raw: ?csv::Row = try r->read_row(io)
+    if raw == null {
+        panic("missing row")
+    }
+    testing::expect(raw.field(0) == "\xff")
+    let bad: Label!csv::ReadError = raw.read<Label>(h)
+    testing::expect(bad.error != null)
+    let good: ?csv::Row = try r->read_row(io)
+    if good == null {
+        panic("missing row")
+    }
+    let nested: Nested!csv::ReadError = good.read<Nested>(h)
+    testing::expect(nested.error != null && (try good.read<Label>(h)).text == "ok")
+    var dup: csv::Reader<One> = input("text,text\nx,y")
+    let labels: csv::Header = try dup->read_header(io)
+    for let row = try dup->read_row(io) {
+        let result: Label!csv::ReadError = row.read<Label>(labels)
+        testing::expect(result.error != null && result.error.line == 1 && result.error.byte == 6)
+    }
+}
+
+test "zero cells cannot be written" (io: std::Io) panics "CSV: expected at least one cell" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row([], io)
+    (own out).discard()
+}
+
+test "a change of width panics" (io: std::Io) panics "CSV: expected 2 cells" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["a", "b"], io)
+    try out->write_row(["a"], io)
+    (own out).discard()
+}
+
+test "a struct needs names" (io: std::Io) panics "CSV: write the column names" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write(Export{ id: 42, amount: 2.5, name: "Lee", .. }, io)
+    (own out).discard()
+}
+
+test "a field cannot be silently dropped" (io: std::Io) panics "CSV: missing column amount" {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["ID", "name"], io)
+    try out->write(Export{ id: 42, amount: 2.5, name: "Lee", .. }, io)
+    (own out).discard()
+}
+
+struct Pair implements serde::Deserialize, serde::Serialize {
+    name: String #key("text"),
+    id: u64 #key("id"),
+    extra: String = "default" #key("extra"),
+}
+
+struct OnlyId implements serde::Deserialize, serde::Serialize {
+    id: u64 #key("id"),
+}
+
+test "column guesses are local and checked even when record types change" (io: std::Io) {
+    let lines = "id,other,text,other\n1,x,A,y\n2,x,B,y\n3,x,C,y\n"
+    var r = csv::Reader<One>.new(One{ data: lines.clone(), split: 200, .. }, ',')
+    let h: csv::Header = try r->read_header(io)
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["id", "text", "extra"], io)
+    for let row = try r->read_row(io) {
+        if row.line() == 3 {
+            try out->write(try row.read<OnlyId>(h), io)
+        } else {
+            try out->write(try row.read<Pair>(h), io)
+        }
+    }
+    let sink: Sink = try (own out).finish(io)
+    testing::expect(sink.data == "id,text,extra\n1,A,default\n2,,\n3,C,default\n")
+}
+
+test "wide records and quoted masks keep cell and error positions" (io: std::Io) {
+    let wide: String = ",".repeat(16383)
+    var r = csv::Reader<One>.new(One{ data: "${wide}1\n${wide}2", split: 50000, .. }, ',')
+    for let row = try r->read_row(io) {
+        testing::expect(row.len() == 16384 && row.field(16383) == "${row.line()}")
+    }
+    for i in 0..<70 {
+        let prefix: String = "x".repeat(i)
+        let tail: String = "x".repeat(80)
+        var rows = csv::Reader<One>.new(
+            One{ data: "text,id\n\"${prefix}\"\"a\n,b\",bad\n\"ok\"x,${tail}\n", split: 500, .. },
+            ',',
+        )
+        let h: csv::Header = try rows->read_header(io)
+        let row: ?csv::Row = try rows->read_row(io)
+        if row == null {
+            panic("missing row")
+        }
+        testing::expect(row.field(0) == "${prefix}\"a\n,b" && row.field(1) == "bad")
+        let bad: Pair!csv::ReadError = row.read<Pair>(h)
+        testing::expect(bad.error != null && bad.error.line == 3 && bad.error.byte == 5)
+        let quote: ?csv::Row!csv::ReadError = rows->read_row(io)
+        testing::expect(quote.error == csv::ReadError{ line: 4, byte: 5, fault: csv::Fault.Quote })
+    }
+}
+
+test "raw cells cannot form a file signature across a separator" (io: std::Io) {
+    for sep in [',', u8(0xff), u8(0xfe), u8(0xef), u8(0xbb), u8(0xbf)] {
+        for first in ["\xff\xfe", "\xfe\xff", "\xff", "\xfe", "\xef", "\xef\xbb", ""] {
+            for second in ["\xfe", "\xff", "\xbb\xbf", "\xbf", "x"] {
+                var out = csv::Writer<Sink>.new(Sink{ .. }, sep)
+                try out->write_row([first.clone(), second.clone()], io)
+                let sink: Sink = try (own out).finish(io)
+                var r = csv::Reader<One>.new(One{ data: own sink.data, .. }, sep)
+                let row: ?csv::Row = try r->read_row(io)
+                testing::expect(row != null && row.field(0) == first && row.field(1) == second)
+            }
+        }
+    }
+}
+
+struct Decimal implements serde::Serialize, serde::Deserialize {
+    text: String,
+}
+
+fn (v: Decimal).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    try s->write_number_text(v.text)
+}
+
+fn Decimal.deserialize(d: mut serde::Deserializer) Decimal!serde::DeserializeError {
+    return Decimal{ text: try d->read_number_text() }
+}
+
+struct Exact implements serde::Serialize, serde::Deserialize {
+    amount: Decimal #key("amount"),
+}
+
+test "number text is not limited to the range of a float" (io: std::Io) {
+    var out = csv::Writer<Sink>.new(Sink{ .. }, ',')
+    try out->write_row(["amount"], io)
+    for text in ["1e400", "-0.100000000000000000000001", "5E+9999999999999999"] {
+        try out->write(Exact{ amount: Decimal{ text: text.clone() } }, io)
+    }
+    for text in ["", "-", "00", "5.", "1e+", "NaN", "inf", "1 2"] {
+        let bad: !csv::WriteError = out->write(Exact{ amount: Decimal{ text: text.clone() } }, io)
+        testing::expect(
+            bad.error
+            == csv::WriteError.Value{ name: "amount", cause: serde::SerializeError.NumberRange },
+        )
+    }
+    let sink: Sink = try (own out).finish(io)
+    testing::expect(
+        sink.data == "amount\n1e400\n-0.100000000000000000000001\n5E+9999999999999999\n",
+    )
+    var r: csv::Reader<One> = input(sink.data)
+    let h: csv::Header = try r->read_header(io)
+    for let row = try r->read_row(io) {
+        testing::expect((try row.read<Exact>(h)).amount.text == row.field(0))
+    }
+}
+
+test "padding counts toward the row budget" (io: std::Io) {
+    let too_long: String = "x".repeat(16 * 1024 * 1024 - 47)
+    var r = csv::Reader<One>.new(One{ data: "a,b\n${too_long}\n", split: 3, .. }, ',')
+    r->accept_uneven_rows()
+    try r->read_header(io)
+    let row: ?csv::Row!csv::ReadError = r->read_row(io)
+    testing::expect(row.error != null && row.error.fault == csv::Fault.RowTooLong)
+}

@@ -1,0 +1,613 @@
+import std
+import std::os
+import std::math
+import std::ptr
+
+const LIMIT: usize = 16 * 1024 * 1024
+
+fn check_separator(b: u8) {
+    if b == '"' || b == '\r' || b == '\n' {
+        panic("CSV: the separator cannot be a quote, CR or LF")
+    }
+}
+
+// Reads CSV from a stream it owns. The first nonblank row fixes the width.
+// Also: Go "encoding/csv.Reader", Python "csv.reader".
+pub struct Reader<R: std::Reader> {
+    source: R,
+    row: Row,
+    scan: Scan,
+    first: bool = true,
+    eof: bool = false,
+    failed: ?ReadError = null,
+}
+
+// A reader for the given separator, usually `','`, `';'` or `'\t'`. A quote or line end panics.
+pub fn Reader<R>.new(source: own R, separator: u8) Reader<R> {
+    check_separator(separator)
+    let window = Window{
+        data: List<u8>.filled(65536, 0),
+        fields: List<Field>.new(),
+        starts: [65]usize.filled(0),
+        ..
+    }
+    return Reader<R>{
+        source: own source,
+        row: Row{ slot: Slot<Window>.new(own window) },
+        scan: Scan{ sep: separator, .. },
+        ..
+    }
+}
+
+// Pad short rows with empty cells and drop extra cells only if all of them are empty.
+pub fn (r: mut Reader<R>)->accept_uneven_rows() {
+    r.scan.uneven = true
+}
+
+// Pending bits are absolute positions in the input window. Reuse a block across cells and rows.
+// Inside quotes skip separators but keep line ends for physical line numbers.
+struct Marks {
+    base: usize = 0,
+    next: usize = 0,
+    bits: u32 = 0,
+    inner: u32 = 0,
+}
+
+fn (m: mut Marks)->take(data: []u8, sep: u8, quoted: bool) usize {
+    for {
+        var bits: u32 = m.bits
+        if quoted {
+            bits &= m.inner
+        }
+        if bits != 0 {
+            let at: usize = math::trailing_zeros(bits)
+            // Discard everything up to and including this bit, even skipped separators.
+            m.bits &= ~(bits ^ (bits -% 1))
+            return m.base +% at
+        }
+        m.bits = 0
+        let p: usize = m.next
+        if p == data.len() {
+            return p
+        }
+        m.base = p
+        let block: u8x32
+        if data.len() -% p >= 32 {
+            block = u8x32.load(data[p..<(p +% 32)])
+            m.next = p +% 32
+        } else {
+            block = u8x32.load_padded(data[p..], 0)
+            m.next = data.len()
+        }
+        let inside: mask8x32 = (block == u8x32.filled('"')) | (block == u8x32.filled('\n'))
+        let outside: mask8x32 = (block == u8x32.filled(sep)) | (block == u8x32.filled('\r'))
+        m.inner = (inside | (block == u8x32.filled('\r'))).to_bits()
+        m.bits = (inside | outside).to_bits()
+        if m.next -% p < 32 {
+            m.bits &= (u32(1) << u32(m.next -% p)) -% 1
+        }
+    }
+}
+
+// All positions except the input cursor and SIMD block are relative to the row start. A refill may
+// slide the partial row or grow its buffer. Neither changes an already recorded field.
+struct Scan {
+    sep: u8,
+    marks: Marks = Marks{ .. },
+    pos: usize = 0,
+    end: usize = 0,
+    width: usize = 0,
+    uneven: bool = false,
+    line: u64 = 1,
+    line_at: usize = 0,
+    initial: usize = 1,
+    field: usize = 0,
+    first_line: u64 = 1,
+    first_byte: usize = 1,
+    quoted: bool = false,
+    closed: bool = false,
+    escaped: bool = false,
+    literal: bool = false,
+    cr: bool = false,
+    ready: bool = false,
+}
+
+fn (s: Scan).error_at(at: usize, fault: own Fault) ReadError {
+    return ReadError{ line: s.line, byte: at - s.line_at + s.initial, fault: own fault }
+}
+
+// Only a doubled quote needs to change the buffer. The destination never passes the source.
+fn unescape(data: mut []u8) usize {
+    var to: usize = 0
+    for to < data.len() && data[to] != '"' {
+        to +%= 1
+    }
+    return compact(mut data, to)
+}
+
+fn compact(data: mut []u8, quote: usize) usize {
+    var to: usize = quote +% 1
+    var from: usize = to +% 1
+    for from < data.len() {
+        let b: u8 = data[from]
+        if b == '"' {
+            from +%= 1
+        }
+        data[to] = b
+        to +%= 1
+        from +%= 1
+    }
+    return to
+}
+
+fn (s: mut Scan)->cut(row: mut Window, at: usize) {
+    var start: usize = s.field
+    var end: usize = at
+    if s.closed {
+        start += 1
+        end -= 1
+        if s.escaped {
+            end = start + unescape(mut row.data[(row.base + start)..<(row.base + end)])
+            s.escaped = false
+        }
+        s.closed = false
+    }
+    row.fields->push(
+        Field{ start: u32(start), end: u32(end), line: s.first_line, byte: s.first_byte },
+    )
+    s.literal = false
+    s.field = at + 1
+    s.first_line = s.line
+    s.first_byte = s.field - s.line_at + s.initial
+}
+
+fn (s: mut Scan)->reset(row: mut Window) {
+    row.base = s.pos
+    row.fields->clear()
+    row.plain_line = 0
+    s.field = 0
+    s.line_at = 0
+    s.initial = 1
+    s.first_line = s.line
+    s.first_byte = 1
+    s.ready = false
+}
+
+fn (s: mut Scan)->finish(row: mut Window, at: usize, lf: bool) bool!ReadError {
+    let line: u64 = s.line
+    let byte: usize = at - s.line_at + s.initial
+    let end: usize = at - usize(s.cr)
+    s.cr = false
+    if lf {
+        s.line += 1
+    }
+    if end == 0 {
+        s->reset(mut row)
+        return false
+    }
+    s->cut(mut row, end)
+    s.ready = true
+    let n: usize = row.fields.len()
+    if s.width == 0 {
+        s.width = n
+    }
+    if n == s.width {
+        return true
+    }
+    if s.uneven {
+        if n < s.width {
+            if end > LIMIT - s.width * 24 {
+                return ReadError{ line: line, byte: byte, fault: Fault.RowTooLong }
+            }
+            for _ in n..<s.width {
+                row.fields->push(Field{ start: u32(end), end: u32(end), line: line, byte: byte })
+            }
+            return true
+        }
+        var empty = true
+        for f in row.fields[s.width..] {
+            if f.start != f.end {
+                empty = false
+                break
+            }
+        }
+        if empty {
+            row.fields->keep_first(s.width)
+            return true
+        }
+    }
+    return ReadError{ line: line, byte: byte, fault: Fault.Width{ expected: s.width, got: n } }
+}
+
+// A plain row needs one start per cell and a sentinel. Keep unused bits for the next row. If the
+// record straddles a refill, is too wide or needs error handling, restart at the same cursor with
+// advance. Neither fast path changes data or commits the cursor before it knows the row is valid.
+fn (s: mut Scan)->plain(row: mut Window) bool {
+    let width: usize = row.fields.len()
+    if width != s.width || width > 64 || s.end - s.pos < 32 {
+        return false
+    }
+    let data: []u8 = row.data[..<s.end]
+    let base: usize = s.pos
+    var p: usize = s.marks.base
+    var bits: u32 = s.marks.bits
+    var special: u32 = s.marks.inner & bits
+    if bits == 0 {
+        p = s.marks.next
+    }
+    row.starts[0] = base
+    var count: usize = 0
+    for i in 0..<16 {
+        if i != 0 || bits == 0 {
+            if data.len() -% p < 32 {
+                return false
+            }
+            let block = u8x32.load(data[p..<(p +% 32)])
+            let stop: mask8x32 = (
+                (block == u8x32.filled('"'))
+                | (block == u8x32.filled('\n'))
+                | (block == u8x32.filled('\r'))
+            )
+            special = stop.to_bits()
+            bits = (block == u8x32.filled(s.sep)).to_bits() | special
+        }
+        let until: u32 = bits
+        var at: usize = 0
+        var through: u32 = 0
+        if special != 0 {
+            through = special ^ (special -% 1)
+            at = p +% math::trailing_zeros(special)
+            if data[at] == '"' {
+                return s->indexed(mut row)
+            }
+            if data[at] != '\n' || at == base {
+                return false
+            }
+            bits &= through
+        }
+        for bits != 0 {
+            count +%= 1
+            if count > 64 {
+                return false
+            }
+            row.starts[count] = p +% math::trailing_zeros(bits) +% 1
+            bits &= bits -% 1
+        }
+        if special != 0 {
+            if count != width {
+                return false
+            }
+            row.base = base
+            row.plain_line = s.line
+            s.marks = Marks{ base: p, next: p +% 32, bits: until & ~through, inner: special }
+            s.pos = at +% 1
+            s.line += 1
+            return true
+        }
+        p +%= 32
+    }
+    return false
+}
+
+fn (s: mut Scan)->advance(row: mut Window, eof: bool) bool!ReadError {
+    if s.ready {
+        s->reset(mut row)
+    }
+    for {
+        let p: usize = s.marks->take(row.data[..<s.end], s.sep, s.quoted)
+        let at: usize = p - row.base
+        if s.cr && (p != s.pos || (p < s.end && row.data[p] != '\n')) {
+            return s.error_at(s.pos - row.base, Fault.BareCr)
+        }
+        if s.closed && p != s.pos {
+            return s.error_at(s.pos - row.base, Fault.Quote)
+        }
+        let limit: usize = LIMIT - (row.fields.len() + 1) * 24
+        if at - usize(s.cr) > limit {
+            return s.error_at(limit, Fault.RowTooLong)
+        }
+        s.pos = p
+        if p == s.end {
+            if !eof {
+                return false
+            }
+            if s.cr {
+                return s.error_at(at, Fault.BareCr)
+            }
+            if s.quoted {
+                return s.error_at(at, Fault.Unclosed)
+            }
+            return try s->finish(mut row, at, false)
+        }
+        let b: u8 = row.data[p]
+        s.pos += 1
+        if !s.quoted && b == '\n' {
+            if try s->finish(mut row, at, true) {
+                return true
+            }
+            continue
+        }
+        if b == '\r' {
+            if s.quoted {
+                continue
+            }
+            s.cr = true
+            continue
+        }
+        if at == limit {
+            return s.error_at(at, Fault.RowTooLong)
+        }
+        if b == s.sep {
+            if limit - at < 25 {
+                return s.error_at(at, Fault.RowTooLong)
+            }
+            s->cut(mut row, at)
+        } else if b == '\n' {
+            s.line += 1
+            s.line_at = at + 1
+            s.initial = 1
+        } else if s.quoted {
+            s.quoted = false
+            s.closed = true
+        } else if s.closed || s.field == at {
+            s.escaped = s.closed || s.escaped
+            s.quoted = true
+            s.closed = false
+        } else if !s.literal {
+            // The first quote in ordinary text is literal, but spaces alone suggest a misplaced
+            // quote.
+            var spaces = true
+            for c in row.data[(row.base + s.field)..<p] {
+                if c != ' ' && c != '\t' {
+                    spaces = false
+                    break
+                }
+            }
+            s.literal = true
+            if spaces {
+                return s.error_at(at, Fault.Quote)
+            }
+        }
+    }
+}
+
+fn (s: mut Scan)->fill(row: mut Window, source: mut std::Reader, io: std::Io) bool!ReadError {
+    if row.base != 0 {
+        let n: usize = s.end - row.base
+        if n > 0 {
+            let from: Ptr<u8> = ptr::of(mut row.data[row.base])
+            ptr::copy(mut row.data[..<n], from)
+        }
+        s.pos -= row.base
+        s.end = n
+        row.base = 0
+        s.marks = Marks{ next: s.pos, .. }
+    }
+    if s.end == row.data.len() {
+        var larger = List<u8>.filled(s.end * 2, 0)
+        larger[..<s.end] = row.data
+        row.data = own larger
+    }
+    let chunk: ?[]u8!std::IoError = source->read(mut row.data[s.end..], io)
+    if chunk.error != null {
+        return s.error_at(s.end, Fault.Io{ cause: chunk.error })
+    }
+    if chunk == null {
+        return false
+    }
+    s.end += chunk.len()
+    return true
+}
+
+fn (r: mut Reader<R>)->next(io: std::Io) bool!ReadError {
+    let row: mut Window = mut r.row.slot.storage[0]
+    if r.first {
+        for !r.eof && r.scan.end < 3 {
+            let prefix = String.over(row.data[..<r.scan.end])
+            if (
+                prefix != ""
+                && prefix != "\xef"
+                && prefix != "\xef\xbb"
+                && prefix != "\xff"
+                && prefix != "\xfe"
+            ) {
+                break
+            }
+            r.eof = !try r.scan->fill(mut row, mut r.source, io)
+        }
+        if (
+            r.scan.end >= 2
+            && (
+                (row.data[0] == 0xff && row.data[1] == 0xfe)
+                || (row.data[0] == 0xfe && row.data[1] == 0xff)
+            )
+        ) {
+            return r.scan.error_at(0, Fault.Utf16)
+        }
+        if r.scan.end >= 3 && String.over(row.data[..<3]) == "\xef\xbb\xbf" {
+            row.base = 3
+            r.scan.pos = 3
+            r.scan.marks.next = 3
+            r.scan.initial = 4
+            r.scan.first_byte = 4
+        }
+        r.first = false
+    }
+    for {
+        if try r.scan->advance(mut row, r.eof) {
+            return true
+        }
+        if r.eof {
+            return false
+        }
+        r.eof = !try r.scan->fill(mut row, mut r.source, io)
+    }
+}
+
+// The next nonblank row, or null at end. A width error consumes one row. A stopped read can resume;
+// a syntax error or lasting stream failure repeats on every later read.
+pub fn (r: mut Reader<R>)->read_row(io: std::Io) ?Row!ReadError in r {
+    if r.failed != null {
+        return r.failed.clone()
+    }
+    let stopped: !std::IoError = std::IoError.of(os::stopped(io.stop()))
+    if stopped.error != null {
+        let cause: std::IoError = stopped.error
+        if r.scan.ready {
+            return ReadError{ line: r.scan.line, byte: 1, fault: Fault.Io{ cause: cause } }
+        }
+        return r.scan.error_at(r.scan.pos - r.row.slot.storage[0].base, Fault.Io{ cause: cause })
+    }
+    if r.scan.ready && r.scan->plain(mut r.row.slot.storage[0]) {
+        return r.row
+    }
+    let ok: bool!ReadError = r->next(io)
+    if ok.error != null {
+        match ok.error.fault {
+            Fault.Width => return ok.error
+            Fault.Io => {
+                if (
+                    ok.error.fault.cause == std::IoError.Cancelled
+                    || ok.error.fault.cause == std::IoError.TimedOut
+                ) {
+                    return ok.error
+                }
+            }
+            _ => {}
+        }
+        r.failed = ok.error.clone()
+        return ok.error
+    }
+    if !ok {
+        return null
+    }
+    return r.row
+}
+
+// Own the first row's names. An empty file fails with `NoHeader`. Calling after a row panics.
+pub fn (r: mut Reader<R>)->read_header(io: std::Io) Header!ReadError {
+    if r.scan.width != 0 {
+        panic("CSV: read_header must come first")
+    }
+    let row: ?Row = try r->read_row(io)
+    if row == null {
+        return r.scan.error_at(0, Fault.NoHeader)
+    }
+    var labels = List<String>.new()
+    for i in 0..<row.len() {
+        labels->push(row.field(i).clone())
+    }
+    return Header{
+        labels: Slot<List<String>>.new(own labels),
+        positions: row.slot.storage[0].fields.clone(),
+    }
+}
+
+fn mask64(a: u8x32, b: u8x32, ch: u8) u64 {
+    return u64((a == u8x32.filled(ch)).to_bits()) | (u64((b == u8x32.filled(ch)).to_bits()) << 32)
+}
+
+// Start each block at a cell boundary. Prefix XOR marks the interval from each opening quote
+// through the byte before its close. A doubled quote is a close immediately followed by an open.
+// Check both neighbours of every pair of boundaries: starts must follow a delimiter or a close,
+// closes must precede a delimiter or an open. Fall back on anything else (including literal quotes
+// in ordinary text). Only use the block through its last complete cell or the first outside LF.
+fn (s: mut Scan)->indexed(row: mut Window) bool {
+    let data: []u8 = row.data[..<s.end]
+    let base: usize = s.pos
+    var p: usize = base
+    var line: u64 = s.line
+    var line_at: usize = p
+    var index: usize = 0
+    var changed: u64 = 0
+    if s.width > 64 {
+        return false
+    }
+    for data.len() -% p >= 64 {
+        let a = u8x32.load(data[p..<(p +% 32)])
+        let b = u8x32.load(data[(p +% 32)..<(p +% 64)])
+        let quotes: u64 = mask64(a, b, '"')
+        let lf: u64 = mask64(a, b, '\n')
+        let sep: u64 = mask64(a, b, s.sep)
+        var inside: u64 = quotes
+        inside ^= inside << 1
+        inside ^= inside << 2
+        inside ^= inside << 4
+        inside ^= inside << 8
+        inside ^= inside << 16
+        inside ^= inside << 32
+        let ends: u64 = lf & ~inside
+        var cuts: u64 = (lf | sep) & ~inside
+        if cuts == 0 {
+            return false
+        }
+        if ends != 0 {
+            cuts &= ends ^ (ends -% 1)
+        }
+        let used: u64 = ~u64(0) >> u64(math::leading_zeros(cuts))
+        let open: u64 = quotes & inside
+        let close: u64 = quotes & ~inside
+        let bad: u64 = (
+            (open & ~(((close | cuts) << 1) | 1))
+            | (close & ~((open | cuts) >> 1))
+            | (mask64(a, b, '\r') & ~inside)
+        )
+        if (bad & used) != 0 {
+            return false
+        }
+        let escaped: u64 = open & (close << 1)
+        var first: usize = p
+        var rest: u64 = used
+        for cuts != 0 {
+            let through: u64 = cuts ^ (cuts -% 1)
+            let at: usize = p +% math::trailing_zeros(cuts)
+            let cell: u64 = rest & through
+            let q: usize = usize((cell & open) != 0)
+            if index >= row.fields.len() {
+                return false
+            }
+            row.fields[index] = Field{
+                start: u32(first -% base +% q),
+                end: u32(at -% base -% q),
+                line: line,
+                byte: first -% line_at +% 1,
+            }
+            if (escaped & cell) != 0 {
+                // Reuse the plain-row scratch for the first doubled quote relative to the cell.
+                row.starts[index] = p +% math::trailing_zeros(escaped & cell) -% first -% 2
+                changed |= u64(1) << u64(index)
+            }
+            if (lf & cell) != 0 {
+                line +%= u64(math::count_ones(lf & cell))
+                line_at = p +% 64 -% math::leading_zeros(lf & cell)
+            }
+            rest &= ~through
+            first = at +% 1
+            cuts &= cuts -% 1
+            index +%= 1
+        }
+        if ends != 0 {
+            if index != s.width || first == base +% 1 {
+                return false
+            }
+            for changed != 0 {
+                let i: usize = math::trailing_zeros(changed)
+                let f: Field = row.fields[i]
+                let n: usize = compact(
+                    mut row.data[(base +% usize(f.start))..<(base +% usize(f.end))],
+                    row.starts[i],
+                )
+                row.fields[i].end = f.start +% u32(n)
+                changed &= changed -% 1
+            }
+            row.plain_line = 0
+            row.base = base
+            s.line = line
+            s.pos = first
+            s.marks = Marks{ next: first, .. }
+            return true
+        }
+        p = first
+    }
+    return false
+}

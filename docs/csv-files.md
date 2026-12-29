@@ -1,0 +1,197 @@
+---
+id: csv-files
+title: CSV files
+section: recipes
+summary: Read, filter and write CSV rows and flat structs with std::csv
+aliases: [csv, tsv, spreadsheet, delimiter, separator, read_row, write_row]
+---
+
+# CSV files
+
+`std::csv` reads one row at a time from a `std::Reader` and writes to a `std::Writer`. Give one separator byte: `','`, `';'`, `'\t'`. A quote, CR or LF panics. `try` passes on the same error type: handle file, read and write errors separately.
+
+## Import
+
+Check required names up front: `row.read` only checks when there's a row, and a renamed column with a default silently gets that default on every row. Match names exactly. Extra columns, even repeated ones, are ignored. Here a bad width or value costs one row; other read failures stop the import.
+
+```kova
+import std
+import std::csv
+import std::fs
+import std::serde
+import std::stderr
+import std::time
+
+struct Date implements serde::Deserialize {
+    day: time::DateTime,
+}
+
+fn Date.deserialize(d: mut serde::Deserializer) Date!serde::DeserializeError {
+    let text: String = try d->read_text()
+    let day: ?time::DateTime = time::DateTime.parse("${text}T00:00:00Z")
+    if day == null {
+        return serde::invalid("expected YYYY-MM-DD")
+    }
+    return Date{ day: day }
+}
+
+enum Status implements serde::Deserialize {
+    Paid #value("paid"),
+    Due #value("due"),
+}
+
+struct Order implements serde::Deserialize {
+    id: u64 #key("id"),
+    customer: String #key("name"),
+    date: Date #key("date"),
+    status: Status #key("status"),
+    amount: ?f64 #key("amount"),
+    note: String = "" #key("note"),
+}
+
+fn main(args: []String, io: std::Io) u8!csv::ReadError {
+    if args.len() < 2 {
+        return 0
+    }
+    let file: fs::FileReader!std::IoError = fs::FileReader.open(args[1], io)
+    if file.error != null {
+        stderr::print("${file.error}\n", io)
+        return 1
+    }
+    var rows = csv::Reader<fs::FileReader>.new(own file, ',')
+    let header: csv::Header = try rows->read_header(io)
+    for name in ["id", "name", "date", "status", "amount"] {
+        try header.column(name)
+    }
+    for {
+        let row: ?csv::Row!csv::ReadError = rows->read_row(io)
+        if row.error != null {
+            match row.error.fault {
+                csv::Fault.Width => {
+                    stderr::print("${row.error}\n", io)
+                    continue
+                }
+                _ => return row.error
+            }
+        }
+        if row == null {
+            break
+        }
+        let order: Order!csv::ReadError = row.read<Order>(header)
+        if order.error != null {
+            stderr::print("${order.error}\n", io)
+            continue
+        }
+        if order.id == 0 {
+            stderr::print("line ${row.line()}: zero id\n", io)
+            continue
+        }
+        stderr::print("${order.id}: ${order.customer}\n", io)
+    }
+    return 0
+}
+```
+
+- Use flat structs. Custom scalars read one cell, as `Date` does. Struct text must be UTF-8 and the result owns it. An empty cell is null for `?T`, `""` for `String`, an error for numbers and `bool` (`true` or `false`). No trimming. Float fields accept `.5` and `-.5`; `f64.parse(row.field(i))` needs the leading digit.
+- The first nonblank row sets the width. `rows->accept_uneven_rows()` pads missing cells and drops extra cells only if all are empty. This can hide a truncated last row. Even strict reading can't detect a cut inside unquoted text.
+- Errors give physical line and byte from one. A timeout or cancellation can resume with fresh `io`. Syntax and permanent stream errors repeat: don't retry them.
+
+## Filter
+
+Look up a column once. `header.column` needs exactly one match. The header owns its names. A row borrows arbitrary bytes until the next read; clone a cell to keep it. Indices start at zero. Without a header, skip `read_header` and call `read_row` from the start.
+
+```kova
+import std
+import std::csv
+import std::fs
+import std::stderr
+
+fn main(io: std::Io) u8!csv::WriteError {
+    var rows = csv::Reader<fs::FileReader>.new(fs::FileReader.stdin(io), ',')
+    let header: csv::Header!csv::ReadError = rows->read_header(io)
+    if header.error != null {
+        if header.error.fault == csv::Fault.NoHeader {
+            return 0
+        }
+        stderr::print("${header.error}\n", io)
+        return 1
+    }
+    let status: usize!csv::ReadError = header.column("status")
+    if status.error != null {
+        stderr::print("${status.error}\n", io)
+        return 1
+    }
+    var out = csv::Writer<fs::FileWriter>.new(fs::FileWriter.stdout(io), ',')
+    try out->write_row(header.names(), io)
+    var cells = List<String>.new()
+    for {
+        let row: ?csv::Row!csv::ReadError = rows->read_row(io)
+        if row.error != null {
+            (own out).discard()
+            stderr::print("${row.error}\n", io)
+            return 1
+        }
+        if row == null {
+            break
+        }
+        if row.field(status) == "paid" {
+            cells->clear()
+            for i in 0..<row.len() {
+                cells->push(row.field(i).clone())
+            }
+            try out->write_row(cells, io)
+        }
+    }
+    try (own out).finish(io)
+    return 0
+}
+```
+
+LF and CRLF can mix; the final line end is optional. Blank lines are skipped; `""` is one empty cell. A lone CR outside quotes fails. Inside quotes, separators and line ends are data and `""` means one quote. `5" pipe` is text; `1, "Smith"` and `"a" x` fail. An initial UTF-8 mark is skipped; save UTF-16 as UTF-8 first. Limit: 16 MiB per row including 24 bytes per cell.
+
+## Export
+
+Write names first, even for an empty export. `write` places fields by those names, not declaration order. `write_row` takes `[]String` in column order and can write headerless data. Zero cells, a change of width, a `write` before the first row or a key without exactly one matching column panics.
+
+```kova
+import std
+import std::csv
+import std::fs
+import std::serde
+import std::stderr
+
+struct Order implements serde::Serialize {
+    id: u64 #key("id"),
+    customer: String #key("name"),
+    amount: ?f64 #key("amount"),
+}
+
+fn write_orders(draft: own fs::Draft, orders: []Order, io: std::Io) fs::Draft!csv::WriteError {
+    var out = csv::Writer<fs::Draft>.new(own draft, ',')
+    try out->write_row(["name", "id", "amount"], io)
+    for order in orders {
+        try out->write(order, io)
+    }
+    return try (own out).finish(io)
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() < 2 {
+        return 0
+    }
+    let orders: [_]Order = [Order{ id: 7, customer: "Lee, Jo", amount: null }]
+    let draft: fs::Draft!csv::WriteError = write_orders(try fs::Draft.open(args[1], io), orders, io)
+    if draft.error != null {
+        stderr::print("${draft.error}\n", io)
+        return 1
+    }
+    try (own draft).finish(io)
+    return 0
+}
+```
+
+The first `finish` flushes CSV and returns the draft. The second publishes the complete file in place of the old one. Before returning an exit status with an open writer, finish it or discard it (`(own out).discard().discard()` for a draft).
+
+**Null, omitted fields and empty text all write an empty cell.** A bad value fails before writing the row. `write_row` preserves bytes. The writer quotes separators, quotes and line ends, doubles quotes and ends rows with LF.
+
+**Spreadsheet formulas:** quoting doesn't stop a spreadsheet from running cells starting with `=`, `+`, `-` or `@`. CSV doesn't change them. Apply your own policy before exporting untrusted data.

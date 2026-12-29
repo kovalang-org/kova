@@ -123,6 +123,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 - `collections`: sorting, binary search, filtering, `List`, `Map`, `Set`, handle maps, heaps
 - `files-and-os`: files, lines, compressed data, directories, paths, flags, environment, processes, terminals
 - `json-and-serde`: structs and enums to and from JSON, optional fields, dynamic JSON, wire tests
+- `csv-files`: read, filter and write CSV rows and structs
 - `regular-expressions`: making a pattern once, whole or part matches, groups by name, replacing, a tokenizer
 - `http-tls`: HTTP routes, JSON bodies, streaming, serving, testing handlers, the client
 
@@ -133,7 +134,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 `String`, `List<T>`, `Map<K, V>`, `Set<T>` and the numbers need no import; the rest is in `std` and `std::<name>`.
 
 - **Core**: `std` (`Io`, `Duration`, `Instant`, `Timestamp`, `IoError`, `HandleMap`, `Channel`, `Mutex`, heaps, readers, writers, interfaces `Equality` `Order` `Hash` `Format` `Error` `Cleanup`), `mem`, `math`, `simd`, `stack` (is the call stack low?)
-- **Text and encoding**: `ascii` `utf8` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `gzip` `zlib` `raw_deflate` `zstd` `serde` `json`
+- **Text and encoding**: `ascii` `utf8` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `gzip` `zlib` `raw_deflate` `zstd` `serde` `json` `csv`
 - **I/O and OS**: `stdout` `stderr` `time` `fs` `path` `env` `flags` `process` `tty`
 - **Network and security**: `net` (TCP) `http` `httptest` `tls` (client) `x509` `crypto` `random`
 - **A web page**: `browser` (elements, the address, kept text; only for `browser-wasm`)

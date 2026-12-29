@@ -200,10 +200,18 @@ let plan: ?json::Value = event.metadata.get("plan")       // then plan.text(), â
 
 Its choices, which another format needn't copy: a struct and a map are both a map with text keys; bytes are `bin`, a `str` isn't bytes; an integer in the fewest bytes, read at any width in range; `f32` and `f64` each at its width, an `f64` never narrowed (as Go's and Python's writers); `write_number_text` takes an integer in `i64`/`u64` range or the shortest decimal of a finite `f64`, which it writes as an `f64`; other spellings (`12.50`, `1e3`) are `NumberRange`.
 
+## `std::csv`
+
+- A `csv::Reader<R>` owns a `std::Reader`. `read_row(io)` returns `?Row!ReadError in r`, null at end. The row and `field(i)` borrow until the next read. `read_header(io)` takes the first row as an owned `Header`; `names()` gives its names in file order and `column(name)` requires exactly one match. No implicit header, trimming or guessing the separator.
+- A single byte separates cells. Quoting is by `"`, doubled inside. Quoted line endings are data. A quote after text (`5" pipe`) is literal, but after spaces alone it is an error: likely an attempt to quote. Text after a closing quote is an error. LF and CRLF end rows; a final line end is optional. Skip blank lines and one initial UTF-8 mark. Refuse a UTF-16 mark. Limit each row to 16 MiB including 24 bytes a cell, so neither an open quote nor a run of separators can exhaust memory.
+- The first row sets the width so an index found once stays valid. `accept_uneven_rows()` pads with empty cells and drops only empty extras. It can hide a truncated row. `Width` consumes the row, and a timeout or cancellation retains a partial row for retry. Syntax, size and permanent stream failures stick: no one knows whether the next LF ends a row. `ReadError` names a physical line and byte from one, including embedded LFs.
+- `row.read<T>(header)` walks a flat `serde::Deserialize` struct by exact keys. Only requested names need be unique. A missing column takes a default if present, even on a mistaken rename; check names explicitly for that or a header with no data. Empty means null for an optional, empty text for `String` and an error for a number or boolean. Struct text is UTF-8, unlike a raw field. Decimal fractions may omit the zero before the point. Conversion errors do not affect the next read.
+- A `csv::Writer<W>` buffers to a `std::Writer` and must end by `finish(io)` or `discard()`. `write_row` fixes the width and supplies the names for `write`, which places a `serde::Serialize` struct by key. Explicit names make an empty export possible without reflection and prevent a silent column swap. A wrong width or a key with no unique column panics. Null and empty text cannot be distinguished. Quote separators, quotes, CR, LF, a sole empty cell and a first cell starting with a UTF-8 mark. End with LF for line tools. Quoting cannot prevent spreadsheet formula execution; do not alter the data, including negative numbers.
+
 ## Formats in three tiers
 
 1. The walk alone: JSON in `std`; MessagePack, TOML, YAML, CBOR, rows by column name: libraries.
-2. A format that needs the fields before a value (columnar files, a CSV header): the walk and one more function a type, `T.describe()`, when the first such format is wanted.
+2. A format that needs the fields before a value (columnar files, an automatically derived CSV header): the walk and one more function a type, `T.describe()`, when the first such format is wanted.
 3. A format whose contract is its own schema file (Protobuf): a tool outside `kova` that writes Kova, checked in or produced outside the build ([Modules](modules.md)).
 
 ## Stability

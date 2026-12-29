@@ -1,0 +1,174 @@
+// `std::csv`: streaming delimited rows. For working programs see `kova doc csv-files`. Read names
+// once with `try rows->read_header(io)`, then `for let row = try rows->read_row(io)` and use
+// `row.field(i)` or `try row.read<Order>(header)`. Write names with `write_row`, then structs with
+// `write`, and end with `try (own out).finish(io)`.
+
+import std
+import std::ptr
+import std::serde
+
+// What went wrong with the input, a named column or a struct field.
+pub enum Fault implements std::Equality {
+    Value {
+        cause: serde::DeserializeError,
+    },
+    Quote,
+    Unclosed,
+    BareCr,
+    RowTooLong,
+    Utf16,
+    Width {
+        expected: usize,
+        got: usize,
+    },
+    NoHeader,
+    Missing {
+        name: String,
+    },
+    Repeated {
+        name: String,
+    },
+    Io {
+        cause: std::IoError,
+    },
+}
+
+// CSV failure at a physical line and byte on that line, both counted from one.
+pub struct ReadError implements std::Error, std::Equality, std::Format {
+    pub line: u64,
+    pub byte: usize,
+    pub fault: Fault,
+}
+
+fn (e: ReadError).format(out: mut String) {
+    out->append("CSV ${e.line}:${e.byte}: ")
+    let f: Fault = e.fault
+    match f {
+        Fault.Value => out->append("${f.cause}")
+        Fault.Quote => out->append("misplaced quote or text after closing quote")
+        Fault.Unclosed => out->append("end inside quoted field")
+        Fault.BareCr => out->append("expected LF after CR")
+        Fault.RowTooLong => out->append("row exceeds 16 MiB including 24 bytes per cell")
+        Fault.Utf16 => out->append("UTF-16 input: save as UTF-8")
+        Fault.Width => out->append("expected ${f.expected} fields, got ${f.got}")
+        Fault.NoHeader => out->append("expected a header")
+        Fault.Missing => out->append("missing column ${f.name}")
+        Fault.Repeated => out->append("repeated column ${f.name}")
+        Fault.Io => out->append("${f.cause}")
+    }
+}
+
+struct Field {
+    start: u32,
+    end: u32,
+    line: u64,
+    byte: usize,
+}
+
+// A stable address for the duration of a serde walk, even after the reader moves. The one slot is
+// never removed or grown. A copy gets its own address.
+struct Slot<T: std::Clone> implements std::Cleanup, std::Clone {
+    storage: List<T>,
+    address: Ptr<T>,
+}
+
+fn Slot<T>.new(value: own T) Slot<T> {
+    var storage = List<T>.new()
+    storage->push(own value)
+    let address: Ptr<T> = ptr::of(mut storage[0])
+    return Slot<T>{ storage: own storage, address: address }
+}
+
+fn (s: Slot<T>).clone() Slot<T> {
+    return Slot<T>.new(s.storage[0].clone())
+}
+
+fn (_: mut Slot<T>)->cleanup() {}
+
+// A row borrowed until the next read. Clone a field to keep its text.
+pub struct Row {
+    slot: Slot<Window>,
+}
+
+struct Window {
+    data: List<u8>,
+    fields: List<Field>,
+    base: usize = 0,
+    plain_line: u64 = 0,
+    starts: [65]usize,
+}
+
+// Number of cells, including empty ones.
+pub fn (row: Row).len() usize {
+    return row.slot.storage[0].fields.len()
+}
+
+// One cell as bytes with CSV quoting removed. Indices start at zero.
+pub fn (row: Row).field(i: usize) String in row {
+    return row.slot.storage[0].field(i)
+}
+
+fn (row: Window).field(i: usize) String in row {
+    if row.plain_line != 0 && i < row.fields.len() {
+        return String.over(row.data[row.starts[i]..<(row.starts[i +% 1] -% 1)])
+    }
+    let f: Field = row.fields[i]
+    return String.over(row.data[(row.base + usize(f.start))..<(row.base + usize(f.end))])
+}
+
+fn (row: Window).position(i: usize) Field {
+    if row.plain_line == 0 {
+        return row.fields[i]
+    }
+    if i >= row.fields.len() {
+        panic("CSV: field index past the end")
+    }
+    let start: usize = row.starts[i] -% row.base
+    return Field{
+        start: u32(start),
+        end: u32(row.starts[i +% 1] -% row.base -% 1),
+        line: row.plain_line,
+        byte: start +% 1,
+    }
+}
+
+// Physical line where the row starts, from one.
+pub fn (row: Row).line() u64 {
+    return row.slot.storage[0].position(0).line
+}
+
+// The names from the first row, kept independently of the reader.
+pub struct Header {
+    labels: Slot<List<String>>,
+    positions: List<Field>,
+}
+
+// Column names in file order, including duplicates.
+pub fn (h: Header).names() []String in h {
+    return h.labels.storage[0]
+}
+
+// Zero-based index of the one column with this exact name.
+pub fn (h: Header).column(name: String) usize!ReadError {
+    var found: ?usize = null
+    for i, f in h.positions {
+        if h.names()[i] == name {
+            if found != null {
+                return ReadError{
+                    line: f.line,
+                    byte: f.byte,
+                    fault: Fault.Repeated{ name: name.clone() },
+                }
+            }
+            found = i
+        }
+    }
+    if found == null {
+        return ReadError{
+            line: h.positions[0].line,
+            byte: h.positions[0].byte,
+            fault: Fault.Missing{ name: name.clone() },
+        }
+    }
+    return found
+}
