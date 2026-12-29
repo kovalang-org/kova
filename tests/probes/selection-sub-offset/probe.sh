@@ -36,6 +36,7 @@ printf '\n[release]\nchecks = false\n' >>kova.toml
 # Both narrow subtractions must wrap before the result becomes a word index.
 [[ $(./app wrap) == '19 23' ]]
 [[ $(./app displacements) == '23 23 23' ]]
+[[ $(./app displacements next) == '47 47 47' ]]
 objdump -d --no-show-raw-insn --disassemble=app::disp_min app >disp_min.asm
 grep -Eq 'mov[[:space:]]+-0x80000000\(%r[a-z0-9]+,%r[a-z0-9]+,4\),%[a-z0-9]+' disp_min.asm
 objdump -d --no-show-raw-insn --disassemble=app::previous app >previous.asm
