@@ -11,32 +11,26 @@
 </a>
 </p>
 
-JSON filtering with `kjq` (Kova), `jq` (C), `jaq` (Rust), `gojq` (Go) and `bjq` (Blood). Speed by wall time relative to `jq`, using cold release builds. See [Benchmarks](#benchmarks) for Markdown and terminal emulation.
+JSON filtering with `kjq` (Kova), `jq` (C), `jaq` (Rust), `gojq` (Go) and `bjq` (Blood). Speed by wall time relative to `jq`, using cold release builds. See [Benchmarks](#benchmarks).
 
 > [!IMPORTANT]
-> Kova is experimental. The syntax and standard library may change without notice. Kova runs on Linux, macOS and Windows and can also build for the browser. See [Status](#status).
+> Kova is in early beta: the syntax and standard library may have breaking changes. Linux, macOS, Windows, and WASM are currently supported. See [Status](#status).
 
 ## Quick Start
 
-Install the latest release on **Linux** (x86-64, arm64) or **macOS** (Apple silicon):
+**Install on macOS (Apple silicon) or Linux (x86-64, arm64)**:
 
 ```sh
 curl -fsSL https://kovalang.org/install.sh | sh
 ```
 
-To uninstall, delete `~/.local/bin/kova`, then `~/.kova`.
-
-On **Windows 11** (x86-64, arm64) or **Windows Server 2025** (x86-64), run this in PowerShell:
+**Install on Windows 11 (x86-64, arm64) or Windows Server 2025 (x86-64)**:
 
 ```powershell
 irm https://github.com/kovalang-org/kova/releases/latest/download/install.ps1 | iex
 ```
 
-To uninstall, remove Kova's entry from your user `Path`, then delete `%LOCALAPPDATA%\Programs\kova`.
-
-On any platform, run the install command again to update. Running commands keep the version they started with.
-
-Write and run a program:
+**Write and run a program**:
 
 ```sh
 kova init hello
@@ -47,9 +41,7 @@ kova test
 
 **For agents**: start at `kova doc`, which contains all the docs necessary to write idiomatic Kova.
 
-## Why Kova
-
-Kova optimises the whole stack (formatter, compiler, test runner, language design etc.) to make the traditional dev loop (edit, build, test, review) much faster.
+## Features
 
 - **Lightweight native builds**: custom compiler backend and linker, without relying on LLVM.
 - **Cached builds and tests**: an edit has only what it can affect checked and compiled again, an unchanged program isn't built again, and a passed test reruns only when a change reaches its code.
@@ -65,7 +57,7 @@ Kova optimises the whole stack (formatter, compiler, test runner, language desig
 
 For the story behind it, see [Why Kova](https://kovalang.org/why/). For the full design rationale and tradeoffs behind every decision, see [design/README.md](design/README.md).
 
-## What Kova Looks Like
+## Syntax
 
 ### Nothing Is Hidden
 
@@ -209,7 +201,7 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 ## Status
 
 - **Experimental**: breaking changes are expected before v1.
-- **Platforms**: Linux and [Windows](docs/platforms.md#windows) on x86-64 and arm64, and macOS on Apple silicon. All three can build for the [browser](docs/platforms.md#a-page).
+- **Platforms**: Linux and Windows on x86-64 and arm64, macOS on Apple silicon, and WASM for browsers.
 - **Not security-audited**: `std::tls` is Kova's own implementation, on top of vendored C crypto primitives: formally verified HACL\*, fiat-crypto, Vale, and mlkem-native, plus C that isn't verified: SHA-Intrinsics' SHA-256 in the CPU's instructions and, off x86-64 Linux, constant-time BearSSL AES-GCM.
 - **Issues only, no PRs for now**: bug reports are the most helpful, especially valid programs that fail to build and compiler errors that suggest a wrong fix. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
