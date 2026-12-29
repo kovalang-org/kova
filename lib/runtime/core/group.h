@@ -732,6 +732,19 @@ KOVA_RT void kova_os_task_pool(void *job, const char *at) {
     kova_thread_go(kova_cpu_worker, t, t->at);
 }
 
+// A suspended stack remains on its original thread. The node is in a queue, or known to the
+// one that will grant it, until the slot is its own.
+static void kova_cpu_await(struct kova_cpu_wake *w) {
+    kova_baton_take(&w->granted);
+}
+
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+// A page runs even CPU tasks on its one queue. There is no worker slot to
+// lend to another thread during a wait or to take back on a callback.
+KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void) { return NULL; }
+KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) { (void)cpu; }
+KOVA_FN void kova_cpu_switch(void) { kova_io_switch(); }
+#else
 KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void) {
     struct kova_cpu_slots *cpu = kova_cpu_slot;
     if (cpu == NULL) return NULL;
@@ -743,12 +756,6 @@ KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void) {
     kova_cpu_dispatch(next);
     kova_sys_c_error_restore(saved);
     return cpu;
-}
-
-// A suspended stack remains on its original thread. The node is in a queue, or known to the
-// one that will grant it, until the slot is its own.
-static void kova_cpu_await(struct kova_cpu_wake *w) {
-    kova_baton_take(&w->granted);
 }
 
 KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {
@@ -793,16 +800,12 @@ __attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots 
 }
 
 KOVA_FN void kova_cpu_switch(void) {
-#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
-    // Its one thread has no slot to give up.
-    kova_io_switch();
-#else
     struct kova_cpu_slots *cpu = kova_cpu_slot;
     if (cpu == NULL) return;
     const uint64_t at = __atomic_load_n(&cpu->switch_at, __ATOMIC_RELAXED);
     if (at != 0) kova_cpu_switch_due(cpu, at);
-#endif
 }
+#endif
 
 // Whether a join may run a task on its own stack: a task counts on `KOVA_STACK_SIZE`, so all
 // but 1 MiB of that must be left. Deeper, or on a smaller stack, a thread takes the task. Each

@@ -62,6 +62,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | The line each kind of panic prints in a page's program: long line and column numbers, places that `std`, tasks and the checking heap are given, and equal bytes from equal builds | `page-panics` |
 | Words of 32 bits near 2^31 and 2^32, small integers through callbacks and memory above 2^31, in a page's program run by node | `page-words` |
 | A library for JavaScript in node: each type that crosses, both ways, each misuse of `app.js`, and its types | `page-library` |
+| Two byte scans: size of a library without waits | `page-library-size` |
 | `browser::Events`: listeners, queue pressure, waking tasks and closing views | `page-events` |
 | `browser::fetch`: requests, cookies, streaming, stops and failures against local servers | `page-fetch` |
 | `std::browser`: each function, what is refused, what is left alone as it is so already, and elements that `js.js` takes and gives, including in promises and streams | `page-elements` |
