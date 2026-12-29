@@ -12,7 +12,8 @@ import kova_compiler::link::wasm
 import kova_compiler::mir
 import kova_compiler::target
 
-const FUNCTIONS: u32 = 3000
+const RANDOM_FUNCTIONS: u32 = 3000
+const FUNCTIONS: u32 = RANDOM_FUNCTIONS + 1 + 256
 const ROWS_EACH: usize = 6
 // A run of more steps is given up, and node doesn't get its row: many loops have no end.
 const MOST_STEPS: usize = 5000
@@ -928,6 +929,90 @@ fn row_function(callee: u32) Function {
     return Function{ graph: own g, payloads: own p }
 }
 
+// The general generator's checksum reads almost every value, so few loads have just one reader.
+// Here a call and sometimes another write separate snapshots of the same word. A jump passes the
+// call result twice and a third argument reads it inside an expression. The input x is still needed
+// after the loop, even though it too is a jump argument.
+fn (r: mut Random)->sharing_graph(callee: bool) Function {
+    var g = core::Graph.new(target::Width.Bits32)
+    var p = core::Payloads.new()
+    g->start([core::Lane.Ptr, I32_LANE, core::WIDE, core::Lane.Ptr])
+    let row = core::ValueId{ index: 0 }
+    let x = core::ValueId{ index: 1 }
+    let y = core::ValueId{ index: 2 }
+    let one: core::ValueId = g->emit(I32_LANE, core::Op.Iconst{ bits: 1 })
+    if callee {
+        g->write_at(row, 4, x)
+        g->end(core::Term.RetLanes{ values: p->add_values([one, y]) })
+        return Function{ graph: own g, payloads: own p }
+    }
+    let head: core::BlockId = g->block([I32_LANE, I32_LANE, I32_LANE, I32_LANE, I32_LANE])
+    let swap: core::BlockId = g->block([])
+    let leave: core::BlockId = g->block([])
+    let step: core::ValueId = g->emit(I32_LANE, core::Op.Iconst{ bits: 4 })
+    let at: core::ValueId = g->emit(core::Lane.Ptr, core::Op.PtrAdd{ pair: [row, step] })
+    let before: core::ValueId = g->read_at(I32_LANE, at, 0)
+    let call: core::CallId = p->add_call(
+        core::CallRow{ callee: RANDOM_FUNCTIONS, args: p->add_values([row, x, y]), .. },
+    )
+    let result: core::ValueId = g->emit(I32_LANE, core::Op.Call{ call: call })
+    let later: core::ValueId = g->emit(core::WIDE, core::Op.CallLane{ call: result, lane: 1 })
+    let after: core::ValueId = g->read_at(I32_LANE, at, 0)
+    let extra: core::ValueId = g->emit(
+        I32_LANE,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.BitXor,
+            pair: [result, x],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    let edges: usize = 1 + r->below(34)
+    let change: usize = r->below(edges)
+    for i in 0..<edges {
+        let next: core::BlockId = g->block([])
+        g->end(core::Term.Jump{ to: next, args: core::Run<core::ValueId>{ .. } })
+        g->begin(next)
+        if i == change {
+            match r->below(6) {
+                0 => g->write_at(at, 0, one)
+                1 => g->copy_at(at, 0, row, 8, 4)
+                2 => g->fill_at(at, 0, g->emit(core::STATUS, core::Op.Iconst{ bits: 7 }), 4)
+                _ => {}
+            }
+        }
+    }
+    g->write_at(row, 8, after)
+    g->write_at(row, 12, before)
+    g->end(core::Term.Jump{ to: head, args: p->add_values([result, x, result, one, extra]) })
+    g->begin(head)
+    let start: u32 = g.basic(head).params.start
+    let a = core::ValueId{ index: start }
+    let b = core::ValueId{ index: start + 1 }
+    let c = core::ValueId{ index: start + 2 }
+    let turn = core::ValueId{ index: start + 3 }
+    let d = core::ValueId{ index: start + 4 }
+    let first: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Eq, pair: [turn, one] },
+    )
+    g->end(core::Term.Branch{ cond: first, yes: swap, no: leave })
+    g->begin(swap)
+    let zero: core::ValueId = g->emit(I32_LANE, core::Op.Iconst{ bits: 0 })
+    if r->one_in(2) {
+        g->end(core::Term.Jump{ to: head, args: p->add_values([b, a, c, zero, d]) })
+    } else {
+        g->end(core::Term.Jump{ to: head, args: p->add_values([b, d, c, zero, a]) })
+    }
+    g->begin(leave)
+    g->write_at(row, 16, x)
+    g->write_at(row, 20, b)
+    g->write_at(row, 24, c)
+    g->write_at(row, 28, d)
+    g->end(core::Term.RetLanes{ values: p->add_values([a, later]) })
+    return Function{ graph: own g, payloads: own p }
+}
+
 fn (e: mut Emitter)->write(
     f: Function,
     row: u32,
@@ -989,16 +1074,15 @@ test "random graphs" (io: std::Io) {
         inputs.entries->put(i, 0)
         names->add(core::BindingSpace.Private, "graphs".bytes(), "g${i}".bytes())
     }
-    var e = Emitter.new()
-    var out = image::Packet<image::Image>.new(image::Image.new())
-    var pool = mir::Constants.new(FixupKind.Pointer.tag())
     var others = List<u32>.new()
     for i in 0..<FUNCTIONS {
-        functions->push(
-            probe.random->function(others[(others.len() - math::min(others.len(), 20))..]),
-        )
-        e->write(functions[usize(i)], 0, inputs, names, "g${i}", mut pool, mut out)
-        e->write(row_function(i), 1, inputs, names, "f${i}", mut pool, mut out)
+        if i < RANDOM_FUNCTIONS {
+            functions->push(
+                probe.random->function(others[(others.len() - math::min(others.len(), 20))..]),
+            )
+        } else {
+            functions->push(probe.random->sharing_graph(i == RANDOM_FUNCTIONS))
+        }
         probe.made->push(Made{ name: "graph ${i}", floats: null })
         var ends = true
         for _ in 0..<ROWS_EACH {
@@ -1035,6 +1119,16 @@ test "random graphs" (io: std::Io) {
             others->push(i)
         }
     }
-    let object: wasm::Object = image_object("graphs", out, link::ObjectNames.new(), [], false)
-    try probe.compare(try wasm::link_objects([object], wasm::Options{ .. }), io)
+    for optimise in [false, true] {
+        var e = Emitter.new()
+        e.optimise = optimise
+        var out = image::Packet<image::Image>.new(image::Image.new())
+        var pool = mir::Constants.new(FixupKind.Pointer.tag())
+        for i in 0..<FUNCTIONS {
+            e->write(functions[usize(i)], 0, inputs, names, "g${i}", mut pool, mut out)
+            e->write(row_function(i), 1, inputs, names, "f${i}", mut pool, mut out)
+        }
+        let object: wasm::Object = image_object("graphs", out, link::ObjectNames.new(), [], false)
+        try probe.compare(try wasm::link_objects([object], wasm::Options{ .. }), io)
+    }
 }

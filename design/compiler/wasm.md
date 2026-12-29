@@ -21,11 +21,15 @@ A branch can only leave blocks and loops that are around it, so the blocks are o
 
 One scan over each block, from its end, gives each value one home.
 
-- **On the stack:** read once, in its own block, with no write or call between it and its reader if it reads memory. It is written where it is read.
 - **Made again** at each use: constants, addresses, and an address with a constant step that fits in the load's or store's offset.
-- **A local:** all others, parameters of blocks and results of calls. A value gives its local back to a later value of its type after its last read in the order the blocks are written. A read on the stack counts where its user stands, and an address made again reads its base there too. If the nearest loop header that dominates the last read differs from the one for the definition, we wait until all the blocks the definition dominates are written. Another turn might read the value again. This also keeps some values longer than necessary: a loop header can dominate an exit from the loop. So a long run of `if`s or a `match` with thousands of arms needs few locals: a browser's first compiler takes memory for each local in each open block.
+- **On the stack:** an expression read once is written where it is read, up to 32 levels deep. In development the reader must be in the same block. In release it can be in another block with the same nearest dominating loop header, so a single read doesn't become a computation each turn. A load must cross no write or call. Under a loop header it stays in its block: moving it later can make a loop wait for memory instead of loading while it computes. Elsewhere, to prove the way clear between blocks, follow single predecessors back from the reader, at most 32 edges, stopping at a join. The scan has already recorded each block's first write or call.
+- **A local:** all others, including block parameters and call results. Calls stay in order even if their results have just one reader.
 
-The alternative was one local for each value, which is simpler. A browser's optimising compiler makes the same code of both; its first compiler, which runs a page's first seconds, gives each local a place in memory and copies there and back.
+A value gives its local back to a later value of its type after its last read in the order the blocks are written. A read on the stack counts where its user stands, and an address made again reads its base there too. If the nearest loop header that dominates the last read differs from the one for the definition, we wait until all the blocks the definition dominates are written. Another turn might read the value again. This also keeps some values longer than necessary: a loop header can dominate an exit from the loop. So a long run of `if`s or a `match` with thousands of arms needs few locals: a browser's first compiler takes memory for each local in each open block.
+
+In release a jump that reads a local for the last time can give it straight to one target parameter that has no local yet. Decide this before reading any argument, as two may read the same value. Read all remaining arguments before writing any parameter, so even a swap on a loop's back edge works. This needs no table of pairs of values. Of free locals prefer the lowest among the first 64, found with one bit mask per type. That makes similar instruction sequences compress together even when all the indices already fit in one byte.
+
+The alternative was one local for each value, which is simpler. A browser's optimising compiler can remove copies, but its first compiler, which runs a page's first seconds, gives each local a place in memory and copies there and back.
 
 **Integers under 32 bits are held extended by their own sign,** as in native registers and as C passes them, so a call or a callback needs no repair.
 
@@ -156,7 +160,7 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 ## Size and speed
 
-**A release build for a browser never needs `wasm-opt`.** On every program we track, `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup. This is a goal (planned): on a terminal emulator's core it saves 14%, on the compiler for the playground 12%.
+**A release build for a browser never needs `wasm-opt`.** On every program we track, `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup. This is a goal (planned): on a terminal emulator's core and on the compiler for the playground it saves about 9%.
 
 - **Why:** a second tool is one more thing to install and to wait for. On a 19 MB build of the playground's compiler `-O3` took 33 s and 170 s of CPU. It also sees less than we do: which memory can't overlap and which paths are cold is gone from the module. A general cleanup can even do harm. `precompute-propagate` copies a vector constant to each of its uses, and with it the terminal core runs 18% more instructions on one log.
 - **Not zero:** it will always find some bytes. The last few percent would cost more code and compile time than they save.

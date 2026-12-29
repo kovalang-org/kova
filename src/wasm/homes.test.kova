@@ -12,9 +12,14 @@ fn graph_with_inputs() core::Graph {
 }
 
 fn homes(g: core::Graph, p: core::Payloads) Homes {
+    return planned_homes(g, p, false)
+}
+
+fn planned_homes(g: core::Graph, p: core::Payloads, optimise: bool) Homes {
     var ix = core::Index.new()
     testing::expect(ix->index(g, p, 2) == null)
     var h = Homes.new()
+    h.optimise = optimise
     var s = Structure.new()
     testing::expect(s->build(g, p, ix))
     h->build(g, p, ix, s)
@@ -150,4 +155,56 @@ test "an address made again keeps its base until the last stacked load is read" 
     let h: Homes = homes(g, p)
     testing::expect(h.of(ptr) == Home.Again && h.of(read) == Home.Stack)
     testing::expect(h.ends(input(0), next, u32(g.basic(next).insts.end())))
+}
+
+test "a stacked tree reads its leaves in the later block unless a write intervenes" {
+    for writes in [false, true] {
+        let p = core::Payloads.new()
+        var g: core::Graph = graph_with_inputs()
+        let middle: core::BlockId = g->block([])
+        let last: core::BlockId = g->block([])
+        let read: core::ValueId = g->read_at(WORD, input(0), 0)
+        let count: core::ValueId = g->emit(
+            WORD,
+            core::Op.BitCount{ kind: core::BitCount.Ones, value: read },
+        )
+        let on = core::Run<core::ValueId>{ .. }
+        g->end(core::Term.Jump{ to: middle, args: on })
+        g->begin(middle)
+        if writes {
+            g->write_at(input(0), 0, input(1))
+        }
+        g->end(core::Term.Jump{ to: last, args: on })
+        g->begin(last)
+        g->end(core::Term.Ret{ value: count })
+        testing::expect(homes(g, p).of(count) == Home.Local)
+        let h: Homes = planned_homes(g, p, true)
+        testing::expect(h.of(count) == Home.Stack)
+        testing::expect((h.of(read) == Home.Local) == writes)
+        testing::expect(h.ends(input(0), last, u32(g.basic(last).insts.end())) != writes)
+    }
+}
+
+test "a loop loads early even when only a later block uses the word" {
+    let p = core::Payloads.new()
+    var g: core::Graph = graph_with_inputs()
+    let head: core::BlockId = g->block([])
+    let body: core::BlockId = g->block([])
+    let leave: core::BlockId = g->block([])
+    let on = core::Run<core::ValueId>{ .. }
+    g->end(core::Term.Jump{ to: head, args: on })
+    g->begin(head)
+    let read: core::ValueId = g->read_at(WORD, input(0), 0)
+    g->end(core::Term.Jump{ to: body, args: on })
+    g->begin(body)
+    let equal: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Eq, pair: [read, input(1)] },
+    )
+    g->end(core::Term.Branch{ cond: equal, yes: head, no: leave })
+    g->begin(leave)
+    g->end(core::Term.Ret{ value: null })
+    let h: Homes = planned_homes(g, p, true)
+    testing::expect(h.of(read) == Home.Local)
+    testing::expect(h.ends(read, body, u32(g.basic(body).insts.end())))
 }

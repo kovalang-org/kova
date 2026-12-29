@@ -47,6 +47,7 @@ pub struct Emitter {
     frame: u32 = 0,
     caller: u32 = 0,
     site_local: u32 = 0,
+    pub optimise: bool = false,
     // Every place is a text: the checking heap prints, compares and sorts the places of blocks,
     // where a panic's printer alone reads a record.
     pub text_places: bool = false,
@@ -79,6 +80,7 @@ pub fn (e: mut Emitter)->fragment(
     out: mut image::Packet<image::Image>,
 ) !Limit {
     e->shape_type(inputs.shapes, proto)
+    e.code.optimise = e.optimise
     e.code->start(e.params, e.results)
     match g.trace {
         core::Trace.Linked => {
@@ -101,6 +103,7 @@ pub fn (e: mut Emitter)->fragment(
     if !e.structure->build(g, p, ix) {
         panic("`${panic_name(spelling)}` has a loop that is entered other than by its first block")
     }
+    e.homes.optimise = e.optimise
     e.homes->build(g, p, ix, e.structure)
     refill(mut e.places, g.lane_rows().len(), NONE)
     e->inputs(inputs.shapes, proto)
@@ -163,7 +166,7 @@ fn (e: mut Emitter)->body(
 ) {
     let row: core::Basic = g.basic(block)
     e.current = block
-    e->parameters(g, row)
+    e->parameters(g, row, [])
     for at in row.insts.start..<(row.insts.start + row.insts.count) {
         let inst: core::Inst = g.inst(core::InstId{ index: at })
         let op: core::Op = inst.op
@@ -258,10 +261,20 @@ fn (e: mut Emitter)->symbol(
 }
 
 // Gives the parameters of a block their locals, unless a jump to it did.
-fn (e: mut Emitter)->parameters(g: core::Graph, row: core::Basic) {
+fn (e: mut Emitter)->parameters(g: core::Graph, row: core::Basic, args: []core::ValueId) {
     for i in 0..<row.params.count {
         let v = core::ValueId{ index: row.params.start + i }
         if e.homes.of(v) == Home.Local && e.places[usize(v.index)] == NONE {
+            // Transfer before reading anything: another argument can read the same local, which
+            // would otherwise give it back. Only one parameter can take it.
+            if e.optimise && args.len() != 0 {
+                let arg: core::ValueId = args[usize(i)]
+                if e.homes.of(arg) == Home.Local && e.homes.ends(arg, e.current, e.place) {
+                    e.places[usize(v.index)] = e.places[usize(arg.index)]
+                    e.homes->keep(arg)
+                    continue
+                }
+            }
             e.places[usize(v.index)] = e.code->local(value_type(g.lane(v)))
         }
     }
@@ -649,18 +662,26 @@ fn (e: mut Emitter)->arguments(
     match term {
         core::Term.Jump => {
             let to: core::Basic = g.basic(term.to)
-            e->parameters(g, to)
             let args: []core::ValueId = p.values(term.args)
+            e->parameters(g, to, args)
             for i, v in args {
                 let param = core::ValueId{ index: to.params.start + u32(i) }
                 if param != v && e.homes.of(param) == Home.Local {
-                    e->value(g, p, ix, v)
+                    if e.shared(param, v) {
+                        // On a back edge the two can already coincide by ordinary reuse. The
+                        // argument still ends here unless we transferred it above.
+                        e->local_of(v)
+                    } else {
+                        e->value(g, p, ix, v)
+                    }
                 }
             }
             for k in 0..<args.len() {
                 let i: usize = args.len() - 1 - k
                 let param = core::ValueId{ index: to.params.start + u32(i) }
-                if param != args[i] && e.homes.of(param) == Home.Local {
+                if (
+                    param != args[i] && e.homes.of(param) == Home.Local && !e.shared(param, args[i])
+                ) {
                     e.code->set(e.places[usize(param.index)])
                 }
             }
@@ -668,6 +689,14 @@ fn (e: mut Emitter)->arguments(
         _ => panic("arguments without a jump")
     }
     e->release(g)
+}
+
+fn (e: Emitter).shared(param: core::ValueId, v: core::ValueId) bool {
+    return (
+        e.optimise
+        && e.homes.of(v) == Home.Local
+        && e.places[usize(param.index)] == e.places[usize(v.index)]
+    )
 }
 
 fn (e: mut Emitter)->table(

@@ -46,12 +46,14 @@ struct Uses {
 }
 
 struct Position {
+    first_write: u32 = NONE,
     order: u32 = 0,
     // Nearest dominating loop header, even for an exit block, or NONE.
     header: u32 = NONE,
 }
 
 pub struct Homes {
+    optimise: bool = false,
     positions: List<Position> = List<Position>.new(),
     rows: List<Uses> = List<Uses>.new(),
     lanes: List<CallResult> = List<CallResult>.new(),
@@ -144,7 +146,7 @@ pub fn (h: mut Homes)->build(g: core::Graph, p: core::Payloads, ix: core::Index,
                     let above: core::BlockId = ix.idom(step.block) ?? core::ENTRY
                     header = h.positions[usize(above.index)].header
                 }
-                h.positions[at] = Position{ order: u32(i), header: header }
+                h.positions[at] = Position{ order: u32(i), header: header, .. }
             }
             _ => {}
         }
@@ -293,12 +295,15 @@ fn (h: mut Homes)->block(g: core::Graph, p: core::Payloads, ix: core::Index, blo
             if uses.last == NONE {
                 continue
             }
-            let once: bool = uses.block == block.index && !uses.many && uses.depth < DEEPEST
-            let home: Home = Homes.home_of(g, ix, inst.op, once, effect, uses.last <= write)
+            let stack: bool = (
+                !uses.many && uses.depth < DEEPEST && h.can_move(ix, block, write, uses, effect)
+            )
+            let home: Home = Homes.home_of(g, ix, inst.op, stack)
             match home {
                 Home.Local => h->in_local(result, block)
                 Home.Stack => {
                     h.rows[usize(result.index)].home = Home.Stack
+                    by.block = uses.block
                     by.place = uses.last
                     by.depth = uses.depth + 1
                 }
@@ -312,6 +317,7 @@ fn (h: mut Homes)->block(g: core::Graph, p: core::Payloads, ix: core::Index, blo
         }
         h->operands(g, p, ix, inst.op, by)
     }
+    h.positions[usize(block.index)].first_write = write
     for i in 0..<row.params.count {
         h->in_local(core::ValueId{ index: row.params.start + i }, block)
     }
@@ -373,14 +379,48 @@ fn is_call(op: core::Op) bool {
     }
 }
 
-fn Homes.home_of(
-    g: core::Graph,
+fn (h: Homes).can_move(
     ix: core::Index,
-    op: core::Op,
-    once: bool,
+    block: core::BlockId,
+    write: u32,
+    uses: Uses,
     effect: core::Effect,
-    unwritten: bool,
-) Home {
+) bool {
+    if uses.block == block.index {
+        return effect == core::Effect.Pure || uses.last <= write
+    }
+    if (
+        !h.optimise
+        || h.positions[usize(block.index)].header != h.positions[usize(uses.block)].header
+    ) {
+        return false
+    }
+    if effect == core::Effect.Pure {
+        return true
+    }
+    // In a loop, leave the load early so it can overlap independent arithmetic.
+    if write != NONE || h.positions[usize(block.index)].header != NONE {
+        return false
+    }
+    // Walk back along a single path. The reverse scan already saw every intervening block. Bound
+    // the walk even for a long chain of checks with a load before each one.
+    var at = core::BlockId{ index: uses.block }
+    var last: u32 = uses.last
+    for _ in 0..<DEEPEST {
+        let preds: []core::BlockId = ix.preds(at)
+        if preds.len() != 1 || h.positions[usize(at.index)].first_write < last {
+            return false
+        }
+        at = preds[0]
+        if at == block {
+            return true
+        }
+        last = NONE
+    }
+    return false
+}
+
+fn Homes.home_of(g: core::Graph, ix: core::Index, op: core::Op, once: bool) Home {
     match op {
         core::Op.Iconst,
         core::Op.Fconst,
@@ -402,7 +442,7 @@ fn Homes.home_of(
         }
         _ => {}
     }
-    if once && (effect == core::Effect.Pure || unwritten) {
+    if once {
         return Home.Stack
     }
     return Home.Local
