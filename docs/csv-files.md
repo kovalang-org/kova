@@ -92,7 +92,7 @@ fn main(args: []String, io: std::Io) u8!csv::ReadError {
 }
 ```
 
-- Use flat structs. Custom scalars read one cell, as `Date` does. Struct text must be UTF-8 and the result owns it. An empty cell is null for `?T`, `""` for `String`, an error for numbers and `bool` (`true` or `false`). No trimming. Float fields accept `.5` and `-.5`; `f64.parse(row.field(i))` needs the leading digit.
+- Use flat structs. Custom scalars read one cell, as `Date` does. Struct text must be UTF-8 and the result owns it. An empty cell is null for `?T`, `""` for `String`, an error for numbers and `bool` (`true` or `false`). No trimming. Float fields use `f32.parse` or `f64.parse` on the cell text.
 - The first nonblank row sets the width. `rows->accept_uneven_rows()` pads missing cells and drops extra cells only if all are empty. This can hide a truncated last row. Even strict reading can't detect a cut inside unquoted text.
 - Errors give physical line and byte from one. A timeout or cancellation can resume with fresh `io`. Syntax and permanent stream errors repeat: don't retry them.
 

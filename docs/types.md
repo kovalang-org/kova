@@ -101,6 +101,7 @@ Conversions are called on the target type. A number has no methods: write `f64.t
 - `f64(x)` never fails, so there is no `f64.checked`.
 - `bool` to an integer: `u32(b)` is 1 or 0; to a float: `f64(u8(b))`. A number to `bool`: `n != 0`.
 - `T.parse(s)` returns `?T` for every number type. Integer parsing accepts decimal digits with an optional leading `-`. For unsigned types, a leading `-` is accepted only for zero: `u64.parse("-0")` returns `0`, but `u64.parse("-1")` returns `null`. Spaces, `+`, `_`, prefixes and out-of-range values also give `null`. Unsigned types also have `T.parse_hex(s)` and `T.parse_octal(s)`, with no prefix.
+- `f32.parse` and `f64.parse` accept `.5`, `-.5` and `.5e3` in text. A decimal point needs digits after it (`5.` gives `null`). In source code and JSON, write `0.5`.
 - Float bits: `f64.to_bits(x) u64` and `f64.from_bits(n)`; `f32` pairs with `u32`.
 - Byte order: `T.from_little_endian(bytes)`, `T.from_big_endian(bytes)`, `T.to_little_endian(n)`, `T.to_big_endian(n)` for `u16` `u32` `u64` `i16` `i32` `i64` `f32` `f64`. A read takes exactly `T`'s size from a `[]u8` or `[N]u8` (a wrong length panics); a write gives `[N]u8`.
 

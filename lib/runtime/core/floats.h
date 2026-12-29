@@ -413,9 +413,8 @@ KOVA_FN size_t kova_parse_digits(const uint8_t **p, const uint8_t *end, uint64_t
     return (size_t)(*p - at);
 }
 
-// `f64.parse(s)`: the value of `s` when it is `-?digits(.digits)?([eE][+-]?digits)?`,
-// correctly rounded, so an underflow gives a subnormal or 0. NaN stands for null: for any
-// other text, and for one that rounds to an infinity. An exponent past 10^15 is held there:
+// `f64.parse(s)` rounds to the nearest double, so underflow gives a subnormal or 0.
+// NaN stands for null: invalid text or overflow. An exponent past 10^15 is held there:
 // the value is an infinity or 0 long before.
 // The text is `m 10^e`, `m` its first 19 significant digits; with `dropped`, between that and
 // `(m + 1) 10^e`. Three ways, each taken where the one before can't tell:
@@ -438,7 +437,7 @@ KOVA_FN double kova_parse_f64(kova_string s) {
     bool ok = ints > 0;
     const uint8_t *frac_at = p;
     size_t fracs = 0;
-    if (ok && p < end && *p == '.') {
+    if (p < end && *p == '.') {
         frac_at = ++p;
         fracs = kova_parse_digits(&p, end, &m, &sig, &dropped);
         ok = fracs > 0;
