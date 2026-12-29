@@ -155,9 +155,9 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 ## Size and speed
 
-**A release build for a browser never needs `wasm-opt`.** On every program we track, `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup. This is a goal (planned): on a terminal emulator's core it saves 14%, on the compiler for the playground 16%.
+**A release build for a browser never needs `wasm-opt`.** On every program we track, `wasm-opt -O3` saves less than 3% of the module compressed with gzip and gives no repeatable speedup. This is a goal (planned): on a terminal emulator's core it saves 14%, on the compiler for the playground 12%.
 
-- **Why:** a second tool is one more thing to install and to wait for. `-O3` takes 33 s and 170 s of CPU on the playground's compiler. It also sees less than we do: which memory can't overlap and which paths are cold is gone from the module. A general cleanup can even do harm. `precompute-propagate` copies a vector constant to each of its uses, and with it the terminal core runs 18% more instructions on one log.
+- **Why:** a second tool is one more thing to install and to wait for. On a 19 MB build of the playground's compiler `-O3` took 33 s and 170 s of CPU. It also sees less than we do: which memory can't overlap and which paths are cold is gone from the module. A general cleanup can even do harm. `precompute-propagate` copies a vector constant to each of its uses, and with it the terminal core runs 18% more instructions on one log.
 - **Not zero:** it will always find some bytes. The last few percent would cost more code and compile time than they save.
 - **Tracked:** the playground's compiler, a terminal emulator's core, `json`, `lru` and `sieve` of `bench/`, and a library with two exports. A large program alone hides a fixed cost that is most of a small one. Brotli is reported beside gzip, as the two can disagree about what a change is worth.
 - **`wasm-opt` stays a measuring tool.** No build of ours runs it, and no user installs it.
