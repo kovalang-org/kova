@@ -37,14 +37,18 @@ fn (s: mut Walk)->literal_misfit(
     e: ast::ExprRef,
     want: checked::Type,
 ) bool {
-    if (
-        s.misfit_depth != s.depth + 1
-        || s.poisoned
-        || s.child
-        || s.has_refusal()
-        || s.literals.len() != 0
-        || !s.result_evidence()
-    ) {
+    return s->literal_misfit_for(b, src, a, e, want, null)
+}
+
+fn (s: mut Walk)->literal_misfit_for(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    formal: ?checked::Type,
+) bool {
+    if !s.direct_misfit() || s.child || s.literals.len() != 0 {
         return false
     }
     let node: ast::Expr = a.expr(e.strip_parens(a))
@@ -95,26 +99,22 @@ fn (s: mut Walk)->literal_misfit(
         at = node.start
     }
     let x: String = source_of(src, a, e)
-    let shown: String
-    if x.contains("\n") {
-        shown = "…"
-    } else {
-        shown = x
-    }
+    let shown: String = one_line(x, "…")
     var held: checked::Type = want
     if held.is_union() {
         held = held.union_value()
     }
     let to: String = b.table_type_name(want, src)
-    let code: String
+    var code = "type-mismatch"
     let message: String
     let fix: String
     match node.kind {
         ast::ExprKind.Null => {
-            code = "type-mismatch"
             message = "`null` is a value only of an optional, and ${diag::an(to)} is wanted here"
             if held == checked::VOID {
                 fix = "write `return` alone, or return an error"
+            } else if !b.may_retype(src, formal, held.optional()) {
+                fix = "give ${diag::an(to)} here"
             } else {
                 fix = "give ${diag::an(to)}; to allow null, make the type `?${b.table_type_name(held, src)}` where it is declared"
             }
@@ -128,17 +128,19 @@ fn (s: mut Walk)->literal_misfit(
                 message = "${diag::an(ty)} is wanted here, and this literal has ${len} item${array_plural(len)}"
                 fix = "give ${expected} item${array_plural(expected)}; ${expected} of one value is `${ty}.filled(x)`"
             } else {
-                code = "type-mismatch"
                 message = "`${shown}` is an array, and ${diag::an(to)} is wanted here"
                 fix = b.array_fix(held.base(), ty, s.given_items(b, src, a, node), len == 0)
             }
         }
         _ => {
-            code = "type-mismatch"
             let kind: String
             if held.base().is_int() {
                 kind = "has a fraction"
-                fix = "write a whole number, or change the type wanted here to `f64`"
+                if b.may_retype(src, formal, checked::TYPE_F64) {
+                    fix = "write a whole number, or change the type wanted here to `f64`"
+                } else {
+                    fix = "write a whole number"
+                }
             } else {
                 kind = "is a number"
                 if held == checked::VOID {
@@ -152,7 +154,7 @@ fn (s: mut Walk)->literal_misfit(
                     fix = "a span of time is never a bare number, so its unit shows: write `${number}s` or `${number}ms`"
                 } else if to.starts_with("std::Handle<") {
                     fix = "a handle map's values are reached by the handles its `add` gives, never by position: keep the one `add` gives, as in `let h = m->add(x)`, and pass `h`"
-                } else if b.parameter_type(held.base()) {
+                } else if b.is_parameter(held.base()) {
                     let t: String = b.table_type_name(held.base(), src)
                     fix = "`${t}` is a type parameter, which may be any type: pass a value of it from a parameter, or constrain it by `std::Number`, as in `${t}: std::Number`, whose types each hold 0 to 127"
                 } else if b.types.pointee(held.base()) != null {
@@ -169,11 +171,6 @@ fn (s: mut Walk)->literal_misfit(
     s.reports->add(src, at, own code, own message, own fix)
     s->reported()
     return true
-}
-
-fn (b: BodyInput).parameter_type(t: checked::Type) bool {
-    let id: ?u32 = t.named_index()
-    return id != null && b.types.holds(id) && b.types.row(id).param
 }
 
 // Arrays have no implementation lines, only the interfaces common to all types.
@@ -296,9 +293,8 @@ fn (b: BodyInput).takes_no_literal(want: checked::Type, k: ast::ExprKind) bool {
         }
     }
     match k {
-        ast::ExprKind.Int => return !to.is_number()
         // Arithmetic on numbers alone, as the caller has checked.
-        ast::ExprKind.Unary, ast::ExprKind.Binary => return !to.is_number()
+        ast::ExprKind.Int, ast::ExprKind.Unary, ast::ExprKind.Binary => return !to.is_number()
         ast::ExprKind.Float => return !to.is_float()
         ast::ExprKind.ArrayLit => {
             let expected: ?u64 = b.array_length(to)
@@ -322,15 +318,7 @@ fn (s: mut Walk)->literal_operand(
     other: ?checked::ExprId,
     e: ast::ExprRef,
 ) bool {
-    if (
-        !s.untyped_stop()
-        || s.misfit_depth != s.depth + 1
-        || s.poisoned
-        || s.child
-        || s.has_refusal()
-        || s.literals.len() != 0
-        || !s.result_evidence()
-    ) {
+    if !s.untyped_stop() || !s.direct_misfit() || s.child || s.literals.len() != 0 {
         return false
     }
     let node: ast::Expr = a.expr(e.strip_parens(a))

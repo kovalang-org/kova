@@ -7,6 +7,10 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::tables
 
+fn (s: Walk).direct_misfit() bool {
+    return s.misfit_depth == s.depth + 1 && !s.poisoned && !s.has_refusal() && s.result_evidence()
+}
+
 // Report `e`, whose fit into `want` just failed, at `at`. Only the caller's own operand qualifies:
 // an inner fit failed at a greater depth, and its own caller reports it. False leaves the body
 // undecided.
@@ -18,8 +22,29 @@ fn (s: mut Walk)->misfit(
     want: checked::Type,
     at: ?u32,
 ) bool {
+    return s->misfit_for(b, src, a, e, want, at, null)
+}
+
+// A call substitutes the type the writer chose. Only the formal still knows its bounds.
+fn (b: BodyInput).may_retype(src: diag::Source, formal: ?checked::Type, to: checked::Type) bool {
+    if formal == null || !b.types.is_open(formal) {
+        return true
+    }
+    let id: ?u32 = formal.base().named_index()
+    return id != null && b.types.meets_param_bound(src, b.types.row(id), to)
+}
+
+fn (s: mut Walk)->misfit_for(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    at: ?u32,
+    formal: ?checked::Type,
+) bool {
     if s.untyped_stop() {
-        return s->literal_misfit(b, src, a, e, want)
+        return s->literal_misfit_for(b, src, a, e, want, formal)
     }
     if s.reason != Stop.TypeMismatch {
         return false
@@ -33,12 +58,9 @@ fn (s: mut Walk)->misfit(
     let from: checked::Type = s.actual
     let inner: ast::ExprRef = written_value(a, e)
     if (
-        s.misfit_depth != s.depth + 1
+        !s.direct_misfit()
         || s.value == null
-        || s.poisoned
-        || s.has_refusal()
         || s.literals.len() != 0
-        || !s.result_evidence()
         || from == checked::ERR
         || want == checked::ERR
         || s.out.expr(s.value).type != from
@@ -87,21 +109,12 @@ fn (s: mut Walk)->misfit(
     } else {
         subject = "`${x}`"
     }
-    let shown: String
-    if x.contains("\n") {
-        shown = "…"
-    } else {
-        shown = x
-    }
+    let shown: String = one_line(x, "…")
     let cast: bool = b.casts(from, want)
-    let quoted: ?String
+    var quoted: ?String = null
     if want.base() == checked::STRING {
-        quoted = double_quoted(
-            a.expr(inner.strip_parens(a)).kind,
-            source_of(src, a, inner.strip_parens(a)),
-        )
-    } else {
-        quoted = null
+        let bare: ast::ExprRef = inner.strip_parens(a)
+        quoted = double_quoted(a.expr(bare).kind, source_of(src, a, bare))
     }
     let fix: String
     if quoted != null {
@@ -153,14 +166,14 @@ fn (s: mut Walk)->misfit(
         fix = "take the string's bytes: `${shown}.bytes()`"
     } else if b.interface_type(want) {
         fix = "give a value whose type implements `${to}`"
+    } else if !b.may_retype(src, formal, from) {
+        fix = "give ${diag::an(to)} here"
     } else {
         fix = "give ${diag::an(to)} here, or change the type wanted here to `${ty}`"
     }
-    let code: String
+    var code = "type-mismatch"
     if cast && (declared || defaulted(a, inner)) {
         code = "pointer-cast-needed"
-    } else {
-        code = "type-mismatch"
     }
     let kind: String
     if quoted != null {
@@ -252,15 +265,7 @@ fn (s: mut Walk)->optional_default(
     e: ast::ExprRef,
     given: checked::Type,
 ) {
-    if (
-        s.misfit_depth != s.depth + 1
-        || s.value == null
-        || s.poisoned
-        || s.child
-        || s.has_refusal()
-        || !s.result_evidence()
-        || s.out.expr(s.value).type != given
-    ) {
+    if !s.direct_misfit() || s.value == null || s.child || s.out.expr(s.value).type != given {
         return
     }
     let x: String = source_of(src, a, left)
@@ -814,15 +819,7 @@ fn (s: mut Walk)->operand_kind(
     left: checked::Type,
 ) bool {
     let right: checked::Type = s.actual
-    if (
-        s.misfit_depth != s.depth + 1
-        || s.value == null
-        || s.out.expr(s.value).type != right
-        || s.poisoned
-        || s.child
-        || s.has_refusal()
-        || !s.result_evidence()
-    ) {
+    if !s.direct_misfit() || s.value == null || s.out.expr(s.value).type != right || s.child {
         return false
     }
     s.reason = Stop.None
