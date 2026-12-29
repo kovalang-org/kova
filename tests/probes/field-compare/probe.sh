@@ -5,6 +5,7 @@ set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")
 unset KOVA_INTERNAL_OPT
+# The optimisation report compiles the search bodies from source, bypassing installed packs.
 cd "$3"
 cp "$here"/*.kova .
 check() {
