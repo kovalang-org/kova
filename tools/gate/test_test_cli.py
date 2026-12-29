@@ -164,7 +164,7 @@ class Routing(unittest.TestCase):
             'tools/check_docs.py': {'docs', 'tools'},
             'tools/check_docs_integration.py': {'docs', 'tools'},
             'tools/test_check_docs.py': {'docs', 'tools'},
-            'src/mir/emit_arm64.kova': {'code generation or std', 'lowering, optimiser or native', 'arm64 code'},
+            'src/mir/emit_arm64.kova': {'code generation or std', 'lowering, optimiser or native', 'arm64 code', 'generated code'},
             'tools/gate/check_cases.py': {'case runner', 'gate tools'},
             'tests/targets/linux-arm64.txt': {'arm64 case lane'},
             'tools/target_cases.py': {'arm64 case lane', 'programs for a browser', 'tools'},
@@ -185,7 +185,7 @@ class Routing(unittest.TestCase):
     def test_line_routes_need_a_matching_changed_line(self):
         path = 'lib/std/os/os.kova'
         quiet = {route.why for route, _ in t.matches(Diff((path,), {path: ['    let x = 1']}))}
-        self.assertEqual(quiet, {'library, runtime or vendored source', 'code generation or std', 'std', 'std source', 'std names', 'doc lookup and search'})
+        self.assertEqual(quiet, {'library, runtime or vendored source', 'code generation or std', 'std', 'std source', 'std names', 'doc lookup and search', 'generated code'})
         loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'c fn f() {']}))}
         self.assertEqual(loud, quiet | {'std public signature', 'std c fn'})
         imports = {route.why for route, _ in t.matches(Diff((path,), {path: ['import std::json']}))}
@@ -348,7 +348,7 @@ class Fast(unittest.TestCase):
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         # Both compilers named: which one `fast` picks turns on how many test files src/mir has.
-        checks = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core'}
+        checks = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core', 'probes'}
         planned, notes = steps(changed, compiler_mode='release')
         self.assertEqual(set(planned) - set(t.LINTS), checks | {'record-cost'})
         planned, notes = steps(changed, compiler_mode='development')
@@ -585,10 +585,10 @@ class Fast(unittest.TestCase):
                 planned, _ = steps(Diff((path,)))
                 self.assertNotIn('cli-smoke', planned)
 
-    def test_std_comment_lints_the_local_docs_without_compiler_tests(self):
+    def test_std_source_lints_the_local_docs_and_checks_target_needs(self):
         path = 'lib/std/path/path.kova'
         planned, _ = steps(Diff((path,), {path: ['// `NUL.txt`']}))
-        self.assertNotIn('compiler-tests', planned)
+        self.assertEqual(planned['compiler-tests'].argv[8:], ['src/std_needs.test.kova'])
         self.assertEqual(planned['std-docs'].cwd, t.ROOT / 'lib/std')
         self.assertEqual(planned['std-docs'].argv[-3:], ['<scratch>/bootstrap/dev/bin/kova', 'doc', '--lint'])
 
@@ -607,8 +607,8 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
-                                         'selfhost-units', 'facts-witnesses', 'std-check', 'std-docs', 'cases', 'checked-heap',
-                                         'linux-arm64', 'browser-wasm', 'api', 'core'])
+                                         'selfhost-units', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'std-check',
+                                         'std-docs', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm', 'api', 'core', 'probes'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
@@ -618,7 +618,7 @@ class Fast(unittest.TestCase):
         self.assertEqual([note.split(':')[1] for note in notes],
                          [' the documentation examples', ' linux-arm64 over every case', ' checked-heap over the routed cases',
                           ' sanitized-runtime over the routed cases', ' written-static over the routed cases',
-                          " the runtime's C suite for arm64 Linux and macOS", ' planned test files'])
+                          " the runtime's C suite for arm64 Linux and macOS", ' broad compiler checks', ' planned test files'])
 
     def test_compiler_and_python_check_share_the_candidate(self):
         changed = Diff(('src/checker/rules_moves.kova', 'tools/gate/check_cases.py'))
@@ -822,8 +822,19 @@ class Fast(unittest.TestCase):
         for path in ('src/core/walk.kova', 'src/opt/memory.kova', 'src/checker/format.kova',
                      'src/checker/operators.kova'):
             with self.subTest(path=path):
-                self.assertNotIn('probes', steps(Diff((path,)))[0])
+                plan, _ = steps(Diff((path,)))
+                if 'probes' in plan:
+                    self.assertNotIn('value-walk-growth-oom', plan['probes'].why)
                 self.assertIn('runtime-probes', t.gate_lanes(Diff((path,))))
+
+    def test_generated_code_probes_follow_lowering_and_std(self):
+        for path in ('src/core/interpolate.kova', 'src/core/verify.kova', 'src/opt/known_inputs.kova',
+                     'src/mir/allocate.kova', 'lib/std/string.kova', 'lib/std/mem/mem.kova'):
+            with self.subTest(path=path):
+                plan, _ = steps(Diff((path,)), only='probes')
+                filters = next(arg for arg in plan['probes'].argv if arg.startswith('--filter='))
+                self.assertLessEqual({'allocator-family', 'frame-sharing', 'selection-sub-offset', 'wasm-operators'},
+                                     set(filters.removeprefix('--filter=').split(',')))
 
     def test_probe_inputs_follow_the_expanded_selection(self):
         def plan(*names):
@@ -888,7 +899,7 @@ class Fast(unittest.TestCase):
             # Those of the tables only read the source, a page's take seconds, those of the C are its only tests from
             # outside, and the Windows lane's programs are built nowhere else on Linux.
             if route.probes and route.why not in ('checker tables', 'how a page is made', 'C object cache', 'browser std',
-                                                  'browser std imports', "the compiler's C", 'Windows programs'):
+                                                  'browser std imports', "the compiler's C", 'Windows programs', 'generated code'):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
             with self.subTest(path=path):
@@ -1123,8 +1134,9 @@ class Fast(unittest.TestCase):
 
     def test_dry_run_prints_the_plan_and_runs_nothing(self):
         tests = len(list((t.ROOT / 'src/opt').glob('*.test.kova')))
+        probes = next(route.probes for route in t.ROUTES if route.why == 'generated code')
         self.assertEqual(self.dry_run(False).splitlines(), [
-            'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: code generation or std, compiler package, compiler implementation, lowering, optimiser or native)',
+            'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: code generation or std, compiler package, compiler implementation, lowering, optimiser or native, generated code)',
             '  step private-refs: tools/private_refs.py --strict (1 changed file)',
             '  step doc-links: tools/doc_links.py --check (reads src/opt/a.kova)',
             '  step compiler-c-names: tools/compiler_c_names.py (reads src/opt/a.kova)',
@@ -1133,6 +1145,7 @@ class Fast(unittest.TestCase):
             "  step compiler-tests: tools/selfhost/routing.py '<scratch>/bootstrap/dev/bin/kova' kova-out/fast-compiler/compiler src/opt (compiler package (src/opt/a.kova))",
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 '--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.kova): hello)",
+            f"  step probes: tests/probes/run.py '--timings=<scratch>/probes.tsv' '<scratch>/bootstrap/dev/bin/kova' --filter={','.join(probes)} --tier=full (probes: {', '.join(probes)})",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
@@ -1754,8 +1767,8 @@ class FastSelection(FastCheckout):
             ('guide.md', [], []), ('tools/helper.py', ['py-tools'], []),
             ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
              ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
-            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'facts-witnesses'],
-             ['cases', 'std-check', 'std-docs', 'facts-witnesses']),
+            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'facts-witnesses', 'compiler-build', 'compiler-tests'],
+             ['cases', 'std-check', 'std-docs', 'facts-witnesses', 'compiler-build', 'compiler-tests']),
             ('lib/runtime/object.c', ['cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
             with self.subTest(path=path):
@@ -2181,7 +2194,7 @@ class GatePlan(unittest.TestCase):
         lines = self.print_plan(False)
         self.assertEqual(lines[0], 'main (dry run)  bbbbbbbbbbbb→cccccccccccc '
                                    '(1 file: code generation or std, compiler package, compiler implementation, '
-                                   'lowering, optimiser or native)')
+                                   'lowering, optimiser or native, generated code)')
         self.assertEqual([line.split()[1] for line in lines[1:-1]],
                          ['python-tests', 'kova-check', 'case-containment', 'case-classes', 'value-fuzz', 'core',
                           'native-probes', 'cases', 'cases-diagnostics', 'checking-heap', 'linux-arm64', 'macos-arm64',

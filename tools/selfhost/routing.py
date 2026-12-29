@@ -22,7 +22,7 @@ C_PARTS = re.compile(r'(src/host(?:ed)?/)(?:core|os)/.*')
 
 
 def test_modules(paths):
-    """Edited modules, or None for inputs shared by the whole package."""
+    """Edited modules and individual tests of external inputs, or None for the whole package."""
     modules = set()
     for path in paths:
         if path.startswith(('src/', 'cmd/')):
@@ -30,6 +30,9 @@ def test_modules(paths):
             if 'testdata' in relative.parts:
                 relative = Path(*relative.parts[:relative.parts.index('testdata') + 1])
             modules.add(relative.parent.as_posix())
+        elif path.startswith('lib/std/') and path.endswith('.kova'):
+            # Reads every body in std to check what each public function needs of its target.
+            modules.add('src/std_needs.test.kova')
         elif path in SHARED:
             return None
     return sorted(modules)
@@ -39,6 +42,7 @@ def test_targets(files, modules):
     """Use directory selectors where they don't also select unaffected tests."""
     outside = {parent for file in files if file.parent not in modules for parent in file.parents}
     targets = {file if file.parent in outside else file.parent for file in files if file.parent in modules}
+    targets.update(files & modules)
     return sorted(target for target in targets if targets.isdisjoint(target.parents))
 
 
@@ -62,7 +66,7 @@ def run_tests(kova, package, modules, cold):
         raise ValueError(errors[0])
     edited = set(map(Path, modules))
     # A new, moved or deleted module may have no tests of its own.
-    if not edited or edited - {file.parent for file in files}:
+    if not edited or edited - files - {file.parent for file in files}:
         return subprocess.call([*command, package])
     targets = test_targets(files, edited)
     return subprocess.call([*command, *(package / target for target in targets)])

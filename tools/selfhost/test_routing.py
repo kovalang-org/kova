@@ -22,6 +22,12 @@ class Selection(unittest.TestCase):
         self.assertEqual(routing.test_targets(files, modules),
                          list(map(Path, ['src/a/own.test.kova', 'src/a/sub', 'src/root.test.kova'])))
 
+    def test_std_adds_only_the_needs_audit_to_edited_modules(self):
+        files = set(map(Path, ['src/std_needs.test.kova', 'src/other.test.kova', 'src/core/graph.test.kova']))
+        modules = routing.test_modules(['lib/std/os/os.kova', 'src/core/recipes.kova'])
+        self.assertEqual(routing.test_targets(files, set(map(Path, modules))),
+                         [Path('src/core'), Path('src/std_needs.test.kova')])
+
     def test_formatter_edits_keep_the_parser_module_in_development(self):
         focus = Path('src/parser/format.test.kova')
         files = {focus, Path('src/parser/parser.test.kova'), Path('src/checker/format.test.kova')}

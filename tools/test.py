@@ -62,7 +62,7 @@ import uuid
 #   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
 #           case source it builds), to the source a probe reads, to the compiler's C, which little else tests, or to
-#           how a page is made or C objects are reused, whose probes take seconds; other changes route main's
+#           generated code, how a page is made or C objects are reused, whose probes take seconds; other changes route main's
 #           native-probes instead
 #   fast    `fast`: extra checks: 'api' (std/API.txt), 'std-docs' (std doc coverage and links),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
@@ -276,7 +276,7 @@ ROUTES = (
     # declarations and their docs hold it, so any of those lines can change which names it finds.
     Route('std names', r'(?:lib/std/.*|src/(?:doc_search|std_suggestions))\.kova$', case_text=('  std: `',)),
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
-    Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check'})),
+    Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check', 'compiler-tests'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
     Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'}),
           hand=frozenset({'check sample'})),
@@ -293,6 +293,12 @@ ROUTES = (
           r'lib/std/(?:net|io|fs|task|process)\b', gate=RUNTIME_LANES),
     Route('lowering, optimiser or native', KOVA_NATIVE + r'|src/(?:host|hosted|store)/',
           gate=frozenset({'native-probes'})),
+    # Disassembly and allocation traces depend on the whole lowering pipeline, including inlined std code.
+    Route('generated code', r'src/(?:core|opt|mir)/|lib/std/(?:(?:mem|os|ptr)/|(?:format|slice|string)\.kova$)',
+          probes=('allocator-family', 'condition-branches', 'copy-widths', 'float-compare-branch', 'frame-sharing',
+                  'inline-operator-trace', 'inline-optional-miss', 'inline-record-loop', 'memory-private', 'memory-sources',
+                  'nullable-wide-borrow', 'registers-cold-call', 'run-stores', 'scalar-sqrt', 'selection-shapes',
+                  'selection-sub-offset', 'static-symbols', 'view-array-loop', 'wasm-operators')),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
@@ -735,7 +741,8 @@ def paired_tests(folder, routes):
 def fast_compiler(modules, cases):
     # Estimate routing.run_tests before we have a compiler to list tests. Missing
     # module tests mean a whole-package run. Never narrow the actual selection.
-    counts = [len(list((ROOT / module).glob('*.test.kova'))) for module in modules or ()]
+    counts = [1 if (ROOT / module).is_file() else len(list((ROOT / module).glob('*.test.kova')))
+              for module in modules or ()]
     if modules is None or 0 in counts:
         return 'release', 'whole package tests'
     # The 11 CPU-s build premium paid off at 18 files but not 11. Case
