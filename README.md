@@ -193,8 +193,8 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 
 - **[kova](src)**: all 451,000 lines of Kova's self-hosted compiler build in release mode in 5 seconds, 92x faster than the Zig-written version.
 - **[kjq](https://github.com/kovalang-org/kjq)**: the jq language in pure Kova, 14x faster than [jq](https://github.com/jqlang/jq) on 38 public benchmarks. It passes all 879 test cases in jq's own test files.
+- **[kvt](https://github.com/kovalang-org/kvt)**: the fastest terminal emulator core, for JavaScript and C. 48x faster than [@xterm/headless](https://www.npmjs.com/package/@xterm/headless) in Node.js, 7x faster than [libghostty-vt](https://github.com/ghostty-org/ghostty) natively.
 - **[kmark](https://github.com/kovalang-org/kmark)**: a Markdown parser, 2x faster than [md4c](https://github.com/mity/md4c). CommonMark by default, with GitHub's tables, task lists and footnotes as an option.
-- **[kvt](https://github.com/kovalang-org/kvt)**: the fastest terminal emulator core, for JavaScript and C. On [vtebench](https://github.com/alacritty/vtebench), it is 48x faster than [@xterm/headless](https://www.npmjs.com/package/@xterm/headless) in Node.js, as a drop-in replacement, and 7x faster than [libghostty-vt](https://github.com/ghostty-org/ghostty) natively.
 - **[kstash](https://github.com/kovalang-org/kstash)**: an embedded Kova and C library for caching build artifacts on disk, safe to share between many processes on one machine. With 12 build processes sharing one cache, its cache work per edit was ~3x faster than SQLite and ~1.2x faster than LMDB, while writing 23–43x fewer bytes.
 - **[raft](https://github.com/kovalang-org/raft)**: the Raft consensus library from [etcd-io/raft](https://github.com/etcd-io/raft), ported to Kova. About 30 agents that had never seen Kova before wrote the port in parallel in about 2 hours, learning it from `kova doc` and the compiler's errors.
 
