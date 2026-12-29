@@ -172,7 +172,11 @@ fn (s: mut Selector)->select_power_of_two(
             s->convert_copy(mut m, ty, dividend, dst)
             return
         }
-        s.add1(mut m, Op.ShiftImm{ kind: Shift.Right, count: ctz64(divisor) }, src, dst, 0)
+        if int_of(ty).signed {
+            s.asr(mut m, src, ctz64(divisor), dst)
+        } else {
+            s.shift_right(mut m, src, ctz64(divisor), dst)
+        }
         return
     }
     let mask: u64 = divisor - 1
@@ -204,6 +208,8 @@ fn schedulable(g: core::Graph, i: core::Inst) bool {
 fn (s: mut Selector)->select_float_run(
     m: mut Func,
     g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
     start: usize,
     end: usize,
 ) usize {
@@ -260,7 +266,7 @@ fn (s: mut Selector)->select_float_run(
     }
     for k in 0..<len {
         let i: core::Inst = g.inst_rows()[start + usize(rows[k])]
-        s->select_arithmetic(mut m, g, i)
+        s->select_arithmetic(mut m, g, p, ix, i)
     }
     return len
 }
@@ -1154,7 +1160,13 @@ fn (s: Selector).low_product(m: mut Func, pair: [2]ValueId, next: core::Inst) bo
     }
 }
 
-fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::Inst) {
+fn (s: mut Selector)->select_arithmetic(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    i: core::Inst,
+) {
     let result: ValueId = i.result ?? NO_RESULT
     // Written in place by the store that reads it.
     if s.sunk(result) == Sink.Rmw {
@@ -1236,7 +1248,14 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
             let remainder: bool = kind == core::Arithmetic.Rem
             let wraps: bool = int.signed && !remainder && overflow_at == null && int.bits == 64
             let divisor: u64 = u64.wrap(s.canonical_value(g, pair[1], ty) ?? 0)
-            if (!int.signed || divisor == 1) && is_pow2(divisor) {
+            let power: bool = is_pow2(divisor)
+            var unbiased: bool = !int.signed || divisor == 1
+            if !unbiased && s.o.by_constant && i64.wrap(divisor) > 0 && power {
+                // A signed right shift already rounds toward zero for nonnegative inputs.
+                let r: ?core::Range = core::Facts.new().range(g, p, ix, pair[0])
+                unbiased = r != null && core::Num.of(0).at_most(r.lo)
+            }
+            if unbiased && power {
                 s->select_power_of_two(mut m, g, ty, pair[0], dst, divisor, remainder)
             } else if divisor != 0 && s.o.by_constant {
                 s.constant_divide(mut m, int, pair, divisor, dst, remainder)
