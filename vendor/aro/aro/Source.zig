@@ -58,8 +58,48 @@ id: Id,
 splice_locs: []const u32,
 kind: Kind,
 
+// kova: #import compares open files, not paths or their contents. Keep each
+// spelling's source id for diagnostics, relative includes and the input trace.
+file_id: ?FileId = null,
+
 // Path of the umbrella framework. Slice of `path`.
 umbrella_framework_path: ?[]const u8 = null,
+
+pub const FileId = extern struct {
+    volume: u64,
+    index: [2]u64,
+
+    extern "kernel32" fn GetFileInformationByHandleEx(std.os.windows.HANDLE, c_int, *FileId, u32) callconv(.winapi) i32;
+
+    pub fn of(file: std.Io.File) ?FileId {
+        switch (@import("builtin").os.tag) {
+            .linux => {
+                const linux = std.os.linux;
+                var st: linux.Statx = undefined;
+                if (linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st) != 0 or !st.mask.INO) return null;
+                return .{ .volume = (@as(u64, st.dev_major) << 32) | st.dev_minor, .index = .{ st.ino, 0 } };
+            },
+            .macos => {
+                var st: std.c.Stat = undefined;
+                if (std.c.fstat(file.handle, &st) != 0) return null;
+                return .{ .volume = @as(u32, @bitCast(st.dev)), .index = .{ st.ino, 0 } };
+            },
+            .windows => {
+                var id: FileId = undefined;
+                // FileIdInfo returns the volume serial and the 128-bit file id.
+                if (GetFileInformationByHandleEx(file.handle, 18, &id, @sizeOf(FileId)) == 0) return null;
+                return id;
+            },
+            else => return null,
+        }
+    }
+};
+
+pub const Identity = union(enum) { file: FileId, source: Id };
+
+pub fn identity(source: Source) Identity {
+    return if (source.file_id) |id| .{ .file = id } else .{ .source = source.id };
+}
 
 pub fn lineCol(source: Source, loc: Location) ExpandedLocation {
     var start: usize = 0;

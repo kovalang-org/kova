@@ -1096,7 +1096,9 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
             else => {},
         }
     }
-    return wip.current.qt;
+    // kova: attributes can replace the type index (nullability, mode, vectors),
+    // but never change the qualifiers on this level of the declarator.
+    return wip.current.qt.withQualifiers(qt);
 }
 
 fn applyVectorSize(wip: *Wip) !void {
@@ -1138,7 +1140,7 @@ fn applyVectorSize(wip: *Wip) !void {
     }
 
     wip.current.qt = try comp.type_store.put(comp.gpa, .{ .vector = .{
-        .elem = qt,
+        .elem = qt.unqualified(),
         .len = @intCast(vec_bytes / elem_size),
     } });
 }
@@ -1243,7 +1245,7 @@ fn applyNeonVector(wip: *Wip, kind: Type.Vector.Kind) !void {
     }
 
     wip.current.qt = try comp.type_store.put(comp.gpa, .{ .vector = .{
-        .elem = qt,
+        .elem = qt.unqualified(),
         .len = vec_len,
         .kind = kind,
     } });

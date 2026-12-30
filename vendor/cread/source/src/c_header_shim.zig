@@ -100,7 +100,7 @@ const Trace = struct {
     }
 
     fn callbacks(t: *Trace) reader.InputTrace {
-        return .{ .context = t, .file = file, .candidate = candidate, .include_next = includeNext, .missing = missing, .uncacheable = uncacheable };
+        return .{ .context = t, .file = file, .candidate = candidate, .include_next = includeNext, .imported = imported, .missing = missing, .uncacheable = uncacheable };
     }
 
     fn self(ctx: *anyopaque) *Trace {
@@ -129,6 +129,12 @@ const Trace = struct {
                 break;
             };
         }
+    }
+
+    fn imported(ctx: *anyopaque) void {
+        // A relocated tree with identical bytes may have different hard links.
+        // Only the rooted cache checks file identities as well as contents.
+        self(ctx).portable = false;
     }
 
     fn includeNext(ctx: *anyopaque, includer: []const u8) void {

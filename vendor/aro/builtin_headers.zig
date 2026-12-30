@@ -11,6 +11,7 @@ const intrinsics = @embedFile("include/immintrin.h");
 
 pub const headers = [_]Header{
     .{ .name = "ammintrin.h", .text = intrinsics },
+    .{ .name = "arm_neon.h", .text = @embedFile("include/arm_neon.h") },
     .{ .name = "cpuid.h", .text = @embedFile("include/cpuid.h") },
     .{ .name = "emmintrin.h", .text = intrinsics },
     .{ .name = "float.h", .text = @embedFile("include/float.h") },

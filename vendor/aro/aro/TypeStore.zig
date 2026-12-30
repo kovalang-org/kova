@@ -888,6 +888,14 @@ pub const QualType = packed struct(u32) {
         return comp.type_store.put(comp.gpa, .{ .complex = qt });
     }
 
+    // kova: C 6.7.6.3p7. In a parameter declarator, qualifiers on the
+    // brackets qualify the adjusted pointer, not the elements it points to.
+    // Qualifying an array typedef instead still qualifies its elements.
+    pub fn decayParam(qt: QualType, comp: *Compilation) !QualType {
+        if (qt.type(comp) == .array) return (try qt.unqualified().decay(comp)).withQualifiers(qt);
+        return qt.decay(comp);
+    }
+
     pub fn decay(qt: QualType, comp: *Compilation) !QualType {
         if (qt.isInvalid()) return .invalid;
         switch (qt.base(comp).type) {
@@ -1352,7 +1360,8 @@ pub const QualType = packed struct(u32) {
             return;
         }
         const simple = try qt.printPrologue(comp, false, w);
-        if (simple) try w.writeByte(' ');
+        // kova: a nullability keyword must not run into the declarator name.
+        if (simple or (qt.type(comp) == .pointer and qt.type(comp).pointer.nullability != .default)) try w.writeByte(' ');
         try w.writeAll(name);
         try qt.printEpilogue(comp, false, w);
     }

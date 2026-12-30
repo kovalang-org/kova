@@ -254,6 +254,9 @@ include_depth: u8 = 0,
 counter: u32 = 0,
 expansion_source_loc: Source.Location = undefined,
 poisoned_identifiers: std.StringHashMapUnmanaged(void) = .empty,
+// kova: whether a file already entered was ever #imported. An import after an include
+// doesn't enter it again either, but keeps out all later includes.
+entered: std.AutoHashMapUnmanaged(Source.Identity, bool) = .empty,
 /// Map from Source.Id to macro name in the `#ifndef` condition which guards the source, if any
 include_guards: std.AutoHashMapUnmanaged(Source.Id, []const u8) = .empty,
 
@@ -397,6 +400,7 @@ pub fn deinit(pp: *Preprocessor) void {
     pp.token_buf.deinit(gpa);
     pp.char_buf.deinit(gpa);
     pp.poisoned_identifiers.deinit(gpa);
+    pp.entered.deinit(gpa);
     pp.include_guards.deinit(gpa);
     pp.top_expansion_buf.deinit(gpa);
     pp.hideset.deinit();
@@ -505,6 +509,8 @@ pub fn preprocessSources(pp: *Preprocessor, sources: struct {
 
 /// Preprocess a source file, returns eof token.
 pub fn preprocess(pp: *Preprocessor, source: Source) Error!TokenWithExpansionLocs {
+    // kova: the primary header can import itself, including through a link.
+    try pp.entered.put(pp.comp.gpa, source.identity(), false);
     const eof = pp.preprocessExtra(source) catch |er| switch (er) {
         // This cannot occur in the main file and is handled in `include`.
         error.StopPreprocessing => unreachable,
@@ -851,8 +857,15 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         }
                         try pp.expectNl(&tokenizer);
                     },
+                    .identifier => if (mem.eql(u8, pp.tokSlice(directive), "import")) {
+                        try pp.include(&tokenizer, .first, true);
+                        continue;
+                    } else {
+                        try pp.err(tok, .invalid_preprocessing_directive, .{});
+                        skipToNl(&tokenizer);
+                    },
                     .keyword_include => {
-                        try pp.include(&tokenizer, .first);
+                        try pp.include(&tokenizer, .first, false);
                         continue;
                     },
                     .keyword_include_next => {
@@ -860,9 +873,9 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
 
                         if (pp.include_depth == 0) {
                             try pp.err(directive_loc, .include_next_outside_header, .{});
-                            try pp.include(&tokenizer, .first);
+                            try pp.include(&tokenizer, .first, false);
                         } else {
-                            try pp.include(&tokenizer, .next);
+                            try pp.include(&tokenizer, .next, false);
                         }
                     },
                     .keyword_embed => {
@@ -3492,7 +3505,7 @@ const EmbedArgIterator = struct {
 };
 
 // Handle a #include directive.
-fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInclude) MacroError!void {
+fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInclude, importing: bool) MacroError!void {
     const first = tokenizer.nextNoWS();
     const new_source = findIncludeSource(pp, tokenizer, first, which) catch |er| switch (er) {
         error.InvalidInclude => return,
@@ -3509,6 +3522,12 @@ fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInc
         return error.StopPreprocessing;
     }
 
+    if (importing) if (pp.comp.input_trace) |t| t.imported(t.context);
+    const entry = try pp.entered.getOrPut(gpa, new_source.identity());
+    if (entry.found_existing) {
+        if (importing) entry.value_ptr.* = true;
+        if (entry.value_ptr.*) return;
+    } else entry.value_ptr.* = importing;
     if (pp.include_guards.get(new_source.id)) |guard| {
         if (pp.defines.contains(guard)) return;
     }
@@ -3547,6 +3566,13 @@ fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInc
     }
 
     const token_state = pp.getTokenState();
+    // kova: only this include stack sees the umbrella. A probe, or a later
+    // include of the same file from outside it, must not inherit that search.
+    // Reindex after recursion because reading another file can grow sources.
+    const index = @backingInt(new_source.id.index);
+    const previous = pp.comp.sources.values()[index].umbrella_framework_path;
+    pp.comp.sources.values()[index].umbrella_framework_path = new_source.umbrella_framework_path;
+    defer pp.comp.sources.values()[index].umbrella_framework_path = previous;
     try pp.addIncludeStart(new_source.id);
     const eof = pp.preprocessExtra(new_source) catch |er| switch (er) {
         error.StopPreprocessing => {

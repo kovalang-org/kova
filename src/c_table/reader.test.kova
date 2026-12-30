@@ -877,3 +877,93 @@ test "iOS headers see the deployment target, Blocks and the processor of each SD
         }
     }
 }
+
+test "attributes preserve qualifiers on their own pointer level" {
+    let t: Table = try Request{ target: darwin(), path: "c.h", text: List<u8>.from(r"""
+        int run(const char * _Nonnull path, char * _Nullable const * _Nullable argv);
+        typedef char *const Slot;
+        Slot _Null_unspecified * _Nonnull slots(void);
+        struct args { char *volatile _Nonnull restrict * _Nullable writable; };
+        typedef void (*Callback)(char * _Nullable const * _Nonnull);
+        void update(char * _Nullable *const _Nonnull out);
+        typedef const int Byte __attribute__((mode(QI)));
+        void bytes(Byte *data);
+        typedef int * __attribute__((unused)) _Atomic (*Getter)(void);
+        _Static_assert(__builtin_types_compatible_p(Getter, _Atomic(int *) (*)(void)), "atomic");
+        typedef int (* _Nullable const *Callbacks)(void);
+        typedef int * _Nonnull volatile *const _Nullable restrict * _Null_unspecified Chain;
+        _Static_assert(__builtin_types_compatible_p(Chain, int *volatile *const restrict *), "levels");
+        """), .. }.read()
+    testing::expect(t.errors().len() == 0)
+    let run: Function = t.named(t.functions(), "run")
+    t.expect_text(
+        t.signature(run.signature).declarator,
+        "int \x01(const char * _Nonnull a0, char *const _Nullable* _Nullable a1)",
+    )
+    let args: []TypeId = t.parameters(run.params)
+    t.pointee(args[0], true)
+    t.pointee(args[1], true)
+    t.pointee(t.named(t.functions(), "slots").result, true)
+    let cb: Signature = t.callback(t.named(t.typedefs(), "Callback").type_)
+    t.pointee(t.parameters(cb.params)[0], true)
+    t.pointee(t.parameters(t.named(t.functions(), "update").params)[0], false)
+    t.pointee(t.parameters(t.named(t.functions(), "bytes").params)[0], true)
+    t.pointee(t.named(t.typedefs(), "Callbacks").type_, true)
+    let field: Field = t.named(t.records(), "struct args").fields[0]
+    t.pointee(field.type_, false)
+    t.expect_text(field.c_type, "char *volatile restrict _Nonnull* _Nullable")
+}
+
+test "x86-64 Android has both eight and sixteen byte compare and swap" {
+    let t: Table = try Request{
+        target: Target{ arch: Arch.X8664, os: Os.Android },
+        path: "c.h",
+        text: List<u8>.from(r"""
+            #if !__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 || !__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16
+            #error missing compare and swap
+            #endif
+            """),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+}
+
+test "arm64 compiler headers give Neon vectors and tuples their C layout" {
+    let text = r"""
+        #include <arm_neon.h>
+        _Static_assert(sizeof(int8x8_t) == 8, "narrow");
+        _Static_assert(sizeof(poly64x2_t) == 16, "polynomial");
+        _Static_assert(sizeof(float32x4x3_t) == 48, "tuple");
+        _Static_assert(_Alignof(float32x4x3_t) == 16, "alignment");
+        static inline void fill(float *p) { vst1q_f32(p, vdupq_n_f32(1)); }
+        void consume(const float *values, unsigned long count);
+        """
+    for os in [Os.Linux, Os.Android, Os.Macos, Os.Ios, Os.IosSimulator] {
+        let t: Table = try Request{
+            target: Target{ arch: Arch.Arm64, os: os },
+            path: "c.h",
+            text: List<u8>.from(text),
+            ..
+        }.read()
+        testing::expect(t.errors().len() == 0)
+        let consume: Function = t.named(t.functions(), "consume")
+        t.pointee(t.parameters(consume.params)[0], true)
+    }
+}
+
+test "array parameter brackets qualify the pointer, not what C can write" {
+    let t: Table = try Request{ target: darwin(), path: "c.h", text: List<u8>.from(r"""
+        typedef char * _Nullable Slot;
+        typedef Slot Slots[3];
+        void change(char * _Nullable a[const], Slot b[static const 3], int c[const _Nonnull]);
+        void change(char **a, Slot *b, int *c);
+        void inspect(Slot const a[], const Slots b, __typeof__(const Slots) c);
+        """), .. }.read()
+    testing::expect(t.errors().len() == 0)
+    for id in t.parameters(t.named(t.functions(), "change").params) {
+        t.pointee(id, false)
+    }
+    for id in t.parameters(t.named(t.functions(), "inspect").params) {
+        t.pointee(id, true)
+    }
+}

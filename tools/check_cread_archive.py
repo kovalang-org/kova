@@ -52,8 +52,27 @@ def probe(work, reader, *, cross=None):
                    cwd=work, check=True)
     if cross:
         return
-    (work / 'unit.h').write_text('#include "nested.h"\n')
-    (work / 'nested.h').write_text('#include <stddef.h>\nsize_t example_func(void);\n')
+    # The probe looks for example_func, reached only if each file was entered once.
+    (work / 'unit.h').write_text('''#ifdef PRIMARY
+#error recursive import
+#endif
+#define PRIMARY
+#import "unit.h"
+#include "nested.h"
+#import "hard.h"
+#include "soft.h"
+#undef VISITED
+#import "copy.h"
+#ifndef VISITED
+#error distinct files with equal contents
+#endif
+size_t example_func(void);
+''')
+    nested = work / 'nested.h'
+    nested.write_text('#ifdef VISITED\n#error repeated import\n#endif\n#define VISITED\n#include <stddef.h>\n')
+    (work / 'hard.h').hardlink_to(nested)
+    (work / 'soft.h').symlink_to('nested.h')
+    shutil.copyfile(nested, work / 'copy.h')
     subprocess.run(['./probe'], cwd=work, check=True)
 
 
@@ -81,7 +100,7 @@ def main():
         built = rebuild(work, args.rebuild)
         cross = {'linux-arm64': 'aarch64-linux-gnu.2.34', 'macos-arm64': f'aarch64-macos.{MACOS_MIN}'}
         if not args.rebuild.startswith('windows-'):  # their consumer is kova.exe itself (windows_compiler.py)
-            probe(work, built, cross=cross.get(args.rebuild))
+            probe(built, built, cross=cross.get(args.rebuild))
         for name in ('libkova_cread.a', 'kova_cread.h'):
             if not filecmp.cmp(built / name, VENDOR / args.rebuild / name, shallow=False):
                 raise SystemExit(f'C reader: rebuilt {name} differs from the pin')

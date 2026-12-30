@@ -85,11 +85,11 @@ pub fn read(arena: Allocator, io: Io, environment: ?Environment, target: Target,
     if (!native) {
         try args.append(arena, try std.fmt.allocPrint(arena, "--target={s}", .{profile.triple(target, false)}));
         if (profile.cpu(target)) |cpu| try args.append(arena, try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
-        if (target.os == .ios or target.os == .ios_simulator) try args.append(arena, "-fblocks");
         // Bionic declares `ioctl` twice, by Clang's `overloadable`, with an `int` and an `unsigned` request, unless asked
         // not to. The declaration left is right for both: each is the symbol `ioctl`, and passes the same 32 bits.
         if (target.os == .android) try args.append(arena, "-DBIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD");
     }
+    if (target.os == .ios or target.os == .ios_simulator or target.os == .macos) try args.append(arena, "-fblocks");
     _ = try driver.parseArgs(&discarding.writer, &macro_buf, args.items);
     const command_line = try comp.addSourceFromOwnedBuffer("<command line>", try macro_buf.toOwnedSliceSentinel(arena, 0), .user);
     if (used) |p| p.* = try inspect(arena, io, environment, target, if (native) .{
@@ -181,7 +181,7 @@ fn searchPath(comp: *aro.Compilation, gpa: Allocator, env: ?Environment, native:
     if (env) |e| for (e.includes, 0..) |path, i| {
         const present = if (inspected) |dirs| dirs[i].present else includePresent(comp.io, path);
         if (!present) continue;
-        const framework = comp.target.os.tag == .ios and std.mem.endsWith(u8, path, "/System/Library/Frameworks");
+        const framework = comp.target.os.tag.isDarwin() and std.mem.endsWith(u8, path, "/System/Library/Frameworks");
         try list.append(gpa, .{ .kind = if (framework) .system_framework else .system, .path = path });
     };
     comp.search_path = list;

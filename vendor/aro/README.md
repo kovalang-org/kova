@@ -93,7 +93,18 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
     of a file larger than the 64 MiB digest budget is read as requested, without a reusable trace.
     Embedded data need not be C source and does not enter the table of headers.
 
-Three builtin headers are Kova's: `include/immintrin.h`, under each name a program may include for some of the intrinsics,
+27. `aro/Attribute/Wip.zig`, `applyTypeAttrs`: a replacement type keeps the qualifiers of that declarator level.
+    Otherwise nullability drops `const` from `char * _Nullable const *`, and `mode` and vector attributes lose it too.
+    `aro/TypeStore.zig` separates nullability from a parameter name. `aro/Parser.zig` reads `_Atomic` after `*`
+    as a qualifier even when the following declarator starts with `(`. Array parameter qualifiers
+    inside brackets belong to the adjusted pointer, not its elements (`decayParam`).
+28. `aro/Preprocessor.zig`, `aro/Compilation.zig` and `aro/Source.zig`: `#import` enters a file at most once,
+    including the primary file, comparing file ids across links without changing the path used for includes.
+29. `aro/Compilation.zig`, `FindInclude`: a quoted relative include within a framework inherits its umbrella
+    for subframework lookup. `generateSystemDefines` defines the 16-byte compare-and-swap macro for cx16.
+30. `aro/Parser.zig`, `usesIntrinsics`: also recognise Neon calls in inline bodies on arm64.
+
+Four builtin headers are Kova's: `include/arm_neon.h`, `include/immintrin.h`, under each name a program may include for some of the intrinsics,
 `include/mm_malloc.h` and `include/cpuid.h`. They stand for the C compiler's own: a new Clang's are written with built-ins that Aro doesn't know.
 
 Added: `build_options.zig` and `system_defaults.zig` (what Zig's build gives Aro: no Tracy, linker defaults

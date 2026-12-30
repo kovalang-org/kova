@@ -1368,7 +1368,8 @@ fn skipTo(p: *Parser, id: Token.Id) void {
 /// `include/immintrin.h`, which has none: a name starting with `_` that nothing declares.
 fn usesIntrinsics(p: *Parser) !bool {
     if (p.tok_ids[p.tok_i] != .l_brace) return false;
-    if (p.syms.findSymbol(try p.comp.internString("__m128i")) == null) return false;
+    const neon = p.comp.target.cpu.arch.isAARCH64() and p.syms.findSymbol(try p.comp.internString("float32x4_t")) != null;
+    if (!neon and p.syms.findSymbol(try p.comp.internString("__m128i")) == null) return false;
     var depth: u32 = 0;
     for (p.tok_ids[p.tok_i..], p.tok_i..) |id, tok| switch (id) {
         .l_brace => depth += 1,
@@ -1380,6 +1381,12 @@ fn usesIntrinsics(p: *Parser) !bool {
         .identifier => {
             if (p.tok_ids[tok + 1] != .l_paren) continue;
             const name = p.tokSlice(@intCast(tok));
+            // kova: Arm intrinsics use names like vld1q_f32 and vadd_u8.
+            if (neon and name[0] == 'v') {
+                const suffix = mem.findScalarLast(u8, name, '_') orelse continue;
+                if (suffix + 2 < name.len and std.ascii.isDigit(name[name.len - 1]) and
+                    p.syms.findSymbol(try p.comp.internString(name)) == null) return true;
+            }
             if (name[0] != '_' or p.syms.findSymbol(try p.comp.internString(name)) != null) continue;
             const builtin = try p.comp.builtins.getOrCreate(p.comp, name) orelse return true;
             // One of a header's, as `_mm_pause`, which no header has declared.
@@ -1554,7 +1561,7 @@ fn decl(p: *Parser) Error!bool {
                         }
                     } else {
                         // Decay params declared as functions or arrays to pointer.
-                        param_d.qt = try param_d.qt.decay(p.comp);
+                        param_d.qt = try param_d.qt.decayParam(p.comp);
                         // Apply potential nullability attributes.
                         param_d.qt = try p.wip_attrs.applyTypeAttrs(p, param_d.qt);
                     }
@@ -2623,7 +2630,7 @@ fn typeSpec(p: *Parser, builder: *TypeStore.Builder) Error!bool {
             try builder.combineFromTypeof(typeof_qt, start);
             continue;
         }
-        if (try p.typeQual(builder, true)) continue;
+        if (try p.typeQual(builder, .specifier)) continue;
         switch (p.tok_ids[p.tok_i]) {
             .keyword_void => try builder.combine(.void, p.tok_i),
             .keyword_bool, .keyword_c23_bool => try builder.combine(.bool, p.tok_i),
@@ -3756,7 +3763,8 @@ fn enumerator(p: *Parser, e: *Enumerator) Error!?EnumFieldAndNode {
 }
 
 /// typeQual : keyword_const | keyword_restrict | keyword_volatile | keyword_atomic
-fn typeQual(p: *Parser, b: *TypeStore.Builder, allow_attr: bool) Error!bool {
+fn typeQual(p: *Parser, b: *TypeStore.Builder, where: enum { specifier, pointer, array }) Error!bool {
+    const allow_attr = where != .array;
     var any = false;
     while (true) {
         if (allow_attr and try p.msTypeAttribute()) continue;
@@ -3781,8 +3789,9 @@ fn typeQual(p: *Parser, b: *TypeStore.Builder, allow_attr: bool) Error!bool {
                     b.@"volatile" = p.tok_i;
             },
             .keyword_atomic => {
-                // _Atomic(typeName) instead of just _Atomic
-                if (p.tok_ids[p.tok_i + 1] == .l_paren) break;
+                // kova: only a declaration specifier can start _Atomic(typeName).
+                // In `int * _Atomic (*f)(void)` the parentheses start a declarator.
+                if (where == .specifier and p.tok_ids[p.tok_i + 1] == .l_paren) break;
                 if (b.atomic != null)
                     try p.err(p.tok_i, .duplicate_decl_spec, .{"atomic"})
                 else
@@ -4004,7 +4013,7 @@ fn declarator(
 
             d.declarator_type = .block;
             var builder: TypeStore.Builder = .{ .parser = p };
-            _ = try p.typeQual(&builder, true);
+            _ = try p.typeQual(&builder, .pointer);
 
             const block_qt = try p.comp.type_store.put(p.comp.gpa, .{ .block = .{
                 .func = d.qt,
@@ -4016,7 +4025,7 @@ fn declarator(
             d.qt = try p.wip_attrs.applyTypeAttrs(p, d.qt);
             d.declarator_type = .pointer;
             var builder: TypeStore.Builder = .{ .parser = p };
-            _ = try p.typeQual(&builder, true);
+            _ = try p.typeQual(&builder, .pointer);
 
             const pointer_qt = try p.comp.type_store.put(p.comp.gpa, .{ .pointer = .{
                 .child = d.qt,
@@ -4149,9 +4158,9 @@ fn directDeclarator(
 
         var builder: TypeStore.Builder = .{ .parser = p };
 
-        var got_quals = try p.typeQual(&builder, false);
+        var got_quals = try p.typeQual(&builder, .array);
         var static = p.eatToken(.keyword_static);
-        if (static != null and !got_quals) got_quals = try p.typeQual(&builder, false);
+        if (static != null and !got_quals) got_quals = try p.typeQual(&builder, .array);
         var star = p.eatToken(.asterisk);
         const size_tok = p.tok_i;
 
@@ -4400,7 +4409,7 @@ fn paramDecls(p: *Parser) Error!?[]Type.Func.Param {
             return error.ParsingFailed;
         } else {
             // Decay params declared as functions or arrays to pointer.
-            param_qt = try param_qt.decay(p.comp);
+            param_qt = try param_qt.decayParam(p.comp);
             // Apply potential nullability attributes.
             param_qt = try p.wip_attrs.applyTypeAttrs(p, param_qt);
         }

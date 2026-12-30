@@ -139,6 +139,7 @@ pub const InputTrace = struct {
     context: *anyopaque,
     file: *const fn (*anyopaque, []const u8, []const u8, ?Io.File.Stat, ?Io.File.Stat) void,
     candidate: *const fn (*anyopaque, []const u8, []const u8, []const u8, bool) void,
+    imported: *const fn (*anyopaque) void,
     include_next: *const fn (*anyopaque, []const u8) void,
     missing: *const fn (*anyopaque, []const u8, anyerror) void,
     uncacheable: *const fn (*anyopaque) void,
@@ -750,8 +751,9 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             if (target.cpu.has(.x86, .cx8)) {
                 try define(w, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8");
             }
+            // kova: cmpxchg16b operates on 16 bytes, not another 8.
             if (target.cpu.has(.x86, .cx16) and target.cpu.arch == .x86_64) {
-                try define(w, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8");
+                try define(w, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16");
             }
 
             if (comp.hasFloat128()) {
@@ -2153,7 +2155,11 @@ fn addSourceFromPathExtra(comp: *Compilation, path: []const u8, kind: Source.Kin
 pub fn addSourceFromFile(comp: *Compilation, file: std.Io.File, path: []const u8, kind: Source.Kind) !Source {
     const contents = try comp.getFileContents(file, path, .unlimited);
     errdefer comp.gpa.free(contents);
-    return comp.addSourceFromOwnedBuffer(path, contents, kind);
+    const source = try comp.addSourceFromOwnedBuffer(path, contents, kind);
+    // kova: identify the same handle we read, before it is closed.
+    const stored = &comp.sources.values()[@backingInt(source.id.index)];
+    stored.file_id = Source.FileId.of(file);
+    return stored.*;
 }
 
 pub fn addSourceAlias(comp: *Compilation, source: Source.Id, new_path: []const u8, new_kind: Source.Kind) !Source.Id {
@@ -2328,6 +2334,16 @@ const FindInclude = struct {
         source: Source.Id,
         kind: Source.Kind,
         used_ms_search_rule: bool,
+        // kova: the search belongs to this inclusion, not to the cached file.
+        umbrella: ?[]const u8 = null,
+
+        fn inside(res: Result, comp: *Compilation, root: []const u8) Result {
+            var found = res;
+            const path = comp.getSource(res.source).path;
+            const rest = mem.cutPrefix(u8, path, root) orelse return res;
+            if (mem.startsWith(u8, rest, "/")) found.umbrella = path[0..root.len];
+            return found;
+        }
     };
 
     fn run(
@@ -2358,7 +2374,14 @@ const FindInclude = struct {
         switch (search_strat) {
             .allow_same_dir => |other_file| {
                 const dir = std.fs.path.dirname(other_file) orelse ".";
-                if (try find.checkIncludeDir(dir, .user)) |res| return res;
+                if (try find.checkIncludeDir(dir, .user)) |res| {
+                    // kova: relative includes inside an umbrella can themselves
+                    // include sibling subframeworks. Never propagate outside it.
+                    if (includer_source.umbrella_framework_path) |root| {
+                        return res.inside(comp, root);
+                    }
+                    return res;
+                }
             },
             .only_search => {},
             .only_search_after_dir => |other_file| {
@@ -2431,8 +2454,7 @@ const FindInclude = struct {
         // Mark the new source as an umbrella framework for subframework search within it.
         const new_source = &find.comp.sources.values()[@backingInt(res.source.index)];
         const framework_name_index = mem.find(u8, new_source.path, framework_lookup) orelse return res;
-        new_source.umbrella_framework_path = new_source.path[0 .. framework_name_index + framework_lookup.len];
-        return res;
+        return res.inside(find.comp, new_source.path[0 .. framework_name_index + framework_lookup.len]);
     }
 
     fn checkSubframeworkDir(find: *FindInclude, umbrella_framework_path: []const u8, kind: Source.Kind) Allocator.Error!?Result {
@@ -2457,9 +2479,7 @@ const FindInclude = struct {
         // subframeworks (i.e. they can't be umbrella frameworks), but they
         // can reference one another, meaning that we keep the same
         // umbrella framework.
-        const new_source = &find.comp.sources.values()[@backingInt(res.source.index)];
-        new_source.umbrella_framework_path = new_source.path[0..umbrella_framework_path.len];
-        return res;
+        return res.inside(find.comp, umbrella_framework_path);
     }
 
     fn check(
@@ -2661,7 +2681,9 @@ pub fn findInclude(
             }).expand(comp),
         });
     }
-    return comp.getSource(found.source);
+    var source = comp.getSource(found.source);
+    source.umbrella_framework_path = found.umbrella;
+    return source;
 }
 
 pub fn addPragmaHandler(comp: *Compilation, name: []const u8, handler: *Pragma) Allocator.Error!void {

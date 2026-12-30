@@ -446,3 +446,70 @@ test "replacing just the simulator SDK in place invalidates its warm header" (io
     }
     try fs::remove_tree(root, io)
 }
+
+test "a relative framework header can find a sibling hidden from the package" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let frameworks = "${root}/System/Library/Frameworks"
+    let outer = "${frameworks}/Outer.framework"
+    let first = "${outer}/Frameworks/First.framework/Headers"
+    let second = "${outer}/Frameworks/Second.framework/Headers"
+    for path in ["${outer}/Headers", first.clone(), second.clone()] {
+        try make_dirs(path, io)
+    }
+    let headers: fs::Dir = try fs::Dir.open("${outer}/Headers", io)
+    try cache_write(headers, "Outer.h", r"""
+        #include "../Frameworks/First.framework/Headers/First.h"
+        #if !__has_include("Probe.h")
+        #error missing relative header
+        #endif
+        """, io)
+    try cache_write(headers, "Probe.h", r"""
+        #if __has_include(<Second/Types.h>)
+        #error probe leaked its framework search
+        #endif
+        """, io)
+    try cache_write(try fs::Dir.open(first, io), "First.h", "#include <Second/Types.h>\n", io)
+    try cache_write(try fs::Dir.open(second, io), "Types.h", "typedef float Element;\n", io)
+    let text = r"""
+        #include <Outer/Outer.h>
+        #include "System/Library/Frameworks/Outer.framework/Headers/Probe.h"
+        #if __has_include(<Second/Types.h>)
+        #error subframework escaped
+        #endif
+        void process(const Element *);
+        """
+    for os in [c_table::Os.Macos, c_table::Os.Ios, c_table::Os.IosSimulator] {
+        let t: c_table::Table = try c_table::Request{
+            target: c_table::Target{ arch: c_table::Arch.Arm64, os: os },
+            path: "${root}/c.h",
+            text: List<u8>.from(text),
+            environment: c_table::Environment{
+                includes: List<String>.from([frameworks.clone()]),
+                cpath: null,
+                c_include_path: null,
+                source_date_epoch: null,
+            },
+            ..
+        }.read()
+        testing::expect(t.errors().len() == 0 && t.functions().len() == 1)
+    }
+    try fs::remove_tree(root, io)
+}
+
+test "imported aliases and copies give different tables for the same bytes" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let r: Reader = cached_reader(root, io)
+    let p = "${root}/c.h"
+    let body = "#ifdef NUMBER\n#undef NUMBER\n#define NUMBER 2\n#else\n#define NUMBER 1\n#endif\n"
+    try cache_write(dir, "c.h", "#import \"a.h\"\n#import \"b.h\"\n", io)
+    try cache_write(dir, "a.h", body, io)
+    try dir.hard_link("a.h", dir, "b.h", io)
+    r.number(p, null, ["NUMBER"], false, 1, io)
+    r.number(p, null, ["NUMBER"], false, 1, io)
+    try fs::remove("${root}/b.h", io)
+    try cache_write(dir, "b.h", body, io)
+    r.number(p, null, ["NUMBER"], false, 2, io)
+    r.number(p, null, ["NUMBER"], true, 2, io)
+    try fs::remove_tree(root, io)
+}
