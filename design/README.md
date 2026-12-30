@@ -43,7 +43,7 @@ These decided most of the individual questions.
 
 ## Design
 
-One file per subject in `design/`. Each holds its decisions with their why, then the costs accepted, the alternatives considered and what is not done yet, and its open questions; the line under its title links related files. A rule that spans subjects has one home; the others link to it.
+One file per subject in `design/`. The subject files explain the decisions, their costs and the alternatives considered. Deferred ideas and open questions stay with their subject. The line under each title links related files. A rule that spans subjects has one home; the others link to it.
 
 | File | Covers |
 |---|---|
@@ -66,7 +66,7 @@ One file per subject in `design/`. Each holds its decisions with their why, then
 | [c-abi.md](c-abi.md) | `c.h`, `export c fn`, raw pointers, layout, linking C |
 | [javascript.md](javascript.md) | `export js fn`, what crosses between Kova and JavaScript, handles, promises, page events, `fetch`, `lock` |
 | [tooling.md](tooling.md) | The formatter, `kova`, warnings, tests, the language server |
-| [doc.md](doc.md) | `kova doc`: CLI bootstrap, exact lookup, search, `docs/` guides and recipes, `--json` |
+| [doc.md](doc.md) | `kova doc`: CLI bootstrap, exact lookup, search, documentation in source, `docs/` guides and recipes, `--json` |
 | [samples.md](samples.md) | Sample programs; the calculator is `tests/cases/programs/calc`, the LRU cache `tests/cases/programs/lru` |
 
 How the compiler implements it: [compiler/](compiler/README.md).

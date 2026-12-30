@@ -19,13 +19,13 @@
 
 Keep development-mode language checks, including native array/slice index bounds traps. `probes/native_stack_index.kova` shows both the in-range result and the out-of-range trap. Bounds traps do not detect accesses past stack slots or globals, or use of a local after return or scope exit. A clean run is not evidence that these accesses are safe.
 
-## Running on the shared host
+## Running the checks
 
-On the shared Linux host set `H="$PWD/tools/heavy.sh"` at the repository root. Use absolute paths for `KOVA` and scratch directories. Run commands that name `tools/` from the root, and the short script names from `tools/soundness/`.
+On a machine configured for [the shared Linux queue](../heavy.sh), set `H="$PWD/tools/heavy.sh"` at the repository root. Elsewhere omit `"$H" test --` and `"$H" cases --`. Use absolute paths for `KOVA` and scratch directories. Run commands that name `tools/` from the root, and the short script names from `tools/soundness/`.
 
-For a local check with the installed compiler, use `gen.py OUT --matrix FAMILY --only SUBSTRING` and `$H test -- python3 run.py OUT --kova "$KOVA"`. `run.py probes/ --work W --kova "$KOVA"` materializes and runs hand probes in isolation (use a distinct, disposable `W`, and give `--receipts` outside `W` to resume). For diagnosis, `--backend checked-heap` or `--backend sanitized-runtime [--sanitizer address|thread]` selects a **single** lane, not a full execution verdict.
+For a local check with the installed compiler, use `python3 gen.py OUT --matrix FAMILY --only SUBSTRING` and `"$H" test -- python3 run.py OUT --kova "$KOVA"`. `"$H" test -- python3 run.py probes/ --work W --kova "$KOVA"` materializes and runs hand probes in isolation (use a distinct, disposable `W`, and give `--receipts` outside `W` to resume). For diagnosis, `--backend checked-heap` or `--backend sanitized-runtime [--sanitizer address|thread]` selects a **single** lane, not a full execution verdict.
 
-`tools/test.py full` runs the hand probes and every row `gen.py` writes ([check descriptions](../gate/README.md#checks)). `main` runs neither. Use `python3 tools/test.py full --only hand-probes` or `python3 tools/test.py full --only matrix` to select a single lane. To run individual probes or matrix slices, set `KOVA` to the installed ReleaseSafe compiler and `OUT` to a fresh scratch directory:
+`python3 tools/test.py full` runs the hand probes and every row `gen.py` writes ([check descriptions](../gate/README.md#checks)). `main` runs neither. Use `python3 tools/test.py full --only hand-probes` or `python3 tools/test.py full --only matrix` to select a single lane. To run individual probes or matrix slices, set `KOVA` to the installed compiler and `OUT` to a fresh scratch directory:
 
 ```sh
 "$H" cases -- timeout --kill-after=8s 565s \
@@ -35,10 +35,10 @@ For a local check with the installed compiler, use `gen.py OUT --matrix FAMILY -
 
 Use the exit status as the verdict and keep the `programs:` summary and failure logs. Without `--receipts`, this command merges and scores all rows before returning; only exit 0 passes. The work directory holds `results.tsv`, `coverage.json` and `.receipts/logs/`.
 
-For a full matrix run, use `$H cases` with the time cap, at most three workers, and a fresh receipt directory:
+For a full matrix run, set `PROGRAMS` to the directory `gen.py` wrote. Use the time cap, at most three workers and a fresh receipt directory:
 
 ```sh
-R=$(mktemp -d -p /var/tmp kova-receipts.XXXXXX)
+R=$(mktemp -d)
 # Each call uses one token window. Exit 75 means resume with the same command.
 "$H" cases -- timeout --preserve-status --kill-after=5s 565s \
     python3 run.py "$PROGRAMS" --kova "$KOVA" --receipts "$R" --slice next --seconds 560
@@ -49,7 +49,7 @@ Add `--verdict-only` to the run command to time just the verdict pass. It exits 
 
 `--slice next` checks all rows before scheduling any new execution. `--slice N` checks and runs only the Nth slice of sorted IDs, reusing previous group-mode receipts in the same plan. A receipt run returns 0 on completion, not success: `merge` returns 1 for a failed or uncovered row. Without `--receipts`, the runner checkpoints in `OUT/.receipts` and merges into `OUT` when `--slice next` finishes. The plan pins inputs, compiler, installed runtime, harness and recipe. Change any of these and start a new receipt directory. Verdict receipts commit in batches and at the phase boundary; interrupted test packs are retried, not credited. Timing lines report wall and child CPU for each phase, with the number of completed rows or group-mode receipts as the denominator (a shape may run in several modes).
 
-Pure-Python tests: `python3 -B -m unittest discover -s tools/soundness -p 'test_*.py'`. Scoped isolation check: `$H test -- python3 -B check_equivalence.py --kova "$KOVA"` compares exit status, diagnostic codes, full output and rewritten source bytes from standalone checks against both batch orders, for every matrix family, a planted checker error between clean copies, an uncalled writable iterator with a borrow error, and packages with relative C include paths.
+Pure-Python tests: `python3 -B -m unittest discover -s tools/soundness -p 'test_*.py'`. Scoped isolation check: `"$H" test -- python3 -B check_equivalence.py --kova "$KOVA"` compares exit status, diagnostic codes, full output and rewritten source bytes from standalone checks against both batch orders, for every matrix family, a planted checker error between clean copies, an uncalled writable iterator with a borrow error, and packages with relative C include paths.
 
 ## Self-checking programs
 
@@ -62,7 +62,7 @@ python3 value_fuzz.py show 7                     # the program of seed 7
 "$H" cases -- python3 value_fuzz.py declines --kova "$KOVA"
 ```
 
-`tools/test.py` runs it three ways ([check descriptions](../gate/README.md#checks)): `fast` runs the fixed seeds `0..199` at `-j 6` when lowering, the optimiser, native code, the checker, this generator or its decline set changed (a regression set: the same programs each run; a known decline passes); `main` and `full` run the decline set and known answers. `main` then runs seeds `0..999`; `full` runs two five-minute chunks from a seed that moves each day, printed in the plan and in the summary's seed range, so `replay SEED` reproduces a finding.
+`tools/test.py` runs it three ways ([check descriptions](../gate/README.md#checks)): `fast` runs the fixed seeds `0..199` at `-j 6` when this generator or its decline set changes (a regression set: the same programs each run; a known decline passes); `main` and `full` run the decline set and known answers, including for compiler changes. `main` then runs seeds `0..999`; `full` runs two five-minute chunks from a seed that moves each day, printed in the plan and in the summary's seed range, so `replay SEED` reproduces a finding.
 
 **The decline set.** `declines/` holds valid programs the native backend declines today, each a package or a standalone test target whose tests assert their values, with `decline.txt`: the reason `kova` gives (the text after `native test blocked in f:`). `value_fuzz.py declines` runs each with `kova test --release`. When one builds and passes, move it to `tests/cases/` and drop `decline.txt`; when one declines with another reason (a fix that reached the next gap), rewrite `decline.txt`. A new reason `run` finds becomes known by adding its minimised program here.
 
