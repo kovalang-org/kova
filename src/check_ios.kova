@@ -1,0 +1,240 @@
+//! Device and simulator use the same package and source selection. Only a C import can give those
+//! sources different meanings. Each check owns its own declarations and reuse index.
+
+import std
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::package
+import kova_compiler::target
+
+fn (a: CheckAttempt).needs_simulator(t: target::Target) bool {
+    if t != target::IOS_ARM64 {
+        return false
+    }
+    match a {
+        CheckAttempt.Checked => return a.imports_c
+        _ => return false
+    }
+}
+
+fn (trial: CheckTrial).simulator() CheckTrial {
+    var input: CheckInput = trial.input.clone()
+    input.build_for = target::IOS_SIMULATOR
+    return CheckTrial{ input: own input, .. }
+}
+
+// An isolated edit or an unindexed check. Rechecking the merged report must try the very same
+// source overlays on both platforms, even when only one had an error before the edit.
+fn (trial: CheckTrial).both(first: own CheckAttempt, io: std::Io) CheckAttempt {
+    if !first.needs_simulator(trial.input.build_for) {
+        return first
+    }
+    var other: CheckTrial = trial.simulator()
+    var normal = checker::CheckInventory{ .. }
+    let second: CheckAttempt = other.input.run_with_library(mut other.assets, null, mut normal, io)
+    return trial.merge_ios(own first, own second, io)
+}
+
+fn same_rewrites(a: []SourceRewrite, b: []SourceRewrite) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, edit in a {
+        if edit.name != b[i].name || edit.text != b[i].text {
+            return false
+        }
+    }
+    return true
+}
+
+// Leaving out the same modules for want of both SDKs needs saying once.
+fn ios_note(device: String, simulator: String) String {
+    let one: ?std::Cut = device.cut("\n")
+    let two: ?std::Cut = simulator.cut("\n")
+    if one != null && two != null && one.after == two.after {
+        let both: String = one.before.replace_all("`iphoneos`", "`iphoneos` and `iphonesimulator`")
+        return "${both}\n${one.after}"
+    }
+    return "${device}${simulator}"
+}
+
+fn (trial: CheckTrial).merge_ios(
+    first: own CheckAttempt,
+    second: own CheckAttempt,
+    io: std::Io,
+) CheckAttempt {
+    var device: CheckAttempt = own first
+    match device {
+        CheckAttempt.Checked => {
+            match second {
+                CheckAttempt.Checked => {
+                    // Inserted types are part of the text a check ends with. Where the SDKs give a
+                    // local different types, or only one check came to write them, go back to the
+                    // text as written.
+                    if (
+                        !trial.input.report_types
+                        && !same_rewrites(device.rewrites, second.rewrites)
+                    ) {
+                        var retry = CheckTrial{ input: trial.input.clone(), .. }
+                        retry.input.report_types = true
+                        var normal = checker::CheckInventory{ .. }
+                        let again: CheckAttempt = retry.input.run_with_library(
+                            mut retry.assets,
+                            null,
+                            mut normal,
+                            io,
+                        )
+                        return retry.both(own again, io)
+                    }
+                    // An omitted module can hide a failure of an edit.
+                    if device.note != "" || second.note != "" {
+                        device.note = ios_note(device.note, second.note)
+                        device.snapshot.stopped = true
+                    }
+                    device.snapshot->merge_ios(own second.snapshot, device.origins.packages)
+                }
+                _ => return second
+            }
+        }
+        _ => {}
+    }
+    return device
+}
+
+fn same_edit(a: []diag::Piece, b: []diag::Piece) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, p in a {
+        let q: diag::Piece = b[i]
+        if p.start != q.start || p.end != q.end || p.file != q.file || p.text != q.text {
+            return false
+        }
+    }
+    return true
+}
+
+const SDKS_DIFFER: String = "use a declaration that works on both device and simulator; if the SDK types differ, wrap the call in a C function with the same signature on both"
+
+// Of each of `other`'s errors, whether this check has the same fix for its own at the same place.
+fn (s: FixSnapshot).agreements(other: FixSnapshot) List<bool> {
+    var out = List<bool>.new()
+    var first_at: usize = 0
+    for d in other.diags {
+        for first_at < s.diags.len() && s.diags[first_at].before(d) {
+            first_at += 1
+        }
+        var agreed = false
+        for x in s.diags[first_at..] {
+            if d.before(x) {
+                break
+            }
+            agreed = agreed || (x.name == d.name && x.fix == d.fix && same_edit(x.edit, d.edit))
+        }
+        out->push(agreed)
+    }
+    return out
+}
+
+fn only_ios(d: mut diag::Diagnostic, where: target::Slice, agreed: bool) {
+    d.message = "on the iOS ${where.ios_name()}: ${d.message.clone()}"
+    d.only_on = where
+    d.std_query = ""
+    if d.name == checker::UNTYPED_LOCAL {
+        d.edit->clear()
+    }
+    // An edit is tried on both. Words can't be, so only those that both say stay, or that are about
+    // `c.h` itself.
+    if d.edit.len() == 0 && !agreed && d.external_line == null {
+        d.fix = SDKS_DIFFER.clone()
+    }
+}
+
+fn (device: mut FixSnapshot)->merge_ios(other: own FixSnapshot, packages: package::Packages) {
+    var sim: FixSnapshot = own other
+    let on_device: List<bool> = sim.agreements(device)
+    let on_simulator: List<bool> = device.agreements(sim)
+    device.paired = true
+    device.cast_checked = device.cast_checked && sim.cast_checked
+    device.stopped = device.stopped || sim.stopped
+    device.declarations_erred = device.declarations_erred || sim.declarations_erred
+    device.unparsed->append(own sim.unparsed)
+    var matched = List<bool>.filled(sim.diags.len(), false)
+    var first_at: usize = 0
+    for k, d in mut device.diags {
+        // Both reports are sorted by site. Only ties need a search.
+        for first_at < sim.diags.len() && sim.diags[first_at].before(d) {
+            first_at += 1
+        }
+        var common = false
+        for i in first_at..<sim.diags.len() {
+            let s: diag::Diagnostic = sim.diags[i]
+            if d.before(s) {
+                break
+            }
+            if (
+                matched[i]
+                || d.name != s.name
+                || d.message != s.message
+                || d.warning != s.warning
+                || d.external_line != s.external_line
+                || d.detail != s.detail
+                || d.cause != s.cause
+                || d.warning_note() != s.warning_note()
+            ) {
+                continue
+            }
+            common = true
+            matched[i] = true
+            d.uncertain_move = d.uncertain_move || s.uncertain_move
+            if d.fix != s.fix || d.verify_edit != s.verify_edit || !same_edit(d.edit, s.edit) {
+                d.fix = SDKS_DIFFER.clone()
+                d.edit->clear()
+            }
+            break
+        }
+        if !common {
+            only_ios(mut d, target::Slice.Native, on_device[k])
+        }
+    }
+    for i, d in mut sim.diags {
+        if matched[i] {
+            continue
+        }
+        only_ios(mut d, target::Slice.Simulator, on_simulator[i])
+        // Leaving out modules on one SDK alone gives the sources other numbers.
+        if d.external_line == null {
+            let original: usize = d.source_index
+            d.source_index = device.sources.len()
+            for k, src in device.sources {
+                if src.name == d.file {
+                    d.source_index = k
+                    break
+                }
+            }
+            // A warm check can leave out an unchanged file that the other SDK had to read.
+            if d.source_index == device.sources.len() {
+                var source: diag::Source = sim.sources[original].clone()
+                source.source_index = d.source_index
+                device.sources->push(own source)
+            }
+        }
+        device.diags->push(d.clone())
+    }
+    for d in mut device.diags {
+        if d.name == "c-header" {
+            device.stopped = true
+        }
+        // A consumer can't apply an edit to a dependency, even if both SDKs agree on it.
+        if d.external_line == null && device.sources[d.source_index].in_dependency() {
+            d.edit->clear()
+            if d.only_on != null {
+                let dep: ?package::Package = packages.get(device.sources[d.source_index].package)
+                if dep != null {
+                    d.fix = dep.another_version()
+                }
+            }
+        }
+    }
+    diag::sort(mut device.diags)
+}

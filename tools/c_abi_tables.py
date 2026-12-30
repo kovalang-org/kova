@@ -419,7 +419,7 @@ def subword(t):
     return isinstance(t, str) and SCALARS[t][2] in 'iu' and SCALARS[t][1] < 4
 
 
-def compile_asm(conv, source, scratch, clang):
+def compile_asm(conv, source, scratch, clang, triple):
     path = os.path.join(scratch, f'{conv}.c')
     with open(path, 'w') as f:
         f.write(source)
@@ -429,7 +429,7 @@ def compile_asm(conv, source, scratch, clang):
         flags.append('-masm=intel')
     asm = os.path.join(scratch, f'{conv}.s')
     try:
-        r = subprocess.run([clang, '--no-default-config', f'--target={TARGETS[conv]}', *flags, '-S', path, '-o', asm],
+        r = subprocess.run([clang, '--no-default-config', f'--target={triple}', *flags, '-S', path, '-o', asm],
                            capture_output=True, text=True)
     except FileNotFoundError:
         sys.exit(f'no {clang}: install Clang, or name one with --clang')
@@ -1180,11 +1180,11 @@ def run(conv, funcs, name):
     raise Fail(f'{name}: no return')
 
 
-def table(conv, clang='clang'):
+def table(conv, clang='clang', *, triple=None):
     arm = conv in ARM
     cases = [c for c in CASES if c.only is None or conv in c.only]
     with tempfile.TemporaryDirectory(prefix='c-abi-tables.') as scratch:
-        asm = compile_asm(conv, emit_c(conv, cases), scratch, clang)
+        asm = compile_asm(conv, emit_c(conv, cases), scratch, clang, triple or TARGETS[conv])
     funcs = functions(asm, arm)
     blocks = []
     for case in cases:

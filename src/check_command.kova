@@ -380,6 +380,7 @@ struct ApplyTarget implements ApplyPackage {
     internals: List<String>,
     std_texts: ?List<String> = null,
     pins: package::Pins,
+    told_ios: bool = false,
     assets: CommandStd = CommandStd{ .. },
     trial: ?CheckTrial = null,
     gap: ?tables::CheckGap = null,
@@ -444,17 +445,25 @@ fn (p: mut ApplyTarget)->diagnose_apply(
         }
         return null
     }
-    match d {
-        CheckAttempt.ReadFailed => return d.failure
+    let paired: CheckAttempt = trial.both(own d, io)
+    match paired {
+        CheckAttempt.ReadFailed => return paired.failure
         CheckAttempt.Refused => {
-            p.gap = d.gap.clone()
+            p.gap = paired.gap.clone()
             return null
         }
         CheckAttempt.Checked => {
-            try write_sources(dir, d.rewrites, std::Stop.new(), io)
+            if !p.told_ios && paired.snapshot.paired && paired.note != "" {
+                let written: !std::IoError = stdout::print(paired.note, io)
+                if written.error != null {
+                    return package_failure(dir, written.error)
+                }
+                p.told_ios = true
+            }
+            try write_sources(dir, paired.rewrites, std::Stop.new(), io)
             p.trial = own trial
-            let unparsed: List<String> = d.snapshot.unparsed.clone()
-            return ApplySnapshot{ checked: own d.snapshot, unparsed: own unparsed }
+            let unparsed: List<String> = paired.snapshot.unparsed.clone()
+            return ApplySnapshot{ checked: own paired.snapshot, unparsed: own unparsed }
         }
     }
 }
@@ -699,6 +708,9 @@ fn (t: CheckTarget).check(
                 stderr::print(written.error.message("check"), io)
                 return 1
             }
+            if snapshot.paired && checked_.note != "" {
+                try stdout::print(checked_.note, io)
+            }
             try stdout::print(output, io)
             return status
         }
@@ -780,13 +792,14 @@ fn (trial: mut CheckTrial)->recheck(
     trial.input.inputs.replaced = inputs.replaced.clone()
     var normal = checker::CheckInventory{ .. }
     let tried: CheckAttempt = trial.input.run_with_library(mut trial.assets, null, mut normal, io)
-    match tried {
-        CheckAttempt.Checked => return tried.snapshot
+    let paired: CheckAttempt = trial.both(own tried, io)
+    match paired {
+        CheckAttempt.Checked => return paired.snapshot
         CheckAttempt.Refused => {
-            trial.gap = tried.gap.clone()
+            trial.gap = paired.gap.clone()
             return null
         }
-        CheckAttempt.ReadFailed => return tried.failure
+        CheckAttempt.ReadFailed => return paired.failure
     }
 }
 
@@ -828,6 +841,8 @@ struct CheckInput {
     selection: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
     release: bool,
     report_format: bool,
+    // A development check that reports missing types instead of writing them.
+    report_types: bool = false,
     skip_format: bool = false,
     inputs: SourceInputs,
     program: bool = false,
@@ -863,6 +878,7 @@ struct Spared {
 
 enum CheckAttempt {
     Checked {
+        imports_c: bool,
         note: String,
         snapshot: FixSnapshot,
         rewrites: List<SourceRewrite>,
@@ -1045,11 +1061,13 @@ fn without_program(
     unparsed: own List<String>,
     rewrites: own List<SourceRewrite>,
     origins: own c_build::LinkOrigins,
+    imports_c: bool,
     note: own String,
 ) CheckAttempt {
     var reports: diag::DiagnosticList = own diagnostics
     reports->finish()
     return CheckAttempt.Checked{
+        imports_c: imports_c,
         note: own note,
         snapshot: FixSnapshot{
             diags: own reports.items,
@@ -1150,6 +1168,7 @@ fn (input: CheckInput).attempt(
             own unparsed,
             List<SourceRewrite>.new(),
             c_build::LinkOrigins{ packages: own read.packages, c: package::Cbuild{ .. }, .. },
+            false,
             "",
         )
     }
@@ -1680,6 +1699,7 @@ fn (input: CheckInput).attempt(
                 own unparsed,
                 own rewrites,
                 c_build::LinkOrigins{ packages: own read.packages, c: package::Cbuild{ .. }, .. },
+                false,
                 "",
             )
         }
@@ -1743,6 +1763,8 @@ fn (input: CheckInput).attempt(
     if headers.error != null {
         return check_refusal(input.dir, "driver/c_build:readHeaders")
     }
+    // Include unchanged files outside the current check, but not libraries named only for linking.
+    let imports_c: bool = has_c || headers.headers.len() != 0
     if assets.indexes {
         // The index already binds the compiler. Its surroundings key, like the one used when
         // comparing headers, is independent of the table store.
@@ -1776,7 +1798,8 @@ fn (input: CheckInput).attempt(
             }
         }
         write_left_out(mut note, c_target, reader.sdks.absence(c_target, io), left)
-        if !input.batch {
+        // The two checks for iOS have one note (`merge_ios`).
+        if !input.batch && input.build_for.os != target::Os.Ios {
             let written: !std::IoError = stdout::print(note, io)
             if written.error != null {
                 return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, written.error) }
@@ -1828,6 +1851,7 @@ fn (input: CheckInput).attempt(
             own unparsed,
             own rewrites,
             c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
+            imports_c,
             own note,
         )
     }
@@ -1859,10 +1883,13 @@ fn (input: CheckInput).attempt(
     if input.record_graphs {
         image.origins = checker::GraphKeys.new()
     }
-    if input.tidy_file != null {
+    let compare_types: bool = (
+        imports_c && input.collect_types && input.build_for.os == target::Os.Ios
+    )
+    if compare_types || input.tidy_file != null {
         for u in mut units {
             u.typed = (
-                input.tidy_file == u.src.name
+                (compare_types || input.tidy_file == u.src.name)
                 && u.src.editable()
                 && input.inputs.replaced.len() == 0
             )
@@ -2026,6 +2053,9 @@ fn (input: CheckInput).attempt(
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
     }
     if input.collect_types {
+        if compare_types && gap == null && can_type(reports.items, before) {
+            typed.diagnostics(sources, mut reports)
+        }
         for change in typed.edits(sources) {
             sources[change.file].inferred_types = change.pieces.clone()
         }
@@ -2037,7 +2067,7 @@ fn (input: CheckInput).attempt(
                 }
             }
         } else if input.inputs.replaced.len() == 0 && can_type(reports.items, before) {
-            if !input.release && !input.report_format {
+            if !input.release && !input.report_format && !input.report_types {
                 if assets.later.run != null {
                     let code_of: ?checker::KeptCode = mem::replace(mut image.code, null)
                     if code_of != null {
@@ -2196,6 +2226,7 @@ fn (input: CheckInput).attempt(
         module = null
     }
     return CheckAttempt.Checked{
+        imports_c: imports_c,
         note: own note,
         snapshot: FixSnapshot{
             diags: own reports.items,
@@ -2205,6 +2236,7 @@ fn (input: CheckInput).attempt(
             stopped: gap != null,
             declarations_erred: declarations_erred,
             names: own names,
+            ..
         },
         rewrites: own rewrites,
         module: own module,

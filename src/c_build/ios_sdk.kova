@@ -1,0 +1,115 @@
+//! The headers and version of each Xcode SDK. An object also needs the matching tools.
+import std
+import std::env
+import kova_compiler::c_table
+import kova_compiler::host
+import kova_compiler::target
+
+fn ios_sdk_name(t: c_table::Target) String {
+    match t.os {
+        c_table::Os.Ios => return "iphoneos"
+        c_table::Os.IosSimulator => return "iphonesimulator"
+        _ => panic("not an iOS target")
+    }
+}
+
+struct IosSdk {
+    root: String,
+    version: ?String,
+}
+
+fn find_ios_sdk(sdk: String, io: std::Io) ?IosSdk {
+    if host::running_target().os != target::Os.Macos {
+        return null
+    }
+    // Without developer tools Apple's xcrun can open an installation dialog.
+    let developer: ?String = env::get("DEVELOPER_DIR", io)
+    if (
+        (developer == null || developer == "")
+        && selected_on_path(host::environment(), io) == Selected.None
+    ) {
+        return null
+    }
+    let root: ?String = xcrun_path(["xcrun", "--sdk", sdk, "--show-sdk-path"])
+    if root == null || !exists("${root}/usr/include", io) {
+        return null
+    }
+    return IosSdk{
+        root: own root,
+        version: ask_xcrun(["xcrun", "--sdk", sdk, "--show-sdk-version"]),
+    }
+}
+
+fn (s: Sdks).ios_sdk(t: c_table::Target, io: std::Io) ?IosSdk {
+    let sdk: String = ios_sdk_name(t)
+    let found: std::Mutex<Map<String, ?IosSdk>> = s.ios
+    let out: ?IosSdk
+    lock mut found {
+        if !found.contains(sdk) {
+            found->put(sdk.clone(), find_ios_sdk(sdk, io))
+        }
+        out = found.at(sdk).clone()
+    }
+    return out
+}
+
+pub struct IosTools {
+    pub machine: target::Target,
+    pub root: String,
+    pub version: u32,
+    pub clang: String,
+    pub libtool: String,
+    pub ld: String,
+}
+
+fn sdk_version(text: String) ?u32 {
+    var parts: [3]u32 = [0, 0, 0]
+    var i: usize = 0
+    for part in text.split(".") {
+        let n: ?u32 = u32.parse(part)
+        if i >= 3 || n == null || n > 65535 || (i != 0 && n > 255) {
+            return null
+        }
+        parts[i] = n
+        i += 1
+    }
+    if parts[0] == 0 {
+        return null
+    }
+    return (parts[0] << 16) | (parts[1] << 8) | parts[2]
+}
+
+fn missing_ios(sdk: String, what: String) SystemLinkError {
+    return SystemLinkError.Diagnostic{
+        text: "error: `xcrun --sdk ${sdk}` couldn't find ${what}: install Xcode with iOS support on a Mac and select it with `xcode-select --switch`\n",
+    }
+}
+
+fn ios_tool(sdk: String, tool: String, io: std::Io) String!SystemLinkError {
+    let file: ?String = xcrun_path(["xcrun", "--sdk", sdk, "--find", tool])
+    if file == null || !exists(file, io) {
+        return missing_ios(sdk, "`${tool}`")
+    }
+    return file
+}
+
+pub fn (s: Sdks).ios_tools(machine: target::Target, io: std::Io) IosTools!SystemLinkError {
+    let t: c_table::Target = c_target(machine)
+    let sdk: String = ios_sdk_name(t)
+    let selected: ?IosSdk = s.ios_sdk(t, io)
+    if selected == null {
+        return missing_ios(sdk, "the `${sdk}` SDK headers")
+    }
+    let version: ?u32 = sdk_version(own selected.version ?? "")
+    if version == null {
+        return missing_ios(sdk, "the SDK version")
+    }
+    return IosTools{
+        machine: machine,
+        root: own selected.root,
+        version: version,
+        clang: try ios_tool(sdk, "clang", io),
+        libtool: try ios_tool(sdk, "libtool", io),
+        ld: try ios_tool(sdk, "ld", io),
+    }
+}

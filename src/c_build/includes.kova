@@ -26,6 +26,7 @@ pub struct Sdks {
     pub emscripten: Emscripten,
     pub mingw: Mingw,
     pub android: AndroidNdk,
+    ios: std::Mutex<Map<String, ?IosSdk>>,
 }
 
 pub fn Sdks.new() Sdks {
@@ -34,20 +35,24 @@ pub fn Sdks.new() Sdks {
         emscripten: Emscripten.new(),
         mingw: Mingw.new(),
         android: AndroidNdk.new(),
+        ios: std::Mutex<Map<String, ?IosSdk>>.new(Map<String, ?IosSdk>.new()),
     }
 }
 
-// What the user does about a system header for `t` that isn't found, where `t`'s are those of a
-// toolchain that any machine can have; null for the other targets, and where a check leaves out
-// what needs the header instead (`absence`).
+// Advice for a missing system header when the target requires an SDK or one was found. Otherwise
+// the check uses the usual host error or leaves out the affected modules (`absence`).
 pub fn (s: Sdks).header_fix(t: c_table::Target, shown: String, io: std::Io) ?String {
     match t.os {
         c_table::Os.Browser => return s.emscripten.header_fix(shown, io)
         c_table::Os.Windows => return s.mingw.header_fix(arch_of(t), shown, io)
         c_table::Os.Android => return s.android.header_fix(shown, io)
-        c_table::Os.Linux, c_table::Os.Macos, c_table::Os.Ios, c_table::Os.IosSimulator => {
-            return null
+        c_table::Os.Ios, c_table::Os.IosSimulator => {
+            if s.ios_sdk(t, io) == null {
+                return null
+            }
+            return "correct the name in `${shown}`, or include a header available in the iOS SDK"
         }
+        c_table::Os.Linux, c_table::Os.Macos => return null
     }
 }
 
@@ -57,7 +62,7 @@ pub fn (s: Sdks).absence(t: c_table::Target, io: std::Io) ?String {
     match t.os {
         c_table::Os.Android => return s.android.absence(io)
         c_table::Os.Ios, c_table::Os.IosSimulator => {
-            return "Kova doesn't read the headers of the iOS SDK yet"
+            return "no SDK headers for `${ios_sdk_name(t)}`; check on a Mac with Xcode and iOS support"
         }
         c_table::Os.Linux, c_table::Os.Macos, c_table::Os.Windows, c_table::Os.Browser => {
             return null
@@ -111,7 +116,7 @@ pub fn c_target(t: target::Target) c_table::Target {
 // path, as Clang takes it, else of `sdk`'s, none without either); for another Linux, with the C
 // library headers of the bundle its executables link, installed beside `kova`; for a browser, with
 // those of the user's Emscripten SDK, and for Windows, on any machine, with those of the user's
-// MinGW-style Clang, none without one; for Android, with those of the user's NDK; for another
+// MinGW-style Clang, none without one; for Android, with the NDK; for iOS, with Xcode; for another
 // system, with the reader's builtin headers alone, as the machine has none of its own (a `c.h` that
 // includes one is then left out of a check, `c_input`'s `headerless`).
 fn system_includes(
@@ -127,6 +132,14 @@ fn system_includes(
     }
     if t.os == c_table::Os.Android {
         return sdks.android.includes(arch_of(t), io)
+    }
+    if t.os == c_table::Os.Ios || t.os == c_table::Os.IosSimulator {
+        let sdk: ?IosSdk = sdks.ios_sdk(t, io)
+        if sdk != null {
+            out->push(joined(sdk.root, "usr/include"))
+            out->push(joined(sdk.root, "System/Library/Frameworks"))
+        }
+        return out
     }
     if t == here {
         match t.os {

@@ -98,6 +98,8 @@ pub struct FixSnapshot {
     // Printed order, with development warning flags even for a release check.
     pub diags: List<diag::Diagnostic>,
     pub sources: List<diag::Source>,
+    // An edit of a shared diagnostic must also pass on both SDKs.
+    paired: bool = false,
     // Whether an isolated numeric cast was reached and checked.
     pub cast_checked: bool = false,
     // The files with an error of the parse.
@@ -143,12 +145,15 @@ pub fn (before: mut FixSnapshot)->check_fixes(
     var apart = false
     for i in 0..<before.diags.len() {
         let d: diag::Diagnostic = before.diags[i]
-        let verified: bool = d.verify_edit != diag::VerifyEdit.None
+        let verified: bool = before.paired || d.verify_edit != diag::VerifyEdit.None
         if d.edit.len() == 0 || (!options.report && !verified) {
             continue
         }
         let overlays: ?SourceInputs = before.overlays_for(d)
         if overlays == null {
+            if before.paired {
+                before->untried(i)
+            }
             continue
         }
         let checked: ?FixSnapshot!host::FileFailure = checker->recheck(overlays, io)
@@ -159,7 +164,7 @@ pub fn (before: mut FixSnapshot)->check_fixes(
             if !verified {
                 return FixError.Uncheckable
             }
-            before.diags[i].edit = List<diag::Piece>.new()
+            before->untried(i)
             continue
         }
         let delta: FixDelta = before.trial_delta(i, checked, overlays)
@@ -172,7 +177,7 @@ pub fn (before: mut FixSnapshot)->check_fixes(
             (verified && (checked.stopped || checked.edit_unread(d, overlays)))
             || (d.verify_edit == diag::VerifyEdit.NumericCast && !checked.cast_checked)
         ) {
-            before.diags[i].edit = List<diag::Piece>.new()
+            before->untried(i)
             continue
         }
         if options.report {
@@ -270,10 +275,10 @@ fn (before: FixSnapshot).trial_delta(
         if original != null && before.match_fix_site(d, original, mut matched) {
             continue
         }
-        if original != null && before.was_unread(tried, d.file, original) {
+        if !before.paired && original != null && before.was_unread(tried, d.file, original) {
             continue
         }
-        if delta.first_error == null && !d.warning && d.name != "format" {
+        if delta.first_error == null && (!d.warning || before.paired) && d.name != "format" {
             delta.first_error = i
         }
         delta.left->push(i)
@@ -371,6 +376,7 @@ fn (before: FixSnapshot).match_fix_site(
             && old.name == d.name
             && old.line == coords.line
             && old.col == coords.col
+            && (old.only_on == null || old.only_on == d.only_on)
         ) {
             matched[i] = true
             return true
@@ -379,8 +385,21 @@ fn (before: FixSnapshot).match_fix_site(
     return false
 }
 
+// Takes back an edit whose trial says nothing for it. A failed trial on either SDK also rules out
+// advice to make that edit by hand.
+fn (before: mut FixSnapshot)->untried(index: usize) {
+    before.diags[index].edit = List<diag::Piece>.new()
+    if before.paired {
+        before.diags[index].fix = SDKS_DIFFER.clone()
+    }
+}
+
 fn (before: mut FixSnapshot)->reject_fix(index: usize, why: diag::Diagnostic) {
     let d: diag::Diagnostic = before.diags[index]
+    if before.paired {
+        before->untried(index)
+        return
+    }
     let cast_choice: bool = (
         d.verify_edit == diag::VerifyEdit.NumericCast && why.name == "cast-choice"
     )

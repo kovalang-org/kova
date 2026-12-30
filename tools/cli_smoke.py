@@ -68,6 +68,82 @@ def mobile_check(kova, work, env):
     result = check()
     assert not result.stdout and b'2 bodies checked' in result.stderr, result
 
+    # A pure iOS package needs one check. With C the two SDKs keep independent indexes,
+    # including when just one header changes or disappears.
+    env['PATH'] = '/nonexistent'
+    (root / 'kova.toml').write_text('name = "phone"\nversion = "1.0.0"\ntargets = ["ios-arm64"]\n')
+    c_source = device.read_text()
+    device.write_text('pub fn read() i32 {\n    return 1\n}\n')
+    assert check().stderr.count(b'bodies checked') == 1
+    # A link setting alone brings in no C declarations.
+    with (root / 'kova.toml').open('a') as f:
+        f.write('\n[c]\nlibs = ["z"]\n')
+    assert check().stderr.count(b'bodies checked') == 1
+    pure = device.read_text()
+    device.write_text(c_source)
+    (root / 'c.h').write_text('int read(void);\n')
+    assert check().stderr.count(b'bodies checked') == 2
+    device.write_text(pure)
+    assert check().stderr.count(b'bodies checked') == 1
+    # Seed both indexes from the C package, not a partial check against the pure package.
+    env['KOVA_INTERNAL_INDEX_DIR'] = str(work / 'ios-c-index')
+    device.write_text(c_source)
+    (root / 'c.h').write_text('#if TARGET_OS_SIMULATOR\n#include "src/sim.h"\n#else\nint read(void);\n#endif\n')
+    sim = root / 'src/sim.h'
+    sim.write_text('int read(void);\n')
+    assert not check().stdout
+    assert check().stderr.count(b'0 bodies checked') == 2
+    sim.write_text('long read(void);\n')
+    result = check()
+    assert b'on the iOS simulator' in result.stdout and b'on the iOS device' not in result.stdout, result
+    assert re.findall(rb'(\d+) bodies checked', result.stderr) == [b'0', b'1'], result
+    sim.write_text('#include <CoreGraphics/CoreGraphics.h>\n')
+    for _ in range(2):
+        result = check()
+        assert b'`iphonesimulator`' in result.stdout and b'`iphoneos`' not in result.stdout, result
+        assert b'phone: it imports `phone::device`' in result.stdout, result
+    sim.write_text('int read(void);\n')
+    assert not check().stdout
+
+    # The editor must wait for a trial even for an edit normally offered without one.
+    case = work / 'ios-editor'
+    shutil.copytree(ROOT / 'tests/cases/c-abi/err_c_ios', case)
+    with (case / 'kova.toml').open('a') as f:
+        f.write('targets = ["ios-arm64"]\n')
+    request = dict(job='check', target=str(case), open=[])
+
+    def worker(**options):
+        return json.loads(subprocess.check_output([kova, '--internal-lsp-worker'], cwd=case, env=env,
+                                                 input=json.dumps(dict(request, **options)).encode(), timeout=30))
+
+    errors = worker()['errors']
+    assert len(errors) == 7 and [e['name'] for e in errors if e['doubtful']] == ['missing-mut', 'optional-pointer'], errors
+    assert not any(e['edits'] for e in errors), errors
+    at = dict(path=str(case / 'src/edits.kova'), range=[0, 0, 18, 0])
+    fix, = worker(job='fixes', at=at)['fixes']
+    assert fix['error'] == 'optional-pointer', fix
+    row = json.loads(subprocess.check_output([kova, 'check', '--internal-check-batch', '.'], cwd=case, env=env,
+                                             input=b'\n', timeout=30))
+    assert row['status'] == 1 and row['codes'] == ['optional-pointer'] and '1 error, 6 warnings' in row['output'], row
+    release = subprocess.run([kova, 'check', '--release'], cwd=case, env=env, capture_output=True, timeout=30)
+    assert release.returncode == 1 and b'7 errors' in release.stdout, release
+
+    # Reporting a format error must not hide either SDK's proposed type.
+    types = work / 'ios-types'
+    shutil.copytree(ROOT / 'tests/cases/c-abi/dev_c_ios_types', types)
+    source = types / 'src/app.kova'
+    options = dict(target=str(types), platform='ios-arm64', names=True)
+    errors = worker(**options)['errors']
+    assert [e['name'] for e in errors] == ['untyped-local'] * 2 and not any(e['edits'] for e in errors), errors
+    at = dict(path=str(source), range=[5, 8, 5, 8])
+    text = source.read_text()
+    assert worker(**options, at=at, open=[dict(path=str(source), text=text)])['errors'] == errors
+    common = text.replace('c::width()', 'c::same()')
+    assert not worker(**options, at=at, open=[dict(path=str(source), text=common)])['errors']
+    source.write_text(text.replace('let n =', 'let n='))
+    release = subprocess.run([kova, 'check', '--target=ios-arm64', '--release'], cwd=types, env=env, capture_output=True, timeout=30)
+    assert release.returncode == 1 and release.stdout.count(b'error[untyped-local]') == 2, release
+
 
 def editor_worker(kova, work, env):
     root = work / 'editor'

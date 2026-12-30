@@ -385,3 +385,64 @@ test "an embed follows the first available file and validates even bytes past it
     r.number(p, null, names, true, 69, io)
     try fs::remove_tree(root, io)
 }
+
+test "an iOS header is cached by slice and only its own includes invalidate it" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let r: Reader = cached_reader(root, io)
+    try cache_write(dir, "c.h", r"""
+        #if TARGET_OS_SIMULATOR
+        #include "sim.h"
+        #import "sim.h"
+        #include "sim.h"
+        #else
+        #import "device.h"
+        #include "device.h"
+        #import "device.h"
+        #endif
+        """, io)
+    try cache_write(dir, "device.h", "struct item { int x; }; int device(void);\n", io)
+    try cache_write(dir, "sim.h", "struct item { long x; }; long sim(void);\n", io)
+    for round in 0..<3 {
+        if round == 2 {
+            try fs::remove("${root}/sim.h", io)
+            try cache_write(dir, "sim.h", "struct item { long x; }; long changed(void);\n", io)
+        }
+        for os in [c_table::Os.Ios, c_table::Os.IosSimulator] {
+            let t = c_table::Target{ arch: c_table::Arch.Arm64, os: os }
+            let result: HeaderRead = try r.read(t, "${root}/c.h", null, [], io)
+            testing::expect(result.table.errors().len() == 0)
+            testing::expect(result.hit == (round == 1 || (round == 2 && os == c_table::Os.Ios)))
+            let name: []u8 = result.table.bytes(result.table.functions()[0].name)
+            if os == c_table::Os.Ios {
+                testing::expect(name == "device".bytes())
+            } else if round == 2 {
+                testing::expect(name == "changed".bytes())
+            } else {
+                testing::expect(name == "sim".bytes())
+            }
+        }
+    }
+    try fs::remove_tree(root, io)
+}
+
+test "replacing just the simulator SDK in place invalidates its warm header" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try cache_write(dir, "c.h", "int read(void);\n", io)
+    for i, version in ["27.1", "27.1", "27.2", "27.2"] {
+        let r: Reader = cached_reader(root, io)
+        let found: std::Mutex<Map<String, ?IosSdk>> = r.sdks.ios
+        lock mut found {
+            found->put("iphoneos", IosSdk{ root: root.clone(), version: "27.1" })
+            found->put("iphonesimulator", IosSdk{ root: root.clone(), version: version.clone() })
+        }
+        for os in [c_table::Os.Ios, c_table::Os.IosSimulator] {
+            let t = c_table::Target{ arch: c_table::Arch.Arm64, os: os }
+            let result: HeaderRead = try r.read(t, "${root}/c.h", null, [], io)
+            testing::expect(result.table.errors().len() == 0)
+            testing::expect(result.hit == (i != 0 && (i != 2 || os == c_table::Os.Ios)))
+        }
+    }
+    try fs::remove_tree(root, io)
+}

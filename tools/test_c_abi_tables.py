@@ -13,6 +13,13 @@ class TablesTest(unittest.TestCase):
             with open(path) as f:
                 self.assertEqual(f.read(), c_abi_tables.table(conv), f'{conv}: rerun tools/c_abi_tables.py')
 
+    def test_ios_uses_the_apple_arm64_calling_convention(self):
+        with open(os.path.join(c_abi_tables.TABLES, 'apple_arm64.txt')) as f:
+            expected = f.read()
+        for triple in ('arm64-apple-ios17.4', 'arm64-apple-ios17.4-simulator'):
+            with self.subTest(triple=triple):
+                self.assertEqual(expected, c_abi_tables.table('apple_arm64', triple=triple))
+
     def test_a_bit_field_move_of_whole_bytes_is_followed(self):
         # Clang 18 and 19 write this for `lsr w10, w0, #16`, and later ones don't.
         m = c_abi_tables.arm_machine()

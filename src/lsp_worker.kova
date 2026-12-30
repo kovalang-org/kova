@@ -551,6 +551,9 @@ fn (r: WorkerRequest).check_open(
         trial.input.collect_types = r.job == lsp::WorkerJob.Check
         trial.input.tidy_file = name.clone()
     }
+    if build_for == target::IOS_ARM64 && r.job == lsp::WorkerJob.Check {
+        trial.input.collect_types = true
+    }
     trial.input.skip_format = true
     trial.input.batch = true
     var kept = CheckIndex{ .. }
@@ -611,13 +614,29 @@ fn (r: WorkerRequest).check_open(
                 return WorkerCheck{ .. }
             }
             if r.job == lsp::WorkerJob.Fixes {
-                if r.at != null && r.at.calls.len() != 0 && r.at.range.len() == 4 {
+                // A group of call edits is inferred from a single table of names. Only the
+                // individual actions below are checked against both iOS SDKs.
+                if (
+                    !snapshot.paired
+                    && r.at != null
+                    && r.at.calls.len() != 0
+                    && r.at.range.len() == 4
+                ) {
                     snapshot.call_actions(dir, files, r.at, mut actions)
                 }
                 if r.at == null || !snapshot->try_at(r.at, mut trial, io) {
                     return WorkerCheck{ .. }
                 }
                 trial.input.names_of = checker::NamesOf.Nobody
+            } else if snapshot.paired {
+                // Ask for a trial at the cursor before publishing either the edit or its advice.
+                for d in mut snapshot.diags {
+                    if d.edit.len() != 0 {
+                        d.verify_edit = diag::VerifyEdit.Compile
+                        d.fix = null
+                        d.std_query = ""
+                    }
+                }
             }
             suggest_std_matches(mut snapshot.diags, trial.assets.prefix, build_for.is_browser(), io)
             // Only a check that asked for local types in this whole file can rule out a rewrite.
@@ -776,6 +795,10 @@ fn (snapshot: FixSnapshot).worker_errors(
 ) List<WorkerError> {
     var out = List<WorkerError>.new()
     for d in snapshot.diags {
+        // A common type can be inserted on save. A disagreement needs a source change.
+        if d.name == checker::UNTYPED_LOCAL && d.only_on == null && d.edit.len() != 0 {
+            continue
+        }
         let name: String = diagnostic_path(dir, d.file, deps)
         var col: u32 = worker_col(d, snapshot.sources)
         if d.name == "c-header" && d.line == 1 && header_bom(name, files.get(name), io) {

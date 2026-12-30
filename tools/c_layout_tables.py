@@ -27,6 +27,7 @@ TABLES = ROOT / 'src/c_table/testdata'
 # MinGW's bit-fields are Microsoft's by GCC's default, which not every Clang has.
 TARGETS = {
     'windows-x86_64': ['--target=x86_64-w64-mingw32', '-mms-bitfields'],
+    'ios-arm64': ['--target=arm64-apple-ios17.4'],
     'android-arm64': ['--target=aarch64-linux-android29'],
     'android-x86_64': ['--target=x86_64-linux-android29'],
 }
