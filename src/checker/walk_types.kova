@@ -1,3 +1,4 @@
+import std
 import std::math
 import kova_compiler::ast
 import kova_compiler::checked
@@ -2084,20 +2085,22 @@ fn (s: mut Walk)->types_expr(
                         s->result_value(b, src, a, item, got)
                         return any
                     }
-                    if !b->inferred_item(got) {
+                    let storage: ItemStorage = b->inferred_item(got)
+                    if storage != ItemStorage.Value {
                         if s.running() {
                             s->stop_for(Stop.ArrayLiteral)
-                            if b.interface_type(got.base()) {
+                            if storage == ItemStorage.Interface {
                                 let name: String = b.table_type_name(got.base(), src)
-                                interface_array(
+                                interface_items(
                                     mut s.reports,
                                     src,
                                     a.expr(item).start,
                                     b.table_type_name(got, src),
+                                    true,
                                     name,
                                 )
                                 s->reported()
-                            } else {
+                            } else if storage == ItemStorage.Slice {
                                 s->slice_item(b, src, a.expr(item).start, got, items.len())
                             }
                         }
@@ -2105,11 +2108,13 @@ fn (s: mut Walk)->types_expr(
                     }
                     let cap: ?tables::RulesCapability = b.types.capability_of(got)
                     if s.running() && cap != null {
-                        s.reports->add(
+                        capability_items(
+                            mut s.reports,
                             src,
                             a.expr(item).start,
-                            "capability-place",
-                            cap.items_message(b.table_type_name(got, src)),
+                            b.table_type_name(got, src),
+                            true,
+                            cap.capability_type_name(),
                             cap.whole_fix(),
                         )
                         s->reported()
@@ -2155,6 +2160,7 @@ fn (s: mut Walk)->types_expr(
                 s->part(b, item, element, borrowed, i + 1 < items.len())
                 if (
                     s.reason.cannot_keep_value()
+                    && b.is_loaded_slice(got.base())
                     && s->slice_item(b, src, a.expr(item).start, got, items.len())
                 ) {
                     return any
@@ -2446,34 +2452,49 @@ fn (s: mut Walk)->slice_item(
     t: checked::Type,
     n: usize,
 ) bool {
-    if !b.is_loaded_slice(t.base()) || !b.display_ready(t, 0) {
+    if !b.display_ready(t, 0) {
         return false
     }
     let shown: String = b.table_type_name(t, src)
     let of: String = b.table_type_name(b.run_item(t.base()), src)
-    slice_array(mut s.reports, src, at, shown, "${n}", of)
+    slice_items(mut s.reports, src, at, shown, "${n}", of)
     s.refusal = s.reason
     return true
 }
 
+enum ItemStorage implements std::Equality {
+    Value,
+    Interface,
+    Slice,
+    Unknown,
+}
+
 // As for a written array type, an inferred item must be storable: not a view, and not an interface
 // value. Ownership was settled by the item.
-fn (b: mut BodyInput)->inferred_item(item: checked::Type) bool {
+fn (b: mut BodyInput)->inferred_item(item: checked::Type) ItemStorage {
     // Optionality belongs to the item, not to its storage category.
     let t: checked::Type = item.base()
     if t == checked::STRING || t == checked::BOOL || t.is_number() || t.is_lanes() {
-        return true
+        return ItemStorage.Value
     }
     let id: ?u32 = t.named_index()
     if id == null || !b.types.holds(id) {
-        return false
+        return ItemStorage.Unknown
     }
     let row: tables::TypeRow = b.types.row(id)
     if row.iface != null {
-        return false
+        return ItemStorage.Interface
     }
     let generic: ?u32 = row.generic
-    return generic == null || (b.types->demand(generic) != null && !b.types.is_slice(t))
+    if generic != null {
+        if b.types->demand(generic) == null {
+            return ItemStorage.Unknown
+        }
+        if b.types.is_slice(t) {
+            return ItemStorage.Slice
+        }
+    }
+    return ItemStorage.Value
 }
 
 fn (b: BodyInput).is_loaded_slice(t: checked::Type) bool {

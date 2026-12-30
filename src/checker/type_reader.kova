@@ -1071,10 +1071,10 @@ fn (c: mut Rules)->written_resolve(
     let of_fn: bool = (
         rest.starts_with("fn(")
         || rest.starts_with("c fn(")
-        || (rest.starts_with("[") && is_bracketed_fn(rest))
+        || (rest.starts_with("[") && brackets_of_fn(rest, 0, rest.len()))
     )
     if !of_fn {
-        let k: ?usize = result_bang(text)
+        let k: ?usize = top_bang(text, 0, text.len())
         if k != null {
             let v: String = strip_outer_parens(text[..<k])
             let e: String = strip_outer_parens(text[(k + 1)..])
@@ -1115,7 +1115,7 @@ fn (c: mut Rules)->written_resolve(
         return checked::ERR
     } else if rest.starts_with("Ptr<") && rest.ends_with(">") {
         let inner: String = rest[4..<(rest.len() - 1)]
-        if type_arg_count(inner) != 1 {
+        if arg_count(inner, 0, inner.len()) != 1 {
             let at: u32 = c.written_part_start(w, rest)
             tables::report(
                 mut c.diags,
@@ -1300,62 +1300,49 @@ fn (c: mut Rules)->written_variadic(
 }
 
 fn (c: mut Rules)->written_slice_of(t: checked::Type, at: u32) checked::Type!tables::BodyError {
+    if !try c->written_item(t, at, null) {
+        return checked::ERR
+    }
+    return try c->slice(t)
+}
+
+// As in Written.check_item, but ask through the body reader, only up to the first refusal.
+fn (c: mut Rules)->written_item(t: checked::Type, at: u32, length: ?String) bool!tables::BodyError {
     let type_reader: tables::SourceRef = c.input.source_ref
     let shown: String = try c->type_name_in(t, type_reader)
     if t.base().is_union() {
-        tables::report(
-            mut c.diags,
-            c.src,
-            at,
-            "result-place",
-            "a slice can't view items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
-            "test each result as it comes, and keep the values, or the errors, in a `List`",
-        )
-        return checked::ERR
+        result_items(mut c.diags, c.src, at, shown, length != null)
+        return false
     }
     if !c.src.in_std {
         let cap: ?tables::RulesCapability = try c->types_capability_in(t)
         if cap != null {
-            tables::report(
+            capability_items(
                 mut c.diags,
                 c.src,
                 at,
-                "capability-place",
-                "a slice can't view items of `${shown}`: `${cap.capability_type_name()}` is a capability, which only a parameter or a local holds, whole",
+                shown,
+                length != null,
+                cap.capability_type_name(),
                 cap.whole_fix(),
             )
-            return checked::ERR
+            return false
         }
     }
     let i: ?u32 = try c->iface_in(t)
     if i != null {
-        try c->stored_type_at(i)
         let row: tables::TypeRow = try c->stored_type_at(i)
-        let iface: String = c.spelled_in(row, c.input.source_ref)
-        tables::report(
-            mut c.diags,
-            c.src,
-            at,
-            "interface-place",
-            "a slice can't view items of `${shown}`: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
-            "view items of the type that implements `${iface}`, or of a type parameter, as `W` with `${any_of(iface)}` after the function's name",
-        )
-        return checked::ERR
+        let iface: String = c.spelled_in(row, type_reader)
+        interface_items(mut c.diags, c.src, at, shown, length != null, iface)
+        return false
     }
     let of: ?checked::Type = try c->slice_in(t)
     if of != null {
-        let item: String = try c->type_name_in(of, type_reader)
-        tables::report(
-            mut c.diags,
-            c.src,
-            at,
-            "view-place",
-            "a slice can't view items of `${shown}`: a slice is a view, which no list holds, so there are no items of it to view",
-            "view the lists that hold the items, `[]List<${item}>`: a list of lists is borrowed as one, and each of its lists as a `[]${item}`",
-        )
-        return checked::ERR
+        let name: String = try c->type_name_in(of, type_reader)
+        slice_items(mut c.diags, c.src, at, shown, length, name)
+        return false
     }
-    return try c->slice(t)
+    return true
 }
 
 fn (c: mut Rules)->written_array(
@@ -1363,7 +1350,6 @@ fn (c: mut Rules)->written_array(
     offset: usize,
     text: String,
 ) checked::Type!tables::BodyError {
-    let type_reader: tables::SourceRef = c.input.source_ref
     let hole: ?u64 = w.hole
     w.hole = null
     let close: ?usize = text.index_of("]")
@@ -1392,44 +1378,7 @@ fn (c: mut Rules)->written_array(
     if n == null || t == checked::ERR {
         return checked::ERR
     }
-    let shown: String = try c->type_name_in(t, type_reader)
-    if t.base().is_union() {
-        tables::report(
-            mut c.diags,
-            c.src,
-            at,
-            "result-place",
-            "an array can't hold items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
-            "test each result as it comes, and keep the values, or the errors, in the array",
-        )
-        return checked::ERR
-    }
-    if !c.src.in_std {
-        let cap: ?tables::RulesCapability = try c->types_capability_in(t)
-        if cap != null {
-            tables::report(
-                mut c.diags,
-                c.src,
-                at,
-                "capability-place",
-                cap.items_message(shown),
-                cap.whole_fix(),
-            )
-            return checked::ERR
-        }
-    }
-    let i: ?u32 = try c->iface_in(t)
-    if i != null {
-        try c->stored_type_at(i)
-        let row: tables::TypeRow = try c->stored_type_at(i)
-        let iface: String = c.spelled_in(row, c.input.source_ref)
-        interface_array(mut c.diags, c.src, at, shown, iface)
-        return checked::ERR
-    }
-    let of: ?checked::Type = try c->slice_in(t)
-    if of != null {
-        let name: String = try c->type_name_in(of, type_reader)
-        slice_array(mut c.diags, c.src, at, shown, len_text, name)
+    if !try c->written_item(t, at, len_text) {
         return checked::ERR
     }
     return try c->types_array(n, t)
@@ -1606,15 +1555,7 @@ fn (c: mut Rules)->written_generic(
         if colon != null {
             ok = false
             let at: u32 = c.written_part_start(w, arg)
-            let param: String = arg[..<colon]
-            tables::report(
-                mut c.diags,
-                c.src,
-                at,
-                "constraint-place",
-                "a constraint, as `${arg}` here, is written where the type parameter is declared, or after the type of the value a function attached to a generic type is declared on, which adds one",
-                "write `${param}` here, and the constraint after `${param}` where it is declared, as in `<${arg}>`",
-            )
+            constraint_argument(mut c.diags, c.src, at, arg, arg[..<colon])
         }
         let t: checked::Type = try c->written_resolve(mut w, pos, arg[..<(colon ?? arg.len())])
         args.texts->push(arg.clone())
@@ -1631,14 +1572,7 @@ fn (c: mut Rules)->written_generic(
             }
             let shown: String = try c->type_name_in(item, type_reader)
             let at: u32 = c.written_part_start(w, arg)
-            tables::report(
-                mut c.diags,
-                c.src,
-                at,
-                "view-place",
-                "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${name}` may hold what it is given",
-                "give the items' owner, `List<${shown}>`, and `.clone()` of each slice",
-            )
+            slice_argument(mut c.diags, c.src, at, arg, name, shown)
             continue
         }
         if !c.src.in_std {
@@ -1646,12 +1580,12 @@ fn (c: mut Rules)->written_generic(
             if cap != null {
                 ok = false
                 let at: u32 = c.written_part_start(w, arg)
-                tables::report(
+                capability_argument(
                     mut c.diags,
                     c.src,
                     at,
-                    "capability-place",
-                    "a type argument can't be `${arg}`: `${cap.capability_type_name()}` is a capability, which only a parameter or a local holds",
+                    arg,
+                    cap.capability_type_name(),
                     cap.pass_fix(),
                 )
                 continue
@@ -1660,43 +1594,20 @@ fn (c: mut Rules)->written_generic(
         let i: ?u32 = try c->iface_in(t)
         if i != null {
             ok = false
-            try c->stored_type_at(i)
             let row: tables::TypeRow = try c->stored_type_at(i)
             let iface: String = c.spelled_in(row, c.input.source_ref)
-            let what: String
-            if iface == std_iface_name(tables::FORMAT_TAG) {
-                what = "of any type"
-            } else {
-                what = "constrained by it"
-            }
             let at: u32 = c.written_part_start(w, arg)
-            tables::report(
-                mut c.diags,
-                c.src,
-                at,
-                "interface-place",
-                "a type argument can't be ${diag::an(arg)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
-                "give the type that implements `${iface}`, or a type parameter ${what}, as `W` in `${any_of(iface)}`",
-            )
+            interface_argument(mut c.diags, c.src, at, arg, iface)
         } else if t.base().is_union() {
             ok = false
             let b: checked::Type = t.base()
             let err: String = try c->type_name_in(b.union_error(), type_reader)
-            let fix: String
-            if b.union_value() == checked::VOID {
-                fix = "give the error, `?${err}`"
-            } else {
-                fix = "give the value's type, `${try c->type_name_in(b.union_value(), type_reader)}`, or the error's, `?${err}`"
+            var value: ?String = null
+            if b.union_value() != checked::VOID {
+                value = try c->type_name_in(b.union_value(), type_reader)
             }
             let at: u32 = c.written_part_start(w, arg)
-            tables::report(
-                mut c.diags,
-                c.src,
-                at,
-                "result-place",
-                "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
-                own fix,
-            )
+            result_argument(mut c.diags, c.src, at, arg, err, value)
         }
     }
     let at: u32 = c.written_part_start(w, name)
@@ -2404,98 +2315,12 @@ fn (w: RulesWkey).written_inner_start(offset: ?usize, part: String) ?u32 {
 }
 
 fn (c: Rules).written_part_start(w: RulesWkey, name: String) u32 {
-    let text: String = c.src.text
-    var i: usize = usize(w.start)
-    for i <= text.len() {
-        let p: ?usize = text[i..].index_of(name)
-        if p == null {
-            break
-        }
-        let k: usize = i + p
-        i = k + 1
-        let end: usize = k + name.len()
-        if end < text.len() && lexer::is_ident_char(text[end]) {
-            continue
-        }
-        if k > 0 && lexer::is_ident_char(text[k - 1]) {
-            continue
-        }
-        return u32(k)
-    }
-    return w.start
-}
-
-fn type_arg_count(inner: String) usize {
-    var n: usize = 1
-    var depth: usize = 0
-    for ch in inner.bytes() {
-        match ch {
-            '<', '(' => depth += 1
-            '>', ')' => depth -= 1
-            ',' => {
-                if depth == 0 {
-                    n += 1
-                }
-            }
-            _ => {}
-        }
-    }
-    return n
-}
-
-fn is_bracketed_fn(text: String) bool {
-    var i: usize = 0
-    for i < text.len() {
-        if text[i] == '?' {
-            i += 1
-        } else if text[i] == '[' {
-            let end: ?usize = text[i..].index_of("]")
-            if end == null {
-                return false
-            }
-            i += end + 1
-        } else {
-            break
-        }
-    }
-    return text[i..].starts_with("fn(")
-}
-
-fn result_bang(text: String) ?usize {
-    var depth: usize = 0
-    for k, ch in text.bytes() {
-        match ch {
-            '(', '<' => depth += 1
-            ')', '>' => depth -= 1
-            '!' => {
-                if depth == 0 {
-                    return k
-                }
-            }
-            _ => {}
-        }
-    }
-    return null
+    return spelling_start(c.src, w.start, name)
 }
 
 fn strip_outer_parens(text: String) String in text {
-    if text.len() < 2 || !text.starts_with("(") || !text.ends_with(")") {
-        return text
-    }
-    var depth: usize = 0
-    for k, ch in text.bytes() {
-        match ch {
-            '(' => depth += 1
-            ')' => {
-                depth -= 1
-                if depth == 0 && k + 1 < text.len() {
-                    return text
-                }
-            }
-            _ => {}
-        }
-    }
-    return text[1..<(text.len() - 1)]
+    let inner: [2]usize = unparen(text, 0, text.len())
+    return text[inner[0]..<inner[1]]
 }
 
 fn (c: mut Rules)->self_type(at: u32, iface: ?String, on_self: bool) {

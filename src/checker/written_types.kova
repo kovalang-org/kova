@@ -327,12 +327,14 @@ fn arg_count(text: String, a: usize, b: usize) usize {
     return n
 }
 
-// Where the part `[a, b)` of the spelling starts in the source: its first occurrence there as a
-// whole word from the type's start, else the type's.
 fn (w: Written).part_start(src: diag::Source, a: usize, b: usize) u32 {
-    let part: String = w.text[a..<b]
+    return spelling_start(src, w.start, w.text[a..<b])
+}
+
+// The first whole word from the type's start, or the start itself if not found.
+fn spelling_start(src: diag::Source, start: u32, part: String) u32 {
     let text: String = src.text
-    var i = usize(w.start)
+    var i = usize(start)
     for i + part.len() <= text.len() {
         let found: ?usize = text[i..].index_of(part)
         if found == null {
@@ -347,7 +349,7 @@ fn (w: Written).part_start(src: diag::Source, a: usize, b: usize) u32 {
         }
         i = k + 1
     }
-    return w.start
+    return start
 }
 
 // Where `[a, b)` stands, as an offset from the type's start.
@@ -1141,6 +1143,101 @@ fn Written.check_arity(
     return checked::ERR
 }
 
+fn constraint_argument(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    param: String,
+) {
+    diags->add(
+        src,
+        at,
+        "constraint-place",
+        "a constraint, as `${arg}` here, is written where the type parameter is declared, or after the type of the value a function attached to a generic type is declared on, which adds one",
+        "write `${param}` here, and the constraint after `${param}` where it is declared, as in `<${arg}>`",
+    )
+}
+
+fn slice_argument(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    name: String,
+    shown: String,
+) {
+    diags->add(
+        src,
+        at,
+        "view-place",
+        "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${name}` may hold what it is given",
+        "give the items' owner, `List<${shown}>`, and `.clone()` of each slice",
+    )
+}
+
+fn capability_argument(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    cap: String,
+    fix: own String,
+) {
+    diags->add(
+        src,
+        at,
+        "capability-place",
+        "a type argument can't be `${arg}`: `${cap}` is a capability, which only a parameter or a local holds",
+        own fix,
+    )
+}
+
+fn interface_argument(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    iface: String,
+) {
+    let what: String
+    if iface == std_iface_name(tables::FORMAT_TAG) {
+        what = "of any type"
+    } else {
+        what = "constrained by it"
+    }
+    diags->add(
+        src,
+        at,
+        "interface-place",
+        "a type argument can't be ${diag::an(arg)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+        "give the type that implements `${iface}`, or a type parameter ${what}, as `W` in `${any_of(iface)}`",
+    )
+}
+
+fn result_argument(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    err: String,
+    value: ?String,
+) {
+    let fix: String
+    if value == null {
+        fix = "give the error, `?${err}`"
+    } else {
+        fix = "give the value's type, `${value}`, or the error's, `?${err}`"
+    }
+    diags->add(
+        src,
+        at,
+        "result-place",
+        "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
+        own fix,
+    )
+}
+
 // `name<inner>`: a name with type arguments separated by `, `.
 fn (w: mut Written)->generic(
     a: usize,
@@ -1177,39 +1274,24 @@ fn (w: mut Written)->generic(
         }
         let arg_start: usize = from
         from = k + 2
-        var colon: ?usize = null
-        for j in arg_start..<end {
-            if j + 1 < end && w.text[j] == ':' && w.text[j + 1] == ' ' {
-                colon = j
-                break
-            }
-        }
-        let arg_end: usize
+        let written: String = w.text[arg_start..<end]
+        let colon: ?usize = written.index_of(": ")
         if colon != null {
             ok = false
-            let arg: String = w.text[arg_start..<end]
-            let bare: String = w.text[arg_start..<colon]
-            diags->add(
-                src,
-                w.part_start(src, arg_start, end),
-                "constraint-place",
-                "a constraint, as `${arg}` here, is written where the type parameter is declared, or after the type of the value a function attached to a generic type is declared on, which adds one",
-                "write `${bare}` here, and the constraint after `${bare}` where it is declared, as in `<${arg}>`",
-            )
-            arg_end = colon
-        } else {
-            arg_end = end
+            let at: u32 = w.part_start(src, arg_start, end)
+            constraint_argument(mut diags, src, at, written, written[..<colon])
         }
         let t: checked::Type = w->resolve(
             arg_start,
-            arg_end,
+            arg_start + (colon ?? written.len()),
             src,
             scope,
             mut names,
             mut store,
             mut diags,
         )
-        texts->push(w.text[arg_start..<end].clone())
+        let arg: String = w.text[arg_start..<end]
+        texts->push(arg.clone())
         types->push(t)
         if t == checked::ERR {
             ok = false
@@ -1217,63 +1299,34 @@ fn (w: mut Written)->generic(
         }
         let base: checked::Type = t.base()
         let item: ?checked::Type = store.slice_item(base)
-        let arg: String = w.text[arg_start..<end]
         if item != null {
             ok = false
-            diags->add(
-                src,
-                w.part_start(src, arg_start, end),
-                "view-place",
-                "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${w.text[a..<lt]}` may hold what it is given",
-                "give the items' owner, `List<${store.type_name(item)}>`, and `.clone()` of each slice",
-            )
+            let at: u32 = w.part_start(src, arg_start, end)
+            slice_argument(mut diags, src, at, arg, w.text[a..<lt], store.type_name(item))
             continue
         }
         let cap: ?String = store.written_capability(t, src)
         if cap != null {
             ok = false
-            diags->add(
-                src,
-                w.part_start(src, arg_start, end),
-                "capability-place",
-                "a type argument can't be `${arg}`: `${cap}` is a capability, which only a parameter or a local holds",
-                capability_pass_fix(cap),
-            )
+            let at: u32 = w.part_start(src, arg_start, end)
+            capability_argument(mut diags, src, at, arg, cap, capability_pass_fix(cap))
             continue
         }
         let ii: ?u32 = store.iface_in(t)
         if ii != null {
             ok = false
             let iface: String = store.row(ii).spelled_in(src, store)
-            let bound: String
-            if iface == "std::Format" {
-                bound = "of any type"
-            } else {
-                bound = "constrained by it"
-            }
-            diags->add(
-                src,
-                w.part_start(src, arg_start, end),
-                "interface-place",
-                "a type argument can't be ${diag::an(arg)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
-                "give the type that implements `${iface}`, or a type parameter ${bound}, as `W` in `${any_of(iface)}`",
-            )
+            let at: u32 = w.part_start(src, arg_start, end)
+            interface_argument(mut diags, src, at, arg, iface)
         } else if base.is_union() {
             ok = false
-            let e: String = store.type_name(base.union_error())
-            let fix: String
-            if base.union_value() == checked::VOID {
-                fix = "give the error, `?${e}`"
-            } else {
-                fix = "give the value's type, `${store.type_name(base.union_value())}`, or the error's, `?${e}`"
+            let err: String = store.type_name(base.union_error())
+            var value: ?String = null
+            if base.union_value() != checked::VOID {
+                value = store.type_name(base.union_value())
             }
-            diags->add(
-                src,
-                w.part_start(src, arg_start, end),
-                "result-place",
-                "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
-                own fix,
-            )
+            let at: u32 = w.part_start(src, arg_start, end)
+            result_argument(mut diags, src, at, arg, err, value)
         }
     }
     // Keep name and arity diagnostics even when an argument has been refused.
@@ -1678,51 +1731,7 @@ fn Written.slice_of(
     store: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    let shown: String = store.type_name(item)
-    if item.base().is_union() {
-        diags->add(
-            src,
-            at,
-            "result-place",
-            "a slice can't view items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
-            "test each result as it comes, and keep the values, or the errors, in a `List`",
-        )
-        return checked::ERR
-    }
-    let cap: ?String = store.written_capability(item, src)
-    if cap != null {
-        diags->add(
-            src,
-            at,
-            "capability-place",
-            "a slice can't view items of `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, whole",
-            capability_take_fix(cap),
-        )
-        return checked::ERR
-    }
-    let iface: ?u32 = store.iface_in(item)
-    if iface != null {
-        let name: String = store.type_name(checked::Type.of_named(iface))
-        tables::report(
-            mut diags,
-            src,
-            at,
-            "interface-place",
-            "a slice can't view items of `${shown}`: an interface value is a borrow of a value that implements `${name}`, which only a parameter holds",
-            "view items of the type that implements `${name}`, or of a type parameter, as `W` with `${any_of(name)}` after the function's name",
-        )
-        return checked::ERR
-    }
-    let viewed: ?checked::Type = store.slice_in(item)
-    if viewed != null {
-        let of: String = store.type_name(viewed)
-        diags->add(
-            src,
-            at,
-            "view-place",
-            "a slice can't view items of `${shown}`: a slice is a view, which no list holds, so there are no items of it to view",
-            "view the lists that hold the items, `[]List<${of}>`: a list of lists is borrowed as one, and each of its lists as a `[]${of}`",
-        )
+    if !Written.check_item(item, at, null, src, store, mut diags) {
         return checked::ERR
     }
     return store->slice(item)
@@ -1945,73 +1954,140 @@ fn (w: mut Written)->array(
     if item == checked::ERR {
         return checked::ERR
     }
-    let shown: String = store.type_name(item)
-    if item.base().is_union() {
-        diags->add(
-            src,
-            at,
-            "result-place",
-            "an array can't hold items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
-            "test each result as it comes, and keep the values, or the errors, in the array",
-        )
-        return checked::ERR
-    }
-    let cap: ?String = store.written_capability(item, src)
-    if cap != null {
-        diags->add(
-            src,
-            at,
-            "capability-place",
-            "an array can't hold items of `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, whole",
-            capability_take_fix(cap),
-        )
-        return checked::ERR
-    }
-    let iface: ?u32 = store.iface_in(item)
-    if iface != null {
-        let name: String = store.type_name(checked::Type.of_named(iface))
-        interface_array(mut diags, src, at, shown, name)
-        return checked::ERR
-    }
-    let viewed: ?checked::Type = store.slice_in(item)
-    if viewed != null {
-        let of: String = store.type_name(viewed)
-        slice_array(mut diags, src, at, shown, len_text, of)
+    if !Written.check_item(item, at, len_text, src, store, mut diags) {
         return checked::ERR
     }
     return store->array(n, item)
 }
 
-fn interface_array(
+// A slice has no length spelling. An array keeps even `_` for the suggested replacement.
+fn Written.check_item(
+    item: checked::Type,
+    at: u32,
+    length: ?String,
+    src: diag::Source,
+    store: tables::TypeStore,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let shown: String = store.type_name(item)
+    if item.base().is_union() {
+        result_items(mut diags, src, at, shown, length != null)
+        return false
+    }
+    let cap: ?String = store.written_capability(item, src)
+    if cap != null {
+        capability_items(mut diags, src, at, shown, length != null, cap, capability_take_fix(cap))
+        return false
+    }
+    let iface: ?u32 = store.iface_in(item)
+    if iface != null {
+        let name: String = store.type_name(checked::Type.of_named(iface))
+        interface_items(mut diags, src, at, shown, length != null, name)
+        return false
+    }
+    let viewed: ?checked::Type = store.slice_in(item)
+    if viewed != null {
+        let of: String = store.type_name(viewed)
+        slice_items(mut diags, src, at, shown, length, of)
+        return false
+    }
+    return true
+}
+
+fn item_action(array: bool) String {
+    if array {
+        return "an array can't hold"
+    }
+    return "a slice can't view"
+}
+
+fn result_items(
     diags: mut diag::DiagnosticList,
     src: diag::Source,
     at: u32,
     shown: String,
-    name: String,
+    array: bool,
+) {
+    let where: String
+    if array {
+        where = "the array"
+    } else {
+        where = "a `List`"
+    }
+    diags->add(
+        src,
+        at,
+        "result-place",
+        "${item_action(array)} items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
+        "test each result as it comes, and keep the values, or the errors, in ${where}",
+    )
+}
+
+fn capability_items(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    shown: String,
+    array: bool,
+    cap: String,
+    fix: own String,
 ) {
     diags->add(
         src,
         at,
-        "interface-place",
-        "an array can't hold items of `${shown}`: an interface value is a borrow of a value that implements `${name}`, which only a parameter holds",
-        "hold items of the type that implements `${name}`, or of an enum with a variant for each such type",
+        "capability-place",
+        "${item_action(array)} items of `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, whole",
+        own fix,
     )
 }
 
-fn slice_array(
+fn interface_items(
     diags: mut diag::DiagnosticList,
     src: diag::Source,
     at: u32,
     shown: String,
-    len_text: String,
+    array: bool,
+    name: String,
+) {
+    let fix: String
+    if array {
+        fix = "hold items of the type that implements `${name}`, or of an enum with a variant for each such type"
+    } else {
+        fix = "view items of the type that implements `${name}`, or of a type parameter, as `W` with `${any_of(name)}` after the function's name"
+    }
+    diags->add(
+        src,
+        at,
+        "interface-place",
+        "${item_action(array)} items of `${shown}`: an interface value is a borrow of a value that implements `${name}`, which only a parameter holds",
+        own fix,
+    )
+}
+
+fn slice_items(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    shown: String,
+    length: ?String,
     of: String,
 ) {
+    if length == null {
+        diags->add(
+            src,
+            at,
+            "view-place",
+            "a slice can't view items of `${shown}`: a slice is a view, which no list holds, so there are no items of it to view",
+            "view the lists that hold the items, `[]List<${of}>`: a list of lists is borrowed as one, and each of its lists as a `[]${of}`",
+        )
+        return
+    }
     diags->add(
         src,
         at,
         "view-place",
         "an array can't hold slices, `${shown}`: a slice is a view of items another value holds, and an array holds what it owns",
-        "hold the items' owners, `[${len_text}]List<${of}>`, and give each `.clone()` of its slice",
+        "hold the items' owners, `[${length}]List<${of}>`, and give each `.clone()` of its slice",
     )
 }
 
