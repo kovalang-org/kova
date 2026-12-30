@@ -2940,6 +2940,14 @@ fn recordSpec(p: *Parser) Error!QualType {
 
     try p.recordDecls();
 
+    // kova: a nested definition may have completed this very tag while
+    // its outer definition still looked like a forward declaration.
+    if (maybe_ident) |ident| {
+        if (qt.getRecord(p.comp).?.layout != null) {
+            try p.err(ident, .redefinition, .{p.tokSlice(ident)});
+        }
+    }
+
     const fields = p.record_buf.items[record_buf_top..];
 
     if (p.record.flexible_field) |some| {
@@ -4335,6 +4343,11 @@ fn paramDecls(p: *Parser) Error!?[]Type.Func.Param {
     // TODO warn about visibility of types declared here
     try p.syms.pushScope(p);
     defer p.syms.popScope();
+
+    // kova: declarations in a parameter list belong to its scope, not
+    // the surrounding record or file. The parameters retain their types.
+    const decl_buf_top = p.decl_buf.items.len;
+    defer p.decl_buf.items.len = decl_buf_top;
 
     // Clearing the param buf is handled in directDeclarator.
     const param_buf_top = p.param_buf.items.len;

@@ -967,3 +967,104 @@ test "array parameter brackets qualify the pointer, not what C can write" {
         t.pointee(id, true)
     }
 }
+
+test "a tag defined inside a record has its own layout but a forward tag does not" {
+    let text = r"""
+        struct a {
+            char pad;
+            struct b { int x; } m;
+            struct { union u { int y; struct missing *p; } item; } extra;
+        };
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    let a: Record = t.named(t.records(), "struct a")
+    t.expect_record(a.fields[1].type_, "struct b")
+    testing::expect(a.fields[1].offset_bits == 32)
+    let b: Record = t.named(t.records(), "struct b")
+    testing::expect(b.size == 4 && b.alignment == 4)
+    t.expect_text(b.fields[0].name, "x")
+    let u: Record = t.named(t.records(), "union u")
+    testing::expect(u.union_ && u.fields.len() == 2)
+    for row in t.records() {
+        testing::expect(t.bytes(row.name) != "struct missing".bytes())
+    }
+}
+
+test "a callback parameter's private tag cannot complete a file-scope tag" {
+    let text = r"""
+        struct hidden;
+        struct callbacks {
+            struct result { int x; } (*call)(struct hidden { int y; } *);
+        };
+        struct hidden *get(void);
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    testing::expect(t.named(t.records(), "struct result").size == 4)
+    for row in t.records() {
+        testing::expect(t.bytes(row.name) != "struct hidden".bytes())
+    }
+}
+
+test "conflicting nested definitions are still C errors" {
+    for text in [
+        "struct a { struct b { int x; } m; }; struct c { struct b { long y; } n; };",
+        "struct a { struct a { int x; } m; };",
+        "struct a; struct a { union u { struct a { long y; } m; } n; };",
+    ] {
+        let t: Table = try Request{
+            target: fixture_target(),
+            path: "c.h",
+            text: List<u8>.from(text),
+            ..
+        }.read()
+        testing::expect(t.errors().len() > 0)
+    }
+}
+
+test "a nested definition completes a tag once, independently of the field declarator" {
+    let text = r"""
+        struct item;
+        typedef struct item Item;
+        struct before { Item *p; };
+        typedef struct {
+            union payload {
+                struct item { int x; } items[2];
+                struct link { struct link *next; } *head;
+            } data;
+        } Box;
+        struct after { Item value; };
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    let names: [_]String = [
+        "struct before",
+        "struct item",
+        "struct link",
+        "union payload",
+        "Box",
+        "struct after",
+    ]
+    testing::expect(t.records().len() == names.len())
+    for i, name in names {
+        t.expect_text(t.records()[i].name, name)
+    }
+    testing::expect(t.named(t.records(), "struct item").size == 4)
+    testing::expect(t.named(t.records(), "Box").size == 8)
+}

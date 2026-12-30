@@ -103,6 +103,8 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
 29. `aro/Compilation.zig`, `FindInclude`: a quoted relative include within a framework inherits its umbrella
     for subframework lookup. `generateSystemDefines` defines the 16-byte compare-and-swap macro for cx16.
 30. `aro/Parser.zig`, `usesIntrinsics`: also recognise Neon calls in inline bodies on arm64.
+31. `aro/Parser.zig`: keep declarations inside a parameter list out of the enclosing declaration list,
+    and reject a record definition nested inside a definition of the same tag.
 
 Four builtin headers are Kova's: `include/arm_neon.h`, `include/immintrin.h`, under each name a program may include for some of the intrinsics,
 `include/mm_malloc.h` and `include/cpuid.h`. They stand for the C compiler's own: a new Clang's are written with built-ins that Aro doesn't know.

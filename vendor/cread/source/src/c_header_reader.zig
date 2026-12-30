@@ -404,12 +404,7 @@ const Reader = struct {
                 try r.table.typedefs.put(r.arena, name, .{ .type = t, .c_type = try r.spelled(td.qt, null), .at = r.where(i) });
                 if (anon != null and std.mem.eql(u8, anon.?, name)) try r.record(td.qt, name, name, i);
             },
-            .struct_decl, .union_decl => |c| {
-                const rec = c.container_qt.getRecord(comp) orelse continue;
-                if (rec.isAnonymous(comp)) continue;
-                const spelling = try r.spelled(c.container_qt.unqualified(), null);
-                try r.record(c.container_qt, spelling, spelling, i);
-            },
+            .struct_decl, .union_decl => |c| try r.recordDecl(i, c),
             .enum_decl => |c| try r.enumConstants(i, c),
             .variable => |v| {
                 if (std.mem.eql(u8, comp.getSource(i.loc(tree).id).path, probe_path)) continue;
@@ -469,6 +464,19 @@ const Reader = struct {
             } else _ = r.table.functions.swapRemove(name);
             if (if (target) |t| r.table.globals.get(t) else null) |g| try r.table.globals.put(r.arena, name, g);
         }
+    }
+
+    fn recordDecl(r: *Reader, i: Node.Index, c: Node.ContainerDecl) error{ OutOfMemory, WriteFailed }!void {
+        // Aro nests these declarations under the enclosing record, even an
+        // anonymous one. In C their tags are visible at file scope too.
+        for (c.fields) |node| switch (node.get(r.tree)) {
+            .struct_decl, .union_decl => |nested| try r.recordDecl(node, nested),
+            else => {},
+        };
+        const rec = c.container_qt.getRecord(r.comp) orelse return;
+        if (rec.isAnonymous(r.comp)) return;
+        const spelling = try r.spelled(c.container_qt.unqualified(), null);
+        try r.record(c.container_qt, spelling, spelling, i);
     }
 
     /// Records the struct or union `qt` as `spelling`, which C writes as `c_type` (see
