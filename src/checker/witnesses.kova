@@ -5,7 +5,6 @@
 
 import std
 import std::mem
-import kova_compiler::ast
 import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::diag
@@ -71,14 +70,6 @@ pub struct WitnessTable {
     pub dispatch: List<u32> = List<u32>.new(),
 }
 
-// The table selected for one borrow in a concrete instance. The checked template remains symbolic
-// and is shared by all instances.
-pub struct WitnessSelection implements std::Equality {
-    pub iface: u32,
-    pub impl: checked::Type,
-    pub table: u32,
-}
-
 // One discovery slot, keyed by the template and its ordered type arguments.
 pub struct WitnessInstance {
     pub signature: usize,
@@ -86,7 +77,6 @@ pub struct WitnessInstance {
     same_hash: ?usize = null,
     // A diagnostic-only instance is checked but not emitted or keyed.
     pub reached: bool,
-    pub selections: checked::Range = checked::Range{ .. },
     pub body: ?checked::BodyId = null,
     pub gap: ?InstanceGap = null,
     pub result: ?checked::Type = null,
@@ -148,7 +138,6 @@ pub struct WitnessReplay {
     type_words: List<checked::Type> = List<checked::Type>.new(),
     by_argument: Map<[2]u64, usize> = Map<[2]u64, usize>.new(),
     pending: List<usize> = List<usize>.new(),
-    selections: List<WitnessSelection> = List<WitnessSelection>.new(),
     resolved_calls: List<ResolvedWitnessCall> = List<ResolvedWitnessCall>.new(),
     held: HeldTypes = HeldTypes{ .. },
     pending_types: List<u32> = List<u32>.new(),
@@ -211,37 +200,6 @@ fn (w: mut WitnessReplay)->note_c_addresses(
             w.c_targets->put(cb.symbol.clone(), cb.func)
         }
         w.noted_callbacks[i] = callbacks.len()
-    }
-}
-
-// Register the interfaces whose base tables are known to be empty.
-pub fn (w: mut WitnessReplay)->note_interfaces(
-    file: ast::File,
-    file_index: u32,
-    types: tables::TypeStore,
-    sigs: []tables::PublishedSignature,
-) {
-    for sig in sigs {
-        let owner: ?u32 = sig.owner
-        if (
-            sig.kind != tables::SignatureKind.Dispatch
-            || owner == null
-            || w.flat_interfaces.contains(owner)
-        ) {
-            continue
-        }
-        let row: tables::TypeRow = types.row(owner)
-        match row.src {
-            tables::SourceRef.File => {
-                if row.src.index == file_index {
-                    let decl: ?ast::Interface = tables::declared_iface(file, row.name_start.at())
-                    if decl != null && decl.extends_.len() == 0 {
-                        w.flat_interfaces->add(owner)
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -929,7 +887,6 @@ fn (w: mut WitnessReplay)->visit_instances(
             w.instances[next].result = concrete
             w->hold_type(concrete)
         }
-        let start: u32 = u32(w.selections.len())
         let calls: u32 = u32(w.resolved_calls.len())
         let run: checked::Range = w.rows[f.signature].demands
         var targets = Map<u64, u32>.new()
@@ -994,7 +951,6 @@ fn (w: mut WitnessReplay)->visit_instances(
                         w.arguments(f.type_args),
                     )
                     let table: u32 = w->table_for(types, sigs, d.iface, impl, f.reached)
-                    w.selections->push(WitnessSelection{ iface: d.iface, impl: impl, table: table })
                     let site: ?checked::ExprId = d.site
                     if f.reached {
                         if (
@@ -1033,10 +989,6 @@ fn (w: mut WitnessReplay)->visit_instances(
         w.instances[next].calls = checked::Range{
             start: calls,
             len: u32(w.resolved_calls.len()) - calls,
-        }
-        w.instances[next].selections = checked::Range{
-            start: start,
-            len: u32(w.selections.len()) - start,
         }
         if !f.reached {
             continue
@@ -1243,44 +1195,6 @@ pub fn (w: WitnessReplay).resolved_call_rows(f: WitnessInstance) []ResolvedWitne
     return w.resolved_calls[usize(f.calls.start)..<usize(f.calls.start + f.calls.len)]
 }
 
-pub fn (w: WitnessReplay).selection_rows(r: checked::Range) []WitnessSelection in w {
-    return w.selections[usize(r.start)..<usize(r.start + r.len)]
-}
-
-pub fn (w: WitnessReplay).has_instance_calls(signature: usize) bool {
-    let run: checked::Range = w.rows[signature].demands
-    for k in run.start..<(run.start + run.len) {
-        let d: WitnessDemand = w.demands[usize(k)]
-        match d {
-            WitnessDemand.Call => {
-                if d.call.type_args.len != 0 {
-                    return true
-                }
-            }
-            _ => {}
-        }
-    }
-    return false
-}
-
-// Direct calls of the input tree, in specialization order, including repeats.
-pub fn (w: WitnessReplay).call_sites(signature: usize) List<WitnessCall> {
-    var sites = List<WitnessCall>.new()
-    let run: checked::Range = w.rows[signature].demands
-    for k in run.start..<(run.start + run.len) {
-        let d: WitnessDemand = w.demands[usize(k)]
-        match d {
-            WitnessDemand.Call => {
-                if d.call.loc != null {
-                    sites->push(d.call)
-                }
-            }
-            _ => {}
-        }
-    }
-    return sites
-}
-
 // Bucket by slot and the ordered words; check every candidate's whole key.
 fn instance_hash(slot: u32, args: []checked::Type) [2]u64 {
     var hash: u64 = 0
@@ -1304,26 +1218,6 @@ fn (w: WitnessReplay).find_instance(key: [2]u64, args: []checked::Type) ?usize {
 
 pub fn (w: WitnessReplay).instance_index(slot: u32, args: []checked::Type) ?usize {
     return w.find_instance(instance_hash(slot, args), args)
-}
-
-// Borrow sites of an input tree, in specialization order. This reads no table IDs: callers may
-// inspect those separately when comparing a receipt.
-pub fn (w: WitnessReplay).borrow_sites(signature: usize) List<checked::ExprId> {
-    var sites = List<checked::ExprId>.new()
-    let run: checked::Range = w.rows[signature].demands
-    for k in run.start..<(run.start + run.len) {
-        let d: WitnessDemand = w.demands[usize(k)]
-        match d {
-            WitnessDemand.Borrow => {
-                let site: ?checked::ExprId = d.site
-                if site != null {
-                    sites->push(site)
-                }
-            }
-            _ => {}
-        }
-    }
-    return sites
 }
 
 fn (w: mut WitnessReplay)->table_for(

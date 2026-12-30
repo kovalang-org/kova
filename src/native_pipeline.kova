@@ -244,73 +244,6 @@ pub fn (w: NativePipeline).transport_rows() []NativeTransport in w {
     return w.transported
 }
 
-// Emit only C's `main`, even when the checked image includes bodies that this pipeline cannot emit
-// yet. Bind its direct imports by their Plan names; this is a fragment boundary, not a complete
-// image or a graph ordinal receipt.
-pub fn (w: mut NativePipeline)->written_startup(
-    m: checked::Module,
-    settings: NativeSettings,
-) image::Packet<image::Image>!NativeFault {
-    if (
-        settings.plan.release
-        || settings.plan.system_link
-        || settings.plan.sanitizer != core::Sanitizer.None
-    ) {
-        return NativeFault.Refused{ row: STARTUP, reason: "not a cold written development adapter" }
-    }
-    try w->plan_image(m, settings.plan, [])
-    for gap in w.plan.gap_rows() {
-        if (
-            gap.reason == core::GapReason.StartupParameter
-            || gap.reason == core::GapReason.StartupErrorDisplay
-        ) {
-            return NativeFault.Gap{ gap: gap }
-        }
-    }
-    w.transported->clear()
-    w.native->begin_image(false, settings)
-    let root: core::PlanEntry = w.plan.entry(0)
-    let f: checked::Function = planned_function(w.plan, m, root.function)
-    let name: ?checked::Text = f.identity
-    let shape: ?u32 = root.shape
-    if shape == null || name == null {
-        return NativeFault.Refused{ row: 0, reason: "no private prototype or identity" }
-    }
-    w.native->bind_private(w.plan, m.text(name), shape, 0)
-    w.native.inputs.entry_count = 1
-    w.native.inputs->bind_runtime_abis()
-    var out: ImageBuild = settings.new_image()
-    try w.native->emit_startup(w.plan, m, settings, true, mut out)
-    return out.out
-}
-
-// Emit the cleanup closure of one requested step, without claiming a complete image. A caller
-// exercising this boundary supplies the name; Plan supplies the step, entry ordinals and call
-// targets.
-pub fn (w: mut NativePipeline)->written_cleanup(
-    m: checked::Module,
-    settings: NativeSettings,
-    step: String,
-) image::Packet<image::Image>!NativeFault {
-    if (
-        settings.plan.release
-        || settings.plan.system_link
-        || settings.plan.sanitizer != core::Sanitizer.None
-    ) {
-        return NativeFault.Refused{ row: STARTUP, reason: "not a cold written development cleanup" }
-    }
-    try w->plan_image(m, settings.plan, [])
-    w.transported->clear()
-    w.native->begin_image(false, settings)
-    w.native->bind_cleanups(w.plan)
-    let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m, null)
-    w.native->name_cleanups(w.plan)
-    var out: ImageBuild = settings.new_image()
-    var bodies = ReleaseBodies.new()
-    try w.native->emit_cleanups(w.plan, m, targets, step, null, mut bodies, mut out)
-    return out.out
-}
-
 // Freshly emit a written program. There is no replay or cache. Receipts can request release
 // selection without optimising the graph. When checking used an installed pack, pass that same pack
 // here.
@@ -358,7 +291,7 @@ pub fn (w: mut NativePipeline)->written(
     w->bind_c_entries(m)
     w.native.inputs->bind_runtime_abis()
     var result: ImageBuild = settings.image_build()
-    try w.native->emit_startup(w.plan, m, settings, false, mut result)
+    try w.native->emit_startup(w.plan, m, settings, mut result)
     let roots: usize = result.out.rows.fragments().len()
     result.collecting_operators = true
     cells::close_declarations()
@@ -1070,7 +1003,6 @@ fn (b: mut NativeBackend)->emit_startup(
     plan: core::Plan,
     m: checked::Module,
     settings: NativeSettings,
-    adapter_only: bool,
     out: mut ImageBuild,
 ) !NativeFault {
     if is_test_image(m) {
@@ -1090,13 +1022,6 @@ fn (b: mut NativeBackend)->emit_startup(
     let display_entry: ?u32
     if display == null {
         display_entry = null
-    } else if adapter_only {
-        // The projection names just the root and its error display import.
-        let entry: u32 = b.inputs.entry_count
-        let name: String = plan.display.entry_rows()[usize(display)].name
-        b.bindings->add(core::BindingSpace.Private, core::DISPLAY_SCOPE, name)
-        b.inputs->bind_display_entries(entry, 1)
-        display_entry = entry
     } else {
         display_entry = plan.display_base() + display
     }
@@ -1112,7 +1037,7 @@ fn (b: mut NativeBackend)->emit_startup(
         shape: id,
         seeds: settings.seed_hint || needs_hash_seed(plan, m),
     }
-    try b->compile_start(plan, settings, main, adapter_only, mut out)
+    try b->compile_start(plan, settings, main, mut out)
     out.main = own main
 }
 
@@ -1133,7 +1058,7 @@ fn (b: mut NativeBackend)->correct_start(
     out.names_checked = false
     main.seeds = needs.seed
     let at = u32(out.out.rows.fragments().len())
-    try b->compile_start(plan, settings, main, false, mut out)
+    try b->compile_start(plan, settings, main, mut out)
     var order = List<u32>.from([at])
     for i in 1..<at {
         order->push(i)
@@ -1145,7 +1070,6 @@ fn (b: mut NativeBackend)->compile_start(
     plan: core::Plan,
     settings: NativeSettings,
     main: WrittenStart,
-    adapter_only: bool,
     out: mut ImageBuild,
 ) !NativeFault {
     let id: u32 = main.shape
@@ -1176,7 +1100,7 @@ fn (b: mut NativeBackend)->compile_start(
         )
     }
     b.inputs.rules.stage = core::GraphStage.Lowered
-    if !adapter_only && g.transport_homes(mut p, plan, null, mut physical) {
+    if g.transport_homes(mut p, plan, null, mut physical) {
         graph = own physical
     } else {
         graph = own g
