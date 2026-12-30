@@ -22,6 +22,7 @@ one program expected to fail.
 
 import argparse
 import base64
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ import build_windows
 import cread
 import dev_compiler
 import llvm_mingw
+import runtime_entries
 import target_cases  # also puts tools/gate on the path
 from executable import copy_executable
 from bootstrap import seed
@@ -160,18 +162,22 @@ KOVA = {
 }
 
 
-def suite_lines():
-    """What the runtime's conformance suite prints when all is well, with N for each number: a line for each test, those that
-    Windows has no use for by name with the reason, in the order they are written."""
-    runtime = TOOLS.parent / 'lib/runtime/os'
-    test = r'(POSIX_)?TEST\((\w+)(?:, "([^"]*)")?\)'
-    table, = re.findall(r'^\} tests\[\] = \{$(.*?)^\};$', (runtime / 'conformance_test.c').read_text(), re.M | re.S)
-    # Those of a backend that Windows doesn't have.
-    table = re.sub(r'(?s)#if[^\n]*KOVA_INTERNAL_IO_EPOLL.*?#endif', '', table)
-    tests = ''.join((runtime / f'windows/{name}.h').read_text() for name in ('test', 'test_files', 'test_streams', 'test_process', 'test_net'))
-    own = ' '.join(re.findall(r'(?m)^#define (?:WALK|SYSTEM|FILE|STREAM|PROCESS|NET)_TESTS (.*)$', tests))
-    found = [*re.findall(test, table), *re.findall(test, own)]
-    lines = [f'{name}: left out, {why}' if posix else f'{name}: N checks' for posix, name, why in found]
+def suite_lines(target, mode):
+    """Read the table Windows compiles, including the tests added by its headers, in execution order."""
+    with tempfile.TemporaryDirectory() as scratch:
+        cc = build_windows.cc(build_windows.unpack(scratch), build_windows.TARGETS[target].triple)
+        source = subprocess.check_output([*cc, *build_windows.suite_flags('conformance', mode), runtime_entries.flag(scratch),
+                                          '-E', '-P', 'lib/runtime/os/conformance_test.c'], cwd=build_windows.ROOT,
+                                         env=build_windows.C_ENV, text=True)
+    table, = re.findall(r'^\} tests\[\] = \{$(.*?)^\};$', source, re.M | re.S)
+    lines = []
+    for row in re.split(r'(?<=\}),\s*', table.strip().rstrip(',')):
+        # Each initializer gives the name, the function and the reason (a string only for a test left out).
+        match = re.fullmatch(r'\{\s*"(\w+)",\s*[^,]+,\s*(?:"([^"]*)"|[^"}]+)\s*\}', row)
+        if not match:
+            raise ValueError(f'unrecognized conformance test: {row}')
+        name, why = match.groups()
+        lines.append(f'{name}: left out, {why}' if why is not None else f'{name}: N checks')
     return [*lines, 'os conformance: N tests left out', 'os conformance: N checks passed']
 
 
@@ -180,14 +186,15 @@ def text(*lines):
     return ''.join(f'{line}\r\n' for line in lines).encode()
 
 
-# The runtime's own tests, by the name build_windows.py gives them, and what each prints. The host of the library, a
-# DLL, loads it three times and runs it twice each time, the C library's count going on in each.
-SUITES = {
-    'conformance': text(*suite_lines()),
-    'stress': text('runtime stress: N rounds of N patterns on io and cpu groups in N s passed'),
-    'absent': text('absent conformance: N checks passed'),
-    'library': text(*['library conformance: N checks passed'] * 6),
-}
+@cache
+def suites(target, mode):
+    """What each runtime test prints. The library host loads the DLL three times and runs it twice each time."""
+    return {
+        'conformance': text(*suite_lines(target, mode)),
+        'stress': text('runtime stress: N rounds of N patterns on io and cpu groups in N s passed'),
+        'absent': text('absent conformance: N checks passed'),
+        'library': text(*['library conformance: N checks passed'] * 6),
+    }
 
 
 def in_mode(mode, stderr, developed):
@@ -220,7 +227,7 @@ RUNS = {
     'dll_fault': ('c_host', ['dll'], shown(0xc0000005)),
     'dll_panic': ('c_host', ['panic'], shown(FAILED, b'', DLL_PANIC)),
     'archives': ('archives', [], shown(0, checks())),
-    **{f'{suite}_{mode}': (f'{suite}_{mode}', [], shown(0, printed)) for suite, printed in SUITES.items() for mode in MODES},
+    **{f'{suite}_{mode}': (f'{suite}_{mode}', [], None) for suite in build_windows.SUITES for mode in MODES},
     'wrong_expectation': ('ordinary', [], shown(3, b'to stdout', b'to stderr\n')),
 }
 FAILING = {'wrong_expectation': 'expects one line feed less than the program writes, to show that a difference fails'}
@@ -231,7 +238,7 @@ SECONDS, SUITE_SECONDS = 10, 120
 
 def counted(name):
     """Whether the counts in the run's output are its own affair: those of a suite's checks, and of a stack's frames."""
-    return RUNS[name][0].rpartition('_')[0] in SUITES or '_deep' in name
+    return RUNS[name][0].rpartition('_')[0] in build_windows.SUITES or '_deep' in name
 
 
 # What the fixtures import.
@@ -424,7 +431,7 @@ def build(out, target):
     os.truncate(out / 'bad_image.exe', (out / 'bad_image.exe').stat().st_size // 2)
     # One at a time: some measure time, or the memory of the machine.
     (out / 'runs.json').write_text(json.dumps(dict(at_once=1, runs={
-        name: dict(seconds=SUITE_SECONDS if program.rpartition('_')[0] in SUITES else SECONDS, program=f'{program}.exe',
+        name: dict(seconds=SUITE_SECONDS if program.rpartition('_')[0] in build_windows.SUITES else SECONDS, program=f'{program}.exe',
                    arguments=arguments) for name, (program, arguments, _) in RUNS.items()}), indent=1))
     shutil.copy(TOOLS / 'windows_run.py', out)
     return 0
@@ -436,6 +443,9 @@ def judge(results, target=DEFAULT.name):
         result = json.loads(line)
         name = result['name']
         wanted = RUNS[name][2]
+        suite, _, mode = name.rpartition('_')
+        if suite in build_windows.SUITES:
+            wanted = shown(0, suites(target, mode)[suite])
         if name.startswith('records_'):
             wanted = wanted % (16 if target == 'windows-arm64' else 32)
         stdout, stderr = (base64.b64decode(result[s], validate=True) for s in ('stdout', 'stderr'))

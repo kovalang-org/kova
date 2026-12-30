@@ -28,7 +28,7 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'dll_panic': (0xc0000409, b'', windows_lane.DLL_PANIC, []),
            'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
            **{f'{suite}_{mode}': (0, printed.replace(b'N', b'12'), b'', [])
-              for suite, printed in windows_lane.SUITES.items() for mode in windows_lane.MODES},
+              for mode in windows_lane.MODES for suite, printed in windows_lane.suites(windows_lane.DEFAULT.name, mode).items()},
            'archives': (0, windows_lane.checks(), b'', [])}
 # The Kova programs' runs, whose results are written out here once: that a stream or a code can't pass for another.
 for mode in windows_lane.MODES:
@@ -64,6 +64,20 @@ class Judge(unittest.TestCase):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
         self.assertIn('71 passed, 0 declined, 1 excepted, 0 failed', text)
+
+    def test_conformance_requires_only_the_compiled_arm(self):
+        output = RESULTS['conformance_release'][1]
+        skip = b"process_event: left out, a child's handle is waited for itself\r\n"
+        self.assertEqual([line for line in output.splitlines(keepends=True) if line.startswith(b'process_event:')], [skip])
+        following = b'processes: 12 checks\r\n'
+        self.assertIn(skip + following, output)
+        for replacement in (following, skip + b'process_event: 12 checks\r\n' + following,
+                            following + skip, skip.replace(b'process_event', b'process_events') + following):
+            with self.subTest(replacement=replacement):
+                changed = output.replace(skip + following, replacement)
+                status, text = self.judge(RESULTS | {'conformance_release': (0, changed, b'', [])})
+                self.assertEqual(status, 1)
+                self.assertIn('FAIL conformance_release: ', text)
 
     def test_mingw_long_double_changes_the_record_on_arm64(self):
         arm = {name: (0, windows_lane.RECORDS % 16, b'', []) for name in RESULTS if name.startswith('records_')}
