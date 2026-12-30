@@ -44,8 +44,9 @@ def assemble(rows):
     with tempfile.TemporaryDirectory() as tmp:
         src, obj = Path(tmp) / 't.s', Path(tmp) / 't.o'
         src.write_text('.text\n' + ''.join(text + '\n' for text in rows))
-        # An instruction has one encoding, so any Clang will do.
-        subprocess.run(['clang', '-target', 'aarch64-linux', '-fintegrated-as', '-c', src, '-o', obj], check=True)
+        # Assemble the examples for Armv8.0. This checks the listed instructions, not every word that the
+        # selector can supply to vector_op or that the linker can write directly.
+        subprocess.run(['clang', '-target', 'aarch64-linux', '-march=armv8-a', '-fintegrated-as', '-c', src, '-o', obj], check=True)
         code = text_section(obj.read_bytes())
     if len(code) != 4 * len(rows):
         sys.exit(f'arm64_encodings: {len(rows)} rows assembled to {len(code)} bytes, not one word each')

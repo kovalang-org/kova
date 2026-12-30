@@ -3,7 +3,7 @@
 src/c_table/layouts.test.kova reads the same headers with the compiler's C reader and compares every row.
 
 Run from anywhere: `python3 tools/c_layout_tables.py` writes the tables; `--check` only compares and exits 1 on a
-difference. It needs `clang` on PATH, 18 or newer (23 for the header `packed_records`, whose rows an older one keeps), or the
+difference. It needs `clang` on PATH, 18 or newer (23 for Windows `packed_records`, whose rows an older one keeps), or the
 one `--clang` names, and no headers or SDK. Edit the generator below, never the tables.
 
 A table is a list of headers. Each is a line `header NAME`, its C indented by two spaces, then what Clang says:
@@ -25,7 +25,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ROOT / 'src/c_table/testdata'
 # MinGW's bit-fields are Microsoft's by GCC's default, which not every Clang has.
-TARGETS = {'windows-x86_64': ['--target=x86_64-w64-mingw32', '-mms-bitfields']}
+TARGETS = {
+    'windows-x86_64': ['--target=x86_64-w64-mingw32', '-mms-bitfields'],
+    'android-arm64': ['--target=aarch64-linux-android29'],
+    'android-x86_64': ['--target=x86_64-linux-android29'],
+}
 
 # Clang ignored `packed` on these bit-fields until 23, where it does as GCC: an older one leaves those rows as they are.
 PACKED_SINCE = 23
@@ -122,7 +126,7 @@ def field(name, base, array=''):
     return f'{base.replace("(*)", f"(*{name}{array})")};' if '(*)' in base else f'{base} {name}{array};'
 
 
-def generated():
+def generated(target):
     """Each header's name and lines."""
     yield 'shared', SHARED
     yield 'types', [f'struct type{i} {{ char a; {field("b", t)} char c; }};' for i, t in enumerate([*INTEGERS, *OTHERS])]
@@ -135,7 +139,9 @@ def generated():
         lines.append(f'union widths_of{i} {{ {base} a : {bits}; {base} : 1; }};')
     yield 'widths', lines
     yield 'enums', ENUMS
-    yield 'asked', ASKED
+    # `__declspec` and `ms_struct` ask for Microsoft's rules, which only headers for Windows do.
+    microsoft = target.startswith('windows')
+    yield 'asked', [line for line in ASKED if microsoft or not re.search('__declspec|ms_struct', line)]
     pick = random.Random(20)
     for kind, count in (('mixed', 220), ('packed', 90), ('nested', 60)):
         yield kind + '_records', [*(PACKED_BITS if kind == 'packed' else []), *mixed(pick, kind, count)]
@@ -203,8 +209,8 @@ def rows(command, flags, before, lines):
                     '-o', '-')
         # A run of zeros is one `.zero`.
         got = []
-        for directive, number in re.findall(r'\.(quad|zero)\s+(-?\d+)', asm[asm.index('kova_rows:'):]):
-            got += [int(number) % (1 << 64)] if directive == 'quad' else [0] * (int(number) // 8)
+        for directive, number in re.findall(r'\.(quad|xword|zero)\s+(-?\d+)', asm[asm.index('kova_rows:'):]):
+            got += [int(number) % (1 << 64)] if directive != 'zero' else [0] * (int(number) // 8)
         pairs = zip(enums + enumerators, got[::2], got[1::2])
         out += [f'{name} {number} {"signed" if below else "unsigned"}' if ' ' in name else
                 f'{name} {number - (1 << 64) if below else number}' for name, number, below in pairs]
@@ -232,10 +238,10 @@ def main():
         old = path.read_text() if path.exists() else ''
         text = (f'# How Clang lays out these headers for {target}. Written by c_layout_tables.py, which\n'
                 '# documents the format; never edit by hand.\n')
-        for name, lines in generated():
+        for name, lines in generated(target):
             # The generated headers use the first one's types.
             before = [] if name == 'shared' else SHARED
-            if name == 'packed_records' and (not version or int(version[1]) < PACKED_SINCE):
+            if name == 'packed_records' and target.startswith('windows') and (not version or int(version[1]) < PACKED_SINCE):
                 made = kept_rows(old, name, lines)
             else:
                 made = rows(args.clang, flags, before, lines)

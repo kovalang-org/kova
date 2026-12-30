@@ -22,3 +22,110 @@
 +                inline .x86, .aarch64, .wasm => |f| comptime allCpusFromDecls(@field(Target, @tagName(f)).cpu),
 +                else => &.{},
              };
+@@ -3365,3 +3367,4 @@
+                 => switch (target.abi) {
+-                    .android, .ohos => 64,
++                    .android => if (target.cpu.arch == .x86_64) 128 else 64,
++                    .ohos => 64,
+                     else => 80,
+--- a/vendor/aro/aro/Compilation.zig
++++ b/vendor/aro/aro/Compilation.zig
+@@ -493,2 +493,14 @@
+             try define(w, "__APPLE__");
++            if (target.os.tag == .ios) {
++                if (target.abi == .simulator) try define(w, "__APPLE_EMBEDDED_SIMULATOR__");
++                for ([_][]const u8{ "ARROW", "BRIDGE", "FIRMWARE", "IOSMAC", "KERNELKIT", "XR" }) |other| {
++                    try w.print("#define TARGET_OS_{s} 0\n", .{other});
++                }
++                try define(w, "__DYNAMIC__");
++                try w.writeAll("#define __BIGGEST_ALIGNMENT__ 8\n#define __POINTER_WIDTH__ 64\n#define __LLONG_WIDTH__ 64\n");
++                for ([_]u8{ 1, 2, 4, 8, 16 }) |size| try w.print("#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{d} 1\n", .{size});
++                for ([_][]const u8{ "BOOL", "CHAR", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER" }) |name| {
++                    try w.print("#define __GCC_ATOMIC_{s}_LOCK_FREE 2\n#define __CLANG_ATOMIC_{s}_LOCK_FREE 2\n", .{ name, name });
++                }
++            }
+             try w.writeAll("#define __APPLE_CC__ 6000\n");
+@@ -553,2 +565,4 @@
+         try define(w, "__ANDROID__");
++        try w.print("#define __ANDROID_MIN_SDK_VERSION__ {d}\n", .{target.os.version_range.linux.android});
++        try w.writeAll("#define __ANDROID_API__ __ANDROID_MIN_SDK_VERSION__\n");
+     }
+@@ -1060,2 +1074,18 @@
+             try define(w, "__ARM_64BIT_STATE");
++            if (target.os.tag == .ios) {
++                try define(w, "__ARM_PCS_AAPCS64");
++                if (target.cpu.has(.aarch64, .fp_armv8)) {
++                    try define(w, "__ARM_FP16_ARGS");
++                    try define(w, "__ARM_FP16_FORMAT_IEEE");
++                    try define(w, "__FP_FAST_FMA");
++                    try define(w, "__FP_FAST_FMAF");
++                }
++                if (target.cpu.has(.aarch64, .neon)) try define(w, "__ARM_NEON_SVE_BRIDGE");
++                if (target.cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try define(w, "__ARM_FEATURE_CRYPTO");
++                if (target.cpu.has(.aarch64, .rdm)) try define(w, "__ARM_FEATURE_QRDMX");
++                if (target.cpu.has(.aarch64, .fptoint)) try define(w, "__ARM_FEATURE_FRINT");
++                inline for (.{ .v8_2a, .v8_3a, .v8_4a, .v8_5a }, 2..) |feature, minor| {
++                    if (target.cpu.has(.aarch64, feature)) try w.print("#define __ARM_ARCH_8_{d}__ 1\n", .{minor});
++                }
++            }
+             try define(w, "__ARM_ARCH_ISA_A64");
+@@ -1369,3 +1399,3 @@
+     // int maxs
+-    try comp.generateIntWidth(w, "BOOL", .bool);
++    if (target.os.tag == .ios) try define(w, "__BOOL_WIDTH__") else try comp.generateIntWidth(w, "BOOL", .bool);
+     try comp.generateIntMaxAndWidth(w, "SCHAR", .schar);
+@@ -1393,4 +1423,4 @@
+     // int widths
+-    try w.print("#define __BITINT_MAXWIDTH__ {d}\n", .{bit_int_max_bits});
++    try w.print("#define __BITINT_MAXWIDTH__ {d}\n", .{if (target.os.tag == .ios) @as(u16, 128) else bit_int_max_bits});
+-
++
+     // sizeof types
+--- a/vendor/aro/aro/Preprocessor.zig
++++ b/vendor/aro/aro/Preprocessor.zig
+@@ -256,3 +256,6 @@
+ poisoned_identifiers: std.StringHashMapUnmanaged(void) = .empty,
++// Whether a file already entered was ever #imported. An import after an include
++// doesn't enter it again either, but keeps out all later includes.
++entered: std.AutoHashMapUnmanaged(Source.Id, bool) = .empty,
+ /// Map from Source.Id to macro name in the `#ifndef` condition which guards the source, if any
+ include_guards: std.AutoHashMapUnmanaged(Source.Id, []const u8) = .empty,
+@@ -399,2 +402,3 @@
+     pp.poisoned_identifiers.deinit(gpa);
++    pp.entered.deinit(gpa);
+     pp.include_guards.deinit(gpa);
+@@ -853,4 +857,11 @@
+                     },
++                    .identifier => if (mem.eql(u8, pp.tokSlice(directive), "import")) {
++                        try pp.include(&tokenizer, .first, true);
++                        continue;
++                    } else {
++                        try pp.err(tok, .invalid_preprocessing_directive, .{});
++                        skipToNl(&tokenizer);
++                    },
+                     .keyword_include => {
+-                        try pp.include(&tokenizer, .first);
++                        try pp.include(&tokenizer, .first, false);
+                         continue;
+@@ -862,5 +873,5 @@
+                             try pp.err(directive_loc, .include_next_outside_header, .{});
+-                            try pp.include(&tokenizer, .first);
++                            try pp.include(&tokenizer, .first, false);
+                         } else {
+-                            try pp.include(&tokenizer, .next);
++                            try pp.include(&tokenizer, .next, false);
+                         }
+@@ -3494,3 +3505,3 @@
+ // Handle a #include directive.
+-fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInclude) MacroError!void {
++fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInclude, importing: bool) MacroError!void {
+     const first = tokenizer.nextNoWS();
+@@ -3511,2 +3522,7 @@
+-
++
++    const entry = try pp.entered.getOrPut(gpa, new_source.id);
++    if (entry.found_existing) {
++        if (importing) entry.value_ptr.* = true;
++        if (entry.value_ptr.*) return;
++    } else entry.value_ptr.* = importing;
+     if (pp.include_guards.get(new_source.id)) |guard| {

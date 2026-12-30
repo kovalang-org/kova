@@ -39,10 +39,11 @@ def package(path, source):
 def mobile_check(kova, work, env):
     root = work / 'phone'
     (root / 'src/device').mkdir(parents=True)
-    (root / 'kova.toml').write_text('name = "phone"\nversion = "1.0.0"\ntargets = ["ios-arm64"]\n')
+    (root / 'kova.toml').write_text('name = "phone"\nversion = "1.0.0"\ntargets = ["android-arm64"]\n')
     (root / 'src/app.kova').write_text('import phone::device\n\npub fn app() i32 {\n    return device::read()\n}\n')
     device = root / 'src/device/read.kova'
-    env = dict(env, KOVA_INTERNAL_INDEX_DIR=str(work / 'phone-index'), KOVA_INTERNAL_REUSE_MIN='0',
+    env = dict(env, ANDROID_HOME=str(work / 'no-sdk'), ANDROID_NDK_HOME='', ANDROID_NDK_ROOT='',
+               KOVA_INTERNAL_INDEX_DIR=str(work / 'phone-index'), KOVA_INTERNAL_REUSE_MIN='0',
                KOVA_INTERNAL_REUSE_REPORT='1', KOVA_INTERNAL_REUSE='on')
 
     def check():
@@ -54,15 +55,18 @@ def mobile_check(kova, work, env):
         run = subprocess.run([kova, 'run', f'--target={target}', '.'], cwd=root, env=env,
                              capture_output=True, timeout=30, text=True)
         assert run.returncode == 2 and f"can't build for `{target}` yet" in run.stderr, run
-    device.write_text('import c\n\npub fn read() i32 {\n    return c::read()\n}\n')
+    device.write_text('import c\n\n#c(never_blocks)\npub fn read() i32 {\n    return c::read()\n}\n')
     # A check that leaves modules out must neither reuse nor publish their old file numbers.
-    for _ in range(3):
+    for header in (b'android/log.h', b'android/log.h', b'android/asset_manager.h'):
+        (root / 'c.h').write_bytes(b'#include <' + header + b'>\n')
         result = check()
-        assert result.stdout.count(b"can't read C headers for ios-arm64") == 1, result
-        assert b'phone::device: it imports `c`' in result.stdout, result
+        assert result.stdout.count(b"aren't checked for android-arm64") == 1, result
+        assert b'phone::device: its `c.h` includes <' + header + b'>' in result.stdout, result
         assert b'phone: it imports `phone::device`' in result.stdout, result
         assert b'index: written' not in result.stderr, result
-        (root / 'c.h').write_text('#error must not be read\n')
+    (root / 'c.h').write_text('int read(void);\n')
+    result = check()
+    assert not result.stdout and b'2 bodies checked' in result.stderr, result
 
 
 def editor_worker(kova, work, env):

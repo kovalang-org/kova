@@ -1,0 +1,366 @@
+//! The Android NDK whose headers a `c.h` includes: the user's. Kova never ships or fetches one. It
+//! is found from the environment and the files alone, once per reader, the first time a header is
+//! read for Android: none of its programs is started.
+
+import std
+import std::fs
+import std::path
+import kova_compiler::host
+import kova_compiler::target
+
+// The oldest NDK whose libraries suit devices with pages of 16 KiB.
+const NDK_MIN: u32 = 28
+
+const INSTALL_NDK: String = "install NDK r28 or later with Android Studio's SDK Manager or `sdkmanager --install \"ndk;30.0.16248370\"`, or set `ANDROID_NDK_HOME` to one"
+
+// The NDK, looked for the first time a read needs it and kept for every read after.
+pub struct AndroidNdk {
+    found: std::Mutex<NdkLookup>,
+}
+
+struct NdkLookup {
+    ndk: ?Ndk = null,
+}
+
+// What looking for an NDK gave.
+pub enum Ndk {
+    Found {
+        // As messages name it.
+        path: String,
+        version: String,
+        // The host's toolchain in it, an absolute path: `bin/` and `sysroot/`.
+        toolchain: String,
+    },
+    // `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT` names one that can't be used. No other is looked
+    // for.
+    Broken {
+        variable: String,
+        why: String,
+    },
+    // The Android SDK has none that can be used.
+    Missing {
+        why: String,
+    },
+}
+
+pub fn AndroidNdk.new() AndroidNdk {
+    return AndroidNdk{ found: std::Mutex<NdkLookup>.new(NdkLookup{ .. }) }
+}
+
+pub fn (n: AndroidNdk).ndk(io: std::Io) Ndk {
+    let found: std::Mutex<NdkLookup> = n.found
+    let out: Ndk
+    lock mut found {
+        let kept: ?Ndk = found.ndk.clone()
+        if kept != null {
+            out = own kept
+        } else {
+            out = find_ndk(host::environment(), host::running_target().os, io)
+            found.ndk = out.clone()
+        }
+    }
+    return out
+}
+
+// The directories its Clang searches for `arch`, but for that Clang's own headers: the reader has
+// its own.
+fn (n: AndroidNdk).includes(arch: target::Arch, io: std::Io) List<String> {
+    var out = List<String>.new()
+    let ndk: Ndk = n.ndk(io)
+    match ndk {
+        Ndk.Found => {
+            let root: String = "${ndk.toolchain}/sysroot/usr/include"
+            out->push("${root}/${arch.triple()}-linux-android")
+            out->push(own root)
+        }
+        Ndk.Broken, Ndk.Missing => {}
+    }
+    return out
+}
+
+// A header for Android that isn't found: what the user does. Null where there is no NDK, which a
+// check says in a note.
+fn (n: AndroidNdk).header_fix(shown: String, io: std::Io) ?String {
+    let ndk: Ndk = n.ndk(io)
+    match ndk {
+        Ndk.Found => {
+            return "correct the name in `${shown}`, or put the header in the package: C for Android uses the headers of NDK ${ndk.version} in `${ndk.path}`, which has none of this name"
+        }
+        Ndk.Broken => {
+            return "set `${ndk.variable}` to a complete NDK, r28 or later, or unset it to continue the search: ${ndk.why}"
+        }
+        Ndk.Missing => return null
+    }
+}
+
+// Why a check has no headers for Android, and what the user does; null where it has them.
+fn (n: AndroidNdk).absence(io: std::Io) ?String {
+    let ndk: Ndk = n.ndk(io)
+    match ndk {
+        Ndk.Missing => return "${ndk.why}. To check them, ${INSTALL_NDK}"
+        Ndk.Found, Ndk.Broken => return null
+    }
+}
+
+// The first of `ANDROID_NDK_HOME` and `ANDROID_NDK_ROOT` that is set names the NDK, usable or not.
+// Else the SDK is that of `ANDROID_HOME`, else `ANDROID_SDK_ROOT`, else where Android Studio puts
+// it, and the NDK is the newest complete stable one in its `ndk/`. An empty variable is not set.
+fn find_ndk(env: []String, os: target::Os, io: std::Io) Ndk {
+    for variable in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        let given: ?String = set_value(env, variable)
+        if given == null {
+            continue
+        }
+        let ndk: Inspected = inspect_ndk(given, os, io)
+        match ndk {
+            Inspected.Usable => return ndk.found(given)
+            Inspected.Unusable => {
+                return Ndk.Broken{ variable: variable.clone(), why: "`${given}` ${ndk.why}" }
+            }
+        }
+    }
+    var sdk: ?String = null
+    var origin = ""
+    for variable in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if sdk == null {
+            sdk = set_value(env, variable)
+            origin = ", where `${variable}` says the Android SDK is,"
+        }
+    }
+    if sdk == null {
+        origin = ""
+        let base: String
+        let below: String
+        match os {
+            target::Os.Windows => {
+                base = "LOCALAPPDATA"
+                below = "Android/Sdk"
+            }
+            target::Os.Macos => {
+                base = "HOME"
+                below = "Library/Android/sdk"
+            }
+            _ => {
+                base = "HOME"
+                below = "Android/Sdk"
+            }
+        }
+        let home: ?String = set_value(env, base)
+        if home == null {
+            return Ndk.Missing{
+                why: "none of `ANDROID_NDK_HOME`, `ANDROID_HOME` and `${base}` is set, so there is nowhere to look for an NDK",
+            }
+        }
+        sdk = joined(home, below)
+    }
+    return newest_ndk(joined(sdk, "ndk"), origin, os, io)
+}
+
+fn set_value(env: []String, name: String) ?String {
+    let value: ?String = host::env_value(env, name)
+    if value == null || value == "" {
+        return null
+    }
+    return value
+}
+
+// The newest complete stable NDK of the directories in `dir`.
+fn newest_ndk(dir: String, origin: String, os: target::Os, io: std::Io) Ndk {
+    let listed: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir, io)
+    if listed.error != null {
+        return Ndk.Missing{ why: "`${dir}`${origin} can't be listed: ${listed.error}" }
+    }
+    var best: ?Ndk = null
+    var newest: [3]u32 = [0, 0, 0]
+    var refused = List<String>.new()
+    let entries: List<fs::DirEntry> = own listed ?? List<fs::DirEntry>.new()
+    for entry in entries {
+        let name: String = entry.name
+        if entry.kind == fs::Kind.File || name.starts_with(".") {
+            continue
+        }
+        let p: String = joined(dir, name)
+        let ndk: Inspected = inspect_ndk(p, os, io)
+        match ndk {
+            Inspected.Usable => {
+                if ndk.preview {
+                    refused->push("`${name}` is a preview, ${ndk.version}")
+                } else if best == null || later_revision(ndk.numbers, newest) {
+                    newest = ndk.numbers
+                    best = ndk.found(p)
+                }
+            }
+            Inspected.Unusable => refused->push("`${name}` ${ndk.why}")
+        }
+    }
+    if best != null {
+        return best
+    }
+    if refused.len() == 0 {
+        return Ndk.Missing{ why: "`${dir}`${origin} has no NDK" }
+    }
+    return Ndk.Missing{ why: "`${dir}`${origin} has no NDK to use: ${refused.join("; ")}" }
+}
+
+fn later_revision(a: [3]u32, b: [3]u32) bool {
+    for i in 0..<3 {
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    return false
+}
+
+// One directory as an NDK.
+enum Inspected {
+    Usable {
+        version: String,
+        numbers: [3]u32,
+        preview: bool,
+        toolchain: String,
+    },
+    // What is wrong with it, after its name.
+    Unusable {
+        why: String,
+    },
+}
+
+fn (i: Inspected).found(p: String) Ndk {
+    match i {
+        Inspected.Usable => {
+            return Ndk.Found{
+                path: p.clone(),
+                version: i.version.clone(),
+                toolchain: i.toolchain.clone(),
+            }
+        }
+        Inspected.Unusable => panic("an NDK that can't be used was chosen")
+    }
+}
+
+fn inspect_ndk(p: String, os: target::Os, io: std::Io) Inspected {
+    if !has_kind(p, fs::Kind.Dir, io) {
+        return Inspected.Unusable{ why: "is not a directory" }
+    }
+    let properties: String = joined(p, "source.properties")
+    var version = ""
+    let found: ?fs::Stat!std::IoError = fs::stat(properties, io)
+    if found.error != null {
+        return Inspected.Unusable{ why: "can't be read: ${found.error}" }
+    }
+    if found != null && found.kind == fs::Kind.File {
+        var file: fs::FileReader!std::IoError = fs::FileReader.open(properties, io)
+        if file.error != null {
+            return Inspected.Unusable{ why: "has an unreadable `source.properties`: ${file.error}" }
+        }
+        let text: String!std::IoError = file->read_all(1 << 16, io)
+        if text.error != null {
+            return Inspected.Unusable{ why: "has an unreadable `source.properties`: ${text.error}" }
+        }
+        version = revision(text)
+    }
+    if version == "" {
+        return Inspected.Unusable{
+            why: "is not an NDK: it has no `source.properties` with a `Pkg.Revision`",
+        }
+    }
+    let numbers: ?[3]u32 = revision_numbers(version)
+    if numbers == null {
+        return Inspected.Unusable{
+            why: "has the revision `${version}`, which is not a version of an NDK",
+        }
+    }
+    if numbers[0] < NDK_MIN {
+        return Inspected.Unusable{ why: "is NDK ${version}, older than r28" }
+    }
+    // On every processor of a system the NDK has the same toolchain, named for x86-64.
+    let system: String
+    let ending: String
+    match os {
+        target::Os.Windows => {
+            system = "windows"
+            ending = ".exe"
+        }
+        target::Os.Macos => {
+            system = "darwin"
+            ending = ""
+        }
+        _ => {
+            system = "linux"
+            ending = ""
+        }
+    }
+    let prebuilt: String = "toolchains/llvm/prebuilt/${system}-x86_64"
+    if !has_kind(joined(p, prebuilt), fs::Kind.Dir, io) {
+        return Inspected.Unusable{ why: "is not an NDK for this machine: it has no `${prebuilt}`" }
+    }
+    for arch in [target::Arch.Arm64, target::Arch.X8664] {
+        let headers: String = "${prebuilt}/sysroot/usr/include/${arch.triple()}-linux-android"
+        if !has_kind(joined(p, headers), fs::Kind.Dir, io) {
+            return Inspected.Unusable{ why: "is incomplete: it has no `${headers}`" }
+        }
+    }
+    for tool in ["clang", "ld.lld", "llvm-ar", "llvm-objcopy"] {
+        let program: String = "${prebuilt}/bin/${tool}${ending}"
+        let at: String = joined(p, program)
+        if !has_kind(at, fs::Kind.File, io) {
+            return Inspected.Unusable{ why: "is incomplete: it has no `${program}`" }
+        }
+        if !host::executable(at) {
+            return Inspected.Unusable{ why: "is damaged: its `${program}` can't be run" }
+        }
+    }
+    var toolchain: String = joined(p, prebuilt)
+    if !path::is_absolute(toolchain) {
+        let here: String!std::IoError = fs::cwd(io)
+        if here.error != null {
+            return Inspected.Unusable{ why: "needs an absolute path: ${here.error}" }
+        }
+        toolchain = joined(here, toolchain)
+    }
+    return Inspected.Usable{
+        version: version.clone(),
+        numbers: numbers,
+        preview: version.contains("-"),
+        toolchain: own toolchain,
+    }
+}
+
+fn has_kind(p: String, kind: fs::Kind, io: std::Io) bool {
+    let found: ?fs::Stat!std::IoError = fs::stat(p, io)
+    return found.error == null && found != null && found.kind == kind
+}
+
+// The value of `Pkg.Revision` in an NDK's `source.properties`, or nothing.
+fn revision(properties: String) String {
+    for line in properties.split("\n") {
+        let row: ?std::Cut = line.cut("=")
+        if row != null && row.before.trim() == "Pkg.Revision" {
+            return row.after.trim().clone()
+        }
+    }
+    return ""
+}
+
+// The numbers of `30.0.16248370`, or of a preview, `31.0.1234567-beta1`.
+fn revision_numbers(version: String) ?[3]u32 {
+    var stable: String = version.clone()
+    let preview: ?std::Cut = version.cut("-")
+    if preview != null {
+        stable = preview.before.clone()
+    }
+    var out: [3]u32 = [0, 0, 0]
+    var n: usize = 0
+    for part in stable.split(".") {
+        let number: ?u32 = u32.parse(part)
+        if number == null || n == 3 {
+            return null
+        }
+        out[n] = number
+        n += 1
+    }
+    if n != 3 {
+        return null
+    }
+    return out
+}

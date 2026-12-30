@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Writes the C ABI placement tables, src/abi/testdata/<convention>.txt: where Clang
 passes every scalar leaf of the arguments and the result of each case in CASES, under x86-64 SysV
-(`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`) and Windows (`win64`, `win_arm64`).
+(`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`), Android (`android_arm64`, `android_x86_64`) and
+Windows (`win64`, `win_arm64`).
 src/abi/placement.test.kova checks the compiler's placement functions against every line. It
 also reads sysv_corpus.txt there, a fixed record this script doesn't write.
 
@@ -62,9 +63,14 @@ TARGETS = {
     'sysv': 'x86_64-linux-gnu',
     'aapcs64': 'aarch64-linux-gnu',
     'apple_arm64': 'arm64-apple-macos15',
+    'android_arm64': 'aarch64-linux-android29',
+    'android_x86_64': 'x86_64-linux-android29',
     'win_arm64': 'aarch64-windows-gnu',
     'win64': 'x86_64-windows-gnu',
 }
+ANDROID = ('android_arm64', 'android_x86_64')
+ARM = ('aapcs64', 'apple_arm64', 'android_arm64', 'win_arm64')
+QUAD = {'aapcs64', *ANDROID}
 
 # Scalars: C spelling, size, alignment, leaf kind.
 SCALARS = {
@@ -75,7 +81,7 @@ SCALARS = {
     'ptr': ('void *', 8, 'u'),
     'f32': ('float', 4, 'f'), 'f64': ('double', 8, 'f'),
     'f80': ('long double', 16, 'f'),  # x86-64 only: x87, sixteen bytes; on Win64 only in records
-    'f128': ('long double', 16, 'f'),  # AAPCS64 (Linux) only: IEEE quad precision
+    'f128': ('long double', 16, 'f'),  # AAPCS64 (Linux) and Android: IEEE quad precision
     'f64l': ('long double', 8, 'f'),  # Apple and Windows arm64: `double`
     'v2f32': ('vf2', 8, 'v'), 'v4f32': ('vf4', 16, 'v'), 'v2f64': ('vd2', 16, 'v'),
 }
@@ -298,27 +304,27 @@ CASES = [
                                            'f32', FFF, 'f32', S(A(2, 'v4f32'))]),
     # Bit-fields share a unit with other members as the System V layouts do (Microsoft's doesn't).
     Case('rec_bitfields', [S('i8', Bf(12), Bf(4)), S(Bf(7), Bf(3), 'i8', 'i16', Bf(30), Bf(20), 'f32')],
-         S(Bf(20), Bf(20)), only={'sysv', 'aapcs64', 'apple_arm64'}),
+         S(Bf(20), Bf(20)), only={'sysv', 'aapcs64', 'apple_arm64', *ANDROID}),
     Case('rec_bitfields_alone', [S(Bf(12), Bf(4)), S(Bf(20), Bf(20), Bf(9))], S(Bf(3), Bf(9))),
     Case('rec_odd_sizes', [S('i8', 'i8'), S('i16', 'i8'), S('i32', 'i16'), S('i32', 'i32', 'i8')]),
     # An eightbyte of bit-fields alone, and one a bit-field shares with a float.
     Case('rec_bitfields_classes', [S(Bf(30), Bf(20), 'f32'), S('f32', Bf(8))], S('f32', Bf(8)),
-         only={'sysv', 'aapcs64', 'apple_arm64'}),
+         only={'sysv', 'aapcs64', 'apple_arm64', *ANDROID}),
     # Unnamed bit-fields. Where another integer shares their eightbyte or the record is MEMORY,
     # GCC and Clang agree on x86-64; elsewhere GCC counts them INTEGER and Clang ignores them,
     # and Kova refuses the record there. On arm64 both count them as members: no HFA.
     Case('rec_unnamed_agreed', [S('u64', Bf(5, False), 'i32'), S('u64', 'u64', Bf(5, False), 'f32')],
-         S('f32', Bf(3, False), 'i16'), only={'sysv', 'aapcs64', 'apple_arm64'}),
+         S('f32', Bf(3, False), 'i16'), only={'sysv', 'aapcs64', 'apple_arm64', *ANDROID}),
     Case('rec_unnamed_no_hfa', [U('f32', Bf(5, False)), S('u64', Bf(5, False), 'f32'),
                                 U(S('f32', 'f32'), Bf(5, False))], U('f64', Bf(7, False)),
-         only={'aapcs64', 'apple_arm64'}),
+         only={'aapcs64', 'apple_arm64', 'android_arm64'}),
     # A union's zero-width bit-field: an integer member to GCC on both targets, nothing to Clang.
     # They agree where another integer shares its eightbyte (x86-64) or the record is no HFA
     # anyway (arm64), or the record is MEMORY; elsewhere Kova refuses it but on Apple's arm64,
     # whose C is Clang's alone.
     Case('rec_zero_width_agreed', [U('i32', 'f32', Bf(0, False)), U(S('i32', 'i32', 'f32', 'f32'), Bf(0, False)),
                                    S(U('f32', Bf(0, False)), 'i32'), U(A(5, 'f32'), Bf(0, False))],
-         U(S('i32', 'i32', 'f32', 'f32'), Bf(0, False)), only={'sysv', 'aapcs64', 'apple_arm64'}),
+         U(S('i32', 'i32', 'f32', 'f32'), Bf(0, False)), only={'sysv', 'aapcs64', 'apple_arm64', *ANDROID}),
     Case('rec_zero_width_clang', [U('f32', Bf(0, False)), U(A(4, 'f64'), Bf(0, False)),
                                   S(U(Bf(0, False), 'f32'), 'f32')], U(A(2, 'f64'), Bf(0, False)),
          only={'apple_arm64'}),
@@ -336,12 +342,12 @@ CASES = [
     Case('x87_rec', [S('f80')], S('f80'), only={'sysv', 'win64'}),
     Case('x87_union', [U('f80', 'i32'), U('f80', 'f64')], U('f80', 'i32'), only={'sysv', 'win64'}),
     # Quad precision: an HFA member in one q register.
-    Case('quad_arg', ['f128', 'i32'], 'f128', only={'aapcs64'}),
-    Case('quad_rec', [S('f128')], S('f128'), only={'aapcs64'}),
-    Case('quad_hfa', [S('f128', 'f128'), S('f128', 'f128', 'f128', 'f128')], S('f128', 'f128', 'f128'), only={'aapcs64'}),
-    Case('quad_union', [U('f128', 'i64'), 'i32', U('f128', 'i64')], only={'aapcs64'}),
-    Case('quad_mixed', [S('i32', 'f128')], S('i32', 'f128'), only={'aapcs64'}),
-    Case('quad_stack', ['f128'] * 7 + [S('f128', 'f128'), S('f128')], only={'aapcs64'}),
+    Case('quad_arg', ['f128', 'i32'], 'f128', only=QUAD),
+    Case('quad_rec', [S('f128')], S('f128'), only=QUAD),
+    Case('quad_hfa', [S('f128', 'f128'), S('f128', 'f128', 'f128', 'f128')], S('f128', 'f128', 'f128'), only=QUAD),
+    Case('quad_union', [U('f128', 'i64'), 'i32', U('f128', 'i64')], only=QUAD),
+    Case('quad_mixed', [S('i32', 'f128')], S('i32', 'f128'), only=QUAD),
+    Case('quad_stack', ['f128'] * 7 + [S('f128', 'f128'), S('f128')], only=QUAD),
     # Apple's `long double` is `double`: an HFA member in a d register, beside doubles too.
     Case('apple_ld_arg', ['f64l', 'i32'], 'f64l', only={'apple_arm64'}),
     Case('apple_ld_hfa', [S('f64l'), S('f64l', 'f64', A(2, 'f64l'))], S('f64', 'f64l'), only={'apple_arm64'}),
@@ -352,6 +358,7 @@ CASES = [
     Case('win_named_pair_last', ['i32'] * 7 + [LL, 'f64'], named=8, only={'win_arm64'}),
     Case('win_ld_hfa', ['f64l', S('f64l', 'f64', A(2, 'f64l'))], S('f64', 'f64l'), only={'win_arm64'}),
     Case('win_named_hfa', ['f32', DD, S('f64', 'f64', 'f64'), 'f64'], named=3, only={'win_arm64'}),
+    Case('var_quads', ['i32', 'f128', 'f64', S('f128'), 'f128'], named=1, only=QUAD),
     Case('var_ints', ['i32', 'i64', 'i32', 'ptr'], named=1),
     Case('var_floats', ['i32', 'f64', 'f64', 'f64'], named=1),
     Case('var_named_float', ['f64', 'f64', 'i32'], named=1),
@@ -418,7 +425,7 @@ def compile_asm(conv, source, scratch, clang):
         f.write(source)
     flags = ['-O1', '-g0', '-fno-slp-vectorize', '-fno-vectorize', '-fno-optimize-sibling-calls',
              '-fomit-frame-pointer', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']
-    if conv in ('sysv', 'win64'):
+    if conv not in ARM:
         flags.append('-masm=intel')
     asm = os.path.join(scratch, f'{conv}.s')
     try:
@@ -943,6 +950,8 @@ ARGS = {
     'win64': (['rcx', 'rdx', 'r8', 'r9'], [f'xmm{i}' for i in range(4)]),
     'aapcs64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
     'win_arm64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
+    'android_arm64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
+    'android_x86_64': (['rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9'], [f'xmm{i}' for i in range(8)]),
     'apple_arm64': ([f'x{i}' for i in range(8)], [f'v{i}' for i in range(8)]),
 }
 RETS = {
@@ -950,6 +959,8 @@ RETS = {
     'win64': ['rax', 'xmm0'],
     'aapcs64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
     'win_arm64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
+    'android_arm64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
+    'android_x86_64': ['rax', 'rdx', 'xmm0', 'xmm1'],
     'apple_arm64': ['x0', 'x1'] + [f'v{i}' for i in range(4)],
 }
 
@@ -1125,7 +1136,7 @@ def read_caller(conv, case, m):
             places.append(f'{off}=' + '|'.join(sorted(found)))
         lines.append('arg ' + ' '.join(places))
     lines.append('ret none')
-    al = regs['rax'][0] if conv == 'sysv' else None
+    al = regs['rax'][0] if conv in ('sysv', 'android_x86_64') else None
     return lines, end, al
 
 
@@ -1152,7 +1163,7 @@ def by_reference(conv, argregs, mem, sp, g, leaves):
 
 def run(conv, funcs, name):
     """The machine after running function `name` to its return."""
-    arm = conv in ('aapcs64', 'apple_arm64', 'win_arm64')
+    arm = conv in ARM
     body = funcs.get(name)
     if body is None:
         raise Fail(f'no function {name} in the assembly')
@@ -1170,7 +1181,7 @@ def run(conv, funcs, name):
 
 
 def table(conv, clang='clang'):
-    arm = conv in ('aapcs64', 'apple_arm64', 'win_arm64')
+    arm = conv in ARM
     cases = [c for c in CASES if c.only is None or conv in c.only]
     with tempfile.TemporaryDirectory(prefix='c-abi-tables.') as scratch:
         asm = compile_asm(conv, emit_c(conv, cases), scratch, clang)

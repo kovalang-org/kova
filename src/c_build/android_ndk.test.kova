@@ -1,0 +1,143 @@
+import std
+import std::fs
+import std::testing
+import kova_compiler::target
+import kova_compiler::c_table
+
+const LINUX_TOOLS: String = "toolchains/llvm/prebuilt/linux-x86_64"
+const MAC_TOOLS: String = "toolchains/llvm/prebuilt/darwin-x86_64"
+
+fn write_ndk(p: String, version: String, tools: String, io: std::Io) !std::IoError {
+    for arch in ["aarch64", "x86_64"] {
+        try make_dirs("${p}/${tools}/sysroot/usr/include/${arch}-linux-android", io)
+    }
+    try make_dirs("${p}/${tools}/bin", io)
+    for tool in ["clang", "ld.lld", "llvm-ar", "llvm-objcopy"] {
+        // A program of this machine, so that it can be run.
+        try fs::symlink("/bin/sh", "${p}/${tools}/bin/${tool}", io)
+    }
+    var file = try fs::FileWriter.open("${p}/source.properties", fs::IfExists.Truncate, io)
+    try file->write("Pkg.Desc = Android NDK\nPkg.Revision = ${version}\n", io)
+}
+
+// The NDK's path below `root` and version, or why there is none.
+fn looked(env: []String, os: target::Os, root: String, io: std::Io) String {
+    let ndk: Ndk = find_ndk(env, os, io)
+    let said: String
+    match ndk {
+        Ndk.Found => {
+            testing::expect(ndk.toolchain.starts_with(ndk.path))
+            said = "${ndk.version} ${ndk.path}"
+        }
+        Ndk.Broken => said = "${ndk.variable}: ${ndk.why}"
+        Ndk.Missing => said = ndk.why.clone()
+    }
+    return said.replace_all(root, "R")
+}
+
+test "the environment names an NDK, else an SDK, else the SDK is where the system keeps it" (
+    io: std::Io,
+) {
+    let root: String = try fs::mkdtemp(io)
+    let mac = "${root}/Library/Android/sdk/ndk"
+    try write_ndk("${root}/a b/ndk/30.0.9", "30.0.9", LINUX_TOOLS, io)
+    try write_ndk("${root}/a b/ndk/30.0.10", "30.0.10", LINUX_TOOLS, io)
+    try write_ndk("${root}/a b/ndk/newest", "31.1.0-rc2", LINUX_TOOLS, io)
+    try write_ndk("${root}/Android/Sdk/ndk/28.0.1", "28.0.1", LINUX_TOOLS, io)
+    try write_ndk("${mac}/29.0.1", "29.0.1", MAC_TOOLS, io)
+    let home: String = "HOME=${root}"
+    let sdk: String = "ANDROID_HOME=${root}/a b"
+    let linux = target::Os.Linux
+
+    testing::expect(looked([home], linux, root, io) == "28.0.1 R/Android/Sdk/ndk/28.0.1")
+    testing::expect(
+        looked([home], target::Os.Macos, root, io) == "29.0.1 R/Library/Android/sdk/ndk/29.0.1",
+    )
+    let windows: String = "LOCALAPPDATA=${root}"
+    testing::expect(
+        looked([windows], target::Os.Windows, root, io)
+        == "`R/Android/Sdk/ndk` has no NDK to use: `28.0.1` is not an NDK for this machine: it has no `toolchains/llvm/prebuilt/windows-x86_64`",
+    )
+    // By number, not by name, and never a preview.
+    testing::expect(looked([home, sdk], linux, root, io) == "30.0.10 R/a b/ndk/30.0.10")
+    // The SDK's variables in their order, and an empty one is not set.
+    let gone: String = "ANDROID_SDK_ROOT=${root}/gone"
+    testing::expect(looked([gone, sdk], linux, root, io) == "30.0.10 R/a b/ndk/30.0.10")
+    testing::expect(
+        looked([gone, "ANDROID_HOME=", home], linux, root, io)
+        == "`R/gone/ndk`, where `ANDROID_SDK_ROOT` says the Android SDK is, has no NDK",
+    )
+    // A named NDK first, whatever its revision says beyond its number, and only it.
+    let preview: String = "ANDROID_NDK_ROOT=${root}/a b/ndk/newest"
+    testing::expect(looked([sdk, preview], linux, root, io) == "31.1.0-rc2 R/a b/ndk/newest")
+    let stale: String = "ANDROID_NDK_HOME=${root}/a b/ndk/29.0.1"
+    testing::expect(
+        looked([sdk, preview, stale], linux, root, io)
+        == "ANDROID_NDK_HOME: `R/a b/ndk/29.0.1` is not a directory",
+    )
+    testing::expect(
+        looked([], linux, root, io)
+        == "none of `ANDROID_NDK_HOME`, `ANDROID_HOME` and `HOME` is set, so there is nowhere to look for an NDK",
+    )
+    try fs::remove_tree(root, io)
+}
+
+test "an NDK that can't be used says what is wrong with it" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let p: String = "${root}/ndk"
+    let env: [1]String = ["ANDROID_NDK_HOME=${p}"]
+    let linux = target::Os.Linux
+    for version in ["27.3.1", "twenty", "30.0", "30.0.1.2"] {
+        try write_ndk(p, version, LINUX_TOOLS, io)
+        let why: String
+        if version == "27.3.1" {
+            why = "is NDK 27.3.1, older than r28"
+        } else {
+            why = "has the revision `${version}`, which is not a version of an NDK"
+        }
+        testing::expect(looked(env, linux, root, io) == "ANDROID_NDK_HOME: `R/ndk` ${why}")
+        try fs::remove_tree(p, io)
+    }
+    try write_ndk(p, "30.0.1", LINUX_TOOLS, io)
+    testing::expect(looked(env, linux, root, io) == "30.0.1 R/ndk")
+    try fs::symlink(p, "${root}/alias", io)
+    testing::expect(looked(["ANDROID_NDK_HOME=${root}/alias"], linux, root, io) == "30.0.1 R/alias")
+    let tool: String = "${p}/${LINUX_TOOLS}/bin/llvm-ar"
+    try fs::remove(tool, io)
+    testing::expect(
+        looked(env, linux, root, io)
+        == "ANDROID_NDK_HOME: `R/ndk` is incomplete: it has no `${LINUX_TOOLS}/bin/llvm-ar`",
+    )
+    var file = try fs::FileWriter.open(tool, fs::IfExists.Truncate, io)
+    try file->write("not a program", io)
+    testing::expect(
+        looked(env, linux, root, io)
+        == "ANDROID_NDK_HOME: `R/ndk` is damaged: its `${LINUX_TOOLS}/bin/llvm-ar` can't be run",
+    )
+    try fs::remove_tree("${p}/${LINUX_TOOLS}/sysroot/usr/include/aarch64-linux-android", io)
+    testing::expect(
+        looked(env, linux, root, io)
+        == "ANDROID_NDK_HOME: `R/ndk` is incomplete: it has no `${LINUX_TOOLS}/sysroot/usr/include/aarch64-linux-android`",
+    )
+    try fs::remove_tree(root, io)
+}
+
+test "a new NDK at the same path invalidates a warm header lookup" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let p: String = "${root}/c.h"
+    var file = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try file->write("int value(void);\n", io)
+    let t: c_table::Target = c_target(target::ANDROID_ARM64)
+    for i, version in ["28.1.0", "28.1.0", "28.2.0"] {
+        var reader: Reader = cached_reader(root, io)
+        let chosen = Ndk.Found{
+            path: root.clone(),
+            version: version.clone(),
+            toolchain: root.clone(),
+        }
+        reader.sdks.android.found = std::Mutex<NdkLookup>.new(NdkLookup{ ndk: own chosen })
+        let read: HeaderRead = try reader.read(t, p, null, [], io)
+        testing::expect(read.hit == (i == 1))
+    }
+    try fs::remove_tree(root, io)
+}

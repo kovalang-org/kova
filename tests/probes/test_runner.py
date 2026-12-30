@@ -483,7 +483,7 @@ class InventoryTests(unittest.TestCase):
         markers = {
             'linux-only': ('Linux', re.compile(
                 rb'KOVA_INTERNAL_IO_EPOLL|<sys/(?:epoll|eventfd|signalfd|inotify|prctl)\.h>|<linux/'
-                rb'|\bmemfd_create\b|-Wl,--wrap|\btaskset\b|\breadelf\b'), None),
+                rb'|\bmemfd_create\b|-Wl,--wrap|\btaskset\b|(?<!llvm-)\breadelf\b'), None),
             'x86-64-only': ('x86-64', re.compile(
                 rb'<(?:[a-z]*mmintrin|x86intrin|ia32intrin|cpuid)\.h>|-march=x86-64|-m(?:sse|avx)[0-9a-z.]*\b'
                 rb'|%%(?:[re](?:ax|bx|cx|dx|si|di|sp|bp)|r(?:[89]|1[0-5])[dwb]?|[xy]mm[0-9]+)\b'),

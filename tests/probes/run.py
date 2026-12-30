@@ -112,15 +112,26 @@ class Probe:
 ONLY = {'linux-only': ('Linux only', lambda: sys.platform == 'linux'),
         'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64')),
         'links-macos': ('no macOS archives', lambda: not no_macos_archives()),
-        'emscripten': ('no Emscripten', lambda: shutil.which('emcc') is not None)}
+        'emscripten': ('no Emscripten', lambda: shutil.which('emcc') is not None),
+        'android-ndk': ('no Android NDK', lambda: has_android_ndk())}
 SCOPED = (*ONLY, 'links-linux', 'requires')
 SCOPED_LINE = re.compile(rf'# (?P<kind>{"|".join(SCOPED)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
+
+
+def has_android_ndk():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+    import build_android
+    try:
+        return bool(build_android.toolchain())
+    except SystemExit:
+        return False
 
 
 def platform_skips(probes):
     """The probes that can't run on this system or machine, each with why: those a `# linux-only` line covers on any
     system but Linux, those an `# x86-64-only` line covers on any machine but x86-64, those a `# links-macos` line
-    covers in a hosted job without the macOS archives, and those an `# emscripten` line covers without its SDK."""
+    covers in a hosted job without the macOS archives, and those an `# emscripten` or `# android-ndk` line covers
+    without its SDK."""
     skips = {p: '; '.join(f'{ONLY[kind][0]}: {why}' for kind, why in p.only if not ONLY[kind][1]()) for p in probes}
     return {p: why for p, why in skips.items() if why}
 

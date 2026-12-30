@@ -15,8 +15,22 @@ pub fn triple(target: Target, native: bool) []const u8 {
                     .macos => "macos." ++ macos_min ++ "-none",
                     .windows => "windows-gnu",
                     .browser => "emscripten",
+                    .android => "linux-android29",
+                    .ios => "apple-ios.17.4-none",
+                    .ios_simulator => "apple-ios.17.4-simulator",
                 },
             },
         },
     };
+}
+
+/// The processor of `target` where it isn't its architecture's baseline, as `-mcpu` takes it: every
+/// 64-bit x86 Android device has SSE4.2, and Clang compiles for it.
+pub fn cpu(target: Target) ?[]const u8 {
+    if (target.os == .android and target.arch == .x86_64) return "baseline+sse4_2+popcnt+cx16";
+    // Apple Clang defaults to the original arm64 iPhone on device and the first Apple Silicon
+    // Mac in the simulator. Its M1 enables Armv8.5-A over Zig's M1 feature set.
+    if (target.os == .ios) return "apple_a7+fmv";
+    if (target.os == .ios_simulator) return "apple_m1+v8_5a+fmv";
+    return null;
 }

@@ -19,7 +19,7 @@ pub const Arch = enum {
         };
     }
 };
-pub const Os = enum { linux, macos, windows, browser };
+pub const Os = enum(u8) { linux, macos, windows, browser, android = 4, ios = 5, ios_simulator = 6 };
 
 /// The oldest macOS Kova supports, `major.minor`, which `c.h`'s triple names
 /// (`MACOS_MIN` in `src/target/target.kova`).
@@ -38,6 +38,10 @@ pub const Target = struct {
         .{ .arch = .x86_64, .os = .windows },
         .{ .arch = .arm64, .os = .windows },
         .{ .arch = .wasm, .os = .browser },
+        .{ .arch = .arm64, .os = .android },
+        .{ .arch = .x86_64, .os = .android },
+        .{ .arch = .arm64, .os = .ios },
+        .{ .arch = .arm64, .os = .ios_simulator },
     };
 
     /// The target named `text`, exactly; null for any other text.
@@ -55,6 +59,6 @@ pub const Target = struct {
 
     /// What C's names start with as symbols in an object: `_main` on macOS.
     pub fn symbolPrefix(t: Target) []const u8 {
-        return if (t.os == .macos) "_" else "";
+        return if (t.os == .macos or t.os == .ios or t.os == .ios_simulator) "_" else "";
     }
 };

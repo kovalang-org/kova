@@ -17,9 +17,11 @@ The producer uses the Linux x86-64 Zig 0.17.1 distribution including its matchin
 
 After `translate-c`, `build.sh` uses `git apply` on isolated copies of Aro and Zig's `lib`. Our [target patches](source/targets.patch) keep only the builtin lists (common, x86/x86-64, AArch64/Neon and WebAssembly) and CPU model and feature lists reachable from [the reader's targets](source/src/target.zig). Keep those lists in sync when adding a target. This avoids relocating pointers for architectures the reader cannot be asked about.
 
+The same patch gives Android x86-64 its 128-bit `long double`, sets the Android API macros, adds the iOS platform and processor macros for the device and simulator, and implements `#import` by source identity alongside Aro's include guards. The [reader](source/src/c_header_reader.zig) enables Blocks and framework search for iOS. It requests Bionic's single declaration of `ioctl` on Android.
+
 The shim sets Zig's `signal_stack_size` to null. The host owns its signal stacks. The reader has no Zig main and spawns no threads: on every host its synchronous I/O uses `Io.Threaded.global_single_threaded`, whose async and concurrent limits are both zero. Zig would otherwise reserve 256 KiB of thread-local storage per thread for a signal stack it never installs.
 
-The producer also needs `llvm-objcopy` and `llvm-nm` on `PATH` (LLVM 23.1.6). Only the compiler-support member is rewritten: it must not supply the host's byte routines to the program linking the reader. Its definitions become local on ELF and Mach-O; on COFF, which lacks that operation, its weak aliases and fallbacks take private names. The build checks the finished archive for the original definitions. Math and compiler helpers keep their names.
+The producer also needs `llvm-objcopy` and `llvm-nm` on `PATH` (LLVM 23.1.8). Only the compiler-support member is rewritten: it must not supply the host's byte routines to the program linking the reader. Its definitions become local on ELF and Mach-O; on COFF, which lacks that operation, its weak aliases and fallbacks take private names. The build checks the finished archive for the original definitions. Math and compiler helpers keep their names.
 
 From the repository root, on x86-64 Linux:
 
