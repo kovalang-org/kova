@@ -693,54 +693,98 @@ fn bit_branch(insts: usize, bytes: u32, back: bool) BitBranch {
     panic("nothing tests the bit")
 }
 
+// The conditional branches of `x` tested against 64, leaving where `lower` holds, then against
+// `high`, staying where `past` holds. Where `over`, the second branch enters the interval.
+fn interval_words(
+    signed: bool,
+    lower: core::Comparison,
+    past: core::Comparison,
+    high: u64,
+    over: bool,
+) List<u32> {
+    var g = core::Graph.new(NATIVE)
+    let p = core::Payloads.new()
+    let lane = Lane.Int{ bits: 64, signed: signed }
+    g->start([lane])
+    let test_high: BlockId = g->block([])
+    let next: BlockId = g->block([])
+    let last: BlockId = g->block([])
+    let low: ValueId = g->emit(lane, core::Op.Iconst{ bits: 64 })
+    let below: ValueId = compared(mut g, lower, value_at(0), low)
+    if over {
+        g->end(branch(below, next, test_high))
+    } else {
+        g->end(branch(below, last, test_high))
+    }
+    g->begin(test_high)
+    let end: ValueId = g->emit(lane, core::Op.Iconst{ bits: high })
+    let less: ValueId = compared(mut g, past, value_at(0), end)
+    if over {
+        g->end(branch(less, last, next))
+    } else {
+        g->end(branch(less, next, last))
+    }
+    g->begin(next)
+    let zero: ValueId = word(mut g, 0)
+    g->end(core::Term.Ret{ value: zero })
+    g->begin(last)
+    let one: ValueId = word(mut g, 1)
+    g->end(core::Term.Ret{ value: one })
+    let options = Options{ matcher: true, .. }
+    let m: Func = select_graph(g, p, [lane], WORD, Isa.Arm64, options)
+    return arm_words(emitted(g, p, m, Mode.Full))
+}
+
+fn conditional_branches(code: []u32) List<usize> {
+    var found = List<usize>.new()
+    for k in 0..<code.len() {
+        if (code[k] & 0xff00_0010) == 0x5400_0000 {
+            found->push(k)
+        }
+    }
+    return found
+}
+
 test "arm64 combines unsigned interval branches to the same exit or over the upper test" {
     for signed in [false, true] {
         for over in [false, true] {
-            var g = core::Graph.new(NATIVE)
-            let p = core::Payloads.new()
-            let lane = Lane.Int{ bits: 64, signed: signed }
-            g->start([lane])
-            let test_high: BlockId = g->block([])
-            let next: BlockId = g->block([])
-            let last: BlockId = g->block([])
-            let low: ValueId = g->emit(lane, core::Op.Iconst{ bits: 64 })
-            let below: ValueId = compared(mut g, LT, value_at(0), low)
-            if over {
-                g->end(branch(below, next, test_high))
-            } else {
-                g->end(branch(below, last, test_high))
-            }
-            g->begin(test_high)
-            let high: ValueId = g->emit(lane, core::Op.Iconst{ bits: 127 })
-            let less: ValueId = compared(mut g, LT, value_at(0), high)
-            if over {
-                g->end(branch(less, last, next))
-            } else {
-                g->end(branch(less, next, last))
-            }
-            g->begin(next)
-            let zero: ValueId = word(mut g, 0)
-            g->end(core::Term.Ret{ value: zero })
-            g->begin(last)
-            let one: ValueId = word(mut g, 1)
-            g->end(core::Term.Ret{ value: one })
-            let options = Options{ matcher: true, .. }
-            let m: Func = select_graph(g, p, [lane], WORD, Isa.Arm64, options)
-            let code: List<u32> = arm_words(emitted(g, p, m, Mode.Full))
-            var branches: usize = 0
-            for k in 0..<code.len() {
-                if (code[k] & 0xff00_0010) != 0x5400_0000 {
-                    continue
-                }
-                branches += 1
-                if !signed {
-                    testing::expect((code[k - 2] & 0xffff_fc1f) == 0xd101_0010)
-                    testing::expect(code[k - 1] == 0xf100_fe1f)
-                    testing::expect((code[k] & 15) == 2 + u32(over))
+            for lower in [LT, core::Comparison.Le] {
+                for past in [LT, core::Comparison.Le] {
+                    let code: List<u32> = interval_words(signed, lower, past, 127, over)
+                    let branches: List<usize> = conditional_branches(code)
+                    testing::expect(branches.len() == 1 + usize(signed))
+                    if signed {
+                        continue
+                    }
+                    let k: usize = branches[0]
+                    // The first value inside, and the branch taken past the last or up to it.
+                    let first: u32 = 64 + u32(lower != LT)
+                    var cond: u32 = 2 + 6 * u32(past != LT)
+                    if over {
+                        cond ^= 1
+                    }
+                    testing::expect((code[k - 2] & 0xffff_fc1f) == (0xd100_0010 | (first << 10)))
+                    testing::expect(code[k - 1] == (0xf100_021f | ((127 - first) << 10)))
+                    testing::expect((code[k] & 15) == cond)
                 }
             }
-            testing::expect(branches == 1 + usize(signed))
         }
+    }
+}
+
+test "arm64 keeps both comparisons where no value lies between them" {
+    for over in [false, true] {
+        let empty: List<u32> = interval_words(false, core::Comparison.Le, LT, 65, over)
+        testing::expect(conditional_branches(empty).len() == 2)
+        // One value does.
+        let one: List<u32> = interval_words(
+            false,
+            core::Comparison.Le,
+            core::Comparison.Le,
+            65,
+            over,
+        )
+        testing::expect(conditional_branches(one).len() == 1)
     }
 }
 

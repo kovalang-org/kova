@@ -2031,14 +2031,19 @@ fn moved(gone: []usize, off: usize) usize {
     return off - 4 * gone_before(gone, off)
 }
 
-// `cmp x, #low; b.lo out; cmp x, #high; b.hs out` tests one unsigned interval. The last branch can
-// instead be `b.lo in`, falling into out. Keep it and compare x - low with high - low: values below
-// low wrap above the interval. Only ordinary branches leave the scratch x16 free here.
+// Two unsigned comparisons against the same register. Bias both operands of the upper test by the
+// first value inside the interval: values below it wrap above the interval. Keep the upper branch,
+// including whether it tests equality. Only ordinary branches leave x16 free here. x86-64 does this
+// at selection (`range_branch`); here it waits for the final code, where the bias takes the scratch
+// register instead of an allocated one and jumps past empty blocks are resolved, so that ways out
+// that only meet there count as one.
 fn (w: mut ArmEmitter)->range_test(m: Func, a: ArmJump, b: ArmJump, landed: mut bool) bool {
     if b.at != a.at + 8 || a.at < 4 || (a.inst < w.cold) != (b.inst < w.cold) {
         return false
     }
-    if (word_at(w.e.code, a.at) & 0xff00_001f) != 0x5400_0003 {
+    // b.lo or b.ls out.
+    let first: u32 = word_at(w.e.code, a.at) & 0xff00_001f
+    if first != 0x5400_0003 && first != 0x5400_0009 {
         return false
     }
     match m.insts[usize(a.inst)].op {
@@ -2049,18 +2054,24 @@ fn (w: mut ArmEmitter)->range_test(m: Func, a: ArmJump, b: ArmJump, landed: mut 
         Op.Branch => {}
         _ => return false
     }
+    // b.hs or b.hi out, or b.lo or b.ls in.
     let last: u32 = word_at(w.e.code, b.at) & 0xff00_001f
     if a.to == b.to {
-        if last != 0x5400_0002 {
+        if last != 0x5400_0002 && last != 0x5400_0008 {
             return false
         }
-    } else if last != 0x5400_0003 || w.block_address(m, a.to) != b.at + 4 {
+    } else if (last != 0x5400_0003 && last != 0x5400_0009) || w.block_address(m, a.to) != b.at + 4 {
         return false
     }
     // Two unshifted cmp-immediates with the same source register.
     let lo: u32 = word_at(w.e.code, a.at - 4)
     let hi: u32 = word_at(w.e.code, b.at - 4)
     if (lo & 0xffc0_001f) != 0xf100_001f || (hi & 0xffc0_03ff) != (lo & 0xffc0_03ff) || hi <= lo {
+        return false
+    }
+    // b.ls excludes the lower endpoint. Its successor fits because hi > lo.
+    let bias: u32 = lo + (u32(first == 0x5400_0009) << 10)
+    if bias == hi && (last == 0x5400_0002 || last == 0x5400_0003) {
         return false
     }
     if !landed {
@@ -2073,8 +2084,8 @@ fn (w: mut ArmEmitter)->range_test(m: Func, a: ArmJump, b: ArmJump, landed: mut 
         }
     }
     // sub x16, x, #low; cmp x16, #(high - low). Only the immediate fields differ.
-    put_at(mut w.e.code, a.at - 4, 0xd100_0010 | (lo & 0x003f_ffe0))
-    put_at(mut w.e.code, b.at - 4, 0xf100_021f | (hi - lo))
+    put_at(mut w.e.code, a.at - 4, 0xd100_0010 | (bias & 0x003f_ffe0))
+    put_at(mut w.e.code, b.at - 4, 0xf100_021f | (hi - bias))
     return true
 }
 
