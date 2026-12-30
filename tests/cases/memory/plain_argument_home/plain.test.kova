@@ -1,0 +1,168 @@
+import std::mem
+import std::testing
+
+// Only a type parameter's `own` value can be plain data. The place it arrives in is then the
+// callee's variable itself: read there after other calls, unless the callee writes it or gives it
+// to a call that does. Each callee calls itself once, to stay a call.
+struct Cell {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    marks: [6]u64,
+}
+
+fn cell(n: u64) Cell {
+    return Cell{
+        a: n,
+        b: n + 1,
+        c: n + 2,
+        d: n + 3,
+        e: n + 4,
+        marks: [n, n + 1, n + 2, n + 3, n + 4, n + 5],
+    }
+}
+
+fn (c: Cell).is(n: u64) bool {
+    return (
+        c.a == n
+        && c.b == n + 1
+        && c.c == n + 2
+        && c.d == n + 3
+        && c.e == n + 4
+        && c.marks[0] == n
+        && c.marks[5] == n + 5
+    )
+}
+
+struct Sheet<T> {
+    cells: List<T>,
+    spare: T,
+    most: usize = 0,
+}
+
+fn sheet() Sheet<Cell> {
+    return Sheet<Cell>{ cells: List<Cell>.new(), spare: cell(500), .. }
+}
+
+fn (s: mut Sheet<T>)->keep(c: own T, again: bool) {
+    if again {
+        s->keep(own c, false)
+        return
+    }
+    s.cells->push(own c)
+    if s.cells.len() > s.most {
+        s.most = s.cells.len()
+    }
+}
+
+test "kept while the list grows" {
+    var s: Sheet<Cell> = sheet()
+    for i in 0..<40 {
+        s->keep(cell(u64(i)), i % 2 == 0)
+    }
+    for i, c in s.cells {
+        testing::expect(c.is(u64(i)))
+    }
+}
+
+fn (c: mut Cell)->bump(by: u64) {
+    c.b += by
+    c.marks[5] = by
+}
+
+fn trade<T>(a: mut T, b: mut T, n: u64) {
+    if n != 0 {
+        trade(mut a, mut b, n - 1)
+        return
+    }
+    mem::swap(mut a, mut b)
+}
+
+fn (s: mut Sheet<T>)->last() T {
+    let c: ?T = s.cells->pop()
+    if c == null {
+        panic("empty")
+    }
+    return c
+}
+
+// The variable is changed by a call that borrows it, and by assignment, between copies of it.
+fn (s: mut Sheet<T>)->traded(c: own T, next: own T, n: u64) T {
+    if n != 0 {
+        return s->traded(own c, own next, n - 1)
+    }
+    s.most += 1
+    trade(mut c, mut next, 1)
+    s->keep(own next, true)
+    trade(mut c, mut s.spare, 1)
+    s->keep(own c, true)
+    c = s->last()
+    s.most += 1
+    return c
+}
+
+test "traded by a call, then kept" {
+    for n in 0..<4 {
+        var s: Sheet<Cell> = sheet()
+        let c: Cell = s->traded(cell(7), cell(20), u64(n))
+        testing::expect(c.is(500) && s.spare.is(20))
+        testing::expect(s.cells.len() == 1 && s.cells[0].is(7))
+    }
+}
+
+// The caller's own places are written while the callee has the value.
+fn (s: mut Sheet<T>)->swap(c: own T, a: own T, b: own T, n: u64) T {
+    if n != 0 {
+        return s->swap(own c, own a, own b, n - 1)
+    }
+    s.spare = own a
+    s.cells[0] = own b
+    for _ in 0..<5 {
+        let last: T = s->last()
+        s->keep(own last, true)
+    }
+    return c
+}
+
+test "a field and a list's item, read before the call and written in it" {
+    var s: Sheet<Cell> = sheet()
+    s->keep(cell(40), false)
+    let spare: Cell = s->swap(s.spare, cell(900), cell(901), 2)
+    testing::expect(spare.is(500) && s.spare.is(900) && s.cells[0].is(901))
+    var t: Sheet<Cell> = sheet()
+    t->keep(cell(41), false)
+    let item: Cell = t->swap(t.cells[0], cell(902), cell(903), 2)
+    testing::expect(item.is(41) && t.cells[0].is(903))
+    var v: Cell = cell(60)
+    for i in 0..<4 {
+        v = t->swap(v, v, v, u64(i))
+        testing::expect(v.is(60) && t.spare.is(60) && t.cells[0].is(60))
+        v->bump(1)
+        testing::expect(t.spare.is(60) && t.cells[0].is(60))
+        v = cell(60)
+    }
+}
+
+// Read by an anonymous function while a list grows.
+fn (s: mut Sheet<T>)->each(c: own T, n: u64, body: fn(T, u64) u64) u64 {
+    if n > 10 {
+        return s->each(own c, n - 10, body)
+    }
+    var sum: u64 = 0
+    for i in 0..<n {
+        sum += body(c, i)
+    }
+    s->keep(own c, true)
+    return sum
+}
+
+test "read by an anonymous function" {
+    var s: Sheet<Cell> = sheet()
+    let sum: u64 = s->each(cell(10), 25, fn(c: Cell, i: u64) u64 {
+        return c.a + c.marks[usize(i)]
+    })
+    testing::expect(sum == 50 + 60)
+    testing::expect(s.cells[0].is(10))
+}
