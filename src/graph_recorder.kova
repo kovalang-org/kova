@@ -11,8 +11,7 @@ struct GraphBody {
     key: String,
     name: String,
     spelling: String,
-    rewrite: ?GraphRewrite = null,
-    pre: ?core::VerifiedParts = null,
+    pending: List<GraphObservation> = List<GraphObservation>.new(),
 }
 
 struct GraphObservation {
@@ -25,17 +24,12 @@ struct GraphObservation {
     index: List<u8> = List<u8>.new(),
 }
 
-struct GraphRewrite {
-    translated: List<u8>,
-    insts: usize,
-    physical: List<u8>,
-}
-
 struct GraphRecorder {
-    rewrite: ?GraphRewrite = null,
+    rewrite: List<GraphObservation> = List<GraphObservation>.new(),
     events: List<GraphObservation> = List<GraphObservation>.new(),
     caller: String = "",
     operators: bool,
+    cutting: bool = false,
     retained_bytes: usize = 0,
     // Position among the bodies built in order, excluding rows without a job.
     next_body: usize = 0,
@@ -103,17 +97,38 @@ fn (w: NativePipeline).observe_rewrite(
     let translated: List<u8>
     let physical: List<u8>
     if logical != null {
-        translated = before.transport_graph_part(p, w.plan, logical)
-        physical = w.physical.transport_graph_part(p, w.plan, w.plan.physical_shape(logical))
+        translated = before.transport_graph_part(p, w.plan, logical, calls)
+        let entry: u32 = w.plan.physical_shape(logical)
+        physical = w.physical.transport_graph_part(p, w.plan, entry, calls)
     } else {
         translated = before.recipe_transport_part(p, w.native.inputs.shapes, id, calls)
         physical = w.physical.recipe_transport_part(p, w.native.inputs.shapes, id, calls)
     }
-    recorder.rewrite = GraphRewrite{
-        translated: own translated,
-        insts: before.inst_rows().len(),
-        physical: own physical,
+    recorder.rewrite->push(
+        GraphObservation{
+            kind: "graph",
+            value: "translated\tunchecked",
+            insts: before.inst_rows().len(),
+            graph: own translated,
+            ..
+        },
+    )
+    recorder.rewrite->push(
+        GraphObservation{
+            kind: "graph",
+            value: "transport\tverified",
+            insts: w.physical.inst_rows().len(),
+            graph: own physical,
+            ..
+        },
+    )
+}
+
+fn graph_key(key: ?[]u8, scope: []u8, name: []u8, variant: String) String {
+    if key == null || key.len() == 0 {
+        return "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(scope)}:${hex::encode(name)}"
     }
+    return "${String.over(key)}\t${variant}"
 }
 
 fn (r: mut GraphRecorder)->graph_body(
@@ -121,7 +136,11 @@ fn (r: mut GraphRecorder)->graph_body(
     space: core::BindingSpace,
     row: u32,
     key: ?[]u8,
+    g: core::Graph,
+    p: core::Payloads,
+    id: u32,
 ) GraphBody {
+    let parts: core::VerifiedParts = g.native_verified_parts(p, b.inputs, id, b.index)
     let scope: []u8
     let name: []u8
     if row == STARTUP {
@@ -132,56 +151,31 @@ fn (r: mut GraphRecorder)->graph_body(
         scope = b.bindings.text_of(symbol.scope)
         name = b.bindings.text_of(symbol.spelling)
     }
-    let body: String
-    if key == null || key.len() == 0 {
-        body = "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(scope)}:${hex::encode(name)}"
-    } else {
-        body = "${String.over(key)}\tbase"
-    }
-    return GraphBody{
-        key: own body,
-        name: graph_name(scope, name),
-        spelling: String.over(name).clone(),
-        rewrite: mem::replace(mut r.rewrite, null),
-        ..
-    }
-}
-
-fn (r: mut GraphRecorder)->pre(body: GraphBody, parts: own core::VerifiedParts, insts: usize) {
-    let rewrite: ?GraphRewrite = body.rewrite
-    if rewrite != null {
-        r.events->push(
-            GraphObservation{
-                kind: "graph",
-                value: "translated\tunchecked",
-                body: body.key.clone(),
-                insts: rewrite.insts,
-                graph: rewrite.translated.clone(),
-                ..
-            },
-        )
-        r.events->push(
-            GraphObservation{
-                kind: "graph",
-                value: "transport\tverified",
-                body: body.key.clone(),
-                insts: insts,
-                graph: rewrite.physical.clone(),
-                ..
-            },
-        )
-    }
-    r.events->push(
+    r.rewrite->push(
         GraphObservation{
             kind: "graph",
             value: "pre-opt\tverified",
-            body: body.key.clone(),
-            insts: insts,
+            insts: g.inst_rows().len(),
             graph: own parts.graph,
             index: own parts.index,
             ..
         },
     )
+    return GraphBody{
+        key: graph_key(key, scope, name, "base"),
+        name: graph_name(scope, name),
+        spelling: String.over(name).clone(),
+        pending: mem::replace(mut r.rewrite, List<GraphObservation>.new()),
+    }
+}
+
+// Preparation can promote a callback before we know which copies will use it. Keep all early stages
+// with the input and give them the variant's key when it enters the tape.
+fn (r: mut GraphRecorder)->start_body(body: mut GraphBody) {
+    for i in 0..<body.pending.len() {
+        body.pending[i].body = body.key.clone()
+    }
+    r.events->append(mem::replace(mut body.pending, List<GraphObservation>.new()))
 }
 
 fn (r: mut GraphRecorder)->skip(body: GraphBody, pass: core::Pass) {
@@ -197,6 +191,14 @@ fn (r: mut GraphRecorder)->skip(body: GraphBody, pass: core::Pass) {
 
 fn (r: mut GraphRecorder)->stage(job: ReleaseJob, stage: String, edited: bool) {
     r.events->push(job.graph_stage(stage, edited))
+}
+
+fn (r: mut GraphRecorder)->observe(job: mut ReleaseJob, row: own GraphObservation) {
+    if job.observation != null && job.observation.pending.len() != 0 {
+        job.observation.pending->push(own row)
+    } else {
+        r.events->push(own row)
+    }
 }
 
 fn (job: ReleaseJob).graph_stage(stage: String, edited: bool) GraphObservation {

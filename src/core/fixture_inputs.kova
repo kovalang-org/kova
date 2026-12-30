@@ -168,3 +168,88 @@ pub fn (l: mut RecordedLayouts)->absorb(other: RecordedLayouts) {
         l->note_array(answer.ty, answer.array)
     }
 }
+
+fn (w: mut Writer)->type_key(ty: TypeKey) {
+    w->wide(ty.source)
+    w->word(u32(ty.mode))
+}
+
+// A slot starts a storage walk. The verifier keeps each constant step's answer in the index.
+fn (g: Graph).verified_cell(ix: Index, pointer: ValueId) ?TypeKey {
+    let op: ?Op = g.op_of(ix, pointer)
+    match op {
+        Op.SlotAddr => {
+            let slot: SlotRow = g.slots[usize(op.slot.index)]
+            return TypeKey{ source: slot.stored, mode: slot.mode }
+        }
+        null, _ => {}
+    }
+    let storage: ?Storage = ix.receipts.walked.get(pointer.index)
+    match storage {
+        Storage.Cell => return storage.ty
+        null, _ => return null
+    }
+}
+
+// Both a verified item pointer and a walked member step are pointer additions.
+fn (g: Graph).verified_add(ix: Index, pointer: ValueId) [2]ValueId {
+    let op: ?Op = g.op_of(ix, pointer)
+    match op {
+        Op.PtrAdd => return op.pair
+        null, _ => panic("missing verified pointer addition")
+    }
+}
+
+// Record only answers used by verification, without asking the checker again. A verified array
+// receipt on a typed cell has exactly the count and stride returned by the layout table.
+fn (w: mut Writer)->layout_answers(g: Graph, ix: Index) {
+    let start: usize = w.bytes.len()
+    w->word(0)
+    var steps: usize = 0
+    for entry in ix.receipts.walked.entries() {
+        let pointer = ValueId{ index: entry.key }
+        let pair: [2]ValueId = g.verified_add(ix, pointer)
+        let stored: ?TypeKey = g.verified_cell(ix, pointer)
+        let parent: ?TypeKey = g.verified_cell(ix, pair[0])
+        let offset: ?u64 = g.step_of(ix, pair[1])
+        if stored == null || parent == null || offset == null {
+            continue
+        }
+        w->type_key(parent)
+        w->word(u32(offset))
+        let part: ?Projection = ix.receipts.projection(g, pointer)
+        w->flag(part != null)
+        if part != null {
+            w->projection(part)
+        }
+        w->flag(true)
+        w->type_key(stored)
+        steps += 1
+    }
+    w->patch(start, steps)
+    var answers = RecordedLayouts.new()
+    for item in g.item_rows() {
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Array => {
+                let base: ValueId = g.verified_add(ix, item.pointer)[0]
+                let ty: ?TypeKey = g.verified_cell(ix, base)
+                if ty != null {
+                    let array = ArrayLayout{ count: backing.count, stride: item.stride }
+                    answers->note_array(ty, array)
+                }
+            }
+            _ => {}
+        }
+    }
+    w->word(u32(answers.arrays.len()))
+    for answer in answers.arrays {
+        w->type_key(answer.ty)
+        let array: ?ArrayLayout = answer.array
+        w->flag(array != null)
+        if array != null {
+            w->word(array.count)
+            w->word(array.stride)
+        }
+    }
+}

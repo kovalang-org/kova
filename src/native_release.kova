@@ -265,11 +265,14 @@ fn (d: mut ReleaseDemand)->specialise(key: opt::CopyKey, store: mut opt::Store) 
         var job: ReleaseJob = original.clone()
         job.row = id
         if d.recorder != null && job.observation != null {
-            job.observation.name = graph_name(
+            let name: String = "${ordinal}:${job.observation.spelling}"
+            job.observation.name = graph_name(core::SPECIALISE_SCOPE, name)
+            job.observation.key = graph_key(
+                job.key,
                 core::SPECIALISE_SCOPE,
-                "${ordinal}:${job.observation.spelling}",
+                name,
+                "specialised:${ordinal}",
             )
-            job.observation.key = "${job.key}\tspecialised:${ordinal}"
             d.recorder->event(
                 "copy-created",
                 "(${d.current.text()},${key.text()},${id},${ordinal})",
@@ -442,12 +445,9 @@ fn (d: mut ReleaseDemand)->run_passes(
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     // Owned: a splice appends to the prototype rows it is read from.
     let results: List<core::Lane> = job.calls.shapes.result_lanes(shape).clone()
-    let resumed: bool = job.observation != null && job.observation.pre == null
+    let resumed: bool = job.observation != null && job.observation.pending.len() == 0
     if d.recorder != null && job.observation != null && !prepare {
-        let parts: ?core::VerifiedParts = mem::replace(mut job.observation.pre, null)
-        if parts != null {
-            d.recorder->pre(job.observation, own parts, job.graph.inst_rows().len())
-        }
+        d.recorder->start_body(mut job.observation)
         d.recorder.caller = job.observation.name.clone()
     }
     let config: core::Config = d.config
@@ -476,7 +476,8 @@ fn (d: mut ReleaseDemand)->run_passes(
                 try job.verify_edit(mut d.audit.inputs, d.audit.layouts)
             }
             if d.recorder != null {
-                d.recorder->stage(job, "known-inputs", true)
+                let row: GraphObservation = job.graph_stage("known-inputs", true)
+                d.recorder->observe(mut job, own row)
             }
         }
         var spliced = false
@@ -689,7 +690,8 @@ fn (d: mut ReleaseDemand)->run_passes(
                 d.report->record(i, pass, edited, elapsed, counts)
             }
             if d.recorder != null {
-                d.recorder->stage(job, pass.name(), edited)
+                let row: GraphObservation = job.graph_stage(pass.name(), edited)
+                d.recorder->observe(mut job, own row)
             }
             if stage == ReleaseStage.Copies && pass == core::Pass.Specialise {
                 job.promoted = promoted
@@ -871,16 +873,19 @@ fn (d: mut ReleaseDemand)->keep_guard(
         return NativeFault.Verify{ row: job.row, fault: checked_guard.error }
     }
     if d.recorder != null && job.observation != null {
-        d.recorder.events->push(
-            GraphObservation{
-                kind: "graph",
-                value: "leading-guard\tverified",
-                body: job.observation.key.clone(),
-                insts: guard.inst_rows().len(),
-                graph: guard.stage_part(job.payloads, job.calls),
-                ..
-            },
-        )
+        var stage = "leading-guard"
+        if d.recorder.cutting {
+            stage = "cut-guard"
+        }
+        let row = GraphObservation{
+            kind: "graph",
+            value: "${stage}\tverified",
+            body: job.observation.key.clone(),
+            insts: guard.inst_rows().len(),
+            graph: guard.stage_part(job.payloads, job.calls),
+            ..
+        }
+        d.recorder->observe(mut job, own row)
     }
     return store->keep_for_call(
         guard,
