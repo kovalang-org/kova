@@ -38,7 +38,7 @@ A handler is a declared `fn(req, app: A, io: std::Io) http::Response!std::IoErro
 - When you print a request, response or header, `${x}` and `${x:?}` hide the values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, regardless of case. Printing an `http::Cookie` hides its value too. This also applies inside other values. Code still reads and sends the original values. Printing a string you read from a header or cookie shows it in full.
 - Answers: `http::Response.empty(status)`, `.text(status, text)`, `.json(status, value)`, `.bytes(status, content_type, bytes)`; more headers with `answer.headers->put(name, value)`. `put` and `add` store any line; one that can't be sent (`kova doc http::Headers.put`), as Content-Length or a Set-Cookie line not from `add_cookie`, makes the answer a 500 with a server fault. `std` answers an unmatched path with an empty 404. If the path matches but the method does not, it answers 405 (with `allow`), or 204 for `OPTIONS`. Without a matching `HEAD` route, `HEAD` uses `GET` and sends no body.
 - To send your own 404 body, register `/{rest...}` for each method you want to cover. A more specific route for that method wins. The catch-all is a route, not a global error hook: it also changes which methods match a path for automatic 405 and `OPTIONS` answers.
-- Only a `std::IoError` passes through `try`. A handler that fails before anything is sent gives the client a 500 and records a server fault. Map your own failures to a status on a `return` line.
+- Only a `std::IoError` passes through `try`. Before streaming, a handler failure gives a 500 and records a server fault unless the server already refused the body (for example, 413 for an oversized body). A broken connection or shutdown can leave the client without an answer. Map your own failures to a status on a `return` line.
 
 ```kova
 import std
@@ -166,7 +166,7 @@ Sending an answer:
 - `std` sets Content-Encoding and adds `vary: accept-encoding`. It leaves a body under 1 KiB plain, and one that is coded already, partial (206), beside a digest header, or of a type with its own compression, as `image/png`.
 - **Not for a secret beside text a request can choose**, as a CSRF token in a page that repeats the search term: the size of the answer tells of the secret.
 - A strong `etag` goes out weak, `W/"7"`, when the answer is compressed. If the handler answers 304, use a weak tag throughout and call `.compressed(req)` on the 304 too, for its `vary`.
-- Compressing is computation in the server's own thread: 1 MiB of JSON takes 2 to 3 ms, while other connections on that thread wait. Send an answer of several MB as a stream.
+- Compressing is computation in the server's own thread: other connections on that thread wait. Send an answer of several MB as a stream.
 - `http::Stream.open_compressed(own req, status, headers, io)` in place of `open` compresses a stream, as gzip. Each `write` still goes out at once, so put a `std::BufferedWriter` in front of small ones: line by line, a file can come out larger than plain. An open one holds about 340 KB.
 
 Reading a body that came compressed, that is with a Content-Encoding header other than `identity`. Every read of one fails with `Unsupported`, and in a handler `try` then answers 415, unless one of these lines came before the first read:
@@ -202,7 +202,7 @@ pub fn csv(req: own http::Request, rows: List<String>, io: std::Io) http::Respon
 `http::serve(mut listener, routes, app, limits, shutdown, record, io)` owns the accept loop, a task per connection, keep-alive, the limits and the shutdown. It returns after the shutdown has drained.
 
 - The app type must be `std::AnyThread`: mutable state goes behind a `std::Mutex` (`kova doc concurrency#mutexes`).
-- `http::Limits{ .. }` takes the defaults: `head_time` 10s, `head_size` 64 KiB, `body_idle` 30s, `write_time` 30s, `grace` 10s. Each bounds one step (a head, an idle body read, a write), never the whole exchange; for a total limit a handler narrows its own `io` with `io.within(d)` (`kova doc io#deadlines`).
+- `http::Limits{ .. }` takes the defaults: `head_time` 10s, `head_size` 64 KiB, `body_idle` 30s, `write_time` 30s, `grace` 10s. `body_idle` limits each wait for body bytes, not total time. A body read timeout propagated with `try` gives 408 for the server’s idle limit but 500 for the handler’s own `io.within(d)`. `Limits` does not cap the number of connections.
 - On `shutdown`, `serve` stops accepting and closes idle connections; in-flight handlers keep `io` for `grace`.
 - `record` observes an `http::Exchange` after each attempted exchange: `id`, `method`, `escaped_path`, `pattern`, `status`, `received` and `sent` (payload bytes), `elapsed`, `complete`, and `server_fault`. The method, path, pattern and final status can be absent. `http::report_faults_to_stderr` prints only server faults; `std` prints nothing else.
 
@@ -266,7 +266,7 @@ The handler borrows the mutex, and only the `lock mut` block accesses the state.
 
 `httptest::call(routes, app, request, io)` borrows `app` and serves one `http::ClientRequest` through the table as `serve` would, with the same routing and limits. It gives an `httptest::Recorded`: `status`, `headers`, `body`, and the `exchange` record.
 
-- With `sim.io()` it runs in memory. The world's seed makes `got.exchange.id` repeatable. The URL must be `http://` (its host is never looked up). A handler that fails shows up as status 500, with the error's text in `got.exchange.server_fault`.
+- With `sim.io()` it runs in memory. The world's seed makes `got.exchange.id` repeatable. The URL must be `http://` (its host is never looked up). Check `got.exchange.server_fault` for server errors.
 - `httptest::call_and_leave(routes, app, request, bytes, io)` reads `bytes` of the answer and disconnects, for handlers that must notice a client leaving.
 
 In a simulated world, starting `http::serve` or running `httptest::call` or `httptest::call_and_leave` draws 16 bytes from the world's random stream. This changes later draws through the same `io`. The server gives each connection its own stream in accept order. More requests on one connection don't change the ids on another or draw more bytes from the world.

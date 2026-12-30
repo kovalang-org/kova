@@ -19,7 +19,7 @@ section_aliases:
 - [Error Traces](#error-traces): Development traces show where an escaping error travelled.
 - [Optionals](#optionals): Test `?T` against `null` before using the value.
 - [Panics](#panics): `panic` aborts; it is not a recoverable error.
-- [Stack Size](#stack-size): 8 MiB for a task; `main` and tests get the shell's limit; `stack::is_low()`.
+- [Stack Size](#stack-size): Use `stack::is_low()` to bound recursion.
 
 An expected failure is a value, `T!E`. Absence is `?T`. A bug is a `panic`. No exceptions, no unwinding, no catch-all error type, no `?.` and no `.unwrap()`: a test narrows the value instead.
 
@@ -37,7 +37,7 @@ An expected failure is a value, `T!E`. Absence is `?T`. A bug is a `panic`. No e
 ## Propagation
 
 - `try f()` gives the value, or returns the error from the enclosing function. It binds to the call: `try count() + 1`, `xs->push(try parse(s))`.
-- `try` takes a call (`try-operand`), needs a function returning `T!E` (`try-outside`) with the same error type (`try-wrap`). A `try` of a `!E` call stands on its own line (`try-void`).
+- `try` takes a call (`try-operand`). Outside a test it needs a function returning `T!E` (`try-outside`) with the same error type (`try-wrap`). A test can fail with any error type. A `try` of a `!E` call stands on its own line (`try-void`).
 - `try` never converts. To wrap, test `r.error` and return the variant that says what failed.
 - Rust's `f()?` is `question-try`: write `try f()`, or `(try f()).x` before a field. On an optional, `x?` is `unwrap`: test it for null.
 - One form per job, enforced:
@@ -180,20 +180,20 @@ A narrowing learned inside `hold` or `lock` ends at the closing brace. Test outs
 
 `panic("reason")` is a statement, on its own line or as a `match` arm's statement. The reason is one non-empty string literal, interpolation allowed (`panic-reason`).
 
-- Run-time checks that panic: integer overflow, integer division by zero, out-of-range index or slice, a stale `std::HandleMap` handle given to `at` or `remove`, out of memory, stack overflow.
+- Integer overflow, integer division by zero and out-of-range indices and slices panic unless [runtime checks](cli.md#release-settings) are off. Out of memory and a stale handle passed to `at` or `remove` on a `std::HandleMap` still panic.
 - A panic prints the reason and source location to stderr and aborts. It can't be caught, runs no cleanup, and isn't compiled out by `--release`.
 - A development build also prints a stack trace.
 - A test expects one with `test "name" panics "message prefix" { ... }`: `kova doc tests#panic-tests`.
 
 ## Stack Size
 
-A call deeper than its stack is a stack overflow, a panic.
+A stack overflow panics in a Kova program. In a library called from C, the host handles it.
 
-- `main` and each test run on the process's stack, as large as the shell's limit (`ulimit -s`, usually 8 MiB).
-- A spawned task gets 8 MiB whatever the limit. In a `taskgroup (cpu)` up to 1 MiB of that may hold the calls that wait for it.
-- The size is the same in dev and release, but a development build's frames are larger, so it overflows after fewer calls.
+- Native `main` and tests use the process stack. On Linux, see `ulimit -s` for its limit.
+- A native task gets 8 MiB. In a `taskgroup (cpu)` up to 1 MiB of that may hold the calls that wait for it.
+- Don’t rely on a recursion depth measured in one build: frame sizes can change.
 - Recursion as deep as its input needs a depth limit, or a loop over a `List` used as an explicit stack. For a limit you document, count levels.
-- `stack::is_low()` (`import std::stack`) is true while less than 256 KiB of the running stack is left. Ask once a level, before the level's work. When it is true, a parser returns an error:
+- `stack::is_low()` (`import std::stack`) is true when less than 256 KiB remains or the stack limit is unknown. On `browser-wasm` a task gets 256 KiB and the threshold is 128 KiB. Ask once a level, before the level's work. When it is true, a parser returns an error:
 
 ```kova
 import std

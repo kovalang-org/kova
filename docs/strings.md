@@ -20,7 +20,7 @@ section_aliases:
 - [ASCII and UTF-8](#ascii-and-utf-8): Use `std::ascii` for protocol text, `std::unicode` for text a person wrote, and `std::utf8` to decode code points.
 - [Byte Encodings](#byte-encodings): Encode or decode bytes with hex or a base encoding.
 
-`String` holds bytes, UTF-8 by convention (nothing checks it). An owned `String` in a writable place can grow in place. There is no `char`: a character literal such as `'+'` is a `u8` and must be ASCII; a decoded code point is a `u32`.
+`String` holds bytes, UTF-8 by convention, not enforced by the type. An owned `String` in a writable place can grow in place. There is no `char`: a character literal such as `'+'` is a `u8` and must be ASCII; a decoded code point is a `u32`.
 
 ## Strings and Bytes
 
@@ -177,7 +177,7 @@ Positions are byte offsets. A searched part is a non-empty `String`: an empty pa
 | Call | Gives |
 |---|---|
 | `s.contains(p)`, `s.starts_with(p)`, `s.ends_with(p)` | `bool` |
-| `s.index_of(p)`, `s.last_index_of(p)` | `?usize`, start of the first or last match. From a position: `s[at..].index_of(p)` |
+| `s.index_of(p)`, `s.last_index_of(p)` | `?usize`, start of the first or last match. `s[at..].index_of(p)` gives an offset relative to `at` |
 | `s.count(p)` | Non-overlapping matches |
 | `s.cut(sep)`, `s.cut_last(sep)` | `?std::Cut` with `.before` and `.after`, split at the first or last `sep` |
 | `s.trim()`, `s.trim_start()`, `s.trim_end()` | Without whitespace at both ends, the start or the end (below) |
@@ -188,7 +188,7 @@ Positions are byte offsets. A searched part is a non-empty `String`: an empty pa
 | `s.replace_all(old, new)`, `s.repeat(n)`, `xs.join(sep)` | New owned `String`s |
 
 - Only the last row allocates.
-- Whitespace, for `trim`, `trim_start`, `trim_end` and `words`, is Unicode's White_Space, as Go's `strings.TrimSpace` and `Fields` and Rust's `trim` and `split_whitespace` take it: space, `\t`, `\n`, `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are text, and no character is split. `ascii::is_space(b)` tests ASCII's six alone; a format that names its own whitespace, as HTTP's space and tab, tests its bytes itself, with `ascii::is_space(b)` or `b == ' '`.
+- Whitespace, for `trim`, `trim_start`, `trim_end` and `words`, is Unicode's White_Space, as Go's `strings.TrimSpace` and `Fields` and Rust's `trim` and `split_whitespace` take it: space, `\t`, `\n`, `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are text, and no character is split. `ascii::is_space(b)` tests ASCII's six. For HTTP header whitespace test `b == ' ' || b == '\t'`.
 - Use `s.starts_with(prefix)` instead of slicing and comparing a prefix by its literal length.
 - When you only need to know whether `p` occurs, use `s.contains(p)`.
 - `s.split("\n")` gives the exact pieces: a final `\n` gives an empty last piece, a `\r` before a `\n` stays in its piece, and the pieces joined with `"\n"` give `s` back. `s.lines()` reads `\n` or `\r\n` and drops a final end. A format with one line end, as a `\r\n` protocol that refuses a bare `\n`, splits at it.
@@ -219,7 +219,7 @@ test "header value" {
 - `unicode::lower(s)`, `unicode::upper(s)` and `unicode::case_fold(s)` build a new string by Unicode's full mappings, with no locale: `upper("straße")` is `"STRASSE"`, a final `Σ` lowers to `ς`. `unicode::equal_ignore_case(a, b)` is `case_fold(a) == case_fold(b)` without a copy. Broken UTF-8 is copied unchanged.
 - `unicode::is_letter(cp)`, `is_digit`, `is_space`, `is_upper`, `is_lower`, `is_word` and `unicode::category(cp)` take a `u32` code point; `unicode::VERSION` is the Unicode version of `std`'s tables.
 - `utf8::is_valid(bytes)`, `utf8::index_of_invalid(bytes) ?usize`, `utf8::replace_invalid(bytes) String`.
-- `for g in unicode::graphemes(s)`: each user-perceived character (extended grapheme cluster) as a view of `s`, an accent with its letter, a flag or `👩‍💻` as one. `unicode::width(s)` is the columns `s` takes in a terminal, as `${}` widths count them; `unicode::truncate(s, columns)` the longest start of `s` of whole characters that fits, as `${s:.n}`.
+- `for g in unicode::graphemes(s)`: each user-perceived character (extended grapheme cluster) as a view of `s`, an accent with its letter, a flag or `👩‍💻` as one. `unicode::width(s)` is the columns `s` takes in a terminal, as `${}` widths count them; `unicode::truncate(s, columns)` the longest start of `s` of whole characters that fits, as `${s:.columns$}` for a `usize` named `columns`.
 - `utf8::count(bytes)`: code points, each broken sequence counting as one.
 - `for cp in utf8::code_points(bytes)`: each code point as a `u32`, U+FFFD for a broken sequence. In `for i, cp in …`, `i` counts code points from 0, not bytes: in `"é!"` the `!` is at 1, its byte offset 2. A byte offset is a `utf8::get` loop, as below.
 - `utf8::get(bytes, i) ?utf8::Decoded` decodes at byte offset `i` (null at or past the end); `utf8::get_before(bytes, i)` the last code point of `bytes[..<i]` (null at 0 or past the end). `Decoded` has `code_point` and `encoded_length`.

@@ -18,7 +18,7 @@ section_aliases:
 - [Time](#time): Use the monotonic clock for elapsed time and the calendar clock for dates.
 - [IoError](#ioerror): I/O calls return `std::IoError`; see its variants and printed messages.
 
-No ambient I/O and no mutable globals (`top-level-var`). Real I/O goes through an `io: std::Io` that `main` (or a test) receives and passes down; a call without `io` does no real I/O. Exceptions: drops release what they own, dev builds allow `debug_print`, a `c::` call does whatever its C code does.
+No ambient I/O and no mutable globals (`top-level-var`). Real I/O goes through an `io: std::Io` that `main`, a test or an exported function receives and passes down; a call without `io` does no real I/O. Exceptions: drops release what they own, dev builds allow `debug_print`, C and JavaScript calls can have effects of their own.
 
 ## Capabilities
 
@@ -38,7 +38,7 @@ Rules, each a compile error:
 
 I/O is a module or resource function taking `io` last: `time::now(io)`, `f->write(bytes, io)`. A capability's own methods only narrow (`within`, `until`, `cpu`) or report (`cancelled`, `timed_out`, `cpu.parallelism()`). A file or socket works through any `Io` narrowed from the world that opened it; through another world's `Io` it panics.
 
-Randomness: `random::fill(mut buf, io)`, `random::below(n, io)`, `random::seed(io)`, `random::token(io)` (32 hex characters). Reproducible, no `io`: `var rng = random::PredictableGenerator.new(seed)`, then `rng->next_u64()`, `rng->below(n)`, `rng->shuffle(mut xs)`, `rng->choose(xs)`. A simulated world gives seeded bytes.
+Randomness: `random::fill(mut buf, io)`, `random::below(n, io)`, `random::seed(io)`, `random::token(io)` (32 hex characters). Reproducible, no `io`: `var rng = random::PredictableGenerator.new(seed)`, then `rng->next_u64()`, `rng->next_f32()` or `rng->next_f64()` (floats from 0 inclusive to 1 exclusive), `rng->below(n)`, `rng->shuffle(mut xs)`, `rng->choose(xs)`. A simulated world gives seeded bytes.
 
 ## Main
 
@@ -81,7 +81,7 @@ For a fixed-size field from any `std::Reader`, use `stream::read_exact(mut from,
 - `stdout::print(text, io) !std::IoError`, usually with `try`. `stderr::print(text, io)` is best effort and returns nothing (`try` on it is `no-value`). No `println` (habits fail with the fix): put `\n` in the text.
 - Both are unbuffered. For many small writes wrap `fs::FileWriter.stdout(io)` in a `std::BufferedWriter` (`kova doc files-and-os#writing-files`); a `stdout::print` can land before bytes it still holds.
 - As files: `fs::FileReader.stdin(io)`, `fs::FileWriter.stdout(io)`, `fs::FileWriter.stderr(io)`; dropping one leaves the stream open. No `stdin` module: `read_all(limit, io)` or `kova doc files-and-os#reading-lines`.
-- A closed stdout reader (`prog | head`) ends the program silently by `SIGPIPE`, status 141.
+- On Unix a closed stdout reader (`prog | head`) ends the program silently by `SIGPIPE`, status 141.
 - Tests: `sim.set_stdin`, `sim.stdout()`, `sim.stderr()` (`kova doc tests#simulated-worlds`). Printing without `io`: `kova doc tests#debug-printing`.
 
 ```kova
@@ -126,7 +126,7 @@ See [CSV uploads and downloads](csv-files.md#uploads-and-downloads). For a whole
 
 - `std::Timestamp`: years 0000 to 9999, nanoseconds; `"${t}"` is RFC 3339 UTC. `std::Timestamp.parse(text)`, `std::Timestamp.from_unix_seconds(n)` give `?std::Timestamp`; `t.unix_seconds()` (`i64`, rounded down), `t.subsecond()` (`std::Duration`).
 - Calendar fields need an explicit offset: `time::DateTime.from(t, 0s)` has `year: i32`, `month`, `day`, `hour`, `minute`, `second: u8`, `nanosecond: u32`, `offset`; also `dt.weekday()`, `dt.timestamp() ?std::Timestamp`, `time::DateTime.parse(text)` (keeps the offset). No format strings: `"${dt.year:04}-${dt.month:02}"`.
-- Simulated worlds: `time::monotonic` starts at 0 and a sleep jumps the fake clock at once (`kova doc tests#simulated-worlds`).
+- Simulated worlds: `time::monotonic` starts at 0 and the clock advances to the next wake-up when all tasks wait (`kova doc tests#simulated-worlds`).
 
 ```kova
 import std
@@ -145,7 +145,7 @@ test "clocks" (sim: testing::World) {
 
 ## IoError
 
-`std::IoError` is the one error enum of every I/O call in `std` (`fs`, `stdout`, `time`, `process`, `tty`, `net`, `tls`, `http`), so `try` chains them unwrapped. Compare with `==`, test with `testing::expect(r.error == std::IoError.NotFound)`, print with `${e}`. It holds no path and no errno: wrap it in your own error to say which file failed (`kova doc errors#propagation`). Channels fail with `std::ChannelError`, flags with `flags::FlagError`.
+`std::IoError` is shared by streams, files, processes, timers and network calls, so `try` chains those calls without wrapping errors. Compare with `==`, test with `testing::expect(r.error == std::IoError.NotFound)`, print with `${e}`. It holds no path and no errno: wrap it in your own error to say which file failed (`kova doc errors#propagation`). Other APIs have their own errors, including `std::ChannelError`, `flags::FlagError`, `csv::ReadError` and `csv::WriteError`.
 
 The text from `${e}` is listed below. Use the enum variant, not its message, in program logic. `${e:?}` prints the literal form instead.
 
@@ -153,6 +153,7 @@ The text from `${e}` is listed below. Use the enum variant, not its message, in 
 |---|---|
 | `AddressInUse` | the address is already in use |
 | `AlreadyExists` | the file already exists |
+| `AtomicMoveUnavailable` | stage on a filesystem that supports atomic no-replace moves; don't publish into the source |
 | `BadBody` | the request's value can't be written as JSON (a NaN, or not UTF-8) |
 | `BadHeader` | a header cannot be sent as written |
 | `BadResponse` | the peer's answer is not HTTP, ended early, or is not the JSON asked for |
@@ -161,7 +162,10 @@ The text from `${e}` is listed below. Use the enum variant, not its message, in 
 | `CertificateExpired` | the peer's certificate is expired or not yet valid: the peer must renew it, or this machine's clock is wrong |
 | `CertificateUntrusted` | the peer's certificate doesn't chain to a trusted root: trust its root, if it is the program's own, or have the peer send its intermediates |
 | `CertificateWrongName` | the peer's certificate is for another name: connect by a name it lists |
+| `Corrupt` | the compressed data is damaged, or isn't of this format |
+| `CrossDevice` | the entries are on different filesystems: use the same filesystem |
 | `Device` | the device failed |
+| `FetchFailed` | fetch failed: check the URL, the network and the server’s cross-origin rules |
 | `IsDir` | it is a directory |
 | `LineTooLong` | the line is longer than the longest the reader takes |
 | `NoSpace` | no space left on the device |
@@ -174,9 +178,11 @@ The text from `${e}` is listed below. Use the enum variant, not its message, in 
 | `RedirectFailed` | the HTTP redirect chain could not continue |
 | `Refused` | the connection was refused: nothing listens at the address |
 | `Reset` | the connection was reset by the peer |
+| `SameDirectory` | the staging and destination directories are the same: stage in a separate directory |
 | `TimedOut` | timed out: the time limit of the `io` it went through has passed |
 | `TlsFailed` | the TLS connection failed: the peer requires a client certificate or renegotiation (this client supports neither), speaks neither TLS 1.3 nor 1.2, offers nothing this client does, or sent what doesn't verify |
 | `TooLarge` | longer than the limit of the read |
 | `UnexpectedEof` | unexpected end of file or stream |
 | `UnknownHost` | no host has the name |
 | `UnknownProgram` | no program of that name is on the PATH |
+| `Unsupported` | the data is compressed in a way that isn't read here: nothing asked to decompress it, or it needs another format, a dictionary or too large a window |

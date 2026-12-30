@@ -21,8 +21,8 @@ aliases: [json, serde, serialize, deserialize, marshal, unmarshal, encode, decod
 
 - `implements serde::Serialize` (write), `serde::Deserialize` (read), or both. The compiler writes the function for each interface named, from the marks. `kova doc --src Order.serialize` shows what it wrote.
 - Every field needs `#key("wire name")` (`missing-key`). There is no `#skip`: a response that must leave a field out is a struct of its own.
-- `json::serialize(v)` (compact) and `json::serialize_indented(v, 2)` give `String!serde::SerializeError`.
-- `json::deserialize<T>(own text)` reads a `T!serde::DocumentError`. It skips unknown keys; `json::deserialize_strict<T>` refuses them (`UnknownKey`). Both refuse a known key twice and data after the value. A missing key takes the field's default; a field without one is required (`Missing`).
+- `json::serialize(v)` (compact) and `json::serialize_indented(v, 2)` give `String!serde::SerializeError`. An indent of zero panics. Encoding and decoding allow up to 64 nested arrays and objects.
+- `json::deserialize<T>(own text)` reads a `T!serde::DocumentError`. It skips unknown keys; `json::deserialize_strict<T>` refuses them (`UnknownKey`). Both refuse a known key twice and data after the value. A missing key takes the field's default; a field without one is required (`Missing`) unless it is a `serde::Presence`.
 - `${err}` of a `serde::DocumentError` reads `path: problem (byte N)`. `err.fault` is a `serde::Fault` to compare with `==`. Wrapping it in your own error type: `kova doc errors#propagation`.
 - Field types: numbers, `bool`, `String`, `?T`, `List<T>`, `Set<T>`, `Map<String, T>`, `json::Value`, and types that implement the interface. A type with no wire form (an array, a map with non-`String` keys) is `wire-type`.
 - A `List<u8>` field is bytes, written as base64; use `List<u16>` for small numbers. `u8` itself is not `serde::Serialize`. An integer literal has no type to write: `json::serialize(u32(7))`.
@@ -112,7 +112,7 @@ test "enums on the wire" {
 
 `json::Value` holds any document: `Null`, `Bool{ value }`, `Number{ text }`, `Text{ value }`, `List{ items }`, `Object{ members }`. Use it for free-form fields (`data: json::Value #key("data")`, `Map<String, json::Value>`), or read a whole document with `json::deserialize<json::Value>(own text)`.
 
-- Accessors, each null for any other kind: `v.get(key)` and `v.item(i)` give `?json::Value`; `v.text()` and `v.number()` give `?String`; `v.boolean()` gives `?bool`; `v.is_null()` gives `bool`.
+- Optional accessors give null for the wrong kind: `v.get(key)` and `v.item(i)` give `?json::Value`; `v.text()` and `v.number()` give `?String`; `v.boolean()` gives `?bool`. Test for `Value.Null` with `v.is_null()` (`bool`).
 - There is no `?.` chaining: test each optional before the next call (`optional-value`), or `match`.
 - A number keeps its text exactly as read; two are equal only when their texts are (`1.0` isn't `1`). Parse it with `u64.parse`, `f64.parse` and the like. An object keeps member order. `${v}` is compact JSON.
 - A `?json::Value` field reads `null` as the optional's null, never `Value.Null`.

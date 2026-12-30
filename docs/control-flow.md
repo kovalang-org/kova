@@ -43,7 +43,7 @@ section_aliases:
 `match` evaluates its subject once and runs one arm. No fallthrough (`fallthrough`): values that share a body share an arm, `1, 2 => …`.
 
 - **Subjects**: an enum, an integer, a `String`, or `?T` of one of those. `bool` and floats are `match-type` (use `if`).
-- **Patterns** bind and destructure nothing: an integer or character literal, a string literal without `${}`, a constant of the subject's type, a range of literals or constants (`0..=9`, `1..=i64.MAX`), a qualified variant (`Op.Add`; bare `Add` is `bare-variant`), `null`, or `_`. A plain name must be a constant (`pattern-name`). A range holds two or more values (`one-value-range`, `empty-range`). No string ranges.
+- **Patterns** bind and destructure nothing: an integer or character literal, a string literal without `${}`, an integer or string constant of the matching type, a range of literals or constants (`0..=9`, `1..=i64.MAX`), a qualified variant (`Op.Add`; bare `Add` is `bare-variant`), `null`, or `_`. A plain name must be a constant (`pattern-name`). For an enum use the variant itself, not a named constant. A range holds two or more values (`one-value-range`, `empty-range`). No string ranges.
 - **Alternatives** are comma-separated: `Op.Add, Op.Sub => return 1`. No `|`, no guards (`arm-guard`): put the `if` inside the arm.
 - **Exhaustive**: cover every value or add `_` (`incomplete-match`); a `String` match always needs `_`. Patterns never share a value (`overlapping-arms`), so arm order doesn't matter. `_` is the last arm (`wildcard-last`).
 - **Optionals**: name `null` explicitly, in its own arm or as `null, _ =>`; `_` never covers `null`. Only `null` and `_` is `match-null` (use `if`). An arm without `null` narrows the subject to `T`.
@@ -94,7 +94,7 @@ No `while` (`while-loop`), no three-part `for` (`loop-header`), no `:= range` (`
 | `for x in xs { }`, `for i, x in xs { }` | Items of a `List`, `[N]T` or `[]T`; `i` is the `usize` index |
 
 - **Ranges** are syntax, not values (`range-value`), with bounds evaluated once. The counter has the bounds' type, `usize` for two literals (`i32(-3)..<3` for signed), and can't be assigned (`assign-counter`). A runtime range with start past end runs zero times; `lo..=T.MAX` stops without overflow.
-- **Backwards and chunks**: `(a..<b).reversed()` counts down from `b - 1`; `xs.reversed()` walks from the end; `xs.chunks(n)` gives slices of `n` items, the last shorter (`n == 0` panics). These take no index name (`loop-position`) and are not values.
+- **Backwards and chunks**: `(a..<b).reversed()` counts down from `b - 1`; `xs.reversed()` walks from the end; `xs.chunks(n)` gives slices of `n` items, the last possibly shorter (`n == 0` panics). These take no index name (`loop-position`) and are not values.
 - **Changing items**: `for x in mut xs` (`for mut x in xs` is `loop-mut`). Write the whole item as `x.* = v` (`write-through`); fields and `->` methods work directly. `mut` also goes before `.reversed()` and `.chunks(n)`.
 - **Names**: the index comes first; `for x, i in xs` (`i`, `j`, `idx` or `index` second) is `loop-order`. `for i, _ in xs` is `index-loop` (use a range), `for _, x in xs` is `loop-position`.
 - **Maps, sets and strings** name their walk (bare `for x in m` is `not-iterable`): `m.entries()`, `m.values()`, `mut m->values()`, `s.items()`, `s.bytes()`, `s.lines()`, `s.split(sep)`, `s.words()`, `utf8::code_points(s)`.

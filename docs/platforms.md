@@ -14,7 +14,7 @@ aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, go
 - [Android](#android): Call a Kova library from Kotlin (preview).
 - [iOS](#ios): Call a Kova library from Swift (preview).
 - [What a Package Is For](#what-a-package-is-for): `targets = ["linux-x86_64"]` in `kova.toml` names its targets.
-- [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
+- [Building](#building): Cross-build with `--target` and find the outputs.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
 - [A Page](#a-page): Write a greeting, run it in a browser and deploy it.
 - [A Library for JavaScript](#a-library-for-javascript): Import a Kova library in a web app.
@@ -52,9 +52,9 @@ irm https://github.com/kovalang-org/kova/releases/latest/download/install.ps1 | 
 
 To uninstall, remove Kova's entry from your user `Path`, then delete `%LOCALAPPDATA%\Programs\kova`.
 
-On Linux, macOS or Windows, `kova build --target=windows-arm64` writes an `.exe` in `kova-out/windows-arm64/dev/`. For x86-64 use `--target=windows-x86_64`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
+Cross-building with `kova build --target=windows-arm64` writes an `.exe` in `kova-out/windows-arm64/dev/`. For x86-64 use `--target=windows-x86_64`. A pure Kova program needs no other tools. For [DLLs](c-abi.md#linking), Windows C headers and programs with C, put the `bin` folder of llvm-mingw (UCRT) on `PATH`.
 
-Windows builds do not support static libraries or `--sanitize`. On Windows, `kova test` runs every test each time instead of keeping previous passes.
+Windows builds do not support static libraries or `--sanitize`. For test reuse see `kova doc tests#cached-passes`.
 
 Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
 
@@ -224,13 +224,13 @@ kova build --release --target=macos-arm64
 scp kova-out/macos-arm64/release/app mac:
 ```
 
-- `kova build --target=OS-ARCH` writes into `kova-out/OS-ARCH/<mode>/`, so a build for another platform never replaces this machine's `kova-out/<mode>/`. `--out-dir=DIR` writes into `DIR`, as for any build.
-- A program of pure Kova needs nothing but `kova`: Kova's own linker writes it. A Linux program is a static executable that runs on any Linux of its architecture. A macOS program links only the system library every Mac has and is signed as Apple silicon requires, so a copy runs as it is.
+- Only a different target adds `OS-ARCH` to the output path. Naming this machine with `--target` still writes into `kova-out/<mode>/`. `--out-dir=DIR` writes into `DIR`, as for any build.
+- For a native program without C, exports or sanitizers, Kova uses its own linker. On Linux it writes a static executable. A macOS program links only the system library every Mac has and is signed as Apple silicon requires, so a copy runs as it is.
 - A C library for Linux or macOS (`lib<name>.a` and `lib<name>.so`, or `lib<name>.dylib` on macOS) and `--sanitize` builds are made on a machine of their target, which has their C compiler, C library and sanitizer runtimes; for another target they are an error that says so. For `windows-x86_64` or `windows-arm64`, an install with the Windows runtime and llvm-mingw can [build a DLL](c-abi.md#linking) on Linux, macOS or Windows.
 
 ## Programs with C
 
-A program that imports `c`, or has `[c]` sources, compiles that C for its target and links it there (`kova doc c-abi#linking`).
+A program that imports `c` or has `[c]` sources or libraries needs a C toolchain for its target (`kova doc c-abi#linking`).
 
 - **Another Linux:** Clang compiles the C, and LLD links it with the C library `kova` carries into a static executable, so `clang` and `ld.lld` must be on the `PATH` (packages `clang` and `lld`); `$CC` may name another Clang. On a Mac, Apple's `clang` serves, and `ld.lld` comes from Homebrew's `lld` (`brew install lld`), which Xcode lacks. A `[c] libs` library has no copy for another target, so a program that links one is built on a machine of its target.
 - **Windows:** Use [llvm-mingw with the UCRT](c-abi.md#linking) on the machine doing the build.

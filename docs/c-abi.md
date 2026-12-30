@@ -22,7 +22,7 @@ section_aliases:
 
 C is declared once, in C: a `c.h` header that the compiler reads. There is no `extern`, no binding file and no `unsafe` block. C calls and raw pointer operations are visible on the line; only C calls need a [C call mark](#c-call-marks).
 
-The compiler doesn't check what happens inside C or behind a raw pointer. Run `kova test --sanitize` (AddressSanitizer, LeakSanitizer, UBSan) to catch memory errors and leaks there, and `--sanitize=thread` (ThreadSanitizer) to catch data races. Both need `clang` (`kova doc cli#flags`).
+The compiler doesn't check what happens inside C or behind a raw pointer. On Linux and macOS, use `kova test --sanitize` for memory errors or `--sanitize=thread` for data races (`kova doc cli#flags`).
 
 ## Calling C
 
@@ -157,7 +157,7 @@ A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and n
 
 `ptr::read(p).field` reads only that field, not the whole C record.
 
-To read part of a mapped file or a C buffer, fill a buffer the program holds; cut it to copy fewer items. The copy allocates nothing and runs at `memcpy`'s speed:
+To read part of a mapped file or a C buffer, fill a buffer the program holds; cut it to copy fewer items. The copy allocates nothing:
 
 ```kova
 import std::ptr
@@ -178,7 +178,7 @@ pub fn write_at(base: Ptr<u8>, off: usize, bytes: []u8) {
 }
 ```
 
-- `ptr::copy` takes a `Ptr<T>` or `?Ptr<T>` of the slice's items, which are plain data. A `[]u8` also takes an `AnyPtr`. The two may overlap. A null pointer copies nothing for an empty slice and panics for any other.
+- `ptr::copy` takes a `Ptr<T>` or `?Ptr<T>` of the slice's items, which are plain data. A `[]u8` also takes an `AnyPtr` or `?AnyPtr`. The two may overlap. A null pointer copies nothing for an empty slice and panics for any other.
 - The slice written carries `mut`, so swapped arguments don't compile (`copy-order`), and neither does a count (`ptr::copy(dst, src, n)`). Two slices copy with `dst[..] = src`.
 - `c::memcpy` or `c::memmove` given a slice, a list, an array or a string is `c-memcpy`: nothing checks its count against the buffer. Its fix is `ptr::copy`. Between two raw pointers, `c::memcpy` is allowed.
 
@@ -205,7 +205,7 @@ Every named function, method, `export c fn`, `c fn`, `cleanup` or `test` whose o
 | Struct | `c struct Vertex { ... }`: has C's layout | `export c struct Point { ... }`: its fields are in the header |
 | Constant | | `export c const TALLY_OK: i32 = 0` |
 
-`export` never stands alone: JavaScript's is `export js fn` (`kova doc javascript`). `export c` works from any module: `public` in `kova.toml` says only what other Kova packages import. `pub` is independent too, and comes first: `pub export c fn`, `pub c struct`. `c` isn't reserved: `let c = 1` is legal.
+`export` never stands alone: JavaScript's is `export js fn` (`kova doc javascript`). `export c` works from any module: `public` in `kova.toml` says only what other Kova packages import. `pub` is independent too, and comes first: `pub export c fn`, `pub c struct`. `c` isn't reserved: `let c: u32 = 1` is legal.
 
 `export c fn` adds a C entry point to an ordinary function, which Kova code and tests still call normally. It is a free function (the `attach` rule doesn't apply), and its written name is the C symbol. Prefix it yourself with the package's `name` from `kova.toml` and an underscore to avoid collisions, as in `tally_new` for `name = "tally"`. A reserved C library name such as `write` is `export-name`.
 
@@ -290,7 +290,7 @@ Two `c fn(...)` types match only if their signatures match, including nullabilit
 
 C can call a library export first from any host thread, including concurrent calls. Runtime threads started by the outermost export call are joined before it returns.
 
-A call from C into an export costs a few nanoseconds and no system call: about 7 ns for one that adds two numbers on x86-64, where C's own call costs 1 ns. The runtime reuses a few hundred bytes of thread-local state across calls on the same host thread. A call that runs tasks also starts a thread for each and joins it, tens of microseconds each: a host that calls such an export in a loop gets the work done faster in fewer, larger calls.
+The runtime reuses thread-local state across calls on the same host thread. If each call starts tasks, grouping the work into fewer calls can save thread starts and joins.
 
 A panic in a library, including a NULL where an export requires a pointer, writes its message and source location to standard error and ends the host process (`SIGABRT` on Linux, macOS, Android and iOS, `TerminateProcess` with code `0xC0000409` on Windows). There is no status to catch it by. A library installs no fault handler. A bad memory access or a stack overflow is the host's to handle.
 
@@ -328,7 +328,7 @@ pub fn sort(xs: mut []i32) {
 }
 ```
 
-- **C's `void *`**: declare the type it really points to, since C's `void *` matches any pointer. A context you passed as `mut count` is `count: mut u64`, or `state: mut Counter` for a struct of yours; one C may pass as NULL is `?Ptr<u64>`; one you only hand on is `?AnyPtr`.
+- **C's `void *`**: declare the type it really points to, and check that the caller passes that type. Kova does not catch every mismatch through `void *`, for example a number passed where the callback expects a struct. A context you passed as `mut count` is `count: mut u64`, or `state: mut Counter` for a struct of yours; one C may pass as NULL is `?Ptr<u64>`; one you only hand on is `?AnyPtr`.
 - **C's `const void *`**: `state: Counter`, without `mut`, reads a struct of yours. Of a number it is `a: Ptr<i32>`, as above: `a: i32` would be C's `int`, passed by value.
 - Any other parameter has the type `c.h` gives it by the table in [Calling C](#calling-c): `const char *` is `?Ptr<u8>`, `int` is `i32`. A mismatch is `type-mismatch`, whose fix gives the declaration to write.
 - A `c fn` needs a [C call mark](#c-call-marks) only if its own body calls `c::...` or `ptr::call`.

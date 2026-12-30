@@ -18,7 +18,7 @@ aliases: [simd, vector, lane, mask, load, store, saturating, reduction, packed a
 
 A type names the lane type and count, as in `u8x16` or `f32x8`. Vectors come in 128- and 256-bit widths. Use `T.filled(x)` to broadcast a scalar; for example, `v * f32x8.filled(2.0)`, not `v * 2.0`.
 
-Float arithmetic works lane by lane. Integer vectors reject plain `+`, `-` and `*`: use `+%`, `-%` or `*%` for wrapping, or `simd::saturating_add` and `simd::saturating_sub` for saturation. Import `std::simd` for lane-by-lane functions such as `sqrt`, `abs`, `min`, `max` and `fma`. Scalar transcendental functions such as `math::sin` have no SIMD counterpart.
+Float arithmetic works lane by lane. Integer vectors reject plain `+`, `-` and `*`: use `+%`, `-%` or `*%` for wrapping, or `simd::saturating_add` and `simd::saturating_sub` for saturation. Import `std::simd` for lane-by-lane functions such as `sqrt`, `abs`, `min`, `max` and `fma`. Write a concrete vector type in your own functions. Constraints such as `std::Vector` in these signatures are reserved for `std` (`std-constraint`).
 
 ## Masks
 
@@ -32,7 +32,7 @@ A comparison yields one boolean per lane, not a `bool`: `f32x8` and `u32x8` both
 
 ## Reductions
 
-`v.min()` and `v.max()` return a lane. Float `v.sum()` combines lanes in a tree by halving. Integer `v.sum()` returns `u64` for unsigned lanes or `i64` for signed lanes, so the sum need not fit in a lane.
+`v.min()` and `v.max()` return a lane. Float `v.sum()` combines lanes in a tree by halving. Integer `v.sum()` returns `u64` for unsigned lanes or `i64` for signed lanes, and panics if the sum does not fit the result type.
 
 ```kova
 import std::simd
@@ -50,7 +50,7 @@ test "saturate, then count or sum lanes" {
 
 ## Speeding Up a Loop
 
-A release build never turns a scalar loop into a vector one, so write a hot numeric loop with vectors yourself. The gain is largest where every item needs a slow operation such as a division or a square root: `f64x2` can halve the time of such a loop. Measure both versions.
+The release compiler doesn’t automatically vectorize scalar loops. For a hot loop, measure an explicit vector version against the scalar one.
 
 Keep one running sum per lane, step through whole vectors with `chunks`, and load the tail padded with a value that adds nothing. Lanes add up in a different order from the scalar loop, so the last bits of a float result can differ.
 

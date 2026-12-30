@@ -32,8 +32,8 @@ kova init  [--name=NAME] [dir]         make a package in place
 kova add   <dependency>...             add or upgrade dependencies
 kova check [flags] [path]             format and check; generates no code
 kova test  [flags] [path…]            select, list or run tests
-kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program
-kova build [flags] [path] [--out-dir=DIR]  check, then write a program or C library
+kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program or serve the page
+kova build [flags] [path] [--out-dir=DIR]  check, then write a program, page or library
 kova doc   [flags] [name]             read language guides and API docs
 kova lsp                             serve editors over stdin and stdout
 kova version                         print the version and commit of the compiler (also --version)
@@ -57,7 +57,7 @@ If the package needs another platform, set `kova.target` in an editor that suppo
 
 ## Init
 
-`kova init http-proxy` creates the directory if missing and prints the package name `http_proxy`. With no directory it uses the working directory. Use `--name=NAME` to choose a different lowercase `snake_case` name, not a keyword or a reserved module name. It refuses a directory that already contains `kova.toml` or `src/`, or is inside `testdata/`.
+`kova init http-proxy` creates the directory if missing and prints the package name `http_proxy`. With no directory it uses the working directory. Use `--name=NAME` to choose a different lowercase `snake_case` name, not a keyword or a [reserved package name](modules.md#imports). It refuses a directory that already contains `kova.toml` or `src/`, or is inside `testdata/`.
 
 `init` writes `kova.toml` and moves loose `.kova` files into `src/`, listing the moves. Source files must be regular files with valid names; a symlink or a name that needs fixing stops `init` before any move. If initialization fails after a move, `init` tries to put all moved files back without overwriting anything. If it can't, it tells you where the files remain. With no loose sources it creates a hello program and a passing test, or only the test if `cmd/<name>/` already holds a program of the package's name. It leaves `c.h` and `.gitignore` alone. See `kova doc modules#packages` for the layout.
 
@@ -105,7 +105,7 @@ There are two modes. No flag is development; `--release` is the production build
 | Missing `->`, `mut` or `own` | written when unambiguous (`marked  main.kova:3:7 ->`) | error naming the required mark; no automatic edit |
 | `let`/`var` missing a required type annotation | type written after a clean check (`typed  main.kova:4:10 usize`) | `untyped-local` error; no automatic type insertion |
 | Warnings (unused names, `unchanged-mut`, ...) | printed; the build continues | errors |
-| Errors in bodies no `main`, `export c fn` or (in `check` and `test`) test reaches | warnings | errors |
+| Body errors in code no `main`, export or (in `check` and `test`) test reaches | warnings | errors |
 | `debug_print` | allowed | `debug-print-release` |
 | Generated code | fast to compile | optimised |
 
@@ -123,16 +123,18 @@ There are two modes. No flag is development; `--release` is the production build
 | Flag | Commands | Does |
 |---|---|---|
 | `--release` | all four | release mode (above) |
-| `--name=NAME` | `test` | select tests with this exact name, including matches in different modules |
+| `--name=NAME` | `test` | select tests with this exact name, including matches in different modules; repeat for more names |
 | `--list` | `test` | list the selected test files and names without building or running them |
 | `--no-cache` | all four | check and build everything again though nothing changed, and skip the fallback standard library declarations cache; `test` also skips the pass cache |
-| `--seed=N` | `test` | run each test that takes `sim: testing::World` with seed `N`, which a failing one prints (`kova doc tests#seeds`) |
+| `--seed=N` | `test` | set the hash seed of every test and the seed of each simulated test (`kova doc tests#seeds`) |
 | `--sanitize` | `test`, `run`, `build` | link with Clang's AddressSanitizer, LeakSanitizer and UBSan |
 | `--sanitize=thread` | `test`, `run`, `build` | link with ThreadSanitizer instead |
 | `--out-dir=DIR` | `build` | write outputs directly into `DIR`, relative to the working directory |
 | `--target=OS-ARCH` | all four | check or build for another platform (`kova doc platforms`); `test` and `run` take only this machine's, or `browser-wasm` (`kova doc platforms#a-page`) |
 | `--internal-symbols` | `build --release` | keep function names in an executable from the built-in linker; dev includes them by default |
-| `--internals=std::module` | `test` | let test files access that standard-library module's private declarations; `--internals=std` opens `std`'s own, as `List`'s fields |
+| `--internals=std::module` | `test`, `run`, `build`, `check --apply` | let test files access the module's private declarations (`--internals=std` for `List`'s fields). On `test`, `run` and `build`, show the module's own panic sites and development trace frames |
+| `--std=DIR` | `check` | read standard library sources from `DIR` |
+| `--fixes` | `check`, `test` | try suggested edits separately and report the results without applying them; incompatible with `--apply` |
 | `--apply=code,...` | `check` | apply the compiler's edit fixes for those diagnostic codes |
 
 - Sanitizers need `clang`. `test` and `run` execute the sanitized program; `build` only writes it. On macOS, Apple's AddressSanitizer has no LeakSanitizer, so `--sanitize` reports no leaks there.
@@ -158,12 +160,12 @@ Integer overflow then wraps, as `+%` does (`i64.MIN / -1` is `i64.MIN`), and eve
 Native outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
 
 - **Program** (root module has `fn main`): the executable `<name>` (`<name>.exe` on Windows).
-- **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. For Windows the three files are `<name>.lib` (an import library), `<name>.dll` and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
+- **Desktop C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. For Windows the three files are `<name>.lib` (an import library), `<name>.dll` and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
 - **Program in `cmd/<name>/`**: the executable `<name>` (`<name>.exe` on Windows), beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 
-For `browser-wasm`, a program builds to a folder for a web server (`kova doc platforms#a-page`). A JavaScript library builds to `app.js`, `app.wasm` and `app.d.ts` (`kova doc javascript#the-module`).
+For Android and iOS library outputs, see `kova doc platforms#mobile-libraries`. For `browser-wasm`, a program builds to a folder for a web server (`kova doc platforms#a-page`). A JavaScript library builds to `app.js`, `app.wasm` and `app.d.ts` (`kova doc javascript#the-module`).
 
 Kova prepares all outputs before publishing them under a lock on the destination directory. Concurrent builds publish one at a time. Use a separate output directory if you need to keep the result of a particular build. Standard output lists just the written paths, one per line, relative to your working directory. Output paths can't contain newlines. Diagnostics and source rewrite notices go to standard error. When building one native program, use `bin=$(kova build --release cmd/migrate)` and run `"$bin"` if the build succeeds. From a package's parent, `kova build app` writes `app/kova-out/dev/app` when the package and its folder are both named `app`.
 
-A program without C links with Kova's built-in linker and needs no C toolchain. A native program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler. The import decides, not its use: a program whose `import c` nothing uses links that way too (and is told so by `unused-import`).
+An unsanitized native program without C or exports links with Kova's built-in linker and needs no C toolchain. A native program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler. The import decides, not its use: a program whose `import c` nothing uses links that way too (and is told so by `unused-import`).

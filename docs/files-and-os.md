@@ -36,7 +36,7 @@ For scattered reads of a stable regular file, `import std::ptr` and write `let i
 
 ## Reading Lines
 
-- `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. Longer than `longest` bytes is `LineTooLong`.
+- `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. A line longer than `longest` bytes gives `LineTooLong`. The limit counts `\r` but not `\n`. A zero limit panics.
 - The line is a view into the buffer, valid until the next read: keep it with `.clone()`; reading again while it is in use is `borrowed`. `??` on it gives a view of the buffer or of the default.
 - A read error, `LineTooLong` or `TooLarge` repeats on every later read. `Cancelled` and `TimedOut` don't stick.
 - `input->read` and `input->read_all` also work. For a small file, `read_all` then `text.lines()` is simpler.
@@ -223,6 +223,12 @@ pub fn compact(dir: String, name: String, bytes: []u8, old: []String, io: std::I
 
 ## Directories
 
+For operations relative to an open directory rather than its current path, use `try fs::Dir.open(path, io)`. It follows links at open. `dir.open_dir(name, io)` and `dir.open_reader(name, io)` take one child name and do not follow a link there. `dir.create_file(name, io)` fails with `AlreadyExists` even for a dangling link. `dir.create_locked_file(name, io)` keeps an exclusive lock during positional I/O.
+
+`try stage.publish(name, dest, new_name, io)` moves an entry atomically without replacing an existing name. Stage in a different directory on the same filesystem. `publish_replace` allows replacement and works within one directory too.
+
+For metadata on the open file even after a rename, use `try reader.snapshot(io)` (identity, size and times). `try reader.touch_atime(io)` sets its access time to now without changing its modification time. Both calls and `fs::Dir.open` give `Other` in a simulated world.
+
 - Queries give null when nothing is there. `fs::stat(p, io) ?fs::Stat!std::IoError`: `kind`, `size`, `mode` (9 permission bits), `mtime`; follows links. `fs::lstat(p, io)` gives a link at the last name itself, `fs::Kind.Symlink`, a link to nothing too. No `exists`: `try fs::stat(p, io) != null`, or `try fs::lstat(p, io) != null` for a name that may be a link.
 - `fs::readdir(dir, io)` gives `?List<fs::DirEntry>`: `name`, `kind`; sorted, no `.` or `..`.
 - `fs::readlink(p, io)` and `fs::realpath(p, io)` give `?String`; `fs::same_file(a, b, io)`; `fs::cwd(io)` (no `chdir`).
@@ -276,7 +282,7 @@ pub fn source_files(root: String, io: std::Io) List<String>!std::IoError {
 ## Flags
 
 - `flags::Parser.with_program(args)` skips `args[0]`; `.without_program(args)` doesn't.
-- `parser->next() ?flags::Argument!flags::FlagError` gives `Argument.Flag{ name }` or `Argument.Positional{ value }`. In the `Flag` arm, `arg.name` includes the leading dashes: match `"-o"` or `"--out"`, not `"o"` or `"out"`. `-vo` comes one flag at a time. After `--` all are positional.
+- `parser->next() ?flags::Argument!flags::FlagError` gives `Argument.Flag{ name }` or `Argument.Positional{ value }`. In the `Flag` arm, `arg.name` includes the leading dashes: match `"-o"` or `"--out"`, not `"o"` or `"out"`. `-vo` comes one flag at a time. After `--` all are positional and `parser.flags_ended()` is true.
 - `parser->value()`: the attached value (`--out=x`, `-ox`, `-o=x`) or else the next argument, even `-5`; `MissingValue` if none. `parser->attached_value() ?String` never takes the next argument. An unread attached value is `UnexpectedValue`. `parser->remaining()`: the rest, verbatim.
 - Your errors: `UnknownFlag{ flag }`, `InvalidValue{ flag, value, message }`, `UnexpectedArgument{ value }`, `Invalid{ message }`. A positional `-10` must come after `--`.
 
@@ -313,6 +319,8 @@ pub fn parse_args(args: []String) Options!flags::FlagError {
 ## Processes
 
 Set your program's own exit status by returning it from `main` (`kova doc io#main`).
+
+Use `try process::find_program(name, io)` to look up a program on your `PATH` without starting it. It returns null if none is found.
 
 - `var cmd = process::Command.new(program, args)`; fields `env` (`cmd.env->put(k, v)`, `->remove`, `->clear`), `cwd: ?String`, `own_group: bool`. No shell: `Command.new("sh", ["-c", script])`. `"${cmd}"` is shell-quoted.
 - A `program` with `/` is a path, else looked up on the child's `PATH` (`UnknownProgram`).

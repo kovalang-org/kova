@@ -70,8 +70,8 @@ fn main(io: std::Io) !std::IoError {
 ## Key Differences
 
 - **Calls show effects.** `x.f()` reads `x`; `x->f()` may change it; `f(mut x)` borrows `x` writable; `own x` moves.
-- **Copy or move.** Plain data (numbers, `bool`, and structs, enums, arrays and optionals made only of them) copies. Anything else moves: passing a name on is written `own x` (`own-missing` without it, `moved` on a later use); `return x` needs no `own`. `.clone()` is the only written copy.
-- **Views, not references.** `let n: String = user.name` views a place read-only (plain data is copied); `mut xs[i]` views it writably. Views can't be in fields or `var`s; a function returns one only of a parameter it names: `fn tail(xs: []u8) []u8 in xs`.
+- **Copy or move.** Plain data copies. Moving a named owner into storage or an `own` parameter takes `own x`; `return x` needs no `own`. To keep the original, use `.clone()` if the type allows it. See `kova doc ownership#plain-data`.
+- **Views, not references.** `let n: String = user.name` views a place read-only (plain data is copied); `mut xs[i]` views it writably. A struct literal holding views is itself a view, not a value you can store in a `var`; a function returns one only of a parameter it names: `fn tail(xs: []u8) []u8 in xs`.
 - **Errors are values.** `T!E` is a value or an error; `?T` is a value or `null`. No exceptions, `?` operator or unwrap: `try f()` (a call, never a bound name) passes the error up, or test `r.error` / `x != null` to narrow.
 - **No hidden state.** I/O, clocks and OS randomness need an `io: std::Io`. There are no mutable globals.
 - **Arithmetic uses symbols.** Calls by name do not overload. For plain data, declare `fn (a: Point) + (b: Point) Point` in the operand type’s module. The operand types select the declaration; `a += b` uses it when the result has `a`’s type.
@@ -88,7 +88,7 @@ fn main(io: std::Io) !std::IoError {
   ```
 
 - **One way per job.** `if` and `match` have no value. `let mut`, `x++`, `a ? b : c`, `;` are errors naming the fix.
-- **Development checks can edit your files.** `kova check`, `run`, `test` and `build` format sources, fill in required `->`, `mut` and `own` marks where the choice is clear, and write missing local types after a clean check. `kova check` reports errors in code no test, `main` or `export c fn` reaches as warnings. `kova check --release` reports formatting, missing marks and missing required types as errors instead of rewriting sources automatically, and treats warnings as errors.
+- **Development checks can edit your files.** `kova check`, `run`, `test` and `build` format sources, fill in required `->`, `mut` and `own` marks where the choice is clear, and write missing local types after a clean check. `kova check` can report errors in unreached function bodies as warnings. `kova check --release` reports formatting, missing marks and missing required types as errors instead of rewriting sources automatically, and treats warnings as errors.
 
 ## Using kova doc
 
@@ -99,6 +99,8 @@ kova doc -s <words...>            ranked search over topics and APIs (--search)
 kova doc --src <symbol>           a symbol's source
 kova doc --list [std]             one line per public symbol (--json instead: JSON)
 ```
+
+To choose between names, prefix a topic with `topic:`, a standard module with `std::` or a package module with `pkg:`.
 
 Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAccessFile->write_at'`, `kova doc '[]T.sort'`. Unquoted, the shell reads `>` as a redirect: it writes the output to a file named after the rest of the word and shows nothing.
 
@@ -127,7 +129,6 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 - `logging`: levels, JSON and text on standard error, shared fields and slow readers
 - `regular-expressions`: making a pattern once, whole or part matches, groups by name, replacing, a tokenizer
 - `http-tls`: HTTP routes, JSON bodies, streaming, serving, testing handlers, the client
-
 - `network`: TCP, certificates, cryptography and passwords
 
 ## Standard Library
@@ -135,8 +136,8 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 `String`, `List<T>`, `Map<K, V>`, `Set<T>` and the numbers need no import; the rest is in `std` and `std::<name>`.
 
 - **Core**: `std` (`Io`, `Duration`, `Instant`, `Timestamp`, `IoError`, `HandleMap`, `Channel`, `Mutex`, heaps, readers, writers, interfaces `Equality` `Order` `Hash` `Format` `Error` `Cleanup`), `mem`, `math`, `simd`, `stack` (is the call stack low?)
-- **Text and encoding**: `ascii` `utf8` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `gzip` `zlib` `raw_deflate` `zstd` `serde` `json` `csv`
-- **I/O and OS**: `stdout` `stderr` `log` `time` `fs` `path` `env` `flags` `process` `tty`
+- **Text and encoding**: `ascii` `utf8` `unicode` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `gzip` `zlib` `raw_deflate` `zstd` `serde` `json` `csv`
+- **I/O and OS**: `stream` `stdout` `stderr` `log` `time` `fs` `path` `env` `flags` `process` `tty`
 - **Network and security**: `net` (TCP) `http` `httptest` `tls` (client) `x509` `crypto` `random`
 - **A web page**: `browser` (elements, the address, kept text; only for `browser-wasm`)
 - **C and testing**: `ptr` (raw pointers, C strings), `testing`

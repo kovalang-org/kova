@@ -22,9 +22,9 @@ section_aliases:
 
 ## Making a Pattern
 
-- Write a pattern raw, `r"\d+\.\d+"`, so its backslashes are its own; over lines with `r"""` and `(?x)`, where whitespace is ignored, `#` starts a comment and a space is `\x20`.
+- Use `regex::escape(text)` to match literal text inside a pattern. Write a pattern raw, `r"\d+\.\d+"`, so its backslashes are its own; over lines with `r"""` and `(?x)`, where whitespace is ignored, `#` starts a comment and a space is `\x20`.
 - `Regex.new(pattern)` is for a pattern written in the source: a bad one panics where it is made, naming the byte and the fix. `Regex.compile(pattern)` returns `Regex!SyntaxError` for text met at run time.
-- A `Regex` never changes once made and holds no cache: share it between functions and tasks as any value read. Make it once, where the program starts or where a value that holds it is made, never once per line.
+- Make a `Regex` once and share it between functions and tasks. Searches build and reuse its tables. A clone starts with empty tables.
 
 ```kova
 import std::regex
@@ -46,6 +46,8 @@ fn Patterns.new() Patterns {
 test "a pattern made once, a bad one met at run time" {
     let p: Patterns = Patterns.new()
     testing::expect(p.version.matches_whole("v1.20.3"))
+    let literal: regex::Regex = regex::Regex.new(regex::escape("a.b"))
+    testing::expect(literal.count("a.b axb a.b") == 2)
     let bad: regex::Regex!regex::SyntaxError = regex::Regex.compile("a(b")
     testing::expect(bad.error != null)
 }
@@ -56,6 +58,7 @@ test "a pattern made once, a bad one met at run time" {
 | Call | Gives |
 |---|---|
 | `re.matches_whole(s)` | whether the pattern matches all of `s` |
+| `re.count(s)` | number of non-overlapping matches |
 | `re.found_in(s)` | whether it matches some part of `s` |
 | `re.whole_match(s)`, `re.first_match(s)` | `?Match`: the match of all of `s`, the leftmost |
 | `re.match_at(s, at)` | `?Match` that starts at byte `at`, the pattern seeing all of `s` |
@@ -200,7 +203,6 @@ test "a tokenizer" {
 
 ## Costs
 
-- Making a pattern parses it and builds its DFAs: tens of microseconds for a short pattern, up to tens of milliseconds for a long one, against well under a microsecond for a search of a short line. Make it once.
-- A search reads its text a character at a time through a DFA. A pattern whose DFA would pass its budget (4 MB, and 4096 states or a cap on the time to build it, both up to 8 times that for a long pattern) has none, and its searches run some 20 to 40 times slower: mostly long alternations of words, and counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
+- Searches build DFA states as needed, up to 4 MiB per table, with limits on state count and work. A search that needs a state beyond those limits can run more slowly. Later searches still reuse the states already built.
 - Groups cost a second pass over the match alone: a table read per character where at each character one path can go on (`(\d+)-(\d+)`, most patterns written by hand), else a slower simulation of the pattern (`(.*) (.*)`).
 - One search is linear in its text, but walking every match isn't always: `.*[^A-Z]|[A-Z]` over a run of `A` takes time quadratic in its length.

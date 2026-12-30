@@ -78,13 +78,13 @@ Use `List<u8>` for binary data and writable byte buffers. To build text, start w
 
 Methods: `List<T>.new()`, `.from(own items)`, `.filled(n, x)` (`n` clones), `->push(own x)`, `->append(own items)` (takes a whole array or list, but copies a borrowed slice of plain data; a `String` supplies a read-only `[]u8`), `->pop() ?T`, `->pop_first() ?T`, `->insert_at(i, own x)`, `->remove_at(i) T`, `->keep_first(n)`, `->drop_first(n)`.
 
-| Every `[]T` | Does |
+| Slice method or expression | Does |
 |---|---|
 | `xs[i]`, `xs[a..<b]`, `xs.len()` | Item (panics out of range), sub-slice view, length |
 | `.get(i) ?T`, `.get_last() ?T` | Item or null; no `first()`: write `xs.get(0)` |
 | `.contains(x)`, `.index_of(x) ?usize`, `.index_where(test) ?usize` | Equal item (`T: std::Equality`); first item that passes |
 | `.starts_with(run)`, `.ends_with(run)` | Compare a prefix or suffix; an empty run panics |
-| `.min() ?T`, `.max() ?T`, `.sum() T` | `min`/`max` null when empty; `sum` of an empty slice is 0 |
+| `.min() ?T`, `.max() ?T`, `.sum() T` | `min`/`max` need `std::Order` and give null when empty; `sum` needs `std::Number` and gives 0 when empty |
 | `.join(sep) String` | Each item's `${}` text with `sep` between |
 | `.clone() List<T>` | An owned copy. An owning `[N]T` clones to `[N]T`; a plain-data array is just copied |
 | `->sort()`, `->sort_by(less)`, `->reverse()`, `->swap(i, j)` | Change the items in place |
@@ -114,7 +114,7 @@ Methods: `->put(own k, own v)` (insert or replace; the only insert), `.get(k) ?V
 
 `(own m).into_list()` hands over the entry list without cloning keys or values. It packs the list in place first if there are holes left by removals.
 
-Hashing uses one seed per process, from the system; a test under `kova test` hashes with its own seed, derived from its name (`kova doc tests#seeds`). A map still iterates in insertion order, not hash order.
+Hashing uses one seed per process, from the system; each test hashes with its own seed (`kova doc tests#seeds`). A map still iterates in insertion order, not hash order.
 
 ## Sets
 

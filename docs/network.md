@@ -20,7 +20,7 @@ aliases: [net, tcp, socket, dns, tls, crypto, x509, certificate, secret, hmac, s
 
 `try net::Connection.open(address, io)` opens a TCP connection. Write the address as `"host:port"`, with brackets around an IPv6 address, as in `"[::1]:443"`. Host name lookup and connection setup use the supplied `io`'s limits. `net::Listener.open` and `listener->accept(io)` serve TCP.
 
-Read and write through one connection, or use `(own conn).split()` to get `Halves` with `reader` and `writer` fields for separate tasks. See `kova doc http-tls#direct-tls` to secure a TCP connection with TLS.
+Read and write through one connection, or use `(own conn).split()` to get `net::Halves` with `reader` and `writer` fields for separate tasks. Dropping the writer ends the stream for the peer; dropping both halves closes the socket. See `kova doc http-tls#direct-tls` to secure a TCP connection with TLS.
 
 ## Length-Prefixed Frames
 
@@ -105,11 +105,13 @@ test "read a byte over TCP" (sim: testing::World) {
 
 A secret prints as `crypto::Secret(hidden)`, even inside another value, with `:?` or `:#?`, and in test failures. To read the bytes, call `key.bytes()`. That view and the original input print normally, so keep both out of logs and panic messages.
 
+For authenticated encryption, `crypto::AeadKey.new(algorithm, bytes)` makes a key. `key.seal(nonce, aad, plaintext)` includes the tag; `try key.open(nonce, aad, sealed)` checks it before returning the plaintext. Never reuse a 12-byte nonce with the same key. For key derivation see `kova doc crypto::Secret.hkdf`.
+
 For public-key signatures, construct a `crypto::PublicKey` with `rsa`, `p256` or `p384` and call `try key.verify(algorithm, message, signature)`. The `crypto::SignatureAlgorithm` value names the signature family, hash and encoding.
 
 ## Passwords
 
-Store the Argon2id record returned by `try crypto::hash_password(password, io)`, not a fast digest. `crypto::verify_password(password, stored)` succeeds without a value or returns an error. `crypto::password_needs_rehash(stored)` tells you whether a stored record needs updating; check it after a successful verification. The library chooses the salt and work factors and bounds the cost it accepts from a stored record.
+Store the Argon2id record returned by `try crypto::hash_password(password, io)`, not a fast digest. `crypto::verify_password(password, stored)` succeeds without a value or returns an error. `try crypto::password_needs_rehash(stored)` tells you whether a stored record needs updating; check it after a successful verification. The library chooses the salt and work factors and bounds the cost it accepts from a stored record.
 
 ## Checksums
 

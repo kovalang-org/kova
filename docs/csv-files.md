@@ -192,7 +192,7 @@ pub fn download(names: []String, io: std::Io) http::Response!csv::WriteError {
 
 ## Filter
 
-Look up a column once. `header.column` needs exactly one match. The header owns its names. A row borrows arbitrary bytes until the next read; clone a cell to keep it. Indices start at zero. Without a header, skip `read_header` and call `read_row` from the start.
+Look up a column once. `header.column` needs exactly one match. The header owns its names. A row borrows arbitrary bytes until the next read; clone a cell to keep it. Indices start at zero. Call `read_header` first: it fails with `NoHeader` on an empty file and panics after a row. Without a header, call `read_row` from the start.
 
 ```kova
 import std

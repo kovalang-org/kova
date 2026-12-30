@@ -748,7 +748,7 @@ $ kova doc types#integers
 
 - Integers `i8` `i16` `i32` `i64` `isize` `u8` `u16` `u32` `u64` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width: 64 bits, or 32 for `browser-wasm`.
 - No implicit conversion, not even `u8` to `u64`: mixing them is `type-mismatch`, fixed with `u64(a)`.
-- Integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
+- With [runtime checks](cli.md#release-settings), integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
 - Integer arithmetic that provably overflows is rejected at the failing step, even inside a function: `u64.MAX + 1`, `-i8.MIN`, and `LIMIT + 100` with `const LIMIT: u8 = 200` do not compile. A later step that would bring the result back into range does not make the overflow valid.
 - Bits shifted out are dropped; `>>` on a signed integer keeps the sign. `/` truncates toward zero and `%` takes the sign of the left side. The shift count has the type of the value shifted: `h << u64(n)`.
 - Unary `-` needs a signed or float type (`unsigned-negation`).
@@ -810,7 +810,7 @@ $ kova doc errors#try
 ## Propagation
 
 - `try f()` gives the value, or returns the error from the enclosing function. It binds to the call: `try count() + 1`, `xs->push(try parse(s))`.
-- `try` takes a call (`try-operand`), needs a function returning `T!E` (`try-outside`) with the same error type (`try-wrap`). A `try` of a `!E` call stands on its own line (`try-void`).
+- `try` takes a call (`try-operand`). Outside a test it needs a function returning `T!E` (`try-outside`) with the same error type (`try-wrap`). A test can fail with any error type. A `try` of a `!E` call stands on its own line (`try-void`).
 - `try` never converts. To wrap, test `r.error` and return the variant that says what failed.
 - Rust's `f()?` is `question-try`: write `try f()`, or `(try f()).x` before a field. On an optional, `x?` is `unwrap`: test it for null.
 - One form per job, enforced:
@@ -846,7 +846,7 @@ exit: 0
 $ kova doc io#errors
 ## IoError
 
-`std::IoError` is the one error enum of every I/O call in `std` (`fs`, `stdout`, `time`, `process`, `tty`, `net`, `tls`, `http`), so `try` chains them unwrapped. Compare with `==`, test with `testing::expect(r.error == std::IoError.NotFound)`, print with `${e}`. It holds no path and no errno: wrap it in your own error to say which file failed (`kova doc errors#propagation`). Channels fail with `std::ChannelError`, flags with `flags::FlagError`.
+`std::IoError` is shared by streams, files, processes, timers and network calls, so `try` chains those calls without wrapping errors. Compare with `==`, test with `testing::expect(r.error == std::IoError.NotFound)`, print with `${e}`. It holds no path and no errno: wrap it in your own error to say which file failed (`kova doc errors#propagation`). Other APIs have their own errors, including `std::ChannelError`, `flags::FlagError`, `csv::ReadError` and `csv::WriteError`.
 
 The text from `${e}` is listed below. Use the enum variant, not its message, in program logic. `${e:?}` prints the literal form instead.
 
@@ -854,6 +854,7 @@ The text from `${e}` is listed below. Use the enum variant, not its message, in 
 |---|---|
 | `AddressInUse` | the address is already in use |
 | `AlreadyExists` | the file already exists |
+| `AtomicMoveUnavailable` | stage on a filesystem that supports atomic no-replace moves; don't publish into the source |
 | `BadBody` | the request's value can't be written as JSON (a NaN, or not UTF-8) |
 | `BadHeader` | a header cannot be sent as written |
 | `BadResponse` | the peer's answer is not HTTP, ended early, or is not the JSON asked for |
@@ -862,7 +863,10 @@ The text from `${e}` is listed below. Use the enum variant, not its message, in 
 | `CertificateExpired` | the peer's certificate is expired or not yet valid: the peer must renew it, or this machine's clock is wrong |
 | `CertificateUntrusted` | the peer's certificate doesn't chain to a trusted root: trust its root, if it is the program's own, or have the peer send its intermediates |
 | `CertificateWrongName` | the peer's certificate is for another name: connect by a name it lists |
+| `Corrupt` | the compressed data is damaged, or isn't of this format |
+| `CrossDevice` | the entries are on different filesystems: use the same filesystem |
 | `Device` | the device failed |
+| `FetchFailed` | fetch failed: check the URL, the network and the server’s cross-origin rules |
 | `IsDir` | it is a directory |
 | `LineTooLong` | the line is longer than the longest the reader takes |
 | `NoSpace` | no space left on the device |
@@ -875,12 +879,14 @@ The text from `${e}` is listed below. Use the enum variant, not its message, in 
 | `RedirectFailed` | the HTTP redirect chain could not continue |
 | `Refused` | the connection was refused: nothing listens at the address |
 | `Reset` | the connection was reset by the peer |
+| `SameDirectory` | the staging and destination directories are the same: stage in a separate directory |
 | `TimedOut` | timed out: the time limit of the `io` it went through has passed |
 | `TlsFailed` | the TLS connection failed: the peer requires a client certificate or renegotiation (this client supports neither), speaks neither TLS 1.3 nor 1.2, offers nothing this client does, or sent what doesn't verify |
 | `TooLarge` | longer than the limit of the read |
 | `UnexpectedEof` | unexpected end of file or stream |
 | `UnknownHost` | no host has the name |
 | `UnknownProgram` | no program of that name is on the PATH |
+| `Unsupported` | the data is compressed in a way that isn't read here: nothing asked to decompress it, or it needs another format, a dictionary or too large a window |
 exit: 0
 
 $ kova doc modules#module-files
@@ -891,15 +897,15 @@ $ kova doc modules#module-files
 Native outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
 
 - **Program** (root module has `fn main`): the executable `<name>` (`<name>.exe` on Windows).
-- **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. For Windows the three files are `<name>.lib` (an import library), `<name>.dll` and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
+- **Desktop C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. For Windows the three files are `<name>.lib` (an import library), `<name>.dll` and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
 - **Program in `cmd/<name>/`**: the executable `<name>` (`<name>.exe` on Windows), beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 
-For `browser-wasm`, a program builds to a folder for a web server (`kova doc platforms#a-page`). A JavaScript library builds to `app.js`, `app.wasm` and `app.d.ts` (`kova doc javascript#the-module`).
+For Android and iOS library outputs, see `kova doc platforms#mobile-libraries`. For `browser-wasm`, a program builds to a folder for a web server (`kova doc platforms#a-page`). A JavaScript library builds to `app.js`, `app.wasm` and `app.d.ts` (`kova doc javascript#the-module`).
 
 Kova prepares all outputs before publishing them under a lock on the destination directory. Concurrent builds publish one at a time. Use a separate output directory if you need to keep the result of a particular build. Standard output lists just the written paths, one per line, relative to your working directory. Output paths can't contain newlines. Diagnostics and source rewrite notices go to standard error. When building one native program, use `bin=$(kova build --release cmd/migrate)` and run `"$bin"` if the build succeeds. From a package's parent, `kova build app` writes `app/kova-out/dev/app` when the package and its folder are both named `app`.
 
-A program without C links with Kova's built-in linker and needs no C toolchain. A native program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler. The import decides, not its use: a program whose `import c` nothing uses links that way too (and is told so by `unused-import`).
+An unsanitized native program without C or exports links with Kova's built-in linker and needs no C toolchain. A native program that imports `c`, has `[c]` libs or sources, exports functions, or is sanitized links with the system C compiler. The import decides, not its use: a program whose `import c` nothing uses links that way too (and is told so by `unused-import`).
 exit: 0
 
 $ kova doc control-flow#for
@@ -916,7 +922,7 @@ No `while` (`while-loop`), no three-part `for` (`loop-header`), no `:= range` (`
 | `for x in xs { }`, `for i, x in xs { }` | Items of a `List`, `[N]T` or `[]T`; `i` is the `usize` index |
 
 - **Ranges** are syntax, not values (`range-value`), with bounds evaluated once. The counter has the bounds' type, `usize` for two literals (`i32(-3)..<3` for signed), and can't be assigned (`assign-counter`). A runtime range with start past end runs zero times; `lo..=T.MAX` stops without overflow.
-- **Backwards and chunks**: `(a..<b).reversed()` counts down from `b - 1`; `xs.reversed()` walks from the end; `xs.chunks(n)` gives slices of `n` items, the last shorter (`n == 0` panics). These take no index name (`loop-position`) and are not values.
+- **Backwards and chunks**: `(a..<b).reversed()` counts down from `b - 1`; `xs.reversed()` walks from the end; `xs.chunks(n)` gives slices of `n` items, the last possibly shorter (`n == 0` panics). These take no index name (`loop-position`) and are not values.
 - **Changing items**: `for x in mut xs` (`for mut x in xs` is `loop-mut`). Write the whole item as `x.* = v` (`write-through`); fields and `->` methods work directly. `mut` also goes before `.reversed()` and `.chunks(n)`.
 - **Names**: the index comes first; `for x, i in xs` (`i`, `j`, `idx` or `index` second) is `loop-order`. `for i, _ in xs` is `index-loop` (use a range), `for _, x in xs` is `loop-position`.
 - **Maps, sets and strings** name their walk (bare `for x in m` is `not-iterable`): `m.entries()`, `m.values()`, `mut m->values()`, `s.items()`, `s.bytes()`, `s.lines()`, `s.split(sep)`, `s.words()`, `utf8::code_points(s)`.
@@ -958,16 +964,18 @@ $ kova doc cli#sanitize
 | Flag | Commands | Does |
 |---|---|---|
 | `--release` | all four | release mode (above) |
-| `--name=NAME` | `test` | select tests with this exact name, including matches in different modules |
+| `--name=NAME` | `test` | select tests with this exact name, including matches in different modules; repeat for more names |
 | `--list` | `test` | list the selected test files and names without building or running them |
 | `--no-cache` | all four | check and build everything again though nothing changed, and skip the fallback standard library declarations cache; `test` also skips the pass cache |
-| `--seed=N` | `test` | run each test that takes `sim: testing::World` with seed `N`, which a failing one prints (`kova doc tests#seeds`) |
+| `--seed=N` | `test` | set the hash seed of every test and the seed of each simulated test (`kova doc tests#seeds`) |
 | `--sanitize` | `test`, `run`, `build` | link with Clang's AddressSanitizer, LeakSanitizer and UBSan |
 | `--sanitize=thread` | `test`, `run`, `build` | link with ThreadSanitizer instead |
 | `--out-dir=DIR` | `build` | write outputs directly into `DIR`, relative to the working directory |
 | `--target=OS-ARCH` | all four | check or build for another platform (`kova doc platforms`); `test` and `run` take only this machine's, or `browser-wasm` (`kova doc platforms#a-page`) |
 | `--internal-symbols` | `build --release` | keep function names in an executable from the built-in linker; dev includes them by default |
-| `--internals=std::module` | `test` | let test files access that standard-library module's private declarations; `--internals=std` opens `std`'s own, as `List`'s fields |
+| `--internals=std::module` | `test`, `run`, `build`, `check --apply` | let test files access the module's private declarations (`--internals=std` for `List`'s fields). On `test`, `run` and `build`, show the module's own panic sites and development trace frames |
+| `--std=DIR` | `check` | read standard library sources from `DIR` |
+| `--fixes` | `check`, `test` | try suggested edits separately and report the results without applying them; incompatible with `--apply` |
 | `--apply=code,...` | `check` | apply the compiler's edit fixes for those diagnostic codes |
 
 - Sanitizers need `clang`. `test` and `run` execute the sanitized program; `build` only writes it. On macOS, Apple's AddressSanitizer has no LeakSanitizer, so `--sanitize` reports no leaks there.
@@ -1202,8 +1210,8 @@ $ kova doc --search 'read child stdout and stderr concurrently'
 4. process::Output.stdout  field  pub stdout: String
 5. process::Stderr  enum  pub enum Stderr
 6. process::Output.stderr  field  pub stderr: String
-7. io#ioerror  section  IoError
-8. logging#slow-readers  section  Slow readers
+7. logging#slow-readers  section  Slow readers
+8. io#ioerror  section  IoError
 9. process::Exit  enum  pub enum Exit implements std::Equality, std::Format
 10. fs::FileWriter.stdout  function  pub fn FileWriter.stdout(io: std::Io) FileWriter
 
@@ -1239,9 +1247,9 @@ $ kova doc --search 'atomic compare exchange'
 5. http::Exchange.elapsed  field  pub elapsed: std::Duration
 6. concurrency  topic  taskgroup and spawn, what a task may borrow, channels, mutexes, cancellation and signals, std::AnyThread
 7. fs::Dir.open_lock  function  pub fn (dir: Dir).open_lock(name: String, mode: LockMode, io: std::Io) Lock!std::IoError
-8. fs::Draft.open  function  pub fn Draft.open(p: String, io: std::Io) Draft!std::IoError
-9. fs::Dir.create_lock  function  pub fn (dir: Dir).create_lock(name: String, io: std::Io) Lock!std::IoError
-10. fs::Dir.create_locked_file  function  pub fn (dir: Dir).create_locked_file(name: String, io: std::Io) LockedFile!std::IoError
+8. fs::Dir.create_lock  function  pub fn (dir: Dir).create_lock(name: String, io: std::Io) Lock!std::IoError
+9. fs::Dir.create_locked_file  function  pub fn (dir: Dir).create_locked_file(name: String, io: std::Io) LockedFile!std::IoError
+10. fs::Draft.open  function  pub fn Draft.open(p: String, io: std::Io) Draft!std::IoError
 exit: 0
 
 $ kova doc --search 'read file bytes hash'
@@ -1253,8 +1261,8 @@ $ kova doc --search 'read file bytes hash'
 6. process::Stdin.Bytes  variant  Bytes { bytes: String }
 7. files-and-os#writing-files  section  Writing Files
 8. fs::FileReader->read  function  pub fn (from: mut FileReader)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf
-9. crypto::HashAlgorithm  enum  pub enum HashAlgorithm implements std::Equality
-10. serde::Deserializer->read_bytes  requirement  fn (d: mut Self)->read_bytes() List<u8>!DeserializeError
+9. serde::Deserializer->read_bytes  requirement  fn (d: mut Self)->read_bytes() List<u8>!DeserializeError
+10. crypto::HashAlgorithm  enum  pub enum HashAlgorithm implements std::Equality
 
 --- files-and-os#reading-files ---
 ## Reading Files

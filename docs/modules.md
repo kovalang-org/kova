@@ -28,7 +28,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 - Cycles are fine inside a module. Modules can't import each other in a circle (`import-cycle`).
 - In a package, the files directly in `src/` are the root module, imported by the package's name; `src/net/http/` is `<package>::net::http`. Sibling files `src/price.kova` and `src/tax.kova` can call each other's functions without imports; `import shop::tax` would look for a directory, not a file. A standalone `.kova` file shares its module only with its matching `.test.kova` file.
 - A file's top level holds declarations and constants only: importing runs no code, and there are no mutable globals.
-- `attach`: a function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32`. This rule excludes `?Rect`, `[]Rect` and `List<Rect>`, functions already declared on another type (such as `fn Line.new(a: Rect) Line`), `c fn` and `export c fn`.
+- `attach`: a function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32`. This rule excludes `?Rect`, `[]Rect` and `List<Rect>`, functions already declared on another type (such as `fn Line.new(a: Rect) Line`), `c fn`, `export c fn` and `export js fn`.
 - Only the module that declares a type attaches functions to it (`foreign-attach`). No extension methods on built-in types either (`extension`).
 - Names, casing, `::` vs `.`: `kova doc syntax#naming`.
 
@@ -41,7 +41,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 - `String`, `List<T>`, `Map<K, V>` and `Set<T>` need no import. Other types at the root of `std` are written `std::Name` and need `import std`: `std::Io`, `std::Duration`, `std::Error` (`missing-import`).
 - `import c` binds the package's `c.h`: `kova doc c-abi#calling-c`.
 - `import js` binds the package's `js.js`: `kova doc javascript#calling-javascript`.
-- Reserved module names: `std`, `c`, `io`, `cpu`, `ptr`, and [`kova_toml`](#the-packages-own-version) (`module-name`).
+- Neither modules nor packages can be named `std`, `c`, `io`, `cpu` or `ptr`. Modules also reserve [`kova_toml`](#the-packages-own-version) (`module-name`); packages reserve `js` and `testdata`.
 
 After a lowercase name, `<` is a comparison unless what follows is shaped like a type argument list and no operand follows the closing `>`. For example, `both(a < MAX_N, MAX_N > b)` is two comparisons, not a generic call.
 
@@ -114,12 +114,12 @@ libs    = ["m"]
 sources = ["vendor/fold.c"]
 ```
 
-- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `targets`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
+- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `targets`, `[deps]`, `[c]` (`kova doc c-abi#linking`) and `[release]` (`kova doc cli#release-settings`).
 - `public` lists the modules below the root that other packages may import; the root module is always public.
 - `targets` lists the platforms the package is for (`kova doc platforms#what-a-package-is-for`). Leave it out unless the package is for some platforms only.
 - A program reads the version from there, so that it is written once: `import shop::kova_toml`, then `kova_toml::VERSION`. See [the package's own version](#the-packages-own-version).
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
-- `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if it has an `export c fn`, in any module (`kova doc cli#build-outputs`).
+- `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if it has an `export c fn`, in any module. On `browser-wasm`, `export js fn` makes a JavaScript library (`kova doc cli#build-outputs`).
 - Each `cmd/<name>/` is a separate program with its own `fn main` and tests. Its name follows the module naming rules. It may be the package's name, so a library and its command share one name, if the root module has no `fn main`: with one, both would build the same executable (`program-name`). Put the program's files directly in its directory; only `testdata/` may be a subdirectory.
 - For example, `cmd/example/` can import `shop` and `shop::money` when `money` is in `public`. It sees only their `pub` names, just as a dependent package does. Unlike one, it can import [`shop::kova_toml`](#the-packages-own-version). It also sees `std`, the package's `[deps]` and the package's `c.h` through `import c`.
 

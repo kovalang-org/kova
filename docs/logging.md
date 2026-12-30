@@ -121,7 +121,7 @@ pub fn record(e: http::Exchange, logger: log::Logger, io: std::Io) {
 }
 ```
 
-`e.server_fault` says why a handler failed, and is null otherwise: `std` prints nothing itself, so leave it out and the cause is lost. `e.elapsed / 1ms` drops the fraction. Divide nanoseconds by `1000000.0` for fractional milliseconds.
+`e.server_fault` describes a server fault, such as an unhandled error or an invalid response header. Log it here or use `http::report_faults_to_stderr` to see the cause. `e.elapsed / 1ms` drops the fraction. Divide nanoseconds by `1000000.0` for fractional milliseconds.
 
 ## Tests
 

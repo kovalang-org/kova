@@ -30,7 +30,7 @@ Plain blocking code: no `async`/`await`, no detached tasks, no group object. Eve
 
 | Header capability | Tasks run | Use for |
 |---|---|---|
-| a real `std::Io` | on epoll workers or a thread each, as the build selects | I/O |
+| a real `std::Io` | on native I/O workers or a thread per task; in a page, on its one thread | I/O |
 | `std::Cpu` (`let cpu: std::Cpu = io.cpu()`) | at most `cpu.parallelism()` at once; a waiting task frees its slot | computing |
 | either, from a `testing::World` | one at a time in seeded turns, on a fake clock | tests |
 
@@ -133,10 +133,10 @@ test "fill bands" (io: std::Io) {
 ## Channels
 
 - `let ch = std::Channel<T>.new(capacity)` has `ch.sender: std::Sender<T>` and `ch.receiver: std::Receiver<T>`. Capacity 0 is a rendezvous. No unbounded channel, no non-blocking call, no `select`.
-- `sender.send(own x, cap) !std::ChannelError` waits while full; `receiver.receive(cap) ?T` waits while empty. `cap` is an `io` or a `cpu`. Both need only a read-only borrow; `.clone()` makes another end, `(own end).close()` drops one early.
+- `sender.send(own x, cap) !std::ChannelError` waits while full; `receiver.receive(cap) ?T` waits while empty. `cap` is an `io` or a `cpu`. The `std::Capability` in these signatures is sealed (`sealed-capability`): use a concrete capability in your own functions. Each call borrows its end read-only; `.clone()` makes another end, `(own end).close()` drops one early.
 - Dropping or closing the last sender wakes all waiting receivers, including clones. `receive` drains any queued values, then returns null. Like closing a Go channel, this can wake every listener without sending a separate value to each. With every receiver gone, `send` fails with `Closed`.
 - Through a stopped capability `receive` returns null at once and `send` fails with `Cancelled` or `TimedOut`, dropping the value rather than delivering it. Only the sender gets that error. If it then drops the last sender, receivers with a live capability see the usual end of the channel, not the send error. After a receive loop, check `cap.cancelled()` and `cap.timed_out()` to tell a local stop from a close.
-- Give each sending task its own sender (`own` parameter) so the channel closes when they finish. Receiving while the function still holds `ch.sender` is `receive-holds-sender`; a clone kept elsewhere hangs it.
+- Give each sending task its own sender (`own` parameter) so the channel closes when they finish. Receiving while the function still holds `ch.sender` is `receive-holds-sender`; a clone kept elsewhere can keep a receive loop waiting for the channel to close.
 - To wait on several sources, send into one channel of an enum. Value or stop: `receiver.receive(io.until(stop))`.
 
 ```kova

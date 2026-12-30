@@ -26,7 +26,7 @@ Every value has one owner and is dropped when the owner's scope ends or the owne
 
 Whether a type copies or moves follows from its fields. There is no `Copy` marker.
 
-- **Plain data** copies silently: numbers, `bool`, function values, raw pointers `Ptr<T>` and `AnyPtr`, and a struct, enum, `?T` or `[N]T` made only of plain data (`?u8`, `[4]Point`, `std::Handle<T>`).
+- **Plain data** copies silently: numbers, `bool`, vectors, masks, function values, raw pointers `Ptr<T>` and `AnyPtr`, and a struct, enum, `?T`, `T!E` or `[N]T` made only of plain data (`?u8`, `[4]Point`, `std::Handle<T>`), except for the owners below.
 - **Owners** move: `String`, `List`, `Map`, `Set`, `std::HandleMap`, `[2]String`, any type holding one or an `indirect` field, any type implementing `std::Cleanup`, and a struct (not a `c struct`) or enum with a raw pointer or `c::` field (a C handle: `kova doc c-abi#c-types-and-handles`).
 
 | Line | Plain data | Owner |
@@ -34,9 +34,9 @@ Whether a type copies or moves follows from its fields. There is no `Copy` marke
 | `var b: T = a`, `x = a`, literal field `a`, argument for an `own` parameter | copy; `a` stays usable | needs `own a` (`own-missing`); `a` is unusable after |
 | `return a` | copy | move, no word |
 | `let b: T = a`; `b = a` that gives a `let b: T` declared without a value its value | copy | read-only view of `a` (see Views) |
-| `a.clone()` | `copy-word`: write `a` | deep copy, may allocate |
+| `a.clone()` | `copy-word`: write `a` | new owner, may allocate |
 
-The compiler writes `.clone()` from the fields. A `std::Cleanup` type, a C handle, and any type holding one get none (`no-clone`) unless the type writes its own `clone` and names `std::Clone` on its line.
+A derived `.clone()` copies each field. A `std::Cleanup` type or C handle needs its own `clone` and `std::Clone` on its type line. A field without a clone prevents a derived copy (`no-clone`). A custom clone can share resources: `http::Client` clones share a connection pool.
 
 ## Modes
 
@@ -91,15 +91,15 @@ On a narrowed optional, `mem::replace(mut slot, null)` borrows the whole optiona
 
 ## Views
 
-A view names a place without copying or moving it: `let x: T = place` of an owner, an item `xs[i]`, a slice, `s.trim()`, or the result of a call marked `in`. A view of plain data is a copy.
+A view names a place without copying or moving it: `let x: T = place` of an owner, an item `xs[i]`, a slice, `s.trim()`, or the result of a call marked `in`. Reading plain data into a `let` copies it; a writable view still names the original place.
 
 - **Many readers or one writer**, checked per function body. A view holds its source until its last read on each path; changing or moving the source before then is `borrowed`. Fix: move the change below the last read, or `.clone()`.
-- A view can only be bound with `let`, read, compared, indexed, sliced, passed to a read-only parameter, or returned through `in`. Storing it (a field, `push`, `own`) is `view-store`; `var` is `view-var`; returning it without `in` is `view-return`. Each fix is `.clone()`.
+- A read-only view can be bound with `let`, read, compared, indexed, sliced, passed to a read-only parameter, or returned through `in`. Storing it as an owner (`push`, `own`) is `view-store`; `var` is `view-var`; returning it without `in` is `view-return`. Use `.clone()` if the type allows it.
 - A view of a temporary (`make()[0]`) is `view-temp`: bind the value first. What a loop's header makes (`for x in make()`) lives until the loop ends, so the body may bind views of `x`; none leaves the loop.
 - A view never changes what it names (`rest = rest[1..]` is `slice-assign`): walk by index.
-- **Returning a view:** write `in` and one read-only or `mut` parameter after the return type. The body returns a part of that parameter (a new value is `view-lies`), also from a loop over it, with or without `mut`. The argument stays borrowed while the result is in use.
+- **Returning a view:** write `in` and one read-only or `mut` parameter after the return type. The body returns a part of that parameter (a new value is `view-lies`), also from a loop over it, with or without `mut`. The argument stays borrowed while the result is in use. In `for i, x in xs` over `[][3]u32`, `x` is a copy: return `xs[i]` instead.
 - **Writable results** hand out a place: `mut V in m`, `?mut V in m`. `#also_mut` on a read-only method returning a view of its receiver also declares its `->` twin with a `mut` result: `m.get(k)` / `m->get(k)`. In an explicit function with a writable result, put `mut` on the result type, not on the `return` expression.
-- A struct literal holding views is itself a view (`std::Cut` from `s.cut(sep)`). Bound with `let`, compared or returned through `in`, a place reached through a name that views (a parameter, a `let` view, a loop's item) is a view there: `let d = Pair{ a: p, b: g.kids[0].name }`. Reached through an owner or a `mut` name, it isn't: write `own` or `.clone()`. A literal that is stored, pushed or bound with `var` needs owners in its fields. In a `T!E` result, out of a loop or in a `yield`, bind such a literal with `let` first, else it is `cannot-check`.
+- A struct literal holding views is itself a view (`std::Cut` from `s.cut(sep)`). Bound with `let`, compared or returned through `in`, a place reached through a name that views (a parameter, a `let` view, a loop's item) is a view there: `let d = Pair{ a: p, b: g.kids[0].name }`. Reached through an owner or a `mut` name, it isn't: write `own` or `.clone()`. A `let` literal can borrow `String` fields but not a `List`, even inside another struct. A literal that is stored, pushed or bound with `var` needs owners in its fields. In a `T!E` result, out of a loop or in a `yield`, bind such a literal with `let` first, else it is `cannot-check`.
 - `a ?? b` with a view on the left is a view of either side: `hit.optional("port") ?? "0"`, `find(line) ?? fallback`. Both stay borrowed while it is in use. A name that views is one too, where the value is read, bound with `let` or returned through `in`: `q ?? "none"` with `q` a parameter. A new value on the right doesn't compile: bind it with `let` first. A copy of it all is `(a ?? b).clone()`.
 
 ```kova

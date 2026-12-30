@@ -24,8 +24,8 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - A test file belongs to its module and sees private declarations. Ordinary files can't refer to anything declared in a test file.
 - A test file's imports are its module's. If `app::store` imports `app`, a test file of `app` that imports `app::store` closes an `import-cycle`: put that test in a test file of `app::store` instead.
 - Test names are unique within a module (`duplicate-test`).
-- Each test that executes runs in its own process, several at once, up to the CPUs `kova` may use (on Linux, `taskset` lowers it). Results are printed in file and source order whichever test ends first. A standalone `example.test.kova` runs with `kova test example.test.kova`.
-- Tests that take `std::Io` run at the same time as each other. Give each test its own temporary directory (`fs::mkdtemp(io)`) and its own port (`net::Listener.open("127.0.0.1:0", io)`, then `listener.port()`), never a fixed path or port: two tests that share one fail only on some runs.
+- Each native test runs in its own process, several at once, up to the CPUs `kova` may use (on Linux, `taskset` lowers it). Results are printed in file and source order whichever test ends first. A standalone `example.test.kova` runs with `kova test example.test.kova`.
+- Native tests that take `std::Io` can run concurrently. Give each test its own temporary directory (`fs::mkdtemp(io)`) and its own port (`net::Listener.open("127.0.0.1:0", io)`, then `listener.port()`), never a fixed path or port: two tests that share one fail only on some runs.
 
 At the package root, `kova test` runs every test, including those under `cmd/`. Pass a directory under `src/` or a non-test `.kova` file there to select the module and its descendants. Pass `cmd/` to select all command tests, or `cmd/<name>/` or a non-test `.kova` file there for one program. A `.test.kova` path selects tests in just that file. From inside a module or command, the working directory is already that selection.
 
@@ -129,8 +129,8 @@ test "read a file written in the test" (sim: testing::World) {
 
 ## Seeds
 
-- Each test's seed is derived from its name, so every run of an unchanged test behaves the same.
-- Every test hashes with its seed, so `x.hash()` gives the same value on every run, and a test that uses a `Map` or `Set` can reuse its pass. A program outside `kova test` hashes with a seed the system gives it.
+- By default each test gets its seed from its name. The seed does not control real I/O or thread scheduling.
+- Every test hashes with its seed, so `x.hash()` gives the same value for the same seed and input, and a test that uses a `Map` or `Set` can reuse its pass. A program outside `kova test` hashes with a seed the system gives it.
 - In a simulated test the seed also decides task turn order, the bytes `std::random` gives, and `fs::mkdtemp` names. It never changes a time on the fake clock, and it never makes a call fail.
 - A failed or timed-out simulated test prints its seed. `--seed=N` applies to every test and every world the runner creates (not to `testing::World.new(seed)`); try several seeds to shake out ordering bugs.
 

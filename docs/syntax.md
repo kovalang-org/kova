@@ -24,10 +24,10 @@ section_aliases:
 ## Layout
 
 - A file is imports first (`import-placement`), then top-level declarations: `const`, `struct`, `enum`, `type`, `interface`, `fn`, `iterator`, and `test` (only in `*.test.kova` files). No top-level code and no mutable globals (`top-level-var`).
-- No semicolons, one statement per line. A newline ends a statement unless a `(`, `[` or `{` is still open.
+- No semicolons, one statement per line. A newline ends a statement unless inside parentheses, brackets or a braced literal.
 - To continue an expression, wrap it in parentheses. A line starting with an operator or `.` does not continue the line above.
-- `{` ends the header line (`fn`, `if`, `for`, `match`, ...); `else` goes on the line of the `}` before it.
-- Only a call can stand as a statement: `n == 7` alone is `unused-value`.
+- `{` goes on the header line (`fn`, `if`, `for`, `match`, ...); `else` goes on the line of the `}` before it.
+- Of expressions, only a call can stand as a statement: `n == 7` alone is `unused-value`.
 - A function that returns nothing has no return type; one that may fail writes the error type alone, `!E`. There is no `void`: as a return type it is `void-return`, whose fix removes it, and elsewhere `void-type`; C's `void*` is `AnyPtr`.
 
 ## Naming
@@ -61,8 +61,8 @@ Reserved words, which can't name a field or a local (`reserved-word`): `fn` `let
 - `let mut x` is `let-mut`: use `var`. Parameters can't be assigned (`assign-parameter`).
 - There is no `:=` (`short-decl`): `x := v` is `let x = v`, or `var x = v` when `x` changes, and `x = v` when `x` is declared already. A call gives one value: Go's `x, err := f()` with `if err != nil { return err }` after it is `let x = try f()`. An `if` has no statement before its condition: Go's `if x := v; x > 0 {` is the `let` on the line before the `if`, and `if err := f(); err != nil { return err }` is `try f()`.
 - An assignment changes one place (`multi-assign`): Go's `a, b = b, a` is `mem::swap(mut a, mut b)`, or `xs->swap(i, j)` for two items of one list. A `return` gives one value (`multi-return`): Go's `return v, nil` of a `T!E` is `return v`, `return 0, err` is `return err`, and several values are a struct.
-- Go's declarations get Kova's, one error each: `func` is `fn` (`fn-form`), and a receiver `(p *P)` is `(p: P)`, or `(p: mut P)` with `->` before the name where the body changes `p`. A type follows its name and `:` (`type-colon`): `n int` is `n: int`, and `a, b int` gives each name its type. A function returns one value (`multi-result`): Go's `(T, error)` is `T!E`, `(T, bool)` is `?T`, others a struct. `type P struct {` is `struct P {` (`type-declaration`). A `const (` group is one `const` a line, or an `enum` for `iota` (`const-block`). `[]u32{1, 2}` is `[1, 2]` (`list-literal`); `make([]T, n)` is `List<T>.filled(n, 0)`, and `make(map[K]V)` is `Map<K, V>.new()`. `switch x := v; x {` is the `let` on the line before `match x {` (`short-decl`). A file has no `package` line (`package-line`).
-- A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise). The assignment gives it its value as `let x: T = v` does: a place without `own` is a read-only view of it.
+- Go's declarations get Kova's, one error each: `func` is `fn` (`fn-form`), and a receiver `(p *P)` is `(p: P)`, or `(p: mut P)` with `->` before the name where the body changes `p`. A type follows its name and `:` (`type-colon`): `n int32` becomes `n: i32`, and `a, b int32` becomes `a: i32, b: i32`. A function returns one value (`multi-result`): Go's `(T, error)` is `T!E`, `(T, bool)` is `?T`, others a struct. `type P struct {` is `struct P {` (`type-declaration`). A `const (` group is one `const` a line, or an `enum` for `iota` (`const-block`). `[]u32{1, 2}` is `[1, 2]` (`list-literal`); `make([]uint32, n)` is `List<u32>.filled(n, 0)`, and `make(map[K]V)` is `Map<K, V>.new()`. `switch x := v; x {` is the `let` on the line before `match x {` (`short-decl`). A file has no `package` line (`package-line`).
+- A `let` may be declared with its type and no value, then assigned once on every path that reaches a read (`unassigned` otherwise). The assignment gives it its value as `let x: T = v` does: plain data copies; an owner named without `own` gives a read-only view.
 - `_` discards in a pattern or parameter. It binds no value, so using it as an expression is `unknown-name`, not a typed hole.
 - `let _ = f()` is `discard`: call `f()` on its own line. A `T!E` result can't be dropped (`dropped-error`).
 - A `const` value is literals, operators, number conversions and other constants, no calls (`constant-value`), but an empty `List`, `Map` or `Set`, `List<u32>.new()`, which allocates nothing. Its type is a number, `bool`, `String`, `std::Duration`, a plain-data struct or enum, an array of those, or an empty `List`, `Map` or `Set` (`constant-type`). A struct or variant literal gives constant values for its fields, as in `const ORIGIN: Point = Point{ x: 0, y: 0 }` or `const DEFAULT_OP: Op = Op.Add`.
@@ -135,7 +135,7 @@ pub fn next_id(last: ?u32) u32 {
 ## Comments
 
 - `//` to the end of the line; no `/* */`.
-- Doc comments are `//` lines directly above a `pub` declaration. In a module's primary file (`<module>.kova`, `lib.kova` or `main.kova`), the last `//` block before the first `import` or declaration, set off from a declaration by a blank line, documents the module; blocks above it, as a licence header followed by a blank line, are not documentation. A block starting `Copyright`, `SPDX-License-Identifier` or `Licensed` is a licence header, never the overview.
+- Doc comments are `//` lines directly above a `pub` declaration or its marks. In a module's primary file (`<module>.kova`, `lib.kova` or `main.kova`), the last `//` block before the first `import` or declaration, set off from a declaration by a blank line, documents the module; blocks above it, as a licence header followed by a blank line, are not documentation. A block starting `Copyright`, `SPDX-License-Identifier` or `Licensed` is a licence header, never the overview.
 
 ## Formatting
 

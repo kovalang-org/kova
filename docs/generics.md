@@ -109,7 +109,7 @@ pub fn area_of<T: Shape>(s: T) f64 {
 - An attached function inherits the type's constraints and may add some on the receiver: `fn (s: Stack<T: std::Order>).largest()`. Naming an instance, `fn (p: Pair<u32, B>).f()`, is `specialisation`: write a plain function.
 - **Type arguments** are always written on a generic type (`type-arguments`): `List<u32>.new()`. A call writes none when its arguments determine them (`type-argument-call`), and all of them when some type parameter appears in no parameter: `zero<u32>()`, `json::deserialize<Order>(own text)`. They are never inferred from a `let` type (`inferred-type-arguments`).
 - A body uses only what the constraints grant, plus move and drop: `==` on an unconstrained `T` is `type-parameter`.
-- **A `T` always moves**, whatever type it is given: take it and give it with `own`. There is no `Copy` bound (`plain-constraint`); write `T: std::Clone` and `x.clone()`, which copies plain data without allocating. A `T` under a numeric constraint copies.
+- **A `T` moves unless it has a numeric constraint.** Use `own` for moves even when the caller supplies plain data. There is no `Copy` bound (`plain-constraint`); write `T: std::Clone` and `x.clone()`, which copies plain data without allocating.
 
 ```kova
 import std

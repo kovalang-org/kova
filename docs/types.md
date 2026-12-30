@@ -20,13 +20,13 @@ section_aliases:
 - [Type Aliases](#type-aliases): Give an existing type another spelling with `type`.
 - [Arrays and Slices](#arrays-and-slices): `[N]T` is a fixed array, `[]T` a borrowed slice, `List<T>` a growable owner.
 
-Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T`, `List<T>`, `Map<K, V>`, `Set<T>`, and the raw pointers `Ptr<T>` and `AnyPtr` (`kova doc c-abi`). Copy or move: `kova doc ownership#plain-data`. Optionals and `T!E`: `kova doc errors`.
+Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T`, `List<T>`, `Map<K, V>`, `Set<T>`, [SIMD vectors and masks](simd-vectors.md), and the raw pointers `Ptr<T>` and `AnyPtr` (`kova doc c-abi`). Copy or move: `kova doc ownership#plain-data`. Optionals and `T!E`: `kova doc errors`.
 
 ## Numbers
 
 - Integers `i8` `i16` `i32` `i64` `isize` `u8` `u16` `u32` `u64` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width: 64 bits, or 32 for `browser-wasm`.
 - No implicit conversion, not even `u8` to `u64`: mixing them is `type-mismatch`, fixed with `u64(a)`.
-- Integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
+- With [runtime checks](cli.md#release-settings), integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
 - Integer arithmetic that provably overflows is rejected at the failing step, even inside a function: `u64.MAX + 1`, `-i8.MIN`, and `LIMIT + 100` with `const LIMIT: u8 = 200` do not compile. A later step that would bring the result back into range does not make the overflow valid.
 - Bits shifted out are dropped; `>>` on a signed integer keeps the sign. `/` truncates toward zero and `%` takes the sign of the left side. The shift count has the type of the value shifted: `h << u64(n)`.
 - Unary `-` needs a signed or float type (`unsigned-negation`).
@@ -61,7 +61,7 @@ test "wrapping and checked arithmetic" {
 
 ## Scalar Math
 
-Import `std::math` for scalar math: `sqrt`, `floor` and `fma` take either float type; `sin`, `log` and `pow` take `f64`. Reductions over items belong to the slice (`kova doc types#arrays-and-slices`). For a square, prefer `x * x` to `math::pow(x, 2.0)`.
+Import `std::math` for scalar math: `sqrt`, `floor`, `ceil`, `trunc` and `fma` take either float type. `round` breaks ties away from zero and `round_even` toward the even integer. Functions such as `sin`, `log` and `pow` take `f64`. Reductions over items belong to the slice (`kova doc types#arrays-and-slices`). For a square, prefer `x * x` to `math::pow(x, 2.0)`.
 
 The transcendental functions use musl's math library and are not guaranteed correctly rounded. See the function's API entry for its accuracy bound, for example `kova doc math::pow`. Compare numerical results with a tolerance, not by assuming the last bit.
 

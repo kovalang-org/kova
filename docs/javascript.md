@@ -50,7 +50,10 @@ export js fn add(index: mut Index, title: own String) {
 export js fn search(index: Index, query: String, limit: usize) List<u32> {
     var hits = List<u32>.new()
     for i, title in index.titles {
-        if hits.len() < limit && title.contains(query) {
+        if hits.len() == limit {
+            break
+        }
+        if query == "" || title.contains(query) {
             hits->push(u32(i))
         }
     }
@@ -85,11 +88,11 @@ index.free();
 - There is no `js fn` without `export`: JavaScript gets no pointer to a Kova function, and Kova takes no function from JavaScript. Return what a callback would be given.
 - One declaration serves one side. For C and JavaScript both, write a plain `fn` and have an `export c fn` and an `export js fn` call it.
 - One that calls C takes a `#c(…)` mark as any function does ([c-abi.md](c-abi.md)).
-- A package has a `main` or `export js fn`s, not both (`export-place`); a program in `cmd/` is separate. A `.test.kova` file exports nothing, and a dependency's `export js fn`s aren't part of your module.
+- A root `main` rules out `export js fn`s (`export-place`); a program in `cmd/` is separate. A `.test.kova` file exports nothing, and a dependency's `export js fn`s aren't part of your module.
 
 ## The Module
 
-`kova build --release` writes three files into `kova-out/browser-wasm/release/`, or into `--out-dir=DIR`:
+For `browser-wasm`, `kova build --release` writes three files into `kova-out/browser-wasm/release/`, or into `--out-dir=DIR`:
 
 | File | What it is |
 |---|---|
@@ -99,8 +102,8 @@ index.free();
 
 - **`instantiate()` is all there is to load:** it returns a promise of an object with your functions. The code is loaded once. Each further call gives a program of its own, with its own memory.
 - Keep the three files together. Vite and other bundlers find `app.wasm` by themselves, with no plugin. A page without a bundler needs a server that sends `app.wasm`, as every page with modules needs one; the type `application/wasm` lets the browser compile while it loads.
-- A page with a `Content-Security-Policy` allows any WebAssembly, and so this module, by `script-src 'self' 'wasm-unsafe-eval'`.
-- It works the same in a page, in a worker (`new Worker(url, { type: "module" })`) and in Node.
+- To allow this module and WebAssembly in a page’s `Content-Security-Policy`, use `script-src 'self' 'wasm-unsafe-eval'`.
+- A library that needs no page APIs can also run in a worker (`new Worker(url, { type: "module" })`) or Node. See [Waiting](#waiting) for host requirements.
 - A development build is larger and slower to load: a panic then shows its calls, and an object that is never freed gives a warning.
 - `debug_print` writes to the console.
 - A library with C of its own is `not-built`.
@@ -155,7 +158,12 @@ JavaScript doesn't free your struct: whoever holds the object calls `free()`, or
 
 ```js
 try {
-    show(notes.load_all(text));
+    const loaded = await notes.load(text);
+    try {
+        show(notes.search(loaded, "ray", 20));
+    } finally {
+        loaded.free();
+    }
 } catch (error) {
     if (error.name !== "LoadError") throw error;
     show_message(error.message);
@@ -255,7 +263,8 @@ fn main(io: std::Io) {
 
 - **`at` panics if nothing matches, `find` gives null.** Both take a CSS selector, for the whole page or inside an element. `kova doc std::browser` lists all functions.
 - **An element is a handle.** `clone()` gives a second one to the same element. Dropping a handle leaves the page as it is; `remove` takes the element out.
-- **Setting what is so already does nothing,** so a program may set everything it shows each time something changes: a selection, the focus and the scroll position stay.
+- Read a form control with `el.value(io)` or `el.checked(io)`. `el.set_value(text, io)` and `el.set_checked(on, io)` skip unchanged values, so setting the same text preserves the selection.
+- `el.attribute(name, io)` reads an attribute; `el.remove_attribute(name, io)` removes it. For CSS use `el.set_style(property, value, io)` (`""` removes the setting). Move a child with `el.insert_before(child, before, io)` and bring it into view with `child.scroll_into_view(io)`.
 - **Text is never code.** `set_text` shows `<b>` as it is written, and there is no `innerHTML`. `set_attribute` panics on `onclick` and the like and on `srcdoc`, and an address that begins with `javascript:` becomes `about:blank`. A `<script>` or `<base>` can't be made or changed.
 - **`store` gives whether the browser kept the text,** and null removes it. `go` shows another address of the same site without loading it, and gives false for one of another site.
 - [Events](#events) go to the loop that owns the page’s state.
@@ -340,7 +349,7 @@ fn main(io: std::Io) !std::IoError {
 
 ## Calling JavaScript
 
-A package has one ordinary JavaScript file `js.js`, beside its `kova.toml`. `import js` makes its exported functions `js::name(…)`, and the JSDoc block above each is its declaration:
+A package has one ordinary JavaScript file `js.js`, beside its `kova.toml`. `import js` makes its exported functions `js::name(…)`, and the JSDoc block above each is its declaration. This example assumes `js/chart.js` exports a `Chart` class whose constructor takes an element and a `Float64Array`:
 
 ```js js.js
 import { Chart } from "./js/chart.js";
