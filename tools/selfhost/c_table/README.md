@@ -7,4 +7,4 @@
 | linux-arm64 | target, plain `char` unsigned |
 | macos-arm64 | target, `long double` of 8 bytes, with the sizes and offsets it changes |
 
-`missing` differs in the target alone. After the reader's profile, both receipts equal x86-64's byte for byte, so they are not stored twice: the check takes the x86-64 receipt, requires the target's native triple and fills in the CPU strings from the pinned archive's own PROFILE request, and the file stamps from `stat`.
+`missing` differs in the target alone. After the reader's profile, both receipts equal x86-64's byte for byte, so they are not stored twice: the check takes the x86-64 receipt, requires the target's native triple and fills in Linux’s host CPU strings from the pinned archive's own PROFILE request, and the file stamps from `stat`. On macOS the CPU is fixed, so the profile has no host CPU strings. The same reader checks a generated header against Apple Clang’s arm64 processor macros.

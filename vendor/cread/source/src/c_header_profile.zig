@@ -29,8 +29,8 @@ pub fn triple(target: Target, native: bool) []const u8 {
 pub fn cpu(target: Target) ?[]const u8 {
     if (target.os == .android and target.arch == .x86_64) return "baseline+sse4_2+popcnt+cx16";
     // Apple Clang defaults to the original arm64 iPhone on device and the first Apple Silicon
-    // Mac in the simulator. Its M1 enables Armv8.5-A over Zig's M1 feature set.
+    // Mac on macOS and in the simulator. Its M1 enables Armv8.5-A over Zig's M1 feature set.
     if (target.os == .ios) return "apple_a7+fmv";
-    if (target.os == .ios_simulator) return "apple_m1+v8_5a+fmv";
+    if (target.os == .ios_simulator or (target.os == .macos and target.arch == .arm64)) return "apple_m1+v8_5a+fmv";
     return null;
 }

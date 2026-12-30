@@ -10,6 +10,8 @@ import c_table_parity as parity
 
 def profile(target):
     triple = parity.TRIPLES[target]
+    if target == 'macos-arm64':
+        return b'KCP\x01' + len(triple).to_bytes(4, 'little') + triple + bytes(6)
     return (b'KCP\x01' + len(triple).to_bytes(4, 'little') + triple + b'\x01'
             + b'\x04\x00\x00\x00host' + b'\x03\x00\x00\x00cpu' + bytes(5))
 
@@ -51,6 +53,24 @@ class TableParity(unittest.TestCase):
                 with (patch.dict(parity.ARM_SHA256, {(target, 'missing'): '0' * 64}),
                       self.assertRaisesRegex(SystemExit, 'archived table changed')):
                     parity.vector(parity.FIXTURE, 'missing', profile(target), target)
+
+    def test_macos_clang_drift_and_missing_tools(self):
+        with TemporaryDirectory() as tmp, patch.object(parity.subprocess, 'check_output') as clang:
+            root = Path(tmp)
+            clang.side_effect = FileNotFoundError('xcrun')
+            with self.assertRaisesRegex(SystemExit, 'Command Line Tools'):
+                parity.macos_checks()
+            # A macro absent from both Clang dumps can still be defined by the reader.
+            clang.side_effect = None
+            clang.return_value = '#define __ARM_FEATURE_FRINT 1\n'
+
+            def read(*args):
+                header = (root / 'cpu.h').read_text()
+                self.assertIn('#if !defined(__ARM_FEATURE_QRDMX)', header)
+                (root / 'cpu.wire').write_bytes(b'match__ARM_FEATURE_FRINT_ok')
+
+            with self.assertRaisesRegex(SystemExit, '__ARM_FEATURE_QRDMX.*rebuild'):
+                parity.macos_cpu(root, read, parity.macos_checks())
 
     def test_substituted_reader_stops_before_build(self):
         with TemporaryDirectory() as tmp:

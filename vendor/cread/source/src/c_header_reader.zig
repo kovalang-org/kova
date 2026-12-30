@@ -83,7 +83,9 @@ pub fn read(arena: Allocator, io: Io, environment: ?Environment, target: Target,
     var discarding: Io.Writer.Discarding = .init(&discard_buf);
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, &.{ "aro", "-std=gnu11", "-nostdinc" });
-    if (!native) {
+    // Native include paths do not imply a native CPU or OS version: Apple Clang
+    // targets the first Apple Silicon Mac and the package deployment floor.
+    if (!native or profile.cpu(target) != null) {
         try args.append(arena, try std.fmt.allocPrint(arena, "--target={s}", .{profile.triple(target, false)}));
         if (profile.cpu(target)) |cpu| try args.append(arena, try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
         // Bionic declares `ioctl` twice, by Clang's `overloadable`, with an `int` and an `unsigned` request, unless asked
@@ -160,7 +162,7 @@ pub fn inspect(a: Allocator, io: Io, env: ?Environment, target: Target, resolved
     }
     return .{
         .triple = profile.triple(target, native),
-        .cpu = if (native) try .of(a, resolved orelse try host.nativeTarget(io)) else null,
+        .cpu = if (native and profile.cpu(target) == null) try .of(a, resolved orelse try host.nativeTarget(io)) else null,
         .includes = includes,
     };
 }
