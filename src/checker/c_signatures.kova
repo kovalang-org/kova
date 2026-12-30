@@ -246,7 +246,6 @@ fn (c: mut Rules)->export_fn_signature(
     ret: checked::ExportRet,
 ) tables::CallbackSignature!tables::BodyError {
     let model: target::CdataModel = c.input.types.build_for.c_data_model()
-    let size = tables::CallbackCtype.Int{ value: tables::abi_int(checked::USIZE, model) }
     var pointees = List<tables::CallbackCtype>.new()
     var params = List<tables::CallbackType>.new()
     var primitive = true
@@ -266,20 +265,7 @@ fn (c: mut Rules)->export_fn_signature(
                 let value: tables::CallbackType = try c->fn_pointers_value_of(t, mut pointees)
                 arg = (own value).fn_pointers_pointer_to(false, mut pointees)
             }
-            checked::ExportKind.String => {
-                let char = c_table::IntType{
-                    bits: 8,
-                    signed: model.char_signed,
-                    rank: c_table::Rank.Byte,
-                    char: true,
-                    size: false,
-                }
-                let value = tables::CallbackType{
-                    ct: tables::CallbackCtype.Int{ value: char },
-                    text: "char",
-                }
-                arg = (own value).fn_pointers_pointer_to(true, mut pointees)
-            }
+            checked::ExportKind.String => arg = tables::CallbackType.string(model, mut pointees)
             checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
                 let i: ?u32 = t.named_index()
                 if i == null {
@@ -304,14 +290,7 @@ fn (c: mut Rules)->export_fn_signature(
             }
         }
         primitive = primitive && try c->primitive_export_abi(arg.ct, pointees, t)
-        params->push(own arg)
-        if (
-            kind == checked::ExportKind.String
-            || kind == checked::ExportKind.Slice
-            || kind == checked::ExportKind.MutSlice
-        ) {
-            params->push(tables::CallbackType{ ct: size.clone(), text: "size_t" })
-        }
+        (own arg).append_param(mut params, kind, model)
     }
     let result: tables::CallbackType
     let result_type: checked::Type
@@ -331,29 +310,8 @@ fn (c: mut Rules)->export_fn_signature(
         result_type = checked::VOID
         result = tables::CallbackType{ ct: tables::CallbackCtype.Void, text: "void" }
     }
-    var spelling: String = result.text.clone()
-    if !spelling.ends_with("*") {
-        spelling->append(" ")
-    }
-    spelling->append("(*)(")
-    for k, param in params {
-        if k != 0 {
-            spelling->append(", ")
-        }
-        spelling->append(param.text)
-    }
-    if params.len() == 0 {
-        spelling->append("void")
-    }
-    spelling->append(")")
     primitive = primitive && try c->primitive_export_abi(result.ct, pointees, result_type)
-    return tables::CallbackSignature{
-        pointees: own pointees,
-        params: own params,
-        result: own result,
-        spelling: own spelling,
-        primitive_abi: primitive,
-    }
+    return tables::CallbackSignature.init(own pointees, own params, own result, primitive)
 }
 
 fn (c: mut Rules)->primitive_export_abi(
@@ -433,29 +391,9 @@ fn (c: mut Rules)->fn_pointers_value_of_inner(
     t: checked::Type,
     pointees: mut List<tables::CallbackCtype>,
 ) tables::CallbackType!tables::BodyError {
-    if t == checked::VOID {
-        return tables::CallbackType{ ct: tables::CallbackCtype.Void, text: "void" }
-    }
-    if t == checked::BOOL {
-        return tables::CallbackType{ ct: tables::CallbackCtype.Bool, text: "bool" }
-    }
-    if t == checked::TYPE_F32 {
-        return tables::CallbackType{ ct: tables::CallbackCtype.Float{ bits: 32 }, text: "float" }
-    }
-    if t == checked::TYPE_F64 {
-        return tables::CallbackType{ ct: tables::CallbackCtype.Float{ bits: 64 }, text: "double" }
-    }
-    if t.is_int() {
-        return tables::CallbackType{
-            ct: tables::CallbackCtype.Int{
-                value: tables::abi_int(t, c.input.types.build_for.c_data_model()),
-            },
-            text: int_text(t),
-        }
-    }
     let i: ?u32 = t.named_index()
     if i == null {
-        panic("a C value without a type row")
+        return c.input.types.callback_scalar(t)
     }
     let info: tables::TypeRow = try c->stored_type_at(i)
     if info.pointer {
@@ -463,25 +401,9 @@ fn (c: mut Rules)->fn_pointers_value_of_inner(
         let k: ?u32 = to.named_index()
         if k != null {
             try c->stored_type_at(k)
-            let record: ?tables::ForeignLayout = c.input.types.record_layout(to)
-            if record != null && (record.signature != null || record.callback != null) {
-                let slot: usize = pointees.len()
-                pointees->push(tables::CallbackCtype.Function{ row: k })
-                let nested: ?tables::Callback = record.callback
-                let text: String
-                if nested != null {
-                    text = nested.signature.spelling.clone()
-                } else {
-                    text = record.spelling.clone()
-                }
-                return tables::CallbackType{
-                    ct: tables::CallbackCtype.Pointer{
-                        to: slot,
-                        const_: false,
-                        to_c: record.spelling.clone(),
-                    },
-                    text: own text,
-                }
+            let nested: ?tables::CallbackType = c.input.types.nested_callback(k, mut pointees)
+            if nested != null {
+                return nested
             }
         }
         var inner: checked::Type = to
@@ -491,21 +413,7 @@ fn (c: mut Rules)->fn_pointers_value_of_inner(
         let value: tables::CallbackType = try c->fn_pointers_value_of(inner, mut pointees)
         return (own value).fn_pointers_pointer_to(false, mut pointees)
     }
-    let record: ?tables::ForeignLayout = c.input.types.record_layout(t)
-    if record != null {
-        return tables::CallbackType{
-            ct: tables::CallbackCtype.Record{ name: record.spelling.clone() },
-            text: record.spelling.clone(),
-        }
-    }
-    return tables::CallbackType{
-        ct: tables::CallbackCtype.Record{ name: marker_text(i) },
-        text: tables::path_last(info.name).clone(),
-    }
-}
-
-fn marker_text(i: u32) String {
-    return "\x02${i}"
+    return c.input.types.callback_record(i, info.name)
 }
 
 fn marked_type(spelling: String) ?u32 {
@@ -513,37 +421,6 @@ fn marked_type(spelling: String) ?u32 {
         return null
     }
     return u32.parse(spelling[1..])
-}
-
-fn int_text(t: checked::Type) String {
-    if t == checked::TYPE_U8 {
-        return "uint8_t"
-    }
-    if t == checked::TYPE_U16 {
-        return "uint16_t"
-    }
-    if t == checked::TYPE_U32 {
-        return "uint32_t"
-    }
-    if t == checked::TYPE_U64 {
-        return "uint64_t"
-    }
-    if t == checked::USIZE {
-        return "size_t"
-    }
-    if t == checked::TYPE_I8 {
-        return "int8_t"
-    }
-    if t == checked::TYPE_I16 {
-        return "int16_t"
-    }
-    if t == checked::TYPE_I32 {
-        return "int32_t"
-    }
-    if t == checked::TYPE_I64 {
-        return "int64_t"
-    }
-    return "ptrdiff_t"
 }
 
 fn (c: mut Rules)->same_abi(a: RulesAbiKey, b: RulesAbiKey) bool!tables::BodyError {

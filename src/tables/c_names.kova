@@ -142,28 +142,14 @@ pub fn (types: TypeStore).c_in_export(
     field: bool,
     diags: mut diag::DiagnosticList,
 ) {
-    let message: String = "${what}, a name of this package's `c.h`, which ${header} can't include: the header is one file for every target"
-    if t.named_index() != null {
-        diags->add(
-            src,
-            at,
-            "c-in-export",
-            own message,
-            "declare an `export c struct` of the fields C's callers need, and copy them from the `${text}`",
-        )
-    } else if !t.is_number() {
+    var kind: ?ExportName = ExportName.value(t)
+    if kind == null {
         let ft: ?ForeignLayout = types.c_function(t)
-        if ft != null {
-            if field {
-                diags->add(
-                    src,
-                    at,
-                    "c-in-export",
-                    own message,
-                    "an `export c struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export c fn`, of a `c fn` type",
-                )
-                return
-            }
+        if ft == null {
+            kind = ExportName.Pointer
+        } else if field {
+            kind = ExportName.CallbackField
+        } else {
             let signature: ?u32 = ft.signature
             if signature == null {
                 panic("a C typedef must have a native signature")
@@ -178,51 +164,74 @@ pub fn (types: TypeStore).c_in_export(
                 panic("missing callback header")
             }
             let written: ?String = owner.written_for(signature, types.build_for.c_data_model())
-            if written == null {
-                diags->add(
-                    src,
-                    at,
-                    "c-in-export",
-                    own message,
-                    "a `c fn` type has no form yet for `${text}`, `${ft.spelling}`: keep the pointer inside the package, set by an `export c fn` C passes it to in a form it has",
-                )
-            } else {
-                diags->add_edit(
-                    src,
-                    at,
-                    "c-in-export",
-                    own message,
-                    "`${text}` is `${ft.spelling}`: write the `c fn` type of that signature, `${written}`, which the header writes out",
-                    List<diag::Piece>.from([
-                        diag::Piece{
-                            start: at,
-                            end: at + u32(text.len()),
-                            text: written.clone(),
-                            ..
-                        },
-                    ]),
-                )
-            }
-            return
+            kind = ExportName.Signature{ spelling: ft.spelling.clone(), written: own written }
         }
-        diags->add(
-            src,
-            at,
-            "c-in-export",
-            own message,
-            "keep the C pointer inside the package: hold it in a struct of the package's, which the header shows as a handle",
-        )
-    } else {
-        let here: String = number_name(t)
-        diags->add_edit(
-            src,
-            at,
-            "c-in-export",
-            own message,
-            "`${text}` is `${here}` on this target: write `${here}`",
-            c_type_edit(at, text, here),
-        )
     }
+    kind.report(src, at, text, what, header, mut diags)
+}
+
+// Fields are refused before looking up a signature. A signature with no written form still names a
+// callback, not an opaque data pointer.
+pub enum ExportName {
+    Record,
+    Number {
+        type: checked::Type,
+    },
+    Pointer,
+    CallbackField,
+    Signature {
+        spelling: String,
+        written: ?String,
+    },
+}
+
+pub fn ExportName.value(t: checked::Type) ?ExportName {
+    if t.named_index() != null {
+        return ExportName.Record
+    }
+    if t.is_number() {
+        return ExportName.Number{ type: t }
+    }
+    return null
+}
+
+pub fn (kind: ExportName).report(
+    src: diag::Source,
+    at: u32,
+    text: String,
+    what: String,
+    header: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let message: String = "${what}, a name of this package's `c.h`, which ${header} can't include: the header is one file for every target"
+    let fix: String
+    var edit = List<diag::Piece>.new()
+    match kind {
+        ExportName.Record => {
+            fix = "declare an `export c struct` of the fields C's callers need, and copy them from the `${text}`"
+        }
+        ExportName.Number => {
+            let here: String = number_name(kind.type)
+            fix = "`${text}` is `${here}` on this target: write `${here}`"
+            edit = c_type_edit(at, text, here)
+        }
+        ExportName.Pointer => {
+            fix = "keep the C pointer inside the package: hold it in a struct of the package's, which the header shows as a handle"
+        }
+        ExportName.CallbackField => {
+            fix = "an `export c struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export c fn`, of a `c fn` type"
+        }
+        ExportName.Signature => {
+            let written: ?String = kind.written
+            if written == null {
+                fix = "a `c fn` type has no form yet for `${text}`, `${kind.spelling}`: keep the pointer inside the package, set by an `export c fn` C passes it to in a form it has"
+            } else {
+                fix = "`${text}` is `${kind.spelling}`: write the `c fn` type of that signature, `${written}`, which the header writes out"
+                edit = c_type_edit(at, text, written)
+            }
+        }
+    }
+    diags->add_edit(src, at, "c-in-export", own message, own fix, own edit)
 }
 
 // The name a type of `type_of` has, as a literal's C type records it.

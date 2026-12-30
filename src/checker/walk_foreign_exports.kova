@@ -62,19 +62,25 @@ fn (b: BodyInput).qualified_callback(src: diag::Source, k: ast::ExprKind) ?u32 {
     }
 }
 
-// Match each argument in C order. A user handle crosses this boundary by address only; in
-// particular, a const pointer cannot supply a mut formal.
-fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u32 {
-    if (
-        slot < b.types.first_signature()
-        || slot >= b.types.written_signatures().end
-        || !b.types.loaded_declaration(slot).exported
-    ) {
+fn (b: BodyInput).matches_adapter(src: diag::Source, slot: u32, signature: u32) bool {
+    var ignore: ?List<checked::Type> = null
+    return b.adapter(src, slot, signature, mut ignore) != null
+}
+
+fn (b: BodyInput).adapter(
+    src: diag::Source,
+    slot: u32,
+    signature: u32,
+    contexts: mut ?List<checked::Type>,
+) ?tables::Callee in b {
+    if slot < b.types.first_signature() || slot >= b.types.written_signatures().end {
         return null
     }
-    let f: tables::Callee = b.types.loaded_declaration(slot).callee
+    let row: tables::SignatureRow = b.types.loaded_declaration(slot)
+    let f: tables::Callee = row.callee
     if (
-        !b.can_call(src, f)
+        !row.exported
+        || !b.can_call(src, f)
         || f.kind != tables::SignatureKind.Declared
         || f.owner != null
         || f.iterator_
@@ -83,14 +89,14 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
     ) {
         return null
     }
-    if b.adapter_mismatch(signature, f.types.params, f.types.ret) != null {
+    if b.adapter_mismatch(signature, f.types.params, f.types.ret, mut contexts) != null {
         return null
     }
     let entry: ?checked::Export = b.types.export_entry(f.slot)
     if entry == null || entry.io {
         return null
     }
-    return f.slot
+    return f
 }
 
 enum AdapterMismatch {
@@ -111,12 +117,28 @@ enum AdapterMismatch {
     Result,
 }
 
+// Besides raw pointers and buffers, C can pass a handle or a mutable value by address.
+fn (b: BodyInput).context_by_address(p: tables::ParamType, read_only: bool) bool {
+    if read_only && p.writable {
+        return false
+    }
+    return (
+        b.callback_handle(p.type)
+        || (
+            p.writable
+            && (p.type.is_number() || b.exported_struct(p.type) || b.types.sized_record(p.type))
+        )
+    )
+}
+
 // Both the entry and its diagnostic use the types C imports, not just their widths. A slice
-// consumes two C arguments but one formal.
+// consumes two C arguments but one formal. Only a native call collects contexts; a refusal discards
+// the whole call's list.
 fn (b: BodyInput).adapter_mismatch(
     signature: u32,
     formals: []tables::ParamType,
     result: ?checked::Type,
+    contexts: mut ?List<checked::Type>,
 ) ?AdapterMismatch {
     let h: tables::ForeignHeader = b.headers.c()
     let sig: c_table::Signature = h.table.signature(signature)
@@ -144,6 +166,7 @@ fn (b: BodyInput).adapter_mismatch(
             c_table::Ctype.Pointer => {
                 // A raw data pointer passes unchanged. The adapter can convert integer ranks by
                 // value, never through a pointer.
+                let untyped: bool = h.type_of(arg.to) == checked::VOID
                 let element: ?checked::Type
                 if wide {
                     if arg.const_ && p.writable {
@@ -160,71 +183,61 @@ fn (b: BodyInput).adapter_mismatch(
                     p.writable
                     && (p.type.is_number() || b.types.sized_record(p.type))
                     && !arg.const_
-                    && h.type_of(arg.to) != checked::VOID
+                    && !untyped
                 ) {
                     element = p.type
                 } else {
                     element = null
                 }
-                if element != null {
-                    if h.type_of(arg.to) == checked::VOID {
-                        continue
-                    }
-                    var to: c_table::TypeId = arg.to
-                    var item: checked::Type = element
-                    // Every inner C pointer occupies a nullable pointer slot. Rank must agree at
-                    // the leaf, not just at the first hop.
-                    for {
-                        let layer: c_table::Ctype = h.table.type_at(to)
-                        match layer {
-                            c_table::Ctype.Pointer => {
-                                if (
-                                    !item.is_optional()
-                                    || item.depth() != 1
-                                    || !b.types.is_known_type(item)
-                                ) {
-                                    return wrong
-                                }
-                                let next: ?checked::Type = b.types.pointee(item.item())
-                                if next == null {
-                                    return wrong
-                                }
-                                item = next
-                                to = layer.to
-                            }
-                            _ => break
-                        }
-                    }
-                    if b.c_pointee(h, to) != item {
+                if untyped {
+                    if element == null && !b.context_by_address(p, arg.const_) {
                         return wrong
                     }
-                    let inner: c_table::Ctype = h.table.type_at(to)
-                    match inner {
-                        c_table::Ctype.Int => {
-                            if non_abi_rank(inner.value, b.types.build_for.c_data_model()) {
-                                return wrong
-                            }
-                        }
-                        _ => {}
+                    if contexts != null {
+                        let base: checked::Type = p.type.base()
+                        contexts->push(element ?? (b.types.pointee(base) ?? base))
                     }
                     continue
                 }
-                if (
-                    h.type_of(arg.to) != checked::VOID
-                    || (arg.const_ && p.writable)
-                    || !(
-                        b.callback_handle(p.type)
-                        || (
-                            p.writable
-                            && (
-                                p.type.is_number()
-                                || b.exported_struct(p.type)
-                                || b.types.sized_record(p.type)
-                            )
-                        )
-                    )
-                ) {
+                if element == null {
                     return wrong
+                }
+                var to: c_table::TypeId = arg.to
+                var item: checked::Type = element
+                // Every inner C pointer occupies a nullable pointer slot. Rank must agree at the
+                // leaf, not just at the first hop.
+                for {
+                    let layer: c_table::Ctype = h.table.type_at(to)
+                    match layer {
+                        c_table::Ctype.Pointer => {
+                            if (
+                                !item.is_optional()
+                                || item.depth() != 1
+                                || !b.types.is_known_type(item)
+                            ) {
+                                return wrong
+                            }
+                            let next: ?checked::Type = b.types.pointee(item.item())
+                            if next == null {
+                                return wrong
+                            }
+                            item = next
+                            to = layer.to
+                        }
+                        _ => break
+                    }
+                }
+                if b.c_pointee(h, to) != item {
+                    return wrong
+                }
+                let inner: c_table::Ctype = h.table.type_at(to)
+                match inner {
+                    c_table::Ctype.Int => {
+                        if non_abi_rank(inner.value, b.types.build_for.c_data_model()) {
+                            return wrong
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {
@@ -263,16 +276,17 @@ fn (s: mut Walk)->native_argument(
     named: u32,
     signature: u32,
     pointer: checked::Type,
-) ?u32 {
-    let slot: ?u32 = b.adapter_slot(src, named, signature)
+    contexts: mut ?List<checked::Type>,
+) ?checked::ExprId {
+    let f: ?tables::Callee = b.adapter(src, named, signature, mut contexts)
     // Check the formal above, but name the adapter by the interned pointee. Equivalent C
     // declarations can have different table slots.
     let layout: ?tables::ForeignLayout = b.types.c_function(pointer)
-    if slot == null || layout == null || layout.signature == null {
+    if f == null || layout == null || layout.signature == null {
         return null
     }
     // A prototype stores the symbol, not the slot used for package reachability.
-    let f: tables::Callee = b.types.loaded_declaration(slot).callee
+    let slot: u32 = f.slot
     let home: ?tables::Home = b.types.home(f.access.src)
     if home == null {
         return null
@@ -297,34 +311,7 @@ fn (s: mut Walk)->native_argument(
     )
     s.value = id
     s->expression_fact(b, site, id)
-    return slot
-}
-
-// The adapter has matched the signature. Only a void pointer can carry the context; a slice or
-// string also occupies the next C parameter (its length).
-fn (b: BodyInput).callback_contexts(slot: u32, signature: u32, out: mut List<checked::Type>) {
-    let h: tables::ForeignHeader = b.headers.c()
-    let params: []c_table::TypeId = h.table.parameters(h.table.signature(signature).params)
-    var i: usize = 0
-    for p in b.types.loaded_declaration(slot).callee.types.params {
-        let arg: c_table::Ctype = h.table.type_at(params[i])
-        i += 1
-        let item: checked::Type
-        if p.type == checked::STRING || b.is_loaded_slice(p.type) {
-            i += 1
-            item = b.types.slice_item(p.type) ?? checked::TYPE_U8
-        } else {
-            item = b.types.pointee(p.type.base()) ?? p.type.base()
-        }
-        match arg {
-            c_table::Ctype.Pointer => {
-                if h.type_of(arg.to) == checked::VOID {
-                    out->push(item)
-                }
-            }
-            _ => {}
-        }
-    }
+    return s.value
 }
 
 // A local or a field of one: an item of a list could move while C holds it.
