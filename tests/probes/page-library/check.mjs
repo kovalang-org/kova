@@ -229,6 +229,7 @@ export async function run(library, { development, log = () => {} }) {
     is(table.words("a b"), ["a", "b"]);
     throws(() => table.words(""), "Trouble", "Empty");
     is(table.delete(1, 2, 4), 7);
+    is(table.new(true), true);
     is(table.deep(100), 100);
 
     // Two at once, each with its own.

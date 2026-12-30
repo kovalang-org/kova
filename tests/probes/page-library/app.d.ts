@@ -164,6 +164,8 @@ export interface Library {
     failed(text: string): void;
 
     square(side: number): Square;
+
+    "new"(await: boolean): boolean;
 }
 
 /** A count that JavaScript holds. Free it. */
