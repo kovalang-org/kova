@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/user.h>
@@ -142,8 +143,9 @@ int main(int argc, char **argv) {
         trace(PTRACE_GETREGS, child, 0, (uintptr_t)&regs);
         replace(child, aux_random(child, regs.rsp), seed, size, argv[3]);
     } else if (!none) {
-        /* Native and matched C use musl getentropy: getrandom(buf,8,0).
-           Only replace after a successful read; don't suppress the syscall. */
+        /* The first successful 8-byte draw at startup seeds the hash. Kova
+           tries GRND_NONBLOCK first; its blocking retry, older binaries and
+           matched C's musl getentropy use flags 0. */
         uintptr_t buffer = 0;
         unsigned signal = 0;
         for (;;) {
@@ -159,9 +161,13 @@ int main(int argc, char **argv) {
             struct __ptrace_syscall_info call;
             trace(PTRACE_GET_SYSCALL_INFO, child, sizeof call, (uintptr_t)&call);
             if (call.op == PTRACE_SYSCALL_INFO_ENTRY && call.entry.nr == SYS_getrandom &&
-                call.entry.args[1] == size && call.entry.args[2] == 0) {
+                call.entry.args[1] == size && (call.entry.args[2] == 0 || call.entry.args[2] == GRND_NONBLOCK)) {
                 buffer = call.entry.args[0];
             } else if (call.op == PTRACE_SYSCALL_INFO_EXIT && buffer) {
+                if (call.exit.is_error) {
+                    buffer = 0;
+                    continue;
+                }
                 if (call.exit.rval != (long)size) die("seed launcher: short entropy read");
                 replace(child, buffer, seed, size, argv[3]);
                 break;
