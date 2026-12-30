@@ -29,10 +29,9 @@ def libc_heap_compiler(root):
         (support / name).symlink_to(item)
     # The helper finds its runtime beside the executable it runs from, not through a symlink.
     compiler = root / kova.name
-    try:
-        os.link(kova, compiler)
-    except OSError:
-        copy_executable(kova, compiler)
+    # Creating or removing a hard link changes the compiler's ctime, invalidating
+    # build receipts in tests running alongside this one.
+    copy_executable(kova, compiler)
     return compiler
 
 

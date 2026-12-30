@@ -16,15 +16,19 @@ import facts_check as facts
 class NativeCensus(unittest.TestCase):
     def test_native_uses_the_pinned_pair_without_zig(self):
         work = Path(self.enterContext(TemporaryDirectory()))
-        for name in ('kova', 'kova-threads'):
-            (work / name).touch()
+        pair = (work / 'kova', work / 'kova-threads')
+        for source in pair:
+            source.write_text(source.name)
         with (patch.object(facts.shutil, 'which', side_effect=AssertionError),
-              patch.object(facts.subprocess, 'run') as run, patch.object(facts, 'summarize') as summarize):
+              patch.object(facts, 'subprocess') as process, patch.object(facts, 'summarize') as summarize):
             facts.qualify(work / 'kova', work, 'native')
-        argv = run.call_args.args[0]
+        argv = process.run.call_args.args[0]
         self.assertEqual(argv[-4:], [facts.ROOT / 'tests/probes/run.py', work / 'compiler/kova',
                                      '--tier=full', '--timings=' + str(work / 'native-probes.tsv')])
-        self.assertTrue((work / 'compiler/kova-threads').samefile(work / 'kova-threads'))
+        for source in pair:
+            pinned = work / 'compiler' / source.name
+            self.assertFalse(pinned.samefile(source))  # Even a temporary hard link changes the receipt key.
+            self.assertEqual(pinned.read_bytes(), source.read_bytes())
         summarize.assert_called_once_with(work / 'reports', 'native', specialized=True)
 
 

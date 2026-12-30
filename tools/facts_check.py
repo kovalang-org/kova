@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+from executable import copy_executable
 from shared_host import SHARED_HOST
 
 
@@ -75,11 +76,7 @@ def pin_compiler(kova, scratch, siblings=()):
     install = scratch / 'compiler'
     install.mkdir()
     for name in (kova.name, *siblings):
-        source, destination = kova.with_name(name), install / name
-        try:
-            os.link(source, destination)
-        except OSError:
-            shutil.copy2(source, destination)
+        copy_executable(kova.with_name(name), install / name)
     (install / 'kova-runtime').symlink_to(kova.with_name('kova-runtime'), target_is_directory=True)
     return install / kova.name
 
