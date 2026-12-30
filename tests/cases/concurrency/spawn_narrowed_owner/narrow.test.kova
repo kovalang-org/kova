@@ -1,0 +1,116 @@
+import std
+import std::testing
+
+fn names(n: usize) List<String> {
+    return List<String>.from(["a name long enough to need a heap allocation: ${n}"])
+}
+
+fn read(xs: []String) usize {
+    return xs[0].len()
+}
+
+fn count(xs: List<String>) usize {
+    return xs[0].len()
+}
+
+fn first(xs: ?[]String) usize {
+    if xs == null {
+        panic("lost the list")
+    }
+    return xs[0].len()
+}
+
+fn run(a: own ?List<String>, b: own ?List<String>, c: own ?List<String>, io: std::Io) usize {
+    let held: ?List<String> = own a
+    let list: ?List<String> = own b
+    let other: ?List<String> = own c
+    var n: usize = 0
+    taskgroup (io) {
+        if held != null {
+            n += spawn read(own held)
+        }
+        if list != null {
+            n += spawn count(own list)
+        }
+        if other != null {
+            n += spawn first(own other)
+        }
+    }
+    return n
+}
+
+test "a task borrows a list or slice taken from an optional" (io: std::Io) {
+    testing::expect(run(names(1), names(2), names(3), io) == 3 * names(1)[0].len())
+    testing::expect(run(null, null, null, io) == 0)
+}
+
+fn parked(xs: []String, started: std::Stop, cpu: std::Cpu) {
+    started.request()
+    for !cpu.cancelled() {}
+    testing::expect(xs[0] == names(1)[0])
+}
+
+fn skipped(xs: List<String>) {
+    panic("unexpected call with ${xs[0]}")
+}
+
+fn cancel(a: own ?List<String>, b: own ?List<String>, cpu: std::Cpu) {
+    let active: ?List<String> = own a
+    let queued: ?List<String> = own b
+    let started = std::Stop.new()
+    taskgroup (cpu, limit: 1) {
+        if active != null && queued != null {
+            spawn parked(own active, started, cpu)
+            for !started.requested() {}
+            spawn skipped(own queued)
+            return
+        }
+    }
+    panic("missing list")
+}
+
+test "cancellation drops the running and queued tasks' lists" (io: std::Io) {
+    let cpu = io.cpu()
+    cancel(names(1), names(2), cpu)
+}
+
+enum Failure {
+    ReturnError,
+    PanicBefore,
+    PanicAfter,
+}
+
+fn (failure: Failure).index() usize!std::IoError {
+    match failure {
+        Failure.ReturnError => return std::IoError.Other
+        Failure.PanicBefore => panic("later argument")
+        Failure.PanicAfter => return 0
+    }
+}
+
+fn crash(xs: ?[]String, n: usize) {
+    if xs != null {
+        panic("worker read ${xs[n]}")
+    }
+}
+
+fn submit(maybe: own ?List<String>, failure: Failure, io: std::Io) !std::IoError {
+    let held: ?List<String> = own maybe
+    taskgroup (io) {
+        if held != null {
+            spawn crash(own held, try failure.index())
+        }
+    }
+}
+
+test "a later argument fails before the task takes the list" (io: std::Io) {
+    testing::expect(submit(names(1), Failure.ReturnError, io).error == std::IoError.Other)
+}
+
+test "panic before transfer" (io: std::Io) panics "later argument" {
+    try submit(names(1), Failure.PanicBefore, io)
+}
+
+test "panic after transfer" (io: std::Io) panics "worker read a name" {
+    try submit(names(2), Failure.PanicAfter, io)
+}
