@@ -413,10 +413,10 @@ def index_unlike(runner, edit, report):
     runner.stores['index'] = own.parent / 'store-whole'
     runner.stores['index'].mkdir()
     try:
-        # A recheck can use another worktree's index of the marked text without writing one.
-        # Compare the index that was actually written, not a later repair of the same input.
-        written, _, after = report.rpartition('reuse: index: written')
-        runner.run(edit, way='index', mark_rounds=written.count(RECHECK) if RECHECK in after else None)
+        # Either run can reuse an index instead of writing one after a repair. Make the
+        # whole check index exactly the pass that last wrote the slice's index.
+        written, _, _ = report.rpartition('reuse: index: written')
+        runner.run(edit, way='index', mark_rounds=written.count(RECHECK) if RECHECK in report else None)
         if not runner.stored('index'):
             return ['a check of the whole program leaves no index']
         whole, path = left()
@@ -1513,6 +1513,16 @@ def led_far():
                                       Edit('a type gets a private field', larger, sliced=True, looks=2)], must_build=True)
 
 
+def repaired_index():
+    """Neither small edit alone warrants a new index, but both together do after `own` is restored."""
+    files = {'kova.toml': 'name = "marks"\nversion = "0.1.0"\n',
+             'src/add.kova': 'pub fn add(xs: mut List<String>, s: own String) {\n    xs->push(s)\n}\n',
+             'src/number.kova': 'pub fn number() u32 {\n    return 1\n}\n',
+             'src/more.kova': '\n'.join(f'pub fn other{i}() u32 {{\n    return {i}\n}}\n' for i in range(80))}
+    changed = replaced(files, ('src/number.kova', 'return 1', 'return 2'))
+    return Program('repaired index', files, [Edit('another body changes', changed, sliced=True, renew=True)], must_build=True)
+
+
 def large_file():
     """A body that is worth another index, in a file that is much of the program: only that body is read again for it."""
     def body(name, n):
@@ -1777,6 +1787,7 @@ def written(kova, commands=('check',), **_):
     yield from taken_items()
     yield led_far()
     yield from beside_a_library()
+    yield repaired_index()
     yield large_file()
     yield named_by_edited()
     yield from callback()
