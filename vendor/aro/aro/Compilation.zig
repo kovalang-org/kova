@@ -437,6 +437,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 }
                 try define(w, "__MSVCRT__");
                 try define(w, "__MINGW32__");
+                try define(w, "__SEH__");
             }
 
             if (target.abi.isGnu()) {

@@ -105,6 +105,14 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
 30. `aro/Parser.zig`, `usesIntrinsics`: also recognise Neon calls in inline bodies on arm64.
 31. `aro/Parser.zig`: keep declarations inside a parameter list out of the enclosing declaration list,
     and reject a record definition nested inside a definition of the same tag.
+32. `aro/Parser.zig` and `aro/Parser/Diagnostic.zig`: allow empty declarations and extra semicolons in records,
+    `extern void`, and a flexible array as the sole field of a struct. Diagnose identifier lists outside definitions
+    by naming the missing type, including in a function pointer cast. `aro/Attribute/Wip.zig` ignores `_Alignas(0)`.
+    `aro/TypeStore.zig` rejects repeated signedness as GCC does, even on a native read.
+33. `aro/Compilation.zig` defines `__SEH__` on MinGW. `aro/Tokenizer.zig` treats a NUL between tokens as whitespace;
+    `aro/Preprocessor.zig` expands and checks `#ident` and `#sccs` string directives.
+34. Reject named or qualified `void` parameters and unterminated strings in expressions (`aro/Parser.zig`),
+    zero-byte vectors (`aro/Attribute/Wip.zig`) and duplicate macro parameters (`aro/Preprocessor.zig`).
 
 Four builtin headers are Kova's: `include/arm_neon.h`, `include/immintrin.h`, under each name a program may include for some of the intrinsics,
 `include/mm_malloc.h` and `include/cpuid.h`. They stand for the C compiler's own: a new Clang's are written with built-ins that Aro doesn't know.

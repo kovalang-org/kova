@@ -860,6 +860,15 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                     .identifier => if (mem.eql(u8, pp.tokSlice(directive), "import")) {
                         try pp.include(&tokenizer, .first, true);
                         continue;
+                    } else if (mem.eql(u8, pp.tokSlice(directive), "ident") or mem.eql(u8, pp.tokSlice(directive), "sccs")) {
+                        pp.top_expansion_buf.clearRetainingCapacity();
+                        defer for (pp.top_expansion_buf.items) |arg| TokenWithExpansionLocs.free(arg.expansion_locs, pp.comp.gpa);
+                        try pp.expandDirectiveArgs(&tokenizer, directive_loc);
+                        for (pp.top_expansion_buf.items) |arg| {
+                            if (arg.id == .macro_ws or arg.id == .comment) continue;
+                            if (arg.id != .string_literal) try pp.err(directive, .expected_str_literal_in, .{pp.tokSlice(directive)});
+                            break;
+                        }
                     } else {
                         try pp.err(tok, .invalid_preprocessing_directive, .{});
                         skipToNl(&tokenizer);
@@ -3085,7 +3094,14 @@ fn defineFn(pp: *Preprocessor, tokenizer: *Tokenizer, define_tok: RawToken, macr
             return skipToNl(tokenizer);
         }
 
-        try params.append(gpa, pp.tokSlice(tok));
+        const name = pp.tokSlice(tok);
+        for (params.items) |prev| {
+            if (mem.eql(u8, prev, name)) {
+                try pp.err(tok, .duplicate_macro_param, .{name});
+                return skipToNl(tokenizer);
+            }
+        }
+        try params.append(gpa, name);
 
         tok = tokenizer.nextNoWS();
         if (tok.id == .ellipsis) {
@@ -3659,6 +3675,35 @@ fn pragma(pp: *Preprocessor, tokenizer: *Tokenizer, pragma_tok: TokenWithExpansi
     }
 }
 
+// kova: metadata directives expand macros on the same line, just like #include.
+fn expandDirectiveArgs(pp: *Preprocessor, tokenizer: *Tokenizer, loc: Source.Location) MacroError!void {
+    const gpa = pp.comp.gpa;
+    pp.expansion_source_loc = loc;
+
+    while (true) {
+        var tok = tokenizer.next();
+        switch (tok.id) {
+            .whitespace => tok.id = .macro_ws,
+            .nl => tok.id = .eof,
+            .unterminated_string_literal, .unterminated_char_literal, .empty_char_literal => |tag| {
+                try pp.err(tok, invalidTokenDiagnostic(tag), .{});
+            },
+            .unterminated_comment => {
+                try pp.err(tok, .unterminated_comment, .{});
+            },
+            else => {
+                if (tok.id.isMacroIdentifier() and pp.poisoned_identifiers.get(pp.tokSlice(tok)) != null) {
+                    try pp.err(tok, .poisoned_identifier, .{});
+                }
+            },
+        }
+        try pp.top_expansion_buf.append(gpa, tokFromRaw(tok));
+        if (tok.id == .eof) break;
+    }
+    try pp.expandMacroExhaustive(null, &pp.top_expansion_buf, 0, pp.top_expansion_buf.items.len, .no_pragma);
+    removePlacemarkers(gpa, &pp.top_expansion_buf);
+}
+
 fn findIncludeFilenameToken(
     pp: *Preprocessor,
     first_token: RawToken,
@@ -3695,30 +3740,7 @@ fn findIncludeFilenameToken(
     defer if (embed_args == null) for (pp.top_expansion_buf.items) |tok| TokenWithExpansionLocs.free(tok.expansion_locs, gpa);
     if (!source_str or embed_args != null) {
         if (!source_str) try pp.top_expansion_buf.append(gpa, source_tok);
-        pp.expansion_source_loc = source_tok.loc;
-
-        while (true) {
-            var tok = tokenizer.next();
-            switch (tok.id) {
-                .whitespace => tok.id = .macro_ws,
-                .nl => tok.id = .eof,
-                .unterminated_string_literal, .unterminated_char_literal, .empty_char_literal => |tag| {
-                    try pp.err(tok, invalidTokenDiagnostic(tag), .{});
-                },
-                .unterminated_comment => {
-                    try pp.err(tok, .unterminated_comment, .{});
-                },
-                else => {
-                    if (tok.id.isMacroIdentifier() and pp.poisoned_identifiers.get(pp.tokSlice(tok)) != null) {
-                        try pp.err(tok, .poisoned_identifier, .{});
-                    }
-                },
-            }
-            try pp.top_expansion_buf.append(gpa, tokFromRaw(tok));
-            if (tok.id == .eof) break;
-        }
-        try pp.expandMacroExhaustive(null, &pp.top_expansion_buf, 0, pp.top_expansion_buf.items.len, .no_pragma);
-        removePlacemarkers(gpa, &pp.top_expansion_buf);
+        try pp.expandDirectiveArgs(tokenizer, source_tok.loc);
     }
 
     if (source_str) {

@@ -1458,9 +1458,13 @@ fn decl(p: *Parser) Error!bool {
     var decl_node = try p.tree.addNode(.{ .empty_decl = .{
         .semicolon = first_tok,
     } });
-    var init_d = (try p.initDeclarator(&decl_spec, decl_node)) orelse {
+    // Only the first declarator may be absent, not one after a comma.
+    const empty = p.tok_ids[p.tok_i] == .semicolon and !decl_spec.qt.isAuto();
+    const first = if (empty) null else try p.initDeclarator(&decl_spec, decl_node);
+    var init_d = first orelse {
         _ = try p.expectToken(.semicolon);
 
+        try decl_spec.validateDecl(p, null);
         missing_decl: {
             if (decl_spec.qt.type(p.comp) == .typeof) {
                 // we follow GCC and clang's behavior here
@@ -1702,7 +1706,7 @@ fn decl(p: *Parser) Error!bool {
     // Declare all variable/typedef declarators.
     var warned_auto = false;
     while (true) {
-        if (init_d.d.old_style_func) |tok_i| try p.err(tok_i, .invalid_old_style_params, .{});
+        try p.rejectIdentifierList(init_d.d);
 
         if (decl_spec.storage_class == .typedef) {
             try decl_spec.validateDecl(p, init_d.asm_label);
@@ -2114,6 +2118,10 @@ fn declSpec(p: *Parser) Error!?DeclSpec {
         if (try p.typeSpec(&builder)) continue;
         if (p.tok_i == start) return null;
 
+        // A qualifier alone before ';' declares nothing, not an implicit-int object.
+        if (id == .semicolon and builder.type == .none and (builder.@"const" != null or builder.@"volatile" != null)) {
+            builder.type = .int;
+        }
         d.qt = try builder.finish();
         return d;
     }
@@ -2545,7 +2553,7 @@ fn initDeclarator(p: *Parser, decl_spec: *DeclSpec, decl_node: Node.Index) Error
 
         const init_type = init_d.d.qt.base(p.comp).type;
         if (decl_spec.storage_class == .@"extern") switch (init_type) {
-            .@"struct", .@"union", .@"enum" => break :incomplete,
+            .void, .@"struct", .@"union", .@"enum" => break :incomplete,
             .array => |array_ty| if (array_ty.len == .incomplete) break :incomplete,
             else => {},
         };
@@ -3008,10 +3016,11 @@ fn recordSpec(p: *Parser) Error!QualType {
     return qt;
 }
 
-/// recordDecls : (keyword_extension? recordDecl | staticAssert)*
+/// recordDecls : (keyword_extension? recordDecl | staticAssert | ';')*
 fn recordDecls(p: *Parser) Error!void {
     while (true) {
         if (try p.pragma()) continue;
+        if (p.eatToken(.semicolon) != null) continue;
 
         const attr_state = p.wip_attrs.state(true);
         defer p.wip_attrs.restore(attr_state);
@@ -3089,6 +3098,7 @@ fn recordDecl(p: *Parser) Error!bool {
         var bits: ?u32 = null;
         const first_tok = p.tok_i;
         if (try p.declarator(qt, .record)) |d| {
+            try p.rejectIdentifierList(d);
             name_tok = d.name;
             qt = d.qt;
             error_on_unnamed = true;
@@ -4000,6 +4010,11 @@ const Declarator = struct {
     }
 };
 
+// Only a function definition can introduce a list of names without types.
+fn rejectIdentifierList(p: *Parser, d: Declarator) Error!void {
+    if (d.old_style_func) |tok| try p.err(tok, .unknown_type_name, .{p.tokSlice(tok)});
+}
+
 /// declarator : '^'? pointer? (IDENTIFIER | '(' declarator ')') directDeclarator*
 /// abstractDeclarator : '^'? pointer? ('(' abstractDeclarator ')')? directAbstractDeclarator*
 /// pointer : '*' typeQual* pointer?
@@ -4067,12 +4082,15 @@ fn declarator(
         try p.expectClosing(l_paren, .r_paren);
         const suffix_start = p.tok_i;
         const outer = try p.directDeclarator(&d, kind);
+        // A function type on a pointer can't introduce an old-style definition.
+        if (res.qt._index != .declarator_combine) try p.rejectIdentifierList(d);
 
         // Correct the base type now that it is known.
         // If res.qt is the special marker there was no inner type.
         if (res.qt._index == .declarator_combine) {
             res.qt = outer;
             res.declarator_type = d.declarator_type;
+            res.old_style_func = d.old_style_func;
         } else if (outer.isInvalid() or res.qt.isInvalid()) {
             res.qt = outer;
         } else {
@@ -4287,7 +4305,6 @@ fn directDeclarator(
                 .old_style;
         } else if (p.tok_ids[p.tok_i] == .identifier or p.tok_ids[p.tok_i] == .extended_identifier) {
             base_declarator.old_style_func = p.tok_i;
-            const first_name = p.tok_i; // kova
             try p.syms.pushScope(p);
             defer p.syms.popScope();
 
@@ -4316,12 +4333,6 @@ fn directDeclarator(
                 if (p.eatToken(.comma) == null) break;
             }
             func_ty.params = p.param_buf.items[param_buf_top..];
-            // kova: a list of names without types stands only before a function's body.
-            const bodyless = kind == .param or (p.tok_ids[p.tok_i] == .r_paren and switch (p.tok_ids[p.tok_i + 1]) {
-                .semicolon, .comma, .equal => true,
-                else => false,
-            });
-            if (bodyless) try p.err(first_name, .unknown_type_name, .{p.tokSlice(first_name)});
         } else {
             try p.err(p.tok_i, .expected_param_decl, .{});
         }
@@ -4401,7 +4412,7 @@ fn paramDecls(p: *Parser) Error!?[]Type.Func.Param {
         }
 
         if (try p.declarator(param_qt, .param)) |some| {
-            if (some.old_style_func) |tok_i| try p.err(tok_i, .invalid_old_style_params, .{});
+            try p.rejectIdentifierList(some);
             try p.attributeSpecifier();
             name_tok = some.name;
             param_qt = try p.wip_attrs.applyTypeAttrs(p, some.qt);
@@ -4413,9 +4424,17 @@ fn paramDecls(p: *Parser) Error!?[]Type.Func.Param {
             if (p.param_buf.items.len == param_buf_top) {
                 if (p.tok_ids[p.tok_i] != .r_paren) {
                     try p.err(p.tok_i, .void_only_param, .{});
-                    if (param_qt.isQualified()) try p.err(p.tok_i, .void_param_qualified, .{});
                     return error.ParsingFailed;
                 }
+                // kova: only an unnamed, unqualified void means no parameters.
+                if (name_tok != 0) try p.err(name_tok, .invalid_void_param, .{});
+                var cur = param_qt;
+                while (!cur.isQualified()) switch (cur.type(p.comp)) {
+                    .typedef => |td| cur = td.base,
+                    .typeof => |ty| cur = ty.base,
+                    else => return &.{},
+                };
+                try p.err(first_tok, .void_param_qualified, .{});
                 return &.{};
             }
             try p.err(p.tok_i, .void_must_be_first_param, .{});
@@ -4487,7 +4506,7 @@ fn typeNameExtra(p: *Parser, start_with_type_spec: bool) Error!?QualType {
     var qt = (try p.specQual(start_with_type_spec)) orelse return null;
     qt = try p.wip_attrs.applyTypeAttrs(p, qt);
     if (try p.declarator(qt, .abstract)) |abstract_d| {
-        if (abstract_d.old_style_func) |tok_i| try p.err(tok_i, .invalid_old_style_params, .{});
+        try p.rejectIdentifierList(abstract_d);
         qt = try p.wip_attrs.applyTypeAttrs(p, abstract_d.qt);
     }
     try p.diagnoseIgnoredAttrs();
@@ -10747,7 +10766,8 @@ fn stringLiteral(p: *Parser) Error!Result {
             return error.ParsingFailed;
         };
         if (string_kind == .unterminated) {
-            // Diagnostic issued in preprocessor.
+            // kova: preprocessing only warns; a literal used in an expression must close.
+            try p.err(string_end, .unterminated_string_literal_error, .{});
             p.tok_i = string_end + 1;
             return error.ParsingFailed;
         }

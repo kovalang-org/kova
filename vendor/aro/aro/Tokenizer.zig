@@ -1208,10 +1208,7 @@ pub fn next(self: *Tokenizer) Token {
     loop: switch (State.start) {
         .start => switch (self.buf[self.index]) {
             0 => {
-                if (self.index != self.buf.len) {
-                    id = .invalid;
-                    self.index += 1;
-                }
+                if (self.index != self.buf.len) continue :loop .whitespace;
             },
             '\n' => {
                 id = .nl;

@@ -113,6 +113,11 @@ pub const bit_int_vec_not_pow2: Diagnostic = .{
     .kind = .@"error",
 };
 
+pub const zero_vector_size: Diagnostic = .{
+    .fmt = "vector size must be greater than zero",
+    .kind = .@"error",
+};
+
 pub const vec_size_not_multiple: Diagnostic = .{
     .fmt = "vector size not an integral multiple of component size",
     .kind = .@"error",

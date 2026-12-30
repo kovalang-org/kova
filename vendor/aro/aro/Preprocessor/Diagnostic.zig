@@ -159,6 +159,11 @@ pub const missing_paren_param_list: Diagnostic = .{
     .kind = .@"error",
 };
 
+pub const duplicate_macro_param: Diagnostic = .{
+    .fmt = "duplicate macro parameter '{s}'",
+    .kind = .@"error",
+};
+
 pub const unterminated_macro_param_list: Diagnostic = .{
     .fmt = "unterminated macro param list",
     .kind = .@"error",

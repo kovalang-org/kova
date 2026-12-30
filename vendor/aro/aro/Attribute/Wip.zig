@@ -680,6 +680,7 @@ fn applyAlignment(wip: *Wip) !void {
     var casted: ?u32 = null;
 
     if (maybe_requested) |requested| {
+        if (is_alignas and requested == 0) return;
         if (requested < 0) {
             try wip.err(.negative_alignment, .{requested});
             return;
@@ -1134,6 +1135,7 @@ fn applyVectorSize(wip: *Wip) !void {
     }
 
     const vec_bytes = (try wip.arg(u32)) orelse return;
+    if (vec_bytes == 0) return wip.err(.zero_vector_size, .{});
     const elem_size = qt.sizeof(comp);
     if (vec_bytes % elem_size != 0) {
         return wip.err(.vec_size_not_multiple, .{});

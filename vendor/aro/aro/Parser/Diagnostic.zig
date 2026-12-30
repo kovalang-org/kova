@@ -294,11 +294,6 @@ pub const expected_param_decl: Diagnostic = .{
     .kind = .@"error",
 };
 
-pub const invalid_old_style_params: Diagnostic = .{
-    .fmt = "identifier parameter lists are only allowed in function definitions",
-    .kind = .@"error",
-};
-
 pub const expected_fn_body: Diagnostic = .{
     .fmt = "expected function body after function declaration",
     .kind = .@"error",
@@ -1453,7 +1448,7 @@ pub const flexible_non_final: Diagnostic = .{
 
 pub const flexible_in_empty: Diagnostic = .{
     .fmt = "flexible array member in otherwise empty struct",
-    .kind = .@"error",
+    .kind = .warning,
 };
 
 pub const flexible_in_empty_msvc: Diagnostic = .{
@@ -2107,6 +2102,11 @@ pub const argument_types_differ: Diagnostic = .{
 
 pub const empty_char_literal_error: Diagnostic = .{
     .fmt = "empty character constant",
+    .kind = .@"error",
+};
+
+pub const unterminated_string_literal_error: Diagnostic = .{
+    .fmt = "unterminated string literal",
     .kind = .@"error",
 };
 

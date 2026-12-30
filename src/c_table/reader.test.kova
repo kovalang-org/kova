@@ -659,6 +659,8 @@ test "a type that nothing declares is named wherever it stands in a header" {
         "extern uint64_t g;",
         "typedef uint64_t id;",
         "void f(uint64_t);",
+        "void f(uint64_t) __attribute__((noreturn));",
+        "static inline void g(void *p){ (void (*)(uint64_t))p; }",
         "void f(uint64_t x);",
         "void f(int a, uint64_t *x);",
         "void f(const uint64_t *x, size_t n);",
@@ -1187,6 +1189,139 @@ test "a macro hiding a record enumerator leaves existing constants in order" {
     testing::expect(t.enums().len() == 2 && t.constants().len() == 5)
     t.expect_text(t.constants()[0].name, "FIRST")
     t.expect_text(t.constants()[1].name, "SECOND")
+}
+
+test "MinGW headers can test for SEH and leave empty fields in a record" {
+    for platform in [
+        fixture_target(),
+        Target{ arch: Arch.X8664, os: Os.Windows },
+        Target{ arch: Arch.Arm64, os: Os.Windows },
+    ] {
+        let t: Table = try Request{ target: platform, path: "c.h", text: List<u8>.from(r"""
+            #if defined(__SEH__)
+            enum { seh = __SEH__ };
+            #else
+            enum { seh = 0 };
+            #endif
+            struct a { int x;; };
+            union b { ; int x;; int y; };
+            """), .. }.read()
+        testing::expect(t.errors().len() == 0)
+        if platform.os == Os.Windows {
+            t.expect_int("seh", 1, 0)
+        } else {
+            t.expect_int("seh", 0, 0)
+        }
+        let a: Record = t.named(t.records(), "struct a")
+        testing::expect(a.size == 4 && a.fields.len() == 1)
+        let b: Record = t.named(t.records(), "union b")
+        testing::expect(b.size == 4 && b.fields.len() == 2)
+        t.expect_text(b.fields[1].name, "y")
+    }
+}
+
+test "empty declarations and metadata leave the surrounding declarations intact" {
+    let text = r"""
+        extern void v;
+        int;
+        typedef int;
+        const;
+        #ident "a"
+        #define REV(x) #x
+        #sccs REV(version)
+        struct s { int a[];; };
+        struct empty { ; };
+        struct aligned { char x; _Alignas(0) int y; };
+        _Alignas(0) int a;
+        _Static_assert(__alignof__(a) == __alignof__(int), "natural alignment");
+        """
+    for platform in [
+        fixture_target(),
+        Target{ arch: Arch.Arm64, os: Os.Linux },
+        Target{ arch: Arch.X8664, os: Os.Windows },
+        Target{ arch: Arch.Arm64, os: Os.Windows },
+        darwin(),
+        Target{ arch: Arch.Arm64, os: Os.Ios },
+        Target{ arch: Arch.Arm64, os: Os.IosSimulator },
+        Target{ arch: Arch.Arm64, os: Os.Android },
+        Target{ arch: Arch.X8664, os: Os.Android },
+    ] {
+        let t: Table = try Request{
+            target: platform,
+            path: "c.h",
+            text: List<u8>.from("${text}\0int after;"),
+            ..
+        }.read()
+        testing::expect(t.errors().len() == 0)
+        t.expect_text(t.named(t.globals(), "v").c_type, "void")
+        t.expect_text(t.named(t.globals(), "after").c_type, "int")
+        let s: Record = t.named(t.records(), "struct s")
+        testing::expect(s.size == 0 && s.alignment == 4)
+        testing::expect(
+            s.fields.len() == 1 && s.fields[0].offset_bits == 0 && s.fields[0].size == 0,
+        )
+        t.expect_text(s.fields[0].c_type, "int []")
+        let empty: Record = t.named(t.records(), "struct empty")
+        testing::expect(empty.size == 0 && empty.fields.len() == 0)
+        let aligned: Record = t.named(t.records(), "struct aligned")
+        testing::expect(
+            aligned.size == 8 && aligned.alignment == 4 && aligned.fields[1].offset_bits == 32,
+        )
+    }
+}
+
+test "a partial declaration or a malformed directive is still an error" {
+    let headers: [_]String = [
+        "int *;",
+        "int x,;",
+        "const x;",
+        "inline int;",
+        "void v;",
+        "extern void v = 1;",
+        "int f(void a);",
+        "void f(const void);",
+        "typedef void V; int f(const V);",
+        "typedef const void V; int f(V);",
+        "int __attribute__((vector_size(0))) x;",
+        "char *s = \"abc",
+        "#define F(a,a) 1",
+        "_Alignas(3) int a;",
+        "struct s { int a[]; int b; };",
+        "union s { int a[]; };",
+        "#ident 1",
+        "#sccs",
+        "#unknown",
+    ]
+    for header in headers {
+        let text = List<u8>.from(header)
+        let t: Table = try Request{ target: fixture_target(), path: "c.h", text: text, .. }.read()
+        if t.errors().len() == 0 {
+            panic("accepted ${header}")
+        }
+    }
+}
+
+test "repeated signedness is rejected with and without native compiler settings" {
+    for header in ["unsigned unsigned a;", "signed signed a;"] {
+        for native in [true, false] {
+            var request = Request{
+                target: fixture_target(),
+                path: "c.h",
+                text: List<u8>.from(header),
+                ..
+            }
+            if native {
+                request.environment = Environment{
+                    includes: List<String>.new(),
+                    cpath: null,
+                    c_include_path: null,
+                    source_date_epoch: null,
+                }
+            }
+            let t: Table = try request.read()
+            testing::expect(t.errors().len() == 1)
+        }
+    }
 }
 
 test "macOS headers see the first Apple Silicon CPU even on another host" {
