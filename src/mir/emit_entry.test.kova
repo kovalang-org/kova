@@ -456,3 +456,68 @@ test "the runtime's roots keep its registers, and every other foreign body has C
     testing::expect(x86_names(arriving[0..]) == "rdi rsi" && m.fixed_base)
     testing::expect(m.emitted_entry(g, p, Mode.Full).prologue.saves.len() == 0)
 }
+
+// MOVSD and MOVSS have the same opcode as MOVUPS, with a prefix before any REX byte.
+fn expect_movups(code: []u8, from: mut usize, opcode: []u8) {
+    let at: ?usize = find(code, opcode, from)
+    if at == null {
+        panic("missing XMM transfer")
+    }
+    var start: usize = at
+    if start > 0 && (code[start - 1] & 0xf0) == 0x40 {
+        start -= 1
+    }
+    testing::expect(start == 0 || (code[start - 1] != 0xf2 && code[start - 1] != 0xf3))
+    from.* = at + opcode.len()
+}
+
+// Android's System V entry forwards a binary128 record to C and returns C's result.
+test "x86-64 transfers both halves of a binary128 C record in each direction" {
+    var e: Entry = entry_of([Lane.Ptr])
+    e.x.shapes.leaves->push(
+        abi::Leaf{ offset: 0, size: 16, kind: abi::LeafKind.Float, binary128: true, .. },
+    )
+    let quad = abi::Value{
+        leaves: abi::Span{ start: 0, count: 1 },
+        size: 16,
+        alignment: 16,
+        record: true,
+        ..
+    }
+    e.x.shapes.records->push(quad)
+    e.x.shapes.rows[0].records = core::Run<?abi::Value>{ start: 0, count: 1 }
+    e.x.shapes.rows[0].result = Lane.Ptr
+    e.x.shapes.rows[0].record_result = quad
+    e.x.prototypes->push(0)
+    let slot: SlotId = e.g->add_slot(
+        core::SlotRow{ size: 16, alignment: 16, exposed: true, stored: 0, .. },
+    )
+    let home: ValueId = e.g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+    let args: core::Run<ValueId> = e.p->add_values([home, value_at(0)])
+    let call: core::CallId = e.p->add_call(core::CallRow{ callee: 0, args: args, prototype: 0, .. })
+    let result: ValueId = e.g->emit(Lane.Ptr, core::Op.ForeignCall{ call: call })
+    e.g->end(core::Term.Ret{ value: result })
+    var m: Func = e.selected(abi::Convention.Sysv)
+    // Force the selected argument to spill: put a call that clobbers every XMM register between its
+    // load and its use.
+    let clobber = Inst{
+        block: to(0),
+        op: Op.ForeignCall{ callee: 0, record: null, quads: 0, convention: abi::Convention.Sysv },
+        src: Run<Operand>{ .. },
+        clobbers: m.env().abi_clobbers(abi::sysv_clobbers()),
+        ..
+    }
+    m.insts->insert_at(m.insts.len() - 2, clobber)
+    for mode in [Mode.Fast, Mode.Full] {
+        let body: Emitted = m.emitted_entry(e.g, e.p, mode)
+        var at: usize = 0
+        // Incoming xmm0 to its home, argument load, spill and reload.
+        expect_movups(body.code, mut at, [0x0f, 0x11, 0x45])
+        expect_movups(body.code, mut at, [0x0f, 0x10])
+        expect_movups(body.code, mut at, [0x0f, 0x11])
+        expect_movups(body.code, mut at, [0x0f, 0x10])
+        // Store the result through rbx and finally return it through xmm0 from [r11].
+        expect_movups(body.code, mut at, [0x0f, 0x11, 0x03])
+        expect_movups(body.code, mut at, [0x41, 0x0f, 0x10, 0x03])
+    }
+}
