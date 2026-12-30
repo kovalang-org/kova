@@ -1,6 +1,6 @@
 // Give the most frequently used values low, repeatable numbers. Two reads of a local need the same
-// number only if a write can reach both. Keep the graph of local operands, not a second copy of the
-// instruction stream: ordinary instructions neither read nor write a local.
+// number only if a write can reach both. Record just local operands and control flow: ordinary
+// instructions neither read nor write a local.
 import std::math
 import std::mem
 import kova_compiler::image
@@ -13,7 +13,7 @@ const JOIN: u8 = 0
 
 // Bound the worker's scratch even for generated functions. Stop recording before allocating a large
 // graph. The ordinary numbering is always complete and still valid on its own.
-const MOST_NODES: usize = 32_768
+const MOST_NODES: usize = 65_536
 const MOST_WEBS: usize = 4096
 
 fn (c: Code).recording() bool {
@@ -34,7 +34,7 @@ struct Node {
     // Byte after the operand, or the fixup number for a hidden read.
     end: u32 = 0,
     source: u32 = NONE,
-    next_read: u32 = NONE,
+    next: u32 = NONE,
     seen: u32 = NONE,
     web: u32 = NONE,
 }
@@ -59,6 +59,7 @@ struct Web {
     count: u32 = 0,
     slot: u32 = NONE,
     zero: bool = false,
+    first: u32 = NONE,
 }
 
 struct Sharing {
@@ -77,6 +78,7 @@ struct Sharing {
     stride: usize = 0,
     graph: List<u64> = List<u64>.new(),
     order: List<u64> = List<u64>.new(),
+    history: List<Hint> = List<Hint>.new(),
     used: List<u32> = List<u32>.new(),
     bytes: List<u8> = List<u8>.new(),
 }
@@ -229,7 +231,7 @@ fn (s: mut Sharing)->trace_reads() bool {
         s.parent->push(u32(i))
         let n: Node = s.nodes[i]
         if n.op != JOIN && !n.writes() {
-            s.nodes[i].next_read = s.reads[usize(n.local)]
+            s.nodes[i].next = s.reads[usize(n.local)]
             s.reads[usize(n.local)] = u32(i)
         }
     }
@@ -274,7 +276,7 @@ fn (s: mut Sharing)->trace_reads() bool {
                 }
                 at = n.prev
             }
-            read = s.nodes[usize(read)].next_read
+            read = s.nodes[usize(read)].next
         }
     }
     return true
@@ -410,28 +412,123 @@ fn (s: mut Sharing)->merge(from: u32, to: u32) {
     s.webs[b].zero = x.zero || y.zero
 }
 
-fn (s: mut Sharing)->colour(params: u32) {
+struct Hint {
+    key: u32 = 0,
+    at: u32 = 0,
+    slot: u32 = NONE,
+}
+
+// Four padding bytes put the window from four bytes before the operand at its original offset.
+fn (s: Sharing).key(n: Node) u32 {
+    let p = usize(n.at) + 1
+    let x = u64.from_little_endian(s.bytes[p..<(p + 8)])
+    return u32((x *% 0x9e37_79b9_7f4a_7c15) >> 32)
+}
+
+fn (s: mut Sharing)->remember(id: usize) {
+    let w: Web = s.webs[id]
+    var i: u32 = w.first
+    for i != NONE {
+        let n: Node = s.nodes[usize(i)]
+        let key: u32 = s.key(n)
+        s.history[usize(key) % s.history.len()] = Hint{ key: key, at: n.at, slot: w.slot }
+        i = n.next
+    }
+}
+
+// Reuse the rewrite buffer and the links from tracing reads. Hidden reads have no operand.
+fn (s: mut Sharing)->contexts(bytes: []u8) {
+    refill(mut s.history, math::min(4 * s.nodes.len(), 4096), Hint{ .. })
+    s.bytes->clear()
+    s.bytes->append([4]u8.filled(0))
+    s.bytes->append(bytes)
+    s.bytes->append([4]u8.filled(0))
+    var i: usize = s.nodes.len()
+    for i > 0 {
+        i -= 1
+        let n: Node = s.nodes[i]
+        if n.op != LOCAL_GET && !n.writes() {
+            continue
+        }
+        for j in (usize(n.at) + 1)..<usize(n.end) {
+            s.bytes[j + 4] = 0
+        }
+        let w = usize(root(mut s.parent, n.web))
+        s.nodes[i].next = s.webs[w].first
+        s.webs[w].first = u32(i)
+    }
+    for j in 0..<s.webs.len() {
+        if s.webs[j].slot != NONE {
+            s->remember(j)
+        }
+    }
+}
+
+// A match inside gzip's window votes for repeating a one-byte operand. Only legal slots compete.
+// Give the first one a vote per use, so a stray match can't move a common value.
+fn (s: Sharing).choose(id: u32, params: u32) usize {
+    let w: Web = s.webs[usize(id)]
+    var votes = [128]u32.filled(0)
+    var i: u32 = w.first
+    for i != NONE {
+        let n: Node = s.nodes[usize(i)]
+        let key: u32 = s.key(n)
+        let h: Hint = s.history[usize(key) % s.history.len()]
+        if h.key == key && h.slot < 128 && math::abs(i32(h.at) - i32(n.at)) < 32_768 {
+            votes[usize(h.slot)] += 4
+        }
+        i = n.next
+    }
+    var best: usize = s.types.len()
+    var score: u32 = 0
+    var start: usize = 0
+    if w.zero {
+        start = usize(params)
+    }
+    for slot in start..<s.types.len() {
+        if s.types[slot] != w.t || s.used[slot] == id {
+            continue
+        }
+        if slot >= votes.len() {
+            return math::min(slot, best)
+        }
+        if best == s.types.len() {
+            votes[slot] += w.count
+        }
+        if votes[slot] > score {
+            best = slot
+            score = votes[slot]
+        }
+    }
+    return best
+}
+
+fn (s: mut Sharing)->colour(params: u32, bytes: []u8) {
     for i in 0..<s.nodes.len() {
         let n: Node = s.nodes[i]
         if n.source != NONE {
             s->merge(s.nodes[usize(n.source)].web, n.web)
         }
     }
-    // Sort on decreasing use count, breaking ties by first occurrence, not the arbitrary
-    // representative chosen when contracting a copy.
+    s->contexts(bytes)
+    // Group declarations by type. Within each type, sort by decreasing use count (at most one per
+    // node), then by first occurrence rather than the representative of a copy.
     s.order->clear()
     refill(mut s.used, s.webs.len(), NONE)
     for i in 0..<s.webs.len() {
         let w: u32 = root(mut s.parent, u32(i))
         if s.webs[usize(w)].slot == NONE && s.used[usize(w)] == NONE {
             s.used[usize(w)] = u32(i)
-            s.order->push((u64(u32.MAX - s.webs[usize(w)].count) << 32) | u64(i))
+            let web: Web = s.webs[usize(w)]
+            let group = u64(type_row(web.t))
+            s.order->push((group << 48) | (u64(0xffff - web.count) << 32) | u64(i))
         }
     }
     s.order->sort()
     s.types->keep_first(usize(params))
     refill(mut s.used, usize(params), NONE)
-    for key in s.order {
+    for j in 0..<s.order.len() {
+        let key: u64 = s.order[j]
         let id: u32 = root(mut s.parent, u32.wrap(key))
         let w: Web = s.webs[usize(id)]
         for k in 0..<s.stride {
@@ -444,18 +541,13 @@ fn (s: mut Sharing)->colour(params: u32) {
                 word &= word - 1
             }
         }
-        var slot: usize = 0
-        if w.zero {
-            slot = usize(params)
-        }
-        for slot < s.types.len() && (s.types[slot] != w.t || s.used[slot] == id) {
-            slot += 1
-        }
+        let slot: usize = s.choose(id, params)
         if slot == s.types.len() {
             s.types->push(w.t)
             s.used->push(NONE)
         }
         s.webs[usize(id)].slot = u32(slot)
+        s->remember(usize(id))
     }
     for i in 0..<s.webs.len() {
         s.webs[i].slot = s.webs[usize(root(mut s.parent, u32(i)))].slot
@@ -568,7 +660,7 @@ fn (c: mut Code)->share(check: bool) {
         return
     }
     s->interfere(usize(c.params))
-    s->colour(c.params)
+    s->colour(c.params, c.bytes)
     if check && !s.valid_slots(c.params) {
         panic("wasm local sharing changed a reaching definition")
     }

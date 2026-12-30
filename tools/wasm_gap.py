@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Measure what native wasm-opt -O3 still saves on browser release builds."""
+"""Measure what native wasm-opt -O3 still saves on browser release builds.
+Compare with the stored values only when Clang 21.1.8 built the browser runtime.
+"""
 import argparse
 import os
 from pathlib import Path
@@ -16,8 +18,8 @@ sys.path.insert(0, str(ROOT / 'bench'))
 from build_vs_run import builds  # noqa: E402
 
 # Gzip bytes and percent saved by -O3. A smaller module can still have a wider gap.
-GAPS = {'json': (21760, 5.77), 'lru': (9878, 7.89), 'sieve': (6328, 14.05),
-        'library': (8952, 7.33), 'kvt': (97729, 3.62), 'playground': (4661659, -0.49)}
+GAPS = {'json': (21608, 5.01), 'lru': (9841, 7.54), 'sieve': (6322, 13.97),
+        'library': (8941, 7.21), 'kvt': (96854, 2.82), 'playground': (4618056, -1.39)}
 
 # --all-features can introduce imports that WebKit rejects.
 FEATURES = ['--enable-' + name for name in ('multivalue', 'simd', 'bulk-memory', 'nontrapping-float-to-int',

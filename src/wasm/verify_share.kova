@@ -143,13 +143,14 @@ fn (c: Code).record_matches() bool {
     return true
 }
 
-// Start afresh at each read. No web identities, union table or interference edges enter the proof.
-// Every reaching write must have this slot. An intervening write may use it only for a copy from
-// this very local, with no clobber between the push and the pop of a parallel assignment.
+// Check the reads independently of web identities, the union table and interference edges. Every
+// reaching write must have this slot. An intervening write may use it only for a copy from this
+// very local, with no clobber between the push and the pop of a parallel assignment.
 fn (s: Sharing).valid_slots(params: u32) bool {
     var initial = List<u32>.filled(s.types.len(), NONE)
     var seen = List<u32>.filled(s.nodes.len(), NONE)
     var work = List<u32>.new()
+    var reads = List<u64>.new()
     for i, n in s.nodes {
         if n.op == JOIN {
             continue
@@ -168,16 +169,25 @@ fn (s: Sharing).valid_slots(params: u32) bool {
                 }
             }
         }
-        if n.writes() {
-            continue
+        if !n.writes() {
+            // Group identical questions so a long chain of loop heads is checked only once per
+            // (original local, chosen slot). Both fit in 16 bits: at most 4096 original locals and
+            // one extra slot per web. Keep the node index in the low word.
+            reads->push((u64(n.local) << 48) | (u64(slot) << 32) | u64(i))
         }
+    }
+    reads->sort()
+    for key in reads {
+        let n: Node = s.nodes[usize(u32.wrap(key))]
+        let slot: u32 = s.slot(n)
+        let question = u32(key >> 32)
         work->push(n.prev)
         for work.len() != 0 {
             let at: u32 = work->pop() ?? NONE
-            if at == NONE || seen[usize(at)] == u32(i) {
+            if at == NONE || seen[usize(at)] == question {
                 continue
             }
-            seen[usize(at)] = u32(i)
+            seen[usize(at)] = question
             if at == 0 {
                 if initial[usize(slot)] != NONE && initial[usize(slot)] != n.local {
                     return false

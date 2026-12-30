@@ -200,7 +200,7 @@ test "the verifier rejects a write over a live parameter even without a conflict
     let s: mut Sharing = mut c.sharing
     s.types->append(c.locals[0..])
     testing::expect(s->split(c.params))
-    s->colour(c.params)
+    s->colour(c.params, c.bytes)
     testing::expect(!s.valid_slots(c.params))
 }
 
@@ -223,7 +223,7 @@ test "the verifier distinguishes simultaneous live entries" {
     let s: mut Sharing = mut c.sharing
     s.types->append(c.locals[0..])
     testing::expect(s->split(0))
-    s->colour(0)
+    s->colour(0, c.bytes)
     testing::expect(!s.valid_slots(0))
 }
 
@@ -344,4 +344,90 @@ test "many independent writes to one local stop at the web limit" {
     c->checked()
     testing::expect(c.sharing.webs.len() <= MOST_WEBS)
     testing::expect(c.bytes.len() == 4 * (MOST_WEBS + 1) + 1)
+}
+
+// Identical bytes on both sides of the operand.
+fn (c: mut Code)->surrounded(local: u32) {
+    c->constant(core::Lane.Ptr, 3)
+    c->op(DROP)
+    c->get(local)
+    c->op(DROP)
+    c->constant(core::Lane.Ptr, 7)
+    c->op(DROP)
+}
+
+test "a repeated context prefers a dead parameter but never overwrites a live one" {
+    for live in [false, true] {
+        var c: Code = sharing([INT, INT], 1)
+        c->surrounded(1)
+        c->constant(core::Lane.Ptr, 9)
+        c->set(2)
+        c->surrounded(2)
+        if live {
+            c->get(1)
+            c->op(DROP)
+        }
+        c->checked()
+        testing::expect(c.bytes[12] == u8(!live))
+    }
+}
+
+test "votes cannot give a parameter to an initial zero" {
+    var c: Code = sharing([INT, INT], 1)
+    c->surrounded(1)
+    c->surrounded(2)
+    c->checked()
+    testing::expect(c.locals.len() == 1 && c.bytes[13] == 2)
+}
+
+test "group declarations by type without moving parameters" {
+    let wide = wasm::ValueType.I64
+    var c: Code = sharing([wide], 1)
+    c->local(wide)
+    c->local(INT)
+    for i in 0..<4 {
+        c->get(u32(i))
+        c->op(DROP)
+    }
+    c->checked()
+    testing::expect(c.locals.len() == 3)
+    testing::expect(c.locals[0] == INT && c.locals[1] == INT && c.locals[2] == wide)
+    testing::expect(hex::encode(c.bytes) == "20001a20011a20031a20021a0b")
+}
+
+test "the last read before the node limit fits in a visit stamp and the sort key" {
+    var c: Code = sharing([], 2)
+    for _ in 0..<(MOST_NODES - 2) {
+        c->get(1)
+        c->op(DROP)
+    }
+    c->checked()
+    testing::expect(c.sharing.nodes.len() == MOST_NODES - 1 && c.locals.len() == 1)
+}
+
+test "a legal number beyond the one-byte votes still wins" {
+    var c: Code = sharing([], 130)
+    for i in 0..<130 {
+        c->get(u32(i))
+        c->op(DROP)
+    }
+    c->checked()
+    testing::expect(c.locals.len() == 130)
+}
+
+test "checking many reads across the same loop heads stays within the graph budget" {
+    var c: Code = sharing([INT, INT], 1)
+    let depth: usize = MOST_NODES / 2 - 1
+    for _ in 0..<depth {
+        c->open(LOOP, null)
+    }
+    for i in 0..<depth {
+        c->get(u32(i % 2))
+        c->op(DROP)
+    }
+    for _ in 0..<depth {
+        c->op(END)
+    }
+    c->checked()
+    testing::expect(c.sharing.nodes.len() == MOST_NODES - 1 && c.locals.len() == 0)
 }
