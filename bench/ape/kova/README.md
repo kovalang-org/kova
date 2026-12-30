@@ -38,22 +38,15 @@ Most tests run real git in temporary directories (removed when a test passes): t
 
 `kova test` runs 102 tests. A test that takes the real `std::Io` always runs; the others can reuse a pass, which is keyed by the code each test reaches: on an unchanged rerun 30 of the 102 show `cached` and the 72 that run git, files or processes run again.
 
-The original's end-to-end suite is the reference for behaviour and passes unmodified against both builds. From [the original](../go/README.md) in `../go/`, or a checkout of it at the commit above:
+The original's end-to-end suite is the reference for behaviour and passes unmodified against both builds. From this directory, after building:
 
-```
-APE_BIN=<absolute path to kova-out/release/ape> go test -count=1 ./e2e/
+```sh
+(cd ../go && APE_BIN="$PWD/../kova/kova-out/release/ape" go test -count=1 ./e2e/)
 ```
 
 ## Size
 
-Lines that are neither blank nor comments, program and tests counted apart; Go's end-to-end suite is in neither. A comment line is one that starts with `//`.
-
-| | program | tests |
-| --- | --- | --- |
-| Go original | 2,910 (25 files) | 3,700 (15 files) |
-| Kova port | 3,566 (25 files) | 4,061 (16 files) |
-
-Counted with `grep -hvE '^\s*(//|$)' FILES | wc -l`. Go: program = the `*.go` files outside `e2e/` that aren't `*_test.go`; tests = the `*_test.go` files outside `e2e/`. Kova: tests = `src/**/*.test.kova`; program = the other `src/**/*.kova` files, less the 255 such lines of the five embedded Markdown files in `src/framework/framework.kova`, which the original and the Rust port keep in `.md` files outside their count.
+By the [Go original's count](../go/README.md#size), the Kova port has 3,566 lines of program in 25 files and 4,061 lines of tests in 16 files. Kova: tests = `src/**/*.test.kova`; program = the other `src/**/*.kova` files, less the 255 such lines of the five embedded Markdown files in `src/framework/framework.kova`, which the original and the Rust port keep in `.md` files outside their count.
 
 The formatter breaks lines at 100 columns where `gofmt` doesn't, which spreads long calls and the tests' case tables over more lines. Some of the program's lines do what Go's standard library does for the original and Kova's doesn't: Go's quoting of invalid UTF-8 and the flag parsing (`FlagSet`).
 

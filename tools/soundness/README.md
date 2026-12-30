@@ -21,7 +21,9 @@ Keep development-mode language checks, including native array/slice index bounds
 
 ## Running on the shared host
 
-For a local check with a ReleaseSafe compiler, use `gen.py OUT --matrix FAMILY --only SUBSTRING` and `$H test -- python3 run.py OUT --kova "$KOVA"`. `run.py probes/ --work W --kova "$KOVA"` materializes and runs hand probes in isolation (use a distinct, disposable `W`, and give `--receipts` outside `W` to resume). For diagnosis, `--backend checked-heap` or `--backend sanitized-runtime [--sanitizer address|thread]` selects a **single** lane, not a full execution verdict.
+On the shared Linux host set `H="$PWD/tools/heavy.sh"` at the repository root. Use absolute paths for `KOVA` and scratch directories. Run commands that name `tools/` from the root, and the short script names from `tools/soundness/`.
+
+For a local check with the installed compiler, use `gen.py OUT --matrix FAMILY --only SUBSTRING` and `$H test -- python3 run.py OUT --kova "$KOVA"`. `run.py probes/ --work W --kova "$KOVA"` materializes and runs hand probes in isolation (use a distinct, disposable `W`, and give `--receipts` outside `W` to resume). For diagnosis, `--backend checked-heap` or `--backend sanitized-runtime [--sanitizer address|thread]` selects a **single** lane, not a full execution verdict.
 
 `tools/test.py full` runs the hand probes and every row `gen.py` writes ([check descriptions](../gate/README.md#checks)). `main` runs neither. Use `python3 tools/test.py full --only hand-probes` or `python3 tools/test.py full --only matrix` to select a single lane. To run individual probes or matrix slices, set `KOVA` to the installed ReleaseSafe compiler and `OUT` to a fresh scratch directory:
 
@@ -60,7 +62,7 @@ python3 value_fuzz.py show 7                     # the program of seed 7
 "$H" cases -- python3 value_fuzz.py declines --kova "$KOVA"
 ```
 
-About 0.08 CPU-s a program on a ReleaseSafe compiler: seeds `0..999` take about a minute at `-j 2`; about 0.5 CPU-s on the Debug compiler. `tools/test.py` runs it three ways ([check descriptions](../gate/README.md#checks)): `fast` runs the fixed seeds `0..199` at `-j 6` when lowering, the optimiser, native code, the checker, this generator or its decline set changed (a regression set: the same programs each run; a known decline passes); `main` runs the decline set, then seeds `0..999`; `full` runs the decline set, then two five-minute chunks from a seed that moves each day, printed in the plan and in the summary's seed range, so `replay SEED` reproduces a finding.
+`tools/test.py` runs it three ways ([check descriptions](../gate/README.md#checks)): `fast` runs the fixed seeds `0..199` at `-j 6` when lowering, the optimiser, native code, the checker, this generator or its decline set changed (a regression set: the same programs each run; a known decline passes); `main` and `full` run the decline set and known answers. `main` then runs seeds `0..999`; `full` runs two five-minute chunks from a seed that moves each day, printed in the plan and in the summary's seed range, so `replay SEED` reproduces a finding.
 
 **The decline set.** `declines/` holds valid programs the native backend declines today, each a package or a standalone test target whose tests assert their values, with `decline.txt`: the reason `kova` gives (the text after `native test blocked in f:`). `value_fuzz.py declines` runs each with `kova test --release`. When one builds and passes, move it to `tests/cases/` and drop `decline.txt`; when one declines with another reason (a fix that reached the next gap), rewrite `decline.txt`. A new reason `run` finds becomes known by adding its minimised program here.
 

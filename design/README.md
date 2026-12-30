@@ -39,7 +39,7 @@ These decided most of the individual questions.
 - **No hidden values.** No implicit globals, no implicit parameters, no default arguments. A name at a use site says where it comes from.
 - **Failures are deterministic.** A bug should fail the same way every run and name its cause.
 - **A panic the compiler can prove is a compile error, and only those.** Where a check of the language's own operations is made when a line runs (an index past a known length, a shift by the width or more, a literal out of range, a division by a constant zero), the compiler also rejects each case where that check fails every time, as many as it can see from the body and the signatures it calls. A `std` function's checks of its arguments are left to the run, which fails the same way every time and names the cause. A rule that rejects a right program to catch more is not one: the rest is left to the check when it runs.
-- **Boring, and free to change.** Syntax close to C, Rust, Zig and Go so existing knowledge transfers; a spec small enough to hold in context. Until a first release, breaking changes are allowed freely: the design is shaped as it is built.
+- **Boring, and free to change.** Syntax close to C, Rust, Zig and Go so existing knowledge transfers; a spec small enough to hold in context. Before v1, breaking changes are allowed freely: the design is shaped as it is built.
 
 ## Design
 
@@ -58,14 +58,14 @@ One file per subject in `design/`. Each holds its decisions with their why, then
 | [expressions.md](expressions.md) | Literals, numbers, operators, `==`, `std::Equality`, `std::Order`, `std::Hash`, `std::math` |
 | [control-flow.md](control-flow.md) | One way per job, blocks, exits, `if`, `match`, loops, `let` and `var`, canonical forms |
 | [modules.md](modules.md) | Names, calls, modules, packages, platform differences |
-| [effects.md](effects.md) | Capabilities as parameters, `Io`, `main`, printing, files, paths and names on the disk, clocks and time (`std::Duration`, `std::Instant`, `std::Timestamp`), processes and terminals, resources and cleanup |
+| [effects.md](effects.md) | Capabilities as parameters, `Io`, `main`, printing, streams, files, paths and names on the disk, clocks and time (`std::Duration`, `std::Instant`, `std::Timestamp`), processes and terminals, resources and cleanup |
 | [security.md](security.md) | TLS, `std::x509` certificates, `std::crypto`, password storage |
 | [concurrency.md](concurrency.md) | Tasks, `taskgroup` and `spawn`, channels, `std::Mutex`, `std::Cpu`, cancellation, limits and stops (`std::Stop`), signals, what is kept open |
 | [http.md](http.md) | `std::http`: handlers, answers as values, streams, routing, limits, `std::httptest`; the client |
-| [encoding.md](encoding.md) | `std::serde`: values to and from data formats, `serde::Presence`; `std::json`; `std::checksum` |
+| [encoding.md](encoding.md) | `std::serde`: values to and from data formats, `serde::Presence`; `std::json`, MessagePack, CSV; compression; `std::checksum` |
 | [c-abi.md](c-abi.md) | `c.h`, `export c fn`, raw pointers, layout, linking C |
-| [javascript.md](javascript.md) | `export js fn`, what crosses between Kova and JavaScript, handles, promises, `lock` |
-| [tooling.md](tooling.md) | The formatter, `kova`, warnings, tests |
+| [javascript.md](javascript.md) | `export js fn`, what crosses between Kova and JavaScript, handles, promises, page events, `fetch`, `lock` |
+| [tooling.md](tooling.md) | The formatter, `kova`, warnings, tests, the language server |
 | [doc.md](doc.md) | `kova doc`: CLI bootstrap, exact lookup, search, `docs/` guides and recipes, `--json` |
 | [samples.md](samples.md) | Sample programs; the calculator is `tests/cases/programs/calc`, the LRU cache `tests/cases/programs/lru` |
 

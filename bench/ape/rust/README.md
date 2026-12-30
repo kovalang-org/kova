@@ -30,24 +30,17 @@ cargo test --offline
 cargo clippy --offline --all-targets
 ```
 
-From this directory, or from anywhere with `--manifest-path bench/ape/rust/Cargo.toml`: there is no Cargo configuration file, and the tests need no environment variables. `cargo test` builds and links one test binary (the unit tests are `#[cfg(test)]` modules in the one crate; there are no `tests/` integration tests and no doc tests) and runs its tests on parallel threads; `--test-threads=1` gives the same result. The tests run `git`, which must be on `PATH`; every git they start, theirs and the program's, gets a fixed environment (`testutil::GIT_ENV`: no user or system configuration, a fixed identity), so the user's git configuration doesn't reach them.
+From this directory, or from the repository root with `--manifest-path bench/ape/rust/Cargo.toml`: there is no Cargo configuration file, and the tests need no environment variables. `cargo test` builds and links one test binary (the unit tests are `#[cfg(test)]` modules in the one crate; there are no `tests/` integration tests and no doc tests) and runs its tests on parallel threads; `cargo test --offline -- --test-threads=1` gives the same result. The tests run `git`, which must be on `PATH`; every git they start, theirs and the program's, gets a fixed environment (`testutil::GIT_ENV`: no user or system configuration, a fixed identity), so the user's git configuration doesn't reach them.
 
-The original's end-to-end suite is the reference for behaviour and passes unmodified against this binary. From [the original](../go/README.md) in `../go/`, or a checkout of it at the commit above:
+The original's end-to-end suite is the reference for behaviour and passes unmodified against this binary. From this directory, after building:
 
-```
-APE_BIN=<absolute path to target/debug/ape> go test -count=1 ./e2e/
+```sh
+(cd ../go && APE_BIN="$PWD/../rust/target/debug/ape" go test -count=1 ./e2e/)
 ```
 
 ## Size
 
-Lines that are neither blank nor comments, program and tests counted apart; Go's end-to-end suite is in neither. Neither code base has block comments, so a comment line is one that starts with `//` (which covers `///` and `//!`).
-
-| | program | tests |
-| --- | --- | --- |
-| Go original | 2,910 (25 files) | 3,700 (15 files) |
-| Rust port | 3,303 (25 files) | 5,094 (16 files) |
-
-Counted with `grep -hvE '^\s*(//|$)' FILES | wc -l`. Go: program = the `*.go` files outside `e2e/` that aren't `*_test.go`; tests = the `*_test.go` files outside `e2e/`. Rust: tests = `src/**/*_test.rs` and `src/testutil.rs`; program = the rest of `src/`, which includes what is compiled for tests only there: the test modules' declarations (`#[cfg(test)] mod …;`), the two functions only the tests call and `gitx`'s line for the tests' environment.
+By the [Go original's count](../go/README.md#size), the Rust port has 3,303 lines of program in 25 files and 5,094 lines of tests in 16 files. Rust: tests = `src/**/*_test.rs` and `src/testutil.rs`; program = the rest of `src/`, which includes what is compiled for tests only there: the test modules' declarations (`#[cfg(test)] mod …;`), the two functions only the tests call and `gitx`'s line for the tests' environment.
 
 `rustfmt` wraps at 100 columns where `gofmt` doesn't wrap, which spreads the tests' case tables over more lines.
 

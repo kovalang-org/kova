@@ -19,7 +19,7 @@ import app::images
 
 fn fetch_all(urls: []String, client: http::Client, io: std::Io) List<Page>!std::IoError {
     var pages = List<Page>.new()
-    taskgroup (io) {  // a thread for each fetch
+    taskgroup (io) {  // an I/O task for each fetch
         for url in urls {
             pages->push(try spawn fetch(url, client, io))  // the task borrows url and client until the `}`: no clone
         }
@@ -73,7 +73,7 @@ The case `tests/cases/concurrency/spawn_borrows_gallery` exercises `fetch_all`, 
 
 ```rust
 import std::math
-import std::utf8
+import std::unicode
 
 struct Row {
     name: String,
@@ -87,7 +87,7 @@ fn table(rows: []Row) String {
     var name_w: usize = name_head.len()  // each width starts at its header's and grows to the widest cell
     var qty_w: usize = qty_head.len()
     for row in rows {
-        name_w = math::max(name_w, utf8::count(row.name))
+        name_w = math::max(name_w, unicode::width(row.name))
         qty_w = math::max(qty_w, "${row.qty}".len())
     }
     var out = ""
@@ -99,4 +99,4 @@ fn table(rows: []Row) String {
 }
 ```
 
-Like interpolation, `utf8::count` counts code points, not bytes or terminal columns. The headers and decimal digits are ASCII, so their byte counts suffice. See `tests/cases/tooling/report`.
+Like interpolation, [`unicode::width`](unicode.md) counts terminal columns, not bytes or code points. The headers and decimal digits are ASCII, so their byte counts suffice.

@@ -44,15 +44,15 @@ kova test
 ## Features
 
 - **Lightweight native builds**: custom compiler backend and linker, without relying on LLVM.
-- **Cached builds and tests**: an edit has only what it can affect checked and compiled again, an unchanged program isn't built again, and a passed test reruns only when a change reaches its code.
+- **Cached builds and tests**: large development builds reuse unchanged code. Eligible Linux builds reuse the whole executable. Development tests can reuse a pass when their inputs are unchanged; tests with live I/O always run.
 - **Tight dev loop, strict release gate**: dev builds format your code and treat errors in unreached code as warnings, so tests still run mid-refactor; `--release` turns the warnings into errors.
 - **Native speed with checks on**: release builds match C across 9 small workloads, even with integer overflow and bounds checks on. Real programs do well too: `kjq` runs 14x faster than `jq` on 38 public benchmarks, and `kmark` 2x faster than `md4c`.
 - **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking; anything unchecked is marked with `c::` or `ptr::`.
-- **Structured concurrency without coloured functions**: plain blocking code runs on epoll fibers (Linux) or native threads (macOS); no `async`/`await`.
+- **Structured concurrency without coloured functions**: plain blocking code runs on epoll fibers (eligible Linux programs) or native threads (including macOS and Windows); no `async`/`await`.
 - **Deterministic simulation tests**: `testing::World` simulates disk, network, clocks and task scheduling from a seed; a failing test prints the exact command to replay it.
 - **First-class C interop**: `import c` reads a plain `c.h` header (no bindings or `unsafe` blocks); `export c fn` builds a C library together with its header.
-- **One binary, no toolchain**: `kova` is the formatter, checker, test runner, package manager and docs; pure Kova programs build without any other external deps, and `--target` cross-compiles to any supported platform.
-- **Batteries-included standard library**: HTTP server/client, TLS 1.3/1.2 client, X.509, crypto/Argon2id, JSON, SIMD vectors, RE2 regex, files, processes, flags, and more.
+- **One install, no separate toolchain**: `kova` is the formatter, checker, test runner, package manager and docs; pure Kova programs build without any other external deps, and `--target` cross-compiles them for Linux, macOS, Windows and browsers.
+- **Batteries-included standard library**: HTTP server/client, TLS 1.3/1.2 client, X.509, crypto/Argon2id, JSON, SIMD vectors, RE2-style regex, files, processes, flags, and more.
 - **Offline docs with cross-language search**: `kova doc` contains all the guides and the standard library reference; its search knows terms from other languages, so `goroutine` finds the concurrency docs.
 
 For the story behind it, see [Why Kova](https://kovalang.org/why/). For the full design rationale and tradeoffs behind every decision, see [design/README.md](design/README.md).
@@ -191,7 +191,7 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 
 ## Built with Kova
 
-- **[kova](src)**: all 451,000 lines of Kova's self-hosted compiler build in release mode in 5 seconds, 92x faster than the Zig-written version.
+- **[kova](src)**: in a [cold release build](bench/build_compare/README.md#the-compiler-itself), the self-hosted compiler (v0.3.0, 451,216 lines of Kova) built in 5.24 seconds, 92x faster than the Zig version (v0.1.0).
 - **[kjq](https://github.com/kovalang-org/kjq)**: the jq language in pure Kova, 14x faster than [jq](https://github.com/jqlang/jq) on 38 public benchmarks. It passes all 879 test cases in jq's own test files.
 - **[kvt](https://github.com/kovalang-org/kvt)**: the fastest terminal emulator core for JavaScript and C. 48x faster than [@xterm/headless](https://www.npmjs.com/package/@xterm/headless) in Node.js, 7x faster than [libghostty-vt](https://github.com/ghostty-org/ghostty) natively.
 - **[kmark](https://github.com/kovalang-org/kmark)**: a Markdown parser, 2x faster than [md4c](https://github.com/mity/md4c). CommonMark by default, with GitHub's tables, task lists and footnotes as an option.
@@ -201,7 +201,7 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 ## Status
 
 - **Experimental**: breaking changes are expected before v1.
-- **Platforms**: Linux and Windows on x86-64 and arm64, macOS on Apple silicon, and WASM for browsers.
+- **Platforms**: Linux and Windows on x86-64 and arm64, macOS on Apple silicon, and WASM for browsers. Kova also builds [libraries for Android and iOS](design/c-abi.md#building-and-linking).
 - **Not security-audited**: `std::tls` is Kova's own implementation, on top of vendored C crypto primitives: formally verified HACL\*, fiat-crypto, Vale, and mlkem-native, plus C that isn't verified: SHA-Intrinsics' SHA-256 in the CPU's instructions and, off x86-64 Linux, constant-time BearSSL AES-GCM.
 - **Issues only, no PRs for now**: bug reports are the most helpful, especially valid programs that fail to build and compiler errors that suggest a wrong fix. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

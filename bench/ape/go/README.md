@@ -11,7 +11,7 @@ It uses Go's standard library only: one module, no dependencies.
 ```
 go build
 go test ./internal/...
-APE_BIN=<absolute path to a build of ape> go test -count=1 ./e2e/
+APE_BIN="$PWD/ape" go test -count=1 ./e2e/
 ```
 
 `go build` writes `./ape`. The unit tests are those under `internal/` (the `main` and `framework` packages have none). `e2e/` is the original's end-to-end suite: it runs a binary in temporary git repositories, builds one from this directory when `APE_BIN` is unset, and is the reference both ports pass unmodified.

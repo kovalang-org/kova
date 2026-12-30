@@ -1,7 +1,7 @@
 # Aro, vendored
 
 Aro is a C front end written in Zig (upstream: github.com/Vexu/arocc, MIT). `kova` links it, prebuilt in the
-[C reader](../cread/VENDOR.md), to read a package's `c.h` (design/build.md, Implementation, row `c.h`).
+[C reader](../cread/VENDOR.md), to read a package's [`c.h`](../../design/compiler/build.md#implementation).
 
 Source: the copy Zig 0.17.1 ships, `$(zig env).lib_dir/compiler/aro`, taken whole: `aro.zig`, `aro/`,
 `backend.zig`, `backend/`, `include/` (Aro's builtin headers). Left out: `main.zig` (Aro's command line) and

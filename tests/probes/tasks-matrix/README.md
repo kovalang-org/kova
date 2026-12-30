@@ -1,9 +1,10 @@
 # Task semantics matrix
 
-From the repository root on x86-64 Linux with Clang, GNU `timeout` and `nm`:
+From the repository root on x86-64 Linux with Clang, GNU `timeout` and `nm` (see [shared host instructions](../README.md) if applicable):
 
 ```sh
-"$H" test -- python3 tests/probes/run.py "$PWD/kova-out/compiler/bin/kova" --filter=tasks --jobs=1
+kova=$(python3 tools/dev_compiler.py)
+python3 tests/probes/run.py "$kova" --filter=tasks --jobs=1
 ```
 
 The matrix is opt-in, not part of the default checks. Run it after changes to task scheduling, group cancellation or deadlines, or simulated task ordering. Filter a single row with e.g. `--filter=tasks-matrix-io-records` for a narrow change. The language cases and ownership matrix cover the common forms; this matrix couples nested schedulers and 100,000-job cases with both dispatchers, sanitizer runs and exact seeded traces. Failed lanes print their captured commands, statuses and output in the probe log. To keep logs for passing lanes too, run `gen.py` and `run.py` with a private scratch directory and an installed `kova` (`run.py --kova /absolute/path`) alongside `kova-threads`.

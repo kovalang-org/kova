@@ -2,20 +2,20 @@
 
 If a Kova test file and `expected.txt` can show the behavior, add a [case](../cases/). Use a probe for what the snapshot cannot show, such as binary bytes, symbols, C hosts, or launch state. Put source-level rejection diagnostics in cases, including those for borrow and move rules. The [case format](../cases/README.md) describes how to select the checking heap and sanitizers.
 
-From the repository root, with the host test gate:
+From the repository root:
 
 ```sh
 kova=$(python3 tools/dev_compiler.py)
-"$H" test -- python3 tests/probes/run.py "$kova" --filter=iterator,held
-"$H" test -- python3 tests/probes/run.py "$kova" --jobs=2
-"$H" test -- python3 tests/probes/run.py "$kova" --tier=fast
-"$H" test -- python3 tests/probes/run.py "$kova" --list
+python3 tests/probes/run.py "$kova" --filter=iterator,held
+python3 tests/probes/run.py "$kova" --jobs=2
+python3 tests/probes/run.py "$kova" --tier=fast
+python3 tests/probes/run.py "$kova" --list
 ```
 
-For a focused check, run just the probe families that cover the changed code. `--list` includes opt-in probes and runs nothing. `--tier=fast` leaves out the heavy probes and the epoll matrix's extra rows, which only the full tier, the default, runs; `--list --tier=full` marks them `(tier: full)`. `--filter` takes comma-separated probe name prefixes; every prefix must match. `--jobs` defaults to 2; use 1 on an overloaded host and at most 3. The probes share the enclosing `heavy.sh` admission and CPU/memory limits; `test` has no token, and workers do not acquire tokens of their own. The runner prints results in name order, then the ten slowest by wall time. `kova-out/native-probes.tsv` records each verdict and wall and CPU seconds (user + system, including reaped children). Use `--timings=/path/to/probes.tsv` to keep a separate receipt. With an already installed compiler:
+For a focused check, run just the probe families that cover the changed code. `--list` includes opt-in probes and runs nothing. `--tier=fast` leaves out the heavy probes and the epoll matrix's extra rows, which only the full tier, the default, runs; `--list --tier=full` marks them `(tier: full)`. `--filter` takes comma-separated probe name prefixes; every prefix must match. `--jobs` defaults to 2; use 1 on an overloaded host and at most 3. On the shared Linux host, prefix each probe command with `tools/heavy.sh test --`. The probes then share its admission and CPU/memory limits; `test` has no token, and workers do not acquire tokens of their own. The runner prints results in name order, then the ten slowest by wall time. `kova-out/native-probes.tsv` records each verdict and wall and CPU seconds (user + system, including reaped children). Use `--timings=/path/to/probes.tsv` to keep a separate receipt. With an already installed compiler:
 
 ```sh
-"$H" test -- python3 tests/probes/run.py /absolute/path/to/kova \
+python3 tests/probes/run.py /absolute/path/to/kova \
     --filter=iterator,held --jobs=2 --timings=/path/to/probes.tsv
 ```
 
@@ -78,7 +78,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | WebAssembly for each operation on numbers and vectors, run in node on every lane and compared with native results; and for random graphs, compared with a walk over each graph | `wasm-operators` |
 | The executables kova's own linker writes for Windows, read beside `lld-link`'s of the same inputs; nothing runs | `windows-image` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
-| The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
+| The bundled heap (`vendor/mimalloc`, [`bundled_heap`](../../src/sanitized_image.kova)), on every mimalloc bump | `static-heap,overaligned,allocator` |
 | When a heap asks for huge pages | `compiler-huge-pages` |
 | Key bytes std wipes before it frees them | `crypto` |
 | Drops, allocation, clone, recursive values and helpers | `allocator,checked-heap,container-drop,drop-,owned-drop,recursive,value-walk` |

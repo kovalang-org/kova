@@ -6,7 +6,7 @@ Both tiers build every image this way, on every target: checked facts, then core
 
 ## Translate once, consume values
 
-Use the checked facts consumer contract as written: `(BodyKey, OccId)` by owning edge, canonical `ValueTypeId`, optional `PlaceId`, boundary adjustments, exact captures and the ordered actions at each semantic `Point`. Index checked template/instance occurrences consistently with the facts producer; neither source locations nor node pointers identify evaluations. Specialization holes keep their ordinals. The AST checker supplies the facts. Core SSA is the only CFG IR, and lowering implements the facts rather than deriving source safety from the CFG. A fact marked unqualified is not usable in a covered family even when its row exists.
+Use the checked facts consumer contract as written: `(BodyKey, OccId)` by owning edge, canonical `ValueType`, optional `PlaceId`, boundary adjustments, exact captures and the ordered actions at each semantic `Point`. Index checked template/instance occurrences consistently with the facts producer; neither source locations nor node pointers identify evaluations. Specialization holes keep their ordinals. The AST checker supplies the facts. Core SSA is the only CFG IR, and lowering implements the facts rather than deriving source safety from the CFG. A fact marked unqualified is not usable in a covered family even when its row exists.
 
 A lowered value is a `Repr` ([`core/values.kova`](../../src/core/values.kova)):
 
