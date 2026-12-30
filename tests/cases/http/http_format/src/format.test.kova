@@ -1,0 +1,95 @@
+import std
+import std::http
+import std::net
+import std::testing
+
+struct Wrapped<T> {
+    value: T,
+}
+
+fn checked<T>(x: own T, context: String) T {
+    let nested = Wrapped<T>{ value: own x }
+    for text in ["${nested.value}", "${nested.value:?}", "${nested}", "${nested:?}"] {
+        testing::expect(!text.contains("dummy"))
+        // The connection reader can still hold the same bytes after parsing the head.
+        testing::expect(!text.contains("100, 117, 109, 109, 121"))
+        testing::expect(text.contains("(hidden)"))
+        testing::expect(text.contains(context))
+    }
+    return nested.value
+}
+
+test "public fields stay readable but formatting hides credentials even in a literal" {
+    for name in ["AUTHORIZATION", "Proxy-Authorization", "CoOkIe", "Set-Cookie"] {
+        let field = http::Header{ name: name.clone(), value: "dummy" }
+        testing::expect(checked(own field, name).value == "dummy")
+    }
+    var headers = http::Headers.new()
+    headers->add("X-Note", "visible")
+    headers->add("Authorization", "Bearer dummy")
+    headers->add("Proxy-Authorization", "Basic dummy")
+    headers->add("Cookie", "id=dummy")
+    headers->add("Set-Cookie", "id=dummy")
+    let lines: http::Headers = checked(own headers, "visible")
+    for field in lines.entries() {
+        if field.name != "x-note" {
+            testing::expect(field.value.contains("dummy"))
+        }
+    }
+}
+
+fn reply(request: own http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let req: http::Request = checked(own request, "visible")
+    testing::expect(req.headers.first("Authorization") == "Bearer dummy")
+    testing::expect(req.headers.first("Proxy-Authorization") == "Basic dummy")
+    testing::expect(req.cookie("id") == "dummy-in")
+    let cookie = http::Cookie{ name: "session", value: "dummy-out", .. }
+    var answer = http::Response.text(200, "hello")
+    answer.headers->add_cookie(checked(own cookie, "session"))
+    answer.headers->put("x-note", "visible")
+    return checked(own answer, "visible")
+}
+
+fn fetch(stop: std::Stop, io: std::Io) bool!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop/")
+    request.headers->put("x-note", "visible")
+    request.headers->put("Authorization", "Bearer dummy")
+    request.headers->put("Proxy-Authorization", "Basic dummy")
+    request.headers->put("Cookie", "id=dummy-in")
+    let req: http::ClientRequest = checked(own request, "visible")
+    let response: http::ClientResponse!std::IoError = client.send(req, io.within(5s))
+    stop.request()
+    if response.error != null {
+        return response.error
+    }
+    let answer: http::ClientResponse = checked(own response, "visible")
+    return (
+        answer.headers.first("Set-Cookie")
+        == "session=dummy-out; Path=/; HttpOnly; Secure; SameSite=Lax"
+    )
+}
+
+test "formatting requests and responses leaves the values sent and received intact" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("shop:80", io)
+    var routes = http::Routes<bool>.new()
+    routes->add(http::Method.Get, "/", reply)
+    let stop = std::Stop.new()
+    let got: bool!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes,
+            true,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        got = spawn fetch(stop, io)
+    }
+    testing::expect(got.error == null && got)
+}

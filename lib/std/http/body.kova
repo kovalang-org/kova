@@ -16,12 +16,20 @@ import std::tls
 // The connection a message came on: its reader, which holds the bytes read past the head; its
 // writer, which a body sends `100 Continue` through; and its socket, which `serve` watches for the
 // client to leave.
-struct Wire {
+struct Wire implements std::Format {
     input: std::BufferedReader<Link>,
+    // The part read of a line of the chunks' framing, where a stop of the reader's `io` ended the
+    // read midway.
+    line: String,
     // A plain connection's writing half, dropped to end the stream for the peer (`serve`'s
     // `hang_up`); null over TLS, whose connection `input` reads through and writes.
     output: ?net::WriteHalf,
     socket: Ptr<u8>,
+}
+
+// Both the reader buffer and an unfinished trailer line can hold credentials.
+fn (_: Wire).format(out: mut String) {
+    out->append("http::Wire(hidden)")
 }
 
 // What a wire reads through: a plain connection's reading half, or a TLS connection, a client's to
@@ -51,6 +59,7 @@ fn wire_of(conn: own net::Connection) Wire {
     let link = Link{ reader: own halves.reader, secure: ptr::nowhere(), tls: null }
     return Wire{
         input: std::BufferedReader<Link>.new(own link),
+        line: "",
         output: own halves.writer,
         socket: socket,
     }
@@ -199,9 +208,6 @@ struct Borrowed {
     // The bytes of chunks' lines and of the trailer past what their chunks' sizes allow, as
     // Go's: past 16 KiB the body is refused, so a client can't send framing without end.
     excess: u64,
-    // The part read of a line of the chunks' framing, where a stop of the reader's `io` ended the
-    // read midway.
-    line: String,
     // Body bytes saved by a stopped `read_all` or `read_up_to`.
     saved: Saved,
     // Whether the handler opened a stream on the connection, and how it ended.
@@ -753,8 +759,7 @@ fn (borrowed: mut Borrowed)->chunk_end(io: std::Io) !std::IoError {
 // line of the head, it ends in `\r\n` alone, as Go's (RFC 9112 7.1; erratum 7633, rejected): a bare
 // `\n` or `\r`, or another control byte but a tab, is bad framing, which a proxy that reads it
 // another way would let a second request be smuggled through. It is read a byte at a time into
-// `borrowed.line`, which keeps what a stop of the handler's `io` left read midway, for the next
-// read.
+// `borrowed.wire.line`, which keeps a partial line for the next read if the handler stops.
 fn (borrowed: mut Borrowed)->framing_line(io: std::Io) ?String!std::IoError {
     if borrowed.client {
         return try borrowed->framing_line_through(io, io)
@@ -779,12 +784,12 @@ fn (borrowed: mut Borrowed)->framing_line_through(
         if got[0] == '\n' {
             break
         }
-        if borrowed.line.len() == 4096 {
+        if borrowed.wire.line.len() == 4096 {
             return borrowed->refuse(400)
         }
-        borrowed.line->push(got[0])
+        borrowed.wire.line->push(got[0])
     }
-    var line: String = mem::replace(mut borrowed.line, "")
+    var line: String = mem::replace(mut borrowed.wire.line, "")
     if line->pop() != '\r' {
         return borrowed->refuse(400)
     }
