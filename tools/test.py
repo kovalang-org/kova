@@ -141,17 +141,25 @@ KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|di
 
 def checker_diagnostics(changed, hits):
     # Include removed codes, and codes asserted in checker tests: the case may now report a different error.
-    by_code = {code: set() for hit in hits for line in changed.lines(hit.string)
-               if not line.lstrip().startswith('//') for code in re.findall(r'"([a-z][a-z0-9-]*)"', line)}
-    if not by_code:
+    checker, related = set(), set()
+    for hit in hits:
+        codes = checker if hit.string.startswith('src/checker/') else related
+        for line in changed.lines(hit.string):
+            if not line.lstrip().startswith('//'):
+                codes.update(re.findall(r'"([a-z][a-z0-9-]*)"', line))
+    quoted = checker | related
+    if not quoted:
         return
+    by_code = {}
     for path in (ROOT / 'tests/cases').glob('*/*/expected*.txt'):
         for code in re.findall(r'(?:error|warning)\[([a-z][a-z0-9-]*)\]', path.read_text(errors='replace')):
-            if code in by_code:
-                by_code[code].add(path.parent.name)
-    # Broad codes like type-mismatch can cost over 25 CPU-s alone. Keep the more specific matches.
-    for names in by_code.values():
-        if len(names) <= 20:
+            if code in quoted or code == 'cannot-check':
+                by_code.setdefault(code, set()).add(path.parent.name)
+    # A new code can replace cannot-check before any snapshot names it. A lone word may just be prose.
+    fallback = not checker.isdisjoint(by_code) or any('-' in code for code in checker)
+    # Broad codes like type-mismatch can cost over 25 CPU-s alone.
+    for code, names in by_code.items():
+        if (code in quoted and len(names) <= 20) or (code == 'cannot-check' and fallback):
             yield from names
 
 

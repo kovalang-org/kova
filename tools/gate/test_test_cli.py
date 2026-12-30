@@ -592,6 +592,32 @@ class Fast(unittest.TestCase):
                 why = steps(Diff(tuple(edits), edits), only='cases')[0]['cases'].why
         self.assertEqual(why, 'cases: =err_0')
 
+    def test_checker_routes_all_cannot_check_cases_only_when_a_diagnostic_is_named(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            for code in ('common', 'cannot-check'):
+                for i in range(21):
+                    path = root / 'tests/cases/errors' / f'{code}_{i:02}'
+                    path.mkdir(parents=True)
+                    (path / 'expected.txt').write_text(f'error[{code}]: unsupported\n')
+            source = 'src/checker/helpers.kova'
+            with patch.object(t, 'ROOT', root):
+                expected = 'cases: ' + ', '.join(f'=cannot-check_{i:02}' for i in range(21))
+                for line in ('report("common")', '    "new-refusal",'):
+                    edit = Diff((source,), {source: [line]})
+                    self.assertEqual(steps(edit, only='cases')[0]['cases'].why, expected)
+                sibling = 'src/checked/helpers.kova'
+                other = Diff((sibling,), {sibling: ['report("common")']})
+                self.assertNotIn('cases', steps(other, only='cases')[0])
+                snapshot = 'tests/cases/errors/new_case/expected.txt'
+                (root / snapshot).parent.mkdir()
+                (root / snapshot).write_text('error[fresh]: unsupported\n')
+                added = Diff((source, snapshot), {source: ['report("fresh")']})
+                self.assertEqual(steps(added, only='cases')[0]['cases'].why, expected + ', =new_case')
+                wording = Diff((source,), {source: ['write("unsupported")', '// report("common")']})
+                self.assertNotIn('cases', steps(wording, only='cases')[0])
+
     def test_http_and_random_route_program_runs_on_simulated_worlds(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
