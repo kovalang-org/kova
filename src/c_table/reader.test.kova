@@ -456,7 +456,7 @@ fn (t: Table).check_constants() {
         }
     }
     let macros: []Named<Macro> = t.macros()
-    let reasons: [4]String = ["a pointer", "empty", "not an expression", "not a constant"]
+    let reasons: [4]String = ["a pointer", "empty", "a type", "not a constant"]
     for i, name in ["MY_PTR", "MY_EMPTY", "MY_TYPE", "MY_CALL"] {
         t.expect_text(t.named(macros, name).why, reasons[i])
     }
@@ -1067,4 +1067,63 @@ test "a nested definition completes a tag once, independently of the field decla
     }
     testing::expect(t.named(t.records(), "struct item").size == 4)
     testing::expect(t.named(t.records(), "Box").size == 8)
+}
+
+test "a macro can name a typedef, an undeclared name or a broken call" {
+    let text = r"""
+        typedef long my_long;
+        #define JOIN(a,b) a##b
+        #define as_type JOIN(my_,long)
+        typedef int X;
+        #define X NULL
+        struct engine;
+        struct engine *engine_open(int kind);
+        #define OPENED (*engine_open())
+        #define BAD_PTR engine_open()
+        #define GOOD_PTR engine_open(1)
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["as_type", "X", "OPENED", "BAD_PTR", "GOOD_PTR"]),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    let alias: IntType = t.integer(t.named(t.typedefs(), "as_type").type_)
+    testing::expect(alias.signed && alias.bits == 64)
+    // The macro hides the unrelated typedef of its own name.
+    for row in t.typedefs() {
+        testing::expect(t.bytes(row.name) != "X".bytes())
+    }
+    let x: Macro = t.named(t.macros(), "X")
+    t.expect_text(x.path[0], "NULL")
+    t.expect_text(x.why, "use of undeclared identifier 'NULL'")
+    for name in ["OPENED", "BAD_PTR"] {
+        let broken: Macro = t.named(t.macros(), name)
+        t.expect_text(broken.why, "C error: expected 1 argument(s) got 0")
+        testing::expect(broken.c_type == null)
+    }
+    t.expect_text(t.named(t.macros(), "GOOD_PTR").why, "a pointer")
+}
+
+test "a macro hides a variable or enumerator even if it has no constant value" {
+    let text = r"""
+        extern int alias;
+        #define alias actual
+        typedef int actual;
+        enum { runtime = 42 };
+        int read_value(void);
+        #define runtime read_value()
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["alias", "runtime"]),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    testing::expect(t.globals().len() == 0)
+    testing::expect(t.constants().len() == 0)
 }

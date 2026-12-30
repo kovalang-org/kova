@@ -10,10 +10,10 @@
 //! something else to each, the side file's assertions find it (see `c_side.zig`).
 //!
 //! A `#define` is evaluated only when the program names it, as cgo asks the C compiler: after
-//! `c.h` is preprocessed, a line per such macro, `static const __typeof__(NAME) __kova_m_<i> =
+//! `c.h` is preprocessed, a line per such macro, `static const __typeof__(NAME) *__kova_t_<i>, __kova_m_<i> =
 //! NAME;`, is preprocessed after it, and the parser folds the value. An error on a line of it
 //! means the macro isn't an expression. A macro whose expansion there is one name is the
-//! function or variable of that name, however many macros and `##` it takes to reach it.
+//! typedef, function or variable of that name, however many macros and `##` it takes to reach it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -43,6 +43,7 @@ const Error = @import("c_header_table.zig").Error;
 const numberText = @import("c_header_table.zig").numberText;
 const probe_path = "<kova-macros>";
 const probe_prefix = "__kova_m_";
+const type_prefix = "__kova_t_";
 
 /// The C name of `label`, an asm label, which names a symbol of `target`'s objects: without
 /// the target's symbol prefix. A label without it, which no C name gives on that target,
@@ -445,6 +446,7 @@ const Reader = struct {
     /// that function, its symbol included; any other hides a function of its name, which a
     /// call in C doesn't reach. One that expands to a variable's name, as macOS's `#define
     /// stderr __stderrp`, is that variable, as glibc's `stderr` is one of its own name.
+    /// A typedef name likewise names the same type, as zlib's `z_off_t` for `off_t`.
     fn renamed(r: *Reader, names: []const []const u8, probed: []const []const u8, probe_start: u32) !void {
         const tree = r.tree;
         const ids = tree.tokens.items(.id);
@@ -452,7 +454,7 @@ const Reader = struct {
         // Each probe's name, after its `__typeof__(…)`, then `=` and the expansion.
         for (probe_start..ids.len) |i| {
             if (ids[i] != .identifier) continue;
-            const k = probeIndex(tree, @intCast(i)) orelse continue;
+            const k = probeIndex(tree, @intCast(i), probe_prefix) orelse continue;
             if (expandedName(tree, @intCast(i))) |to| try expanded.put(r.arena, probed[k], to);
         }
         for (names) |n| {
@@ -462,7 +464,14 @@ const Reader = struct {
             if (if (target) |t| r.table.functions.get(t) else null) |f| {
                 try r.table.functions.put(r.arena, name, f);
             } else _ = r.table.functions.swapRemove(name);
-            if (if (target) |t| r.table.globals.get(t) else null) |g| try r.table.globals.put(r.arena, name, g);
+            if (if (target) |t| r.table.typedefs.get(t) else null) |td| {
+                try r.table.typedefs.put(r.arena, name, td);
+            } else _ = r.table.typedefs.swapRemove(name);
+            if (if (target) |t| r.table.globals.get(t) else null) |g| {
+                try r.table.globals.put(r.arena, name, g);
+            } else _ = r.table.globals.swapRemove(name);
+            // Only a folded probe can supply a constant under the macro's name.
+            _ = r.table.constants.swapRemove(name);
         }
     }
 
@@ -583,7 +592,20 @@ const Reader = struct {
         const tree = r.tree;
         for (tree.root_decls.items) |i| switch (i.get(tree)) {
             .variable => |v| {
-                const k = probeIndex(tree, v.name_tok) orelse continue;
+                if (!std.mem.eql(u8, comp.getSource(i.loc(tree).id).path, probe_path)) continue;
+                // Keep the typeof operand even when the initializer isn't an expression
+                // and Aro drops the second declarator. A pointer also works for void
+                // and incomplete types. Only a single typedef name gets a type row.
+                if (probeIndex(tree, v.name_tok, type_prefix)) |k| {
+                    if (v.qt.isPointer(comp)) switch (v.qt.childType(comp).type(comp)) {
+                        .typeof => |t| if (t.expr == null and !r.table.typedefs.contains(probed[k])) {
+                            r.table.macros.getPtr(probed[k]).?.why = "a type";
+                        },
+                        else => {},
+                    };
+                    continue;
+                }
+                const k = probeIndex(tree, v.name_tok, probe_prefix) orelse continue;
                 const name = probed[k];
                 const m = r.table.macros.getPtr(name).?;
                 if (m.why != null) continue;
@@ -761,7 +783,7 @@ const Reader = struct {
                 if (try expressionless(macro.tokens)) |why| {
                     m.why = why;
                 } else {
-                    try probe.writer.print("static const __typeof__({s}) " ++ probe_prefix ++ "{d} = {s};\n", .{ name, probed.items.len, name });
+                    try probe.writer.print("static const __typeof__({s}) *" ++ type_prefix ++ "{d}, " ++ probe_prefix ++ "{d} = {s};\n", .{ name, probed.items.len, probed.items.len, name });
                     try probed.append(arena, name);
                 }
             }
@@ -794,11 +816,19 @@ const Reader = struct {
                 const loc = msg.location.?;
                 if (probed) |p| if (loc.line_no >= 1 and loc.line_no <= p.len) {
                     const m = r.table.macros.getPtr(p[loc.line_no - 1]).?;
-                    // One that may name a field, as `st_mtim.tv_sec`, declares nothing it should.
-                    if (m.why == null) m.why = if (m.path.len == 0 and std.mem.startsWith(u8, msg.text, "use of undeclared identifier"))
-                        try r.arena.dupe(u8, msg.text)
-                    else
-                        "not an expression";
+                    // Aro can recover a type and initializer even for a broken call. Its
+                    // first error takes precedence over the fallback for an unfolded value.
+                    if (m.why) |why| {
+                        if (std.mem.eql(u8, why, "not a constant") or std.mem.eql(u8, why, "a pointer") or
+                            std.mem.eql(u8, why, "a function pointer"))
+                        {
+                            m.why = try r.str("C error: {s}", .{msg.text});
+                            m.c_type = null;
+                        }
+                    } else if (m.path.len <= 1 and std.mem.startsWith(u8, msg.text, "use of undeclared identifier")) {
+                        // A single name might also be a field. Keep both readings.
+                        m.why = try r.arena.dupe(u8, msg.text);
+                    } else m.why = "not an expression";
                     _ = r.table.constants.swapRemove(p[loc.line_no - 1]);
                 };
                 continue;
@@ -838,8 +868,8 @@ fn onProbe(msg: aro.Diagnostics.Message) bool {
 }
 
 /// Of the probe's name `name_tok`, the index of its macro; null for any other token.
-fn probeIndex(tree: *const aro.Tree, name_tok: aro.Tree.TokenIndex) ?usize {
-    const rest = std.mem.cutPrefix(u8, tree.tokSlice(name_tok), probe_prefix) orelse return null;
+fn probeIndex(tree: *const aro.Tree, name_tok: aro.Tree.TokenIndex, prefix: []const u8) ?usize {
+    const rest = std.mem.cutPrefix(u8, tree.tokSlice(name_tok), prefix) orelse return null;
     return std.fmt.parseInt(usize, rest, 10) catch null;
 }
 
