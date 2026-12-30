@@ -328,8 +328,10 @@ pub fn sort(xs: mut []i32) {
 }
 ```
 
-- **C's `void *`**: declare the type it really points to, and check that the caller passes that type. Kova does not catch every mismatch through `void *`, for example a number passed where the callback expects a struct. A context you passed as `mut count` is `count: mut u64`, or `state: mut Counter` for a struct of yours; one C may pass as NULL is `?Ptr<u64>`; one you only hand on is `?AnyPtr`.
+- **C's `void *`**: declare the type it really points to, and check that the caller passes that type. A context you passed as `mut count` is `count: mut u64`, or `state: mut Counter` for a struct of yours; one C may pass as NULL is `?Ptr<u64>`; one you only hand on is `?AnyPtr`.
 - **C's `const void *`**: `state: Counter`, without `mut`, reads a struct of yours. Of a number it is `a: Ptr<i32>`, as above: `a: i32` would be C's `int`, passed by value.
+- **Pass the context the callback expects.** For `state: mut Counter` pass `mut counter`, not `mut counter.hits`. For numbers, `bool`s and `c struct`s, Kova compares the `void *` arguments with the `void *` parameters of all callbacks passed by name. For a list, array or slice, the item's type counts. If an argument fits none of those parameters and a parameter fits none of those arguments, you get `c-context`. A buffer is allowed beside a match: C might read the buffer itself.
+- **Check which address C actually passes back**, and whether the callback may write to it. Kova can't tell which arguments go together. A match elsewhere can hide a mistake. This check doesn't reject raw pointers or cover callbacks in variables or variadic extras. A `null` or untyped `void *` argument, or an `AnyPtr` or `?AnyPtr` callback parameter, stops this check for the whole call.
 - Any other parameter has the type `c.h` gives it by the table in [Calling C](#calling-c): `const char *` is `?Ptr<u8>`, `int` is `i32`. A mismatch is `type-mismatch`, whose fix gives the declaration to write.
 - A `c fn` needs a [C call mark](#c-call-marks) only if its own body calls `c::...` or `ptr::call`.
 - It takes no `io` (`export-io`). A callback that needs I/O records what it needs into its context, and its caller does the I/O after C returns.

@@ -273,6 +273,105 @@ fn (b: BodyInput).callback_typedef_of(src: diag::Source, slot: u32) ?String {
     return null
 }
 
+// Compare the types on the two sides, not positions: C can reorder arguments, supply its own items
+// and pass the same address to several callbacks.
+fn (s: mut Walk)->wrong_context(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+    formals: []WalkCparam,
+    values: []checked::ForeignArg,
+    contexts: []checked::Type,
+) bool {
+    var lent = List<checked::Type>.new()
+    var wrong: ?usize = null
+    var buffer: ?usize = null
+    var fits = false
+    var ambiguous = false
+    for i, param in formals {
+        if !param.pointer || param.item != checked::VOID {
+            continue
+        }
+        let t: ?checked::Type = s.address_type(b, values[i])
+        if t == null {
+            // `null` or an untyped pointer may be the context.
+            return false
+        }
+        lent->push(t)
+        if contexts.contains(t) {
+            fits = true
+        } else if b.types.c_readable(t) {
+            match values[i] {
+                checked::ForeignArg.Pointer => {}
+                checked::ForeignArg.Items, checked::ForeignArg.String => buffer = i
+                _ => {
+                    ambiguous = wrong != null
+                    wrong = i
+                }
+            }
+        }
+    }
+    // A buffer beside a possible context may be input C decodes into a different item type.
+    if wrong == null && !fits {
+        wrong = buffer
+    }
+    if wrong == null || contexts.contains(checked::VOID) {
+        return false
+    }
+    var want: ?checked::Type = null
+    for t in contexts {
+        if !lent[0..].contains(t) {
+            if want != null && want != t {
+                ambiguous = true
+                break
+            }
+            want = t
+        }
+    }
+    if want == null {
+        return false
+    }
+    let arg: ast::ExprRef = args[wrong]
+    let t: checked::Type = s.address_type(b, values[wrong]) ?? checked::ERR
+    let x: String = source_of(src, a, arg)
+    let ty: String = b.table_type_name(t, src)
+    let fix: String
+    if ambiguous || (!fits && lent.len() > 1) {
+        fix = "pass the type the callback takes for its context, or change that parameter to match the context you pass"
+    } else {
+        fix = "pass ${diag::an(b.table_type_name(want, src))} instead, or change the callback to take the address of ${diag::an(ty)}"
+    }
+    s.reports->add(
+        src,
+        a.expr(arg).start,
+        "c-context",
+        "`${x}` gives C the address of ${diag::an(ty)}, but no `void *` parameter of the callback takes that type",
+        own fix,
+    )
+    s->c_reported(b, src, a, arg)
+    return true
+}
+
+// The type at the address a `void *` argument gives C, an item's for a buffer. Null if unknown.
+fn (s: Walk).address_type(b: BodyInput, value: checked::ForeignArg) ?checked::Type {
+    match value {
+        checked::ForeignArg.Items => return b.run_item(s.out.expr(value.value).type)
+        checked::ForeignArg.Borrowed => return s.out.expr(value.value).type
+        checked::ForeignArg.Read => return s.out.expr(value.value).type
+        checked::ForeignArg.Context => return s.out.expr(value.value).type
+        checked::ForeignArg.String => return checked::TYPE_U8
+        checked::ForeignArg.Pointer => {
+            let to: ?checked::Type = b.types.pointee(s.out.expr(value.value).type.base())
+            if to == checked::VOID {
+                return null
+            }
+            return to
+        }
+        _ => return null
+    }
+}
+
 // One of our own types reaches C only as the context of a callback passed beside it. A list of them
 // would be passed as its items.
 fn (s: mut Walk)->c_context(
