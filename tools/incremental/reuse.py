@@ -1220,6 +1220,22 @@ def needs():
             yield Program(f'{what}, by {way}', program(value), [Edit(f'{what}: by {way}, and another body', program(value, 2))], run_tests=True, must_build=True)
 
 
+def list_default():
+    """Move a call to a std leaf from a field default into the constructor. The test slice omits
+    the C export; whether the checker read the leaf's body must not decide whether to copy it."""
+    item = 'src/item.kova'
+    files = {
+        'kova.toml': 'name = "app"\nversion = "0.1.0"\n',
+        item: 'struct Item {\n    n: u32 = 1,\n    list: List<u32> = List<u32>.new(),\n}\n\n'
+        'fn Item.make() Item {\n    return Item{ .. }\n}\n',
+        'src/api.kova': 'pub export c fn version() u32 {\n    return 1\n}\n',
+        'src/main.kova': 'fn main() {\n    Item.make()\n}\n',
+        'src/empty.kova': 'fn check_empty(xs: List<u32>) {\n    if xs.len() != 0 {\n        panic("not empty")\n    }\n}\n',
+        'src/item.test.kova': 'test "empty" {\n    let item = Item.make()\n    check_empty(item.list)\n}\n'}
+    moved = replaced(files, (item, ' = List<u32>.new()', ''), (item, 'Item{ .. }', 'Item{ list: List<u32>.new(), .. }'))
+    return Program('list default', files, [Edit('a list initializer moves into the constructor', moved)], run_tests=True, must_build=True)
+
+
 def dropped_hash():
     """A map that is still there when nothing puts into it any more: its copy, which nothing calls, would hash."""
     main, kinds = 'src/main.kova', 'src/kinds.kova'
@@ -1767,6 +1783,7 @@ def written(kova, commands=('check',), **_):
     yield marked_for_code()
     yield passes()
     yield from needs()
+    yield list_default()
     yield dropped_hash()
     yield endless()
     yield unread()
