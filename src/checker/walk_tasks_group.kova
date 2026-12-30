@@ -41,6 +41,10 @@ fn worker_slice_source(kind: ast::ExprKind) bool {
     }
 }
 
+fn (b: BodyInput).worker_slice_type(t: checked::Type) bool {
+    return t.depth() <= 1 && b.is_loaded_slice(t.base())
+}
+
 // A worker can retain a complete owner from submission through completion. A named place still
 // needs the explicit move. A fresh value does not: its `own` marks the capture rather than an inner
 // expression.
@@ -58,7 +62,7 @@ fn (s: Walk).worker_given(
         ast::ExprKind.Give => inner = k.value
         _ => return null
     }
-    if b.is_loaded_slice(t) {
+    if b.worker_slice_type(t) {
         let source: ast::ExprKind = a.expr(inner.strip_parens(a)).kind
         match source {
             ast::ExprKind.Name => {
@@ -134,9 +138,6 @@ fn (s: Walk).named_worker_input(
     }
     match inner {
         ast::ExprKind.Name => {
-            if b.is_loaded_slice(p.type) {
-                return s.worker_given(b, src, a, arg, p.type, p.writable)
-            }
             let slot: usize = s.slot(src.spelling(inner.text))
             if slot == 0 {
                 return null
@@ -163,28 +164,65 @@ fn (s: mut Walk)->worker_slice(
         owned: true,
         start: p.start,
     }
-    let owner: checked::Type = s->argument(mut b, src, a, e, checked::ERR, take, false)
+    // Give a literal the same item context as a direct call, but build an owned array.
+    var hint: checked::Type = checked::ERR
+    let literal: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match literal {
+        ast::ExprKind.ArrayLit => {
+            if want != checked::ERR {
+                let item: checked::Type = b.run_item(want.base())
+                hint = b->array_type(u64(literal.items.len()), item)
+            }
+        }
+        _ => {}
+    }
+    let owner: checked::Type = s->argument(mut b, src, a, e, hint, take, false)
+    if want == checked::ERR && s.untyped_stop() && array_literal(a, e) {
+        let reason: Stop = s.reason
+        s->tell(
+            src,
+            reason,
+            a.expr(e).start,
+            "spawn-borrow",
+            "the task needs the item type of this array to infer the slice type",
+            WORKER_ARRAY_TYPE,
+        )
+    }
     let value: ?checked::ExprId = s.value
     let id: ?u32 = owner.named_index()
+    if s.running() && owner == checked::STRING && (p.writable || want == checked::ERR) {
+        let why: String
+        if p.writable {
+            why = "a String's bytes cannot be changed through a slice"
+        } else {
+            why = "a String does not determine the item type of a generic slice"
+        }
+        return s->stop_told(
+            src,
+            Stop.WorkerAccess,
+            a.expr(e).start,
+            "spawn-borrow",
+            own why,
+            "give the task an owned list of bytes, as in `own List<u8>.from(text.bytes())`",
+        )
+    }
     if (
         !s.running()
         || (owner != checked::STRING && (id == null || !b.types.holds(id)))
         || value == null
-        || (p.writable && owner == checked::STRING)
         || owner.is_optional()
-        || (want != checked::ERR && s->item(b, owner) != s->item(b, want))
+        || (want != checked::ERR && s->item(b, owner) != s->item(b, want.base()))
     ) {
         return s->stop_for(Stop.WorkerAccess)
     }
     let t: checked::Type
     if want == checked::ERR {
-        // As in a direct call, a String can supply known bytes but cannot bind T.
-        t = b->inferred_borrow(p.type, owner)
+        t = b->inferred_borrow(p.type.base(), owner)
         if t == checked::ERR {
             return s->stop_for(Stop.WorkerAccess)
         }
     } else {
-        t = want
+        t = want.base()
     }
     // Give the inner operand the normal borrowed home and guard, but retire it with the task inputs
     // rather than the caller's temporaries.
@@ -207,7 +245,20 @@ fn (s: mut Walk)->worker_slice(
     }
     let view: ?checked::ExprId = s.value
     s->expression_fact(b, site, view)
+    if want.is_optional() || (want == checked::ERR && p.type.is_optional()) {
+        return s->present_worker_slice(b, site, t)
+    }
     return t
+}
+
+fn (s: mut Walk)->present_worker_slice(b: BodyInput, site: u32, t: checked::Type) checked::Type {
+    let view: ?checked::ExprId = s.value
+    if view != null {
+        s->emit(t.optional(), checked::ExprKind.Wrap{ operand: view })
+        let wrapped: ?checked::ExprId = s.value
+        s->injection_fact(b, site, wrapped)
+    }
+    return t.optional()
 }
 
 struct WorkerInput {
@@ -940,7 +991,7 @@ fn (s: mut Walk)->spawn_line(
                 s->stop(1732)
                 return
             }
-        } else if owned && b.is_loaded_slice(formal) {
+        } else if owned && b.worker_slice_type(formal) {
             if !input.retained && s.out.expr(arg).intent.items == checked::ItemsIntent.Snapshot {
                 s->stop(1732)
                 return

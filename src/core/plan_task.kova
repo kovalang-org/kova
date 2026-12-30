@@ -379,7 +379,16 @@ fn (p: mut Plan)->task_value(
     let retained: bool = cap.delivery == checked::Delivery.RetainedByTask
     if source != operand {
         let occ: ?checked::Occurrence = rows.occurrence(s.facts, source)
-        if !retained || occ == null || occ.parent != operand {
+        // A present slice wraps the view, never the captured owner.
+        var view: checked::OccId = operand
+        if formal.source.is_optional() {
+            let wrap: ?checked::Boundary = boundary_at(rows, s.facts, operand, 0)
+            if wrap == null || wrap.adjustment != checked::Adjustment.InjectOptional {
+                return p.bad()
+            }
+            view = wrap.input
+        }
+        if !retained || occ == null || occ.parent != view {
             return p.bad()
         }
     }
@@ -556,10 +565,14 @@ fn (p: mut Plan)->task_value(
         copy = TaskCopy{ type: receiver, offset: layout->field(bytes.extent(p.width)) }
         transport = TaskTransport.Receiver
     }
+    // An empty array holds no items to drop, whatever their type: the checker gives a literal one
+    // no owner.
+    let kept: ?RunLayout = try p.run_layout(m, stored)
     let discard: bool = (
         transport == TaskTransport.ListOwner
         || (
-            cap.action == checked::CaptureAction.Take
+            !(kept != null && kept.inline_count == 0)
+            && cap.action == checked::CaptureAction.Take
             && (transport == TaskTransport.Forward || try p.needs_drop(m, stored))
         )
     )
@@ -596,8 +609,12 @@ fn (p: Plan).owner_view(
         }
         return TaskTransport.Retained
     }
+    if formal.source.depth() > 1 {
+        return null
+    }
     let from: ?RunLayout = try p.run_layout(m, stored)
-    let to: ?RunLayout = try p.run_layout(m, formal)
+    let slice = checked::ValueType{ source: formal.source.base(), mode: formal.mode }
+    let to: ?RunLayout = try p.run_layout(m, slice)
     if (
         from == null
         || to == null

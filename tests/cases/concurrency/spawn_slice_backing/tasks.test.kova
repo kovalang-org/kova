@@ -1,0 +1,197 @@
+import std
+import std::testing
+
+fn length(xs: ?[]String) usize {
+    if xs == null {
+        return 0
+    }
+    return xs.len()
+}
+
+fn total(names: []String) usize {
+    return names[0].len() + names[1].len()
+}
+
+fn sum(xs: []u32) u32 {
+    var n: u32 = 0
+    for x in xs {
+        n += x
+    }
+    return n
+}
+
+test "the task owns a list that fills a present slice" (io: std::Io) {
+    let result: usize
+    taskgroup (io) {
+        result = spawn length(own List<String>.from(["value"]))
+    }
+    testing::expect(result == 1)
+}
+
+test "the task owns the array behind a slice" (io: std::Io) {
+    let cpu = io.cpu()
+    let x = "a"
+    let n: usize
+    let m: u32
+    taskgroup (cpu) {
+        n = spawn total(own ["${x}b", "c"])
+        m = spawn sum(own [1, 2, 3])
+    }
+    testing::expect(n == 3 && m == 6)
+}
+
+fn size<T>(xs: ?[]T) ?usize {
+    if xs == null {
+        return null
+    }
+    return xs.len()
+}
+
+test "empty is present and distinct from null" (io: std::Io) {
+    let empty = List<String>.new()
+    let outer = List<String>.from(["one"])
+    let some: ?usize
+    let borrowed: ?usize
+    let none: String
+    let plain: ?usize
+    taskgroup (io) {
+        some = spawn size(own empty)
+        borrowed = spawn size(outer)
+        none = spawn first(null)
+        plain = spawn size(own [_]u32([1, 2]))
+    }
+    testing::expect(some == 0 && borrowed == 1 && none == "absent" && plain == 2)
+}
+
+struct Receipt implements std::Cleanup {
+    closed: std::Stop,
+}
+
+fn (r: mut Receipt)->cleanup() {
+    if r.closed.requested() {
+        panic("backing dropped twice")
+    }
+    r.closed.request()
+}
+
+fn parked(xs: ?[]Receipt, started: std::Stop, cpu: std::Cpu) {
+    started.request()
+    for !cpu.cancelled() {}
+    if xs == null || xs[0].closed.requested() {
+        panic("lost the backing before the worker ended")
+    }
+}
+
+fn never(xs: ?[]Receipt) {
+    panic("skipped worker ran: ${xs == null}")
+}
+
+fn cancel(a: own std::Stop, b: own std::Stop, cpu: std::Cpu) {
+    let started = std::Stop.new()
+    let waiting = List<Receipt>.from([Receipt{ closed: own a }])
+    taskgroup (cpu, limit: 1) {
+        spawn parked(own waiting, started, cpu)
+        for !started.requested() {}
+        spawn never(own [Receipt{ closed: own b }])
+        return
+    }
+}
+
+test "cancelled and skipped workers drop the backing once" (io: std::Io) {
+    let a = std::Stop.new()
+    let b = std::Stop.new()
+    let cancelled: std::Stop = a.after(0s)
+    let skipped: std::Stop = b.after(0s)
+    let cpu = io.cpu()
+    cancel(own a, own b, cpu)
+    testing::expect(cancelled.requested() && skipped.requested())
+}
+
+fn first(xs: ?[]String) String {
+    if xs == null {
+        return "absent".clone()
+    }
+    return xs[0].clone()
+}
+
+test "each worker reads its own backing after the loop advances" (io: std::Io) {
+    var names = List<String>.new()
+    let outer = List<String>.from(["outer"])
+    taskgroup (io) {
+        names->push(spawn first(outer))
+        for i in 0..<5 {
+            names->push(spawn first(own List<String>.from(["list ${i}"])))
+            names->push(spawn first(own ["array ${i}"]))
+        }
+    }
+    testing::expect(names[0] == "outer")
+    for i in 0..<5 {
+        testing::expect(names[2 * i + 1] == "list ${i}")
+        testing::expect(names[2 * i + 2] == "array ${i}")
+    }
+}
+
+fn bump<T: std::Number>(items: mut []T) T {
+    items[0] += items[0]
+    return items[0]
+}
+
+fn byte_count(bytes: ?[]u8) usize {
+    if bytes == null {
+        return 0
+    }
+    return bytes.len()
+}
+
+test "a string supplies known bytes, a list supplies writable bytes" (io: std::Io) {
+    let text = "a"
+    let copy: String = text.clone()
+    let n: usize
+    let b: u8
+    let k: ?usize
+    taskgroup (io) {
+        n = spawn byte_count(own copy)
+        b = spawn bump(own List<u8>.from(text.bytes()))
+        k = spawn size(own ["${text}b"])
+    }
+    testing::expect(n == 1 && b == 194 && k == 1)
+}
+
+fn failed() usize!std::IoError {
+    return std::IoError.Other
+}
+
+fn not_started(xs: ?[]Receipt, n: usize) {
+    panic("unexpected call: ${xs == null} ${n}")
+}
+
+fn submit(closed: own std::Stop, io: std::Io) !std::IoError {
+    let items = List<Receipt>.from([Receipt{ closed: own closed }])
+    taskgroup (io) {
+        spawn not_started(own items, try failed())
+    }
+}
+
+test "a later argument fails before the task takes the list" (io: std::Io) {
+    let closed = std::Stop.new()
+    let watch: std::Stop = closed.after(0s)
+    testing::expect(submit(own closed, io).error == std::IoError.Other)
+    testing::expect(watch.requested())
+}
+
+test "an empty array of owners holds nothing to drop" (io: std::Io) {
+    let named: [0]String = []
+    let a: usize
+    let b: ?usize
+    let c: ?usize
+    taskgroup (io) {
+        a = spawn count(own [])
+        b = spawn size(own [_]String([]))
+        c = spawn size(own named)
+    }
+    testing::expect(a == 0 && b == 0 && c == 0)
+}
+
+fn count(names: []String) usize {
+    return names.len()
+}

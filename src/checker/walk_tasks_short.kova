@@ -6,6 +6,36 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::tables
 
+const WORKER_ARRAY_TYPE: String = "give the task an array with its item type written, as in `own [_]u32([1, 2])`"
+
+// An array literal cannot back a task loan, even when its elements are plain. Check the elements
+// first so a move error there keeps its own repair.
+fn (s: mut Walk)->short_worker_array(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    want: checked::Type,
+) bool {
+    if !array_literal(a, arg) {
+        return false
+    }
+    let block: ?String = s.worker_block(src, a)
+    if block == null {
+        return false
+    }
+    let node: ast::Expr = a.expr(arg)
+    let text: String = source_of(src, a, arg)
+    let message: String = short_temporary_message(text, block, false)
+    if want == checked::ERR && s.untyped_argument(b, src, a, arg) {
+        s.reports->add(src, node.start, "spawn-borrow", own message, WORKER_ARRAY_TYPE)
+        return true
+    }
+    let edit = tables::RulesEdit{ start: node.start, end: node.end, text: "own ${text}", .. }
+    s->control_fix(b, src, node.start, "spawn-borrow", own message, own edit)
+    return true
+}
+
 fn (s: mut Walk)->short_place(
     b: BodyInput,
     src: diag::Source,
@@ -41,26 +71,26 @@ fn (s: mut Walk)->short_place(
         }
         match k {
             ast::ExprKind.ArrayLit => {
-                // A rejected array never becomes a loan. Keep the move error already attached to
-                // its offending element.
-                if s.reports.items.len() == 0 {
-                    return false
-                }
-                let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
-                if last.name != "move-parameter" && last.name != "move-field" {
-                    return false
-                }
-                for item in a.operands.get(k.items) {
-                    let loc: diag::LineCol = src.line_col(a.expr(item).start)
-                    if last.line == loc.line && last.col == loc.col {
-                        return true
+                // Keep a move error already attached to the offending element.
+                if s.reports.items.len() != 0 {
+                    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+                    if last.name == "move-parameter" || last.name == "move-field" {
+                        for item in a.operands.get(k.items) {
+                            let loc: diag::LineCol = src.line_col(a.expr(item).start)
+                            if last.line == loc.line && last.col == loc.col {
+                                return true
+                            }
+                        }
                     }
                 }
-                return false
+                return (
+                    b.worker_slice_type(input.formal)
+                    && s->short_worker_array(b, src, a, arg, input.formal)
+                )
             }
             ast::ExprKind.Interp, ast::ExprKind.StructLit => {}
             ast::ExprKind.Call, ast::ExprKind.MethodCall => {
-                if input.view && !b.is_loaded_slice(input.formal) {
+                if input.view && !b.worker_slice_type(input.formal) {
                     return false
                 }
             }

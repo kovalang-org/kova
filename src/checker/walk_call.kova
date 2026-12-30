@@ -502,8 +502,13 @@ fn (s: mut Walk)->call(
         let actual: checked::Type
         // A worker may own the backing while the callee only borrows it. Check the move at
         // submission; preserve the formal at invocation.
+        let worker_borrow: bool = s.depth == s.spawn_depth && !p.owned
+        let worker_slice: bool = (
+            worker_borrow
+            && (b.worker_slice_type(want) || (want == checked::ERR && b.worker_slice_type(p.type)))
+        )
         let given: ?ast::ExprRef
-        if s.depth != s.spawn_depth || p.owned {
+        if !worker_borrow {
             given = null
         } else if want != checked::ERR {
             if !p.writable && s->given_wrong(mut b, src, a, e, arg, want) {
@@ -512,6 +517,8 @@ fn (s: mut Walk)->call(
                 return s->settled(b, src, a, e, Stop.WorkerAccess)
             }
             given = s.worker_given(b, src, a, arg, want, p.writable)
+        } else if worker_slice {
+            given = s.worker_given(b, src, a, arg, p.type, p.writable)
         } else {
             // A fresh worker input can itself bind the first type argument. Validate its retention
             // against the inferred type below.
@@ -531,7 +538,7 @@ fn (s: mut Walk)->call(
                 owned: true,
                 start: p.start,
             }
-            if b.is_loaded_slice(want) || (want == checked::ERR && b.is_loaded_slice(p.type)) {
+            if worker_slice {
                 actual = s->worker_slice(mut b, src, a, given, want, p)
             } else {
                 actual = s->argument(mut b, src, a, given, want, take, false)
@@ -793,6 +800,16 @@ fn (s: mut Walk)->call(
                 s->handle_argument(b, src, a, arg, f)
             }
             s.bound_part = parent
+            if (
+                worker_slice
+                && (!s.running() || want == checked::ERR)
+                && s.reports.items.len() == errors
+                && s->short_worker_array(b, src, a, arg, want)
+            ) {
+                s.call_items->keep_first(base)
+                s.events.turns->keep_first(turns)
+                return s->settled(b, src, a, e, Stop.WorkerAccess)
+            }
             if (
                 s.reason == Stop.ChoiceAsValue
                 && args.len() == 1
