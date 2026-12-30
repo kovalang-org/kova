@@ -153,9 +153,11 @@ static void test_scope(void) {
     for (uintptr_t i = 0; i < 4; i++) CHECK(pthread_create(&id[i], NULL, host_main, (void *)(i * 1000000)) == 0);
     for (int i = 0; i < 4; i++) CHECK(pthread_join(id[i], NULL) == 0);
 #ifndef KOVA_TEST_THREADS
-    // From a thread of the host's with little stack.
+    // From a thread of the host's with little stack: 64 KiB, or the least the system takes.
     pthread_attr_t small;
-    CHECK(pthread_attr_init(&small) == 0 && pthread_attr_setstacksize(&small, 64 << 10) == 0);
+    size_t stack = 64 << 10;
+    if (stack < (size_t)PTHREAD_STACK_MIN) stack = (size_t)PTHREAD_STACK_MIN;
+    CHECK(pthread_attr_init(&small) == 0 && pthread_attr_setstacksize(&small, stack) == 0);
     CHECK(pthread_create(&id[0], &small, host_main, NULL) == 0 && pthread_join(id[0], NULL) == 0);
     CHECK(pthread_attr_destroy(&small) == 0);
 #endif
