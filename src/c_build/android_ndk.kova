@@ -1,6 +1,5 @@
-//! The Android NDK whose headers a `c.h` includes: the user's. Kova never ships or fetches one. It
-//! is found from the environment and the files alone, once per reader, the first time a header is
-//! read for Android: none of its programs is started.
+//! The user's Android NDK supplies headers and the tools for building a library. Reading headers
+//! needs only the environment and the files: no NDK program runs during a check.
 
 import std
 import std::fs
@@ -60,6 +59,66 @@ pub fn (n: AndroidNdk).ndk(io: std::Io) Ndk {
         }
     }
     return out
+}
+
+// What the library link needs in addition to Clang. These archives are built for the same API as
+// the package, not for the machine running the compiler.
+pub struct AndroidLibrary {
+    pub ar: String,
+    pub version: String,
+    pub runtime: String,
+    pub standard: String,
+}
+
+pub fn android_flags(
+    t: target::Target,
+    release: bool,
+    bin: String,
+    io: std::Io,
+) Flags!SystemLinkError {
+    let ndk: Ndk = find_ndk(host::environment(), host::running_target().os, io)
+    match ndk {
+        Ndk.Broken => {
+            return SystemLinkError.Diagnostic{
+                text: "error: `${ndk.variable}` names an unusable Android NDK: ${ndk.why}. Set it to a complete NDK r28 or later, or unset it to continue the search\n",
+            }
+        }
+        Ndk.Missing => {
+            return SystemLinkError.Diagnostic{
+                text: "error: building for ${t} needs the Android NDK: ${ndk.why}. To build it, ${INSTALL_NDK}\n",
+            }
+        }
+        Ndk.Found => {
+            let dir = "${bin}/kova-runtime/${t.key()}"
+            var mode = host::Runtime.Dev
+            if release {
+                mode = host::Runtime.Release
+            }
+            let runtime = "${dir}/lib${mode.name(host::IoBackend.Threads)}-library.a"
+            let standard = "${dir}/libkova-std.a"
+            for file in [runtime, standard] {
+                let stat: ?fs::Stat!std::IoError = fs::stat(file, io)
+                if stat.error != null || stat == null || stat.kind != fs::Kind.File {
+                    return SystemLinkError.Diagnostic{
+                        text: "error: this install lacks `${file}` for ${t}: reinstall kova with Android support. If you built kova from source, run its `build_android.py` from the source root with a new output directory `OUT` as its argument, then copy the files from `OUT/${t.key()}` into `${dir}`\n",
+                    }
+                }
+            }
+            return Flags{
+                cc: List<String>.from(["${ndk.toolchain}/bin/clang"]),
+                machine: native_flags(t),
+                android: AndroidLibrary{
+                    ar: "${ndk.toolchain}/bin/llvm-ar",
+                    version: ndk.version.clone(),
+                    runtime: own runtime,
+                    standard: own standard,
+                },
+                release: release,
+                library: true,
+                ..
+            }
+        }
+    }
 }
 
 // The directories its Clang searches for `arch`, but for that Clang's own headers: the reader has

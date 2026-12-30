@@ -83,7 +83,8 @@ def build(tools, target, work, dest):
     for mode, flags in build_runtime.MODES.items():
         for suffix in ('', '-library'):
             name = f'libkova-runtime-{mode}-threads{suffix}'
-            options = ['-DKOVA_LIBRARY=1'] if suffix else ['-DKOVA_TRACE=1'] if mode == 'dev' else []
+            # A library has no startup that can turn on the checking heap. Let Clang drop it.
+            options = ['-DKOVA_LIBRARY=1', '-DKOVA_PLAIN_HEAP=1'] if suffix else ['-DKOVA_TRACE=1'] if mode == 'dev' else []
             objects.append(('lib/runtime/object.c', name + '.o', [*runtime, *flags, *options]))
             archives[name + '.a'] = [name + '.o', 'heap.o']
     build_runtime.parallel([partial(compile_one, *args) for args in objects])

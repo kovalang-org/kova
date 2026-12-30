@@ -6,7 +6,8 @@ For each processor:
 - the object of a library, development and release, is position-independent, has no thread-local access of its own, and
   links into a shared library with `-z text` without the runtime or the package's C;
 - its arm64 code is Armv8.0's, and on x86-64 a `long double` never goes by the x87 registers;
-- thread-local data of a package's C is reached as a library opened at run time must."""
+- thread-local data of a package's C is reached as a library opened at run time must;
+- with the Android archives installed, both library products link for API 29 and 16 KiB pages."""
 
 import os
 from pathlib import Path
@@ -140,6 +141,68 @@ def c_thread_locals(tools, target, work):
     return sorted(set(kinds))
 
 
+def symbols(tools, path, *flags):
+    listing = output(tools / 'llvm-nm', '-g', *flags, path)
+    return {line.split()[-1].replace('@@', '@') for line in listing.splitlines() if len(line.split()) >= 2}
+
+
+def check_shared(tools, triple, path, exports):
+    dynamic = output(tools / 'llvm-readelf', '-dW', path)
+    assert 'NODELETE' in dynamic and f'Library soname: [{path.name}]' in dynamic, dynamic
+    needed = re.findall(r'Shared library: \[([^]]+)\]', dynamic)
+    assert 'libc.so' in needed and set(needed) <= {'libc.so', 'libdl.so', 'libm.so', 'liblog.so'}, needed
+    available = set()
+    stubs = tools.parent / 'sysroot/usr/lib' / triple[:-2] / '29'
+    for name in needed:
+        available.update(symbols(tools, stubs / name, '-D', '--defined-only'))
+    # Include weak imports too: -z defs accepts them even if the API has no such name.
+    imports = symbols(tools, path, '-D', '--undefined-only')
+    assert imports and not imports - available, imports - available
+    loads = [line.split()[-1] for line in output(tools / 'llvm-readelf', '-lW', path).splitlines()
+             if line.strip().startswith('LOAD ')]
+    assert loads and min(int(a, 16) for a in loads) >= 16384, loads
+    found = symbols(tools, path, '-D', '--defined-only')
+    assert found == exports, found
+
+
+def library(kova, tools, target, package, flags):
+    triple = TARGETS[target]
+    mode = 'release' if flags else 'dev'
+    out = package / 'kova-out' / target / mode
+    command = [kova, 'build', f'--target={target}', *flags]
+    built = subprocess.run(command, cwd=package, text=True, stderr=subprocess.PIPE)
+    # A development install need not contain the optional runtime. It must still explain how to add it.
+    runtime = Path(os.getenv('KOVA_SELFHOST_RUNTIME_BIN', Path(kova).parent)) / 'kova-runtime' / triple
+    if not runtime.exists():
+        assert built.returncode == 1 and 'build_android.py' in built.stderr and triple in built.stderr, built
+        assert not (out / 'libparts.a').exists()
+        return
+    assert built.returncode == 0, built.stderr
+    exports = {'parts_pair', 'parts_terminal', 'parts_words', 'parts_services'}
+    assert symbols(tools, out / 'libparts.a', '--defined-only') == exports
+    check_shared(tools, triple, out / 'libparts.so', exports)
+    header = (out / 'parts.h').read_text()
+    link = next(line[3:] for line in header.splitlines() if line.startswith('// "$NDK_BIN/clang" '))
+    assert f'--target={triple}' in link and link.endswith('"$KOVA_LIB/libparts.a" -llog -lm'), link
+    app = package.parent / f'app {mode}'
+    app.mkdir()
+    source = '#include "parts.h"\nint app_call(int n) { return parts_pair(n); }\n'
+    subprocess.run([*build_android.compiler(tools, triple), '-I', out, '-x', 'c', '-c', '-', '-o', 'app.o'],
+                   cwd=app, input=source, text=True, check=True)
+    subprocess.run(['sh', '-ec', link], cwd=app, check=True, env=dict(os.environ, NDK_BIN=str(tools), KOVA_LIB=str(out)))
+    check_shared(tools, triple, app / 'libparts_jni.so', exports | {'app_call'})
+    # A failing final link must not publish even the already finished archive.
+    before = {p: p.stat().st_mtime_ns for p in out.glob('libparts.*')}
+    manifest = package / 'kova.toml'
+    original = manifest.read_text()
+    manifest.write_text(original.replace('"log"', '"missing_parts"'))
+    failed = subprocess.run(command, cwd=package, text=True, stderr=subprocess.PIPE)
+    assert failed.returncode == 1 and 'error[c-lib]' in failed.stderr and triple in failed.stderr, failed
+    assert before == {p: p.stat().st_mtime_ns for p in before} and (out / 'parts.h').read_text() == header
+    manifest.write_text(original)
+    print(f'{target} {mode}: library and archive consumer link, API 29, 16 KiB, NODELETE')
+
+
 def main(kova, work):
     tools = build_android.toolchain()
     oldest_is_enforced(tools, work)
@@ -147,9 +210,12 @@ def main(kova, work):
         here = work / target
         here.mkdir()
         print(f'{target}: {macros_agree(kova, tools, target, here)} macros as Clang has them')
-        package = shutil.copytree(HERE / 'package', here / 'package')
+        package = shutil.copytree(HERE / 'package', here / 'library package')
         subprocess.run([kova, 'check', '--release', f'--target={target}'], cwd=package, check=True)
+        refused = subprocess.run([kova, 'run', f'--target={target}'], cwd=package, text=True, stderr=subprocess.PIPE)
+        assert refused.returncode == 2 and "can't start an app" in refused.stderr, refused
         for flags in ([], ['--release']):
+            library(kova, tools, target, package, flags)
             made = []
             for name in ('first.o', 'again.o'):
                 env = dict(os.environ, KOVA_INTERNAL_OBJECT=str(here / name))
@@ -162,4 +228,4 @@ def main(kova, work):
 
 
 if __name__ == '__main__':
-    main(os.path.abspath(sys.argv[1]), Path(sys.argv[2]))
+    main(os.path.abspath(sys.argv[1]), Path(sys.argv[2]).resolve())

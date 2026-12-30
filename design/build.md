@@ -4,7 +4,7 @@ Part of the [design brief](README.md). Related: [Tooling and tests](tooling.md#t
 
 ## Compilation
 
-- **Kova makes code for x86-64 and arm64 Linux and for macOS on Apple silicon with its own native backend, in two tiers: fast for development, optimising for release.** Both generate machine code from the same [core form](compiler/core.md), so they share evaluation order, drops and checks. Kova is never translated to C and there is no fallback backend.
+- **Kova's native backend has two tiers: fast for development, optimising for release.** It targets Linux and [Android libraries](c-abi.md#building-and-linking) on x86-64 and arm64, and macOS on Apple silicon. Both tiers generate machine code from the same [core form](compiler/core.md), so they share evaluation order, drops and checks. Kova is never translated to C and there is no fallback backend.
 - **The compiler is written in Kova.** A pinned earlier build compiles it, and the result compiles itself to a byte-identical fixpoint. Its C header reader alone is a prebuilt archive, written in Zig on Aro.
 - **Types are inferred inside function bodies, never across them.** Each body type-checks on its own from the signatures, so checking is parallel and cacheable.
 - **The fast tier generates machine code one function at a time, keeps values in registers and lowers checks inline.** Edit-test cycles stay short, with no external compiler and no call on a check's passing path. It can also inline small, call-free declared operators without losing their panic frames.
@@ -32,7 +32,7 @@ The machine-wide job pool and loading one body per job are goals (planned); the 
 - **A large native build can use spare cores on Linux and macOS** to [parse files, lower functions and write machine code](compiler/build.md#build-workers). `kova check`, `test` and `run` can use them to parse files. A release build can also optimise functions in parallel. It counts physical cores it can run on, respects a lower CPU quota and discounts recent use by other processes. It can give cores back as load rises. This is an estimate, not a reservation: two builds can see the same idle cores. Small builds, Windows builds and hosts without these readings use one worker. A plain development `build` uses at most four workers, counting the caller. A build reusing stored machine code keeps lowering and writing on the caller.
 - **One machine-wide pool of job tokens for development builds and tests, sized to the core count** (planned). Ten builds at once share the cores without oversubscribing them.
 - **A build keeps signatures in memory and loads one function body per job** (planned). Peak memory tracks the job count and the largest function, not the program's size.
-- **Pure Kova needs no C toolchain.** `kova run` and `kova test` load the program in memory; `kova build` writes a static executable with Kova's own linker, using precompiled runtime and `std` support shipped with the compiler. Program C and sanitizer builds link through the [system C compiler](c-abi.md#building-and-linking).
+- **Pure Kova programs need no C toolchain.** `kova run` and `kova test` load the program in memory; `kova build` writes a static executable with Kova's own linker, using precompiled runtime and `std` support shipped with the compiler. Program C and sanitizer builds link through the [system C compiler](c-abi.md#building-and-linking).
 
 ## Build modes and checks
 

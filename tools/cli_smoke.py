@@ -51,10 +51,11 @@ def mobile_check(kova, work, env):
 
     device.write_text('pub fn read() i32 {\n    return 1\n}\n')
     assert b'index: written' in check().stderr
-    for target in ('android-arm64', 'ios-arm64'):
+    for target, refusal in [('android-arm64', "can't start an app for `android-arm64`"),
+                            ('ios-arm64', "can't build for `ios-arm64` yet")]:
         run = subprocess.run([kova, 'run', f'--target={target}', '.'], cwd=root, env=env,
                              capture_output=True, timeout=30, text=True)
-        assert run.returncode == 2 and f"can't build for `{target}` yet" in run.stderr, run
+        assert run.returncode == 2 and refusal in run.stderr, run
     device.write_text('import c\n\n#c(never_blocks)\npub fn read() i32 {\n    return c::read()\n}\n')
     # A check that leaves modules out must neither reuse nor publish their old file numbers.
     for header in (b'android/log.h', b'android/log.h', b'android/asset_manager.h'):

@@ -182,7 +182,7 @@ fn (outputs: BuildOutputs).build_library(
         LibraryAssembly.Rejected => {
             let streams = "${String.over(staged.result.stdout)}${String.over(staged.result.stderr)}"
             if staged.step == LibraryStep.Archive {
-                let command: ?List<String> = host::archive_command(machine.os, batch.env, io)
+                let command: ?List<String> = flags.archive_command(batch.env, io)
                 if command == null {
                     return unhandled("driver/library:archiveObject", io)
                 }
@@ -279,7 +279,9 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         && !compiles_runtime(machine, env::get(RUNTIME_SOURCE, io))
     )
     let runtime: String!c_build::SystemLinkError
-    if flags.windows != null {
+    if flags.android != null {
+        runtime = flags.android.runtime.clone()
+    } else if flags.windows != null {
         runtime = flags.windows[0].clone()
     } else if shipped {
         let mode = SystemRuntime{
@@ -382,6 +384,7 @@ fn (outputs: BuildOutputs).stage_library_inputs(
             if assembly.step == LibraryStep.Shared {
                 return LibraryBuildError.Preflight{
                     why: inputs.objects.library_failure(
+                        machine,
                         origins,
                         module,
                         tables,
@@ -480,7 +483,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         if rejected != null {
             return rejected
         }
-        let failed: ?LibraryAssembly = try archive_object(archive_path, object, env, io)
+        let failed: ?LibraryAssembly = try archive_object(flags, archive_path, object, env, io)
         if failed != null {
             return failed
         }
@@ -488,21 +491,14 @@ pub fn (outputs: BuildOutputs).stage_native_library(
             argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
             c_build::append_repeatable(mut argv, scratch)
         } else {
-            argv->append([
-                "-shared",
-                "-Wl,-soname,${shared}",
-                "-pthread",
-                "-Wl,--gc-sections",
-                "-Wl,-z,nostart-stop-gc",
-                "-Wl,-z,text",
-                "-Wl,-z,relro",
-            ])
-            if inputs.private_heap {
-                argv->push("-Wl,-z,nodelete")
-            }
-            if flags.sanitizer == core::Sanitizer.None {
-                argv->push("-Wl,-z,defs")
-            }
+            argv->append(
+                c_build::elf_shared(
+                    shared,
+                    machine,
+                    inputs.private_heap,
+                    flags.sanitizer == core::Sanitizer.None,
+                ),
+            )
         }
         match flags.sanitizer {
             core::Sanitizer.None => {}
@@ -513,10 +509,18 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         for lib in inputs.libraries {
             argv->push("-l${lib}")
         }
-        if machine.os == target::Os.Linux {
+        if machine.object_format() == target::ObjectFormat.Elf {
             argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
         }
-        let linked: host::RunResult = try run_library_tool(argv, env, io)
+        let link_env: List<String>
+        if flags.android != null {
+            // A static dependency named by [c] may itself have public definitions.
+            argv->push("-Wl,--exclude-libs,ALL")
+            link_env = c_build::cross_link_env(mut argv, env, host::this_names())
+        } else {
+            link_env = env
+        }
+        let linked: host::RunResult = try run_library_tool(argv, link_env, io)
         if linked.term != host::Term.Exited{ code: 0 } {
             return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
         }
@@ -527,13 +531,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
             return LibraryBuildError.Stage{ why: own staged.error }
         }
     }
-    let header: String = c_build::library_header(
-        module,
-        name,
-        shared,
-        inputs.libraries,
-        flags.windows != null,
-    )
+    let header: String = c_build::library_header(module, name, shared, inputs.libraries, machine)
     let wrote: !host::FileFailure = outputs.write_product(2, header, 0o644, io)
     if wrote.error != null {
         return LibraryBuildError.Stage{ why: own wrote.error }
@@ -603,6 +601,7 @@ fn (inputs: LibraryInputs).elf_object(
     // The first join prunes known support sections to what the exports reach.
     let reached = "${scratch}/${name}-reached.o"
     var reach: List<String> = flags.cc.clone()
+    target::append_c_flags(mut reach, flags.machine)
     target::append_c_flags(mut reach, target::C_JOIN)
     reach->push("-Wl,--gc-sections")
     for root in roots {
@@ -627,6 +626,7 @@ fn (inputs: LibraryInputs).elf_object(
     } else {
         object.* = "${scratch}/${name}-all.o"
         var join: List<String> = flags.cc.clone()
+        target::append_c_flags(mut join, flags.machine)
         target::append_c_flags(mut join, target::C_JOIN)
         join->append(["-o", object.clone(), own reached])
         target::append_c_flags(mut join, inputs.objects.package_objects)
@@ -652,12 +652,13 @@ fn (inputs: LibraryInputs).run_join(
 }
 
 fn archive_object(
+    flags: c_build::Flags,
     archive_path: String,
     object: String,
     env: List<String>,
     io: std::Io,
 ) ?LibraryAssembly!LibraryBuildError {
-    let archived: host::RunResult!c_build::ArchiveError = c_build::write_archive(
+    let archived: host::RunResult!c_build::ArchiveError = flags.write_archive(
         archive_path,
         [object],
         env,
