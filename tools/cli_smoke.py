@@ -35,6 +35,35 @@ def package(path, source):
     return path
 
 
+def mobile_check(kova, work, env):
+    root = work / 'phone'
+    (root / 'src/device').mkdir(parents=True)
+    (root / 'kova.toml').write_text('name = "phone"\nversion = "1.0.0"\ntargets = ["ios-arm64"]\n')
+    (root / 'src/app.kova').write_text('import phone::device\n\npub fn app() i32 {\n    return device::read()\n}\n')
+    device = root / 'src/device/read.kova'
+    env = dict(env, KOVA_INTERNAL_INDEX_DIR=str(work / 'phone-index'), KOVA_INTERNAL_REUSE_MIN='0',
+               KOVA_INTERNAL_REUSE_REPORT='1', KOVA_INTERNAL_REUSE='on')
+
+    def check():
+        return subprocess.run([kova, 'check', '.'], cwd=root, env=env, capture_output=True, timeout=30, check=True)
+
+    device.write_text('pub fn read() i32 {\n    return 1\n}\n')
+    assert b'index: written' in check().stderr
+    for target in ('android-arm64', 'ios-arm64'):
+        run = subprocess.run([kova, 'run', f'--target={target}', '.'], cwd=root, env=env,
+                             capture_output=True, timeout=30, text=True)
+        assert run.returncode == 2 and f"can't build for `{target}` yet" in run.stderr, run
+    device.write_text('import c\n\npub fn read() i32 {\n    return c::read()\n}\n')
+    # A check that leaves modules out must neither reuse nor publish their old file numbers.
+    for _ in range(3):
+        result = check()
+        assert result.stdout.count(b"can't read C headers for ios-arm64") == 1, result
+        assert b'phone::device: it imports `c`' in result.stdout, result
+        assert b'phone: it imports `phone::device`' in result.stdout, result
+        assert b'index: written' not in result.stderr, result
+        (root / 'c.h').write_text('#error must not be read\n')
+
+
 def editor_worker(kova, work, env):
     root = work / 'editor'
     root.mkdir()
@@ -1317,6 +1346,7 @@ def main(kova, work):
     env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), KOVA_TEST_FRESH='1')
     subprocess.run([sys.executable, '-B', ROOT / 'tools/difftest.py', kova,
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
+    mobile_check(kova, work, env)
     editor_worker(kova, work, env)
     tidy_programs(kova, work, env)
     tested = scoped_failure(kova, work)

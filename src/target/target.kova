@@ -14,6 +14,8 @@ pub enum Os implements std::Equality {
     Windows,
     // A page or a worker of a browser.
     Browser,
+    Android,
+    Ios,
 }
 
 pub enum Libc implements std::Equality {
@@ -78,26 +80,40 @@ pub fn (w: Width).max_size_log() u8 {
     }
 }
 
+// A slice selects the SDK, not the package or its files.
+pub enum Slice implements std::Equality {
+    Native,
+    Simulator,
+}
+
 pub struct Target implements std::Equality, std::Format {
     pub arch: Arch,
     pub os: Os,
+    pub slice: Slice = Slice.Native,
 }
 
-pub const LINUX_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Linux }
-pub const LINUX_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Linux }
-pub const MACOS_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Macos }
-pub const WINDOWS_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Windows }
-pub const WINDOWS_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Windows }
+pub const LINUX_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Linux, .. }
+pub const LINUX_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Linux, .. }
+pub const MACOS_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Macos, .. }
+pub const WINDOWS_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Windows, .. }
+pub const WINDOWS_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Windows, .. }
 // True 32 bits: C there is `wasm32-unknown-emscripten`'s.
-pub const BROWSER_WASM: Target = Target{ arch: Arch.Wasm, os: Os.Browser }
-pub const ALL: [7]Target = [
+pub const BROWSER_WASM: Target = Target{ arch: Arch.Wasm, os: Os.Browser, .. }
+pub const ANDROID_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Android, .. }
+pub const ANDROID_X86_64: Target = Target{ arch: Arch.X8664, os: Os.Android, .. }
+pub const IOS_ARM64: Target = Target{ arch: Arch.Arm64, os: Os.Ios, .. }
+pub const IOS_SIMULATOR: Target = Target{ arch: Arch.Arm64, os: Os.Ios, slice: Slice.Simulator }
+pub const ALL: [_]Target = [
     LINUX_X86_64,
     LINUX_ARM64,
-    Target{ arch: Arch.X8664, os: Os.Macos },
+    Target{ arch: Arch.X8664, os: Os.Macos, .. },
     MACOS_ARM64,
     WINDOWS_X86_64,
     WINDOWS_ARM64,
     BROWSER_WASM,
+    ANDROID_ARM64,
+    ANDROID_X86_64,
+    IOS_ARM64,
 ]
 
 pub fn (arch: Arch).triple() String {
@@ -116,12 +132,14 @@ pub fn (arch: Arch).text() String {
     }
 }
 
-fn (os: Os).word() String {
+pub fn (os: Os).word() String {
     match os {
         Os.Linux => return "linux"
         Os.Macos => return "macos"
         Os.Windows => return "windows"
         Os.Browser => return "browser"
+        Os.Android => return "android"
+        Os.Ios => return "ios"
     }
 }
 
@@ -148,6 +166,20 @@ pub fn (t: Target).name() String {
                 Arch.Wasm => return "windows-wasm"
             }
         }
+        Os.Android => {
+            match t.arch {
+                Arch.X8664 => return "android-x86_64"
+                Arch.Arm64 => return "android-arm64"
+                Arch.Wasm => return "android-wasm"
+            }
+        }
+        Os.Ios => {
+            match t.arch {
+                Arch.X8664 => return "ios-x86_64"
+                Arch.Arm64 => return "ios-arm64"
+                Arch.Wasm => return "ios-wasm"
+            }
+        }
         Os.Browser => {
             match t.arch {
                 Arch.X8664 => return "browser-x86_64"
@@ -156,6 +188,28 @@ pub fn (t: Target).name() String {
             }
         }
     }
+}
+
+// What identifies one check. Only the public name occurs in manifests and diagnostics.
+pub fn (t: Target).key() String {
+    if t.os == Os.Ios {
+        match t.slice {
+            Slice.Native => return "arm64-apple-ios17.4"
+            Slice.Simulator => return "arm64-apple-ios17.4-simulator"
+        }
+    }
+    if t.os == Os.Android {
+        return "${t.arch.triple()}-linux-android29"
+    }
+    return t.name()
+}
+
+pub fn (t: Target).public_target() Target {
+    return Target{ arch: t.arch, os: t.os, .. }
+}
+
+pub fn (t: Target).mobile() bool {
+    return t.os == Os.Android || t.os == Os.Ios
 }
 
 pub fn Target.parse(text: String) ?Target {
@@ -264,7 +318,11 @@ pub fn (t: Target).c_data_model() CdataModel {
                 model.long_double = ClongDouble.Binary128
             }
         }
-        Os.Macos => {
+        Os.Android => {
+            model.char_signed = !arm
+            model.long_double = ClongDouble.Binary128
+        }
+        Os.Macos, Os.Ios => {
             model.int64 = Cwide.LongLong
             if arm {
                 model.long_double = ClongDouble.Double
@@ -283,8 +341,8 @@ pub fn (t: Target).c_data_model() CdataModel {
 
 pub fn (t: Target).object_format() ObjectFormat {
     match t.os {
-        Os.Linux => return ObjectFormat.Elf
-        Os.Macos => return ObjectFormat.Macho
+        Os.Linux, Os.Android => return ObjectFormat.Elf
+        Os.Macos, Os.Ios => return ObjectFormat.Macho
         Os.Windows => return ObjectFormat.Coff
         Os.Browser => return ObjectFormat.Wasm
     }
@@ -292,18 +350,23 @@ pub fn (t: Target).object_format() ObjectFormat {
 
 pub fn (t: Target).symbol_prefix() String {
     match t.os {
-        Os.Macos => return "_"
-        Os.Linux, Os.Windows, Os.Browser => return ""
+        Os.Macos, Os.Ios => return "_"
+        Os.Linux, Os.Android, Os.Windows, Os.Browser => return ""
     }
 }
 
 pub fn (t: Target).max_segment_alignment() u32 {
     match t.arch {
-        Arch.X8664 => return 4 << 10
+        Arch.X8664 => {
+            if t.os == Os.Android {
+                return 16 << 10
+            }
+            return 4 << 10
+        }
         Arch.Arm64 => {
             match t.os {
                 Os.Linux => return 64 << 10
-                Os.Macos => return 16 << 10
+                Os.Macos, Os.Ios, Os.Android => return 16 << 10
                 Os.Windows => return 4 << 10
                 Os.Browser => return 64 << 10
             }
