@@ -207,7 +207,9 @@ ROUTES = (
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64', 'browser-wasm'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)',
-          fast=frozenset({'compiler-tests', 'facts-witnesses', 'reuse', 'record-cost'})),
+          fast=frozenset({'compiler-check', 'compiler-tests', 'facts-witnesses', 'reuse', 'record-cost'})),
+    # Whole-package discovery also diagnoses stray sources and reads the optional JS module.
+    Route('package layout', r'(?:[^/]*\.kova|js\.js)\Z', fast=frozenset({'compiler-check'})),
     Route('test passes', r'tools/incremental/(?:test_passes\.py$|roads/)', fast=frozenset({'test-passes'}), python=('tools',)),
     Route('reuse lanes', r'tools/incremental/(?:reuse|\w+_programs|planted|mutate|kit/)', fast=frozenset({'reuse'}), python=('tools',)),
     Route('record cost', r'(?:tools/incremental/record_cost\.py$|bench/ape/kova/|bench/build_scale/gen\.py$|bench/common\.py$)',
@@ -317,7 +319,7 @@ ROUTES = (
     # declarations and their docs hold it, so any of those lines can change which names it finds.
     Route('std names', r'(?:lib/std/.*|src/(?:doc_search|std_suggestions))\.kova$', case_text=('  std: `',)),
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
-    Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check', 'compiler-tests'})),
+    Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check', 'compiler-check', 'compiler-tests'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
     # A search that found nothing can gain its first std: line.
     Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', case_text=('`kova doc --search ',),
@@ -686,7 +688,7 @@ def python_step(folder):
 
 PYTHON_ONLY = {python_step(folder): folder for folder in python_suites(None, full=True)}
 NATIVE_STEPS = {
-    'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes',
+    'compiler-build', 'compiler-check', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes',
     'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'lsp', 'difftest',
     'core', 'probes', 'std-check', 'std-docs', 'std-pack-diff', 'value-fuzz', 'source-fuzz', 'mixed-fuzz', 'c-table-parity',
     *SUPPLEMENTAL, *TARGETS,
@@ -1012,6 +1014,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*heavy, sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)])
     modules = []
+    if selected('compiler-check'):
+        # Development builds only warn, and don't read every test body.
+        add('compiler-check', extra.get('compiler-check', '--only=compiler-check'),
+            [*heavy, dev, 'check', '--release', '.'])
     if kova_steps:
         package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
         # What an earlier run kept of the package would leave most of the new compiler's work undone.

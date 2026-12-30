@@ -347,10 +347,16 @@ class Fast(unittest.TestCase):
             self.assertTrue(t.needs_bootstrap([planned['orders']]))
         self.assertNotIn('orders', steps(Diff(('lib/std/list.kova',)))[0])
 
+    def test_whole_package_check_sees_files_beside_the_manifest(self):
+        for path in ('stray.test.kova', 'js.js'):
+            with self.subTest(path=path):
+                self.assertIn('compiler-check', steps(Diff((path,)))[0])
+        self.assertNotIn('compiler-check', steps(Diff(('examples/hello.kova',)))[0])
+
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         # Both compilers named: which one `fast` picks turns on how many test files src/mir has.
-        checks = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core', 'probes', 'std-pack-diff'}
+        checks = {'compiler-check', 'compiler-build', 'compiler-tests', 'facts-witnesses', 'core', 'probes', 'std-pack-diff'}
         planned, notes = steps(changed, compiler_mode='release')
         self.assertEqual(set(planned) - set(t.LINTS), checks | {'record-cost'})
         self.assertLessEqual(set(t.PACK_SAMPLE), t.case_paths(t.ROOT).keys())
@@ -363,6 +369,7 @@ class Fast(unittest.TestCase):
         build, tests, core = planned['compiler-build'], planned['compiler-tests'], planned['core']
         self.assertEqual((build.after, tests.after), ((), ('compiler-build',)))
         kova = '<scratch>/bootstrap/dev/bin/kova'
+        self.assertEqual(planned['compiler-check'].argv[-4:], [kova, 'check', '--release', '.'])
         self.assertEqual(build.argv[:4], [t.HEAVY, 'candidate', '--', kova])
         for step in (build, tests):
             self.assert_reader(step)
@@ -676,6 +683,7 @@ class Fast(unittest.TestCase):
     def test_std_source_lints_the_local_docs_and_checks_target_needs(self):
         path = 'lib/std/path/path.kova'
         planned, _ = steps(Diff((path,), {path: ['// `NUL.txt`']}))
+        self.assertIn('compiler-check', planned)
         self.assertEqual(planned['compiler-tests'].argv[8:], ['src/std_needs.test.kova'])
         self.assertEqual(planned['std-docs'].cwd, t.ROOT / 'lib/std')
         self.assertEqual(planned['std-docs'].argv[-3:], ['<scratch>/bootstrap/dev/bin/kova', 'doc', '--lint'])
@@ -695,7 +703,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
-                                         'selfhost-units', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'std-check',
+                                         'selfhost-units', 'facts-witnesses', 'compiler-check', 'compiler-build', 'compiler-tests', 'std-check',
                                          'std-docs', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm', 'api', 'core', 'probes', 'std-pack-diff'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
@@ -856,7 +864,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'record-cost', 'mixed-fuzz', 'probes', 'std-pack-diff'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'compiler-c-names', 'py-probes', 'facts-witnesses', 'compiler-check', 'compiler-build', 'compiler-tests', 'record-cost', 'mixed-fuzz', 'probes', 'std-pack-diff'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1257,6 +1265,7 @@ class Fast(unittest.TestCase):
             '  step doc-links: tools/doc_links.py --check (reads src/opt/a.kova)',
             '  step compiler-c-names: tools/compiler_c_names.py (reads src/opt/a.kova)',
             "  step facts-witnesses: tools/facts_check.py witnesses '<scratch>/bootstrap/dev/bin/kova' '<scratch>/facts-witnesses' (compiler package (src/opt/a.kova))",
+            "  step compiler-check: '<scratch>/bootstrap/dev/bin/kova' check --release . (compiler package (src/opt/a.kova))",
             f"  step compiler-build: '<scratch>/bootstrap/dev/bin/kova' build --out-dir={t.ROOT}/kova-out/fast-compiler/compiler-out {t.ROOT}/kova-out/fast-compiler/compiler/cmd/kova_format (development build of the formatter)",
             "  step compiler-tests: tools/selfhost/routing.py '<scratch>/bootstrap/dev/bin/kova' kova-out/fast-compiler/compiler src/opt (compiler package (src/opt/a.kova))",
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
@@ -1887,9 +1896,9 @@ class FastSelection(FastCheckout):
             ('guide.md', [], []), ('tools/helper.py', ['py-tools'], []),
             ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
              ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
-            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'std-pack-diff', 'facts-witnesses', 'compiler-build',
+            ('lib/std/new.kova', ['cases', 'api', 'std-check', 'std-docs', 'std-pack-diff', 'facts-witnesses', 'compiler-check', 'compiler-build',
                                   'compiler-tests'],
-             ['cases', 'std-check', 'std-docs', 'std-pack-diff', 'facts-witnesses', 'compiler-build', 'compiler-tests']),
+             ['cases', 'std-check', 'std-docs', 'std-pack-diff', 'facts-witnesses', 'compiler-check', 'compiler-build', 'compiler-tests']),
             ('lib/runtime/object.c', ['cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
             with self.subTest(path=path):
@@ -1985,7 +1994,7 @@ class FastSelection(FastCheckout):
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests', 'record-cost', 'facts-witnesses'}
+        package = {'compiler-check', 'compiler-build', 'compiler-tests', 'record-cost', 'facts-witnesses'}
         for path, extra, dev in (
             ('checker/rules_moves.kova', ['mixed-fuzz'], ['mixed-fuzz']),
             ('parser/new.kova', ['mixed-fuzz', 'selfhost'], ['mixed-fuzz']),
@@ -1998,7 +2007,7 @@ class FastSelection(FastCheckout):
         ):
             with self.subTest(path=path):
                 file = self.write('src/' + path)
-                dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
+                dry = self.check_run(package.union(extra), ['compiler-check', 'compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 if 'core' in extra:
                     self.assertIn('--own-llvm', self.commands['core'])
@@ -2012,7 +2021,7 @@ class FastSelection(FastCheckout):
         self.write('tests/cases/programs/example/main.kova')
         dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm', 'mixed-fuzz', 'selfhost',
                                         'selfhost-units', 'playground'},
-                             ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm',
+                             ['compiler-check', 'compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm',
                               'mixed-fuzz', 'playground'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
