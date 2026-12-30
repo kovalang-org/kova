@@ -57,6 +57,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | The file of an earlier build's work: many processes that write, use, damage and replace one | `reuse-file` |
 | Where kova keeps what later runs of a large program rest on, when it keeps nothing, and an unchanged build beside kept code | `kept-programs` |
 | The object for Windows, linked by `lld-link` and read back; nothing runs | `windows-object` |
+| Android trusted roots: directory precedence, partial reads and certificate framing, with local files on Linux | `android-roots` |
 | Android: the macros the NDK's Clang predefines beside the C reader's, and objects read with the NDK's tools: position-independent, no fixed thread-local block, arm64 code of Armv8.0; nothing runs, and without an NDK it is skipped | `android-ndk` |
 | `std`, and what a page can run of `bench/`, as modules: every graph, of 32-bit words, verified after every pass, and every module taken by node; nothing runs | `page-modules` |
 | Release calls to loops in a page: kept inside another loop in roots and single-site callers, still inlined elsewhere | `page-loops` |

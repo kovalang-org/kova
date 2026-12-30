@@ -329,6 +329,7 @@ test "client reads from a simulated origin" (sim: testing::World) {
 - `std` sends only `host`, framing headers and `accept-encoding: identity`: no user agent, cookie jar or proxy. To fetch compressed, call `request->accept_compressed(limit)` before the send: [Compressed Bodies](#compressed-bodies).
 - Stream a request body with `http::ClientStream.open(client, request, io)`. If `out->write(piece, io)` returns `http::Upload.Refused`, stop producing pieces and call `out->finish(io)` for the response. For a known length use `http::ClientStream.open_with_length(client, request, length, io)`: an overlong write gives `TooLarge`; finishing short gives `UnexpectedEof`.
 - `https://` uses `std::tls` (TLS 1.3 and 1.2, client only). A null `ClientConfig.roots` means the system's roots. To trust only a private CA: `config.roots = try tls::Roots.parse_pem(pem)`; to add it to the system's, start from `try tls::Roots.system(io)` and call `roots->add_pem(pem)`.
+- On Android, `tls::Roots.system(io)` uses `SSL_CERT_FILE` if nonempty, otherwise the system certificate files. If no roots load, the default client refuses the server with `CertificateUntrusted`. It may trust a root the user disabled and miss one the user or a company added. It doesn't apply the app's Network Security Configuration. To restrict trust, supply `config.roots` with `parse_pem` rather than adding to the system roots.
 
 ```kova
 import std

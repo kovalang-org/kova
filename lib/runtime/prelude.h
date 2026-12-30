@@ -159,6 +159,7 @@
 #endif
 #if defined(__ANDROID__)
 #include "os/android/sys.h"
+#include "os/android/roots.h"
 #else
 #include "os/linux/native.h"
 #endif

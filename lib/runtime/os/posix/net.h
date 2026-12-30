@@ -485,11 +485,13 @@ KOVA_SYS void kova_real_net_drop(struct kova_sock *s, uint8_t part, const char *
     free(s);
 }
 
+#ifndef KOVA_SYS_ROOT_STORE
 // Linux and macOS have the certificates they trust in a file, which `std::tls` reads.
 KOVA_RT uint8_t kova_os_root_store(kova_string *out, const char *at) {
     (void)out, (void)at;
     return KOVA_ROOTS_IN_FILES;
 }
+#endif
 
 KOVA_RT bool kova_os_root_for(const struct kova_native_bytes *chain, kova_string *out, const char *at) {
     (void)chain, (void)out, (void)at;
