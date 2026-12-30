@@ -448,7 +448,7 @@ test "a snapshot from an offset does not pass its source's address to a call" {
     }
 }
 
-test "a copy of a copy may read the first source again only if the first copy may" {
+test "a copy of a copy lets its source be read again only if the first copy does" {
     for snapshot in [false, true] {
         var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
         let s: ValueId = memory_slot(mut b.g, 80)
@@ -483,18 +483,18 @@ test "a copy of a copy may read the first source again only if the first copy ma
             mut out,
             mut counts,
         )
-        testing::expect(changed == snapshot)
+        testing::expect(changed)
         var copies: u32 = 0
         for row in out.inst_rows() {
             match row.op {
                 Op.MemCopy => {
-                    testing::expect(row.op.source == SECOND && row.op.snapshot)
+                    testing::expect(row.op.source == SECOND && row.op.snapshot == snapshot)
                     copies += 1
                 }
                 _ => {}
             }
         }
-        testing::expect(copies == u32(snapshot))
+        testing::expect(copies == 1)
     }
 }
 
@@ -750,5 +750,84 @@ test "a call's argument isn't read from the place its result goes to" {
                 _ => {}
             }
         }
+    }
+}
+
+enum RawGap {
+    Nothing,
+    Store,
+    Call,
+    ReadAfter,
+    PassedAfter,
+    Exposed,
+}
+
+// An item moved up a place in a sort: raw memory to a slot, then to raw memory.
+test "raw memory is copied once, not through a slot, if nothing happens between" {
+    for between in [
+        RawGap.Nothing,
+        RawGap.Store,
+        RawGap.Call,
+        RawGap.ReadAfter,
+        RawGap.PassedAfter,
+        RawGap.Exposed,
+    ] {
+        var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
+        var exposed = false
+        match between {
+            RawGap.Exposed => exposed = true
+            _ => {}
+        }
+        let slot: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 80, alignment: 8, exposed: exposed, stored: 0, .. },
+        )
+        let s: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+        memory_copy(mut b.g, s, FIRST, 80)
+        let to: ValueId = b.g->read_at(Lane.Ptr, SECOND, 0)
+        var once = false
+        match between {
+            RawGap.Nothing => once = true
+            RawGap.Store => b.g->write_at(SECOND, 8, to)
+            RawGap.Call => b->unknown_call([SECOND])
+            _ => {}
+        }
+        memory_copy(mut b.g, to, s, 80)
+        // Then the slot must stay, and raw memory is read once.
+        match between {
+            RawGap.ReadAfter => {
+                let word: ValueId = b.g->read_at(Lane.Ptr, s, 0)
+                b->unknown_call([word])
+            }
+            RawGap.PassedAfter => b->unknown_call([s])
+            _ => {}
+        }
+        b.g->end(Term.Ret{ value: null })
+        let left: List<ValueId> = try b->copies_left(false)
+        testing::expect(left[0] == FIRST)
+        testing::expect((left.len() == 1) == once)
+        if !once {
+            testing::expect(left[1] != FIRST)
+        }
+    }
+}
+
+test "a copy isn't read from a slot whose lifetime ended after it was copied" {
+    for ended in [false, true] {
+        var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
+        let first: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 80, alignment: 8, stored: 0, .. },
+        )
+        let f: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: first })
+        let s: ValueId = memory_slot(mut b.g, 80)
+        b.g->effect(Op.Lifetime{ slot: first, live: true })
+        b->unknown_call([f])
+        memory_copy(mut b.g, s, f, 80)
+        if ended {
+            b.g->effect(Op.Lifetime{ slot: first, live: false })
+        }
+        memory_copy(mut b.g, SECOND, s, 80)
+        b.g->end(Term.Ret{ value: null })
+        let left: List<ValueId> = try b->copies_left(false)
+        testing::expect(left.len() == 1 + usize(ended))
     }
 }

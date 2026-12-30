@@ -230,6 +230,8 @@ enum MemAct {
         src: ValueId,
         delta: u32,
         root: MemRoot,
+        // Whether later code may read `src` again.
+        reread: bool,
     },
     Args {
         start: usize,
@@ -341,6 +343,8 @@ struct MemoryPass {
     live: List<bool> = List<bool>.new(),
     read_slots: List<bool> = List<bool>.new(),
     sole: List<usize> = List<usize>.new(),
+    // Loads and copies out of each slot.
+    reads: List<u32> = List<u32>.new(),
     tracks: List<MemTrack> = List<MemTrack>.new(),
     pieces: List<MemPiece> = List<MemPiece>.new(),
     candidate: List<bool> = List<bool>.new(),
@@ -401,6 +405,8 @@ fn MemoryPass.init(
         let k: usize = canon[usize(home.address.index)]
         extent[k] = math::max(extent[k], home.bytes)
     }
+    var reads = List<u32>.filled(g.slot_rows().len(), 0)
+    let sole: List<usize> = sole_copies(g, ix, mut reads)
     return MemoryPass{
         privacy: own privacy,
         demanded: demanded,
@@ -408,7 +414,8 @@ fn MemoryPass.init(
         pinned: ix.shape_uses_after(g, p, [], []),
         extent: own extent,
         acts: List<MemAct>.filled(g.inst_rows().len(), MemAct.Keep),
-        sole: sole_copies(g, ix),
+        sole: own sole,
+        reads: own reads,
         candidate: own candidate,
         canon: own canon,
         ..
@@ -786,7 +793,12 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
                     }
                 }
                 if w.reread {
-                    return MemAct.Source{ src: w.src, delta: w.delta + shift, root: from }
+                    return MemAct.Source{
+                        src: w.src,
+                        delta: w.delta + shift,
+                        root: from,
+                        reread: true,
+                    }
                 }
                 return null
             }
@@ -1231,11 +1243,34 @@ fn (m: mut MemoryPass)->walk(
                                 delta = copy.delta + inner
                                 from = copy.root.at(inner)
                                 reread = true
-                                m.acts[i] = MemAct.Source{ src: src, delta: delta, root: from }
-                                counts.copies += 1
                             }
                             _ => panic("missing source copy")
                         }
+                    } else if !dest.slot {
+                        let first: ?MemMoved = m.moved(
+                            g,
+                            p,
+                            ix,
+                            usize(run.start),
+                            i,
+                            from,
+                            op.bytes,
+                        )
+                        if first != null {
+                            src = first.src
+                            delta = first.delta
+                            from = m.memory_place(g, ix, src, delta)
+                            reread = false
+                        }
+                    }
+                    if src != op.source || delta != op.from_disp {
+                        m.acts[i] = MemAct.Source{
+                            src: src,
+                            delta: delta,
+                            root: from,
+                            reread: reread,
+                        }
+                        counts.copies += 1
                     }
                     let distinct: bool = !m.may_alias(dest, op.bytes, from, op.bytes)
                     try m->write_covered(dest, op.bytes, distinct)
@@ -2131,8 +2166,6 @@ fn (m: mut MemoryPass)->emit(
                             w->bind(r, value)
                         }
                         Op.MemCopy => {
-                            // The copy it reads through let its source be read again; so must this
-                            // one, which replaces it.
                             w.g->effect(
                                 Op.MemCopy{
                                     disp: op.disp,
@@ -2140,7 +2173,7 @@ fn (m: mut MemoryPass)->emit(
                                     dest: w.m.value(op.dest),
                                     source: offset_address(mut w.g, w.m.value(act.src), act.delta),
                                     bytes: op.bytes,
-                                    snapshot: true,
+                                    snapshot: act.reread,
                                 },
                             )
                         }
@@ -2456,13 +2489,89 @@ fn memory_arith(kind: Arithmetic) u8 {
     }
 }
 
-fn sole_copies(g: Graph, ix: Index) List<usize> {
+struct MemMoved {
+    src: ValueId,
+    delta: u32,
+}
+
+// Where copy `i` finds its bytes if a copy just before it, with no store, call or marker (the
+// source may be a slot that ends) between, put them in the slot it reads, and nothing else reads
+// that slot. Raw memory isn't read again (`rereadable`), and isn't here: the first copy goes, and
+// an item moves without a stop in the slot. A copy into another slot stays as it is: later reads
+// can follow it to the first.
+fn (m: MemoryPass).moved(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    start: usize,
+    i: usize,
+    from: MemRoot,
+    bytes: u32,
+) ?MemMoved {
+    if (
+        !from.slot
+        || !from.exact
+        || m.reads[from.id] != 1
+        || ix.slot_use(u32(from.id)) == SlotUse.Escaping
+        || g.slot_rows()[from.id].exposed
+    ) {
+        return null
+    }
+    var k: usize = i
+    for k > start {
+        k -= 1
+        let op: Op = g.inst_rows()[k].op
+        match p.effect_of(op) {
+            core::Effect.Pure, core::Effect.Read => continue
+            _ => {}
+        }
+        match op {
+            Op.MemCopy => {
+                let to: MemRoot = m.memory_place(g, ix, op.dest, op.disp)
+                if (
+                    !to.slot
+                    || !to.exact
+                    || to.id != from.id
+                    || !to.range(op.bytes).holds(from.range(bytes))
+                ) {
+                    return null
+                }
+                let act: MemAct = m.acts[k]
+                match act {
+                    MemAct.Keep => {
+                        return MemMoved{
+                            src: op.source,
+                            delta: op.from_disp + u32(from.offset - to.offset),
+                        }
+                    }
+                    _ => return null
+                }
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+fn sole_copies(g: Graph, ix: Index, reads: mut List<u32>) List<usize> {
     var sole = List<usize>.filled(g.slot_rows().len(), MEMORY_NONE)
     var writes = List<usize>.filled(g.slot_rows().len(), 0)
     for b in ix.rpo() {
         let run: core::Run<core::Inst> = g.basic(b).insts
         for i in usize(run.start)..<run.end() {
             let op: Op = g.inst_rows()[i].op
+            let source: ?ValueId
+            match op {
+                Op.Load => source = op.pointer
+                Op.MemCopy => source = op.source
+                _ => source = null
+            }
+            if source != null {
+                let slot: ?u32 = ix.slot_root(source)
+                if slot != null {
+                    reads[usize(slot)] += 1
+                }
+            }
             let dest: ValueId
             match op {
                 Op.Store => dest = op.pointer
@@ -2772,7 +2881,12 @@ fn (m: mut MemoryPass)->forward_item(
             Content.Copy => {
                 let delta: u32 = u32(at.offset - e.root.offset)
                 at = w.root.at(delta)
-                m.acts[i] = MemAct.Source{ src: w.src, delta: w.delta + delta, root: at }
+                m.acts[i] = MemAct.Source{
+                    src: w.src,
+                    delta: w.delta + delta,
+                    root: at,
+                    reread: true,
+                }
             }
             _ => break
         }
