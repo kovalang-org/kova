@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, development_roles, OWNERSHIP_FUZZ_STRIDE, SOURCE_FUZZ_COUNT,
                    SOURCE_FUZZ_FULL_COUNT, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, mixed_fuzz, ownership_fuzz, pack_cases,
-                   probe_skips, routing,
+                   routing,
                    soundness_checks, summary_lines, source_fuzz, target_cases, value_fuzz)
 import verdicts
 
@@ -626,6 +626,7 @@ class Receipts(unittest.TestCase):
             self.assertTrue(pack_cases(g, paths, lane), g.verdicts)
 
     @patch.dict('os.environ', DARWIN_MANIFEST='digest')  # a hosted job without it leaves probes out
+    @patch.dict('os.environ', ANDROID_NDK_HOME='/missing-ndk')
     def test_full_batch_checks_the_candidate_alone_and_every_probe(self):
         g = self.driver()
         g.config.update(tier='full', base='base', full=True, lanes=routing().gate_lanes(None, full=True),
@@ -678,15 +679,26 @@ class Receipts(unittest.TestCase):
         self.assertEqual(probe.kwargs['evidence'], (timings,))
         validate = probe.kwargs['validate']
         self.assertTrue(any(validate([PROBE_PASS, *EPOLL_PASSES])))  # no timings
-        names = [p.name for p in target_cases().load_probe_runner().discover(ROOT / 'tests/probes', None)]
+        runner = target_cases().load_probe_runner()
+        probes = runner.discover(ROOT / 'tests/probes', None)
+        names = [p.name for p in probes]
         timings.parent.mkdir(exist_ok=True)
-        left_out = probe_skips(names)  # Without Emscripten, those that need it.
-        timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(
-            f'{n}\t{"skipped" if n in left_out else "passed"}\t1.000\t0.300\n' for n in names))
-        self.assertFalse(any(validate([
-            f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
-            f'native-probes: {len(names) - len(left_out)} passed, 0 failed, {len(left_out)} skipped', *EPOLL_PASSES])))
+        left_out = {p.name for p in runner.platform_skips(probes)}
+        self.assertIn('android-ndk', left_out)
+
+        def receipt(rows, skipped):
+            timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(
+                f'{n}\t{"skipped" if n in skipped else "passed"}\t1.000\t0.300\n' for n in rows))
+            return validate([
+                f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
+                f'native-probes: {len(rows) - len(skipped)} passed, 0 failed, {len(skipped)} skipped', *EPOLL_PASSES])
+
+        self.assertEqual(receipt(names, left_out), [])
         self.assertTrue(any(validate([PROBE_PASS])))
+        # Even a summary that agrees with the rows can't excuse an undeclared skip or a missing row.
+        self.assertIn('expected passed timings for main-parameters', receipt(names, left_out | {'main-parameters'})[0])
+        names.remove('main-parameters')
+        self.assertIn(f'expected timings for {len(probes)} probes', receipt(names, left_out)[0])
 
     def test_runtime_trigger_runs_the_fast_runtime_probes(self):
         g = self.driver()

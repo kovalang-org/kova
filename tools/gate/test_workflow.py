@@ -98,6 +98,30 @@ class AsMain(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
+    def test_probes_override_the_images_old_ndk(self):
+        import build_android
+        sdk = self.enterContext(TemporaryDirectory())
+        ndk = Path(sdk) / 'ndk' / build_android.NDK_REVISION
+        with (patch.dict('os.environ', ANDROID_HOME=sdk, ANDROID_NDK_HOME='/old', ANDROID_NDK_ROOT='/old'),
+              patch.object(build_android.platform, 'system', return_value='Linux'), patch.object(workflow, 'output') as output):
+            with self.assertRaisesRegex(SystemExit, re.escape(str(ndk))):
+                workflow.select_ndk()
+            tools = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+            tools.mkdir(parents=True)
+            (tools.parent / 'sysroot/usr/include').mkdir(parents=True)
+            for name in ('clang', 'llvm-ar', 'ld.lld'):
+                (tools / name).touch(mode=0o755)
+            properties = ndk / 'source.properties'
+            properties.write_text('Pkg.Revision = 29.0.0\n')
+            with self.assertRaisesRegex(SystemExit, re.escape(str(ndk))):
+                workflow.select_ndk()
+            output.assert_not_called()
+            properties.write_text(f'Pkg.Revision = {build_android.NDK_REVISION}\n')
+            workflow.select_ndk()
+            self.assertEqual(workflow.os.environ['ANDROID_NDK_HOME'], str(ndk))
+            for key in ('ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT'):
+                output.assert_any_call('GITHUB_ENV', f'{key}={ndk}')
+
     def test_arm64_jobs_fetch_their_own_seed_and_no_zig(self):
         import seed_build
 
@@ -185,7 +209,7 @@ class Setup(unittest.TestCase):
             self.assertEqual(fetch.call_count, 3)
 
     def test_no_run_installs_zig(self):
-        lanes = sorted({*batch.available_lanes('main'), *batch.available_lanes('full')} - set(workflow.NO_JOB))
+        lanes = sorted({*batch.available_lanes('main'), *batch.available_lanes('full'), 'android-x86_64'} - set(workflow.NO_JOB))
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
             for tier, only in [('main', ''), ('full', ''), *(('full', lane) for lane in lanes)]:
                 with (self.subTest(host=host, tier=tier, only=only),
@@ -193,9 +217,12 @@ class Setup(unittest.TestCase):
                       patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=host),
                       patch.object(workflow, 'output'), patch('subprocess.run'),
                       patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
+                      patch.object(workflow, 'select_ndk') as ndk,
                       patch.object(workflow, 'install_emscripten'), patch.object(workflow, 'install_seed') as install):
                     workflow.setup('/tools')
                     self.assertEqual(install.called, only not in batch.COMPILER_FREE)
+                    self.assertEqual(ndk.called, host == 'linux-x86_64' and only in (
+                        '', 'native-probes', 'facts-probes', 'android-x86_64'))
                     zig.assert_not_called()
 
     def test_each_machine_gets_the_other_system_s_kits(self):
@@ -305,9 +332,10 @@ class Matrix(unittest.TestCase):
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed,
-                  patch.object(workflow, 'install_emscripten') as emscripten):
+                  patch.object(workflow, 'select_ndk') as ndk, patch.object(workflow, 'install_emscripten') as emscripten):
                 workflow.setup('/tools')
                 self.assertEqual(emscripten.called, shard == 'probes')
+                self.assertEqual(ndk.called, shard == 'probes')
                 seed.assert_not_called()
                 zig.assert_not_called()
                 self.assertEqual(go.called, shard == 'suites')

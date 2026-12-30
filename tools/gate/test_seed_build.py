@@ -886,17 +886,21 @@ class NativeBuild(unittest.TestCase):
 
     def test_without_a_mac_the_worker_installs_linux_and_names_what_it_leaves_out(self):
         consumer, _ = self.transfer()
-        with patch.dict(os.environ, DARWIN_MANIFEST=''), redirect_stdout(io.StringIO()) as out:
+        with patch.dict(os.environ, DARWIN_MANIFEST='', ANDROID_NDK_HOME='/missing-ndk'), redirect_stdout(io.StringIO()) as out:
             binary, _ = verify_switch.import_install(self.root, consumer, 'commit')
             with patch.object(shutil, 'which', return_value=None):
-                line, other = batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'})
+                line, *other = batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'})
             self.assertEqual(batch.unlinked({'lanes': {}}, {'check-docs', 'kova-check'}), [])
         self.assertIn('not run: macOS cross install: no hosted Mac', out.getvalue())
         self.check_driver(binary)
         self.assertFalse((binary.parent / 'kova-runtime' / seed.RUNTIMES['arm64']).exists())
-        self.assertIn('cases other_target; probes cli-build-outputs, static-macho-zero-fill', line)
-        self.assertEqual(other, 'not run, as this machine has no Emscripten: probes page-c-dev, page-c-release, page-run-c, page-tests-c')
-        with patch.object(shutil, 'which', return_value='emcc'):
+        self.assertIn('cases other_target', line)
+        for requirement, probes in [('no macOS archives', ['cli-build-outputs', 'static-macho-zero-fill']),
+                                    ('no Android NDK', ['android-ndk']),
+                                    ('no Emscripten', ['page-c-dev', 'page-c-release', 'page-run-c', 'page-tests-c'])]:
+            for probe in probes:
+                self.assertTrue(any(row.startswith(f'not run: probe {probe}: {requirement}:') for row in other), probe)
+        with patch.object(shutil, 'which', return_value='emcc'), patch.object(build_android, 'toolchain', return_value=True):
             self.assertEqual(batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'}), [])
 
     def test_transfer_uses_bootstrap_assets_and_native_darwin_archives(self):

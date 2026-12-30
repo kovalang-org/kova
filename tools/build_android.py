@@ -23,6 +23,7 @@ import build_darwin
 import build_runtime
 import runtime_entries
 
+NDK_REVISION = '30.0.16248370'
 TARGETS = {'aarch64-linux-android29': 'arm64-v8a', 'x86_64-linux-android29': 'x86_64'}
 LINK = ['-Wl,-z,max-page-size=16384', '-Wl,-z,defs']
 # The heap is private even in a program. Don't change the host's huge-page
@@ -31,7 +32,7 @@ LINK = ['-Wl,-z,max-page-size=16384', '-Wl,-z,defs']
 HEAP = ['-DMI_KOVA_LOCAL_THP=1', '-DMI_NO_THP=1']
 
 
-def toolchain():
+def toolchain(*, required_revision=None):
     host = platform.system().lower()
     pinned = os.environ.get('ANDROID_NDK_HOME') or os.environ.get('ANDROID_NDK_ROOT')
     default = 'Library/Android/sdk' if host == 'darwin' else 'Android/Sdk'
@@ -44,8 +45,12 @@ def toolchain():
         if not properties.is_file() or not (tools.parent / 'sysroot/usr/include').is_dir():
             continue
         revision = re.search(r'^Pkg.Revision\s*=\s*(\d+\.\d+\.\d+)\s*$', properties.read_text(), re.M)
-        if revision and all(os.access(tools / name, os.X_OK) for name in ('clang', 'llvm-ar', 'ld.lld')):
+        if not revision or required_revision and revision[1] != required_revision:
+            continue
+        if all(os.access(tools / name, os.X_OK) for name in ('clang', 'llvm-ar', 'ld.lld')):
             choices.append((tuple(map(int, revision[1].split('.'))), tools))
+    if required_revision and not choices:
+        raise SystemExit(f'expected complete Android NDK {required_revision} at {base}; check the runner image')
     if not choices or max(choices)[0][0] < 28:
         raise SystemExit(f'no complete stable Android NDK r28+ at {base}; set ANDROID_NDK_HOME or ANDROID_NDK_ROOT')
     version, tools = max(choices)
@@ -110,7 +115,7 @@ def release(dest, work):
                         '753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2', work / 'ndk.zip')
     subprocess.run(['unzip', '-q', path, '-d', work], check=True)
     ndk = work / 'android-ndk-r30'
-    if 'Pkg.Revision = 30.0.16248370' not in (ndk / 'source.properties').read_text().splitlines():
+    if f'Pkg.Revision = {NDK_REVISION}' not in (ndk / 'source.properties').read_text().splitlines():
         raise ValueError('wrong Android NDK revision')
     tools = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
     for target in TARGETS:

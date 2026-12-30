@@ -987,21 +987,12 @@ def needs_threads(cfg):
     return bool(set(cfg.get('lanes', ())) & {*THREADED, 'runtime-probes'})
 
 
-def probe_names(flags):
+def probe_selection(flags):
+    """Predict skips from the same declarations as the runner, never from its results."""
     options = dict(flag.split('=', 1) for flag in flags)
-    probes = target_cases().load_probe_runner().discover(ROOT / 'tests/probes', options.get('--filter'),
-                                                        tier=options.get('--tier', 'full'))
-    return [probe.name for probe in probes]
-
-
-def probe_skips(names, kinds=('links-macos', 'emscripten')):
-    """Those of the probes `names` that need what this run lacks: the macOS archives, or an Emscripten SDK."""
     runner = target_cases().load_probe_runner()
-    lacking = {kind for kind in kinds if not runner.ONLY[kind][1]()}
-    if not lacking:
-        return set()
-    return {p.name for p in runner.discover(ROOT / 'tests/probes', None)
-            if any(kind in lacking for kind, _ in p.only)}.intersection(names)
+    probes = runner.discover(ROOT / 'tests/probes', options.get('--filter'), tier=options.get('--tier', 'full'))
+    return [p.name for p in probes], {p.name: why for p, why in runner.platform_skips(probes).items()}
 
 
 def unlinked_cases(paths):
@@ -1012,17 +1003,14 @@ def unlinked_cases(paths):
 
 
 def unlinked(cfg, lanes):
-    """What the `lanes` that run leave out for want of the macOS archives or Emscripten, a line for each; [] if nothing."""
-    parts = []
+    """What the `lanes` that run leave out for want of archives or an SDK, a line for each; [] if nothing."""
+    lines = []
     if {'cases', 'std-pack'} & lanes and (names := unlinked_cases(case_paths(ROOT))):
-        parts.append('cases ' + ', '.join(sorted(names)))
-    names = (probe_names(probe_plan(cfg)[0]) if 'native-probes' in lanes else
-             probe_names([]) if {'facts-probes', 'linux-arm64'} & lanes else [])
-    if macos := probe_skips(names, ('links-macos',)):
-        parts.append('probes ' + ', '.join(sorted(macos)))
-    lines = [f'not run, as no hosted Mac built the macOS archives: {"; ".join(parts)}'] if parts else []
-    if emscripten := probe_skips(names, ('emscripten',)):
-        lines.append(f'not run, as this machine has no Emscripten: probes {", ".join(sorted(emscripten))}')
+        lines.append('not run, as no hosted Mac built the macOS archives: cases ' + ', '.join(sorted(names)))
+    if {'native-probes', 'facts-probes', 'linux-arm64'} & lanes:
+        flags = probe_plan(cfg)[0] if 'native-probes' in lanes else []
+        _, skipped = probe_selection(flags)
+        lines.extend(f'not run: probe {name}: {why}' for name, why in skipped.items())
     return lines
 
 
@@ -1438,7 +1426,7 @@ def batch(g):
         checks['check-docs'] = docs
     if 'native-probes' in runs:
         flags, every = probe_plan(cfg)
-        names = probe_names(flags)
+        names, skipped = probe_selection(flags)
         # A slot for each probe it runs at once: a command's scope gets an even share of the CPUs, and a probe's
         # 150 s wall limit needs about a CPU (a case's limits suit a third). Holding one, on a 4-CPU runner beside
         # three other commands, 6 of 118 probes ran out of time.
@@ -1447,7 +1435,7 @@ def batch(g):
                                        f'--jobs={CASE_JOBS}', f'--timings={probe_timings}', *flags],
             cwd=ROOT, cpus=CASE_JOBS, env={'KOVA_PROBE_RELEASE': str(kova)}, evidence=(probe_timings,),
             validate=partial(verdicts.probe_receipts, timings=probe_timings, names=names, every=every,
-                             skipped=probe_skips(names)))
+                             skipped=skipped))
     if 'native-accept' in runs:
         verify = ['--verify-lowered'] if verify_lowered(cfg, 'native-accept') else []
         for tier, flags in [('dev', []), ('release', ['--release'])]:
@@ -2051,8 +2039,8 @@ def route_checks(g, kova, checks, runs, check_paths):
             step = g.run(lane, mode, argv, kind=kind, cpus=jobs, prepare=prepare, evidence=(receipt,) if receipt else ())
             errors = step.errors()
             if timings:
-                errors += verdicts.probe_receipts(step.summary, timings, probe_names([]), every=True,
-                                                  skipped=probe_skips(probe_names([])))
+                names, skipped = probe_selection([])
+                errors += verdicts.probe_receipts(step.summary, timings, names, every=True, skipped=skipped)
                 if timings.is_file():
                     shutil.copy2(timings, g.artifacts / lane / 'probes.tsv')
             if not errors and lane == 'core':

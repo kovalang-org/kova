@@ -2,8 +2,6 @@
 # Run a command on a hosted Linux runner with a fresh Android device.
 set -euo pipefail
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
-export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
-export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
 sudo chmod a+rw /dev/kvm
 # Cache only downloads. Verify even a cache hit, and extract into a fresh SDK tree.
 repo=https://dl.google.com/android/repository

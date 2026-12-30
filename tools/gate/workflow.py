@@ -210,11 +210,24 @@ def setup(directory, *, archive=False):
     shard = os.environ.get('SHARD')
     if (not shard or shard == 'bootstrap') and development_roles(only):
         install_seed()
+    probes = only in ('native-probes', 'facts-probes') or not only and (not shard or shard == 'probes')
+    if host_target() == 'linux-x86_64' and (probes or only == 'android-x86_64'):
+        select_ndk()
     if host_target() == 'linux-x86_64' and needs_emscripten(only, shard):
         install_emscripten(directory)
     if only in ('runtime-conformance', 'android-x86_64') or not shard_needs_go(shard):
         return 0
     return install_go(directory)
+
+
+def select_ndk():
+    # The image pins r27 even with the release NDK installed alongside it.
+    import build_android
+    ndk = Path(os.environ['ANDROID_HOME']) / 'ndk' / build_android.NDK_REVISION
+    os.environ['ANDROID_NDK_HOME'] = str(ndk)
+    build_android.toolchain(required_revision=build_android.NDK_REVISION)
+    for key in ('ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT'):
+        output('GITHUB_ENV', f'{key}={ndk}')
 
 
 def install_go(directory):
