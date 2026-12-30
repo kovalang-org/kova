@@ -236,6 +236,9 @@ const Reader = struct {
     comp: *aro.Compilation,
     tree: *const aro.Tree = undefined,
     table: Table,
+    /// Append record enums after macro shadowing: renamed swaps the last
+    /// constant into each hole, so adding them earlier can reorder unrelated names.
+    record_enums: std.ArrayList(Node.Index) = .empty,
     /// The typedef that names each anonymous struct or union, by the record's name.
     named_by: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// While a record's field is read: the name and the C a struct or union with no name of
@@ -406,7 +409,7 @@ const Reader = struct {
                 if (anon != null and std.mem.eql(u8, anon.?, name)) try r.record(td.qt, name, name, i);
             },
             .struct_decl, .union_decl => |c| try r.recordDecl(i, c),
-            .enum_decl => |c| try r.enumConstants(i, c),
+            .enum_decl => |c| try r.enumConstants(i, c, &.{}),
             .variable => |v| {
                 if (std.mem.eql(u8, comp.getSource(i.loc(tree).id).path, probe_path)) continue;
                 const name = tree.tokSlice(v.name_tok);
@@ -477,9 +480,10 @@ const Reader = struct {
 
     fn recordDecl(r: *Reader, i: Node.Index, c: Node.ContainerDecl) error{ OutOfMemory, WriteFailed }!void {
         // Aro nests these declarations under the enclosing record, even an
-        // anonymous one. In C their tags are visible at file scope too.
+        // anonymous one. Its members don't introduce a scope for tags or enumerators.
         for (c.fields) |node| switch (node.get(r.tree)) {
             .struct_decl, .union_decl => |nested| try r.recordDecl(node, nested),
+            .enum_decl => try r.record_enums.append(r.arena, node),
             else => {},
         };
         const rec = c.container_qt.getRecord(r.comp) orelse return;
@@ -563,7 +567,7 @@ const Reader = struct {
         };
     }
 
-    fn enumConstants(r: *Reader, i: Node.Index, c: Node.ContainerDecl) !void {
+    fn enumConstants(r: *Reader, i: Node.Index, c: Node.ContainerDecl, shadowed: []const []const u8) !void {
         const comp = r.comp;
         if (c.container_qt.get(comp, .@"enum")) |e| if (!e.isAnonymous(comp) and e.tag != null) {
             // By its name: Aro writes an enum of a fixed type as `enum small: unsigned char`.
@@ -576,7 +580,9 @@ const Reader = struct {
             };
             const v = r.tree.value_map.get(node) orelse continue;
             const n = v.toInt(i128, comp) orelse continue;
-            try r.table.constants.put(r.arena, r.tree.tokSlice(field.name_tok), .{
+            const name = r.tree.tokSlice(field.name_tok);
+            if (r.table.macros.get(name)) |m| if (!m.function_like and named(shadowed, name)) continue;
+            try r.table.constants.put(r.arena, name, .{
                 .value = .{ .int = n },
                 .at = r.where(node),
                 .kind = .enumerator,
@@ -802,6 +808,7 @@ const Reader = struct {
         r.tree = &tree;
         try r.decls();
         try r.renamed(names, probed.items, probe_start);
+        for (r.record_enums.items) |i| try r.enumConstants(i, i.get(&tree).enum_decl, names);
         try r.macroValues(probed.items);
         return probed.items;
     }

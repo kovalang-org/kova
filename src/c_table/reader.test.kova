@@ -1127,3 +1127,64 @@ test "a macro hides a variable or enumerator even if it has no constant value" {
     testing::expect(t.globals().len() == 0)
     testing::expect(t.constants().len() == 0)
 }
+
+test "record enums have file scope except inside a callback prototype" {
+    let text = r"""
+        struct a {
+            enum e { VALUE = 23 } item;
+            union { enum { OTHER = VALUE + 1 } number; } extra;
+            void (*call)(enum hidden { PRIVATE });
+        };
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    testing::expect(t.enums().len() == 1 && t.constants().len() == 2)
+    t.expect_int("VALUE", 23, 0)
+    t.expect_int("OTHER", 24, 0)
+    let item: Field = t.named(t.records(), "struct a").fields[0]
+    t.expect_text(item.name, "item")
+    let tag: IntType = t.integer(t.named(t.enums(), "enum e").type_)
+    testing::expect(t.integer(item.type_).bits == tag.bits)
+}
+
+test "a macro hiding a record enumerator leaves existing constants in order" {
+    let text = r"""
+        void callback(enum local { PRIVATE });
+        typedef struct {
+            enum wide : unsigned long long previous;
+            union {
+                enum wide : unsigned long long { HIGH = 0xffffffffffffffffULL } current;
+                struct { enum tiny : signed char { LOW = -4, HIDDEN, RUNTIME } codes[3]; } items[4];
+            } data;
+        } Container;
+        enum { FIRST = LOW + sizeof(int), SECOND };
+        #define HIDDEN 7
+        int read_value(void);
+        #define RUNTIME read_value()
+        """
+    let t: Table = try Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["HIDDEN", "RUNTIME"]),
+        ..
+    }.read()
+    testing::expect(t.errors().len() == 0)
+    t.expect_int("HIGH", u64.MAX, 0)
+    t.expect_int("LOW", u64.MAX - 3, -1)
+    t.expect_int("FIRST", 0, 0)
+    t.expect_int("SECOND", 1, 0)
+    t.expect_int("HIDDEN", 7, 0)
+    let tiny: IntType = t.integer(t.named(t.enums(), "enum tiny").type_)
+    testing::expect(tiny.bits == 8 && tiny.signed)
+    let wide: IntType = t.integer(t.named(t.enums(), "enum wide").type_)
+    testing::expect(wide.bits == 64 && !wide.signed)
+    testing::expect(t.enums().len() == 2 && t.constants().len() == 5)
+    t.expect_text(t.constants()[0].name, "FIRST")
+    t.expect_text(t.constants()[1].name, "SECOND")
+}
