@@ -101,7 +101,7 @@ def switch_and_merge(root, compiler):
         if clean:
             env['XDG_CACHE_HOME'] = str(root / 'fresh' / stage / command)
         elif stage == 'merge' and command == 'build':
-            # Reporting on the switch itself would disable executable patches.
+            # Keep the same invocation key across the switch: the report is part of it.
             env['KOVA_INTERNAL_REUSE_REPORT'] = '1'
         result = subprocess.run([compiler, command, '.'], cwd=root, env=env, capture_output=True)
         assert not result.returncode, (stage, command, result.stderr)

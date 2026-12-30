@@ -1,5 +1,4 @@
-"""Runs kova as a user does, with no internal variable: those of the lanes turn the reuse of an unchanged build off, so
-nothing else has that and kept code side by side."""
+"""Exercise executable receipts beside kept code, including plain builds without a reuse report."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 import platform

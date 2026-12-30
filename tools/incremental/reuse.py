@@ -8,6 +8,7 @@ must end alike: exit code, output, rewritten sources, verdicts, products byte fo
 function. Reuse must also be real: a command that starts over, or a mode that reuses too little, fails.
 
 modes:
+  receipts      Linux builds after an edit under cmd/ and with a dependency, at the usual reuse threshold
   directed      fixed build regressions for edits to dependencies and generated code
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
@@ -2189,6 +2190,63 @@ def cases(kova, only, work, blank=False, **_):
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
 
+def receipts(lanes):
+    """Keep the cache, executable and working directory across the edit. Only observe the build."""
+    for target in ('cmd/show', '.'):
+        with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
+            root = Path(folder)
+            project = root / 'project'
+            app = project / 'app'
+            # Keep code at the normal threshold without making the compiler check a large program.
+            steps = '\n'.join(f'pub fn step{i}(n: u8) u8 {{\n    return n +% {i}\n}}\n' for i in range(4))
+            calls = ' +% '.join(f'lib::step{i}(n)' for i in range(4))
+            main = f'import lib\n\nfn main() u8 {{\n    let n: u8 = value()\n    return {calls}\n}}\n'
+            pad = '\n// ' + 'a' * 70000 + '\n'
+            lib = 'name = "lib"\nversion = "0.1.0"\n'
+            if target == '.':
+                put(project / 'lib', {'kova.toml': lib, 'src/steps.kova': steps})
+                put(app, {'kova.toml': 'name = "app"\nversion = "0.1.0"\n\n[deps]\nlib = { path = "../lib" }\n',
+                          'src/main.kova': main + pad})
+            else:
+                put(app, {'kova.toml': lib, 'src/steps.kova': steps + pad, 'cmd/show/main.kova': main})
+            source = app / ('src' if target == '.' else target) / 'value.kova'
+            source.write_text('fn value() u8 {\n    return 1\n}\n')
+            env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')}
+            env.update(XDG_CACHE_HOME=str(root / 'cache'), KOVA_INTERNAL_REUSE_REPORT='1')
+
+            def build(*flags):
+                code, out, err = bounded([lanes.kova, 'build', *flags, target], cwd=app, env=env)
+                products = tree(app / 'kova-out')
+                return Result({'exit': code, 'output': out, 'diagnostics': REPORT.sub('', err),
+                               'sources': tree(project), 'products': products}, ''.join(REPORT.findall(err)))
+
+            first = build()
+            source.write_text('fn value() u8 {\n    return   2\n}\n')
+            edited = tree(project)
+            warm = build()
+            put(project, edited)  # undo any rewrites and remove the product before the clean build
+            clean = build('--no-cache')
+            wrong = differences(clean, warm)
+            executable = 'dev/app' if target == '.' else 'dev/show'
+            for label, result in (('first', first), ('clean', clean)):
+                product = result.parts['products'].get(executable)
+                if result.parts['exit'] or not isinstance(product, bytes) or not product:
+                    wrong.append(f'{label} build failed to produce {executable}: ' + result.parts['diagnostics'])
+            if first.parts['products'].get(executable) == clean.parts['products'].get(executable):
+                wrong.append('the edit did not change the executable')
+            if clean.parts['sources'].get(str(source.relative_to(project))) != b'fn value() u8 {\n    return 2\n}\n':
+                wrong.append('the clean build did not format the edit')
+            counts = counted(warm.report)
+            if 'reuse: receipt: sources changed\n' not in warm.report:
+                wrong.append('no receipt checked the edited sources')
+            if not counts['sliced'] or counts['full'] or not counts['linked']:
+                wrong.append('expected a slice that links kept code: ' + warm.report)
+            lanes.say(f'receipts: build {target}: {counts["linked"]} definitions linked, {counts["compiled"]} compiled')
+            if wrong:
+                lanes.failed += 1
+                lanes.say(f'FAIL receipts: build {target}', *wrong)
+
+
 def itself(kova, work):
     """Whether the proof that the clean checks here ask for holds for the compiler's own sources."""
     root = Path(tempfile.mkdtemp(dir=work))
@@ -2451,8 +2509,8 @@ MODES = {'methods': (methods, 4, 0), 'directed': (directed, None, 0), 'written':
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
          'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'names': (names, None, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
 
-# What holds the proof that the clean checks ask for against something else than edits.
-PROOFS = ('questions', 'itself')
+# Standalone comparisons outside the matrix of commands and stores.
+PROOFS = ('questions', 'itself', 'receipts')
 
 
 def main(argv=None):
@@ -2468,6 +2526,13 @@ def main(argv=None):
     parser.add_argument('--names', type=int, default=0, metavar='N', help='compare what the names mean too, in N files of each edited program, one at a time (the mode names: 2)')
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args(argv)
+    if sys.platform != 'linux':
+        modes = [mode for mode in args.modes if mode.partition('=')[0] != 'receipts']
+        if modes != args.modes:
+            print('receipts: not run: only Linux reuses the executable')
+        if not modes:
+            return 1
+        args.modes = modes
     commands = [command for command in args.commands.split(',') if command]
     if not commands or set(commands) - set(COMMANDS):
         parser.error('no command reuses yet: name some with --commands' if not commands else 'unknown command')
@@ -2492,6 +2557,10 @@ def main(argv=None):
             lanes = Lanes(args.kova.resolve(), commands, work, args.jobs, chain=args.chain, names=args.names or (name == 'names') * 2, seed=seed, ways=ways, verbose=args.verbose, repeat=repeat)
             if name == 'alone':
                 alone(lanes, args.kova.resolve(), args.only, work)
+                failed += lanes.failed
+                continue
+            if name == 'receipts':
+                receipts(lanes)
                 failed += lanes.failed
                 continue
             if name == 'questions':

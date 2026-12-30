@@ -1126,7 +1126,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if selected('reuse'):
         if reuse_lanes():
             # The native target lanes and --only run the full three-command matrix.
-            modes = REUSE_QUICK if only else ('directed', '--commands=build')
+            modes = REUSE_QUICK if only else ('receipts', 'directed', '--commands=build')
             add('reuse', extra.get('reuse', '--only=reuse'), [*heavy, sys.executable, '-B', str(REUSE), dev, *modes],
                 validate=lambda lines: [error] if (error := require(lines, 'reuse: passed')) else [])
         elif only == 'reuse':

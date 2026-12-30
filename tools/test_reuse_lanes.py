@@ -86,6 +86,29 @@ class ReuseLanesTest(unittest.TestCase):
             self.assertEqual(lanes.failed != 0, any(line.startswith(('STALE ', 'FAIL ')) for line in printed.getvalue().splitlines()))
             return printed.getvalue() if lanes.failed else ''
 
+    def test_receipts_alone_cannot_pass_on_a_host_without_them(self):
+        with patch.object(sys, 'platform', 'darwin'), contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertNotEqual(reuse.main(['kova', 'receipts', '--seed=1']), 0)
+        self.assertNotIn('reuse: passed', printed.getvalue())
+
+    def test_receipts_need_a_changed_executable_even_when_both_builds_agree(self):
+        def build(argv, *, cwd, env):
+            source = next(cwd.rglob('value.kova'))
+            source.write_text(source.read_text().replace('return   ', 'return '))
+            product = cwd / 'kova-out/dev' / ('app' if argv[-1] == '.' else 'show')
+            product.parent.mkdir(parents=True, exist_ok=True)
+            product.write_bytes(b'unchanged')
+            return 0, '', ('reuse: receipt: sources changed\n'
+                           'reuse: slice: 1 of 2 files, 1 of 2 declarations; 5% of the text\n'
+                           'reuse: linked 5 of 7 definitions\n')
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(reuse, 'bounded', build):
+            lanes = reuse.Lanes('kova', ['build'], folder, 1)
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                reuse.receipts(lanes)
+            self.assertEqual(lanes.failed, 2)
+            self.assertEqual(printed.getvalue().count('the edit did not change the executable'), 2)
+
     def test_a_right_compiler_passes(self):
         for command in reuse.COMMANDS:
             self.assertEqual(self.failures('', command), '')

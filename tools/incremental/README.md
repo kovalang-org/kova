@@ -2,7 +2,7 @@
 
 The development compiler reuses the executable of an unchanged program, which `full`'s `build-pairs` lane checks with [program_pairs.py](program_pairs.py). A store of single functions is being added to it; [reuse.py](reuse.py) checks that.
 
-Any `KOVA_INTERNAL_*` variable turns the reuse of an unchanged build off, so no lane that sets one sees it beside kept code. What concerns it belongs in the probe [kept-programs](../../tests/probes/kept-programs/kept-programs.py), which runs the plain commands as users do.
+The `receipts` comparison keeps the working directory, executable and cache across an edit. It sets only `KOVA_INTERNAL_REUSE_REPORT` among the internal variables: any other one disables the executable receipt. The report must show that the receipt saw the changed sources and the build linked kept code. The [kept-programs probe](../../tests/probes/kept-programs/kept-programs.py) also runs plain commands without the report.
 
 ## Functions reused from a store against clean commands
 
@@ -10,6 +10,7 @@ Any `KOVA_INTERNAL_*` variable turns the reuse of an unchanged build off, so no 
 
 | Mode | Compares | Runs in |
 |---|---|---|
+| `receipts` | On Linux, change a body and leave it unformatted, under `cmd/` and in a package importing a path dependency. Compare each build to `--no-cache` at the ordinary size threshold. | `fast`, `fast --only reuse`, native Linux and `build-pairs` |
 | `directed` | The kit with and without C, fixed changes to imports, aliases, defaults, field keys and generated methods, a type that calls C on cleanup, and the last use of a hash going away | `fast`, with `build` |
 | `written` | Written edits, most of them of one program that has every kind of generated code ([reuse_programs.py](reuse_programs.py), [kit](kit)): interface methods moved, dropped and reordered, imports of same-named modules swapped, values and layouts behind other declarations, lines moved, C headers, a serialized field's key, what an image needs of the runtime for some of its code, errors found only in an instance. Then the small programs of [index_programs.py](index_programs.py), each with an edit whose effect on another body is hard to see, and of [far_programs.py](far_programs.py), where the edit is two steps away from the declaration that must hear of it, and edits after edits in two worktrees, with the store replaced or damaged between them | `fast --only reuse` and the `main` arm64 Linux and macOS lanes |
 | `programs=N` | N generated programs, four random changes each | the same with 4 programs from seed 1; `build-pairs` with 150 |
@@ -44,7 +45,7 @@ A check by the index leaves out a body on the ground that an edit can reach it o
 
 [replay_commits.py](replay_commits.py) measures how often that is enough for real edits: it replays the last commits of a repository, one or more at a time or file by file, and says how many checks were of a part, what each cost against a clean one, and what sent the others to a check of everything.
 
-`fast` compares the products of 17 edits in five programs. `fast --only reuse` runs the broader comparisons, including `check` and `test`, as do the native lanes on `main`.
+`fast` runs `directed` and `receipts` with `build`. `fast --only reuse` runs the broader comparisons, including `check` and `test`, as do the native lanes on `main`.
 
 `check`, `build` and `test` reuse a store, and `run` that of `build`. Those in `USED_BY` in [reuse.py](reuse.py) have their lanes on. `run` isn't there, as it makes the image that `build` makes and `test` starts one the same way: `--commands=run` runs it. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
