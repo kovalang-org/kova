@@ -206,7 +206,8 @@ class Routing(unittest.TestCase):
     def test_gate_lanes_name_their_reasons_and_full_takes_all(self):
         lanes = t.gate_lanes(Diff(('src/opt/a.kova', 'src/opt/b.kova', 'docs.md')))
         self.assertEqual(lanes, {'native-probes': ['lowering, optimiser or native (src/opt/a.kova, +1 more)'],
-                                 'value-fuzz': ['compiler implementation (src/opt/a.kova, +1 more)']})
+                                 'value-fuzz': ['compiler implementation (src/opt/a.kova, +1 more)'],
+                                 'source-fuzz': ['compiler implementation (src/opt/a.kova, +1 more)']})
         self.assertEqual(t.gate_lanes(Diff(('README.md',))), {})
         self.assertEqual(set(t.gate_lanes(None, full=True)), {*t.GATE_TRIGGERED, *t.FULL_ONLY})
         for route in t.ROUTES:
@@ -1114,6 +1115,20 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('value-fuzz', steps(Diff((path,)))[0])
                 self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
         self.assertNotIn('value-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
+
+    def test_damaged_source_files_run_in_fast_for_mutator_changes_in_main_for_compiler_changes(self):
+        path = 'tools/soundness/source_fuzz.py'
+        validate = steps(Diff((path,)))[0]['source-fuzz'].validate
+        self.assertTrue(validate(['source-fuzz: seeds 0..4: 5 passed, 0 failed']))
+        n = t.FAST_SOURCE_COUNT
+        self.assertFalse(validate([f'source-fuzz: seeds 0..{n - 1}: {n} passed, 0 failed']))
+        self.assertIn('source-fuzz', t.gate_lanes(Diff((path,))))
+        for path in ('src/lexer/a.kova', 'src/parser/a.kova', 'src/checker/a.kova'):
+            with self.subTest(path):
+                self.assertNotIn('source-fuzz', steps(Diff((path,)))[0])
+                self.assertIn('source-fuzz', t.gate_lanes(Diff((path,))))
+        self.assertNotIn('source-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
+        self.assertEqual(list(steps(Diff(('src/lexer/a.kova',)), only='source-fuzz')[0]), ['source-fuzz'])
 
     def test_a_few_functions_of_many_features_run_in_fast_for_generator_and_checker_changes(self):
         for path in ('tools/soundness/mixed.py', 'tools/soundness/mixed_lets.py', 'src/parser/a.kova', 'src/checker/a.kova'):
@@ -2279,7 +2294,7 @@ class GatePlan(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in lines[1:-1]],
                          ['python-tests', 'kova-check', 'case-containment', 'case-classes', 'value-fuzz', 'core',
                           'native-probes', 'cases', 'cases-diagnostics', 'checking-heap', 'linux-arm64', 'macos-arm64',
-                          'browser-wasm', 'difftest', 'check-docs', 'c-table-parity'])
+                          'browser-wasm', 'difftest', 'source-fuzz', 'check-docs', 'c-table-parity'])
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
         self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, mixed-fuzz, facts-matrix, release-compile, facts-probes, facts, '
                                     'sanitized-runtime, written-static, core-acceptance, core-lox, hand-probes, '

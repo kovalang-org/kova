@@ -134,14 +134,14 @@ SUMMARY = re.compile(
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
     rf'facts census:|CLI smoke:|lsp:|difftest:|{BROWSER_PREFIXES}|'
     r'tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
-    r'fuzz:|value-fuzz:|known_answers:|ordinary:|mixed:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
+    r'fuzz:|value-fuzz:|source-fuzz:|  replay: python3 tools/soundness/source_fuzz|known_answers:|ordinary:|mixed:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|wasm-gap:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
 # The compiler met something it can't check yet. The program may be right, so no
 # snapshot may record it and no log may hold it.
 UNCHECKED = '[cannot-check]'
 # The lines of a failed command's log that say why, for the excerpt test.py and batch.py print.
-FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
+FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|replay: python3 tools/soundness/source_fuzz|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
                      r'(?:thread \d+ )?panic|Traceback|fatal:|.*\bfailed\b)')
 
 
@@ -170,6 +170,12 @@ def require(lines, pattern, ok=lambda _: True, *, candidates=None):
     if not ok(matches[0]):
         return f'red verdict: {matches[0][0]}'
     return None
+
+
+def source_fuzz(lines, start, count):
+    expected = rf'source-fuzz: seeds {start}\.\.{start + count - 1}: {count} passed, 0 failed'
+    error = require(lines, expected, candidates='source-fuzz: seeds ')
+    return [error] if error else []
 
 
 def runtime_conformance(targets, lines):

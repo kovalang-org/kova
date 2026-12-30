@@ -16,7 +16,7 @@ from test_verdicts import sequential
 
 t = routing()
 SHA = 'c' * 40
-PATHS = ('src/opt/a.kova',)  # main also runs native-probes and value-fuzz
+PATHS = ('src/opt/a.kova',)  # main also runs native-probes, value-fuzz and source-fuzz
 
 
 def setUpModule():
@@ -78,7 +78,7 @@ class Reuse(unittest.TestCase):
         self.assertNotIn('python-tests', reused)
         self.assertNotIn('checking-heap', reused)
         self.assertIn('core', reused)
-        for lane in ('native-probes', 'value-fuzz'):
+        for lane in ('native-probes', 'value-fuzz', 'source-fuzz'):
             self.assertNotIn(lane, reused)
 
     def test_a_main_that_a_runtime_change_routed_lends_its_conformance_run(self):

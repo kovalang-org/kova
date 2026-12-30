@@ -13,8 +13,8 @@
          written-static lanes), the documentation examples after a compiler change (main's check-docs
          lane), the runtime's C suite beyond
          this machine (main's runtime-conformance lane, on each CI machine), the self-checking programs
-         but after a change to their generator (main's value-fuzz lane), the differential, the fuzzers and
-         the native probes. fast notes each one the change routes, and --only STEP runs it by hand. A commit
+         and the damaged source files but after a change to their generator (main's value-fuzz and source-fuzz
+         lanes), the differential, the fuzzers and the native probes. fast notes each one the change routes, and --only STEP runs it by hand. A commit
          that adds to fast or widens a step states the step's measured cost and what it catches that the
          scheduled runs would catch too late (tools/gate/README.md, "Working-tree checks"). It runs on a Mac and on arm64
          Linux too, its cases as that machine's lane's passes; what checks x86-64 Linux alone says it didn't run.
@@ -69,6 +69,7 @@ import uuid
 #   fast    `fast`: extra checks: 'api' (std/API.txt), 'std-docs' (std doc coverage and links),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
+#           'source-fuzz' (soundness/source_fuzz.py, FAST_SOURCE_COUNT damaged files: a change to the mutator itself),
 #           'mixed-fuzz' (soundness/mixed.py, a few functions of each area with a fixed seed: a change of the language
 #           that its programs or kits don't follow, or of the generator),
 #           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of the changed and routed
@@ -205,7 +206,7 @@ ROUTES = (
           fast=frozenset({'record-cost'}), python=('tools',)),
     Route('order lane', r'tools/incremental/(?:orders|reuse|kit/)', fast=frozenset({'orders'}), python=('tools',)),
     Route('compiler implementation', r'(?:src/|cmd/|c\.h$|kova\.toml$)',
-          hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
+          hand=frozenset({'docs'}), gate=frozenset({'value-fuzz', 'source-fuzz'})),
     # Standalone formatter examples: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost|src/(?:lexer|parser|ast|doc)|cmd/kova_format)/',
           fast=frozenset({'selfhost'})),
@@ -257,6 +258,8 @@ ROUTES = (
           python=('tools/soundness',), gate=frozenset({'value-fuzz'})),
     Route('self-checking programs', r'tools/soundness/(?:value_fuzz\.py$|declines/)', fast=frozenset({'value-fuzz'}),
           gate=frozenset({'value-fuzz'})),
+    Route('damaged source files', r'tools/soundness/source_fuzz\.py$', fast=frozenset({'source-fuzz'}),
+          gate=frozenset({'source-fuzz'})),
     Route('programs of many features', r'tools/soundness/mixed\w*\.py$', fast=frozenset({'mixed-fuzz'})),
     # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
     # The independent check baseline binds the entire case, including its snapshot.
@@ -391,7 +394,7 @@ GATE_ALWAYS = ('python-tests', 'kova-check',
                'macos-arm64', 'browser-wasm', 'c-table-parity')
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
-                  'ownership-fuzz', 'value-fuzz', 'lsp', 'tls-suites', 'bench', 'runtime-conformance')
+                  'ownership-fuzz', 'value-fuzz', 'source-fuzz', 'lsp', 'tls-suites', 'bench', 'runtime-conformance')
 FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'mixed-fuzz', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k',
              'std-pack', 'std-pack-diff', 'wasm-gap')
@@ -430,6 +433,7 @@ LANE_PATHS = {
     'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
     'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',
     'value-fuzz': r'tools/soundness/(?:(?:value_fuzz|known_answers|state_fuzz|state_gen)\.py$|declines/|state_kit/)',
+    'source-fuzz': r'tools/soundness/source_fuzz\.py$',
     'mixed-fuzz': r'tools/soundness/mixed\w*\.py$',
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
@@ -455,7 +459,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import DIFFTEST, MIXED, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
+from verdicts import DIFFTEST, MIXED, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require, source_fuzz  # noqa: E402
 import compiler_package  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
@@ -504,6 +508,7 @@ FAST_VALUE_JOBS = 6
 # What `fast` compares with the std packs and without: packages whose tests link much of std's code, and `hello`, a
 # program, for the images `build` and `run` make. `full` runs every case.
 PACK_SAMPLE = ('hello', 'http_panics', 'release_std_shared_bodies', 'tls12')
+FAST_SOURCE_COUNT = 1000  # damaged files, from seed 0
 FAST_MIXED = ('--seed', '1', '--count', '24', '--modes', 'test')  # functions of each area
 # The routes' `hand` checks, each sampling or sweeping cases the change didn't touch: what it covers, where the
 # scheduled main run covers it, the --only step that runs it in `fast`, and what that runs. fast notes the ones the
@@ -675,7 +680,8 @@ PYTHON_ONLY = {python_step(folder): folder for folder in python_suites(None, ful
 NATIVE_STEPS = {
     'compiler-build', 'compiler-tests', 'playground', 'reuse', 'orders', 'record-cost', 'test-passes',
     'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'lsp', 'difftest',
-    'core', 'probes', 'std-check', 'std-docs', 'std-pack-diff', 'value-fuzz', 'mixed-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS,
+    'core', 'probes', 'std-check', 'std-docs', 'std-pack-diff', 'value-fuzz', 'source-fuzz', 'mixed-fuzz', 'c-table-parity',
+    *SUPPLEMENTAL, *TARGETS,
 }
 FAST_ONLY = sorted({
     *NATIVE_STEPS, *PYTHON_ONLY, *LINTS, 'private-refs', 'probe-c', 'cread-archive', 'runtime-conformance',
@@ -1151,6 +1157,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/value_fuzz.py'), 'run',
              '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', dev,
              '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
+    if selected('source-fuzz'):
+        add('source-fuzz', extra.get('source-fuzz', '--only=source-fuzz'),
+            [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/source_fuzz.py'), '--count', str(FAST_SOURCE_COUNT),
+             '-j', '4', '--kova', dev, '--out', str(scratch / 'source-fuzz')],
+            validate=lambda lines: source_fuzz(lines, 0, FAST_SOURCE_COUNT))
     if selected('mixed-fuzz'):
         add('mixed-fuzz', extra.get('mixed-fuzz', '--only=mixed-fuzz'),
             [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/mixed.py'), 'run', *FAST_MIXED, '-j', '4',
@@ -1372,6 +1383,7 @@ def tally(lines):
             (r'difftest: (\d+) seeds', lambda m: f'{m[1]} seeds'),
             (r'value-fuzz: generator \S+, seeds \S+: (\d+) programs, (\d+) passed, (\d+) declined',
              lambda m: f'{m[2]} passed, {m[3]} known declines of {m[1]}'),
+            (r'source-fuzz: seeds \S+: (\d+) passed', lambda m: f'{m[1]} files'),
             (r'mixed: seed \d+: (\d+) functions run', lambda m: f'{m[1]} functions'),
             # The docs step also runs Python fixtures; keep its corpus block count.
             (r'check_docs: \d+ files, (\d+) blocks checked, 0 failed', lambda m: f'{m[1]} blocks'),

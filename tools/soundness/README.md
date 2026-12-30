@@ -108,6 +108,16 @@ Every name a generated function declares is read, and every `var` and `mut` chan
 
 A cause worth keeping becomes a hand probe (`probes/fz_*.kova`).
 
+## Damaged source files
+
+The tools above write well-formed programs. `source_fuzz.py` takes the files of `tests/cases`, damages each in one to eight places (words and marks deleted, repeated, swapped, replaced or taken from another case, or the rest of the file cut off) and gives it to `kova check`, which may accept or reject it. A signal, an exit status other than 0 and 1, a panic, a message that says kova has a bug, or a check that takes 20 seconds fails.
+
+```sh
+"$H" cases -- python3 source_fuzz.py --start 0 --count 20000 -j 3 --kova "$KOVA" --out "$OUT"
+```
+
+A failure prints its seed and the command that replays it, and saves the damaged file in `OUT`. A seed gives the same file only with the same `tests/cases`, so run the replay command from the repository root at the commit that failed. If the temporary compiler has been removed, set `--kova` to a build of that commit. `tools/test.py` runs it in `main` and `full` from a seed that moves each day, and in `fast` after a change to the script ([check descriptions](../gate/README.md#checks)).
+
 ## Programs of many features
 
 The tools above mostly look at one feature at a time, and bugs hide where two meet: a view of an item that the function's own iterator yields, given to a task, or an operand that a later operand's call changes. `mixed.py` writes valid functions in which they meet, runs each in development, with `--release` and with `--sanitize`, and compares it with what a model of it gives. Its areas: `sync` (locks, `hold`, tasks; also with `--sanitize=thread`), `calls` (anonymous functions, iterators, functions of its own), `lets` (every `let` from every kind of source), `operands` (an operand kept while a later one changes its place) and `drops` (parts of a loop's item moved on some paths). `mixed.py --help` says what each compares and what counts as a find.

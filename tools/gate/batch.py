@@ -711,7 +711,7 @@ STAGES = (
                               'core', 'native-probes', 'facts-probes', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'hand-probes', 'tls-suites', 'native-accept',
-                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'browser-wasm', 'wasm-gap', 'bench', 'difftest', 'check-docs', 'facts-value',
+                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'browser-wasm', 'wasm-gap', 'bench', 'difftest', 'source-fuzz', 'check-docs', 'facts-value',
                               'runtime-conformance', 'c-table-parity', 'build-pairs', 'lsp', *STD_CASES)),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
@@ -787,6 +787,9 @@ VALUE_FUZZ_SEEDS = f'0..{VALUE_FUZZ_COUNT - 1}'
 VALUE_FUZZ_CHUNKS = 2
 VALUE_FUZZ_DAY = 100_000  # seeds a day: far more than the chunks reach
 VALUE_FUZZ_STRIDE = VALUE_FUZZ_DAY // VALUE_FUZZ_CHUNKS  # seeds between chunks, which run side by side
+# Damaged source files, from the day's seed of the self-checking programs.
+SOURCE_FUZZ_COUNT = 5_000
+SOURCE_FUZZ_FULL_COUNT = 50_000
 # `full`'s ownership chunks run side by side, each from its own seed: five minutes reach a few thousand.
 OWNERSHIP_FUZZ_STRIDE = 1_000_000
 
@@ -892,6 +895,8 @@ def plan(cfg):
         f'{VALUE_FUZZ_CHUNKS} chunks of five minutes side by side, from seeds '
         + ', '.join(str(start + i * VALUE_FUZZ_STRIDE) for i in range(VALUE_FUZZ_CHUNKS)) if full
         else f'seeds {VALUE_FUZZ_SEEDS}'))
+    rows['source-fuzz'] = triggered('source-fuzz', f'{SOURCE_FUZZ_FULL_COUNT if full else SOURCE_FUZZ_COUNT} '
+                                    f'damaged source files, from seed {start}')
     rows['mixed-fuzz'] = triggered('mixed-fuzz', 'random functions in which features meet, against a model, seed '
                                    f'{cfg.get("mixed_seed", 0)}')
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
@@ -1017,7 +1022,7 @@ CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap'
 CANDIDATE_LANES = {
     'kova-check', 'difftest', 'browser-wasm', 'wasm-gap', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
     'native-accept', 'bench', 'tls-suites', 'build-pairs', 'hand-probes', 'ownership-fuzz',
-    'value-fuzz', 'mixed-fuzz', 'lsp', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
+    'value-fuzz', 'source-fuzz', 'mixed-fuzz', 'lsp', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
 COMPILER_LANES = CANDIDATE_LANES | {'compiler-package'}
@@ -2084,6 +2089,9 @@ def soundness_checks(g, kova, checks, runs):
     if 'value-fuzz' in runs:
         checks['value-fuzz'] = partial(value_fuzz, g, kova, tools, VALUE_FUZZ_CHUNKS if g.config.get('full') else 0,
                                        g.config.get('value_fuzz_start', 0))
+    if 'source-fuzz' in runs:
+        checks['source-fuzz'] = partial(source_fuzz, g, kova, tools, SOURCE_FUZZ_FULL_COUNT if g.config.get('full') else SOURCE_FUZZ_COUNT,
+                                        g.config.get('value_fuzz_start', 0))
     if 'mixed-fuzz' in runs:
         checks['mixed-fuzz'] = partial(mixed_fuzz, g, kova, tools, g.config.get('mixed_seed', 0))
     for lane in ('matrix', 'facts-matrix'):
@@ -2193,6 +2201,14 @@ def value_fuzz(g, kova, tools, chunks, start=0):
     failures += sum(side_by_side(chunk, range(max(chunks, 1))), [])
     g.finish(lane, failures)
     return not failures
+
+
+def source_fuzz(g, kova, tools, count, start):
+    """`count` damaged source files from seed `start`: a check of one that doesn't end by itself with exit 0 or 1 fails the lane."""
+    return g.check('source-fuzz', [sys.executable, '-B', tools / 'source_fuzz.py', '--kova', kova, '--start', str(start),
+                                   '--count', str(count), '-j', str(CASE_JOBS), '--out', g.artifacts / 'source-fuzz'],
+                   kind='cases', suite_cap=True, cpus=CASE_JOBS,
+                   validate=lambda lines: verdicts.source_fuzz(lines, start, count))
 
 
 def mixed_fuzz(g, kova, tools, seed):

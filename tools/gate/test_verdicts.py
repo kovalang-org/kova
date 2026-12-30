@@ -14,10 +14,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
-                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, mixed_fuzz, ownership_fuzz, pack_cases,
+from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, development_roles, OWNERSHIP_FUZZ_STRIDE, SOURCE_FUZZ_COUNT,
+                   SOURCE_FUZZ_FULL_COUNT, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, mixed_fuzz, ownership_fuzz, pack_cases,
                    probe_skips, routing,
-                   soundness_checks, summary_lines, target_cases, value_fuzz)
+                   soundness_checks, summary_lines, source_fuzz, target_cases, value_fuzz)
 import verdicts
 
 
@@ -1176,6 +1176,31 @@ raise SystemExit({rc})
                 report = (self.root / 'REPORT.md').read_text()
                 self.assertIn(f'### mixed-fuzz: {"pass" if ok else "FAIL"}', report)
                 self.assertIn(lines[0], report)
+
+    def test_source_fuzz_starts_at_the_seed_of_the_day_and_reports_how_to_replay_a_failure(self):
+        from batch import plan
+        for full, count in ((False, SOURCE_FUZZ_COUNT), (True, SOURCE_FUZZ_FULL_COUNT)):
+            self.assertIn(f'{count} damaged source files, from seed 700;',
+                          plan({'base': 'base', 'lanes': {'source-fuzz': ['why']}, 'full': full, 'value_fuzz_start': 700})['source-fuzz'][1])
+        failure = 'FAIL source-fuzz: seed 703: signal 6: seed-703.test.kova'
+        replay = '  replay: python3 tools/soundness/source_fuzz.py --start 703 --count 1 --kova /kova'
+        for name, said, rc, ok in (('pass', '700..709: 10 passed, 0 failed', 0, True), ('failure', '700..709: 9 passed, 1 failed', 1, False),
+                                   ('crash', '700..709: 10 passed, 0 failed', 1, False), ('short', '700..704: 5 passed, 0 failed', 0, False),
+                                   ('other', '0..9: 10 passed, 0 failed', 0, False)):
+            with self.subTest(name):
+                tools = self.root / f'tools-source-{name}'
+                tools.mkdir()
+                lines = [*[failure, replay] * (name == 'failure'), f'source-fuzz: seeds {said}']
+                (tools / 'source_fuzz.py').write_text(f'print(*{lines!r}, sep="\\n")\nraise SystemExit({rc})\n')
+                g = self.driver()
+                g.config.update(base='main', slowest=1)
+                self.assertEqual(bool(source_fuzz(g, Path('/kova'), tools, 10, 700)), ok)
+                g.report()
+                report = (self.root / 'REPORT.md').read_text()
+                self.assertIn(f'### source-fuzz: {"pass" if ok else "FAIL"}', report)
+                self.assertIn(lines[0], report)
+                if name == 'failure':
+                    self.assertIn(replay, report)
 
     def test_full_value_fuzz_starts_at_a_seed_that_moves_each_day(self):
         import datetime

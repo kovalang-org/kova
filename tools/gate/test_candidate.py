@@ -214,7 +214,7 @@ class Candidate(unittest.TestCase):
             self.assertTrue(g.candidate.with_name('kova-runtime').is_dir())
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
-                'ownership-fuzz', 'value-fuzz', 'lsp')
+                'ownership-fuzz', 'value-fuzz', 'source-fuzz', 'lsp')
         full = (*batch.CASE_LANES, 'difftest', 'browser-wasm', 'wasm-gap', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix', 'mixed-fuzz',
                 'native-accept', 'core', 'core-acceptance', 'core-lox', *batch.STD_CASES, 'build-pairs')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
