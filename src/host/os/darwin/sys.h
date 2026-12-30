@@ -8,6 +8,28 @@ void kovac_host_report_loaded(uint64_t base) {
     if (kovac_host_report != NULL) *(volatile uint64_t *)(kovac_host_report + 8) = base;
 }
 
+static bool kovac_host_xcframework(int dir, const char *name) {
+    if (!kovac_host_is_dir_at(dir, name)) return false;
+    const int fd = kovac_host_open_dir(dir, name);
+    if (fd < 0) return false;
+    struct stat st;
+    const bool bundle = fstatat(fd, "Info.plist", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)
+        && kovac_host_is_dir_at(fd, "ios-arm64") && kovac_host_is_dir_at(fd, "ios-arm64-simulator");
+    close(fd);
+    return bundle;
+}
+
+int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
+    int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
+    // A completed XCFramework replaces a nonempty bundle in one operation. The previous
+    // bundle is now private, cleaned up with the rest of the staging directory.
+    if (!link && rc && errno == ENOTEMPTY) {
+        if (!kovac_host_xcframework(from, name) || !kovac_host_xcframework(to, target)) return ENOTEMPTY;
+        rc = renameatx_np(from, name, to, target, RENAME_SWAP);
+    }
+    return rc == 0 ? 0 : errno;
+}
+
 int64_t kovac_host_image_size(int32_t fd) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return -1;

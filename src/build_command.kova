@@ -183,7 +183,7 @@ fn build_selected(
     }
     // Both SDKs see the same selection, but not necessarily the same C declarations. Start again
     // before reading any header, not at object emission.
-    if build_for == target::IOS_ARM64 {
+    if build_for == target::IOS_ARM64 && compiles_unlinked(io) {
         let device: u8 = try build_one(
             command,
             resolved,
@@ -294,6 +294,7 @@ fn (p: ProgramProduct).for_page() bool {
 }
 
 struct ProgramCheck {
+    ios_edits: List<SourceRewrite> = List<SourceRewrite>.new(),
     evidence: c_build::Evidence = c_build::Evidence{ .. },
     invocation: ?[32]u8 = null,
     candidate: ?ProgramReceipt = null,
@@ -401,7 +402,13 @@ fn run_programs(
     if (
         opts.build_target().mobile()
         && !compiles_unlinked(io)
-        && (primary == null || !primary.library || extra.len() != 0)
+        && !assets.has_slice()
+        && (
+            primary == null
+            || !primary.library
+            || extra.len() != 0
+            || (opts.build_target().os == target::Os.Ios && resolved.root == null)
+        )
     ) {
         stderr::print(
             "error: on `${opts.build_target()}` the app starts the program and calls your library: build a package with `export c fn` and no `fn main` or programs in `cmd/`\n",
@@ -409,7 +416,7 @@ fn run_programs(
         )
         return 1
     }
-    if primary == null && (!build || extra.len() == 0) {
+    if primary == null && !assets.has_slice() && (!build || extra.len() == 0) {
         if root.exports_js {
             stderr::print(
                 "error: `${root.name}` is a library for JavaScript, which has no `fn main` to run: build it with `kova build --target=browser-wasm ${test_shell_word(input, false)}`, and import its `app.js` in a page of yours\n",
@@ -485,7 +492,9 @@ fn run_programs(
         return ran
     }
     var names = List<String>.new()
-    if primary != null && primary.library {
+    if assets.has_slice() {
+        names->append(library_products(root.name, target::Os.Ios))
+    } else if primary != null && primary.library {
         if opts.build_target().is_browser() {
             stderr::print(
                 "error[not-supported]: a page cannot load a C library: add a `main` to build a program, or build the library for a native target\n",
@@ -528,6 +537,7 @@ fn run_programs(
         return 1
     }
     let result: u8!std::IoError = outputs->stage_programs(
+        own root.ios_edits,
         mut assets,
         mut indexes,
         mut receipt,
@@ -557,6 +567,7 @@ fn run_programs(
 
 // Keep earlier products private until the last command also succeeds.
 fn (outputs: mut BuildOutputs)->stage_programs(
+    ios_edits: own List<SourceRewrite>,
     assets: mut CommandStd,
     indexes: mut link::RuntimeIndexes,
     receipt: mut BackendReceipt,
@@ -672,6 +683,79 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     // `layout_written` ended the others' builds before there was an executable to publish.
     if dump.only || (opts.build_target().compiles_only() && compiles_unlinked(io)) {
         return 0
+    }
+    if opts.build_target() == target::IOS_ARM64 {
+        let name: String = outputs.members[0].name.trim_suffix(".xcframework").clone()
+        var simulator: BuildOptions = opts.clone()
+        simulator.target = target::IOS_SIMULATOR
+        var other = ProgramCheck{ ios_edits: own ios_edits, reported_deps: true, .. }
+        var sdk = CommandStd{ .. }
+        let checked_status: u8 = try other->check_program(
+            mut sdk,
+            "build",
+            resolved,
+            resolved.dir,
+            simulator,
+            dump,
+            false,
+            mut pins,
+            io,
+        )
+        if checked_status != 0 {
+            return checked_status
+        }
+        if !sdk.has_slice() {
+            if (
+                other.product == null
+                || !other.product.library
+                || ios_module(other.product.name) != name
+            ) {
+                return different_ios_headers(io)
+            }
+            if (
+                primary != null
+                && other.product.warnings != ""
+                && other.product.warnings == primary.warnings
+            ) {
+                sdk.ios = null
+                other.product.warnings = ""
+            }
+            var child = BackendReceipt{ .. }
+            let status: u8 = try other.product->build_image(
+                sdk,
+                mut indexes,
+                outputs,
+                0,
+                mut dump,
+                started,
+                simulator,
+                mut child,
+                mut kept,
+                resolved.dir,
+                io,
+            )
+            if status != 0 {
+                return status
+            }
+        }
+        let packaged: ?u8 = try outputs.xcframework(name, assets.ios, sdk.ios, io)
+        if packaged != null && packaged != 0 {
+            return packaged
+        }
+        if other.ios_edits.len() != 0 {
+            let written: !host::FileFailure = write_sources(resolved.dir, other.ios_edits, stop, io)
+            if written.error != null {
+                stderr::print(written.error.message("build"), io)
+                return 1
+            }
+            for change in other.ios_edits {
+                stderr::print(change.written, io)
+            }
+        }
+        if packaged == null {
+            try stdout::print(outputs.paths(), io)
+            return 0
+        }
     }
     // Hash our private image, never another publisher's replacement.
     let saved: ?ProgramDigest
@@ -870,8 +954,10 @@ fn (out: mut ProgramCheck)->check_once(
         focused: resolved.programs.focused(),
         selection: selection_diagnostics(own selection),
         release: release,
-        // Object inspection runs each SDK separately. Neither may change the other's inputs.
-        report_format: release || opts.build_target().os == target::Os.Ios,
+        // Only the paired development check can write edits. Inspection is always read-only.
+        report_format: release
+        || opts.build_target() == target::IOS_SIMULATOR
+        || (opts.build_target() == target::IOS_ARM64 && compiles_unlinked(io)),
         inputs: SourceInputs.new(),
         program: true,
         checks: flags.checks,
@@ -886,10 +972,21 @@ fn (out: mut ProgramCheck)->check_once(
     }
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
     var inv = checker::CheckInventory{ enabled: file != null, .. }
+    for change in out.ios_edits {
+        trial.inputs->stage(change)
+    }
+    trial.reuse_ios = (
+        trial.build_for.os == target::Os.Ios
+        && !compiles_unlinked(io)
+        && !allow_empty
+        && !trial.focused
+        && !inv.enabled
+        && opts.keeps_product(dump)
+    )
     var code = CodeReuse{ .. }
-    let attempt: CheckAttempt = trial->check_program(
+    var attempt: CheckAttempt = trial->check_program(
         resolved,
-        !inv.enabled && opts.keeps_code(dump),
+        !trial.reuse_ios && !inv.enabled && opts.keeps_code(dump),
         own prepared,
         mut assets,
         mut code,
@@ -960,6 +1057,11 @@ fn (out: mut ProgramCheck)->check_once(
             var wrapped: ?CheckInput = null
             if attempt.javascript != null && command == "build" {
                 wrapped = trial.clone()
+            }
+            // The simulator reads the paired edits in memory. A failed build (including a missing
+            // simulator tool or inconsistent public headers) must not apply them.
+            if trial.build_for == target::IOS_ARM64 && !trial.report_format {
+                out.ios_edits = mem::replace(mut attempt.rewrites, List<SourceRewrite>.new())
             }
             let shown: TestCheck = (own trial).test_check(
                 command,
@@ -1516,7 +1618,17 @@ fn (p: mut ProgramProduct)->build_image(
     }
     if p.library && outputs != null {
         stderr::print(p.warnings, io)
-        let status: u8 = try outputs.build_library(p, opts, machine.target, probe.emitted, io)
+        let status: u8 = try outputs.build_library(
+            p,
+            assets.ios,
+            opts,
+            machine.target,
+            probe.emitted,
+            io,
+        )
+        if status == 0 && assets.ios != null && p.warnings == "" {
+            assets.ios.keep(outputs, t, p.origins.c, io)
+        }
         if receipt.pending.report != null {
             receipt.pending.report.built = status == 0
         }

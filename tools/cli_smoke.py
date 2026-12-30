@@ -49,13 +49,14 @@ def mobile_check(kova, work, env):
     def check():
         return subprocess.run([kova, 'check', '.'], cwd=root, env=env, capture_output=True, timeout=30, check=True)
 
-    device.write_text('pub fn read() i32 {\n    return 1\n}\n')
-    assert b'index: written' in check().stderr
-    for target, refusal in [('android-arm64', "can't start an app for `android-arm64`"),
-                            ('ios-arm64', "can't build for `ios-arm64` yet")]:
+    def cannot_launch(target):
         run = subprocess.run([kova, 'run', f'--target={target}', '.'], cwd=root, env=env,
                              capture_output=True, timeout=30, text=True)
-        assert run.returncode == 2 and refusal in run.stderr, run
+        assert run.returncode == 2 and f"can't start an app for `{target}`" in run.stderr, run
+
+    device.write_text('pub fn read() i32 {\n    return 1\n}\n')
+    assert b'index: written' in check().stderr
+    cannot_launch('android-arm64')
     device.write_text('import c\n\n#c(never_blocks)\npub fn read() i32 {\n    return c::read()\n}\n')
     # A check that leaves modules out must neither reuse nor publish their old file numbers.
     for header in (b'android/log.h', b'android/log.h', b'android/asset_manager.h'):
@@ -73,6 +74,7 @@ def mobile_check(kova, work, env):
     # including when just one header changes or disappears.
     env['PATH'] = '/nonexistent'
     (root / 'kova.toml').write_text('name = "phone"\nversion = "1.0.0"\ntargets = ["ios-arm64"]\n')
+    cannot_launch('ios-arm64')
     c_source = device.read_text()
     device.write_text('pub fn read() i32 {\n    return 1\n}\n')
     assert check().stderr.count(b'bodies checked') == 1

@@ -96,11 +96,6 @@ bool kovac_host_is_dir_at(int32_t fd, const char *name) {
     return fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
 }
 
-int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
-    int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
-    return rc == 0 ? 0 : errno;
-}
-
 int32_t kovac_host_unlink_at(int32_t fd, const char *name, bool dir) {
     return unlinkat(fd, name, dir ? AT_REMOVEDIR : 0) == 0 ? 0 : errno;
 }

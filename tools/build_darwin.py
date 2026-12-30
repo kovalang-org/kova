@@ -164,7 +164,10 @@ def build(work, dest, *, native_sdk=None, target=MACOS):
                 shared(stem + '.dylib', program)
             archive(stem + '-checked.a', runtime_objects([*flags, '-DKOVA_LINK_CHECKED_HEAP=1']))
             # A library has no start-up and never traces frames, even in development.
-            archive(stem + '-library.a', runtime_objects([*library, '-DKOVA_LIBRARY=1'], library_heap))
+            options = [*library, '-DKOVA_LIBRARY=1']
+            if ios:
+                options.extend(['-DKOVA_PLAIN_HEAP=1', '-fno-common'])
+            archive(stem + '-library.a', runtime_objects(options, library_heap))
     if native_sdk:
         return
     record['flags'] = dict(common=common, archive=archive_flags, std=std_flags, heap=program_flags,

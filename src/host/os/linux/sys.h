@@ -54,6 +54,11 @@ void kovac_host_borrow(int32_t fd, size_t start, size_t end, kovac_store_reader 
     munmap(base, end);
 }
 
+int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
+    int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
+    return rc == 0 ? 0 : errno;
+}
+
 int64_t kovac_host_image_size(int32_t fd) {
     const int seals = fcntl(fd, F_GET_SEALS);
     if (seals < 0 || (seals & KOVA_HOST_IMAGE_SEALS) != KOVA_HOST_IMAGE_SEALS) return -1;

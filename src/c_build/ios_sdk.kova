@@ -3,6 +3,8 @@ import std
 import std::env
 import kova_compiler::c_table
 import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::store
 import kova_compiler::target
 
 fn ios_sdk_name(t: c_table::Target) String {
@@ -87,7 +89,7 @@ fn missing_ios(sdk: String, what: String) SystemLinkError {
 
 fn ios_tool(sdk: String, tool: String, io: std::Io) String!SystemLinkError {
     let file: ?String = xcrun_path(["xcrun", "--sdk", sdk, "--find", tool])
-    if file == null || !exists(file, io) {
+    if file == null || !exists(file, io) || !host::executable(file) {
         return missing_ios(sdk, "`${tool}`")
     }
     return file
@@ -112,4 +114,109 @@ pub fn (s: Sdks).ios_tools(machine: target::Target, io: std::Io) IosTools!System
         libtool: try ios_tool(sdk, "libtool", io),
         ld: try ios_tool(sdk, "ld", io),
     }
+}
+
+pub fn (s: Sdks).ios_flags(
+    t: target::Target,
+    release: bool,
+    bin: String,
+    io: std::Io,
+) Flags!SystemLinkError {
+    let tools: IosTools = try s.ios_tools(t, io)
+    return Flags{
+        cc: List<String>.from([tools.clang.clone()]),
+        machine: native_flags(t),
+        ios: own tools,
+        mobile: try mobile_archives(t, release, bin, io),
+        release: release,
+        library: true,
+        ..
+    }
+}
+
+pub fn xcodebuild(io: std::Io) String!SystemLinkError {
+    return try ios_tool("iphoneos", "xcodebuild", io)
+}
+
+// An archive is reusable only under the same SDK, driver and linker, and when each C compilation
+// would have the same inputs as before. Include missing lookups by preprocessing, just as for the
+// individual objects. Decline unusual source slots instead of guessing.
+pub fn (flags: Flags).ios_inputs(c: package::Cbuild, io: std::Io) ?store::Key {
+    if flags.ios == null || flags.mobile == null {
+        return null
+    }
+    let tools: IosTools = flags.ios
+    var key = store::KeyBuilder.new([32]u8.filled(0), "iOS library inputs", "1")
+    key->add(u32.to_little_endian(tools.version))
+    for file in [
+        tools.clang,
+        tools.ld,
+        tools.libtool,
+        "${tools.root}/SDKSettings.json",
+        flags.mobile.runtime,
+        flags.mobile.standard,
+    ] {
+        let stamp: Stamp!StatError = stat_path(file)
+        if stamp.error != null {
+            return null
+        }
+        key->add(file)
+        stamp.add_to(mut key)
+    }
+    let env: List<String> = host::tool_env(host::environment())
+    if !cacheable_command(flags.cc) || !cacheable_environment(env) {
+        return null
+    }
+    let settings: List<String> = text_env(env)
+    for entry in settings {
+        key->add(entry)
+    }
+    if c.sources.len() == 0 {
+        return key.finish()
+    }
+    let scratch: host::Temp!std::IoError = host::Temp.make(env, "kova-ios", io)
+    if scratch.error != null {
+        return null
+    }
+    let digest: ?store::Key = flags.source_inputs(c, key, settings, scratch.path, io)
+    (own scratch).finish(io)
+    return digest
+}
+
+fn (flags: Flags).source_inputs(
+    c: package::Cbuild,
+    seed: store::KeyBuilder,
+    settings: []String,
+    dir: String,
+    io: std::Io,
+) ?store::Key {
+    var key: store::KeyBuilder = seed
+    for slot in c.sources {
+        if (
+            slot.owner != 0
+            || !slot.path.ends_with(".c")
+            || slot.path.starts_with("-")
+            || slot.path.starts_with("@")
+        ) {
+            return null
+        }
+        let source = SourceJob{ dir: slot.dir.clone(), path: slot.path.clone(), .. }
+        let cwd: String!std::IoError = source.working_dir(dir, io)
+        if cwd.error != null {
+            return null
+        }
+        let job = TextJob{
+            words: source.words(flags.object_words(Flavor.Package)),
+            env: settings.clone(),
+            cwd: own cwd,
+            out: "${dir}/input.o",
+            ..
+        }
+        let seen: ?TextInputs = job.inputs(io)
+        if seen == null || job.precompiled() || !asm_reads_no_file(seen.text) {
+            return null
+        }
+        key->add(seen.digest([32]u8.filled(0)))
+    }
+    return key.finish()
 }

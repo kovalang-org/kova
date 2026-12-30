@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# needs: python3 xcrun
+# needs: python3.11 xcrun
 # opt-in: ios
-# Compares both slices with Apple's Clang. Needs Xcode with both iOS SDKs, but no running simulator.
+# Compare both SDKs with Apple's Clang. With iOS archives installed, also link a Swift app and
+# run it on a simulator we create and delete.
 set -eu
-exec python3 -E "$(dirname -- "$(realpath -- "$0")")/ios_object.py" "$1" "$3"
+here=$(dirname -- "$(realpath -- "$0")")
+python3.11 -E "$here/ios_object.py" "$1" "$3"
+exec python3.11 -E "$here/ios_library.py" "$1" "$3/app-host"

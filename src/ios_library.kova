@@ -1,0 +1,370 @@
+//! The final product of two independent static library builds.
+
+import std
+import std::fs
+import std::stderr
+import kova_compiler::c_build
+import kova_compiler::c_table
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::store
+import kova_compiler::tables
+import kova_compiler::target
+
+fn different_ios_headers(io: std::Io) u8 {
+    stderr::print(
+        "error: the iOS device and simulator generated different C headers: use the same exports and constants on both; wrap SDK differences in C\n",
+        io,
+    )
+    return 1
+}
+
+// One namespace avoids language keywords and shadowing SDK frameworks on case-insensitive volumes.
+// A package named `foundation` can otherwise break the app's link to Foundation.
+fn ios_module(name: String) String {
+    return "Kova_${name}"
+}
+
+fn (outputs: BuildOutputs).framework(slice: target::Slice, name: String) String {
+    return "${outputs.stage_path}/${slice.ios_name()}/${name}.framework"
+}
+
+fn framework_files(
+    dir: String,
+    name: String,
+    header: []u8,
+    libs: []String,
+    io: std::Io,
+) !std::IoError {
+    let identifier: String = name.replace_all("_", "-")
+    let info = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>org.kovalang.${identifier}</string>
+        <key>CFBundleName</key><string>${name}</string>
+        <key>CFBundleExecutable</key><string>${name}</string>
+        <key>CFBundlePackageType</key><string>FMWK</string>
+        <key>CFBundleShortVersionString</key><string>1.0</string>
+        <key>CFBundleVersion</key><string>1</string>
+        <key>MinimumOSVersion</key><string>${target::IOS_MIN}</string>
+        </dict></plist>
+        """
+    var map = """
+        framework module ${name} {
+          umbrella header "${name}.h"
+          export *
+          link framework "Security"
+          link framework "CoreFoundation"
+
+        """
+    for lib in libs {
+        map->append("  link \"${lib}\"\n")
+    }
+    map->append("}\n")
+    try fs::mkdir("${dir}/Headers", io)
+    try fs::mkdir("${dir}/Modules", io)
+    try c_build::write_link_input("${dir}/Headers/${name}.h", header, io)
+    try c_build::write_link_input("${dir}/Modules/module.modulemap", map, io)
+    try c_build::write_link_input("${dir}/Info.plist", info, io)
+}
+
+// Check the whole directory, not just the files we expect. Xcode also consumes extra headers,
+// module maps and resources. Hash in recipe order, independent of directory enumeration order.
+fn bundle_part(
+    key: mut store::KeyBuilder,
+    dir: String,
+    dirs: []String,
+    files: []String,
+    staged: bool,
+    io: std::Io,
+) bool {
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir, io)
+    if entries.error != null || entries == null || entries.len() != dirs.len() + files.len() {
+        return false
+    }
+    for entry in entries {
+        if entry.kind == fs::Kind.Dir && dirs.contains(entry.name) {
+            continue
+        }
+        if entry.kind != fs::Kind.File || !files.contains(entry.name) {
+            return false
+        }
+    }
+    for path in files {
+        let file: host::PinnedFile!host::SystemError = host::PinnedFile.open("${dir}/${path}")
+        if file.error != null || !file.initial.regular() || file.initial.size() == 0 {
+            return false
+        }
+        // Surface delayed write failures while the previous bundle is still in place.
+        if staged && file.sync().error != null {
+            return false
+        }
+        let digest: ?store::Key = published_digest(file)
+        if digest == null {
+            return false
+        }
+        key->add(digest)
+    }
+    return true
+}
+
+fn bundle_digest(dir: String, name: String, staged: bool, io: std::Io) ?store::Key {
+    var key = store::KeyBuilder.new([32]u8.filled(0), "XCFramework contents", "3")
+    let platforms: [_]String = ["ios-arm64", "ios-arm64-simulator"]
+    if !bundle_part(mut key, dir, platforms, ["Info.plist"], staged, io) {
+        return null
+    }
+    for platform in platforms {
+        let root = "${dir}/${platform}"
+        let fw = "${root}/${name}.framework"
+        if (
+            !bundle_part(mut key, root, ["${name}.framework"], [], staged, io)
+            || !bundle_part(mut key, fw, ["Headers", "Modules"], [name, "Info.plist"], staged, io)
+            || !bundle_part(mut key, "${fw}/Headers", [], ["${name}.h"], staged, io)
+            || !bundle_part(mut key, "${fw}/Modules", [], ["module.modulemap"], staged, io)
+        ) {
+            return null
+        }
+    }
+    return key.finish()
+}
+
+// A publisher could swap the directory between two file reads.
+fn (outputs: BuildOutputs).matches_bundle(
+    name: String,
+    prior: []u8,
+    io: std::Io,
+) bool!host::FileFailure {
+    let doing: host::Doing = build_writing(outputs.dest_path, outputs.dest_path)
+    hold try outputs.dest.open_lock(doing, io) {
+        let child: String = outputs.members[0].name
+        if !outputs.dest.is_dir(child) {
+            return false
+        }
+        let digest: ?store::Key = bundle_digest("${outputs.dest_path}/${child}", name, false, io)
+        return digest != null && prior == digest
+    }
+}
+
+// Null means the complete product is already in place.
+fn (outputs: BuildOutputs).xcframework(
+    name: String,
+    device: ?IosSlice,
+    simulator: ?IosSlice,
+    io: std::Io,
+) ?u8!std::IoError {
+    let tool: String!c_build::SystemLinkError = c_build::xcodebuild(io)
+    if tool.error != null {
+        match tool.error {
+            c_build::SystemLinkError.Diagnostic => stderr::print(tool.error.text, io)
+            _ => return std::IoError.Other
+        }
+        return 1
+    }
+    var cache: ?store::Blobs = null
+    var id = [32]u8.filled(0)
+    let stamp: ?host::FileStamp = host::local_stamp(tool)
+    if device != null && simulator != null && stamp != null {
+        var key = store::KeyBuilder.new(device.key, "XCFramework", "1")
+        key->add(simulator.key)
+        key->add(tool)
+        for word in stamp.producer_words() {
+            key->add(i64.to_little_endian(word))
+        }
+        id = key.finish()
+        cache = store::Blobs.for_build(io)
+        if cache != null && device.bytes != null && simulator.bytes != null {
+            let prior: ?List<u8> = cache.get(id, 32, null, io)
+            if prior != null {
+                let hit: bool!host::FileFailure = outputs.matches_bundle(name, prior, io)
+                if hit.error != null {
+                    stderr::print(hit.error.message("build"), io)
+                    return 1
+                }
+                if hit {
+                    return null
+                }
+            }
+        }
+    }
+    // Do not even materialise the cached slices on an unchanged build.
+    if device != null && device.bytes != null {
+        try device.restore(outputs, target::IOS_ARM64, io)
+    }
+    if simulator != null && simulator.bytes != null {
+        try simulator.restore(outputs, target::IOS_SIMULATOR, io)
+    }
+    var argv = List<String>.from([tool.clone(), "-create-xcframework"])
+    var header: ?String = null
+    for slice in [target::Slice.Native, target::Slice.Simulator] {
+        let dir: String = outputs.framework(slice, name)
+        let headers = "${dir}/Headers"
+        var file = try fs::FileReader.open("${headers}/${name}.h", io)
+        let text: String = try file->read_all(usize.MAX, io)
+        if header != null && header != text {
+            return different_ios_headers(io)
+        }
+        header = own text
+        argv->append(["-framework", own dir])
+    }
+    argv->append(["-output", outputs.staged(0).clone()])
+    let result: host::RunResult!host::RunError = host::run_tool(
+        argv,
+        host::RunOptions{ env: host::environment(), .. },
+        io,
+    )
+    if result.error != null {
+        stderr::print(
+            "error: couldn't run `${tool}`: install Xcode with iOS support on a Mac\n",
+            io,
+        )
+        return 1
+    }
+    if result.term != host::Term.Exited{ code: 0 } {
+        stderr::print(
+            "error: couldn't create `${name}.xcframework`: check Xcode's message below\n${String.over(result.stdout)}${String.over(result.stderr)}",
+            io,
+        )
+        return 1
+    }
+    let made: ?store::Key = bundle_digest(outputs.staged(0), name, true, io)
+    if made == null {
+        stderr::print(
+            "error: Xcode did not write both complete frameworks in `${name}.xcframework`: check the Xcode installation and available disk space\n",
+            io,
+        )
+        return 1
+    }
+    if cache != null && !cache.put(id, made, null, io) {}
+    return 0
+}
+
+// A library's entry stubs require checked body facts, which a partial program index does not
+// retain. Reuse a complete, warning-free slice instead. Selection, parsing and header lookup
+// precede the hit, so the two SDKs need not agree about which files they read.
+struct IosSlice {
+    name: String,
+    key: store::Key,
+    inputs: store::Key,
+    flags: c_build::Flags,
+    bytes: ?List<u8> = null,
+    libraries: List<String> = List<String>.new(),
+}
+
+fn (assets: CommandStd).has_slice() bool {
+    return assets.ios != null && assets.ios.bytes != null
+}
+
+fn (input: CheckInput).ios_slice(
+    units: []tables::Unit,
+    headers: Headers,
+    sdks: c_build::Sdks,
+    c: package::Cbuild,
+    io: std::Io,
+) ?IosSlice {
+    let library: ?StdInputs = input.std_inputs(io)
+    let bin: ?String = static_bin(io)
+    let root: ?package::Package = input.local.package
+    if (
+        library == null
+        || bin == null
+        || root == null
+        || store::is_off(io)
+        || is_switched(host::environment())
+    ) {
+        return null
+    }
+    let producer: ?CacheProducer = cache_producer(library.build, library.digest, io)
+    if producer == null {
+        return null
+    }
+    let t: target::Target = input.build_for
+    let head: store::Key = producer.key(t, output_mode(input.release))
+    let catalog: ?store::Key!std::IoError = catalog_digest(head, input.local, io)
+    let flags: c_build::Flags!c_build::SystemLinkError = sdks.ios_flags(t, input.release, bin, io)
+    if catalog.error != null || catalog == null || flags.error != null {
+        return null
+    }
+    let inputs: ?store::Key = flags.ios_inputs(c, io)
+    let cache: ?store::Blobs = store::Blobs.for_build(io)
+    if inputs == null || cache == null {
+        return null
+    }
+    var key = store::KeyBuilder.new(catalog, "iOS static library", "1")
+    key->add(inputs)
+    key->add(input.dir)
+    key->add([u8(input.checks)])
+    for unit in units {
+        key->add(unit.src.name)
+        key->add(unit.src.text)
+    }
+    for h in headers.headers {
+        if h.table != null {
+            let receipt: ?c_table::Receipt = h.table.receipt()
+            if receipt == null || receipt.trace == null {
+                return null
+            }
+            key->add(h.path)
+            key->add(h.table.wire_bytes())
+        }
+    }
+    let id: store::Key = key.finish()
+    var result = IosSlice{
+        name: ios_module(root.name),
+        key: id,
+        inputs: inputs,
+        flags: own flags,
+        ..
+    }
+    let bytes: ?List<u8> = cache.get(id, store::MAX_PAYLOAD, null, io)
+    if (
+        bytes != null
+        && bytes.len() > 4
+        && usize(u32.from_little_endian(bytes[..<4])) < bytes.len() - 4
+    ) {
+        result.bytes = own bytes
+        for lib in c.libs {
+            result.libraries->push(lib.name.clone())
+        }
+        if tells(io) {
+            stderr::print("reuse: iOS ${t.slice.ios_name()} library\n", io)
+        }
+    }
+    return result
+}
+
+fn (slice: IosSlice).restore(outputs: BuildOutputs, t: target::Target, io: std::Io) !std::IoError {
+    let bytes: ?List<u8> = slice.bytes
+    if bytes == null {
+        return std::IoError.Other
+    }
+    let dir: String = outputs.framework(t.slice, slice.name)
+    let end: usize = 4 + usize(u32.from_little_endian(bytes[..<4]))
+    try framework_files(dir, slice.name, bytes[4..<end], slice.libraries, io)
+    try c_build::write_link_input("${dir}/${slice.name}", bytes[end..], io)
+}
+
+fn (slice: IosSlice).keep(
+    outputs: BuildOutputs,
+    t: target::Target,
+    c: package::Cbuild,
+    io: std::Io,
+) {
+    let dir: String = outputs.framework(t.slice, slice.name)
+    let header: String!std::IoError = read_product("${dir}/Headers/${slice.name}.h", io)
+    let archive: String!std::IoError = read_product("${dir}/${slice.name}", io)
+    let cache: ?store::Blobs = store::Blobs.for_build(io)
+    if (
+        header.error != null
+        || archive.error != null
+        || cache == null
+        || header.len() + archive.len() + 4 > store::MAX_PAYLOAD
+        || slice.flags.ios_inputs(c, io) != slice.inputs
+    ) {
+        return
+    }
+    var bytes = List<u8>.from(u32.to_little_endian(u32(header.len())))
+    bytes->append(header.bytes())
+    bytes->append(archive.bytes())
+    if !cache.put(slice.key, bytes, null, io) {}
+}

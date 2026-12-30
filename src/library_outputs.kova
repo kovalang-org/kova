@@ -1,4 +1,4 @@
-//! Assemble and stage the three products of a native C library build.
+//! Assemble and stage the products of a native C library build.
 
 import std
 import kova_compiler::std_assets
@@ -74,6 +74,7 @@ pub fn library_roots(p: image::Packet<image::Image>, names: link::ObjectNames) L
 
 fn (outputs: BuildOutputs).build_library(
     p: ProgramProduct,
+    slice: ?IosSlice,
     opts: BuildOptions,
     machine: target::Target,
     fragments: image::Packet<image::Image>,
@@ -85,7 +86,9 @@ fn (outputs: BuildOutputs).build_library(
         return std::IoError.NotFound
     }
     let flags: c_build::Flags
-    if opts.sanitizer == core::Sanitizer.None {
+    if slice != null {
+        flags = slice.flags.clone()
+    } else if opts.sanitizer == core::Sanitizer.None {
         let mode = SystemRuntime{
             fresh: opts.fresh,
             entry: Entry.Library,
@@ -181,7 +184,18 @@ fn (outputs: BuildOutputs).build_library(
         LibraryAssembly.Staged => return 0
         LibraryAssembly.Rejected => {
             let streams = "${String.over(staged.result.stdout)}${String.over(staged.result.stderr)}"
-            if staged.step == LibraryStep.Archive {
+            if flags.ios != null {
+                let tool: String
+                if staged.step == LibraryStep.Archive {
+                    tool = flags.ios.libtool
+                } else {
+                    tool = flags.ios.clang
+                }
+                stderr::print(
+                    "error: `${tool}` couldn't write the iOS static library: check the space available and Xcode's message below\n${streams}",
+                    io,
+                )
+            } else if staged.step == LibraryStep.Archive {
                 let command: ?List<String> = flags.archive_command(batch.env, io)
                 if command == null {
                     return unhandled("driver/library:archiveObject", io)
@@ -279,8 +293,8 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         && !compiles_runtime(machine, env::get(RUNTIME_SOURCE, io))
     )
     let runtime: String!c_build::SystemLinkError
-    if flags.android != null {
-        runtime = flags.android.runtime.clone()
+    if flags.mobile != null {
+        runtime = flags.mobile.runtime.clone()
     } else if flags.windows != null {
         runtime = flags.windows[0].clone()
     } else if shipped {
@@ -401,6 +415,9 @@ fn (outputs: BuildOutputs).stage_library_inputs(
 }
 
 fn library_products(name: String, os: target::Os) List<String> {
+    if os == target::Os.Ios {
+        return List<String>.from(["${ios_module(name)}.xcframework"])
+    }
     if os == target::Os.Windows {
         return List<String>.from(["${name}.lib", "${name}.dll", "${name}.h"])
     }
@@ -412,18 +429,19 @@ fn (outputs: BuildOutputs).check_library(
     machine: target::Target,
     module: checked::Module,
 ) !LibraryBuildError {
-    if module.image == null || outputs.members.len() < 3 {
+    let products: List<String> = library_products(name, machine.os)
+    if module.image == null || outputs.members.len() < products.len() {
         return LibraryBuildError.Unsupported
     }
-    for i, product in library_products(name, machine.os) {
+    for i, product in products {
         if outputs.members[i].name != product {
             return LibraryBuildError.Unsupported
         }
     }
 }
 
-// Assemble a cold native library. `scratch` is fresh and private; the output slots must be archive,
-// shared library, header. Publish only on `Staged`, and always finish the output set and discard
+// Assemble a cold native library. `scratch` is private. Stage an archive, shared library and
+// header, or an iOS slice to package with its peer. Always finish the output set and discard
 // scratch. A nonzero tool exit retains its streams for the caller's link diagnostics.
 pub fn (outputs: BuildOutputs).stage_native_library(
     name: String,
@@ -442,8 +460,21 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         return LibraryBuildError.Unsupported
     }
 
-    let shared: String = outputs.members[1].name
-    let archive_path = "${scratch}/${outputs.members[0].name}"
+    let shared: String
+    let archive_path: String
+    if machine.os == target::Os.Ios {
+        shared = outputs.members[0].name.clone()
+        let framework: String = ios_module(name)
+        let dir: String = outputs.framework(machine.slice, framework)
+        let made: !std::IoError = fs::mkdir(dir, io)
+        if made.error != null {
+            return LibraryBuildError.File{ why: made.error }
+        }
+        archive_path = "${dir}/${framework}"
+    } else {
+        shared = outputs.members[1].name.clone()
+        archive_path = "${scratch}/${outputs.members[0].name}"
+    }
     let made = "${scratch}/${shared}"
     if flags.windows != null {
         let failed: ?LibraryAssembly = try inputs.link_dll(
@@ -463,7 +494,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         var argv: List<String> = flags.cc.clone()
         target::append_c_flags(mut argv, flags.machine)
         var object = ""
-        let darwin: bool = machine.os == target::Os.Macos
+        let darwin: bool = machine.object_format() == target::ObjectFormat.Macho
         let rejected: ?LibraryAssembly
         if darwin {
             object = "${scratch}/${name}-all.o"
@@ -486,6 +517,27 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         let failed: ?LibraryAssembly = try archive_object(flags, archive_path, object, env, io)
         if failed != null {
             return failed
+        }
+        if machine.os == target::Os.Ios {
+            let framework: String = path::basename(archive_path)
+            let header: String = c_build::library_header(
+                module,
+                framework,
+                shared,
+                inputs.libraries,
+                machine,
+            )
+            let wrote: !std::IoError = framework_files(
+                path::dirname(archive_path),
+                framework,
+                header,
+                inputs.libraries,
+                io,
+            )
+            if wrote.error != null {
+                return LibraryBuildError.File{ why: wrote.error }
+            }
+            return LibraryAssembly.Staged
         }
         if darwin {
             argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
@@ -571,6 +623,9 @@ fn (inputs: LibraryInputs).darwin_object(
     var join: List<String> = flags.cc.clone()
     target::append_c_flags(mut join, flags.machine)
     target::append_c_flags(mut join, target::C_JOIN)
+    if flags.ios != null {
+        join->append(["-isysroot", flags.ios.root.clone(), "--ld-path=${flags.ios.ld}"])
+    }
     c_build::append_repeatable(mut join, path::dirname(object))
     join->append([
         "-Wl,-exported_symbols_list,${exports}",

@@ -4,7 +4,7 @@ Part of the [design brief](README.md). Related: [Tooling and tests](tooling.md#t
 
 ## Compilation
 
-- **Kova's native backend has two tiers: fast for development, optimising for release.** It targets Linux and [Android libraries](c-abi.md#building-and-linking) on x86-64 and arm64, and macOS on Apple silicon. Both tiers generate machine code from the same [core form](compiler/core.md), so they share evaluation order, drops and checks. Kova is never translated to C and there is no fallback backend.
+- **Kova's native backend has two tiers: fast for development, optimising for release.** It targets Linux and [Android libraries](c-abi.md#building-and-linking) on x86-64 and arm64, macOS on Apple silicon, and [iOS libraries](c-abi.md#building-and-linking) on arm64. Both tiers generate machine code from the same [core form](compiler/core.md), so they share evaluation order, drops and checks. Kova is never translated to C and there is no fallback backend.
 - **The compiler is written in Kova.** A pinned earlier build compiles it, and the result compiles itself to a byte-identical fixpoint. Its C header reader alone is a prebuilt archive, written in Zig on Aro.
 - **Types are inferred inside function bodies, never across them.** Each body type-checks on its own from the signatures, so checking is parallel and cacheable.
 - **The fast tier generates machine code one function at a time, keeps values in registers and lowers checks inline.** Edit-test cycles stay short, with no external compiler and no call on a check's passing path. It can also inline small, call-free declared operators without losing their panic frames.
