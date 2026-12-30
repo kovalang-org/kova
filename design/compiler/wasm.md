@@ -173,7 +173,9 @@ A build includes the event code of `browser.mjs` only when `events_call` is reac
 
 **The goal is for a browser release build never to need `wasm-opt`.** That means `wasm-opt -O3` gives no repeatable speedup on any program we track and saves less than 3% after gzip. For modules under 32 KB after gzip the size goal is instead a saving of less than 1 KB: the fixed runtime makes up much of a small file, so a percentage says little.
 
-Today `-O3` saves 2.8% on a terminal emulator's core and makes the compiler for the playground 1.4% larger after gzip. Of the small programs only `json` is over the limit, at 1,082 bytes saved. Sharing locals across a whole function cut the gzip sizes of the terminal and compiler by 4.8% and 4.3% respectively. Matching numbers in repeated code and grouping declarations by type cut another 0.9% and 1.0% for less than 1% more build instructions.
+Today `-O3` saves 2.8% on a terminal emulator's core and makes the compiler for the playground 1.4% larger after gzip. All four small programs meet the 1 KB goal. On `json`, `-O3` saves 622 bytes. A failed `expect` comparison splits its labels on a single NUL byte, so `json` no longer links general substring search just to report a failure. Bounds checks share one digit loop for the index, length, line and column, and signed and unsigned integer literals share the same decimal formatter.
+
+Sharing locals across a whole function cut the gzip sizes of the terminal and compiler by 4.8% and 4.3% respectively. Matching numbers in repeated code and grouping declarations by type cut another 0.9% and 1.0% for less than 1% more build instructions.
 
 The speed goal is still open. In ten alternating pairs after warm-up on Linux, Binaryen 134 `-O3` cut the terminal's time on a build log by 11% in Chrome and `lru`'s by 7% in Firefox and 12% in WebKitGTK (median paired change).
 

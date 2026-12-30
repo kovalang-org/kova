@@ -33,12 +33,23 @@ static inline __attribute__((unused)) void kova_diag_write(struct kova_diag *d, 
 }
 
 #define KOVA_DIAG_DIGITS (3 * sizeof(size_t))
-static inline __attribute__((unused)) struct kova_sys_part kova_diag_uint(char buf[KOVA_DIAG_DIGITS], size_t n) {
-    char *const end = buf + KOVA_DIAG_DIGITS;
+
+// The first digit of n, written backwards from end. Even a single bounds check can need
+// four conversions: the index, the length, the line and the column.
+#ifdef __wasm__
+__attribute__((noinline))
+#endif
+static __attribute__((unused)) char *kova_diag_digits(char *end, size_t n) {
     char *p = end;
     do {
         *--p = (char)('0' + n % 10);
         n /= 10;
     } while (n != 0);
+    return p;
+}
+
+static inline __attribute__((unused)) struct kova_sys_part kova_diag_uint(char buf[KOVA_DIAG_DIGITS], size_t n) {
+    char *const end = buf + KOVA_DIAG_DIGITS;
+    char *p = kova_diag_digits(end, n);
     return kova_diag_bytes(p, (size_t)(end - p));
 }

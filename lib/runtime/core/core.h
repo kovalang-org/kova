@@ -338,23 +338,22 @@ KOVA_RT_COLD kova_index_fail(size_t i, size_t len, const char *at) {
 #ifdef KOVA_SYS_OWN_PRINTF
     // A single bounds check shouldn't link the whole formatter, floats included.
     static const char prefix[] = "index ", middle[] = " is out of range for a length of ";
-    char index[KOVA_DIAG_DIGITS], length[KOVA_DIAG_DIGITS];
-    char reason[sizeof prefix + sizeof index + sizeof middle + sizeof length];
-    const struct kova_sys_part parts[] = {
-        kova_diag_text(prefix), kova_diag_uint(index, i),
-        kova_diag_text(middle), kova_diag_uint(length, len),
-    };
-    char *p = reason;
-    for (size_t j = 0; j < sizeof parts / sizeof *parts; j++) {
-        memcpy(p, parts[j].p, parts[j].n);
-        p += parts[j].n;
-    }
-    *p = 0;
+    // kova_diag_digits writes backwards. Build the reason the same way, with no array of
+    // parts to copy and no terminator to scan for.
+    char reason[sizeof prefix - 1 + sizeof middle - 1 + 2 * KOVA_DIAG_DIGITS];
+    char *const end = reason + sizeof reason;
+    char *p = kova_diag_digits(end, len);
+    p -= sizeof middle - 1;
+    memcpy(p, middle, sizeof middle - 1);
+    p = kova_diag_digits(p, i);
+    p -= sizeof prefix - 1;
+    memcpy(p, prefix, sizeof prefix - 1);
+    kova_panic_parts(kova_diag_bytes(p, (size_t)(end - p)), at);
 #else
     char reason[96];
     snprintf(reason, sizeof reason, "index %zu is out of range for a length of %zu", i, len);
-#endif
     kova_panic(reason, at);
+#endif
 }
 
 // `ptr::move_items(to, from, count)`, `std`'s own: `n` bytes, `count` items, from `from` to `to`,

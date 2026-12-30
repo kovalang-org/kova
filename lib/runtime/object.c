@@ -330,10 +330,9 @@ KOVA_RT int kova_native_swap_lit_hex(int how) {
 KOVA_RT void kova_native_lit_int(kova_string *o, uint64_t v, unsigned bits, bool is_signed) {
     if (kova_lit_hex) {
         kova_fmt_radix(o, v & (UINT64_MAX >> (64 - bits)), 16, kova_lit_hex & 3);
-    } else if (is_signed) {
-        kova_fmt_i64(o, (int64_t)v);
     } else {
-        kova_fmt_u64(o, v);
+        const bool neg = is_signed && v > INT64_MAX;
+        kova_fmt_int(o, neg, neg ? -v : v);
     }
 }
 
