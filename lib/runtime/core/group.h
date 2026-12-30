@@ -324,17 +324,20 @@ struct kova_thread_scope {
 // Each thread's scope is made once, by this initialiser, and reused by every call on the
 // thread: its locks are never destroyed, as they hold nothing of the system's (a static
 // lock isn't either), so an entry makes no system call and nothing outlives `dlclose`.
-KOVA_STATE _Thread_local struct kova_thread_scope kova_export_scope = {
-    .lock = KOVA_WORD_LOCK_INIT, .cpu = {.lock = KOVA_WORD_LOCK_INIT},
+// Resolve one TLS address for the whole call state, including in a dynamically loaded library.
+KOVA_STATE _Thread_local struct {
+    struct kova_thread_scope host;
+    struct kova_thread_scope *scope;
+    size_t depth;
+    bool exiting;
+} kova_library = {
+    .host = {.lock = KOVA_WORD_LOCK_INIT, .cpu = {.lock = KOVA_WORD_LOCK_INIT}},
 };
-KOVA_STATE _Thread_local struct kova_thread_scope *kova_scope;
-KOVA_STATE _Thread_local size_t kova_export_depth;
-KOVA_STATE _Thread_local bool kova_thread_exiting;
 
 KOVA_FN void kova_library_enter(void) {
-    if (kova_export_depth++ != 0) return;
-    struct kova_thread_scope *scope = &kova_export_scope;
-    kova_scope = scope;
+    if (kova_library.depth++ != 0) return;
+    struct kova_thread_scope *scope = &kova_library.host;
+    kova_library.scope = scope;
     scope->cpu_count = 0;
     scope->started = false;
     struct kova_cpu_slots *cpu = &scope->cpu;
@@ -381,28 +384,28 @@ __attribute__((noinline)) static void kova_thread_scope_end(struct kova_thread_s
 }
 
 KOVA_FN void kova_library_leave(void) {
-    --kova_export_depth;
-    if (kova_export_depth != 0) {
+    --kova_library.depth;
+    if (kova_library.depth != 0) {
         // A foreign TLS destructor can reenter after the worker closed its waiter.
-        if (kova_thread_exiting && kova_export_depth == 1) kova_waiter_close();
+        if (kova_library.exiting && kova_library.depth == 1) kova_waiter_close();
         return;
     }
-    struct kova_thread_scope *scope = kova_scope;
+    struct kova_thread_scope *scope = kova_library.scope;
     // A call that started no thread has none to join, and no other thread touched its scope.
     if (__atomic_load_n(&scope->started, __ATOMIC_RELAXED)) kova_thread_scope_end(scope);
     kova_cpu_slot = NULL;
-    kova_scope = NULL;
+    kova_library.scope = NULL;
     kova_waiter_close();
 }
 
 static void *kova_thread_main(void *thread) {
     struct kova_thread *t = thread;
     struct kova_thread_scope *scope = t->scope;
-    kova_scope = scope;
-    kova_export_depth = 1;
+    kova_library.scope = scope;
+    kova_library.depth = 1;
     t->run(t->job);
     kova_waiter_close();
-    kova_thread_exiting = true;
+    kova_library.exiting = true;
     kova_word_lock_take(&scope->lock);
     t->next = scope->finished;
     scope->finished = t;
@@ -430,7 +433,7 @@ static void kova_thread_reap(struct kova_thread_scope *scope) {
 
 // Each job gets a joinable thread, never an idle cached one.
 __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *job, const char *at) {
-    struct kova_thread_scope *scope = kova_scope;
+    struct kova_thread_scope *scope = kova_library.scope;
     if (scope == NULL) kova_panic("a library runtime thread needs an export call", at);
     struct kova_thread *t = kova_alloc(sizeof *t, at);
     *t = (struct kova_thread){.scope = scope, .run = run, .job = job};
@@ -573,7 +576,7 @@ KOVA_STATE size_t kova_cpu_count;
 // first thread (`kova_thread_go`), so only the host writes it, while it runs alone.
 KOVA_FN size_t kova_usable_cpus(void) {
 #ifdef KOVA_LIBRARY
-    struct kova_thread_scope *scope = kova_scope;
+    struct kova_thread_scope *scope = kova_library.scope;
     if (scope->cpu_count == 0) scope->cpu_count = kova_sys_cpus();
     return scope->cpu_count;
 #else
@@ -593,7 +596,7 @@ KOVA_RT size_t kova_os_cpu_parallelism(void *world, const char *at) {
 
 static struct kova_cpu_slots *kova_cpu_current(void) {
 #ifdef KOVA_LIBRARY
-    return kova_scope != NULL ? &kova_scope->cpu : NULL;
+    return kova_library.scope != NULL ? &kova_library.scope->cpu : NULL;
 #else
     return &kova_program_cpu;
 #endif

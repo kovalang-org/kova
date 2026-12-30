@@ -14,7 +14,7 @@ static void test_stopped_pipe(void) {
         kova_library_enter();
         CHECK(kova_native_os_read(NULL, (void *)&stop, &fd, false, &(struct kova_native_mut_bytes){&byte, 1}, here) == -KOVA_TIMED_OUT);
         kova_library_leave();
-        CHECK(kova_export_scope.running == 0 && kova_export_scope.finished == NULL);
+        CHECK(kova_library.host.running == 0 && kova_library.host.finished == NULL);
         CHECK(WriteFile(to, "x", 1, &count, NULL) && ReadFile(from, &byte, 1, &count, NULL) && count == 1 && byte == 'x');
     }
     CHECK(SetStdHandle(STD_INPUT_HANDLE, saved) && CloseHandle(from) && CloseHandle(to));
@@ -46,7 +46,7 @@ static void test_stopped_line(void) {
         kova_library_enter();
         CHECK(kova_native_os_read(NULL, (void *)&stop, &fd, false, &(struct kova_native_mut_bytes){bytes, 8}, here) == -KOVA_TIMED_OUT);
         kova_library_leave();
-        CHECK(kova_export_scope.running == 0 && kova_keyboard.line == NULL && kova_keyboard.bytes == NULL);
+        CHECK(kova_library.host.running == 0 && kova_keyboard.line == NULL && kova_keyboard.bytes == NULL);
         // The host's line may start with what the call had not read yet.
         CHECK(WriteConsoleInputW(console, keys + 1, 2, &count) && ReadConsoleW(console, line, 8, &count, NULL));
         CHECK(memcmp(line + (line[0] == 'a'), L"b\r\n", 3 * sizeof *line) == 0);

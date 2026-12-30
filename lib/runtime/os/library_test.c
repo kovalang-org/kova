@@ -143,7 +143,7 @@ static void *host_main(void *p) {
         // Nothing of the library's is left on the thread, which may outlive it.
         CHECK(kova_alt_none() == none);
         for (size_t i = 0; i < JOBS; i++) CHECK(c.out[i] == c.in[i] + 1);
-        CHECK(kova_export_scope.running == 0 && kova_export_scope.finished == NULL);
+        CHECK(kova_library.host.running == 0 && kova_library.host.finished == NULL);
     }
     return NULL;
 }
@@ -194,7 +194,7 @@ static void test_late_calls(void) {
         for (int i = 0; i < JOBS; i++) kova_thread_go(late_start, NULL, here);
         kova_library_leave();
         CHECK(late == 2 * JOBS);
-        CHECK(kova_export_scope.running == 0 && kova_export_scope.finished == NULL);
+        CHECK(kova_library.host.running == 0 && kova_library.host.finished == NULL);
     }
     // All threads that set the key have exited. The destructor must not stay registered past unload.
     CHECK(pthread_key_delete(late_key) == 0);

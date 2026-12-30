@@ -21,7 +21,7 @@ static void spawn(struct kova_group *group, void (*run)(struct kova_task *)) {
 
 static void helped(struct kova_task *task) {
     (void)task;
-    assert(kova_cpu_slot == &kova_scope->cpu);
+    assert(kova_cpu_slot != NULL && kova_cpu_slot == kova_cpu_current());
     atomic_store(&ran, true);
 }
 
@@ -32,7 +32,7 @@ static void park(struct kova_task *task) {
     waiter = kova_waiter_mine(SITE);
     kova_park(waiter, UINT64_MAX);
     assert(pthread_equal(self, pthread_self()));
-    assert(kova_cpu_slot == &kova_scope->cpu);
+    assert(kova_cpu_slot != NULL && kova_cpu_slot == kova_cpu_current());
     atomic_store(&resumed, true);
 }
 
