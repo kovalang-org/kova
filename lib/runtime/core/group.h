@@ -91,8 +91,14 @@ struct kova_cpu_slots {
 
 #ifndef KOVA_LIBRARY
 KOVA_STATE struct kova_cpu_slots kova_program_cpu = {.lock = KOVA_WORD_LOCK_INIT};
-#endif
+// Separate TLS sections let a program with no foreign calls discard the saved slot.
 KOVA_STATE _Thread_local struct kova_cpu_slots *kova_cpu_slot;
+KOVA_STATE _Thread_local struct kova_cpu_slots *kova_foreign_cpu;
+#else
+// In a shared library each separate TLS address can cost a resolver call.
+#define kova_cpu_slot kova_library.slot
+#define kova_foreign_cpu kova_library.foreign
+#endif
 
 // The group on a capability: its `self`, its table's `start`, and its `world()`.
 KOVA_FN void kova_group_open(struct kova_group *g, void *self, void (*start)(void *, void *), void *world, bool io_capable) {
@@ -327,6 +333,7 @@ struct kova_thread_scope {
 // Resolve one TLS address for the whole call state, including in a dynamically loaded library.
 KOVA_STATE _Thread_local struct {
     struct kova_thread_scope host;
+    struct kova_cpu_slots *slot, *foreign;
     struct kova_thread_scope *scope;
     size_t depth;
     bool exiting;

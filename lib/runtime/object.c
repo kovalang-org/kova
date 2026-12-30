@@ -420,8 +420,11 @@ KOVA_RT void kova_native_lock_release(struct kova_native_hold *hold) {
 
 // The foreign call stays on this thread. A synchronous callback runs Kova again
 // and retakes the slot until it returns to C, including on a library worker.
-KOVA_STATE _Thread_local struct kova_cpu_slots *kova_foreign_cpu;
-
+#ifdef KOVA_LIBRARY
+// Inlining the callback path into c_leave costs even ordinary exports a second
+// __tls_get_addr for the waiter on x86-64 Linux. Keep the pause out of line.
+__attribute__((noinline))
+#endif
 KOVA_RT void kova_native_cpu_pause(void) {
     kova_foreign_cpu = kova_cpu_pause();
 }
