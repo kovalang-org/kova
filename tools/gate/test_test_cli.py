@@ -906,8 +906,9 @@ class Fast(unittest.TestCase):
         found = {path.relative_to(root).parts[0] for path in root.glob('*/**/*')
                  if path.suffix in {'.sh', '.py', '.c'} and observes.search(path.read_text())}
         routed = next(route.probes for route in t.ROUTES if route.why == 'generated code')
-        # These check wipes and allocation in the crypto and password hash lanes.
-        self.assertEqual(found - set(routed), {'crypto-key-wipe', 'password-kdf'})
+        # The crypto and password hash lanes check wipes and allocation. Leave Android's eight builds
+        # to scheduled runs and direct changes: they cost 8 s wall and 8 CPU-s with the NDK.
+        self.assertEqual(found - set(routed), {'android-ndk', 'crypto-key-wipe', 'password-kdf'})
 
     def test_probe_inputs_follow_the_expanded_selection(self):
         def plan(*names):
