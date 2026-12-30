@@ -904,8 +904,9 @@ class Fast(unittest.TestCase):
         observes = re.compile(r'(?m)^(?!\s*#).*\b(?:objdump|KOVA_INTERNAL_OPT_REPORT)\b'
                               r'|^void \*?(?:__wrap_)?(?:malloc|calloc|realloc|free)\(')
         root = t.ROOT / 'tests/probes'
-        found = {path.relative_to(root).parts[0] for path in root.glob('*/**/*')
-                 if path.suffix in {'.sh', '.py', '.c'} and observes.search(path.read_text())}
+        observers = {path.relative_to(root).parts[0] for path in root.glob('*/**/*')
+                     if path.suffix in {'.sh', '.py', '.c'} and observes.search(path.read_text())}
+        found = {name for name in observers if t.routable_probe(name)}
         routed = next(route.probes for route in t.ROUTES if route.why == 'generated code')
         # The crypto and password hash lanes check wipes and allocation. Leave Android's eight builds
         # to scheduled runs and direct changes: they cost 8 s wall and 8 CPU-s with the NDK.
