@@ -139,7 +139,7 @@ KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|di
             r'|source_std|std_executable|release_std|std_units|checker/target_limit))')
 
 
-def checker_diagnostics(changed, hits):
+def checker_diagnostics(changed, hits, snapshots):
     # Include removed codes, and codes asserted in checker tests: the case may now report a different error.
     checker, related = set(), set()
     for hit in hits:
@@ -150,11 +150,7 @@ def checker_diagnostics(changed, hits):
     quoted = checker | related
     if not quoted:
         return
-    by_code = {}
-    for path in (ROOT / 'tests/cases').glob('*/*/expected*.txt'):
-        for code in re.findall(r'(?:error|warning)\[([a-z][a-z0-9-]*)\]', path.read_text(errors='replace')):
-            if code in quoted or code == 'cannot-check':
-                by_code.setdefault(code, set()).add(path.parent.name)
+    _, by_code = snapshots()
     # A new code can replace cannot-check before any snapshot names it. A lone word may just be prose.
     fallback = not checker.isdisjoint(by_code) or any('-' in code for code in checker)
     # Broad codes like type-mismatch can cost over 25 CPU-s alone.
@@ -163,7 +159,7 @@ def checker_diagnostics(changed, hits):
             yield from names
 
 
-def simulated_http_runs(changed, hits):
+def simulated_http_runs(changed, hits, snapshots):
     # A server's random draws can reorder the output of a simulated program. Imports and world creation
     # need not be in the same file. Leave the much larger set of test-only clients and servers to CI.
     for runs in (ROOT / 'tests/cases').glob('*/*/runs.txt'):
@@ -643,29 +639,45 @@ def gate_lanes(changed, *, full=False):
     return lanes
 
 
-def routed_cases(route, hits=None):
+def routed_cases(route, hits, snapshots):
     """The case-name filters `route` adds for the paths `hits` it matched; without `hits`, its fixed ones. A glob's
     and a text's cases are whole names (`=NAME`): a substring would also select every longer name that contains one."""
-    texts = () if hits is None else {m.expand(template) for template in route.case_text for m in hits}
-    return [*(route.cases if hits is None else (m.expand(template) for template in route.cases for m in hits)),
-            *('=' + path.parent.name for pattern in route.case_globs
-              for path in (ROOT / 'tests/cases').glob(pattern) if path.is_file()),
-            *(cases_holding(texts) if texts else ())]
+    yield from route.cases if hits is None else (m.expand(template) for template in route.cases for m in hits)
+    for pattern in route.case_globs:
+        for path in (ROOT / 'tests/cases').glob(pattern):
+            if path.is_file():
+                yield '=' + path.parent.name
+    if route.case_text and hits:
+        by_route, _ = snapshots()
+        yield from by_route[route]
 
 
-def cases_holding(texts):
-    """The cases whose snapshot (an expected*.txt) holds one of `texts`, as whole names: about 40 ms to read them all."""
-    return ['=' + path.parent.name for path in (ROOT / 'tests/cases').glob('*/*/expected*.txt')
-            for snapshot in (path.read_text(errors='replace'),) if any(text in snapshot for text in texts)]
+def snapshot_matches(routes):
+    """Read each expected file once for all text routes and, if needed, the checker."""
+    texts = {route: {m.expand(template) for template in route.case_text for m in hits}
+             for route, hits in routes if route.case_text}
+    diagnostics = any(route.case_select is checker_diagnostics for route, _ in routes)
+    by_route, by_code = {route: [] for route in texts}, {}
+    for path in (ROOT / 'tests/cases').glob('*/*/expected*.txt'):
+        snapshot = path.read_text(errors='replace')
+        for route, needles in texts.items():
+            if any(text in snapshot for text in needles):
+                by_route[route].append('=' + path.parent.name)
+        if diagnostics:
+            for code in re.findall(r'(?:error|warning)\[([a-z][a-z0-9-]*)\]', snapshot):
+                by_code.setdefault(code, set()).add(path.parent.name)
+    return by_route, by_code
 
 
 def main_cases(changed, *, full=False):
     """The case-name filters main's lane of a case mode adds: the routed cases of each route that leaves that
     mode to main (its `hand`), keyed by the mode; with `full`, every such route's, whatever changed."""
     modes = {}
-    for route, hits in ([(route, None) for route in ROUTES] if full else matches(changed)):
+    routes = [(route, None) for route in ROUTES] if full else matches(changed)
+    snapshots = cache(partial(snapshot_matches, routes))
+    for route, hits in routes:
         for mode in route.hand & ROUTED_MODES:
-            modes.setdefault(mode, set()).update(routed_cases(route, hits))
+            modes.setdefault(mode, set()).update(routed_cases(route, hits, snapshots))
     return {mode: sorted(names) for mode, names in modes.items()}
 
 
@@ -814,25 +826,32 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # The same snapshot serves every pass, and most plans need no case catalogue at all.
     catalogue = cache(partial(case_paths, ROOT))
     routes = matches(changed)
-    cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
+    snapshots = cache(partial(snapshot_matches, routes))
+    routed, touched, probes, extra, hand = [], set(), [], {}, {}
     for route, hits in routes:
         if route.why == 'case':
             # A case removed whole has nothing left to run; one whose directory is left, its snapshot gone, is still
             # selected, and the runner fails on a name that selects nothing.
             live = [m for m in hits if (ROOT / m[0]).is_dir() or m[1] in catalogue()]
-            touched.update(routed_cases(route, live))
+            touched.update(routed_cases(route, live, snapshots))
         else:
-            cases.extend(routed_cases(route, hits))
+            routed.extend(routed_cases(route, hits, snapshots))
             if route.case_select:
-                cases.extend('=' + name for name in route.case_select(changed, hits))
+                routed.extend('=' + name for name in route.case_select(changed, hits, snapshots))
         for template in route.probes:
             probes += [m.expand(template) for m in hits]
         for check in route.fast:
             extra.setdefault(check, reason(route, hits))
         for check in route.hand:  # in the plan with --only of its step
             (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
-    routed_filters = [c for c in cases if c]
-    cases = sorted(set(filters) if update else set(routed_filters) | {'=' + name for name in touched})
+    touched_filters = frozenset(f for f in filters if f).union('=' + name for name in touched)
+    routed_filters = touched_filters.union(c for c in routed if c)
+    cases = frozenset(filters) if update else routed_filters
+
+    @cache
+    def names_for(parts):
+        return select(catalogue(), parts)
+
     probes = sorted(p for p in set(probes) if routable_probe(p)) if only in (None, 'probes') else []
     heavy = queued('test')
     steps = []
@@ -902,10 +921,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # kova check: the changed and routed cases; after a change to the case runner, or with --only check, a sample of
     # every subject too.
     sample_check = only == 'check' or (only is None and 'check sample' in extra)
-    check_names = set()
-    if cases and 'check' in extra and only is None:
-        paths = catalogue()
-        check_names = (touched | select(paths, routed_filters)) & paths.keys()
+    check_names = names_for(routed_filters) if cases and 'check' in extra and only is None else set()
     wants_check = bool(check_names) or sample_check
     wants_docs = 'docs' in extra or only == 'docs'
     wants_cli = selected('cli-smoke')
@@ -937,23 +953,30 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     scoped_paths = {}
     if cases and supplemental:
         paths = catalogue()
-        scoped_paths = {name: paths[name] for name in (touched | select(paths, routed_filters)) & paths.keys()
-                        if not diagnostic_only(paths[name])}
-    # Each target lane that runs: its cases' names, or None for every case.
-    targets = {}
+        scoped_paths = {name: paths[name] for name in names_for(routed_filters) if not diagnostic_only(paths[name])}
+    # Pick the cross passes before probe discovery, but run them after the host passes.
+    cross_passes = []
     for target in TARGETS:
         if only not in (None, target):
             continue
-        if f'{target} corpus' in extra:
-            targets[target] = None
-        elif target in extra or only == target:
+        case_pass = PASSES[target]
+        qemu = target == 'linux-arm64'
+        sampled = False
+        if why := extra.get(f'{target} corpus'):
+            names = None
+        elif selected(target):
+            why = extra.get(target) or extra.get(f'{target} cases') or f'--only={target}'
+            sampled = True
             paths = catalogue()
-            picked = pass_sample(PASSES[target], paths, qemu=target == 'linux-arm64')
-            targets[target] = sorted((picked | touched | select(paths, routed_filters)) & paths.keys())
-        elif f'{target} cases' in extra and (touched or filters):
-            paths = catalogue()
-            targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
-    targets = {target: names for target, names in targets.items() if names != []}
+            picked = pass_sample(case_pass, paths, qemu=qemu)
+            names = sorted((picked & paths.keys()) | names_for(routed_filters))
+        elif (why := extra.get(f'{target} cases')) and (touched or filters):
+            names = sorted(names_for(touched_filters))
+        else:
+            continue
+        if names != []:
+            scope = 'every case' if names is None else ', '.join(names)
+            cross_passes.append((case_pass, names, qemu, sampled, f'{why}: {scope}'))
     ordinary_cases = cases and only in (None, 'cases')
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
@@ -985,13 +1008,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if ordinary_cases and X86_LINUX:
         # Supplemental passes leave explicit cross builds to the ordinary pass.
         paths = catalogue()
-        selected_cases = select(paths, cases)
+        selected_cases = names_for(cases)
         cross_cases = {name for name in selected_cases if darwin_case(paths[name])}
         if no_darwin and cross_cases:
             notes.append(f'not run: cases {", ".join(sorted(cross_cases))}: {no_darwin}')
-            selected_cases = set(selected_cases) - cross_cases
+            selected_cases = selected_cases - cross_cases
             ordinary_cases = bool(selected_cases)
-            cases = ['=' + name for name in sorted(selected_cases)]
+            cases = frozenset('=' + name for name in selected_cases)
         case_count += len(selected_cases)
     target_compiler = str(scratch / 'bootstrap/target/bin/kova') if X86_LINUX and not no_darwin else dev
     case_compiler = target_compiler if cross_cases else dev
@@ -1055,7 +1078,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         ordinary_dir = scratch / 'ordinary-cases'
         ordinary_report = scratch / 'cases.jsonl'
         paths = catalogue()
-        ordinary = {name: paths[name] for name in select(paths, cases)}
+        ordinary = {name: paths[name] for name in names_for(cases)}
         missing = touched - paths.keys()
         flags = []
         if update:
@@ -1069,7 +1092,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             stage_cases(ordinary, ordinary_dir, sorted(ordinary))
 
         # In a copy: under the repository, `kova doc` reads the compiler's package too.
-        why, prepare = 'cases: ' + ', '.join(cases), None if update else stage_ordinary
+        why, prepare = 'cases: ' + ', '.join(sorted(cases)), None if update else stage_ordinary
         if 'cases' in HOST_PASSES:
             host_pass('cases', why, HOST_PASSES['cases'], ordinary_dir, sorted(ordinary), ordinary_report, *flags,
                       prepare=prepare)
@@ -1098,9 +1121,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             add(mode, why, [*heavy, sys.executable, '-B', CHECK_RUNNER, dev, str(scoped_dir),
                             f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
                 prepare=stage, validate=partial(check_cases.validate, report, scoped_paths, mode=mode))
-    for target, names in targets.items():
-        why = (extra.get(f'{target} corpus') or extra.get(target) or extra.get(f'{target} cases') or f'--only={target}') + (
-            ': every case' if names is None else ': ' + (', '.join(names) or 'no case'))
+    for case_pass, names, qemu, sampled, why in cross_passes:
+        target = case_pass.name
         target_env = run_env(target)
         if target_env is None:
             # Never a pass: the line says the lane didn't run.
@@ -1117,12 +1139,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 stage_cases(catalogue(), where, names)
 
         add(target, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER,
-                          dev, str(where), '--mode=written-static', f'--target={target}',
+                          dev, str(where), *case_pass.flags,
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage, env=target_env,
             validate=partial(target_verdict, target, report, names, missing_cross_c_tools(target),
-                             python_runner=True, qemu=target == 'linux-arm64',
-                             sampled=names is not None and (target in extra or only == target)))
+                             python_runner=True, qemu=qemu, sampled=sampled))
     if selected('reuse'):
         if reuse_lanes():
             # The native target lanes and --only run the full three-command matrix.
@@ -1194,16 +1215,16 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         paths = catalogue()
         where = scratch / 'check-cases'
         report = scratch / 'check.jsonl'
-        selected = {}
+        check_paths = {}
 
         def stage():
             if not where.exists():
                 names = check_names
                 if sample_check:
                     picked = target_sample(paths.keys(), paths, CHECK_SAMPLE_PER_SUBJECT)
-                    names = (picked | touched | select(paths, routed_filters)) & paths.keys()
-                selected.update((name, paths[name]) for name in names)
-                stage_cases(paths, where, sorted(selected))
+                    names = (picked & paths.keys()) | names_for(routed_filters)
+                check_paths.update((name, paths[name]) for name in names)
+                stage_cases(paths, where, sorted(check_paths))
 
         scope = (': a sample of each subject, and the changed and routed cases' if sample_check
                  else ': ' + ', '.join(sorted(check_names)))
@@ -1211,7 +1232,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('check', (extra.get('check') or extra.get('check sample') or '--only=check') + scope,
             [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(where), '--mode=check',
              f'--jobs={CASE_JOBS}', f'--report={report}'], prepare=stage,
-            validate=partial(check_cases.validate, report, selected))
+            validate=partial(check_cases.validate, report, check_paths))
     if only == 'std-pack-diff' or (only is None and 'std-pack-diff' in extra):
         pack_report, pack_where = scratch / 'std-pack-diff.jsonl', scratch / 'std-pack-diff-cases'
         pack_cases = {name: path for name, path in catalogue().items() if name in PACK_SAMPLE}

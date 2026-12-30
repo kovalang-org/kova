@@ -46,8 +46,15 @@ def stage_cases(paths, dest, names):
 
 def select(names, filters):
     """The `names` the case runner's `--filter` selects: each part a substring, or after `=` a whole name."""
-    return {name for name in names
-            if any(name == part[1:] if part.startswith('=') else part and part in name for part in filters)}
+    exact, substrings = set(), set()
+    for part in filters:
+        if part.startswith('='):
+            exact.add(part[1:])
+        elif part:
+            substrings.add(part)
+    if not substrings and isinstance(names, dict):
+        return names.keys() & exact
+    return {name for name in names if name in exact or any(part in name for part in substrings)}
 
 
 FILTER_FORMS = ('a part selects each case whose name contains it, `=NAME` the case of that name alone, and '
