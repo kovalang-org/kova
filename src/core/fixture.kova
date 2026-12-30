@@ -1,8 +1,7 @@
 //! Adapter for the core graph row fixture. The graph itself does not know the wire format or own
 //! ABI/checked tables. Only ABI rows are opaque here.
 
-import std
-import std::fs
+import kova_compiler::abi
 import kova_compiler::target
 
 // CGI4 records the known-inputs switch in the lane header.
@@ -317,10 +316,114 @@ fn (w: mut Writer)->static_row(p: Payloads, id: StaticId) {
     }
 }
 
+fn (r: mut Reader)->lanes(bytes: []u8, p: mut Prototypes) Run<Lane> {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.lanes.len())
+    for _ in 0..<count {
+        p.lanes->push(r->lane(bytes))
+    }
+    return Run<Lane>{ start: start, count: count }
+}
+
+// Transported homes contribute a count to the shape, not their individual leaves.
+fn (r: mut Reader)->skip_leaves(bytes: []u8) {
+    r->word(bytes)
+    r->word(bytes)
+    let count: u32 = r->word(bytes)
+    for _ in 0..<count {
+        r->word(bytes)
+        r->word(bytes)
+    }
+}
+
+fn (r: mut Reader)->abi_value(bytes: []u8, p: mut Prototypes) abi::Value {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.leaves.len())
+    for _ in 0..<count {
+        let offset: u32 = r->word(bytes)
+        let size = u8(r->word(bytes))
+        let kind: abi::LeafKind
+        match r->word(bytes) {
+            0 => kind = abi::LeafKind.Signed
+            1 => kind = abi::LeafKind.Unsigned
+            2 => kind = abi::LeafKind.Float
+            3 => kind = abi::LeafKind.Vector
+            4 => kind = abi::LeafKind.Bits
+            5 => kind = abi::LeafKind.Unnamed
+            _ => panic("unknown C leaf kind in selection fixture")
+        }
+        p.leaves->push(abi::Leaf{ offset: offset, size: size, kind: kind, .. })
+    }
+    let size: u32 = r->word(bytes)
+    let alignment: u32 = r->word(bytes)
+    let record: bool = r->flag(bytes)
+    let natural: ?u32
+    if r->flag(bytes) {
+        natural = r->word(bytes)
+    } else {
+        natural = null
+    }
+    return abi::Value{
+        leaves: abi::Span{ start: start, count: count },
+        size: size,
+        alignment: alignment,
+        record: record,
+        natural_alignment: natural,
+        ..
+    }
+}
+
+fn (r: mut Reader)->maybe_abi_value(bytes: []u8, p: mut Prototypes) ?abi::Value {
+    if r->flag(bytes) {
+        return r->abi_value(bytes, mut p)
+    }
+    return null
+}
+
+fn (r: mut Reader)->shape(bytes: []u8, p: mut Prototypes) u32 {
+    let length: u32 = r->word(bytes)
+    let end: usize = r.at + usize(length)
+    var s = Shape{ .. }
+    s.params = r->lanes(bytes, mut p)
+    s.result = r->maybe_lane(bytes)
+    s.results = r->lanes(bytes, mut p)
+    if r->flag(bytes) {
+        s.transported = true
+        if r->flag(bytes) {
+            r->skip_leaves(bytes)
+        }
+        let homes: u32 = r->word(bytes)
+        s.transport_homes = homes
+        for _ in 0..<homes {
+            if r->flag(bytes) {
+                r->skip_leaves(bytes)
+            }
+        }
+    }
+    s.foreign = r->flag(bytes)
+    s.variadic = r->flag(bytes)
+    if r->flag(bytes) {
+        let count: u32 = r->word(bytes)
+        let start = u32(p.records.len())
+        for _ in 0..<count {
+            let v: ?abi::Value = r->maybe_abi_value(bytes, mut p)
+            p.records->push(v)
+        }
+        s.records = Run<?abi::Value>{ start: start, count: count }
+        s.record_result = r->maybe_abi_value(bytes, mut p)
+    }
+    if r.at != end {
+        panic("wrong shape length in selection fixture")
+    }
+    let id = u32(p.rows.len())
+    p.rows->push(s)
+    return id
+}
+
 fn (r: mut Reader)->prototype(bytes: []u8, f: mut Fixture) u32 {
     let id = u32(f.prototypes.len())
     let start: usize = r.at + 4
-    f.inputs.prototypes->push(r->shape(bytes, mut f.inputs.shapes, true))
+    f.inputs.prototypes->push(r->shape(bytes, mut f.inputs.shapes))
     let span: Run<u8> = f.abi_bytes->add(bytes[start..<r.at])
     f.prototypes->push(span)
     return id
@@ -1485,127 +1588,6 @@ fn (w: mut Writer)->index_rows(ix: Index) {
     for i in 0..<blocks {
         w->word(ix.dom[i].enter)
         w->word(ix.dom[i].leave)
-    }
-}
-
-pub enum ReplayError implements std::Error {
-    Io {
-        cause: std::IoError,
-    },
-    InvalidFixture,
-    Graph {
-        lane: u32,
-        ordinal: u32,
-        cause: Fault,
-    },
-}
-
-pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayError {
-    let input: fs::FileReader!std::IoError = fs::FileReader.open(source, io)
-    if input.error != null {
-        return ReplayError.Io{ cause: input.error }
-    }
-    let opened: fs::FileWriter!std::IoError = fs::FileWriter.open(target, fs::IfExists.Fail, io)
-    if opened.error != null {
-        return ReplayError.Io{ cause: opened.error }
-    }
-    var output: fs::FileWriter = own opened
-    let length: fs::Stat!std::IoError = input.stat(io)
-    if length.error != null {
-        return ReplayError.Io{ cause: length.error }
-    }
-    let size: u64 = length.size
-    var word = [4]u8.filled(0)
-    let header: !std::IoError = input.read_exact_at(0, mut word, io)
-    if header.error != null {
-        return ReplayError.Io{ cause: header.error }
-    }
-    if word != GRAPH_MAGIC {
-        return ReplayError.InvalidFixture
-    }
-    let magic: !std::IoError = output->write(word, io)
-    if magic.error != null {
-        return ReplayError.Io{ cause: magic.error }
-    }
-    var offset: u64 = 4
-    var frame = List<u8>.new()
-    var f = Fixture{ .. }
-    var out = Writer{ .. }
-    for {
-        let head: !std::IoError = input.read_exact_at(offset, mut word, io)
-        if head.error != null {
-            return ReplayError.Io{ cause: head.error }
-        }
-        offset += 4
-        let count = usize(u32.from_little_endian(word))
-        if count == 0 {
-            if offset != size {
-                return ReplayError.InvalidFixture
-            }
-            let end: !std::IoError = output->write(word, io)
-            if end.error != null {
-                return ReplayError.Io{ cause: end.error }
-            }
-            return
-        }
-        if count < 16 || u64(count) > size - offset {
-            return ReplayError.InvalidFixture
-        }
-        if frame.len() < count {
-            frame = List<u8>.filled(count, 0)
-        }
-        let read: !std::IoError = input.read_exact_at(offset, mut frame[0..<count], io)
-        if read.error != null {
-            return ReplayError.Io{ cause: read.error }
-        }
-        offset += u64(count)
-        var r = Reader{ .. }
-        let lane: u32 = r->word(frame[0..<count])
-        let ordinal: u32 = r->word(frame[0..<count])
-        let kind: u32 = r->word(frame[0..<count])
-        let graph_size = usize(r->word(frame[0..<count]))
-        if graph_size > count - r.at || kind > 2 {
-            return ReplayError.InvalidFixture
-        }
-        if kind != 0 {
-            // Later stages and row values pass through: this replay verifies and indexes pre-opt
-            // graphs only.
-            out->word(u32(count))
-            out.bytes->append(frame[0..<count])
-            let copied: !std::IoError = output->write(out.bytes[0..<out.bytes.len()], io)
-            if copied.error != null {
-                return ReplayError.Io{ cause: copied.error }
-            }
-            reset_column(mut out.bytes, 1)
-            continue
-        }
-        f->read(frame[r.at..<(r.at + graph_size)])
-        let verified: !Fault = f.g.verify(
-            f.payloads,
-            f.sig,
-            f.results[0..<f.results.len()],
-            f.inputs,
-            f.layouts,
-            mut f.ix,
-        )
-        if verified.error != null {
-            return ReplayError.Graph{ lane: lane, ordinal: ordinal, cause: verified.error }
-        }
-        out->word(0)
-        out->word(lane)
-        out->word(ordinal)
-        out->word(0)
-        out->word(0)
-        out->graph(f.g, f.payloads, f)
-        out->patch(16, out.bytes.len() - 20)
-        out->index_rows(f.ix)
-        out->patch(0, out.bytes.len() - 4)
-        let wrote: !std::IoError = output->write(out.bytes[0..<out.bytes.len()], io)
-        if wrote.error != null {
-            return ReplayError.Io{ cause: wrote.error }
-        }
-        reset_column(mut out.bytes, 1)
-        evict(mut frame, 1)
     }
 }
 
