@@ -47,7 +47,7 @@ fn (d: mut ReleaseDemand)->bind_sites(
         var plan = BoundSites{ hash: row.value.hash, .. }
         for site in row.value.sites.entries() {
             let callee: ?opt::Code = ids.get(site.value)
-            if callee != null {
+            if callee != null && callee != caller {
                 plan.sites->put(site.key, callee)
             }
         }
@@ -55,6 +55,81 @@ fn (d: mut ReleaseDemand)->bind_sites(
             d.plans->put(caller, own plan)
         }
     }
+}
+
+// Keep the finished body of a callee the plan asks for, for the callers still to come.
+fn (d: mut ReleaseDemand)->keep_frozen(job: ReleaseJob, store: mut opt::Store) !NativeFault {
+    let code: opt::Code = job.target()
+    let shape: core::Shape = job.calls.shapes.shape(0)
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    var ix = core::Index.new()
+    try job.index(sig.inputs, mut ix)
+    let kept: ?opt::VariantId = store->keep_for_call(
+        job.graph,
+        job.payloads,
+        ix,
+        sig,
+        job.calls.shapes.result_lanes(shape),
+        shape,
+        job.calls,
+        true,
+        d.links.count(code),
+    )
+    if kept != null {
+        d.variants->put(code, kept)
+    }
+}
+
+// The callers with a plan, each after the planned callees it can reach. A copy then holds its
+// callee's own splices; otherwise the calls those removed come back in every copy. A cycle is cut
+// where a caller reaches an open ancestor. It takes the ancestor's original body; leave its own
+// original in the store too, or the ancestor could take a copy of itself on the way back.
+fn (d: ReleaseDemand).callees_first(jobs: []QueuedBody, refresh: mut Set<opt::Code>) List<usize> {
+    var at = Map<opt::Code, usize>.new()
+    for i, body in jobs {
+        let code: opt::Code = body.job.target()
+        if d.plans.contains(code) {
+            at->put(code, i)
+        }
+    }
+    var order = List<usize>.new()
+    var opened = List<bool>.filled(jobs.len(), false)
+    var closed = List<bool>.filled(jobs.len(), false)
+    var work = List<usize>.new()
+    for i, body in jobs {
+        if !at.contains(body.job.target()) {
+            continue
+        }
+        work->push(i)
+        for work.len() != 0 {
+            let k: usize = work[work.len() - 1]
+            if opened[k] {
+                work->pop()
+                if !closed[k] {
+                    closed[k] = true
+                    order->push(k)
+                }
+                continue
+            }
+            opened[k] = true
+            let plan: ?BoundSites = d.plans.get(jobs[k].job.target())
+            if plan == null {
+                continue
+            }
+            for site in plan.sites.entries() {
+                let callee: ?usize = at.get(site.value)
+                if callee == null || closed[callee] {
+                    continue
+                }
+                if opened[callee] {
+                    refresh->remove(jobs[k].job.target())
+                } else {
+                    work->push(callee)
+                }
+            }
+        }
+    }
+    return order
 }
 
 // Freeze only the callees the plan asks for. Calls exposed by ordinary inlining can now be chosen
@@ -71,30 +146,11 @@ fn (d: mut ReleaseDemand)->splice_frozen(layout: mut mir::LayoutProfile) !Native
     var jobs: List<QueuedBody> = mem::replace(mut d.built, List<QueuedBody>.new())
     for body in jobs {
         let job: ReleaseJob = body.job
-        let code: opt::Code = job.target()
-        if !targets.contains(code) || job.no_splice || !store.within_large(job.graph) {
-            continue
-        }
-        let shape: core::Shape = job.calls.shapes.shape(0)
-        let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
-        var ix = core::Index.new()
-        try job.index(sig.inputs, mut ix)
-        let kept: ?opt::VariantId = store->keep_for_call(
-            job.graph,
-            job.payloads,
-            ix,
-            sig,
-            job.calls.shapes.result_lanes(shape),
-            shape,
-            job.calls,
-            false,
-            d.links.count(code),
-        )
-        if kept != null {
-            d.variants->put(code, kept)
+        if targets.contains(job.target()) && !job.no_splice {
+            try d->keep_frozen(job, mut store)
         }
     }
-    for i in 0..<jobs.len() {
+    for i in d.callees_first(jobs, mut targets) {
         let job: mut ReleaseJob = mut jobs[i].job
         d.current = job.target()
         let plan: ?BoundSites = d.plans.get(d.current)
@@ -105,6 +161,9 @@ fn (d: mut ReleaseDemand)->splice_frozen(layout: mut mir::LayoutProfile) !Native
         d.producer = job.producer
         d.frozen = job.remaining
         try d->run_passes(mut job, mut store, true, ReleaseStage.Frozen)
+        if targets.contains(d.current) && !job.no_splice {
+            try d->keep_frozen(job, mut store)
+        }
     }
     layout.spliced += d.spliced
     d.built = own jobs

@@ -52,8 +52,12 @@ def train(kova, work, stage):
     return rows, first, counts
 
 
+# A caller may also have its most frequent other call, whatever the callee's size up to these limits.
+OFTEN, MOST_BLOCKS, MOST_WARM = 1_000_000, 256, 80
+
+
 def choose(path, counts):
-    """Spend a bounded extra text budget, most calls per byte first. No transitive copies."""
+    """Spend a bounded extra text budget, most calls per byte first, then one frequent call per caller."""
     costs, debit, sizes, candidates = {}, Counter(), {}, []
     with path.open() as file:
         for line in file:
@@ -85,6 +89,17 @@ def choose(path, counts):
             plan[caller].append((inst, target))
             debit[caller] += cost
             remaining -= sizes[target]
+    often = {}
+    for caller, block, inst, target in candidates:
+        if (caller == target or caller not in sizes or target not in sizes or not counts.get(target)
+                or (inst, target) in plan.get(caller, ())):
+            continue
+        body = counts[target]
+        warm = sum(n * 128 > body[0] for n in body)
+        if (n := counts[caller][block]) >= OFTEN and len(body) <= MOST_BLOCKS and warm <= MOST_WARM:
+            often[caller] = max(often.get(caller, (0,)), (n, inst, target))
+    for caller, (_, inst, target) in often.items():
+        plan[caller].append((inst, target))
     return sizes, plan
 
 
