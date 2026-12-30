@@ -136,9 +136,10 @@ class Exceptions:
     either: dict = field(default_factory=dict)
     qemu: dict = field(default_factory=dict)
     declines: set = field(default_factory=set)
+    refused: dict = field(default_factory=dict)
 
     def names(self):
-        return self.failing.keys() | self.either.keys() | self.qemu.keys()
+        return self.failing.keys() | self.either.keys() | self.qemu.keys() | self.refused.keys()
 
 
 # The file `test.py` writes into the git folder of the checkout it makes for a main or full run: that checkout
@@ -280,20 +281,25 @@ def parse_exceptions(text):
         if word == 'decline' and rest.strip():
             exceptions.declines.add(rest.strip())
             continue
-        kind = {'fail': exceptions.failing, 'either': exceptions.either, 'qemu': exceptions.qemu}.get(word)
+        kind = {'fail': exceptions.failing, 'either': exceptions.either, 'qemu': exceptions.qemu,
+                'refuse': exceptions.refused}.get(word)
         name, _, why = rest.partition(':')
         name = name.strip()
         if kind is None or not name or not why.strip():
             raise ValueError(f'`{line}`: expected fail/either/qemu NAME: why or decline CAUSE')
-        if name in exceptions.names():
-            raise ValueError(f'{name} is named twice')
-        kind[name] = why.strip()
+        for case in name.split() if word == 'refuse' else [name]:
+            if case in exceptions.names():
+                raise ValueError(f'{case} is named twice')
+            kind[case] = why.strip()
     return exceptions
 
 
 def read_exceptions(target, root=None):
-    path = (root or ROOT) / 'tests/targets' / f'{target}.txt'
-    return parse_exceptions(path.read_text()) if path.is_file() else Exceptions()
+    folder = (root or ROOT) / 'tests/targets'
+    files = [folder / f'{target}.txt']
+    if target.startswith('android-'):
+        files.append(folder / 'android.txt')
+    return parse_exceptions('\n'.join(path.read_text() for path in files if path.is_file()))
 
 
 def case_paths():
@@ -377,7 +383,8 @@ def case_shape(path):
 def cause(why):
     """Drop the source location and, for a missing facility, the particular caller of it."""
     diagnostic = re.sub(r'^[^:\n]+:\d+:\d+: (?=error\[)', '', why)
-    return re.sub(r"^error\[target-lacks\]: .* isn't available on `browser-wasm`: ", '', diagnostic)
+    diagnostic = re.sub(r'`--target=android-(?:arm64|x86_64)`', '`--target=android`', diagnostic)
+    return re.sub(r"^error\[target-lacks\]: .* isn't available on `(?:browser-wasm|android-arm64|android-x86_64)`: ", '', diagnostic)
 
 
 def judge(target, rows, exceptions, expected, *, skipped=(), qemu=False):
@@ -396,12 +403,18 @@ def judge(target, rows, exceptions, expected, *, skipped=(), qemu=False):
             if status != 'not-run':
                 problems.append(f'FAIL {name}: expected not-run, got {status}')
         elif status == 'pass':
-            if name in exceptions.failing or emulated:
+            if name in exceptions.failing or name in exceptions.refused or emulated:
                 problems.append(f'FAIL {name}: passes on {target}; delete its exception line')
+        elif (error := row.get('written_static', {}).get('build_error')) and error != exceptions.failing.get(name):
+            problems.append(f'FAIL {name}: unexpected build error: {error}')
         elif status == 'fail' and (name in exceptions.failing or name in exceptions.either or emulated):
             continue
         elif status == 'fail' and 'failure' in row:
             problems.append(f"FAIL {name}: {row['failure']}")
+        elif status == 'decline' and name in exceptions.refused:
+            reasons = set(map(cause, blockers(row)))
+            if reasons != {exceptions.refused[name]}:
+                problems.append(f'FAIL {name}: unexpected decline: {sorted(reasons)}')
         elif status == 'decline':
             # On a native target only its qemu exceptions may decline, and only under emulation.
             eligible = emulated if PASSES[target].target in NATIVE else name not in named
@@ -542,8 +555,8 @@ PASSES = {p.name: p for native in NATIVE.values() for p in native.passes}
 # A page's modules run in node wherever they were built: this target has no machine, and no lane on one.
 # A page lacks many desktop facilities. Four picks give about as many executions as three native picks.
 PASSES['browser-wasm'] = Pass('browser-wasm', ('--mode=written-static', '--target=browser-wasm'), per_subject=4)
-# tools/windows_cases.py's, which runs the programs on another machine than it judges them on.
-for target in ('windows-x86_64', 'windows-arm64'):
+# Windows and Android run programs on a different machine from the one that judges them.
+for target in ('windows-x86_64', 'windows-arm64', 'android-arm64', 'android-x86_64'):
     PASSES[target] = Pass(target, ('--mode=written-static', f'--target={target}'))
 
 

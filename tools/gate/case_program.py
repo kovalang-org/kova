@@ -266,6 +266,7 @@ def program(case, cwd, line, flags, args, *, build=None):
     signals = []
     redirects = {}
     windows = build and case.windows
+    remote_files = build and (case.windows or case.android)
     relay = {}
     with ExitStack() as files:
         if args[-3:-1] == ['&', 'tty']:
@@ -280,7 +281,7 @@ def program(case, cwd, line, flags, args, *, build=None):
             else:
                 redirects['signals'] = signals
         elif args[-4:-1] == ['|', 'head', '-n'] and args[-1].isdecimal():
-            (relay if windows else redirects)['head'] = int(args[-1])
+            (relay if remote_files else redirects)['head'] = int(args[-1])
             del args[-4:]
         elif args[-2:-1] == ['>']:
             redirects['stdout'] = files.enter_context(open(args[-1], 'wb', opener=lambda p, f: os.open(p, f & ~os.O_TRUNC)))
@@ -288,7 +289,7 @@ def program(case, cwd, line, flags, args, *, build=None):
         if steps is None and args[-2:-1] == ['<']:
             try:
                 source = cwd / args[-1]
-                if windows and source.parent == Path(env['TMPDIR']):
+                if remote_files and source.parent == Path(env['TMPDIR']):
                     # The producer and reader run there. Neither Linux pass has the file.
                     relay['input_file'] = source.name
                 else:
@@ -315,6 +316,8 @@ def program(case, cwd, line, flags, args, *, build=None):
             if '--sanitize' in flags or '--sanitize' in runtime:
                 asan_snapshot(env)
             code, out, shown = command(argv, cwd, env, **redirects)
+    if build and case.android:
+        case.device_exits(1, code)
     hard = (signal.SIGSEGV, signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGTRAP)
     if -code in hard or (not build and code - 128 in hard and shown.endswith(b'\nnative program crashed\n')):
         raise ValueError('native program crashed')

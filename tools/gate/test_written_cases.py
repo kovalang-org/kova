@@ -390,6 +390,18 @@ echo warning >&2
                     if status == 'pass':
                         written.validate(self.case, row, False, [check_cases.action_key(a) for a in actions], target)
 
+    def test_empty_success_is_not_evidence_of_a_device_launch(self):
+        self.fixture(('main', 'exit: 0\n'))
+
+        def command(argv, cwd, env, **kwargs):
+            if argv[0] == 'kova':
+                (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
+            return 0, b'', b''
+
+        with (patch.dict('os.environ', KOVA_INTERNAL_RUNNER='true'), patch('case_program.command', command),
+              self.assertRaisesRegex(RuntimeError, 'expected 1 device exits')):
+            written.run('kova', self.case, self.work, self.root, 'android-arm64')
+
     def test_cross_target_runs_through_its_runner(self):
         self.fixture(('main', 'exit: 0\n'))
         for target, runner, launch in (

@@ -3,7 +3,7 @@
 
   python3 tools/build_android.py DIR
 
-Each triple gets libkova-std.a and libkova-runtime-{dev,release}-threads[-library].a.
+Each triple gets libkova-std.a and libkova-runtime-{dev,release}-threads[-library|-checked].a.
 The runtime includes its private heap. Link one runtime and std with the same
 Clang target, -lm and LINK below. The final link of any shared library that
 includes a runtime archive must add -Wl,-z,nodelete so host threads can run
@@ -81,10 +81,14 @@ def build(tools, target, work, dest, *, libraries_only=False):
     archives = {'libkova-std.a': [obj for _, obj, _ in objects]}
     objects.append(('vendor/mimalloc/src/static.c', 'heap.o', heap))
     for mode, flags in build_runtime.MODES.items():
-        for suffix in ('-library',) if libraries_only else ('', '-library'):
+        for suffix in ('-library',) if libraries_only else ('', '-checked', '-library'):
             name = f'libkova-runtime-{mode}-threads{suffix}'
             # A library has no startup that can turn on the checking heap. Let Clang drop it.
-            options = ['-DKOVA_LIBRARY=1', '-DKOVA_PLAIN_HEAP=1'] if suffix else ['-DKOVA_TRACE=1'] if mode == 'dev' else []
+            options = ['-DKOVA_TRACE=1'] if mode == 'dev' else []
+            if suffix == '-library':
+                options = ['-DKOVA_LIBRARY=1', '-DKOVA_PLAIN_HEAP=1']
+            elif suffix == '-checked':
+                options.append('-DKOVA_LINK_CHECKED_HEAP=1')
             objects.append(('lib/runtime/object.c', name + '.o', [*runtime, *flags, *options]))
             archives[name + '.a'] = [name + '.o', 'heap.o']
     build_runtime.parallel([partial(compile_one, *args) for args in objects])

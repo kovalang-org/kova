@@ -46,6 +46,8 @@ Retired `tooling/report`: the sample now counts code points for padding and test
 
 Retired `c-abi/err_c_left_out_header` and `c-abi/err_c_left_out_nested`: the fix now covers header-only packages and external SDKs.
 
+Updated the `c-abi/c_link_pie` fixture digest after verifying that only `needs.txt` changed, adding Android to the target list. Linux commands and expectations are unchanged.
+
 Updated 129 fixture digests after verifying the old digests, names, modes and links, and matching each changed input byte for byte with the formatter's output or, for four files it cannot parse, checking that only comment lines changed and their words match. No recorded output changed.
 
 Retired `tooling/err_format_first_line` and `tooling/err_apply_in_copy`: the first intentionally leaves code unformatted and the second records a repaired file whose comment now breaks elsewhere.

@@ -39,6 +39,7 @@ A new case needs no entry in any target file. Every selected case needs a report
 - `fail NAME: why` expects a failure. If the case passes or no longer exists, delete the line.
 - `qemu NAME: why` expects a failure or refusal under qemu-user, for example when the host has no arm64 copy of a library. The case must pass natively. Delete the line when it passes under qemu-user too.
 - `either NAME: why` accepts a pass or failure where the result depends on the machine, such as permission to make symbolic links on Windows. The case still has to run.
+- `refuse NAME ...: CAUSE` expects each named case to decline for exactly that reason. Android uses this so a new refusal or a case that starts passing is reported.
 - `decline CAUSE` accepts a compiler refusal for that reason alone. The cause omits the source location and, for a browser facility that isn't available, the particular function needing it. A new reason fails the lane and prints the cause. On Windows and in a browser a listed cause applies to any case without a named exception, even one that previously passed. The browser sample and full run must each pass more cases than they decline. On arm64 Linux only a `qemu` case under emulation may decline, and only for a listed cause.
 
 Beside the cases, the native lane runs, natively, the [native probes](../probes/README.md) but those that test what only x86-64 has, and difftest's seeds 0..127; a failing probe that `tools/target_cases.py` doesn't name as a known failure, or a difftest mismatch, fails it.

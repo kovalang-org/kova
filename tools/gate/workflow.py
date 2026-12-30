@@ -212,7 +212,7 @@ def setup(directory, *, archive=False):
         install_seed()
     if host_target() == 'linux-x86_64' and needs_emscripten(only, shard):
         install_emscripten(directory)
-    if only == 'runtime-conformance' or not shard_needs_go(shard):
+    if only in ('runtime-conformance', 'android-x86_64') or not shard_needs_go(shard):
         return 0
     return install_go(directory)
 
@@ -386,6 +386,7 @@ def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_
     it wrote none), the lanes that didn't pass, `job.status` and the Host tools step's outcome."""
     contexts = {target: f'{tier} / {name}' for target, name in JOBS.items()}
     if tier == 'full':
+        contexts['android-x86_64'] = 'full / x86-64 Android'
         contexts.update({target: f'{tier} / {name}' for target, name in WINDOWS.items()})
     if os.environ.get('NO_MAC') == 'true':  # tests.yml starts no macOS job: nothing would end its mark
         del contexts['macos-arm64']
@@ -461,7 +462,10 @@ def status(phase):
             return 0
         tier, end, sha = os.environ['TIER'], phase == 'end', tested_commit()
         result, red = None, []
-        if end and len(folders := receipt_folders(tier)) == 1:
+        android = os.environ.get('GITHUB_JOB') == 'android'
+        if end and android:
+            result = 'pass' if os.environ['JOB_STATUS'] == 'success' else 'fail'
+        elif end and len(folders := receipt_folders(tier)) == 1:
             if (folders[0] / 'result').is_file():
                 result = (folders[0] / 'result').read_text().strip()
             if (folders[0] / 'verdicts.json').is_file():
@@ -469,7 +473,7 @@ def status(phase):
         server, repository = os.environ['GITHUB_SERVER_URL'], os.environ['GITHUB_REPOSITORY']
         run = f'{server}/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
         for context, state, description in commit_statuses(
-                end, tier=tier, platform=os.environ.get('WINDOWS_TARGET') or host_target(),
+                end, tier=tier, platform='android-x86_64' if android else os.environ.get('WINDOWS_TARGET') or host_target(),
                 posted=() if end else posted_contexts(sha), result=result,
                 red=red, job_status=os.environ.get('JOB_STATUS', ''), setup=os.environ.get('SETUP', '')):
             github(f'statuses/{sha}', {'state': state, 'context': context, 'description': description,

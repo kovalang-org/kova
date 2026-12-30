@@ -207,7 +207,7 @@ class Setup(unittest.TestCase):
         # Failed kits leave the other machines' jobs running; the Mac's stops at the missing download.
         # So does a missing Darwin job, on Linux too.
         self.assertIn("needs: [darwin-cached, darwin, linux-kits]\n", text)
-        self.assertRegex(text, r"the run isn.t green\.\n    if: \$\{\{ !cancelled\(\) && !startsWith\(inputs\.only, 'windows-'\) \}\}\n")
+        self.assertRegex(text, r"the run isn.t green\.\n    if: \$\{\{ !cancelled\(\) && !\(inputs.tier == 'full' && inputs.only == 'android-x86_64'\) && !startsWith\(inputs\.only, 'windows-'\) \}\}\n")
         self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result != 'skipped'", text)
         self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
         # The Linux job fetches Darwin's in both tiers.
@@ -341,7 +341,7 @@ class Matrix(unittest.TestCase):
                     self.assertEqual(rows[0][0], f'{tier} / x86-64 Linux / {shard}')
                     self.assertEqual(workflow.artifact_output(tier, 'sha'), f'name={tier}-sha-{shard}')
                     started = commit_statuses(False, tier=tier, platform='linux-x86_64')
-                    self.assertEqual(len(started), len(batch.SHARDS) + (4 if tier == 'full' else 2))
+                    self.assertEqual(len(started), len(batch.SHARDS) + (5 if tier == 'full' else 2))
                     self.assertEqual(started[-1][0], rows[0][0])
 
     def test_a_lane_starts_the_jobs_whose_machines_run_it(self):
@@ -483,7 +483,7 @@ class CommitStatus(unittest.TestCase):
             started = commit_statuses(False, tier='full', platform='windows-arm64')
             self.assertCountEqual([context for context, _, _ in started],
                                   ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Windows',
-                                   'full / arm64 Windows', *(f'full / x86-64 Linux / {s}' for s in batch.SHARDS)])
+                                   'full / arm64 Windows', 'full / x86-64 Android', *(f'full / x86-64 Linux / {s}' for s in batch.SHARDS)])
 
     def test_a_scheduled_main_has_no_macos_job_and_marks_none(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
@@ -562,6 +562,15 @@ class CommitStatus(unittest.TestCase):
         self.assertEqual(json.loads(request.data), {'state': 'failure', 'context': self.MAC,
                                                     'description': 'failed: macos-arm64',
                                                     'target_url': 'https://server/o/r/actions/runs/7'})
+
+    def test_only_full_runs_the_android_device_and_reports_its_job_result(self):
+        job = (WORKFLOWS / 'tests.yml').read_text().split('\n  android:\n', 1)[1]
+        self.assertIn("if: inputs.tier == 'full' && (!inputs.only || inputs.only == 'android-x86_64')", job)
+        for phase, outcome, state in [('start', '', 'pending'), ('end', 'success', 'success'),
+                                      ('end', 'failure', 'failure'), ('end', 'cancelled', 'failure')]:
+            requests, _ = self.post(phase, TIER='full', GITHUB_JOB='android', JOB_STATUS=outcome)
+            posted = json.loads(requests[-1].data)
+            self.assertEqual((posted['context'], posted['state']), ('full / x86-64 Android', state))
 
     def test_each_windows_target_starts_and_ends_its_own_status(self):
         for target, name in workflow.WINDOWS.items():

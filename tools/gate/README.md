@@ -423,6 +423,20 @@ The [hosted arm64 bootstrap](#hosted-arm64-bootstrap) changes the compiler under
 
 A whole run (no `only`) marks the commit it tested (`at`, else the commit the run checked out) with a commit status for each job, which is what GitHub's commit list draws its mark from: context `<tier> / <job name>` (`main / x86-64 Linux`, `full / arm64 macOS`), linking to the run. The first job to start posts `pending` "waiting for its machine" for other jobs (each job, when it starts, reads the commit's statuses once and posts this only for a context that has none yet, so it never covers a verdict already there), then its own `pending` "running". When a job ends it posts its verdict, the `result` its `test.py` run wrote: `success`, or `failure` naming the lanes that didn't pass; with no `result` it posts `error` "no verdict", saying why (cancelled or timed out, Host tools failed, or `test.py` wrote none). Hovering the mark lists the job statuses; the verdict for the complete tier is the workflow conclusion. A rerun of a job replaces that job's status, first with `pending`; a second whole run on the same commit starts from the first's marks and replaces each as its job starts. A commit no whole run reached has no mark, and a run of one lane posts nothing: one lane's pass is not the commit's. The jobs post with the run's own token (`statuses: write`, which `release.yml`'s call of the workflow grants too), and a status that can't be posted is a warning in the job's log, never a failed job ([workflow.py](workflow.py) `status`).
 
+#### Android
+
+`gh workflow run tests.yml -f tier=full -f only=android-x86_64` runs the Android job of `full`. It boots an Android 12 Google APIs emulator on Linux with KVM. The cached emulator and x86-64 system image downloads are checked by SHA-256 on every run; the virtual device is new for each run. The job uploads `cases.jsonl` and lists the cases that didn't run and why in the log.
+
+For an already running emulator, use a fresh [development compiler](#development-compiler), a JDK, Android SDK platform and build tools, `adb` on `PATH` and a stable NDK r28 or newer. Set `ANDROID_HOME` if the SDK isn't in its usual place. For example, on an arm64 Mac:
+
+```sh
+ANDROID_SERIAL=emulator-5554 python3 tools/android_lane.py android-arm64 cases.jsonl
+```
+
+Use `android-x86_64` for an x86-64 image. Add `--filter==hello,=console` for just those cases. The lane builds missing Android runtimes beside the compiler. It installs and removes a [NativeActivity](../android_app) that calls a release library through its generated header. A task writes a file, a child reads it, and both ends of a TCP loopback connection write. Only then should the expected panic appear in the app's private directory.
+
+The case pass compares runs and tests with `expected.txt`, not host-specific overrides. Only the internal runner can build an Android program. One `adb shell` call carries its executable, working files and standard input. Commands of a case share a temporary directory on the device. Host sanitizer variants and desktop C hosts don't run there. [Android exceptions](../../tests/targets/android.txt) apply to both architectures, with [additional failures on x86-64](../../tests/targets/android-x86_64.txt). A listed failure that passes or a new failure makes the job fail.
+
 #### Windows
 
 A whole `full` dispatch includes both Windows targets. To run just the runtime and cases for one target use `gh workflow run tests.yml -f only=windows-arm64` or `-f only=windows-x86_64` (`--ref BRANCH` for a branch, `-f at=COMMIT` for another commit). `only=windows-runtime` or `only=windows-cases` selects one lane on both targets. [windows-programs.yml](../../.github/workflows/windows-programs.yml) builds programs on Linux, with the commit's development compiler, runs them on `windows-2025` (x86-64) or `windows-11-arm` (arm64) with [windows_run.py](../windows_run.py), then judges them on Linux ([windows_lane.py](../windows_lane.py) or [windows_cases.py](../windows_cases.py)). Windows gets just the programs and its script. The runtime takes about 6 minutes.

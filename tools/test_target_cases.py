@@ -27,6 +27,13 @@ def setUpModule():
 
 
 class Exceptions(unittest.TestCase):
+    def test_named_refusals_must_still_decline_for_the_same_reason(self):
+        expected = tc.parse_exceptions('refuse a b: error[not-supported]: x')
+        for status, count in [('decline', 0), ('pass', 1), ('fail', 1)]:
+            report = rows(a='decline', b=status)
+            self.assertEqual(len(tc.judge('android-arm64', report, expected, set(report))), count)
+        self.assertTrue(tc.judge('android-arm64', rows(c='decline'), expected, {'c'}))
+
     def test_only_exceptions_with_reasons(self):
         exceptions = tc.parse_exceptions('# header\nfail c: no traces yet\neither d: depends on permissions\n')
         self.assertEqual(exceptions.names(), {'c', 'd'})
