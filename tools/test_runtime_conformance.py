@@ -31,6 +31,14 @@ class RuntimeConformance(unittest.TestCase):
             os.environ['SDKROOT'] = '/sdk'
             self.assertIsNone(suite.runner('aarch64-macos', Path('out')).prefix)
 
+    def test_ios_runs_in_a_simulator_and_only_links_for_a_device(self):
+        with (patch.object(suite.sys, 'platform', 'darwin'), patch('subprocess.check_output', return_value='/sdk\n')):
+            phone, simulator = (suite.runner(target, Path('out')) for target in suite.build_darwin.IOS)
+        self.assertIsNone(phone.prefix)
+        self.assertEqual(simulator.prefix, ['xcrun', 'simctl', 'spawn'])
+        with patch.object(suite.sys, 'platform', 'linux'):
+            self.assertIn('needs a Mac', suite.runner('aarch64-ios', Path('out')))
+
     def test_arm_needs_both_pinned_archives(self):
         for target in ('x86_64-linux-musl', 'aarch64-linux-musl'):
             with (self.subTest(target=target), TemporaryDirectory() as tmp,

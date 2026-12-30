@@ -349,7 +349,7 @@ KOVA_FN void kova_library_enter(void) {
 
 static void kova_thread_join(struct kova_thread *t) {
     while (t != NULL) {
-        if (kova_sys_thread_join(t->id) != 0)
+        if (kova_sys_thread_join(&t->id) != 0)
             kova_panic("can't join a library runtime thread", "the library thread scope");
         struct kova_thread *next = t->next;
         free(t);
@@ -419,7 +419,7 @@ static void *kova_thread_main(void *thread) {
 static void kova_thread_reap(struct kova_thread_scope *scope) {
     for (struct kova_thread **link = &scope->finished; *link != NULL;) {
         struct kova_thread *t = *link;
-        if (!kova_sys_thread_try_join(t->id)) {
+        if (!kova_sys_thread_try_join(&t->id)) {
             link = &t->next;
             continue;
         }

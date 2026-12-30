@@ -431,8 +431,8 @@ static uint8_t kova_stream_write(void *stop, int32_t fd, const uint8_t *items, s
                 if (stopped != 0) return stopped;
             }
         } else if (errno != EINTR) {
-#ifndef KOVA_LIBRARY
-            // SIGPIPE is the host's in a library. In a program, only a broken stdout ends it.
+#if !defined(KOVA_LIBRARY) && !defined(KOVA_ABSENT_SIGNAL)
+            // SIGPIPE is the host's in a library and on iOS. In a program, only a broken stdout ends it.
             if (errno == EPIPE && fd == STDOUT_FILENO) kova_exit_by_signal(SIGPIPE);
 #endif
             return kova_os_failure(errno);

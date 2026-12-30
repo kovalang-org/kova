@@ -1,5 +1,6 @@
 // A system without processes (`os/sys.h`, "Subjects an OS may lack"). No child is ever made, so nothing asks
 // of one.
+#define KOVA_ABSENT_PROCESS 1
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 

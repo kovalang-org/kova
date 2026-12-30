@@ -1,4 +1,4 @@
-// macOS's thin primitives (`os/sys.h`, `os/posix/sys.h`). Included after the checking heap
+// Darwin's thin primitives (`os/sys.h`, `os/posix/sys.h`). Included after the checking heap
 // (`core/checked_heap.h`), so what allocates here allocates through it when it is on.
 #ifndef KOVA_DARWIN_SYS_H
 #define KOVA_DARWIN_SYS_H
@@ -71,39 +71,26 @@ KOVA_SYS void kova_sys_wakeup_take(const struct kova_sys_wakeup *w) {
     }
 }
 
-// A `kqueue` with `EVFILT_PROC` and `NOTE_EXIT` for `pid`. The kernel refuses one for a child
-// that has already ended (`ESRCH`, its end not yet taken): a triggered `EVFILT_USER` event
-// stands in, readable at once. Nothing takes either event, so it stays readable.
-KOVA_SYS int kova_sys_process_event(pid_t pid) {
-    struct kevent ev;
-    EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
-    const int kq = kova_darwin_kqueue(&ev);
-    if (kq >= 0 || errno != ESRCH) return kq;
-    EV_SET(&ev, 0, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, NULL);
-    return kova_darwin_kqueue(&ev);
+// Keep a send right from the thread itself until join. Otherwise its port name can be reused
+// before we ask, or stay as a dead name if someone else kept a right. Detached threads need none.
+static void *kova_sys_thread_run(void *arg) {
+    struct kova_darwin_thread *t = arg;
+    __atomic_store_n(&t->port, mach_thread_self(), __ATOMIC_RELEASE);
+    return t->run(t->arg);
 }
 
-// To the pid, which stays the child's until the runtime takes its end: no event sends one.
-KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number) {
-    (void)event;
-    return kill(pid, number);
+static void kova_sys_thread_release(const struct kova_darwin_thread *t) {
+    if (MACH_PORT_VALID(t->port)) mach_port_deallocate(mach_task_self(), t->port);
 }
 
-// macOS has no `pthread_tryjoin_np`. A thread marks itself ended for `pthread_join` after its
-// key destructors, then asks the kernel to end it, which frees its stack and takes it out of
-// the process's threads: once the kernel no longer knows the thread's 64-bit id (`ESRCH`; ids
-// are never reused) it has ended, and the join only frees its `pthread_t`. After any other answer
-// it may still run.
-KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
-    uint64_t tid;
-    if (pthread_threadid_np((pthread_t)id.os, &tid) != 0) return false;
-    struct proc_threadinfo info;
-    const int saved = errno;
-    errno = 0;
-    const int n = proc_pidinfo(getpid(), PROC_PIDTHREADID64INFO, tid, &info, sizeof info);
-    const bool ended = n <= 0 && errno == ESRCH;
-    errno = saved;
-    return ended && pthread_join((pthread_t)id.os, NULL) == 0;
+// Darwin has no `pthread_tryjoin_np`. The kernel kills the thread port after all the thread's
+// destructors and after libpthread has marked it ready to join. `pthread_kill` with 0 can report
+// exit earlier, leaving the join waiting under a lock that a destructor may need.
+KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id) {
+    const mach_port_t port = __atomic_load_n(&id->state.port, __ATOMIC_ACQUIRE);
+    mach_port_type_t type;
+    return MACH_PORT_VALID(port) && mach_port_type(mach_task_self(), port, &type) == KERN_SUCCESS &&
+           (type & MACH_PORT_TYPE_DEAD_NAME) != 0 && kova_sys_thread_join(id) == 0;
 }
 
 // macOS gives a thread no affinity: the caller counts the CPUs online.
@@ -173,66 +160,6 @@ KOVA_SYS size_t kova_sys_start_os(bool testing) {
     const struct rlimit none = {0, 0};
     if (testing) (void)setrlimit(RLIMIT_CORE, &none);
     return pthread_get_stacksize_np(pthread_self());
-}
-
-// `/dev/tty` opens first, which fails where the process has no controlling terminal; then the
-// terminal's device, from the process's `e_tdev`, by its name under `/dev/` (`devname_r`:
-// `devname`'s buffer is shared by every thread). Where the name doesn't open, as after `su` to
-// another user (the device is the login's, mode 0620, while `/dev/tty` opens for anyone), a
-// standard stream open read-write on the device is copied. Else the open fails, with the
-// name's error: a `/dev/tty` descriptor, which `poll` refuses, would let a read of the
-// terminal with a time limit or a stop wait without either.
-KOVA_SYS int kova_sys_tty_open(void) {
-    int tty;
-    do tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
-    while (tty < 0 && errno == EINTR);
-    if (tty < 0) return -1;
-    close(tty);
-    struct kinfo_proc p;
-    size_t size = sizeof p;
-    int name[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
-    char path[64] = "/dev/";
-    const int prefix = sizeof "/dev/" - 1;
-    if (sysctl(name, 4, &p, &size, NULL, 0) != 0 || size == 0 || p.kp_eproc.e_tdev == NODEV ||
-        devname_r(p.kp_eproc.e_tdev, S_IFCHR, path + prefix, sizeof path - prefix) == NULL) {
-        errno = ENXIO;
-        return -1;
-    }
-    int fd;
-    do fd = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    while (fd < 0 && errno == EINTR);
-    if (fd >= 0) return fd;
-    const int failure = errno;
-    for (int stream = 0; stream < 3; stream++) {
-        struct stat st;
-        if (fstat(stream, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev != p.kp_eproc.e_tdev) continue;
-        const int flags = fcntl(stream, F_GETFL);
-        if (flags < 0 || (flags & O_ACCMODE) != O_RDWR) continue;
-        fd = fcntl(stream, F_DUPFD_CLOEXEC, 3);
-        if (fd >= 0) return fd;
-    }
-    errno = failure;
-    return -1;
-}
-
-// The kernel's path of the file this process runs, as `/proc/self/exe` on Linux. Not
-// `_NSGetExecutablePath`: that names the link the program was run by, which can name another
-// file by now, as after an upgrade.
-KOVA_SYS char *kova_sys_executable(void) {
-    char resolved[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidpath(getpid(), resolved, sizeof resolved) <= 0) return NULL;
-    const size_t n = strlen(resolved) + 1;
-    char *copy = malloc(n);
-    if (copy != NULL) memcpy(copy, resolved, n);
-    return copy;
-}
-
-// The `_np` name, which every macOS from 10.15 has. macOS 26 adds `posix_spawn_file_actions_addchdir`
-// and deprecates this one from 26, which warns only at a deployment target of 26 or later. The new
-// name can't be linked even weakly: a link against an older macOS's SDK, the archive's on a user's
-// Mac, finds no such symbol and fails.
-KOVA_SYS int kova_sys_spawn_chdir(posix_spawn_file_actions_t *actions, const char *path) {
-    return posix_spawn_file_actions_addchdir_np(actions, path);
 }
 
 // `/dev/fd/N` opens a copy of the descriptor, as `dup` does: no new offset, no new access mode.

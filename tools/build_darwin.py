@@ -1,4 +1,4 @@
-"""Build arm64 macOS runtime support. The CLI exports only the three cross archives."""
+"""Build the three arm64 macOS cross archives, or static archives for iOS devices and the simulator with --ios."""
 import argparse
 import hashlib
 import json
@@ -11,6 +11,10 @@ import tomllib
 from typing import NamedTuple
 
 ARCHIVES = ('libkova-std.a', 'libkova-runtime-dev-threads.a', 'libkova-runtime-release-threads.a')
+MACOS = 'arm64-apple-macos15.0'
+# Each slice of iOS: its folder, its SDK and its target. 17.4 is the first with `os_sync_wait_on_address`.
+IOS = {'aarch64-ios': ('iphoneos', 'arm64-apple-ios17.4'),
+       'aarch64-ios-simulator': ('iphonesimulator', 'arm64-apple-ios17.4-simulator')}
 ENV = dict(PATH='/usr/bin:/bin', LC_ALL='C', SOURCE_DATE_EPOCH='0', ZERO_AR_DATE='1')
 
 
@@ -72,7 +76,7 @@ class SDK(NamedTuple):
     record: dict
 
 
-def sdk_inputs():
+def sdk_inputs(platform_sdk='macosx'):
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise ValueError('expected an arm64 Mac')
 
@@ -80,7 +84,7 @@ def sdk_inputs():
         return subprocess.check_output(args, env=ENV, text=True).strip()
 
     def sdk(*args):
-        return query('xcrun', '--sdk', 'macosx', *args)
+        return query('xcrun', '--sdk', platform_sdk, *args)
 
     tools = {name: Path(sdk('--find', name)) for name in ('clang', 'libtool', 'ld')}
     sysroot = sdk('--show-sdk-path')
@@ -92,10 +96,12 @@ def sdk_inputs():
     return SDK(tools, sysroot, record)
 
 
-def build(work, dest, *, native_sdk=None):
+def build(work, dest, *, native_sdk=None, target=MACOS):
+    # With `target` a slice of iOS, `dest` gets static archives alone, a library's and the checking heap's too.
+    ios = target != MACOS
     tools, sysroot, record = native_sdk or sdk_inputs()
     archives = dest
-    if native_sdk:
+    if native_sdk and not ios:
         archives = dest / 'aarch64-macos'
         archives.mkdir(parents=True)
         (dest / 'std').mkdir()
@@ -120,7 +126,7 @@ def build(work, dest, *, native_sdk=None):
                         '-install_name', f'@rpath/{name}', '-o', dest / name, *objects],
                        cwd=work, env=ENV, check=True)
 
-    common = ['--no-default-config', '-target', 'arm64-apple-macos15.0', '-Werror=unguarded-availability',
+    common = ['--no-default-config', '-target', target, '-Werror=unguarded-availability',
               '-ffile-prefix-map=lib/=', '-ffunction-sections', '-fdata-sections', '-fvisibility=hidden',
               '-ffp-contract=off', '-fno-math-errno', '-pthread']
     archive_flags = ['-static', '-D']
@@ -132,7 +138,7 @@ def build(work, dest, *, native_sdk=None):
     objects = [compile_one(std / s, f'std{i}.o', [*std_flags, std / s.parts[0] / f'{s.parts[0]}_names.h'])
                for i, s in enumerate(sources)]
     archive(ARCHIVES[0], objects)
-    if native_sdk:
+    if native_sdk and not ios:
         for module in dict.fromkeys(s.parts[0] for s in sources):
             shared(f'std/{module}.dylib', [o for s, o in zip(sources, objects) if s.parts[0] == module])
     heap_flags = ['-O2', '-DNDEBUG', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h']
@@ -154,7 +160,8 @@ def build(work, dest, *, native_sdk=None):
         archive(name, program)
         if native_sdk:
             stem = name.removesuffix('.a')
-            shared(stem + '.dylib', program)
+            if not ios:
+                shared(stem + '.dylib', program)
             archive(stem + '-checked.a', runtime_objects([*flags, '-DKOVA_LINK_CHECKED_HEAP=1']))
             # A library has no start-up and never traces frames, even in development.
             archive(stem + '-library.a', runtime_objects([*library, '-DKOVA_LIBRARY=1'], library_heap))
@@ -173,12 +180,21 @@ if __name__ == '__main__':
     what = parser.add_mutually_exclusive_group(required=True)
     what.add_argument('output', type=Path, nargs='?')
     what.add_argument('--key', action='store_true', help='print a digest of the archives\' inputs, on any machine')
+    parser.add_argument('--ios', action='store_true', help=f'build {" and ".join(IOS)} into folders of these names')
     args = parser.parse_args()
     if args.key:
+        if args.ios:
+            parser.error('--key is for the macOS cross archives only')
         print(key(Path.cwd()))
         raise SystemExit
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('run from the repository root on arm64 macOS')
     args.output.mkdir()
     with tempfile.TemporaryDirectory() as tmp:
-        build(Path(tmp), args.output.resolve())
+        if args.ios:
+            for name, (sdk, target) in IOS.items():
+                dest = args.output.resolve() / name
+                dest.mkdir()
+                build(Path(tmp) / name, dest, native_sdk=sdk_inputs(sdk), target=target)
+        else:
+            build(Path(tmp), args.output.resolve())

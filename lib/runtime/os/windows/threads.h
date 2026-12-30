@@ -73,15 +73,15 @@ KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t
     return 0;
 }
 
-KOVA_SYS kova_sys_error kova_sys_thread_join(struct kova_sys_thread id) {
-    if (WaitForSingleObject((HANDLE)id.os, INFINITE) != WAIT_OBJECT_0) return (kova_sys_error)GetLastError();
-    CloseHandle((HANDLE)id.os);
+KOVA_SYS kova_sys_error kova_sys_thread_join(const struct kova_sys_thread *id) {
+    if (WaitForSingleObject((HANDLE)id->os, INFINITE) != WAIT_OBJECT_0) return (kova_sys_error)GetLastError();
+    CloseHandle((HANDLE)id->os);
     return 0;
 }
 
-KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
-    if (WaitForSingleObject((HANDLE)id.os, 0) != WAIT_OBJECT_0) return false;
-    CloseHandle((HANDLE)id.os);
+KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id) {
+    if (WaitForSingleObject((HANDLE)id->os, 0) != WAIT_OBJECT_0) return false;
+    CloseHandle((HANDLE)id->os);
     return true;
 }
 

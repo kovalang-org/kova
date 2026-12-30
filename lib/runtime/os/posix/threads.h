@@ -8,14 +8,25 @@ KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t
     if (e != 0) return e;
     if (stack != 0) e = pthread_attr_setstacksize(&attr, stack);
     if (e == 0 && id == NULL) e = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#ifdef KOVA_SYS_THREAD_STATE
+    if (e == 0 && id != NULL) {
+        id->state = (KOVA_SYS_THREAD_STATE){.run = run, .arg = arg};
+        run = kova_sys_thread_run;
+        arg = &id->state;
+    }
+#endif
     if (e == 0) e = pthread_create(&made, &attr, run, arg);
     pthread_attr_destroy(&attr);
     if (e == 0 && id != NULL) id->os = (uintptr_t)made;
     return e;
 }
 
-KOVA_SYS kova_sys_error kova_sys_thread_join(struct kova_sys_thread id) {
-    return pthread_join((pthread_t)id.os, NULL);
+KOVA_SYS kova_sys_error kova_sys_thread_join(const struct kova_sys_thread *id) {
+    const int e = pthread_join((pthread_t)id->os, NULL);
+#ifdef KOVA_SYS_THREAD_STATE
+    if (e == 0) kova_sys_thread_release(&id->state);
+#endif
+    return e;
 }
 
 // Out of line: its room for a mask is no part of the frame of whoever may ask.

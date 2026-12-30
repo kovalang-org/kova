@@ -118,7 +118,7 @@ static void init(void) {
         has_crc32 = (c & bit_PCLMUL) != 0;
     }
 #elif defined(__APPLE__)
-    // Every Apple-silicon Mac has ARMv8's CRC32.
+    // Every Apple-silicon Mac has ARMv8's CRC32, and every device iOS 17 runs on.
     has_crc32c = has_crc32 = true;
 #elif defined(__linux__)
     has_crc32c = has_crc32 = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;

@@ -9,7 +9,8 @@
 //
 // What the tests need of a system beside the runtime, as threads the runtime didn't start and a process of
 // their own, is POSIX's here. `KOVA_TEST_SYSTEM` names the file of a system that has another way (what a file must
-// define: the section "The system"). A test of a subject such a system lacks is left out there, by name, and counted.
+// define: the section "The system"). A test of a subject such a system lacks is left out there, by name, and counted. So
+// is one of a subject whose file here is `os/absent/`'s: `absent_test.c` has its answers.
 #include "object.c"
 
 #include <inttypes.h>
@@ -865,7 +866,7 @@ static void test_wake_order(void) {
 #endif
 
 // ── Process exit as a waitable event ────────────────────────────────────────────────────────
-#ifndef KOVA_TEST_SYSTEM
+#if !defined(KOVA_TEST_SYSTEM) && !defined(KOVA_ABSENT_PROCESS)
 static void test_process_event(void) {
     pid_t pid = fork();
     if (pid == 0) _exit(3);
@@ -960,12 +961,12 @@ static void test_threads(void) {
     struct kova_sys_thread id;
     CHECK(kova_sys_thread_start(&id, KOVA_STACK_SIZE, thread_main, &a) == 0);
     // A thread that runs isn't joined.
-    CHECK(!kova_sys_thread_try_join(id));
+    CHECK(!kova_sys_thread_try_join(&id));
     kova_baton_give(&a.go);
     // One that has ended is.
     bool joined = false;
     for (int tries = 0; !joined && tries < 500; tries++) {
-        joined = kova_sys_thread_try_join(id);
+        joined = kova_sys_thread_try_join(&id);
         if (!joined) pause_ms(10);
     }
     CHECK(joined);
@@ -995,8 +996,9 @@ struct ender {
 
 static void ender_last(void *p) {
     struct ender *e = p;
-    if (e->in % 8 == 0) kova_sys_yield();
-    if (e->in % 64 == 0) pause_ms(1);
+    // Of each way the test joins a thread, some whose destructor takes its time.
+    if (e->in / 4 % 2 == 0) kova_sys_yield();
+    if (e->in / 4 % 16 == 0) pause_ms(1);
     e->last = e->in + 2;
 }
 
@@ -1005,6 +1007,32 @@ static void *ender_main(void *p) {
     CHECK(pthread_setspecific(ender_key, e) == 0);
     e->out = e->in + 1;
     return NULL;
+}
+
+// A thread held in a thread-local's destructor still runs: asking says so and doesn't wait for it.
+static struct kova_baton held_there, held_go;
+
+static void held_last(void *unused) {
+    (void)unused;
+    kova_baton_give(&held_there);
+    kova_baton_take(&held_go);
+}
+
+static void *held_main(void *key) {
+    CHECK(pthread_setspecific(*(pthread_key_t *)key, key) == 0);
+    return NULL;
+}
+
+static void test_thread_held(void) {
+    pthread_key_t key;
+    struct kova_sys_thread id;
+    CHECK(pthread_key_create(&key, held_last) == 0);
+    CHECK(kova_sys_thread_start(&id, KOVA_STACK_SIZE, held_main, &key) == 0);
+    kova_baton_take(&held_there);
+    CHECK(!kova_sys_thread_try_join(&id));
+    kova_baton_give(&held_go);
+    while (!kova_sys_thread_try_join(&id)) kova_sys_yield();
+    CHECK(pthread_key_delete(key) == 0);
 }
 
 static void test_thread_joins(void) {
@@ -1016,14 +1044,14 @@ static void test_thread_joins(void) {
             CHECK(kova_sys_thread_start(&e[i].id, KOVA_STACK_SIZE, ender_main, &e[i]) == 0);
             // Half are joined as they start and end, half with the others about.
             if (i % 2 == 0) {
-                if (i % 4 == 0) CHECK(kova_sys_thread_join(e[i].id) == 0);
-                else while (!kova_sys_thread_try_join(e[i].id)) kova_sys_yield();
+                if (i % 4 == 0) CHECK(kova_sys_thread_join(&e[i].id) == 0);
+                else while (!kova_sys_thread_try_join(&e[i].id)) kova_sys_yield();
                 CHECK(e[i].out == e[i].in + 1 && e[i].last == e[i].in + 2);
             }
         }
         for (uint64_t i = 1; i < ENDERS; i += 2) {
-            if (i % 4 == 1) CHECK(kova_sys_thread_join(e[i].id) == 0);
-            else while (!kova_sys_thread_try_join(e[i].id)) kova_sys_yield();
+            if (i % 4 == 1) CHECK(kova_sys_thread_join(&e[i].id) == 0);
+            else while (!kova_sys_thread_try_join(&e[i].id)) kova_sys_yield();
             CHECK(e[i].out == e[i].in + 1 && e[i].last == e[i].in + 2);
         }
     }
@@ -1033,7 +1061,7 @@ static void test_thread_joins(void) {
         CHECK(kova_sys_thread_start(&e[i].id, KOVA_STACK_SIZE, ender_main, &e[i]) == 0);
     }
     for (uint64_t i = 0; i < CROWD; i++) {
-        CHECK(kova_sys_thread_join(e[i].id) == 0);
+        CHECK(kova_sys_thread_join(&e[i].id) == 0);
         CHECK(e[i].out == i + 1 && e[i].last == i + 2);
     }
 }
@@ -1043,7 +1071,7 @@ static void test_thread_joins(void) {
 static void *left_main(void *p) {
     struct ender *e = p;
     while (__atomic_load_n(&e->started, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&e->started, 0);
-    e->self = kova_sys_thread_try_join(e->id);
+    e->self = kova_sys_thread_try_join(&e->id);
     kova_baton_give(&e->asked);
     CHECK(kova_sys_faults_thread());
     e->room = fault_room();
@@ -1061,7 +1089,7 @@ static void test_thread_leaves(void) {
         __atomic_store_n(&e.started, 1, __ATOMIC_RELEASE);
         kova_sys_address_wake(&e.started, 1);
         kova_baton_take(&e.asked);
-        CHECK(kova_sys_thread_join(e.id) == 0);
+        CHECK(kova_sys_thread_join(&e.id) == 0);
         CHECK(!e.self);
         CHECK(e.room != NULL && !kova_sys_readable((uintptr_t)e.room));
     }
@@ -1070,7 +1098,7 @@ static void test_thread_leaves(void) {
 // A stack larger than the address space's half: a value, with nothing left of the thread.
 static void test_thread_refused(void) {
     struct ender e = {.in = 1};
-    struct kova_sys_thread none = {77};
+    struct kova_sys_thread none = {.os = 77};
     CHECK(kova_sys_thread_start(&none, SIZE_MAX / 4 * 3 & ~(size_t)0xffff, ender_main, &e) != 0);
     CHECK(none.os == 77 && e.out == 0);
 }
@@ -1123,10 +1151,10 @@ static void test_thread_limit(void) {
     CHECK(refused != 0);
     __atomic_store_n(&limit_over, 1, __ATOMIC_RELEASE);
     kova_sys_address_wake(&limit_over, INT_MAX);
-    for (size_t i = 0; i < n; i++) CHECK(kova_sys_thread_join(limited[i]) == 0);
+    for (size_t i = 0; i < n; i++) CHECK(kova_sys_thread_join(&limited[i]) == 0);
     // With room again, one starts. (macOS refuses to raise the limit, which binds only its forks.)
     (void)setrlimit(RLIMIT_NPROC, &before);
-    CHECK(kova_sys_thread_start(&e.id, KOVA_STACK_SIZE, ender_main, &e) == 0 && kova_sys_thread_join(e.id) == 0);
+    CHECK(kova_sys_thread_start(&e.id, KOVA_STACK_SIZE, ender_main, &e) == 0 && kova_sys_thread_join(&e.id) == 0);
     CHECK(e.out == 2 && e.last == 3);
     free(limited);
 }
@@ -1175,7 +1203,7 @@ static void test_checking_heap(void) {
     struct kova_sys_thread id[HEAP_THREADS];
     for (size_t i = 0; i < HEAP_THREADS; i++)
         CHECK(kova_sys_thread_start(&id[i], KOVA_STACK_SIZE, heap_main, &heap_shared[i / 4 * 4]) == 0);
-    for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(id[i]) == 0);
+    for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(&id[i]) == 0);
     for (size_t i = 0; i < HEAP_THREADS; i++) free(heap_shared[i]);
     CHECK(kova_heap_check_end());
 
@@ -1184,7 +1212,7 @@ static void test_checking_heap(void) {
     CHECK(kova_sys_thread_start(&id[0], KOVA_STACK_SIZE, heap_finish_main, &started) == 0);
     kova_baton_take(&started);
     CHECK(kova_heap_check_end());
-    CHECK(kova_sys_thread_join(id[0]) == 0);
+    CHECK(kova_sys_thread_join(&id[0]) == 0);
 }
 
 #ifndef KOVA_TEST_SYSTEM
@@ -1217,7 +1245,7 @@ static void test_checking_heap_forks(void) {
     }
     CHECK(bad == 0);
     __atomic_store_n(&heap_stop, 1, __ATOMIC_RELAXED);
-    for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(id[i]) == 0);
+    for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(&id[i]) == 0);
 }
 #endif
 
@@ -1477,8 +1505,9 @@ static void test_memory(void) {
 
 // ── Entropy ─────────────────────────────────────────────────────────────────────────────────
 static void test_entropy(void) {
-    // More than one call's share, and an odd length.
+    // An empty draw and an odd length larger than 256 bytes.
     static uint8_t a[1001], b[1001];
+    CHECK(kova_sys_entropy(a, 0) == 0);
     CHECK(kova_sys_entropy(a, sizeof a) == 0);
     CHECK(kova_sys_entropy(b, sizeof b) == 0);
     CHECK(memcmp(a, b, sizeof a) != 0);
@@ -2009,6 +2038,7 @@ static void test_pipe_stops(void) {
 }
 
 // ── Processes ───────────────────────────────────────────────────────────────────────────────
+#ifndef KOVA_ABSENT_PROCESS
 // A child of `sh -c script`, its standard output captured, its standard input the descriptor
 // `in` of this program, or the null device for -1.
 static void *start_sh_from(const char *script, int in) {
@@ -2129,8 +2159,10 @@ static int relinked(const char *link, const char *file) {
     kova_drop_string(&path);
     return kept ? 0 : 1;
 }
+#endif
 
 // ── The controlling terminal ────────────────────────────────────────────────────────────────
+#ifndef KOVA_ABSENT_TTY
 // POSIX's, which a C library may declare only for a newer X/Open than the runtime asks for.
 int posix_openpt(int flags);
 int grantpt(int fd);
@@ -2190,6 +2222,7 @@ static void test_terminal(void) {
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(master);
 }
+#endif
 #endif
 
 // ── The HTTP disconnect watcher ─────────────────────────────────────────────────────────────
@@ -2260,7 +2293,7 @@ static void test_addresses(void) {
     CHECK(!kova_net_ipv4("01.2.3.4") && !kova_net_ipv4("1.2.3.00") && !kova_net_ipv6("::01.2.3.4") && !kova_net_ipv6("fe80::1%lo"));
 }
 
-#ifndef KOVA_TEST_SYSTEM
+#if !defined(KOVA_TEST_SYSTEM) && !defined(KOVA_ABSENT_SIGNAL)
 // ── Signals ─────────────────────────────────────────────────────────────────────────────────
 static void test_signals(void) {
     const uint8_t last = kova_os_signal_last(here);
@@ -2515,9 +2548,11 @@ static void test_append(void) {
 // The name of the program's file, as it was started.
 static const char *program;
 
+#ifndef KOVA_ABSENT_PROCESS
 static void test_this_executable(void) {
     test_executable(program);
 }
+#endif
 
 // Each test runs in a child of its own, forked while this process has one thread, so none meets the
 // threads another left: a child that a test forks beside some may start no thread under
@@ -2538,9 +2573,14 @@ static bool in_process(size_t i, void (*run)(size_t i)) {
 }
 
 static bool system_main(int argc, char **argv, int *status) {
+#ifdef KOVA_ABSENT_PROCESS
+    (void)argc, (void)argv, (void)status;
+    return false;
+#else
     if (argc != 3 || strcmp(argv[1], "relinked") != 0) return false;
     *status = relinked(argv[0], argv[2]);
     return true;
+#endif
 }
 #endif
 
@@ -2551,6 +2591,21 @@ static bool system_main(int argc, char **argv, int *status) {
 #define POSIX_TEST(name, why) {#name, NULL, why}
 #else
 #define POSIX_TEST(name, why) TEST(name)
+#endif
+#ifdef KOVA_ABSENT_PROCESS
+#define PROCESS_TEST(name) {#name, NULL, "no processes"}
+#else
+#define PROCESS_TEST(name) TEST(name)
+#endif
+#ifdef KOVA_ABSENT_TTY
+#define TTY_TEST(name) {#name, NULL, "no terminal"}
+#else
+#define TTY_TEST(name) TEST(name)
+#endif
+#ifdef KOVA_ABSENT_SIGNAL
+#define SIGNAL_TEST(name) {#name, NULL, "no signals"}
+#else
+#define SIGNAL_TEST(name) TEST(name)
 #endif
 static const struct {
     const char *name;
@@ -2565,7 +2620,7 @@ static const struct {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     TEST(wake_order),
 #endif
-    TEST(threads), TEST(thread_joins), TEST(thread_leaves), TEST(thread_refused),
+    TEST(threads), TEST(thread_joins), TEST(thread_held), TEST(thread_leaves), TEST(thread_refused),
     POSIX_TEST(thread_limit, "no limit on threads: threads_refused is by memory"),
     TEST(checking_heap), POSIX_TEST(checking_heap_forks, "no fork"),
     TEST(clocks), TEST(memory), TEST(mappings), POSIX_TEST(stack_mapping, "no mapping of a stack's own kind"),
@@ -2573,9 +2628,13 @@ static const struct {
     POSIX_TEST(last_words_unread, "a write can't be given up: the test of the system's own"),
     TEST(panics),
     TEST(files), TEST(pipes), TEST(pipe_stops),
-    POSIX_TEST(process_event, "a child's handle is waited for itself"), TEST(processes),
-    TEST(this_executable), TEST(terminal),
-    TEST(hangup), TEST(addresses), TEST(signals),
+#ifndef KOVA_ABSENT_PROCESS
+    POSIX_TEST(process_event, "a child's handle is waited for itself"),
+#else
+    PROCESS_TEST(process_event),
+#endif
+    PROCESS_TEST(processes), PROCESS_TEST(this_executable), TTY_TEST(terminal),
+    TEST(hangup), TEST(addresses), SIGNAL_TEST(signals),
 #if defined(KOVA_INTERNAL_IO_EPOLL) || !defined(KOVA_TEST_SYSTEM)
     TEST(fibers),
 #endif

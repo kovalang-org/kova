@@ -16,7 +16,8 @@ AddressSanitizer and UndefinedBehaviorSanitizer), `x86_64-linux-musl` or
 (Clang and the macOS SDK; off Mac set SDKROOT and install ld64.lld). macOS builds target
 `target::MACOS_MIN` unless the triple names a version. Linux builds run on Linux, under
 qemu-user if the processor differs. macOS builds run on a matching Mac. Other builds only
-compile and link. --remote runs the whole command on the Mac instead, through
+compile and link. On a Mac with Xcode, `aarch64-ios-simulator` runs in a simulator that the run creates and
+deletes, and `aarch64-ios`, a device's, only links. --remote runs the whole command on the Mac instead, through
 `tools/remote_run.py --host macos --no-build` (KOVA_REMOTE_HOST). A missing emulator or
 cross SDK prints "not run", as does --remote when the Mac can't be reached.
 Exit status 1 when a build or a check fails, with what the compiler or the suite printed, or when a
@@ -48,7 +49,9 @@ only the logic.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import platform
@@ -60,6 +63,7 @@ import sys
 import tarfile
 import tempfile
 
+import build_darwin
 import build_runtime
 import runtime_browser
 from macos_target import MACOS_MIN
@@ -89,7 +93,7 @@ SANITIZERS = {
     'host-tsan': ['clang', '-g', '-fsanitize=thread'],
     'host-asan': ['clang', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
 }
-TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, 'aarch64-macos', build_runtime.BROWSER]
+TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, 'aarch64-macos', *build_darwin.IOS, build_runtime.BROWSER]
 TIMEOUT = 120
 NOT_RUN = 75
 
@@ -110,6 +114,29 @@ class Toolchain:
         # It is not held to the suite's warnings.
         return self.compile('-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', '-include', HEAP / 'kova_names.h',
                             '-I', HEAP / 'include', '-o', self.heap, HEAP / 'src/static.c')
+
+
+@contextmanager
+def simulator():
+    """An iPhone simulator of this run's own, booted, by its identifier."""
+    def simctl(*args):
+        return subprocess.check_output(['xcrun', 'simctl', *args], text=True).strip()
+
+    runtimes = [r for r in json.loads(simctl('list', '--json', 'runtimes'))['runtimes']
+                if r['isAvailable'] and r.get('platform') == 'iOS']
+    if not runtimes:
+        raise SystemExit('Xcode has no iOS simulator runtime')
+    # The newest, and of two builds of it the plain one, whose name is the shorter.
+    newest = max(runtimes, key=lambda r: ([int(n) for n in r['version'].split('.')], -len(r['identifier'])))
+    phone = next(t['identifier'] for t in newest['supportedDeviceTypes'] if t['productFamily'] == 'iPhone')
+    device = simctl('create', f'kova-conformance-{os.getpid()}', phone, newest['identifier'])
+    try:
+        print(f'simulator {device}: {phone}, iOS {newest["version"]}', flush=True)
+        simctl('bootstatus', device, '-b')
+        yield device
+    finally:
+        subprocess.run(['xcrun', 'simctl', 'shutdown', device], stderr=subprocess.DEVNULL)
+        simctl('delete', device)
 
 
 def musl(scratch, target, prefix):
@@ -150,6 +177,16 @@ def runner(target, scratch):
                 return f'no qemu-{arch}-static or qemu-{arch}'
             prefix = [qemu]
         return musl(scratch / target, target, prefix)
+    if target in build_darwin.IOS:
+        if sys.platform != 'darwin':
+            return 'needs a Mac with Xcode: --remote'
+        name, triple = build_darwin.IOS[target]
+        sdk = subprocess.check_output(['xcrun', '--sdk', name, '--show-sdk-path'], text=True).strip()
+        heap = scratch / f'{target}-heap.o'
+        # The simulator's identifier goes after these, once there is one (`main`).
+        prefix = ['xcrun', 'simctl', 'spawn'] if target.endswith('-simulator') else None
+        cc = ['xcrun', '--sdk', name, 'clang', '-target', triple, '-Werror=unguarded-availability', '-isysroot', sdk]
+        return Toolchain(cc, prefix, [heap], heap=heap)
     if target == 'host' or target in SANITIZERS:
         cc = [*SANITIZERS[target]] if target in SANITIZERS else shlex.split(os.environ.get('CC') or 'cc')
         if sys.platform != 'darwin':
@@ -226,7 +263,7 @@ def main(args):
     suites = [(SUITE, []), (LIBRARY, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
     passed = built_only = failed = not_run = 0
-    with (tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
+    with (ExitStack() as cleanup, tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
           ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool):
         jobs = []
         # A copy of the runtime's two root files, whose `#include`s find each other first.
@@ -252,6 +289,8 @@ def main(args):
                 print(f'{label}not run ({how})')
                 not_run += each
                 continue
+            if target in build_darwin.IOS and how.prefix:
+                how.prefix.append(cleanup.enter_context(simulator()))
             if how.heap:
                 built = how.build_heap()
                 print('$', shlex.join(built.args), flush=True)
@@ -285,7 +324,7 @@ def main(args):
                 failed += 1
                 continue
             if prefix is None:
-                where = 'a Mac: --remote' if '-macos' in target else 'Linux'
+                where = 'a device' if target in build_darwin.IOS else 'a Mac: --remote' if '-macos' in target else 'Linux'
                 print(f'{name}: {suite.name} builds (runs on {where})')
                 built_only += 1
                 continue

@@ -87,7 +87,7 @@ OS_MACROS = {
 LINUX_HEADERS = re.compile(r'(?:linux|asm|asm-generic)/|sys/(?:epoll|eventfd|syscall|prctl|vfs|statfs|sysmacros|'
                            r'signalfd|timerfd|inotify|fanotify|personality|sendfile|auxv|memfd)\.h$|'
                            r'(?:malloc|features|pty)\.h$')
-DARWIN_HEADERS = re.compile(r'(?:mach|mach-o|malloc|os|libkern|dispatch)/|sys/event\.h$|crt_externs\.h$|libproc\.h$')
+DARWIN_HEADERS = re.compile(r'(?:CommonCrypto|mach|mach-o|malloc|os|libkern|dispatch)/|sys/event\.h$|crt_externs\.h$|libproc\.h$')
 # A processor's intrinsics and its own headers: `<immintrin.h>`, `<arm_neon.h>`, `<cpuid.h>`.
 ARCH_HEADERS = re.compile(r'\w*intrin\.h$|arm_(?:neon|acle|sve)\.h$|cpuid\.h$')
 ASM = re.compile(r'\b__asm__\b|\basm\s*(?:volatile\s*)?\(|\b__builtin_ia32_\w+|\b_mm\d*_\w+|\b__m(?:64|128|256|512)\w*')

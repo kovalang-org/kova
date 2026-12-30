@@ -1,4 +1,5 @@
 // A system without a terminal (`os/sys.h`, "Subjects an OS may lack").
+#define KOVA_ABSENT_TTY 1
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 

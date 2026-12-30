@@ -50,8 +50,8 @@ KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number) {
     return (int)syscall(SYS_pidfd_send_signal, event, number, NULL, 0);
 }
 
-KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
-    return pthread_tryjoin_np((pthread_t)id.os, NULL) == 0;
+KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id) {
+    return pthread_tryjoin_np((pthread_t)id->os, NULL) == 0;
 }
 
 KOVA_SYS void kova_sys_thread_name(const char *name) {

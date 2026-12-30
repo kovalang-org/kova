@@ -70,12 +70,12 @@ KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t
     return 1;
 }
 
-KOVA_SYS kova_sys_error kova_sys_thread_join(struct kova_sys_thread id) {
+KOVA_SYS kova_sys_error kova_sys_thread_join(const struct kova_sys_thread *id) {
     (void)id;
     return 1;
 }
 
-KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
+KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id) {
     (void)id;
     return false;
 }

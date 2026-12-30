@@ -1,12 +1,11 @@
-// The macOS headers and names that `os/darwin/sys.h` uses, with the POSIX ones
-// (`os/posix/system.h`) before the checking heap renames `malloc`. Deployment target:
-// the oldest macOS Kova supports (`os_sync_wait_on_address` needs 14.4).
+// Include the shared Darwin headers before the checking heap renames `malloc`.
+// `os_sync_wait_on_address` requires macOS 14.4 or iOS 17.4.
 #ifndef KOVA_DARWIN_SYSTEM_H
 #define KOVA_DARWIN_SYSTEM_H
 
+#include <CommonCrypto/CommonRandom.h>
 #include <crt_externs.h>
 #include <errno.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach/mach.h>
 #include <signal.h>
@@ -15,7 +14,6 @@
 #include <sys/event.h>
 #include <sys/param.h>
 #include <sys/socket.h>
-#include <sys/sysctl.h>
 
 // Waits on an address. Headers that lack them, as Zig's bundled macOS headers, still link them.
 #if __has_include(<os/os_sync_wait_on_address.h>)
@@ -32,6 +30,13 @@ int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 
 // A dynamic library can't name `environ`, which only an executable's start-up defines.
 #define environ (*_NSGetEnviron())
+
+#define KOVA_SYS_THREAD_STATE struct kova_darwin_thread
+struct kova_darwin_thread {
+    void *(*run)(void *);
+    void *arg;
+    mach_port_t port;
+};
 
 #define KOVA_SYS_MONOTONIC CLOCK_MONOTONIC_RAW
 

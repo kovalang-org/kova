@@ -174,9 +174,12 @@ KOVA_SYS uint32_t kova_sys_wall(int64_t *seconds);
 // among them and may call Kova: the heap serves a thread after its part is gone too, but an overflow
 // of the stack may then end the process with no panic.
 //
-// A thread as its join knows it.
+// A thread as its join knows it. Keep it in place from start through join.
 struct kova_sys_thread {
     uintptr_t os;
+#ifdef KOVA_SYS_THREAD_STATE
+    KOVA_SYS_THREAD_STATE state;
+#endif
 };
 // Runs `run(arg)`, whose result nobody reads, on a new thread with `stack` bytes of stack and what
 // the system guards it with below; 0 for the system's usual size. `*id` is set by the time this
@@ -187,12 +190,12 @@ KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t
 // Waits until the thread has ended wholly, C's thread-local destructors too, and gives it back: what
 // it wrote, the caller then reads. Once a thread, and never the calling one. Windows: nor from a
 // `DllMain`, which holds the loader's lock that the ending thread needs.
-KOVA_SYS kova_sys_error kova_sys_thread_join(struct kova_sys_thread id);
+KOVA_SYS kova_sys_error kova_sys_thread_join(const struct kova_sys_thread *id);
 // The same if the thread has ended already; false, with nothing done, while it runs, as the calling
 // thread does, or where the system can't say. One thread joins or asks at a time. Linux:
-// `pthread_tryjoin_np`. macOS: the kernel no longer knows the thread (`proc_pidinfo`). Windows:
+// `pthread_tryjoin_np`. macOS and iOS: a dead send right to the thread (`mach_port_type`). Windows:
 // `WaitForSingleObject` for no time.
-KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id);
+KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id);
 // How many CPUs the calling thread may run on, at least 1: its affinity, not a share of CPU time a
 // container grants. It allocates nothing. Linux: `sched_getaffinity`, else the CPUs online, as on
 // macOS, which has no affinity. Windows: the thread's own group's.
@@ -256,7 +259,7 @@ KOVA_SYS void kova_sys_unmap(void *p, size_t n);
 
 // ── Entropy ─────────────────────────────────────────────────────────────────────────────────
 // The system's secure generator's bytes, all `n` at `p`.
-// Linux: `getrandom`. macOS: `getentropy`. Windows: `ProcessPrng`. A browser: `crypto.getRandomValues`.
+// Linux: `getrandom`. macOS and iOS: `CCRandomGenerateBytes`. Windows: `ProcessPrng`. A browser: `crypto.getRandomValues`.
 KOVA_SYS kova_sys_error kova_sys_entropy(uint8_t *p, size_t n);
 // The name of that call, which a panic gives.
 KOVA_SYS const char *kova_sys_entropy_call(void);
@@ -370,8 +373,8 @@ struct kova_world;
 KOVA_SYS void kova_tty_put_back(void);
 
 // How the system numbers signals (`core/signals.h`), one of two, which each system's own `system.h`
-// defines: `KOVA_SYS_BSD_SIGNALS`, BSD's numbers (macOS), or `KOVA_SYS_LINUX_SIGNALS`, Linux's, which a system
-// without signals gives too. A simulated world goes by them on every system.
+// defines: `KOVA_SYS_BSD_SIGNALS`, BSD's numbers (macOS and iOS), or `KOVA_SYS_LINUX_SIGNALS`, Linux's.
+// A simulated world uses them even on systems without signal subscriptions.
 
 // How the system reads a path, for `std::path`: `KOVA_SYS_WINDOWS_PATHS`, which each system's own `system.h` defines
 // as 1 (Windows) or 0 (`/` alone separates, and is the root), one without a disk too.

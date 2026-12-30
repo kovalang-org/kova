@@ -48,7 +48,7 @@ bool kova__crypto_sha256_cpu(void) {
 #if defined(KOVA_CRYPTO_SHA256_PORTABLE)
     return false;
 #elif defined(__APPLE__)
-    // Every Apple-silicon Mac has them.
+    // Every Apple-silicon Mac has them, and every device iOS 17 runs on.
     return true;
 #elif defined(__linux__)
     // A read of what the kernel gave the process, so there is no answer to keep.

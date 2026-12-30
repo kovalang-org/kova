@@ -3,7 +3,7 @@
 // by OS, `os/sys.h` the interface each OS directory implements, `os/posix/` the systems that
 // share POSIX; `arch/` what differs by processor. This file alone picks an OS's files and a
 // processor's, by the compiler's predefined macros: `os/linux/` for Linux, `os/darwin/` for
-// macOS, `os/windows/` for Windows, `os/browser/` for WebAssembly.
+// macOS and iOS, `os/windows/` for Windows, `os/browser/` for WebAssembly.
 //
 // Each system has one include list, in two halves around `core/`'s: what declares the system, which
 // is all `core/` needs of it, and what implements it, which may use the whole of `core/`. So a new
@@ -180,6 +180,31 @@
 #include "os/linux/net.h"
 #include "os/posix/process.h"
 #include "os/posix/testdata.h"
+// iOS device and simulator: share the macOS implementation except for processes, signal
+// subscriptions and the controlling terminal. Use only public iOS APIs.
+#elif defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+#ifdef KOVA_RUNTIME_HEAPS
+#include "os/posix/checked_heap.h"
+#endif
+#include "os/darwin/sys.h"
+#include "os/posix/memory.h"
+#include "os/posix/faults.h"
+#include "os/posix/threads.h"
+#include "os/posix/locale.h"
+#include "os/posix/io_syscalls.h"
+#include "os/posix/files.h"
+#include "os/darwin/entropy.h"
+#include "os/disk.h"
+#include "os/absent/signal.h"
+#include "os/posix/fslock.h"
+#include "os/darwin/streams.h"
+#include "os/posix/streams.h"
+#include "os/posix/print.h"
+#include "os/absent/tty.h"
+#include "os/posix/net.h"
+#include "os/darwin/net.h"
+#include "os/absent/process.h"
+#include "os/posix/testdata.h"
 #elif defined(__APPLE__)
 #ifdef KOVA_RUNTIME_HEAPS
 #include "os/posix/checked_heap.h"
@@ -198,9 +223,11 @@
 #include "os/darwin/streams.h"
 #include "os/posix/streams.h"
 #include "os/posix/print.h"
+#include "os/darwin/tty.h"
 #include "os/posix/tty.h"
 #include "os/posix/net.h"
 #include "os/darwin/net.h"
+#include "os/darwin/process.h"
 #include "os/posix/process.h"
 #include "os/posix/testdata.h"
 #elif defined(__wasm__) && !defined(KOVA_INTERFACE_ONLY)

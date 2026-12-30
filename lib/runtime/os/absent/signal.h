@@ -1,4 +1,5 @@
 // A system without signals (`os/sys.h`, "Subjects an OS may lack"): a stop that lists some is never requested.
+#define KOVA_ABSENT_SIGNAL 1
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 

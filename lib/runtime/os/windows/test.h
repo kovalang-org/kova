@@ -364,7 +364,7 @@ static void overflow_child(const char *where) {
     if (where[0] == 'm') overflow_main(NULL);
     struct kova_sys_thread id;
     pthread_t c;
-    if (where[0] == 'r' && kova_sys_thread_start(&id, KOVA_STACK_SIZE, overflow_main, NULL) == 0) kova_sys_thread_join(id);
+    if (where[0] == 'r' && kova_sys_thread_start(&id, KOVA_STACK_SIZE, overflow_main, NULL) == 0) kova_sys_thread_join(&id);
     else if (pthread_create(&c, NULL, overflow_main, NULL) == 0) pthread_join(c, NULL);
 }
 
@@ -387,7 +387,7 @@ static void *low_end_main(void *unused) {
 static void low_end_child(const char *where) {
     if (where[0] == 'm') low_end_main(NULL);
     struct kova_sys_thread id;
-    if (kova_sys_thread_start(&id, KOVA_STACK_SIZE, low_end_main, NULL) == 0) kova_sys_thread_join(id);
+    if (kova_sys_thread_start(&id, KOVA_STACK_SIZE, low_end_main, NULL) == 0) kova_sys_thread_join(&id);
 }
 
 static void test_faults(void) {
