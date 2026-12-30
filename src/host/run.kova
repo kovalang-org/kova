@@ -49,6 +49,8 @@ pub struct RunOptions {
     pub file: String = "",
     // A compiler in a batch: stop its whole group on a launch or capture failure elsewhere.
     pub batch_stop: ?std::Stop = null,
+    // Bound a compiler query without adopting unrelated children as a timed test would.
+    pub query_timeout_ms: ?u32 = null,
 }
 
 // How a child ran: how it ended and all it wrote.
@@ -68,7 +70,7 @@ pub fn RunResult.empty() RunResult {
 pub enum RunError implements std::Error, std::Equality {
     // A caught signal stopped the work, before or while the child ran.
     Interrupted,
-    // A test's deadline passed and its tree was ended.
+    // A test or compiler query ran out of time.
     Timeout,
     // The child couldn't start or be waited for, or its output read: errno.
     System {
@@ -161,7 +163,10 @@ fn run_process(
         }
         capture.until = own until
     }
-    if options.batch_stop != null {
+    if options.query_timeout_ms != null {
+        capture.query_deadline = monotonic_ms() + i64(options.query_timeout_ms)
+    }
+    if options.batch_stop != null || capture.query_deadline != null {
         how.group = true
     }
     how.stdout = Stream.Fd{ fd: capture.out.write }
@@ -199,6 +204,7 @@ pub struct Capture {
     // The seconds a child has from `finish` on, if it has a limit.
     limit: ?u32,
     // What ends it before.
+    query_deadline: ?i64 = null,
     until: ?std::Stop = null,
     input: ?Pipe = null,
     // The crash notes from this one on may be the child's.
@@ -251,7 +257,7 @@ fn (capture: mut Capture)->watched(
     capture->close_writers()
     var result = RunResult.empty()
     let expired: bool!RunError = capture->drain(child.pid, observe, stop, mut result)
-    if expired.error != null && stop != null {
+    if expired.error != null && (stop != null || capture.query_deadline != null) {
         // The leader is still waitable: its process group cannot have been reused.
         end_compiler(child.pid, expired.error == RunError.Interrupted)
     } else if expired.error != null && observe {
@@ -469,7 +475,7 @@ fn (s: mut Capture)->drain(
     result: mut RunResult,
 ) bool!RunError {
     let tree: bool = s.limit != null || (s.until != null && s.input == null)
-    let poll: bool = observe || stop != null
+    let poll: bool = observe || stop != null || s.query_deadline != null
     var watch: Watch = try Watch.start(pid, s.limit, tree, poll)
     var buffer = List<u8>.filled(65536, 0)
     for {
@@ -513,7 +519,14 @@ fn (s: mut Capture)->drain(
             continue
         }
         let timeout: i32
-        if watch.active && watch.deadline_ms != 0 {
+        if s.query_deadline != null {
+            // A wrapper may exit while a helper still holds its output open.
+            let left: i64 = s.query_deadline - monotonic_ms()
+            if left <= 0 {
+                return RunError.Timeout
+            }
+            timeout = i32(math_min(left, 100))
+        } else if watch.active && watch.deadline_ms != 0 {
             let left: i64 = watch.deadline_ms - monotonic_ms()
             if left <= 0 {
                 watch->expire()

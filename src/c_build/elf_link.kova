@@ -1,0 +1,112 @@
+//! Layout of native Linux programs and shared libraries.
+import std
+import std::ascii
+import std::fs
+import kova_compiler::host
+import kova_compiler::target
+
+// With .eh_frame before .text, section GC can mistake a live PC-relative zero for a discarded
+// function (binutils PR ld/34942). GNU ld 2.47 can choose this layout by default. Older versions
+// may reject the option; on LLD it weakens code separation.
+fn needs_no_rosegment(output: String) bool {
+    // A CC wrapper can print a message before the linker's banner.
+    for line in output.split("\n") {
+        if line.starts_with("GNU ld ") {
+            return affected_bfd(line.trim_prefix("GNU ld "))
+        }
+        if line.starts_with("LLD ") || line.starts_with("GNU gold ") || line.starts_with("mold ") {
+            return false
+        }
+    }
+    return false
+}
+
+// The package name can contain spaces, and a distribution may follow the version.
+fn affected_bfd(rest: String) bool {
+    let number: String
+    if rest.starts_with("(") {
+        let package_name: ?std::Cut = rest.cut(") ")
+        if package_name == null {
+            return false
+        }
+        number = package_name.after
+    } else {
+        number = rest.trim_prefix("version ")
+    }
+    let version: ?std::Cut = number.cut(".")
+    if version == null {
+        return false
+    }
+    var end: usize = 0
+    for b in version.after.bytes() {
+        if !ascii::is_digit(b) {
+            break
+        }
+        end += 1
+    }
+    let major: ?u32 = u32.parse(version.before)
+    let minor: ?u32 = u32.parse(version.after[..<end])
+    return major != null && minor != null && (major > 2 || (major == 2 && minor >= 47))
+}
+
+// Ask through CC: the driver need not use PATH's ld. Cache both answers with the driver's lookups,
+// so replacing the linker invalidates the answer too.
+pub fn (e: mut Evidence)->no_rosegment(
+    machine: target::Target,
+    flags: Flags,
+    env: List<String>,
+    scratch: String,
+    io: std::Io,
+) bool {
+    if machine.os != target::Os.Linux || flags.cross != null {
+        return false
+    }
+    let exe: ?String = host::find_program(env, flags.cc[0], io)
+    if exe == null {
+        e.enabled = false
+        return false
+    }
+    let trusted: bool = trusted_driver(exe, io) && cacheable_environment(env)
+    if trusted && compile_start(flags.cc) == flags.cc.len() && flags.cc.contains("-fuse-ld=lld") {
+        return false
+    }
+    // Wrappers can select the linker by the kind of output or sanitizer requested.
+    var argv = List<String>.new()
+    if flags.library {
+        argv = flags.cc.clone()
+        target::append_c_flags(mut argv, flags.machine)
+        argv->append(["-shared", "-pthread", "-Wl,--gc-sections"])
+        flags.add_sanitizer(mut argv)
+    } else {
+        argv = flags.link_words()
+        argv->append(["-Wl,--gc-sections", "-pie"])
+    }
+    argv->append(["-Wl,--version", "-o", "/dev/null", "/dev/null"])
+    let cache: ?fs::Dir = object_cache(io)
+    var key: ?String = null
+    if cache != null && trusted {
+        argv[0] = exe.clone()
+        key = probe_key(argv, env, "", io)
+        if key != null {
+            let hit: ?List<u8> = e->probe_result(cache, key, io)
+            if hit != null {
+                return needs_no_rosegment(String.over(hit))
+            }
+        }
+    }
+    // GCC writes temporary files even for --version. Observe the job with the same private
+    // temporary directory as the link, not as a read-only driver query.
+    var proof = Evidence{ enabled: key != null, .. }
+    let run: host::RunResult!host::RunError = proof->run_link(argv, env, scratch, 3000, io)
+    if run.error != null || run.term != host::Term.Exited{ code: 0 } {
+        e.enabled = false
+        return false
+    }
+    if proof.enabled && cache != null && key != null && probe_key(argv, env, "", io) == key {
+        e->append_proof(proof.bytes)
+        (own proof).keep_probe(cache, key, run.stdout, io)
+    } else {
+        e.enabled = false
+    }
+    return needs_no_rosegment(String.over(run.stdout))
+}

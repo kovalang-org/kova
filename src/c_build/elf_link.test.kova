@@ -1,0 +1,82 @@
+import std
+import std::testing
+import kova_compiler::host
+import kova_compiler::target
+
+test "only GNU ld from 2.47 needs separate read-only segments" {
+    testing::expect(needs_no_rosegment("GNU ld version 2.47.20260726\nCopyright"))
+    testing::expect(needs_no_rosegment("GNU ld (GNU Binutils for Ubuntu) 2.47"))
+    testing::expect(needs_no_rosegment("GNU ld (GNU Binutils) 2.48-1"))
+    testing::expect(!needs_no_rosegment("GNU ld version 2.45.1-5.fc43"))
+    testing::expect(!needs_no_rosegment("GNU ld (GNU Binutils) 2.42"))
+    testing::expect(!needs_no_rosegment("GNU gold (GNU Binutils 2.47) 1.16"))
+    testing::expect(!needs_no_rosegment("LLD 23.1.8 (compatible with GNU linkers)"))
+    testing::expect(!needs_no_rosegment(""))
+}
+
+test "GNU ld's version belongs to the linker, not the distribution" {
+    testing::expect(needs_no_rosegment("GNU ld version 2.47-1.fc45"))
+    testing::expect(needs_no_rosegment("GNU ld (GNU Binutils for Debian) 2.47.50.20261001"))
+    testing::expect(needs_no_rosegment("GNU ld (GNU Binutils) 3.0 \r\n"))
+    testing::expect(needs_no_rosegment("GNU ld version 2.47 (Fedora 45)"))
+    testing::expect(!needs_no_rosegment("GNU ld version 2.42 distro 3.0"))
+    testing::expect(!needs_no_rosegment("mold 2.47 (compatible with GNU ld)"))
+}
+
+test "a wrapper can choose a different linker for a shared library" (io: std::Io) {
+    if !host::runs_on_linux() {
+        return
+    }
+    let script = r"""
+        test "$LC_ALL" = C || exit 1
+        echo "wrapper: using system tools"
+        case " $* " in
+            *' -shared '*) echo 'LLD 23.1.8' ;;
+            *) echo 'GNU ld version 2.47' ;;
+        esac
+        """
+    let env = List<String>.from(["PATH=/usr/bin:/bin", "LC_ALL=fr_FR.UTF-8"])
+    var proof = Evidence{ .. }
+    for library in [false, true] {
+        let flags = Flags{
+            cc: List<String>.from(["sh", "-c", script.clone(), "cc"]),
+            release: false,
+            library: library,
+            ..
+        }
+        testing::expect(
+            proof->no_rosegment(target::LINUX_X86_64, flags, env, "/tmp", io) != library,
+        )
+    }
+}
+
+test "a blocked linker query cannot hold up the link" (io: std::Io) {
+    if !host::runs_on_linux() {
+        return
+    }
+    let env = List<String>.from(["PATH=/usr/bin:/bin"])
+    var plain = Evidence{ .. }
+    let run: host::RunResult!host::RunError = plain->run_link(
+        ["sh", "-c", "sleep 5 & exit 0"],
+        env,
+        "/tmp",
+        100,
+        io,
+    )
+    testing::expect(run.error == host::RunError.Timeout)
+}
+
+test "a failed query cannot select an option or justify reusing a link" (io: std::Io) {
+    if !host::runs_on_linux() {
+        return
+    }
+    let env = List<String>.from(["PATH=/usr/bin:/bin"])
+    var proof = Evidence{ enabled: true, .. }
+    let flags = Flags{
+        cc: List<String>.from(["sh", "-c", "echo 'GNU ld version 2.47'; exit 1", "cc"]),
+        release: false,
+        ..
+    }
+    testing::expect(!proof->no_rosegment(target::LINUX_X86_64, flags, env, "/tmp", io))
+    testing::expect(!proof.enabled)
+}
