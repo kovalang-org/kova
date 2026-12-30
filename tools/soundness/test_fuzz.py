@@ -13,19 +13,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fuzz  # noqa: E402
-
-
-def stand_in(directory, given_up):
-    """A `kova` that gives up on the check of the programs whose text has `given_up`, and passes everything else."""
-    kova = Path(directory) / 'kova'
-    kova.write_text(f'''#!{sys.executable}
-import pathlib, sys
-if sys.argv[1] == 'check' and any({given_up!r} in f.read_text() for f in pathlib.Path('.').rglob('*.kova')):
-    print("a.kova:1:1: error[cannot-check]: the compiler can't check this construct yet: it may be right")
-    sys.exit(1)
-''')
-    kova.chmod(0o755)
-    return kova
+from fuzz_checks import run_with_declines  # noqa: E402
 
 
 class FuzzTest(unittest.TestCase):
@@ -242,16 +230,11 @@ class FuzzTest(unittest.TestCase):
             self.assertEqual(0, run("replay", "674", TESTOUT="      panic: index 1 is out of range\\n").returncode)
 
     def test_a_checker_that_gives_up_on_everything_fails_the_run_and_one_program_among_many_does_not(self):
-        def run(given_up, seeds='0..59'):
-            with tempfile.TemporaryDirectory() as tmp:
-                done = subprocess.run([sys.executable, '-B', fuzz.__file__, 'run', '--seeds', seeds, '--kova', stand_in(tmp, given_up),
-                                       '--out', Path(tmp) / 'out'], capture_output=True, text=True)
-            return done.returncode, done.stdout
-        status, said = run('')
+        status, said = run_with_declines(fuzz.__file__, '0..59', '')
         self.assertEqual(status, 1, said)
         self.assertRegex(said, 'FAILED: none of [1-9][0-9]* valid programs was accepted')
         one = next(i for i in range(200) if not fuzz.program(i).violations)
-        status, said = run(fuzz.source(one), '0..199')
+        status, said = run_with_declines(fuzz.__file__, '0..199', fuzz.source(one))
         self.assertEqual(status, 0, said)
         self.assertRegex(said, 'given up as cannot-check: 1 of [1-9][0-9]+ valid programs')
         self.assertNotIn('FAILED', said)

@@ -1134,6 +1134,24 @@ class Fast(unittest.TestCase):
         for name in ('py-gate', 'py-tools'):
             self.assertEqual(steps(unknown)[0][name].argv, t.batch.UNITTESTS)
 
+    @patch.object(t, 'X86_LINUX', True)
+    def test_fast_pairs_soundness_scripts_but_not_shared_inputs(self):
+        def argv(*names, only=None):
+            diff = Diff(tuple('tools/soundness/' + name for name in names))
+            return steps(diff, only=only)[0]['py-soundness'].argv
+
+        self.assertEqual(argv('source_fuzz.py'), [*t.batch.UNITTESTS, 'test_source_fuzz.py'])
+        self.assertEqual(argv('value_fuzz.py', 'test_mixed.py'),
+                         [*t.batch.UNITTESTS, 'test_mixed.py', 'test_value_fuzz.py'])
+        self.assertEqual(argv('source_fuzz.py', only='py-soundness'), t.batch.UNITTESTS)
+        for shared in ('fuzz.py', 'state_fuzz.py', 'driver.py', 'state_kit/example.kova', 'test_removed.py'):
+            with self.subTest(shared):
+                self.assertEqual(argv('source_fuzz.py', shared), t.batch.UNITTESTS)
+        # Adding a sibling test doesn't make a shared module safe to run alone.
+        with patch.object(Path, 'is_file', return_value=True):
+            self.assertEqual(argv('driver.py', 'test_driver.py'), t.batch.UNITTESTS)
+            self.assertEqual(argv('new.py', 'test_new.py'), t.batch.UNITTESTS)
+
     def test_a_tools_change_runs_the_python_tests_alone(self):
         planned, notes = steps(Diff(('tools/gate/batch.py', 'tools/difftest.py')))
         self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools'])

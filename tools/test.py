@@ -783,7 +783,7 @@ def darwin_case(path):
 
 def paired_tests(folder, routes):
     """Narrow a tools suite only when every input that selected it has its own test module."""
-    if folder not in GATE_PYTHON:
+    if folder not in (*GATE_PYTHON, 'tools/soundness'):
         return []
     tests = set()
     for route, hits in routes:
@@ -793,10 +793,17 @@ def paired_tests(folder, routes):
             path = Path(hit.string)
             if hit.string == 'tools/test.py':
                 name = 'test_test_cli.py'
-            elif path.parent == Path(folder) and path.suffix == '.py':
-                name = path.name if path.name.startswith('test_') else 'test_' + path.name
-            else:
+            elif path.parent != Path(folder) or path.suffix != '.py':
                 return []
+            elif path.name.startswith('test_'):
+                name = path.name
+            else:
+                # A shared generator can have its own tests too. Pair only known standalone scripts.
+                if folder == 'tools/soundness':
+                    standalone = ('mixed', 'ordinary', 'run', 'source_fuzz', 'value_fuzz')
+                    if path.stem not in standalone or not (ROOT / path).is_file():
+                        return []
+                name = 'test_' + path.name
             if not (ROOT / folder / name).is_file():
                 return []
             tests.add(name)
