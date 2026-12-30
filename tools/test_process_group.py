@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from process_group import signal_group
 
@@ -41,6 +41,13 @@ class SignalGroup(unittest.TestCase):
         child = group_child('pass')
         child.wait(30)
         signal_group(child.pid, signal.SIGKILL)
+
+    def test_refuses_what_would_signal_every_process(self):
+        with patch.object(os, 'killpg') as killpg:
+            for group in (MagicMock().pid, True, -1, 0, 1):
+                with self.subTest(group=group), self.assertRaises(ValueError):
+                    signal_group(group, signal.SIGKILL)
+        killpg.assert_not_called()
 
     def test_eperm_is_no_error(self):
         # What macOS's killpg does to a group of only exited, unreaped members.

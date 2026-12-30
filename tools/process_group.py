@@ -16,7 +16,11 @@ def signal_group(group, sig):
     reaped: macOS's killpg skips those zombies (and members so far into exiting that it can no longer look them
     up) and, having signalled no one, fails with EPERM (xnu, bsd/kern/kern_sig.c, killpg1), where Linux
     succeeds. EPERM's other cause, a live member this user may not signal, is beyond a cleanup's reach too. A
-    caller that judges leftovers lists the group's live members instead (tests/probes/watchdog.py)."""
+    caller that judges leftovers lists the group's live members instead (tests/probes/watchdog.py).
+
+    Group 1 is refused: killpg(1) is kill(-1), every process of this user. A mock's `pid` counts as 1."""
+    if type(group) is not int or group <= 1:
+        raise ValueError(f'not a child\'s process group: {group!r}')
     try:
         os.killpg(group, sig)
     except (ProcessLookupError, PermissionError):
