@@ -1,0 +1,178 @@
+import std
+import std::ptr
+import std::testing
+
+enum Issue implements std::Error, std::Equality {
+    Empty,
+    Bad {
+        text: String,
+    },
+}
+
+fn parse(fail: bool) String!Issue {
+    if fail {
+        return Issue.Bad{ text: "bad input long enough to allocate on the heap".clone() }
+    }
+    return "a successful parse with its own allocation".clone()
+}
+
+fn different(run: bool, fail: bool) bool {
+    return run && Issue.Empty != parse(fail).error
+}
+
+fn same(fail: bool) bool {
+    return parse(fail).error == Issue.Bad{ text: "bad input long enough to allocate on the heap" }
+}
+
+test "equality borrows the error and releases only the active arm" {
+    testing::expect(same(true))
+    testing::expect(!same(false))
+    testing::expect(different(true, true))
+    testing::expect(different(true, false))
+    testing::expect(!different(false, true))
+}
+
+struct Reader {
+    calls: u32,
+}
+
+fn (r: mut Reader)->read(source: String) String!Issue in source {
+    r.calls += 1
+    if r.calls == 1 {
+        return Issue.Bad{ text: "an owned error from a lending method".clone() }
+    }
+    return source
+}
+
+test "short circuits skip calls and a borrowed success stays with its source" {
+    var reader = Reader{ calls: 0 }
+    let source: String = "the backing of the borrowed success".clone()
+    if reader->read(source).error != Issue.Empty || reader->read(source).error == Issue.Empty {
+        testing::expect(reader.calls == 1)
+    }
+    for !(Issue.Empty == reader->read(source).error) && reader.calls < 3 {
+        testing::expect(reader.calls == 2)
+    }
+    testing::expect(reader.calls == 3)
+    testing::expect(source == "the backing of the borrowed success")
+}
+
+fn finish(stop: bool) !std::IoError {
+    if stop {
+        return std::IoError.Cancelled
+    }
+}
+
+fn cancelled(stop: bool) bool {
+    match u8(finish(stop).error == std::IoError.Cancelled) {
+        1 => return true
+        _ => return false
+    }
+}
+
+test "a plain error compares even when success has no payload" {
+    testing::expect(cancelled(true))
+    testing::expect(!cancelled(false))
+}
+
+fn inspect(issue: ?Issue) ?Issue in issue {
+    return issue
+}
+
+fn compare(left: bool, right: bool) bool {
+    return inspect(parse(left).error) == parse(right).error
+}
+
+test "both calls live through a comparison that borrows one error through a view" {
+    testing::expect(compare(true, true))
+    testing::expect(compare(false, false))
+    testing::expect(!compare(true, false))
+    testing::expect(!compare(false, true))
+}
+
+struct Token implements std::Cleanup, std::Equality {
+    drops: Ptr<u32>,
+    text: String,
+}
+
+fn (t: mut Token)->cleanup() {
+    ptr::write(t.drops, ptr::read(t.drops) + 1)
+}
+
+fn (a: Token) == (b: Token) bool {
+    return a.text == b.text
+}
+
+enum Failure implements std::Error, std::Equality {
+    Empty,
+    Bad {
+        token: Token,
+    },
+}
+
+fn counted(drops: Ptr<u32>, fail: bool) Token!Failure {
+    let token = Token{ drops: drops, text: "a token with an allocation of its own".clone() }
+    if fail {
+        return Failure.Bad{ token: own token }
+    }
+    return token
+}
+
+fn check_drops(drops: Ptr<u32>, fail: bool) bool {
+    return (
+        counted(drops, fail).error != Failure.Empty
+        && Failure.Empty == counted(drops, !fail).error
+        && counted(drops, fail).error == null
+    )
+}
+
+test "each evaluated operand drops one token and the skipped operand drops none" {
+    var drops: u32 = 0
+    testing::expect(!check_drops(ptr::of(mut drops), true))
+    testing::expect(drops == 2)
+    testing::expect(!check_drops(ptr::of(mut drops), false))
+    testing::expect(drops == 4)
+}
+
+test "a match keeps the result until the selected arm ends" {
+    var drops: u32 = 0
+    match counted(ptr::of(mut drops), true).error {
+        null, Failure.Empty => panic("missing error")
+        Failure.Bad => testing::expect(drops == 0)
+    }
+    testing::expect(drops == 1)
+}
+
+fn other(stop: bool) bool!std::IoError {
+    if stop {
+        return std::IoError.Cancelled
+    }
+    return true
+}
+
+fn interrupted(drops: Ptr<u32>, stop: bool) bool!std::IoError {
+    return counted(drops, true).error == counted(drops, try other(stop)).error
+}
+
+test "a try on the right releases the left on both exits" {
+    var drops: u32 = 0
+    testing::expect(interrupted(ptr::of(mut drops), true).error == std::IoError.Cancelled)
+    testing::expect(drops == 1)
+    testing::expect(interrupted(ptr::of(mut drops), false).error == null)
+    testing::expect(drops == 3)
+}
+
+fn pair(drops: Ptr<u32>) bool {
+    let named: Token!Failure = counted(drops, true)
+    let both: bool = counted(drops, true).error == counted(drops, true).error
+    testing::expect(ptr::read(drops) == 2)
+    let equal: bool = named.error == counted(drops, true).error
+    testing::expect(ptr::read(drops) == 3)
+    return both && equal && named.error != Failure.Empty
+}
+
+test "custom equality reads two live tokens and leaves a named result intact" {
+    var drops: u32 = 0
+    testing::expect(pair(ptr::of(mut drops)))
+    testing::expect(drops == 4)
+}
