@@ -446,28 +446,8 @@ fn (f: mut Frame)->pack(m: Func, x: Allocator, start: u64) !FrameError {
             range_layout = true
         }
     }
-    var pool = Pool.at(start)
-    f.extents->clear()
-    for k in 0..<slots {
-        let life: Life = f.lives[k]
-        if range_layout && life.shareable() {
-            f.extents->push((u64(life.first) << 32) | u64(k))
-        } else {
-            let s: SlotShape = f.shapes[k]
-            f.positions[k] = pool->place(at_least_one(s.size), s.alignment, life)
-        }
-    }
-    // Sweep in lifetime order (first instruction, then slot), so an expiring wide home (or several
-    // narrow ones) makes its whole byte range available again.
-    f.extents->sort()
-    var ranges = Ranges.at(pool.end)
-    for key in f.extents {
-        let k = usize(key & 0xffff_ffff)
-        let s: SlotShape = f.shapes[k]
-        f.positions[k] = ranges->place(at_least_one(s.size), s.alignment, f.lives[k])
-    }
-    // Keep the spill report's offsets for actual allocator traffic.
-    let spill_base: u64 = align_up(ranges.peak, 8)
+    // Put spills and small homes near the top, as in development, for short frame offsets.
+    let spill_base: u64 = align_up(start, 8)
     var spill_pool = Pool.at(spill_base)
     for j in 0..<spills {
         let life: Life = f.lives[slots + j]
@@ -481,7 +461,35 @@ fn (f: mut Frame)->pack(m: Func, x: Allocator, start: u64) !FrameError {
     }
     f.spill_base = spill_base
     f.spill_count = usize((spill_pool.end - spill_base) / 8)
-    f.end = spill_base + 8 * u64(f.spill_count)
+    var pool = Pool.at(spill_pool.end)
+    f.extents->clear()
+    for k in 0..<slots {
+        let life: Life = f.lives[k]
+        let s: SlotShape = f.shapes[k]
+        if range_layout && life.shareable() {
+            f.extents->push((u64(life.first) << 32) | u64(k))
+        } else if s.size <= 16 {
+            f.positions[k] = pool->place(at_least_one(s.size), s.alignment, life)
+        }
+    }
+    // Sweep in lifetime order (first instruction, then slot), so an expiring wide home (or several
+    // narrow ones) makes its whole byte range available again.
+    f.extents->sort()
+    var ranges = Ranges.at(pool.end)
+    for key in f.extents {
+        let k = usize(key & 0xffff_ffff)
+        let s: SlotShape = f.shapes[k]
+        f.positions[k] = ranges->place(at_least_one(s.size), s.alignment, f.lives[k])
+    }
+    pool.end = ranges.peak
+    for k in 0..<slots {
+        let life: Life = f.lives[k]
+        let s: SlotShape = f.shapes[k]
+        if s.size > 16 && !(range_layout && life.shareable()) {
+            f.positions[k] = pool->place(s.size, s.alignment, life)
+        }
+    }
+    f.end = align_up(pool.end, 8)
     f.slab = 0
 }
 
