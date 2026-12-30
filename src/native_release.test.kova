@@ -1,4 +1,5 @@
 import std
+import std::random
 import kova_compiler::image
 import kova_compiler::target
 import std::testing
@@ -1119,4 +1120,50 @@ test "both cycles sharing a caller leave the closing bodies unrefreshed" {
     let order: List<usize> = d.callees_first(d.built, mut refresh)
     testing::expect(order == [2, 1, 0])
     testing::expect(refresh.len() == 1 && refresh.contains(root))
+}
+
+// Each bit names an ordinary body. Take every bound site: skipping a stale plan, excluding a callee
+// or refusing a splice can only remove bits from the copies available to later callers.
+test "no replay order copies a caller back into itself through finished callees" {
+    var draw = random::PredictableGenerator.new(409)
+    var jobs = List<QueuedBody>.new()
+    for row in 0..<u32(8) {
+        jobs->push(QueuedBody{ job: small_job(row, false) })
+    }
+    var d = ReleaseDemand.new()
+    for _ in 0..<10000 {
+        d.plans->clear()
+        var refresh = Set<opt::Code>.new()
+        var stored = List<u32>.filled(jobs.len(), 0)
+        for i, body in jobs {
+            stored[i] = 1 << u32(i)
+            var plan = BoundSites{ hash: 0, .. }
+            for j, callee in jobs {
+                if i != j && draw->below(u32(4)) == 0 {
+                    plan.sites->put(u32(j), callee.job.target())
+                    refresh->add(callee.job.target())
+                }
+            }
+            if plan.sites.len() != 0 {
+                d.plans->put(body.job.target(), own plan)
+            }
+        }
+        let order: List<usize> = d.callees_first(jobs, mut refresh)
+        testing::expect(order.len() == d.plans.len())
+        for i in order {
+            let caller: opt::Code = jobs[i].job.target()
+            let plan: ?BoundSites = d.plans.get(caller)
+            if plan == null {
+                panic("missing plan")
+            }
+            var copies: u32 = 0
+            for site in plan.sites.entries() {
+                copies |= stored[usize(site.key)]
+            }
+            testing::expect((copies & (1 << u32(i))) == 0)
+            if refresh.contains(caller) {
+                stored[i] |= copies
+            }
+        }
+    }
 }
