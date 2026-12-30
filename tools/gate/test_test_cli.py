@@ -585,6 +585,63 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('cases', steps(Diff(tuple(edits)), only='cases')[0])
         self.assertEqual(why, 'cases: =err_nan, =unused')
 
+    def test_checker_routes_lookup_changes_without_an_edited_diagnostic(self):
+        for file, line, cases in (
+            ('rules_calls', 'let binding: ?String = c.input.scope.binding(found)',
+             ('err_type_module_dot', 'err_print_streams')),
+            ('rules_c_names', 'if sig.variadic || sig.convention {', ('err_c_fn_pointers',)),
+            ('walk_generics_constants', 'return null', ('err_operators',)),
+        ):
+            with self.subTest(file=file):
+                path = f'src/checker/{file}.kova'
+                plan, _ = steps(Diff((path,), {path: [line]}), only='cases')
+                self.assertIn('cases', plan)
+                selected = plan['cases'].why.removeprefix('cases: ').split(', ')
+                for case in cases:
+                    self.assertIn('=' + case, selected)
+
+    def test_checker_counts_reports_per_snapshot_and_implementation_file(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            source = root / 'src/checker'
+            source.mkdir(parents=True)
+            (source / 'one.kova').write_text('err("first")\nerr("first")\nerr("second")\n// err("third")\n')
+            (source / 'two.kova').write_text('err("third")\n')
+            (source / 'one.test.kova').write_text('expect("first", "second", "third")\n')
+            case = root / 'tests/cases/errors/near'
+            case.mkdir(parents=True)
+            for snapshot in ('expected.txt', 'expected-macos.txt'):
+                (case / snapshot).write_text('error[first]\n' * 18 + 'error[second]\nwarning[third]\n')
+            edits = {str(p.relative_to(root)): ['return null'] for p in source.iterdir()}
+            with patch.object(t, 'ROOT', root):
+                diff = Diff(tuple(edits), edits)
+                self.assertNotIn('cases', steps(diff, only='cases')[0])
+                (source / 'two.kova').write_text('err("third")\nerr("second")\nerr("first")\n')
+                self.assertEqual(steps(diff, only='cases')[0]['cases'].why, 'cases: =near')
+                comment = Diff(('src/checker/two.kova',), {'src/checker/two.kova': ['// notes']})
+                self.assertNotIn('cases', steps(comment, only='cases')[0])
+
+    def test_checker_explains_heavy_matches_for_added_removed_and_renamed_files(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            for i in range(21):
+                case = root / f'tests/cases/errors/example_{i}'
+                case.mkdir(parents=True)
+                (case / 'expected.txt').write_text('error[common]\n' * (20 if i == 0 else 1))
+            old, new = 'src/checker/old.kova', 'src/checker/new.kova'
+            (root / new).parent.mkdir(parents=True)
+            line = 'err("common")'
+            (root / new).write_text(line)
+            for paths in ((old,), (new,), (old, new)):
+                with self.subTest(paths=paths), patch.object(t, 'ROOT', root), \
+                        patch.object(t, 'snapshot_matches', wraps=t.snapshot_matches) as scan:
+                    plan, notes = steps(Diff(paths, {p: [line] for p in paths}), only='cases')
+                    scan.assert_called_once()
+                    self.assertEqual(plan['cases'].why, 'cases: =example_0')
+                    self.assertTrue(any(paths[0] in note and '20' in note and 'example_0' in note for note in notes), notes)
+
     def test_checker_skips_broad_codes_but_keeps_specific_matches_in_the_same_case(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)

@@ -29,6 +29,7 @@ Don't wrap this script in heavy.sh: checks take their own tokens.
 
 import argparse
 import ast
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -139,14 +140,41 @@ KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|di
             r'|source_std|std_executable|release_std|std_units|checker/target_limit))')
 
 
-def checker_diagnostics(changed, hits, snapshots):
+def checker_lines(lines):
+    return [line for line in lines if line.strip() and not line.lstrip().startswith('//')]
+
+
+def quoted_codes(lines):
+    return {code for line in lines for code in re.findall(r'"([a-z][a-z0-9-]*)"', line)}
+
+
+def checker_diagnostics(changed, hits, snapshots, notes):
     # Include removed codes, and codes asserted in checker tests: the case may now report a different error.
-    checker, related = set(), set()
+    checker, related, explained = set(), set(), set()
     for hit in hits:
-        codes = checker if hit.string.startswith('src/checker/') else related
-        for line in changed.lines(hit.string):
-            if not line.lstrip().startswith('//'):
-                codes.update(re.findall(r'"([a-z][a-z0-9-]*)"', line))
+        edits = checker_lines(changed.lines(hit.string))
+        if not edits:
+            continue
+        if not hit.string.startswith('src/checker/'):
+            related.update(quoted_codes(edits))
+            continue
+        edited = quoted_codes(edits)
+        checker.update(edited)
+        # A lookup can change which error fires without editing the report. Find snapshots exercising
+        # one implementation file heavily. Neither unrelated edits nor platform variants add together.
+        path = ROOT / hit.string
+        if path.suffix != '.kova' or path.name.endswith('.test.kova'):
+            continue
+        # For a deleted file (including the old side of a rename), the diff holds its entire body.
+        codes = quoted_codes(checker_lines(path.read_text().splitlines())) if path.is_file() else edited
+        if codes:
+            _, by_code = snapshots()
+            reports = Counter(snapshot for code in codes for snapshot in by_code.get(code, ()))
+            matches = {snapshot.parent.name for snapshot, count in reports.items() if count >= 20} - explained
+            if matches:
+                notes.append(f'20+ reports matching codes in {hit.string}: {", ".join(sorted(matches))}')
+                explained.update(matches)
+                yield from matches
     quoted = checker | related
     if not quoted:
         return
@@ -154,12 +182,15 @@ def checker_diagnostics(changed, hits, snapshots):
     # A new code can replace cannot-check before any snapshot names it. A lone word may just be prose.
     fallback = not checker.isdisjoint(by_code) or any('-' in code for code in checker)
     # Broad codes like type-mismatch can cost over 25 CPU-s alone.
-    for code, names in by_code.items():
-        if (code in quoted and len(names) <= 20) or (code == 'cannot-check' and fallback):
+    for code in quoted & by_code.keys():
+        names = {snapshot.parent.name for snapshot in by_code[code]}
+        if len(names) <= 20:
             yield from names
+    if fallback:
+        yield from {snapshot.parent.name for snapshot in by_code.get('cannot-check', ())}
 
 
-def simulated_http_runs(changed, hits, snapshots):
+def simulated_http_runs(changed, hits, snapshots, notes):
     # A server's random draws can reorder the output of a simulated program. Imports and world creation
     # need not be in the same file. Leave the much larger set of test-only clients and servers to CI.
     for runs in (ROOT / 'tests/cases').glob('*/*/runs.txt'):
@@ -665,7 +696,8 @@ def snapshot_matches(routes):
                 by_route[route].append('=' + path.parent.name)
         if diagnostics:
             for code in re.findall(r'(?:error|warning)\[([a-z][a-z0-9-]*)\]', snapshot):
-                by_code.setdefault(code, set()).add(path.parent.name)
+                # One path per report: the checker counts both reports and distinct cases.
+                by_code.setdefault(code, []).append(path)
     return by_route, by_code
 
 
@@ -834,6 +866,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     catalogue = cache(partial(case_paths, ROOT))
     routes = matches(changed)
     snapshots = cache(partial(snapshot_matches, routes))
+    case_notes = []
     routed, touched, probes, extra, hand = [], set(), [], {}, {}
     for route, hits in routes:
         if route.why == 'case':
@@ -844,7 +877,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         else:
             routed.extend(routed_cases(route, hits, snapshots))
             if route.case_select:
-                routed.extend('=' + name for name in route.case_select(changed, hits, snapshots))
+                routed.extend('=' + name for name in route.case_select(changed, hits, snapshots, case_notes))
         for template in route.probes:
             probes += [m.expand(template) for m in hits]
         for check in route.fast:
@@ -871,6 +904,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         for check, (what, where, step, here) in HAND.items()
         if check in hand and only is None and not (check in RUN_WHOLE and check in extra)))
 
+    if not update and only in (None, 'cases', 'check'):
+        notes.extend(case_notes)
     if only in (None, 'cases') and (unpaired := unpaired_snapshots(changed)):
         notes.append(f'expected.txt changed but not expected-macos.txt, which only a Mac checks: {", ".join(unpaired)}')
     if only is None and ('compiler-tests' in extra or 'tools/selfhost/cases-ratchet.tsv' in changed.paths):
