@@ -29,6 +29,7 @@ A release build runs no Zig, but the prebuilt [C reader](vendor/cread/VENDOR.md)
 - On Linux, GCC's start-up and support objects (`crtbegin`, `crtend`, `libgcc`), linked into the same files: GPL-3.0-or-later WITH GCC-exception-3.1, which allows distributing the linked files under any terms.
 - musl's C library and headers, linked into the static programs `kova` writes for Linux: MIT, © Rich Felker et al.
 - The Linux kernel's user-space API headers, read by `c.h` when building for Linux: mostly GPL-2.0 WITH Linux-syscall-note, which allows programs to include them without the GPL applying to the program; a few are under LGPL-2.1 (or LGPL-2.0 or later), MIT or BSD-3-Clause instead or as well, or offer another licence as an alternative, as each file's `SPDX-License-Identifier` line says. Zig carries the headers without the kernel's licence texts: they are in [tools/release/licenses/linux/](tools/release/licenses/linux/), from Linux 6.12.
+- The macOS release includes three static archives each in `kova-runtime/aarch64-ios/` and `kova-runtime/aarch64-ios-simulator/`. Xcode compiles Kova's runtime, mimalloc and `std`'s C against the respective Apple SDK headers and Clang's builtin headers. The archives contain those object files, not copies of the headers or Apple's system libraries.
 - Android's Bionic headers (BSD, ISC and Apache-2.0 terms) and Clang's builtin headers (Apache-2.0 WITH LLVM-exception) from Android NDK r30. The Android archives contain only objects compiled from Kova's runtime, mimalloc and `std`'s C. The NDK's start-up files and compiler-rt can enter an app's `.so` at the final link, not these archives. The notices cover the Bionic headers read when compiling those objects, including headers used only for declarations. No NDK files ship with Kova.
 - [mingw-w64](https://www.mingw-w64.org)'s headers, against which Kova builds the runtime, heap and `std`'s C for Windows: ZPL-2.1, public domain, MIT and BSD-3-Clause. A release holds none of the [headers](vendor/runtime/VENDOR.md#windows-headers) themselves. The Windows compiler links against [llvm-mingw](tools/llvm_mingw.py)'s import libraries for the system DLLs `ucrtbase`, `kernel32` and `ntdll`. It uses the system unwinder, not a bundled libunwind.
 
@@ -70,7 +71,7 @@ When you ship a program or C library built by `kova`, include the texts of every
 | Uses `std::regex` | `go/LICENSE`, `unicode/LICENSE` |
 | Uses `std::unicode`, or pads or cuts a string in an interpolation (`${s:<10}`, `${s:.3}`) | `unicode/LICENSE` |
 
-A program with C built for the Linux it is built on, a C library, and anything for macOS use the system's C library, which they don't contain. Your own C sources and the libraries you link have their own terms.
+A program with C built for the Linux it is built on, a C library, and anything for macOS or iOS use the system's C library, which they don't contain. Your own C sources and the libraries you link have their own terms.
 
 ## Benchmarks and tests
 

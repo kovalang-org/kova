@@ -24,7 +24,6 @@ import build_runtime
 import runtime_entries
 
 TARGETS = {'aarch64-linux-android29': 'arm64-v8a', 'x86_64-linux-android29': 'x86_64'}
-INSTALL = {'libkova-std.a', *(f'libkova-runtime-{mode}-threads-library.a' for mode in build_runtime.MODES)}
 LINK = ['-Wl,-z,max-page-size=16384', '-Wl,-z,defs']
 # The heap is private even in a program. Don't change the host's huge-page
 # policy or probe /proc/buddyinfo, which an app can't read. Let mimalloc use
@@ -100,17 +99,6 @@ def build(tools, target, work, dest, *, libraries_only=False):
                 archives={name: build_runtime.digest(dest / name) for name in archives})
 
 
-def check_install(root):
-    for target in TARGETS:
-        directory = root / target
-        if not directory.is_dir() or {p.name for p in directory.iterdir()} != INSTALL:
-            raise ValueError(f'unexpected Android archives: {directory}')
-        for name in INSTALL:
-            with (directory / name).open('rb') as archive:
-                if archive.read(8) != b'!<arch>\n' or not archive.read(1):
-                    raise ValueError(f'invalid Android archive: {directory / name}')
-
-
 def release(dest, work):
     # Only the Linux kits builder needs the NDK. Never use a locally selected SDK here.
     import pinned
@@ -125,7 +113,6 @@ def release(dest, work):
         objects = work / target
         objects.mkdir()
         build(tools, target, objects, dest / target, libraries_only=True)
-    check_install(dest)
 
 
 def main():

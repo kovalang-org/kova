@@ -1,8 +1,9 @@
 """Build and check the arm64 macOS release archive with the pinned Kova seed.
 
-    python3 tools/release/macos.py KITS SHA256 OUT
+    python3 tools/release/macos.py KITS SHA256 IOS IOS_SHA256 OUT
 
-KITS is the transfer from linux_kits.py --release and SHA256 its digest from the machine that made it. Provision the seed first
+KITS is the transfer from linux_kits.py --release and SHA256 its digest from the machine that made it. IOS and IOS_SHA256
+come from ios_kits.py. Provision the seed first
 (`python3 tools/gate/workflow.py seed`). The archive is built twice, in different directories, and both must be
 the same bytes. OUT, a new directory, gets it with its SHA256SUMS.
 """
@@ -24,11 +25,11 @@ from release import archive, macos_floor, version  # noqa: E402
 TOP = 'kova-macos-arm64'
 
 
-def build(work, commit, kits):
+def build(work, commit, kits, ios):
     proof = work / 'proof'
     receipt = release_seed.shadow(commit, proof, release_seed.MAC)
     print(f'checked macOS build: {receipt}')
-    digest = release_seed.install(proof, receipt, kits, work / 'bin', release_seed.MAC)
+    digest = release_seed.install(proof, receipt, ios, work / 'bin', release_seed.MAC, kits=kits)
     macos_floor.check(work / 'bin')
     return archive.pack(release_seed.MAC, work / 'bin', work), digest
 
@@ -69,6 +70,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('kits', type=Path)
     parser.add_argument('sha256')
+    parser.add_argument('ios', type=Path)
+    parser.add_argument('ios_sha256')
     parser.add_argument('out', type=Path)
     args = parser.parse_args()
     release, commit = version.checkout(ROOT)
@@ -76,7 +79,7 @@ def main():
     first = None
     for prefix in ('first-', 'shifted-path-'):
         with tempfile.TemporaryDirectory(prefix=prefix, dir=args.out.resolve()) as tmp:
-            path, digest = build(Path(tmp), commit, (args.kits, args.sha256))
+            path, digest = build(Path(tmp), commit, (args.kits, args.sha256), (args.ios, args.ios_sha256))
             if first is None:
                 first = path.rename(args.out / path.name)
             elif seed.digest(first) != seed.digest(path):

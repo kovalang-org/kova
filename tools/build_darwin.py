@@ -96,7 +96,7 @@ def sdk_inputs(platform_sdk='macosx'):
     return SDK(tools, sysroot, record)
 
 
-def build(work, dest, *, native_sdk=None, target=MACOS):
+def build(work, dest, *, native_sdk=None, target=MACOS, libraries_only=False):
     # With `target` a slice of iOS, `dest` gets static archives alone, a library's and the checking heap's too.
     ios = target != MACOS
     tools, sysroot, record = native_sdk or sdk_inputs()
@@ -144,7 +144,7 @@ def build(work, dest, *, native_sdk=None, target=MACOS):
     heap_flags = ['-O2', '-DNDEBUG', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h']
     # A program's heap goes with its process; a library can be unloaded, and gives its memory back then.
     program_flags = [*heap_flags, '-DMI_SKIP_COLLECT_ON_EXIT=1']
-    heap = compile_one('vendor/mimalloc/src/static.c', 'heap.o', program_flags)
+    heap = None if libraries_only else compile_one('vendor/mimalloc/src/static.c', 'heap.o', program_flags)
     runtime = ['-std=gnu11', '-Wno-psabi']
     # The frames a development trace walks, as in build_runtime.py, which isn't sent to the Mac with this file.
     debug = [*release, '-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer', '-mllvm', '-enable-shrink-wrap=false']
@@ -156,13 +156,15 @@ def build(work, dest, *, native_sdk=None, target=MACOS):
     if native_sdk:
         library_heap = compile_one('vendor/mimalloc/src/static.c', 'library-heap.o', heap_flags)
     for name, flags, library in zip(ARCHIVES[1:], (dev, release), (debug, release), strict=True):
-        program = runtime_objects(flags)
-        archive(name, program)
+        stem = name.removesuffix('.a')
+        if not libraries_only:
+            program = runtime_objects(flags)
+            archive(name, program)
+            if native_sdk:
+                if not ios:
+                    shared(stem + '.dylib', program)
+                archive(stem + '-checked.a', runtime_objects([*flags, '-DKOVA_LINK_CHECKED_HEAP=1']))
         if native_sdk:
-            stem = name.removesuffix('.a')
-            if not ios:
-                shared(stem + '.dylib', program)
-            archive(stem + '-checked.a', runtime_objects([*flags, '-DKOVA_LINK_CHECKED_HEAP=1']))
             # A library has no start-up and never traces frames, even in development.
             options = [*library, '-DKOVA_LIBRARY=1']
             if ios:
@@ -176,6 +178,13 @@ def build(work, dest, *, native_sdk=None, target=MACOS):
     manifest = dest / 'manifest.json'
     manifest.write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
     print(digest(manifest))
+
+
+def build_ios(work, output, *, libraries_only=False):
+    for name, (sdk, target) in IOS.items():
+        dest = output.resolve() / name
+        dest.mkdir()
+        build(work / name, dest, native_sdk=sdk_inputs(sdk), target=target, libraries_only=libraries_only)
 
 
 if __name__ == '__main__':
@@ -195,9 +204,6 @@ if __name__ == '__main__':
     args.output.mkdir()
     with tempfile.TemporaryDirectory() as tmp:
         if args.ios:
-            for name, (sdk, target) in IOS.items():
-                dest = args.output.resolve() / name
-                dest.mkdir()
-                build(Path(tmp) / name, dest, native_sdk=sdk_inputs(sdk), target=target)
+            build_ios(Path(tmp), args.output)
         else:
             build(Path(tmp), args.output.resolve())

@@ -268,10 +268,14 @@ def cross_install(root, native, target, cross, *, distribution=False, macos=Fals
     stamp = record[:32].hex()
     if macos or distribution:
         from release import linux_kits
-        transfer = cross if macos else kits
+        transfer = kits if distribution else cross
         require(transfer is not None, 'missing Linux kits transfer')
-        linux_kits.install(dest, (dest / 'commit').read_text().strip(), *transfer,
-                           release=distribution, android_only=not macos)
+        commit = (dest / 'commit').read_text().strip()
+        linux_kits.install(dest, commit, *transfer, release=distribution, android_only=not macos)
+        if macos and distribution:
+            from release import ios_kits
+            require(cross is not None, 'missing iOS kits transfer')
+            ios_kits.install(dest, commit, *cross)
     if macos:
         run(root, native / 'runtime_index', target / 'bin', stamp, 'full')
     else:

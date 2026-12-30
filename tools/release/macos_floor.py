@@ -4,6 +4,8 @@ import subprocess
 from uuid import UUID
 
 import build_android
+import build_darwin
+from release import kits
 from macos_target import MACOS_MIN
 from windows_target import RUNTIMES
 
@@ -24,8 +26,8 @@ def commands(data, name, kind):
         raise ValueError(f'{name}: inconsistent load command sizes')
 
 
-def inspect(data, name, kind):
-    major, minor = map(int, MACOS_MIN.split('.'))
+def inspect(data, name, kind, platform_id=1, floor=MACOS_MIN):
+    major, minor = map(int, floor.split('.'))
     versions, links, uuids = [], [], []
     for cmd, body in commands(data, name, kind):
         if cmd == 0x32:  # LC_BUILD_VERSION
@@ -49,8 +51,8 @@ def inspect(data, name, kind):
         elif cmd not in (0x19, 0x2, 0xb, 0x1d, 0x1e, 0x26, 0x29, 0x2a, 0x2e,
                          0x80000022, 0x80000028, 0x80000033, 0x80000034):
             raise ValueError(f'{name}: unexpected load command {cmd:#x}')
-    if versions != [(1, major << 16 | minor << 8)]:
-        raise ValueError(f'{name}: expected one macOS {MACOS_MIN} build version, got {versions}')
+    if versions != [(platform_id, major << 16 | minor << 8)]:
+        raise ValueError(f'{name}: expected one platform {platform_id} version {floor} build version, got {versions}')
     if kind == 1:
         if links:
             raise ValueError(f'{name}: unexpected object dependencies {links}')
@@ -63,7 +65,7 @@ def inspect(data, name, kind):
     print(f'{name}: macOS {MACOS_MIN} SDK {sdk >> 16}.{sdk >> 8 & 255} UUID {uuids[0]} {links}')
 
 
-def objects(path):
+def objects(path, platform_id=1, floor=MACOS_MIN):
     with path.open('rb') as stream:
         if stream.read(8) != b'!<arch>\n':
             raise ValueError(f'{path}: expected a thin archive')
@@ -73,8 +75,8 @@ def objects(path):
     if not names or len(names) != len(set(names)):
         raise ValueError(f'{path}: empty or ambiguous archive')
     for name in names:
-        inspect(subprocess.check_output(['ar', 'p', path, name]), f'{path}({name})', 1)
-    print(f'{path.name}: {len(names)} arm64 objects, macOS {MACOS_MIN}')
+        inspect(subprocess.check_output(['ar', 'p', path, name]), f'{path}({name})', 1, platform_id, floor)
+    print(f'{path.name}: {len(names)} arm64 objects, platform {platform_id} {floor}')
     return names
 
 
@@ -101,7 +103,14 @@ def check(directory):
     libraries = sorted(assets.rglob('*.dylib'))
     if len(archives) != 7 or len(libraries) != 6:
         raise ValueError('incomplete native runtime')
-    reject_extra_images(directory, {directory / 'kova', *archives, *libraries})
+    kits.check_mobile(assets, build_darwin.IOS, 'iOS')
+    checked = {directory / 'kova', *archives, *libraries}
+    for target, platform_id in [('aarch64-ios', 2), ('aarch64-ios-simulator', 7)]:
+        for name in sorted(kits.INSTALL):
+            path = assets / target / name
+            objects(path, platform_id, '17.4')
+            checked.add(path)
+    reject_extra_images(directory, checked)
     for path in archives:
         objects(path)
     for path in libraries:

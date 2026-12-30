@@ -38,10 +38,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/gate')]
 import verify_switch  # noqa: E402
 import build_android  # noqa: E402
+import build_darwin  # noqa: E402
 import build_runtime  # noqa: E402
 import build_windows  # noqa: E402
 from macos_target import MACOS_MIN  # noqa: E402
-from release import version  # noqa: E402
+from release import kits, version  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 PLATFORMS = ('linux-x86_64', 'linux-arm64', 'macos-arm64')
@@ -219,7 +220,7 @@ def checked_runtime(install):
         raise ValueError(f'{install}: not built from the checked-out commit {commit}')
     if (runtime / 'snapshot/manifest').read_text() != verify_switch.runtime_manifest(runtime):
         raise ValueError(f'{install}: runtime differs from its manifest')
-    build_android.check_install(runtime)
+    kits.check_mobile(runtime, build_android.TARGETS, 'Android')
     for target in build_windows.TARGETS.values():
         for name in build_windows.INSTALL:
             member = runtime / target.runtime / f'libkova-{name}.a'
@@ -232,6 +233,8 @@ def pack(platform, install, out):
     """Write the archive of `install`, built from the checked-out commit, whose time its entries carry."""
     commit = checked_runtime(install)
     runtime = install / 'kova-runtime'
+    if platform == 'macos-arm64':
+        kits.check_mobile(runtime, build_darwin.IOS, 'iOS')
     with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
         entries = list(files(platform, install, Path(scratch)))
         windows = platform.startswith('windows-')

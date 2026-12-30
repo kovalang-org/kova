@@ -734,14 +734,14 @@ class NativeBuild(unittest.TestCase):
             (assets / archive).write_bytes(b'Windows archive')
 
         self.enterContext(patch('build_windows.release', windows))
-        from release import linux_kits
+        from release import kits as release_kits, linux_kits
         transfer = self.root / 'kits.tar.gz'
         staging = self.root / 'kits'
         for name in (*build_android.TARGETS, *linux_kits.runtime.PINS, linux_kits.runtime.BROWSER,
                      'include', *linux_kits.RUNTIMES):
             (staging / name).mkdir(parents=True)
         for triple in build_android.TARGETS:
-            for name in build_android.INSTALL:
+            for name in release_kits.INSTALL:
                 (staging / triple / name).write_bytes(b'!<arch>\nAndroid')
         with tarfile.open(transfer, 'w:gz') as tar:
             tar.add(staging, 'source')
@@ -804,7 +804,7 @@ class NativeBuild(unittest.TestCase):
         std_objects.verify(installed)
         self.assertIn(archive, (snapshot / 'runtime').read_text())
         for triple in build_android.TARGETS:
-            for name in build_android.INSTALL:
+            for name in release_kits.INSTALL:
                 self.assertIn(f'{triple}/{name}', (snapshot / 'runtime').read_text())
         self.assertIn('std-pie/aarch64-linux-musl/math/sin.c.o', (snapshot / 'manifest').read_text())
         self.assertNotIn('std-pie/', (snapshot / 'runtime').read_text())
@@ -818,7 +818,7 @@ class NativeBuild(unittest.TestCase):
 
     def test_darwin_cache_hit_needs_no_mac_but_a_one_byte_edit_misses(self):
         bundle = self.darwin_bundle()
-        self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS='', KOVA_REMOTE_HOST=''))
+        self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS='', KOVA_REMOTE_HOST='', KOVA_REMOTE_DARWIN=''))
         self.enterContext(patch.object(native_assets.shared_build, 'STORE', self.store))
 
         def produce(root, dest, metadata):

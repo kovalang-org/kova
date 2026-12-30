@@ -606,13 +606,16 @@ class Permissions(unittest.TestCase):
         self.assertIn('tools/release/linux_kits.py --release', kits)
         self.assertIn('tools/release/linux.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/cross" "$DARWIN_MANIFEST" "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256"\n', build)
         self.assertIn('KITS_SHA256: ${{ needs.linux-kits.outputs.sha256 }}', build)
-        self.assertIn('tools/release/macos.py "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256" "$RUNNER_TEMP/release"\n', build)
+        self.assertIn('tools/release/macos.py "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256" "$RUNNER_TEMP/cross/ios.tar.gz" "$IOS_SHA256" "$RUNNER_TEMP/release"\n', build)
         self.assertIn('{ platform: macos-arm64, runner: macos-15 }', build)
         self.assertIn('sw_vers -productVersion', build)
         # The called tests.yml shares the run's artifacts, and the publisher takes every archive-*.
         shared = set(re.findall(r'^          name: (\S+)', (WORKFLOWS / 'tests.yml').read_text(), re.M))
-        for job in (darwin, kits):
-            name, = re.findall(r'^          name: (\S+)', job, re.M)
+        self.assertIn('tools/release/ios_kits.py', darwin)
+        self.assertIn('IOS_SHA256: ${{ needs.darwin.outputs.ios }}', build)
+        names = re.findall(r'^          name: (\S+)', darwin + kits, re.M)
+        self.assertEqual(set(names), {'release-darwin', 'release-ios', 'release-linux-kits'})
+        for name in names:
             self.assertTrue(name.startswith('release-') and name not in shared, name)
             self.assertIn(f"'{name}'", build)
 

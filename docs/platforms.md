@@ -2,15 +2,17 @@
 id: platforms
 title: Building for Another Platform
 section: tooling
-summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS, Windows, Android and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
-aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, android, jni, ndk, kotlin, powershell, antivirus, browser-wasm, raylib, emscripten]
+summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS, Windows, Android, iOS and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
+aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, android, jni, ndk, kotlin, ios, xcode, xcframework, swift, powershell, antivirus, browser-wasm, raylib, emscripten]
 ---
 
 # Building for Another Platform
 
-- [Targets](#targets): Name a platform `os-arch`; `kova build --help` lists those this machine builds for.
+- [Targets](#targets): Name a platform `os-arch`; `kova build --help` lists build targets and what each needs.
 - [Windows](#windows): Build an executable and check what Windows needs.
+- [Mobile Libraries](#mobile-libraries): Run work off the UI thread and handle a crash.
 - [Android](#android): Call a Kova library from Kotlin (preview).
+- [iOS](#ios): Call a Kova library from Swift (preview).
 - [What a Package Is For](#what-a-package-is-for): `targets = ["linux-x86_64"]` in `kova.toml` names its targets.
 - [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
@@ -36,8 +38,9 @@ A target is named `os-arch`. Kova makes code for:
 | `windows-arm64` | Windows 11 or later on arm64 |
 | `android-arm64` | Android 10 or later on arm64 (library preview) |
 | `android-x86_64` | Android 10 or later on x86-64 (library preview) |
+| `ios-arm64` | iOS 17.4 or later on arm64 devices and simulators (library preview) |
 
-Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). The release archives include all these targets. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`.
+Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). Only the macOS download includes the iOS libraries. Every download includes the other targets. To build for iOS, use a Mac with Xcode. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`.
 
 ## Windows
 
@@ -55,9 +58,17 @@ Windows builds do not support static libraries or `--sanitize`. On Windows, `kov
 
 Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
 
+## Mobile Libraries
+
+On Android and iOS, the app calls a Kova library. There's no Kova `main`, `kova run` or `kova test` for either target.
+
+Keep slow calls off the UI thread. Kova joins its tasks before the call returns. For work that spans UI events, make one long call on a background thread the app starts for it.
+
+A panic ends the app process. Kova writes the message and source location to standard error. See [Android](#android) or [iOS](#ios) for how to read it.
+
 ## Android
 
-Android support is a preview. Build a C library for an app on Android 10 (API 29) or later. The app calls your library: there's no Kova `main`, `kova run` or `kova test` for Android.
+Android support is a preview. Build a [mobile library](#mobile-libraries) for an app on Android 10 (API 29) or later.
 
 On x86-64 Linux or an Apple silicon Mac, install **NDK (Side by side)** in Android Studio's SDK Manager under **SDK Tools**. Use a stable r28 or later. Set `ANDROID_NDK_HOME` to the version directory, the one containing `source.properties`. For example, with r30 on Linux:
 
@@ -139,8 +150,56 @@ class MainActivity : Activity() {
 
 Select an arm64 device in Android Studio and click **Run**. Loading `libbridge.so` loads its dependency `libtally.so` too. For an x86-64 emulator repeat both builds with `android-x86_64` in the Kova command and output path, `jniLibs/x86_64` instead of `jniLibs/arm64-v8a` and `x86_64-linux-android29` as Clang's target.
 
-- Keep slow calls off the UI thread. Kova joins its tasks before the call returns. For work that must continue between UI events, make one long call on a thread the app starts for it.
-- A panic ends the app process. Kova writes the message and source location to standard error, which Android normally discards. To see it in a debug build, add this line in `onCreate` after `System.loadLibrary`: `java.io.FileOutputStream(filesDir.resolve("panic.txt")).use { android.system.Os.dup2(it.fd, 2) }`. This affects the whole process. Put the SDK's `platform-tools/` directory on `PATH`. After a crash, before restarting, run `adb shell run-as com.example.tally cat files/panic.txt`.
+Android normally discards standard error. To see a panic in a debug build, add this line in `onCreate` after `System.loadLibrary`: `java.io.FileOutputStream(filesDir.resolve("panic.txt")).use { android.system.Os.dup2(it.fd, 2) }`. This affects the whole process. Put the SDK's `platform-tools/` directory on `PATH`. After a crash, before restarting, run `adb shell run-as com.example.tally cat files/panic.txt`.
+
+## iOS
+
+iOS support is a preview. The app starts in Swift and calls a [mobile library](#mobile-libraries).
+
+On an Apple silicon Mac, install Kova and Xcode with iOS support and a simulator runtime. In Xcode, create an **iOS App** named `Tally` with SwiftUI and Swift. Set the app's minimum deployment to iOS 17.4 or later. In the folder containing `Tally.xcodeproj`, add `kova.toml`:
+
+```toml
+name = "tally"
+version = "0.1.0"
+targets = ["ios-arm64"]
+```
+
+Create `src/tally.kova`. `export c fn` makes the function callable from Swift and C:
+
+```kova
+export c fn tally_add(x: i32, y: i32) i32 {
+    return x + y
+}
+```
+
+In Terminal, next to `kova.toml`, build for both the device and the simulator:
+
+```sh
+kova build --target=ios-arm64 --release
+```
+
+In the app target's **General** tab, under **Frameworks, Libraries, and Embedded Content**, click **+** and choose **Add Other > Add Files**. Select `kova-out/ios-arm64/release/Kova_tally.xcframework`. Reference it in place and choose **Do Not Embed**. Xcode links the code into the app. Run the same command again after editing the Kova source.
+
+Replace `ContentView.swift` with:
+
+```swift
+import SwiftUI
+import Kova_tally
+
+struct ContentView: View {
+    var body: some View {
+        Text(String(tally_add(20, 22)))
+    }
+}
+```
+
+Select an iPhone simulator and click **Run**. The view shows `42`. If the linker asks for `x86_64`, select a specific simulator rather than **Any iOS Simulator Device** and set **Build Active Architecture Only** to **Yes** for Debug. Both slices are arm64.
+
+Run from Xcode to see a panic's message and source location in the debug console. For C and other libraries, see [Linking](c-abi.md#linking). For HTTPS, see [HTTP and TLS](http-tls.md).
+
+**Privacy manifest.** Kova doesn't supply `PrivacyInfo.xcprivacy`. The linker can remove unused calls. If the app still calls `stat`, `fstat`, `fstatat`, `lstat` or `getattrlist`, even to read a file's size or type, declare `NSPrivacyAccessedAPICategoryFileTimestamp` in the manifest's `NSPrivacyAccessedAPITypes` array. For each use, choose an [approved reason](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api) that fits, such as `C617.1` for files in the app container, app group container or the app's CloudKit container, or `3B52.1` for files the user specifically granted access to. Check [all categories](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype). If no reason applies, remove the use.
+
+If you distribute a third-party SDK, declare its use in its own manifest. The wrapper reason `0A2A.1` doesn't cover the SDK's internal use. Copy the XCFramework out of `kova-out` before adding the manifest to both `.framework` directories: rebuilding replaces the original. Choose **Embed & Sign** to deliver the resources.
 
 ## What a Package Is For
 
@@ -346,7 +405,7 @@ For a release build with C, `kova` asks Emscripten to keep large functions separ
 
 ## Checking
 
-`kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, Windows' where a MinGW-style Clang is installed, Android's with the [NDK](#android), and a browser's where the Emscripten SDK is. Without macOS's headers such modules are left out with a note naming them.
+`kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, Windows' where a MinGW-style Clang is installed, Android's with the [NDK](#android), iOS's with Xcode, and a browser's where the Emscripten SDK is. Without macOS or iOS headers such modules are left out with a note naming them. `kova check --target=ios-arm64` works on any host for pure Kova. With C it checks the device and simulator separately.
 
 `browser-wasm` is the one target whose sizes have 32 bits: `usize` and `isize` hold what a `u32` and an `i32` do there, so a length times a large number can overflow. In a package whose `targets` lists it, a size written as a number must fit 32 bits in every check (`literal-range`): write `usize.MAX` for the last value, or use `u64`.
 

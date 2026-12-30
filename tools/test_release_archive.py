@@ -148,7 +148,7 @@ class Pack(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'unexpected Android archives'):
                     archive.checked_runtime(install)
                 kit.mkdir()
-                for part in archive.build_android.INSTALL:
+                for part in archive.kits.INSTALL:
                     (kit / part).write_bytes(b'!<arch>\nAndroid')
                 extra = kit / 'libkova-runtime-dev-threads.a'
                 extra.touch()
@@ -167,6 +167,8 @@ class Pack(unittest.TestCase):
                     archive.checked_runtime(install)
                 (kit / 'libkova-runtime-library.a').write_bytes(b'library')
             manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
+            with self.assertRaisesRegex(ValueError, 'unexpected iOS archives'):
+                archive.pack('macos-arm64', install, out)
             packed.append(archive.pack('linux-x86_64', install, out))
         self.assertEqual(packed[0].read_bytes(), packed[1].read_bytes())
         with tarfile.open(packed[0]) as tar:

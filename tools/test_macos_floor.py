@@ -4,12 +4,12 @@ import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 
-from release import linux_kits, macos_floor
+from release import ios_kits, kits, linux_kits, macos_floor
 
 
-def image(*commands):
+def image(*commands, kind=2):
     body = b''.join(commands)
-    return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 2, len(commands), len(body), 0, 0) + body
+    return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, kind, len(commands), len(body), 0, 0) + body
 
 
 class MacFloor(unittest.TestCase):
@@ -37,6 +37,57 @@ class MacFloor(unittest.TestCase):
             extra.write_bytes(header)
             with self.assertRaisesRegex(ValueError, 'unlisted'):
                 macos_floor.reject_extra_images(directory, set())
+
+    def test_ios_platform_and_minimum_for_every_object(self):
+        def obj(platform, minor):
+            build = struct.pack('<6I', 0x32, 24, platform, 17 << 16 | minor << 8, 27 << 16, 0)
+            return image(build, kind=1)
+
+        for platform, other in ((2, 7), (7, 2)):
+            macos_floor.inspect(obj(platform, 4), 'member', 1, platform, '17.4')
+            for bad in (obj(other, 4), obj(platform, 5)):
+                with self.assertRaisesRegex(ValueError, 'version'):
+                    macos_floor.inspect(bad, 'member', 1, platform, '17.4')
+
+    def test_ios_transfer_requires_both_complete_library_sets(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        dest = root / 'runtime'
+        dest.mkdir()
+        archive = root / 'ios.tar.gz'
+        source = root / 'source'
+        for target in ('aarch64-ios', 'aarch64-ios-simulator'):
+            folder = source / target
+            folder.mkdir(parents=True)
+            for name in kits.INSTALL:
+                (folder / name).write_bytes(b'!<arch>\n' + target.encode())
+
+        def pack():
+            with tarfile.open(archive, 'w:gz') as tar:
+                tar.add(source, 'current')
+            return kits.build_runtime.digest(archive)
+
+        digest = pack()
+        with self.assertRaisesRegex(ValueError, 'commit'):
+            ios_kits.install(dest, 'old', archive, digest)
+        member = folder / 'libkova-std.a'
+        member.unlink()
+        changed = pack()
+        with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            ios_kits.install(dest, 'current', archive, digest)
+        with self.assertRaisesRegex(ValueError, 'unexpected iOS archives'):
+            ios_kits.install(dest, 'current', archive, changed)
+        member.write_bytes(b'!<arch>\n')
+        with self.assertRaisesRegex(ValueError, 'invalid iOS archive'):
+            ios_kits.install(dest, 'current', archive, pack())
+        member.write_bytes(b'!<arch>\nsimulator')
+        extra = folder / 'extra.a'
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, 'unexpected iOS archives'):
+            ios_kits.install(dest, 'current', archive, pack())
+        self.assertEqual(list(dest.iterdir()), [])
+        extra.unlink()
+        ios_kits.install(dest, 'current', archive, pack())
+        self.assertEqual((dest / folder.name / member.name).read_bytes(), member.read_bytes())
 
     def test_linux_transfer_is_bound_to_digest_and_commit(self):
         root = Path(self.enterContext(TemporaryDirectory()))
