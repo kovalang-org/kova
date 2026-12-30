@@ -6,6 +6,7 @@
 import std::math
 import kova_compiler::core
 import kova_compiler::image
+import kova_compiler::link::wasm
 
 const IMPORT_SLOTS: usize = 256
 
@@ -18,6 +19,9 @@ pub struct Sections {
     symbols: List<image::Symbol>,
     fixups: List<image::Fixup>,
     calls: Calls,
+    // Release locations share the paths in this body's data (or its arm64 code tail).
+    compact_places: bool,
+    paths: Map<String, u32>,
     tables: List<JumpTable>,
     // The body's frames (`image::Frame`), where the target's tables need them.
     frames: List<u8>,
@@ -40,6 +44,8 @@ pub fn Sections.new() Sections {
         symbols: List<image::Symbol>.new(),
         fixups: List<image::Fixup>.new(),
         calls: Calls.new(),
+        compact_places: false,
+        paths: Map<String, u32>.new(),
         tables: List<JumpTable>.new(),
         frames: List<u8>.new(),
         imported: List<u32>.filled(IMPORT_SLOTS, 0),
@@ -79,6 +85,7 @@ pub fn (s: mut Sections)->start(trace: bool) {
     s.symbols->clear()
     s.fixups->clear()
     s.calls->start(trace)
+    s.paths->clear()
     s.tables->clear()
     s.frames->clear()
     s.singles->clear()
@@ -164,6 +171,32 @@ pub fn (s: mut Sections)->text(text: []u8) u32 {
 // Writes a site's text to the data, at the offset it returns.
 fn (s: mut Sections)->site_text(p: core::Payloads, id: SiteId) u32 {
     return write_site(mut s.data, p, id)
+}
+
+// A private call or a panic passes one address. PC tables and the checking heap need strings. A
+// body writes all its records and their paths in one section, even on a retry without `adr`.
+fn write_location(
+    bytes: mut List<u8>,
+    paths: mut Map<String, u32>,
+    compact: bool,
+    p: core::Payloads,
+    id: SiteId,
+) u32 {
+    let site: core::Site = p.site(id)
+    if !compact || site.line == 0 {
+        return write_site(mut bytes, p, id)
+    }
+    let path: String = String.over(p.data(site.file))
+    let known: ?u32 = paths.get(path)
+    let file: u32 = known ?? u32(bytes.len())
+    if known == null {
+        paths->put(path.clone(), file)
+        bytes->append(path)
+        bytes->push(0)
+    }
+    let here = u32(bytes.len())
+    wasm::put_place(mut bytes, file, site.line, site.col)
+    return here
 }
 
 // A site's text and a NUL at the end of `bytes`, at the offset it returns: its file, then

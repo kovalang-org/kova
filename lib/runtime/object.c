@@ -135,9 +135,12 @@ KOVA_RT int kova_native_test_status(void) {
     int status = 0;
     if (kova_test_error.at) {
         kova_string error = kova_test_error.text;
+        const char *at = kova_test_error.at;
+        char buf[KOVA_POSITION_BYTES];
+        const struct kova_sys_part position = kova_position(&at, buf);
         struct kova_diag d = {0};
         KOVA_DIAG_RECORD(&d, kova_diag_text("an error left the test through the `try` at "),
-                         kova_diag_text(kova_test_error.at), kova_diag_text(": "),
+                         kova_diag_text(at), position, kova_diag_text(": "),
                          kova_diag_bytes(error.ptr, error.len), kova_diag_text("\n"));
 #ifdef KOVA_TRACE
         kova_error_print(&d, &kova_reported_error);

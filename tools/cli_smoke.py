@@ -2,6 +2,7 @@
 """One live item per CLI-output consumer, using the same entry points as the lanes."""
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -968,6 +969,24 @@ fn main(io: std::Io) !std::IoError {{
     assert linked() == 0
 
 
+def panic_path(kova, work, env):
+    # A plain site must not look like a compact location, even on a byte-oriented filesystem.
+    name = b'\xffodd.kova'
+    path = work / 'panic-path'
+    path.mkdir()
+    try:
+        (path / os.fsdecode(name)).write_bytes(b'fn main() {\n    panic("odd")\n}\n')
+    except OSError as error:
+        if error.errno in (errno.EILSEQ, errno.EINVAL):
+            return
+        raise
+    for flags in [[], ['--release'], ['--release', '--internal-checked-heap']]:
+        subprocess.run([kova, 'build', *flags, '--out-dir=.', name], cwd=path, env=env,
+                       stdout=subprocess.DEVNULL, check=True)
+        run = subprocess.run([b'./' + name.removesuffix(b'.kova')], cwd=path, env=env, capture_output=True)
+        assert run.returncode and run.stderr.startswith(b'panic: odd at ./' + name + b':2:5\n'), run
+
+
 def test_selection(kova, work, env):
     source = package(work / 'selection', 'test "first" {\n    panic("outside selection")\n}\n')
     for name, contents in {
@@ -1350,6 +1369,7 @@ def main(kova, work):
     editor_worker(kova, work, env)
     tidy_programs(kova, work, env)
     tested = scoped_failure(kova, work)
+    panic_path(kova, work, env)
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)
     layout_profile(kova, work / 'layout-profile', env)

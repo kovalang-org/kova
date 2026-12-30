@@ -120,8 +120,7 @@ KOVA_COLD kova_invariant_trap(void) {
 // a panic of its own is a bug in it; NULL in every other program.
 KOVA_STATE void (*kova_panic_first)(void);
 
-#ifdef __wasm__
-// The three unsigned LEBs in a source place (the wasm object writer's `diagnostic`).
+// The three unsigned LEBs in a source place (`put_place` in link/wasm/encoding.kova).
 static inline size_t kova_place_number(const uint8_t **p) {
     size_t n = 0;
     for (unsigned shift = 0;; shift += 7) {
@@ -130,30 +129,33 @@ static inline size_t kova_place_number(const uint8_t **p) {
         if (byte < 128) return n;
     }
 }
-#endif
+
+// Untraced code may pass a record. Split it into the file and `:line:column`, keeping both
+// in the same write. Core prefixes paths starting with 0xff with ./ even for plain sites.
+#define KOVA_POSITION_BYTES (2 * (1 + KOVA_DIAG_DIGITS))
+KOVA_FN struct kova_sys_part kova_position(const char **at, char buf[KOVA_POSITION_BYTES]) {
+    char *const end = buf + KOVA_POSITION_BYTES;
+    if (*at == NULL || (uint8_t)**at != 0xff) return kova_diag_bytes(end, 0);
+    const uint8_t *p = (const uint8_t *)*at + 1;
+    *at -= kova_place_number(&p);
+    const size_t row = kova_place_number(&p);
+    const size_t col = kova_place_number(&p);
+    char *s = kova_diag_digits(end, col);
+    *--s = ':';
+    s = kova_diag_digits(s, row);
+    *--s = ':';
+    return kova_diag_bytes(s, (size_t)(end - s));
+}
 
 KOVA_FN void kova_panic_line(struct kova_sys_part reason, const char *at) {
     if (kova_panic_first != NULL) kova_panic_first();
     struct kova_diag *d = &kova_panic_diag;
     if (d->failed) return;
-#ifdef __wasm__
-    // Untraced code passes a record. The runtime's own places, traced calls and every place under
-    // the checking heap, which reads them too, are UTF-8.
-    if (at != NULL && (uint8_t)*at == 0xff) {
-        const uint8_t *p = (const uint8_t *)at + 1;
-        const char *file = at - kova_place_number(&p);
-        char line[KOVA_DIAG_DIGITS], column[KOVA_DIAG_DIGITS];
-        const size_t row = kova_place_number(&p);
-        const size_t col = kova_place_number(&p);
-        KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), reason, kova_diag_text(" at "),
-                         kova_diag_text(file), kova_diag_text(":"), kova_diag_uint(line, row),
-                         kova_diag_text(":"), kova_diag_uint(column, col), kova_diag_text("\n"));
-        return;
-    }
-#endif
+    char buf[KOVA_POSITION_BYTES];
+    const struct kova_sys_part position = kova_position(&at, buf);
     KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), reason,
                      kova_diag_text(at != NULL ? " at " : ""),
-                     kova_diag_text(at != NULL ? at : ""), kova_diag_text("\n"));
+                     kova_diag_text(at != NULL ? at : ""), position, kova_diag_text("\n"));
 }
 
 // Stops the program: a check that failed, or `panic("reason")`, the panic a writer asks for.
