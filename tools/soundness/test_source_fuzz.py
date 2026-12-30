@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -52,9 +53,13 @@ class SourceFuzzTest(unittest.TestCase):
             kova = Path(tmp) / 'my kova'
             kova.write_text('#!/bin/sh\ncat "$2" > "$0.input"; exit 2\n')
             kova.chmod(0o755)
-            out = Path(tmp) / 'out'
+            out = Path(tmp) / 'my failures'
             said = io.StringIO()
-            with contextlib.redirect_stdout(said):
+            # The replay process won't have the corpus that produced the failure.
+            cases = Path(tmp) / 'cases'
+            cases.mkdir()
+            (cases / 'input.kova').write_bytes(b'only_in_this_corpus ' * 50)
+            with patch.object(sf, 'CASES', cases), contextlib.redirect_stdout(said):
                 self.assertFalse(sf.run(kova, 713, 1, 1, out))
             checked = Path(f'{kova}.input')
             original = checked.read_bytes()

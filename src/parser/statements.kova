@@ -241,6 +241,7 @@ fn (p: mut Parser)->read_body(
     )
     let incomplete: bool
     let statement: ast::Stmt
+    let end: u32
     if stmt.error != null || !valid {
         incomplete = true
         p.skipped_statements += 1
@@ -248,22 +249,27 @@ fn (p: mut Parser)->read_body(
         p.paren_depth = 0
         p.pos = first_pos
         p->skip_rest_of_line()
-        statement = ast::Stmt.Expr{
-            value: p->new_expr(first.start, p.last_end(), ast::ExprKind.Bad),
-        }
+        end = p.end_since(first.start)
+        statement = ast::Stmt.Expr{ value: p->new_expr(first.start, end, ast::ExprKind.Bad) }
     } else {
-        incomplete = false
+        // At the nesting limit even a successful read can leave the first token untouched.
+        incomplete = p.pos == first_pos
         statement = own stmt
+        end = p.end_since(first.start)
     }
-    let end: u32 = p.last_end()
-    let head: String = p.src.text[usize(head_start)..<usize(head_end)]
+    let head: String = p.excerpt(head_start, head_end)
     let lead: String
     if head.starts_with("else") {
         lead = "} "
     } else {
         lead = ""
     }
-    let detail = "    ${lead}${head} {\n        ${p.src.text[usize(first.start)..<usize(end)]}\n    }\n"
+    let detail: String
+    if end == first.start {
+        detail = "    ${lead}${head} {}\n"
+    } else {
+        detail = "    ${lead}${head} {\n        ${p.excerpt(first.start, end)}\n    }\n"
+    }
     let fix: String
     if at.tag == Tag.Colon {
         fix = "remove the `:`, and put the body in braces, on a line of its own:"
@@ -687,7 +693,7 @@ fn (body: mut InlineArm)->read(p: mut Parser) !Error {
     } else {
         body.stmts->push(try p->parse_stmt_body())
     }
-    body.last_end = p.last_end()
+    body.last_end = p.end_since(first.start)
     if body.first == null {
         body.first = first
         body.first_end = body.last_end
@@ -957,7 +963,7 @@ fn (body: own InlineArm).finish(p: mut Parser, block: mut ast::Block) {
             && inline_ok
             && p.src.line_col(first.start).line == p.src.line_col(end).line
             && trim_bytes(file[usize(arrow.end)..<usize(first.start)], " \r\n\t").len() == 0
-            && p.src.line_col(arrow.end).col + end - first.start <= WIDTH
+            && p.src.line_col(arrow.end).col + (end - first.start) <= WIDTH
         ) {
             edits->push(diag::Piece{ start: arrow.end, end: first.start, text: " ", .. })
         } else {
@@ -1323,9 +1329,9 @@ fn (p: mut Parser)->parse_if_let(kw: Token) ast::ExprRef!Error {
         if !has_else {
             otherwise = "{}"
         } else if braced_else {
-            otherwise = file[usize(rest.start)..<usize(end)].clone()
+            otherwise = p.excerpt(rest.start, end).clone()
         } else {
-            otherwise = "{ ${file[usize(rest.start)..<usize(end)]} }"
+            otherwise = "{ ${p.excerpt(rest.start, end)} }"
         }
         let replacement: String
         if null_test {
@@ -1500,7 +1506,7 @@ pub fn (p: Parser).let_match_pattern_text(pattern: ast::Pattern) ?String in p {
         }
         _ => {}
     }
-    return p.src.text[usize(pattern.start)..<usize(pattern.end)]
+    return p.excerpt(pattern.start, pattern.end)
 }
 
 fn unwrapped(pattern: ast::Pattern, arena: ast::Arena, src: diag::Source) ?String {
@@ -2172,7 +2178,7 @@ fn (p: mut Parser)->parse_debug_print() ast::DebugPrint!Error {
 pub fn (p: mut Parser)->debug_print_value(t: Token) ast::ExprRef!Error {
     try p->parse_debug_print()
     let end: u32 = p.last_end()
-    let fix = "write `${p.src.text[usize(t.start)..<usize(end)]}` on a line of its own"
+    let fix = "write `${p.excerpt(t.start, end)}` on a line of its own"
     p->report(
         t.start,
         "debug-print-value",
@@ -2335,10 +2341,7 @@ pub fn (p: mut Parser)->parse_panic() ast::Panic!Error {
         return bad
     }
     if count != 1 || first.tag != Tag.String {
-        let reason_text: String = trim_bytes(
-            p.src.text[usize(open.end)..<usize(p.tokens[p.pos - 1].start)],
-            " \t",
-        )
+        let reason_text: String = trim_bytes(p.excerpt(open.end, p.tokens[p.pos - 1].start), " \t")
         let message = "the reason of a `panic` is one string literal, and `${reason_text}` is not"
         p->report(
             first.start,
@@ -2623,7 +2626,7 @@ pub fn (p: mut Parser)->parse_local() ast::Local!Error {
         if let_mut && with_mut {
             let as_let: String
             if place != null {
-                as_let = "let ${p.src.text[usize(name.start)..<usize(end)]}"
+                as_let = "let ${p.excerpt(name.start, end)}"
             } else {
                 as_let = p.decl_text("let", name, null, value)
             }

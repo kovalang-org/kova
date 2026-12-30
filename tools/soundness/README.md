@@ -118,7 +118,7 @@ The tools above write well-formed programs. `source_fuzz.py` takes the files of 
 "$H" cases -- python3 source_fuzz.py --start 0 --count 20000 -j 3 --kova "$KOVA" --out "$OUT"
 ```
 
-A failure prints its seed and the command that replays it, and saves the damaged file in `OUT`. A seed gives the same file only with the same `tests/cases`, so run the replay command from the repository root at the commit that failed. If the temporary compiler has been removed, set `--kova` to a build of that commit. `tools/test.py` runs it in `main` and `full` from a seed that moves each day, and in `fast` after a change to the script ([check descriptions](../gate/README.md#checks)).
+A failure prints its seed and the command that replays it, and saves the damaged file in `OUT`. Run the replay command from the repository root. `--replay` checks a scratch copy of the saved file, since the seed alone can select different input after `tests/cases` changes. If you downloaded the failure, point `--replay` at your copy. If the temporary compiler has been removed, set `--kova` to a build of that commit. `tools/test.py` runs it in `main` and `full` from a seed that moves each day, and in `fast` after a change to the script ([check descriptions](../gate/README.md#checks)).
 
 ## Programs of many features
 

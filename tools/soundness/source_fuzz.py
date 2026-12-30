@@ -6,7 +6,7 @@ swapped, replaced or taken from another case, or the rest of the file cut off) a
 passes. A signal, another exit status, a panic, a message that says kova has a bug, or no end within TIMEOUT
 seconds fails.
 
-    source_fuzz.py [--start N] [--count N] [-j N] [--kova PATH] [--out DIR]
+    source_fuzz.py [--start N] [--count N] [-j N] [--kova PATH] [--out DIR] [--replay FILE]
 
 A failure prints its seed and the command that replays it, and saves the damaged file as OUT/seed-N.test.kova.
 A run stops after MAX_FAILURES of them. A seed gives the same file as long as tests/cases and this script are
@@ -77,17 +77,18 @@ def fault(rc, output):
     return 'bug message' if BUG.search(output) else ''
 
 
-def run(kova, start, count, jobs, out, timeout=TIMEOUT):
-    files = sources()
-    if not files:
-        raise SystemExit(f'source-fuzz: no eligible files in {CASES}')
+def run(kova, start, count, jobs, out, timeout=TIMEOUT, *, replay=None):
+    if replay is None:
+        files = sources()
+        if not files:
+            raise SystemExit(f'source-fuzz: no eligible files in {CASES}')
     stop = Stop(None)
     passed = failed = 0
 
     def check(seed):
         pkg = scratch.take()
         try:
-            source = damage(files, seed)
+            source = replay.read_bytes() if replay is not None else damage(files, seed)
             (pkg / FILE).write_bytes(source)
             result = call([kova, 'check', FILE], pkg, scratch.env, timeout, stop)
         finally:
@@ -104,12 +105,14 @@ def run(kova, start, count, jobs, out, timeout=TIMEOUT):
         failed += 1
         if failed == MAX_FAILURES:
             stop.event.set()
-        out.mkdir(parents=True, exist_ok=True)
-        saved = out / f'seed-{seed}.test.kova'
-        saved.write_bytes(source)  # as written: a check may have formatted its copy
+        saved = replay
+        if saved is None:
+            out.mkdir(parents=True, exist_ok=True)
+            saved = out / f'seed-{seed}.test.kova'
+            saved.write_bytes(source)  # as written: a check may have formatted its copy
         print(f'FAIL source-fuzz: seed {seed}: {why}: {saved}\n{output[:1500].strip()}\n'
               f'  replay: python3 tools/soundness/source_fuzz.py --start {seed} --count 1 '
-              f'--kova {shlex.quote(str(kova))}', flush=True)
+              f'--replay {shlex.quote(str(saved.resolve()))} --kova {shlex.quote(str(kova))}', flush=True)
 
     with closing(Scratch()) as scratch:
         execute(range(start, start + count), jobs, stop, check, record)
@@ -124,11 +127,14 @@ def main():
     parser.add_argument('-j', '--jobs', type=int, default=2)
     parser.add_argument('--kova', type=Path, default=KOVA)
     parser.add_argument('--out', type=Path, default=Path('source-fuzz-out'))
+    parser.add_argument('--replay', type=Path, help='check a copy of a saved failure instead of generating input')
     args = parser.parse_args()
+    if args.replay is not None and args.count != 1:
+        parser.error('--replay requires --count 1')
     if args.count < 1:
         parser.error('--count must be positive')
     no_core_dumps()
-    return 0 if run(args.kova.resolve(), args.start, args.count, args.jobs, args.out) else 1
+    return 0 if run(args.kova.resolve(), args.start, args.count, args.jobs, args.out, replay=args.replay) else 1
 
 
 if __name__ == '__main__':
