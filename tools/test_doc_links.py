@@ -28,6 +28,14 @@ class DocLinksTest(unittest.TestCase):
         doc = self.write("design/test.md", text)
         return list(doc_links.findings(self.root, doc))
 
+    def test_samples_need_complete_fenced_copies(self):
+        report = Path("tests/cases/tooling/report/report.kova")
+        self.write(report, "table\n")
+        self.write("tests/cases/concurrency/spawn_borrows_gallery/src/gallery.kova", "fetch\n")
+        doc = self.write("design/samples.md", "```rust\nfetch\n```\n\n````rust\ntable\n```\n")
+        self.assertEqual(list(doc_links.findings(self.root, doc)),
+                         [(1, "expected a fenced copy of", report)])
+
     def test_links_and_anchors(self):
         self.write("design/target (a(b)).md", "# `Vec<T>` &amp; [details](page.md)\n"
                    "# `Vec<T>` &amp; [details](page.md)\n<a name='manual'></a>\n")

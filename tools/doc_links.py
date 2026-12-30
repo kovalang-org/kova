@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check local Markdown links and literal repository paths; never fetch URLs."""
+"""Check local Markdown links, literal repository paths and copies of sample sources; never fetch URLs."""
 
 import argparse
 from functools import cache
@@ -240,6 +240,13 @@ def first_paragraph(lines, heading_lines):
 
 
 def findings(root, doc):
+    if doc == root / "design/samples.md":
+        samples = re.findall(r"^```rust\n(.*?)^```$", doc.read_text(encoding="utf-8"), re.M | re.S)
+        for case in ("tooling/report/report.kova", "concurrency/spawn_borrows_gallery/src/gallery.kova"):
+            source = root / "tests/cases" / case
+            if not source.is_file() or source.read_text(encoding="utf-8") not in samples:
+                yield 1, "expected a fenced copy of", source.relative_to(root)
+
     lines = markdown(doc)
     package_paths = doc.parent in [root / name for name in LANGUAGE_DOCS]
     sections = {start: (end, level, title) for start, end, level, title in headings(lines)}

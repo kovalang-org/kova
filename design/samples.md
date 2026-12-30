@@ -1,6 +1,6 @@
 # Samples
 
-Part of the [design brief](README.md). Illustrative only. The fences are tagged `rust` for highlighting.
+Part of the [design brief](README.md). The examples below come from runnable cases. The fences are tagged `rust` for highlighting.
 
 ## Owned values: an expression calculator
 
@@ -12,32 +12,30 @@ The [LRU case](../tests/cases/programs/lru/) is a cache whose entries are a list
 
 ## Tasks and effects
 
+Fetch the pages concurrently, then resize the images in parallel. If a fetch fails, `try spawn` cancels the other fetches. An HTTP 404 is a response, not a task failure.
+
 ```rust
 import std
 import std::http
-import app::images
+import gallery::images
 
 fn fetch_all(urls: []String, client: http::Client, io: std::Io) List<Page>!std::IoError {
     var pages = List<Page>.new()
     taskgroup (io) {  // an I/O task for each fetch
         for url in urls {
-            pages->push(try spawn fetch(url, client, io))  // the task borrows url and client until the `}`: no clone
+            pages->push(try spawn fetch(url, client, io))  // spawn borrows url and client until the group ends
         }
-    }  // the first error cancels the rest and returns; else the pages, in spawn order
+    }  // wait for all tasks, then return the first error or push the pages in spawn order
     return pages
 }
 
-fn thumbnails(
-    urls: []String,
-    client: http::Client,
-    io: std::Io,
-) List<images::Image>!std::IoError {
+fn thumbnails(urls: []String, client: http::Client, io: std::Io) List<images::Image>!std::IoError {
     let photos: List<Page> = try fetch_all(urls, client, io)  // network: runs on io
     let cpu: std::Cpu = io.cpu()
     var thumbs = List<images::Image>.new()
-    taskgroup (cpu) {  // compute: bounded to cpu.parallelism() running tasks
+    taskgroup (cpu) {  // at most cpu.parallelism() tasks run at once
         for photo in photos {
-            if photo.status == 200 {  // a status is data: a 404's body is no photo
+            if photo.status == 200 {  // skip missing pages and other non-200 responses
                 thumbs->push(spawn images::resize(photo.body))  // the task borrows the body; resize can't fail
             }
         }
@@ -52,7 +50,6 @@ struct Page {
     body: String,
 }
 
-// The page at `url`, its head and its body within five seconds.
 fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
     let io_request: std::Io = io.within(5s)  // five seconds from here, for the head and the body
     let request = http::ClientRequest.new(http::Method.Get, url.clone())
@@ -60,14 +57,9 @@ fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
     let body: String = try response.body->read_all(1024 * 1024, io_request)
     return Page{ url: url.clone(), status: response.status, body: own body }
 }
-
-fn main(io: std::Io) !std::IoError {  // start-up gives io; compute derives io.cpu() where needed
-    let client = http::Client.new(http::ClientConfig.standard())  // one for the program, borrowed by every fetch
-    try run(client, io)
-}
 ```
 
-The case `tests/cases/concurrency/spawn_borrows_gallery` exercises `fetch_all`, `thumbnails` and `fetch` with a stand-in `images` module. It serves the pages it fetches with `http::serve` ([HTTP](http.md)), at 127.0.0.1.
+The [gallery case](../tests/cases/concurrency/spawn_borrows_gallery/src/main.kova) exercises `fetch_all`, `thumbnails` and `fetch` with a stand-in `images` module. It serves the pages it fetches with `http::serve` ([HTTP](http.md)), at 127.0.0.1.
 
 ## Strings: a column-aligned report
 
@@ -99,4 +91,4 @@ fn table(rows: []Row) String {
 }
 ```
 
-Like interpolation, [`unicode::width`](unicode.md) counts terminal columns, not bytes or code points. The headers and decimal digits are ASCII, so their byte counts suffice.
+The [report case](../tests/cases/tooling/report/) tests the table with both narrow and wide names. Like interpolation, [`unicode::width`](unicode.md) counts terminal columns, not bytes or code points. The headers and decimal digits are ASCII, so their byte counts suffice.
