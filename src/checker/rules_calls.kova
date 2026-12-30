@@ -1784,6 +1784,14 @@ pub fn (c: mut Rules)->std_ret(path: String, name: String) checked::Type!tables:
     return result.ret ?? checked::VOID
 }
 
+fn (c: Rules).member_origin(path: String, name: String) ?u32!tables::BodyError {
+    let m: ?u32!tables::RowError = member_module(c.src, c.input.scope, c.input.types, path, name)
+    if m.error != null {
+        return tables::BodyError.PrefixDamage
+    }
+    return m
+}
+
 pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let call: ast::ExprKind = node.kind
@@ -1801,7 +1809,8 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
             if try c.find_const(q) != null || try c->find_fn(q) != null {
                 return false
             }
-            let m: ?u32 = c.input.scope.lookup(c.input.types, q)
+            let name: String = call.name.text(c.src).clone()
+            let m: ?u32 = try c.member_origin(q, name)
             if (
                 m == null
                 || m == tables::ROOT_MODULE
@@ -1809,7 +1818,6 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
             ) {
                 return false
             }
-            let name: String = call.name.text(c.src).clone()
             let sig: ?RulesSignature = try c->module_fn(m, name)
             if sig == null && !c.input.scope.imported(m) {
                 return false
@@ -1835,7 +1843,16 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
             } else {
                 mark = "."
             }
-            let message = "`${q}` is a module, `${path}`, and no value: a module's function is called with `::`, not `${mark}`"
+            let message: String
+            if c.input.scope.lookup(c.input.types, q) != m {
+                message = "`${path}` declares the function `${name}`; use its import name before `::`"
+            } else {
+                message = "`${q}` is a module, `${path}`, and no value: a module's function is called with `::`, not `${mark}`"
+            }
+            if sig != null && c.input.types.source_module(c.src) == m {
+                c->bare_member(node, call.name)
+                return true
+            }
             if sig != null {
                 let t: checked::Type = (try c->signature_row(sig)).callee.types.ret ?? checked::VOID
                 let suffix: String = c.src.text[usize(call.name.start)..<usize(node.end)]
@@ -1864,6 +1881,109 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
     }
 }
 
+fn (c: mut Rules)->bare_member(node: ast::Expr, member: ast::Name) {
+    let fix: RulesFix = module_member_fix(
+        c.src,
+        c.input.scope,
+        tables::FixModule{ name: "", .. },
+        node.start,
+        member,
+        node.end,
+    )
+    c->report_fix(
+        node.start,
+        "module-dot",
+        "a member of this module is written without its module name",
+        own fix,
+    )
+}
+
+// The qualifier has already resolved to a module. Its canonical path is not a source spelling.
+fn (c: Rules).module_type_slot(m: u32, name: String) ?u32!tables::BodyError {
+    let slot: ?u32!tables::RowError = c.input.types.module_type(m, name)
+    if slot.error != null {
+        return tables::BodyError.PrefixDamage
+    }
+    return slot
+}
+
+// `std.fs.FileReader.stdin(io)` fails at `std`, before the walk reaches the member. Follow fields
+// only while they spell a module path, leaving the call intact.
+fn (c: mut Rules)->dotted_module_member(e: ast::ExprRef, path: String) bool!tables::BodyError {
+    var current: ast::ExprRef = e
+    var prefix: String = path.clone()
+    for {
+        let parent: ?ast::ExprRef = object_of(c.file.arena, current)
+        if parent == null {
+            return false
+        }
+        let k: ast::ExprKind = c.file.arena.expr(parent).kind
+        let member: ast::Name
+        let field: bool
+        match k {
+            ast::ExprKind.Field => {
+                member = k.name
+                field = true
+            }
+            ast::ExprKind.MethodCall => {
+                member = k.name
+                field = false
+            }
+            _ => return false
+        }
+        let name: String = member.text(c.src).clone()
+        let m: ?u32 = c.input.types.find_module(prefix)
+        if (
+            m != null
+            && (
+                try c.module_type_slot(m, name) != null
+                || try c.module_const_slot(m, name) != null
+                || try c->module_fn(m, name) != null
+            )
+        ) {
+            let at: u32 = c.file.arena.expr(e).start
+            let bind: tables::FixModule = member_binding(
+                c.src,
+                c.input.scope,
+                c.input.types,
+                c.input.types.module_path(m),
+            )
+            let fix: RulesFix = module_member_fix(
+                c.src,
+                c.input.scope,
+                bind,
+                at,
+                member,
+                c.file.arena.expr(parent).end,
+            )
+            c->report_fix(
+                at,
+                "module-dot",
+                "a module member uses `::` after the module's import name, not a dotted path",
+                own fix,
+            )
+            return true
+        }
+        if !field || !ast::is_snake_case(name) {
+            if m != null {
+                c->report(
+                    c.file.arena.expr(e).start,
+                    "module-dot",
+                    "`${c.input.types.module_path(m)}` has no `${name}`",
+                    "choose a member the module declares and write it after the module's import name and `::`",
+                )
+                let start: usize = usize(c.file.arena.expr(e).start)
+                let stop: usize = usize(member.start) + name.len()
+                c.diags->suggest_std("", c.src.text[start..<stop])
+                return true
+            }
+            return false
+        }
+        current = parent
+        prefix->append("::${name}")
+    }
+}
+
 pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let field: ast::ExprKind = node.kind
@@ -1881,8 +2001,11 @@ pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
             if c.find_local(q) != null || try c.find_const(q) != null || try c->find_fn(q) != null {
                 return false
             }
-            let m: ?u32 = c.input.scope.lookup(c.input.types, q)
             let name: String = field.name.text(c.src).clone()
+            let m: ?u32 = try c.member_origin(q, name)
+            if ast::is_snake_case(name) && try c->dotted_module_member(e, "${q}::${name}") {
+                return true
+            }
             if m == null {
                 return false
             }
@@ -1891,7 +2014,7 @@ pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
             }
             let path: String = c.input.types.module_path(m).clone()
             let what: ?String
-            if try c->written_types_names_type("${path}::${name}") {
+            if try c.module_type_slot(m, name) != null {
                 what = "type"
             } else if try c.module_const_slot(m, name) != null {
                 what = "constant"
@@ -1905,7 +2028,16 @@ pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
             }
             let found: bool = what != null
             let description: String = own what ?? "type, constant or function"
-            let message = "`${q}` is a module, `${path}`, and no value: a module's ${description} is named with `::`, not `.`"
+            let message: String
+            if c.input.scope.lookup(c.input.types, q) != m {
+                message = "`${path}` declares the ${description} `${name}`; use its import name before `::`"
+            } else {
+                message = "`${q}` is a module, `${path}`, and no value: a module's ${description} is named with `::`, not `.`"
+            }
+            if found && c.input.types.source_module(c.src) == m {
+                c->bare_member(node, field.name)
+                return true
+            }
             if found {
                 let edit = tables::RulesEdit{
                     start: node.start,
@@ -2096,6 +2228,54 @@ pub fn (c: mut Rules)->type_path(e: ast::ExprRef) !tables::BodyError {
     }
 }
 
+fn (c: mut Rules)->path_member(e: ast::ExprRef, m: u32) ?u32!tables::BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let at: u32 = node.start
+            let name: String = call.name.text(c.src).clone()
+            let constant: bool = call.value && try c.module_const_slot(m, name) != null
+            if !constant {
+                if try c->module_fn(m, name) == null {
+                    return m
+                }
+                try c->calls_args_alone(call.args)
+            }
+            let bind: tables::FixModule = member_binding(
+                c.src,
+                c.input.scope,
+                c.input.types,
+                c.input.types.module_path(m),
+            )
+            let message: String
+            let written: String = call.module.text(c.src)
+            if bind.name == "" {
+                message = "a member of this module is written without its module name"
+            } else if !written.contains("::") {
+                message = "`${c.input.types.module_path(m)}` declares `${name}`; use its import name `${bind.name}`, not `${written}`"
+            } else if constant {
+                message = "a constant uses the module's import name, not its whole path"
+            } else if bind.name != c.input.types.module_last(m) {
+                message = "a function uses the module's import name, as in `${bind.name}::${name}`, not its whole path"
+            } else {
+                message = "a function of a module is called by the module's last name, as in `${bind.name}::${name}`, and not by its whole path"
+            }
+            let fix: RulesFix = module_member_fix(
+                c.src,
+                c.input.scope,
+                bind,
+                node.start,
+                call.name,
+                node.end,
+            )
+            c->report_fix(at, "module-path", own message, own fix)
+            return null
+        }
+        _ => panic("expected a path")
+    }
+}
+
 pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
     c.ctx.want = null
     let node: ast::Expr = c.file.arena.expr(e)
@@ -2192,28 +2372,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                     return null
                 }
                 c.rows.names->push(m)
-                let sig: ?RulesSignature = try c->module_fn(m, name)
-                if sig == null {
-                    return m
-                }
-                try c->calls_args_alone(call.args)
-                let written: String
-                if call.value {
-                    written = try c->named(try c->signature_at(try c->signature_slot(sig)))
-                } else {
-                    written = try c->fixed_call(e, try c->signature_at(try c->signature_slot(sig)))
-                }
-                let edit = tables::RulesEdit{
-                    start: node.start,
-                    end: node.end,
-                    text: own written,
-                    import_: c.input.types.module_path(m).clone(),
-                    ..
-                }
-                let named: String = try c->named(try c->signature_at(try c->signature_slot(sig)))
-                let message = "a function of a module is called by the module's last name, as in `${named}`, and not by its whole path"
-                try c->report_edit(at, "module-path", own message, own edit)
-                return null
+                return try c->path_member(e, m)
             }
             if module == "std" {
                 if try c->type_called(e) {

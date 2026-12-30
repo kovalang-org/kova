@@ -10,6 +10,7 @@ import kova_compiler::diag
 import kova_compiler::javascript
 import kova_compiler::lexer
 import kova_compiler::package
+import kova_compiler::parser
 import kova_compiler::tables
 import kova_compiler::target
 
@@ -657,11 +658,6 @@ pub fn check_imports(
         pkg != null && pkg.exports(src.module),
         types.module_count(declaring),
     )
-    for q in unit.file.qualified {
-        if q.repair != ast::Repair.None {
-            scope->repair_dotted(q.clone())
-        }
-    }
     let own_module: ?u32 = types.source_module(src)
     let imports: []ast::Import = unit.file.imports
     // An import with an error of its own, whose line the fix rewrites or removes: the alias rules
@@ -824,6 +820,193 @@ pub fn check_imports(
     }
     (own whole).end()
     return scope
+}
+
+// A binding wins if it supplies the member. Otherwise suggest a different import only when the
+// member picks one module among those sharing the last name.
+fn member_module(
+    src: diag::Source,
+    scope: tables::FileScope,
+    types: tables::TypeStore,
+    path: String,
+    name: String,
+) ?u32!tables::RowError {
+    let m: ?u32 = scope.lookup(types, path)
+    if m == null || path.contains("::") || types.module_last(m) != path {
+        return m
+    }
+    if scope.imported(m) && try declares_member(types, m, name) {
+        return m
+    }
+    var choice: ?u32 = null
+    for candidate in import_candidates(src, types, path) {
+        if try declares_member(types, candidate, name) {
+            if choice != null {
+                return null
+            }
+            choice = candidate
+        }
+    }
+    return choice ?? m
+}
+
+fn declares_member(types: tables::TypeStore, m: u32, name: String) bool!tables::RowError {
+    if ast::is_type_shaped(name) {
+        return try types.module_type(m, name) != null
+    }
+    if ast::is_constant_name(name) {
+        return try types.module_constant(m, name) != null
+    }
+    return try types.module_function(m, name) != null
+}
+
+// A shared last name alone is ambiguous, but the type can identify its module.
+fn missing_type_import(
+    src: diag::Source,
+    scope: tables::FileScope,
+    types: tables::TypeStore,
+    at: u32,
+    m: u32,
+    name: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let head: String = types.module_last(m)
+    if types.source_module(src) == m {
+        type_qualifier_error(src, scope, types, at, "${head}::${name}", head.len(), m, mut diags)
+        return
+    }
+    let chosen: ?u32!tables::RowError = member_module(src, scope, types, head, name)
+    let sure: bool = chosen.error == null && chosen == m
+    scope.suggest_import(
+        src,
+        at,
+        "`${head}` is not imported in this file",
+        types.module_path(m),
+        sure,
+        mut diags,
+    )
+}
+
+// Import suggestions can distinguish same-named modules once all type names are known.
+fn finish_dotted_types(
+    unit: tables::Unit,
+    file: u32,
+    scope: mut tables::FileScope,
+    types: tables::TypeStore,
+    diags: mut diag::DiagnosticList,
+) !tables::RowError {
+    let src: diag::Source = unit.src
+    for q in unit.file.qualified {
+        if q.repair == ast::Repair.None {
+            continue
+        }
+        let reader: cells::Reader = part_reader(cells::OwnerPart.Import, file, 0)
+        var repair: ast::Qualified = q.clone()
+        let member: ?ast::Name = q.member
+        if member != null {
+            let m: ?u32 = try member_module(src, scope, types, q.module, member.text(src))
+            if m != null && (q.repair == ast::Repair.AddImport || scope.binding(m) != q.module) {
+                repair.module = types.module_path(m).clone()
+                repair.repair = ast::Repair.AddImport
+                finish_dotted_import(src, scope, types, repair, member, mut diags)
+            }
+        }
+        scope->repair_dotted(own repair)
+        (own reader).end()
+    }
+}
+
+// The parser knows the separator but not which path a short name imports, or which alias to give a
+// module whose name is taken. Complete its one diagnostic here.
+fn finish_dotted_import(
+    src: diag::Source,
+    scope: tables::FileScope,
+    types: tables::TypeStore,
+    q: ast::Qualified,
+    member: ast::Name,
+    diags: mut diag::DiagnosticList,
+) {
+    let where: diag::LineCol = src.line_col(q.at)
+    for d in mut diags.items {
+        if (
+            d.name != "module-dot"
+            || d.file != src.name
+            || d.line != where.line
+            || d.col != where.col
+        ) {
+            continue
+        }
+        let bind: tables::FixModule = member_binding(src, scope, types, q.module)
+        if bind.name == "" {
+            d.message = "a type of this module is written without its module name"
+        }
+        let fix: RulesFix = module_member_fix(
+            src,
+            scope,
+            bind,
+            q.at,
+            member,
+            member.start + u32(member.text(src).len()),
+        )
+        d.edit = own fix.edit
+        d.fix = own fix.text
+        d.verify_edit = diag::VerifyEdit.Compile
+        return
+    }
+}
+
+fn member_binding(
+    src: diag::Source,
+    scope: tables::FileScope,
+    types: tables::TypeStore,
+    path: String,
+) tables::FixModule {
+    if types.source_module(src) == types.find_module(path) {
+        return tables::FixModule{ name: "", .. }
+    }
+    return scope.fix_module(types, path)
+}
+
+// Replace the qualifier and member only. A call's arguments and explicit type arguments stay
+// exactly as written, even when its module needs a new alias.
+fn module_member_fix(
+    src: diag::Source,
+    scope: tables::FileScope,
+    bind: tables::FixModule,
+    at: u32,
+    member: ast::Name,
+    end: u32,
+) RulesFix {
+    let name: String = member.text(src)
+    let stop: u32 = member.start + u32(name.len())
+    if bind.name == "" {
+        var bare = List<diag::Piece>.new()
+        bare->push(diag::Piece{ start: at, end: member.start, text: "", .. })
+        return RulesFix{
+            text: "write `${src.text[usize(member.start)..<usize(end)]}`",
+            edit: own bare,
+            ..
+        }
+    }
+    let text: String = parser::dotted_type_replacement(
+        src,
+        [at, stop],
+        bind.name,
+        name,
+        "${bind.name}::${name}",
+    )
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: at, end: stop, text: own text, .. })
+    if bind.import_line != null {
+        pieces->push(scope.import_piece(src, bind.import_line))
+    }
+    var unused = ""
+    let prefix: String = src.text[usize(at)..<usize(member.start)]
+    if bind.name != "std" && (prefix.starts_with("std.") || prefix.starts_with("std::")) {
+        unused = scope.drop_unused_parent(src, at, "std", mut pieces)
+    }
+    let written = "${bind.name}::${src.text[usize(member.start)..<usize(end)]}"
+    return RulesFix{ text: "write `${written}`${bind.hint()}${unused}", edit: own pieces, .. }
 }
 
 fn check_aliases(

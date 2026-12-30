@@ -204,7 +204,8 @@ CHECK_REPORTS = {
     'err_c_pointers': 2, 'err_constant_named_type': 2, 'err_const_names': 3, 'err_struct_rename_scope': 3, 'err_as_cast': 13,
     'err_comparison_fixes': 2, 'err_eq': 3, 'err_http': 2, 'err_optional_indirect_repair': 2,
     'err_expression_module_dot': 13, 'err_fix_beside_unformatted': 3, 'err_fix_beside_warning': 2,
-    'err_type_module_dot': 30, 'err_field_mode': 4, 'err_syntax_declared_types': 5, 'err_parse': 3, 'err_fix_over_unread': 4,
+    'err_type_module_dot': 32, 'err_module_qualifiers': 12, 'err_package_qualifiers': 3,
+    'err_field_mode': 4, 'err_syntax_declared_types': 5, 'err_parse': 3, 'err_fix_over_unread': 4,
 }
 
 

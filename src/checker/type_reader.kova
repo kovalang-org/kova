@@ -171,6 +171,17 @@ fn type_qualifier_error(
     ) {
         return
     }
+    let slot: ?u32!tables::RowError = types.module_type(m, member)
+    if slot.error == null && slot == null {
+        diags->add(
+            src,
+            at,
+            "unknown-type",
+            "`${full}` has no type `${member}`",
+            "choose a type the module defines and write it after the imported module's name and `::`",
+        )
+        return
+    }
     let message: String
     var bind = tables::FixModule{ name: "", .. }
     let written: String
@@ -308,25 +319,20 @@ fn (c: mut Rules)->module_type(
     if head != "std" {
         let written: String = name[..<(name.index_of("<") ?? name.len())]
         let m: ?u32 = c.input.scope.lookup(c.input.types, head)
+        let repair: ?ast::Qualified = c.input.scope.dotted_repair(at)
+        if repair != null && repair.repair == ast::Repair.AddImport {
+            if m == null || repair.module != c.input.types.module_path(m) {
+                return checked::ERR
+            }
+        }
         let binding: ?String = c.input.scope.binding(m)
+        let imported: bool = binding != null
+        let dotted: bool = repair != null
         if binding != null && binding != head {
-            if diagnostics != RulesNameDiagnostics.Speculative {
+            if !dotted && diagnostics != RulesNameDiagnostics.Speculative {
                 try c->aliased_type_error(at, name, k)
             }
             return checked::ERR
-        }
-        let imported: bool = binding != null
-        var dotted: bool = false
-        var added: bool = false
-        if !imported {
-            let repair: ?ast::Qualified = c.input.scope.dotted_repair(at)
-            dotted = repair != null
-            if repair != null && repair.repair == ast::Repair.AddImport {
-                added = true
-                if m == null || repair.module != c.input.types.module_path(m) {
-                    return checked::ERR
-                }
-            }
         }
         if m == null {
             if diagnostics == RulesNameDiagnostics.Speculative {
@@ -354,27 +360,46 @@ fn (c: mut Rules)->module_type(
         if slot_id != null {
             try c->info_at(slot_id)
         }
-        if slot_id == null || !try c->sees_type(checked::Type.of_named(slot_id)) {
-            if imported {
-                dotted = c.input.scope.dotted_repair(at) != null
-            }
-            if dotted {
-                return checked::ERR
-            }
+        if dotted && (slot_id == null || !try c->sees_type(checked::Type.of_named(slot_id))) {
+            return checked::ERR
         }
         let path: String = c.input.types.module_path(m).clone()
         if std_only_type(path, c.src, at, name, report_missing, mut c.diags) {
             return checked::ERR
         }
-        if !imported && report_missing && !added {
-            c.input.scope.missing_import(
-                c.src,
-                at,
-                "`${head}` is not imported in this file",
-                m,
-                c.input.types,
-                mut c.diags,
-            )
+        if slot_id == null && report_missing {
+            if c.input.scope.rejected_import(head) != null {
+                return checked::ERR
+            }
+            let other: ?u32 = try c.member_origin(head, tail)
+            if other != null && other != m {
+                if !imported && !c.input.scope.imported(other) {
+                    missing_type_import(
+                        c.src,
+                        c.input.scope,
+                        c.input.types,
+                        at,
+                        other,
+                        tail,
+                        mut c.diags,
+                    )
+                    return checked::ERR
+                }
+                type_qualifier_error(
+                    c.src,
+                    c.input.scope,
+                    c.input.types,
+                    at,
+                    name,
+                    k,
+                    other,
+                    mut c.diags,
+                )
+                return checked::ERR
+            }
+        }
+        if slot_id != null && !imported && report_missing && !dotted {
+            missing_type_import(c.src, c.input.scope, c.input.types, at, m, tail, mut c.diags)
         }
         if slot_id != null {
             return null
@@ -387,18 +412,26 @@ fn (c: mut Rules)->module_type(
         }
         var near = tables::Nearest.of(tail)
         try c->near_module_types(mut near, m)
+        var fix: ?String = near.fix()
+        if fix == null && !imported {
+            fix = "choose a type the module defines and write it after the imported module's name and `::`"
+        }
         tables::report(
             mut c.diags,
             c.src,
             at,
             "unknown-type",
             "`${path}` has no type `${tail}`",
-            near.fix(),
+            own fix,
         )
         c.diags->suggest_std(path, tail)
         return checked::ERR
     }
-    if !c.input.scope.imported(tables::ROOT_MODULE) && report_missing {
+    if (
+        !c.input.scope.imported(tables::ROOT_MODULE)
+        && report_missing
+        && c.input.scope.dotted_repair(at) == null
+    ) {
         c.input.scope.missing_import(
             c.src,
             at,
@@ -1137,7 +1170,10 @@ fn (c: mut Rules)->written_resolve(
                 rest[(lt + 1)..<(rest.len() - 1)],
             )
         } else {
-            let at: u32 = c.written_part_start(w, rest)
+            let at: u32 = (
+                c.input.scope.dotted_start(c.src, w.start + u32(pos))
+                ?? c.written_part_start(w, rest)
+            )
             t = try c->written_named(mut w, at, rest, null)
             if t != checked::ERR && rest.starts_with("c::") {
                 t = try c->written_c_named(w, offset, text, rest, t, behind && d == 0)

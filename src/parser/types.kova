@@ -1033,12 +1033,13 @@ fn (p: mut Parser)->repair_dotted_type(
     let message: String = diag::MODULE_DOT_TYPE
     var bound: ?String = null
     var taken = false
+    var parent = false
     for imp in p.visible_imports() {
+        parent = parent || imp.path == "std"
         let binds: bool = imp.binds(p.src) == module
         taken = taken || binds
         if (full != null && imp.path == full) || (full == null && binds) {
             bound = imp.binds(p.src).clone()
-            break
         }
     }
     let short: String
@@ -1048,52 +1049,40 @@ fn (p: mut Parser)->repair_dotted_type(
         short = module.clone()
     }
     let code = "${short}::${p.text(last)}"
-    var repair = ast::Repair.None
-    var qualified_module: String = short.clone()
-    if bound != null {
-        repair = ast::Repair.Separator
-    } else if full != null {
-        qualified_module = full.clone()
-        if !taken {
-            repair = ast::Repair.AddImport
+    let pending: bool = bound == null && (full == null || taken)
+    var q = ast::Qualified{
+        at: first.start,
+        module: short.clone(),
+        repair: ast::Repair.Separator,
+        ..
+    }
+    if bound == null {
+        q.repair = ast::Repair.AddImport
+        if full != null {
+            q.module = full.clone()
         }
     }
-    p.found.qualified->push(
-        ast::Qualified{ at: first.start, module: own qualified_module, repair: repair },
-    )
-    if bound == null {
-        if full == null {
-            p->report(
-                first.start,
-                "module-dot",
-                message,
-                "if `${module}` is a module, import it and write `${code}`",
-            )
-            return ast::Path{ start: first.start, text: own code, segments: 2 }
-        }
-        if taken {
-            p->report(
-                first.start,
-                "module-dot",
-                message,
-                "if this path names an importable module, give it an alias and write that alias before `::${p.text(last)}`",
-            )
-            var segments: u32 = 1
-            for _ in full.split("::") {
-                segments += 1
-            }
-            return ast::Path{
-                start: first.start,
-                text: "${full}::${p.text(last)}",
-                segments: segments,
-            }
-        }
+    if full != null && parent && p.text(first) == "std" {
+        q.module = full.clone()
+    }
+    if pending || full == null || (parent && p.text(first) == "std") {
+        q.member = ast::Name.span(last.start, last.end)
+    }
+    p.found.qualified->push(own q)
+    if pending {
+        p->report(
+            first.start,
+            "module-dot",
+            message,
+            "if `${module}` is a module, import it and write `${code}`",
+        )
+        return ast::Path{ start: first.start, text: own code, segments: 2 }
     }
     let name: String = p.text(last).clone()
     let replace = diag::Piece{
         start: first.start,
         end: last.end,
-        text: p.dotted_type_replacement([first.start, last.end], short, name, code),
+        text: dotted_type_replacement(p.src, [first.start, last.end], short, name, code),
         ..
     }
     if bound != null {
@@ -1128,17 +1117,18 @@ fn (p: mut Parser)->repair_dotted_type(
     return ast::Path{ start: first.start, text: own code, segments: 2 }
 }
 
-fn (p: Parser).dotted_type_replacement(
+pub fn dotted_type_replacement(
+    src: diag::Source,
     span: [2]u32,
     short: String,
     name: String,
     code: String,
 ) String {
-    let path: String = p.src.text[usize(span[0])..<usize(span[1])]
+    let path: String = src.text[usize(span[0])..<usize(span[1])]
     if !path.contains("//") {
         return code.clone()
     }
-    let leading: String = p.src.text[usize(p.src.line_span(span[0])[0])..<usize(span[0])]
+    let leading: String = src.text[usize(src.line_span(span[0])[0])..<usize(span[0])]
     let width: usize = leading.len() - trim_decl_start(leading, " \t").len()
     let indent: String = leading[..<width]
     var out = "${short}::"
