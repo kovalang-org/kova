@@ -21,6 +21,7 @@ import platform
 import re
 import signal
 import subprocess
+import time
 
 SMALL = {
     'kova.toml': 'name = "small"\nversion = "0.1.0"\n',
@@ -32,8 +33,8 @@ SMALL = {
 }
 
 # <sys/ptrace.h>; the breakpoint, the words of NT_PRSTATUS, the pc among them, and how far past a breakpoint it stops.
-TRACEME, CONT, DETACH, SETOPTIONS, GETEVENTMSG, GETREGSET, SETREGSET = 0, 7, 17, 0x4200, 0x4201, 0x4204, 0x4205
-FORK, VFORK, CLONE, EXEC = 1, 2, 3, 4
+TRACEME, CONT, DETACH, SETOPTIONS, GETREGSET, SETREGSET = 0, 7, 17, 0x4200, 0x4204, 0x4205
+FORK, CLONE = 1, 3
 EXITKILL = 1 << 20
 PRSTATUS = 1
 WALL = 0x40000000 | 0x20000000  # __WALL, and __WNOTHREAD: another thread's children are that thread's to wait for
@@ -73,7 +74,6 @@ def functions(kova):
 
 def run(kova, args, rows, hashes, cwd, env):
     """The addresses in rows that this command enters."""
-    trap, words, pc, past = MACHINES[platform.machine()]
     pid = os.fork()
     if not pid:
         try:
@@ -81,6 +81,7 @@ def run(kova, args, rows, hashes, cwd, env):
             os.dup2(log, 1)
             os.dup2(log, 2)
             os.chdir(cwd)
+            os.setpgid(0, 0)  # isolate this command and any forks still stopped when tracing fails
             os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
             ptrace(TRACEME, 0)
             os.execve(kova, [str(kova), *args], env)
@@ -89,45 +90,58 @@ def run(kova, args, rows, hashes, cwd, env):
     _, state = os.waitpid(pid, 0)
     if not os.WIFSTOPPED(state):
         raise ValueError(f'cannot trace {kova}: {(cwd / "log").read_text()[-2000:]}')
+    try:
+        with open(f'/proc/{pid}/mem', 'r+b', buffering=0) as memory:
+            hit, seeded, status = follow(pid, rows, hashes, memory.fileno())
+    except BaseException as error:
+        # A fork can still be stopped at detach. Kill the whole command, then reap all our tracees,
+        # not just the leader. Neither a stuck task nor a cleanup error should hide the trace failure.
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not os.waitpid(-pid, WALL | os.WNOHANG)[0]:
+                    time.sleep(0.01)
+            else:
+                error.add_note(f'timed out reaping {pid}')
+        except ChildProcessError:
+            pass  # nothing left to reap
+        except OSError as cleanup:
+            error.add_note(f'reaping {pid}: {cleanup}')
+        raise
+    if not seeded:
+        raise ValueError(f'kova {" ".join(args)}: its hash seed was never set')
+    if status:
+        raise ValueError(f'kova {" ".join(args)}: exit {status}\n{(cwd / "log").read_text()[-2000:]}')
+    return hit
+
+
+def follow(pid, rows, hashes, memory):
+    """Run the stopped process pid to its end: the addresses in rows it enters, whether its hash seed was fixed, and
+    its exit status."""
+    trap, words, pc, past = MACHINES[platform.machine()]
     base = int(Path(f'/proc/{pid}/maps').read_text().split('-')[0], 16)
-    ptrace(SETOPTIONS, pid, data=EXITKILL | 1 << FORK | 1 << VFORK | 1 << CLONE | 1 << EXEC)
-    memory = os.open(f'/proc/{pid}/mem', os.O_RDWR)
+    # Only threads and forks. Both libc spawn and the C launcher in linux/spawn.h stay in C until exec;
+    # tracing their vforked children would prevent the compiler from tracing its own tools. The recorded
+    # commands never exec in place: only separate helper processes do that.
+    ptrace(SETOPTIONS, pid, data=EXITKILL | 1 << FORK | 1 << CLONE)
     code = {address: os.pread(memory, len(trap), base + address) for address in rows}
     for address in rows:
         os.pwrite(memory, trap, base + address)
     ptrace(CONT, pid)
-    hit, started, forked, seeded = set(), set(), set(), False
+    hit, seeded = set(), False
     registers = (ctypes.c_uint64 * words)()
     vector = Iovec(ctypes.addressof(registers), ctypes.sizeof(registers))
 
-    def leave(child):
-        # A forked child has its own copy of the code: lift what is left there and let it go.
-        with open(f'/proc/{child}/mem', 'r+b', buffering=0) as copy:
-            for address in rows.keys() - hit:
-                copy.seek(base + address)
-                copy.write(code[address])
-        ptrace(DETACH, child)
-
-    status = None
-    while status is None:
-        task, state = os.waitpid(-1, WALL)
+    while True:
+        task, state = os.waitpid(-pid, WALL)
         if not os.WIFSTOPPED(state):
             if task == pid:
-                status = os.waitstatus_to_exitcode(state)
+                return hit, seeded, os.waitstatus_to_exitcode(state)
             continue
         stop, event = os.WSTOPSIG(state), state >> 16
         deliver = 0
-        if event == FORK:
-            child = ctypes.c_ulong()
-            ptrace(GETEVENTMSG, task, data=ctypes.addressof(child))
-            if child.value in started:
-                leave(child.value)
-            else:
-                forked.add(child.value)
-        elif event == EXEC:
-            ptrace(DETACH, task)
-            continue
-        elif event:
+        if event:
             pass
         elif stop == signal.SIGTRAP:
             ptrace(GETREGSET, task, PRSTATUS, ctypes.addressof(vector))
@@ -142,20 +156,18 @@ def run(kova, args, rows, hashes, cwd, env):
                 os.pwrite(memory, code[address], base + address)
                 registers[pc] = base + address
                 ptrace(SETREGSET, task, PRSTATUS, ctypes.addressof(vector))
-        elif stop == signal.SIGSTOP and task not in started:
-            started.add(task)
-            if task in forked:
-                leave(task)
+        elif stop == signal.SIGSTOP:
+            # The child's stop can precede the parent's fork event. Only threads share our breakpoints.
+            if not Path(f'/proc/{pid}/task/{task}').exists():
+                # A fork copied the breakpoints at some earlier instant, before other threads could lift more.
+                with open(f'/proc/{task}/mem', 'r+b', buffering=0) as copy:
+                    for address, original in code.items():
+                        os.pwrite(copy.fileno(), original, base + address)
+                ptrace(DETACH, task)
                 continue
         else:
             deliver = stop
         ptrace(CONT, task, data=deliver)
-    os.close(memory)
-    if not seeded:
-        raise ValueError(f'kova {" ".join(args)}: its hash seed was never set')
-    if status:
-        raise ValueError(f'kova {" ".join(args)}: exit {status}\n{(cwd / "log").read_text()[-2000:]}')
-    return hit
 
 
 def record(kova, source, work, env):

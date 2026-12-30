@@ -6,9 +6,11 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -162,6 +164,91 @@ class ReleaseBuild(unittest.TestCase):
             with (patch.object(function_order.subprocess, 'check_output', return_value=code + data),
                   self.assertRaisesRegex(ValueError, 'no hash seed')):
                 function_order.functions('kova')
+
+    @unittest.skipUnless(sys.platform == 'linux' and platform.machine() in function_order.MACHINES, 'needs ptrace')
+    def test_function_order_leaves_a_traced_tool_to_the_compiler(self):
+        # As src/host/os/linux does: a tool stopped before its exec, which another thread then traces.
+        source = r'''
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <unistd.h>
+unsigned long seed;
+static _Atomic pid_t tool;
+static _Alignas(16) char stack[65536];
+__attribute__((noinline)) void entered(void) { __asm__(""); }
+__attribute__((noinline)) void child_only(void) { __asm__(""); }
+static int launch(void *unused) {
+    tool = getpid();
+    kill(tool, SIGSTOP);
+    execl("/bin/true", "true", (char *)0);
+    return 1;
+}
+static void *watch(void *failed) {
+    siginfo_t stop;
+    while (tool == 0) sched_yield();
+    *(long *)failed = waitid(P_PID, tool, &stop, WSTOPPED | WNOWAIT) || ptrace(PTRACE_SEIZE, tool, 0, 0);
+    kill(tool, SIGCONT);
+    return 0;
+}
+int main(void) {
+    pthread_t thread;
+    long failed = 0;
+    seed = 1;
+    entered();
+    pid_t child = fork();
+    if (!child) { alarm(10); child_only(); _exit(0); }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child || status) return 2;
+    if (pthread_create(&thread, 0, watch, &failed)) return 3;
+    if (clone(launch, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0) < 0) return 4;
+    pthread_join(thread, 0);
+    return waitpid(tool, &status, 0) != tool || status || failed;
+}
+'''
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        subprocess.run(['cc', '-O1', '-fPIE', '-pie', '-pthread', '-x', 'c', '-', '-o', work / 'kova'],
+                       input=source, text=True, check=True)
+        names = subprocess.check_output(['nm', work / 'kova'], text=True).splitlines()
+        at = {name: int(address, 16) for address, _, name in (line.split() for line in names if line[0] != ' ')}
+        # The child's initial stop can come before the parent's fork event. Keep that event out of the
+        # recorder altogether: the child must be safe to run even if the parent hasn't reported it yet.
+        waitpid = os.waitpid
+
+        def child_first(pid, flags):
+            task, state = waitpid(pid, flags)
+            if state >> 16 == function_order.FORK:
+                function_order.ptrace(function_order.CONT, task)
+                return waitpid(pid, flags)
+            return task, state
+
+        rows = {at[name]: name for name in ('entered', 'child_only')}
+        with patch.object(os, 'waitpid', child_first):
+            hit = function_order.run(work / 'kova', [], rows, [(at['seed'], 8)], work, {})
+        self.assertEqual(hit, {at['entered']})
+
+        # A failed detach leaves both processes stopped. A retry must not inherit either one.
+        ptrace = function_order.ptrace
+        stopped = []
+
+        def fail(request, pid, *args, **kwargs):
+            if request == function_order.SETOPTIONS:
+                stopped.append(pid)
+            if request == function_order.DETACH:
+                stopped.append(pid)
+                raise ValueError('trace failed')
+            return ptrace(request, pid, *args, **kwargs)
+
+        with patch.object(function_order, 'ptrace', fail), self.assertRaisesRegex(ValueError, 'trace failed'):
+            function_order.run(work / 'kova', [], rows, [(at['seed'], 8)], work, {})
+        for pid in stopped:
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        self.assertFalse(any(fd.readlink() == Path(f'/proc/{stopped[0]}/mem')
+                             for fd in Path('/proc/self/fd').iterdir() if fd.is_symlink()))
 
 
 class NativeBuild(unittest.TestCase):
