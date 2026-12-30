@@ -248,6 +248,8 @@ pub struct Emitter {
     // positions count down.
     home_base: u8,
     home_top: i32,
+    // A select can still read the flags from a compare in this block.
+    compare_flags: bool = false,
     // This body's first cold instruction, `NO_START` if it stays whole.
     cold: u32,
     retain: Retain,
@@ -286,6 +288,7 @@ pub fn Emitter.new() Emitter {
         hosted: false,
         home_base: X86_RBP,
         home_top: 0,
+        compare_flags: false,
         cold: NO_START,
         retain: Retain{ .. },
     }
@@ -964,8 +967,7 @@ fn (w: mut Emitter)->tie(dst: u8, src: []u8) u8 {
     return dst
 }
 
-// One allocation edit. Edits can fall between a compare and its flags' readers: every encoding
-// preserves the flags.
+// An edit between a compare and its flags' readers must preserve the flags.
 fn (w: mut Emitter)->edit(m: Func, x: Allocator, e: Edit) {
     if w.reporting && e.kind != EditKind.Remat && (e.kind != EditKind.Move || u8(e.data) != e.a) {
         let kind: String
@@ -1027,6 +1029,8 @@ fn (w: mut Emitter)->materialize(op: Op, to: u8, ty: Lane) {
         Op.Imm => {
             if ty == Lane.Vec {
                 w->vector_literal(0x666f, to, op.bits)
+            } else if op.bits == 0 && !w.compare_flags {
+                w.e->zero_reg(x86_reg(to))
             } else {
                 w.e->imm(x86_reg(to), lane_extend(ty, op.bits))
             }
@@ -1983,8 +1987,11 @@ fn (w: mut Emitter)->insts(
                 }
             }
         }
-        if w.counter_base != 0 && m.blocks[usize(inst.block.index)] == u32(n) {
-            w->count_block(inst.block)
+        if m.blocks[usize(inst.block.index)] == u32(n) {
+            w.compare_flags = false
+            if w.counter_base != 0 {
+                w->count_block(inst.block)
+            }
         }
         if inst.dst != null && point.def == NO_PREG {
             w->edits(m, x, point.after)
@@ -2441,6 +2448,7 @@ fn (w: mut Emitter)->insts(
             Op.IntToFloat => w->int_to_float(op.width.float_of(), op.wide, xmm_of(dst))
             Op.FloatToInt => w->float_to_int(op.width.float_of(), op.wide)
             Op.Compare => {
+                w.compare_flags = true
                 // Allocation keeps live-through values out of dst, but may reuse a dying input,
                 // including an address register. XOR also needs fresh flags from the comparison
                 // that follows. Limit this to order comparisons: on Zen 4, extending it to equality
@@ -2610,6 +2618,7 @@ fn (w: mut Emitter)->insts(
             }
             // No zero register: both arms are operands.
             Op.ScalarSelect => {
+                w.compare_flags = false
                 let cond: ?Cond = op.select.cond
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
                 if cond == null {
