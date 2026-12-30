@@ -3,10 +3,12 @@
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 
+#ifndef KOVA_SYS_PRIVATE_PIPE
 // The libc headers expose these only under _GNU_SOURCE.
 ssize_t preadv2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
 #ifndef RWF_NOWAIT
 #define RWF_NOWAIT 8
+#endif
 #endif
 #ifndef O_PATH
 #define O_PATH 010000000
@@ -71,9 +73,11 @@ static int kova_private_stream(int fd, int access) {
 // this attempt, not while parked. If we can't obtain one, fail rather than
 // issuing a blocking read with no way to enforce the deadline.
 KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const struct kova_stop *stop, uint8_t *stopped) {
+#ifndef KOVA_SYS_PRIVATE_PIPE
     const struct iovec iov = {into, count};
     const ssize_t n = preadv2(fd, &iov, 1, -1, RWF_NOWAIT);
     if (n >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS)) return n;
+#endif
 
     const int flags = fcntl(fd, F_GETFL);
     if (flags < 0) return -1;
@@ -93,6 +97,7 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
     return got;
 }
 
+#ifndef KOVA_SYS_PRIVATE_PIPE
 ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
 
 // Offset -1 preserves the position and O_APPEND.
@@ -100,6 +105,13 @@ static ssize_t kova_log_nowait(int fd, const uint8_t *items, size_t count) {
     const struct iovec iov = {(void *)items, count};
     return pwritev2(fd, &iov, 1, -1, RWF_NOWAIT);
 }
+#else
+static ssize_t kova_log_nowait(int fd, const uint8_t *items, size_t count) {
+    (void)fd, (void)items, (void)count;
+    errno = ENOSYS;
+    return -1;
+}
+#endif
 
 // A regular file that refused NOWAIT gets plain writes for the rest of this
 // monotonic second. A dup2 to a full pipe in that window can block a write.

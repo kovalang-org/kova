@@ -43,6 +43,11 @@ the checking heap, and beside them `absent_test.c`, the tests of `core/`'s byte 
 `tools/std_c_test.c`, and runs each in node and in headless Chrome and Firefox. An engine that isn't on the PATH prints "not run".
 With KOVA_TEST_SAFARI=1 on a Mac it runs them in a private WebKit view too.
 
+aarch64-linux-android29 and x86_64-linux-android29 require the Android NDK (r28 or newer).
+Select a matching API 29+ device with ANDROID_SERIAL and put adb on PATH, or pass
+--android-build-only to compile and link without a device. The shell needs a writable
+/data/local/tmp. Missing tools or a missing device are errors for these targets.
+
 --stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
 comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks
 only the logic.
@@ -63,6 +68,7 @@ import sys
 import tarfile
 import tempfile
 
+import build_android
 import build_darwin
 import build_runtime
 import runtime_browser
@@ -93,7 +99,7 @@ SANITIZERS = {
     'host-tsan': ['clang', '-g', '-fsanitize=thread'],
     'host-asan': ['clang', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
 }
-TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, 'aarch64-macos', *build_darwin.IOS, build_runtime.BROWSER]
+TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, *build_android.TARGETS, 'aarch64-macos', *build_darwin.IOS, build_runtime.BROWSER]
 TIMEOUT = 120
 NOT_RUN = 75
 
@@ -165,9 +171,31 @@ def absent_prelude():
     return text + ''.join(f'#include "os/absent/{path.name}"\n' for path in sorted((RUNTIME / 'os/absent').iterdir()))
 
 
+def android_device(target, cleanup):
+    if not shutil.which('adb'):
+        raise SystemExit('install Android SDK platform-tools and put adb on PATH')
+    abi = build_android.TARGETS[target]
+    got = subprocess.run(['adb', 'shell', 'getprop', 'ro.product.cpu.abi'], text=True, stdout=subprocess.PIPE)
+    if got.returncode or got.stdout.strip() != abi:
+        raise SystemExit(f'select an Android device or emulator for {abi} with ANDROID_SERIAL')
+    api = subprocess.check_output(['adb', 'shell', 'getprop', 'ro.build.version.sdk'], text=True).strip()
+    if not api.isdigit() or int(api) < 29:
+        raise SystemExit(f'Android API 29 or newer required, got {api!r}')
+    folder = subprocess.check_output(['adb', 'shell', 'mktemp', '-d', '/data/local/tmp/kova.XXXXXXXX'], text=True).strip()
+    if not re.fullmatch(r'/data/local/tmp/kova\.[a-zA-Z0-9]+', folder):
+        raise SystemExit(f'unexpected Android scratch directory: {folder!r}')
+    cleanup.callback(subprocess.run, ['adb', 'shell', 'rm', '-r', folder], check=True)
+    return folder
+
+
 def runner(target, scratch):
     """The toolchain or a reason a cross run is unavailable."""
     machine = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(platform.machine(), platform.machine())
+    if target in build_android.TARGETS:
+        heap = scratch / f'{target}-heap.o'
+        cc = build_android.compiler(build_android.toolchain(), target)
+        return Toolchain([*cc, *build_android.HEAP, '-DKOVA_LINK_PRIVATE_HEAP=1', '-DKOVA_TEST_ANDROID=1'], None,
+                         [heap, '-lm', *build_android.LINK], env=build_runtime.C_ENV, heap=heap)
     if target in build_runtime.PINS:
         arch = target.split('-')[0]
         prefix = [] if sys.platform == 'linux' else None
@@ -215,7 +243,7 @@ def remote(args):
     command = [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', 'macos', '--no-build', '--',
                'python3', 'tools/runtime_conformance.py', *args]
     code = subprocess.run(command, stdin=subprocess.DEVNULL).returncode
-    if code == NOT_RUN:
+    if code == NOT_RUN and not any(a in build_android.TARGETS for a in args):
         print('not run (the Mac: see remote_run above)')
         return 0
     return code
@@ -255,7 +283,10 @@ def main(args):
         seconds = 10.0
         if args and args[0].replace('.', '', 1).isdigit():
             seconds = float(args.pop(0))
-    targets = args or ['host']
+    android_build_only = '--android-build-only' in args
+    targets = [a for a in args if a != '--android-build-only'] or ['host']
+    if android_build_only and not any(t in build_android.TARGETS for t in targets):
+        raise SystemExit('--android-build-only needs an Android target')
     if len(set(targets)) < len(targets):  # its builds would share their paths and race
         print('a target named twice: ' + ' '.join(targets))
         return 1
@@ -266,6 +297,7 @@ def main(args):
     with (ExitStack() as cleanup, tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
           ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool):
         jobs = []
+        devices = {}
         # A copy of the runtime's two root files, whose `#include`s find each other first.
         absent = Path(scratch) / 'absent'
         absent.mkdir()
@@ -289,6 +321,9 @@ def main(args):
                 print(f'{label}not run ({how})')
                 not_run += each
                 continue
+            if target in build_android.TARGETS and not android_build_only:
+                devices[target] = android_device(target, cleanup)
+                how.prefix = ['adb', 'shell']
             if target in build_darwin.IOS and how.prefix:
                 how.prefix.append(cleanup.enter_context(simulator()))
             if how.heap:
@@ -324,10 +359,19 @@ def main(args):
                 failed += 1
                 continue
             if prefix is None:
-                where = 'a device' if target in build_darwin.IOS else 'a Mac: --remote' if '-macos' in target else 'Linux'
+                if target in build_android.TARGETS:
+                    where = 'Android'
+                elif target in build_darwin.IOS:
+                    where = 'a device'
+                else:
+                    where = 'a Mac: --remote' if '-macos' in target else 'Linux'
                 print(f'{name}: {suite.name} builds (runs on {where})')
                 built_only += 1
                 continue
+            if target in devices:
+                folder = devices[target]
+                subprocess.run(['adb', 'push', exe, folder + '/'], check=True)
+                exe = f'cd {folder} && TMPDIR={folder} ./{Path(exe).name}'
             command = [*prefix, exe, *argv]
             print('$', shlex.join(command), flush=True)
             try:

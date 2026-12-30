@@ -40,20 +40,6 @@ KOVA_SYS void kova_sys_wakeup_take(const struct kova_sys_wakeup *w) {
     }
 }
 
-KOVA_SYS int kova_sys_process_event(pid_t pid) {
-    return (int)syscall(SYS_pidfd_open, pid, 0);
-}
-
-// Always through the `pidfd`.
-KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number) {
-    (void)pid;
-    return (int)syscall(SYS_pidfd_send_signal, event, number, NULL, 0);
-}
-
-KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id) {
-    return pthread_tryjoin_np((pthread_t)id->os, NULL) == 0;
-}
-
 KOVA_SYS void kova_sys_thread_name(const char *name) {
     prctl(PR_SET_NAME, name, 0, 0, 0);
 }
@@ -132,14 +118,6 @@ KOVA_SYS char *kova_sys_executable(void) {
             return NULL;
         }
     }
-}
-
-KOVA_SYS int kova_sys_spawn_chdir(posix_spawn_file_actions_t *actions, const char *path) {
-    return posix_spawn_file_actions_addchdir_np(actions, path);
-}
-
-KOVA_SYS const char *kova_sys_fd_dir(void) {
-    return "/proc/self/fd";
 }
 
 KOVA_SYS int kova_sys_tty_open(void) {

@@ -15,12 +15,6 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 
-// glibc and musl declare these only under `_GNU_SOURCE`.
-int pthread_tryjoin_np(pthread_t id, void **result);
-int pthread_getattr_np(pthread_t id, pthread_attr_t *attr);
-// glibc's since 2.29, musl's since 1.1.24.
-int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
-
 // Linux's, which the C library names only under `_GNU_SOURCE`.
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 1U

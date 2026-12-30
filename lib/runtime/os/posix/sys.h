@@ -47,10 +47,16 @@ KOVA_SYS const char *kova_sys_fd_dir(void);
 KOVA_SYS int kova_sys_tty_open(void);
 // A pipe, both ends close-on-exec: 0, or -1 with `errno` set.
 KOVA_SYS int kova_sys_pipe(int ends[2]);
+#ifdef KOVA_SYS_FORK_EXEC
+// Where spawn lacks a working directory action or loses exec errors: start the child directly.
+// `from` as in kova_process_spawn. Returns 0 or an errno.
+KOVA_SYS int kova_sys_spawn(pid_t *pid, const char *path, char **argv, char **env, const char *cwd, bool own_group, const int from[3]);
+#else
 // `posix_spawn_file_actions_addchdir`: the child starts in the directory `path`. 0, or an
 // `errno`. Linux: the `_np` name, glibc's and musl's. macOS: the plain name from macOS 26, the
 // `_np` one before it.
 KOVA_SYS int kova_sys_spawn_chdir(posix_spawn_file_actions_t *actions, const char *path);
+#endif
 // A file with no name in any directory, close-on-exec, that `kova_sys_anon_file_seal` can make
 // read-only for good, or -1.
 KOVA_SYS int kova_sys_anon_file(void);

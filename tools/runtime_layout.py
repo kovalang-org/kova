@@ -80,6 +80,7 @@ STANDARD = {
 # Each OS's predefined macros, and the directory under `os/` allowed to test them.
 OS_MACROS = {
     'linux': ('__linux__', '__linux', 'linux', '__gnu_linux__'),
+    'android': ('__ANDROID__', '__BIONIC__'),
     'darwin': ('__APPLE__', '__MACH__'),
     'windows': ('_WIN32', '_WIN64', '__CYGWIN__', '__MINGW32__', '__MINGW64__'),
     'bsd': ('__FreeBSD__', '__NetBSD__', '__OpenBSD__', '__DragonFly__'),

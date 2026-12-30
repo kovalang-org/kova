@@ -193,7 +193,8 @@ KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t
 KOVA_SYS kova_sys_error kova_sys_thread_join(const struct kova_sys_thread *id);
 // The same if the thread has ended already; false, with nothing done, while it runs, as the calling
 // thread does, or where the system can't say. One thread joins or asks at a time. Linux:
-// `pthread_tryjoin_np`. macOS and iOS: a dead send right to the thread (`mach_port_type`). Windows:
+// `pthread_tryjoin_np`. Android: the kernel has cleared the joinable thread's id (`pthread_gettid_np`).
+// macOS and iOS: a dead send right to the thread (`mach_port_type`). Windows:
 // `WaitForSingleObject` for no time.
 KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id);
 // How many CPUs the calling thread may run on, at least 1: its affinity, not a share of CPU time a

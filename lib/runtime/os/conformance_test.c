@@ -241,7 +241,11 @@ static bool file_holds(const char *path, char *buf, size_t size) {
 
 // A new directory.
 static void folder_new(char *path, size_t size) {
+#ifdef KOVA_TEST_ANDROID
+    snprintf(path, size, "./kova-conformance-XXXXXX");
+#else
     snprintf(path, size, "/tmp/kova-conformance-XXXXXX");
+#endif
     CHECK(mkdtemp(path) != NULL);
 }
 
@@ -1128,6 +1132,10 @@ static void thread_limit(rlim_t n, struct rlimit *before) {
 static void thread_limit_main(const char *unused) {
     (void)unused;
     struct rlimit before;
+#ifdef KOVA_TEST_ANDROID
+    // The crash reporter needs a thread of its own, which the limit refuses.
+    CHECK(signal(SIGABRT, SIG_DFL) != SIG_ERR);
+#endif
     thread_limit(1, &before);
     for (size_t i = 0; i < THREADS_MOST; i++) kova_thread_go(limited_job, NULL, here);
 }
@@ -2058,7 +2066,58 @@ static void *start_sh(const char *script) {
     return start_sh_from(script, -1);
 }
 
+#ifdef KOVA_SYS_FORK_EXEC
+static void test_fork_exec(void) {
+    // A failed chdir or exec must not look like a successful start and exit 127.
+    const int nulls[] = {-1, -1, -1};
+    char *argv[] = {"sh", "-c", "test \"$PWD\" = / && exit 127", NULL};
+    kova_string shell = {0};
+    CHECK(kova_native_os_process_find_ref(NULL, REF(text("sh")), STRINGS(NULL, 0), STRINGS(NULL, 0), &shell, here) == 0);
+    CHECK(shell.len != 0);
+    if (shell.len == 0) return;
+    pid_t pid;
+    const char *path = (const char *)shell.ptr;
+    CHECK(kova_sys_spawn(&pid, path, argv, environ, "/no-such-directory", false, nulls) == ENOENT);
+    CHECK(kova_sys_spawn(&pid, "/no-such-file", argv, environ, NULL, false, nulls) == ENOENT);
+    int status;
+    CHECK(kova_sys_spawn(&pid, path, argv, environ, "/", true, nulls) == 0 &&
+          waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 127);
+    // Even a descriptor the host opened without CLOEXEC must stay out of the child.
+    // Its mask starts empty, but an ignored signal stays ignored.
+    int saved[3];
+    for (int i = 0; i < 3; i++) saved[i] = fcntl(i, F_DUPFD_CLOEXEC, 3);
+    const int extra = fcntl(saved[1], F_DUPFD, 100);
+    CHECK(extra >= 100);
+    char script[128];
+    snprintf(script, sizeof script, "test ! -e /proc/self/fd/%d && kill -USR1 $$ && kill -USR2 $$", extra);
+    argv[2] = script;
+    sigset_t block, before, after;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR2);
+    CHECK(pthread_sigmask(SIG_BLOCK, &block, &before) == 0);
+    CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
+    CHECK(signal(SIGUSR2, on_alarm) != SIG_ERR);
+    for (int i = 0; i < 3; i++) close(i);
+    const int failed = kova_sys_spawn(&pid, "/no-such-file", argv, environ, NULL, false, nulls);
+    const int started = kova_sys_spawn(&pid, path, argv, environ, NULL, false, nulls);
+    for (int i = 0; i < 3; i++) {
+        if (saved[i] < 0) continue;
+        dup2(saved[i], i);
+        close(saved[i]);
+    }
+    close(extra);
+    CHECK(pthread_sigmask(SIG_SETMASK, &before, &after) == 0 && sigismember(&after, SIGUSR2));
+    CHECK(failed == ENOENT);
+    CHECK(started == 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR2);
+    kova_drop_string(&shell);
+    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+#endif
+
 static void test_processes(void) {
+#ifdef KOVA_SYS_FORK_EXEC
+    test_fork_exec();
+#endif
     void *child = start_sh("echo out; exit 3");
     if (child != NULL) {
         uint32_t code = 0;
@@ -2100,7 +2159,7 @@ static void test_processes(void) {
         CHECK(code == 0 && signal_number == 0);
         kova_os_child_drop(NULL, child, here);
     }
-#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT) && !defined(KOVA_SYS_FORK_EXEC)
     // Where the system closes in a child every descriptor it isn't given, it does so for one
     // without close-on-exec too.
     int open_here[2];
@@ -2194,7 +2253,13 @@ static void tty_session(int master, const char *name) {
     if (fd >= 0) close(fd);
     struct stat st;
     CHECK(stat(name, &st) == 0);
-    CHECK(chmod(name, 0) == 0);
+    // A sandbox can forbid changing the terminal even to its creator.
+    const bool changed = chmod(name, 0) == 0;
+#ifdef KOVA_TEST_ANDROID
+    CHECK(changed || errno == EACCES || errno == EPERM);
+#else
+    CHECK(changed);
+#endif
     fd = kova_sys_tty_open();
     CHECK(fd < 0 || tty_waits(fd, master));
     if (fd >= 0) close(fd);
@@ -2202,7 +2267,7 @@ static void tty_session(int master, const char *name) {
     fd = kova_sys_tty_open();
     CHECK(fd > 2 && cloexec(fd) && tty_waits(fd, master));
     if (fd >= 0) close(fd);
-    CHECK(chmod(name, st.st_mode & 07777) == 0);
+    if (changed) CHECK(chmod(name, st.st_mode & 07777) == 0);
 }
 
 static void test_terminal(void) {

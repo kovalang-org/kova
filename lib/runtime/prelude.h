@@ -2,7 +2,7 @@
 // each path from this directory. `core/` is the runtime on every system; `os/` is what differs
 // by OS, `os/sys.h` the interface each OS directory implements, `os/posix/` the systems that
 // share POSIX; `arch/` what differs by processor. This file alone picks an OS's files and a
-// processor's, by the compiler's predefined macros: `os/linux/` for Linux, `os/darwin/` for
+// processor's, by the compiler's predefined macros: `os/linux/` for Linux, `os/android/` for Bionic, `os/darwin/` for
 // macOS and iOS, `os/windows/` for Windows, `os/browser/` for WebAssembly.
 //
 // Each system has one include list, in two halves around `core/`'s: what declares the system, which
@@ -42,8 +42,12 @@
 // synchronization.
 #if defined(__linux__)
 #include "os/posix/system.h"
-#include "os/linux/system.h"
+#if defined(__ANDROID__)
+#include "os/android/system.h"
+#else
 #include "os/linux/io_backend.h"
+#endif
+#include "os/linux/system.h"
 #include "os/sys.h"
 #include "os/posix/sys.h"
 #include "os/posix/failure.h"
@@ -153,6 +157,11 @@
 #ifdef KOVA_RUNTIME_HEAPS
 #include "os/posix/checked_heap.h"
 #endif
+#if defined(__ANDROID__)
+#include "os/android/sys.h"
+#else
+#include "os/linux/native.h"
+#endif
 #include "os/linux/sys.h"
 #include "os/posix/memory.h"
 #include "os/posix/faults.h"
@@ -178,6 +187,9 @@
 #include "os/posix/tty.h"
 #include "os/posix/net.h"
 #include "os/linux/net.h"
+#ifdef KOVA_SYS_FORK_EXEC
+#include "os/linux/process.h"
+#endif
 #include "os/posix/process.h"
 #include "os/posix/testdata.h"
 // iOS device and simulator: share the macOS implementation except for processes, signal

@@ -350,6 +350,10 @@ struct kova_child {
 // for its standard error -2, the place its standard output goes, in order (`2>&1`). Its pid
 // into `*pid`, and 0, or the failure as `kova_os_failure` numbers it.
 static uint8_t kova_process_spawn(pid_t *pid, const char *path, char **argv, struct kova_env e, const char *cwd, bool own_group, const int from[3]) {
+#ifdef KOVA_SYS_FORK_EXEC
+    const int error = kova_sys_spawn(pid, path, argv, e.vars, cwd, own_group, from);
+    return error == 0 ? 0 : kova_os_failure(error);
+#else
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     // A standard stream of this program given as another of the child's is copied past them
@@ -405,6 +409,7 @@ static uint8_t kova_process_spawn(pid_t *pid, const char *path, char **argv, str
         if (moved[i] >= 0) close(moved[i]);
     }
     return failed;
+#endif
 }
 
 static void kova_process_launch(void *data) {
