@@ -39,7 +39,7 @@ STAYS = {'Walk': {
     'query': 'read only for a cursor site, reset by start_job whenever site is set',
     'out': TABLE, 'names': TABLE, 'builtins': TABLE,
     'slots': NAMES,
-    'rewalks': WALK, 'lost': WALK, 'learned': WALK, 'walks': WALK,
+    'rewalks': WALK, 'lost': WALK, 'worker_moves': WALK, 'learned': WALK, 'walks': WALK,
 }, 'WalkDemands': {'c_marked': PACKAGE}, 'BodyWorkspace': {
     'walk': 'emptied by `start_job`', 'rules': 'lent the stores of the package and the open file, never a body\'s own rows',
     'file': 'the name of the open file',
