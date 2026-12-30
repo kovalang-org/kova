@@ -109,7 +109,7 @@ def main(kova, report, sampled):
     kova = str(Path(kova).resolve())
     parts = [cases(kova, Path(report).resolve(), sampled),
              subprocess.run([sys.executable, '-B', 'tools/difftest.py', kova, f'--target={TARGET}',
-                             f'--seeds={target_cases.DIFFTEST_SEEDS}'], cwd=ROOT).returncode == 0,
+                             f'--seeds={target_cases.DIFFTEST_SEEDS}', '--memory=0..15'], cwd=ROOT).returncode == 0,
              programs(kova),
              pages(kova),
              subprocess.run([sys.executable, '-B', 'tools/playground/smoke.py', kova], cwd=ROOT,

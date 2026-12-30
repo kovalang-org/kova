@@ -481,9 +481,9 @@ class Filter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc, 'IN_PLACE_LANE', 'macos-arm64'), \
                 patch.object(tc.os, 'cpu_count', return_value=3), \
                 patch.object(tc, 'run_streamed', ran) as run, patch('sys.stdout', io.StringIO()):
-            self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'r.jsonl', first=True), 1)
+            self.assertEqual(tc.remote('macos-arm64', Path(tmp) / 'r.jsonl', first=True, fresh=789), 1)
             self.assertEqual(run.call_args.args[0], [sys.executable, 'tools/target_cases.py', 'native', 'macos-arm64',
-                                                     '--jobs=3'])
+                                                     '--fresh=789', '--jobs=3'])
             self.assertEqual(tc.remote('linux-arm64', Path(tmp) / 'r.jsonl'), tc.NOT_RUN)
             self.assertIn('tools/remote_run.py', run.call_args.args[0][1])
 
@@ -597,7 +597,9 @@ class Native(unittest.TestCase):
                   patch.object(tc, 'native_pairs', return_value=True) as pairs,
                   patch.object(tc, 'native_probes', return_value=True) as probes,
                   patch.object(tc, 'native_tls', return_value=True) as tls):
-                self.assertEqual(tc.run_native(target, jobs=1, tls=True, candidate=candidate), 0)
+                self.assertEqual(tc.run_native(target, jobs=1, tls=True, candidate=candidate, fresh=789), 0)
+                diff, = [argv for argv, _ in calls if str(tc.ROOT / 'tools/difftest.py') in argv]
+                self.assertIn('--fresh=789', diff)
                 passes = [argv for argv, _ in calls if str(tc.ROOT / 'tools/gate/check_cases.py') in argv]
                 self.assertEqual(len(passes), len(tc.NATIVE[target].passes))
                 self.assertEqual([c.args for c in package.call_args_list], units)

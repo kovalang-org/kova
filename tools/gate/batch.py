@@ -792,10 +792,17 @@ SOURCE_FUZZ_COUNT = 5_000
 SOURCE_FUZZ_FULL_COUNT = 50_000
 # `full`'s ownership chunks run side by side, each from its own seed: five minutes reach a few thousand.
 OWNERSHIP_FUZZ_STRIDE = 1_000_000
+FRESH_STRIDE = 1_000_000  # seeds a run of `full`: far more than its lanes' five minutes of memory programs reach
 
 
 def value_fuzz_start(day):
     return day.toordinal() % 10_000 * VALUE_FUZZ_DAY
+
+
+def fresh_start():
+    """The first seed of a run's own: from the hosted run's ID, which all its jobs share, or else the time. The config
+    records it, so a resume starts there too."""
+    return int(os.environ.get('GITHUB_RUN_ID') or time.time()) * FRESH_STRIDE
 
 
 def mixed_seed(day):
@@ -841,6 +848,8 @@ def plan(cfg):
     equal row (`lane_rows`)."""
     lanes, full = cfg['lanes'], cfg.get('full')
     verified = '; lowered verification' if verify_lowered(cfg, 'cases') else ''
+    fresh = cfg.get('fresh_start')
+    memory = f'five minutes of memory programs from seed {fresh}' if fresh is not None else 'the fixed memory programs'
     rows = {
         'python-tests': (True, '; '.join(
             ['gate/ and tools/ Python unit tests, private references in every file, every lint, probe C hosts'] +
@@ -854,9 +863,9 @@ def plan(cfg):
                           + cfg['base'][:12]),
         'browser-wasm': (True, 'the programs of ' + ('a sample of the cases (4 a subject; full: every case)' if sampled(
                          cfg, 'browser-wasm') else 'every case') + ' built for a browser and run in node, against '
-                         'tests/targets/browser-wasm.txt, then difftest seeds 0..127, and seven programs and the '
+                         'tests/targets/browser-wasm.txt, then difftest seeds 0..127 and memory seeds 0..15, seven programs and the '
                          "runtime's C suite in node, Chrome and Firefox"),
-        'difftest': (True, 'seeds 0..127 against the recorded results' + verified),
+        'difftest': (True, f'seeds 0..127 against the recorded results, then {memory}' + verified),
         'check-docs': (True, 'verify every docs/*.md file and ```kova code block'),
     }
 
@@ -911,7 +920,7 @@ def plan(cfg):
                + ('on this machine' if lane == here else
                   f'in the arm64 Linux VM ({pages}-page kernel) through tools/remote_run.py')
                + ', against tests/targets/linux-arm64.txt, then the native probes '
-               "but those whose header says x86-64-only, and difftest seeds 0..127"
+               f"but those whose header says x86-64-only, and difftest seeds 0..127, then {memory}"
                + ('' if lane == here else '; an unreachable Mac fails it' if lane in REMOTE_REQUIRED
                   else '; an unreachable Mac skips it as not run'))
         rows[lane] = (True, why) if lane == 'linux-arm64' else triggered(lane, why)
@@ -920,7 +929,7 @@ def plan(cfg):
                            + ('on this machine' if here == 'macos-arm64' else 'on the Mac through tools/remote_run.py')
                            + ', its written and checking-heap passes, then the native '
                            'probes but those tools/target_cases.py skips '
-                           'there, difftest seeds 0..127 and the compiler\'s own tests' + (
+                           f'there, difftest seeds 0..127, then {memory} and the compiler\'s own tests' + (
                                ', and the TLS suites that run on macOS' if cfg.get('tls_suites') else '')
                            + ('' if here == 'macos-arm64' else '; an unreachable Mac fails it'))
     for lane, why in (
@@ -1096,8 +1105,10 @@ def target_lane(g, lane, tls=False, sample=False):
     native = tc.NATIVE[target]
     in_place = lane == tc.IN_PLACE_LANE
     tls = tls and bool(native.tls)
+    fresh = g.config.get('fresh_start')
     step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
                                *(['--tls'] if tls else []), *(['--sample'] if sample else []),
+                               *([f'--fresh={fresh}'] if fresh is not None else []),
                                *(['--kova', g.candidate] if in_place else [])], cwd=ROOT,
                  cap=IN_PLACE_WALL_CAP if in_place else REMOTE_WALL_CAP,
                  cpus=CASE_JOBS if in_place else 1)
@@ -1109,7 +1120,7 @@ def target_lane(g, lane, tls=False, sample=False):
                 *((f'target cases: {p.name}:', rf'target cases: {re.escape(p.name)}: \d+ passed, .+'
                    + (r'; a sample: \d+ cases, .+' if sample else ''))
                   for p in native.passes),
-                ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
+                ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.difftest(fresh))]
     # Elsewhere the target's machine builds the commit's compiler itself (tools/remote_run.py).
     binaries = {'target kova': '[0-9a-f]{64}', 'target kova-threads': '[0-9a-f]{64}'}
     if in_place:
@@ -1246,6 +1257,7 @@ def configure(tier, only, changed, previous, *, branch=False):
                                     *routed.get('sanitized-runtime', ())],
                   tls_suites=tls_suites,
                   ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()),
+                  fresh_start=fresh_start() if tier == 'full' else None,
                   mixed_seed=mixed_seed(datetime.date.today()))
     if previous.is_file():
         config['previous'] = class_counts(json.loads(line) for line in previous.read_text().splitlines())
@@ -1392,10 +1404,13 @@ def batch(g):
     if 'difftest' in runs:
         verified = verify_lowered(cfg, 'difftest')
         flags = ['--verify-lowered'] if verified else []
-        pattern = verdicts.DIFFTEST + ('; lowered verification' if verified else '')
+        fresh = cfg.get('fresh_start')
+        flags.append(f'--fresh={fresh}' if fresh is not None else '--memory=0..63')
+        pattern = verdicts.difftest(fresh) + ('; lowered verification' if verified else '')
         checks['difftest'] = partial(
             g.check, 'difftest', [sys.executable, ROOT / 'tools/difftest.py', kova,
-                                  '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}', *flags], cwd=ROOT,
+                                  '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}', f'--jobs={CASE_JOBS}', *flags],
+            cwd=ROOT, cpus=CASE_JOBS,
             validate=lambda lines, p=pattern: [verdicts.require(lines, p, candidates='difftest:')])
     if 'wasm-gap' in runs:
         checks['wasm-gap'] = partial(

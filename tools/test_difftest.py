@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import difftest
+import difftest_memory
 from difftest import (FILE, HEADER, LANES, SUMMARY, Run, difference,
                       load_expected, oracle_ok,
                       program, recorded_run, RECORDED, source_sha256)
@@ -127,7 +129,8 @@ class DifferentialTest(unittest.TestCase):
                 argv = ['difftest.py', sys.executable, '--verify-lowered', '--seeds=0..127',
                         f'--expected={expected}', f'--output={tmp}']
                 with patch.object(sys, 'argv', argv), patch.object(subprocess, 'Popen') as launch, \
-                        patch.object(difftest, 'no_core_dumps'), patch('builtins.print'):
+                        patch.object(difftest, 'signal_group'), patch.object(difftest, 'no_core_dumps'), \
+                        patch('builtins.print'):
                     child = launch.return_value
                     child.returncode = 1
                     child.communicate.side_effect = [(recorded_run(records[i]).stdout.encode(), b'')
@@ -167,6 +170,80 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual('status -11', difference(oracle, run(stderr='', status=-11)))
         self.assertFalse(oracle_ok(run(status=0), 'integer overflow'))
         self.assertFalse(oracle_ok(run(reason='index 0 is out of range for a length of 0'), 'index '))
+
+
+class MemoryPrograms(unittest.TestCase):
+    def test_both_tiers_must_produce_a_digest_and_reach_the_final_panic(self):
+        good = run(reason='digest complete')
+        for bad in (Run(1, '', '', False), Run(1, 'error[unused]: x', '', False),
+                    run(status=None), run(status=-11), run(reason='overflow')):
+            for results in ([bad, bad], [good, bad]):
+                with self.subTest(results=results), patch.object(difftest, 'run', side_effect=results):
+                    self.assertTrue(difftest.tiers(None, None, (), {}, '')[0])
+
+    def test_no_programs_cannot_pass(self):
+        argv = ['difftest.py', sys.executable, '--seeds=none']
+        with patch('sys.stderr'), patch.object(difftest, 'no_core_dumps'):
+            for extra in ([], ['--fresh=-1'], ['--fresh=0', '--minutes=0'], ['--fresh=0', '--minutes=nan']):
+                with patch.object(sys, 'argv', argv + extra), self.assertRaises(SystemExit) as error:
+                    difftest.main()
+                self.assertNotEqual(error.exception.code, 0)
+            with patch.object(sys, 'argv', argv + ['--fresh=0', '--minutes=1e-30']), patch('builtins.print'):
+                self.assertEqual(difftest.main(), 1)
+
+    def test_a_group_alone_does_what_it_does_among_the_others(self):
+        whole = difftest_memory.program(difftest.Random, 4)
+        for n in range(difftest_memory.GROUPS):
+            alone = difftest_memory.program(difftest.Random, 4, [n])
+            self.assertIn(alone[alone.index('struct S'):alone.index('test "differential"')].strip(), whole)
+
+    def test_sizes_stand_on_both_sides_of_the_compilers_limits(self):
+        sizes = {t.bytes() for n in range(600) for _, t in difftest_memory.Group(difftest.Random(n), n).parts}
+        for limit in (16, 64, 128):
+            self.assertLessEqual({limit - 8, limit, limit + 8}, sizes)
+
+    def test_pointers_reach_only_whole_words_of_fields_inside_their_array(self):
+        raw = 0
+        for n in range(1200):
+            g = difftest_memory.Group(difftest.Random(n), 0)
+            text = g.text()
+            if 'ptr::' not in text:
+                continue
+            raw += 1
+            self.assertEqual(g.inner.bytes(), sum(f.bytes() for f in g.inner.fields))
+            words, rest = divmod(g.inner.bytes(), 8)
+            self.assertEqual(rest, 0)
+            for at, moved in re.findall(r'at0\(mut [wl], (\d+)( \+ k)?\)', text):
+                self.assertLessEqual(int(at) + (3 if moved else 0) + words, g.span)
+            self.assertLessEqual(3 + words, g.span)  # `k` alone
+        self.assertGreater(raw, 400)
+
+    def test_what_a_cut_left_unused_goes_too(self):
+        source = 'import std::ptr\nfn gone(n: u64) u64 {\n    return n\n}\nfn f(n: u64) u64 {\n    var a = n\n    return a\n}\n'
+        log = ('digest.test.kova:1:8: error[unused-import]: x\ndigest.test.kova:2:4: warning[unused-function]: x\n'
+               'digest.test.kova:6:9: error[unchanged-var]: x\n')
+        self.assertEqual(difftest_memory.tidy(source, log), 'fn f(n: u64) u64 {\n    let a = n\n    return a\n}\n')
+        self.assertIsNone(difftest_memory.tidy(source, ''))
+
+    def test_reduces_to_the_lines_that_matter(self):
+        source = 'a\nif x {\n    b\n    wrong\n}\nfor y {\n    c\n}\n'
+        self.assertEqual(difftest_memory.reduce(source, lambda text: text if 'wrong' in text else None), '    wrong\n')
+
+    def test_a_mismatch_prints_its_seed_the_program_and_one_command(self):
+        def launch(_kova, _pkg, flags, _env, source):
+            digest = 2 if '--release' in flags and 'go3(' in source else 1
+            return Run(1, f'{HEADER}\n      digest {digest}\n      panic: digest complete at {FILE}:3:5\n{SUMMARY}\n', '', False)
+
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp:
+            argv = ['difftest.py', sys.executable, '--seeds=none', '--fresh=9000000', '--jobs=1', f'--output={tmp}']
+            with patch.object(sys, 'argv', argv), patch.object(difftest, 'run', launch), \
+                    patch.object(difftest, 'no_core_dumps'), patch('builtins.print') as shown:
+                self.assertEqual(difftest.main(), 1)
+            text = '\n'.join(str(call.args[0]) for call in shown.call_args_list)
+            self.assertIn('go3(', text)
+            self.assertNotIn('go2(', text)
+            self.assertIn('--seeds=none --memory=9000000..9000000', text)
+            self.assertEqual(len(os.listdir(tmp)), 1)
 
 
 if __name__ == '__main__':

@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
-"""Compare seeded Kova programs in both native tiers, or a target's, against recorded results."""
+"""Compare seeded Kova programs in both native tiers, or a target's: some against recorded results, and random ones that
+work on memory (difftest_memory.py) against each other.
+
+    difftest.py KOVA --seeds=none --memory=N..N     replay one of the latter
+"""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
 from itertools import product
+import math
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
 import struct
 import subprocess
 import tempfile
+import time
 
+import difftest_memory
 import target_cases
 from kova_output import PANIC, blockers, test_report
 from no_core_dumps import no_core_dumps
@@ -21,6 +31,8 @@ from process_group import signal_group
 
 
 LANDING_SEEDS = range(128)
+FRESH_MINUTES = 5
+REDUCE_SECONDS = 120
 DEFAULT_SEEDS = f'{LANDING_SEEDS.start}..{LANDING_SEEDS.stop - 1}'
 MASK = (1 << 64) - 1
 FILE = 'digest.test.kova'
@@ -438,7 +450,84 @@ def write_repro(dest, source, results):
             encoding='utf-8', errors='surrogateescape')
 
 
+def tiers(kova, pkg, flags, env, source):
+    """What is wrong when the development build of `source` is the oracle for its release build, or ''; and both runs."""
+    fast = run(kova, pkg, flags, env, source)
+    if fast.rewritten and fast.status == 1 and (pkg / FILE).is_file():  # the formatter's layout is the source from here on
+        source = (pkg / FILE).read_text(encoding='utf-8')
+        fast = run(kova, pkg, flags, env, source)
+    results = {'fast': fast}
+    if not oracle_ok(fast, 'digest complete'):
+        return 'fast: not a program that runs (see lane log)', source, results
+    results['optimised'] = optimised = run(kova, pkg, (*flags, '--release'), env, source)
+    if re.search(r': (?:error|warning)\[', optimised.stdout + optimised.stderr):
+        return 'optimised: refused (see lane log)', source, results
+    mismatch = difference(fast, optimised)
+    return mismatch and f'optimised: {mismatch}', source, results
+
+
+def memory_programs(kova, root, flags, env, seeds, minutes, jobs, replay, output):
+    """Run the programs of `seeds`, for at most `minutes`: how many ran, or None after a mismatch, reduced and saved."""
+    end = time.monotonic() + minutes * 60 if minutes is not None else None
+
+    def one(seed):
+        if end is not None and time.monotonic() >= end:
+            return None
+        pkg = root / f'memory-{seed}'
+        pkg.mkdir()
+        found = tiers(kova, pkg, flags, env, difftest_memory.program(Random, seed))
+        shutil.rmtree(pkg)
+        return found
+
+    count = 0
+    with ThreadPoolExecutor(jobs) as pool:
+        for first in range(seeds.start, seeds.stop, 64):  # in parts, as a time budget's range has no useful end
+            part = range(first, min(first + 64, seeds.stop))
+            ran = [(seed, found) for seed, found in zip(part, pool.map(one, part)) if found]
+            count += len(ran)
+            if bad := next(((seed, found) for seed, found in ran if found[0]), None):
+                break
+            if len(ran) < len(part):
+                return count
+        else:
+            return count
+    seed, (mismatch, source, results) = bad
+    pkg = root / 'reduce'
+    pkg.mkdir()
+    stop = time.monotonic() + REDUCE_SECONDS
+
+    def keep(text):
+        """`text`, without what became unused, if it goes wrong in the same way."""
+        nonlocal source, results
+        while text and time.monotonic() < stop:
+            found, text, ran = tiers(kova, pkg, flags, env, text)
+            if found == mismatch:
+                source, results = text, ran
+                return text
+            text = difftest_memory.tidy(text, ran['optimised'].stdout) if found.startswith('optimised: refused') else None
+        return None
+
+    # A status or malformed transcript alone cannot identify the same failure after a cut.
+    if mismatch == 'optimised: digest':
+        groups = [*range(difftest_memory.GROUPS)]
+        for n in range(difftest_memory.GROUPS):
+            rest = [m for m in groups if m != n]
+            if rest and keep(difftest_memory.program(Random, seed, rest)):
+                groups = rest
+        difftest_memory.reduce(source, keep)
+        print(source, flush=True)
+    else:
+        failed = results[mismatch.split(':')[0]]
+        print(f'status: {failed.status}\n{failed.stdout[:4000]}{failed.stderr[:4000]}', flush=True)
+    dest = save(output, seed, mismatch, source, results)
+    print(f'difftest: memory program {seed} mismatch ({mismatch}); saved {dest}\n'
+          f'replay: {replay} --seeds=none --memory={seed}..{seed}', flush=True)
+    return None
+
+
 def seed_range(value):
+    if value == 'none':
+        return range(0)
     match = re.fullmatch(r'([0-9]+)\.\.([0-9]+)', value)
     if match:
         start, end = map(int, match.groups())
@@ -474,6 +563,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
     parser.add_argument('--seeds', type=seed_range, default=DEFAULT_SEEDS)
+    parser.add_argument('--memory', type=seed_range, default='none', metavar='SEEDS',
+                        help='programs that work on memory, compared between the tiers')
+    parser.add_argument('--fresh', type=int, metavar='SEED', help='instead of --memory, programs from SEED on for --minutes')
+    parser.add_argument('--minutes', type=float, default=FRESH_MINUTES, help='(default %(default)s)')
+    parser.add_argument('-j', '--jobs', type=int, default=4, help='memory programs at once')
     parser.add_argument('--verify-lowered', action='store_true')
     parser.add_argument('--target', choices=target_cases.TARGETS,
                         help=f'build for this target and run through ${target_cases.RUNNER}, by default the command that '
@@ -482,6 +576,16 @@ def main():
     parser.add_argument('--expected', type=Path, default=RECORDED,
                         help=f'recorded results (JSONL; default {RECORDED.name})')
     args = parser.parse_args()
+    fresh = args.fresh is not None
+    if fresh and not 0 <= args.fresh <= MASK:
+        parser.error('--fresh must be a u64 seed')
+    if not math.isfinite(args.minutes * 60) or args.minutes <= 0:
+        parser.error('--minutes must be finite and positive')
+    memory = range(args.fresh, MASK + 1) if fresh else args.memory
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
+    if not args.seeds and not memory:
+        parser.error('no programs selected')
     kova = args.kova.resolve(strict=True)
     try:
         expected = load_expected(args.expected)
@@ -524,9 +628,20 @@ def main():
                 dest = save(args.output, seed, f'{lane}: {mismatch}', source, results | native)
                 print(f'difftest: seed {seed} {lane} mismatch ({mismatch}); saved {dest}', flush=True)
                 return 1
-    print(f'difftest: {seeds.stop - seeds.start} seeds ({seeds.start}..{seeds.stop - 1}), '
-          'fast native = optimised native = recorded results; 0 mismatches'
-          + (f'; for {args.target}' if build else '') + ('; lowered verification' if verify else ''), flush=True)
+        if fresh:
+            print(f'memory programs: starting at seed {memory.start}', flush=True)
+        replay = shlex.join(['python3', 'tools/difftest.py', str(kova), *build] + (['--verify-lowered'] if verify else []))
+        count = memory_programs(kova, root, verify + build, env, memory, args.minutes if fresh else None, args.jobs, replay,
+                                args.output)
+        if count == 0 and memory:
+            print('difftest: no memory programs ran', flush=True)
+            return 1
+        if count is None:
+            return 1
+    ran = [f'{len(seeds)} seeds ({seeds.start}..{seeds.stop - 1}), fast native = optimised native = recorded results'] if seeds else []
+    ran += [f'{count} memory programs from seed {memory.start}, fast native = optimised native'] if memory else []
+    print(f'difftest: {"; ".join(ran)}; 0 mismatches' + (f'; for {args.target}' if build else '')
+          + ('; lowered verification' if verify else ''), flush=True)
     return 0
 
 

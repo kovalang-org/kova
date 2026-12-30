@@ -156,7 +156,8 @@ class Verdicts(unittest.TestCase):
     def test_the_browser_lane_says_what_each_part_gave_and_whether_it_ran_a_sample(self):
         cases = 'target cases: browser-wasm: 61 passed, 0 declined, 0 excepted, 0 failed, 0 not run'
         sample = cases + '; a sample: 61 cases, 4 a subject'
-        rest = ['difftest: 128 seeds (0..127), fast native = recorded results; 0 mismatches; for browser-wasm',
+        rest = ['difftest: 128 seeds (0..127), fast native = optimised native = recorded results; '
+                '16 memory programs from seed 0, fast native = optimised native; 0 mismatches; for browser-wasm',
                 'browser programs: 14 in chrome and firefox, 0 unlike native',
                 'browser pages: 2 in chrome and firefox, 0 wrong',
                 'playground compiler: ok in chrome and firefox, within size limit',
@@ -454,7 +455,8 @@ class Receipts(unittest.TestCase):
 
     def check_difftest(self, tier):
         g = self.driver()
-        g.config.update(tier=tier, base='base', lanes={}, only='difftest', **development_roles('difftest'))
+        g.config.update(tier=tier, base='base', lanes={}, only='difftest', fresh_start=123 if tier == 'full' else None,
+                        **development_roles('difftest'))
         g.tools = {}
         with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
               patch('batch.dispatch', sequential),
@@ -464,13 +466,17 @@ class Receipts(unittest.TestCase):
         lane, argv = call.args
         self.assertEqual(lane, 'difftest')
         self.assertEqual(argv[1:4], [ROOT / 'tools/difftest.py', g.tmp / 'candidate/bin/kova', '--seeds=0..127'])
-        self.assertEqual(argv[4:], [f'--output={g.artifacts / "difftest/failures"}']
-                         + (['--verify-lowered'] if tier == 'full' else []))
+        self.assertEqual(argv[4:], [f'--output={g.artifacts / "difftest/failures"}', '--jobs=3']
+                         + (['--verify-lowered', '--fresh=123'] if tier == 'full' else ['--memory=0..63']))
         judge = call.kwargs['validate']
-        good = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
+        good = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; '\
+               '64 memory programs from seed 0, fast native = optimised native; 0 mismatches'
         if tier == 'full':
             self.assertTrue(any(judge([good])))
             good += '; lowered verification'
+            self.assertTrue(any(judge([good])))
+            good = good.replace('64 memory programs from seed 0', '20 memory programs from seed 123')
+        self.assertTrue(any(judge([good.replace('64 memory', '63 memory').replace('20 memory', '0 memory')])))
         self.assertTrue(any(judge([good, good.replace('0..127', '1..128')])))
         self.assertEqual(judge([good]), [None])
         self.assertTrue(any(judge([good.replace('0 mismatches', '1 mismatch')])))

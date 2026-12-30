@@ -114,11 +114,21 @@ def compiler(path, role):
     return digest, f'compiler: {role} {path.name} sha256={digest} version={version}'
 
 
+RECORDED = r'difftest: 128 seeds \(0\.\.127\), fast native = optimised native = recorded results; '
+DIFFTEST = RECORDED + '0 mismatches'
+
+
+def difftest(fresh=None, count=64):
+    if fresh is not None:
+        count = r'[1-9]\d*'
+    return RECORDED + f'{count} memory programs from seed {fresh or 0}, fast native = optimised native; 0 mismatches'
+
+
 def browser(sampled):
     """tools/browser_lane.py's parts: each one's verdict, by how its line starts."""
     return {'target cases: browser-wasm:': r'target cases: browser-wasm: \d+ passed, .+'
                                            + (r'; a sample: \d+ cases, .+' if sampled else ' not run'),
-            'difftest:': r'difftest: 128 seeds .+; 0 mismatches; for browser-wasm',
+            'difftest:': difftest(count=16) + '; for browser-wasm',
             'browser programs:': r'browser programs: 14 in chrome and firefox, 0 unlike native',
             'playground compiler:': r'playground compiler: ok in chrome and firefox, within size limit',
             'browser pages:': r'browser pages: 2 in chrome and firefox, 0 wrong',
@@ -352,7 +362,6 @@ def probes(lines, *, every=True, names=None, skipped=0):
     return None
 
 
-DIFFTEST = r'difftest: 128 seeds \(0\.\.127\), fast native = optimised native = recorded results; 0 mismatches'
 CHECK_DOCS = r'check_docs: [1-9]\d* files, [1-9]\d* blocks checked, 0 failed'
 OWNERSHIP = (r'fuzz: generator \S+, seeds (\d+)\.\.(\d+): ([1-9]\d*) programs, \d+ accepted '
              r'\([^\n]*\), 0 findings; \d+ CPU-s, \d+ s wall')

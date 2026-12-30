@@ -2728,6 +2728,15 @@ class TargetLane(unittest.TestCase):
         """The lines of a log that a lane's verdict sees: one that verdicts.SUMMARY leaves out never reaches it."""
         return [line for line in lines if verdicts.SUMMARY.match(line)]
 
+    def test_full_gives_the_lane_the_seeds_of_its_own_run(self):
+        for config, flags in (({'full': True, 'fresh_start': 7_000_000}, ['--fresh=7000000']), ({'fresh_start': None}, [])):
+            with self.subTest(config=config), TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+                g = Gate(Path(tmp), config, 'commit')
+                with patch.object(target_cases(), 'IN_PLACE_LANE', None), redirect_stdout(io.StringIO()), \
+                        patch.object(g, 'run', return_value=Step('linux-arm64', 'run', 1, 1, 1, [])) as run:
+                    target_lane(g, 'linux-arm64')
+                self.assertEqual([word for word in map(str, run.call_args.args[2]) if word.startswith('--fresh')], flags)
+
     def test_a_hosted_lane_needs_the_staged_pair_on_its_own_receipts(self):
         lane = 'linux-arm64'
         summary = ['target host: runner, Linux 7.0 aarch64, 4096-byte pages',
@@ -2750,7 +2759,8 @@ class TargetLane(unittest.TestCase):
                 self.assertEqual(g.verdicts[lane][0], verdict, lines)
                 self.assertTrue(g.used_candidate(lane))
 
-    difftest = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
+    difftest = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; '\
+               '64 memory programs from seed 0, fast native = optimised native; 0 mismatches'
 
     def test_passes_on_the_vm_verdict_and_skips_an_unreachable_mac(self):
         host = 'target host: lima-kova-arm64, Linux 7.3.8 aarch64, 4096-byte pages'

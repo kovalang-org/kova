@@ -547,11 +547,11 @@ for target in ('windows-x86_64', 'windows-arm64'):
     PASSES[target] = Pass(target, ('--mode=written-static', f'--target={target}'))
 
 
-def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candidate=None):
+def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candidate=None, fresh=None):
     """On the target's machine, in its checkout, after remote_run.py built the development compiler: run the lane,
     print the host, the case rows and the verdict of each other part. The exit status: 0 when every part but the
     cases passed (the caller judges those). `selected`: --filter's `split_filter`, if any;
-    `sampled`: each pass runs its sample (`pass_sample`) alone, the rest whole. `candidate`: the installed `kova` to
+    `sampled`: each pass runs its sample (`pass_sample`) alone, the rest whole. `fresh`: the first of difftest's fresh seeds. `candidate`: the installed `kova` to
     test, with its `kova-threads`, instead of kova-out/compiler's."""
     native = NATIVE[target]
     case_words, probe_words, _ = selected or ((), (), None)
@@ -624,7 +624,8 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
         if not filtered:
             with part('difftest'):
                 ok &= subprocess.run([sys.executable, str(ROOT / 'tools/difftest.py'), kova,
-                                      f'--seeds={DIFFTEST_SEEDS}', f'--output={Path(scratch) / "difftest"}'],
+                                      f'--seeds={DIFFTEST_SEEDS}', f'--output={Path(scratch) / "difftest"}',
+                                      f'--fresh={fresh}' if fresh is not None else '--memory=0..63'],
                                      cwd=ROOT).returncode == 0
         if native.units and not filtered:
             with part('units'):
@@ -796,7 +797,7 @@ def cross_links(host, probe_words):
     return any(needed in p.links for p in load_probe_runner().discover(PROBES, ','.join(probe_words)))
 
 
-def remote(lane, report, *, tls=False, first=False, selected=None, sampled=False, candidate=None):
+def remote(lane, report, *, tls=False, first=False, selected=None, sampled=False, candidate=None, fresh=None):
     """Run the lane on the target's machine on HEAD's commit; write its rows to `report` and check them.
     `selected`: --filter's `split_filter`,
     if any; `sampled`: each pass over its sample (`pass_sample`), judged on those cases alone;
@@ -806,6 +807,7 @@ def remote(lane, report, *, tls=False, first=False, selected=None, sampled=False
     words = list(dict.fromkeys([*case_words, *probe_words]))
     native = ['tools/target_cases.py', 'native', remote.target, *(['--tls'] if tls else []),
               *([f'--filter={",".join(words)}'] if words else []), *(['--sample'] if sampled else []),
+              *([f'--fresh={fresh}'] if fresh is not None else []),
               *(['--kova', str(candidate)] if candidate else [])]
     # In place, use all the machine's CPUs (through remote_run.py, the shared Mac's `share`).
     command = ([sys.executable, *native, f'--jobs={os.cpu_count() or 1}'] if lane == IN_PLACE_LANE else
@@ -903,6 +905,7 @@ def main(argv=None):
         command.add_argument('--sample', action='store_true', help='each pass over a fixed sample of its runnable '
                                                                    f'cases, {TARGET_SAMPLE_PER_SUBJECT} a subject; '
                                                                    'the rest whole')
+        command.add_argument('--fresh', type=int, metavar='SEED', help="run difftest's fresh memory programs, from SEED")
     args = p.parse_args(argv)
     if args.command != 'check' and args.sample and args.filter:
         p.error('--sample and --filter: one or the other')
@@ -918,13 +921,13 @@ def main(argv=None):
         if args.kova and args.lane != IN_PLACE_LANE:
             p.error("--kova: only on the lane's own machine")
         return remote(args.lane, args.report, tls=args.tls, first=args.first, selected=selected,
-                      sampled=args.sample, candidate=args.kova)
+                      sampled=args.sample, candidate=args.kova, fresh=args.fresh)
     if not args.kova and DEV_COMPILER.is_file():
         # Name the install to every check, as the gate does with `--kova`: a check that runs a copy of `kova` then
         # finds the original's runtime and std, whose files this install pins by identity.
         import verify_switch
         os.environ.update(verify_switch.runtime(ROOT, DEV_COMPILER.with_name('kova-runtime').resolve(strict=True).parents[1]))
-    return run_native(args.target, args.jobs, args.tls, selected, args.sample, args.kova)
+    return run_native(args.target, args.jobs, args.tls, selected, args.sample, args.kova, args.fresh)
 
 
 if __name__ == '__main__':

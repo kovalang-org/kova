@@ -58,8 +58,8 @@ class Reuse(unittest.TestCase):
     def test_an_equal_plan_that_passed_in_main_is_reused(self):
         main_run(self.main)
         taken = reuse(config('full'), self.main)
-        # Not the cases, difftest or checking-heap: full also verifies each lowered body in them.
-        self.assertEqual(set(taken['lanes']), {'kova-check', 'check-docs', 'core', 'linux-arm64', 'c-table-parity'})
+        # The arm64 lanes and difftest run fresh seeds; the case lanes also verify each lowered body.
+        self.assertEqual(set(taken['lanes']), {'kova-check', 'check-docs', 'core', 'c-table-parity'})
         self.assertEqual(set(taken['lanes'].values()), {2.0})
         self.assertEqual((taken['directory'], taken['receipts']), (str(self.main), str(
             next(self.main.glob('runs/run-*')).relative_to(self.main))))
@@ -118,7 +118,7 @@ class Reuse(unittest.TestCase):
         # The ordinary pass writes one file and checks the inventory.
         for lane in ('kova-check', 'cases', 'cases-diagnostics', 'case-classes', 'case-containment'):
             self.assertNotIn(lane, reused)
-        self.assertEqual(reused, {'check-docs', 'core', 'linux-arm64', 'c-table-parity'})
+        self.assertEqual(reused, {'check-docs', 'core', 'c-table-parity'})
 
     @patch('batch.verify_lowered', return_value=True)  # equal case checks in both tiers lend the case rows too
     def test_batch_takes_main_verdicts_receipts_and_kept_outputs(self, _):
@@ -184,7 +184,7 @@ class DryRun(unittest.TestCase):
             root = Path(tmp)
             builder = {'manifest': 'pin', 'darwin': os.environ.get('DARWIN_MANIFEST')}
             main_run(root / 'main' / SHA, options=dict(development_roles(None), builder=builder))
-            with (patch.object(seed_build, 'main_builder', return_value=builder),
+            with (patch.dict('os.environ', GITHUB_RUN_ID='7'), patch.object(seed_build, 'main_builder', return_value=builder),
                   patch.object(t, 'receipt_root', return_value=root), patch.object(t, 'commit', return_value=SHA),
                   patch.object(t, 'ancestor', return_value=True), patch.object(t, 'green_base', return_value='b' * 40),
                   patch.object(t, 'changes', side_effect=lambda base, **_: Diff(PATHS, base=base))):
@@ -199,10 +199,11 @@ class DryRun(unittest.TestCase):
         lines = outputs['full']
         self.assertIn('  reuse core                reused from main cccccccccccc (2 CPU-s)', lines)
         # full's lowered verification makes these other checks than main's.
-        self.assertIn('  run   difftest            seeds 0..127 against the recorded results; lowered verification', lines)
+        self.assertIn('  run   difftest            seeds 0..127 against the recorded results, then five minutes of memory programs from '
+                      'seed 7000000; lowered verification', lines)
         for lane in ('cases', 'cases-diagnostics'):
             self.assertTrue(any(line.startswith(f'  run   {lane} ') for line in lines))
-        self.assertEqual(lines[-1], '  reused: 6 lanes passed in main cccccccccccc, 12 CPU-s of its run')
+        self.assertEqual(lines[-1], '  reused: 5 lanes passed in main cccccccccccc, 10 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
 
