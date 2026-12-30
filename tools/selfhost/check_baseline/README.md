@@ -52,7 +52,9 @@ Updated 129 fixture digests after verifying the old digests, names, modes and li
 
 Retired `tooling/err_format_first_line` and `tooling/err_apply_in_copy`: the first intentionally leaves code unformatted and the second records a repaired file whose comment now breaks elsewhere.
 
-The retained checks cover 459 cases.
+Retired `encoding/err_embedded_decode_alias_fix`: its signatures named serde types by their full paths, which now require the imported name.
+
+The retained checks cover 458 cases.
 
 ## Reading the index
 
@@ -61,11 +63,11 @@ The retained checks cover 459 cases.
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 13 |
-| Default release check | 37 | 400 |
+| Default release check | 37 | 399 |
 | Formatter writes | 16 | 0 |
-| Format probe | 450 | 0 |
+| Format probe | 449 | 0 |
 
-All 506 equality results and 413 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 505 equality results and 412 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 

@@ -100,6 +100,109 @@ fn std_only_type(
     return true
 }
 
+fn (c: mut Rules)->aliased_type_error(at: u32, name: String, split: usize) !tables::BodyError {
+    let path: String = name[..<split]
+    let member: String = name[(split + 2)..]
+    let scope: tables::FileScope = c.input.scope
+    let types: tables::TypeStore = c.input.types
+    var m: ?u32 = null
+    // When both imports use aliases, the first module with this last name need not declare the
+    // type. Don't guess if more than one does.
+    for b in scope.bindings() {
+        if types.module_last(b.module) != path || try c.type_index("${b.name}::${member}") == null {
+            continue
+        }
+        if m != null {
+            c.diags->add(
+                c.src,
+                at,
+                "module-path",
+                "more than one imported module declares `${member}`",
+                "write `${scope.binding(m) ?? path}::${member}` or `${b.name}::${member}`",
+            )
+            return
+        }
+        m = b.module
+    }
+    if m == null {
+        c.diags->add(
+            c.src,
+            at,
+            "unknown-type",
+            "no imported module named `${path}` declares `${member}`",
+            "check the type's name and write the alias from its import before `::`",
+        )
+        return
+    }
+    type_qualifier_error(c.src, scope, types, at, name, split, m, mut c.diags)
+}
+
+fn type_qualifier_error(
+    src: diag::Source,
+    scope: tables::FileScope,
+    types: tables::TypeStore,
+    at: u32,
+    name: String,
+    split: usize,
+    imported: ?u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let path: String = name[..<split]
+    let member: String = name[(split + 2)..]
+    let first: ?usize = path.index_of("::")
+    var m: ?u32 = imported
+    if m == null {
+        m = types.find_module(path)
+    }
+    if m == null {
+        diags->add(
+            src,
+            at,
+            "unknown-module",
+            "there is no module `${path}`",
+            types.near_modules(path),
+        )
+        return
+    }
+    let full: String = types.module_path(m)
+    if (
+        std_only_type(full, src, at, member, true, mut diags)
+        || foreign_module(src, types, m, at, mut diags)
+    ) {
+        return
+    }
+    let message: String
+    var bind = tables::FixModule{ name: "", .. }
+    let written: String
+    if types.source_module(src) == m {
+        message = "a type or interface of this module is written without `${path}::`"
+        written = member.clone()
+    } else {
+        bind = scope.fix_module(types, full)
+        message = "a type or interface uses the module's import name `${bind.name}`, not `${path}`"
+        written = "${bind.name}::${member}"
+    }
+    let fix = "write `${written}`${bind.hint()}"
+    if (
+        src.source_index != scope.source_index
+        || usize(at) > src.text.len()
+        || !src.text[usize(at)..].starts_with(name)
+    ) {
+        diags->add(src, at, "module-path", own message, own fix)
+        return
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: at, end: at + u32(name.len()), text: own written, .. })
+    if bind.import_line != null {
+        pieces->push(scope.import_piece(src, bind.import_line))
+    }
+    var unused = ""
+    if first != null && path[..<first] != bind.name {
+        unused = scope.drop_unused_parent(src, at, path[..<first], mut pieces)
+    }
+    diags->add_edit(src, at, "module-path", own message, "${fix}${unused}", own pieces)
+}
+
 fn (c: mut Rules)->module_type(
     at: u32,
     name: String,
@@ -147,6 +250,23 @@ fn (c: mut Rules)->module_type(
         }
         return null
     }
+    let tail: String = name[(k + 2)..]
+    let last: ?usize = tail.last_index_of("::")
+    if last != null {
+        if diagnostics != RulesNameDiagnostics.Speculative {
+            type_qualifier_error(
+                c.src,
+                c.input.scope,
+                c.input.types,
+                at,
+                name,
+                k + 2 + last,
+                null,
+                mut c.diags,
+            )
+        }
+        return checked::ERR
+    }
     let head: String = name[..<k]
     if c.input.scope.import_error_covers(head) {
         return checked::ERR
@@ -188,7 +308,14 @@ fn (c: mut Rules)->module_type(
     if head != "std" {
         let written: String = name[..<(name.index_of("<") ?? name.len())]
         let m: ?u32 = c.input.scope.lookup(c.input.types, head)
-        let imported: bool = m != null && c.input.scope.imported(m)
+        let binding: ?String = c.input.scope.binding(m)
+        if binding != null && binding != head {
+            if diagnostics != RulesNameDiagnostics.Speculative {
+                try c->aliased_type_error(at, name, k)
+            }
+            return checked::ERR
+        }
+        let imported: bool = binding != null
         var dotted: bool = false
         var added: bool = false
         if !imported {
@@ -252,24 +379,23 @@ fn (c: mut Rules)->module_type(
         if slot_id != null {
             return null
         }
-        let last: String = name[(k + 2)..]
-        if c.input.types.module_erred_in(m, last) {
+        if c.input.types.module_erred_in(m, tail) {
             return checked::ERR
         }
-        if c->js_unknown_type(at, m, last) {
+        if c->js_unknown_type(at, m, tail) {
             return checked::ERR
         }
-        var near = tables::Nearest.of(last)
+        var near = tables::Nearest.of(tail)
         try c->near_module_types(mut near, m)
         tables::report(
             mut c.diags,
             c.src,
             at,
             "unknown-type",
-            "`${path}` has no type `${last}`",
+            "`${path}` has no type `${tail}`",
             near.fix(),
         )
-        c.diags->suggest_std(path, last)
+        c.diags->suggest_std(path, tail)
         return checked::ERR
     }
     if !c.input.scope.imported(tables::ROOT_MODULE) && report_missing {

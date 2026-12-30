@@ -115,6 +115,13 @@ pub fn remove_import(src: diag::Source, at: u32, pieces: []diag::Piece) RulesRem
     var end: u32 = span[1]
     let text: String = file[usize(start)..<usize(end)]
     let line: String = text[..<(text.index_of("\n") ?? text.len())]
+    let comment: ?usize = line.index_of("//")
+    if comment != null {
+        return RulesRemovedImport{
+            piece: diag::Piece{ start: start, end: start + u32(comment), text: "", .. },
+            line: line[..<comment].trim_end().clone(),
+        }
+    }
     let alone: bool = start == 0 || (start >= 2 && file[usize(start - 2)] == '\n')
     if usize(end) < file.len() && file[usize(end)] == '\n' {
         if !alone {
@@ -144,7 +151,6 @@ pub fn (scope: FileScope).left_unused(src: diag::Source, pieces: mut List<diag::
         if b.module == ROOT_MODULE {
             continue
         }
-        let at: u32 = b.at
         let bind: String = b.name
         let uses: List<usize> = import_use_offsets(src.text, bind)
         if uses.len() == 0 {
@@ -173,11 +179,56 @@ pub fn (scope: FileScope).left_unused(src: diag::Source, pieces: mut List<diag::
         if written {
             continue
         }
-        let removal: RulesRemovedImport = remove_import(src, at, pieces)
-        pieces->push(own removal.piece)
-        return ", and remove `${removal.line}`: nothing else in this file uses `${bind}`"
+        return b.remove_unused(src, mut pieces)
     }
     return ""
+}
+
+// A whole path such as `std::http::Request` can be the file's only use of `std`. Count code
+// (including interpolations), not comments, strings or imports of submodules.
+pub fn (scope: FileScope).drop_unused_parent(
+    src: diag::Source,
+    at: u32,
+    parent: String,
+    pieces: mut List<diag::Piece>,
+) String {
+    let module: ?u32 = scope.import_named(parent)
+    if module == null {
+        return ""
+    }
+    let binding: ?Binding = scope.bound(module)
+    if binding == null {
+        return ""
+    }
+    let tokens: List<lexer::Token> = lexer::code_tokens(src.text)
+    var prev = lexer::Tag.Eof
+    for i, t in tokens {
+        if t.tag == lexer::Tag.Newline {
+            continue
+        }
+        let qualified: bool = prev == lexer::Tag.KwImport || prev == lexer::Tag.ColonColon
+        prev = t.tag
+        if qualified || t.tag != lexer::Tag.Ident || t.start == at {
+            continue
+        }
+        if src.text[usize(t.start)..<usize(t.end)] != parent {
+            continue
+        }
+        var j: usize = i + 1
+        for j < tokens.len() && tokens[j].tag == lexer::Tag.Newline {
+            j += 1
+        }
+        if j < tokens.len() && tokens[j].tag == lexer::Tag.ColonColon {
+            return ""
+        }
+    }
+    return binding.remove_unused(src, mut pieces)
+}
+
+fn (b: Binding).remove_unused(src: diag::Source, pieces: mut List<diag::Piece>) String {
+    let removal: RulesRemovedImport = remove_import(src, b.at, pieces)
+    pieces->push(own removal.piece)
+    return ", and remove `${removal.line}`: nothing else in this file uses `${b.name}`"
 }
 
 fn import_use_offsets(text: String, bind: String) List<usize> {

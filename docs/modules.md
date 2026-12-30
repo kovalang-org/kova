@@ -34,7 +34,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 
 ## Imports
 
-- `import std::path` binds the last segment: write `path::clean`, not `std::path::clean` (`module-path`).
+- `import std::path` binds the last segment: write `path::clean`, not `std::path::clean` (`module-path`). Types and interfaces follow the same rule: `import std::http` gives `http::Request`, and `import std::serde` gives `implements serde::Serialize`.
 - Imports go at the top of each file and apply to that file only. An unused import is a warning in dev and an error with `--release` (`unused-import`).
 - Rejected: `import std::testing::expect` (`import-member`), `import std::fs::*` (`import-names`), `import ./util` (`import-path`), `use` (`use-import`), `pub import` (`misplaced-pub`: no re-exports).
 - `as` is allowed only when two imports in the file share a last segment: `import shop::old::util as old_util` (else `import-alias`). `std::ptr` and `c` never take an alias.
