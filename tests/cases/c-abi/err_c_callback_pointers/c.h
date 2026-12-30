@@ -1,0 +1,17 @@
+struct item { int n; };
+typedef int *(*hook)(const int *);
+void take(hook f);
+short *width(const int *);
+unsigned *sign(const int *);
+struct item *other(const int *);
+int *param(const struct item *);
+const int *readonly(const int *);
+int *write_arg(int *);
+int *by_value(struct item);
+int *more(const int *, int);
+int *less(void);
+int *vary(const int *, ...);
+int * __attribute__((ms_abi)) special(const int *);
+void *start(void *);
+void launch(void *(*entry)(void *), void *ctx);
+void both(void *(*entry)(void *), void (*visit)(void *), void *ctx);
