@@ -279,10 +279,12 @@ fn test_check(g: mut Graph, p: mut Payloads, pass: BlockId, pred: Predicate, mes
             relayed: false,
         },
     )
-    let text: core::Run<u8> = p->add_data(message)
-    let error_: core::PanicId = p->add_panic(
-        core::PanicRow{ site: site, reason: core::PanicReason.Message{ text: text } },
-    )
+    let reason: core::PanicReason
+    match pred {
+        Predicate.Index => reason = core::PanicReason.Index{ pair: pred.pair }
+        _ => reason = core::PanicReason.Message{ text: p->add_data(message) }
+    }
+    let error_: core::PanicId = p->add_panic(core::PanicRow{ site: site, reason: reason })
     g->end(Term.Panic{ payload: error_ })
 }
 
@@ -428,20 +430,41 @@ test "speculation leaves memory, trapping and expensive select arms conditional"
     }
 }
 
-fn counted_rewrite(ty: Lane, step: u64, p: mut Payloads) Graph {
+enum CountedForm implements std::Equality {
+    Plain,
+    Nested,
+    CheckedIndex,
+    WrappingIndex,
+}
+
+fn counted_rewrite(ty: Lane, step: u64, limit: ?u64, form: CountedForm, p: mut Payloads) Graph {
     var g = Graph.new(NATIVE)
     g->start([ty, Lane.Ptr])
     let zero: ValueId = g->emit(ty, Op.Iconst{ bits: 0 })
+    var bound: ValueId = TEST_COND
+    if limit != null {
+        bound = g->emit(ty, Op.Iconst{ bits: limit })
+    }
     let header: BlockId = g->block([ty, ty])
-    let body: BlockId = g->block([])
+    var body: BlockId = g->block([])
     let exit: BlockId = g->block([])
     let seed: core::Run<ValueId> = p->add_values([zero, zero])
     g->end(Term.Jump{ to: header, args: seed })
     g->begin(header)
     let i = ValueId{ index: g.basic(header).params.start }
     let total = ValueId{ index: i.index + 1 }
-    let more: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [i, TEST_COND] })
+    let more: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [i, bound] })
     g->end(Term.Branch{ cond: more, yes: body, no: exit })
+    if form == CountedForm.Nested {
+        g->begin(body)
+        let again: ValueId = g->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [i, TEST_COND] },
+        )
+        let work: BlockId = g->block([])
+        g->end(Term.Branch{ cond: again, yes: body, no: work })
+        body = work
+    }
     g->begin(body)
     let sum_block: BlockId = g->block([])
     let pitch: ValueId = g->emit(ty, Op.Iconst{ bits: 7 })
@@ -449,7 +472,10 @@ fn counted_rewrite(ty: Lane, step: u64, p: mut Payloads) Graph {
     let index: ValueId = lane_binary(mut g, ty, Arithmetic.Add, row, i)
     let varying: ValueId = lane_binary(mut g, ty, Arithmetic.Mul, total, pitch)
     let other: ValueId = lane_binary(mut g, ty, Arithmetic.Add, varying, i)
-    let pair: [2]ValueId = [index, other]
+    var pair: [2]ValueId = [index, other]
+    if form == CountedForm.CheckedIndex {
+        pair = [row, i]
+    }
     test_check(
         mut g,
         mut p,
@@ -462,6 +488,16 @@ fn counted_rewrite(ty: Lane, step: u64, p: mut Payloads) Graph {
         ty,
         Op.Arithmetic{ kind: Arithmetic.Add, pair: pair, checked_at: body, overflow_at: null },
     )
+    if form == CountedForm.CheckedIndex || form == CountedForm.WrappingIndex {
+        let length: ValueId = g->emit(ty, Op.Iconst{ bits: 64 })
+        let pass: BlockId = g->block([])
+        var at: ValueId = index
+        if form == CountedForm.CheckedIndex {
+            at = sum
+        }
+        test_check(mut g, mut p, pass, Predicate.Index{ pair: [at, length] }, "index")
+        g->begin(pass)
+    }
     let by: ValueId = g->emit(ty, Op.Iconst{ bits: step })
     let next: ValueId = lane_binary(mut g, ty, Arithmetic.Add, i, by)
     g->end(Term.Jump{ to: header, args: p->add_values([next, sum]) })
@@ -470,9 +506,37 @@ fn counted_rewrite(ty: Lane, step: u64, p: mut Payloads) Graph {
     return g
 }
 
+fn short_rewrite(limit: ?u64, form: CountedForm) bool!core::Fault {
+    var p = Payloads.new()
+    let g: Graph = counted_rewrite(WORD, 1, limit, form, mut p)
+    var ix = Index.new()
+    try g.verify_local(p, core::Signature{ inputs: 2, result: WORD }, [], mut ix)
+    for b in ix.rpo() {
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Jump => {
+                if ix.dominates(term.to, b) {
+                    return short_counter(g, p, ix, term.to, b)
+                }
+            }
+            _ => {}
+        }
+    }
+    panic("missing counted loop")
+}
+
+test "only small bounded loops can forgo a browser tier entry" {
+    testing::expect(try short_rewrite(64, CountedForm.Plain))
+    testing::expect(!(try short_rewrite(65, CountedForm.Plain)))
+    testing::expect(!(try short_rewrite(null, CountedForm.Plain)))
+    testing::expect(!(try short_rewrite(64, CountedForm.Nested)))
+    testing::expect(try short_rewrite(null, CountedForm.CheckedIndex))
+    testing::expect(!(try short_rewrite(null, CountedForm.WrappingIndex)))
+}
+
 fn test_unroll(ty: Lane, step: u64) ?Graph!core::Fault {
     var p = Payloads.new()
-    let g: Graph = counted_rewrite(ty, step, mut p)
+    let g: Graph = counted_rewrite(ty, step, null, CountedForm.Plain, mut p)
     var ix = Index.new()
     let sig = core::Signature{ inputs: 2, result: ty }
     try g.verify_local(p, sig, [], mut ix)

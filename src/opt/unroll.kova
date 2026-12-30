@@ -1004,3 +1004,42 @@ fn (u: mut Unroll)->write_unrolled(
     }
     w.g->end(Term.Jump{ to: w.m.block(l.header), args: p->add_values(args[0..<args.len()]) })
 }
+
+// In a browser a call can give a long loop another chance to run in a faster tier. A short loop,
+// like copying the tail of a 64-byte block, need not cost a call on every block. Use the unroller's
+// screen for work per step, no inner loop or call, and an unsigned unit step.
+const SHORT_TRIPS: u64 = 64
+
+fn short_counter(g: Graph, p: Payloads, ix: Index, header: BlockId, latch: BlockId) bool {
+    var u = Unroll.new()
+    u->find(g, p, ix, header, latch)
+    if u.loops.len() == 0 {
+        return false
+    }
+    let counter = ValueId{ index: g.basic(header).params.start + u.loops[0].counter }
+    // Every completed iteration passes this test. An array check on `offset + i` counts too: a
+    // checked unsigned sum is at least i. A wrapping sum says nothing about i.
+    let facts: core::Facts = core::Facts.at(g, p, ix, latch)
+    for t in facts.tests[0..<facts.len] {
+        if !t.strict || (ix.constant(g, t.bound) ?? u64.MAX) > SHORT_TRIPS {
+            continue
+        }
+        if t.value == counter {
+            return true
+        }
+        let op: ?Op = ix.op(g, t.value)
+        match op {
+            Op.Arithmetic => {
+                if (
+                    op.kind == Arithmetic.Add
+                    && op.checked_at != null
+                    && (op.pair[0] == counter || op.pair[1] == counter)
+                ) {
+                    return true
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
