@@ -1923,6 +1923,17 @@ static void panic_nested_main(const char *how) {
 }
 
 static void test_panics(void) {
+    // An unaligned release record at the very end of its section. The distance and the
+    // column take two bytes, the greatest line five, and the last byte is the greatest that ends a number.
+    static const unsigned char places[] = {
+        'f', 0, [129] = 0xff, 0x81, 1, 0xff, 0xff, 0xff, 0xff, 15, 0xff, 127,
+    };
+    const char *at = (const char *)places + 129;
+    char digits[KOVA_POSITION_BYTES];
+    const struct kova_sys_part pos = kova_position(&at, digits);
+    const char want[] = ":4294967295:16383";
+    CHECK(at == (const char *)places && pos.n == sizeof want - 1 && memcmp(pos.p, want, pos.n) == 0);
+
     char root[512], note[600], none[600], got[4096];
     folder_new(root, sizeof root);
     snprintf(note, sizeof note, "%s/note", root);
