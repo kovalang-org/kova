@@ -291,6 +291,45 @@ test "a lane receipt names the exact items pointer and checked count" {
     testing::expect(b.refused())
 }
 
+// A home given up for this call. The body's own copy of it can't be reached through its address, so
+// that may be handed on. A home that is the variable itself may not: who gets it may write there.
+test "an owned home handed on holds its bytes only if it isn't the body's variable" {
+    for copied in [false, true] {
+        var b = ProofGraph.of([Lane.Ptr, Lane.Ptr, WORD])
+        let field: ValueId = b->address(INPUT_A, 24)
+        let count_at: ValueId = b->address(field, 8)
+        let count: ValueId = b.g->read_at(WORD, count_at, 0)
+        let items: ValueId = b.g->read_at(Lane.Ptr, field, 0)
+        let guard: BlockId = b->index_check(INPUT_C, count)
+        let offset: ValueId = b->math(Arithmetic.Mul, [INPUT_C, b->word(8)], null)
+        let pointer: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, offset] })
+        let step: usize = b.g.insts.len()
+        b.g->write_at(INPUT_B, 0, INPUT_C)
+        b.g->read_at(WORD, pointer, 0)
+        b->ret()
+        b.g->add_item(descriptor(pointer, guard, field))
+        testing::expect(b.refused())
+        var home: InputHome = input_home(40, false, false)
+        home.own_ = true
+        home.copied = copied
+        b.g->add_home(home)
+        try b.expect_read_only(true)
+        testing::expect(!b.refused())
+        for through in [INPUT_A, field, count_at] {
+            b->restore(step, INPUT_B, through)
+            try b.expect_read_only(copied)
+            testing::expect(b.refused() != copied)
+            let args: Run<ValueId> = b.p->add_values([through])
+            let call: CallId = b.p->add_call(CallRow{ callee: 3, args: args, .. })
+            b.g.insts[step].op = Op.Call{ call: call }
+            try b.expect_read_only(copied)
+            b->restore(step, through, INPUT_C)
+            try b.expect_read_only(false)
+            testing::expect(b.refused())
+        }
+    }
+}
+
 test "a view's descriptor may be read early only inside the view and while nothing writes through it" {
     var b = ProofGraph.of([Lane.Ptr, Lane.Ptr, WORD])
     // A list 24 bytes into the viewed record.
