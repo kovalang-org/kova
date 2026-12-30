@@ -19,12 +19,18 @@ HERE = Path(__file__).resolve().parent
 APP = 'org.kova.HttpsProbe'
 
 
-def build(kova, work, leaf):
+def library(kova, work, mode, *, activity=False):
     (work / 'src').mkdir()
     (work / 'kova.toml').write_text('name = "probe"\nversion = "0.1.0"\n')
     shutil.copy(HERE / 'https.kova', work / 'src/lib.kova')
-    output(kova, 'build', '--target=ios-arm64', cwd=work)
-    framework = work / 'kova-out/ios-arm64/dev/Kova_probe.xcframework/ios-arm64-simulator'
+    if activity:
+        shutil.copy(HERE / 'activity.kova', work / 'src')
+    output(kova, 'build', '--target=ios-arm64', *(['--release'] if mode == 'release' else []), cwd=work)
+    return work / f'kova-out/ios-arm64/{mode}/Kova_probe.xcframework'
+
+
+def build(kova, work, leaf):
+    framework = library(kova, work, 'dev') / 'ios-arm64-simulator'
     app = work / 'Probe.app'
     app.mkdir()
     (app / 'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier=APP, CFBundleExecutable='Probe',
@@ -54,55 +60,55 @@ def certificate(work, name, issuer=None, ca=False, expired=False, aia=None):
     return ssl.PEM_cert_to_DER_cert((work / (name+'.pem')).read_text())
 
 
+def serve(work, stack, name=None, *, hits=None, body=b'ok'):
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 256
+
+        def handle_error(self, *args):
+            pass  # A client that refuses the certificate hangs up.
+
+        def get_request(self):
+            request = super().get_request()
+            if not name:
+                hits.append('connect')
+            return request
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if hits is not None:
+                hits.append(self.path)
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = stack.enter_context(Server(('127.0.0.1', 0), Handler))
+    if name:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(work / (name+'.pem'), work / (name+'.key'))
+        # Shake hands on each request's thread, so that many clients check the server at once.
+        server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return ('https' if name else 'http')+'://127.0.0.1:'+str(server.server_port)+'/'
+
+
 def run(kova, work, stack):
     hits = []
-
-    def serve(name=None, body=b'ok'):
-        class Server(ThreadingHTTPServer):
-            request_queue_size = 256
-
-            def handle_error(self, *args):
-                pass  # A client that refuses the certificate hangs up.
-
-            def get_request(self):
-                request = super().get_request()
-                if not name:
-                    hits.append('connect')
-                return request
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if not name:
-                    hits.append(self.path)
-                self.send_response(200)
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        server = stack.enter_context(Server(('127.0.0.1', 0), Handler))
-        if name:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(work / (name+'.pem'), work / (name+'.key'))
-            # Shake hands on each request's thread, so that many clients check the server at once.
-            server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-        Thread(target=server.serve_forever, daemon=True).start()
-        stack.callback(server.shutdown)
-        return ('https' if name else 'http')+'://127.0.0.1:'+str(server.server_port)+'/'
-
     root = work / 'root.der'
     root.write_bytes(certificate(work, 'root', ca=True))
-    monitor = serve(body=certificate(work, 'intermediate', 'root', ca=True))
+    monitor = serve(work, stack, hits=hits, body=certificate(work, 'intermediate', 'root', ca=True))
     certificate(work, 'missing', 'intermediate', aia=monitor+'issuer.der')
     app = build(kova, work, certificate(work, 'valid', 'root'))
     certificate(work, 'expired', 'root', expired=True)
-    good, expired, missing = serve('valid'), serve('expired'), serve('missing')
+    good, expired, missing = (serve(work, stack, n) for n in ('valid', 'expired', 'missing'))
     # Same leaf, this time with its issuer. Serve it only after checking the missing case.
     with (work / 'missing.pem').open('ab') as chain:
         chain.write((work / 'intermediate.pem').read_bytes())
-    complete = serve('missing')
+    complete = serve(work, stack, 'missing')
     with simulator() as device:
         output('xcrun', 'simctl', 'install', device, app)
 

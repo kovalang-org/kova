@@ -34,6 +34,15 @@ class Exceptions(unittest.TestCase):
             self.assertEqual(len(tc.judge('android-arm64', report, expected, set(report))), count)
         self.assertTrue(tc.judge('android-arm64', rows(c='decline'), expected, {'c'}))
 
+    def test_ios_exception_requires_the_single_expected_failure(self):
+        expected = tc.parse_exceptions('fail a: run: closed pipe')
+        for status, reason, count, ok in [('pass', None, 0, False), ('fail', None, 0, False),
+                                          ('fail', 'run: cut', 1, False), ('fail', 'run: closed pipe', 2, False),
+                                          ('fail', 'run: closed pipe', 1, True)]:
+            report = rows(a=status)
+            report['a']['written_static'] = dict(mismatch=reason, actions=dict(failed=count))
+            self.assertEqual(not tc.judge('ios-arm64', report, expected, {'a'}), ok)
+
     def test_only_exceptions_with_reasons(self):
         exceptions = tc.parse_exceptions('# header\nfail c: no traces yet\neither d: depends on permissions\n')
         self.assertEqual(exceptions.names(), {'c', 'd'})

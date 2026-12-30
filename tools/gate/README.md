@@ -437,6 +437,21 @@ Use `android-x86_64` for an x86-64 image. Add `--filter==hello,=console` for jus
 
 The case pass compares runs and tests with `expected.txt`, not host-specific overrides. Only the internal runner can build an Android program. One `adb shell` call carries its executable, working files and standard input. Commands of a case share a temporary directory on the device. Host sanitizer variants and desktop C hosts don't run there. [Android exceptions](../../tests/targets/android.txt) apply to both architectures, with [additional failures on x86-64](../../tests/targets/android-x86_64.txt). A listed failure that passes or a new failure makes the job fail.
 
+#### iOS
+
+Run this by hand on an Apple silicon Mac: the corpus took under 17 minutes there, while two hosted trials got no runner and another timed out after 90 minutes.
+
+Use Xcode with an iPhone simulator runtime (iOS 17.4 or newer), Homebrew `lld` and `openssl@3`. For Xcode 26, prefix the first command with `PATH="$(brew --prefix llvm)/bin:$PATH"` for the browser runtime: Apple's clang there lacks wasm32.
+
+```sh
+python3.11 tools/dev_compiler.py
+OPENSSL="$(brew --prefix openssl@3)/bin/openssl" python3.11 tools/ios_lane.py cases.jsonl
+```
+
+The lane builds missing iOS runtimes beside the development compiler and creates and deletes its own iPhone on the newest available iOS. Add `--filter==hello,=console` to narrow the case pass. The installed Swift app runs in both modes even with a filter. It fetches from a local HTTPS server (the test root goes only into the disposable simulator), writes a file in a task, keeps a loopback connection open while Settings covers the app, then resumes in the same process. It must read the file, transfer a byte, cancel a pending read and leave the expected panic text in its container.
+
+Only the internal runner can build programs. `simctl spawn` shares the Mac's working files, not the installed app's sandbox. Each child takes the original standard streams over a local socket and reports its start separately from its output. The pass checks the launch counts against `expected.txt` and judges the report against the original cases. [iOS exceptions](../../tests/targets/ios-arm64.txt) name the exact refusal, SDK diagnostic or failing command and output. A new failure or an exception that passes fails the job.
+
 #### Windows
 
 A whole `full` dispatch includes both Windows targets. To run just the runtime and cases for one target use `gh workflow run tests.yml -f only=windows-arm64` or `-f only=windows-x86_64` (`--ref BRANCH` for a branch, `-f at=COMMIT` for another commit). `only=windows-runtime` or `only=windows-cases` selects one lane on both targets. [windows-programs.yml](../../.github/workflows/windows-programs.yml) builds programs on Linux, with the commit's development compiler, runs them on `windows-2025` (x86-64) or `windows-11-arm` (arm64) with [windows_run.py](../windows_run.py), then judges them on Linux ([windows_lane.py](../windows_lane.py) or [windows_cases.py](../windows_cases.py)). Windows gets just the programs and its script. The runtime takes about 6 minutes.

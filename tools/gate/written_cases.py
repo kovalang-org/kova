@@ -124,7 +124,7 @@ def target_refusal(code, output, later=None):
         return
     errors = re.finditer(rb'^(?:[^:\n]+:\d+:\d+: )?(error(?:\[[-\w]+\])?: [^\n]*)', output, re.M)
     first = next(errors, None)
-    if first and re.match(rb'error\[package-target\]: `--target=android-(?:arm64|x86_64)` names a target this package is not for:', first[1]):
+    if first and re.match(rb'error\[package-target\]: `--target=(?:android-(?:arm64|x86_64)|ios-arm64)` names a target this package is not for:', first[1]):
         raise Decline(first[0].decode(errors='replace'))
     if first and re.fullmatch(rb"error\[(?:not-supported|target-limit|target-lacks|not-built)\]: .*"
                               rb"|error\[c-header\]: '.+' not found", first[1]):
@@ -189,7 +189,7 @@ class Written(run_cases.Case):
         try:
             launch, linkage, compiler_flags = self.program(options, env)
         except ValueError as exc:
-            if self.android:
+            if self.mobile:
                 raise RuntimeError(f'no device program: {exc}') from exc
             raise
         if linkage:
@@ -264,15 +264,16 @@ class Written(run_cases.Case):
         return (self.developed and ('KOVA_INTERNAL_OPT=' in (line or '') or self.sets_release)
                 or self.windows and (line or '').endswith('> /dev/full'))
 
-    def device_exits(self, expected, code=None):
-        if not self.android:
+    def device_exits(self, expected, code=None, *, output=b''):
+        if not self.mobile:
             return
         receipt = self.work / 'device-exits'
         exits = receipt.read_bytes() if receipt.exists() else b''
         receipt.unlink(missing_ok=True)
         if len(exits) != expected or code is not None and exits[0] != code:
             # A lost runner is a worker error, not a program failure an exception can cover.
-            raise RuntimeError(f'expected {expected} device exits, got {list(exits)}; runner status {code}')
+            raise RuntimeError(f'expected {expected} device exits, got {list(exits)}; runner status {code}; '
+                               f'output tail: {output[-2000:]!r}')
 
     def execute_tests(self, lane, tests, failures):
         for line, kind, flags, env, wanted in tests:
@@ -293,18 +294,22 @@ class Written(run_cases.Case):
                 try:
                     target_refusal(code, shown, self.later_errors)
                 except Decline as exc:
-                    self.device_exits(0)
+                    self.device_exits(0, output=shown)
                     self.counts['declined'] += 1
                     lane.setdefault('blockers', []).append(str(exc))
                 else:
-                    if self.android:
+                    if self.mobile:
                         # A compiler rejection has no launch. Only the exact listed diagnostic can excuse it.
                         error = re.search(rb'^.*?\b(error\[[-\w]+\]: .+)$', shown, re.M) if code == 1 else None
                         if error and not (self.work / 'device-exits').exists():
-                            lane['build_error'] = error[1].decode(errors='replace')
+                            diagnostic = error[1]
+                            if diagnostic.startswith(b'error[c-header]:'):
+                                # The wrapper names the header, not the SDK restriction that rejected it.
+                                diagnostic = next((line for line in shown.splitlines() if b': error: ' in line), diagnostic)
+                            lane['build_error'] = diagnostic.decode(errors='replace')
                         else:
                             summary = snapshot.last_line(wanted.rpartition(b'\nexit: ')[0])
-                            self.device_exits(int(summary.split()[0]))
+                            self.device_exits(int(summary.split()[0]), output=shown)
                     actual = shown + program.status(code)
                     if self.developed:
                         actual, wanted = snapshot.without_traces(actual), snapshot.without_traces(wanted)
@@ -312,7 +317,7 @@ class Written(run_cases.Case):
                         try:
                             snapshot.compare(line or 'default tests', wanted, actual)
                         except ValueError as exc:
-                            if not self.android:
+                            if not self.mobile:
                                 raise
                             failures.append(str(exc))
                             continue
@@ -375,6 +380,7 @@ class Written(run_cases.Case):
         self.emulated = bool(target and not native)
         self.windows = bool(target) and target.startswith('windows-')
         self.android = bool(target) and target.startswith('android-')
+        self.mobile = self.android or target == 'ios-arm64'
         self.counts = counts = lane['actions']
         failures = []
         if target:
@@ -382,7 +388,7 @@ class Written(run_cases.Case):
             self.execute_tests(lane, tests, failures)
         declined_run = False
         self.programs = {}
-        for line, flags, args, wanted in runs(text, self.run_lines(), native, host=target if self.android else None):
+        for line, flags, args, wanted in runs(text, self.run_lines(), native, host=target if self.mobile else None):
             if wanted is None or self.leaves(line):
                 counts['skipped'] += 1
                 continue
@@ -397,6 +403,8 @@ class Written(run_cases.Case):
                     if self.developed:
                         actual, wanted = snapshot.without_traces(actual), snapshot.without_traces(wanted)
                     if not snapshot.matches(wanted, actual):
+                        if target == 'ios-arm64':
+                            lane['mismatch'] = f'{line}: {actual!r}'
                         snapshot.compare(line, wanted, actual)
                 except Decline as exc:
                     declined_run = True
@@ -442,10 +450,10 @@ class Written(run_cases.Case):
 
 
 def oracle(case, target=None, *, host=None):
-    # An override is of the host system, not of Windows or Android.
-    portable = bool(target) and target.startswith(('windows-', 'android-'))
+    # An override is of the host system, not of Windows or mobile.
+    portable = bool(target) and target.startswith(('windows-', 'android-', 'ios-'))
     text = (case / 'expected.txt').read_bytes() if portable else case_files.snapshot_file(case, host=host)[2]
-    if (target or case_files.HOST).startswith(('macos-', 'browser-', 'windows-', 'android-')) and (case / 'io-note.txt').is_file():
+    if (target or case_files.HOST).startswith(('macos-', 'browser-', 'windows-', 'android-', 'ios-')) and (case / 'io-note.txt').is_file():
         # A threads-only target never announces a choice of I/O backend.
         text = snapshot.without_io_notes(text)
     return snapshot.runtime_snapshot(text)
@@ -529,7 +537,7 @@ def system_link(case):
 
 
 def plan(case, target, skipped, native):
-    host = target if native or target and target.startswith('android-') else None
+    host = target if native or target and target.startswith(('android-', 'ios-')) else None
     text = b'' if skipped else oracle(case, target, host=host)
     expected = list(runs(text, program.lines(case / 'runs.txt'), native, host=host))
     active = [('run', line) for line, _, _, wanted in expected if wanted is not None]
@@ -599,7 +607,7 @@ def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
     failed = counts['failed']
     if target and failed:
         status, result = 'fail', 'failed'
-        if not native and not target.startswith('android-'):
+        if not native and not target.startswith(('android-', 'ios-')):
             active = active[:len(actions)]
             excluded = min(excluded, counts['skipped'])
     # A declined producer can leave a later action without its scratch input.

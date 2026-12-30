@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import time
 import zipfile
@@ -13,7 +14,7 @@ SOURCE = Path(__file__).resolve().with_name('android_app')
 PACKAGE = 'org.kovalang.devicecheck'
 
 
-def run(kova, target, triple, tools, scratch):
+def run(kova, target, triple, tools, scratch, *, phone=False):
     default = 'Library/Android/sdk' if platform.system() == 'Darwin' else 'Android/Sdk'
     sdk = Path(os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or Path.home() / default)
     build = max((sdk / 'build-tools').glob('[0-9]*'), key=lambda p: p.name)
@@ -26,15 +27,24 @@ def run(kova, target, triple, tools, scratch):
     def call(*args):
         subprocess.run(args, check=True, cwd=scratch, timeout=90)
 
-    call(kova, 'build', '--release', f'--target={target}', f'--out-dir={lib}', SOURCE)
+    source = SOURCE
+    if phone:
+        source = Path(shutil.copytree(SOURCE, scratch / 'phone'))
+        shutil.copy(SOURCE.parents[1] / 'tests/probes/ios-object/https.kova', source / 'src')
+    call(kova, 'build', '--release', f'--target={target}', f'--out-dir={lib}', source)
     call(*build_android.compiler(tools, triple), '-shared', *build_android.LINK, SOURCE / 'activity.c',
-         '-I', lib, lib / 'libdevice.a', '-lm', '-o', 'libactivity.so')
+         *(['-DPHONE'] if phone else []), '-I', lib, lib / 'libdevice.a', '-lm', '-o', 'libactivity.so')
     call(build / 'aapt2', 'link', '-I', platform_jar, '--manifest', SOURCE / 'AndroidManifest.xml', '-o', apk)
     with zipfile.ZipFile(apk, 'a', compression=zipfile.ZIP_DEFLATED) as archive:
         archive.write(scratch / 'libactivity.so', f'lib/{abi}/libactivity.so')
     call('keytool', '-genkeypair', '-keystore', key, '-storepass', 'android', '-alias', 'test',
          '-keyalg', 'RSA', '-dname', 'CN=Android Test')
     call(build / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android', apk)
+    if phone:
+        call('adb', 'shell', 'getprop', 'ro.build.version.release')
+        call('adb', 'shell', 'uname', '-a')
+        if subprocess.check_output(['adb', 'shell', 'pm', 'list', 'packages', PACKAGE], text=True).strip():
+            raise SystemExit(f'{PACKAGE} is already installed; refusing to replace it')
     call('adb', 'install', apk)
     try:
         call('adb', 'shell', 'am', 'start', '-n', f'{PACKAGE}/android.app.NativeActivity')
@@ -46,6 +56,8 @@ def run(kova, target, triple, tools, scratch):
                 break
             time.sleep(.5)
         print(result.stdout, result.stderr, flush=True)
+        if phone and 'HTTPS 200' not in result.stdout:
+            raise SystemExit('default HTTPS client did not read example.com')
         if result.returncode or 'panic: device checks passed' not in result.stdout:
             raise SystemExit('installed app did not reach the expected panic')
     finally:

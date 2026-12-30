@@ -316,8 +316,8 @@ def program(case, cwd, line, flags, args, *, build=None):
             if '--sanitize' in flags or '--sanitize' in runtime:
                 asan_snapshot(env)
             code, out, shown = command(argv, cwd, env, **redirects)
-    if build and case.android:
-        case.device_exits(1, code)
+    if build and case.mobile:
+        case.device_exits(1, code, output=shown)
     hard = (signal.SIGSEGV, signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGTRAP)
     if -code in hard or (not build and code - 128 in hard and shown.endswith(b'\nnative program crashed\n')):
         raise ValueError('native program crashed')

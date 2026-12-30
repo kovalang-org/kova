@@ -1,0 +1,62 @@
+import std
+import std::fs
+import std::net
+import std::time
+
+fn publish(path: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try file->write("from a task", io)
+}
+
+fn cancel(stop: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(50ms, io)
+    stop.request()
+}
+
+fn wait(server: mut net::Connection, stop: std::Stop, io: std::Io) bool {
+    var buf = [1]u8.filled(0)
+    let outcome: ?[]u8!std::IoError = server->read(mut buf, io.until(stop))
+    return outcome.error == std::IoError.Cancelled
+}
+
+fn exercise(dir: String, io: std::Io) bool!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    var client = try net::Connection.open("127.0.0.1:${listener.port()}", io)
+    var server: net::Connection = try listener->accept(io)
+    let path = "${dir}/ready"
+    taskgroup (io) {
+        try spawn publish(path, io)
+    }
+    for try fs::stat("${dir}/resume", io) == null {
+        try time::sleep(50ms, io)
+    }
+    var file = try fs::FileReader.open(path, io)
+    let message: String = try file->read_all(64, io)
+    if message != "from a task" {
+        return false
+    }
+    try client->write("x", io)
+    var buf = [1]u8.filled(0)
+    let got: ?[]u8 = try server->read(mut buf, io)
+    if got == null || got.len() != 1 || got[0] != 120 {
+        return false
+    }
+    let stop = std::Stop.new()
+    let cancelled: bool
+    taskgroup (io) {
+        try spawn cancel(stop, io)
+        cancelled = spawn wait(mut server, stop, io)
+    }
+    return cancelled
+}
+
+export c fn activity(dir: String, io: std::Io) {
+    let ok: bool!std::IoError = exercise(dir, io.within(180s))
+    if ok.error != null {
+        panic("activity failed: ${ok.error}")
+    }
+    if !ok {
+        panic("file, loopback or cancellation failed")
+    }
+    panic("device checks passed")
+}

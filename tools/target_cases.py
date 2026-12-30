@@ -384,7 +384,7 @@ def cause(why):
     """Drop the source location and, for a missing facility, the particular caller of it."""
     diagnostic = re.sub(r'^[^:\n]+:\d+:\d+: (?=error\[)', '', why)
     diagnostic = re.sub(r'`--target=android-(?:arm64|x86_64)`', '`--target=android`', diagnostic)
-    return re.sub(r"^error\[target-lacks\]: .* isn't available on `(?:browser-wasm|android-arm64|android-x86_64)`: ", '', diagnostic)
+    return re.sub(r"^error\[target-lacks\]: .* isn't available on `(?:browser-wasm|android-arm64|android-x86_64|ios-arm64)`: ", '', diagnostic)
 
 
 def judge(target, rows, exceptions, expected, *, skipped=(), qemu=False):
@@ -407,6 +407,11 @@ def judge(target, rows, exceptions, expected, *, skipped=(), qemu=False):
                 problems.append(f'FAIL {name}: passes on {target}; delete its exception line')
         elif (error := row.get('written_static', {}).get('build_error')) and error != exceptions.failing.get(name):
             problems.append(f'FAIL {name}: unexpected build error: {error}')
+        elif status == 'fail' and target == 'ios-arm64' and name in exceptions.failing:
+            lane = row.get('written_static', {})
+            reason = lane.get('build_error') or lane.get('mismatch')
+            if reason != exceptions.failing[name] or lane['actions']['failed'] != 1 or row.get('blockers'):
+                problems.append(f'FAIL {name}: expected only {exceptions.failing[name]}, got {reason}')
         elif status == 'fail' and (name in exceptions.failing or name in exceptions.either or emulated):
             continue
         elif status == 'fail' and 'failure' in row:
@@ -555,8 +560,8 @@ PASSES = {p.name: p for native in NATIVE.values() for p in native.passes}
 # A page's modules run in node wherever they were built: this target has no machine, and no lane on one.
 # A page lacks many desktop facilities. Four picks give about as many executions as three native picks.
 PASSES['browser-wasm'] = Pass('browser-wasm', ('--mode=written-static', '--target=browser-wasm'), per_subject=4)
-# Windows and Android run programs on a different machine from the one that judges them.
-for target in ('windows-x86_64', 'windows-arm64', 'android-arm64', 'android-x86_64'):
+# Windows and mobile programs run outside the system judging them.
+for target in ('windows-x86_64', 'windows-arm64', 'android-arm64', 'android-x86_64', 'ios-arm64'):
     PASSES[target] = Pass(target, ('--mode=written-static', f'--target={target}'))
 
 

@@ -1,4 +1,5 @@
 """Build Swift and C apps against two static frameworks. Needs both iOS SDKs and a simulator runtime."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import plistlib
@@ -6,27 +7,36 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 from ios_object import SLICES, output
 import ios_names
+import ios_https
 from runtime_conformance import simulator
 
 HERE = Path(__file__).resolve().parent
 
 
-def project(work, swift, embed, config):
-    (work / 'main.swift').write_text('''import Kova_first
+def project(work, swift, embed, config, *, activity=False):
+    modules = ('probe',) if activity else ('first', 'second')
+    if activity:
+        shutil.copy(HERE / 'activity.swift', work / 'main.swift')
+    else:
+        (work / 'main.swift').write_text('''import Kova_first
 import Kova_second
 if CommandLine.arguments.contains("panic") { _ = first_panic(43) }
 precondition(first_number() == 18)
 precondition(second_number() == 18)
 print("Swift imports passed")
 ''')
-    shutil.copy(HERE / 'host.c', work)
+        shutil.copy(HERE / 'host.c', work)
     folder = work / 'Guest.xcodeproj'
     folder.mkdir()
     settings = dict(ALWAYS_SEARCH_USER_PATHS='NO', PRODUCT_NAME='Guest', PRODUCT_BUNDLE_IDENTIFIER='org.kova.Guest', GENERATE_INFOPLIST_FILE='YES',
                     CLANG_ENABLE_MODULES='YES', SWIFT_VERSION='5.0', IPHONEOS_DEPLOYMENT_TARGET='17.4')
+    if activity:
+        settings.update(SDKROOT='iphoneos', SUPPORTED_PLATFORMS='iphoneos iphonesimulator',
+                        INFOPLIST_KEY_UIApplicationSceneManifest_Generation='YES')
     objects = {}
 
     def add(isa, **fields):
@@ -50,7 +60,7 @@ print("Swift imports passed")
 
     source = ('main.swift', 'sourcecode.swift') if swift else ('host.c', 'sourcecode.c.c')
     phases = [phase('PBXSourcesBuildPhase', [source]),
-              phase('PBXFrameworksBuildPhase', [('Kova_'+n+'.xcframework', 'wrapper.xcframework') for n in ('first', 'second')])]
+              phase('PBXFrameworksBuildPhase', [('Kova_'+n+'.xcframework', 'wrapper.xcframework') for n in modules])]
     if embed:
         files = [add('PBXBuildFile', fileRef=ref, settings=dict(ATTRIBUTES=['CodeSignOnCopy', 'RemoveHeadersOnCopy']))
                  for ref in refs[1:]]
@@ -282,6 +292,65 @@ def app_host(work, mode, device, swift, embed):
         print(mode, panic.returncode, panic.stderr)
         assert panic.returncode == 134 and 'signal 6' in panic.stderr, panic
         assert re.search(r'panic: index 43 .*length of 3 at src/lib.kova:\d+:\d+\nChild', panic.stderr), panic
+
+
+def activity_project(kova, work, mode):
+    work.mkdir(parents=True)
+    config = 'Debug' if mode == 'dev' else 'Release'
+    framework = ios_https.library(kova, work, mode, activity=True)
+    shutil.copytree(framework, work / framework.name)
+    project(work, True, False, config, activity=True)
+    return config
+
+
+def activity(kova, work, device):
+    # Use the simulator's own trust store and a loopback server, never a public site in CI.
+    root = work / 'root.der'
+    root.write_bytes(ios_https.certificate(work, 'root', ca=True))
+    ios_https.certificate(work, 'valid', 'root')
+    output('xcrun', 'simctl', 'keychain', device, 'add-root-cert', root)
+    with ExitStack() as stack:
+        hits = []
+        url = ios_https.serve(work, stack, 'valid', hits=hits)
+        exercise(kova, work, device, url, hits)
+
+
+def exercise(kova, work, device, url, hits):
+    for mode in ('dev', 'release'):
+        dest = work / mode
+        config = activity_project(kova, dest, mode)
+        output('xcodebuild', '-quiet', '-target', 'Guest', '-configuration', config, '-sdk', 'iphonesimulator',
+               'ARCHS=arm64', 'SYMROOT='+str(dest/'products'), cwd=dest)
+        app = dest / f'products/{config}-iphonesimulator/Guest.app'
+        bundle = 'org.kova.Guest'
+        output('xcrun', 'simctl', 'install', device, app)
+        docs = Path(output('xcrun', 'simctl', 'get_app_container', device, bundle, 'data').strip()) / 'Documents'
+
+        def wait(name, expected):
+            path = docs / name
+            for _ in range(300):
+                if path.exists() and expected in path.read_text():
+                    print(mode, path.read_text().strip(), flush=True)
+                    return
+                time.sleep(.1)
+            raise RuntimeError(f'{mode}: missing {expected}: {[(p.name, p.read_text()) for p in docs.iterdir()]}')
+
+        launch = ['xcrun', 'simctl', 'launch', device]
+        pid = output(*launch, bundle, env=dict(os.environ, SIMCTL_CHILD_PROBE_URL=url)).strip()
+        if not re.fullmatch(re.escape(bundle) + r': [1-9]\d*', pid):
+            raise RuntimeError(f'no app PID: {pid!r}')
+        wait('state', 'HTTPS passed')
+        if hits != ['/']:
+            raise RuntimeError(f'expected one HTTPS GET, got {hits}')
+        hits.clear()
+        wait('ready', 'from a task')
+        output(*launch, 'com.apple.Preferences')
+        wait('state', 'Background')
+        if output(*launch, bundle).strip() != pid:
+            raise RuntimeError('app restarted instead of resuming')
+        wait('state', 'Resumed')
+        wait('panic', 'panic: device checks passed')
+        output('xcrun', 'simctl', 'uninstall', device, bundle)
 
 
 if __name__ == '__main__':

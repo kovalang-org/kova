@@ -398,9 +398,11 @@ echo warning >&2
                 (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
             return 0, b'', b''
 
-        with (patch.dict('os.environ', KOVA_INTERNAL_RUNNER='true'), patch('case_program.command', command),
-              self.assertRaisesRegex(RuntimeError, 'expected 1 device exits')):
-            written.run('kova', self.case, self.work, self.root, 'android-arm64')
+        for target in ('android-arm64', 'ios-arm64'):
+            with (self.subTest(target=target), TemporaryDirectory() as work,
+                  patch.dict('os.environ', KOVA_INTERNAL_RUNNER='true'), patch('case_program.command', command),
+                  self.assertRaisesRegex(RuntimeError, 'expected 1 device exits')):
+                written.run('kova', self.case, Path(work), self.root, target)
 
     def test_cross_target_runs_through_its_runner(self):
         self.fixture(('main', 'exit: 0\n'))
