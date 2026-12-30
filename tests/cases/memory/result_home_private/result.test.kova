@@ -1,0 +1,155 @@
+import std
+import std::testing
+
+// A call writes its result where its caller says. The caller's record there is its own between such
+// calls: no other call changes it, and each call that returns there does.
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+}
+
+fn wide(n: u64, again: u64) Wide {
+    if again != 0 {
+        return wide(n, again - 1)
+    }
+    return Wide{ a: n, b: n + 1, c: n + 2, d: n + 3, e: n + 4, f: n + 5 }
+}
+
+fn (w: Wide).is(n: u64) bool {
+    return w.a == n && w.b == n + 1 && w.c == n + 2 && w.d == n + 3 && w.e == n + 4 && w.f == n + 5
+}
+
+struct Log {
+    rows: List<Wide>,
+    sum: u64 = 0,
+}
+
+fn (l: mut Log)->grow(n: u64, again: u64) {
+    if again != 0 {
+        l->grow(n, again - 1)
+        return
+    }
+    l.sum += n
+    l.rows->push(wide(n, 1))
+}
+
+test "made and pushed, across the list's growth" {
+    var rows = List<Wide>.new()
+    for i in 0..<50 {
+        rows->push(wide(u64(i), 2))
+    }
+    for i, r in rows {
+        testing::expect(r.is(u64(i)))
+    }
+}
+
+test "a copy taken before the next result comes to the same place" {
+    var log = Log{ rows: List<Wide>.new(), .. }
+    var now: Wide = wide(1, 1)
+    for i in 0..<20 {
+        let before: Wide = now
+        now = wide(u64(i) + 2, 1)
+        log->grow(u64(i), 1)
+        testing::expect(before.is(u64(i) + 1) && now.is(u64(i) + 2))
+        log.rows->push(before)
+        log.rows->push(now)
+    }
+    testing::expect(log.rows[1].is(1) && log.rows[2].is(2) && log.rows[59].is(21))
+    testing::expect(log.sum == 190)
+}
+
+// Written field by field while the argument is still read: the two may not be one place.
+fn (w: Wide).reversed(log: mut Log, again: u64) Wide {
+    if again != 0 {
+        return w.reversed(mut log, again - 1)
+    }
+    var out = Wide{ a: w.f, b: w.e, c: w.d, d: 0, e: 0, f: 0 }
+    log->grow(w.a, 1)
+    out.d = w.c
+    out.e = w.b
+    out.f = w.a
+    return out
+}
+
+test "a result that replaces the argument it is made from" {
+    var log = Log{ rows: List<Wide>.new(), .. }
+    var w: Wide = wide(10, 1)
+    for _ in 0..<5 {
+        w = w.reversed(mut log, 1)
+    }
+    testing::expect(w.a == 15 && w.b == 14 && w.c == 13 && w.d == 12 && w.e == 11 && w.f == 10)
+    testing::expect(log.sum == 10 + 15 + 10 + 15 + 10)
+}
+
+// A result handed on by the callee, to the call it returns, to a loop's body and to a task.
+fn handed(n: u64, log: mut Log, again: u64) Wide {
+    if again != 0 {
+        return handed(n, mut log, again - 1)
+    }
+    for x in counted(n) {
+        log->grow(x, 1)
+        if x == n - 1 {
+            return wide(x, 1)
+        }
+    }
+    return wide(0, 0)
+}
+
+iterator counted(n: u64) u64 {
+    for i in 0..<n {
+        yield i
+    }
+}
+
+fn from_task(n: u64, io: std::Io) Wide {
+    let w: Wide
+    taskgroup (io) {
+        w = spawn wide(n, 3)
+    }
+    return w
+}
+
+test "a result handed on" (io: std::Io) {
+    var log = Log{ rows: List<Wide>.new(), .. }
+    for i in 1..<12 {
+        let w: Wide = handed(u64(i), mut log, 1)
+        let t: Wide = from_task(u64(i), io)
+        log->grow(1000, 1)
+        log.rows->push(w)
+        log->grow(1000, 1)
+        log.rows->push(t)
+        let n: usize = log.rows.len()
+        testing::expect(log.rows[n - 3].is(u64(i) - 1) && log.rows[n - 1].is(u64(i)))
+    }
+}
+
+// An item of a list that a view reads, copied through a variable whose address a call was given.
+fn (w: Wide).seen(log: mut Log, again: u64) u64 {
+    if again != 0 {
+        return w.seen(mut log, again - 1)
+    }
+    log->grow(w.a, 1)
+    return w.a + w.f
+}
+
+test "an item popped into the place the last one was read from" {
+    var log = Log{ rows: List<Wide>.new(), .. }
+    var stack = List<Wide>.new()
+    for i in 0..<30 {
+        stack->push(wide(u64(i), 1))
+    }
+    var sum: u64 = 0
+    for stack.len() > 0 {
+        let top: Wide = stack[stack.len() - 1]
+        stack->remove_at(stack.len() - 1)
+        if top.a % 3 == 0 && top.a != 0 {
+            stack->push(wide(1, 0))
+        }
+        sum += top.seen(mut log, 1)
+    }
+    testing::expect(sum == 2 * 435 + 5 * 30 + 9 * 7 && log.rows.len() == 39)
+}

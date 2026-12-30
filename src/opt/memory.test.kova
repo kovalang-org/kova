@@ -607,3 +607,63 @@ test "a copy takes the first source though its destination may overlap it" {
     let left: List<ValueId> = try b->copies_left(false)
     testing::expect(left.len() == 1 && left[0] != first)
 }
+
+// A result made in `home`, copied to an argument's slot and, past another call, into a list. Not if
+// that call also writes `home`, or the address is stored.
+test "a result home stays private until a call returns there again" {
+    for homes in [false, true] {
+        for again in [false, true] {
+            for stored in [false, true] {
+                var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
+                let home: ValueId = memory_slot(mut b.g, 80)
+                let s: ValueId = memory_slot(mut b.g, 80)
+                b->unknown_call([home])
+                if stored {
+                    b.g->write_at(SECOND, 0, home)
+                }
+                memory_copy(mut b.g, s, home, 80)
+                if again {
+                    b->unknown_call([home])
+                } else {
+                    b->unknown_call([FIRST])
+                }
+                memory_copy(mut b.g, b.g->read_at(Lane.Ptr, FIRST, 0), s, 80)
+                b.g->end(Term.Ret{ value: null })
+                let left: List<ValueId> = try b->copies_left(homes)
+                testing::expect((left.len() == 1) == (homes && !again && !stored))
+            }
+        }
+    }
+}
+
+// The callee may write its result before it has read the argument.
+test "a call's argument isn't read from the place its result goes to" {
+    for same in [false, true] {
+        var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
+        let home: ValueId = memory_slot(mut b.g, 80)
+        let other: ValueId = memory_slot(mut b.g, 80)
+        let s: ValueId = memory_slot(mut b.g, 80)
+        b->unknown_call([home])
+        memory_copy(mut b.g, s, home, 80)
+        var to: ValueId = other
+        if same {
+            to = home
+        }
+        let row = core::CallRow{ callee: READER, args: b.p->add_values([to, s]), .. }
+        b.g->effect(Op.Call{ call: b.p->add_call(row) })
+        memory_copy(mut b.g, FIRST, to, 80)
+        b.g->end(Term.Ret{ value: null })
+        try b->copies_left(true)
+        for left in b.g.inst_rows() {
+            match left.op {
+                Op.Call => {
+                    let call: core::CallRow = b.p.call(left.op.call)
+                    if call.callee == READER {
+                        testing::expect((b.p.values(call.args)[1] == home) != same)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
