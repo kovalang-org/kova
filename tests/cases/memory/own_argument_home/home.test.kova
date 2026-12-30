@@ -1,0 +1,389 @@
+import std
+import std::mem
+import std::testing
+
+// A wide owned record arrives in a home of the caller's. The callee may read it there for the whole
+// call, so nothing it does to its own value, nor the caller to the variable, may show through. Each
+// callee calls itself once, to stay a call.
+struct Row {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    name: String,
+    items: List<u64>,
+}
+
+fn row(n: u64) Row {
+    return Row{
+        a: n,
+        b: n + 1,
+        c: n + 2,
+        d: n + 3,
+        name: "row ${n} with a name on the heap",
+        items: List<u64>.from([n, n * 10]),
+    }
+}
+
+fn (r: Row).is(n: u64) bool {
+    return (
+        r.a == n
+        && r.b == n + 1
+        && r.c == n + 2
+        && r.d == n + 3
+        && r.name == "row ${n} with a name on the heap"
+        && r.items.len() == 2
+        && r.items[0] == n
+        && r.items[1] == n * 10
+    )
+}
+
+struct Shelf {
+    rows: List<Row>,
+    spare: Row,
+    pair: [2]Row,
+    count: usize = 0,
+}
+
+fn shelf() Shelf {
+    return Shelf{ rows: List<Row>.new(), spare: row(50), pair: [row(60), row(70)], .. }
+}
+
+// Kept after a call that grows the list.
+fn (s: mut Shelf)->keep(r: own Row, again: bool) {
+    if again {
+        s->keep(own r, false)
+        return
+    }
+    s.count += 1
+    s.rows->push(own r)
+    if s.rows.len() > s.count {
+        s.count = s.rows.len()
+    }
+}
+
+test "rows kept while the list grows" {
+    var s: Shelf = shelf()
+    for i in 0..<40 {
+        s->keep(row(u64(i)), i % 2 == 0)
+    }
+    for i, r in s.rows {
+        testing::expect(r.is(u64(i)))
+    }
+}
+
+// A field moves out, and the rest is read after other calls.
+fn (r: own Row).split(s: mut Shelf, again: bool) u64 {
+    if again {
+        return (own r).split(mut s, false)
+    }
+    let name: String = own r.name
+    s->keep(row(r.a + 1), true)
+    let sum: u64 = r.a + r.b + r.c + r.d
+    let items: List<u64> = own r.items
+    s->keep(row(r.a + 2), false)
+    return sum + items[1] + r.d + u64(name.len())
+}
+
+test "fields moved out one by one" {
+    var s: Shelf = shelf()
+    // 5+6+7+8, 50, 8 and the name's 29 bytes.
+    testing::expect(row(5).split(mut s, true) == 26 + 50 + 8 + 29)
+    testing::expect(s.rows[0].is(6) && s.rows[1].is(7))
+}
+
+// The parameter is the function's own variable: a field written, changed through a borrow, then
+// given a new value while the old one is still read.
+fn (r: mut Row)->change() {
+    r.b += 100
+    r.items->push(r.b)
+    r.items[0] = 77
+}
+
+fn (r: own Row).edit(old: mut List<Row>, again: bool) Row {
+    if again {
+        return (own r).edit(mut old, false)
+    }
+    let a: u64 = r.a
+    r.a = 1000
+    r->change()
+    let b: u64 = r.b
+    old->push(own r)
+    r = row(a + b)
+    r.c += old[old.len() - 1].items[2]
+    return r
+}
+
+test "a parameter edited, moved on and given a new value" {
+    var old = List<Row>.new()
+    let r: Row = row(3).edit(mut old, true)
+    testing::expect(r.a == 107 && r.c == 109 + 104 && r.items[1] == 1070)
+    testing::expect(old[0].a == 1000 && old[0].b == 104 && old[0].c == 5)
+    testing::expect(old[0].items.len() == 3 && old[0].items[0] == 77 && old[0].items[1] == 30)
+}
+
+// Dropped on one path, kept on another, read on both.
+fn (r: own Row).maybe(s: mut Shelf, keep: bool, again: bool) u64 {
+    if again {
+        return (own r).maybe(mut s, keep, false)
+    }
+    let first: u64 = r.a
+    if keep {
+        s->keep(own r, true)
+        return first + s.rows[s.rows.len() - 1].d
+    }
+    s->keep(row(9), true)
+    return first + r.d + r.items[0]
+}
+
+test "dropped on one path only" {
+    var s: Shelf = shelf()
+    testing::expect(row(1).maybe(mut s, true, true) == 5)
+    testing::expect(row(1).maybe(mut s, false, true) == 6)
+    testing::expect(s.rows[0].is(1) && s.rows[1].is(9))
+}
+
+// A view into the parameter, held across calls and a change of another field.
+fn (r: own Row).viewed(s: mut Shelf, again: bool) u64 {
+    if again {
+        return (own r).viewed(mut s, false)
+    }
+    let items: List<u64> = r.items
+    let name: String = r.name
+    s->keep(row(4), true)
+    r.a += 5
+    s->keep(row(8), true)
+    return items[1] + u64(name.len()) + r.a
+}
+
+test "a view into the parameter" {
+    var s: Shelf = shelf()
+    testing::expect(row(2).viewed(mut s, true) == 20 + 29 + 7)
+}
+
+// The result is built while the argument is still read, in the variable it came from.
+fn (r: own Row).turned(n: u64) Row {
+    if n > 100 {
+        return (own r).turned(n - 100)
+    }
+    return Row{
+        a: r.d,
+        b: r.c,
+        c: r.b,
+        d: r.a,
+        name: "${r.name}${n}",
+        items: List<u64>.from([r.items[1], r.items[0]]),
+    }
+}
+
+test "a variable replaced by what a call makes of it, in a loop" {
+    var r: Row = row(1)
+    for i in 1..<7 {
+        r = (own r).turned(u64(i) + 100)
+    }
+    testing::expect(r.a == 1 && r.b == 2 && r.c == 3 && r.d == 4)
+    testing::expect(r.name == "row 1 with a name on the heap123456")
+    testing::expect(r.items[0] == 1 && r.items[1] == 10)
+}
+
+// The caller's places: a field and an array item, each replaced while the callee has the old value.
+fn (s: mut Shelf)->trade(r: own Row, again: bool) Row {
+    if again {
+        return s->trade(own r, false)
+    }
+    s.spare = row(90)
+    s.pair[0] = row(91)
+    s.pair[1] = row(92)
+    s->keep(row(r.a + 3), true)
+    return r
+}
+
+test "a field and an array item handed over in place" {
+    var s: Shelf = shelf()
+    var t: Shelf = shelf()
+    let spare: Row = t->trade(own s.spare, true)
+    s.spare = own spare
+    testing::expect(s.spare.is(50) && t.spare.is(90) && t.rows[0].is(53))
+    var u: Shelf = shelf()
+    let taken: Row = mem::replace(mut u.spare, row(1))
+    let back: Row = u->trade(own taken, true)
+    testing::expect(back.is(50) && u.spare.is(90) && u.pair[1].is(92) && u.rows[0].is(53))
+}
+
+// Two rows of one type, exchanged and mixed.
+fn (x: own Row).mixed(y: own Row, s: mut Shelf, n: u64) Row {
+    if n != 0 {
+        return (own y).mixed(own x, mut s, n - 1)
+    }
+    s->keep(own y, true)
+    let last: usize = s.rows.len() - 1
+    s.rows[last].a += x.a
+    x.a = s.rows[last].a + x.b
+    return x
+}
+
+test "two rows that change places on the way down" {
+    for n in 0..<4 {
+        var s: Shelf = shelf()
+        let r: Row = row(10).mixed(row(20), mut s, u64(n))
+        if n % 2 == 0 {
+            testing::expect(r.a == 41 && r.d == 13 && s.rows[0].a == 30 && s.rows[0].d == 23)
+        } else {
+            testing::expect(r.a == 51 && r.d == 23 && s.rows[0].a == 30 && s.rows[0].d == 13)
+        }
+    }
+}
+
+// Through a function value, an interface and a type parameter.
+interface Taker {
+    fn (t: mut Self)->take(r: own Row) u64
+}
+
+struct Heap implements Taker {
+    rows: List<Row>,
+}
+
+struct Sum implements Taker {
+    total: u64,
+}
+
+fn (h: mut Heap)->take(r: own Row) u64 {
+    h.rows->push(row(r.a + 1))
+    h.rows->push(own r)
+    return h.rows[h.rows.len() - 1].d
+}
+
+fn (s: mut Sum)->take(r: own Row) u64 {
+    s.total += r.a
+    r.items->push(s.total)
+    return r.items[2] + r.d
+}
+
+fn feed(t: mut Taker, n: u64) u64 {
+    var sum: u64 = 0
+    for i in 0..<n {
+        sum += t->take(row(i))
+    }
+    return sum
+}
+
+fn fed(t: mut Taker, r: own Row, n: u64) u64 {
+    if n != 0 {
+        return fed(mut t, own r, n - 1)
+    }
+    let first: u64 = r.a
+    let got: u64 = t->take(own r)
+    return got * 1000 + first
+}
+
+fn (r: own Row).ending() u64 {
+    r.items->push(r.a)
+    let n: u64 = r.items[2] + r.d
+    r = row(n)
+    return r.d
+}
+
+fn (r: own Row).length() u64 {
+    return u64(r.name.len()) + r.a
+}
+
+test "through a function value, an interface and a type parameter" {
+    var heap = Heap{ rows: List<Row>.new() }
+    var sum = Sum{ total: 0 }
+    testing::expect(feed(mut heap, 9) == 63 && feed(mut sum, 4) == 28)
+    for i, r in heap.rows {
+        testing::expect(r.is(u64(i / 2) + u64(1 - i % 2)))
+    }
+    testing::expect(fed(mut heap, row(5), 2) == 8005 && fed(mut sum, row(5), 2) == 19005)
+    let calls: [2]fn(own Row) u64 = [Row.ending, Row.length]
+    var total: u64 = 0
+    for call in calls {
+        let r: Row = row(3)
+        total += call(own r)
+    }
+    testing::expect(total == 12 + 32)
+}
+
+// In a task, whose argument outlives the statement that starts it.
+fn (r: own Row).work(n: u64, io: std::Io) Row {
+    if n != 0 {
+        return (own r).work(n - 1, io)
+    }
+    var kept = List<Row>.new()
+    for i in 0..<20 {
+        kept->push(row(u64(i)))
+    }
+    kept->push(own r)
+    r = row(kept[20].a + kept[19].a)
+    r.name = mem::replace(mut kept[20].name, "")
+    return r
+}
+
+test "in tasks" (io: std::Io) {
+    let x: Row
+    let y: Row
+    taskgroup (io) {
+        x = spawn row(1).work(3, io)
+        y = spawn row(2).work(4, io)
+    }
+    testing::expect(x.a == 20 && x.name == "row 1 with a name on the heap")
+    testing::expect(y.a == 21 && y.name == "row 2 with a name on the heap")
+}
+
+// Optionals and results of the row, whose presence is stored beside it.
+fn (s: mut Shelf)->put(r: own ?Row, n: u64) ?Row {
+    if n != 0 {
+        return s->put(own r, n - 1)
+    }
+    s->keep(row(30), true)
+    if r == null {
+        return null
+    }
+    s->keep(own r, true)
+    r = row(31)
+    return r
+}
+
+test "an optional row" {
+    var s: Shelf = shelf()
+    let none: ?Row = s->put(null, 2)
+    testing::expect(none == null)
+    let some: ?Row = s->put(row(12), 2)
+    testing::expect(some != null && some.is(31))
+    testing::expect(s.rows[0].is(30) && s.rows[1].is(30) && s.rows[2].is(12))
+}
+
+// The caller's own optional, handed over as the row in it and given a new row right after.
+struct Holder {
+    spare: ?Row,
+}
+
+test "the row of an optional, handed over in place" {
+    var s: Shelf = shelf()
+    var v: ?Row = row(1)
+    for i in 1..<6 {
+        let back: Row = s->trade(own v, true)
+        testing::expect(back.is(u64(i)) && s.rows[i - 1].is(u64(i) + 3))
+        v = row(back.a + 1)
+    }
+    var h = Holder{ spare: row(40) }
+    if h.spare != null {
+        let back: Row = s->trade(own h.spare, true)
+        h.spare = row(41)
+        testing::expect(back.is(40))
+    }
+    let left: ?Row = s->put(mem::replace(mut h.spare, null), 2)
+    testing::expect(left != null && left.is(31) && h.spare == null)
+    testing::expect(s.rows[s.rows.len() - 1].is(41))
+}
+
+test "a variable given a new row while a task has the old one" (io: std::Io) {
+    let x: Row
+    var r: Row = row(1)
+    taskgroup (io) {
+        x = spawn (own r).work(3, io)
+        r = row(5)
+        testing::expect(r.is(5))
+    }
+    testing::expect(x.a == 20 && x.name == "row 1 with a name on the heap" && r.is(5))
+}

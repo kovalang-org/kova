@@ -480,3 +480,113 @@ test "a copy of a copy may read the first source again only if the first copy ma
         testing::expect(copies == u32(snapshot))
     }
 }
+
+// Every callee may do anything, but writes its first argument as a result's home.
+struct UnknownCalls implements AccessLookup, ResultHomes {
+    homes: bool,
+}
+
+// The callee that only reads its second argument.
+const READER: u32 = 4
+
+fn (_: UnknownCalls).access(entry: u32) Access {
+    if entry == READER {
+        return Access{ reads: 2, .. }
+    }
+    return Access{ .. }
+}
+
+fn (c: UnknownCalls).result_home(_: u32) bool {
+    return c.homes
+}
+
+// The sources of the copies left once the memory pass has run on `b`.
+fn (b: mut PassGraph)->copies_left(homes: bool) List<ValueId>!core::Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    let calls = UnknownCalls{ homes: homes }
+    var out = Graph.new(NATIVE)
+    var counts = MemoryCounts{ .. }
+    if run_memory_values(
+        b.g,
+        mut b.p,
+        mut ix,
+        b.sig.inputs,
+        true,
+        calls,
+        calls,
+        false,
+        false,
+        mut out,
+        mut counts,
+    ) {
+        try out.verify_local(b.p, b.sig, [], mut ix)
+        b.g = own out
+    }
+    var left = List<ValueId>.new()
+    for row in b.g.inst_rows() {
+        match row.op {
+            Op.MemCopy => left->push(row.op.source)
+            _ => {}
+        }
+    }
+    return left
+}
+
+fn (b: mut PassGraph)->unknown_call(args: []ValueId) {
+    let row = core::CallRow{ callee: 3, args: b.p->add_values(args), .. }
+    b.g->effect(Op.Call{ call: b.p->add_call(row) })
+}
+
+// `push` of an owned record: copied to a slot at entry, then into the list past a call that may
+// grow it. What a loaded pointer leads to isn't fixed, only the record's own bytes, and those only
+// while the body writes none of them.
+test "an owned argument is copied from its home across a call" {
+    for owned in [false, true] {
+        for written in [false, true] {
+            var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
+            b.g->add_home(
+                core::InputHome{
+                    address: SECOND,
+                    bytes: 80,
+                    slice: false,
+                    view: false,
+                    copied: owned,
+                },
+            )
+            let s: ValueId = memory_slot(mut b.g, 80)
+            memory_copy(mut b.g, s, SECOND, 80)
+            b->unknown_call([FIRST])
+            if written {
+                let zero: ValueId = b.g->emit(WORD, Op.Iconst{ bits: 0 })
+                b.g->write_at(SECOND, 8, zero)
+            }
+            memory_copy(mut b.g, b.g->read_at(Lane.Ptr, FIRST, 0), s, 80)
+            b.g->end(Term.Ret{ value: null })
+            let left: List<ValueId> = try b->copies_left(false)
+            testing::expect((left.len() == 1 && left[0] == SECOND) == (owned && !written))
+        }
+    }
+}
+
+test "what an owned argument points to may change" {
+    for view in [false, true] {
+        var b = PassGraph.of([Lane.Ptr, Lane.Ptr], null)
+        b.g->add_home(
+            core::InputHome{ address: SECOND, bytes: 80, slice: false, view: view, copied: true },
+        )
+        let items: ValueId = b.g->read_at(Lane.Ptr, SECOND, 0)
+        b.g->add_home(
+            core::InputHome{ address: FIRST, bytes: 80, slice: false, view: false, copied: false },
+        )
+        let s: ValueId = memory_slot(mut b.g, 80)
+        b.g->effect(
+            Op.MemCopy{ disp: 0, from_disp: 0, dest: s, source: items, bytes: 80, snapshot: true },
+        )
+        b->unknown_call([FIRST])
+        memory_copy(mut b.g, FIRST, s, 80)
+        b.g->end(Term.Ret{ value: null })
+        let left: List<ValueId> = try b->copies_left(false)
+        testing::expect((left.len() == 1) == view)
+    }
+}
