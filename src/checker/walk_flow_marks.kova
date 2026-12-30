@@ -203,31 +203,48 @@ fn (s: mut Walk)->interface_local(
             if d.value != mark || d.type_name != null || d.pull {
                 return
             }
-            s->interface_held(b, src, d, t)
+            s->interface_held(b, src, d, t, t.base(), null)
             s->told(b, src, a, mark)
         }
         _ => {}
     }
 }
 
-// `let x: Shape = s`: the name comes first, so its error stands whatever the value is.
+// Check a written type before its initializer, an inferred type before suggesting an annotation.
 fn (s: mut Walk)->interface_name(
     b: BodyInput,
     src: diag::Source,
+    a: ast::Arena,
     d: ast::Local,
     t: checked::Type,
 ) bool {
+    var base: checked::Type = t.base()
+    if base.is_union() {
+        base = base.union_value().base()
+    }
     if (
-        d.type_name == null
-        || !b.interface_type(t.base())
-        || s.child
+        !b.interface_type(base)
         || s.poisoned
         || !s.result_evidence()
         || !s.fresh_result(b, src, d.name.text(src))
     ) {
         return false
     }
-    s->interface_held(b, src, d, t)
+    var original: ?String = null
+    if d.value != null {
+        var value: ast::ExprRef = d.value.strip_parens(a)
+        let operand: ast::ExprKind = a.expr(value).kind
+        match operand {
+            ast::ExprKind.BorrowMut => value = operand.value.strip_parens(a)
+            _ => {}
+        }
+        let k: ast::ExprKind = a.expr(value).kind
+        match k {
+            ast::ExprKind.Name => original = src.spelling(k.text).clone()
+            _ => {}
+        }
+    }
+    s->interface_held(b, src, d, t, base, original)
     s->reported()
     if s->recover_name(b, src, d.name, d.mutable, checked::ERR) {
         s.reason = Stop.None
@@ -235,15 +252,30 @@ fn (s: mut Walk)->interface_name(
     return true
 }
 
-fn (s: mut Walk)->interface_held(b: BodyInput, src: diag::Source, d: ast::Local, t: checked::Type) {
+fn (s: mut Walk)->interface_held(
+    b: BodyInput,
+    src: diag::Source,
+    d: ast::Local,
+    t: checked::Type,
+    base: checked::Type,
+    original: ?String,
+) {
     let held: String = b.table_type_name(t, src)
-    let ty: String = b.table_type_name(t.base(), src)
+    let ty: String = b.table_type_name(base, src)
+    let fix: String
+    if original != null {
+        fix = "remove this binding and use `${original}` directly instead of `${d.name.text(src)}`; for storage, use the concrete type that implements `${ty}`"
+    } else if d.value == null || t != base {
+        fix = "use the concrete type that implements `${ty}` in place of `${ty}`; or pass that value directly to a function taking `${ty}`"
+    } else {
+        fix = "pass the value on itself where ${diag::an(ty)} is taken: the call borrows it as one"
+    }
     s.reports->add(
         src,
         d.name.start,
         "interface-place",
         "`${d.name.text(src)}` can't hold ${diag::an(held)}: an interface value is a borrow of a value that implements `${ty}`, which only a parameter holds",
-        "pass the value on itself where ${diag::an(ty)} is taken: the call borrows it as one",
+        own fix,
     )
 }
 
