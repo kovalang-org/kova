@@ -3,6 +3,7 @@
 import std
 import std::der
 import std::fs
+import std::net
 import std::os
 import std::time
 import std::x509
@@ -32,15 +33,22 @@ const MAX_ASKED_BYTES: usize = 65535
 // Also: Rust "RootCertStore".
 pub struct Roots {
     certificates: List<x509::Certificate>,
-    // Asks the system for the root of a chain that `certificates` don't make trusted, as
-    // `os::root_for` takes the chain; gives its DER, or null. Only where they are those of a system
-    // that has more roots than it lists.
+    // Windows answers with a root. iOS answers a different question with an approved path.
+    by_path: bool,
     ask: ?fn([]u8) ?String,
+}
+
+fn Roots.empty() Roots {
+    return Roots{ certificates: List<x509::Certificate>.new(), by_path: false, ask: null }
 }
 
 // The system's roots: the bundle `SSL_CERT_FILE` names, where it is set, else the first of the
 // files the systems keep theirs in that opens (as Go). A certificate of the bundle that doesn't
 // parse is left out, as Go leaves it. No bundle is `NotFound`.
+//
+// On iOS without a bundle, this asks the system on each connection. The system must approve the
+// server and Kova must verify the same path. A root the program adds is an independent way to trust
+// a server; to trust only the program's roots, don't start from the system's.
 //
 // On Android, without `SSL_CERT_FILE`, this reads the system certificate files. They can still
 // include roots the user disabled and omit ones a user or company added. The app's Network Security
@@ -55,7 +63,7 @@ pub struct Roots {
 // Also: Go "x509.SystemCertPool".
 #needs(files)
 pub fn Roots.system(io: std::Io) Roots!std::IoError {
-    var roots = Roots{ certificates: List<x509::Certificate>.new(), ask: null }
+    var roots = Roots.empty()
     let chosen: ?String = io.env("SSL_CERT_FILE")
     if chosen != null && chosen.len() > 0 {
         let text: String = try read_file(chosen, io)
@@ -65,6 +73,11 @@ pub fn Roots.system(io: std::Io) Roots!std::IoError {
     if os::real(io.world()) {
         var store = ""
         let got: u8 = os::root_store(mut store)
+        if got == os::ROOTS_BY_PATH {
+            roots.by_path = true
+            roots.ask = ask_system
+            return roots
+        }
         if got != os::ROOTS_IN_FILES {
             try std::IoError.of(got)
             roots->add_store(store)
@@ -92,7 +105,7 @@ fn read_file(path: String, io: std::Io) String!std::IoError {
 // that doesn't parse is its error, and so is text with no certificate, as an empty file,
 // `x509::ParseErrorKind.BadPem` at 0.
 pub fn Roots.parse_pem(text: String) Roots!x509::ParseError {
-    var roots = Roots{ certificates: List<x509::Certificate>.new(), ask: null }
+    var roots = Roots.empty()
     try roots->add_pem(text)
     return roots
 }
@@ -116,7 +129,70 @@ fn (roots: Roots).verify(chain: []x509::Certificate, name: String, io: std::Io) 
         try x509::verify(chain, roots.certificates, name, at)
         return
     }
+    if roots.by_path {
+        // Added roots stand alone. No root or intermediate crosses between the two checks. Where
+        // both refuse, a chain that led to an added root says what was wrong with it.
+        var failed = std::IoError.CertificateUntrusted
+        if roots.certificates.len() > 0 {
+            let own_check: ?std::IoError = x509::verify(chain, roots.certificates, name, at).error
+            if own_check == null {
+                return
+            }
+            failed = own_check
+        }
+        if !approved(chain, name, at, ask) {
+            return failed
+        }
+        return
+    }
     try verify_asking(chain, roots.certificates, name, at, ask)
+}
+
+// Ask only about a valid DNS name or literal IP, exactly as supplied to the connection.
+fn approved(
+    chain: []x509::Certificate,
+    name: String,
+    at: std::Timestamp,
+    ask: fn([]u8) ?String,
+) bool {
+    if chain.len() == 0 || name.len() > 255 {
+        return false
+    }
+    let host: String = name.trim_suffix(".")
+    if net::ip_bytes(name).len() == 0 && (!net::dns_name_valid(host) || net::ends_in_number(host)) {
+        return false
+    }
+    let sent: ?List<u8> = root_question(chain)
+    if sent == null {
+        return false
+    }
+    var question = List<u8>.new()
+    question->append(i64.to_big_endian(at.unix_seconds()))
+    question->append(u32.to_big_endian(u32(at.subsecond() / 1ns)))
+    question->push(u8(name.len()))
+    question->append(name.bytes())
+    question->append(own sent)
+    let answer: ?String = ask(question)
+    if answer == null || answer.len() > MAX_ASKED_BYTES {
+        return false
+    }
+    // Unlike a bundle, a path with even one unreadable certificate is unusable.
+    var path = List<x509::Certificate>.new()
+    var left = der::Cursor.over(answer.bytes())
+    for !left.empty() {
+        let next: der::Value!der::ParseError = left->next(answer.bytes())
+        if next.error != null || path.len() == MAX_ASKED {
+            return false
+        }
+        let cert: x509::Certificate!x509::ParseError = x509::Certificate.parse(
+            answer.bytes()[next.start..<next.body.end],
+        )
+        if cert.error != null {
+            return false
+        }
+        path->push(own cert)
+    }
+    return path.len() > 0 && path[0].raw() == chain[0].raw() && x509::valid_path(path, name, at)
 }
 
 // `x509::verify`, and where another root might mend it, once more with the one that `ask` gives for

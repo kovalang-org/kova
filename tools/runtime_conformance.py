@@ -214,7 +214,7 @@ def runner(target, scratch):
         # The simulator's identifier goes after these, once there is one (`main`).
         prefix = ['xcrun', 'simctl', 'spawn'] if target.endswith('-simulator') else None
         cc = ['xcrun', '--sdk', name, 'clang', '-target', triple, '-Werror=unguarded-availability', '-isysroot', sdk]
-        return Toolchain(cc, prefix, [heap], heap=heap)
+        return Toolchain(cc, prefix, [heap, '-framework', 'Security', '-framework', 'CoreFoundation'], heap=heap)
     if target == 'host' or target in SANITIZERS:
         cc = [*SANITIZERS[target]] if target in SANITIZERS else shlex.split(os.environ.get('CC') or 'cc')
         if sys.platform != 'darwin':

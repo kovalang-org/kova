@@ -1,0 +1,172 @@
+// A system that approves one exact path, as iOS does. Even a positive answer is untrusted until
+// Kova checks it. The test certificates use the real clock only in the connection tests.
+import std
+import std::testing
+import std::tls
+import std::x509
+
+fn path_answer(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn wrong_order(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(ROOT)}${der_of(INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn expired_path(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(OLD_INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn partial(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}x"
+}
+
+fn inspect_question(bytes: []u8) ?String {
+    let expected: List<u8>!x509::ParseError = question()
+    testing::expect(bytes[..<8] == i64.to_big_endian(1767225600))
+    testing::expect(bytes[8..<12] == u32.to_big_endian(125000000))
+    testing::expect(bytes[12] == 12 && bytes[13..<25] == "Example.COM.".bytes())
+    testing::expect(expected.error == null && bytes[25..] == expected)
+    return path_answer(bytes)
+}
+
+test "system approval binds the question and answer to one name, time and leaf" {
+    let chain: List<x509::Certificate> = try x509::parse_pem("${pem(LEAF)}${pem(INTERMEDIATE)}")
+    let at = std::Timestamp.parse("2026-01-01T00:00:00.125Z") ?? testing::simulated_start()
+    testing::expect(tls::approved(chain, "Example.COM.", at, inspect_question))
+    testing::expect(!tls::approved(chain, "example.org", at, path_answer))
+    testing::expect(!tls::approved(chain, "127.1", at, never))
+    testing::expect(!tls::approved(chain, "example.com\0", at, never))
+    let other: List<x509::Certificate> = try x509::parse_pem(pem(BROKEN_LEAF))
+    testing::expect(!tls::approved(other, "example.com", at, path_answer))
+    let answers: [5]fn([]u8) ?String = [
+        gives_nothing,
+        gives_root_to_any,
+        expired_path,
+        wrong_order,
+        partial,
+    ]
+    for answer in answers {
+        testing::expect(!tls::approved(chain, "example.com", at, answer))
+    }
+}
+
+test "system paths are single use and added roots are an independent choice" (io: std::Io) {
+    var roots = tls::Roots.empty()
+    roots.by_path = true
+    roots.ask = path_answer
+    let leaf: String = pem(LEAF)
+    testing::expect(try verdict(roots, leaf, "example.com", io) == null)
+    testing::expect(roots.certificates.len() == 0)
+    let sent = "${leaf}${pem(INTERMEDIATE)}"
+    roots.ask = gives_nothing
+    testing::expect(
+        try verdict(roots, sent, "example.com", io) == std::IoError.CertificateUntrusted,
+    )
+    try roots->add_pem(pem(ROOT))
+    roots.ask = never
+    testing::expect(try verdict(roots, sent, "example.com", io) == null)
+    roots.ask = path_answer
+    testing::expect(try verdict(roots, leaf, "example.com", io) == null)
+    testing::expect(roots.certificates.len() == 1)
+    // Refused by both, a chain to the added root says why; the system's answer can't mend a name.
+    testing::expect(
+        try verdict(roots, sent, "example.org", io) == std::IoError.CertificateWrongName,
+    )
+}
+
+fn repeats_leaf(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn no_intermediate(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(ROOT)}"
+}
+
+fn leaf_alone(_: []u8) ?String {
+    return der_of(LEAF)
+}
+
+fn repeats_root(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}${der_of(ROOT)}"
+}
+
+fn leaf_not_first(_: []u8) ?String {
+    return "${der_of(INTERMEDIATE)}${der_of(LEAF)}${der_of(ROOT)}"
+}
+
+fn forged_path(_: []u8) ?String {
+    return "${der_of(LEAF)}${der_of(FORGED_INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn client_path(_: []u8) ?String {
+    return "${der_of(CLIENT_LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn expired_leaf_path(_: []u8) ?String {
+    return "${der_of(EXPIRED_LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+fn too_long(_: []u8) ?String {
+    var path: String = der_of(LEAF)
+    for _ in 0..<10 {
+        path->append(der_of(INTERMEDIATE))
+    }
+    return path
+}
+
+fn broken_path(_: []u8) ?String {
+    return "${der_of(BROKEN_LEAF)}${der_of(INTERMEDIATE)}${der_of(ROOT)}"
+}
+
+test "a system that approves too much is still refused" {
+    let at = std::Timestamp.parse("2026-01-01T00:00:00Z") ?? testing::simulated_start()
+    let chain: List<x509::Certificate> = try x509::parse_pem(pem(LEAF))
+    testing::expect(tls::approved(chain, "example.com", at, path_answer))
+    let answers: [7]fn([]u8) ?String = [
+        repeats_leaf,
+        no_intermediate,
+        leaf_alone,
+        repeats_root,
+        leaf_not_first,
+        forged_path,
+        too_long,
+    ]
+    for answer in answers {
+        testing::expect(!tls::approved(chain, "example.com", at, answer))
+    }
+    // The server's own certificate comes back as sent, and is itself at fault.
+    let client: List<x509::Certificate> = try x509::parse_pem(pem(CLIENT_LEAF))
+    testing::expect(!tls::approved(client, "example.com", at, client_path))
+    let expired: List<x509::Certificate> = try x509::parse_pem(pem(EXPIRED_LEAF))
+    testing::expect(!tls::approved(expired, "example.com", at, expired_leaf_path))
+    let broken: List<x509::Certificate> = try x509::parse_pem(pem(BROKEN_LEAF))
+    testing::expect(!tls::approved(broken, "example.com", at, broken_path))
+    // Neither a time outside the path nor a name it isn't for is the system's to allow.
+    let later = std::Timestamp.parse("9999-01-01T00:00:00Z") ?? at
+    testing::expect(!tls::approved(chain, "example.com", later, path_answer))
+    let names: [8]String = [
+        "",
+        ".",
+        "example.com..",
+        "[::1]",
+        "fe80::1%en0",
+        "0x7f000001",
+        "*.example.com",
+        "bücher.example",
+    ]
+    for name in names {
+        testing::expect(!tls::approved(chain, name, at, never))
+    }
+    testing::expect(!tls::approved([], "example.com", at, never))
+}
+
+test "a live system policy carried into a simulated world never evaluates" (sim: testing::World) {
+    var roots = tls::Roots.empty()
+    roots.by_path = true
+    roots.ask = never
+    let sent = "${pem(LEAF)}${pem(INTERMEDIATE)}"
+    testing::expect(
+        try verdict(roots, sent, "example.com", sim.io()) == std::IoError.CertificateUntrusted,
+    )
+}

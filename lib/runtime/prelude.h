@@ -214,6 +214,7 @@
 #include "os/posix/streams.h"
 #include "os/posix/print.h"
 #include "os/absent/tty.h"
+#include "os/darwin/roots.h"
 #include "os/posix/net.h"
 #include "os/darwin/net.h"
 #include "os/absent/process.h"

@@ -14,6 +14,9 @@
 #include <sys/event.h>
 #include <sys/param.h>
 #include <sys/socket.h>
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+#include <Security/Security.h>
+#endif
 
 // Waits on an address. Headers that lack them, as Zig's bundled macOS headers, still link them.
 #if __has_include(<os/os_sync_wait_on_address.h>)

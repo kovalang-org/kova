@@ -16,11 +16,16 @@ import tempfile
 from build_darwin import IOS
 
 HEADERS = """
+CoreFoundation/CoreFoundation.h Security/Security.h
 CommonCrypto/CommonRandom.h crt_externs.h dirent.h errno.h fcntl.h fenv.h langinfo.h mach/mach.h math.h netdb.h
 os/os_sync_wait_on_address.h poll.h pthread.h sched.h signal.h stdio.h stdlib.h string.h strings.h sys/attr.h
 sys/event.h sys/file.h sys/mman.h sys/resource.h sys/socket.h sys/stat.h sys/sysctl.h sys/uio.h time.h unistd.h
 """.split()
 PUBLIC = """
+CFArrayAppendValue CFArrayCreateMutable CFArrayGetCount CFArrayGetValueAtIndex CFDataCreate CFDataGetBytePtr
+CFDataGetLength CFDateCreate CFRelease CFStringCreateWithBytes kCFAbsoluteTimeIntervalSince1970 kCFTypeArrayCallBacks
+SecCertificateCopyData SecCertificateCreateWithData SecPolicyCreateSSL SecTrustCopyCertificateChain
+SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetNetworkFetchAllowed SecTrustSetVerifyDate
 CCRandomGenerateBytes _NSGetEnviron __error __stderrp __stdoutp _exit abort accept atoi bind bzero calloc chmod
 clock_gettime close closedir connect dirfd exit fchmod fcntl fdopendir fegetround flock fmod fmodf fprintf fputs
 free freeaddrinfo fstat fstatat fsync ftruncate futimens getaddrinfo getattrlist getcwd getenv getpeername getpid
