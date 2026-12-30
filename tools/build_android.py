@@ -24,6 +24,7 @@ import build_runtime
 import runtime_entries
 
 TARGETS = {'aarch64-linux-android29': 'arm64-v8a', 'x86_64-linux-android29': 'x86_64'}
+INSTALL = {'libkova-std.a', *(f'libkova-runtime-{mode}-threads-library.a' for mode in build_runtime.MODES)}
 LINK = ['-Wl,-z,max-page-size=16384', '-Wl,-z,defs']
 # The heap is private even in a program. Don't change the host's huge-page
 # policy or probe /proc/buddyinfo, which an app can't read. Let mimalloc use
@@ -57,7 +58,7 @@ def compiler(tools, target):
     return [str(tools / 'clang'), '--no-default-config', f'--target={target}', '-fPIC']
 
 
-def build(tools, target, work, dest):
+def build(tools, target, work, dest, *, libraries_only=False):
     dest.mkdir()
     cc = compiler(tools, target)
     common = ['-ffile-prefix-map=lib/=', '-ffunction-sections', '-fdata-sections', '-fvisibility=hidden',
@@ -81,7 +82,7 @@ def build(tools, target, work, dest):
     archives = {'libkova-std.a': [obj for _, obj, _ in objects]}
     objects.append(('vendor/mimalloc/src/static.c', 'heap.o', heap))
     for mode, flags in build_runtime.MODES.items():
-        for suffix in ('', '-library'):
+        for suffix in ('-library',) if libraries_only else ('', '-library'):
             name = f'libkova-runtime-{mode}-threads{suffix}'
             # A library has no startup that can turn on the checking heap. Let Clang drop it.
             options = ['-DKOVA_LIBRARY=1', '-DKOVA_PLAIN_HEAP=1'] if suffix else ['-DKOVA_TRACE=1'] if mode == 'dev' else []
@@ -97,6 +98,34 @@ def build(tools, target, work, dest):
                             '-Wl,--no-whole-archive', '-lm', '-o', work / 'check.so'], env=build_runtime.C_ENV, check=True)
     return dict(flags=cc[1:] + common, objects=objects,
                 archives={name: build_runtime.digest(dest / name) for name in archives})
+
+
+def check_install(root):
+    for target in TARGETS:
+        directory = root / target
+        if not directory.is_dir() or {p.name for p in directory.iterdir()} != INSTALL:
+            raise ValueError(f'unexpected Android archives: {directory}')
+        for name in INSTALL:
+            with (directory / name).open('rb') as archive:
+                if archive.read(8) != b'!<arch>\n' or not archive.read(1):
+                    raise ValueError(f'invalid Android archive: {directory / name}')
+
+
+def release(dest, work):
+    # Only the Linux kits builder needs the NDK. Never use a locally selected SDK here.
+    import pinned
+    path = pinned.fetch('https://dl.google.com/android/repository/android-ndk-r30-linux.zip',
+                        '753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2', work / 'ndk.zip')
+    subprocess.run(['unzip', '-q', path, '-d', work], check=True)
+    ndk = work / 'android-ndk-r30'
+    if 'Pkg.Revision = 30.0.16248370' not in (ndk / 'source.properties').read_text().splitlines():
+        raise ValueError('wrong Android NDK revision')
+    tools = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+    for target in TARGETS:
+        objects = work / target
+        objects.mkdir()
+        build(tools, target, objects, dest / target, libraries_only=True)
+    check_install(dest)
 
 
 def main():

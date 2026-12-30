@@ -106,7 +106,7 @@ def first(source, proof, ancestor):
     return proof / 'ancestor/kova'
 
 
-def install(proof, expected, cross, dest, target=TARGET):
+def install(proof, expected, cross, dest, target=TARGET, *, kits=None):
     """Publish only the final compiler and its freshly bound cross install."""
     seed.require(not dest.exists() and not dest.is_symlink(), f'expected a new directory: {dest}')
     data = (proof / 'release.json').read_bytes()
@@ -133,7 +133,7 @@ def install(proof, expected, cross, dest, target=TARGET):
         binary.chmod(0o755)
         seed.require(seed.digest(binary) == final['sha256'] and linked_id(binary, target) == final['linked_id'],
                      'wrong release compiler')
-        verify_switch.cross_install(proof / 'source', native, stage, cross, distribution=True, macos=target == MAC)
+        verify_switch.cross_install(proof / 'source', native, stage, cross, distribution=True, macos=target == MAC, kits=kits)
         installed = stage / seed.ASSETS
         seed.require((installed / 'commit').read_text() == record['source'] + '\n', 'wrong release commit')
         pair = bytes.fromhex(final['linked_id'] + stamp)

@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import batch
 import verify_switch
+import build_android
 import build_darwin
 import native_assets
 import seed_build
@@ -733,6 +734,18 @@ class NativeBuild(unittest.TestCase):
             (assets / archive).write_bytes(b'Windows archive')
 
         self.enterContext(patch('build_windows.release', windows))
+        from release import linux_kits
+        transfer = self.root / 'kits.tar.gz'
+        staging = self.root / 'kits'
+        for name in (*build_android.TARGETS, *linux_kits.runtime.PINS, linux_kits.runtime.BROWSER,
+                     'include', *linux_kits.RUNTIMES):
+            (staging / name).mkdir(parents=True)
+        for triple in build_android.TARGETS:
+            for name in build_android.INSTALL:
+                (staging / triple / name).write_bytes(b'!<arch>\nAndroid')
+        with tarfile.open(transfer, 'w:gz') as tar:
+            tar.add(staging, 'source')
+        kits = transfer, seed.digest(transfer)
         checked = self.enterContext(patch.object(release_seed.version, 'check_install'))
         self.enterContext(patch('platform.machine', return_value='x86_64'))
         self.enterContext(patch('sys.platform', 'linux'))
@@ -763,15 +776,15 @@ class NativeBuild(unittest.TestCase):
                               (assets / 'std-written.pack', 'assets changed'),
                               (assets / 'std-pie/aarch64-linux-musl/math/sin.c.o', 'assets changed'),
                               (directory / 'runtime-dev.idx', 'assets changed'),
-                              (bundle / build_darwin.ARCHIVES[0], 'Darwin archive SHA')]:
+                              (transfer, 'Linux kit SHA'), (bundle / build_darwin.ARCHIVES[0], 'Darwin archive SHA')]:
             with self.subTest(path=path):
                 original = path.read_bytes()
                 path.write_bytes(b'changed')
                 with self.assertRaisesRegex(ValueError, message):
-                    release_seed.install(proof, expected, darwin, dest, target)
+                    release_seed.install(proof, expected, darwin, dest, target, kits=kits)
                 self.assertFalse(dest.exists())
                 path.write_bytes(original)
-        self.assertEqual(release_seed.install(proof, expected, darwin, dest, target), product['sha256'])
+        self.assertEqual(release_seed.install(proof, expected, darwin, dest, target, kits=kits), product['sha256'])
         checked.assert_called_once()
         self.assertEqual(checked.call_args.args[1:], ('1.2.3', 'source'))
         moved = dest.rename(self.root / 'moved')
@@ -790,10 +803,13 @@ class NativeBuild(unittest.TestCase):
                 self.assertEqual(pin, 'sha256:' + seed.digest(root / name))
         std_objects.verify(installed)
         self.assertIn(archive, (snapshot / 'runtime').read_text())
+        for triple in build_android.TARGETS:
+            for name in build_android.INSTALL:
+                self.assertIn(f'{triple}/{name}', (snapshot / 'runtime').read_text())
         self.assertIn('std-pie/aarch64-linux-musl/math/sin.c.o', (snapshot / 'manifest').read_text())
         self.assertNotIn('std-pie/', (snapshot / 'runtime').read_text())
         # A second publication has different inodes and must still archive identically.
-        release_seed.install(proof, expected, darwin, dest, target)
+        release_seed.install(proof, expected, darwin, dest, target, kits=kits)
         self.assertEqual(seed.inventory(dest), seed.inventory(moved))
         (installed / 'std-pie/x86_64-linux-gnu/math/sin.c.o').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'wrong std PIE receipts'):

@@ -603,7 +603,8 @@ class Permissions(unittest.TestCase):
         self.assertIn('workflow.py seed\n', build)
         # Each transfer is checked against its producing job's output, not the artifact.
         self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}', build)
-        self.assertIn('tools/release/linux.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/cross" "$DARWIN_MANIFEST"\n', build)
+        self.assertIn('tools/release/linux_kits.py --release', kits)
+        self.assertIn('tools/release/linux.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/cross" "$DARWIN_MANIFEST" "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256"\n', build)
         self.assertIn('KITS_SHA256: ${{ needs.linux-kits.outputs.sha256 }}', build)
         self.assertIn('tools/release/macos.py "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256" "$RUNNER_TEMP/release"\n', build)
         self.assertIn('{ platform: macos-arm64, runner: macos-15 }', build)

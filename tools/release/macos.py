@@ -2,7 +2,7 @@
 
     python3 tools/release/macos.py KITS SHA256 OUT
 
-KITS is linux_kits.py's transfer and SHA256 its digest from the machine that made it. Provision the seed first
+KITS is the transfer from linux_kits.py --release and SHA256 its digest from the machine that made it. Provision the seed first
 (`python3 tools/gate/workflow.py seed`). The archive is built twice, in different directories, and both must be
 the same bytes. OUT, a new directory, gets it with its SHA256SUMS.
 """

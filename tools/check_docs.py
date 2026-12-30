@@ -42,7 +42,7 @@ LEND_WORD = re.compile(r"\b(?:lend|lends|lent|lending|loan|loans)\b", re.I)  # o
 # Backticked kebab-case words in prose that are neither a topic id nor a diagnostic code: target names
 # (`Target.name` in src/target/target.kova) and the form they take.
 NOT_DIAGNOSTIC_CODES: frozenset[str] = frozenset({'os-arch', 'linux-arm64', 'macos-arm64', 'windows-arm64', 'linux-amd64',
-                                                  'darwin-arm64'})
+                                                  'darwin-arm64', 'android-arm64'})
 
 
 @dataclass(frozen=True)

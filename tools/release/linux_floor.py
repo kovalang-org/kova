@@ -23,7 +23,7 @@ def inspect(path, *, compiler=False, cross=None):
     types = re.findall(r'^\s*Type:\s+(\w+)', text, re.M)
     if result.stderr or not types or re.search(r'x86 ISA needed:.*x86-64-v', text):
         raise ValueError(f'{path}: invalid or non-baseline ELF: {result.stderr}')
-    # Only the written musl kits can contain objects for the other CPU.
+    # Only the written musl and Android kits can contain objects for the other CPU.
     arch = cross or host
     machines = re.findall(r'^\s*Machine:\s+(.+)$', text, re.M)
     if machines != [MACHINES[arch]] * len(types) or (cross and set(types) != {'REL'}):
@@ -83,6 +83,7 @@ def check(install, reader):
     kits = {runtime / f'{arch}-linux-musl': arch for arch in MACHINES}
     foreign = {runtime / 'aarch64-macos', *(runtime / f'{arch}-windows' for arch in MACHINES)}
     pie = {runtime / 'std-pie' / kit.name: arch for kit, arch in kits.items()}
+    kits.update({runtime / f'{arch}-linux-android29': arch for arch in MACHINES})
     for path in sorted(install.rglob('*')):
         if not path.is_file() or path == install / 'kova':
             continue

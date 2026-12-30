@@ -2,14 +2,15 @@
 id: platforms
 title: Building for Another Platform
 section: tooling
-summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS, Windows and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
-aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, powershell, antivirus, browser-wasm, raylib, emscripten]
+summary: kova build --target=OS-ARCH for x86-64 and arm64 Linux, Apple-silicon macOS, Windows, Android and browsers, what each needs on the building machine, the targets line of kova.toml, kova check for any target, and where the outputs go
+aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, goos, goarch, arm64, aarch64, macos, darwin, apple-silicon, windows, android, jni, ndk, kotlin, powershell, antivirus, browser-wasm, raylib, emscripten]
 ---
 
 # Building for Another Platform
 
 - [Targets](#targets): Name a platform `os-arch`; `kova build --help` lists those this machine builds for.
 - [Windows](#windows): Build an executable and check what Windows needs.
+- [Android](#android): Call a Kova library from Kotlin (preview).
 - [What a Package Is For](#what-a-package-is-for): `targets = ["linux-x86_64"]` in `kova.toml` names its targets.
 - [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
@@ -33,8 +34,10 @@ A target is named `os-arch`. Kova makes code for:
 | `browser-wasm` | WebAssembly in a web page |
 | `windows-x86_64` | Windows 11 or Windows Server 2025 or later on x86-64 |
 | `windows-arm64` | Windows 11 or later on arm64 |
+| `android-arm64` | Android 10 or later on arm64 (library preview) |
+| `android-x86_64` | Android 10 or later on x86-64 (library preview) |
 
-Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). The release archives include all six targets. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`.
+Without `--target`, a command builds for the machine it runs on, unless the package [says it is for others](#what-a-package-is-for). The release archives include all these targets. A name that isn't one, such as `linux-amd64` or `darwin-arm64`, is an error that lists the valid names. `kova check` also takes `macos-x86_64`.
 
 ## Windows
 
@@ -51,6 +54,93 @@ On Linux, macOS or Windows, `kova build --target=windows-arm64` writes an `.exe`
 Windows builds do not support static libraries or `--sanitize`. On Windows, `kova test` runs every test each time instead of keeping previous passes.
 
 Kova and the programs it builds are unsigned. SmartScreen may say “Windows protected your PC”. Smart App Control or your organisation may [block them](#blocked-on-windows), even on the PC that built them. Check the source of a download before running it.
+
+## Android
+
+Android support is a preview. Build a C library for an app on Android 10 (API 29) or later. The app calls your library: there's no Kova `main`, `kova run` or `kova test` for Android.
+
+On x86-64 Linux or an Apple silicon Mac, install **NDK (Side by side)** in Android Studio's SDK Manager under **SDK Tools**. Use a stable r28 or later. Set `ANDROID_NDK_HOME` to the version directory, the one containing `source.properties`. For example, with r30 on Linux:
+
+```sh
+export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/30.0.16248370"
+```
+
+On a Mac the path normally starts with `$HOME/Library/Android/sdk/` instead. Kova also accepts `ANDROID_NDK_ROOT` if `ANDROID_NDK_HOME` is unset. Without either, it looks for the newest complete stable NDK under the SDK's `ndk/` directory. Set `ANDROID_HOME` if your SDK is elsewhere. Building with the Windows NDK is untested.
+
+Start with an Android Studio **Empty Activity** project in Kotlin, package `com.example.tally`, minimum SDK 29. The example shows `42` on an arm64 phone or emulator. Work from the folder containing `app/`. Add `kova.toml`:
+
+```toml
+name = "tally"
+version = "0.1.0"
+targets = ["android-arm64", "android-x86_64"]
+```
+
+Create `src/tally.kova`:
+
+```kova
+export c fn tally_add(x: i32, y: i32) i32 {
+    return x + y
+}
+```
+
+Build the library and copy it where Gradle packages native libraries for this processor:
+
+```sh
+kova build --target=android-arm64 --release
+out=kova-out/android-arm64/release
+libs=app/src/main/jniLibs/arm64-v8a
+mkdir -p "$libs"
+cp "$out/libtally.so" "$libs/"
+```
+
+Kotlin calls C through the Java Native Interface (JNI). In `bridge.c`, include the header Kova wrote beside the library. The function name gives the package, class and method Kotlin calls:
+
+```c
+#include <jni.h>
+#include "tally.h"
+
+JNIEXPORT jint JNICALL Java_com_example_tally_MainActivity_add(
+    JNIEnv *env, jobject self, jint x, jint y) {
+    return tally_add(x, y);
+}
+```
+
+Build that bridge with the NDK. On a Mac replace the first line with `host=darwin-x86_64`, even on Apple silicon.
+
+```sh
+host=linux-x86_64
+cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$host/bin/clang"
+"$cc" --target=aarch64-linux-android29 -shared -fPIC -I"$out" bridge.c \
+    -L"$out" -ltally -o "$libs/libbridge.so"
+```
+
+Replace `MainActivity.kt` with:
+
+```kotlin
+package com.example.tally
+
+import android.app.Activity
+import android.os.Bundle
+import android.widget.TextView
+
+class MainActivity : Activity() {
+    private external fun add(x: Int, y: Int): Int
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        System.loadLibrary("bridge")
+        setContentView(TextView(this).apply {
+            gravity = android.view.Gravity.CENTER
+            text = add(19, 23).toString()
+        })
+    }
+}
+```
+
+Select an arm64 device in Android Studio and click **Run**. Loading `libbridge.so` loads its dependency `libtally.so` too. For an x86-64 emulator repeat both builds with `android-x86_64` in the Kova command and output path, `jniLibs/x86_64` instead of `jniLibs/arm64-v8a` and `x86_64-linux-android29` as Clang's target.
+
+- Keep slow calls off the UI thread. Kova joins its tasks before the call returns. For work that must continue between UI events, make one long call on a thread the app starts for it.
+- A panic ends the app process. Kova writes the message and source location to standard error, which Android normally discards. To see it in a debug build, add this line in `onCreate` after `System.loadLibrary`: `java.io.FileOutputStream(filesDir.resolve("panic.txt")).use { android.system.Os.dup2(it.fd, 2) }`. This affects the whole process. Put the SDK's `platform-tools/` directory on `PATH`. After a crash, before restarting, run `adb shell run-as com.example.tally cat files/panic.txt`.
 
 ## What a Package Is For
 
@@ -256,7 +346,7 @@ For a release build with C, `kova` asks Emscripten to keep large functions separ
 
 ## Checking
 
-`kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, Windows' where a MinGW-style Clang is installed, and a browser's where the Emscripten SDK is. Without macOS's headers such modules are left out with a note naming them.
+`kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, Windows' where a MinGW-style Clang is installed, Android's with the [NDK](#android), and a browser's where the Emscripten SDK is. Without macOS's headers such modules are left out with a note naming them.
 
 `browser-wasm` is the one target whose sizes have 32 bits: `usize` and `isize` hold what a `u32` and an `i32` do there, so a length times a large number can overflow. In a package whose `targets` lists it, a size written as a number must fit 32 bits in every check (`literal-range`): write `usize.MAX` for the last value, or use `u64`.
 
@@ -283,7 +373,7 @@ Tasks, channels, locks and `time::sleep` work in a page as on a desktop, on the 
 
 ## Tests and Runs
 
-`kova run --target=browser-wasm` serves [a page](#a-page). `kova test --target=browser-wasm` runs [tests in a browser](tests.md#tests-in-a-browser) on this machine. With `targets = ["browser-wasm"]`, `kova test` does the same. For another native platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.
+`kova run --target=browser-wasm` serves [a page](#a-page). `kova test --target=browser-wasm` runs [tests in a browser](tests.md#tests-in-a-browser) on this machine. With `targets = ["browser-wasm"]`, `kova test` does the same. For another native platform that supports programs, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.
 
 ## Blocked on Windows
 

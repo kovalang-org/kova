@@ -129,10 +129,12 @@ This offline build uses the committed sources, not local edits. The seed builds 
 
 ### Installing the checked release build (Linux)
 
+On a clean x86-64 Linux checkout of the same commit, run `python3 tools/release/linux_kits.py --release kits.tar.gz` once. This needs Clang, LLD, `curl` and `unzip`. It downloads the Linux Android NDK r30 (30.0.16248370), checks the zip's SHA-256 and builds both Android targets. Give each Linux and macOS build the same tarball (`kits`) and the digest printed by its builder (`kits_sha256`) separately. Windows takes those Android archives from the checked Linux release.
+
 Keep the complete `shadow-release` output and its printed digest (`release_sha256`). For macOS cross links, supply the `darwin` artifact from the tests workflow and the manifest digest from the producing job, **not** a checksum taken from the download. Alternatively run `python3 tools/build_darwin.py "$darwin"` on arm64 macOS with the same sources and transfer that directory and the printed digest separately. Choose a new install directory on the destination filesystem.
 
 ```sh
-python3 -I -S tools/bootstrap/seed.py install-release "$out" "$release_sha256" "$darwin" "$darwin_sha256" "$install"
+python3 -I -S tools/bootstrap/seed.py install-release "$out" "$release_sha256" "$darwin" "$darwin_sha256" "$kits" "$kits_sha256" "$install"
 env -i HOME="$HOME" PATH=/usr/bin "$install/kova" version
 ```
 
@@ -147,7 +149,7 @@ Ordinary commands can miss damage, even when it changes results. Verify the arch
 A successful install on a new Linux distribution does not prove compatibility with glibc 2.34, so [linux.sh](../release/linux.sh) builds and checks the archive in containers. From a clean checkout, provision the **public** seed with `python3 tools/gate/workflow.py seed`, and take the same `darwin` directory and independent `darwin_sha256` as above. With rootless Podman, choose an empty output directory outside the checkout. Queue the script with `tools/heavy.sh build --` on a shared development host.
 
 ```sh
-bash tools/release/linux.sh "$out" "$darwin" "$darwin_sha256"
+bash tools/release/linux.sh "$out" "$darwin" "$darwin_sha256" "$kits" "$kits_sha256"
 ```
 
 Inside the arm64 build container only the seed and the Python process verifying it use a private Ubuntu 24.04 loader and libraries. Neither the current seed nor the previous one needs them; seeds older than `90fd482be` need glibc 2.38 or newer. The loader’s `--library-path` does not change the search path of child processes. All C compilation, links, subsequent compiler generations, installation and ELF checks use AlmaLinux 9. The arm64 C target is ARMv8-A without outlined atomics.
@@ -156,11 +158,11 @@ The script builds the image of `tools/release/Containerfile.<platform>`, then ru
 
 ### Building the macOS arm64 release archive
 
-[macos.py](../release/macos.py) builds the archive twice in different directories and stops unless both are the same bytes. The Linux, Windows and browser targets come from [linux_kits.py](../release/linux_kits.py) on x86-64 Linux: `macos.py` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity.
+[macos.py](../release/macos.py) builds the archive twice in different directories and stops unless both are the same bytes. The Linux, Windows, Android and browser targets come from [linux_kits.py](../release/linux_kits.py) on x86-64 Linux: `macos.py` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity.
 
 On `macos-15` look for the pinned reader digest, matching B and C and formatter hashes, macOS 15.0 for both reader objects, every runtime member, the compiler and all six dylibs, only system dependencies, and `Identical macOS archives including UUIDs and timestamps`. `Executed extracted ... on macOS 15... arm64` must name C's digest: the script loads the dylibs and runs the unpacked compiler with an empty PATH, checks its version and packs, runs and tests hello and executes a release build.
 
-To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" "$out"`, with `out` a new directory. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
+To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py --release kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" "$out"`, with `out` a new directory. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
 
 ### Building the Windows zips
 

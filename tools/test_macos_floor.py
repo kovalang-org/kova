@@ -50,8 +50,13 @@ class MacFloor(unittest.TestCase):
         digest = linux_kits.runtime.digest(kits)
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
             linux_kits.install(assets, 'current', kits, 'wrong')
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaisesRegex(ValueError, 'commit'):
             linux_kits.install(assets, 'old', kits, digest)
         self.assertEqual(list(assets.iterdir()), [])
         linux_kits.install(assets, 'current', kits, digest)
         self.assertEqual({p.name for p in assets.iterdir()}, names)
+        with tarfile.open(kits, 'w:gz') as tar:
+            tar.add(assets, 'current')
+            tar.add(assets, 'old')
+        with self.assertRaisesRegex(ValueError, 'commit'):
+            linux_kits.install(assets, 'current', kits, linux_kits.runtime.digest(kits))

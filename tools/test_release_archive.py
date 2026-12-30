@@ -143,6 +143,20 @@ class Pack(unittest.TestCase):
                 archive.checked_runtime(install)
             member.write_text('library')
             manifest = runtime / 'snapshot/manifest'
+            for triple in archive.build_android.TARGETS:
+                kit = runtime / triple
+                with self.assertRaisesRegex(ValueError, 'unexpected Android archives'):
+                    archive.checked_runtime(install)
+                kit.mkdir()
+                for part in archive.build_android.INSTALL:
+                    (kit / part).write_bytes(b'!<arch>\nAndroid')
+                extra = kit / 'libkova-runtime-dev-threads.a'
+                extra.touch()
+                manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
+                with self.assertRaisesRegex(ValueError, 'unexpected Android archives'):
+                    archive.checked_runtime(install)
+                extra.unlink()
+                manifest.write_text(archive.verify_switch.runtime_manifest(runtime))
             for kit in (runtime / 'x86_64-windows', runtime / 'aarch64-windows'):
                 kit.mkdir()
                 for part in archive.build_windows.INSTALL:
@@ -176,7 +190,7 @@ class Notices(unittest.TestCase):
             self.assertEqual(linux, inventory('macos-arm64'))
             self.assertEqual(linux, inventory('windows-x86_64'))
             self.assertEqual(linux, inventory('windows-arm64'))
-            for name in ('linux/Linux-syscall-note', 'musl/COPYRIGHT', 'zig/LICENSE', 'compiler-rt/LICENSE.TXT',
+            for name in ('bionic/NOTICES', 'linux/Linux-syscall-note', 'musl/COPYRIGHT', 'zig/LICENSE', 'compiler-rt/LICENSE.TXT',
                          'compiler-rt/CREDITS.TXT', 'musl-NOTICES', 'mingw-w64/COPYING', 'mingw-w64/winpthreads-NOTICES'):
                 self.assertTrue(linux[f'licenses/{name}'])
 

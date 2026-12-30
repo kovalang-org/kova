@@ -245,7 +245,7 @@ class BootstrapFailure(ValueError):
     """A compiler build or product check failed, not the setup of its tools."""
 
 
-def cross_install(root, native, target, cross, *, distribution=False, macos=False):
+def cross_install(root, native, target, cross, *, distribution=False, macos=False, kits=None):
     """Publish a separate generation; never overlay the tested native install. Without `cross`, a plain copy."""
     source = native / 'bin/kova-runtime'
     dest = target / 'bin/kova-runtime'
@@ -266,9 +266,13 @@ def cross_install(root, native, target, cross, *, distribution=False, macos=Fals
 
     mac = seed.RUNTIMES['arm64']
     stamp = record[:32].hex()
-    if macos:
+    if macos or distribution:
         from release import linux_kits
-        linux_kits.install(dest, (dest / 'commit').read_text().strip(), *cross)
+        transfer = cross if macos else kits
+        require(transfer is not None, 'missing Linux kits transfer')
+        linux_kits.install(dest, (dest / 'commit').read_text().strip(), *transfer,
+                           release=distribution, android_only=not macos)
+    if macos:
         run(root, native / 'runtime_index', target / 'bin', stamp, 'full')
     else:
         # An install copied as it is brings its own archives and index.

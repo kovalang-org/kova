@@ -37,6 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/gate')]
 import verify_switch  # noqa: E402
+import build_android  # noqa: E402
 import build_runtime  # noqa: E402
 import build_windows  # noqa: E402
 from macos_target import MACOS_MIN  # noqa: E402
@@ -49,6 +50,7 @@ PLATFORMS = ('linux-x86_64', 'linux-arm64', 'macos-arm64')
 # already accompany Aro and std's libm. The glibc and GCC texts are those of the
 # packages Containerfile.linux-* pins, whose start-up files the Linux links take.
 LICENSES = {
+    'bionic/NOTICES': 'tools/release/licenses/bionic/NOTICES',
     'zig/LICENSE': 'vendor/aro/LICENSE',
     'glibc/LICENSES': 'tools/release/licenses/glibc/LICENSES',
     'gcc/COPYING3': 'tools/release/licenses/gcc/COPYING3',
@@ -217,6 +219,7 @@ def checked_runtime(install):
         raise ValueError(f'{install}: not built from the checked-out commit {commit}')
     if (runtime / 'snapshot/manifest').read_text() != verify_switch.runtime_manifest(runtime):
         raise ValueError(f'{install}: runtime differs from its manifest')
+    build_android.check_install(runtime)
     for target in build_windows.TARGETS.values():
         for name in build_windows.INSTALL:
             member = runtime / target.runtime / f'libkova-{name}.a'

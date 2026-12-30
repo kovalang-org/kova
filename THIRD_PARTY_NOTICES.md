@@ -29,6 +29,7 @@ A release build runs no Zig, but the prebuilt [C reader](vendor/cread/VENDOR.md)
 - On Linux, GCC's start-up and support objects (`crtbegin`, `crtend`, `libgcc`), linked into the same files: GPL-3.0-or-later WITH GCC-exception-3.1, which allows distributing the linked files under any terms.
 - musl's C library and headers, linked into the static programs `kova` writes for Linux: MIT, © Rich Felker et al.
 - The Linux kernel's user-space API headers, read by `c.h` when building for Linux: mostly GPL-2.0 WITH Linux-syscall-note, which allows programs to include them without the GPL applying to the program; a few are under LGPL-2.1 (or LGPL-2.0 or later), MIT or BSD-3-Clause instead or as well, or offer another licence as an alternative, as each file's `SPDX-License-Identifier` line says. Zig carries the headers without the kernel's licence texts: they are in [tools/release/licenses/linux/](tools/release/licenses/linux/), from Linux 6.12.
+- Android's Bionic headers (BSD, ISC and Apache-2.0 terms) and Clang's builtin headers (Apache-2.0 WITH LLVM-exception) from Android NDK r30. The Android archives contain only objects compiled from Kova's runtime, mimalloc and `std`'s C. The NDK's start-up files and compiler-rt can enter an app's `.so` at the final link, not these archives. The notices cover the Bionic headers read when compiling those objects, including headers used only for declarations. No NDK files ship with Kova.
 - [mingw-w64](https://www.mingw-w64.org)'s headers, against which Kova builds the runtime, heap and `std`'s C for Windows: ZPL-2.1, public domain, MIT and BSD-3-Clause. A release holds none of the [headers](vendor/runtime/VENDOR.md#windows-headers) themselves. The Windows compiler links against [llvm-mingw](tools/llvm_mingw.py)'s import libraries for the system DLLs `ucrtbase`, `kernel32` and `ntdll`. It uses the system unwinder, not a bundled libunwind.
 
 ## In a release
@@ -43,9 +44,10 @@ A release archive, `kova-<platform>.tar.gz` (`.zip` on Windows), unpacks to `kov
 | GCC's start-up and support objects (Linux archives) | `kova`; the `.so` files of `kova-runtime/` | `gcc/COPYING3`, `gcc/COPYING.RUNTIME` |
 | musl's C library, start file and headers | `kova-runtime/<arch>-linux-musl/libc.a` and `crt1.o`; `kova-runtime/include/` | `musl/COPYRIGHT`, `musl-NOTICES` |
 | Linux's user-space API headers | `kova-runtime/include/` | `linux/`: `COPYING`, `GPL-2.0`, `Linux-syscall-note`, `LGPL-2.1`, `MIT`, `BSD-3-Clause` |
+| Android headers | used to compile `kova-runtime/aarch64-linux-android29/` and `kova-runtime/x86_64-linux-android29/` | `bionic/NOTICES`, Apache-2.0 in `compiler-rt/LICENSE.TXT`; Clang's LLVM exception covers object code |
 | mingw-w64 | Windows code in `kova-runtime/x86_64-windows/`, `kova-runtime/aarch64-windows/` and `kova.exe` | `mingw-w64/` |
 | mimalloc | `kova`; the runtime libraries, objects and archives of `kova-runtime/` | `mimalloc/LICENSE` |
-| HACL\*, fiat-crypto, SHA-Intrinsics, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a`, `kova-runtime/std/` and, on Linux, `kova-runtime/std-pie/`; as source in `kova-runtime/snapshot/lib/std/`, which `kova` compiles for a program with C; SHA-256, HACL\*'s and SHA-Intrinsics', also in `kova` | `hacl/`, `fiat-crypto/`, `sha-intrinsics/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `musl-NOTICES`, `monocypher/`; for Vale's AES-GCM, which every archive has in its libraries for x86-64 Linux and Windows and as source, the [terms below](#vale-aes-gcm) |
+| HACL\*, fiat-crypto, SHA-Intrinsics, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a`, `kova-runtime/std/` and, on Linux, `kova-runtime/std-pie/`; as source in `kova-runtime/snapshot/lib/std/`, which `kova` compiles for a program with C; SHA-256, HACL\*'s and SHA-Intrinsics', also in `kova` | `hacl/`, `fiat-crypto/`, `sha-intrinsics/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `musl-NOTICES`, `monocypher/`; for Vale's AES-GCM, which every archive has in its libraries for x86-64 Linux, Android and Windows and as source, the [terms below](#vale-aes-gcm) |
 | Chromium's and Mark Adler's CRC code, in `std::checksum` | compiled into `std`'s C, and as source, as the row above | `chromium/LICENSE`, `adler/LICENSE` |
 | Go's `regexp/syntax` and `regexp`, translated, in `std::regex`, and the Unicode Character Database's tables, in `std::regex`, `std::unicode` and the runtime's text widths | as source in `kova-runtime/snapshot/`, which `kova` compiles into a program that uses `std::regex` or `std::unicode`; compiled in `kova-runtime/std-*.pack` and the runtime libraries, objects and archives | `go/LICENSE`, `unicode/LICENSE` |
 
@@ -58,10 +60,11 @@ When you ship a program or C library built by `kova`, include the texts of every
 | What you ship | Include |
 | --- | --- |
 | Any program or C library (it contains mimalloc) | `mimalloc/LICENSE` |
+| An Android library | `bionic/NOTICES`, `compiler-rt/LICENSE.TXT`; check the notices of the NDK you link with for its own contributions |
 | A static Linux program: any in pure Kova, and one with C built for another Linux target (it contains musl, Zig's C library routines and compiler-rt) | `musl/COPYRIGHT`, `musl-NOTICES`, `zig/LICENSE`, `compiler-rt/LICENSE.TXT`, `compiler-rt/CREDITS.TXT` |
 | Uses `std::math` | `musl/COPYRIGHT`, `musl-NOTICES` |
-| Uses `std::crypto`, `std::x509`, `std::tls` or `std::http`'s client | all of `hacl/`, `fiat-crypto/`, `bearssl/` and `mlkem-native/`; `sha-intrinsics/LICENSE-INTEL` for x86-64 Linux and Windows, `sha-intrinsics/LICENSE-MBEDTLS` for arm64 |
-| For x86-64 Linux or Windows, uses `std::tls`, `std::http`'s client or `std::crypto`'s `AeadKey`, with any algorithm | also the [OpenSSL and SSLeay terms](#vale-aes-gcm) below, whose conditions cover advertising too. A program that only hashes, makes HMACs, derives keys or checks signatures contains none of that code |
+| Uses `std::crypto`, `std::x509`, `std::tls` or `std::http`'s client | all of `hacl/`, `fiat-crypto/`, `bearssl/` and `mlkem-native/`; `sha-intrinsics/LICENSE-INTEL` for x86-64 Linux, Android and Windows, `sha-intrinsics/LICENSE-MBEDTLS` for arm64 |
+| For x86-64 Linux, Android or Windows, uses `std::tls`, `std::http`'s client or `std::crypto`'s `AeadKey`, with any algorithm | also the [OpenSSL and SSLeay terms](#vale-aes-gcm) below, whose conditions cover advertising too. A program that only hashes, makes HMACs, derives keys or checks signatures contains none of that code |
 | Hashes passwords with `std::crypto` | also `monocypher/LICENCE.md` |
 | Uses `std::checksum` or `std::gzip`, or gzip in `std::http` | `chromium/LICENSE` (x86-64 only); `adler/LICENSE` asks for no notice in a program |
 | Uses `std::regex` | `go/LICENSE`, `unicode/LICENSE` |
@@ -85,7 +88,7 @@ Not part of `kova` or of the programs it builds:
 
 ## Vale AES-GCM
 
-The AES-GCM assembly in HACL\* (`lib/std/crypto/hacl/aesgcm-x86_64-linux.S` and `aesgcm-x86_64-mingw.S`, the same code for Windows) contains Vale’s port of OpenSSL 1.1.1-dev’s. The following acknowledgements and terms apply to that code in source and binary distributions: every release archive, whatever its platform (in the source of `std` and in the libraries for x86-64 Linux and Windows programs), and the programs named [above](#in-the-programs-kova-builds). The compiler `kova` itself doesn't contain it.
+The AES-GCM assembly in HACL\* (`lib/std/crypto/hacl/aesgcm-x86_64-linux.S` and `aesgcm-x86_64-mingw.S`, the same code for Windows) contains Vale’s port of OpenSSL 1.1.1-dev’s. The following acknowledgements and terms apply to that code in source and binary distributions: every release archive, whatever its platform (in the source of `std` and in the libraries for x86-64 Linux, Android and Windows programs), and the programs named [above](#in-the-programs-kova-builds). The compiler `kova` itself doesn't contain it.
 
 This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (http://www.openssl.org/).
 

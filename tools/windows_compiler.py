@@ -9,7 +9,7 @@ Kova writes the object. The pinned llvm-mingw supplies the headers Kova reads, t
 compiler's own C, and LLD to link them with the pinned C reader, the heap and `std`'s C. No Windows SDK is needed.
 
 DIR can be moved whole. Its `kova-runtime` has `std`, its declarations and code, the guides, and the runtime for Windows. It
-has what programs for Linux, macOS and browsers link as far as the install of `$KOVA` has.
+has what programs for Linux, macOS, Android and browsers link as far as the install of `$KOVA` has.
 """
 
 import argparse
@@ -26,6 +26,7 @@ import tempfile
 import time
 import tomllib
 
+import build_android
 import build_windows
 import cread
 import llvm_mingw
@@ -48,7 +49,8 @@ C_FLAGS = ['-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-func
 
 
 # What a program for another system links, from an install that has it.
-KITS = ('x86_64-linux-musl', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm', 'include', *windows_target.RUNTIMES)
+KITS = ('x86_64-linux-musl', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm', 'include', *windows_target.RUNTIMES,
+        *build_android.TARGETS)
 
 PACKS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack', 'std-release.pack')
 INDEX = b'KOVARIX\x03'  # how an index of a runtime's archives begins (src/link/runtime_index.kova)

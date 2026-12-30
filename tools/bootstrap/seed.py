@@ -156,6 +156,8 @@ def main():
     install.add_argument('release_sha256', help='digest printed by shadow-release')
     install.add_argument('darwin', type=Path, help='verified SDK transfer directory')
     install.add_argument('darwin_sha256', help='manifest digest from the macOS build job')
+    install.add_argument('kits', type=Path, help='Linux release kits tarball')
+    install.add_argument('kits_sha256', help='digest from the Linux kits build job')
     install.add_argument('dest', type=Path, help='new directory for kova and kova-runtime')
     run = commands.add_parser('run')
     run.add_argument('seed', type=Path)
@@ -168,7 +170,7 @@ def main():
         from bootstrap import release_seed
         if args.command == 'install-release':
             release_seed.install(args.proof.resolve(), args.release_sha256, (args.darwin, args.darwin_sha256),
-                                 args.dest.absolute())
+                                 args.dest.absolute(), kits=(args.kits, args.kits_sha256))
             return 0
         print(release_seed.shadow(args.source, args.proof.resolve()))
         return 0
