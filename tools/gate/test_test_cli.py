@@ -130,8 +130,9 @@ class Routing(unittest.TestCase):
             'lib/std/io_extra.kova': {'std'},
             'lib/std/tls/handshake.kova': {'std', 'crypto, x509 or tls', 'TLS'},
             'lib/std/x509/names.kova': {'std', 'crypto, x509 or tls', 'certificates'},
-            'lib/std/http/client.kova': {'std', 'HTTP client'},
-            'lib/std/http/serve.kova': {'std'},
+            'lib/std/http/client.kova': {'std', 'HTTP client', 'simulated HTTP runs'},
+            'lib/std/http/serve.kova': {'std', 'simulated HTTP runs'},
+            'lib/std/random/random.kova': {'std', 'simulated HTTP runs'},
             'lib/std/regex/regex.kova': {'std', 'regex'},
             'lib/runtime/core.c': {'runtime'},
             'tests/probes/static-runtime/layout.h': {'native probe', 'probe tools and fixtures', 'probe C hosts'},
@@ -543,13 +544,72 @@ class Fast(unittest.TestCase):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
             for case, text in (('err_suggests', "  std: `stack::is_low`  `pub fn is_low() bool`"),
+                               ('err_empty', '  fix: search the standard library with `kova doc --search cell`'),
                                ('err_other', 'fix: a name of std: `is_low`')):
                 (root / 'tests/cases/errors' / case).mkdir(parents=True)
                 (root / 'tests/cases/errors' / case / 'expected.txt').write_text(text + '\n')
             (root / 'vendor').symlink_to(t.ROOT / 'vendor')
             with patch.object(t, 'ROOT', root):
-                why = steps(Diff(('lib/std/list.kova',)))[0]['cases'].why
+                path = 'lib/std/csv/write.kova'
+                private = ['// pub fn write_cell()', 'fn write_cell() {']
+                why = steps(Diff((path,), {path: private}))[0]['cases'].why
+                public = steps(Diff((path,), {path: ['pub fn write_cell() {']}))[0]['cases'].why
         self.assertEqual(why, 'cases: =err_suggests, err_internals, err_module_names')
+        self.assertEqual(public, 'cases: =err_empty, =err_suggests, err_internals, err_module_names')
+
+    def test_checker_routes_diagnostic_codes_in_edits_including_assertions(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            for case, text in (('err_nan', 'error[other]: first\nerror[not-finite]: use its name'),
+                               ('err_nan_more', 'error[other]: not-finite'),
+                               ('unused', 'warning[unused-name]: unused')):
+                path = root / 'tests/cases/errors' / case
+                path.mkdir(parents=True)
+                (path / 'expected.txt').write_text(text + '\n')
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            edits = {'src/checker/walk.test.kova': ['testing::expect(report.name == "not-finite")'],
+                     'src/checker/helpers.kova': ['// error("other")', 'warn("unused-name")'],
+                     'src/parser/parse.kova': ['error("other")']}
+            with patch.object(t, 'ROOT', root):
+                why = steps(Diff(tuple(edits), edits), only='cases')[0]['cases'].why
+                paths = (*edits, 'tests/cases/errors/unused/expected.txt', 'tests/cases/errors/gone/expected.txt')
+                self.assertEqual(steps(Diff(paths, edits), only='cases')[0]['cases'].why, why)
+                self.assertNotIn('cases', steps(Diff(tuple(edits)), only='cases')[0])
+        self.assertEqual(why, 'cases: =err_nan, =unused')
+
+    def test_checker_skips_broad_codes_but_keeps_specific_matches_in_the_same_case(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            for i in range(21):
+                path = root / 'tests/cases/errors' / f'err_{i}'
+                path.mkdir(parents=True)
+                extra = 'warning[specific]: twice\n' * 21 if i == 0 else ''
+                (path / 'expected.txt').write_text('error[common]: wrong type\n' + extra)
+            edits = {'src/checker/helpers.kova': ['report("common")', 'warn("specific")']}
+            with patch.object(t, 'ROOT', root):
+                why = steps(Diff(tuple(edits), edits), only='cases')[0]['cases'].why
+        self.assertEqual(why, 'cases: =err_0')
+
+    def test_http_and_random_route_program_runs_on_simulated_worlds(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            for case in ('crawler', 'crawler_live', 'world', 'test_only'):
+                path = root / 'tests/cases/programs' / case
+                (path / 'src').mkdir(parents=True)
+                (path / 'expected.txt').touch()
+                if case != 'test_only':
+                    (path / 'runs.txt').touch()
+                if case != 'world':
+                    (path / 'src/site.kova').write_text('import std::http\n')
+                if case != 'crawler_live':
+                    (path / 'src/main.kova').write_text('let sim = testing::World.new(seed)\n')
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            with patch.object(t, 'ROOT', root):
+                for name in ('http/serve', 'random/random', 'csv/write'):
+                    why = steps(Diff((f'lib/std/{name}.kova',)), only='cases')[0]['cases'].why
+                    expected = '' if name == 'csv/write' else '=crawler, '
+                    self.assertEqual(why, f'cases: {expected}err_internals, err_module_names')
 
     def test_a_renamed_std_file_routes_the_cases_that_name_its_old_path(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:

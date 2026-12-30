@@ -29,6 +29,7 @@ Don't wrap this script in heavy.sh: checks take their own tokens.
 
 import argparse
 import ast
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import fcntl
@@ -60,6 +61,7 @@ import uuid
 #   cases   `fast`: case name filters for its scoped case run
 #   case_globs  `fast`: fixture globs under tests/cases; select the containing cases
 #   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
+#   case_select  `fast`: extra whole case names computed from the diff and fixtures
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
 #           case source it builds), to the source a probe reads, to the compiler's C, which little else tests, or to
 #           generated code, how a page is made or C objects are reused, whose probes take seconds; other changes route main's
@@ -113,6 +115,7 @@ class Route:
     cases: tuple = ()
     case_globs: tuple = ()
     case_text: tuple = ()
+    case_select: Callable | None = None
     probes: tuple = ()
     fast: frozenset = frozenset()
     hand: frozenset = frozenset()
@@ -133,6 +136,32 @@ KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|di
             r'|test_|build_outputs|library_outputs|output_products|native_|target_route|route_gap|core/backend_report'
             r'|build_package_c|c_build/cross|c_objects|format_probe|package_io|hosted/launch|sanitized_image'
             r'|source_std|std_executable|release_std|std_units|checker/target_limit))')
+
+
+def checker_diagnostics(changed, hits):
+    # Include removed codes, and codes asserted in checker tests: the case may now report a different error.
+    by_code = {code: set() for hit in hits for line in changed.lines(hit.string)
+               if not line.lstrip().startswith('//') for code in re.findall(r'"([a-z][a-z0-9-]*)"', line)}
+    if not by_code:
+        return
+    for path in (ROOT / 'tests/cases').glob('*/*/expected*.txt'):
+        for code in re.findall(r'(?:error|warning)\[([a-z][a-z0-9-]*)\]', path.read_text(errors='replace')):
+            if code in by_code:
+                by_code[code].add(path.parent.name)
+    # Broad codes like type-mismatch can cost over 25 CPU-s alone. Keep the more specific matches.
+    for names in by_code.values():
+        if len(names) <= 20:
+            yield from names
+
+
+def simulated_http_runs(changed, hits):
+    # A server's random draws can reorder the output of a simulated program. Imports and world creation
+    # need not be in the same file. Leave the much larger set of test-only clients and servers to CI.
+    for runs in (ROOT / 'tests/cases').glob('*/*/runs.txt'):
+        sources = '\n'.join(p.read_text(errors='replace') for p in runs.parent.rglob('*.kova') if p.is_file())
+        if 'std::http' in sources and 'testing::World' in sources:
+            yield runs.parent.name
+
 
 ROUTES = (
     Route('library, runtime or vendored source', r'(?:lib|vendor)/(?!.*\.md$)',
@@ -279,8 +308,9 @@ ROUTES = (
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
     Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check', 'compiler-tests'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
-    Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'}),
-          hand=frozenset({'check sample'})),
+    # A search that found nothing can gain its first std: line.
+    Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', case_text=('`kova doc --search ',),
+          fast=frozenset({'check'}), hand=frozenset({'check sample'})),
     Route('std c fn', r'lib/std/', lines=r'.*\bc fn\b', cases=C_ABI),
     # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
     # and program layouts, epoll-shared covers epoll with and without sanitizers.
@@ -305,7 +335,7 @@ ROUTES = (
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
           fast=frozenset({'check', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
-    Route('checker', r'src/(?:cells|checker|checked|seam|tables)/',
+    Route('checker', r'src/(?:cells|checker|checked|seam|tables)/', case_select=checker_diagnostics,
           fast=frozenset({'check', 'mixed-fuzz'}), hand=frozenset({'check sample'})),
     Route('move, view or spawn rules', r'src/(?:cells|checker|tables)/',
           gate=frozenset({'ownership-fuzz'})),
@@ -315,6 +345,7 @@ ROUTES = (
     # A representative few of the HTTP client's and TLS's own cases: the client, its streams and redirects; a
     # handshake each of TLS 1.3 and 1.2, and HTTPS over them; certificate verification, alone and in a handshake.
     # main's tls-suites lane runs the external suites.
+    Route('simulated HTTP runs', r'lib/std/(?:http|random)/', case_select=simulated_http_runs),
     Route('HTTP client', r'lib/std/http/(?:client(?:_stream)?|redirects)\.kova$',
           cases=('=http_client', '=http_client_stream', '=http_client_redirects')),
     Route('TLS', r'lib/std/tls/', cases=('=tls13', '=tls12_flight', '=http_client_tls', '=tls_roots_asked')),
@@ -776,6 +807,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             touched.update(routed_cases(route, live))
         else:
             cases.extend(routed_cases(route, hits))
+            if route.case_select:
+                cases.extend('=' + name for name in route.case_select(changed, hits))
         for template in route.probes:
             probes += [m.expand(template) for m in hits]
         for check in route.fast:
