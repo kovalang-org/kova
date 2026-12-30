@@ -59,6 +59,18 @@ class Profile(unittest.TestCase):
         _, sites = record.choose(path, {'add': [170, 0, 0, 0, 0, 150]})
         self.assertEqual(sites, {'add': [(25, 'put')]})
 
+    def test_one_frequent_other_call_per_caller(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'plan'
+        counts = {'root': [4_000_000, 3_000_000, 2_000_000, 1_000_000], 'small': [4_000_000],
+                  'wide': [1] * 81, 'long': [1] + [0] * 256, 'edge': [128] * 80 + [1] * 176,
+                  'cold': [999_999], 'other': [2_000_000, 1_000_000]}
+        rows = ''.join(f'{name}\taa\t{len(body)}\t10\n' for name, body in counts.items())
+        path.write_text(rows + 'v\tsmall\t5\nf\troot\t0\t1\tsmall\nf\troot\t0\t2\troot\n'
+                        'f\troot\t1\t3\twide\nf\troot\t2\t4\tlong\nf\troot\t3\t5\tedge\n'
+                        'f\tcold\t0\t6\tedge\nf\tother\t0\t7\tedge\nf\tother\t1\t8\tedge\n')
+        expected = {'root': [(1, 'small'), (5, 'edge')], 'other': [(7, 'edge')]}
+        self.assertEqual(record.choose(path, counts)[1], expected)
+
     def test_verdict(self):
         self.assertEqual([judge.verdict(*x) for x in ((3, 1), (3, 2), (0.4, 0.1), (-5, 0.5))], ['SLOWER', 'same', 'same', 'faster'])
 

@@ -983,3 +983,140 @@ test "planned callees come before their callers, and a cycle is cut where it is 
     testing::expect(demand.callees_first(jobs, mut refresh) == [2, 1, 0, 4, 3])
     testing::expect(refresh.len() == 0)
 }
+
+// Use a real call in each job so that the destination left after replay identifies which generation
+// of the callee was copied.
+fn (d: mut ReleaseDemand)->replay_call(row: u32, callee: u32, planned: u32) {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start([core::Lane.Ptr, core::Lane.Ptr])
+    let args: core::Run<core::ValueId> = p->add_values([core::ValueId{ index: 0 }])
+    let call: core::CallId = p->add_call(core::CallRow{ callee: callee, args: args, .. })
+    let result: core::ValueId = g->emit(WORD, core::Op.Call{ call: call })
+    g->end(core::Term.Ret{ value: result })
+    let job: ReleaseJob = release_job(g, p, callback_inputs(), 0, row, null)
+    var plan = BoundSites{ hash: mir::blocks_hash(job.graph, job.payloads), .. }
+    plan.sites->put(0, opt::Code.Entry{ id: planned })
+    d.plans->put(job.target(), own plan)
+    d.built->push(QueuedBody{ job: own job })
+}
+
+fn (job: ReleaseJob).remaining_call() u32 {
+    for inst in job.graph.inst_rows() {
+        match inst.op {
+            core::Op.Call => return job.payloads.call(inst.op.call).callee
+            _ => {}
+        }
+    }
+    panic("missing call after replay")
+}
+
+test "a replayed call carries its callee's splices" {
+    var d = ReleaseDemand.new()
+    d.config.passes->insert(core::Pass.Inline)
+    d->replay_call(0, 1, 1)
+    d->replay_call(1, 2, 2)
+    d->replay_call(2, 3, 3)
+    var layout = mir::LayoutProfile.new()
+    try d->splice_frozen(mut layout)
+    testing::expect(layout.spliced == 2)
+    testing::expect(d.built[0].job.remaining_call() == 3)
+}
+
+test "replay cannot copy a caller back into itself through a cycle" {
+    var d = ReleaseDemand.new()
+    d.config.passes->insert(core::Pass.Inline)
+    d->replay_call(0, 1, 1)
+    d->replay_call(1, 0, 0)
+    var layout = mir::LayoutProfile.new()
+    try d->splice_frozen(mut layout)
+    // If both calls are spliced, each may take only the other body's original call.
+    if layout.spliced == 2 {
+        testing::expect(d.built[0].job.remaining_call() == 0)
+        testing::expect(d.built[1].job.remaining_call() == 1)
+    }
+}
+
+test "a changed caller or a callee excluded from splicing stays out of replay" {
+    for stale in [true, false] {
+        var d = ReleaseDemand.new()
+        d.config.passes->insert(core::Pass.Inline)
+        d->replay_call(0, 1, 1)
+        d->replay_call(1, 2, 2)
+        if stale {
+            var plan = BoundSites{ hash: 0, .. }
+            plan.sites->put(0, opt::Code.Entry{ id: 1 })
+            d.plans->put(opt::Code.Entry{ id: 0 }, own plan)
+        } else {
+            d.built[1].job.no_splice = true
+        }
+        var layout = mir::LayoutProfile.new()
+        try d->splice_frozen(mut layout)
+        testing::expect(layout.spliced == 0)
+        testing::expect(d.built[0].job.remaining_call() == 1)
+    }
+}
+
+test "replay ignores a stale target even when the actual callee is available" {
+    var d = ReleaseDemand.new()
+    d.config.passes->insert(core::Pass.Inline)
+    d->replay_call(0, 1, 2)
+    d->replay_call(1, 2, 1)
+    var layout = mir::LayoutProfile.new()
+    try d->splice_frozen(mut layout)
+    testing::expect(layout.matched_callers == 2 && layout.spliced == 0)
+}
+
+test "a planned call past the ordinary size limit still spends the caller's budget" {
+    for budget in [_]u64([256, 4096]) {
+        var d = ReleaseDemand.new()
+        d.config.passes->insert(core::Pass.Inline)
+        d->replay_call(0, 1, 1)
+        d.built[0].job.remaining.insts = budget
+        var g = core::Graph.new(NATIVE)
+        g->start([core::Lane.Ptr, core::Lane.Ptr])
+        for _ in 0..<256 {
+            g->emit(WORD, core::Op.Iconst{ bits: 0 })
+        }
+        let result: core::ValueId = g->emit(WORD, core::Op.Iconst{ bits: 1 })
+        g->end(core::Term.Ret{ value: result })
+        let leaf: ReleaseJob = release_job(g, core::Payloads.new(), callback_inputs(), 0, 1, null)
+        d.built->push(QueuedBody{ job: own leaf })
+        var layout = mir::LayoutProfile.new()
+        try d->splice_frozen(mut layout)
+        testing::expect((layout.spliced == 1) == (budget == 4096))
+    }
+}
+
+test "a three-body cycle stops at the caller that reached an ancestor" {
+    var d = ReleaseDemand.new()
+    d.config.passes->insert(core::Pass.Inline)
+    d->replay_call(0, 1, 1)
+    d->replay_call(1, 2, 2)
+    d->replay_call(2, 0, 0)
+    var layout = mir::LayoutProfile.new()
+    try d->splice_frozen(mut layout)
+    testing::expect(layout.spliced == 3)
+    testing::expect(d.built[0].job.remaining_call() == 0)
+    testing::expect(d.built[1].job.remaining_call() == 0)
+    testing::expect(d.built[2].job.remaining_call() == 1)
+}
+
+test "both cycles sharing a caller leave the closing bodies unrefreshed" {
+    var d = ReleaseDemand.new()
+    d->replay_call(0, 1, 1)
+    d->replay_call(1, 0, 0)
+    d->replay_call(2, 0, 0)
+    let root = opt::Code.Entry{ id: 0 }
+    var plan = BoundSites{ hash: 0, .. }
+    plan.sites->put(0, opt::Code.Entry{ id: 1 })
+    plan.sites->put(1, opt::Code.Entry{ id: 2 })
+    d.plans->put(root, own plan)
+    var refresh = Set<opt::Code>.new()
+    for body in d.built {
+        refresh->add(body.job.target())
+    }
+    let order: List<usize> = d.callees_first(d.built, mut refresh)
+    testing::expect(order == [2, 1, 0])
+    testing::expect(refresh.len() == 1 && refresh.contains(root))
+}
