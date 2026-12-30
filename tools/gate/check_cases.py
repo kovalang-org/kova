@@ -54,20 +54,42 @@ def missing_pack_runtime(case, kova):
         return target.name
 
 
+def check_takes_target(case, summary):
+    # Unlike test, check takes the package's sole native target even on another machine.
+    return summary == b'1 error' and sole_target(case) in case_files.TARGETS - {case_files.HOST, 'browser-wasm'}
+
+
 def expected(case):
     section = case_files.default_section(case)
-    summary, _ = case_snapshot.default_result(section)
-    errors = section.partition(b'\nfix of ')[0].split(b'error[')[1:]
+    summary, status = case_snapshot.default_result(section)
+    diagnostics = section.partition(b'\nfix of ')[0]
+    if status == b'1' and target_errors(diagnostics, summary):
+        return summary, check_takes_target(case, summary)
+    errors = diagnostics.split(b'error[')[1:]
     build_only = bool(errors) and all(b']' in e and e.partition(b']')[0] in BUILD_ONLY for e in errors)
-    # Unlike test, check takes the package's sole native target even on another machine.
-    if len(errors) == 1 and errors[0].startswith(b'package-target]') and summary == b'1 error':
-        build_only = sole_target(case) in case_files.TARGETS - {case_files.HOST, 'browser-wasm'}
     return summary, build_only
 
 
 # Refused cases where `check` reports fewer errors than the snapshot: (the snapshot's count, `check`'s).
 FEWER_IN_CHECK = {'err_borrows': (63, 61), 'err_views': (118, 116)}
 ERRORS = re.compile(rb'(\d+) errors?(, \d+ warnings?)?')
+
+
+def target_errors(text, summary):
+    count = ERRORS.fullmatch(summary)
+    if not count:
+        return False
+    codes = [text.startswith(b'package-target]:', match.end()) for match in case_snapshot.ERROR.finditer(text)]
+    return len(codes) == int(count[1]) > 0 and all(codes)
+
+
+def target_refusal(case):
+    # A test can refuse a sole foreign target that check will take. Only a
+    # refusal shared by both commands stops check before it reaches a body.
+    section = case_files.default_section(case)
+    summary, status = case_snapshot.default_result(section)
+    return (status == b'1' and target_errors(section.partition(b'\nfix of ')[0], summary)
+            and not check_takes_target(case, summary))
 
 
 def matches(want, build_only, code, out, err, name=None):
@@ -293,6 +315,9 @@ def check_snapshot(job, want, build_only, worker_seed):
             problem = 'check rewrote its input'
         elif not matches(want, build_only, code, out, err, job.name):
             problem = f'check ended with {case_snapshot.last_line(out)!r}, exit {code}; snapshot: {want!r}'
+        elif ('KOVA_INTERNAL_FACTS_CENSUS' in job.env and code == 1 and target_refusal(job.case)
+              and not target_errors(out, case_snapshot.last_line(out))):
+            problem = 'expected a package target refusal before checking'
         elif (forwards[0], sorted(forwards[1].splitlines())) != (code, sorted(out.splitlines())):
             # Messages at one place may stand in either order.
             problem = f'check says something else first to last:\n{forwards[1].decode(errors="replace")}\nand last to first:'

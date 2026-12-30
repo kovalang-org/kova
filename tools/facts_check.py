@@ -199,8 +199,8 @@ CHECK_REPORTS = {
         err_manifest_quotes err_manifest_reserved_name err_path_deps_cycle err_path_deps_fields
         err_path_deps_from_git err_path_deps_layout err_path_deps_major err_deps_major err_deps_major_behind
         err_deps_major_deep err_deps_major_prerelease err_deps_major_raised err_deps_major_root
-        err_deps_major_root_behind err_deps_major_several err_deps_major_source err_deps_prerelease err_deps_targets
-        err_deps_targets_built err_deps_targets_names err_targets_several err_version_prerelease'''.split(), 0),
+        err_deps_major_root_behind err_deps_major_several err_deps_major_source err_deps_prerelease
+        err_version_prerelease'''.split(), 0),
     'err_c_pointers': 2, 'err_constant_named_type': 2, 'err_const_names': 3, 'err_struct_rename_scope': 3, 'err_as_cast': 13,
     'err_comparison_fixes': 2, 'err_eq': 3, 'err_http': 2, 'err_optional_indirect_repair': 2,
     'err_expression_module_dot': 13, 'err_fix_beside_unformatted': 3, 'err_fix_beside_warning': 2,
@@ -215,6 +215,12 @@ def inventory(folder, expected):
         raise ValueError(f'{folder}: wrong facts inventory: {sorted(difference)}')
 
 
+def check_reports(case):
+    import check_cases
+
+    return 0 if check_cases.target_refusal(case) else CHECK_REPORTS.get(case.name, 1)
+
+
 def case_command(case, mode, action):
     import case_files
     import run_cases
@@ -225,7 +231,9 @@ def case_command(case, mode, action):
     repeats = count = 1
     if mode == 'check':
         argv = ['check', *([] if dev else ['--release']), target]
-        count = CHECK_REPORTS.get(name, 1)
+        count = check_reports(case)
+        if count == 0:
+            repeats = 2  # Discovery errors are compared in both orders too.
     elif action['kind'] == 'format':
         # Writing formatters check the copy twice. Only probes that
         # need inferred annotations also invoke the checker.
@@ -351,7 +359,16 @@ def census(kova, scratch, filters, runner, receipts):
         selected = {name: paths[name] for name in chunks.select(paths, ','.join(filters).split(','))}
         run('check', selected)
         staged = {name: scratch / 'check' / name for name in selected}
-        return summarize_rows(case_reports(work / 'check', staged, 'check', None), 'filtered corpus')
+        rows = case_reports(work / 'check', staged, 'check', None)
+        if staged and all(check_reports(case) == 0 for case in staged.values()):
+            # Validate the command and directory inventories even for a filter
+            # selecting only refusals. The full corpus must still check bodies.
+            inventory(work / 'check' / 'reports', staged)
+            if list(rows):
+                raise ValueError('unexpected reports before checking')
+            print('filtered corpus: refused before checking; no facts reports expected')
+            return
+        return summarize_rows(rows, 'filtered corpus')
     run('check')
     run('ordinary', [name for name, path in paths.items() if (path / 'internals.txt').is_file()])
     for name, folder, source, product, _ in inputs(scratch / 'benchmarks'):

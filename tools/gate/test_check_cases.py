@@ -61,6 +61,11 @@ class CheckCases(unittest.TestCase):
             (case / 'main.kova').touch()
             (case / 'expected.txt').write_text('1 test: 1 passed, 0 failed\nexit: 0\n')
         (cases / 'internal/internals.txt').write_text('std\n')
+        foreign = cases / 'foreign'
+        foreign.mkdir()
+        (foreign / 'kova.toml').write_text('targets = ["android-arm64", "android-x86_64"]\n')
+        refusal = b'kova.toml:1:1: error[package-target]: another machine\n1 error\n'
+        (foreign / 'expected.txt').write_bytes(refusal + b'exit: 1\n')
         scratch = self.root / 'scratch'
         receipts = self.root / 'receipts'
         paths = chunks.case_paths(self.root)
@@ -73,6 +78,8 @@ class CheckCases(unittest.TestCase):
 
         def invoke(argv, cwd, env):
             self.assertEqual(argv[0], kova)
+            if cwd == foreign:
+                return 1, refusal, b''
             if argv[1] == 'test':
                 self.assertIn('--internals=std', argv)
                 self.assertIn('--internal-verify-lowered', argv)
@@ -102,8 +109,24 @@ class CheckCases(unittest.TestCase):
                 return list(facts.census_rows(receipts, scratch, paths, identity))
 
         (receipts / 'benchmarks').mkdir()
-        # A format probe can need the checker, independently of the case name.
         self.assertEqual(len(validate()), 4)
+        normal = receipts / 'check/reports/normal/0.0/body.json'
+        saved = normal.read_bytes()
+        normal.unlink()
+        with self.assertRaisesRegex(ValueError, 'normal/0.0: expected 1 facts'):
+            validate()
+        normal.write_bytes(saved)
+        # The same test refusal with one foreign target still needs check's report.
+        (foreign / 'kova.toml').write_text('targets = ["android-arm64"]\n')
+        with self.assertRaisesRegex(ValueError, 'expected 1 facts'):
+            validate()
+        (foreign / 'kova.toml').write_text('targets = ["android-arm64", "android-x86_64"]\n')
+        extra = receipts / 'check/reports/foreign/0.1/extra.json'
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, 'expected 0 facts'):
+            validate()
+        extra.unlink()
+        # A format probe can need the checker, independently of the case name.
         probe = receipts / 'ordinary/reports/internal/1.0/body.json'
         syntax = json.dumps({'syntax_only': facts.read_json(probe)['input']})
         probe.unlink()
@@ -417,6 +440,23 @@ fi
         self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', 'another'))
         self.assertFalse(check_cases.matches(b'%d errors' % (snapshot + 1), False, 1, b'%d errors\n' % shown, b'', name))
 
+    def test_census_requires_a_confirmed_target_refusal(self):
+        (self.case / 'main.kova').touch()
+        refusal = b'kova.toml:1:1: error[package-target]: another machine\n1 error\n'
+        other = b'kova.toml:1:1: error[other]: expected error[package-target]: here\n1 error\n'
+        for code, output in [(0, refusal), (2, refusal), (1, other)]:
+            with self.subTest(code=code, output=output):
+                self.expected.write_bytes(output + b'exit: %d\n' % code)
+                self.assertFalse(check_cases.target_refusal(self.case))
+                self.expected.write_bytes(refusal + b'exit: 1\n')
+                with (TemporaryDirectory() as work, patch.dict(os.environ, KOVA_INTERNAL_FACTS_CENSUS=work),
+                      patch('case_program.command', return_value=(code, output, b''))):
+                    row, _, _ = check_cases.check(self.root / 'compiler', self.case, Path(work), self.root / 'shared')
+                    self.assertEqual(row['status'], 'fail')
+        (self.case / 'kova.toml').write_text('targets = ["android-arm64"]')
+        self.expected.write_bytes(refusal.replace(b'another machine', b'quoted error[type]') + b'exit: 1\n')
+        self.assertFalse(check_cases.target_refusal(self.case))
+
     def test_check_can_take_the_sole_target_that_test_cannot_run(self):
         manifest = self.case / 'kova.toml'
         self.expected.write_bytes(b'kova.toml:3:1: error[package-target]: another machine\n1 error\nexit: 1\n')
@@ -430,6 +470,7 @@ fi
             manifest.write_text('targets = ["windows-arm64"]')
             self.expected.write_bytes(b'error[package-target]\nerror[type]\n2 errors\nexit: 1\n')
             self.assertFalse(check_cases.matches(*check_cases.expected(self.case), 0, b'', b''))
+            self.assertFalse(check_cases.target_refusal(self.case))
 
     def test_count_before_fix_reports_and_build_only_exception(self):
         self.expected.write_bytes(b'error[c-link]\n1 error, 1 warning\n\nfix of x\n2 errors\nexit: 1\n\nrun: x\n')
