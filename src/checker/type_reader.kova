@@ -1,3 +1,4 @@
+import std
 import std::ascii
 import std::math
 import kova_compiler::ast
@@ -137,6 +138,14 @@ fn (c: mut Rules)->aliased_type_error(at: u32, name: String, split: usize) !tabl
     type_qualifier_error(c.src, scope, types, at, name, split, m, mut c.diags)
 }
 
+fn multi_qualifier_split(name: String) ?usize {
+    let split: ?usize = name.last_index_of("::")
+    if split != null && name[..<split].contains("::") {
+        return split
+    }
+    return null
+}
+
 fn type_qualifier_error(
     src: diag::Source,
     scope: tables::FileScope,
@@ -149,7 +158,6 @@ fn type_qualifier_error(
 ) {
     let path: String = name[..<split]
     let member: String = name[(split + 2)..]
-    let first: ?usize = path.index_of("::")
     var m: ?u32 = imported
     if m == null {
         m = types.find_module(path)
@@ -184,15 +192,13 @@ fn type_qualifier_error(
     }
     let message: String
     var bind = tables::FixModule{ name: "", .. }
-    let written: String
     if types.source_module(src) == m {
         message = "a type or interface of this module is written without `${path}::`"
-        written = member.clone()
     } else {
         bind = scope.fix_module(types, full)
         message = "a type or interface uses the module's import name `${bind.name}`, not `${path}`"
-        written = "${bind.name}::${member}"
     }
+    let written: String = tables::key_of(bind.name, member)
     let fix = "write `${written}`${bind.hint()}"
     if (
         src.source_index != scope.source_index
@@ -208,8 +214,9 @@ fn type_qualifier_error(
         pieces->push(scope.import_piece(src, bind.import_line))
     }
     var unused = ""
-    if first != null && path[..<first] != bind.name {
-        unused = scope.drop_unused_parent(src, at, path[..<first], mut pieces)
+    let first: ?std::Cut = path.cut("::")
+    if first != null && first.before != bind.name {
+        unused = scope.drop_unused_parent(src, at, first.before, mut pieces)
     }
     diags->add_edit(src, at, "module-path", own message, "${fix}${unused}", own pieces)
 }
@@ -220,13 +227,15 @@ fn (c: mut Rules)->module_type(
     diagnostics: RulesNameDiagnostics,
 ) ?checked::Type!tables::BodyError {
     let report_missing: bool = diagnostics == RulesNameDiagnostics.All
+    // Only explicit std:: constraints bypass the ordinary type lookup.
+    var slot_id: ?u32 = null
     var bound: ?u8 = std_iface_of(name)
     if bound == null {
-        let i: ?u32 = try c.type_index(name)
-        if i != null {
-            let source: tables::SourceRef = (try c->info_at(i)).src
-            if c.input.types.is_std(source) {
-                bound = std_iface_of((try c->info_at(i)).name)
+        slot_id = try c.type_index(name)
+        if slot_id != null {
+            let info: tables::TypeRow = try c->info_at(slot_id)
+            if c.input.types.is_std(info.src) {
+                bound = std_iface_of(info.name)
             }
         }
     }
@@ -249,9 +258,8 @@ fn (c: mut Rules)->module_type(
             return null
         }
         let builtin: ?u32 = try c.input.types.type_slot("std::${name}")
-        let i: ?u32 = try c.type_index(name)
-        if i != null {
-            if i == builtin {
+        if slot_id != null {
+            if slot_id == builtin {
                 return null
             }
             return checked::ERR
@@ -261,8 +269,7 @@ fn (c: mut Rules)->module_type(
         }
         return null
     }
-    let tail: String = name[(k + 2)..]
-    let last: ?usize = tail.last_index_of("::")
+    let last: ?usize = multi_qualifier_split(name)
     if last != null {
         if diagnostics != RulesNameDiagnostics.Speculative {
             type_qualifier_error(
@@ -271,13 +278,14 @@ fn (c: mut Rules)->module_type(
                 c.input.types,
                 at,
                 name,
-                k + 2 + last,
+                last,
                 null,
                 mut c.diags,
             )
         }
         return checked::ERR
     }
+    let tail: String = name[(k + 2)..]
     let head: String = name[..<k]
     if c.input.scope.import_error_covers(head) {
         return checked::ERR
@@ -353,12 +361,8 @@ fn (c: mut Rules)->module_type(
             c.diags->suggest_std("", written)
             return checked::ERR
         }
-        let slot_id: ?u32 = try c.type_index(name)
         if slot_id == null && diagnostics == RulesNameDiagnostics.Speculative {
             return checked::ERR
-        }
-        if slot_id != null {
-            try c->info_at(slot_id)
         }
         if dotted && (slot_id == null || !try c->sees_type(checked::Type.of_named(slot_id))) {
             return checked::ERR

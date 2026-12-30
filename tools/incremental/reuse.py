@@ -80,6 +80,7 @@ import code_programs  # noqa: E402
 import deep_programs  # noqa: E402
 import far_programs  # noqa: E402
 import feature_pairs  # noqa: E402
+import holes  # noqa: E402
 import index_dump  # noqa: E402
 import index_programs  # noqa: E402
 import led_to  # noqa: E402
@@ -1226,7 +1227,7 @@ def list_default():
     the C export; whether the checker read the leaf's body must not decide whether to copy it."""
     item = 'src/item.kova'
     files = {
-        'kova.toml': 'name = "app"\nversion = "0.1.0"\n',
+        'kova.toml': holes.TOML.format('app'),
         item: 'struct Item {\n    n: u32 = 1,\n    list: List<u32> = List<u32>.new(),\n}\n\n'
         'fn Item.make() Item {\n    return Item{ .. }\n}\n',
         'src/api.kova': 'pub export c fn version() u32 {\n    return 1\n}\n',
@@ -1516,7 +1517,7 @@ def led_far():
 
 def repaired_index():
     """Neither small edit alone warrants a new index, but both together do after `own` is restored."""
-    files = {'kova.toml': 'name = "marks"\nversion = "0.1.0"\n',
+    files = {'kova.toml': holes.TOML.format('marks'),
              'src/add.kova': 'pub fn add(xs: mut List<String>, s: own String) {\n    xs->push(s)\n}\n',
              'src/number.kova': 'pub fn number() u32 {\n    return 1\n}\n',
              'src/more.kova': '\n'.join(f'pub fn other{i}() u32 {{\n    return {i}\n}}\n' for i in range(80))}
@@ -2192,7 +2193,7 @@ def cases(kova, only, work, blank=False, **_):
 
 def receipts(lanes):
     """Keep the cache, executable and working directory across the edit. Only observe the build."""
-    for target in ('cmd/show', '.'):
+    def compare(target):
         with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
             root = Path(folder)
             project = root / 'project'
@@ -2202,10 +2203,10 @@ def receipts(lanes):
             calls = ' +% '.join(f'lib::step{i}(n)' for i in range(4))
             main = f'import lib\n\nfn main() u8 {{\n    let n: u8 = value()\n    return {calls}\n}}\n'
             pad = '\n// ' + 'a' * 70000 + '\n'
-            lib = 'name = "lib"\nversion = "0.1.0"\n'
+            lib = holes.TOML.format('lib')
             if target == '.':
                 put(project / 'lib', {'kova.toml': lib, 'src/steps.kova': steps})
-                put(app, {'kova.toml': 'name = "app"\nversion = "0.1.0"\n\n[deps]\nlib = { path = "../lib" }\n',
+                put(app, {'kova.toml': holes.TOML.format('app') + '\n[deps]\nlib = { path = "../lib" }\n',
                           'src/main.kova': main + pad})
             else:
                 put(app, {'kova.toml': lib, 'src/steps.kova': steps + pad, 'cmd/show/main.kova': main})
@@ -2225,7 +2226,7 @@ def receipts(lanes):
             edited = tree(project)
             warm = build()
             put(project, edited)  # undo any rewrites and remove the product before the clean build
-            clean = build('--no-cache')
+            clean = build(*CLEAN['build'])
             wrong = differences(clean, warm)
             executable = 'dev/app' if target == '.' else 'dev/show'
             for label, result in (('first', first), ('clean', clean)):
@@ -2241,6 +2242,10 @@ def receipts(lanes):
                 wrong.append('no receipt checked the edited sources')
             if not counts['sliced'] or counts['full'] or not counts['linked']:
                 wrong.append('expected a slice that links kept code: ' + warm.report)
+            return target, counts, wrong
+
+    with ThreadPoolExecutor(min(2, lanes.jobs)) as pool:
+        for target, counts, wrong in pool.map(compare, ('cmd/show', '.')):
             lanes.say(f'receipts: build {target}: {counts["linked"]} definitions linked, {counts["compiled"]} compiled')
             if wrong:
                 lanes.failed += 1

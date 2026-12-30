@@ -669,14 +669,10 @@ pub fn (h: ForeignHeader).global_fix(
 ) String {
     let ty: String = h.text(global.c_type)
     let td: ?u32 = h.typedefs.get(ty)
-    var opaque: bool = ty == "void"
-    if td != null {
-        match h.table.type_at(h.table.typedefs()[usize(td)].value.type_) {
-            c_table::Ctype.Void => opaque = true
-            _ => {}
-        }
-    }
-    if opaque {
+    if (
+        ty == "void"
+        || (td != null && h.type_of(h.table.typedefs()[usize(td)].value.type_) == checked::VOID)
+    ) {
         return "`${name}` has type `void`, so use its address `&${name}` in a `static inline` function in `c.h` and call that function instead${note}"
     }
     let fixed: ?c_table::Span = global.fixed
@@ -697,7 +693,7 @@ pub struct MacroLacks {
 }
 
 // An error in the expansion must be fixed before C can use it in a wrapper.
-pub fn macro_problem(name: String, why: String) ?MacroLacks {
+fn macro_problem(name: String, why: String) ?MacroLacks {
     if why == "not an expression" {
         return MacroLacks{
             message: "`c::${name}` is a macro of `c.h` whose expansion C cannot use as a value here",
@@ -737,6 +733,82 @@ pub fn macro_problem(name: String, why: String) ?MacroLacks {
     return MacroLacks{ message: own message, fix: own fix }
 }
 
+// After field lookup, both readers offer the same repair. A value has no argument count, unlike a
+// call with zero arguments.
+pub fn (h: ForeignHeader).macro_lacks(
+    macro: c_table::Macro,
+    name: String,
+    called: ?usize,
+    note: String,
+) MacroLacks {
+    if macro.function_like {
+        var params = List<String>.new()
+        for p in macro.params {
+            params->push(h.text(p))
+        }
+        return MacroLacks{
+            message: "`c::${name}` is a function-like macro of `c.h`, which only C can expand",
+            fix: wrapper_fix(name, params[0..], note),
+        }
+    }
+    let why: String
+    let given: ?c_table::Span = macro.why
+    if given != null {
+        why = h.text(given)
+    } else {
+        why = ""
+    }
+    // A flag, as `#define _GNU_SOURCE`: only whether it is defined.
+    if why == "empty" {
+        let has: String = "has_${trimmed_lower(name)}"
+        return MacroLacks{
+            message: "`c::${name}` is a macro of `c.h` defined as nothing, which holds no value, only whether it is defined",
+            fix: "add to `c.h`, under `#ifdef ${name}`, `static inline int ${has}(void) { return 1; }`, and under `#else` one that returns 0; then write `c::${has}()`${note}",
+        }
+    }
+    let lacks: ?MacroLacks = macro_problem(name, why)
+    if lacks != null {
+        return lacks
+    }
+    let said: String
+    if why == "a pointer" {
+        said = "its value is a pointer"
+    } else if why == "a function pointer" {
+        said = "its value is a function pointer"
+    } else if why == "not a constant" {
+        said = "its value is worked out as the program runs"
+    } else {
+        said = "its value is neither"
+    }
+    let c_type: ?String
+    let spelled: ?c_table::Span = macro.c_type
+    if spelled != null {
+        c_type = h.text(spelled)
+    } else {
+        c_type = null
+    }
+    // Called with arguments, or with none and a function or a function pointer: C calls it, passing
+    // them on.
+    if called != null && (called > 0 || c_type == null || why == "a function pointer") {
+        var params = List<String>.new()
+        for k in 0..<called {
+            if k < 26 {
+                params->push(LETTERS[k..<(k + 1)].clone())
+            } else {
+                params->push("x${k}")
+            }
+        }
+        return MacroLacks{
+            message: "`c::${name}` is a macro of `c.h` that names no function `c.h` declares: only C can expand it, and call what it stands for",
+            fix: wrapper_fix(name, params[0..], note),
+        }
+    }
+    return MacroLacks{
+        message: "`c::${name}` is a macro of `c.h` that isn't a number or a string: ${said}",
+        fix: access_fix(name, c_type, why == "not a constant", null, note),
+    }
+}
+
 // The error of `name`, written at `at`, which the table holds as nothing it can be used as here, or
 // doesn't hold: the nearest names when it holds none. Null where the header has errors, which have
 // been reported and may be why. `body`: written in a body, not as a type; `called`, of a name
@@ -772,90 +844,18 @@ pub fn (h: ForeignHeader).not_found(
     let m: ?u32 = h.macros.get(name)
     if m != null {
         let macro: c_table::Macro = h.table.macros()[usize(m)].value
-        if macro.function_like {
-            var params = List<String>.new()
-            for p in macro.params {
-                params->push(h.text(p))
-            }
-            return held_error(
-                src,
-                at,
-                "c-macro",
-                "`c::${name}` is a function-like macro of `c.h`, which only C can expand",
-                wrapper_fix(name, params[0..], mark),
-            )
-        }
         // A field's name, `#define st_mtime st_mtim.tv_sec`: written after a value's `.`, which
         // isn't shown yet.
-        if macro.path.len() > 0 {
+        if !macro.function_like && macro.path.len() > 0 {
             refused.* = "a macro of `c.h` that names a field"
             return BodyError.OutsideSlice
         }
-        let why: String
-        let given: ?c_table::Span = macro.why
-        if given != null {
-            why = h.text(given)
-        } else {
-            why = ""
+        var called: ?usize = null
+        if !value {
+            called = usize(args)
         }
-        // A flag, as `#define _GNU_SOURCE`: only whether it is defined.
-        if why == "empty" {
-            let has: String = "has_${trimmed_lower(name)}"
-            return held_error(
-                src,
-                at,
-                "c-macro",
-                "`c::${name}` is a macro of `c.h` defined as nothing, which holds no value, only whether it is defined",
-                "add to `c.h`, under `#ifdef ${name}`, `static inline int ${has}(void) { return 1; }`, and under `#else` one that returns 0; then write `c::${has}()`${mark}",
-            )
-        }
-        let lacks: ?MacroLacks = macro_problem(name, why)
-        if lacks != null {
-            return held_error(src, at, "c-macro", lacks.message, own lacks.fix)
-        }
-        let said: String
-        if why == "a pointer" {
-            said = "its value is a pointer"
-        } else if why == "a function pointer" {
-            said = "its value is a function pointer"
-        } else if why == "not a constant" {
-            said = "its value is worked out as the program runs"
-        } else {
-            said = "its value is neither"
-        }
-        let c_type: ?String
-        let spelled: ?c_table::Span = macro.c_type
-        if spelled != null {
-            c_type = h.text(spelled)
-        } else {
-            c_type = null
-        }
-        // Called with arguments, or with none and a function or a function pointer: C calls it,
-        // passing them on.
-        if !value && (args > 0 || c_type == null || why == "a function pointer") {
-            var params = List<String>.new()
-            for k in 0..<usize(args) {
-                if k < 26 {
-                    params->push(LETTERS[k..<(k + 1)].clone())
-                } else {
-                    params->push("x${k}")
-                }
-            }
-            return held_error(
-                src,
-                at,
-                "c-macro",
-                "`c::${name}` is a macro of `c.h` that names no function `c.h` declares: only C can expand it, and call what it stands for",
-                wrapper_fix(name, params[0..], mark),
-            )
-        }
-        return held_error(
-            src,
-            at,
-            "c-macro",
-            "`c::${name}` is a macro of `c.h` that isn't a number or a string: ${said}",
-            access_fix(name, c_type, why == "not a constant", null, mark),
-        )
+        let lacks: MacroLacks = h.macro_lacks(macro, name, called, mark)
+        return held_error(src, at, "c-macro", lacks.message, own lacks.fix)
     }
     if h.table.errors().len() > 0 {
         return null

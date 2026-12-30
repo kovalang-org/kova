@@ -28,7 +28,7 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'dll_panic': (0xc0000409, b'', windows_lane.DLL_PANIC, []),
            'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
            **{f'{suite}_{mode}': (0, printed.replace(b'N', b'12'), b'', [])
-              for mode in windows_lane.MODES for suite, printed in windows_lane.suites(windows_lane.DEFAULT.name, mode).items()},
+              for mode in windows_lane.MODES for suite, printed in windows_lane.suites(windows_lane.DEFAULT.name)[mode].items()},
            'archives': (0, windows_lane.checks(), b'', [])}
 # The Kova programs' runs, whose results are written out here once: that a stream or a code can't pass for another.
 for mode in windows_lane.MODES:

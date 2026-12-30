@@ -45,6 +45,14 @@ fn (b: BodyInput).worker_slice_type(t: checked::Type) bool {
     return t.depth() <= 1 && b.is_loaded_slice(t.base())
 }
 
+// Only an unresolved argument takes its slice shape from the declaration.
+fn worker_formal(want: checked::Type, declared: checked::Type) checked::Type {
+    if want == checked::ERR {
+        return declared
+    }
+    return want
+}
+
 // A worker can retain a complete owner from submission through completion. A named place still
 // needs the explicit move. A fresh value does not: its `own` marks the capture rather than an inner
 // expression.
@@ -161,6 +169,9 @@ fn (s: mut Walk)->worker_slice(
     want: checked::Type,
     p: tables::ParamType,
 ) checked::Type {
+    let slice: checked::Type = worker_formal(want, p.type)
+    let bare: checked::Type = slice.base()
+    let open: bool = want == checked::ERR
     let site: u32 = s.events->reserve()
     let take = tables::ParamType{
         name: "",
@@ -174,15 +185,15 @@ fn (s: mut Walk)->worker_slice(
     let literal: ast::ExprKind = a.expr(e.strip_parens(a)).kind
     match literal {
         ast::ExprKind.ArrayLit => {
-            if want != checked::ERR {
-                let item: checked::Type = b.run_item(want.base())
+            if !open {
+                let item: checked::Type = b.run_item(bare)
                 hint = b->array_type(u64(literal.items.len()), item)
             }
         }
         _ => {}
     }
     let owner: checked::Type = s->argument(mut b, src, a, e, hint, take, false)
-    if want == checked::ERR && s.untyped_stop() && array_literal(a, e) {
+    if open && s.untyped_stop() && array_literal(a, e) {
         let reason: Stop = s.reason
         s->tell(
             src,
@@ -195,7 +206,7 @@ fn (s: mut Walk)->worker_slice(
     }
     let value: ?checked::ExprId = s.value
     let id: ?u32 = owner.named_index()
-    if s.running() && owner == checked::STRING && (p.writable || want == checked::ERR) {
+    if s.running() && owner == checked::STRING && (p.writable || open) {
         let why: String
         if p.writable {
             why = "a String's bytes cannot be changed through a slice"
@@ -216,18 +227,18 @@ fn (s: mut Walk)->worker_slice(
         || (owner != checked::STRING && (id == null || !b.types.holds(id)))
         || value == null
         || owner.is_optional()
-        || (want != checked::ERR && s->item(b, owner) != s->item(b, want.base()))
+        || (!open && s->item(b, owner) != s->item(b, bare))
     ) {
         return s->stop_for(Stop.WorkerAccess)
     }
     let t: checked::Type
-    if want == checked::ERR {
-        t = b->inferred_borrow(p.type.base(), owner)
+    if open {
+        t = b->inferred_borrow(bare, owner)
         if t == checked::ERR {
             return s->stop_for(Stop.WorkerAccess)
         }
     } else {
-        t = want.base()
+        t = bare
     }
     // Give the inner operand the normal borrowed home and guard, but retire it with the task inputs
     // rather than the caller's temporaries.
@@ -250,7 +261,7 @@ fn (s: mut Walk)->worker_slice(
     }
     let view: ?checked::ExprId = s.value
     s->expression_fact(b, site, view)
-    if want.is_optional() || (want == checked::ERR && p.type.is_optional()) {
+    if slice.is_optional() {
         return s->present_worker_slice(b, site, t)
     }
     return t

@@ -162,13 +162,11 @@ KOVA = {
 }
 
 
-def suite_lines(target, mode):
+def suite_lines(cc, entries, mode):
     """Read the table Windows compiles, including the tests added by its headers, in execution order."""
-    with tempfile.TemporaryDirectory() as scratch:
-        cc = build_windows.cc(build_windows.unpack(scratch), build_windows.TARGETS[target].triple)
-        source = subprocess.check_output([*cc, *build_windows.suite_flags('conformance', mode), runtime_entries.flag(scratch),
-                                          '-E', '-P', 'lib/runtime/os/conformance_test.c'], cwd=build_windows.ROOT,
-                                         env=build_windows.C_ENV, text=True)
+    source = subprocess.check_output([*cc, *build_windows.suite_flags('conformance', mode), entries,
+                                      '-E', '-P', 'lib/runtime/os/conformance_test.c'], cwd=build_windows.ROOT,
+                                     env=build_windows.C_ENV, text=True)
     table, = re.findall(r'^\} tests\[\] = \{$(.*?)^\};$', source, re.M | re.S)
     lines = []
     for row in re.split(r'(?<=\}),\s*', table.strip().rstrip(',')):
@@ -187,14 +185,17 @@ def text(*lines):
 
 
 @cache
-def suites(target, mode):
+def suites(target):
     """What each runtime test prints. The library host loads the DLL three times and runs it twice each time."""
-    return {
-        'conformance': text(*suite_lines(target, mode)),
-        'stress': text('runtime stress: N rounds of N patterns on io and cpu groups in N s passed'),
-        'absent': text('absent conformance: N checks passed'),
-        'library': text(*['library conformance: N checks passed'] * 6),
-    }
+    with tempfile.TemporaryDirectory() as scratch:
+        cc = build_windows.cc(build_windows.unpack(scratch), build_windows.TARGETS[target].triple)
+        entries = runtime_entries.flag(scratch)
+        return {mode: {
+            'conformance': text(*suite_lines(cc, entries, mode)),
+            'stress': text('runtime stress: N rounds of N patterns on io and cpu groups in N s passed'),
+            'absent': text('absent conformance: N checks passed'),
+            'library': text(*['library conformance: N checks passed'] * 6),
+        } for mode in MODES}
 
 
 def in_mode(mode, stderr, developed):
@@ -207,6 +208,7 @@ def in_mode(mode, stderr, developed):
 # Each run: its executable, that one's arguments and what it must show. A fixture's executable has the name of its entry
 # point in windows_fixtures.c.
 DLL_PANIC = b'panic: NULL for `out`, where `cbs_store` takes a `Ptr<u32>` at src/cbs.kova:19:23\n'
+SUITE_RUNS = {f'{suite}_{mode}': (suite, mode) for suite in build_windows.SUITES for mode in MODES}
 RUNS = {
     'ordinary': ('ordinary', [], shown(3, b'to stdout\n', b'to stderr\n')),
     'exact_bytes': ('exact_bytes', [], shown(0xffffffff, bytes(range(256)), b'\xff\r\n\n\0')),
@@ -227,7 +229,7 @@ RUNS = {
     'dll_fault': ('c_host', ['dll'], shown(0xc0000005)),
     'dll_panic': ('c_host', ['panic'], shown(FAILED, b'', DLL_PANIC)),
     'archives': ('archives', [], shown(0, checks())),
-    **{f'{suite}_{mode}': (f'{suite}_{mode}', [], None) for suite in build_windows.SUITES for mode in MODES},
+    **{name: (name, [], None) for name in SUITE_RUNS},
     'wrong_expectation': ('ordinary', [], shown(3, b'to stdout', b'to stderr\n')),
 }
 FAILING = {'wrong_expectation': 'expects one line feed less than the program writes, to show that a difference fails'}
@@ -238,7 +240,7 @@ SECONDS, SUITE_SECONDS = 10, 120
 
 def counted(name):
     """Whether the counts in the run's output are its own affair: those of a suite's checks, and of a stack's frames."""
-    return RUNS[name][0].rpartition('_')[0] in build_windows.SUITES or '_deep' in name
+    return name in SUITE_RUNS or '_deep' in name
 
 
 # What the fixtures import.
@@ -431,7 +433,7 @@ def build(out, target):
     os.truncate(out / 'bad_image.exe', (out / 'bad_image.exe').stat().st_size // 2)
     # One at a time: some measure time, or the memory of the machine.
     (out / 'runs.json').write_text(json.dumps(dict(at_once=1, runs={
-        name: dict(seconds=SUITE_SECONDS if program.rpartition('_')[0] in build_windows.SUITES else SECONDS, program=f'{program}.exe',
+        name: dict(seconds=SUITE_SECONDS if name in SUITE_RUNS else SECONDS, program=f'{program}.exe',
                    arguments=arguments) for name, (program, arguments, _) in RUNS.items()}), indent=1))
     shutil.copy(TOOLS / 'windows_run.py', out)
     return 0
@@ -443,9 +445,9 @@ def judge(results, target=DEFAULT.name):
         result = json.loads(line)
         name = result['name']
         wanted = RUNS[name][2]
-        suite, _, mode = name.rpartition('_')
-        if suite in build_windows.SUITES:
-            wanted = shown(0, suites(target, mode)[suite])
+        if name in SUITE_RUNS:
+            suite, mode = SUITE_RUNS[name]
+            wanted = shown(0, suites(target)[mode][suite])
         if name.startswith('records_'):
             wanted = wanted % (16 if target == 'windows-arm64' else 32)
         stdout, stderr = (base64.b64decode(result[s], validate=True) for s in ('stdout', 'stderr'))
