@@ -633,7 +633,7 @@ static void lost_main(const char *unused) {
     kova_panic("nobody hears it", "there");
 }
 
-// A panic whose standard error is a full pipe that nobody reads ends the process within a few seconds.
+// A panic whose standard error is a full pipe that nobody reads gets one second, not two.
 static void test_panic_unread(void) {
     HANDLE from, to;
     CHECK(CreatePipe(&from, &to, NULL, 4096));
@@ -648,7 +648,7 @@ static void test_panic_unread(void) {
     const uintptr_t which = (uintptr_t)lost_main - (uintptr_t)GetModuleHandleW(NULL);
     CHECK(child_end(child_start("child", which, "", GetStdHandle(STD_OUTPUT_HANDLE), to)) == (DWORD)STATUS_STACK_BUFFER_OVERRUN);
     const uint64_t took = kova_sys_monotonic() - start;
-    CHECK(took >= 900 * MS && took < 8000 * MS);
+    CHECK(took >= 900 * MS && took < 1900 * MS);
     CloseHandle(from);
     CloseHandle(to);
 }

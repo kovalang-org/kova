@@ -4,6 +4,12 @@
 
 #include <signal.h>
 
+// SIGALRM's disposition is either free to change (0), being changed by Stop.on
+// (UINT64_MAX), or reserved until abort by a panic (its monotonic deadline in ms).
+// A fault may interrupt the change itself: never wait for it.
+_Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0), "panic deadline must be lock-free");
+KOVA_STATE uint64_t kova_alarm_deadline;
+
 // `SIGPIPE`'s handler, which does nothing: a write to a pipe its reader closed fails with
 // `EPIPE` as it would with the signal ignored, and the stream write loop ends the program only
 // for stdout. Caught rather than ignored, as Go's runtime does, because `exec` gives a caught

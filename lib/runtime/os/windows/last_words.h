@@ -8,22 +8,15 @@ KOVA_SYS void kova_sys_abort(void) {
     __builtin_trap();
 }
 
-// Odd while a panic's write is under way, and another number for each write: also where a fault cut one short,
-// and its handler writes the rest. The one thread that prints a panic sets it.
-static uint32_t kova_stderr_writes;
-
-// A write to a pipe that is full waits for its reader, and no thread can give up its own. So a panic's
-// first write starts this thread: it ends the process, as the panic would, once a write has stood still for
-// a second. A panic that holds the loader's lock, as in a `DllMain`, goes without, as no thread starts
-// meanwhile, and so does one for which the system can't make a thread.
-static DWORD WINAPI kova_stderr_watch(void *unused) {
-    (void)unused;
-    for (uint32_t before = 0;;) {
-        Sleep(1000);
-        const uint32_t now = __atomic_load_n(&kova_stderr_writes, __ATOMIC_RELAXED);
-        if (now == before && now % 2 != 0) kova_sys_abort();
-        before = now;
-    }
+// A synchronous write to a full pipe can't give itself a deadline. Once a panic starts
+// printing, the process is going to abort anyway: end it at the message's deadline even
+// if a write never returns. Under the loader lock (as in DllMain) or out of memory, no
+// thread can start. Still print: that very failure can be what the panic has to report.
+static DWORD WINAPI kova_stderr_watch(void *deadline) {
+    const uint64_t until = (uintptr_t)deadline;
+    const uint64_t now = kova_sys_monotonic() / 1000000;
+    if (now < until) Sleep((DWORD)(until - now));
+    kova_sys_abort();
 }
 
 // One write to what isn't a console: how many of the `n` bytes were taken into `*wrote`, and Windows' error, or 0.
@@ -67,14 +60,12 @@ static bool kova_stderr_write(HANDLE to, bool console, const uint8_t *p, size_t 
 // pieces, each of whole characters where the last part's are.
 KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *until) {
     const DWORD saved = GetLastError();
-    const bool panic = kova_panics != 0;
-    if (panic && *until == 0) {
-        *until = 1;
+    if (kova_panics != 0 && *until == 0) {
+        *until = kova_sys_monotonic() / 1000000 + 1000;
         // With a stack of the usual size, as every DLL's code for a thread's start runs on it first.
-        const HANDLE watch = CreateThread(NULL, 0, kova_stderr_watch, NULL, 0, NULL);
+        const HANDLE watch = CreateThread(NULL, 0, kova_stderr_watch, (void *)(uintptr_t)*until, 0, NULL);
         if (watch != NULL) CloseHandle(watch);
     }
-    if (panic) __atomic_store_n(&kova_stderr_writes, (kova_stderr_writes + 1) | 1, __ATOMIC_RELAXED);
     const HANDLE to = GetStdHandle(STD_ERROR_HANDLE);
     DWORD mode;
     bool done = to != NULL && to != INVALID_HANDLE_VALUE;
@@ -97,7 +88,6 @@ KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *u
         }
     }
     done = done && kova_stderr_write(to, console, line, used);
-    if (panic) __atomic_store_n(&kova_stderr_writes, kova_stderr_writes + 1, __ATOMIC_RELAXED);
     SetLastError(saved);
     return done;
 }

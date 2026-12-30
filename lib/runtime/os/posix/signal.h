@@ -130,6 +130,17 @@ static void kova_tty_signal_update(bool active) {
 }
 #endif
 
+// Don't replace the panic deadline handler, including when dropping an existing stop.
+static int kova_stop_sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
+    if (sig != SIGALRM) return sigaction(sig, action, old);
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&kova_alarm_deadline, &expected, UINT64_MAX, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return -1;
+    const int result = sigaction(sig, action, old);
+    __atomic_store_n(&kova_alarm_deadline, 0, __ATOMIC_RELEASE);
+    return result;
+}
+
 // Take or release the OS disposition on behalf of the first or last real stop.
 // Preserve the underlying action when a stop replaces the terminal fallback.
 static int kova_signal_hold(int sig, const struct sigaction *caught) {
@@ -138,7 +149,7 @@ static int kova_signal_hold(int sig, const struct sigaction *caught) {
     if (watched) kova_tty_signal_enter();
 #endif
     struct sigaction old;
-    const int result = sigaction(sig, caught, &old);
+    const int result = kova_stop_sigaction(sig, caught, &old);
 #ifndef KOVA_LIBRARY
     if (result == 0 && old.sa_handler != kova_tty_signal.handler)
 #else
@@ -161,7 +172,7 @@ static void kova_signal_unhold(int sig) {
         return;
     }
 #endif
-    sigaction(sig, before, NULL);
+    kova_stop_sigaction(sig, before, NULL);
 }
 
 // The handler of a held signal: its number, to the thread. A write to a pipe is safe in a

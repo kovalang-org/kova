@@ -26,7 +26,7 @@ CFArrayAppendValue CFArrayCreateMutable CFArrayGetCount CFArrayGetValueAtIndex C
 CFDataGetLength CFDateCreate CFRelease CFStringCreateWithBytes kCFAbsoluteTimeIntervalSince1970 kCFTypeArrayCallBacks
 SecCertificateCopyData SecCertificateCreateWithData SecPolicyCreateSSL SecTrustCopyCertificateChain
 SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetNetworkFetchAllowed SecTrustSetVerifyDate
-CCRandomGenerateBytes _NSGetEnviron __error __stderrp __stdoutp _exit abort accept atoi bind bzero calloc chmod
+CCRandomGenerateBytes _NSGetEnviron __error __stderrp __stdoutp _exit abort accept alarm atoi bind bzero calloc chmod
 clock_gettime close closedir connect dirfd exit fchmod fcntl fdopendir fegetround flock fmod fmodf fprintf fputs
 free freeaddrinfo fstat fstatat fsync ftruncate futimens getaddrinfo getattrlist getcwd getenv getpeername getpid
 getrlimit getrusage getsockname getsockopt isatty kevent kill kqueue linkat listen lstat mach_port_deallocate

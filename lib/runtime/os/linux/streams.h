@@ -100,10 +100,12 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
 #ifndef KOVA_SYS_PRIVATE_PIPE
 ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
 
+#define KOVA_SYS_PIPE_NOWAIT(fd, vec, n) pwritev2(fd, vec, n, -1, RWF_NOWAIT)
+
 // Offset -1 preserves the position and O_APPEND.
 static ssize_t kova_log_nowait(int fd, const uint8_t *items, size_t count) {
     const struct iovec iov = {(void *)items, count};
-    return pwritev2(fd, &iov, 1, -1, RWF_NOWAIT);
+    return KOVA_SYS_PIPE_NOWAIT(fd, &iov, 1);
 }
 #else
 static ssize_t kova_log_nowait(int fd, const uint8_t *items, size_t count) {

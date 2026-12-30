@@ -276,8 +276,10 @@ KOVA_SYS const char *kova_sys_decimal_point(void);
 // handler too: as one write where the OS can. False once standard error fails or stays full for
 // a second in all: the caller then writes no more. `*until` is 0 at a message's first call and
 // the OS's own after: that second is the message's, however many calls it takes. It may change
-// the parts. Linux, macOS: `writev`. Windows: `WriteFile`, which nothing can end: a panic there ends the
-// process once one write stands still for a second, and any other text waits. A browser: `console.error`.
+// the parts. Linux, macOS: `writev` or a per-call nonblocking write. Windows: `WriteFile`,
+// which nothing can end. A panic's watchdog ends the process after one second of printing.
+// Without it (out of memory, under the loader lock, or not a panic) the write can wait
+// indefinitely. A browser: `console.error`.
 struct kova_sys_part {
     const void *p;
     size_t n;

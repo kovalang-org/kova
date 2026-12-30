@@ -1834,6 +1834,29 @@ static void panic_nested(void) {
     kova_panic("nested", "there");
 }
 
+static void slow_message(int ends[2]) {
+    uint64_t until = 0;
+    // Full until a slow reader takes it: written on from the middle of a part, whole, in order.
+    for (size_t i = 0; i < LONG_TEXT; i++) long_text[i] = (char)('a' + (i ^ i >> 8) % 26);
+    struct slow_reader reader = {.fd = ends[0], .same = true};
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, slow_reader_main, &reader) == 0);
+    struct kova_sys_part parts[] = {{long_text, LONG_TEXT / 3}, {NULL, 0}, {long_text + LONG_TEXT / 3, LONG_TEXT - LONG_TEXT / 3}};
+#ifndef KOVA_TEST_SYSTEM
+    // This checks resuming partial writes, not whether two threads can move a megabyte in a
+    // second. Let the child's alarm bound it. last_words_unread checks the actual message budget.
+    kova_stderr_left(&until);
+    until += TEST_SECONDS * 1000;
+#endif
+    int saved = stderr_to(ends[1]);
+    bool said = kova_sys_stderr(parts, 3, &until);
+    stderr_back(saved);
+    pipe_close(ends[1]);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(said && reader.same && reader.got == LONG_TEXT);
+    pipe_close(ends[0]);
+}
+
 static void test_last_words(void) {
     int ends[2];
     char got[4096];
@@ -1862,26 +1885,12 @@ static void test_last_words(void) {
     stderr_back(saved);
     CHECK(!said && until == 0);
 
-    // Full until a slow reader takes it: written on from the middle of a part, whole, in order.
-    for (size_t i = 0; i < LONG_TEXT; i++) long_text[i] = (char)('a' + (i ^ i >> 8) % 26);
     pipe_new(ends);
-    struct slow_reader reader = {.fd = ends[0], .same = true};
-    pthread_t id;
-    CHECK(pthread_create(&id, NULL, slow_reader_main, &reader) == 0);
-    struct kova_sys_part parts[] = {{long_text, LONG_TEXT / 3}, {NULL, 0}, {long_text + LONG_TEXT / 3, LONG_TEXT - LONG_TEXT / 3}};
+    slow_message(ends);
 #ifndef KOVA_TEST_SYSTEM
-    // This checks resuming partial writes, not whether two threads can move a megabyte in a
-    // second. Let the child's alarm bound it. last_words_unread checks the actual message budget.
-    kova_stderr_left(&until);
-    until += TEST_SECONDS * 1000;
+    CHECK(kova_sys_pipe(ends) == 0);
+    slow_message(ends);
 #endif
-    saved = stderr_to(ends[1]);
-    said = kova_sys_stderr(parts, 3, &until);
-    stderr_back(saved);
-    pipe_close(ends[1]);
-    CHECK(pthread_join(id, NULL) == 0);
-    CHECK(said && reader.same && reader.got == LONG_TEXT);
-    pipe_close(ends[0]);
 }
 
 #ifndef KOVA_TEST_SYSTEM
@@ -1905,6 +1914,33 @@ static void test_last_words_unread(void) {
     CHECK(middle - start >= 900 * (uint64_t)MS && middle - start < 10000 * (uint64_t)MS);
     CHECK(stop - middle < 900 * (uint64_t)MS);
     CHECK((fcntl(ends[1], F_GETFL) & O_NONBLOCK) != 0);
+
+    // The child inherits the same full pipe, now blocking. No reader helps it, even at exit.
+    CHECK(fcntl(ends[1], F_SETFL, 0) == 0);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(4);
+        if (dup2(ends[1], STDERR_FILENO) < 0) _exit(99);
+#ifdef KOVA_TEST_QEMU
+        // qemu itself writes an unbounded SIGABRT diagnostic to this same full pipe.
+        uint64_t deadline = 0;
+        _exit(say("panic: ", "nobody hears it", " at there\n", &deadline) ? 99 : 0);
+#else
+        kova_panic("nobody hears it", "there");
+#endif
+    }
+    pause_ms(100);
+    CHECK(!nonblocking(ends[1]));
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+#ifdef KOVA_TEST_QEMU
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+#endif
+    const uint64_t took = kova_sys_monotonic() - stop;
+    CHECK(took >= 900 * MS && took < 2500 * MS);
+    CHECK(!nonblocking(ends[1]));
     pipe_close(ends[0]);
     pipe_close(ends[1]);
 }
@@ -1922,6 +1958,18 @@ static void panic_nested_main(const char *how) {
     kova_panic("outer", "there");
 }
 
+#ifndef KOVA_TEST_SYSTEM
+// A fault can arrive with the program's own alarm blocked and already pending.
+// It must not end the panic before the reader gets even the first line.
+static void panic_alarm_main(const char *reason) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    if (pthread_sigmask(SIG_BLOCK, &mask, NULL) || raise(SIGALRM)) _exit(99);
+    kova_panic(reason, "there");
+}
+#endif
+
 static void test_panics(void) {
     // An unaligned release record at the very end of its section. The distance and the
     // column take two bytes, the greatest line five, and the last byte is the greatest that ends a number.
@@ -1935,6 +1983,10 @@ static void test_panics(void) {
     CHECK(at == (const char *)places && pos.n == sizeof want - 1 && memcmp(pos.p, want, pos.n) == 0);
 
     char root[512], note[600], none[600], got[4096];
+#ifndef KOVA_TEST_SYSTEM
+    CHECK(in_child(panic_alarm_main, "pending", got, sizeof got) == CHILD_ABORTED);
+    CHECK(strncmp(got, "panic: pending at there\n", 24) == 0);
+#endif
     folder_new(root, sizeof root);
     snprintf(note, sizeof note, "%s/note", root);
     snprintf(none, sizeof none, "%s/none/note", root);
