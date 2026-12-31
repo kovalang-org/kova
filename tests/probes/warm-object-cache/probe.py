@@ -127,19 +127,21 @@ def compiled(kova, work, target, route, cc, args):
     out = work / f'{route}-commands'
     tools = out / 'bin'
     tools.mkdir(parents=True)
-    log = out / 'commands'
+    # Parallel compiler calls must not interleave their working directories and arguments.
     for name in ('cc', 'clang'):
         (tools / name).write_text(f'''#!/bin/sh
-{{ pwd -P; for word; do printf '%s\\t' "$word"; done; echo; }} >> '{log}'
+printf '%s\\n' "$(pwd -P)" "$@" > "$(mktemp '{out}/command.XXXXXX')" || exit 1
 PATH='{os.environ['PATH']}' exec {shutil.which(name)} "$@"
 ''')
         (tools / name).chmod(0o755)
     env = dict(os.environ, XDG_CACHE_HOME=str(out / 'cache'), CC=cc, PATH=f'{tools}:{os.environ["PATH"]}')
     subprocess.run([kova, *args[:1], *(['--out-dir=.'] if args[0] == 'build' else []), *args[1:], target],
                    cwd=out, env=env, check=True)
-    lines = log.read_text().splitlines()
-    sources = [(cwd, words[words.index('-c') + 1]) for cwd, words in
-               ((cwd, line.split('\t')) for cwd, line in zip(lines[::2], lines[1::2], strict=True)) if '-c' in words]
+    sources = []
+    for log in out.glob('command.*'):
+        cwd, *words = log.read_text().splitlines()
+        if '-c' in words:
+            sources.append((cwd, words[words.index('-c') + 1]))
     assert any(source == 'input.c' for _, source in sources), f"{route}: did not see the package's C compiled"
     return sources
 

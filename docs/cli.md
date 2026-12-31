@@ -71,7 +71,7 @@ If the package needs another platform, set `kova.target` in an editor that suppo
 - `kova check src/cache/item.kova` checks the whole `cache` module and its imports. `kova check src/cache` includes submodules too. Both check the manifest, including `public`, but skip layout errors in unrelated directories. `kova build` under `src/` still builds the package, including its programs in `cmd/`.
 - `cmd/<name>/` or a `.kova` file in it selects that program and its imports. `kova run cmd/migrate -- --dry-run` runs only `migrate`, and `kova test cmd/migrate` runs only its tests. For `test`, a `.test.kova` path under `src/` or `cmd/` selects just that file. Selecting `cmd/` checks, tests or builds every program there; `run` lists the available programs instead. For selection examples, see `kova doc tests#test-files`.
 - From the package root, `check` and `test` include the programs in `cmd/`, and `build` writes their executables beside the package's other outputs. `run` starts the root module's `main`, or lists the `cmd/` programs if there is no root `main`.
-- A `.kova` file outside a package's `src/` and `cmd/` is standalone. `kova run hello.kova -- a b` runs it with arguments `a` and `b`. Kova reads only `hello.kova` and `hello.test.kova`, if present. Either existing file names the same pair. A standalone file imports only the standard library; use a package if it needs C or other sources.
+- A `.kova` file outside a package's `src/` and `cmd/` is standalone. `kova run hello.kova -- a b` runs it with arguments `a` and `b`. Either `hello.kova` or `hello.test.kova` names the same pair. Both paths select the program by its name and target words. Only `check` and `test` read the test file. A standalone file imports only the standard library; use a package if it needs C or other sources.
 - A missing path, a file that isn't `.kova`, or a path inside `testdata/` is an error. A directory outside a package needs a `kova.toml`; to run a single file there, name the file instead.
 - `kova doc` finds the nearest package from the working directory. Outside a package it serves the guides and standard library. It takes no directory argument: change directory to inspect another package. Use `kova doc --list` for signatures, `kova doc --json` for structured output, or add `std` to either to export only the standard library's API.
 
@@ -116,7 +116,7 @@ There are two modes. No flag is development; `--release` is the production build
 - A function or test body with an error does not also report warnings.
 - `kova check --release` checks every function body but does not lower it to native code. A native code generation decline only shows up in a command that compiles code, such as `kova test --release` for tests or `kova build --release` for a program.
 - `kova test --release` runs the tests in optimised code.
-- `kova build` and `kova run` don't read `.test.kova` files: an error, a warning or odd spacing in one shows only in `kova check` and `kova test`. In a module with tests a build doesn't report unused private names, since a test may use them. Run `kova check --release` before you ship.
+- `kova build` and `kova run` don't read `.test.kova` files: an error, a warning or odd spacing in one shows only in `kova check` and `kova test`. A build doesn't report unused private names if the module has tests that may run on this target, since a test may use them. Run `kova check --release` before you ship.
 
 ## Flags
 

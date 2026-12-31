@@ -521,3 +521,17 @@ replay, = replay_commands(first)
 ran = subprocess.run(['sh', '-c', replay], cwd=work / 'siblings', capture_output=True, text=True, timeout=30)
 assert ran.returncode == 1 and not ran.stderr and 'panic: from a sibling' in ran.stdout, ran
 assert 'do not replay this test' not in ran.stdout, ran
+
+# A test path can select a module without making the test a build input.
+root = manifest('quiet', 'quiet')
+put('quiet/src/main.kova', 'fn helper() {}\n\nfn main() {}\n')
+put('quiet/cmd/away/main.browser.kova', 'fn main() {}\n')
+put('quiet/cmd/away/b.windos.test.kova', 'broken\n')
+test = put('quiet/src/notes.gen.test.kova', 'test "helper" {\n    helper()\n}\n')
+for command in ('build', 'run'):
+    for target in ('.', '.', test):
+        assert not invoke(command, target, cwd=root)[1]
+assert not invoke('build', '--release', cwd=root)[1]
+for command in ('check', 'test'):
+    shown = ''.join(invoke(command, cwd=root, code=1))
+    assert f'{test.name}:1:1: error[file-name]' in shown, shown

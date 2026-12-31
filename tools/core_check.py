@@ -2225,15 +2225,16 @@ def lifetimes(kova, out, env, execute):
 
 
 def c_link_output_name(kova, out, env, llvm_build):
-    source = ROOT / 'tools/core_cases/c_link_name/kova-code.o.kova'
+    # Use the same basename as the system linker’s private executable.
+    source = ROOT / 'tools/core_cases/c_link_name/program.kova'
     path = out / 'c-link-name'
     path.mkdir()
     flags = ['--sanitize']
     ran = run_kova([kova, 'run', *flags, source, '--', 'a b'], cwd=path, env=env, capture_output=True, timeout=60)
     assert outcome(ran) == (7, b'', b''), ran
     made = run_kova([kova, 'build', *flags, source], cwd=path, env=env, capture_output=True, timeout=60)
-    assert outcome(made) == (0, b'kova-code.o\n', b''), made
-    artifact = path / 'kova-code.o'
+    assert outcome(made) == (0, b'program\n', b''), made
+    artifact = path / 'program'
     for program in (artifact, llvm_build(source, artifact, flags)):
         ran = run_command([program, 'a b'], cwd=program.parent, env=env, capture_output=True, timeout=15)
         assert outcome(ran) == (7, b'', b''), ran
