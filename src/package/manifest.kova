@@ -33,9 +33,9 @@ pub struct Citem {
     pub at: u32,
 }
 
-// What a manifest's `[c]` lists: the C libraries to link, by the name `-l` takes, and the C files
-// to compile, by their paths from the manifest's directory.
+// The libraries and frameworks to link, and the files to compile, from the selected C tables.
 pub struct Ctable {
+    pub frameworks: List<Citem> = List<Citem>.new(),
     pub libs: List<Citem> = List<Citem>.new(),
     pub sources: List<Citem> = List<Citem>.new(),
 }
@@ -988,6 +988,10 @@ fn release_line(
     }
 }
 
+fn mac_table(name: String) bool {
+    return name == "c.macos" || name.starts_with("c.macos-")
+}
+
 fn is_c_table(name: String) bool {
     return name == "c" || name.starts_with("c.")
 }
@@ -1007,7 +1011,7 @@ fn start_c(
                 at,
                 "manifest-key",
                 "`[${name}]` is already given",
-                "combine its lines in the first table, with one list each for `sources` and `libs`",
+                "combine its lines in the first table, with one list per key",
             )
             return false
         }
@@ -1021,7 +1025,9 @@ fn start_c(
         for t in target::ALL {
             if target::matches_word(word, t) {
                 example = ", as `targets = [\"${t}\"]`"
-                break
+                if t.codegen() {
+                    break
+                }
             }
         }
         diags->add(
@@ -1029,7 +1035,7 @@ fn start_c(
             at,
             "manifest-key",
             "`[${name}]` selects C by target, but the package has no `targets` line",
-            "list the package's targets above every table${example}, or use `[c]` for every target",
+            "list the package's targets above every table${example}",
         )
         return false
     }
@@ -1103,9 +1109,10 @@ fn check_c_sources(
 // The lines of one C table read so far.
 struct Clines {
     table: String,
+    frameworks: List<Citem> = List<Citem>.new(),
     libs: List<Citem> = List<Citem>.new(),
     sources: List<Citem> = List<Citem>.new(),
-    // Whether `libs` and `sources` were given, each.
+    given_frameworks: bool = false,
     given_libs: bool = false,
     given_sources: bool = false,
 }
@@ -1122,12 +1129,26 @@ fn (c: mut Clines)->line(
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) {
-    let is_libs: bool = key == "libs"
-    if !is_libs && key != "sources" {
+    let framework: bool = key == "frameworks"
+    if framework && !mac_table(c.table) {
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "`frameworks` links macOS frameworks and cannot go in `[${c.table}]`",
+            "list the Mac targets in `targets` and write `frameworks = [\"CoreFoundation\"]` under `[c.macos]`",
+        )
+        return
+    }
+    if !framework && key != "libs" && key != "sources" {
         unknown_c(src, at, c.table, key, mut diags)
         return
     }
-    if (is_libs && c.given_libs) || (!is_libs && c.given_sources) {
+    if (
+        (framework && c.given_frameworks)
+        || (key == "libs" && c.given_libs)
+        || (key == "sources" && c.given_sources)
+    ) {
         diags->add(
             src,
             at,
@@ -1137,14 +1158,24 @@ fn (c: mut Clines)->line(
         )
         return
     }
-    if is_libs {
+    if framework {
+        c.given_frameworks = true
+    } else if key == "libs" {
         c.given_libs = true
     } else {
         c.given_sources = true
     }
     let items: ?List<Field> = string_list(value)
     if items == null {
-        if is_libs {
+        if framework {
+            diags->add(
+                src,
+                value_at,
+                "manifest-value",
+                "`frameworks` lists macOS frameworks by name, in double quotes",
+                "write `frameworks = [\"CoreFoundation\"]` with the names you need",
+            )
+        } else if key == "libs" {
             diags->add(
                 src,
                 value_at,
@@ -1163,17 +1194,12 @@ fn (c: mut Clines)->line(
         }
         return
     }
+    var listed = List<Citem>.new()
     for x in items {
         let x_at: u32 = value_at + x.at
         var repeated = false
-        if is_libs {
-            for y in c.libs {
-                repeated = repeated || y.value == x.value
-            }
-        } else {
-            for y in c.sources {
-                repeated = repeated || y.value == x.value
-            }
+        for y in listed {
+            repeated = repeated || y.value == x.value
         }
         if repeated {
             diags->add(
@@ -1185,13 +1211,32 @@ fn (c: mut Clines)->line(
             )
             continue
         }
-        if is_libs {
-            if lib_ok(mut diags, src, x_at, x.value) {
-                c.libs->push(Citem{ value: x.value.clone(), at: x_at })
+        if framework {
+            if !bare_name(x.value) || x.value.starts_with("-") || x.value.ends_with(".framework") {
+                diags->add(
+                    src,
+                    x_at,
+                    "manifest-value",
+                    "`${x.value}` is not a bare framework name",
+                    "use a name like `\"CoreFoundation\"`, without a path, a flag or the `.framework` suffix",
+                )
+                continue
             }
-        } else if source_ok(dir, mut diags, src, x_at, x.value, io) {
-            c.sources->push(Citem{ value: x.value.clone(), at: x_at })
+        } else if key == "libs" {
+            if !lib_ok(mut diags, src, x_at, x.value) {
+                continue
+            }
+        } else if !source_ok(dir, mut diags, src, x_at, x.value, io) {
+            continue
         }
+        listed->push(Citem{ value: x.value.clone(), at: x_at })
+    }
+    if framework {
+        c.frameworks = own listed
+    } else if key == "libs" {
+        c.libs = own listed
+    } else {
+        c.sources = own listed
     }
 }
 
@@ -1247,6 +1292,16 @@ fn unknown_c(
             }
         }
     }
+    if mac_table(table) {
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "`[${table}]` has no key `${key}`: it lists `libs`, `frameworks` and `sources`",
+            "remove the line",
+        )
+        return
+    }
     diags->add(
         src,
         at,
@@ -1262,6 +1317,15 @@ fn is_digit(b: u8) bool {
 
 fn is_alphanumeric(b: u8) bool {
     return is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn bare_name(bare: String) bool {
+    for b in bare.bytes() {
+        if !is_alphanumeric(b) && b != '_' && b != '-' && b != '+' && b != '.' {
+            return false
+        }
+    }
+    return bare.len() > 0
 }
 
 // Whether `name` names a library as `-l` takes it, as `z`; if not, it is reported at `at`, with the
@@ -1296,12 +1360,7 @@ fn lib_ok(diags: mut diag::DiagnosticList, src: diag::Source, at: u32, name: Str
         }
     }
     let bare: String = file[start..<end]
-    var shaped: bool = bare.len() > 0
-    for b in bare.bytes() {
-        if !is_alphanumeric(b) && b != '_' && b != '-' && b != '+' && b != '.' {
-            shaped = false
-        }
-    }
+    let shaped: bool = bare_name(bare)
     if is_path {
         let fix: String
         if shaped {

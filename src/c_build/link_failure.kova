@@ -84,12 +84,19 @@ fn link_note_at(line: String, phrase: String, name: String) ?usize {
                 return null
             }
             if (
-                (phrase == "library not found for -l" || phrase == "library not found: ")
+                (
+                    phrase == "library not found for -l"
+                    || phrase == "library not found: "
+                    || phrase.starts_with("framework not found")
+                )
                 && line.contains("warning:")
             ) {
                 return null
             }
-            if phrase == "library '" && line != "ld: library '${name}' not found" {
+            if (
+                (phrase == "framework '" || phrase == "library '")
+                && line != "ld: ${phrase}${name}' not found"
+            ) {
                 return null
             }
             return start
@@ -453,7 +460,8 @@ fn (program: LinkObjects).link_failure(
     for name in reported.items() {
         find_link_note(mut lines, raw, phrases, name)
     }
-    o.missing_libraries(mut diags, mut lines, raw, env, machine)
+    o.missing_libraries(mut diags, mut lines, raw, env, machine, false)
+    o.missing_libraries(mut diags, mut lines, raw, env, machine, true)
     undefined_functions(mut diags, mut lines, raw, m, tables)
     for entry in headers.entries() {
         if reported.contains(entry.key) {
@@ -509,13 +517,39 @@ fn duplicate_detail(note: String) String in note {
     return before_or_all(note, " in:")
 }
 
+const MISSING_LIBRARY: [5]String = [
+    "cannot find -l",
+    "unable to find library -l",
+    "library not found for -l",
+    "library not found: ",
+    "library '",
+]
+const MISSING_FRAMEWORK: [3]String = [
+    "framework '",
+    "framework not found ",
+    "framework not found: ",
+]
+
 fn (o: LinkOrigins).missing_libraries(
     diags: mut diag::DiagnosticList,
     lines: mut []LinkLine,
     raw: String,
     env: []String,
     machine: target::Target,
+    frameworks: bool,
 ) {
+    let libs: []package::Clib
+    let phrases: []String
+    if frameworks {
+        libs = o.c.frameworks
+        phrases = MISSING_FRAMEWORK
+    } else {
+        libs = o.c.libs
+        phrases = MISSING_LIBRARY
+    }
+    if libs.len() == 0 {
+        return
+    }
     // Only native links search the system directories for [c] libs.
     let extension: String = host::shared_suffix(host::running_target().os)
     let paths: ?String = host::env_value(host::tool_env(env), "LIBRARY_PATH")
@@ -530,26 +564,23 @@ fn (o: LinkOrigins).missing_libraries(
     } else {
         search = "its own directories and `LIBRARY_PATH`'s, `${paths}`"
     }
-    for lib in o.c.libs {
-        let note: ?String = find_link_note(
-            mut lines,
-            raw,
-            [
-                "cannot find -l",
-                "unable to find library -l",
-                "library not found for -l",
-                "library not found: ",
-                "library '",
-            ],
-            lib.name,
-        )
+    for lib in libs {
+        let note: ?String = find_link_note(mut lines, raw, phrases, lib.name)
         if note == null {
             continue
         }
         for asked in lib.asked {
             let p: package::Package = o.owner(asked.owner)
+            let message: String
+            if frameworks {
+                message = "the linker finds no macOS framework `${lib.name}`"
+            } else {
+                message = "the linker finds no C library `${lib.name}` in ${search}"
+            }
             let fix: String
-            if machine.is_browser() {
+            if frameworks {
+                fix = "check the framework name and that the selected macOS SDK provides it"
+            } else if machine.is_browser() {
                 fix = "build the library with `emcc`, and give the directory that holds `lib${lib.name}.a`, as in `EMCC_CFLAGS=-L/path/to/it`; or correct the name"
             } else if machine.os == target::Os.Windows {
                 fix = "install `lib${lib.name}.a` or `lib${lib.name}.dll.a` built for MinGW-w64 with the UCRT and add its directory to `LIBRARY_PATH`; or correct the name"
@@ -564,7 +595,7 @@ fn (o: LinkOrigins).missing_libraries(
                 source_manifest(p),
                 asked.at,
                 "c-lib",
-                "the linker finds no C library `${lib.name}` in ${search}",
+                own message,
                 own fix,
                 "  the linker: ${note}\n",
             )

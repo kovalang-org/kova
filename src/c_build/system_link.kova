@@ -10,13 +10,13 @@ import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
+import kova_compiler::package
 import kova_compiler::target
 
 pub struct SystemProgram {
     pub output: String,
     pub kova_object: String,
     pub inputs: LinkObjects,
-    pub libraries: List<String>,
 }
 
 // The objects inspected by both program and library link preflight.
@@ -61,14 +61,6 @@ pub fn (program: SystemProgram).link_package(
     io: std::Io,
 ) host::RunResult!SystemLinkError {
     try check_native_c_route(machine, flags, false)
-    if origins.c.libs.len() != program.libraries.len() {
-        return SystemLinkError.Unsupported
-    }
-    for i, lib in origins.c.libs {
-        if lib.name != program.libraries[i] {
-            return SystemLinkError.Unsupported
-        }
-    }
     var definitions = Map<String, Definitions>.new()
     let object: List<u8> = try program.inputs.preflight_object(
         origins,
@@ -82,6 +74,7 @@ pub fn (program: SystemProgram).link_package(
         io,
     )
     var ran: host::RunResult = try program.link_system_object(
+        origins.c,
         machine,
         flags,
         fragments,
@@ -92,7 +85,7 @@ pub fn (program: SystemProgram).link_package(
         io,
     )
     var members = List<LinkMember>.new()
-    if machine == target::MACOS_ARM64 && program.libraries.len() != 0 {
+    if machine == target::MACOS_ARM64 && origins.c.libs.len() != 0 {
         ran.stdout = load_report(mut members, origins.c.libs, ran.stdout)
         ran.stderr = load_report(mut members, origins.c.libs, ran.stderr)
     }
@@ -315,6 +308,7 @@ fn native_object(
 }
 
 fn (program: SystemProgram).link_system_object(
+    c: package::Cbuild,
     machine: target::Target,
     flags: Flags,
     fragments: image::Packet<image::Image>,
@@ -330,7 +324,7 @@ fn (program: SystemProgram).link_system_object(
     }
     let scratch: String = path::dirname(program.output)
     let separate_ro: bool = evidence->no_rosegment(machine, flags, env, scratch, io)
-    var argv: List<String> = program.system_words(machine, flags, fragments, names, separate_ro)
+    var argv: List<String> = program.system_words(c, machine, flags, fragments, names, separate_ro)
     let bound: bool = machine.is_browser() && flags.release
     if bound {
         // A game never re-enters main to use faster code. At 1600 expressions its frame stays
@@ -378,6 +372,7 @@ fn (program: SystemProgram).link_system_object(
 }
 
 fn (program: SystemProgram).system_words(
+    c: package::Cbuild,
     machine: target::Target,
     flags: Flags,
     fragments: image::Packet<image::Image>,
@@ -413,7 +408,7 @@ fn (program: SystemProgram).system_words(
             argv->push("-Wl,-dead_strip")
             append_repeatable(mut argv, path::dirname(program.output))
             // Dead stripping can hide duplicate definitions even in members ld took.
-            if program.libraries.len() != 0 {
+            if c.libs.len() != 0 {
                 argv->push("-Wl,-why_load")
             }
         }
@@ -442,9 +437,7 @@ fn (program: SystemProgram).system_words(
         target::append_c_flags(mut argv, other.archives)
         return argv
     }
-    for library in program.libraries {
-        argv->push("-l${library}")
-    }
+    append_links(mut argv, c)
     if flags.windows != null {
         append_windows_libraries(mut argv, flags.windows)
     }
@@ -562,4 +555,13 @@ pub fn append_windows_libraries(argv: mut List<String>, archives: []String) {
         "-lsynchronization",
         "-lmincore",
     ])
+}
+
+pub fn append_links(argv: mut List<String>, c: package::Cbuild) {
+    for lib in c.libs {
+        argv->push("-l${lib.name}")
+    }
+    for framework in c.frameworks {
+        argv->append(["-framework", framework.name.clone()])
+    }
 }

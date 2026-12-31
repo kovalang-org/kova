@@ -13,6 +13,7 @@ import kova_compiler::core
 import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
+import kova_compiler::package
 import kova_compiler::target
 
 // Private native inputs, after C namespace checks and object emission. The runtime precedes std C;
@@ -20,7 +21,6 @@ import kova_compiler::target
 pub struct LibraryInputs {
     pub kova_object: String,
     pub objects: c_build::LinkObjects,
-    pub libraries: List<String>,
     pub private_heap: bool,
     pub join: ?List<String>,
 }
@@ -344,18 +344,14 @@ fn (outputs: BuildOutputs).stage_library_inputs(
     if wrote.error != null {
         return LibraryBuildError.File{ why: wrote.error }
     }
-    var libraries = List<String>.new()
-    for lib in origins.c.libs {
-        libraries->push(lib.name.clone())
-    }
     let inputs = LibraryInputs{
         kova_object: own own_path,
         objects: own build,
-        libraries: own libraries,
         private_heap: shipped,
         join: batch.join.clone(),
     }
     let assembly: LibraryAssembly = try outputs.stage_native_library(
+        origins.c,
         name,
         machine,
         flags,
@@ -417,6 +413,7 @@ fn (outputs: BuildOutputs).check_library(
 // header, or an iOS slice to package with its peer. Always finish the output set and discard
 // scratch. A nonzero tool exit retains its streams for the caller's link diagnostics.
 pub fn (outputs: BuildOutputs).stage_native_library(
+    c: package::Cbuild,
     name: String,
     machine: target::Target,
     flags: c_build::Flags,
@@ -451,6 +448,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     let made = "${scratch}/${shared}"
     if flags.windows != null {
         let failed: ?LibraryAssembly = try inputs.link_dll(
+            c,
             flags,
             flags.windows,
             module,
@@ -493,18 +491,16 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         }
         if machine.os == target::Os.Ios {
             let framework: String = path::basename(archive_path)
-            let header: String = c_build::library_header(
-                module,
-                framework,
-                shared,
-                inputs.libraries,
-                machine,
-            )
+            let header: String = c_build::library_header(module, framework, shared, c, machine)
+            var libraries = List<String>.new()
+            for lib in c.libs {
+                libraries->push(lib.name.clone())
+            }
             let wrote: !std::IoError = framework_files(
                 path::dirname(archive_path),
                 framework,
                 header,
-                inputs.libraries,
+                libraries,
                 io,
             )
             if wrote.error != null {
@@ -535,9 +531,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
             core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
         }
         argv->append(["-o", made.clone(), own object])
-        for lib in inputs.libraries {
-            argv->push("-l${lib}")
-        }
+        c_build::append_links(mut argv, c)
         if machine.object_format() == target::ObjectFormat.Elf {
             argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
         }
@@ -560,7 +554,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
             return LibraryBuildError.Stage{ why: own staged.error }
         }
     }
-    let header: String = c_build::library_header(module, name, shared, inputs.libraries, machine)
+    let header: String = c_build::library_header(module, name, shared, c, machine)
     let wrote: !host::FileFailure = outputs.write_product(2, header, 0o644, io)
     if wrote.error != null {
         return LibraryBuildError.Stage{ why: own wrote.error }

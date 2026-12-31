@@ -238,12 +238,26 @@ scp kova-out/macos-arm64/release/app mac:
 
 ## Programs with C
 
-A program that imports `c` or has `[c]` sources or libraries needs a C toolchain for its target (`kova doc c-abi#linking`).
+A program that imports `c` or lists C sources, libraries or macOS frameworks needs a C toolchain for its target (`kova doc c-abi#linking`).
 
 - **Another Linux:** Clang compiles the C, and LLD links it with the C library `kova` carries into a static executable, so `clang` and `ld.lld` must be on the `PATH` (packages `clang` and `lld`); `$CC` may name another Clang. On a Mac, Apple's `clang` serves, and `ld.lld` comes from Homebrew's `lld` (`brew install lld`), which Xcode lacks. A `[c] libs` library has no copy for another target, so a program that links one is built on a machine of its target.
 - **Windows:** Use [llvm-mingw with the UCRT](c-abi.md#linking) on the machine doing the build.
 - **macOS:** Apple's linker links it, on a Mac. From Linux the build is an error that says to build it on a Mac.
 - **A browser:** Put `emcc` from the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html) on the `PATH`. It compiles and links the C, whatever `CC` names. Build any libraries in `[c] libs` with it too.
+
+For example, to link a static build of raylib with the GLFW desktop backend on a Mac, include `"macos-arm64"` in `targets` above the tables in `kova.toml` and add:
+
+```toml
+[c.macos]
+libs = ["raylib"]
+frameworks = ["Cocoa", "IOKit", "CoreVideo", "OpenGL"]
+```
+
+Use the [frameworks](c-abi.md#linking) your build of raylib needs. If you installed it outside the default paths, point `CPATH` at the directory containing `raylib.h` and `LIBRARY_PATH` at the one containing `libraylib.a`:
+
+```sh
+CPATH=/opt/raylib/include LIBRARY_PATH=/opt/raylib/lib kova run
+```
 
 ## A Page
 
