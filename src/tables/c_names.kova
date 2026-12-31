@@ -623,14 +623,96 @@ pub fn c_named(c_type: String, decl: String) String {
     return "${c_type} ${decl}"
 }
 
-// The name of the function that reads C variable or macro `name`: its name lowercase, or `get_`
-// before a lowercase name.
-pub fn getter_of(name: String) String {
-    let lower: String = ascii::lower(name)
-    if lower == name {
-        return "get_${name}"
+// C and C++ keywords (including C23).
+const C_RESERVED_WORDS: [7]String = [
+    " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class ",
+    " compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype ",
+    " default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline ",
+    " int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register ",
+    " reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch ",
+    " template this thread_local throw true try typedef typeid typename typeof typeof_unqual union unsigned using ",
+    " virtual void volatile wchar_t while xor xor_eq ",
+]
+
+pub fn c_keyword(name: String) bool {
+    let word = " ${name} "
+    for row in C_RESERVED_WORDS {
+        if row.contains(word) {
+            return true
+        }
     }
-    return lower
+    return false
+}
+
+// C functions share a namespace with objects, typedefs and enum constants. A macro can rewrite the
+// declaration before C even sees it.
+fn (h: ForeignHeader).access_name(base: String, taken: Set<String>) String {
+    var name: String = base.clone()
+    var suffix: usize = 2
+    for (
+        taken.contains(name)
+        || h.globals.contains(name)
+        || h.functions.contains(name)
+        || h.typedefs.contains(name)
+        || h.constants.contains(name)
+        || h.macros.contains(name)
+    ) {
+        name = "${base}_${suffix}"
+        suffix += 1
+    }
+    return name
+}
+
+pub struct Accessors {
+    pub getter: String,
+    pub setter: String,
+}
+
+fn (h: ForeignHeader).pair(name: String, taken: Set<String>) Accessors {
+    var lower: String = ascii::lower(name)
+    if lower == name || lower.starts_with("_") || c_keyword(lower) {
+        lower = "get_${lower}"
+    }
+    return Accessors{
+        getter: h.access_name(lower, taken),
+        setter: h.access_name("set_${trimmed_lower(name)}", taken),
+    }
+}
+
+// Reserve earlier suggestions in header order, not diagnostic order: v, V and _v would all suggest
+// set_v. Only do this when reporting an error.
+pub fn (h: ForeignHeader).accessors(name: String) Accessors {
+    var taken = Set<String>.new()
+    for entry in h.globals.entries() {
+        if entry.key == name {
+            return h.pair(name, taken)
+        }
+        let pair: Accessors = h.pair(entry.key, taken)
+        taken->add(own pair.getter)
+        taken->add(own pair.setter)
+    }
+    for entry in h.macros.entries() {
+        if entry.key == name {
+            return h.pair(name, taken)
+        }
+        if (
+            !h.globals.contains(entry.key)
+            && !h.table.macros()[usize(entry.value)].value.function_like
+        ) {
+            let pair: Accessors = h.pair(entry.key, taken)
+            taken->add(own pair.getter)
+            taken->add(own pair.setter)
+        }
+    }
+    for entry in h.constants.entries() {
+        if entry.key == name {
+            break
+        }
+        if !h.macros.contains(entry.key) {
+            taken->add(h.pair(entry.key, taken).getter)
+        }
+    }
+    return h.pair(name, taken)
 }
 
 // `name` lowercase, without its leading `_`s.
@@ -646,9 +728,16 @@ fn trimmed_lower(name: String) String {
 // The fix of C variable or macro `name`, of C type `c_type` (null: unknown): the typed
 // `static inline` functions to add to `c.h` that read it and, where `set`, write it. Where it is
 // assigned the value `given`, writing it comes first.
-fn access_fix(name: String, c_type: ?String, set: bool, given: ?String, note: String) String {
-    let getter: String = getter_of(name)
-    let setter: String = "set_${trimmed_lower(name)}"
+pub fn (h: ForeignHeader).access_fix(
+    name: String,
+    c_type: ?String,
+    set: bool,
+    given: ?String,
+    note: String,
+) String {
+    let pair: Accessors = h.accessors(name)
+    let getter: String = pair.getter
+    let setter: String = pair.setter
     let ty: String
     let unknown: String
     if c_type != null {
@@ -659,7 +748,8 @@ fn access_fix(name: String, c_type: ?String, set: bool, given: ?String, note: St
         unknown = ", with its C type for `T`,"
     }
     let reader: String = "`static inline ${c_named(ty, "${getter}(void)")} { return ${name}; }`"
-    let writer: String = "`static inline void ${setter}(${c_named(ty, "v")}) { ${name} = v; }`"
+    // A separate parameter name could shadow a global even inside a macro expansion.
+    let writer: String = "`static inline void ${setter}(${c_named(ty, setter)}) { ${name} = ${setter}; }`"
     if given != null {
         return "add to `c.h` ${writer}${unknown} and write `c::${setter}(${given})`; to read it, ${reader} and `c::${getter}()`${note}"
     }
@@ -686,9 +776,9 @@ pub fn (h: ForeignHeader).global_fix(
     }
     let fixed: ?c_table::Span = global.fixed
     if given != null && fixed != null {
-        return "C can't assign it, as it is ${h.text(fixed)}; to read it, ${access_fix(name, ty, false, null, note)}"
+        return "C can't assign it, as it is ${h.text(fixed)}; to read it, ${h.access_fix(name, ty, false, null, note)}"
     }
-    return access_fix(name, ty, fixed == null, given, note)
+    return h.access_fix(name, ty, fixed == null, given, note)
 }
 
 // The message of `c-global` for C variable `name`.
@@ -814,7 +904,7 @@ pub fn (h: ForeignHeader).macro_lacks(
     }
     return MacroLacks{
         message: "`c::${name}` is a macro of `c.h` that isn't a number or a string: ${said}",
-        fix: access_fix(name, c_type, why == "not a constant", null, note),
+        fix: h.access_fix(name, c_type, why == "not a constant", null, note),
     }
 }
 
@@ -855,7 +945,7 @@ pub fn (h: ForeignHeader).not_found(
         let macro: c_table::Macro = h.table.macros()[usize(m)].value
         // A field's name, `#define st_mtime st_mtim.tv_sec`: written after a value's `.`, which
         // isn't shown yet.
-        if !macro.function_like && macro.path.len() > 0 {
+        if macro.c_type == null && !macro.function_like && macro.path.len() > 0 {
             refused.* = "a macro of `c.h` that names a field"
             return BodyError.OutsideSlice
         }
@@ -866,6 +956,15 @@ pub fn (h: ForeignHeader).not_found(
         let lacks: MacroLacks = h.macro_lacks(macro, name, called, mark)
         return held_error(src, at, "c-macro", lacks.message, own lacks.fix)
     }
+    return h.missing_name(src, at, name, body)
+}
+
+pub fn (h: ForeignHeader).missing_name(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    body: bool,
+) ?diag::Diagnostic {
     if h.table.errors().len() > 0 {
         return null
     }

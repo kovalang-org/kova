@@ -1,6 +1,5 @@
 //! Header identities, written C types and the names a package reaches.
 
-import std::ascii
 import kova_compiler::ast
 import kova_compiler::c_table
 import kova_compiler::checked
@@ -511,43 +510,6 @@ pub fn (c: mut Rules)->type_allowed(
     return null
 }
 
-fn accessor_fix(name: String, c_type: ?String, set: bool, given: ?String, note: String) String {
-    let getter: String = tables::getter_of(name)
-    let lower: String = ascii::lower(name)
-    var k: usize = 0
-    for k < lower.len() && lower[k] == '_' {
-        k += 1
-    }
-    let setter = "set_${lower[k..]}"
-    let ty: String = c_type.clone() ?? "T"
-    let type_note: String
-    if c_type == null {
-        type_note = ", with its C type for `T`,"
-    } else {
-        type_note = ""
-    }
-    let read = "`static inline ${c_names_named(ty, "${getter}(void)")} { return ${name}; }`"
-    let write = "`static inline void ${setter}(${c_names_named(ty, "v")}) { ${name} = v; }`"
-    if given != null {
-        return "add to `c.h` ${write}${type_note} and write `c::${setter}(${given})`; to read it, ${read} and `c::${getter}()`${note}"
-    }
-    if !set {
-        return "add to `c.h` ${read}${type_note} and write `c::${getter}()`${note}"
-    }
-    return "add to `c.h` ${read}${type_note} and write `c::${getter}()`; to assign it, ${write} and `c::${setter}(…)`${note}"
-}
-
-fn c_names_named(c_type: String, decl: String) String {
-    let k: ?usize = c_type.index_of("(*)")
-    if k != null {
-        return "${c_type[..<k + 2]}${decl}${c_type[k + 2..]}"
-    }
-    if c_type.ends_with("*") {
-        return "${c_type}${decl}"
-    }
-    return "${c_type} ${decl}"
-}
-
 pub fn (c: mut Rules)->c_name_not_found(
     at: ast::Name,
     _: u32,
@@ -580,7 +542,13 @@ pub fn (c: mut Rules)->c_name_not_found(
     if macro != null {
         let m: c_table::Macro = h.table.macros()[usize(macro)].value
         var path = List<String>.new()
-        if !m.function_like && m.path.len() > 0 && h.expand_member(macro, [], mut path) {
+        // A typed expression like box.f already names a value without a struct before it.
+        if (
+            m.c_type == null
+            && !m.function_like
+            && m.path.len() > 0
+            && h.expand_member(macro, [], mut path)
+        ) {
             let text: String = one_space(h.text(m.at.text))
             var holders = ""
             var n: usize = 0
@@ -622,89 +590,9 @@ pub fn (c: mut Rules)->c_name_not_found(
         tables::report(mut c.diags, c.src, at.start, "c-macro", own lacks.message, own lacks.fix)
         return
     }
-    if h.table.errors().len() > 0 {
-        return
-    }
-    let absent: ?tables::MacroLacks = h.intrinsic_lacks(name)
-    if body && absent != null {
-        tables::report(
-            mut c.diags,
-            c.src,
-            at.start,
-            "unknown-name",
-            own absent.message,
-            own absent.fix,
-        )
-        return
-    }
-    var near = tables::Nearest.of(name)
-    var keys = List<c_table::Span>.new()
-    for row in h.table.functions() {
-        keys->push(row.name)
-    }
-    for row in h.table.typedefs() {
-        keys->push(row.name)
-    }
-    for row in h.table.constants() {
-        keys->push(row.name)
-    }
-    for row in h.table.macros() {
-        keys->push(row.name)
-    }
-    for row in h.table.globals() {
-        keys->push(row.name)
-    }
-    for key in keys {
-        let k: String = h.text(key)
-        if k.len() > 0 && k[0] != '_' {
-            near->add(k, "c::${k}")
-        }
-    }
-    for row in h.table.records() {
-        let k: String = h.text(row.name)
-        let sp: ?usize = k.index_of(" ")
-        if sp != null && !k.contains(".") {
-            let tagged = "${k[..<sp]}_${k[sp + 1..]}"
-            if k[sp + 1] != '_' {
-                near->add(tagged, "c::${tagged}")
-            }
-        }
-    }
-    for prefix in ["struct_", "union_"] {
-        if name.starts_with(prefix) {
-            let fix: String = near.fix() ?? "`#include` in `c.h` the header that defines it"
-            tables::report(
-                mut c.diags,
-                c.src,
-                at.start,
-                "unknown-type",
-                "`c.h` declares no `${prefix[..<prefix.len() - 1]} ${name[prefix.len()..]}`, and nothing it includes does",
-                own fix,
-            )
-            return
-        }
-    }
-    let fix: String = (
-        near.fix() ?? "declare it in `c.h`, or `#include` there the header that declares it"
-    )
-    if body {
-        tables::report(
-            mut c.diags,
-            c.src,
-            at.start,
-            "unknown-name",
-            "`c.h` declares no `${name}`, and nothing it includes does",
-            own fix,
-        )
-    } else {
-        tables::report(
-            mut c.diags,
-            c.src,
-            at.start,
-            "unknown-type",
-            "`c.h` declares no type `${name}`, and nothing it includes does",
-            own fix,
-        )
+    let missing: ?diag::Diagnostic = h.missing_name(c.src, at.start, name, body)
+    if missing != null {
+        c.diags.items->push(own missing)
     }
 }
 
