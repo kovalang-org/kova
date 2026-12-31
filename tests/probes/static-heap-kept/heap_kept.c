@@ -64,6 +64,26 @@ static void churn(void) {
     expect(status_kib("VmHWM") < 32 * 1024, "churn peak RSS over 32 MiB");
 }
 
+// Exceed the per-thread reserve, then reuse it. The later allocations must notice
+// the arena deadline even though they need no new segment or full heap collection.
+static void purge(void) {
+    enum { blocks = 1536, bytes = 128 << 10 };
+    void *p[blocks];
+    for (int i = 0; i < blocks; i++) {
+        p[i] = alloc(bytes);
+        memset(p[i], 1, bytes);
+    }
+    expect(status_kib("RssAnon") > 160 * 1024, "192 MiB not resident");
+    for (int i = 0; i < blocks; i++) free(p[i]);
+    usleep(300000);  // default arena delay: 10 ms times 10
+    for (int i = 0; i < 200; i++) {
+        unsigned char *q = alloc(1 << 20);
+        fill(q, 1 << 20, (unsigned)i);
+        free(q);
+    }
+    expect(status_kib("RssAnon") < 96 * 1024, "freed arenas still resident");
+}
+
 // Blocks of mixed sizes cross from producer to consumer threads through a ring; the owners keep
 // allocating while their pages and segments empty under remote frees.
 enum { ring = 256 };
@@ -241,6 +261,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[2], "small")) scale = 8;
     const char *m = mode = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "churn")) churn();
+    else if (!strcmp(m, "purge")) purge();
     else if (!strcmp(m, "remote")) remote();
     else if (!strcmp(m, "exit")) thread_exit();
     else if (!strcmp(m, "trees")) trees();

@@ -43,6 +43,20 @@ Kept: `sysinfo` and deleting the pthread key at exit, which cost under 1 µs tog
 
 `patches/windows.patch`. Applies after `cheap-start.patch`; it touches only `src/prim/windows/prim.c`. It gives Windows the two functions the patches above add for each system: the look for a variable that starts with `mim`, and the request for huge pages, which does nothing there. mimalloc finds out that a thread ended from two functions in the table the loader calls (`.CRT$XLB` and `.CRT$XLY`), and tells the linker to keep them by name; the patch tells it the names `kova_names.h` gives them, or a program's own mimalloc would clash with them. `tools/build_windows.py --check` looks for both entries in the object and, in order, in a linked image.
 
+## Patch: delayed arena purge
+
+`patches/arena-purge.patch`. A normal collection must skip a future deadline, not one that has passed. Keep the global timer running if an arena purged pages or still has a future deadline. Otherwise a later collection can miss that work. This does not add a background timer: idle programs can still retain memory until the heap runs again.
+
+Backported from upstream `dev2`: [deadline comparison](https://github.com/microsoft/mimalloc/commit/acd6f6ced8e1), [pending arenas](https://github.com/microsoft/mimalloc/commit/4e50cec3eeee) and the [typed zero for Android](https://github.com/microsoft/mimalloc/commit/482a055bd356) in the same code.
+
+## Patch: check purge deadlines during reuse
+
+`patches/kept-purge.patch`. Repeated large allocations can reuse a kept segment without returning a segment to the arena. That bypasses the usual arena purge check, and 10,000 slow-path allocations (the default interval between heap collections) can be tens of GiB of work. Check the arena deadline at the existing maintenance interval of 100 slow-path allocations. When due, run a normal heap collection so retired pages can also release their segments. This can walk live pages sooner but never forces a purge. `static-heap-kept` checks resident memory after freeing 192 MiB and reusing a small part.
+
+## Patch: a fresh delay after reuse
+
+`patches/arena-reuse.patch`. An arena groups frees under one deadline, by default 100 ms after its first free. Reusing all pending blocks cancels the work but leaves that deadline behind. Give the next group a fresh delay in that case only: otherwise even bursts 25 ms apart lose their pages every 100 ms. The timer is still per arena, not per block. Reusing only some blocks does not postpone older work. Arm the timers after making the blocks available and clear the shared timer before scanning, so a concurrent free can schedule another scan.
+
 ## On a bump
 
-Unpack the new release over `src/`, `include/` and `LICENSE` and commit it, `git apply` each patch from the repo root, `huge-pages-as-free.patch`, `cheap-start.patch` and then `windows.patch` last (fix the hunks whose context moved; on v2.5.4 one `heap.c` hunk of the first needs its single added call placed by hand), regenerate each patch file (`git diff` of the files it touches; the second touches only `src/prim/unix/prim.c`), run `tools/heap_names.py` (`test.py fast` checks the header), then run the `c-system-heap` and `static-heap-kept` native probes and the scoreboard rows. `static-heap-kept` builds this tree with `MI_DEBUG=3` and tests churn, cross-thread frees, thread exit and lazy startup. If upstream takes a change (offer it to `dev2`), drop its patch.
+Unpack the new release over `src/`, `include/` and `LICENSE` and commit it, `git apply` each patch from the repo root, `huge-pages-as-free.patch`, `cheap-start.patch`, `windows.patch`, `arena-purge.patch`, `kept-purge.patch` and then `arena-reuse.patch` last (fix the hunks whose context moved; on v2.5.4 one `heap.c` hunk of the first needs its single added call placed by hand), regenerate each patch file (`git diff` of the files it touches; the second touches only `src/prim/unix/prim.c`), run `tools/heap_names.py` (`test.py fast` checks the header), then run the `c-system-heap` and `static-heap-kept` native probes and the scoreboard rows. `static-heap-kept` builds this tree with `MI_DEBUG=3` and tests delayed purge, churn, cross-thread frees, thread exit and lazy startup. If upstream takes a change (offer it to `dev2`), drop its patch.

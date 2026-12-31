@@ -22,6 +22,7 @@
 #define _mi_arena_segment_mark_abandoned kova___mi_arena_segment_mark_abandoned
 #define _mi_arena_unsafe_destroy_all kova___mi_arena_unsafe_destroy_all
 #define _mi_arenas_collect kova___mi_arenas_collect
+#define _mi_arenas_purge_due kova___mi_arenas_purge_due
 #define _mi_auto_process_done kova___mi_auto_process_done
 #define _mi_auto_process_init kova___mi_auto_process_init
 #define _mi_bin kova___mi_bin

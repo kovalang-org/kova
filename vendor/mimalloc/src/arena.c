@@ -503,29 +503,27 @@ static void mi_arena_purge(mi_arena_t* arena, size_t bitmap_idx, size_t blocks) 
 
 // Schedule a purge. This is usually delayed to avoid repeated decommit/commit calls.
 // Note: assumes we (still) own the area as we may purge immediately
-static void mi_arena_schedule_purge(mi_arena_t* arena, size_t bitmap_idx, size_t blocks) {
+static mi_msecs_t mi_arena_schedule_purge(mi_arena_t* arena, size_t bitmap_idx, size_t blocks) {
   mi_assert_internal(arena->blocks_purge != NULL);
   const long delay = mi_arena_purge_delay();
-  if (delay < 0) return;  // is purging allowed at all?
+  if (delay < 0) return 0;  // is purging allowed at all?
 
   if (_mi_preloading() || delay == 0) {
     // decommit directly
     mi_arena_purge(arena, bitmap_idx, blocks);
+    return 0;
   }
-  else {
-    // schedule purge
-    const mi_msecs_t expire = _mi_clock_now() + delay;
-    mi_msecs_t expire0 = 0;
-    if (mi_atomic_casi64_strong_acq_rel(&arena->purge_expire, &expire0, expire)) {
-      // expiration was not yet set
-      // maybe set the global arenas expire as well (if it wasn't set already)
-      mi_atomic_casi64_strong_acq_rel(&mi_arenas_purge_expire, &expire0, expire);
-    }
-    else {
-      // already an expiration was set
-    }
-    _mi_bitmap_claim_across(arena->blocks_purge, arena->field_count, blocks, bitmap_idx, NULL, NULL);
+
+  // Kova: if allocation cancelled the entire pending batch, its deadline must
+  // not purge the next burst early. Never extend a batch with blocks still due.
+  const mi_msecs_t expire = _mi_clock_now() + delay;
+  mi_msecs_t old = mi_atomic_loadi64_relaxed(&arena->purge_expire);
+  if (old != 0 && old < expire &&
+      !_mi_bitmap_is_any_claimed_across(arena->blocks_purge, arena->field_count, arena->block_count, 0)) {
+    mi_atomic_casi64_strong_acq_rel(&arena->purge_expire, &old, expire);
   }
+  _mi_bitmap_claim_across(arena->blocks_purge, arena->field_count, blocks, bitmap_idx, NULL, NULL);
+  return expire;
 }
 
 // purge a range of blocks
@@ -554,18 +552,26 @@ static bool mi_arena_purge_range(mi_arena_t* arena, size_t idx, size_t startidx,
   return all_purged;
 }
 
-// returns true if anything was purged
-static bool mi_arena_try_purge(mi_arena_t* arena, mi_msecs_t now, bool force)
+// Kova: upstream dev2 delayed arena purge fixes (through both functions below).
+// returns
+// -1 = nothing was purged
+// 0  = nothing was purged yet because have not yet reached the expire time
+// 1  = some pages in the arena were purged
+static int mi_arena_try_purge(mi_arena_t* arena, mi_msecs_t now, bool force)
 {
   // check pre-conditions
-  if (arena->memid.is_pinned) return false;
+  if (arena->memid.is_pinned) return -1;
 
   // expired yet?
   mi_msecs_t expire = mi_atomic_loadi64_relaxed(&arena->purge_expire);
-  if (!force && (expire == 0 || expire > now)) return false;
+  if (!force) {
+    if (expire == 0)  return -1;
+    if (expire > now) return 0;
+  }
 
   // reset expire (if not already set concurrently)
-  mi_atomic_casi64_strong_acq_rel(&arena->purge_expire, &expire, (mi_msecs_t)0);
+  // Kova: respect a concurrent refresh of the deadline.
+  if (!mi_atomic_casi64_strong_acq_rel(&arena->purge_expire, &expire, (mi_msecs_t)0) && !force) return 0;
   _mi_stat_counter_increase(&_mi_stats_main.arena_purges, 1);
 
   // potential purges scheduled, walk through the bitmap
@@ -611,7 +617,7 @@ static bool mi_arena_try_purge(mi_arena_t* arena, mi_msecs_t now, bool force)
     mi_msecs_t expected = 0;
     mi_atomic_casi64_strong_acq_rel(&arena->purge_expire,&expected,_mi_clock_now() + delay);
   }
-  return any_purged;
+  return (any_purged ? 1 : -1);
 }
 
 static void mi_arenas_try_purge( bool force, bool visit_all )
@@ -621,34 +627,35 @@ static void mi_arenas_try_purge( bool force, bool visit_all )
   // check if any arena needs purging?
   const mi_msecs_t now = _mi_clock_now();
   mi_msecs_t arenas_expire = mi_atomic_loadi64_acquire(&mi_arenas_purge_expire);
-  if (!force && (arenas_expire == 0 || arenas_expire < now)) return;
-
-  const size_t max_arena = mi_atomic_load_acquire(&mi_arena_count);
-  if (max_arena == 0) return;
+  if (!force && (arenas_expire == 0 || arenas_expire > now)) return;
 
   // allow only one thread to purge at a time
   static mi_atomic_guard_t purge_guard;
   mi_atomic_guard(&purge_guard)
   {
-    // increase global expire: at most one purge per delay cycle
-    mi_atomic_storei64_release(&mi_arenas_purge_expire, now + mi_arena_purge_delay());
+    // Kova: clear before scanning, not afterwards. A concurrent free in an
+    // already visited arena can then rearm the timer without losing the wakeup.
+    if (!mi_atomic_casi64_strong_acq_rel(&mi_arenas_purge_expire, &arenas_expire, (mi_msecs_t)0) && !force) continue;
+    const size_t max_arena = mi_atomic_load_acquire(&mi_arena_count);
     size_t max_purge_count = (visit_all ? max_arena : 2);
-    bool all_visited = true;
+    bool any_purged = false;
     for (size_t i = 0; i < max_arena; i++) {
       mi_arena_t* arena = mi_atomic_load_ptr_acquire(mi_arena_t, &mi_arenas[i]);
       if (arena != NULL) {
-        if (mi_arena_try_purge(arena, now, force)) {
-          if (max_purge_count <= 1) {
-            all_visited = false;
-            break;
+        int purged = mi_arena_try_purge(arena, now, force);
+        if (purged >= 0) {    // purged, or not yet the expire-time reached
+          any_purged = true;
+          if (purged >= 1) {  // purged at least one page
+            if (max_purge_count <= 1) {
+              break;
+            }
+            max_purge_count--;
           }
-          max_purge_count--;
         }
       }
     }
-    if (all_visited) {
-      // all arena's were visited and purged: reset global expire
-      mi_atomic_storei64_release(&mi_arenas_purge_expire, 0);
+    if (any_purged) {
+      mi_atomic_storei64_release(&mi_arenas_purge_expire, now + mi_arena_purge_delay());
     }
   }
 }
@@ -698,6 +705,7 @@ void _mi_arena_free(void* p, size_t size, size_t committed_size, mi_memid_t memi
       return;
     }
 
+    mi_msecs_t expire = 0;
     // potentially decommit
     if (arena->memid.is_pinned || arena->blocks_committed == NULL) {
       mi_assert_internal(all_committed);
@@ -720,7 +728,7 @@ void _mi_arena_free(void* p, size_t size, size_t committed_size, mi_memid_t memi
         // works (as we should never reset decommitted parts).
       }
       // (delay) purge the entire range
-      mi_arena_schedule_purge(arena, bitmap_idx, blocks);
+      expire = mi_arena_schedule_purge(arena, bitmap_idx, blocks);
     }
 
     // and make it available to others again
@@ -729,6 +737,14 @@ void _mi_arena_free(void* p, size_t size, size_t committed_size, mi_memid_t memi
       _mi_error_message(EAGAIN, "trying to free an already freed arena block: %p, size %zu\n", p, size);
       return;
     };
+    // Kova: arm after releasing the blocks. An overlapping scan can otherwise
+    // consume the timer while the blocks are still marked in use.
+    if (expire != 0) {
+      mi_msecs_t zero = 0;
+      mi_atomic_casi64_strong_acq_rel(&arena->purge_expire, &zero, expire);
+      zero = 0;
+      mi_atomic_casi64_strong_acq_rel(&mi_arenas_purge_expire, &zero, expire);
+    }
   }
   else {
     // arena was none, external, or static; nothing to do
@@ -762,6 +778,12 @@ static void mi_arenas_unsafe_destroy(void) {
   // try to lower the max arena.
   size_t expected = max_arena;
   mi_atomic_cas_strong_acq_rel(&mi_arena_count, &expected, new_max_arena);
+}
+
+// Kova: check the shared deadline during periodic heap maintenance.
+bool _mi_arenas_purge_due(void) {
+  const mi_msecs_t expire = mi_atomic_loadi64_acquire(&mi_arenas_purge_expire);
+  return (expire != 0 && expire <= _mi_clock_now());
 }
 
 // Purge the arenas; if `force_purge` is true, amenable parts are purged even if not yet expired

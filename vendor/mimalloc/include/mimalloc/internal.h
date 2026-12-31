@@ -200,6 +200,7 @@ void*       _mi_arena_alloc(size_t size, bool commit, bool allow_large, mi_arena
 void*       _mi_arena_alloc_aligned(size_t size, size_t alignment, size_t align_offset, bool commit, bool allow_large, mi_arena_id_t req_arena_id, mi_memid_t* memid);
 bool        _mi_arena_memid_is_suitable(mi_memid_t memid, mi_arena_id_t request_arena_id);
 bool        _mi_arena_contains(const void* p);
+bool        _mi_arenas_purge_due(void);  // Kova: periodic heap maintenance
 void        _mi_arenas_collect(bool force_purge);
 void        _mi_arena_unsafe_destroy_all(void);
 

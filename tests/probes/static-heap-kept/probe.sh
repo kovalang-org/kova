@@ -57,6 +57,11 @@ for exe in startup startup-debug; do
     MIMALLOC_SHOW_ERRORS=1 MIMALLOC_PURGE_DELAY=invalid timeout 5 "$scratch/$exe" stderr 2> "$err"
     grep -q "mimalloc_purge_delay has an invalid value" "$err"
 done
+# RssAnon is not in every Linux kernel's process status.
+if grep -q '^RssAnon:' /proc/self/status; then
+    "$scratch/shipped" purge
+    "$scratch/debug" purge small
+fi
 for mode in churn remote exit trees; do
     "$scratch/shipped" "$mode"
     "$scratch/debug" "$mode" small

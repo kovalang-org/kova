@@ -1008,7 +1008,9 @@ void* _mi_malloc_generic(mi_heap_t* heap, size_t size, bool zero, size_t huge_al
 
     // collect every once in a while (10000 by default)
     const long generic_collect = mi_option_get_clamp(mi_option_generic_collect, 1, 1000000L);
-    if (heap->generic_collect_count >= generic_collect) {
+    // Kova: reuse of kept segments can bypass arena frees. Collect when the arena
+    // timer is due so retired pages can release their segments as well.
+    if (heap->generic_collect_count >= generic_collect || _mi_arenas_purge_due()) {
       heap->generic_collect_count = 0;
       mi_heap_collect(heap, false /* force? */);
     }
