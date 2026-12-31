@@ -107,7 +107,7 @@ pub struct Select {
     edits: List<SelectEdit> = List<SelectEdit>.new(),
     chain: List<GateUpdate> = List<GateUpdate>.new(),
     updated: List<bool> = List<bool>.new(),
-    waits: FloatWaits = FloatWaits{ .. },
+    waits: SelectWaits = SelectWaits{ .. },
 }
 
 pub fn Select.new() Select {
@@ -192,7 +192,8 @@ pub fn (s: mut Select)->run(
             continue
         }
         let computed: u32 = yes.floats + no.floats
-        if computed != 0 && !s.waits->choice_pays(g, p, ix, head, yes.to) {
+        let pointer: bool = yes.lane == Lane.Ptr
+        if (computed != 0 || pointer) && !s.waits->choice_pays(g, p, ix, head, yes.to, pointer) {
             continue
         }
         if !any {
@@ -261,10 +262,9 @@ fn (s: Select).arm(
     }
 }
 
-// What decides whether a choice between computed floats is better than its branch. The columns are
-// by value or block, made at a body's first such choice; a value belongs to the choice, or the
-// loop, whose number it has.
-struct FloatWaits {
+// The columns are by value or block, made at a body's first choice that needs them. A value belongs
+// to the choice, or the loop, whose number it has.
+struct SelectWaits {
     ready: bool = false,
     // The steps left to this body's choices, a few for each of its values.
     left: usize = 0,
@@ -287,7 +287,7 @@ struct FloatWaits {
 
 const WAIT_STEPS: usize = 8
 
-fn (f: mut FloatWaits)->start(g: Graph, ix: Index) {
+fn (f: mut SelectWaits)->start(g: Graph, ix: Index) {
     let values: usize = g.lane_rows().len()
     f.ready = true
     f.left = WAIT_STEPS * (values + 128)
@@ -308,18 +308,18 @@ fn (f: mut FloatWaits)->start(g: Graph, ix: Index) {
     }
 }
 
-// Whether a choice at `head` between computed floats, going on at `to`, is better than its branch.
-// The branch is predicted, so its consumers start before the condition is known; a select waits for
-// the condition and both arms. Where what it waits for comes from its own result of the turn
-// before, that wait adds up over the turns, through a value or through memory the loop writes.
-// Elsewhere in a loop the turns overlap and only a wrong prediction costs. A caller's loop is not
-// seen, and a body whose choices took all its steps keeps the rest of its branches.
-fn (f: mut FloatWaits)->choice_pays(
+// A predicted branch lets consumers start before the condition is known. A select waits for the
+// condition and both arms. Keep the branch if that wait leads back to the previous turn's choice,
+// through values or, for computed floats, through memory the loop writes. A return can feed a
+// caller's loop after inlining: let the caller decide. At other joins outside loops choose
+// available pointers but don't speculate float arithmetic.
+fn (f: mut SelectWaits)->choice_pays(
     g: Graph,
     p: Payloads,
     ix: Index,
     head: BlockId,
     to: ?BlockId,
+    pointer: bool,
 ) bool {
     if to == null {
         return false
@@ -329,7 +329,7 @@ fn (f: mut FloatWaits)->choice_pays(
     }
     let around: ?BlockId = f.header[usize(head.index)]
     if around == null {
-        return false
+        return pointer
     }
     f.choice += 1
     f.work->clear()
@@ -371,10 +371,10 @@ fn (f: mut FloatWaits)->choice_pays(
             f->wait_for(operand)
         }
     }
-    return f.pointers.len() == 0 || !f->reads_written(g, p, ix, around)
+    return pointer || f.pointers.len() == 0 || !f->reads_written(g, p, ix, around)
 }
 
-fn (f: mut FloatWaits)->spend(steps: usize) bool {
+fn (f: mut SelectWaits)->spend(steps: usize) bool {
     if steps > f.left {
         f.left = 0
         return false
@@ -383,7 +383,7 @@ fn (f: mut FloatWaits)->spend(steps: usize) bool {
     return true
 }
 
-fn (f: mut FloatWaits)->wait_for(v: ValueId) {
+fn (f: mut SelectWaits)->wait_for(v: ValueId) {
     if f.waited[usize(v.index)] != f.choice {
         f.waited[usize(v.index)] = f.choice
         f.work->push(v)
@@ -393,7 +393,7 @@ fn (f: mut FloatWaits)->wait_for(v: ValueId) {
 // Whether the loop at `header` writes to where `pointers` read, or there are no steps left to tell.
 // Two pointers are to one place if they come from one input, slot or call: a guess that only costs
 // time.
-fn (f: mut FloatWaits)->reads_written(g: Graph, p: Payloads, ix: Index, header: BlockId) bool {
+fn (f: mut SelectWaits)->reads_written(g: Graph, p: Payloads, ix: Index, header: BlockId) bool {
     if f.writes_of != header {
         let reads: List<ValueId> = mem::replace(mut f.pointers, List<ValueId>.new())
         let found: bool = f->find_writes(g, p, ix, header)
@@ -428,7 +428,7 @@ fn (f: mut FloatWaits)->reads_written(g: Graph, p: Payloads, ix: Index, header: 
 
 // Mark what the loop at `header` writes floats through, or copies to, back to where it comes from.
 // False if there are no steps left for it.
-fn (f: mut FloatWaits)->find_writes(g: Graph, p: Payloads, ix: Index, header: BlockId) bool {
+fn (f: mut SelectWaits)->find_writes(g: Graph, p: Payloads, ix: Index, header: BlockId) bool {
     f.writes_of = null
     f.loops += 1
     f.slots->clear()
@@ -532,7 +532,8 @@ fn leaf_choice(g: Graph, p: Payloads, b: BlockId, floats: bool) ?SelectChoice {
         return null
     }
     let lane: Lane = g.lane(value)
-    if lane == Lane.Ptr || lane == Lane.Vec {
+    // Choose between available addresses, without making either address calculation eager.
+    if lane == Lane.Vec || (lane == Lane.Ptr && basic.insts.count != 0) {
         return null
     }
     let computed: ?u32 = speculated_floats(g, b, floats)

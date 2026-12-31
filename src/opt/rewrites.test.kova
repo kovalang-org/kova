@@ -207,8 +207,8 @@ test "a short-circuit return keeps control flow but two comparisons select" {
     }
 }
 
-test "nested private return arms select float lanes in inside-out order" {
-    for lane in [Lane.F32, Lane.F64] {
+test "nested returns select inside out except a pointer helper a walk could inline" {
+    for lane in [Lane.Bool, WORD, Lane.Ptr, Lane.F32, Lane.F64] {
         var g = Graph.new(NATIVE)
         var p = Payloads.new()
         g->start([Lane.Bool, lane, lane, Lane.Bool, Lane.Ptr])
@@ -226,12 +226,12 @@ test "nested private return arms select float lanes in inside-out order" {
         g->end(Term.Ret{ value: TEST_Y })
         g->begin(outer_no)
         g->end(Term.Ret{ value: TEST_Y })
-        let output: ?Graph = try test_select(
-            g,
-            mut p,
-            core::Signature{ inputs: 5, result: lane },
-            2,
-        )
+        let sig = core::Signature{ inputs: 5, result: lane }
+        if lane == Lane.Ptr {
+            testing::expect((try test_select(g, mut p, sig, 0)) == null)
+            continue
+        }
+        let output: ?Graph = try test_select(g, mut p, sig, 2)
         if output == null {
             panic("the nested returns did not select")
         }
@@ -252,7 +252,51 @@ test "nested private return arms select float lanes in inside-out order" {
     }
 }
 
+test "select independent addresses but keep a branch between a node's children" {
+    for chase in [false, true] {
+        var g = Graph.new(NATIVE)
+        var p = Payloads.new()
+        g->start([Lane.Bool, Lane.Ptr, Lane.Bool])
+        let loop: BlockId = g->block([Lane.Ptr])
+        let pick: BlockId = g->block([])
+        let done: BlockId = g->block([])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        g->end(Term.Jump{ to: loop, args: p->add_values([TEST_X]) })
+        g->begin(loop)
+        let node = ValueId{ index: g.basic(loop).params.start }
+        g->end(Term.Branch{ cond: TEST_COND, yes: pick, no: done })
+        g->begin(pick)
+        var base: ValueId = TEST_X
+        if chase {
+            base = node
+        }
+        let left: ValueId = g->emit(Lane.Ptr, Op.Load{ disp: 0, pointer: base })
+        let right: ValueId = g->emit(Lane.Ptr, Op.Load{ disp: 8, pointer: base })
+        g->end(Term.Branch{ cond: TEST_Y, yes: yes, no: no })
+        g->begin(yes)
+        g->end(Term.Jump{ to: loop, args: p->add_values([left]) })
+        g->begin(no)
+        g->end(Term.Jump{ to: loop, args: p->add_values([right]) })
+        g->begin(done)
+        g->end(Term.Ret{ value: node })
+        testing::expect(select_candidate(g, p, false, false))
+        var expected: u32 = 1
+        if chase {
+            expected = 0
+        }
+        let output: ?Graph = try test_select(
+            g,
+            mut p,
+            core::Signature{ inputs: 3, result: Lane.Ptr },
+            expected,
+        )
+        testing::expect((output == null) == chase)
+    }
+}
+
 enum SelectRefusal implements std::Equality {
+    Address,
     Load,
     Store,
     Div,
@@ -289,7 +333,8 @@ fn test_check(g: mut Graph, p: mut Payloads, pass: BlockId, pred: Predicate, mes
 }
 
 test "speculation leaves memory, trapping and expensive select arms conditional" {
-    let scenarios: [9]SelectRefusal = [
+    let scenarios: [10]SelectRefusal = [
+        SelectRefusal.Address,
         SelectRefusal.Load,
         SelectRefusal.Store,
         SelectRefusal.Div,
@@ -304,7 +349,9 @@ test "speculation leaves memory, trapping and expensive select arms conditional"
         var g = Graph.new(NATIVE)
         var p = Payloads.new()
         let lane: Lane
-        if scenario == SelectRefusal.FloatDiv || scenario == SelectRefusal.FloatRem {
+        if scenario == SelectRefusal.Address {
+            lane = Lane.Ptr
+        } else if scenario == SelectRefusal.FloatDiv || scenario == SelectRefusal.FloatRem {
             lane = Lane.F64
         } else {
             lane = WORD
@@ -312,6 +359,10 @@ test "speculation leaves memory, trapping and expensive select arms conditional"
         let left: Lane
         let right: Lane
         match scenario {
+            SelectRefusal.Address => {
+                left = WORD
+                right = lane
+            }
             SelectRefusal.Load, SelectRefusal.Store => {
                 left = Lane.Ptr
                 right = lane
@@ -358,6 +409,7 @@ test "speculation leaves memory, trapping and expensive select arms conditional"
         g->begin(yes)
         let v: ValueId
         match scenario {
+            SelectRefusal.Address => v = g->emit(lane, Op.Bitcast{ value: TEST_X })
             SelectRefusal.Load => v = g->emit(lane, Op.Load{ disp: 0, pointer: TEST_X })
             SelectRefusal.Store => {
                 g->effect(Op.Store{ disp: 0, pointer: TEST_X, value: TEST_Y })
