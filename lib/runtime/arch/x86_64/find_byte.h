@@ -62,7 +62,7 @@ static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set
     return kova_find_block_eq(_mm_load_si128((const __m128i *)at), w, n);
 }
 static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq_any(const uint8_t *at, kova_find_set w, int n) {
-    return kova_find_block_eq(_mm_loadu_si128((const __m128i *)at), w, n);
+    return kova_find_block_eq(_mm_loadu_si128((const __m128i_u *)at), w, n);
 }
 static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_eqs_or(kova_find_eqs a, kova_find_eqs b) {
     return _mm_or_si128(a, b);
@@ -79,16 +79,16 @@ static inline __attribute__((unused, always_inline)) uint64_t kova_find_eqs_mask
 // caller has: none reads outside them, so a sanitized build uses it too.
 #define KOVA_FIND_PAIR_SHIFT 0
 static inline __attribute__((unused)) uint64_t kova_find_pair(const uint8_t *at, size_t o1, size_t o2, uint8_t b1, uint8_t b2) {
-    const __m128i x = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(at + o1)), _mm_set1_epi8((char)b1));
-    const __m128i y = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(at + o2)), _mm_set1_epi8((char)b2));
+    const __m128i x = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i_u *)(at + o1)), _mm_set1_epi8((char)b1));
+    const __m128i y = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i_u *)(at + o2)), _mm_set1_epi8((char)b2));
     return (unsigned)_mm_movemask_epi8(_mm_and_si128(x, y));
 }
 
 // The 16 starts from `at` that have `w1`'s byte at `p` and `w2`'s at `q` (offsets from `at`):
 // all ones in the lane of each.
 static inline __attribute__((unused)) __m128i kova_find_pair16(const uint8_t *p, const uint8_t *q, __m128i w1, __m128i w2) {
-    return _mm_and_si128(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), w1),
-                         _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)q), w2));
+    return _mm_and_si128(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i_u *)p), w1),
+                         _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i_u *)q), w2));
 }
 
 // `kova_find_scan` with SSE2: four blocks of 16 starts, one test for all 64.

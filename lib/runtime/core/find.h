@@ -13,10 +13,17 @@
 // once those pass a quarter of the bytes it has passed (plus 256), the rest of the range goes
 // to Crochemore and Perrin's two-way search, linear in the range, so the whole search is
 // linear. Not the C library's `memmem`, which differs by target: the one a written static
-// program links (Zig's libc's Boyer-Moore-Horspool) is quadratic. Fewer than 16 starts, a
-// part of one byte (`kova_find_byte`), or a processor with no `kova_find_pair` take a loop
-// or the two-way search. Needs `kova_find_pair` and `kova_find_scan`, and the byte search's
-// blocks (`arch/<processor>/find_byte.h`), before it; `find_test.c` compiles the two alone.
+// program links (Zig's libc's Boyer-Moore-Horspool) is quadratic. A part of
+// one byte takes `kova_find_byte`; a processor with no `kova_find_pair`, a loop or the two-way
+// search.
+//
+// Most texts are short (a URL, a name), and there the way in costs more than the search: ranking
+// the part's bytes takes a cycle or more each, and a branch on the length is mispredicted text after
+// text. So up to 64 starts are searched by the part's first and last byte, with blocks that
+// overlap in place of a loop, and the part's bytes are ranked from `KOVA_FIND_RANK_FROM` starts.
+//
+// Needs `kova_find_pair` and `kova_find_scan`, and the byte search's blocks
+// (`arch/<processor>/find_byte.h`), before it; `find_test.c` compiles the two alone.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -149,40 +156,39 @@ static inline __attribute__((unused)) size_t kova_find_verify(const uint8_t *ite
 
 static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items, size_t count, uint8_t b);
 
-// Where the first match of the `n` bytes at `part` starts in the `count` at `items`, or
-// `count` when there is none. An empty part matches at 0; `items` may be NULL when `count` is 0.
-static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
-    if (n == 0) return 0;
-    if (count < n) return count;
-    if (n == 1) return kova_find_byte(items, count, part[0]);
-    const size_t last = count - n;
-    if (last < 15) {
-        // Fewer than 16 starts: its first and last byte, then the whole part.
-        for (size_t i = 0; i <= last; i++)
-            if (items[i] == part[0] && items[i + n - 1] == part[n - 1] && kova_find_same(items + i, part, n) == n)
-                return i;
-        return count;
-    }
 #ifdef KOVA_FIND_PAIR_SHIFT
-    // The rarest byte, then the rarest at another offset. A rarer byte turns up only a few times
-    // in a part, and a caller searches for one part again and again, so each update is marked
-    // unlikely: a branch the processor predicts. As a select (`cmov`, `csel`) each byte would
-    // wait for the loads of the one before, most of the cost of a call whose match is 64 bytes
-    // on. Clang for Apple's processors and both compilers for x86-64 heed the hint; for generic
-    // arm64 (Linux's runtime) Clang and GCC still select, so there `KOVA_FIND_KEEP_BRANCH`
-    // keeps each update a branch.
-    size_t o1 = 0, o2 = 1;
-    for (size_t k = 1; k < n; k++)
-        if (__builtin_expect(kova_find_rank[part[k]] < kova_find_rank[part[o1]], 0)) {
-            o1 = k;
-            KOVA_FIND_KEEP_BRANCH();
+// A range of this many starts or more is searched by the part's two rarest bytes, a shorter one
+// by its first and last: ranking the part's bytes costs more than it saves there.
+#define KOVA_FIND_RANK_FROM 512
+
+// `kova_find` for more than 64 starts. Apart from it, so that its short searches need no stack frame.
+static __attribute__((noinline, unused)) size_t kova_find_long(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    const size_t last = count - n;
+    // The rarest byte and the next rarest, at another offset, in one pass. A rarer byte turns up
+    // only a few times in a part, and a caller searches for one part again and again, so an update
+    // is marked unlikely: a branch the processor predicts. As a select (`cmov`, `csel`) each byte
+    // would wait for the loads of the one before, most of the cost of a call whose match is 64
+    // bytes on. Clang for Apple's processors and both compilers for x86-64 heed the hint; for
+    // generic arm64 (Linux's runtime) Clang and GCC still select, so there
+    // `KOVA_FIND_KEEP_BRANCH` keeps each update a branch.
+    size_t o1 = 0, o2 = n - 1;
+    if (last + 1 >= KOVA_FIND_RANK_FROM) {
+        uint8_t r1 = kova_find_rank[part[0]], r2 = kova_find_rank[part[o2]];
+        for (size_t k = 1; k + 1 < n; k++) {
+            const uint8_t r = kova_find_rank[part[k]];
+            if (__builtin_expect(r < r1 || r < r2, 0)) {
+                KOVA_FIND_KEEP_BRANCH();
+                // In place of the more common of the two.
+                if (r1 > r2) {
+                    o1 = k;
+                    r1 = r;
+                } else {
+                    o2 = k;
+                    r2 = r;
+                }
+            }
         }
-    if (o1 == 1) o2 = 0;
-    for (size_t k = 0; k < n; k++)
-        if (__builtin_expect(k != o1 && kova_find_rank[part[k]] < kova_find_rank[part[o2]], 0)) {
-            o2 = k;
-            KOVA_FIND_KEEP_BRANCH();
-        }
+    }
     const uint8_t b1 = part[o1], b2 = part[o2];
     // Blocks of 64 starts while all 64 come before the last block of 16, whose first start is
     // `end`: the scan skips those with no candidate, the four blocks of 16 of one that has are
@@ -210,9 +216,98 @@ static inline __attribute__((unused)) size_t kova_find(const uint8_t *items, siz
         if (found != SIZE_MAX) return found;
     }
     return count;
-#else
-    return kova_find_two_way(items, count, part, n);
+}
+
+// Which of the 16 bytes at `at` are `b`, as `kova_find_pair` marks them.
+static inline __attribute__((unused, always_inline)) uint64_t kova_find_one(const uint8_t *at, uint8_t b) {
+    return kova_find_pair(at, 0, 0, b, b);
+}
+
+// The first of the starts below 16 that `mask` marks where the part matches, or `count`. This and
+// `kova_find_near` are apart from `kova_find_short`, which so needs no stack frame: in most texts
+// no start has both bytes.
+static __attribute__((noinline, unused)) size_t kova_find_marked(const uint8_t *items, size_t count, const uint8_t *part, size_t n, uint64_t mask) {
+    size_t work = 0;
+    const size_t found = kova_find_verify(items, 0, mask, part, n, &work);
+    return found == SIZE_MAX ? count : found;
+}
+
+// `kova_find` for 16 to 64 starts where one has the part's first and last byte.
+static __attribute__((noinline, unused)) size_t kova_find_near(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    const size_t end = count - n - 15;
+    size_t work = 0;
+    for (size_t i = 0;; i = end - i < 16 ? end : i + 16) {
+        // A start in two blocks is compared again only where it didn't match.
+        const size_t found = kova_find_verify(items, i, kova_find_pair(items + i, 0, n - 1, part[0], part[n - 1]), part, n, &work);
+        if (found != SIZE_MAX) return found;
+        if (i == end) return count;
+    }
+}
+
+// `kova_find` for 1 to 15 starts, by the part's first and last byte. Every load is inside the
+// range: of 16 bytes or more, its first 16 and its last 16; of fewer, two words that overlap.
+static inline __attribute__((unused, always_inline)) size_t kova_find_few(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    enum { S = KOVA_FIND_PAIR_SHIFT };
+    const size_t last = count - n;
+    uint64_t mask;
+    if (count >= 16) {
+        // The start `last` has its last byte in the last of the 16 lanes.
+        mask = kova_find_one(items, part[0]) & (kova_find_one(items + count - 16, part[n - 1]) >> ((15 - last) << S));
+    } else {
+        uint64_t w[2] = {0, 0};
+        if (count >= 8) {
+            memcpy(&w[0], items, 8);
+            memcpy(&w[1], items + count - 8, 8);
+            // Two shifts: 16 - `count` is 8 when `count` is 8.
+            w[1] = w[1] >> (8 * (15 - count)) >> 8;
+        } else if (count >= 4) {
+            uint32_t lo, hi;
+            memcpy(&lo, items, 4);
+            memcpy(&hi, items + count - 4, 4);
+            w[0] = lo | (uint64_t)hi << (8 * (count - 4));
+        } else {
+            w[0] = items[0] | (uint64_t)items[1] << 8 | (uint64_t)items[count - 1] << (8 * (count - 1));
+        }
+        const uint8_t *at = (const uint8_t *)w;
+        mask = kova_find_one(at, part[0]) & (kova_find_one(at, part[n - 1]) >> ((n - 1) << S));
+        mask &= ((uint64_t)1 << ((last + 1) << S)) - 1;
+    }
+    return mask == 0 ? count : kova_find_marked(items, count, part, n, mask);
+}
 #endif
+
+// `kova_find` for a part of two bytes or more, no longer than the range. Inlined into its callers,
+// as the runtime is built without tail calls: most of a short search's cost is the way in.
+static inline __attribute__((unused, always_inline)) size_t kova_find_short(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    const size_t last = count - n;
+#ifndef KOVA_FIND_PAIR_SHIFT
+    if (last < 15) {
+        // Fewer than 16 starts: its first and last byte, then the whole part.
+        for (size_t i = 0; i <= last; i++)
+            if (items[i] == part[0] && items[i + n - 1] == part[n - 1] && kova_find_same(items + i, part, n) == n)
+                return i;
+        return count;
+    }
+    return kova_find_two_way(items, count, part, n);
+#else
+    if (last < 15) return kova_find_few(items, count, part, n);
+    if (last >= 64) return kova_find_long(items, count, part, n);
+    // 16 to 64 starts, by the first and last byte: always four blocks of 16, which overlap where
+    // there are fewer than 64, so that how many there are decides no branch.
+    const size_t end = last - 15, o = n - 1;
+    const size_t i1 = end < 16 ? end : 16, i2 = end - i1;
+    const uint8_t b1 = part[0], b2 = part[o];
+    const uint64_t m0 = kova_find_pair(items, 0, o, b1, b2), m1 = kova_find_pair(items + i1, 0, o, b1, b2);
+    const uint64_t m2 = kova_find_pair(items + i2, 0, o, b1, b2), m3 = kova_find_pair(items + end, 0, o, b1, b2);
+    return (m0 | m1 | m2 | m3) == 0 ? count : kova_find_near(items, count, part, n);
+#endif
+}
+
+// Where the first match of the `n` bytes at `part` starts in the `count` at `items`, or
+// `count` when there is none. An empty part matches at 0; `items` may be NULL when `count` is 0.
+static inline __attribute__((unused, always_inline)) size_t kova_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    if (n < 2) return n == 0 ? 0 : kova_find_byte(items, count, part[0]);
+    return count < n ? count : kova_find_short(items, count, part, n);
 }
 
 // The search for one byte (`kova_find_byte`), and for any of three, the low three of `set` (one
@@ -386,10 +481,16 @@ static inline __attribute__((unused)) size_t kova_find_byte(const uint8_t *items
 #endif
 }
 
+// Keep the multi-byte search out of the one-byte field path. Inlining it adds a branch
+// there on arm64 Linux, paid once per field even for a separator like `/`.
+static __attribute__((noinline, unused)) size_t kova_find_apart(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    return kova_find(items, count, part, n);
+}
+
 // Split fields often end within 32 bytes. Check two unaligned blocks, both wholly
 // inside the range. Keep this first look out of longer searches such as lines.
 static inline __attribute__((unused)) size_t kova_find_field(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
-    if (n != 1) return kova_find(items, count, part, n);
+    if (n != 1) return kova_find_apart(items, count, part, n);
 #ifdef KOVA_FIND_LANE_BITS
     if (count >= 32) {
         const kova_find_set w = kova_find_set_of(*part, *part, *part);

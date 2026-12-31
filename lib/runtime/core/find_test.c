@@ -2,7 +2,8 @@
 // `kova_find_control` and `kova_find` (`find.h`) against byte loops: every alignment and
 // length 0..64 (and lengths about each multiple of 32 to 800) with the byte or part at each
 // place and outside the range, ranges that end or start at a page with no access beside it,
-// ranges that cross from one page into the next, random ranges, and a part whose rare bytes are
+// parts of each length to 40 at each place of short ranges beside such a page, ranges that
+// cross from one page into the next, random ranges, and a part whose rare bytes are
 // everywhere; on x86-64 with SSE2 alone and with AVX2. `system_cc.test.kova`'s test compiles and
 // runs it.
 #define _GNU_SOURCE
@@ -446,8 +447,48 @@ static void byte_all(void) {
     random_ranges();
 }
 
+// Parts of 1 to 40 bytes in each range of up to 150 that ends at a page with no access after it,
+// and in each that starts at one with none before it: the part nowhere, then at each place, with
+// near matches (its first and last byte right, one between wrong; and zero bytes) all around.
+static void part_short(void) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *map = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED || mprotect(map, page, PROT_NONE) != 0 || mprotect(map + 2 * page, page, PROT_NONE) != 0) {
+        perror("mmap");
+        exit(2);
+    }
+    uint8_t *lo = map + page, *hi = map + 2 * page, part[40], text[150];
+    for (size_t n = 1; n <= sizeof part; n++) {
+        for (size_t k = 0; k < n; k++) part[k] = (uint8_t)('a' + k % 23);
+        for (int zero = 0; zero < 2; zero++) {
+            // A part that ends in a zero byte, as the bytes past a range of under 16 do in the search.
+            if (zero) part[n - 1] = 0;
+            for (size_t count = 0; count <= sizeof text; count++) {
+                for (int near = 0; near < 2; near++) {
+                    for (size_t k = 0; k < count; k++) text[k] = near ? part[k % n] : 'x';
+                    if (near && n > 2)
+                        for (size_t k = n / 2; k < count; k += n) text[k] = 'x';
+                    for (size_t at = 0; at <= count; at++) {
+                        // `at` == `count`: the part nowhere, or where it happens to be.
+                        const int in = at < count && at + n <= count;
+                        if (!in && at != count) continue;
+                        for (int end = 0; end < 2; end++) {
+                            uint8_t *items = end ? hi - count : lo;
+                            memcpy(items, text, count);
+                            if (in) memcpy(items + at, part, n);
+                            check_part(items, count, part, n, end ? "short, page end" : "short, page start");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    munmap(map, 3 * page);
+}
+
 static void part_all(void) {
     part_alignments();
+    part_short();
     part_pages();
     part_random();
     part_everywhere();
