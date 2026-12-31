@@ -187,7 +187,7 @@ weather/
 
 ## Platform differences
 
-A package says which [targets](build.md#compilation) it is for in its [`targets` line](#the-targets-line). A build is one source tree and one target, and each target's program is an ordinary whole program. What a target selects is a whole input: a Kova file, a C source or a C library, never a part of a file. Selecting Kova files is planned: for now every target uses the same Kova files, and a target word in a file name is an error.
+A package says which [targets](build.md#compilation) it is for in its [`targets` line](#the-targets-line). A build is one source tree and one target, and each target's program is an ordinary whole program. What a target selects is a whole input: a Kova file, a C source or a C library, never a part of a file.
 
 - **Words in a file's name restrict it to those targets:** `backend.linux.kova`, `main.linux.macos.kova`, `syscall.linux-arm64.kova`. A word is an OS or an exact target, and several mean any of them. A file with none is compiled for every target. A word given twice, or one that matches none of the package's `targets`, is an error. Assembly is no Kova file but a `.S` file of `[c] sources`, called through `c.h` ([C ABI](c-abi.md#building-and-linking)).
 - **There is no word for a family or an architecture alone.** `unix` would take in iOS, which can't start a process, and `fast.linux.arm64.kova` would read as both where it means either. The names are written out: `spawn.linux.macos.kova`, `fast.linux-arm64.macos-arm64.kova`.
@@ -318,6 +318,19 @@ targets = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 - **A convention for generated files.** A generator is a Kova program run by hand, never by the build; its output is checked in, its first line names the program that made it, and a test compares it with what the generating function returns. With it, printing a plain-data value as the Kova literal that makes it, as a `std::Duration` already prints, so a generator is a few lines. Comes when a table too large to review by hand, or a second generated table, needs one. Templates that generate code are a separate question.
 
 ## Open questions
+
+### Question 362: tests of a command that isn't built here (built as A, provisional)
+
+`cmd/show/main.windows.kova` declares `fn main() {}`. What if `cmd/show/start.test.kova` declares `test "starts" {}` and we check on Linux?
+
+- **A: error** (recommended) — write `start.windows.test.kova` too.
+  + No test silently disappears. − The test has to repeat the command's targets.
+- **B: skip** — leave `start.test.kova` as is and skip the entire command on Linux.
+  + Less repetition. − A shared test can be lost when the last shared source file moves.
+
+Why A: a test without target words says to run it everywhere. Evidence: `tests/cases/tooling/err_platform_files`.
+Confidence: medium; lower if tests commonly apply to every variant of one command.
+Easiest to reverse: A; accepting more names wouldn't require edits.
 
 ### Question 341: what follows a `>` decides type arguments too
 

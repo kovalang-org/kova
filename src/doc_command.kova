@@ -126,6 +126,7 @@ fn (m: own ModuleDoc).for_check(check: bool) DocModule {
 }
 
 struct DocWorkspace {
+    build_for: ?target::Target = null,
     topics: List<DocTopic> = List<DocTopic>.new(),
     modules: List<ModuleDoc> = List<ModuleDoc>.new(),
     files: List<ApiFile> = List<ApiFile>.new(),
@@ -633,7 +634,14 @@ fn load_doc_dir(dir: String, err: mut String, io: std::Io) ?DocDir!std::IoError 
         let files: List<package::File> = try package::std_files(dir, mut diags, io)
         parsed = parse_doc_files(dir, files, local, true, mut diags, io)
     } else {
-        parsed = package_docs(dir, mut local, mut diags, io)
+        let build_for: ?target::Target = doc_target(dir, mut err, io)
+        if build_for == null {
+            return null
+        }
+        parsed = package_docs(dir, build_for, mut local, mut diags, io)
+        if local.restricted {
+            err->append("note: documentation for `${build_for}`\n")
+        }
     }
     if parsed.error != null {
         err->append(parsed.error.message("doc"))
@@ -649,8 +657,27 @@ fn load_doc_dir(dir: String, err: mut String, io: std::Io) ?DocDir!std::IoError 
     return DocDir{ basename: basename.clone(), of_std: of_std, parsed: own parsed }
 }
 
+fn doc_target(dir: String, err: mut String, io: std::Io) ?target::Target {
+    let stated: ?package::Stated!std::IoError = package::stated_targets(dir, io)
+    if stated.error != null {
+        err->append(manifest_failure(dir, stated.error).message("doc"))
+        return null
+    }
+    if stated == null {
+        return host::running_target()
+    }
+    var choice: TargetChoice = choose_stated(stated, "check", null, host::running_target())
+    match choice {
+        TargetChoice.Taken => return choice.target
+        TargetChoice.Refused => choice.reports->render_captured(mut err)
+        TargetChoice.Damaged => {}
+    }
+    return null
+}
+
 fn package_docs(
     dir: String,
+    build_for: target::Target,
     local: mut package::Local,
     diags: mut diag::DiagnosticList,
     io: std::Io,
@@ -658,6 +685,7 @@ fn package_docs(
     var retries = SourceRetries{ .. }
     for {
         var layout = package::Layout.new()
+        layout.build_for = build_for
         local.* = try package::catalog(
             dir,
             package::Programs.None,
@@ -804,13 +832,24 @@ fn load_local_in(
         )
     }
     if m != null {
+        let build_for: ?target::Target = doc_target(dir, mut err, io)
+        if build_for == null {
+            return null
+        }
+        ws.build_for = build_for
         ws.current_pkg = m.name.clone()
         ws.for_page = m.targets != null && m.targets.listed.contains(target::BROWSER_WASM)
         var diags = diag::DiagnosticList.capturing_lines()
         var local = package::Local{ .. }
         var parsed = List<ApiFile>.new()
         if !broken {
-            let docs: List<ApiFile>!host::FileFailure = package_docs(dir, mut local, mut diags, io)
+            let docs: List<ApiFile>!host::FileFailure = package_docs(
+                dir,
+                build_for,
+                mut local,
+                mut diags,
+                io,
+            )
             if docs.error != null {
                 err->append(docs.error.message("doc"))
                 return null
@@ -842,12 +881,19 @@ fn load_local_in(
             scope = package::Scope.Direct
         }
         let cached: package::Resolved = try (own m).resolve_cached(scope, own cache, io)
+        var dep_layout = package::Layout.new()
+        dep_layout.build_for = build_for
         for d in cached.found {
             if d.package.via != null {
                 continue
             }
             var dep_diags = diag::DiagnosticList.capturing_lines()
-            let files: List<package::File> = try d.public_files(1, mut dep_diags, io)
+            let files: List<package::File> = try d.public_files(
+                1,
+                mut dep_layout,
+                mut dep_diags,
+                io,
+            )
             if files.len() == 0 {
                 continue
             }
@@ -873,6 +919,9 @@ fn load_local_in(
                 d.package.name,
                 d.package.version,
             )
+        }
+        if local.restricted || dep_layout.restricted {
+            err->append("note: documentation for `${build_for}`\n")
         }
         ws.missing_deps = own cached.missing
         if mode == LocalMode.Written {
@@ -1854,6 +1903,8 @@ fn (ws: DocWorkspace).find_written_methods(
 ) WrittenLookup!host::FileFailure {
     var load_diags = diag::DiagnosticList{ .. }
     var layout = package::Layout.new()
+    let build_for: target::Target = ws.build_for ?? host::running_target()
+    layout.build_for = build_for
     var local: package::Local = try package::catalog(
         dir,
         package::Programs.None,
@@ -1865,7 +1916,12 @@ fn (ws: DocWorkspace).find_written_methods(
     )
     for i, d in ws.check_deps {
         var dep_diags = diag::DiagnosticList{ .. }
-        let dep_files: List<package::File>!std::IoError = d.files(u32(i + 1), mut dep_diags, io)
+        let dep_files: List<package::File>!std::IoError = d.files(
+            u32(i + 1),
+            mut layout,
+            mut dep_diags,
+            io,
+        )
         if dep_files.error != null {
             return package_failure(d.dir, dep_files.error)
         }
@@ -1909,7 +1965,7 @@ fn (ws: DocWorkspace).find_written_methods(
     }
     var headers: Headers!c_table::ReadError = read_headers(
         reader,
-        c_build::host_target(),
+        c_build::c_target(build_for),
         dir,
         mut units,
         read.packages,
@@ -1929,7 +1985,7 @@ fn (ws: DocWorkspace).find_written_methods(
         return WrittenLookup{ refusal: "driver/std_units:produce", .. }
     }
     var request = tables::Request{
-        build_for: host::running_target(),
+        build_for: build_for,
         purpose: tables::Purpose.Complete,
         require_std: true,
         std_modules: stdlib.std_files().modules().clone(),

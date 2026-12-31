@@ -1,0 +1,219 @@
+//! Files outside a target's program still have syntax and a layout, but must never enter its import
+//! graph or its type checker.
+import std
+import std::path
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::parser
+import kova_compiler::tables
+import kova_compiler::target
+
+fn target_note(manifest: ?package::Manifest, build_for: target::Target) String {
+    if manifest == null || manifest.targets == null || manifest.targets.listed.len() < 2 {
+        return ""
+    }
+    var others = List<target::Target>.new()
+    for other in manifest.targets.listed {
+        if other != build_for.public_target() {
+            others->push(other)
+        }
+    }
+    return "note: checked `${build_for}`; not checked: ${target::name_list(others, "and")}\n"
+}
+
+fn (t: CheckTarget).check_inactive(
+    dir: String,
+    local: package::Local,
+    scope: ?package::LayoutScope,
+    selected: ?Read,
+    reports: mut diag::DiagnosticList,
+    changes: mut List<SourceRewrite>,
+    io: std::Io,
+) !host::FileFailure {
+    var read = Read{ .. }
+    let inputs = SourceInputs{ opened: t.opened.clone(), .. }
+    for f in local.inactive {
+        if f.package != null && f.package != 0 {
+            continue
+        }
+        if scope != null && !scope.includes(path::dirname(f.path)) {
+            var reached = false
+            if selected != null {
+                for s in selected.sources {
+                    reached = reached || f.module == s.module
+                }
+            }
+            if !reached {
+                continue
+            }
+        }
+        var src: diag::Source = try read->source(dir, f, null, local, [], false, inputs, io)
+        let encoding: ?String = diag::encoding_problem(src.text)
+        if encoding != null {
+            reports->add(src, 0, "file-encoding", own encoding, diag::ENCODING_FIX)
+            continue
+        }
+        let before: usize = reports.items.len()
+        let file: ast::File!parser::Error = parser::parse(mut src, mut reports)
+        if file.error != null || reports.items.len() != before {
+            continue
+        }
+        check_target_public(src, file, local.package, mut reports)
+        if t.opened != null {
+            continue
+        }
+        let formatted: parser::Outcome = parser::format_checked(mut src, file)
+        match formatted {
+            parser::Outcome.Changed => {
+                if t.release {
+                    report_unformatted(src, formatted.src.text, mut reports)
+                    reports.items[reports.items.len()
+                    - 1].fix = "run `kova check` without `--release`, which rewrites it like this:"
+                } else {
+                    changes->push(
+                        SourceRewrite{
+                            sub_path: f.path.clone(),
+                            name: f.path.clone(),
+                            text: own formatted.src.text,
+                            before: own src.text,
+                            written: "formatted  ${f.path}\n",
+                            ..
+                        },
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn declaration_name(d: ast::Decl) ?ast::Name {
+    match d {
+        ast::Decl.Func => return d.value.name
+        ast::Decl.Struct => return d.value.name
+        ast::Decl.Enum => return d.value.name
+        ast::Decl.Interface => return d.value.name
+        ast::Decl.Alias => return d.value.name
+        ast::Decl.Const => return d.value.name
+        _ => return null
+    }
+}
+
+fn check_target_public(
+    src: diag::Source,
+    file: ast::File,
+    pkg: ?package::Package,
+    reports: mut diag::DiagnosticList,
+) {
+    if pkg == null || !pkg.exports(src.module) || target::is_test(src.name) {
+        return
+    }
+    for d in file.decls {
+        let name: ?ast::Name = declaration_name(d)
+        if name != null && parser::decl_public(d) {
+            reports->add(
+                src,
+                name.start,
+                "target-public",
+                "`pub` makes `${name.text(src)}` available to other packages, but `${src.name}` is only for `${target::file_words(src.name)}`",
+                "declare it in a file for every target, or remove `pub` and call it from a shared function",
+            )
+        }
+    }
+}
+
+// Look up other declarations only on a failed lookup. Never resolve their imports, and don't let a
+// broken dependency hide the original error.
+fn (input: CheckInput).target_notes(
+    items: mut List<diag::Diagnostic>,
+    sources: []diag::Source,
+    io: std::Io,
+) {
+    var missing = List<usize>.new()
+    for i, d in mut items {
+        if d.name.starts_with("duplicate-") {
+            d.message->append(" on `${input.build_for}`")
+        } else if d.name == "unknown-module" {
+            d.message->append(" on `${input.build_for}`")
+            for f in input.local.inactive {
+                if d.message.contains("`${f.module}`") {
+                    d.message->append("; `${f.path}` is for `${target::file_words(f.path)}`")
+                    d.fix = "put the import and its uses in a file for those targets, or add the module for `${input.build_for}`"
+                    d.edit->clear()
+                }
+            }
+        } else if (
+            d.name.starts_with("unknown-")
+            || d.name == "no-function"
+            || d.name == "no-field"
+            || d.name == "program-main"
+        ) {
+            d.message->append(" on `${input.build_for}`")
+            missing->push(i)
+        }
+    }
+    if missing.len() == 0 {
+        return
+    }
+    for f in input.local.inactive {
+        let unit: ?tables::Unit = input.inactive_unit(f, io)
+        if unit == null {
+            continue
+        }
+        for i in missing {
+            let d: mut diag::Diagnostic = mut items[i]
+            if d.name == "program-main" {
+                if f.module == d.file && main_at(unit) != null {
+                    d.message->append(
+                        "; `${f.path}` declares `main` for `${target::file_words(f.path)}`",
+                    )
+                }
+                continue
+            }
+            if d.name == "unknown-function" && d.source_index < sources.len() {
+                let src: diag::Source = sources[d.source_index]
+                if (
+                    src.module != f.module
+                    && !d.message.starts_with("`${f.module}` has no function ")
+                ) {
+                    continue
+                }
+            }
+            for decl in unit.file.decls {
+                let name: ?ast::Name = declaration_name(decl)
+                if name == null || !d.message.contains("`${name.text(unit.src)}`") {
+                    continue
+                }
+                d.message->append(
+                    "; `${f.path}` declares `${name.text(unit.src)}` for `${target::file_words(f.path)}`",
+                )
+                break
+            }
+        }
+    }
+}
+
+fn (input: CheckInput).inactive_unit(f: package::File, io: std::Io) ?tables::Unit {
+    var read = Read{ .. }
+    var src: diag::Source!host::FileFailure = read->source(
+        input.dir,
+        f,
+        null,
+        input.local,
+        [],
+        false,
+        input.inputs,
+        io,
+    )
+    if src.error != null || diag::encoding_problem(src.text) != null {
+        return null
+    }
+    var ignored = diag::DiagnosticList{ .. }
+    let file: ast::File!parser::Error = parser::parse(mut src, mut ignored)
+    if file.error != null {
+        return null
+    }
+    return tables::Unit{ src: own src, file: own file, .. }
+}

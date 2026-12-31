@@ -21,17 +21,18 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 ## Test Files
 
 - Tests live in `*.test.kova` files beside the code. A `test` block in any other file is `test-placement`.
+- Put [target words](platforms.md#what-a-package-is-for) before `.test`: `watch.linux.test.kova` runs only on Linux, even in a package without a `targets` line. `kova test` counts tests for other targets separately, not as passes. Asking for such a test by name or file is an error.
 - A test file belongs to its module and sees private declarations. Ordinary files can't refer to anything declared in a test file.
 - A test file's imports are its module's. If `app::store` imports `app`, a test file of `app` that imports `app::store` closes an `import-cycle`: put that test in a test file of `app::store` instead.
 - Test names are unique within a module (`duplicate-test`).
 - Each native test runs in its own process, several at once, up to the CPUs `kova` may use (on Linux, `taskset` lowers it). Results are printed in file and source order whichever test ends first. A standalone `example.test.kova` runs with `kova test example.test.kova`.
 - Native tests that take `std::Io` can run concurrently. Give each test its own temporary directory (`fs::mkdtemp(io)`) and its own port (`net::Listener.open("127.0.0.1:0", io)`, then `listener.port()`), never a fixed path or port: two tests that share one fail only on some runs.
 
-At the package root, `kova test` runs every test, including those under `cmd/`. Pass a directory under `src/` or a non-test `.kova` file there to select the module and its descendants. Pass `cmd/` to select all command tests, or `cmd/<name>/` or a non-test `.kova` file there for one program. A `.test.kova` path selects tests in just that file. From inside a module or command, the working directory is already that selection.
+At the package root, `kova test` runs every test for this target, including those under `cmd/`. Pass a directory under `src/` or a non-test `.kova` file there to select the module and its descendants. Pass `cmd/` to select all command tests, or `cmd/<name>/` or a non-test `.kova` file there for one program. A `.test.kova` path selects tests in just that file. From inside a module or command, the working directory is already that selection.
 
 Use `kova test src/cache --name='a cache hit'` to keep only tests with the exact name. The same name in different eligible modules runs in each of them. Names aren't patterns. Use several paths in one package or repeat `--name` to select more tests. `kova test src/cache src/net --name=hit --name=miss` runs each test named `hit` or `miss` under either path once. If any path or name matches none of the selected tests, the command exits 1; a whole package with no tests succeeds. The summary shows how many tests were selected out of those eligible by path.
 
-Add `--list` to list tests without building or running them. It checks the manifest and selected directory layout but skips imports. Each line is `file: name`. Paths are relative to the package root, or just the file name for a standalone test file. Split at the first `: `, even if the test name contains another. Lines are ordered by file, then by declaration order; only line breaks in names are escaped (`\r` or `\n`).
+Add `--list` to list tests without building or running them. It checks the manifest and selected directory layout but skips imports. Each line on stdout is `file: name`. The count of tests for other targets goes to stderr. Paths are relative to the package root, or just the file name for a standalone test file. Split at the first `: `, even if the test name contains another. Lines are ordered by file, then by declaration order; only line breaks in names are escaped (`\r` or `\n`).
 
 A failed test prints a `replay:` command. Run it from the same working directory to rerun just that test. It keeps the release and sanitizer flags, and includes the seed for a test that takes `testing::World`, or for every test when the run was given `--seed=N`.
 

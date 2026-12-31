@@ -217,6 +217,12 @@ targets = ["macos-arm64"]
 - `--target` with a target the line leaves out is an error (`package-target`). Add the target to the line if the package works there.
 - A dependency must be for every target your package lists, or, if your package has no line, for the one being built. If its own `targets` leaves one out, the error (`package-target`) names both lines. A dependency without the line is accepted, and a name in its line that this `kova` doesn't know is ignored.
 
+Select files by OS (`main.linux.macos.kova`, `main.browser.kova`) or exact target (`fast.linux-arm64.kova`), never by `unix` or `arm64`. Android is not Linux and iOS is not macOS.
+
+- List `targets` if you select a non-test file in `src/`. For tests and programs under `cmd/` the line is optional. When present, every word must match at least one listed target.
+- A program in `cmd/` with no source for a target isn't built there. Asking for it by name is an error. If even one helper file applies, the program needs a `main` there too. Give its tests the same target words: a test for a target without the program is an error.
+- See [File Names](modules.md#file-names) for the rules on declarations and `pub`.
+
 To compile or link [C](c-abi.md#linking) for only some targets, give a `targets` line and use an OS or an exact target from that line: `[c.linux]` adds to `[c]` for both Linux architectures if listed, `[c.linux-arm64]` only for arm64. Write `[c.macos]`, not `[c.darwin]`. There is no `[c.unix]` or `[c.arm64]`: list each OS or exact target separately. A table for a target known only to a newer compiler is ignored when you use that package as a dependency.
 
 ## Building
@@ -406,6 +412,8 @@ For a release build with C, `kova` asks Emscripten to keep large functions separ
 - A browser target produces neither a native C library nor sanitized code. Use a native target for those.
 
 ## Checking
+
+A package check parses and formats even the files for other targets. It checks names and types only for the selected target and lists the unchecked targets on stdout. Automatic types and call marks follow the selected target too: check each target after changing shared code. For packages with target-specific files, `kova doc` names the target it shows. Rename refuses if the name occurs in a file it didn't check.
 
 `kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, Windows' where a MinGW-style Clang is installed, Android's with the [NDK](#android), iOS's with Xcode, and a browser's where the Emscripten SDK is. Without macOS or iOS headers such modules are left out with a note naming them. `kova check --target=ios-arm64` works on any host for pure Kova. With C it checks the device and simulator separately.
 

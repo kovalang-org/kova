@@ -37,6 +37,11 @@ def cases(root):
     check('import std\nfn main(io: std::Io) {}\n', 'io:', 'world', reason='capability')
     check(simple, 'n:', 'total', 2, 'fn broken() {\n    missing()\n}\n')
     fn = 'fn score() u8 {\n    return 2\n}\n'
+    inactive = root / 'src/other.browser.test.kova'
+    for word in ('score', 'points'):
+        write(inactive, f'test "page" {{ if {word}() == 0 {{}} }}\n')
+        check(fn, 'score', 'points', reason='another target')
+    inactive.unlink()
     check(fn, 'score', 'main', reason='entry point')
     check('// Call score here.\n' + fn, 'score()', 'points', 1)
     check('fn show(n: u8) String {\n    return "${n}"\n}\n', 'n:', 'number', 2)

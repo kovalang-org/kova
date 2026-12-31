@@ -26,7 +26,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 
 - In a package source directory, the `.kova` files form one module and share one namespace. No file-private scope.
 - Cycles are fine inside a module. Modules can't import each other in a circle (`import-cycle`).
-- In a package, the files directly in `src/` are the root module, imported by the package's name; `src/net/http/` is `<package>::net::http`. Sibling files `src/price.kova` and `src/tax.kova` can call each other's functions without imports; `import shop::tax` would look for a directory, not a file. A standalone `.kova` file shares its module only with its matching `.test.kova` file.
+- In a package, the files directly in `src/` are the root module, imported by the package's name; `src/net/http/` is `<package>::net::http`. Sibling files `src/price.kova` and `src/tax.kova` can call each other's functions without imports; `import shop::tax` would look for a directory, not a file. A standalone `.kova` file shares its module only with its matching `.test.kova` file, including any target words: `tool.linux.kova` pairs with `tool.linux.test.kova`.
 - A file's top level holds declarations and constants only: importing runs no code, and there are no mutable globals.
 - `attach`: a function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32`. This rule excludes `?Rect`, `[]Rect` and `List<Rect>`, functions already declared on another type (such as `fn Line.new(a: Rect) Line`), `c fn`, `export c fn` and `export js fn`.
 - Only the module that declares a type attaches functions to it (`foreign-attach`). No extension methods on built-in types either (`extension`).
@@ -208,6 +208,8 @@ The `file://` URL is absolute and machine-local; don't publish that entry. Allow
 
 ## File Names
 
-- Source files are `<name>.kova` and tests `<name>.test.kova`, `<name>` in snake_case (`file-name`). Module directories are snake_case with no dots (`module-name`).
-- Any other dotted part is `file-name`, fixed by joining with `_` (`parser.gen.kova` to `parser_gen.kova`).
-- Target suffixes such as `backend.linux.kova` are reserved and rejected (`file-name`): a package builds the same files for every target (`kova doc platforms`).
+- Use `snake_case` for file and module names. Only files take dotted parts, as in `watch.linux.test.kova`.
+- A [target word](platforms.md#what-a-package-is-for) selects the file for an OS or one exact target. Several words mean **any** of them. `backend_linux.kova` is an ordinary file for every target. An unknown or repeated word is an error (`file-name`).
+- Exactly one declaration must apply at each use. `wait` in both `backend.linux.kova` and `backend.linux-arm64.kova` is a duplicate on `linux-arm64`.
+- Put `pub` declarations of the root module and modules listed in `public` in files for every target. A shared `pub fn` can call a private function with a different implementation on each target. Other modules can use `pub` in selected files. A selected file may also declare `main`, tests and C or JavaScript exports.
+- Types declared in selected files are owners: they move, with no derived `clone`, equality or hash.

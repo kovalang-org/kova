@@ -132,6 +132,7 @@ struct ResolvedTarget {
     dir: String,
     root: ?String = null,
     stem: ?String = null,
+    requested_files: List<String> = List<String>.new(),
     programs: package::Programs = package::Programs.All,
     layout_scope: ?package::LayoutScope = null,
     extra_scopes: List<package::LayoutScope> = List<package::LayoutScope>.new(),
@@ -145,6 +146,21 @@ fn resolve_target(input: String, verb: String, io: std::Io) ?ResolvedTarget!std:
         stderr::print(log, io)
     }
     return resolved
+}
+
+fn (resolved: ResolvedTarget).unavailable(build_for: target::Target) ?String {
+    for file in resolved.requested_files {
+        let name: String = path::basename(file)
+        let problem: ?target::NameProblem = target::file_name(name)
+        if problem != null {
+            return "error: ${problem.message}; ${problem.fix}\n"
+        }
+        let words: String = target::file_words(name)
+        if !target::selected(words, build_for) {
+            return "error: `${file}` is for `${words}`, not `${build_for}`; select a matching target\n"
+        }
+    }
+    return null
 }
 
 fn resolve_logged(
@@ -176,6 +192,10 @@ fn resolve_logged(
     if !folder && try file_in_testdata(input, io) {
         return fixture_target(input, mut log)
     }
+    var requested = List<String>.new()
+    if !folder {
+        requested->push(input.clone())
+    }
     let root: ?String = try nearest_manifest(absolute, io)
     if root != null {
         let relative: String = absolute[root.len()..].trim_prefix("/")
@@ -201,6 +221,7 @@ fn resolve_logged(
                 return ResolvedTarget{
                     dir: root.clone(),
                     root: root.clone(),
+                    requested_files: own requested,
                     programs: package::Programs.One{ name: cmd.clone() },
                     layout_scope: package::LayoutScope{ dir: "cmd/${cmd}", .. },
                     test_scope: own scope,
@@ -229,6 +250,7 @@ fn resolve_logged(
                     resolved.test_scope = TestScope.Subtree{ dir: relative.clone() }
                 }
             }
+            resolved.requested_files = own requested
             return resolved
         }
     }
@@ -253,7 +275,12 @@ fn resolve_logged(
         if try file_in_testdata(other, io) {
             return fixture_target(other, mut log)
         }
-        return ResolvedTarget{ dir: from.clone(), stem: stem.clone(), .. }
+        return ResolvedTarget{
+            dir: from.clone(),
+            stem: stem.clone(),
+            requested_files: own requested,
+            ..
+        }
     }
     log->append(
         "error: no `kova.toml` at or above `${input}`; name a file (for example `kova ${verb} hello.kova`) or run `kova init`\n",
@@ -323,6 +350,10 @@ fn (resolved: ResolvedTarget).select_sources(
     command: String,
     io: std::Io,
 ) TargetSelection!std::IoError {
+    let problem: ?String = resolved.unavailable(build_for)
+    if problem != null {
+        return TargetSelection.Diagnosed{ output: own problem }
+    }
     let dir: String = resolved.dir
     let stem: ?String = resolved.stem
     if stem != null {
@@ -349,6 +380,7 @@ fn (resolved: ResolvedTarget).select_sources(
     if layout_scope != null {
         layout = package::Layout.deferred()
     }
+    layout.build_for = build_for
     var local: package::Local!host::FileFailure = package::catalog(
         dir,
         programs,

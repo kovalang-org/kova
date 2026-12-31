@@ -202,6 +202,9 @@ fn (asked: own CheckTarget).resolve_and_check(
             stderr::print(status.error.message(null), io)
             return 1
         }
+        if p.trial != null {
+            try stdout::print(target_note(p.trial.input.local.manifest, t.build_for), io)
+        }
         try stdout::print(out, io)
         return status
     }
@@ -252,6 +255,11 @@ fn (t: CheckTarget).discover(
             roots.sources = scope.clone()
         }
     }
+    layout.build_for = t.build_for
+    let problem: ?String = resolved.unavailable(t.build_for)
+    if problem != null {
+        return Discovery.Empty{ output: own problem, diagnostics: List<diag::Diagnostic>.new() }
+    }
     var local = package::Local{ .. }
     if resolved.stem != null {
         let files: package::Local!std::IoError = package::standalone_with(
@@ -277,6 +285,7 @@ fn (t: CheckTarget).discover(
         )
     }
     local->select_c(t.build_for)
+    var changes = List<SourceRewrite>.new()
     var read: ?Read = null
     if roots != null {
         read = try prepare_selected(dir, local, roots, mut layout, t.internals, io)
@@ -322,6 +331,9 @@ fn (t: CheckTarget).discover(
             )
         }
     }
+    if local.inactive.len() != 0 && !t.probe {
+        try t.check_inactive(dir, local, scope, read, mut selection, mut changes, io)
+    }
     if scope != null {
         layout->report(scope, mut selection)
     }
@@ -354,6 +366,7 @@ fn (t: CheckTarget).discover(
     // Checking reads c.h with the manifest's package context. Only a build compiles the listed
     // sources or links the listed libraries.
     let trial = CheckTrial{
+        inactive_changes: own changes,
         input: CheckInput{
             fresh: t.fresh,
             dir: dir.clone(),
@@ -462,6 +475,9 @@ fn (p: mut ApplyTarget)->diagnose_apply(
                 p.told_ios = true
             }
             try write_sources(dir, paired.rewrites, std::Stop.new(), io)
+            if formatting == ApplyFormatting.Write && trial.inactive_changes.len() != 0 {
+                try write_sources(dir, trial.inactive_changes, std::Stop.new(), io)
+            }
             p.trial = own trial
             let unparsed: List<String> = paired.snapshot.unparsed.clone()
             return ApplySnapshot{ checked: own paired.snapshot, unparsed: own unparsed }
@@ -629,7 +645,7 @@ fn (t: CheckTarget).check(
         trial.input.index_after = usize.parse(limit) ?? 0
     }
     var kept = CheckIndex{ .. }
-    let checked_: CheckAttempt!tables::RowError = trial->tidy(
+    var checked_: CheckAttempt!tables::RowError = trial->tidy(
         t,
         resolved,
         library,
@@ -683,6 +699,11 @@ fn (t: CheckTarget).check(
             } else if used != null && !checker::has_error(snapshot.diags) {
                 checked_.spared.remove_outgrown(used, io)
             }
+            if trial.inactive_changes.len() != 0 {
+                checked_.rewrites->append(
+                    mem::replace(mut trial.inactive_changes, List<SourceRewrite>.new()),
+                )
+            }
             let result: TestCheck = trial->compile(mut snapshot, checked_.rewrites, t.fixes, io)
             let output: String
             let status: u8
@@ -706,6 +727,7 @@ fn (t: CheckTarget).check(
             ) {
                 stderr::print("package ${manifest.name} at ${resolved.root}\n", io)
             }
+            try stdout::print(target_note(manifest, t.build_for), io)
             stderr::print(package::override_notes(trial.input.local.found), io)
             let rewrites: []SourceRewrite = checked_.rewrites
             let written: !host::FileFailure = write_sources(dir, rewrites, std::Stop.new(), io)
@@ -784,6 +806,7 @@ fn (assets: mut CommandStd)->first_prefix(
 }
 
 struct CheckTrial implements EditRechecker {
+    inactive_changes: List<SourceRewrite> = List<SourceRewrite>.new(),
     assets: CommandStd = CommandStd{ .. },
     input: CheckInput,
     gap: ?tables::CheckGap = null,
@@ -1406,6 +1429,13 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "front end could not retain a source tree")
     }
     var units: List<tables::Unit> = own parsed
+    if input.local.restricted {
+        for u in units {
+            if target::file_words(u.src.name) != "" {
+                check_target_public(u.src, u.file, read.packages.get(u.src.package), mut reports)
+            }
+        }
+    }
     var uses_page: bool = checker::imports_page(units)
     for d in reports.items {
         if !unparsed.contains(d.file) {
@@ -1414,11 +1444,7 @@ fn (input: CheckInput).attempt(
     }
     var parse_count: usize = reports.items.len()
     if plan == null {
-        let clash: !std::IoError = input.check_mains(units, mut reports, io)
-        if clash.error != null {
-            assets.prefix = own installed
-            return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, clash.error) }
-        }
+        input.check_mains(units, mut reports)
     }
     for d in input.selection {
         reports.items->push(d.clone())
@@ -1569,11 +1595,7 @@ fn (input: CheckInput).attempt(
         assets.later.run = null
         assets.indexes = true
         SliceRun{ .. }.show("other: size before slicing", io)
-        let clash: !std::IoError = input.check_mains(units, mut reports, io)
-        if clash.error != null {
-            assets.prefix = own installed
-            return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, clash.error) }
-        }
+        input.check_mains(units, mut reports)
     }
     let sliced: bool = plan != null
     var texts = List<checker::FileTexts>.new()
@@ -1654,11 +1676,7 @@ fn (input: CheckInput).attempt(
         }
         all_modules = own made.modules
         if known != null {
-            let clash: !std::IoError = input.check_mains(units, mut reports, io)
-            if clash.error != null {
-                assets.prefix = own installed
-                return CheckAttempt.ReadFailed{ failure: package_failure(input.dir, clash.error) }
-            }
+            input.check_mains(units, mut reports)
         }
     } else {
         all_modules = List<package::ModuleName>.new()
@@ -2246,6 +2264,9 @@ fn (input: CheckInput).attempt(
         tables = own image.c_tables
         module = null
     }
+    if input.local.restricted {
+        input.target_notes(mut reports.items, sources, io)
+    }
     return CheckAttempt.Checked{
         imports_c: imports_c,
         note: own note,
@@ -2364,13 +2385,11 @@ fn report_std_c_cache(reports: mut diag::DiagnosticList, src: diag::Source, at: 
 }
 
 // What is said of where the program's `main`s are.
-fn (input: CheckInput).check_mains(
-    units: []tables::Unit,
-    reports: mut diag::DiagnosticList,
-    io: std::Io,
-) !std::IoError {
+fn (input: CheckInput).check_mains(units: []tables::Unit, reports: mut diag::DiagnosticList) {
     check_program_mains(units, mut reports)
-    try input.check_root_main(units, mut reports, io)
+    if input.local.same_name_program {
+        input.check_root_main(units, mut reports)
+    }
 }
 
 fn declares_main(units: []tables::Unit) bool {
@@ -2407,11 +2426,7 @@ fn check_program_mains(units: []tables::Unit, reports: mut diag::DiagnosticList)
 
 // A `main` in the root module and the program `cmd/<name>/` of the package's own name would build
 // one file.
-fn (input: CheckInput).check_root_main(
-    units: []tables::Unit,
-    reports: mut diag::DiagnosticList,
-    io: std::Io,
-) !std::IoError {
+fn (input: CheckInput).check_root_main(units: []tables::Unit, reports: mut diag::DiagnosticList) {
     let built: ?package::Package = input.local.package
     if built == null {
         return
@@ -2425,15 +2440,13 @@ fn (input: CheckInput).check_root_main(
         if at == null {
             continue
         }
-        if try fs::stat(package::join(input.dir, cmd), io) != null {
-            reports->add(
-                unit.src,
-                at,
-                "program-name",
-                "this `main` and the program in `${cmd}/` would both build `${built.name}`",
-                "remove this `main`, which leaves the package a library with the program `${cmd}/`, or rename the directory `${cmd}/`",
-            )
-        }
+        reports->add(
+            unit.src,
+            at,
+            "program-name",
+            "this `main` and the program in `${cmd}/` would both build `${built.name}`",
+            "remove this `main`, which leaves the package a library with the program `${cmd}/`, or rename the directory `${cmd}/`",
+        )
         return
     }
 }

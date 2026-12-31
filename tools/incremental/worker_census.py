@@ -35,6 +35,13 @@ def worker(opened, answer, stopped=False):
     for file in names['files']:
         path = file['path']
         remaining.remove(path)
+        # The worker answers for every open file. Only selected files have names.
+        platform = answer.get('platform')
+        words = path.rsplit('/', 1)[-1].removesuffix('.kova').removesuffix('.test').split('.')[1:]
+        if clean and platform and words and not {platform, platform.split('-')[0]}.intersection(words):
+            if file['names']:
+                raise ValueError(f'{path}: names outside {platform}')
+            continue
         at = positions[path]
         table = {}
         end = 0

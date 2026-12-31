@@ -138,6 +138,9 @@ fn (issue: Issue).report(diags: mut diag::DiagnosticList) {
 // Even a directory rejected by the walk can be named by a path or import. With `deferred` false,
 // each problem is reported at once.
 pub struct Layout {
+    pub build_for: ?target::Target = null,
+    inactive: List<File> = List<File>.new(),
+    pub restricted: bool = false,
     // The directory walk also serves callers that need the original IoError. Only the walk sets
     // this; catalog consumes it before returning.
     failure: ?host::FileFailure = null,
@@ -203,6 +206,7 @@ pub fn (layout: mut Layout)->report(scope: ?LayoutScope, diags: mut diag::Diagno
 
 // A directory of `.kova` files being read: the one given, or a dependency's.
 struct Tree {
+    listed: List<String> = List<String>.new(),
     opened: List<String> = List<String>.new(),
     // Where to read it: the directory given, or the dependency's.
     dir: String,
@@ -391,8 +395,24 @@ fn (t: Tree).module(
         if !n.ends_with(".kova") {
             continue
         }
-        if !t.tests && target::is_test(n) {
-            if !t.dep {
+        let dot: usize = n.index_of(".") ?? n.len()
+        let dotted: bool = dot + 5 < n.len()
+        let words: String
+        if dotted {
+            words = target::file_words(n)
+        } else {
+            words = ""
+        }
+        let active: bool = (
+            words == "" || layout.build_for == null || target::selected(words, layout.build_for)
+        )
+        let test_file: bool = target::is_test(n)
+        if t.dep && test_file {
+            continue
+        }
+        var problem: ?target::NameProblem = file_problem(n, dot, t.listed, t.dep)
+        if !t.tests && test_file && problem == null {
+            if active {
                 layout.untested->add(p.clone())
             }
             continue
@@ -409,7 +429,15 @@ fn (t: Tree).module(
         } else {
             shown = "${t.label}${own_path}"
         }
-        let problem: ?target::NameProblem = source_name_problem(n)
+        if words != "" {
+            layout.restricted = true
+            if problem == null && t.listed.len() == 0 && !test_file && rel.starts_with("src") {
+                problem = target::NameProblem{
+                    message: "`${n}` selects code in `src/`, but the package has no valid `targets` line",
+                    fix: "list the package's targets at the top of `kova.toml`, including an exact target for each word in `.${words}`, or remove `.${words}`",
+                }
+            }
+        }
         if problem != null {
             t.issue(
                 mut layout,
@@ -423,23 +451,31 @@ fn (t: Tree).module(
                 false,
             )
         }
+        if !t.tests && test_file {
+            continue
+        }
         let read: String
         if t.base.len() == 0 {
             read = own own_path
         } else {
             read = "${t.base}/${own_path}"
         }
-        out->push(
-            File{
-                path: own shown,
-                label_len: t.label.len(),
-                read: own read,
-                module: p.clone(),
-                root: root && !t.dep,
-                package: t.package,
-                ..
-            },
-        )
+        let file = File{
+            path: own shown,
+            label_len: t.label.len(),
+            read: own read,
+            module: p.clone(),
+            root: root && !t.dep,
+            package: t.package,
+            ..
+        }
+        // Keep a malformed file in the diagnostic pass. Otherwise an unknown suffix could hide
+        // declarations and trigger spurious missing-name errors in its callers.
+        if !active && problem == null {
+            layout.inactive->push(own file)
+        } else {
+            out->push(own file)
+        }
     }
 }
 
@@ -566,6 +602,9 @@ fn (t: Tree).tree(
         for f in out[first..] {
             has = has || f.module == full
         }
+        for f in layout.inactive {
+            has = has || (f.module == full && f.package == t.package)
+        }
         if has {
             continue
         }
@@ -598,12 +637,8 @@ fn (t: Tree).tree(
     }
 }
 
-// Adds the module that holds the manifest's `version` to the package's files in `out`, from `first`
-// on: a source like any other, whose text the compiler gives.
-fn (t: Tree).manifest_module(m: Manifest, first: usize, out: mut List<File>) {
-    if out.len() == first {
-        return
-    }
+// The manifest module exists even when every local source is for another target.
+fn (t: Tree).manifest_module(m: Manifest, out: mut List<File>) {
     out->push(
         File{
             path: "${t.label}<${MANIFEST_MODULE}>",
@@ -724,14 +759,65 @@ fn (m: Manifest).check_script(
 }
 
 // The directories directly in `cmd/`, ordered by output name rather than directory order.
-pub fn program_names(dir: String, io: std::Io) List<String>!std::IoError {
+pub fn program_names(
+    dir: String,
+    build_for: target::Target,
+    io: std::Io,
+) List<String>!std::IoError {
     let cmd: String = join(dir, "cmd")
     if !try is_dir(cmd, io) {
         return List<String>.new()
     }
     var layout = Layout.new()
     let found: Members = try layout->members(cmd, [], io)
-    return found.dirs
+    let stated: ?Stated = try stated_targets(dir, io)
+    var listed = List<String>.new()
+    if stated != null {
+        listed = own stated.targets.written
+    }
+    var active = List<String>.new()
+    for name in found.dirs {
+        if (
+            dir_problem(name) != null || try program_present(join(cmd, name), build_for, listed, io)
+        ) {
+            active->push(name.clone())
+        }
+    }
+    return active
+}
+
+// An empty or malformed directory still needs its layout diagnostic. Only well-named programs
+// wholly for other targets disappear from a build.
+fn program_present(
+    dir: String,
+    build_for: target::Target,
+    listed: []String,
+    io: std::Io,
+) bool!std::IoError {
+    var layout = Layout.new()
+    let found: Members = try layout->members(dir, [], io)
+    for sub in found.dirs {
+        if sub != "testdata" {
+            return true
+        }
+    }
+    var production = false
+    for n in found.files {
+        if !n.ends_with(".kova") {
+            continue
+        }
+        if file_problem(n, n.index_of(".") ?? n.len(), listed, false) != null {
+            return true
+        }
+        if target::is_test(n) {
+            continue
+        }
+        production = true
+        if target::selected(target::file_words(n), build_for) {
+            return true
+        }
+    }
+    return !production
 }
 
 pub fn missing_main(diags: mut diag::DiagnosticList, where: diag::Source, cmd: String) {
@@ -748,6 +834,7 @@ pub fn missing_main(diags: mut diag::DiagnosticList, where: diag::Source, cmd: S
 // so dependencies and C are shared with `src/`.
 fn (t: Tree).program(
     name: String,
+    requested: bool,
     layout: mut Layout,
     diags: mut diag::DiagnosticList,
     out: mut List<File>,
@@ -805,6 +892,20 @@ fn (t: Tree).program(
             return
         }
     }
+    for f in layout.inactive {
+        if f.module == rel && !target::is_test(f.path) && layout.build_for != null {
+            if requested || out.len() != start {
+                diags->add(
+                    diag::Source.init(rel.clone(), rel.clone()),
+                    0,
+                    "program-target",
+                    "`${rel}` has no program for `${layout.build_for}`; `${f.path}` is for `${target::file_words(f.path)}`",
+                    "select a matching target or add a program for `${layout.build_for}`",
+                )
+            }
+            return
+        }
+    }
     missing_main(mut diags, diag::Source.init(rel.clone(), rel.clone()), rel)
 }
 
@@ -812,6 +913,8 @@ fn (t: Tree).program(
 // and those of the programs `programs` selects. No manifest, or one with no name or with a `[deps]`
 // line it can't read, gives no files.
 pub struct Local {
+    pub inactive: List<File> = List<File>.new(),
+    pub restricted: bool = false,
     pub files: List<File> = List<File>.new(),
     pub manifest: ?Manifest = null,
     pub package: ?Package = null,
@@ -823,6 +926,8 @@ pub struct Local {
     pub untested: Set<String> = Set<String>.new(),
     // Whether `cmd/` has a program whose files are not in `files`.
     pub unread_programs: bool = false,
+    // A root main would have the same output name as this command.
+    pub same_name_program: bool = false,
 }
 
 // Whether the package has files left out of `files`, which may use what its public declarations
@@ -945,6 +1050,9 @@ fn local_files_with(
             )
         }
     }
+    if m.targets != null {
+        t.listed = m.targets.written.clone()
+    }
     let own_package: Package = m.package(false)
     var out = List<File>.new()
     try t.tree(m, mut layout, mut diags, mut out, io)
@@ -962,21 +1070,46 @@ fn local_files_with(
         Programs.Selected => selected = programs.names.clone()
         Programs.One => selected = List<String>.from([programs.name.clone()])
     }
-    for name in selected {
-        try t.program(name, mut layout, mut diags, mut out, io)
+    let requested: bool
+    match programs {
+        Programs.One, Programs.Selected => requested = true
+        _ => requested = false
     }
-    t.manifest_module(m, 0, mut out)
+    var same_name_program = false
+    for name in selected {
+        let start: usize = out.len()
+        try t.program(name, requested, mut layout, mut diags, mut out, io)
+        if name == m.name {
+            for f in out[start..] {
+                same_name_program = same_name_program || !target::is_test(f.path)
+            }
+        }
+    }
+    if layout.build_for != null && all.contains(m.name) && !selected.contains(m.name) {
+        same_name_program = try program_present(
+            t.at("cmd/${m.name}"),
+            layout.build_for,
+            t.listed,
+            io,
+        )
+    }
+    if out.len() != 0 || layout.inactive.len() != 0 {
+        t.manifest_module(m, mut out)
+    }
     try t.js_module(m, 0, mut diags, mut out, io)
     var unread_programs = false
     for name in all {
         unread_programs = unread_programs || !selected.contains(name)
     }
     return Local{
+        inactive: mem::replace(mut layout.inactive, List<File>.new()),
+        restricted: layout.restricted,
         files: own out,
         manifest: own m,
         package: own own_package,
         untested: mem::replace(mut layout.untested, Set<String>.new()),
         unread_programs: unread_programs,
+        same_name_program: same_name_program,
         ..
     }
 }
@@ -1075,7 +1208,12 @@ pub fn std_files(
 
 // The tree of the selected dependency `d`, which is package `id`.
 fn (d: Found).tree(id: u32) Tree {
+    var listed = List<String>.new()
+    if d.manifest.targets != null {
+        listed = d.manifest.targets.written.clone()
+    }
     return Tree{
+        listed: own listed,
         dir: d.dir.clone(),
         base: d.dir.clone(),
         label: d.label.clone(),
@@ -1107,13 +1245,16 @@ fn (d: Found).append_tree(
 ) !std::IoError {
     let first: usize = out.len()
     try t.tree(d.manifest, mut layout, mut diags, mut out, io)
-    t.manifest_module(d.manifest, first, mut out)
+    if out.len() != first {
+        t.manifest_module(d.manifest, mut out)
+    }
     try t.js_module(d.manifest, first, mut diags, mut out, io)
 }
 
 // All non-test `.kova` files of the selected dependency `d`, package `id`.
 pub fn (d: Found).files(
     id: u32,
+    layout: mut Layout,
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) List<File>!std::IoError {
@@ -1121,7 +1262,6 @@ pub fn (d: Found).files(
     if !try is_dir(d.dir, io) {
         return all
     }
-    var layout = Layout{ .. }
     try d.append(id, mut layout, mut diags, mut all, io)
     return all
 }
@@ -1145,11 +1285,12 @@ pub fn dependency_root_files(
 // module and the modules its `public` lists.
 pub fn (d: Found).public_files(
     id: u32,
+    layout: mut Layout,
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) List<File>!std::IoError {
     var out = List<File>.new()
-    for f in try d.files(id, mut diags, io) {
+    for f in try d.files(id, mut layout, mut diags, io) {
         if d.package.exports(f.module) {
             out->push(f.clone())
         }

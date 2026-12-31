@@ -58,6 +58,7 @@ fn (f: TestFilter).matches(name: String) bool {
 struct TestDiscovery {
     total: usize = 0,
     selected: usize = 0,
+    elsewhere: usize = 0,
     listing: String = "",
     error_text: ?String = null,
     modules: Set<String> = Set<String>.new(),
@@ -71,6 +72,22 @@ fn (chosen: CommandTarget).discover_tests(
     if (list || chosen.local.files.len() == 0) && chosen.catalog_error != null {
         return TestDiscovery{ error_text: chosen.catalog_error.clone(), .. }
     }
+    var found = TestDiscovery{ .. }
+    var excluded = Map<String, String>.new()
+    for f in chosen.local.inactive {
+        if target::is_test(f.path) && filter.includes(f.path) {
+            let text: String = try f.load(chosen.dir, io)
+            for name in test_labels(text) {
+                found.elsewhere += 1
+                if filter.names.contains(name) {
+                    excluded->put(name.clone(), f.path.clone())
+                }
+            }
+        }
+    }
+    if !list && !filter.narrowed() {
+        return found
+    }
     var files = List<package::File>.new()
     for f in chosen.local.files {
         if target::is_test(f.path) && filter.includes(f.path) {
@@ -80,7 +97,6 @@ fn (chosen: CommandTarget).discover_tests(
     files->sort_by(fn(a: package::File, b: package::File) bool {
         return a.path < b.path
     })
-    var found = TestDiscovery{ .. }
     var matched_paths = Set<String>.new()
     var available = Set<String>.new()
     for f in files {
@@ -131,6 +147,11 @@ fn (chosen: CommandTarget).discover_tests(
         if available.contains(name) {
             continue
         }
+        let inactive: ?String = excluded.get(name)
+        if inactive != null {
+            found.error_text = "error: test ${test_shell_word(name, true)} in `${inactive}` is for `${target::file_words(inactive)}`, not `${chosen.layout.build_for}`; run it on a matching target\n"
+            return found
+        }
         var message = "error: no tests selected in `${filter.paths[0].input}`"
         if filter.paths.len() > 1 {
             message = "error: no tests selected in the given paths"
@@ -155,6 +176,12 @@ fn (chosen: CommandTarget).discover_tests(
     }
     for path in filter.paths {
         if !matched_paths.contains(path.input) {
+            for f in chosen.local.inactive {
+                if target::is_test(f.path) && path.scope.includes(f.path) {
+                    found.error_text = "error: no tests selected in `${path.input}` on `${chosen.layout.build_for}`; `${f.path}` is for `${target::file_words(f.path)}`; run on a matching target or select another path\n"
+                    return found
+                }
+            }
             found.error_text = "error: no tests selected in `${path.input}`; select a path with tests or use `kova test --list` at the package root\n"
             return found
         }

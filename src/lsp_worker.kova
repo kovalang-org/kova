@@ -73,6 +73,7 @@ struct WorkerIndex implements serde::Serialize {
 }
 
 struct WorkerCheck implements serde::Serialize {
+    platform: ?String = null #key("platform"),
     cursor: ?lsp::CursorAnswer = null #key("cursor"),
     missing_dependency: bool = false #key("missing_dependency"),
     clean: ?String = null #key("clean"),
@@ -325,6 +326,7 @@ fn (r: WorkerRequest).check_open(
     if r.target.ends_with(".kova") && (st == null || st.kind != fs::Kind.Dir) {
         resolved.dir = path::dirname(r.target).clone()
         resolved.root = null
+        resolved.requested_files->push(r.target.clone())
         resolved.stem = path::basename(r.target).trim_suffix(".kova").trim_suffix(".test").clone()
     }
     let dir: String = resolved.dir
@@ -400,36 +402,6 @@ fn (r: WorkerRequest).check_open(
             }
         }
     }
-    if search.symbols {
-        var layout = package::Layout.new()
-        var reports = diag::DiagnosticList{ .. }
-        var local = package::Local{ .. }
-        if resolved.stem != null {
-            let found: package::Local!std::IoError = package::standalone_with(
-                dir,
-                resolved.stem,
-                true,
-                opened,
-                io,
-            )
-            if found.error != null {
-                return package_failure(dir, found.error)
-            }
-            local = own found
-        } else {
-            local = try package::catalog(
-                dir,
-                resolved.programs,
-                true,
-                mut layout,
-                mut reports,
-                opened,
-                io,
-            )
-        }
-        try search->select(dir, mut local, files, io)
-        return WorkerCheck{ checked: reports.items.len() == 0, .. }
-    }
     var given: ?target::Target = null
     if r.platform != null {
         given = target::Target.parse(r.platform)
@@ -466,6 +438,40 @@ fn (r: WorkerRequest).check_open(
                 TargetChoice.Damaged => return WorkerCheck{ reason: "Damaged target headers", .. }
             }
         }
+    }
+    if search.symbols {
+        if resolved.unavailable(build_for) != null {
+            return WorkerCheck{ checked: true, .. }
+        }
+        var layout = package::Layout.new()
+        layout.build_for = build_for
+        var reports = diag::DiagnosticList{ .. }
+        var local = package::Local{ .. }
+        if resolved.stem != null {
+            let found: package::Local!std::IoError = package::standalone_with(
+                dir,
+                resolved.stem,
+                true,
+                opened,
+                io,
+            )
+            if found.error != null {
+                return package_failure(dir, found.error)
+            }
+            local = own found
+        } else {
+            local = try package::catalog(
+                dir,
+                resolved.programs,
+                true,
+                mut layout,
+                mut reports,
+                opened,
+                io,
+            )
+        }
+        try search->select(dir, mut local, files, io)
+        return WorkerCheck{ checked: reports.items.len() == 0, .. }
     }
     let t = CheckTarget{ opened: own opened, build_for: build_for, .. }
     var inv = checker::CheckInventory{ .. }
@@ -662,6 +668,7 @@ fn (r: WorkerRequest).check_open(
                 )
             }
             return WorkerCheck{
+                platform: build_for.public_target().name(),
                 cursor: snapshot.worker_completion(io),
                 clean: own clean,
                 checked: true,

@@ -241,6 +241,17 @@ fn last() {}
 '''
     with TemporaryDirectory() as folder:
         root = Path(folder).resolve()
+        inactive = root / 'tool.windows.kova'
+        inactive.write_text('fn main() {}\n')
+        for job in ('check', 'symbols'):
+            request = dict(job=job, target=str(inactive), platform='linux-x86_64', query='main', open=[])
+            data = subprocess.check_output([exe, '--internal-lsp-worker'], input=json.dumps(request).encode())
+            reply = json.loads(data)
+            if job == 'check':
+                assert not reply['checked'] and 'windows' in reply['reason'], reply
+            else:
+                assert not reply['hits'], reply
+        inactive.unlink()
         main = root / 'main.kova'
         main.write_text('fn main() {}\n')
         file = root / 'main.test.kova'

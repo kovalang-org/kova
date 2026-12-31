@@ -241,6 +241,10 @@ def editor_worker(kova, work, env):
     files = {'kova.toml': manifest, 'src/disk.kova': '', 'cmd/new/main.kova': 'fn main(){missing()}'}
     error, = ask(target=alias)['errors']
     assert error['path'] == str(root / 'cmd/new/main.kova'), error
+    files = {'kova.toml': manifest, 'src/disk.kova': 'fn main(){}', 'cmd/app/main.windows.kova': 'fn main(){}'}
+    assert not ask(platform='linux-x86_64')['errors']
+    files['cmd/app/main.linux.kova'] = 'fn main(){}'
+    assert [e['name'] for e in ask(platform='linux-x86_64')['errors']] == ['program-name']
     real = root / 'src/disk.kova'
     other = work / 'linked.kova'
     other.symlink_to(real)
@@ -1071,6 +1075,21 @@ def panic_path(kova, work, env):
 
 
 def test_selection(kova, work, env):
+    # A package directory is not a source file. Even if every command is for a
+    # different target, building the package doesn't request any one of them.
+    root = work / 'only.browser.kova'
+    (root / 'cmd/view').mkdir(parents=True)
+    (root / 'kova.toml').write_text('name = "only"\nversion = "1.0.0"\n')
+    (root / 'cmd/view/main.browser.kova').write_text('fn main() {}\n')
+    result = subprocess.run([kova, 'build', str(root)], env=env, capture_output=True, timeout=30)
+    assert not result.returncode and not result.stdout and b'nothing to build' in result.stderr, result
+    (root / 'src').mkdir()
+    (root / 'kova.toml').write_text('name = "only"\nversion = "1.0.0"\n'
+                                    'targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "browser-wasm"]\n')
+    (root / 'src/main.browser.kova').write_text('fn main() {}\n')
+    result = subprocess.run([kova, 'run', '.'], cwd=root, env=env, capture_output=True, timeout=30)
+    assert result.returncode == 1 and b'src/main.browser.kova' in result.stderr, result
+
     source = package(work / 'selection', 'test "first" {\n    panic("outside selection")\n}\n')
     for name, contents in {
         'src/a/one.test.kova': 'test "first" {}\n\ntest "broken" {\n    panic("selected failure")\n}\n',
