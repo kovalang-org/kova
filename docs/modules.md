@@ -114,9 +114,9 @@ libs    = ["m"]
 sources = ["vendor/fold.c"]
 ```
 
-- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `targets`, `[deps]`, `[c]` (`kova doc c-abi#linking`) and `[release]` (`kova doc cli#release-settings`).
+- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `targets`, `[deps]`, `[c]` and its per-target tables such as `[c.linux]` (`kova doc c-abi#linking`) and `[release]` (`kova doc cli#release-settings`).
 - `public` lists the modules below the root that other packages may import; the root module is always public.
-- `targets` lists the platforms the package is for (`kova doc platforms#what-a-package-is-for`). Leave it out unless the package is for some platforms only.
+- `targets` lists the platforms the package is for (`kova doc platforms#what-a-package-is-for`). It is required for per-target C tables. Otherwise leave it out unless the package is for some platforms only.
 - A program reads the version from there, so that it is written once: `import shop::kova_toml`, then `kova_toml::VERSION`. See [the package's own version](#the-packages-own-version).
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
 - `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if it has an `export c fn`, in any module. On `browser-wasm`, `export js fn` makes a JavaScript library (`kova doc cli#build-outputs`).
@@ -162,7 +162,7 @@ kova add json@3.0.0 left@2.0.0             # change several at once
 - Offline, give a version whose files are already cached; finding the newest one needs the repository.
 - Each `[deps]` line names the package as its own `kova.toml` does (`deps-name`). A Git dependency is fetched at the tag `v<version>`, whose `kova.toml` must give that version (`deps-version`).
 - A Git line without a hash is `deps-hash`: run `kova add <dep>@<version>` to fill it in. A later mismatch reports both hashes; check what changed at the tag before accepting the new hash.
-- The hash covers the files a build reads: `kova.toml`, `src/`, `c.h`, `js.js`, `js/` and the `[c]` sources. Editing the repository's README or docs doesn't change it. A symbolic link in the repository isn't part of the package, on any system: commit the file itself.
+- The hash covers the files a build reads: `kova.toml`, `src/`, `c.h`, `js.js`, `js/` and the sources in every C table, even those for other targets. Editing the repository's README or docs doesn't change it. A symbolic link in the repository isn't part of the package, on any system: commit the file itself.
 - No lockfile and no solver: each package in the graph states a minimum version, and the build uses the highest minimum asked for anywhere, one copy per package. Two URLs for one package don't build (`deps-source`).
 - Two major versions of one package don't build either (`deps-major`): if `left` asks for `json` 1.5.0 and `right` for 2.0.0, the error shows who asks for each and how to bring them together. 0.x and 1.x count as one major version. To publish a breaking change that users can take step by step, add a public module for the new API (`json::v2` in `json` 1.9) or use a new package name.
 - A package imports `std`, its own modules, and the root and `public` modules of packages it lists itself. Importing a dependency's dependency needs its own line (`not-a-dependency`); a non-`public` module is `private-module`.

@@ -399,14 +399,28 @@ test "put replaces the value whole" (sim: testing::World) {
 ## Linking
 
 ```toml
+targets = ["linux-x86_64", "linux-arm64", "windows-x86_64"]
+
 [c]
 libs    = ["z"]                # linked as -lz
 sources = ["vendor/fold.c"]    # .c or .S files of the package
+
+[c.windows]
+sources = ["win/console.c"]
+libs = ["user32"]
+
+[c.linux]
+sources = ["term/console.c"]
+
+[c.linux-arm64]
+sources = ["term/scan.S"]
 ```
+
+- `[c]` applies everywhere. To add C for some targets, list the package's [targets](platforms.md#what-a-package-is-for) above every table. The build takes `sources` and `libs` from `[c]`, then the OS table, then the exact target table, whatever their order in the file. Give each table once. The same source can appear in tables that never apply together, but not twice for one target.
 
 - `libs` are bare `-l` names: `"z"`, not `"-lz"` or `"libz.so"` (`manifest-value`). Libraries and headers outside the default paths are found through `LIBRARY_PATH` and `CPATH`; there is no pkg-config.
 - `sources` are paths from `kova.toml`'s directory, with `/`, never `\` or `:`, and no name in them ends with `.` or a space. Assembly is `.S`; `.s` is rejected. `c.h` can include a source's header by path (`#include "vendor/fold.h"`).
-- A fetch keeps `c.h`, the files in `src/` (except `testdata/`) and the top-level directories of listed sources. It skips symbolic links. A source at the package root brings no other files with it. Even without `[c]`, you can put a header at `src/platform/gl.h` and write `#include "src/platform/gl.h"` in `c.h`. Keep external SDKs outside the package and put their header directories on the C include path instead.
+- A fetch keeps `c.h`, the files in `src/` (except `testdata/`) and the top-level directories of sources listed in any C table, even for a different target. It skips symbolic links. A source at the package root brings no other files with it. Even without `[c]`, you can put a header at `src/platform/gl.h` and write `#include "src/platform/gl.h"` in `c.h`. Keep external SDKs outside the package and put their header directories on the C include path instead.
 - No compiler or linker flags in the manifest (`manifest-key`). If an imported header needs a macro, put the `#define` before its `#include` in `c.h`: for PCRE2's 8-bit API, `#define PCRE2_CODE_UNIT_WIDTH 8` before `#include <pcre2.h>`, then call the actual 8-bit symbol (for example, `c::pcre2_config_8`). A separately compiled `.c` file that includes the library header needs the same definition, either in its own source or by including `c.h`.
 - For `windows-x86_64` or `windows-arm64`, unpack [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) (the `ucrt` archive for the machine you build on) and add its `bin` to `PATH`, or set `CC` to its `clang.exe` on Windows. This also works from Linux and macOS with their own llvm-mingw. Kova cannot build with `cl` or `--sanitize` on Windows.
 - Use MinGW-w64 libraries built for the UCRT. For `libs = ["foo"]`, supply `libfoo.a` or `libfoo.dll.a` on `LIBRARY_PATH`; for the latter put the DLL beside the executable too. Kova doesn't copy DLLs. For C++, build the library separately and expose a C interface. When cross-compiling, give extra header directories as `-I` arguments in `CC`, not through the host's `CPATH`.

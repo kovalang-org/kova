@@ -135,7 +135,7 @@ pub struct Manifest {
     pub deps_ok: bool,
     // End of the `[deps]` header or its last entry, its newline included.
     pub deps_end: ?usize = null,
-    pub c: Ctable = Ctable{ .. },
+    c_tables: List<Clines> = List<Clines>.new(),
     pub checks: bool = true,
 }
 
@@ -388,8 +388,8 @@ pub fn module_fixture_path(file: String) bool {
     return (file.starts_with("src/") || file.starts_with("cmd/")) && file.contains("/testdata/")
 }
 
-// The sources the `[c]` of the manifest `text` lists that are paths inside the package, whether or
-// not they are C files that exist: what a fetch keeps of a dependency beside `src/`, before its
+// The sources all C tables of the manifest `text` list that are paths inside the package, whether
+// or not they are C files that exist: what a fetch keeps of a dependency beside `src/`, before its
 // manifest's errors are known.
 pub fn c_sources(text: String) List<String> {
     var out = List<String>.new()
@@ -397,7 +397,7 @@ pub fn c_sources(text: String) List<String> {
     for raw in text.split("\n") {
         let line: String = trimmed(raw, true)
         if line.len() > 0 && line[0] == '[' {
-            in_c = table_name(line) == "c"
+            in_c = is_c_table(table_name(line))
             continue
         }
         let eq: ?usize = line.index_of("=")
@@ -442,7 +442,7 @@ pub fn parse(
     var requires = List<Require>.new()
     var deps_ok = true
     var deps_end: ?usize = null
-    var c = Clines{ .. }
+    var c = List<Clines>.new()
     var checks: ?bool = null
     var table = Table.Top
     var offset: u32 = 0
@@ -461,8 +461,15 @@ pub fn parse(
             if t == "deps" {
                 table = Table.Deps
                 deps_end = min(text.len(), usize(line_offset) + raw.len() + 1)
-            } else if t == "c" {
-                table = Table.C
+            } else if is_c_table(t) {
+                // A rejected `targets` line already has its own diagnostic.
+                if t != "c" && given_targets && targets == null {
+                    continue
+                }
+                if start_c(t, src, at, targets, c, mut diags) {
+                    table = Table.C
+                    c->push(Clines{ table: t.clone(), .. })
+                }
             } else if t == "dependencies" {
                 // Cargo's name: its lines are read as `[deps]`'s.
                 table = Table.Deps
@@ -506,7 +513,7 @@ pub fn parse(
                     src,
                     at,
                     "manifest-syntax",
-                    "a line of `[c]` is a list: `libs = [\"z\"]` or `sources = [\"vendor/crc.c\"]`",
+                    "a line of `[${c[c.len() - 1].table}]` is a list: `libs = [\"z\"]` or `sources = [\"vendor/crc.c\"]`",
                     "remove the line, or write it as `libs = [\"…\"]` or `sources = [\"…\"]`",
                 )
             } else if table == Table.Release {
@@ -565,7 +572,8 @@ pub fn parse(
             continue
         }
         if table == Table.C {
-            c->line(dir, src, at, key, whole, value_at, mut diags, io)
+            let i: usize = c.len() - 1
+            c[i]->line(dir, src, at, key, whole, value_at, mut diags, io)
             continue
         }
         if table == Table.Release {
@@ -730,6 +738,14 @@ pub fn parse(
     if !name_ok {
         return null
     }
+    if c.len() > 1 && targets != null {
+        check_c_sources(c, targets.listed, src, mut diags)
+        // Among tables that match a given target, each name is a prefix of the next: c, c.linux,
+        // c.linux-arm64. The order of unrelated tables never matters.
+        c->sort_by(fn(a: Clines, b: Clines) bool {
+            return a.table.len() < b.table.len()
+        })
+    }
     return Manifest{
         dir: dir.clone(),
         src: own src,
@@ -740,7 +756,7 @@ pub fn parse(
         requires: own requires,
         deps_ok: deps_ok,
         deps_end: deps_end,
-        c: Ctable{ libs: own c.libs, sources: own c.sources },
+        c_tables: own c,
         checks: checks ?? true,
     }
 }
@@ -967,8 +983,121 @@ fn release_line(
     }
 }
 
-// The lines of `[c]` read so far.
+fn is_c_table(name: String) bool {
+    return name == "c" || name.starts_with("c.")
+}
+
+fn start_c(
+    name: String,
+    src: diag::Source,
+    at: u32,
+    targets: ?Targets,
+    earlier: []Clines,
+    diags: mut diag::DiagnosticList,
+) bool {
+    for other in earlier {
+        if other.table == name {
+            diags->add(
+                src,
+                at,
+                "manifest-key",
+                "`[${name}]` is already given",
+                "combine its lines in the first table, with one list each for `sources` and `libs`",
+            )
+            return false
+        }
+    }
+    if name == "c" {
+        return true
+    }
+    let word: String = name[2..]
+    if targets == null {
+        var example = ""
+        for t in target::ALL {
+            if target::matches_word(word, t) {
+                example = ", as `targets = [\"${t}\"]`"
+                break
+            }
+        }
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "`[${name}]` selects C by target, but the package has no `targets` line",
+            "list the package's targets above every table${example}, or use `[c]` for every target",
+        )
+        return false
+    }
+    if target::lists_word(word, targets.written) {
+        return true
+    }
+    var fix = "use an OS or an exact target from `targets`, or remove this table"
+    if word == "unix" || word == "posix" {
+        fix = "write a table for each OS you mean, as `[c.linux]` and `[c.macos]`"
+    } else {
+        let meant: List<target::Target> = target::targets_meant(word)
+        if meant.len() > 0 && !target::matches_word(word, meant[0]) {
+            if meant.len() > 1 && meant[0].os == meant[1].os {
+                fix = "write `[c.${meant[0].os.word()}]` and list the targets you mean in `targets`"
+            } else {
+                fix = "write a table per target, as `[c.${meant[0]}]`, and list those targets in `targets`"
+            }
+        }
+    }
+    diags->add(
+        src,
+        at,
+        "manifest-key",
+        "`[${name}]` matches none of the package's `targets`",
+        own fix,
+    )
+    return false
+}
+
+fn (c: Clines).applies(t: ?target::Target) bool {
+    return c.table == "c" || (t != null && target::matches_word(c.table[2..], t))
+}
+
+// Check every known target, not just the one being built. Report a pair only once, even where it
+// overlaps on both architectures.
+fn check_c_sources(
+    tables: []Clines,
+    targets: []target::Target,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) {
+    for i, table in tables {
+        for other in tables[..<i] {
+            var overlap = false
+            for t in targets {
+                if table.applies(t) && other.applies(t) {
+                    overlap = true
+                    break
+                }
+            }
+            if !overlap {
+                continue
+            }
+            for x in table.sources {
+                for y in other.sources {
+                    if x.value == y.value {
+                        diags->add(
+                            src,
+                            x.at,
+                            "manifest-value",
+                            "`[${other.table}]` and `[${table.table}]` select `${x.value}` for the same target",
+                            "list this source in only one of the two tables",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The lines of one C table read so far.
 struct Clines {
+    table: String,
     libs: List<Citem> = List<Citem>.new(),
     sources: List<Citem> = List<Citem>.new(),
     // Whether `libs` and `sources` were given, each.
@@ -990,7 +1119,7 @@ fn (c: mut Clines)->line(
 ) {
     let is_libs: bool = key == "libs"
     if !is_libs && key != "sources" {
-        unknown_c(src, at, key, mut diags)
+        unknown_c(src, at, c.table, key, mut diags)
         return
     }
     if (is_libs && c.given_libs) || (!is_libs && c.given_sources) {
@@ -1069,7 +1198,13 @@ struct Known {
 
 // Reports `key`, which `[c]` doesn't have: a compiler's flags, defines and include paths are the
 // package's C to say, in a wrapper file.
-fn unknown_c(src: diag::Source, at: u32, key: String, diags: mut diag::DiagnosticList) {
+fn unknown_c(
+    src: diag::Source,
+    at: u32,
+    table: String,
+    key: String,
+    diags: mut diag::DiagnosticList,
+) {
     let wrapper = "a `#define` goes in a wrapper, as `vendor/crc_build.c`, of `#define NDEBUG` and the rest, then `#include \"crc.c\"`, listed in `sources` in place of `vendor/crc.c`; the optimisation and the sanitizer are the build's, `--release` and `--sanitize`"
     let known: [4]Known = [
         Known{
@@ -1100,7 +1235,7 @@ fn unknown_c(src: diag::Source, at: u32, key: String, diags: mut diag::Diagnosti
                     src,
                     at,
                     "manifest-key",
-                    "`[c]` has no `${key}`: ${k.message}",
+                    "`[${table}]` has no `${key}`: ${k.message}",
                     k.fix.clone(),
                 )
                 return
@@ -1111,7 +1246,7 @@ fn unknown_c(src: diag::Source, at: u32, key: String, diags: mut diag::Diagnosti
         src,
         at,
         "manifest-key",
-        "`[c]` has no key `${key}`: it lists `libs`, the C libraries to link, and `sources`, the C files to compile",
+        "`[${table}]` has no key `${key}`: it lists `libs`, the C libraries to link, and `sources`, the C files to compile",
         "remove the line",
     )
 }

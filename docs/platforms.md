@@ -217,6 +217,8 @@ targets = ["macos-arm64"]
 - `--target` with a target the line leaves out is an error (`package-target`). Add the target to the line if the package works there.
 - A dependency must be for every target your package lists, or, if your package has no line, for the one being built. If its own `targets` leaves one out, the error (`package-target`) names both lines. A dependency without the line is accepted, and a name in its line that this `kova` doesn't know is ignored.
 
+To compile or link [C](c-abi.md#linking) for only some targets, give a `targets` line and use an OS or an exact target from that line: `[c.linux]` adds to `[c]` for both Linux architectures if listed, `[c.linux-arm64]` only for arm64. Write `[c.macos]`, not `[c.darwin]`. There is no `[c.unix]` or `[c.arm64]`: list each OS or exact target separately. A table for a target known only to a newer compiler is ignored when you use that package as a dependency.
+
 ## Building
 
 ```sh
