@@ -2,7 +2,6 @@
 //! workspace; only the emitted fragments own image data.
 
 import std
-import std::hex
 import std::mem
 import kova_compiler::abi
 import kova_compiler::c_table
@@ -28,8 +27,6 @@ pub struct NativeSettings {
     pub plan: core::PlanSettings,
     pub checked_heap: bool,
     pub literal_switches: bool,
-    pub record_graphs: bool = false,
-    pub record_transport: bool = false,
     // Require call sites in named trace frames to carry a line.
     pub verify_trace_lines: bool = false,
     pub verify_lowered: bool = false,
@@ -93,17 +90,10 @@ pub enum NativeFault implements std::Error {
 
 const STARTUP: u32 = u32.MAX
 
-pub struct NativeTransport {
-    pub key: String,
-    pub translated: List<u8>,
-    pub physical: List<u8>,
-}
-
 pub struct NativePipeline {
     hosted: bool = false,
     recorder: ?GraphRecorder = null,
     physical: core::Graph,
-    transported: List<NativeTransport>,
     plan: core::Plan,
     lower: core::BodyLowering,
     native: NativeBackend,
@@ -115,22 +105,9 @@ pub struct NativePipeline {
     stored: ?StoredCode = null,
 }
 
-pub enum NativeEvent {
-    Verified {
-        key: String,
-        parts: core::VerifiedParts,
-    },
-    Packed {
-        scope: String,
-        spelling: String,
-    },
-}
-
 struct NativeBackend {
     ir: ?llvm::Module = null,
     verify_lowered: bool = false,
-    events: List<NativeEvent> = List<NativeEvent>.new(),
-    record_graphs: bool = false,
     inputs: core::VerifyInputs,
     bindings: core::Bindings,
     // The names of the definitions made, where what each unit read is kept.
@@ -205,7 +182,6 @@ struct WrittenStart {
 pub fn NativePipeline.new(width: target::Width) NativePipeline {
     return NativePipeline{
         physical: core::Graph.new(width),
-        transported: List<NativeTransport>.new(),
         plan: core::Plan.new(width),
         lower: core::BodyLowering.new(width),
         native: NativeBackend.new(width),
@@ -236,14 +212,6 @@ pub fn (w: NativePipeline).image_plan() core::Plan in w {
     return w.plan
 }
 
-pub fn (w: NativePipeline).event_rows() []NativeEvent in w {
-    return w.native.events
-}
-
-pub fn (w: NativePipeline).transport_rows() []NativeTransport in w {
-    return w.transported
-}
-
 // Freshly emit a written program. There is no replay or cache. Receipts can request release
 // selection without optimising the graph. When checking used an installed pack, pass that same pack
 // here.
@@ -271,8 +239,7 @@ pub fn (w: mut NativePipeline)->written(
     if gap != null {
         return NativeFault.Refused{ row: STARTUP, reason: gap.clone() }
     }
-    w.transported->clear()
-    w.native->begin_image(settings.record_graphs, settings)
+    w.native->begin_image(settings)
     let displays: List<core::DisplayJob> = w.plan.display_jobs()
     if pack != null && displays.len() != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "generated display with a written pack" }
@@ -333,7 +300,7 @@ fn (w: mut NativePipeline)->compile_entries(
         }
         let f: checked::Function = planned_function(w.plan, m, job.function)
         if pack != null && !job.dev_operator {
-            let hit: bool = w.native->request_pack(pack, core::BindingSpace.Private, row, mut out)
+            let hit: bool = w.native.request_pack(pack, core::BindingSpace.Private, row, mut out)
             if hit != (f.pack_flags != null) {
                 return NativeFault.Refused{
                     row: row,
@@ -364,7 +331,7 @@ fn (w: mut NativePipeline)->compile_rest(
         try w->compile_c_entry(m, pack, i, mut out)
     }
     for i in 0..<w.plan.closure_count() {
-        if pack != null && w.native->request_pack(pack, core::BindingSpace.Closures, i, mut out) {
+        if pack != null && w.native.request_pack(pack, core::BindingSpace.Closures, i, mut out) {
             continue
         }
         try w->compile_closure(m, settings, targets, i, mut out)
@@ -380,7 +347,7 @@ fn (w: mut NativePipeline)->compile_rest(
     }
     for k in 0..<w.plan.key_count() {
         let row: u32 = w.plan.key_base() + u32(k)
-        if pack != null && w.native->request_pack(pack, core::BindingSpace.Private, row, mut out) {
+        if pack != null && w.native.request_pack(pack, core::BindingSpace.Private, row, mut out) {
             continue
         }
         try w->compile_key(m, settings, targets, k, mut out)
@@ -702,27 +669,6 @@ fn (w: mut NativePipeline)->compile_private(
         pack,
         mut out,
     )
-    if settings.record_transport {
-        let calls: core::Prototypes = w.lower.call_prototypes()
-        let translated: List<u8> = (
-            w.lower
-            .verified_graph()
-            .transport_graph_part(payloads, w.plan, logical, calls)
-        )
-        let physical: List<u8> = w.physical.transport_graph_part(
-            payloads,
-            w.plan,
-            w.plan.physical_shape(logical),
-            calls,
-        )
-        w.transported->push(
-            NativeTransport{
-                key: String.over(text).clone(),
-                translated: own translated,
-                physical: own physical,
-            },
-        )
-    }
     w.physical->reset()
 }
 
@@ -888,14 +834,12 @@ fn (w: mut NativePipeline)->plan_image(
     }
 }
 
-fn (b: mut NativeBackend)->begin_image(record_graphs: bool, settings: NativeSettings) {
-    b.events->clear()
+fn (b: mut NativeBackend)->begin_image(settings: NativeSettings) {
     b.ir = null
     let rules: ?mir::Rules = settings.rules()
     if settings.llvm && rules != null {
         b.ir = llvm::Module.new(rules.convention)
     }
-    b.record_graphs = record_graphs
     b.inputs->reset()
     b.inputs.rules.trace_lines = settings.verify_trace_lines || settings.verify_lowered
     b.verify_lowered = settings.verify_lowered
@@ -978,7 +922,7 @@ fn (out: mut ImageBuild)->request_probe_pack(pack: std_assets::Pack, scope: []u8
     return hit
 }
 
-fn (b: mut NativeBackend)->request_pack(
+fn (b: NativeBackend).request_pack(
     pack: std_assets::Pack,
     space: core::BindingSpace,
     row: u32,
@@ -987,16 +931,7 @@ fn (b: mut NativeBackend)->request_pack(
     let name: core::BindingName = b.bindings.name(space, row)
     let scope: []u8 = b.bindings.text_of(name.scope)
     let spelling: []u8 = b.bindings.text_of(name.spelling)
-    let hit: bool = out->request_probe_pack(pack, scope, spelling)
-    if hit && b.record_graphs {
-        b.events->push(
-            NativeEvent.Packed{
-                scope: String.over(scope).clone(),
-                spelling: String.over(spelling).clone(),
-            },
-        )
-    }
-    return hit
+    return out->request_probe_pack(pack, scope, spelling)
 }
 
 fn (b: mut NativeBackend)->emit_startup(
@@ -1165,7 +1100,7 @@ fn (b: mut NativeBackend)->compile_verified(
     let shape: core::Shape = b.inputs.shapes.shape(id)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     if b.ir != null {
-        return try b->emit_verified_core(g, payloads, id, space, row, key, mut out)
+        return try b->emit_verified_core(g, payloads, id, space, row, mut out)
     }
     let optimise: ?core::Config = out.optimise
     if optimise != null {
@@ -1224,7 +1159,7 @@ fn (b: mut NativeBackend)->compile_verified(
             }
             // Callers still need the verified leaf for inlining, even when the pack supplies the
             // out-of-line definition.
-            if pack != null && b->request_pack(pack, space, row, mut out) {
+            if pack != null && b.request_pack(pack, space, row, mut out) {
                 return
             }
             if kept != null {
@@ -1243,7 +1178,7 @@ fn (b: mut NativeBackend)->compile_verified(
             out->note_inlined(g, payloads)
             let edited: bool = try b->inline_operators(mut work, shape, sig, mut out)
             if edited {
-                try b->emit_verified_core(work.graph, work.payloads, id, space, row, key, mut out)
+                try b->emit_verified_core(work.graph, work.payloads, id, space, row, mut out)
                 return
             }
         } else if out.demand.recorder != null && out.demand.recorder.operators && body != null {
@@ -1259,7 +1194,7 @@ fn (b: mut NativeBackend)->compile_verified(
                 out.demand.recorder->skip(body, pass)
             }
         }
-        try b->emit_verified_core(g, payloads, id, space, row, key, mut out)
+        try b->emit_verified_core(g, payloads, id, space, row, mut out)
     }
 }
 
@@ -1368,7 +1303,6 @@ fn (b: mut NativeBackend)->emit_verified_core(
     id: u32,
     space: core::BindingSpace,
     row: u32,
-    key: ?[]u8,
     out: mut ImageBuild,
 ) !NativeFault {
     if out.pack_passes == null || row == STARTUP {
@@ -1378,9 +1312,9 @@ fn (b: mut NativeBackend)->emit_verified_core(
         } else {
             effort = Effort.Least
         }
-        return try b->emit_selected(g, payloads, id, space, row, key, effort, mut out)
+        return try b->emit_selected(g, payloads, id, space, row, effort, mut out)
     }
-    var work: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+    var work: ReleaseJob = release_job(g, payloads, b.inputs, id, row, null)
     try b->optimise_packed(mut work, space, mut out)
     let entry: bool = space == core::BindingSpace.Private && usize(row) < out.packed_fragments.len()
     if entry {
@@ -1408,7 +1342,6 @@ fn (b: mut NativeBackend)->emit_selected(
     id: u32,
     space: core::BindingSpace,
     row: u32,
-    key: ?[]u8,
     effort: Effort,
     out: mut ImageBuild,
 ) !NativeFault {
@@ -1453,18 +1386,6 @@ fn (b: mut NativeBackend)->emit_selected(
         let visible: bool = exported || row == STARTUP || String.over(scope) == "core test"
         b.ir->body(g, payloads, b.inputs, b.index, b.bindings, id, scope, name, visible, exported)
         return
-    }
-    if b.record_graphs {
-        let body: String
-        if key == null {
-            body = "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(scope)}:${hex::encode(name)}"
-        } else if key.len() == 0 {
-            body = ""
-        } else {
-            body = "${String.over(key)}\tbase"
-        }
-        let parts: core::VerifiedParts = g.native_verified_parts(payloads, b.inputs, id, b.index)
-        b.events->push(NativeEvent.Verified{ key: own body, parts: own parts })
     }
     // Cold path: selection consumes the very graph just verified above.
     note_product(mut b.products, scope, name)
@@ -1584,7 +1505,7 @@ fn (w: mut NativePipeline)->compile_c_entry(
     row: u32,
     result: mut ImageBuild,
 ) !NativeFault {
-    if pack != null && w.native->request_pack(pack, core::BindingSpace.Callbacks, row, mut result) {
+    if pack != null && w.native.request_pack(pack, core::BindingSpace.Callbacks, row, mut result) {
         return
     }
     let reader: cells::Reader = cells::Reader.begin()
