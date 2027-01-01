@@ -10,24 +10,30 @@ import kova_compiler::tables
 
 // The functions written on each type, by the job that has one.
 struct Methods {
-    jobs: Map<String, usize>,
+    jobs: Map<MethodKey, usize> = Map<MethodKey, usize>.new(),
+}
+
+struct MethodKey implements std::Hash, std::Equality {
+    owner: u32,
+    short: String,
+    twin: bool,
 }
 
 fn (m: Methods).of(owner: u32, short: String) ?usize {
     cells::Question.Method.ask(u64(owner), short)
-    return m.jobs.get("${owner}:${short}")
+    return m.jobs.get(MethodKey{ owner: owner, short: short, twin: false })
 }
 
 // The one for a writable receiver, where a pair is written as one.
 fn (m: Methods).writable(owner: u32, short: String) ?usize {
-    return m.jobs.get("${owner}->${short}")
+    return m.jobs.get(MethodKey{ owner: owner, short: short, twin: true })
 }
 
 // Index the admitted, written methods, not the function's short name alone. Body-less interface
 // members are collected separately and cannot satisfy one another. The job gives the method's
 // source even in another file of the module.
 fn interface_method_index(jobs: []PackageJob, units: []tables::Unit) Methods {
-    var out = Map<String, usize>.new()
+    var out = Methods{ .. }
     for j, job in jobs {
         let c: ?tables::Callee = job.callee
         if c == null || c.owner == null {
@@ -37,21 +43,16 @@ fn interface_method_index(jobs: []PackageJob, units: []tables::Unit) Methods {
         match d {
             ast::Decl.Func => {
                 if d.value.operator == null {
-                    let key: String
-                    if c.twin {
-                        key = "${c.owner}->${c.short}"
-                    } else {
-                        key = "${c.owner}:${c.short}"
-                    }
-                    if !out.contains(key) {
-                        out->put(own key, j)
+                    let key = MethodKey{ owner: c.owner, short: c.short.clone(), twin: c.twin }
+                    if !out.jobs.contains(key) {
+                        out.jobs->put(own key, j)
                     }
                 }
             }
             _ => {}
         }
     }
-    return Methods{ jobs: own out }
+    return out
 }
 
 fn (methods: Methods).method_for_mark(owner: u32, want: tables::PublishedSignature) ?usize {
@@ -224,8 +225,11 @@ fn check_package_interfaces(
     } else {
         whole = units
     }
+    // Wire validation adds interface slots, not written jobs. Both passes see the same methods.
+    let methods: Methods = interface_method_index(signatures.functions.jobs, units)
     let wire: ?tables::CheckGap = try validate_wire(
         declaring,
+        methods,
         whole,
         first,
         at,
@@ -243,6 +247,7 @@ fn check_package_interfaces(
     var marks = tables::InterfaceMarks{ .. }
     var result: tables::CheckedInterfaces = try package_conformance(
         declaring,
+        methods,
         units,
         first,
         at,
@@ -290,6 +295,7 @@ fn unhandled(name: own String, src: diag::Source, at: u32) tables::CheckGap {
 
 fn package_conformance(
     declaring: cells::Declarations,
+    methods: Methods,
     units: []tables::Unit,
     first: u32,
     at: []tables::DeclAt,
@@ -304,148 +310,147 @@ fn package_conformance(
     initial: own tables::CheckedInterfaces,
 ) tables::CheckedInterfaces!tables::RowError {
     var out: tables::CheckedInterfaces = own initial
-    let methods: Methods = interface_method_index(jobs, units)
     for j, a in at {
         let head: Head = Head.of(units, a.unit, a.index)
         let owner: u32 = first + u32(j)
-        let row: tables::TypeRow = types.row(owner).clone()
         let src: diag::Source = head.src(units)
-        for n, k in row.implemented {
-            // An interface's list is what it extends.
-            if row.iface != null {
-                break
-            }
-            let line: tables::Path = row.implements_at[n]
-            let on = tables::Target.Iface{ index: k }
-            let iface: String = types.line_name(on, row)
-            var needed = List<tables::LineNeed>.new()
-            var complete = true
-            let slots: ?List<tables::InterfaceMember> = full.get(k)
-            let home: ?u32 = types.row(k).src.declaration_unit()
-            let library: ?tables::Prefix = types.installed()
-            if k < first && library != null {
-                let wire: ?tables::ObjectRef = row.wire
-                if wire != null {
-                    let written: tables::Wire = out.wires[usize(wire.id)]
-                    // The display spelling drops `serde::` inside a module named `serde`.
-                    let name: String = types.row(k).name
-                    if (
-                        (name == "serde::Serialize" && written.serialize)
-                        || (name == "serde::Deserialize" && written.deserialize)
-                    ) {
-                        continue
+        // Only checking implemented members can grow the store under this row. An interface's list
+        // is what it extends.
+        if types.row(owner).implemented.len() != 0 && types.row(owner).iface == null {
+            let row: tables::TypeRow = types.row(owner).clone()
+            for n, k in row.implemented {
+                let line: tables::Path = row.implements_at[n]
+                let on = tables::Target.Iface{ index: k }
+                let iface: String = types.line_name(on, row)
+                var needed = List<tables::LineNeed>.new()
+                var complete = true
+                let slots: ?List<tables::InterfaceMember> = full.get(k)
+                let home: ?u32 = types.row(k).src.declaration_unit()
+                let library: ?tables::Prefix = types.installed()
+                if k < first && library != null {
+                    let wire: ?tables::ObjectRef = row.wire
+                    if wire != null {
+                        let written: tables::Wire = out.wires[usize(wire.id)]
+                        // The display spelling drops `serde::` inside a module named `serde`.
+                        let name: String = types.row(k).name
+                        if (
+                            (name == "serde::Serialize" && written.serialize)
+                            || (name == "serde::Deserialize" && written.deserialize)
+                        ) {
+                            continue
+                        }
                     }
-                }
-                let installed: tables::InstalledMembers = try library.conformance_slots(
-                    k,
-                    types.row(k).iface,
-                )
-                for sig in installed.slots {
-                    types->demand_signature_types(sig.callee.types)
-                    try types.prefix_status()
-                    let want: tables::PublishedSignature = sig.callee.conformance_shape()
-                    let found: ?usize = methods.method_for_mark(owner, want)
-                    let job: ?PackageJob
-                    if found == null {
-                        complete = false
-                        job = null
-                    } else {
-                        job = jobs[found].clone()
-                    }
-                    check_interface_member(
-                        units,
-                        src,
-                        owner,
-                        row,
-                        line,
-                        installed.src,
-                        sig.header,
-                        want,
-                        job,
-                        iface,
-                        mut needed,
-                        mut types,
-                        mut out.fixed_by,
-                        mut diags,
+                    let installed: tables::InstalledMembers = try library.conformance_slots(
+                        k,
+                        types.row(k).iface,
                     )
-                    if job != null {
-                        if sig.callee.must_use {
-                            marks.must_use->add(job.slot)
+                    for sig in installed.slots {
+                        types->demand_signature_types(sig.callee.types)
+                        try types.prefix_status()
+                        let want: tables::PublishedSignature = sig.callee.conformance_shape()
+                        let found: ?usize = methods.method_for_mark(owner, want)
+                        let job: ?PackageJob
+                        if found == null {
+                            complete = false
+                            job = null
+                        } else {
+                            job = jobs[found].clone()
                         }
-                        if sig.callee.reader_read {
-                            marks.reader_read->add(job.slot)
+                        check_interface_member(
+                            units,
+                            src,
+                            owner,
+                            row,
+                            line,
+                            installed.src,
+                            sig.header,
+                            want,
+                            job,
+                            iface,
+                            mut needed,
+                            mut types,
+                            mut out.fixed_by,
+                            mut diags,
+                        )
+                        if job != null {
+                            if sig.callee.must_use {
+                                marks.must_use->add(job.slot)
+                            }
+                            if sig.callee.reader_read {
+                                marks.reader_read->add(job.slot)
+                            }
                         }
+                    }
+                    if complete {
+                        line_exact(src, types, row, on, needed, null, mut diags)
+                    }
+                    continue
+                }
+                if slots == null || home == null {
+                    // An omitted interface cannot be treated as empty.
+                    let gap: tables::CheckGap = unhandled(
+                        "interfaces:interfaceSigs",
+                        src,
+                        line.start.at(),
+                    )
+                    if inventory->stop(gap, "interface conformance and dependent checks") {
+                        out.gap = gap.clone()
+                        return out
+                    }
+                    continue
+                }
+                for on_value in [true, false] {
+                    for slot in slots {
+                        if slot.sig.on_value != on_value {
+                            continue
+                        }
+                        let found: ?usize = methods.method_for_mark(owner, slot.sig)
+                        if found != null && declared.name_files.len() != 0 {
+                            out.implementations->push([
+                                jobs[found].slot,
+                                slot.unit,
+                                slot.decl.name.start,
+                            ])
+                        }
+                        if found != null && slot.reader_read {
+                            marks.must_use->add(jobs[found].slot)
+                            marks.reader_read->add(jobs[found].slot)
+                        }
+                        let job: ?PackageJob
+                        if found == null {
+                            complete = false
+                            job = null
+                        } else {
+                            job = jobs[found].clone()
+                        }
+                        check_interface_member(
+                            units,
+                            src,
+                            owner,
+                            row,
+                            line,
+                            units[usize(slot.unit)].src,
+                            ast::FnHeader.of(slot.decl, units[usize(slot.unit)].src),
+                            slot.sig,
+                            job,
+                            iface,
+                            mut needed,
+                            mut types,
+                            mut out.fixed_by,
+                            mut diags,
+                        )
                     }
                 }
                 if complete {
                     line_exact(src, types, row, on, needed, null, mut diags)
                 }
-                continue
-            }
-            if slots == null || home == null {
-                // An omitted interface cannot be treated as empty.
-                let gap: tables::CheckGap = unhandled(
-                    "interfaces:interfaceSigs",
-                    src,
-                    line.start.at(),
-                )
-                if inventory->stop(gap, "interface conformance and dependent checks") {
-                    out.gap = gap.clone()
-                    return out
-                }
-                continue
-            }
-            for on_value in [true, false] {
-                for slot in slots {
-                    if slot.sig.on_value != on_value {
-                        continue
-                    }
-                    let found: ?usize = methods.method_for_mark(owner, slot.sig)
-                    if found != null && declared.name_files.len() != 0 {
-                        out.implementations->push([
-                            jobs[found].slot,
-                            slot.unit,
-                            slot.decl.name.start,
-                        ])
-                    }
-                    if found != null && slot.reader_read {
-                        marks.must_use->add(jobs[found].slot)
-                        marks.reader_read->add(jobs[found].slot)
-                    }
-                    let job: ?PackageJob
-                    if found == null {
-                        complete = false
-                        job = null
-                    } else {
-                        job = jobs[found].clone()
-                    }
-                    check_interface_member(
-                        units,
-                        src,
-                        owner,
-                        row,
-                        line,
-                        units[usize(slot.unit)].src,
-                        ast::FnHeader.of(slot.decl, units[usize(slot.unit)].src),
-                        slot.sig,
-                        job,
-                        iface,
-                        mut needed,
-                        mut types,
-                        mut out.fixed_by,
-                        mut diags,
-                    )
-                }
-            }
-            if complete {
-                line_exact(src, types, row, on, needed, null, mut diags)
             }
         }
         let gap: ?tables::CheckGap = check_compiler_requirements(
             units,
             src,
             owner,
-            row,
+            types.row(owner),
             jobs,
             methods,
             types,
@@ -1116,6 +1121,9 @@ fn comparison_job(
 ) ?usize {
     let t: checked::Type = checked::Type.of_named(owner)
     cells::Question.OperatorsOf.ask(u64(owner), "")
+    if operators.len() == 0 {
+        return null
+    }
     let k: ?usize = types.find_operator(operators, op, t, t)
     if k == null {
         return null
@@ -2457,10 +2465,15 @@ fn (c: mut Rules)->check_any_thread(
         let head: Head = Head.of(units, a.unit, a.index)
         let owner: u32 = first + u32(j)
         let src: diag::Source = head.src(units)
-        let row: tables::TypeRow = (try c->stored_type_at(owner)).clone()
-        if src.in_std || row.iface != null {
+        let declared: tables::TypeRow = try c->stored_type_at(owner)
+        if (
+            src.in_std
+            || declared.iface != null
+            || (declared.implemented.len() == 0 && (declared.std_ifaces & tables::ANY_THREAD) == 0)
+        ) {
             continue
         }
+        let row: tables::TypeRow = declared.clone()
         let name: String = tables::own_spelling(src, row.name)
         for n, iface in row.implemented {
             if ((try c->stored_type_at(iface)).std_ifaces & tables::ANY_THREAD) == 0 {
