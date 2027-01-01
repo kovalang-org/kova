@@ -21,6 +21,8 @@ pub struct Sections {
     calls: Calls,
     // Release locations share the paths in this body's data (or its arm64 code tail).
     compact_places: bool,
+    movable: bool = false,
+    lines: List<u8> = List<u8>.new(),
     paths: Map<String, u32>,
     tables: List<JumpTable>,
     // The body's frames (`image::Frame`), where the target's tables need them.
@@ -52,6 +54,7 @@ pub fn Sections.new() Sections {
         singles: Map<u64, u32>.new(),
         doubles: Map<u64, u32>.new(),
         vectors: Map<u64, u32>.new(),
+        ..
     }
 }
 
@@ -86,6 +89,8 @@ pub fn (s: mut Sections)->start(trace: bool) {
     s.fixups->clear()
     s.calls->start(trace)
     s.paths->clear()
+    s.lines->clear()
+    s.movable = false
     s.tables->clear()
     s.frames->clear()
     s.singles->clear()
@@ -170,7 +175,34 @@ pub fn (s: mut Sections)->text(text: []u8) u32 {
 
 // Writes a site's text to the data, at the offset it returns.
 fn (s: mut Sections)->site_text(p: core::Payloads, id: SiteId) u32 {
+    if s.movable {
+        let site: core::Site = p.site(id)
+        if site.line != 0 {
+            s->line_at(site.file.count + 1)
+        }
+    }
     return write_site(mut s.data, p, id)
+}
+
+fn (s: mut Sections)->line_at(offset: u32) {
+    s.lines->append(u32.to_little_endian(u32(s.data.len()) + offset))
+}
+
+fn (s: mut Sections)->note_data(p: core::Payloads, start: u32, count: u32) {
+    // An empty literal may have the same start as the next payload.
+    if s.movable && count != 0 {
+        let offset: ?u32 = p.line_text.get(start)
+        if offset != null {
+            s->line_at(offset)
+        }
+    }
+}
+
+fn (s: mut Sections)->location(p: core::Payloads, id: SiteId) u32 {
+    if s.compact_places {
+        return write_location(mut s.data, mut s.paths, true, p, id)
+    }
+    return s->site_text(p, id)
 }
 
 // A private call or a panic passes one address. PC tables and the checking heap need strings. A
@@ -411,7 +443,12 @@ fn (s: mut Sections)->finish(
             },
         )
     }
-    return add_fragment(mut out, sections, s.symbols, s.fixups)
+    let fragment: u32 = add_fragment(mut out, sections, s.symbols, s.fixups)
+    if s.movable {
+        let fields: image::Span = image_bytes(mut out, s.lines)
+        out.rows->line_fields(fragment, fields)
+    }
+    return fragment
 }
 
 // The fragment of a body whose code has one part and no tables: its own symbol starts at `start`,

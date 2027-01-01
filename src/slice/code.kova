@@ -46,10 +46,16 @@ pub struct StaleCode {
     pub types: List<bool>,
     // Whether it is gone, or is in another file now.
     pub gone: List<bool>,
+    pub moved: List<u32>,
 }
 
 // `places` has, by the index's rows, where each began, for those that code was made of.
-pub fn (p: Program).stale_code(found: Stale, texts: []diag::Source, places: []?u64) StaleCode {
+pub fn (p: Program).stale_code(
+    found: Stale,
+    texts: []diag::Source,
+    places: []?u64,
+    fixed: []bool,
+) StaleCode {
     let count = usize(p.old)
     var bodies = List<bool>.filled(count, false)
     for row in found.roots {
@@ -64,6 +70,7 @@ pub fn (p: Program).stale_code(found: Stale, texts: []diag::Source, places: []?u
             p.spoil(row, mut types)
         }
     }
+    var moved = List<u32>.new()
     var gone = List<bool>.filled(count, false)
     // Only edited or removed files can lose rows or have different code positions.
     for i, same in p.today {
@@ -86,17 +93,45 @@ pub fn (p: Program).stale_code(found: Stale, texts: []diag::Source, places: []?u
             let file: ?u32 = p.file_of(now)
             let place: ?u64 = places[usize(old)]
             if place != null && file != null {
-                if place_of(texts[usize(file)], p.row(now).start) != place {
+                let src: diag::Source = texts[usize(file)]
+                let d: index::Declaration = p.row(now)
+                let start: u64 = place_of(src, d.start)
+                if start == place || bodies[usize(old)] {
+                    continue
+                }
+                // Changes.of already made every changed head or body a root.
+                if fixed[usize(old)] || !fits_lines(src, d.end, place, start) {
                     bodies[usize(old)] = true
+                } else {
+                    if moved.len() == 0 {
+                        moved = List<u32>.filled(count, 0)
+                    }
+                    moved[usize(old)] = u32(start >> 32)
                 }
             }
         }
     }
-    var out = StaleCode{ bodies: own bodies, types: own types, gone: own gone }
+    var out = StaleCode{ bodies: own bodies, types: own types, gone: own gone, moved: own moved }
     if out.types.contains(true) {
         p.spread_types(mut out)
     }
     return out
+}
+
+// The same bytes starting in the same column preserve every column. A single decimal width across
+// both ranges lets the loader change the digits without moving any data.
+fn fits_lines(src: diag::Source, end: u32, before: u64, now: u64) bool {
+    if u32.wrap(before) != u32.wrap(now) {
+        return false
+    }
+    let first: u64 = before >> 32
+    let today: u64 = now >> 32
+    let extra = u64(src.line_col(end).line) - today
+    var limit: u64 = 10
+    for first >= limit && today >= limit {
+        limit *= 10
+    }
+    return first + extra < limit && today + extra < limit
 }
 
 // Adds types of today that prove to differ, of those that the index has. Gives whether any was

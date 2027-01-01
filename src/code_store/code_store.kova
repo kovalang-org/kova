@@ -54,6 +54,7 @@ const THERE: u64 = 32
 // The same, and after the number the size of a patch: what is other in this code. The rest is as it
 // is there.
 const PATCHED: u64 = 64
+const MOVABLE: u64 = 128
 // Fewer bytes that are the same don't end a stretch of a patch, as each has two numbers of its own.
 const PATCH_GAP: usize = 4
 
@@ -73,6 +74,7 @@ pub struct Made {
     pub row: u32 = u32.MAX,
     // Where that begins, as `slice::place_of` tells it.
     pub place: u64 = 0,
+    pub movable: bool = false,
     // It is the function at `row` itself, so a build can ask for it. The rest is only made with
     // what names it.
     pub asked: bool = false,
@@ -100,6 +102,8 @@ struct Definition {
 pub struct Store implements image::StoredNames {
     // Linking may add names that no saved packet can refer to.
     saved_names: usize = 0,
+    // New starting line by old declaration; zero for an unchanged binding.
+    pub moved: List<u32> = List<u32>.new(),
     lazy: bool = false,
     room: [4]usize = [0, 0, 0, 0],
     keys: bool = false,
@@ -281,6 +285,7 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
         let made = Made{
             row: row_of(row),
             place: place,
+            movable: (flags & MOVABLE) != 0,
             asked: (flags & ASKED) != 0,
             source: source_of(flags),
             raw_pointer: (flags & RAW) != 0,
@@ -343,9 +348,20 @@ pub fn (s: Store).whole() ?reuse::File in s {
     return null
 }
 
-// Whether the code of definition `at` is in the whole file, be it this one's or that below.
+pub fn (s: Store).new_line(at: u32) u32 {
+    let row = usize(s.definitions[usize(at)].made.row)
+    if row < s.moved.len() {
+        return s.moved[row]
+    }
+    return 0
+}
+
+// Whether a link or saved file can use the whole file's bytes without loading the definition.
 pub fn (s: Store).is_whole(at: u32) bool {
-    return s.below == null || usize(s.definitions[usize(at)].item) < s.below.items
+    return (
+        s.new_line(at) == 0
+        && (s.below == null || usize(s.definitions[usize(at)].item) < s.below.items)
+    )
 }
 
 // Each direct link has to place these definitions again, even for a patch of just a few bytes.
@@ -397,6 +413,7 @@ pub fn (s: Store).name_of(at: u32) u32 {
 // definitions fit the index, not while decoding a whole file and each overlay.
 pub struct Rows {
     pub places: List<?u64> = List<?u64>.new(),
+    pub fixed: List<bool> = List<bool>.new(),
     pub asked: Asked = Asked{ .. },
 }
 
@@ -409,6 +426,7 @@ pub struct Asked {
 pub fn (s: Store).rows(count: usize) Rows {
     var rows = Rows{
         places: List<?u64>.filled(count, null),
+        fixed: List<bool>.filled(count, false),
         asked: Asked{
             last: List<u32>.filled(count, index::NONE),
             previous: List<u32>.filled(s.count(), index::NONE),
@@ -419,6 +437,11 @@ pub fn (s: Store).rows(count: usize) Rows {
             continue
         }
         let row = usize(d.made.row)
+        // Every definition from this declaration must be safe to move, including specializations,
+        // outlines and operator mentions without standalone code.
+        if !d.made.movable || (rows.places[row] != null && rows.places[row] != d.made.place) {
+            rows.fixed[row] = true
+        }
         rows.places[row] = d.made.place
         if d.made.asked {
             rows.asked.previous[i] = rows.asked.last[row]
@@ -693,7 +716,9 @@ pub fn (l: mut Loader)->append(
     if d.from == d.end {
         return image::WireError.BadWire
     }
+    let line: u32 = s.new_line(at)
     l.cache.limit = s.saved_names
+    l.cache.keep_lines = true
     let item: []u8
     if s.below == null {
         if s.lazy && !l.verified.contains(d.item) {
@@ -716,13 +741,13 @@ pub fn (l: mut Loader)->append(
         l.patched->clear()
         l.patched->append(there[usize(was.from)..<usize(was.end)])
         try patch(mut l.patched, bytes)
-        try read_code(l.patched, s, mut l.cache, 0, mut out)
+        try read_code(l.patched, s, mut l.cache, 0, line, d.made.place, mut out)
     } else {
         var start: usize = 0
         if out.rows.view_file() != null {
             start = file.item_span(s.first + CODE, usize(d.item))[0] + usize(d.from)
         }
-        try read_code(bytes, s, mut l.cache, start, mut out)
+        try read_code(bytes, s, mut l.cache, start, line, d.made.place, mut out)
     }
 }
 
@@ -731,6 +756,8 @@ fn read_code(
     s: Store,
     cache: mut image::NameCache,
     start: usize,
+    line: u32,
+    place: u64,
     out: mut image::Packet<image::Image>,
 ) !image::WireError {
     var at: usize = 0
@@ -744,7 +771,10 @@ fn read_code(
     if at != bytes.len() {
         return image::WireError.BadWire
     }
-    if s.keys {
+    if line != 0 {
+        // A saved test digest or pin would still describe the earlier bytes.
+        try image::move_lines(mut out, u32(place >> 32), line)
+    } else if s.keys {
         var key = [32]u8.filled(0)
         key[..] = bytes[..<32]
         let size: u32 = u32.from_little_endian(bytes[32..<36])
@@ -838,6 +868,7 @@ fn (b: Base).says(at: u32, made: Made, types: []u32, links: []u32) bool {
     if (
         b.row(was.row) != made.row
         || was.place != made.place
+        || was.movable != made.movable
         || was.asked != made.asked
         || was.source != made.source
         || was.raw_pointer != made.raw_pointer
@@ -1054,6 +1085,9 @@ fn (d: mut Draft)->put(name: u32, made: Made, all: []u32, there: ?u32, size: usi
         Source.Here => {}
         Source.Pack => flags |= FROM_PACK
         Source.Anew => flags |= ANEW
+    }
+    if made.movable {
+        flags |= MOVABLE
     }
     if made.raw_pointer {
         flags |= RAW

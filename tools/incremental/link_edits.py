@@ -53,8 +53,14 @@ def sources(rng, count):
     for side in ('left', 'right'):
         files[f'{side}/steps.kova'] = '\n'.join(
             f'pub fn step_{i}(x: u8) u8 {{\n    return (x ^ {rng.randrange(1, 127)}) +% {i + 1}\n}}\n'
-            for i in range(32))
+            for i in range(2 if side == 'left' else 0, 32))
     files['calls/apply.kova'] = 'pub fn apply(x: u8, f: fn(u8) u8) u8 {\n    return f(x)\n}\n'
+    # Identical bodies with distinct check sites, both reached on the first move.
+    def step(i, add):
+        return f'pub fn step_{i}(x: u8) u8 {{\n    return (x & 15) + {add}\n}}\n'
+
+    pair = [step(0, 1), step(1, 1)]
+    files['left/pair.kova'] = '// move\n' * 11 + '\n'.join(pair)
     before, after = 23, 57
     calls = [('left', 1, False), ('right', 1, True)]
     bias = 12
@@ -101,6 +107,21 @@ def sources(rng, count):
         lines += [f'    return y ^ {after}', '}', '']
         files['calls/run.kova'] = '\n'.join(lines)
         yield files.copy()
+        if j % 32 == 7:
+            # Undo repeated moves without changing calls, then swap the declarations, move
+            # one to another file and change its body as it comes back.
+            for n in (12, 13, 14, 13, 12):
+                files['left/pair.kova'] = '// move\n' * n + '\n'.join(pair)
+                yield files.copy()
+            files['left/pair.kova'] = '// move\n' * 12 + '\n'.join(reversed(pair))
+            yield files.copy()
+            files['left/other.kova'] = pair[0]
+            files['left/pair.kova'] = pair[1]
+            yield files.copy()
+            pair[0] = step(0, rng.randrange(2, 16))
+            files['left/other.kova'] = '// Empty.\n'
+            files['left/pair.kova'] = '// move\n' * 11 + '\n'.join(pair)
+            yield files.copy()
 
 
 def growing():
@@ -271,8 +292,41 @@ def switch_and_merge(root, compiler):
             assert run(command, False) == run(command, True), (stage, command)
 
 
+def line_fields(root, compiler):
+    # A comment moves the call and panic but not the literal that looks like a site.
+    src = root / 'src'
+    src.mkdir(parents=True)
+    (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
+    (src / 'main.kova').write_text('fn main() {\n    call()\n}\n\n// ' + 'a' * 70000 + '\n')
+    env = dict(HOME=str(root), PATH='/usr/bin:/bin', KOVA_INTERNAL_REUSE_REPORT='1')
+    product = root / 'kova-out/dev/demo'
+    for n in (12, 13, 7, 8, 7, 9, 97, 98, 97, 100, 101, 997, 998, 997, 1001, 1002, 12):
+        (src / 'calls.kova').write_text('// move\n' * n + '''fn call() {
+    fail(1)
+}
+
+fn fail(n: u8) {
+    if n == 1 {
+        panic("src/calls.kova:19:9")
+    }
+}
+''')
+        outputs = []
+        for flags in ([], ['--no-cache']):
+            build = subprocess.run([compiler, 'build', *flags, '.'], cwd=root, env=env, capture_output=True)
+            assert not build.returncode and b'reuse: fault:' not in build.stderr, build.stderr
+            if n == 13 and not flags:
+                assert re.findall(rb'reuse: (\d+) bodies checked', build.stderr) == [b'0'], build.stderr
+                run = subprocess.run([product], cwd=root, env=env, capture_output=True)
+                assert run.returncode and b'src/calls.kova:20:' in run.stderr, run.stderr
+                assert b'src/calls.kova:19:9' in run.stderr, run.stderr
+            outputs.append(product.read_bytes())
+        assert outputs[0] == outputs[1], n
+
+
 def smoke(root, compiler):
     root.mkdir()
+    line_fields(root / "lines", compiler)
     chain(root, compiler, seed=5012, count=32)
     (root / 'growth').mkdir()
     compare(root / 'growth', compiler, 'growth', growing())

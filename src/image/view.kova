@@ -2,6 +2,8 @@
 //! form one run; symbol names index the file's table. The uncommon wide ranges and fixups use the
 //! launch wire's full fields.
 
+const HAS_LINES: u32 = 1 << 31
+
 pub fn store_fragment(p: Packet<Image>, index: u32, ids: []u32, out: mut List<u8>) {
     let f: Fragment = p.rows.fragments()[usize(index)]
     put_word(mut out, u32(f.sections.len))
@@ -87,6 +89,18 @@ pub fn store_fragment(p: Packet<Image>, index: u32, ids: []u32, out: mut List<u8
     }
 }
 
+// Only the definition cache needs to move lines when it reads a fragment back.
+pub fn store_definition(p: Packet<Image>, index: u32, ids: []u32, out: mut List<u8>) {
+    let start: usize = out.len()
+    store_fragment(p, index, ids, mut out)
+    let lines: ?Span = p.rows.fragments()[usize(index)].lines
+    if lines != null {
+        out[start + 3] |= u8(HAS_LINES >> 24)
+        put_word(mut out, lines.len)
+        out->append(p.bytes(lines))
+    }
+}
+
 fn stored_storage(head: u32) Storage {
     if (head & 4) != 0 {
         return Storage.ThreadLocal
@@ -97,6 +111,7 @@ fn stored_storage(head: u32) Storage {
 // Names already copied into one image. The same image can load packets from files with different
 // name counts, so check the current limit even on a cache hit.
 pub struct NameCache {
+    pub keep_lines: bool = false,
     pub limit: usize = usize.MAX,
     // Only the index needs a slot for every saved name. A small edit copies very few.
     pub by_id: List<u32> = List<u32>.new(),
@@ -205,13 +220,14 @@ pub fn read_stored(
     cache: mut NameCache,
 ) usize!WireError {
     var r = Reader{ .. }
-    let ns = usize(try r->dword(data))
+    let first: u32 = try r->dword(data)
+    let ns = usize(first & ~HAS_LINES)
     let ny = usize(try r->dword(data))
     let nf = usize(try r->dword(data))
     if data.len() > MAX_PACKET || ns * 8 + ny * 4 + nf * 8 > data.len() - r.at {
         return WireError.BadWire
     }
-    let f = Fragment{
+    var f = Fragment{
         sections: Run{ start: p.rows.sections_.len(), len: ns },
         symbols: Run{ start: p.rows.symbols_.len(), len: ny },
         fixups: Run{ start: p.rows.fixups_.len(), len: nf },
@@ -261,6 +277,17 @@ pub fn read_stored(
         p.rows.fixups_->push(try r->stored_fixup(data))
     }
     try p.rows.validate_fragment(f, p.data.len())
+    if (first & HAS_LINES) != 0 {
+        let n = usize(try r->dword(data))
+        // Each offset names at least four bytes (:1:1). Check both bounds before copying.
+        if ns < 2 || n % 4 != 0 || n > usize(p.rows.sections(f)[1].bytes.len) {
+            return WireError.BadWire
+        }
+        let lines: Span = try r->take(data, n)
+        if cache.keep_lines {
+            f.lines = try p->append_bytes(lines.view(data))
+        }
+    }
     p.rows.fragments_->push(f)
     return r.at
 }
@@ -271,4 +298,50 @@ pub fn reserve_stored(p: mut Packet<Image>, room: [4]usize) {
     p.rows.symbols_->reserve(room[1] + room[1] / 8)
     p.rows.fixups_->reserve(room[2] + room[2] / 8)
     p.data->reserve(room[3] + room[3] / 8)
+}
+
+// Rebind only the line fields the writer marked. Each is between two colons in the read-only data.
+// No other bytes change, including any literal spelling of a site.
+pub fn move_lines(p: mut Packet<Image>, before: u32, today: u32) !WireError {
+    let f: Fragment = p.rows.fragments_[p.rows.fragments_.len() - 1]
+    if f.lines == null || f.sections.len < 2 {
+        return WireError.BadWire
+    }
+    let section: Section = p.rows.sections(f)[1]
+    if section.permissions != Permissions.ReadOnly {
+        return WireError.BadWire
+    }
+    let fields = usize(f.lines.start)
+    let start = usize(section.bytes.start)
+    let limit: usize = start + usize(section.bytes.len)
+    var end: usize = start
+    for i in 0..<(usize(f.lines.len) / 4) {
+        let at: usize = fields + i * 4
+        let first: usize = start + usize(u32.from_little_endian(p.data[at..<(at + 4)]))
+        if first <= end || first >= limit || p.data[first - 1] != ':' {
+            return WireError.BadWire
+        }
+        end = first
+        var line: u64 = 0
+        for end < limit && p.data[end] >= '0' && p.data[end] <= '9' {
+            line = line * 10 + u64(p.data[end] - '0')
+            if line > u64(u32.MAX) {
+                return WireError.BadWire
+            }
+            end += 1
+        }
+        if end == limit || p.data[end] != ':' || line < u64(before) {
+            return WireError.BadWire
+        }
+        var value: u64 = line - u64(before) + u64(today)
+        var pos: usize = end
+        for value != 0 && pos > first {
+            pos -= 1
+            p.data[pos] = '0' + u8(value % 10)
+            value /= 10
+        }
+        if pos != first || value != 0 {
+            return WireError.BadWire
+        }
+    }
 }
