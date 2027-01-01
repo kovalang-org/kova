@@ -1,0 +1,111 @@
+import std
+import std::fs
+import std::gzip
+import std::stream
+import std::testing
+
+test "only a small write that won't fit grows the buffer" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    var sent = ""
+    for size in [_]usize([4096, 8192, 16384, 32768, 65536, 65536]) {
+        let small: String = "a".repeat(size - 1)
+        let exact: String = "b".repeat(size)
+        let large: String = "c".repeat(size + 1)
+        try out->write(small, io)
+        testing::expect(sim.stdout() == sent)
+        try out->flush(io)
+        sent->append(small)
+        try out->write("<", io)
+        try out->write(exact, io)
+        sent->append("<")
+        sent->append(exact)
+        testing::expect(sim.stdout() == sent)
+        try out->write(large, io)
+        sent->append(large)
+        testing::expect(sim.stdout() == sent)
+
+        try out->write(small, io)
+        try out->write("!", io)
+        testing::expect(sim.stdout() == sent)
+        try out->write("?", io)
+        sent->append(small)
+        sent->append("!")
+        testing::expect(sim.stdout() == sent)
+        try out->flush(io)
+        sent->append("?")
+    }
+    try out->write("d".repeat(65535), io)
+    try out->write("!", io)
+    (own out).discard()
+    testing::expect(sim.stdout() == sent)
+}
+
+// The second write delivers a prefix before failing. Retrying it would repeat that prefix.
+struct Cut implements std::Writer {
+    reason: std::IoError,
+    sent: usize,
+}
+
+fn (w: mut Cut)->write(bytes: []u8, _: std::Io) !std::IoError {
+    if w.sent == 0 {
+        w.sent = bytes.len()
+        return
+    }
+    testing::expect(w.sent == 4096 && bytes.len() == 8192)
+    w.sent += 7
+    return w.reason
+}
+
+test "a short write after growth sticks through finish or discard" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let block: String = "a".repeat(2048)
+    for reason in [std::IoError.Cancelled, std::IoError.TimedOut, std::IoError.Device] {
+        for finish in [true, false] {
+            var out = std::BufferedWriter<Cut>.new(Cut{ reason: reason, sent: 0 })
+            for _ in 0..<6 {
+                try out->write(block, io)
+            }
+            testing::expect(out->write("!", io).error == reason)
+            testing::expect(out->write(block, io).error == reason)
+            testing::expect(out->flush(io).error == reason)
+            if finish {
+                let ended: Cut!std::IoError = (own out).finish(io)
+                testing::expect(ended.error == reason)
+            } else {
+                let sink: Cut = (own out).discard()
+                testing::expect(sink.sent == 4103)
+            }
+        }
+    }
+}
+
+test "a growing writer over gzip preserves the bytes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let sink = stream::MemoryWriter.new(usize.MAX)
+    let encoder = gzip::Writer<stream::MemoryWriter>.new(own sink, std::CompressionLevel.Balanced)
+    var out = std::BufferedWriter<gzip::Writer<stream::MemoryWriter>>.new(own encoder)
+    let block: String = "abc\x00".repeat(500)
+    for _ in 0..<100 {
+        try out->write(block, io)
+    }
+    let back: gzip::Writer<stream::MemoryWriter> = try (own out).finish(io)
+    var compressed: stream::MemoryWriter = try (own back).finish(io)
+    let plain: List<u8> = try gzip::decompress(compressed->take_bytes(), 200000)
+    testing::expect(String.over(plain) == block.repeat(100))
+}
+
+test "a timed out direct write after growth isn't retried" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    let block: String = "a".repeat(3000)
+    try out->write(block, io)
+    try out->write(block, io)
+    try out->flush(io)
+    let direct: String = "b".repeat(8192)
+    testing::expect(out->write(direct, io.within(0s)).error == std::IoError.TimedOut)
+    testing::expect(out->write("!", io).error == std::IoError.TimedOut)
+    let ended: fs::FileWriter!std::IoError = (own out).finish(io)
+    testing::expect(ended.error == std::IoError.TimedOut)
+    testing::expect(sim.stdout() == block.repeat(2))
+}

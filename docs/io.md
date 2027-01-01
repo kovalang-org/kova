@@ -79,7 +79,7 @@ test "a deadline stops only the narrowed io" (sim: testing::World) {
 For a fixed-size field from any `std::Reader`, use `stream::read_exact(mut from, mut buf, io)`; it returns the filled buffer, null if the stream ends before the first byte, or `UnexpectedEof` if the stream ends partway through. An empty buffer succeeds without reading. See [Length-prefixed frames](network.md#length-prefixed-frames) for using it over TCP.
 
 - `stdout::print(text, io) !std::IoError`, usually with `try`. `stderr::print(text, io)` is best effort and returns nothing (`try` on it is `no-value`). No `println` (habits fail with the fix): put `\n` in the text.
-- Both are unbuffered. For many small writes wrap `fs::FileWriter.stdout(io)` in a `std::BufferedWriter` (`kova doc files-and-os#writing-files`); a `stdout::print` can land before bytes it still holds.
+- Both are unbuffered. For many small writes wrap `fs::FileWriter.stdout(io)` in a `std::BufferedWriter` (`kova doc files-and-os#writing-files`). Call `try out->flush(io)` before waiting for a reply or mixing in `stdout::print`, which can land before bytes the writer still holds.
 - As files: `fs::FileReader.stdin(io)`, `fs::FileWriter.stdout(io)`, `fs::FileWriter.stderr(io)`; dropping one leaves the stream open. No `stdin` module: `read_all(limit, io)` or `kova doc files-and-os#reading-lines`.
 - On Unix a closed stdout reader (`prog | head`) ends the program silently by `SIGPIPE`, status 141.
 - Tests: `sim.set_stdin`, `sim.stdout()`, `sim.stderr()` (`kova doc tests#simulated-worlds`). Printing without `io`: `kova doc tests#debug-printing`.
