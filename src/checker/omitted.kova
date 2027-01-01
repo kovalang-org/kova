@@ -42,6 +42,15 @@ struct Omitted {
     absent_bodies: List<AbsentBody> = List<AbsentBody>.new(),
     // By today's rows, the functions declared there: a pair's halves are one row.
     slots: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
+    // Whether the rows and what starts are the index's, so that `index::CLOSED` holds as long as
+    // every body that is checked uses what it did.
+    closed: bool = false,
+    // By job, whether its body does.
+    as_before: List<bool> = List<bool>.new(),
+    // By slot, today's row of a function that the slice declares.
+    rows: Map<u32, u32> = Map<u32, u32>.new(),
+    // By today's rows, called by another absent body.
+    named: List<bool> = List<bool>.new(),
     // By today's rows, whether the slice has the declaration.
     present: List<bool> = List<bool>.new(),
 }
@@ -54,15 +63,20 @@ fn Omitted.of(
 ) Omitted {
     var out = Omitted{ present: List<bool>.filled(known.stale.len(), false), .. }
     out.job_rows->reserve(jobs.len())
+    out.as_before = List<bool>.filled(jobs.len(), false)
+    // Each half of a pair has its own uses, and the index one row for both.
+    var closed = true
     for job in jobs {
         let start: u32 = tables::starts_at(units[job.unit].file.decls[job.decl])
         let row: ?u32 = known.row_at(job.unit, start)
         out.job_rows->push(row)
+        closed = closed && row != null && job.pair == null
         if row != null && !job.test_ && job.slot >= first_slot {
             if !out.slots.contains(row) {
                 out.slots->put(row, List<u32>.new())
             }
             out.slots->at(row)->push(job.slot)
+            out.rows->put(job.slot, row)
         }
     }
     for k, u in units {
@@ -73,29 +87,218 @@ fn Omitted.of(
             }
         }
     }
+    var count: usize = 0
+    var started: usize = 0
     for i in 0..<known.program.files.len() {
         let rows: index::Rows = known.program.rows_of(i)
+        count += rows.end - rows.from
         for row in rows.from..<rows.end {
+            var flags: u32 = known.program.flags(u32(row))
+            let kind: u32 = index::kind_of(flags)
+            if u32(row) >= known.program.old {
+                let old: ?u32 = known.program.row_before(u32(row))
+                if old != null {
+                    let before: u32 = known.program.flags(old)
+                    flags |= before & (index::FIXED | index::LIVE | index::CLOSED)
+                    closed = closed && index::kind_of(before) == kind
+                } else {
+                    closed = false
+                }
+            }
+            started += usize((flags & index::STARTS) != 0)
             if !out.present[row] {
-                var flags: u32 = known.program.flags(u32(row))
-                let kind: u32 = index::kind_of(flags)
                 if kind == index::Kind.Function.tag() || kind == index::Kind.Test.tag() {
-                    if u32(row) >= known.program.old {
-                        let old: ?u32 = known.program.row_before(u32(row))
-                        if old != null {
-                            flags |= known.program.flags(old) & (index::FIXED | index::LIVE)
-                        }
-                    }
                     out.absent_bodies->push(AbsentBody{ row: u32(row), flags: flags })
                 }
             }
         }
     }
+    for row in known.starts {
+        closed = closed && (known.closed(row) & index::STARTS) != 0
+    }
+    out.closed = closed && count == usize(known.program.old) && started == known.starts.len()
     return out
 }
 
+// Learns what the body of job `k` uses, now that it is checked.
+fn (l: mut Omitted)->checked(
+    known: slice::Known,
+    k: usize,
+    called: []u32,
+    values: []u32,
+    reached: []u32,
+) {
+    l.as_before[k] = false
+    let row: ?u32 = l.job_rows[k]
+    if !l.closed || row == null {
+        return
+    }
+    let old: ?u32 = known.program.row_before(row)
+    if old == null {
+        return
+    }
+    var now = Map<u32, u32>.new()
+    for slot in called {
+        l.use(slot, index::CALLED, mut now)
+    }
+    for slot in values {
+        l.use(slot, index::TAKEN, mut now)
+    }
+    for slot in reached {
+        l.use(slot, index::REACHED, mut now)
+    }
+    var before = Map<u32, u32>.new()
+    let all: []u8 = known.program.uses(old)
+    for i in 0..<(all.len() / 4) {
+        let use: u32 = index::number_at(all, i)
+        let to: ?u32 = known.program.row_today(use >> index::HOW_BITS)
+        // What is a type's or an interface's has no uses of its own, and nobody asks who uses it.
+        if to != null && index::kind_of(known.program.flags(to)) == index::Kind.Function.tag() {
+            before->put(to, (before.get(to) ?? 0) | (use & ((1 << index::HOW_BITS) - 1)))
+        }
+    }
+    if now.len() != before.len() {
+        return
+    }
+    for entry in now.entries() {
+        if before.get(entry.key) != entry.value {
+            return
+        }
+    }
+    l.as_before[k] = true
+}
+
+fn (l: Omitted).use(slot: u32, how: u32, to: mut Map<u32, u32>) {
+    let row: ?u32 = l.rows.get(slot)
+    if row != null {
+        to->put(row, (to.get(row) ?? 0) | how)
+    }
+}
+
+// Call it when all bodies are checked. Whether what their uses came to for the index holds.
+fn (l: mut Omitted)->settle(known: slice::Known, fixed: Map<u32, String>) {
+    for same in l.as_before {
+        l.closed = l.closed && same
+    }
+    if !l.closed {
+        return
+    }
+    for entry in l.slots.entries() {
+        let old: ?u32 = known.program.row_before(entry.key)
+        let was: bool = old != null && (known.program.flags(old) & index::FIXED) != 0
+        for slot in entry.value {
+            l.closed = l.closed && fixed.contains(slot) == was
+        }
+    }
+}
+
+// Count calls by row. Only present functions need their calls translated to slots, and only once
+// per target. A taken value still needs to say whether its user was a test.
+fn (l: mut Omitted)->count_uses(
+    known: slice::Known,
+    called: mut Set<u32>,
+    authority: mut PackageAuthority,
+    verify: bool,
+) {
+    if verify && l.closed {
+        var all: Set<u32> = called.clone()
+        var takes: PackageAuthority = authority.clone()
+        l->count_rows(known, mut all, mut takes, false)
+        let named: List<bool> = l.named.clone()
+        l->count_rows(known, mut called, mut authority, true)
+        if (
+            !same_slots(all, called)
+            || !same_slots(takes.function_values, authority.function_values)
+            || !same_slots(takes.taken, authority.taken)
+        ) {
+            panic("saved calls or function values differ from a fresh count")
+        }
+        for body in l.absent_bodies {
+            // A spared caller names an absent target in called, not in the row counts.
+            let row: usize = usize(body.row)
+            if !called.contains(ABSENT | body.row) && named[row] != l.named[row] {
+                panic("saved calls to an omitted function differ from a fresh count")
+            }
+        }
+        return
+    }
+    l->count_rows(known, mut called, mut authority, l.closed)
+}
+
+fn (l: mut Omitted)->count_rows(
+    known: slice::Known,
+    called: mut Set<u32>,
+    authority: mut PackageAuthority,
+    saved: bool,
+) {
+    l.named = List<bool>.filled(l.present.len(), false)
+    if saved {
+        for body in l.absent_bodies {
+            l.named[usize(body.row)] = (body.flags & index::IS_CALLED) != 0
+            if (body.flags & index::IS_TAKEN) != 0 {
+                let by_test: bool = (body.flags & index::IS_TAKEN_OUTSIDE_TESTS) == 0
+                authority->take(ABSENT | body.row, by_test)
+            }
+        }
+        for entry in l.slots.entries() {
+            let flags: u32 = known.closed(entry.key)
+            for slot in entry.value {
+                if (flags & index::IS_CALLED) != 0 {
+                    called->add(slot)
+                }
+                if (flags & index::IS_TAKEN) != 0 {
+                    authority->take(slot, (flags & index::IS_TAKEN_OUTSIDE_TESTS) == 0)
+                }
+            }
+        }
+        return
+    }
+    for body in l.absent_bodies {
+        let old: ?u32 = known.program.row_before(body.row)
+        if old == null {
+            continue
+        }
+        let all: []u8 = known.program.uses(old)
+        for i in 0..<(all.len() / 4) {
+            let use: u32 = index::number_at(all, i)
+            let row: ?u32 = known.program.used(use, index::ANY_CALL | index::TAKEN)
+            if row == null {
+                continue
+            }
+            if (use & index::READ_HALF) != 0 && l.present[usize(row)] {
+                let slots: ?List<u32> = l.slots.get(row)
+                if slots != null {
+                    called->add(slots[0])
+                }
+            }
+            if (use & index::CALLED) != 0 && row != body.row {
+                l.named[usize(row)] = true
+            }
+            if (use & index::TAKEN) != 0 {
+                let by_test: bool = Omitted.is_test(known, body.row)
+                if !l.present[usize(row)] {
+                    authority->take(ABSENT | row, by_test)
+                    continue
+                }
+                let slots: ?List<u32> = l.slots.get(row)
+                if slots != null {
+                    for slot in slots {
+                        authority->take(slot, by_test)
+                    }
+                }
+            }
+        }
+    }
+    for entry in l.slots.entries() {
+        if l.named[usize(entry.key)] {
+            // A writable call names the last slot. Reads of a pair were counted separately.
+            called->add(entry.value[entry.value.len() - 1])
+        }
+    }
+}
+
 // By job, what the bodies do that needn't be checked.
-fn (l: Omitted).spared(
+fn (l: mut Omitted)->spared(
     known: slice::Known,
     units: []tables::Unit,
     jobs: []PackageJob,
@@ -110,6 +313,7 @@ fn (l: Omitted).spared(
         if old == null {
             panic("a new body is left unread")
         }
+        l.as_before[k] = true
         out[k] = l.uses(known, old, index::ANY_CALL | index::TAKEN | index::REACHED)
     }
     return out
@@ -195,6 +399,7 @@ fn (l: Omitted).want_unused(known: slice::Known, called: Set<u32>, wants: mut sl
             index::kind_of(flags) == index::Kind.Function.tag()
             && (file == null || !known.program.files[usize(file)].partial)
             && (flags & (index::PUBLIC | index::MAIN | index::EXPORT | index::FIXED)) == 0
+            && !l.named[usize(row)]
             && !called.contains(ABSENT | row)
         ) {
             wants.heads->push(row)
@@ -303,7 +508,7 @@ fn (s: SliceInstances).want(
     known: slice::Known,
     left: Omitted,
     rows: []VisitRow,
-    reached: Set<u32>,
+    reached: []bool,
     wants: mut slice::Wants,
 ) {
     for i, row in s.rows {
@@ -315,8 +520,20 @@ fn (s: SliceInstances).want(
         }
     }
     for body in left.absent_bodies {
-        if (body.flags & index::LIVE) == 0 && reached.contains(ABSENT | body.row) {
+        if (body.flags & index::LIVE) == 0 && reached[usize(body.row)] {
             wants.bodies->push(body.row)
         }
     }
+}
+
+fn same_slots(a: Set<u32>, b: Set<u32>) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for slot in a.items() {
+        if !b.contains(slot) {
+            return false
+        }
+    }
+    return true
 }

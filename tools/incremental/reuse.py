@@ -1625,6 +1625,15 @@ def callback():
              'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${result()}\\n", io)\n}\n'}
     yield Program('callback', files, [Edit('keep the call', replaced(files, ('src/result.kova', '+ 1', '+ 2')), sliced=True, looks=1),
                                       Edit('make the call', replaced(files, (call, 'read, count)', 'read, count) + 1')))], must_build=True)
+    # A helper in a test file, not just the test itself, cannot supply the ordinary program's callback.
+    helper = 'src/pass.test.kova'
+    both = files | {helper: files[call].replace('fn call()', 'fn for_test()') + '\ntest "visit" {\n    debug_print(for_test())\n}\n'}
+    only = both | {call: 'fn call() i32 {\n    return 7\n}\n'}
+    yield Program('callback in a test helper', both, [
+        Edit('only the test helper passes it', only, says=('c-callback',)),
+        Edit('restore the ordinary call', both),
+        Edit('check the helper again', replaced(only, (helper, 'read, count)', 'read, count) + 1')), says=('c-callback',)),
+    ], chained=True, must_build=True)
     bound = replaced(files, (call, '#c(blocks)', '#c(thread_bound)'))
     yield Program('thread-bound callback', bound, [Edit('beside the call', replaced(bound, ('src/result.kova', '+ 1', '+ 2')))], must_build=True)
 

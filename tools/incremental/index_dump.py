@@ -14,7 +14,8 @@ PARTS = ['program', 'files', 'modules', 'module_imports', 'decls', 'names', 'typ
          'file_uses', 'members', 'file_imports', 'headers', 'held', 'paths']
 KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test', '?']
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
-         11: 'main', 12: 'fixed', 13: 'live'}
+         11: 'main', 12: 'fixed', 13: 'live', 14: 'wire', 15: 'pointed', 16: 'thread-bound', 17: 'starts', 18: 'is-called',
+         19: 'is-taken', 20: 'is-taken-outside-tests', 21: 'is-reached', 22: 'may-be-reached'}
 NONE = 0xffffffff
 USE_FLAGS = 'cvrd'  # called, value taken, reached, read-only half
 FILE = 'QIIIIII32s'

@@ -698,7 +698,7 @@ pub fn check_package(
         if image.code != null && image.code->spoil_types(differing, image.known.program) {
             // Now it is known what else has to be made: all of it, so that the next look has no
             // more to find.
-            for row in image.code.to_make(image.known.program, image.known.starts) {
+            for row in image.code.to_make() {
                 if image.known.stale[usize(row)] {
                     continue
                 }
@@ -831,30 +831,10 @@ pub fn check_package(
     var left = Omitted{ .. }
     if image.known != null {
         left = Omitted.of(image.known, units, functions.jobs, first_slot)
-        spared = left.spared(image.known, units, functions.jobs)
+        spared = left->spared(image.known, units, functions.jobs)
         for row in image.known.starts {
             if left.is_absent(row) {
                 reach.roots->push(ABSENT | row)
-            }
-        }
-        called->reserve(left.absent_bodies.len())
-        var uses = BodyUses{ .. }
-        for body in left.absent_bodies {
-            let row: u32 = body.row
-            let old: ?u32 = image.known.program.row_before(row)
-            if old != null {
-                uses.named->clear()
-                uses.values->clear()
-                left.append_uses(image.known, old, index::ANY_CALL | index::TAKEN, mut uses)
-                let by_test: bool = uses.values.len() != 0 && Omitted.is_test(image.known, row)
-                for value in uses.values {
-                    authority->take(value, by_test)
-                }
-                for target in uses.named {
-                    if target != (ABSENT | row) {
-                        called->add(target)
-                    }
-                }
             }
         }
     }
@@ -1027,6 +1007,7 @@ pub fn check_package(
         let before: usize = workspace.rules.diags.items.len()
         let candidates: usize = authority.candidates.len()
         let root: bool = job.is_root(workspace.rules.src, image.tests)
+        let by_test: bool = job.is_for_tests(workspace.rules.src)
         var calls_c = false
         var errors_end: usize = before
         if !image.keep && !shared_arena {
@@ -1377,10 +1358,19 @@ pub fn check_package(
         if draft != null {
             draft->body(nth, workspace.called, workspace.function_values, reached_here, calls_c)
         }
+        if image.known != null {
+            left->checked(
+                image.known,
+                nth,
+                workspace.called,
+                workspace.function_values,
+                reached_here,
+            )
+        }
         reach->record(job, workspace.rules.input.name, root, own reached_here, before, errors_end)
         job.record_usage(
             mut workspace,
-            job.is_for_tests(units[job.unit].src),
+            by_test,
             mut authority,
             mut called,
             mut calls_itself,
@@ -1582,7 +1572,11 @@ pub fn check_package(
         }
         return frozen
     }
-    let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces, left)
+    if image.known != null {
+        left->settle(image.known, interfaces.fixed_by)
+        left->count_uses(image.known, mut called, mut authority, image.verify_uses)
+    }
+    let reached: Set<u32> = reach->mark(mut diags.items, mut image, interfaces, left)
     let before_endless: usize = diags.items.len()
     let endless_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Endless)
     endless.endless_calls(declaring, mut input.types, units, reached, mut diags)
@@ -1759,7 +1753,7 @@ pub fn check_package(
         draft->live(mono.walk.rows, functions.jobs)
     }
     if image.answers != null && image.known != null && mono.slice != null {
-        mono.slice.want(image.known, left, mono.walk.rows, reached, mut image.answers.wants)
+        mono.slice.want(image.known, left, mono.walk.rows, reach.absent, mut image.answers.wants)
     }
     if image.answers != null {
         // What instances ask isn't held against the program.
@@ -1939,6 +1933,26 @@ pub fn check_package(
             }
         }
         let said_any: bool = diags.items.len() != 0 || !annotations.empty()
+        var starts = List<u32>.new()
+        var tests = List<bool>.new()
+        if image.slice && image.known != null {
+            let now: List<u32> = image.known.numbers()
+            for row in image.known.starts {
+                starts->push(now[usize(row)])
+            }
+            for f in image.known.program.files {
+                tests->push(f.tests)
+            }
+        } else {
+            for k, job in functions.jobs {
+                if job.test_ || job.is_root(units[job.unit].src, image.tests) {
+                    starts->push(draft.jobs[k])
+                }
+            }
+            for u in units {
+                tests->push(tables::is_test_file(u.src.name))
+            }
+        }
         var whole: index::Draft = own draft.draft
         var biggest: u32 = draft.biggest
         if image.slice && image.known != null {
@@ -1946,6 +1960,7 @@ pub fn check_package(
             // Whether a larger one is gone only a check of the whole program tells.
             biggest = math::max(biggest, image.known.program.biggest())
         }
+        whole->settle(starts, tests)
         let marked: bool = whole.any_has(index::MARKED_FOR_C)
         if !marked {
             // Which bodies call C isn't found without a mark, but an earlier index with one can
