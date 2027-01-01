@@ -28,6 +28,9 @@ enum SelectAction {
     Choice {
         choice: SelectChoice,
     },
+    Pair {
+        to: BlockId,
+    },
     Jump {
         to: BlockId,
     },
@@ -191,6 +194,11 @@ pub fn (s: mut Select)->run(
         ) {
             continue
         }
+        let join: ?BlockId = yes.to
+        let pair: bool = join != null && g.basic(join).params.count == 2
+        if pair && !s.waits->after_loop(g, ix, head) {
+            continue
+        }
         let computed: u32 = yes.floats + no.floats
         let pointer: bool = yes.lane == Lane.Ptr
         if (computed != 0 || pointer) && !s.waits->choice_pays(g, p, ix, head, yes.to, pointer) {
@@ -200,13 +208,19 @@ pub fn (s: mut Select)->run(
             s.edits = List<SelectEdit>.filled(g.block_rows().len(), SelectEdit{ .. })
             any = true
         }
-        s.edits[usize(head.index)].action = SelectAction.Choice{
-            choice: SelectChoice{
-                to: yes.to,
-                lane: yes.lane,
-                cost: yes.cost + no.cost + 1,
-                floats: computed,
-            },
+        // A pair has its own action: unlike a single choice it cannot become an inner arm.
+        if join != null && pair {
+            s.edits[usize(head.index)].action = SelectAction.Pair{ to: join }
+            selects.* += 1
+        } else {
+            s.edits[usize(head.index)].action = SelectAction.Choice{
+                choice: SelectChoice{
+                    to: yes.to,
+                    lane: yes.lane,
+                    cost: yes.cost + no.cost + 1,
+                    floats: computed,
+                },
+            }
         }
         s.edits[usize(yes_edge.index)].absorbed = true
         s.edits[usize(no_edge.index)].absorbed = true
@@ -215,7 +229,7 @@ pub fn (s: mut Select)->run(
     if !any {
         return false
     }
-    s->write(g, mut p, ix, inputs, mut out)
+    s->write(g, mut p, ix, inputs, floats, mut out)
     return true
 }
 
@@ -270,6 +284,9 @@ struct SelectWaits {
     left: usize = 0,
     // By block: the header of the innermost loop it is in or after.
     header: List<?BlockId> = List<?BlockId>.new(),
+    // The blocks a walk back from a choice has met, and those still to follow.
+    seen: List<bool> = List<bool>.new(),
+    blocks: List<BlockId> = List<BlockId>.new(),
     choice: u32 = 0,
     // The values the choice waits for, and those still to follow.
     waited: List<u32> = List<u32>.new(),
@@ -372,6 +389,68 @@ fn (f: mut SelectWaits)->choice_pays(
         }
     }
     return pointer || f.pointers.len() == 0 || !f->reads_written(g, p, ix, around)
+}
+
+// Whether a loop inside the one around `head` has run by the time `head` chooses, in the same turn.
+// A running best waits for the last turn's choice once it is a select. In a plain scan that wait is
+// the whole turn, where a branch that is mostly predicted costs nothing: a select there is up to 15
+// times slower. An inner loop that makes each score runs beside the wait and hides it, from about
+// four items on.
+fn (f: mut SelectWaits)->after_loop(g: Graph, ix: Index, head: BlockId) bool {
+    if !f.ready {
+        f->start(g, ix)
+    }
+    let around: ?BlockId = f.header[usize(head.index)]
+    if around == null {
+        return false
+    }
+    f.blocks->clear()
+    for pred in ix.preds(around) {
+        if ix.dominates(around, pred) {
+            f.blocks->push(pred)
+        }
+    }
+    // A loop that dominates `head` but doesn't hold it has ended.
+    if !f->walk_back(ix, around) {
+        return false
+    }
+    if !f.seen[usize(head.index)] {
+        return true
+    }
+    // One that can be passed by, as when it may have no turns, doesn't dominate `head`.
+    f.blocks->clear()
+    f.blocks->push(head)
+    if !f->walk_back(ix, around) {
+        return false
+    }
+    for i, seen in f.seen {
+        let b = BlockId{ index: u32(i) }
+        if seen && b != around && turns_back(ix, b) {
+            return true
+        }
+    }
+    return false
+}
+
+// Mark in `seen` what leads to `blocks` from `header`, which dominates them. False with no steps
+// left.
+fn (f: mut SelectWaits)->walk_back(ix: Index, header: BlockId) bool {
+    f.seen = List<bool>.filled(f.header.len(), false)
+    f.seen[usize(header.index)] = true
+    for let b = f.blocks->pop() {
+        if f.seen[usize(b.index)] {
+            continue
+        }
+        f.seen[usize(b.index)] = true
+        let preds: []BlockId = ix.preds(b)
+        if !f->spend(preds.len() + 1) {
+            return false
+        }
+        for pred in preds {
+            f.blocks->push(pred)
+        }
+    }
+    return true
 }
 
 fn (f: mut SelectWaits)->spend(steps: usize) bool {
@@ -527,9 +606,34 @@ fn leaf_choice(g: Graph, p: Payloads, b: BlockId, floats: bool) ?SelectChoice {
         return null
     }
     let term: Term = g.term_at(b)
-    let value: ?ValueId = arm_value_in(p, term)
-    if value == null {
-        return null
+    var to: ?BlockId = null
+    let value: ValueId
+    match term {
+        Term.Jump => {
+            to = term.to
+            let args: []ValueId = p.values(term.args)
+            // A score and its index can change together. With empty arms neither select makes
+            // another operation eager. A common join fixes both lanes and their order.
+            if basic.insts.count == 0 && args.len() == 2 {
+                let x: Lane = g.lane(args[0])
+                let y: Lane = g.lane(args[1])
+                if (x.is_float() && g.is_word(y)) || (y.is_float() && g.is_word(x)) {
+                    return SelectChoice{ to: to, lane: x, cost: 0, .. }
+                }
+            }
+            if args.len() != 1 {
+                return null
+            }
+            value = args[0]
+        }
+        Term.Ret => {
+            let result: ?ValueId = term.value
+            if result == null {
+                return null
+            }
+            value = result
+        }
+        _ => return null
     }
     let lane: Lane = g.lane(value)
     // Choose between available addresses, without making either address calculation eager.
@@ -539,11 +643,6 @@ fn leaf_choice(g: Graph, p: Payloads, b: BlockId, floats: bool) ?SelectChoice {
     let computed: ?u32 = speculated_floats(g, b, floats)
     if computed == null {
         return null
-    }
-    var to: ?BlockId = null
-    match term {
-        Term.Jump => to = term.to
-        _ => {}
     }
     return SelectChoice{ to: to, lane: lane, cost: basic.insts.count, floats: computed }
 }
@@ -909,7 +1008,14 @@ fn loop_param(ix: Index, head: BlockId, acc: ValueId) bool {
 
 // Write the output: shortcutting private arms leaves the input's reverse postorder valid, minus
 // those arms.
-fn (s: mut Select)->write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out: mut Graph) {
+fn (s: mut Select)->write(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    inputs: u32,
+    floats: bool,
+    out: mut Graph,
+) {
     let target: Graph = mem::replace(mut out, Graph.new(g.width))
     var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
     for b in ix.rpo() {
@@ -927,6 +1033,7 @@ fn (s: mut Select)->write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out
         s.write_insts(g, mut p, mut w, b)
         let action: SelectAction = s.edits[usize(b.index)].action
         match action {
+            SelectAction.Pair => write_pair(g, mut p, ix, mut w, b, action.to, floats)
             SelectAction.Keep => w->end(mut p, g.term_at(b), [])
             SelectAction.Choice => {
                 let v: ValueId = s.write_select(g, mut p, ix, mut w, b, action.choice.lane)
@@ -944,6 +1051,58 @@ fn (s: mut Select)->write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out
         }
     }
     out.* = (own w).finish(g, [], [])
+}
+
+fn pair_values(g: Graph, p: Payloads, b: BlockId) [2]ValueId {
+    let term: Term = g.term_at(b)
+    match term {
+        Term.Jump => return [p.values(term.args)[0], p.values(term.args)[1]]
+        _ => panic("a paired choice needs two jump arms")
+    }
+}
+
+// With `floats`, a target chooses a float by a comparison of floats in one step if nothing else
+// reads the comparison. The score then gets one of its own: the next turn waits for the score, not
+// for the index, and a shared bool would go through a register first.
+fn write_pair(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    w: mut core::Rewriter,
+    b: BlockId,
+    to: BlockId,
+    floats: bool,
+) {
+    let branch: Term = g.term_at(b)
+    match branch {
+        Term.Branch => {
+            let yes: [2]ValueId = pair_values(g, p, branch.yes)
+            let no: [2]ValueId = pair_values(g, p, branch.no)
+            let cond: ValueId = w.m.value(branch.cond)
+            var args: [2]ValueId = [cond, cond]
+            let made: ?Op = ix.op(g, branch.cond)
+            for i in 0..<2 {
+                let lane: Lane = g.lane(yes[i])
+                var by: ValueId = cond
+                if floats && lane.is_float() {
+                    match made {
+                        Op.Compare => {
+                            if g.lane(made.pair[0]).is_float() {
+                                by = w.g->emit(Lane.Bool, p->map_op(made, w.m))
+                            }
+                        }
+                        null, _ => {}
+                    }
+                }
+                args[i] = w.g->emit(
+                    lane,
+                    Op.Select{ cond: by, yes: w.m.value(yes[i]), no: w.m.value(no[i]) },
+                )
+            }
+            w.g->end(Term.Jump{ to: w.m.block(to), args: p->add_values(args) })
+        }
+        _ => panic("a choice without a branch")
+    }
 }
 
 fn (s: Select).write_insts(g: Graph, p: mut Payloads, w: mut core::Rewriter, b: BlockId) {

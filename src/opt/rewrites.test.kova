@@ -75,6 +75,128 @@ test "select hoists the two arms of a diamond or one arm of a triangle" {
     }
 }
 
+enum ScoreMade implements std::Equality {
+    Once,
+    // By the turn itself: the choice would wait for the last one.
+    Plain,
+    // By a loop that has always run, or may have been passed by, before the choice.
+    Loop,
+    LoopOrNot,
+    // The loop runs after the choice, or after the loop that chooses.
+    LoopLater,
+    LoopOutside,
+}
+
+test "a score and index are chosen together once a loop has made the score" {
+    for made in [
+        ScoreMade.Once,
+        ScoreMade.Plain,
+        ScoreMade.Loop,
+        ScoreMade.LoopOrNot,
+        ScoreMade.LoopLater,
+        ScoreMade.LoopOutside,
+    ] {
+        var g = Graph.new(NATIVE)
+        var p = Payloads.new()
+        g->start([Lane.Bool, WORD, WORD, Lane.F64, Lane.F64])
+        let outer: BlockId = g->block([])
+        let enter: BlockId = g->block([])
+        let skip: BlockId = g->block([])
+        let inner: BlockId = g->block([])
+        let turn: BlockId = g->block([])
+        let left: BlockId = g->block([])
+        let head: BlockId = g->block([])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        let join: BlockId = g->block([WORD, Lane.F64])
+        let again: BlockId = g->block([])
+        let done: BlockId = g->block([])
+        let first: bool = made == ScoreMade.Loop || made == ScoreMade.LoopOrNot
+        g->end(Term.Jump{ to: outer, args: p->add_values([]) })
+        g->begin(outer)
+        if first {
+            g->end(Term.Branch{ cond: TEST_COND, yes: enter, no: skip })
+        } else {
+            g->end(Term.Jump{ to: head, args: p->add_values([]) })
+        }
+        if first {
+            g->begin(enter)
+            g->end(Term.Jump{ to: inner, args: p->add_values([]) })
+            g->begin(skip)
+            if made == ScoreMade.Loop {
+                g->end(Term.Jump{ to: inner, args: p->add_values([]) })
+            } else {
+                g->end(Term.Jump{ to: head, args: p->add_values([]) })
+            }
+        }
+        if first || made == ScoreMade.LoopLater || made == ScoreMade.LoopOutside {
+            g->begin(inner)
+            g->end(Term.Branch{ cond: TEST_COND, yes: turn, no: left })
+            g->begin(turn)
+            g->end(Term.Jump{ to: inner, args: p->add_values([]) })
+            g->begin(left)
+            if first {
+                g->end(Term.Jump{ to: head, args: p->add_values([]) })
+            } else if made == ScoreMade.LoopLater {
+                g->end(Term.Jump{ to: outer, args: p->add_values([]) })
+            } else {
+                g->end(Term.Ret{ value: TEST_X })
+            }
+        }
+        g->begin(head)
+        let less: ValueId = g->emit(
+            Lane.Bool,
+            Op.Compare{
+                kind: core::Comparison.Lt,
+                pair: [ValueId{ index: 3 }, ValueId{ index: 4 }],
+            },
+        )
+        g->end(Term.Branch{ cond: less, yes: yes, no: no })
+        let a: [2]ValueId = [TEST_X, ValueId{ index: 3 }]
+        let b: [2]ValueId = [TEST_Y, ValueId{ index: 4 }]
+        g->begin(yes)
+        g->end(Term.Jump{ to: join, args: p->add_values(a) })
+        g->begin(no)
+        g->end(Term.Jump{ to: join, args: p->add_values(b) })
+        g->begin(join)
+        if made == ScoreMade.Once {
+            g->end(Term.Ret{ value: ValueId{ index: g.basic(join).params.start } })
+        } else {
+            g->end(Term.Branch{ cond: TEST_COND, yes: again, no: done })
+            g->begin(again)
+            if made == ScoreMade.LoopLater {
+                g->end(Term.Jump{ to: inner, args: p->add_values([]) })
+            } else {
+                g->end(Term.Jump{ to: outer, args: p->add_values([]) })
+            }
+            g->begin(done)
+            if made == ScoreMade.LoopOutside {
+                g->end(Term.Jump{ to: inner, args: p->add_values([]) })
+            } else {
+                g->end(Term.Ret{ value: ValueId{ index: g.basic(join).params.start } })
+            }
+        }
+        testing::expect(select_candidate(g, p, false, false))
+        let sig = core::Signature{ inputs: 5, result: WORD }
+        if !first {
+            testing::expect((try test_select(g, mut p, sig, 0)) == null)
+            continue
+        }
+        let out: ?Graph = try test_select(g, mut p, sig, 2)
+        if out == null {
+            panic("the pair was not selected")
+        }
+        // The score, which the next turn waits for, has a comparison of its own.
+        let rows: []Inst = out.inst_rows()
+        testing::expect(rows.len() == 4)
+        let common: ValueId = rows[0].result ?? TEST_COND
+        let own_test: ValueId = rows[2].result ?? TEST_COND
+        testing::expect(rows[2].op == rows[0].op && common != own_test)
+        testing::expect(rows[1].op == Op.Select{ cond: common, yes: a[0], no: b[0] })
+        testing::expect(rows[3].op == Op.Select{ cond: own_test, yes: a[1], no: b[1] })
+    }
+}
+
 enum FloatChoice implements std::Equality {
     // Its arm adds to a value of this turn.
     Apart,
