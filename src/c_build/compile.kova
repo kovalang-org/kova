@@ -202,7 +202,7 @@ pub struct Objects {
     // Objects are found by preprocessed text rather than by traced lookups (`text_objects.kova`).
     by_text: bool = false,
     sdk_version: ?String = null,
-    tools: Map<String, store::Key> = Map<String, store::Key>.new(),
+    tools: TextTools = TextTools{ .. },
     next: usize = 0,
     package_symbols: Reserved = Reserved{ .. },
 }
@@ -424,7 +424,9 @@ struct ObjectPlan {
     cwd: String = "",
     out: String = "",
     input: ?ObjectInput = null,
+    lookup: ?TextLookup = null,
     text: ?TextMiss = null,
+    record: ?String = null,
     trace: ?host::IncludeTrace = null,
     inputs: List<String> = List<String>.new(),
     cause: ?CompileError = null,
@@ -437,10 +439,15 @@ struct Window {
 
 // Run only the first window ahead of time. Don't publish objects until the Kova image succeeds:
 // later windows can see those publications, so they too must wait for the ordinary slots call.
-pub fn (batch: mut Objects)->start_package(flags: Flags, sources: []SourceJob, io: std::Io) {
+pub fn (batch: mut Objects)->start_package(
+    flags: Flags,
+    sources: []SourceJob,
+    stop: std::Stop,
+    io: std::Io,
+) {
     batch->begin_cache(flags, io)
     let words: List<String> = flags.object_words(Flavor.Package)
-    batch.first = batch->run_window(words, sources[..<math::min(WINDOW, sources.len())], io)
+    batch.first = batch->run_window(words, sources[..<math::min(WINDOW, sources.len())], stop, io)
     batch.limit = usize.MAX
 }
 
@@ -490,7 +497,7 @@ fn (batch: mut Objects)->window(
     io: std::Io,
 ) !CompileError {
     var window: Window = (
-        mem::replace(mut batch.first, null) ?? batch->run_window(prefix, sources, io)
+        mem::replace(mut batch.first, null) ?? batch->run_window(prefix, sources, null, io)
     )
     for i, plan in mut window.plans {
         batch.evidence->append_proof(plan.proof)
@@ -501,15 +508,32 @@ fn (batch: mut Objects)->window(
     }
 }
 
-fn (batch: mut Objects)->run_window(prefix: []String, sources: []SourceJob, io: std::Io) Window {
+fn (batch: mut Objects)->run_window(
+    prefix: []String,
+    sources: []SourceJob,
+    early: ?std::Stop,
+    io: std::Io,
+) Window {
     var plans = List<ObjectPlan>.new()
+    var workers: usize = 1
+    let sides: bool = (
+        batch.by_text
+        && batch.cache != null
+        && sources.len() > 1
+        && sources[0].generated
+        && batch.independent_commands()
+    )
+    if sides {
+        let cpu = io.cpu()
+        workers = math::min(batch.limit, host::tool_workers(cpu))
+    }
     var misses: usize = 0
     var failed: ?CompileError = null
     for source in sources {
         // A hit after a miss belongs after that miss's proof, too.
         var proof = List<u8>.new()
         mem::swap(mut proof, mut batch.evidence.bytes)
-        var plan: ObjectPlan!CompileError = batch->prepare(prefix, source, io)
+        var plan: ObjectPlan!CompileError = batch->prepare(prefix, source, workers > 1, early, io)
         mem::swap(mut proof, mut batch.evidence.bytes)
         if plan.error != null {
             failed = plan.error
@@ -521,41 +545,80 @@ fn (batch: mut Objects)->run_window(prefix: []String, sources: []SourceJob, io: 
         }
         plans->push(own plan)
     }
-    var workers: usize = 1
-    if misses > 1 && batch.independent_commands() {
+    // Only preprocessing is independent. Keep lookups and any publication in source order.
+    if workers > 1 {
+        taskgroup (io, limit: workers) {
+            for plan in mut plans {
+                if plan.lookup != null {
+                    spawn plan->preprocess(io)
+                }
+            }
+        }
+        for i, plan in mut plans {
+            batch->text_object(sources[i], mut plan, io)
+        }
+    } else if !sides && misses > 1 && batch.independent_commands() {
         let cpu = io.cpu()
         workers = math::min(batch.limit, host::tool_workers(cpu))
+    }
+    var proof_dir: ?String = null
+    if early != null || (workers > 1 && sides) {
+        proof_dir = batch.dir.clone()
     }
     if workers > 1 {
         // Each failure can stop only the suffix after it. Earlier jobs must finish: one may have
         // the error a serial build would report first.
         var stops = List<std::Stop>.new()
         for _ in plans {
-            stops->push(std::Stop.new())
+            stops->push(compiler_stop(early) ?? std::Stop.new())
         }
         taskgroup (io, limit: workers) {
             for i, plan in mut plans {
                 if plan.ready == null {
-                    spawn plan->execute(sources[i], batch.env, stops[i], stops[(i + 1)..], io)
+                    spawn plan->execute(
+                        sources[i],
+                        batch.env,
+                        proof_dir,
+                        stops[i],
+                        stops[(i + 1)..],
+                        io,
+                    )
                 }
             }
         }
     } else {
         for i, plan in mut plans {
             if plan.ready == null {
-                plan->execute(sources[i], batch.env, std::Stop.new(), [], io)
+                let stop: std::Stop = compiler_stop(early) ?? std::Stop.new()
+                plan->execute(sources[i], batch.env, proof_dir, stop, [], io)
                 if plan.cause != null {
                     break
                 }
             }
         }
     }
+    if proof_dir != null {
+        var after = TextTools{ .. }
+        for plan in mut plans {
+            plan->check_tool(mut after, io)
+        }
+    }
     return Window{ plans: own plans, failed: failed }
+}
+
+// Each compiler can be stopped separately, or together if emission fails.
+fn compiler_stop(early: ?std::Stop) ?std::Stop {
+    if early != null {
+        return early.after(0ms)
+    }
+    return null
 }
 
 fn (batch: mut Objects)->prepare(
     prefix: []String,
     source: SourceJob,
+    parallel: bool,
+    early: ?std::Stop,
     io: std::Io,
 ) ObjectPlan!CompileError {
     var words: List<String> = source.words(prefix)
@@ -580,22 +643,28 @@ fn (batch: mut Objects)->prepare(
         env = null
     }
     var input: ?ObjectInput = null
-    var text: ?TextMiss = null
     if batch.by_text {
-        if env != null {
-            let hit: ?CompiledObject = batch->text_object(
-                source,
-                words,
-                env,
-                cwd,
-                out,
-                mut text,
-                io,
-            )
-            if hit != null {
-                return ObjectPlan{ ready: CompileResult.Made{ object: own hit }, .. }
+        var plan = ObjectPlan{ words: own words, env: own env, cwd: own cwd, out: own out, .. }
+        if plan.env != null && batch.cache != null && source.path.ends_with(".c") {
+            // A text hit has no lookup trace for a finished program receipt.
+            batch.evidence.enabled = false
+            plan.lookup = TextLookup{
+                job: TextJob{
+                    words: plan.words.clone(),
+                    env: plan.env.clone(),
+                    cwd: plan.cwd.clone(),
+                    out: plan.out.clone(),
+                    sdk_version: batch.sdk_version.clone(),
+                    stop: compiler_stop(early),
+                },
+                ..
+            }
+            if !parallel {
+                plan->preprocess(io)
+                batch->text_object(source, mut plan, io)
             }
         }
+        return plan
     } else {
         input = batch->object_input(cwd, source, words, env, io)
     }
@@ -656,7 +725,6 @@ fn (batch: mut Objects)->prepare(
         cwd: own cwd,
         out: own out,
         input: own input,
-        text: own text,
         ..
     }
 }
@@ -664,6 +732,7 @@ fn (batch: mut Objects)->prepare(
 fn (plan: mut ObjectPlan)->execute(
     source: SourceJob,
     env: List<String>,
+    early: ?String,
     stop: std::Stop,
     later: []std::Stop,
     io: std::Io,
@@ -694,6 +763,8 @@ fn (plan: mut ObjectPlan)->execute(
             plan.inputs = own read
             plan.trace = own ran.trace
         }
+    } else if early != null {
+        plan->finish_text(early, source, io)
     }
     if plan.cause != null {
         for next in later {
@@ -707,6 +778,23 @@ fn (batch: mut Objects)->finish_object(
     plan: mut ObjectPlan,
     io: std::Io,
 ) CompileResult!CompileError {
+    if plan.text != null && plan.ready == null && plan.cause == null {
+        plan->finish_text(batch.dir, source, io)
+        var after = TextTools{ .. }
+        plan->check_tool(mut after, io)
+    }
+    if plan.record != null && batch.cache != null {
+        let name: String = object_token(io)
+        let kept: !std::IoError = keep_object(
+            batch.cache,
+            plan.record,
+            object_file(name, source.in_std),
+            plan.out,
+            name.bytes().clone(),
+            io,
+        )
+        if kept.error != null {}
+    }
     let ready: ?CompileResult = mem::replace(mut plan.ready, null)
     if ready != null {
         return ready
@@ -719,9 +807,6 @@ fn (batch: mut Objects)->finish_object(
     let input: ?ObjectInput = plan.input
     let env: ?List<String> = plan.env
     let words: []String = plan.words
-    if plan.text != null && batch.cache != null {
-        return CompileResult.Made{ object: plan.text.finish(batch.cache, batch.dir, source, io) }
-    }
     var inputs: List<String> = mem::replace(mut plan.inputs, List<String>.new())
     let before: usize = batch.evidence.bytes.len()
     if (

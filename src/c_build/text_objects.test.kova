@@ -1,6 +1,7 @@
 import std
 import std::fs
 import std::testing
+import std::time
 import kova_compiler::host
 import kova_compiler::package
 import kova_compiler::store
@@ -251,12 +252,12 @@ test "std's C is found by text unless its included names are precompiled" (io: s
         }
         for warm in [false, true] {
             var batch: Objects = try f->batch(io)
-            var plan: ObjectPlan = try batch->prepare(prefix, source, io)
+            var plan: ObjectPlan = try batch->prepare(prefix, source, false, null, io)
             testing::expect((plan.ready == null && plan.text == null) == precompiled)
             if !precompiled {
                 testing::expect((plan.ready != null) == warm)
                 if plan.ready == null {
-                    plan->execute(source, batch.env, std::Stop.new(), [], io)
+                    plan->execute(source, batch.env, null, std::Stop.new(), [], io)
                 }
                 let result: CompileResult = try batch->finish_object(source, mut plan, io)
                 match result {
@@ -394,7 +395,7 @@ test "a new compiler or SDK is another compiler" (io: std::Io) {
     let plan = "${root}/plan"
     let job = "clang version 1\n \"${program}\" \"-cc1\" \"-isysroot\" \"${root}/SDK\" \"-fsanitize-system-ignorelist=${ignored}\" \"a \\\"b\\\"\"\n"
     try text_write(plan, job, io)
-    let compile = TextJob{
+    var compile = TextJob{
         words: List<String>.from(["/bin/sh", "-c", "cat '${plan}' >&2", "-c", "a.c"]),
         env: List<String>.from(["PATH=/usr/bin:/bin"]),
         cwd: root.clone(),
@@ -413,8 +414,19 @@ test "a new compiler or SDK is another compiler" (io: std::Io) {
     try fs::remove(settings, io)
     let bare: ?store::Key = compile.identity(io)
     testing::expect(bare != null && bare != last)
+    var after = TextTools{ .. }
+    testing::expect(after->observe(compile, true, io) == bare)
     try fs::remove(program, io)
-    testing::expect(compile.identity(io) == null)
+    // Another source with the same driver plan shares the observation, not another SDK or env.
+    compile.words[4] = "b.c"
+    testing::expect(after->observe(compile, true, io) == bare)
+    compile.sdk_version = "2"
+    testing::expect(after->observe(compile, true, io) == null)
+    try text_write(program, "3", io)
+    testing::expect(after->observe(compile, true, io) == null)
+    compile.env->push("TOOLCHAINS=other")
+    testing::expect(after->observe(compile, true, io) != null)
+    testing::expect(after.observations.len() == 3)
     try fs::remove_tree(root, io)
 
     let words: ?List<String> = compiler_job(job)
@@ -432,4 +444,85 @@ test "a new compiler or SDK is another compiler" (io: std::Io) {
 test "Apple's driver keeps the toolchain it is asked for and no tracer's directory" {
     let env: List<String> = text_env(["PATH=/usr/bin", "PWD=/here", "TOOLCHAINS=x", "OTHER=1"])
     testing::expect(env == ["PATH=/usr/bin", "LC_ALL=C", "TOOLCHAINS=x"])
+}
+
+test "a private text proof covers the compile, not the delay before publication" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    let source = SourceJob{ dir: "${f.root}/one", path: "a.c", .. }
+    let prefix: List<String> = f.driver.clone()
+    try f.put("one/a.c", "#include \"a.h\"\nint x = VALUE;\n", io)
+    let original = "#define VALUE 1\n"
+    let edited = "#define VALUE 2\n"
+    try f.put("one/a.h", original, io)
+    for during in [true, false] {
+        var batch: Objects = try f->batch(io)
+        var plan: ObjectPlan = try batch->prepare(prefix, source, false, null, io)
+        testing::expect(plan.text != null)
+        if during {
+            // Make the compiler read different bytes, then undo the change before validation.
+            try f.put("one/a.h", edited, io)
+            plan->execute(source, batch.env, null, std::Stop.new(), [], io)
+            try f.put("one/a.h", original, io)
+            plan->finish_text(batch.dir, source, io)
+        } else {
+            plan->execute(source, batch.env, batch.dir, std::Stop.new(), [], io)
+            try f.put("one/a.h", edited, io)
+        }
+        var after = TextTools{ .. }
+        plan->check_tool(mut after, io)
+        testing::expect((plan.record == null) == during)
+        let cache: fs::Dir = try fs::Dir.open("${f.root}/cache", io)
+        testing::expect((try cache.readdir(io)).len() == 0)
+        let result: CompileResult = try batch->finish_object(source, mut plan, io)
+        match result {
+            CompileResult.Rejected => panic("a.c: ${result.text}")
+            CompileResult.Made => testing::expect(!result.object.cached)
+        }
+        if !during {
+            testing::expect(!try f->cached("a.c", [], io))
+            try f.put("one/a.h", original, io)
+            testing::expect(try f->cached("a.c", [], io))
+        }
+    }
+    try fs::remove_tree(f.root, io)
+}
+
+test "failed emission stops a running second preprocessor" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    try f.put("one/a.c", "int x;\n", io)
+    let source = SourceJob{ dir: "${f.root}/one", path: "a.c", .. }
+    var batch: Objects = try f->batch(io)
+    let stop = std::Stop.new()
+    var plan: ObjectPlan = try batch->prepare(f.driver, source, false, stop, io)
+    plan->execute(source, batch.env, null, std::Stop.new(), [], io)
+    if plan.text == null {
+        panic("expected a text miss")
+    }
+    // Leave the compiler's result alone and stall only its proof.
+    plan.text.job.words = List<String>.from([
+        "/bin/sh",
+        "-c",
+        "touch started; sleep 5; touch finished",
+        "-c",
+        "a.c",
+    ])
+    taskgroup (io) {
+        spawn plan->finish_text(batch.dir, source, io)
+        let io_wait: std::Io = io.within(10s)
+        for try fs::stat("${f.root}/one/started", io_wait) == null {
+            try time::sleep(10ms, io)
+        }
+        stop.request()
+    }
+    testing::expect(try fs::stat("${f.root}/one/finished", io) == null)
+    testing::expect(plan.record == null)
+    try fs::remove_tree(f.root, io)
 }

@@ -12,6 +12,7 @@
 
 import std
 import std::fs
+import std::mem
 import std::path
 import kova_compiler::host
 import kova_compiler::package
@@ -38,6 +39,7 @@ struct TextJob {
     cwd: String,
     out: String,
     sdk_version: ?String = null,
+    stop: ?std::Stop = null,
 }
 
 // The environment of the driver. It has no `PWD`, which Linux's gives a path of its tracer, and it
@@ -67,55 +69,48 @@ struct TextMiss {
 // The caller admits only Kova's own flags (`cacheable_command`). None names a module, a profile or
 // a plugin, or asks for debug information, which would hold the working directory. `std`'s C,
 // compiled on a Mac under a sanitizer or from a live tree, has an `--include`.
-fn (batch: mut Objects)->text_object(
-    source: SourceJob,
-    words: []String,
-    env: []String,
-    cwd: String,
-    out: String,
-    miss: mut ?TextMiss,
-    io: std::Io,
-) ?CompiledObject {
-    if batch.cache == null || !source.path.ends_with(".c") {
-        return null
+struct TextLookup {
+    job: TextJob,
+    seen: ?TextInputs = null,
+}
+
+fn (plan: mut ObjectPlan)->preprocess(io: std::Io) {
+    if plan.lookup != null {
+        plan.lookup.seen = plan.lookup.job.inputs(io)
     }
-    // There is no record of lookups here for a finished program to be checked against.
-    batch.evidence.enabled = false
-    let job = TextJob{
-        words: words.clone(),
-        env: env.clone(),
-        cwd: cwd.clone(),
-        out: out.clone(),
-        sdk_version: batch.sdk_version.clone(),
+}
+
+fn (batch: mut Objects)->text_object(source: SourceJob, plan: mut ObjectPlan, io: std::Io) {
+    let pending: ?TextLookup = mem::replace(mut plan.lookup, null)
+    if pending == null || pending.seen == null || batch.cache == null {
+        return
     }
-    let seen: ?TextInputs = job.inputs(io)
-    if seen == null || job.precompiled() || !asm_reads_no_file(seen.text) {
-        return null
+    let job: TextJob = own pending.job
+    let seen: TextInputs = own pending.seen
+    if job.precompiled() || !asm_reads_no_file(seen.text) {
+        return
     }
-    let tool: ?store::Key = batch->tool_identity(job, io)
+    let tool: ?store::Key = batch.tools->observe(job, false, io)
     if tool == null {
-        return null
+        return
     }
-    let record: ?String = object_key(env, words, seen.digest(tool), source.generated, io)
+    let record: ?String = object_key(job.env, job.words, seen.digest(tool), source.generated, io)
     if record == null {
-        return null
+        return
     }
-    if batch.cache == null {
-        return null
-    }
-    if pin_text_object(batch.cache, batch.dir, out, record, source.in_std, io) {
-        return seen.object(source, cwd, out, true)
+    if pin_text_object(batch.cache, batch.dir, job.out, record, source.in_std, io) {
+        plan.ready = CompileResult.Made{ object: seen.object(source, job.cwd, job.out, true) }
+        return
     }
     batch.missed = true
-    let dirs: List<?Stamp> = seen.directories(cwd, batch.dir, io)
-    miss.* = TextMiss{
+    let dirs: List<?Stamp> = seen.directories(job.cwd, batch.dir, io)
+    plan.text = TextMiss{
         job: own job,
         seen: own seen,
         tool: tool,
         record: own record,
         dirs: own dirs,
     }
-    return null
 }
 
 fn (seen: TextInputs).object(
@@ -131,39 +126,45 @@ fn (seen: TextInputs).object(
     return CompiledObject{ path: out.clone(), inputs: own inputs, cached: cached }
 }
 
-fn (miss: TextMiss).finish(
-    cache: fs::Dir,
-    dir: String,
-    source: SourceJob,
-    io: std::Io,
-) CompiledObject {
+fn (miss: TextMiss).stable(dir: String, source: SourceJob, io: std::Io) bool {
     let job: TextJob = miss.job
     let seen: TextInputs = miss.seen
     let out: String = job.out
     let deps = "${out}.d"
     // A change undone while the source compiled leaves the same bytes, but a new change time on the
     // file or its directory, or another file in the compile's own list.
-    if (
+    return (
         seen.lists_same(deps, out, io)
         && job.inputs(io) == seen
         && seen.directories(job.cwd, dir, io) == miss.dirs
         && !job.precompiled()
-        && job.identity(io) == miss.tool
         && object_key(job.env, job.words, seen.digest(miss.tool), source.generated, io)
             == miss.record
-    ) {
-        let name: String = object_token(io)
-        let kept: !std::IoError = keep_object(
-            cache,
-            miss.record,
-            object_file(name, source.in_std),
-            out,
-            name.bytes().clone(),
-            io,
-        )
-        if kept.error != null {}
+    )
+}
+
+// Only the private object, its input paths and (on a successful proof) the original key survive
+// until publication. A later edit cannot change what those bytes were built from.
+fn (plan: mut ObjectPlan)->finish_text(dir: String, source: SourceJob, io: std::Io) {
+    let miss: ?TextMiss = plan.text
+    if miss == null {
+        return
     }
-    return seen.object(source, job.cwd, out, false)
+    if miss.stable(dir, source, io) {
+        plan.record = miss.record.clone()
+    }
+    plan.ready = CompileResult.Made{
+        object: miss.seen.object(source, miss.job.cwd, miss.job.out, false),
+    }
+}
+
+// All members of a group have exited before the first observation. An uncertain answer rejects the
+// whole group, even if a later invocation of the driver would have succeeded.
+fn (plan: mut ObjectPlan)->check_tool(after: mut TextTools, io: std::Io) {
+    let miss: ?TextMiss = mem::replace(mut plan.text, null)
+    if miss != null && plan.record != null && after->observe(miss.job, true, io) != miss.tool {
+        plan.record = null
+    }
 }
 
 fn pin_text_object(
@@ -220,6 +221,16 @@ fn (job: TextJob).precompiled() bool {
     return false
 }
 
+// The host watches a compiler's process group directly, outside the caller's I/O waits.
+fn (job: TextJob).options(cwd: String) host::RunOptions {
+    return host::RunOptions{
+        cwd: cwd.clone(),
+        env: job.env.clone(),
+        batch_stop: compiler_stop(job.stop),
+        ..
+    }
+}
+
 // Preprocesses the source as its compile would, and reads each file it named. Null where the
 // preprocessor fails or a file changes while it is read.
 fn (job: TextJob).inputs(io: std::Io) ?TextInputs {
@@ -228,7 +239,7 @@ fn (job: TextJob).inputs(io: std::Io) ?TextInputs {
     target::append_c_flags(mut argv, job.words[..<(job.words.len() - 2)])
     argv->append(["-E", "-MD", "-MF", deps.clone(), "-MT", job.out.clone()])
     argv->push(job.words[job.words.len() - 1].clone())
-    let options = host::RunOptions{ cwd: job.cwd.clone(), env: job.env.clone(), .. }
+    let options: host::RunOptions = job.options(job.cwd)
     let run: host::RunResult!host::RunError = host::run_c_compile(argv, options, io)
     if run.error != null || run.term != host::Term.Exited{ code: 0 } {
         return null
@@ -239,6 +250,9 @@ fn (job: TextJob).inputs(io: std::Io) ?TextInputs {
     }
     var files = List<TextFile>.new()
     for name in dep_names(rule, job.out) {
+        if io.cancelled() || host::check_interrupted().error != null {
+            return null
+        }
         let path: String = absolute_input(job.cwd, name)
         let stamp: Stamp!StatError = stat_path(path)
         if stamp.error != null {
@@ -312,16 +326,34 @@ fn (seen: TextInputs).directories(cwd: String, private: String, io: std::Io) Lis
     return out
 }
 
-// Asked once for each set of flags a build compiles with, and again after each miss.
-fn (batch: mut Objects)->tool_identity(job: TextJob, io: std::Io) ?store::Key {
-    let command: String = job.plan_words().join("\n")
-    let known: ?store::Key = batch.tools.get(command)
-    if known != null {
-        return known
+struct ToolObservation {
+    words: List<String>,
+    env: List<String>,
+    sdk: ?String,
+    key: ?store::Key,
+}
+
+struct TextTools {
+    observations: List<ToolObservation> = List<ToolObservation>.new(),
+}
+
+fn (tools: mut TextTools)->observe(job: TextJob, after: bool, io: std::Io) ?store::Key {
+    let words: List<String> = job.plan_words()
+    for known in tools.observations {
+        if known.words == words && known.env == job.env && known.sdk == job.sdk_version {
+            return known.key
+        }
     }
     let found: ?store::Key = job.identity(io)
-    if found != null {
-        batch.tools->put(own command, found)
+    if found != null || after {
+        tools.observations->push(
+            ToolObservation{
+                words: own words,
+                env: job.env.clone(),
+                sdk: job.sdk_version.clone(),
+                key: found,
+            },
+        )
     }
     return found
 }
@@ -343,7 +375,7 @@ fn (job: TextJob).plan_words() List<String> {
 // passes, the SDK and its version), the program's stamp, which an update in place changes, and the
 // files the plan names that the compiler reads outside its preprocessor.
 fn (job: TextJob).identity(io: std::Io) ?store::Key {
-    let options = host::RunOptions{ cwd: "/", env: job.env.clone(), .. }
+    let options: host::RunOptions = job.options("/")
     let run: host::RunResult!host::RunError = host::run_c_compile(job.plan_words(), options, io)
     if run.error != null || run.term != host::Term.Exited{ code: 0 } {
         return null
