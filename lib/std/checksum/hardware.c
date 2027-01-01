@@ -32,7 +32,8 @@
 
 #if HARDWARE && defined(__x86_64__)
 #include <cpuid.h>
-#include <immintrin.h>
+#include <nmmintrin.h>
+#include <wmmintrin.h>
 #define CRC_TARGET __attribute__((target("sse4.2,crc32")))
 #elif HARDWARE && defined(__aarch64__)
 #include <arm_acle.h>

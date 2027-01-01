@@ -254,17 +254,44 @@ fn (e: mut Evidence)->append_proof(bytes: []u8) {
 }
 
 // A driver query and the input checks for its answer share one record.
-fn (e: mut Evidence)->probe_result(cache: fs::Dir, key: String, io: std::Io) ?List<u8> {
+fn (e: mut Evidence)->probe_result(
+    cache: fs::Dir,
+    key: String,
+    directory: ?String,
+    io: std::Io,
+) ?List<u8> {
     let hit: ?RecordBytes = load_record_bytes(cache, key, io)
     if hit == null {
         return null
     }
     var c = Cursor{ .. }
     let result: c_table::Span = c->counted_span(hit.bytes)
-    if c.bad || c.at == hit.bytes.len() || !e.digests->valid_evidence(hit.bytes[c.at..], null, io) {
+    // A probe has exactly one tool trace. The system header probe searches the caller's directory
+    // first, so replay its misses there and keep that root in the program receipt.
+    let header: bool = c->flag(hit.bytes)
+    let previous: c_table::Span = c->counted_span(hit.bytes)
+    var rows: ?List<c_table::Observation> = c->observations(hit.bytes)
+    if c.bad || header || c.at != hit.bytes.len() || rows == null || rows.len() == 0 {
         return null
     }
-    e->append_proof(hit.bytes[c.at..])
+    let old = String.over(span_bytes(hit.bytes, previous))
+    let root: String = directory ?? old
+    let moved: bool = root != old
+    if moved {
+        // A project-supplied header could depend on its absolute location.
+        for row in rows {
+            if row.path.local && row.source != null && row.source.kind != KIND_DIRECTORY {
+                return null
+            }
+        }
+    }
+    if (
+        e.digests->validate_object(root, hit.bytes, mut rows, moved, InputHash.Object)
+        == ObjectCheck.Stale
+    ) {
+        return null
+    }
+    e->record(root, hit.bytes, rows, false)
     return List<u8>.from(span_bytes(hit.bytes, result))
 }
 
@@ -290,7 +317,7 @@ fn (batch: mut Objects)->preprocess(
     if cache != null && !batch.by_text && options.env != null && trusted_driver(argv[0], io) {
         key = probe_key(argv, options.env, prologue, io)
         if key != null {
-            let hit: ?List<u8> = batch.evidence->probe_result(cache, key, io)
+            let hit: ?List<u8> = batch.evidence->probe_result(cache, key, root, io)
             if hit != null {
                 var ran = host::RunResult.empty()
                 ran.term = host::Term.Exited{ code: 0 }
@@ -374,10 +401,10 @@ fn run_timeless(argv: []String, options: host::RunOptions, io: std::Io) ?host::O
     return run
 }
 
-fn probe_key(argv: []String, env: []String, prologue: String, io: std::Io) ?String {
-    var b = store::KeyBuilder.new(store::blake3(prologue), "C preprocessor", "1")
-    // The glibc probe inherits the caller's working directory.
-    if prologue == "" {
+fn probe_key(argv: []String, env: []String, prologue: ?String, io: std::Io) ?String {
+    var b = store::KeyBuilder.new(store::blake3(prologue ?? ""), "C preprocessor", "1")
+    // Only link probes depend on the working directory beyond their include searches.
+    if prologue == null {
         let cwd: String!std::IoError = fs::cwd(io)
         if cwd.error != null {
             return null
