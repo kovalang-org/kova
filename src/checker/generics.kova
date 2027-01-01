@@ -30,6 +30,11 @@ pub fn (gap: InstanceGap).text() String {
     }
 }
 
+struct PendingExpr {
+    old: checked::ExprId,
+    id: checked::ExprId,
+}
+
 struct InstanceCopy {
     omitted: Set<u32> = Set<u32>.new(),
     defaults: RulesDefaultBindings = RulesDefaultBindings{ .. },
@@ -40,7 +45,7 @@ struct InstanceCopy {
     tables: Map<u32, u32>,
     exprs: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
     runs: Map<[2]u32, checked::ExprRun> = Map<[2]u32, checked::ExprRun>.new(),
-    pending: work::Work<checked::ExprId>,
+    pending: work::Work<PendingExpr>,
     // The instance's slot, which keys its facts.
     slot: u32 = 0,
 }
@@ -57,19 +62,24 @@ fn InstanceCopy.new(
         replacements: Map<u64, checked::Type>.new(),
         targets: own targets,
         tables: own tables,
-        pending: work::Work<checked::ExprId>.new(),
+        pending: work::Work<PendingExpr>.new(),
         ..
     }
 }
 
 // Substitute through the complete type, including nested arguments and optional layers.
 fn (c: mut InstanceCopy)->concrete(types: mut tables::TypeStore, t: checked::Type) checked::Type {
+    if t.is_built_in() {
+        return t
+    }
     let known: ?checked::Type = c.replacements.get(t.word())
     if known != null {
         return known
     }
     let made: checked::Type = types->subst(t, c.params, c.args)
-    c.replacements->put(t.word(), made)
+    if made != checked::ERR {
+        c.replacements->put(t.word(), made)
+    }
     return made
 }
 
@@ -93,7 +103,7 @@ fn (c: mut InstanceCopy)->copy_expr(
     e.type = c->concrete(mut types, e.type)
     let id: checked::ExprId = out->add_expr(e)
     c.exprs->put(old.index, id)
-    c.pending->push(old)
+    c.pending->push(PendingExpr{ old: old, id: id })
     return id
 }
 
@@ -133,23 +143,7 @@ fn (c: mut InstanceCopy)->copy_call(
     if result != null {
         call.facts_result = c->concrete(mut types, result)
     }
-    let run: checked::ExprRun = original.args
-    if run.count == 0 {
-        return call
-    }
-    let key: [2]u32 = [run.start, run.count]
-    let known: ?checked::ExprRun = c.runs.get(key)
-    if known != null {
-        call.args = known
-    } else {
-        var args = List<checked::ExprId>.new()
-        for i in 0..<run.count {
-            let item: checked::ExprId = out.item_run(run)[usize(i)]
-            args->push(c->copy_expr(mut types, mut out, item))
-        }
-        call.args = out->add_items(args)
-        c.runs->put(key, call.args)
-    }
+    call.args = c->items(mut types, mut out, original.args)
     return call
 }
 
@@ -571,11 +565,8 @@ fn (c: mut InstanceCopy)->patch_expr(
     types: mut tables::TypeStore,
     out: mut checked::Bodies,
     old: checked::ExprId,
+    id: checked::ExprId,
 ) bool {
-    let id: ?checked::ExprId = c.exprs.get(old.index)
-    if id == null {
-        panic("an expression queued without a copy")
-    }
     var e: checked::Expr = out.expr(id)
     match e.kind {
         checked::ExprKind.Int => {
@@ -834,8 +825,8 @@ fn (c: mut InstanceCopy)->copy_tree(
     }
     body.anons = anons
     for c.pending.len() != 0 {
-        let e: checked::ExprId = c.pending->pop(0)
-        if !c->patch_expr(mut types, mut out, e) {
+        let e: PendingExpr = c.pending->pop(0)
+        if !c->patch_expr(mut types, mut out, e.old, e.id) {
             return false
         }
     }

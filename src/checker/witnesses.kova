@@ -102,6 +102,10 @@ struct VisitRow {
     visited: bool = false,
 }
 
+fn (row: VisitRow).for_image(reached: bool) VisitRow {
+    return VisitRow{ body: row.body, demands: row.demands, reached: reached, .. }
+}
+
 pub struct WitnessReplay {
     // For a build of a slice.
     code: ?KeptCode = null,
@@ -142,6 +146,7 @@ pub struct WitnessReplay {
     held: HeldTypes = HeldTypes{ .. },
     pending_types: List<u32> = List<u32>.new(),
     // The types a reached body formats, in the order found (type_functions).
+    formatted: Set<u64> = Set<u64>.new(),
     formats: List<checked::Type> = List<checked::Type>.new(),
     frames: work::Work<WitnessFrame>,
     // The declarations' rows; std templates' rows follow them (std_instances).
@@ -474,23 +479,34 @@ pub fn (w: mut WitnessReplay)->resolve_rest(
     w->close_publications()
     // Keep the demand tape's template slots for publication and replay. Rewrite the checked tree
     // only after every target can publish.
+    var patches = List<DirectPatch>.new()
     for i, row in w.rows {
         if sigs[i].type_params.len() == 0 {
-            w.resolve_direct_sites(mut out, row)
+            w.resolve_direct_sites(mut out, row, mut patches)
         }
     }
     for row in w.tests {
-        w.resolve_direct_sites(mut out, row)
+        w.resolve_direct_sites(mut out, row, mut patches)
     }
 }
 
-fn (w: WitnessReplay).resolve_direct_sites(out: mut checked::Bodies, row: VisitRow) {
+struct DirectPatch {
+    site: DirectSite,
+    slot: u32,
+}
+
+fn (w: WitnessReplay).resolve_direct_sites(
+    out: mut checked::Bodies,
+    row: VisitRow,
+    patches: mut List<DirectPatch>,
+) {
     let body: ?checked::BodyId = row.body
     if !row.reached || body == null || out.body(body).facts == null {
         return
     }
     let run: checked::Range = row.demands
-    // A sealed packet cannot mix unresolved and concrete calls.
+    // A sealed packet cannot mix unresolved and concrete calls. Validate once before editing.
+    patches->clear()
     for i in run.start..<(run.start + run.len) {
         let d: WitnessDemand = w.demands[usize(i)]
         match d {
@@ -498,34 +514,22 @@ fn (w: WitnessReplay).resolve_direct_sites(out: mut checked::Bodies, row: VisitR
                 let args: []checked::Type = w.arguments(d.call.type_args)
                 if args.len() != 0 {
                     let target: ?usize = w.instance_index(d.call.slot, args)
-                    if target == null || d.site == null || w.instances[target].body == null {
+                    let site: ?DirectSite = d.site
+                    if target == null || site == null || w.instances[target].body == null {
                         out->refuse_facts(
                             body,
                             "a generic call target without a sealed concrete body",
                         )
                         return
                     }
+                    patches->push(DirectPatch{ site: site, slot: w.instance_slot(target) })
                 }
             }
             _ => {}
         }
     }
-    for i in run.start..<(run.start + run.len) {
-        let d: WitnessDemand = w.demands[usize(i)]
-        match d {
-            WitnessDemand.Call => {
-                let args: []checked::Type = w.arguments(d.call.type_args)
-                let site: ?DirectSite = d.site
-                if args.len() != 0 && site != null {
-                    let target: ?usize = w.instance_index(d.call.slot, args)
-                    if target == null {
-                        panic("a validated concrete call has no slot")
-                    }
-                    resolve_direct_site(mut out, site, w.instance_slot(target))
-                }
-            }
-            _ => {}
-        }
+    for patch in patches {
+        resolve_direct_site(mut out, patch.site, patch.slot)
     }
 }
 
@@ -606,7 +610,13 @@ fn (w: mut WitnessReplay)->visit_demands(
         let d: WitnessDemand = w.demands[usize(k)]
         match d {
             WitnessDemand.Hash => w.std_hashes = w.std_hashes || live
-            WitnessDemand.Call => w->admit_call(sigs, d.call.slot, d.call.type_args, live)
+            WitnessDemand.Call => {
+                let value: ?checked::Type = d.value_type
+                if live && value != null {
+                    w->hold_type(value)
+                }
+                w->admit_call(sigs, d.call.slot, d.call.type_args, live)
+            }
             WitnessDemand.Held => {
                 if live {
                     w->hold_type(d.type)
@@ -634,7 +644,8 @@ fn (w: mut WitnessReplay)->visit_demands(
 }
 
 fn (w: mut WitnessReplay)->add_format(t: checked::Type) {
-    if !w.formats.contains(t) {
+    w.formatted->add(t.word())
+    if w.formatted.len() > w.formats.len() {
         w.formats->push(t)
     }
 }
@@ -877,21 +888,21 @@ fn (w: mut WitnessReplay)->visit_instances(
             w.defaults.failure = defaults.error
             return
         }
+        // Discovery and the copy use the same substitution. Keep the answers with the copy.
+        var copy = InstanceCopy.new(
+            sig.type_params,
+            w.arguments(f.type_args),
+            Map<u64, u32>.new(),
+            Map<u32, u32>.new(),
+        )
         let ret: ?checked::Type = sig.ret
         if f.reached && ret != null {
-            let concrete: checked::Type = types->subst(
-                ret,
-                sig.type_params,
-                w.arguments(f.type_args),
-            )
+            let concrete: checked::Type = copy->concrete(mut types, ret)
             w.instances[next].result = concrete
             w->hold_type(concrete)
         }
         let calls: u32 = u32(w.resolved_calls.len())
         let run: checked::Range = w.rows[f.signature].demands
-        var targets = Map<u64, u32>.new()
-        var tables = Map<u32, u32>.new()
-        var omitted = Set<u32>.new()
         var unresolved: bool = false
         var missing_table: bool = false
         for k in run.start..<(run.start + run.len) {
@@ -899,6 +910,10 @@ fn (w: mut WitnessReplay)->visit_instances(
             match d {
                 WitnessDemand.Hash => w.std_hashes = w.std_hashes || f.reached
                 WitnessDemand.Call => {
+                    let value: ?checked::Type = d.value_type
+                    if f.reached && value != null {
+                        w->hold_type(copy->concrete(mut types, value))
+                    }
                     let site: ?DirectSite = d.site
                     if (
                         (w.building_pack || d.call.slot < w.prefix)
@@ -919,7 +934,7 @@ fn (w: mut WitnessReplay)->visit_instances(
                             return
                         }
                         if skip != null {
-                            omitted->add(skip.index)
+                            copy.omitted->add(skip.index)
                             continue
                         }
                     }
@@ -940,16 +955,12 @@ fn (w: mut WitnessReplay)->visit_instances(
                         if slot == null {
                             unresolved = true
                         } else if site != null && (d.call.type_args.len != 0 || target.constraint) {
-                            targets->put(site.key(), slot)
+                            copy.targets->put(site.key(), slot)
                         }
                     }
                 }
                 WitnessDemand.Borrow => {
-                    let impl: checked::Type = types->subst(
-                        d.impl,
-                        sig.type_params,
-                        w.arguments(f.type_args),
-                    )
+                    let impl: checked::Type = copy->concrete(mut types, d.impl)
                     let table: u32 = w->table_for(types, sigs, d.iface, impl, f.reached)
                     let site: ?checked::ExprId = d.site
                     if f.reached {
@@ -960,27 +971,19 @@ fn (w: mut WitnessReplay)->visit_instances(
                         ) {
                             missing_table = true
                         } else {
-                            tables->put(site.index, table)
+                            copy.tables->put(site.index, table)
                         }
                     }
                 }
                 WitnessDemand.Held => {
                     if f.reached {
-                        let concrete: checked::Type = types->subst(
-                            d.type,
-                            sig.type_params,
-                            w.arguments(f.type_args),
-                        )
+                        let concrete: checked::Type = copy->concrete(mut types, d.type)
                         w->hold_type(concrete)
                     }
                 }
                 WitnessDemand.Format => {
                     if f.reached {
-                        let concrete: checked::Type = types->subst(
-                            d.type,
-                            sig.type_params,
-                            w.arguments(f.type_args),
-                        )
+                        let concrete: checked::Type = copy->concrete(mut types, d.type)
                         w->add_format(concrete)
                     }
                 }
@@ -994,7 +997,6 @@ fn (w: mut WitnessReplay)->visit_instances(
             continue
         }
         let body: ?checked::BodyId = w.rows[f.signature].body
-        let args: []checked::Type = w.arguments(f.type_args)
         if body == null {
             w.instances[next].gap = InstanceGap.TemplateAbsent
         } else if unresolved {
@@ -1002,8 +1004,6 @@ fn (w: mut WitnessReplay)->visit_instances(
         } else if missing_table {
             w.instances[next].gap = InstanceGap.WitnessTable
         } else {
-            var copy = InstanceCopy.new(sig.type_params, args, own targets, own tables)
-            copy.omitted = own omitted
             copy.defaults = own defaults
             let instance: checked::BodyId!InstanceGap = copy->publish(
                 mut types,
@@ -1678,9 +1678,9 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, l
         w.c_edges.held->add(e.type.word())
     }
     let k: checked::ExprKind = e.kind
-    // In the diagnostic walk, keep a function value and its type together: substitution can change
-    // the layout of its borrowed parameters.
-    if w.source_unit != null {
+    // A local function value carries its type on the call through both walks. Installed diagnostic
+    // tapes without sites encode the hold separately.
+    if local || w.source_unit != null {
         match k {
             checked::ExprKind.Func => {
                 let direct: ?DirectSite
