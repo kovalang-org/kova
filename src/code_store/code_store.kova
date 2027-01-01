@@ -18,7 +18,7 @@
 //! A small file has the code, the names and the definitions that aren't in the whole one. Code of
 //! the same length is only a patch there: most of what an edit makes other has a line's or a
 //! field's number moved. Read together the two are what one file of the same image would be, but
-//! for the order: nobody else knows of it.
+//! for the order. A patch of the linked executable needs the whole file's order (`link_store`).
 
 import std
 import std::checksum
@@ -115,10 +115,10 @@ struct Below {
     file: reuse::File,
     // How many items of code it has.
     items: usize,
-    // The number there of each definition that is taken from it. They are the first ones.
-    taken: List<u32>,
     // All that it has, by their numbers there.
     all: List<Definition>,
+    links: List<u32>,
+    types: List<u32>,
 }
 
 // `sizes` are those of the items of code, with what was read before.
@@ -171,7 +171,6 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
     s.by_row->clear()
     var from: usize = 0
     var type_from: usize = 0
-    var numbers = List<u32>.new()
     for i, d in all {
         let has: bool = ((bits[i / 8] >> u8(i % 8)) & 1) != 0
         if has {
@@ -192,7 +191,6 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
             }
             now.links = u32(s.links.len())
             now.types = u32(s.types.len())
-            numbers->push(u32(i))
             s->define(now)
         } else {
             s.by_name[usize(d.name)] = null
@@ -200,7 +198,13 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
         from = usize(d.links)
         type_from = usize(d.types)
     }
-    s.below = Below{ file: own whole, items: items, taken: own numbers, all: own all }
+    s.below = Below{
+        file: own whole,
+        items: items,
+        all: own all,
+        links: own links,
+        types: own types,
+    }
 }
 
 fn (s: mut Store)->define(d: Definition) {
@@ -346,6 +350,29 @@ pub fn (s: Store).whole() ?reuse::File in s {
     return null
 }
 
+// Recover the original link order and edges, not the overlay's compacted definition numbers. Name
+// numbers are stable: a small file only appends names to the whole file's table.
+pub fn (s: Store).link_store() ?Store {
+    if s.below == null || s.keys || s.below.all.len() != s.count() {
+        return null
+    }
+    var whole = Store{
+        first: s.first,
+        kind: s.kind,
+        names: s.names.clone(),
+        definitions: s.below.all.clone(),
+        by_name: List<?u32>.filled(s.names.len(), null),
+        by_row: Map<u32, List<u32>>.new(),
+        links: s.below.links.clone(),
+        types: s.below.types.clone(),
+        ..
+    }
+    for i, d in whole.definitions {
+        whole.by_name[usize(d.name)] = u32(i)
+    }
+    return whole
+}
+
 // Whether the code of definition `at` is in the whole file, be it this one's or that below.
 pub fn (s: Store).is_whole(at: u32) bool {
     return s.below == null || usize(s.definitions[usize(at)].item) < s.below.items
@@ -461,9 +488,14 @@ pub fn is_kova(scope: []u8) bool {
     )
 }
 
+// The store's ordinal, including names supplied by the runtime.
+pub fn (s: Store).name_id(scope: []u8, spelling: []u8, hash: u64) ?u32 {
+    return s.names.find_hashed(scope, spelling, hash)
+}
+
 // The definition of a name, as an image has it.
 pub fn (s: Store).named(scope: []u8, spelling: []u8, hash: u64) ?u32 {
-    let name: ?u32 = s.names.find_hashed(scope, spelling, hash)
+    let name: ?u32 = s.name_id(scope, spelling, hash)
     if name == null {
         return null
     }
@@ -840,6 +872,31 @@ pub fn (d: mut Draft)->rest_on(base: own Base) {
     d.names = base.store.names.clone()
     d.known = d.names.len()
     d.base = own base
+}
+
+fn (d: Draft).known_types(name: u32, source: Source, all: mut List<u32>) bool {
+    let recorded: bool = all.len() != 0
+    return (
+        source == Source.Pack
+        || named_types(d.names.spelling(name), d.type_rows, mut all)
+        || recorded
+    )
+}
+
+// A successful patch kept this definition from the same whole. Recheck the remapped metadata just
+// as add does, including every type named in the spelling. No match means no new index: we have no
+// fragment here to write instead.
+pub fn (d: mut Draft)->inherit(s: Store, at: u32, made: Made, types: own List<u32>) bool {
+    let name: u32 = s.name_of(at)
+    let there: ?u32 = d.there(name)
+    if there == null || (made.source != Source.Pack && (!s.has_code(at) || !s.is_whole(at))) {
+        return false
+    }
+    var all: List<u32> = own types
+    if !d.known_types(name, made.source, mut all) {
+        return false
+    }
+    return d->take(there, name, made, all, s.links_of(at))
 }
 
 // Whether so much of the code isn't the whole file's that this one is to be whole too.

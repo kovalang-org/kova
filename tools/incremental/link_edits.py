@@ -63,13 +63,42 @@ def sources(rng, count):
         yield files.copy()
 
 
+def growing():
+    # Two edited files leave a small index. The addition introduces another reference to the
+    # same panic routine, grows the first body and moves all the following source locations.
+    files = {
+        'main.kova': 'import demo::part\n\nfn main() u8 {\n    return digit(part::step_0(delta(u8(1), u8(1))))\n}\n',
+        'generic.kova': 'fn delta<T>(_: T, _: T) u8 {\n    return 1\n}\n',
+    }
+    for part in range(8):
+        files[f'part/steps{part}.kova'] = '// ' + 'a' * 8500 + '\n\n' + '\n'.join(
+            ('pub ' if i == 0 else '') + f'fn step_{i}(a: u8) u8 {{\n    var v: u8 = a + 1\n    v += 1\n'
+            + ('    return v & 15\n' if i == 95 else f'    return step_{i + 1}(v & 15)\n') + '}\n'
+            for i in range(12 * part, 12 * (part + 1)))
+    original = files['part/steps4.kova']
+    for digit, lines in [(1, 0), (2, 0), (2, 1), (3, 1), (4, 2), (5, 2), (5, 0)]:
+        files['digit.kova'] = f'fn digit(a: u8) u8 {{\n    return a + {digit}\n}}\n'
+        files['part/steps4.kova'] = original.replace('    v += 1\n', '    v += 1\n' * (lines + 1), 1)
+        yield files.copy()
+        if digit == 3:
+            # Change definitions inherited by the new index, not just the ones it wrote.
+            files['part/steps2.kova'] = files['part/steps2.kova'].replace('a + 1', 'a + 3', 1)
+            yield files.copy()
+            files['generic.kova'] = files['generic.kova'].replace('return 1', 'return 4')
+            yield files.copy()
+
+
 def chain(root, compiler, seed, count):
+    compare(root, compiler, seed, sources(random.Random(seed), count))
+
+
+def compare(root, compiler, seed, edits):
     cache = root / 'cache'
     env = dict(HOME=str(root), PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(cache))
     (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
     product = root / 'kova-out/dev/demo'
     previous = {}
-    for j, files in enumerate(sources(random.Random(seed), count)):
+    for j, files in enumerate(edits):
         for name, text in files.items():
             if text != previous.get(name):
                 path = root / 'src' / name
@@ -85,7 +114,7 @@ def chain(root, compiler, seed, count):
             if not j and not flags:
                 # A disabled cache or development-only install would compare two ordinary links.
                 assert any(images[0] in p.read_bytes() for p in cache.rglob('*') if p.is_file()), 'no saved executable'
-        assert images[0] == images[1], (seed, j, files['calls/run.kova'])
+        assert images[0] == images[1], (seed, j, files.get('calls/run.kova'))
 
 
 def switch_and_merge(root, compiler):
@@ -127,4 +156,6 @@ def switch_and_merge(root, compiler):
 def smoke(root, compiler):
     root.mkdir()
     chain(root, compiler, seed=5012, count=32)
+    (root / 'growth').mkdir()
+    compare(root / 'growth', compiler, 'growth', growing())
     switch_and_merge(root / 'branches', compiler)

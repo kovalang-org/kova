@@ -147,7 +147,7 @@ fn edited_digest(file: reuse::File, changes: []link::Change, size: usize) ?Progr
 // decides after a miss: start_hash does not itself require the seed, so the guess cannot change
 // reachability.
 fn (s: StoredCode).seed_hint() bool {
-    let file: ?reuse::File = s.index.file_read()
+    let file: ?reuse::File = s.anchor()
     if file != null {
         let base: ?[]u8 = file.item(LINK_BASE, 0)
         if base != null && base.len() >= 36 {
@@ -157,27 +157,114 @@ fn (s: StoredCode).seed_hint() bool {
     return false
 }
 
-// No preparation changes the fresh image. A declined comparison resumes the usual walk with the
-// same roots, even on a damaged last item.
+// A declined comparison resumes the usual walk with the same roots, even on a damaged last item.
+// Only a successful patch may add the overlay bodies to be stored.
 fn (s: mut StoredCode)->patch_image(
-    code: image::Packet<image::Image>,
+    code: mut image::Packet<image::Image>,
+    keep: bool,
 ) ?std_assets::PackFlags!image::WireError {
     let file: ?reuse::File = s.index.file_read()
-    if file == null || file.rests() || s.edit_head == null {
+    if file == null || s.edit_head == null {
         return null
     }
+    let current: code_store::Store = s.code.store
+    if !file.rests() {
+        return try patch_from(
+            file,
+            current,
+            code,
+            s.code.good,
+            s.edit_head,
+            mut s.patched,
+            mut s.inherit,
+        )
+    }
+    let whole: ?reuse::File = current.whole()
+    if whole == null || whole.count(LINK_BASE) == 0 {
+        return null
+    }
+    let store: ?code_store::Store = current.link_store()
+    if store == null {
+        return null
+    }
+    // Treat the overlay's changed bodies exactly like fresh ones. Only today's good bits authorize
+    // them, and a fresh definition always wins.
+    var fresh = List<bool>.filled(store.count(), false)
+    for f in code.rows.fragments() {
+        let name: ?image::Name = edit_name(code, f)
+        if name == null {
+            return null
+        }
+        let at: ?u32 = store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
+        if at == null {
+            return null
+        }
+        fresh[usize(at)] = true
+    }
+    var combined: image::Packet<image::Image> = code.clone()
+    var loader: ?code_store::Loader = null
+    var linked = Map<u32, u32>.new()
+    var good = List<bool>.filled(store.count(), false)
+    for i in 0..<u32(store.count()) {
+        let at: ?u32 = current.definition(store.name_of(i))
+        if at == null {
+            return null
+        }
+        if fresh[usize(i)] || !s.code.good[usize(at)] {
+            continue
+        }
+        if current.has_code(at) && !current.is_whole(at) {
+            if loader == null {
+                loader = try code_store::Loader.new(current, file, mut combined)
+            }
+            linked->put(u32(combined.rows.fragments().len()), at)
+            try loader->append(current, file, at, mut combined)
+        } else {
+            good[usize(i)] = (
+                current.has_code(at)
+                || (
+                    current.made(at).source == code_store::Source.Pack
+                    && store.made(i).source == code_store::Source.Pack
+                )
+            )
+        }
+    }
+    let hit: ?std_assets::PackFlags = try patch_from(
+        whole,
+        store,
+        combined,
+        good,
+        s.edit_head,
+        mut s.patched,
+        mut s.inherit,
+    )
+    if keep && s.inherit {
+        code.* = own combined
+        s.linked = own linked
+    }
+    return hit
+}
+
+fn patch_from(
+    file: reuse::File,
+    store: code_store::Store,
+    code: image::Packet<image::Image>,
+    good: []bool,
+    head: [32]u8,
+    patched: mut ?link::Delta,
+    inherit: mut bool,
+) ?std_assets::PackFlags!image::WireError {
     let base: ?[]u8 = file.item(LINK_BASE, 0)
     let offsets: ?[]u8 = file.item(LINK_BASE, 1)
     if (
         base == null
         || base.len() < 36
-        || base[..<32] != s.edit_head
+        || base[..<32] != head
         || offsets == null
         || offsets.len() % link::SLOT_ROW != 0
     ) {
         return null
     }
-    let store: code_store::Store = s.code.store
     let count: usize = offsets.len() / link::SLOT_ROW
     if count == 0 || count > store.count() || try image::encode_fragment(code, 0) != base[36..] {
         return null
@@ -243,7 +330,7 @@ fn (s: mut StoredCode)->patch_image(
         if (
             !made[i]
             && (
-                !s.code.good[i]
+                !good[i]
                 || (!store.has_code(u32(i)) && store.made(u32(i)).source != code_store::Source.Pack)
             )
         ) {
@@ -265,7 +352,10 @@ fn (s: mut StoredCode)->patch_image(
             return null
         }
     }
-    s.patched = link::Delta.of(old.len(), own changes)
+    // Extra rows are mentions of inlined definitions, not live fragments. Let finish reconstruct
+    // their dependencies from the ordered image.
+    inherit.* = count == store.count()
+    patched.* = link::Delta.of(old.len(), own changes)
     return std_assets::PackFlags.of_bits(u32.from_little_endian(base[32..<36]))
 }
 
