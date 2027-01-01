@@ -1,0 +1,143 @@
+//! Private recursive calls. An argument passed unchanged on every self edge can keep its incoming
+//! register if the body never writes it, including after the last use.
+
+fn (op: Op).calls_entry(entry: u32) bool {
+    match op {
+        Op.Call => {
+            match op.code {
+                Code.Entry => return op.code.ordinal == entry
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn (n: Input).unchanged(m: Func, b: Body) u64 {
+    var params = [64]u32.filled(NONE)
+    var available: u64 = 0
+    var killed: u64 = 0
+    for j in 0..<b.ni {
+        let i: Row = n.rows[j]
+        let op: Op = m.insts[j].op
+        if op.is_parameter() {
+            if i.fixed != NO_PREG {
+                params[usize(i.fixed)] = i.dst
+                available |= reg_bit(i.fixed)
+            }
+            continue
+        }
+        if op.is_panic() {
+            continue
+        }
+        let recur: bool = op.calls_entry(m.self_entry)
+        if !recur && (i.clobbers & b.clobbers) == b.clobbers {
+            return 0
+        }
+        var same: u64 = 0
+        for u in n.uses(i.src) {
+            if u.fixed != NO_PREG {
+                if params[usize(u.fixed)] == u.value {
+                    same |= reg_bit(u.fixed)
+                } else {
+                    killed |= reg_bit(u.fixed)
+                }
+            }
+        }
+        killed |= i.fixed_def()
+        if recur {
+            killed |= ~same
+        } else {
+            killed |= i.clobbers
+        }
+    }
+    return available & b.pool & ~killed
+}
+
+// Narrow only allocation's copy of the self call. The encoder still checks the ordinary calling
+// convention. If pressure forces a retreat, retry without pins.
+fn (x: mut Allocator)->keep_arguments(m: Func) bool {
+    let b: Body = x.body
+    let mask: u64 = x.input.unchanged(m, b)
+    if mask == 0 {
+        return false
+    }
+    x.input.pinned = mask
+    x.body.pool &= ~mask
+    x.body.clobbers &= ~mask
+    for j in 0..<b.ni {
+        if m.insts[j].op.calls_entry(m.self_entry) {
+            x.input.rows[j].clobbers &= ~mask
+        }
+    }
+    if x.live->analyze(x.input, x.body) {
+        x.assigned->assign(x.input, x.body, x.live)
+        if x.scan->local(x.input, x.body, true, x.live, x.assigned) && x.scan.preserves(m, mask) {
+            x.outcome = Outcome.Full
+            return true
+        }
+    }
+    x.input.pinned = 0
+    x.body = x.input->classify(m, m.env(), ~b.pool, b.mode)
+    return false
+}
+
+// These registers are outside the pool even where their arguments are dead. Leave their globals out
+// of placement and recoloring, but keep their segments.
+fn (a: mut Assigned)->pin_arguments(m: Input, l: Live) {
+    var count: usize = 0
+    for j in 0..<a.order.len() {
+        let item: Ranked = a.order[j]
+        let v = usize(l.globals[usize(item.g)])
+        let def: u32 = l.def_at[v]
+        if def != NONE && (m.rows[usize(def)].fixed_def() & m.pinned) != 0 {
+            a.home[v] = m.rows[usize(def)].fixed
+        } else {
+            a.order[count] = item
+            count += 1
+        }
+    }
+    a.order->keep_first(count)
+}
+
+// Parameter rows describe arrival, not writes. Check all other definitions and edits, including
+// parallel transfers and the unused parts of live ranges.
+fn (s: Scan).preserves(m: Func, mask: u64) bool {
+    for j in 0..<m.insts.len() {
+        // A panic's own argument moves have no returning successor.
+        if m.insts[j].op.is_panic() {
+            continue
+        }
+        if (m.insts[j].clobbers & mask) != 0 && !m.insts[j].op.calls_entry(m.self_entry) {
+            return false
+        }
+        let point: Point = s.points[j]
+        let r: u8 = point.def
+        if r != NO_PREG && (mask & reg_bit(r)) != 0 && !m.insts[j].op.is_parameter() {
+            return false
+        }
+        for run in [point.before, point.after] {
+            for e in s.edits[usize(run.start)..<usize(run.end())] {
+                if (e.writes() & mask) != 0 {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn (e: Edit).writes() u64 {
+    match e.kind {
+        EditKind.Move => {
+            if u32(e.a) == e.data {
+                return 0
+            }
+            return reg_bit(e.a)
+        }
+        EditKind.Reload, EditKind.Remat => return reg_bit(e.a)
+        EditKind.Swap => return reg_bit(e.a) | reg_bit(u8(e.data))
+        EditKind.Argument, EditKind.Save, EditKind.Spill => return 0
+    }
+}

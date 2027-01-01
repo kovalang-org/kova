@@ -115,6 +115,9 @@ fn (m: Func).param_run(i: Inst) Span {
 // it.
 pub fn (x: Allocator).check(m: Func) !AllocationFault {
     let s: Scan = x.scan
+    if x.input.pinned != 0 && !s.preserves(m, x.input.pinned) {
+        return AllocationFault.UnsavedRegister
+    }
     let slots: []u32 = s.slots
     var written = List<SpillWrite>.filled(slots.len(), NO_WRITE)
     var param_block = List<u32>.filled(m.types.len(), NONE)
@@ -145,6 +148,7 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
     // local edit order and replay the writes.
     let env: abi::RegEnv = m.env()
     var flags_block: u32 = NONE
+    var float_choices: u8 = 0
     for at in 0..<m.insts.len() {
         let i: Inst = m.insts[at]
         let q: Point = s.points[at]
@@ -162,19 +166,45 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
         match op {
             Op.Compare => {
                 if !op.cmp.again {
+                    float_choices = 0
                     flags_block = NONE
                     if emitted {
                         flags_block = i.block.index
                     }
-                } else if emitted && flags_block != i.block.index {
+                } else if emitted && (flags_block != i.block.index || float_choices != 0) {
                     return AllocationFault.MissingCompareFlags
+                }
+            }
+            // A float order without a bool result feeds two adjacent choices. On x86 either choice
+            // may instead be a min or max, or move its arms between register banks.
+            Op.FloatCompare => {
+                flags_block = NONE
+                if i.dst == null {
+                    flags_block = i.block.index
+                    float_choices = 2
                 }
             }
             Op.ScalarSelect => {
                 if emitted && op.select.cond != null && flags_block != i.block.index {
                     return AllocationFault.MissingCompareFlags
                 }
-                flags_block = NONE
+                if op.select.cond != null && float_choices == 2 {
+                    float_choices = 1
+                } else {
+                    flags_block = NONE
+                }
+            }
+            Op.FloatAlu => {
+                if float_choices == 2 && (op.kind == FloatOp.Min || op.kind == FloatOp.Max) {
+                    float_choices = 1
+                } else {
+                    flags_block = NONE
+                }
+            }
+            Op.Canonical => {
+                if float_choices == 0 {
+                    flags_block = NONE
+                }
             }
             Op.Imm, Op.FloatConst, Op.Address, Op.Lea, Op.LeaDisp, Op.Field => {}
             Op.ShiftImm => {
@@ -298,6 +328,9 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                 }
             }
             var clobbers: u64 = i.clobbers
+            if x.input.pinned != 0 && i.op.calls_entry(m.self_entry) {
+                clobbers &= ~x.input.pinned
+            }
             for clobbers != 0 {
                 regs.of[usize(low_bit(clobbers))] = NONE
                 clobbers &= clobbers - 1
@@ -553,20 +586,7 @@ fn (x: Allocator).check_edits(
     for j in usize(run.start)..<usize(run.end()) {
         let e: Edit = s.edits[j]
         let a = usize(e.a)
-        let writes: u64
-        match e.kind {
-            // One of a register to itself is a store that nothing reads.
-            EditKind.Move => {
-                if u32(e.a) == e.data {
-                    writes = 0
-                } else {
-                    writes = reg_bit(e.a)
-                }
-            }
-            EditKind.Reload, EditKind.Remat => writes = reg_bit(e.a)
-            EditKind.Swap => writes = reg_bit(e.a) | reg_bit(u8(e.data))
-            _ => writes = 0
-        }
+        let writes: u64 = e.writes()
         if (writes & ~s.written) != 0 {
             return AllocationFault.UnsavedRegister
         }

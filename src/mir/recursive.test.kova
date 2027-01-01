@@ -1,0 +1,69 @@
+import std::testing
+
+test "only a lane passed unchanged to every self call can keep its register" {
+    for isa in TEST_ISAS {
+        let r = Preg.of(isa.test_regs().arg0)
+        var f: Planned = isa.planned(2, [0, 0, 0], [0, 2], [NO_RUN, NO_RUN])
+        f.m.self_entry = 0
+        f->row(0, Op.Parameter, NO_RUN, 0)
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: r }
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, call_op(), [0, 1], null)
+        f->row(1, Op.Imm{ bits: 42 }, NO_RUN, 1)
+        f->row(1, call_op(), [1, 1], null)
+        f->row(1, Op.Ret{ record: null }, [2, 1], null)
+        for j in [usize(2), 4] {
+            f.m.insts[j].clobbers = f.m.env().call_clobbers
+        }
+        for j in 0..<3 {
+            f.m.operands[j].fixed = r
+        }
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.input.pinned == r.bit())
+        testing::expect(f.x.scan.edits.len() == 0)
+        testing::expect(f.x.check(f.m).error == null)
+        f.m.operands[1].value = ValueId{ index: 1 }
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.input.pinned == 0)
+        testing::expect(f.x.check(f.m).error == null)
+        f.m.operands[1].value = ValueId{ index: 0 }
+        f.m.insts[2].op = Op.Call{ code: Code.Entry{ ordinal: 1 } }
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.input.pinned == 0)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "retry without a reservation when even a dead argument would occupy the last register" {
+    for isa in TEST_ISAS {
+        let r = Preg.of(isa.test_regs().arg0)
+        var f: Planned = isa.planned(2, [0, 1], [0, 2], [NO_RUN, NO_RUN])
+        f.m.self_entry = 0
+        f->row(0, Op.Parameter, NO_RUN, 0)
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: r }
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, call_op(), [0, 1], null)
+        f.m.insts[2].clobbers = f.m.env().call_clobbers
+        f.m.operands[0].fixed = r
+        f->row(1, Op.HashSeed, NO_RUN, 1)
+        f->row(1, Op.Ret{ record: null }, [1, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.input.pinned == r.bit())
+        testing::expect(f.x.check(f.m).error == null)
+        // A scratch clobber after the last use would corrupt the caller even though every operand
+        // here still reads the right value. So would a swap in a parallel transfer.
+        f.m.insts[3].clobbers = r.bit()
+        testing::expect(f.x.check(f.m).error == AllocationFault.UnsavedRegister)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.input.pinned == 0)
+        f.m.insts[3].clobbers = 0
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        let at = u32(f.x.scan.edits.len())
+        f.x.scan.edits->push(EditKind.Swap.edit(isa.test_regs().other, u32(r.n)))
+        f.x.scan.points[3].after = Span{ start: at, size: 1 }
+        testing::expect(f.x.check(f.m).error == AllocationFault.UnsavedRegister)
+        testing::expect(f.x->allocate(f.m, ~r.bit(), Mode.Full) == Outcome.Full)
+        testing::expect(f.x.input.pinned == 0)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
