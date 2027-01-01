@@ -1,0 +1,436 @@
+//! One store per trip, independent of every earlier store in the same block. Keep the expression's
+//! operand order, even for addition and multiplication: either input may be a NaN.
+
+import kova_compiler::core
+
+const MAP_BYTES: u32 = 32
+
+struct MapAddress {
+    base: ValueId,
+    step: u32,
+    count: ValueId,
+}
+
+enum MapInput {
+    Read {
+        address: MapAddress,
+    },
+    Fixed,
+    Bits {
+        bits: u64,
+    },
+    Apply {
+        kind: PackOp,
+        x: usize,
+        y: usize,
+    },
+}
+
+struct MapNode {
+    value: ValueId,
+    input: MapInput,
+}
+
+struct FloatMap {
+    lane: Lane,
+    destination: MapAddress,
+    nodes: List<MapNode> = List<MapNode>.new(),
+}
+
+// Match both the address and the lowering's evidence for how much memory it names. Reach supplies
+// the checked index and the limit that proves it on every trip of a block.
+fn (r: Reach).map_address(
+    g: Graph,
+    ix: Index,
+    l: UnrollLoop,
+    pointer: ValueId,
+    lane: Lane,
+) ?MapAddress {
+    let op: ?Op = ix.op(g, pointer)
+    match op {
+        Op.PtrAdd => {
+            let base: ValueId = op.pair[0]
+            if !available_before(ix, base, l.pre) && r.held(base) == null {
+                return null
+            }
+            let bytes: u32 = lane.fixed_bytes()
+            for k in usize(l.reach.steps.start)..<l.reach.steps.end() {
+                let index: ?ValueId = r.steps[k].value
+                if (
+                    index == null
+                    || !g.is_word(g.lane(index))
+                    || stride_product(g, ix, op.pair[1], index) != u64(bytes)
+                ) {
+                    continue
+                }
+                for run in g.readable {
+                    if (
+                        run.stride != bytes
+                        || run.base != base
+                        || (
+                            !available_before(ix, run.count, l.pre)
+                            && r.held(run.count) == null
+                            && ix.constant(g, run.count) == null
+                        )
+                    ) {
+                        continue
+                    }
+                    return MapAddress{ base: base, step: u32(k), count: run.count }
+                }
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
+fn (a: FloatMap).find_value(v: ValueId) ?usize {
+    for k, node in a.nodes {
+        if node.value == v {
+            return k
+        }
+    }
+    return null
+}
+
+// Follow the store's operands, not all arithmetic in the body. A shared subexpression gets one
+// vector per part. Negation is lowered as a flip of the sign bit, not subtraction from zero.
+fn (a: mut FloatMap)->expression(g: Graph, ix: Index, r: Reach, l: UnrollLoop, v: ValueId) ?usize {
+    if g.lane(v).bytes(g.width) != a.lane.fixed_bytes() {
+        return null
+    }
+    let seen: ?usize = a.find_value(v)
+    if seen != null {
+        return seen
+    }
+    let input: MapInput
+    if available_before(ix, v, l.pre) && ix.constant(g, v) == null {
+        if g.lane(v) != a.lane {
+            return null
+        }
+        input = MapInput.Fixed
+    } else {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.Load => {
+                let address: ?MapAddress = r.map_address(g, ix, l, op.pointer, a.lane)
+                if address == null || op.disp != 0 || g.lane(v) != a.lane {
+                    return null
+                }
+                input = MapInput.Read{ address: address }
+            }
+            Op.Fconst => input = MapInput.Bits{ bits: op.bits }
+            Op.Iconst => input = MapInput.Bits{ bits: op.bits }
+            Op.Bitcast => {
+                if g.lane(op.value) == Lane.Ptr {
+                    return null
+                }
+                return a->expression(g, ix, r, l, op.value)
+            }
+            Op.FloatSqrt => {
+                let x: ?usize = a->expression(g, ix, r, l, op.value)
+                if x == null {
+                    return null
+                }
+                input = MapInput.Apply{ kind: PackOp.Sqrt, x: x, y: x }
+            }
+            Op.Arithmetic => {
+                let kind: PackOp
+                match op.kind {
+                    Arithmetic.BitXor => kind = PackOp.BitXor
+                    Arithmetic.BitAnd => kind = PackOp.BitAnd
+                    Arithmetic.Add => kind = PackOp.Add
+                    Arithmetic.Sub => kind = PackOp.Sub
+                    Arithmetic.Mul => kind = PackOp.Mul
+                    Arithmetic.Div => kind = PackOp.Div
+                    _ => return null
+                }
+                if g.lane(v) != a.lane && kind != PackOp.BitXor && kind != PackOp.BitAnd {
+                    return null
+                }
+                let x: ?usize = a->expression(g, ix, r, l, op.pair[0])
+                // Stop at the first refusal. Both operands could be the same rejected tree.
+                if x == null {
+                    return null
+                }
+                let y: ?usize = a->expression(g, ix, r, l, op.pair[1])
+                if y == null {
+                    return null
+                }
+                input = MapInput.Apply{ kind: kind, x: x, y: y }
+            }
+            null, _ => return null
+        }
+    }
+    a.nodes->push(MapNode{ value: v, input: input })
+    return a.nodes.len() - 1
+}
+
+fn (u: Unroll).float_map(g: Graph, ix: Index, l: UnrollLoop) ?FloatMap {
+    if g.basic(l.header).params.count != 1 || !g.is_word(g.lane(l.bound)) {
+        return null
+    }
+    var pointer: ?ValueId = null
+    var value: ?ValueId = null
+    for pos, b in u.members {
+        let block: Basic = g.basic(b)
+        if b != l.header && block.params.count != 0 {
+            return null
+        }
+        for row in g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+            let op: Op = row.op
+            match op {
+                Op.Store => {
+                    if (
+                        b == l.header
+                        || pointer != null
+                        || op.disp != 0
+                        || !g.lane(op.value).is_float()
+                    ) {
+                        return null
+                    }
+                    pointer = op.pointer
+                    value = op.value
+                }
+                Op.Load => {
+                    if (
+                        row.result == null
+                        || (
+                            u.reach.held(row.result) == null
+                            && (b == l.header || pointer != null || !g.lane(row.result).is_float())
+                        )
+                    ) {
+                        return null
+                    }
+                }
+                Op.Iconst,
+                Op.Fconst,
+                Op.Arithmetic,
+                Op.FloatSqrt,
+                Op.Compare,
+                Op.PtrAdd,
+                Op.Bitcast,
+                Op.Convert => {}
+                _ => return null
+            }
+        }
+        if b == l.latch {
+            break
+        }
+        let next: BlockId = u.members[pos + 1]
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Branch => {
+                // Even for an inclusive range the block limit is exclusive. The last trip through
+                // the bound runs in the scalar loop, so this exit cannot be taken.
+                let last: ?LastTest = l.last
+                if last != null && b == last.block && next == last.stay {
+                    continue
+                }
+                if b != l.header || next != l.inside {
+                    return null
+                }
+            }
+            Term.Jump => {
+                if term.to != next {
+                    return null
+                }
+            }
+            Term.Check => {
+                if term.success != next || !proved_check(l.proved, pos) {
+                    return null
+                }
+            }
+            _ => return null
+        }
+    }
+    if pointer == null || value == null {
+        return null
+    }
+    let lane: Lane = g.lane(value)
+    if (ix.constant(g, l.bound) ?? u64.MAX) < u64(MAP_BYTES / lane.fixed_bytes()) {
+        return null
+    }
+    let dest: ?MapAddress = u.reach.map_address(g, ix, l, pointer, lane)
+    if dest == null {
+        return null
+    }
+    var a = FloatMap{ lane: lane, destination: dest, .. }
+    if a->expression(g, ix, u.reach, l, value) == null {
+        return null
+    }
+    return a
+}
+
+// A check may already have disappeared, e.g. because an earlier comparison proved the row long
+// enough. Don't depend on recovering that proof: ask Reach for the run's length directly.
+fn (r: mut Reach)->cover_row(row: MapAddress, bound: ValueId) bool {
+    if row.step == r.at.steps.start && row.count == bound {
+        return true
+    }
+    for b in r.bounds[usize(r.at.bounds.start)..] {
+        if b.step == row.step && b.count == row.count {
+            return true
+        }
+    }
+    if r.bounds.len() - usize(r.at.bounds.start) >= REACH_MAX_BOUNDS {
+        return false
+    }
+    r.bounds->push(ReachBound{ step: row.step, count: row.count })
+    return true
+}
+
+fn (a: FloatMap).covered(r: mut Reach, bound: ValueId) bool {
+    for node in a.nodes {
+        let op: MapInput = node.input
+        match op {
+            MapInput.Read => {
+                if !r->cover_row(op.address, bound) {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return r->cover_row(a.destination, bound)
+}
+
+// A row's address at counter zero, in wrapping word arithmetic. It need not itself be
+// dereferenceable. The same byte offset is added to every row on every trip.
+fn (r: Reach).row_start(
+    g: Graph,
+    ix: Index,
+    w: mut core::Rewriter,
+    l: LoopReach,
+    address: MapAddress,
+    width: ValueId,
+) ValueId {
+    let base: ValueId = r.before(g, ix, mut w, l, address.base)
+    if address.step == l.steps.start {
+        return base
+    }
+    let step: ReachStep = r.steps[usize(address.step)]
+    let index: ValueId
+    if step.add && step.from == l.steps.start {
+        index = r.before(g, ix, mut w, l, step.by)
+    } else {
+        let zero: ValueId = w.g->emit(g.word(), Op.Iconst{ bits: 0 })
+        index = r.first_value(g, ix, mut w, l, address.step, zero)
+    }
+    let bytes: ValueId = lane_binary(mut w.g, g.word(), Arithmetic.Mul, index, width)
+    return w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, bytes] })
+}
+
+fn (a: FloatMap).write(
+    g: Graph,
+    ix: Index,
+    r: Reach,
+    w: mut core::Rewriter,
+    p: mut Payloads,
+    l: UnrollLoop,
+    first: ValueId,
+    limit: ValueId,
+) ValueId {
+    let word: Lane = g.word()
+    let items: u32 = MAP_BYTES / a.lane.fixed_bytes()
+    let stop: ValueId
+    if ix.constant(g, l.reach.first) == 0 {
+        stop = complete_blocks(mut w.g, limit, word, items)
+    } else {
+        stop = unroll_limit(mut w.g, limit, word, items)
+    }
+    let start: BlockId = w.g->block([])
+    let head: BlockId = w.g->block_with([word])
+    let tail: BlockId = w.g->block_with([word])
+    let skip: BlockId = w.g->block([])
+    let enough: ValueId = w.g->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Lt, pair: [first, stop] },
+    )
+    w.g->end(Term.Branch{ cond: enough, yes: start, no: skip })
+    w.g->begin(start)
+    let width: ValueId = w.g->emit(word, Op.Iconst{ bits: u64(a.lane.fixed_bytes()) })
+    let dst: ValueId = r.row_start(g, ix, mut w, l.reach, a.destination, width)
+    var values = List<ValueId>.filled(a.nodes.len(), first)
+    for k, node in a.nodes {
+        let op: MapInput = node.input
+        match op {
+            MapInput.Read => {
+                if op.address.base == a.destination.base && op.address.step == a.destination.step {
+                    values[k] = dst
+                    continue
+                }
+                let src: ValueId = r.row_start(g, ix, mut w, l.reach, op.address, width)
+                // Only a write ahead of a read by less than a block can feed a later lane. Zero
+                // distance is an in-place update. Subtract one so it passes too.
+                let d: ValueId = lane_to_bits(mut w.g, dst, Lane.Ptr)
+                let s: ValueId = lane_to_bits(mut w.g, src, Lane.Ptr)
+                let diff: ValueId = lane_binary(mut w.g, word, Arithmetic.Sub, d, s)
+                let one: ValueId = w.g->emit(word, Op.Iconst{ bits: 1 })
+                let gap: ValueId = lane_binary(mut w.g, word, Arithmetic.Sub, diff, one)
+                let bad: ValueId = below_bits(mut w.g, word, gap, u64(MAP_BYTES - 1))
+                let ok: BlockId = w.g->block([])
+                w.g->end(Term.Branch{ cond: bad, yes: skip, no: ok })
+                w.g->begin(ok)
+                // Keep only the address bits live through the comparison, not the pointer too.
+                // Another live register here can cost a save even on rows too short to enter.
+                values[k] = lane_from_bits(mut w.g, s, Lane.Ptr)
+            }
+            MapInput.Fixed, MapInput.Bits => {
+                let v: ValueId
+                match op {
+                    MapInput.Bits => v = w.g->emit(a.lane, Op.Fconst{ bits: op.bits })
+                    _ => v = w.m.value(node.value)
+                }
+                values[k] = packed_op(mut w.g, a.lane, PackOp.Splat, v, v)
+            }
+            MapInput.Apply => {}
+        }
+    }
+    w.g->end(Term.Jump{ to: head, args: p->add_values([first]) })
+    w.g->begin(skip)
+    w.g->end(Term.Jump{ to: tail, args: p->add_values([first]) })
+    w.g->begin(head)
+    let i = ValueId{ index: w.g.basic(head).params.start }
+    let offset: ValueId = lane_binary(mut w.g, word, Arithmetic.Mul, i, width)
+    let out: ValueId = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [dst, offset] })
+    for k, node in a.nodes {
+        let op: MapInput = node.input
+        match op {
+            MapInput.Read => {
+                if values[k] == dst {
+                    values[k] = out
+                } else {
+                    values[k] = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [values[k], offset] })
+                }
+            }
+            _ => {}
+        }
+    }
+    var part = List<ValueId>.filled(a.nodes.len(), first)
+    for j in 0..<(MAP_BYTES / 16) {
+        for k, node in a.nodes {
+            let op: MapInput = node.input
+            match op {
+                MapInput.Read => part[k] = w.g->read_at(Lane.Vec, values[k], j * 16)
+                MapInput.Apply => {
+                    part[k] = packed_op(mut w.g, a.lane, op.kind, part[op.x], part[op.y])
+                }
+                _ => part[k] = values[k]
+            }
+        }
+        w.g->write_at(out, j * 16, part[part.len() - 1])
+    }
+    let by: ValueId = w.g->emit(word, Op.Iconst{ bits: u64(items) })
+    let next: ValueId = lane_binary(mut w.g, word, Arithmetic.Add, i, by)
+    let more: ValueId = w.g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [next, stop] })
+    let again: BlockId = w.g->block([])
+    let done: BlockId = w.g->block([])
+    w.g->end(Term.Branch{ cond: more, yes: again, no: done })
+    w.g->begin(again)
+    w.g->end(Term.Jump{ to: head, args: p->add_values([next]) })
+    w.g->begin(done)
+    w.g->end(Term.Jump{ to: tail, args: p->add_values([next]) })
+    w.g->begin(tail)
+    return ValueId{ index: w.g.basic(tail).params.start }
+}

@@ -1,10 +1,10 @@
 //! unroll: a small counted loop that checks runs `UNROLL_FACTOR` iterations a pass behind one test
 //! of the trip count and any other lengths the counter must fit, then the loop as written for the
-//! rest. Only tests proved by that bound go (`loop_reach.kova`). A float loop, or a larger one,
-//! gets one copy, for the sake of those tests alone. Each copy keeps the iteration's effects and
-//! order, so the first panic and what runs before it are the loop's own. Runs as a body is emitted,
-//! after its variant is kept: a caller splices the loop as written and unrolls it once, in its own
-//! body.
+//! rest. Only tests proved by that bound go (`loop_reach.kova`). Independent float stores can run
+//! in vectors (`float_map.kova`). Other float loops and larger loops get at most one scalar copy,
+//! for the sake of those tests alone. Each copy keeps the iteration's effects and order, so the
+//! first panic and what runs before it are the loop's own. Runs as a body is emitted, after its
+//! variant is kept: a caller splices the loop as written and unrolls it once, in its own body.
 //!
 //! An `Unroll` is a pass owner: its columns are reset for each body and keep their capacity.
 
@@ -312,6 +312,7 @@ struct UnrollLoop {
     reach: LoopReach,
     last: ?LastTest,
     pack: ?PackedLoop = null,
+    float_map: ?usize = null,
     blocks_head: BlockId = core::ENTRY,
     // Output IDs.
     main: BlockId = core::ENTRY,
@@ -517,6 +518,7 @@ fn unguarded(op: Op, blocks: []BlockId, ahead: ?Ahead) Op {
 pub struct Unroll {
     pub only_packed: bool = false,
     stride: ?Stride = null,
+    maps: List<FloatMap> = List<FloatMap>.new(),
     loops: List<UnrollLoop> = List<UnrollLoop>.new(),
     loop_blocks: List<BlockId> = List<BlockId>.new(),
     members: List<BlockId> = List<BlockId>.new(),
@@ -555,6 +557,7 @@ pub fn (u: mut Unroll)->run(
 ) bool {
     u.stride = null
     ix->analyse(g, p)
+    u.maps->clear()
     u.loops->clear()
     u.loop_blocks->clear()
     u.reach->reset(inputs)
@@ -594,10 +597,11 @@ pub fn (u: mut Unroll)->run(
             },
         )
     }
-    // Blocks in their order: before each header, its unrolled loop.
+    // Blocks in their order: before each header, its unrolled loop. A float map needs no scalar
+    // copy: the loop as written handles the last few items and any dependencies.
     for b in ix.rpo() {
         let at: ?usize = u.loop_at(b)
-        if at != null {
+        if at != null && u.loops[at].float_map == null {
             let l: UnrollLoop = u.loops[at]
             let head: core::Run<ValueId> = g.basic(b).params
             u.loops[at].main = w.g->block_with(g.lane_rows()[usize(head.start)..<head.end()])
@@ -625,7 +629,7 @@ pub fn (u: mut Unroll)->run(
     }
     for b in ix.rpo() {
         let at: ?usize = u.loop_at(b)
-        if at != null {
+        if at != null && u.loops[at].float_map == null {
             u->write_unrolled(g, mut p, ix, mut w, at)
         }
         if b != core::ENTRY {
@@ -649,11 +653,7 @@ pub fn (u: mut Unroll)->run(
         if l.pack != null {
             // All lengths agree and a block, like a scalar group, is a multiple of four. Round down
             // once; no clamping or subtraction in the short loop.
-            let mask: core::ValueId = w.g->emit(
-                lane,
-                Op.Iconst{ bits: lane.mask() - u64(UNROLL_FACTOR - 1) },
-            )
-            u.loops[pre].limit = lane_binary(mut w.g, lane, Arithmetic.BitAnd, bound, mask)
+            u.loops[pre].limit = complete_blocks(mut w.g, bound, lane, UNROLL_FACTOR)
         } else if known != null && l.reach.steps.count == 0 {
             let masked: u64 = known & lane.mask()
             let left: u64
@@ -665,6 +665,11 @@ pub fn (u: mut Unroll)->run(
             u.loops[pre].limit = w.g->emit(lane, Op.Iconst{ bits: left })
         } else {
             if l.reach.steps.count != 0 {
+                var few: u32 = math::max(l.factor - 1, FEW_TRIPS)
+                let map: ?usize = l.float_map
+                if map != null {
+                    few = MAP_BYTES / u.maps[map].lane.fixed_bytes() - 1
+                }
                 bound = u.reach->write(
                     g,
                     mut p,
@@ -673,12 +678,12 @@ pub fn (u: mut Unroll)->run(
                     l.reach,
                     l.bound,
                     w.m.block(b),
-                    u64(math::max(l.factor - 1, FEW_TRIPS)),
+                    u64(few),
                     mut misses,
                 )
             }
             if l.factor != 1 {
-                bound = unroll_limit(mut w.g, bound, lane)
+                bound = unroll_limit(mut w.g, bound, lane, UNROLL_FACTOR)
             }
             u.loops[pre].limit = bound
         }
@@ -708,7 +713,22 @@ pub fn (u: mut Unroll)->run(
                     w.g->begin(large)
                     to = l.blocks_head
                 }
-                w.g->end(Term.Jump{ to: to, args: p->add_values(mapped[0..<mapped.len()]) })
+                let map: ?usize = l.float_map
+                if map != null {
+                    let next: ValueId = u.maps[map].write(
+                        g,
+                        ix,
+                        u.reach,
+                        mut w,
+                        mut p,
+                        l,
+                        mapped[0],
+                        bound,
+                    )
+                    w.g->end(Term.Jump{ to: w.m.block(l.header), args: p->add_values([next]) })
+                } else {
+                    w.g->end(Term.Jump{ to: to, args: p->add_values(mapped[0..<mapped.len()]) })
+                }
                 for miss in misses {
                     w.g->begin(miss)
                     w.g->end(
@@ -744,9 +764,15 @@ fn (u: Unroll).preheader_of(b: BlockId) ?usize {
     return null
 }
 
+// For a zero-based counter and a power-of-two block, the first index after the last full block.
+fn complete_blocks(g: mut Graph, bound: ValueId, lane: Lane, factor: u32) ValueId {
+    let mask: ValueId = g->emit(lane, Op.Iconst{ bits: lane.mask() - u64(factor - 1) })
+    return lane_binary(mut g, lane, Arithmetic.BitAnd, bound, mask)
+}
+
 // `bound - (factor - 1)`, or 0 below it: a counter under it has `factor` passes left at least.
-fn unroll_limit(g: mut Graph, bound: ValueId, lane: Lane) ValueId {
-    let gap: ValueId = g->emit(lane, Op.Iconst{ bits: u64(UNROLL_FACTOR - 1) })
+fn unroll_limit(g: mut Graph, bound: ValueId, lane: Lane, factor: u32) ValueId {
+    let gap: ValueId = g->emit(lane, Op.Iconst{ bits: u64(factor - 1) })
     let room: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ge, pair: [bound, gap] })
     let clamped: ValueId = g->emit(lane, Op.Select{ cond: room, yes: bound, no: gap })
     return g->emit(
@@ -831,8 +857,8 @@ fn proved_guard(mask: u32, blocks: []BlockId, guard: BlockId) bool {
 }
 
 // The loop whose back edge is `latch` → `header`, if it is one to unroll: innermost, entered by one
-// jump, left only at the header's trip test of a counter that each pass adds one to, with no call,
-// at least one fatal check and its receipts all inside. Appended to `loops`.
+// jump, with a counter that each pass adds one to and no calls. Only a vector loop can qualify
+// without a fatal overflow check. Appended to `loops`.
 fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latch: BlockId) {
     let preds: []BlockId = ix.preds(header)
     if preds.len() != 2 {
@@ -1062,7 +1088,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         (!checks && g.readable.len() == 0)
         || total > SINGLE_MAX_BLOCKS
         || insts > SINGLE_MAX_INSTS
-        || (single && proved == 0)
+        || (single && proved == 0 && (!u.fast || g.readable.len() == 0))
     ) {
         u->refuse(first)
         return
@@ -1074,7 +1100,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         factor = UNROLL_FACTOR
     }
     var reach = LoopReach{ .. }
-    if proved != 0 {
+    if proved != 0 || single {
         u->keep_rest(g, p, ix, place)
         reach = u.reach.done()
     } else {
@@ -1115,7 +1141,19 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
             }
         }
     }
-    if plan.pack == null && (!checks || u.only_packed) {
+    if single && g.readable.len() != 0 {
+        let a: ?FloatMap = u.float_map(g, ix, l)
+        if a != null && a.covered(mut u.reach, l.bound) {
+            plan.reach = u.reach.done()
+            plan.float_map = u.maps.len()
+            u.maps->push(own a)
+        }
+    }
+    if (
+        plan.float_map == null
+        && plan.pack == null
+        && (!checks || u.only_packed || (single && proved == 0))
+    ) {
         u->refuse(first)
         return
     }
