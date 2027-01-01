@@ -997,10 +997,10 @@ pub fn (f: FactRows).since(from: FactMark, binding_count: u32, signature: Signat
     }
 }
 
-// Sort boundaries by (site, ordinal), temporary homes and partial replacements by site, storage by
-// place and cleanup points by (site, role, ordinal), each keeping insertion order among equals, as
-// the existing fact builder does; derive the first point at or after each occurrence; then publish
-// the template and the body's facts under `key`.
+// Sort boundaries by (site, ordinal), temporary homes, capture sites and partial replacements by
+// site, storage by place and cleanup points by (site, role, ordinal), keeping insertion order among
+// equals. Derive the first point at or after each occurrence, then publish the template and the
+// body's facts under `key`.
 pub fn (f: mut FactRows)->seal(
     from: FactMark,
     binding_count: u32,
@@ -1037,6 +1037,7 @@ fn (f: mut FactRows)->store(
     signature: Signature,
     key: FactKey,
 ) FactsId {
+    f.capture_sites[usize(from.capture_sites)..]->sort_by(CaptureSite.before)
     f.points[usize(from.points)..]->sort_by(Cleanup.before)
     let count: u32 = u32(f.points.len()) - from.points
     if count != 0 {
@@ -1080,6 +1081,10 @@ fn (a: TemporaryHome).before(b: TemporaryHome) bool {
 }
 
 fn (a: PartialReplacement).before(b: PartialReplacement) bool {
+    return a.site.index < b.site.index
+}
+
+fn (a: CaptureSite).before(b: CaptureSite) bool {
     return a.site.index < b.site.index
 }
 
@@ -1388,6 +1393,8 @@ pub fn (f: mut FactRows)->publish_template(
     binding_count: u32,
     signature: Signature,
 ) !FactError {
+    // Stored templates can list captures in discovery order. Only the site index moves.
+    f.capture_sites[usize(from.capture_sites)..]->sort_by(CaptureSite.before)
     let t: Template = f.since(from, binding_count, signature)
     let checked: !FactError = f.check_template(t)
     if checked.error != null {
@@ -1920,16 +1927,36 @@ pub fn (f: FactRows).boundaries_at(packet: Facts, site: OccId) []Boundary in f {
     var lo: usize = 0
     var hi: usize = rows.len()
     for lo < hi {
-        let mid: usize = lo + (hi - lo) / 2
-        if rows[mid].site.index < site.index {
+        let mid: usize = (lo + hi) / 2
+        let at: u32 = rows[mid].site.index
+        if at < site.index {
             lo = mid + 1
-        } else {
+        } else if at > site.index || rows[mid].ordinal != 0 {
             hi = mid
+        } else {
+            // Ordinals are strictly increasing within a site. Zero, if present, is first.
+            lo = mid
+            break
         }
     }
+    // Most sites have one or two boundaries. Only search the far end for wider runs: lowering asks
+    // again for each operand.
+    let wide: usize = lo + 8
     var end: usize = lo
     for end < rows.len() && rows[end].site == site {
         end += 1
+        if end == wide {
+            hi = rows.len()
+            for end < hi {
+                let mid: usize = (end + hi) / 2
+                if rows[mid].site == site {
+                    end = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            break
+        }
     }
     return rows[lo..<end]
 }
@@ -1971,7 +1998,22 @@ pub fn (f: FactRows).place(packet: Facts, id: PlaceId) Place {
 // The storage row of a place whose beginning is not in a hole.
 pub fn (f: FactRows).storage_at(packet: Facts, place: PlaceId) ?Storage {
     let t: Template = f.template(packet.template)
-    for row in f.storage[usize(t.storage.start)..<usize(t.storage.end())] {
+    let rows: []Storage = f.storage_rows(t)
+    var first: usize = 0
+    var end: usize = rows.len()
+    // Finish short runs in the scan that skips rows hidden by the overlay.
+    for end - first > 8 {
+        let mid: usize = (first + end) / 2
+        if rows[mid].place.index < place.index {
+            first = mid + 1
+        } else {
+            end = mid
+        }
+    }
+    for row in rows[first..] {
+        if row.place.index > place.index {
+            break
+        }
         if row.place == place && f.visible(packet, t, row.begin.site) {
             return row
         }

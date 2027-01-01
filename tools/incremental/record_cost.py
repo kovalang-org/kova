@@ -14,6 +14,7 @@ The check with both off is what every other check costs, and CHECK is its limit.
 main costs today, so that small losses add up until they fail. Only a change that says why raises it.
 Also bound the cost of eight times as many loops, channel drains, tasks in one group, mutable arguments in one
 call, String locals, enum arms, fields, chained operators, captures, wire keys or results across loops.
+Build programs too where the cost is in lowering or release optimisation.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -192,6 +193,54 @@ def scaling(kova, work):
             yield judge_growth(f'{shape}, {" ".join(mode)}', *costs)
 
 
+def build_program(shape, n):
+    pre = ''
+    body = 'var x: u64 = a\n'
+    if shape == 'live strings':
+        body += ''.join(f'let s{i} = "x ${{a}}"\n' for i in range(n))
+        body += ''.join(f'x += u64(s{i}.len())\n' for i in range(n))
+    elif shape == 'two-arm matches':
+        variants = ''.join(f'V{i},\n' for i in range(n))
+        matches = ''.join(f'match e {{\nE.V{i} => y += {i + 1}\n_ => {{}}\n}}\n' for i in range(n))
+        pre = f'enum E {{\n{variants}}}\nfn (e: E).pick() u64 {{\nvar y: u64 = 0\n{matches}return y\n}}\n'
+        body += 'x += E.V0.pick()\n'
+    elif shape == 'closures':
+        pre = 'fn apply(v: u64, op: fn(u64) u64) u64 { return op(v) }\n'
+        body += 'x = apply(x, fn(v: u64) u64 { return v ^ a })\n' * n
+    elif shape == 'call operands':
+        params = ', '.join(f'v{i}: u64' for i in range(n))
+        uses = ''.join(f'y = y ^ v{i}\n' for i in range(n))
+        pre = f'fn g({params}) u64 {{\nvar y: u64 = 0\n{uses}return y\n}}\n'
+        body += 'x = g(' + ', '.join(['a'] * n) + ')\n'
+    elif shape == 'fixed trips':
+        body += 'let t: [4]u64 = [a,2,3,4]\n' + 'for i in 0..<4 { x = x ^ t[i] }\n' * n
+    elif shape == 'loop padding':
+        body += ''.join(f'for x == {i} {{ x += 1 }}\n' for i in range(n))
+    elif shape == 'else if':
+        body += ' else '.join(f'if a == {i} {{ x = {i + 1} }}' for i in range(n)) + '\n'
+    else:
+        raise ValueError(shape)
+    return pre + 'fn f(a: u64) u64 {\n' + body + 'return x\n}\nfn main() {\nif f(1) == 999999999 { panic("bad") }\n}\n'
+
+
+def build_scaling(kova, work):
+    source = work / 'build.kova'
+    for mode, shapes in [
+        (('build', '--no-cache'), [('live strings', 352), ('two-arm matches', 104), ('closures', 736),
+                                   ('call operands', 472)]),
+        (('build', '--no-cache', '--release'), [('fixed trips', 208), ('loop padding', 280), ('else if', 464)]),
+    ]:
+        for shape, n in shapes:
+            costs = []
+            for size in (n, 8 * n):
+                source.write_text(build_program(shape, size))
+                # Prepare outside the count, as for checking. Release requires formatted source.
+                subprocess.run([kova, 'check', '--no-cache', source.name], cwd=work, check=True,
+                               stdout=subprocess.DEVNULL)
+                costs.append(check(kova, source, mode=mode))
+            yield judge_growth(f'{shape}, {" ".join(mode)}', *costs)
+
+
 def countable():
     ran = subprocess.run(['perf', 'stat', '-e', EVENT, 'true'], capture_output=True, text=True) if shutil.which('perf') else None
     return bool(ran) and ran.returncode == 0 and 'not supported' not in ran.stderr and 'not counted' not in ran.stderr
@@ -283,9 +332,10 @@ def main(argv=None):
             line, over = judge_growth(name, *costs, limit=limit)
             print(line)
             failed += over
-        for line, over in scaling(args.kova.resolve(), Path(work)):
-            print(line)
-            failed += over
+        for measure in (scaling, build_scaling):
+            for line, over in measure(args.kova.resolve(), Path(work)):
+                print(line)
+                failed += over
     print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
     return failed != 0
 

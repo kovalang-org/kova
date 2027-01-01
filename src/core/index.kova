@@ -337,6 +337,7 @@ fn (ix: mut Index)->walk(g: Graph, p: Payloads, count: usize) {
 }
 
 fn (ix: mut Index)->dominators(count: usize) {
+    prepare(mut ix.dom, count, Interval{ .. })
     prepare(mut ix.parents, count, NO_BLOCK)
     ix.parents[0] = ENTRY
     // The first sweep misses only predecessors later in reverse postorder. Recheck the span of
@@ -350,7 +351,16 @@ fn (ix: mut Index)->dominators(count: usize) {
         for pos in start..<end {
             let block: Id<BlockKey> = ix.post[pos]
             var above: BlockId = NO_BLOCK
-            for pred in ix.preds(block) {
+            let at = usize(block.index)
+            let first = usize(ix.starts[at])
+            let last = usize(ix.starts[at + 1])
+            // A reachable block with one incoming edge has its parent on every sweep.
+            if last == first + 1 {
+                ix.parents[at] = ix.incoming[first]
+                continue
+            }
+            for k in first..<last {
+                let pred: BlockId = ix.incoming[k]
                 if ix.parents[usize(pred.index)] == NO_BLOCK {
                     if ix.reachable(pred) {
                         if revisit == count {
@@ -362,11 +372,12 @@ fn (ix: mut Index)->dominators(count: usize) {
                 }
                 if above == NO_BLOCK {
                     above = pred
+                } else if last - first > 8 && ix.parents[at] == NO_BLOCK {
+                    above = ix->join(block, above, pred)
                 } else {
                     above = ix.common(above, pred)
                 }
             }
-            let at = usize(block.index)
             if above != ix.parents[at] {
                 if ix.parents[at] != NO_BLOCK {
                     revisit = start
@@ -378,7 +389,6 @@ fn (ix: mut Index)->dominators(count: usize) {
         start = revisit
         end = limit
     }
-    prepare(mut ix.dom, count, Interval{ .. })
     var pos: usize = count
     for pos > ix.first + 1 {
         pos -= 1
@@ -394,6 +404,23 @@ fn (ix: mut Index)->dominators(count: usize) {
         ix.dom[i] = Interval{ enter: top, leave: top }
         ix.dom[p].enter -= width
     }
+}
+
+// At a wide join (such as a long else-if), each new predecessor might retrace the same path. Every
+// node already climbed from a predecessor is below the running common ancestor, so reaching it
+// cannot change the answer. Borrow the still unused interval starts for the first visit only:
+// parents may change between sweeps.
+fn (ix: mut Index)->join(block: BlockId, above: BlockId, pred: BlockId) BlockId {
+    var right: BlockId = pred
+    for ix.ranks[usize(right.index)] > ix.ranks[usize(above.index)] {
+        let i = usize(right.index)
+        if ix.dom[i].enter == block.index {
+            return above
+        }
+        ix.dom[i].enter = block.index
+        right = ix.parents[i]
+    }
+    return ix.common(above, right)
 }
 
 pub fn (ix: Index).common(a: BlockId, b: BlockId) BlockId {

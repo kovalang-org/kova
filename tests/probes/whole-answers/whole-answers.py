@@ -13,8 +13,8 @@ LEFT_OUT = {
     'TypeRow.parts', 'IdentityHeader.table',
     # They follow from what is said of the type and of those it holds; for a pass after the bodies.
     'RowParts.held', 'RowParts.thread', 'RowParts.seen',
-    # First positions are derived entirely from the digested fields and variants in declaration order.
-    'RowParts.names',
+    # First positions and payload count are derived entirely from the digested fields and variants in declaration order.
+    'RowParts.names', 'RowParts.payloads',
     # Digested on a line before: the item is a number of this build, or one the digest takes otherwise.
     'Callee.kind', 'ConstantRow.value', 'SingleTypeParam.parameter', 'SingleTypeParam.argument',
     'SignatureRow.owner_type_params', 'Array.first', 'Array.count', 'Wrapped.operand', 'Variant.first',
