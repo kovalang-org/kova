@@ -199,6 +199,20 @@ def main(kova, top):
     assert check(one)[2] == index and check(two)[2] == index
     assert check(two, KOVA_INTERNAL_CHECK_BACKWARDS='1')[2] == index
 
+    # Discovery spans belong to the formatted source, not the bytes that selected the module.
+    app = top / 'selected'
+    command = app / 'cmd/show'
+    command.mkdir(parents=True)
+    (app / 'kova.toml').write_text('name = "app"\nversion = "0.1.0"\n')
+    (app / 'src').mkdir()
+    (app / 'src/lib.kova').write_text('pub fn value() u8 {\n    return 2\n}\n')
+    source = command / 'main.kova'
+    source.write_text('import   app\n\nfn main() u8 {\n    return app::value()\n}\n')
+    code, _, written, output = check(command)
+    assert code == 0 and written and written['paths'], output
+    assert source.read_text().startswith('import app\n')
+    assert check(command)[2] == written
+
     # A body with an error is flagged, though nothing reaches it, and so is the program.
     code, said, index, output = check(package(one, TOP + '\nfn never() u32 {\n    return nothing\n}\n'))
     assert index is not None and said == ['reuse: index: written'], (code, output)

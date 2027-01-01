@@ -249,6 +249,14 @@ static void check_part(const uint8_t *items, size_t count, const uint8_t *part, 
     const size_t field = kova_find_field(items, count, part, n);
     if (field != want && failures++ < 20)
         fprintf(stderr, "%s: field count %zu part length %zu: got %zu, want %zu\n", what, count, n, field, want);
+    if (n >= 2 && n <= 16 && n <= count) {
+        size_t last = count;
+        for (size_t i = 0; i <= count - n; i++)
+            if (memcmp(items + i, part, n) == 0) last = i;
+        const size_t back = kova_find_last_short(items, count, part, n);
+        if (back != last && failures++ < 20)
+            fprintf(stderr, "%s: last count %zu part length %zu: got %zu, want %zu\n", what, count, n, back, last);
+    }
     if (got == want) return;
     if (failures++ < 20)
         fprintf(stderr, "%s: offset %zu count %zu part %.*s: got %zu, want %zu\n", what,

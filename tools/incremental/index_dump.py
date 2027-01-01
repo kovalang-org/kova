@@ -11,7 +11,7 @@ from pathlib import Path
 import struct
 
 PARTS = ['program', 'files', 'modules', 'module_imports', 'decls', 'names', 'types', 'methods', 'holds', 'uses',
-         'file_uses', 'members', 'file_imports', 'headers', 'held']
+         'file_uses', 'members', 'file_imports', 'headers', 'held', 'paths']
 KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test', '?']
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
          11: 'main', 12: 'fixed', 13: 'live'}

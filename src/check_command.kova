@@ -326,6 +326,7 @@ fn (t: CheckTarget).discover(
                 mut layout,
                 t.internals,
                 SourceInputs{ .. },
+                null,
                 own read,
                 io,
             )
@@ -1144,6 +1145,10 @@ fn (input: CheckInput).attempt(
             // No worker reads files yet, so there is no load to sample.
             prior.load = host::Budget.fixed(1)
         }
+        var saved: ?index::Discovery = null
+        if inputs.lines_later {
+            saved = assets.later.discovery()
+        }
         read = read_selected_with(
             input.dir,
             input.local.files,
@@ -1152,6 +1157,7 @@ fn (input: CheckInput).attempt(
             mut layout,
             input.internals,
             inputs,
+            saved,
             own prior,
             io,
         )
@@ -1180,6 +1186,7 @@ fn (input: CheckInput).attempt(
     }
     var sources: List<diag::Source> = own read.sources
     var lexed: List<lexer::Lexed> = own read.lexed
+    var paths: List<index::Paths> = own read.paths
     var reports = diag::DiagnosticList{ .. }
     var unparsed = List<String>.new()
     for i in 0..<sources.len() {
@@ -1222,6 +1229,13 @@ fn (input: CheckInput).attempt(
             budget = file_budget(sources, [])
         }
     }
+    // Selected positions can have gaps in the catalog. Keep their digests local to this check.
+    let digests: Map<usize, store::Key>
+    if input.roots != null {
+        digests = read.digests
+    } else {
+        digests = assets.digests
+    }
     var plan: ?SlicePlan = mem::replace(mut assets.later.plan, null)
     var code: ?code_store::Store = mem::replace(mut assets.later.code, null)
     var earlier: ?index::Index = mem::replace(mut assets.later.known, null)
@@ -1232,7 +1246,7 @@ fn (input: CheckInput).attempt(
             own stored,
             checker::index_context(asked),
             sources,
-            assets.digests,
+            digests,
         )
         if nearest == null {
             assets.later.run = SliceRun{ full: "damaged", .. }
@@ -1256,7 +1270,7 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "the code is damaged")
     }
     if plan == null && earlier != null {
-        plan = SlicePlan.of(own earlier, sources, assets.digests, assets.later.spent, io)
+        plan = SlicePlan.of(own earlier, sources, digests, assets.later.spent, io)
         plan.before = mem::replace(mut assets.later.found, null)
         plan.more = assets.later.more.clone()
         plan.types = !input.skip_format && input.inputs.replaced.len() == 0
@@ -1298,7 +1312,7 @@ fn (input: CheckInput).attempt(
             assets.prefix = own installed
             return check_refusal(input.dir, "a C header changed")
         }
-        if assets.later.builds && plan.unsettles_c(mut sources) {
+        if assets.later.builds && plan.unsettles_c(mut sources, read.imports_c) {
             assets.later.run = SliceRun{ full: "other: a file that imports C changed", .. }
             assets.prefix = own installed
             return check_refusal(input.dir, "a file that imports C changed")
@@ -1320,8 +1334,8 @@ fn (input: CheckInput).attempt(
     // whole build, even on the first edit.
     var probes = Map<u32, List<String>>.new()
     if assets.later.builds && !input.tests && assets.later.headers.len() != 0 {
-        for src in mut sources {
-            if src.in_std || !src.text.contains("::") || !has_c_import(mut src) {
+        for i, src in mut sources {
+            if src.in_std || !has_c_import(mut src, read.imports_c, i) || !src.text.contains("::") {
                 continue
             }
             let id: u32 = src.package ?? u32.MAX
@@ -1511,6 +1525,15 @@ fn (input: CheckInput).attempt(
                     lexed[i] = own formatted.lexed
                     u.src->take_text(own formatted.src)
                     u.file = own formatted.file
+                    // The index hashes this text, not the one discovery read. In a slice only
+                    // source_index still names the file's position in the whole program.
+                    if paths.len() != 0 {
+                        let imports: List<ast::Import> = parser::explicit_imports(
+                            mut u.src,
+                            mut lexed[i].tokens,
+                        )
+                        paths[u.src.source_index] = import_paths(u.src.text, imports)
+                    }
                 }
             }
         }
@@ -1995,6 +2018,9 @@ fn (input: CheckInput).attempt(
         assets.record = mem::replace(mut image.record, null)
     }
     assets.index = mem::replace(mut image.index, null)
+    if assets.index != null && paths.len() != 0 {
+        index::record_paths(mut assets.index, paths)
+    }
     assets.index_said = image.index_said
     let names: ?checker::NamesTable = mem::replace(mut image.names, null)
     assets.numbers = mem::replace(mut image.numbers, List<u32>.new())

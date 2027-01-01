@@ -4,12 +4,14 @@
 //! source's package is a small number into the command's table, not a lookup.
 
 import std
+import std::crypto
 import std::fs
 import std::mem
 import std::path
 import kova_compiler::ast
 import kova_compiler::diag
 import kova_compiler::host
+import kova_compiler::index
 import kova_compiler::lexer
 import kova_compiler::package
 import kova_compiler::parser
@@ -93,6 +95,10 @@ pub struct Read {
     selected: List<?SelectedFile> = List<?SelectedFile>.new(),
     // Selection has already scanned imports. Keep those runs in source order.
     lexed: List<lexer::Lexed> = List<lexer::Lexed>.new(),
+    // Discovery answers and hashes follow source order, not traversal or catalog order.
+    paths: List<index::Paths> = List<index::Paths>.new(),
+    imports_c: List<bool> = List<bool>.new(),
+    digests: Map<usize, [32]u8> = Map<usize, [32]u8>.new(),
     // Sampled before most of the lexing of a selection with text enough for a second file worker.
     load: ?host::Budget = null,
     pub sources: List<diag::Source> = List<diag::Source>.new(),
@@ -267,8 +273,10 @@ struct Module {
 struct SelectedFile {
     src: diag::Source,
     run: lexer::Lexed,
-    imports: List<ast::Import>,
-    omit: bool,
+    imports: List<String> = List<String>.new(),
+    paths: index::Paths = index::Paths{ .. },
+    digest: ?[32]u8 = null,
+    omit: bool = false,
 }
 
 // A focused command can skip dependency loading if its selected sources are complete. Otherwise
@@ -289,6 +297,7 @@ fn prepare_selected(
         mut layout,
         internals,
         SourceInputs{ .. },
+        null,
         null,
         io,
     )
@@ -507,6 +516,86 @@ fn publishes_module(
     return false
 }
 
+fn selected_file(
+    source: own diag::Source,
+    selection: ?CheckedTestSelection,
+    imports_only: bool,
+    saved: ?index::Discovery,
+) ?SelectedFile {
+    var src: diag::Source = own source
+    var digest: ?[32]u8 = null
+    if imports_only && saved != null && !saved.empty() {
+        digest = crypto::sha256(src.text)
+        let paths: ?index::Paths = saved.paths(digest)
+        if paths != null {
+            var names = List<String>.new()
+            for span in paths.spans {
+                names->push(src.text[usize(span[0])..<usize(span[1])].clone())
+            }
+            return SelectedFile{
+                src: own src,
+                run: lexer::Lexed.empty(),
+                imports: own names,
+                paths: paths.clone(),
+                digest: digest,
+                ..
+            }
+        }
+    }
+    var run = lexer::Lexed.empty()
+    if imports_only {
+        run = lexer::tokenize_imports(src.text)
+    } else {
+        run = lexer::tokenize(src.text)
+    }
+    var projected: ?List<lexer::Token> = null
+    if selection != null {
+        projected = selection.project(src, run.tokens)
+    }
+    let imports: List<ast::Import>
+    var omit = false
+    if projected != null {
+        var quiet = diag::DiagnosticList{ .. }
+        let habits: parser::Habits = parser::declared_habits(src.text, run.tokens)
+        let parsed: ast::File!parser::Error = parse_projected(
+            mut src,
+            mut projected,
+            mut quiet,
+            habits,
+        )
+        if parsed.error != null {
+            return null
+        }
+        omit = parsed.decls.len() == 0 && quiet.items.len() == 0
+        imports = own parsed.imports
+    } else {
+        imports = parser::explicit_imports(mut src, mut run.tokens)
+    }
+    var file = SelectedFile{ src: own src, run: own run, digest: digest, omit: omit, .. }
+    for imp in imports {
+        file.imports->push(imp.path.clone())
+    }
+    if selection == null {
+        file.paths = import_paths(file.src.text, imports)
+    }
+    return file
+}
+
+fn import_paths(text: String, imports: []ast::Import) index::Paths {
+    var paths = index::Paths{ .. }
+    for imp in imports {
+        // A path may have spaces around :: or a package-dependent spelling (`js`). Only a literal
+        // span can be replayed in another package without resolving it again.
+        let end: usize = usize(imp.last.start) + imp.last.spelling.size()
+        let written: String = text[usize(imp.start)..<end]
+        if written != imp.path || written == "js" {
+            return index::Paths{ complete: false, .. }
+        }
+        paths.spans->push([imp.start, u32(end)])
+    }
+    return paths
+}
+
 pub fn read_selected_with(
     dir: String,
     files: []package::File,
@@ -515,6 +604,7 @@ pub fn read_selected_with(
     layout: mut package::Layout,
     internals: []String,
     inputs: SourceInputs,
+    saved: ?index::Discovery,
     prior: own ?Read,
     io: std::Io,
 ) Read!host::FileFailure {
@@ -620,42 +710,11 @@ pub fn read_selected_with(
                 if r.load == null && !imports_only && text >= BYTES_PER_WORKER {
                     r.load = host::Budget.begin()
                 }
-                var run = lexer::Lexed.empty()
-                if imports_only {
-                    run = lexer::tokenize_imports(src.text)
-                } else {
-                    run = lexer::tokenize(src.text)
-                }
-                var projected: ?List<lexer::Token> = null
-                if selection != null {
-                    projected = selection.project(src, run.tokens)
-                }
-                let imports: List<ast::Import>
-                var omit = false
-                if projected != null {
-                    var quiet = diag::DiagnosticList{ .. }
-                    let habits: parser::Habits = parser::declared_habits(src.text, run.tokens)
-                    let parsed: ast::File!parser::Error = parse_projected(
-                        mut src,
-                        mut projected,
-                        mut quiet,
-                        habits,
-                    )
-                    if parsed.error != null {
-                        r.needs_deps = false
-                        r.projection_failed = true
-                        return r
-                    }
-                    omit = parsed.decls.len() == 0 && quiet.items.len() == 0
-                    imports = own parsed.imports
-                } else {
-                    imports = parser::explicit_imports(mut src, mut run.tokens)
-                }
-                kept[i] = SelectedFile{
-                    src: own src,
-                    run: own run,
-                    imports: own imports,
-                    omit: omit,
+                kept[i] = selected_file(own src, selection, imports_only, saved)
+                if kept[i] == null {
+                    r.needs_deps = false
+                    r.projection_failed = true
+                    return r
                 }
             }
             let file: ?SelectedFile = kept[i]
@@ -663,18 +722,18 @@ pub fn read_selected_with(
                 continue
             }
             for imp in file.imports {
-                let to: ?usize = by_name.get(imp.path)
+                let to: ?usize = by_name.get(imp)
                 if to != null {
                     if !modules[to].seen {
-                        pending->push(imp.path.clone())
+                        pending->push(imp.clone())
                     }
                     continue
                 }
-                layout->reach(imp.path)
+                layout->reach(imp)
                 let p: ?package::Package = local.package_of(f.package)
                 if discovering && p != null {
-                    let cut: usize = imp.path.index_of("::") ?? imp.path.len()
-                    r.needs_deps = r.needs_deps || p.needs(imp.path[..<cut])
+                    let cut: usize = imp.index_of("::") ?? imp.len()
+                    r.needs_deps = r.needs_deps || p.needs(imp[..<cut])
                 }
             }
         }
@@ -706,6 +765,13 @@ pub fn read_selected_with(
             src.partial_package = partial
             if !imports_only {
                 r.lexed->push(own taken.run)
+            }
+            if selection == null {
+                r.imports_c->push(taken.imports.contains("c"))
+                r.paths->push(own taken.paths)
+            }
+            if taken.digest != null {
+                r.digests->put(r.sources.len(), taken.digest)
             }
             r.sources->push(own src)
         }

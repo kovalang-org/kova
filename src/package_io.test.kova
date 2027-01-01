@@ -1,7 +1,10 @@
 import std
+import std::crypto
 import std::fs
 import std::testing
+import kova_compiler::diag
 import kova_compiler::host
+import kova_compiler::index
 import kova_compiler::package
 
 test "in-memory source reads prefer explicit edits to recorded rewrites and never write the disk" (
@@ -160,6 +163,7 @@ test "a focused test follows imports of helpers but not discarded tests" (io: st
         mut layout,
         [],
         inputs,
+        null,
         Read{ .. },
         io,
     )
@@ -224,4 +228,96 @@ test "a test file removed after discovery fails the whole read and keeps its pat
     testing::expect(!retries->rediscover(failure, test_path, io))
     testing::expect(retries->rediscover(failure, dir, io))
     try fs::remove_tree(dir, io)
+}
+
+test "discovery replays only explicit paths from identical text, in written order" {
+    let texts: [_]String = [
+        "// import hidden\nimport shop::b as other\nimport c as system\nimport shop::a\n",
+        "fn broken( {\nimport\nimport c\nimport shop::later\n",
+        "// import c\nconst NAME: String = \"import shop::fake\"\n",
+        "import shop :: spaced\n",
+    ]
+    var draft = index::Draft.new()
+    var paths = List<index::Paths>.new()
+    for i, text in texts {
+        let file: ?SelectedFile = selected_file(
+            diag::Source.init("a.kova", text.clone()),
+            null,
+            false,
+            null,
+        )
+        if file == null {
+            panic("no discovery")
+        }
+        draft->file(u64(i), 0, u32(text.len()), crypto::sha256(text))
+        paths->push(own file.paths)
+    }
+    var parts: List<List<u8>> = (own draft).parts([0, 0], 0, 0)
+    index::record_paths(mut parts, paths)
+    let saved: index::Discovery = index::Index.of(own parts).discovery()
+    for i, text in texts {
+        var hash: [32]u8 = crypto::sha256(text)
+        testing::expect((saved.paths(hash) != null) == (i != 3))
+        hash[31] ^= 1
+        testing::expect(saved.paths(hash) == null)
+        let file: ?SelectedFile = selected_file(
+            diag::Source.init("b.kova", text.clone()),
+            null,
+            true,
+            saved,
+        )
+        if file == null {
+            panic("no discovery")
+        }
+        let expected: String
+        match i {
+            0 => expected = "shop::b c shop::a"
+            1 => expected = "c shop::later"
+            2 => expected = ""
+            _ => expected = "shop::spaced"
+        }
+        testing::expect(file.imports.join(" ") == expected)
+        testing::expect((file.run.tokens.len() == 0) == (i != 3))
+    }
+}
+
+test "C import decisions follow selected file order, not discovery order or catalog gaps" (
+    io: std::Io,
+) {
+    var files = List<package::File>.new()
+    let modules: [_]String = ["shop::a", "shop::unused", "shop::b", "shop"]
+    let texts: [_]String = [
+        "import c\nconst A: u32 = c::FIRST\n",
+        "import c\n",
+        "// import c\nconst NAME: String = \"c::OTHER\"\n",
+        "import shop::a\nimport shop::b\nimport c\nconst B: u32 = c::LAST\n",
+    ]
+    for i, module in modules {
+        files->push(
+            package::File{
+                path: "${i}.kova",
+                read: "${i}.kova",
+                module: module.clone(),
+                root: i == 3,
+                package: null,
+                text: texts[i].clone(),
+                ..
+            },
+        )
+    }
+    var layout = package::Layout.new()
+    let loaded: Read = try read_selected_with(
+        ".",
+        files,
+        package::Local{ .. },
+        SelectedRoots{ package_entry: PackageEntry.Root, .. },
+        mut layout,
+        [],
+        SourceInputs{ lines_later: true, .. },
+        null,
+        Read{ .. },
+        io,
+    )
+    testing::expect(loaded.imports_c == [true, false, true])
+    testing::expect(loaded.sources[0].name == "0.kova" && loaded.sources[2].name == "3.kova")
 }

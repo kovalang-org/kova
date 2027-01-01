@@ -276,6 +276,30 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_few(const 
 }
 #endif
 
+// For 2 to 16 bytes, testing both ends leaves few starts to compare, and even if every
+// start passes, work per start is bounded. Each block has 16 complete candidate windows.
+static inline __attribute__((unused)) size_t kova_find_last_short(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {
+    size_t left = count - n + 1;
+#ifdef KOVA_FIND_PAIR_SHIFT
+    while (left >= 16) {
+        left -= 16;
+        uint64_t mask = kova_find_pair(items + left, 0, n - 1, part[0], part[n - 1]);
+        while (mask != 0) {
+            const unsigned bit = 63 - __builtin_clzll(mask);
+            const size_t i = left + (bit >> KOVA_FIND_PAIR_SHIFT);
+            if (memcmp(items + i, part, n) == 0) return i;
+            mask ^= (uint64_t)1 << bit;
+        }
+    }
+#endif
+    while (left != 0) {
+        const size_t i = --left;
+        if (items[i] == part[0] && items[i + n - 1] == part[n - 1] && memcmp(items + i, part, n) == 0)
+            return i;
+    }
+    return count;
+}
+
 // `kova_find` for a part of two bytes or more, no longer than the range. Inlined into its callers,
 // as the runtime is built without tail calls: most of a short search's cost is the way in.
 static inline __attribute__((unused, always_inline)) size_t kova_find_short(const uint8_t *items, size_t count, const uint8_t *part, size_t n) {

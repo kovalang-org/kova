@@ -1,0 +1,95 @@
+//! Module discovery runs before the program (and hence the closest index) is known. Any checksummed
+//! candidate can answer for identical text. The checker's import rows alone cannot: they hold
+//! hashes, and error recovery need not agree with the explicit import scan.
+
+import kova_compiler::reuse
+
+pub struct Paths {
+    pub spans: List<[2]u32> = List<[2]u32>.new(),
+    pub complete: bool = true,
+}
+
+// One count and that many path spans per source, in program order even for a merged index. An empty
+// run is evidence of no imports. NONE means discovery could not save this file.
+pub fn record_paths(parts: mut []List<u8>, files: []Paths) {
+    if files.len() + 1 != parts[FILES].len() / WIDTHS[FILES] {
+        return
+    }
+    let out: mut List<u8> = mut parts[PATHS]
+    for paths in files {
+        if !paths.complete {
+            put_number(mut out, NONE)
+            continue
+        }
+        put_number(mut out, u32(paths.spans.len()))
+        for span in paths.spans {
+            put_number(mut out, span[0])
+            put_number(mut out, span[1])
+        }
+    }
+}
+
+struct SavedPaths {
+    text: [32]u8,
+    paths: Paths,
+}
+
+pub struct Discovery {
+    saved: Map<u64, SavedPaths> = Map<u64, SavedPaths>.new(),
+}
+
+pub fn (d: Discovery).empty() bool {
+    return d.saved.len() == 0
+}
+
+pub fn (d: Discovery).paths(text: [32]u8) ?Paths in d {
+    let entry: ?SavedPaths = d.saved.get(word_in(text, 0))
+    if entry != null && entry.text == text {
+        return entry.paths
+    }
+    return null
+}
+
+pub fn Discovery.stored(file: reuse::File) Discovery {
+    let paths: ?[]u8 = file.item(PATHS, 0)
+    let files: ?[]u8 = file.item(FILES, 0)
+    if files == null || paths == null || !fits(FILES, files.len()) || !fits(PATHS, paths.len()) {
+        return Discovery{ .. }
+    }
+    return discovery(files, paths)
+}
+
+pub fn (x: Index).discovery() Discovery {
+    return discovery(x.part(FILES), x.part(PATHS))
+}
+
+fn discovery(files: []u8, paths: []u8) Discovery {
+    var out = Discovery{ .. }
+    var at: usize = 0
+    for i in 0..<(files.len() / WIDTHS[FILES] - 1) {
+        if at == paths.len() / 4 {
+            break
+        }
+        let n: u32 = number_at(paths, at)
+        at += 1
+        if n == NONE {
+            continue
+        }
+        if usize(n) > (paths.len() / 4 - at) / 2 {
+            return Discovery{ .. }
+        }
+        let row: []u8 = files[(i * WIDTHS[FILES])..]
+        var found = Paths{ .. }
+        for _ in 0..<usize(n) {
+            let start: u32 = number_at(paths, at)
+            let end: u32 = number_at(paths, at + 1)
+            if start >= end || end > number_at(row, 2) {
+                return Discovery{ .. }
+            }
+            found.spans->push([start, end])
+            at += 2
+        }
+        out.saved->put(word_in(row, 32), SavedPaths{ text: file_digest(row), paths: own found })
+    }
+    return out
+}

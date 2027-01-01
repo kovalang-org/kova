@@ -414,9 +414,8 @@ KOVA_RT size_t kova_os_find_field(const uint8_t *items, size_t count, const uint
 
 // `os::find_last(bytes, part)`: where the last match starts, else `count`. For one byte, a loop
 // over up to 16, where it costs no more than the search of `find.h`, and that search over more;
-// for more bytes, Go's `LastIndex`: a rolling hash of the window from the end, compared with
-// the part's where the hashes agree, linear in `count` but for collisions. The hash is
-// `uint32_t`, whose overflow wraps, as Go's does.
+// for short parts, filter starts by both ends. For longer parts use a rolling hash of the window
+// from the end and compare only where hashes agree. The hash is `uint32_t`, whose overflow wraps.
 KOVA_RT size_t kova_os_find_last(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
     (void)at;
     if (count < n) return count;
@@ -426,6 +425,7 @@ KOVA_RT size_t kova_os_find_last(const uint8_t *items, size_t count, const uint8
             if (items[i - 1] == part[0]) return i - 1;
         return count;
     }
+    if (n >= 2 && n <= 16) return kova_find_last_short(items, count, part, n);
     const uint32_t prime = 16777619u;
     uint32_t want = 0, pow = 1, sq = prime;
     for (size_t i = n; i > 0; i--) want = want * prime + part[i - 1];
