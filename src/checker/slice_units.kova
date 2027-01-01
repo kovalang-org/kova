@@ -2,6 +2,7 @@
 //! on.
 
 import std
+import std::crypto
 import std::env
 import std::math
 import std::mem
@@ -36,7 +37,7 @@ const MOST_CODE: usize = 60
 // and code locations for the slice so an edit that fits doesn't pay for them twice.
 pub struct EditWork {
     files: List<FileRows> = List<FileRows>.new(),
-    places: Map<u32, u64> = Map<u32, u64>.new(),
+    code_rows: code_store::Rows = code_store::Rows{ .. },
 }
 
 // A changed import or an earlier file diagnostic can make every declaration a root
@@ -69,7 +70,7 @@ pub fn EditWork.of(
 ) ?EditWork {
     var work = EditWork{ .. }
     if code != null {
-        work.places = code.places()
+        work.code_rows = code.rows(from.declarations())
     }
     var roots: usize = 0
     var code_extra: usize = 0
@@ -94,7 +95,7 @@ pub fn EditWork.of(
             if row == null {
                 roots += usize(d.end - d.start)
             } else if code != null {
-                let place: ?u64 = work.places.get(row)
+                let place: ?u64 = work.code_rows.places[usize(row)]
                 if place != null && slice::place_of(u.src, d.start) != place {
                     code_extra += usize(d.end - d.start)
                 }
@@ -230,7 +231,7 @@ pub fn slice_units(
                 binds,
                 named,
                 variant_names(unit.file),
-                rows.rest,
+                rows.text,
             )
             if spoke.contains(unit.src.name) {
                 // It says so again only if all of it is read.
@@ -335,15 +336,15 @@ pub fn slice_units(
     var kept_code: ?KeptCode = null
     var plan: ?slice::CodePlan = null
     if code != null {
-        let places: Map<u32, u64>
+        let rows: code_store::Rows
         if work != null {
-            places = own work.places
+            rows = own work.code_rows
         } else {
-            places = code.places()
+            rows = code.rows(usize(program.old))
         }
-        plan = slice::CodePlan{ places: own places, asked: for_code.clone() }
+        plan = slice::CodePlan{ places: own rows.places, asked: for_code.clone() }
         let old: slice::StaleCode = program.stale_code(stale, texts, plan.places)
-        let one: KeptCode = KeptCode.of(own code, own old, program)
+        let one: KeptCode = KeptCode.of(own code, own rows.asked, own old, program)
         for_code->append(one.to_make(program, starts))
         // Every test is in the image, those that are as they were without their bodies.
         var has: Set<u32> = Set<u32>.from(roots.clone())
@@ -630,15 +631,27 @@ pub fn positions_by_file(sources: []diag::Source) Map<u64, usize> {
 }
 
 // By the program's files, the index's one of the same name, and whether its text is what it was.
-pub fn files_before(from: index::Index, sources: []diag::Source) List<FileBefore> {
+// `digests` comes only from the same reads that supplied these sources, in source order.
+pub fn files_before(
+    from: index::Index,
+    sources: []diag::Source,
+    digests: Map<usize, [32]u8>,
+) List<FileBefore> {
     var by_name = Map<u64, usize>.new()
     for i in 0..<from.files() {
         by_name->put(from.file(i).who, i)
     }
     var out = List<FileBefore>.new()
-    for src in sources {
+    for i, src in sources {
         let was: ?usize = by_name.get(file_who(src))
-        let same: bool = was != null && from.text_is(was, src.text)
+        var same = false
+        if was != null {
+            let file: index::File = from.file(was)
+            same = (
+                usize(file.size) == src.text.len()
+                && file.text == (digests.get(i) ?? crypto::sha256(src.text))
+            )
+        }
         out->push(FileBefore{ was: was, same: same })
     }
     return out

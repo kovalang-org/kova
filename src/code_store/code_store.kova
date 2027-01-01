@@ -103,8 +103,6 @@ pub struct Store {
     names: link::Names,
     definitions: List<Definition>,
     by_name: List<?u32>,
-    // By row, of those that are asked for: one function can have several.
-    by_row: Map<u32, List<u32>>,
     links: List<u32>,
     types: List<u32>,
     below: ?Below = null,
@@ -168,7 +166,6 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
     let all: List<Definition> = mem::replace(mut s.definitions, List<Definition>.new())
     let links: List<u32> = mem::replace(mut s.links, List<u32>.new())
     let types: List<u32> = mem::replace(mut s.types, List<u32>.new())
-    s.by_row->clear()
     var from: usize = 0
     var type_from: usize = 0
     for i, d in all {
@@ -210,12 +207,6 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
 fn (s: mut Store)->define(d: Definition) {
     let at = u32(s.definitions.len())
     s.by_name[usize(d.name)] = at
-    if d.made.asked {
-        if !s.by_row.contains(d.made.row) {
-            s.by_row->put(d.made.row, List<u32>.new())
-        }
-        s.by_row->at(d.made.row)->push(at)
-    }
     s.definitions->push(d)
 }
 
@@ -362,7 +353,6 @@ pub fn (s: Store).link_store() ?Store {
         names: s.names.clone(),
         definitions: s.below.all.clone(),
         by_name: List<?u32>.filled(s.names.len(), null),
-        by_row: Map<u32, List<u32>>.new(),
         links: s.below.links.clone(),
         types: s.below.types.clone(),
         ..
@@ -409,16 +399,39 @@ pub fn (s: Store).name_of(at: u32) u32 {
     return s.definitions[usize(at)].name
 }
 
-// By the index's rows, where each begins of which there is code.
-pub fn (s: Store).places() Map<u32, u64> {
-    var out = Map<u32, u64>.new()
-    out->reserve(s.definitions.len())
-    for d in s.definitions {
-        if d.made.row != index::NONE {
-            out->put(d.made.row, d.made.place)
+// Only a slice needs lookups by declaration. Build both tables together after checking that the
+// definitions fit the index, not while decoding a whole file and each overlay.
+pub struct Rows {
+    pub places: List<?u64> = List<?u64>.new(),
+    pub asked: Asked = Asked{ .. },
+}
+
+pub struct Asked {
+    // Last definition by row, and the previous one by definition.
+    last: List<u32> = List<u32>.new(),
+    previous: List<u32> = List<u32>.new(),
+}
+
+pub fn (s: Store).rows(count: usize) Rows {
+    var rows = Rows{
+        places: List<?u64>.filled(count, null),
+        asked: Asked{
+            last: List<u32>.filled(count, index::NONE),
+            previous: List<u32>.filled(s.count(), index::NONE),
+        },
+    }
+    for i, d in s.definitions {
+        if d.made.row == index::NONE {
+            continue
+        }
+        let row = usize(d.made.row)
+        rows.places[row] = d.made.place
+        if d.made.asked {
+            rows.asked.previous[i] = rows.asked.last[row]
+            rows.asked.last[row] = u32(i)
         }
     }
-    return out
+    return rows
 }
 
 // Whether every row is one of an index's that has so many.
@@ -509,8 +522,15 @@ pub fn (s: Store).of_name(scope: []u8, spelling: []u8) ?u32 {
 
 // The definitions of the function at a row of the index. More than one if it is one of a pair, or
 // if another publishes its result. None if no build made any.
-pub fn (s: Store).of_row(row: u32) List<u32> {
-    return s.by_row.get(row).clone() ?? List<u32>.new()
+pub fn (a: Asked).of_row(row: u32) List<u32> {
+    var out = List<u32>.new()
+    var at: u32 = a.last[usize(row)]
+    for at != index::NONE {
+        out->push(at)
+        at = a.previous[usize(at)]
+    }
+    out->reverse()
+    return out
 }
 
 // By definition, whether it can be linked as it is. By the index's rows, `stale` has whether that

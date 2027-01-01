@@ -16,7 +16,7 @@ KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test',
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
          11: 'main', 12: 'fixed', 13: 'live'}
 NONE = 0xffffffff
-FILE = 'QQIIIIIIQ'
+FILE = 'QIIIIII32s'
 DECLARATION = 'QQQIIIIIIII'
 
 
@@ -62,9 +62,10 @@ def dump(p):
     yield from (f'types: row {t[0]} again, nature {t[1]:016x}' for before, t in zip(types, types[1:-1]) if before[0] == t[0])
     for i, f in enumerate(files[:-1]):
         after = files[i + 1]
-        yield (f'file {i} who {f[0]:016x} rest {f[1]:016x} size {f[2]} module {f[3]} flags {f[6]} uses '
-               f'{flat["file_uses"][f[5]:after[5]]} imports {[f"{x[0]:016x}" for x in imports[f[7]:after[7]]]}')
-        for k in range(f[4], after[4]):
+        who, size, module, first_row, use, flags, imported, text = f
+        yield (f'file {i} who {who:016x} text {text.hex()} size {size} module {module} flags {flags} uses '
+               f'{flat["file_uses"][use:after[4]]} imports {[f"{x[0]:016x}" for x in imports[imported:after[6]]]}')
+        for k in range(first_row, after[3]):
             name, head, body, start, brace, end, owner, said, first, held_at, _ = decls[k]
             uses = ' '.join(f'{u >> 3}:' + ''.join(c for n, c in enumerate('cvr') if u >> n & 1)
                             for u in flat['uses'][first:decls[k + 1][8]])

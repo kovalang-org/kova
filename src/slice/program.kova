@@ -50,8 +50,8 @@ pub struct Program {
     pub files: List<ProgramFile> = List<ProgramFile>.new(),
     // Whether a C header isn't what it was.
     pub headers_changed: bool = false,
-    // By the index's rows, its file of each.
-    old_files: List<u32>,
+    // By the index's rows.
+    summaries: List<index::Summary>,
     // By the index's files, the one of today with the same text.
     today: List<?u32>,
     // The declarations of edited files, from row `old` on, and the file of each.
@@ -72,17 +72,10 @@ pub struct Program {
 pub fn Program.new(from: own index::Index) Program {
     let files: usize = from.files()
     let old = u32(from.declarations())
-    var old_files = List<u32>.new()
-    old_files->reserve(usize(old))
-    for i in 0..<files {
-        let f: index::File = from.file(i)
-        for _ in f.first..<f.end {
-            old_files->push(u32(i))
-        }
-    }
+    let summaries: List<index::Summary> = from.summaries()
     return Program{
         index: own from,
-        old_files: own old_files,
+        summaries: own summaries,
         today: List<?u32>.filled(files, null),
         old: old,
         ..
@@ -138,14 +131,13 @@ pub fn (p: mut Program)->names_of_last(
     binds: []String,
     paths: []String,
     labels: Set<u32>,
-    rest: u64,
+    digest: [32]u8,
 ) {
     let last: usize = p.files.len() - 1
     var info = index::EditedFile{
         who: p.files[last].who,
         size: u32(text.len()),
-        rest: rest,
-        text: index::digest(text),
+        text: digest,
         imports: List<[2]u64>.new(),
         uses: List<u32>.new(),
     }
@@ -204,11 +196,29 @@ fn (p: Program).names_in_last(
 ) bool {
     let last: usize = p.files.len() - 1
     let f: ProgramFile = p.files[last]
+    if !f.checks_unused_types && binds.len() == 0 {
+        return true
+    }
     var used = List<bool>.filled(binds.len(), false)
+    // Only edited rows, in source order. Interpolation options come last, so a word may precede the
+    // current declaration. Seek back in that case, not for every word.
+    let rows: []index::Declaration = p.rows[usize(f.first - p.old)..<usize(f.end - p.old)]
+    var at: usize = 0
     for w in words_of(code) {
-        // Those in the options of an interpolation come last.
-        let row: ?u32 = p.row_at(last, w.start)
-        if row == null {
+        if w.kind != WordKind.Qualified && (!f.checks_unused_types || w.kind != WordKind.Bare) {
+            continue
+        }
+        if at != 0 && rows[at - 1].end > w.start {
+            let row: ?u32 = p.row_at(last, w.start)
+            if row == null {
+                continue
+            }
+            at = usize(row - f.first)
+        }
+        for at < rows.len() && rows[at].end <= w.start {
+            at += 1
+        }
+        if at == rows.len() || rows[at].start > w.start {
             continue
         }
         let name: String = w.name(text)
@@ -219,9 +229,9 @@ fn (p: Program).names_in_last(
                 let built_in: bool = paths[i] == "std" && tables::is_builtin_name(name)
                 used[i] = used[i] || ((module == bind || module == paths[i]) && !built_in)
             }
-        } else if f.checks_unused_types && w.kind == WordKind.Bare && !labels.contains(w.start) {
+        } else if !labels.contains(w.start) {
             let key: u64 = index::key(f.scope, "", name)
-            if key != p.row(row).key {
+            if key != rows[at].key {
                 named->add(key)
             }
         }
@@ -316,14 +326,7 @@ pub fn (p: Program).flags(row: u32) u32 {
     if row >= p.old {
         return p.rows[usize(row - p.old)].flags
     }
-    return p.index.flags(row)
-}
-
-// Whether an interface asks for the function at `row`, which isn't in the slice.
-pub fn (p: Program).is_fixed(row: u32) bool {
-    // The text of an edited file doesn't tell.
-    let old: ?u32 = p.row_before(row)
-    return old != null && (p.index.flags(old) & index::FIXED) != 0
+    return p.summaries[usize(row)].flags
 }
 
 // The rows of a file.
@@ -337,7 +340,7 @@ pub fn (p: Program).file_of(row: u32) ?u32 {
     if row >= p.old {
         return p.row_files[usize(row - p.old)]
     }
-    return p.today[usize(p.old_files[usize(row)])]
+    return p.today[usize(p.summaries[usize(row)].file)]
 }
 
 // The row of today for the index's `row`: null if it is gone, or in another file.

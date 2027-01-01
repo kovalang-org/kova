@@ -34,7 +34,7 @@ const HELD: usize = 14
 pub const PARTS: usize = 15
 
 // The bytes of a row, by part.
-const WIDTHS: [15]usize = [32, 48, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 16, 1, 4]
+const WIDTHS: [15]usize = [32, 64, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 16, 1, 4]
 
 // No row.
 pub const NONE: u32 = u32.MAX
@@ -174,10 +174,8 @@ pub fn (d: Declaration).has(flag: u32) bool {
 pub struct File {
     // Of all that is said of it beside its text.
     pub who: u64,
-    // Of its text outside its declarations.
-    pub rest: u64,
-    // Whole text, for choosing an index only. `text_is` still checks every piece.
-    pub text: u64,
+    // SHA-256 of the complete file, including imports, comments and gaps.
+    pub text: [32]u8,
     pub size: u32,
     // The row of its module.
     pub module: u32,
@@ -213,12 +211,6 @@ pub struct Rows {
 // it.
 pub fn digest(text: String) u64 {
     return image::wyhash(0, text)
-}
-
-// Of a text in pieces: `so_far` is of those before `piece`, or 0. Where one ends and the next
-// begins is part of what it says.
-pub fn digest_more(so_far: u64, piece: String) u64 {
-    return image::wyhash(so_far, piece)
 }
 
 // The scope of a module's names, by its path as an `import` writes it.
@@ -388,7 +380,7 @@ pub fn (d: mut Draft)->said(file: usize) {
 
 // The files come in the order of the check, each followed by its declarations as they are written.
 // `scope` is its module's.
-pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64, text: u64) {
+pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, text: [32]u8) {
     let known: ?u32 = d.by_path.get(scope)
     let module: u32
     if known != null {
@@ -402,7 +394,6 @@ pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64, text: u6
     d.files->push(
         File{
             who: who,
-            rest: rest,
             text: text,
             size: size,
             module: module,
@@ -430,8 +421,13 @@ fn (d: mut Draft)->import_of(bound: u64, scope: u64) {
 
 // Those of the last file.
 pub fn (d: mut Draft)->declarations(rows: []Declaration) {
+    let last: usize = d.files.len() - 1
     for row in rows {
         let number = u32(d.decls.len())
+        // Overlapping declarations cannot be cut independently. Read that file again.
+        if number > d.files[last].first && d.decls[usize(number - 1)].end > row.start {
+            d->said(last)
+        }
         if row.key != 0 {
             d.names->push(Named{ key: row.key, row: number })
         }
@@ -468,7 +464,6 @@ pub fn (d: mut Draft)->declarations(rows: []Declaration) {
         d.holders->push(Span{ .. })
         d.held_at->push(0)
     }
-    let last: usize = d.files.len() - 1
     d.files[last].end = u32(d.decls.len())
 }
 
@@ -775,14 +770,13 @@ pub fn (d: own Draft).parts(context: [2]u64, biggest: u32, flags: u32) List<List
 fn (d: Draft).files_out(out: mut List<List<u8>>) {
     for i, f in d.files {
         put_word(mut out[FILES], f.who)
-        put_word(mut out[FILES], f.rest)
         put_number(mut out[FILES], f.size)
         put_number(mut out[FILES], f.module)
         put_number(mut out[FILES], f.first)
         put_number(mut out[FILES], u32(out[FILE_USES].len() / 4))
         put_number(mut out[FILES], f.flags)
         put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
-        put_word(mut out[FILES], f.text)
+        out[FILES]->append(f.text)
         for w in d.file_imports[i] {
             put_word(mut out[FILE_IMPORTS], w[0])
             put_word(mut out[FILE_IMPORTS], w[1])
@@ -793,14 +787,14 @@ fn (d: Draft).files_out(out: mut List<List<u8>>) {
             put_number(mut out[FILE_USES], u)
         }
     }
-    for _ in 0..<24 {
+    for _ in 0..<16 {
         out[FILES]->push(0)
     }
     put_number(mut out[FILES], u32(d.decls.len()))
     put_number(mut out[FILES], u32(out[FILE_USES].len() / 4))
     put_number(mut out[FILES], 0)
     put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
-    put_word(mut out[FILES], 0)
+    out[FILES]->append([32]u8.filled(0))
 }
 
 fn (d: Draft).modules_out(out: mut List<List<u8>>) {
@@ -950,12 +944,12 @@ pub fn distance(
     }
     for i in 0..<(files.len() / WIDTHS[FILES] - 1) {
         let row: []u8 = files[(i * WIDTHS[FILES])..]
-        let size = usize(number_at(row, 4))
+        let size = usize(number_at(row, 2))
         let today: ?usize = now.get(word_in(row, 0))
         if today == null {
             far += size
         } else if sizes[today] == size {
-            texts[today] = word_in(row, 40)
+            texts[today] = word_in(row, 32)
             far -= size
         }
     }
@@ -1004,30 +998,42 @@ pub fn (x: Index).files() usize {
     return x.part(FILES).len() / WIDTHS[FILES] - 1
 }
 
+// The receipt can use a whole check's digests directly, before the index is written.
+pub fn drafted_digest(parts: []List<u8>, i: usize) [32]u8 {
+    return file_digest(parts[FILES][(i * WIDTHS[FILES])..])
+}
+
+fn file_digest(all: []u8) [32]u8 {
+    var text = [32]u8.filled(0)
+    for k in 0..<text.len() {
+        text[k] = all[32 + k]
+    }
+    return text
+}
+
 pub fn (x: Index).file(i: usize) File {
     let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
     return File{
         who: word_in(all, 0),
-        rest: word_in(all, 8),
-        text: word_in(all, 40),
-        size: number_at(all, 4),
-        module: number_at(all, 5),
-        first: number_at(all, 6),
-        end: number_at(all, 18),
-        flags: number_at(all, 8),
+        text: file_digest(all),
+        size: number_at(all, 2),
+        module: number_at(all, 3),
+        first: number_at(all, 4),
+        end: number_at(all, 20),
+        flags: number_at(all, 6),
     }
 }
 
 // Rows of the private types and constants of its module that file `i` uses.
 pub fn (x: Index).file_uses(i: usize) []u8 in x {
     let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
-    return x.run(FILE_USES, number_at(all, 7), number_at(all, 19))
+    return x.run(FILE_USES, number_at(all, 5), number_at(all, 21))
 }
 
 // Of each import of file `i`, in the order written, its `import_word` and its module's scope.
 pub fn (x: Index).file_imports(i: usize) List<[2]u64> {
     let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
-    let run: []u8 = x.run(FILE_IMPORTS, number_at(all, 9), number_at(all, 21))
+    let run: []u8 = x.run(FILE_IMPORTS, number_at(all, 7), number_at(all, 23))
     var out = List<[2]u64>.new()
     for k in 0..<(run.len() / WIDTHS[FILE_IMPORTS]) {
         let at: usize = k * WIDTHS[FILE_IMPORTS]
@@ -1054,9 +1060,24 @@ pub fn (x: Index).declarations() usize {
     return x.part(DECLS).len() / WIDTHS[DECLS] - 1
 }
 
-// Package-wide passes often need only the kind and flags of each row.
-pub fn (x: Index).flags(row: u32) u32 {
-    return number_at(x.part(DECLS)[(usize(row) * WIDTHS[DECLS])..], 10)
+// The package passes repeatedly ask these two questions of every omitted row.
+pub struct Summary {
+    pub file: u32,
+    pub flags: u32,
+}
+
+pub fn (x: Index).summaries() List<Summary> {
+    let all: []u8 = x.part(DECLS)
+    var out = List<Summary>.new()
+    out->reserve(x.declarations())
+    for i in 0..<x.files() {
+        let f: File = x.file(i)
+        for row in f.first..<f.end {
+            let at: usize = usize(row) * WIDTHS[DECLS]
+            out->push(Summary{ file: u32(i), flags: number_at(all[at..], 10) })
+        }
+    }
+    return out
 }
 
 pub fn (x: Index).declaration(row: u32) Declaration {
