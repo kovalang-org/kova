@@ -144,6 +144,48 @@ fn (s: Selector).limit_exit(m: mut Func, op: Op, value: ValueId, bound: ?u64) {
     s.add2(mut m, op, in_reg(value), in_reg(limit), null, 0)
 }
 
+// Doubling has exactly the overflow of addition in the same lane. For an unsigned scale, testing
+// the input against MAX / scale leaves a single shift or shifted add on success.
+fn (s: Selector).checked_scale(
+    m: mut Func,
+    g: core::Graph,
+    pair: [2]ValueId,
+    int: IntLane,
+    result: ?ValueId,
+    failure: BlockId,
+) bool {
+    for i in 0..<2 {
+        let k: u64 = s.integer_literal(g, pair[i]) ?? 0
+        if k < 2 {
+            continue
+        }
+        let x: ValueId = pair[1 - i]
+        let src: Operand = in_reg(x)
+        if k == 2 {
+            let op = Op.ExitAlu{ kind: core::Arithmetic.Add, int: int, imm: null, failure: failure }
+            let dst: ValueId = result ?? Selector.temp(mut m, g.lane(x))
+            s.add2(mut m, op, src, src, in_reg(dst), 0)
+            return true
+        }
+        let shift: bool = is_pow2(k)
+        if int.signed || (!shift && k != 3 && k != 5) {
+            continue
+        }
+        let bound: u64 = int.int_max_bits() / k
+        s.limit_exit(mut m, Op.ExitLimit{ bound: bound, failure: failure }, x, bound)
+        if result != null {
+            if shift {
+                let op = Op.ShiftImm{ kind: Shift.Left, count: ctz64(k) }
+                s.add1(mut m, op, src, in_reg(result), 0)
+            } else {
+                s.add2(mut m, Op.Lea{ shift: ctz64(k - 1) }, src, src, in_reg(result), 0)
+            }
+        }
+        return true
+    }
+    return false
+}
+
 // A check's exit: the rows of its success block the exit already selected (its first instruction,
 // fused with an overflow test).
 fn (s: mut Selector)->select_check(
@@ -179,6 +221,13 @@ fn (s: mut Selector)->select_check(
                     }
                     _ => {}
                 }
+            }
+            if (
+                pred.kind == core::Arithmetic.Mul
+                && s.o.checked_scale
+                && s.checked_scale(mut m, g, pred.pair, int, result, failure)
+            ) {
+                return skip
             }
             if (
                 pred.kind == core::Arithmetic.Add
