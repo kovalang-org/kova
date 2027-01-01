@@ -2463,6 +2463,64 @@ def final_text(kova, root):
             other = right[name]
             assert files and files == other, (name, [p for p in files.keys() | other.keys() if files.get(p) != other.get(p)])
 
+    # Leave one receipt in place while a different build publishes, as on interruption
+    # between publication and saving the new receipt. Then damage the repaired output.
+    expected = build(base)
+    assert build(edit, True)[-1] != expected[-1]
+    assert build(base) == expected
+    original = expected[-1]
+    for damage in ('byte', 'short', 'other', 'link', 'missing'):
+        before = product.stat()
+        if damage == 'byte':
+            product.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            os.utime(product, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif damage == 'short':
+            product.write_bytes(original[:-1])
+        elif damage == 'other':
+            other = root / 'other'
+            other.write_bytes(bytes(len(original)))
+            other.chmod(before.st_mode)
+            other.replace(product)
+        else:
+            product.unlink()
+            if damage == 'link':
+                other.write_bytes(original)
+                other.chmod(before.st_mode)
+                product.symlink_to(other)
+        assert build(base) == expected and not product.is_symlink(), damage
+
+    # Start with a whole image, not an edit of a different executable.
+    shutil.rmtree(cache)
+    assert build(base) == expected
+    # A missing image, a damaged image or a damaged leaf table costs a hash, not a rebuild.
+    for path in (cache / 'kova/programs').iterdir():
+        data = path.read_bytes()
+        start = data.find(original)
+        if start < 0:
+            continue
+        for offset in (start, start + len(original), None):
+            if offset is None:
+                path.unlink()
+            else:
+                bad = bytearray(data)
+                bad[offset] ^= 1
+                path.write_bytes(bad)
+            before = product.stat().st_ctime_ns
+            assert build(base) == expected and product.stat().st_ctime_ns == before, offset
+        # Identical damage to both files must not let the old digest stand.
+        bad = bytearray(data)
+        bad[start] ^= 1
+        path.write_bytes(bad)
+        product.write_bytes(bad[start:start + len(original)])
+        assert build(base) == expected
+        break
+    else:
+        # Only a published compiler can save an executable. A development install's
+        # seal names local files rather than their contents, so it saves just the index.
+        seal = kova.parent / 'kova-runtime/snapshot/seal'
+        if os.uname().machine == 'x86_64' and seal.read_bytes().startswith(b'sha256:'):
+            raise AssertionError('no saved executable')
+
     # The first spelling must miss even when it returns after a successful rewrite.
     for _ in range(2):
         assert 'formatted  ' in pair(raw)[1]

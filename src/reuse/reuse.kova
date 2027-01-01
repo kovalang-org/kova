@@ -296,6 +296,85 @@ pub fn (f: File).dir() String {
     return f.slot.dir.clone()
 }
 
+// Keep the bounds and checksums of two consecutive items together in the receipt. A reader can then
+// stream them from one descriptor without keeping a live mapping of the index.
+pub fn (f: File).reference(part: usize, i: usize) List<u8> {
+    if f.count(part) < i + 2 {
+        return List<u8>.new()
+    }
+    let row: usize = f.index + (f.first(part) + i) * ROW
+    var bytes = List<u8>.from(f.slot.key)
+    bytes->append(u32.to_little_endian(u32(f.item_span(part, i)[0])))
+    bytes->append(f.data.bytes()[row..<(row + 2 * ROW)])
+    bytes->append(f.slot.name)
+    return bytes
+}
+
+pub struct Pair {
+    pub file: host::PinnedFile,
+    pub start: usize,
+    pub middle: usize,
+    pub end: usize,
+    pub first_crc: u32,
+    pub second_crc: u32,
+}
+
+// Never take a directory from a receipt. Check the file key, then let the caller check both items
+// against the original checksums, even if a new file has taken the old one's place.
+pub fn Pair.open(reference: []u8, io: std::Io) ?Pair {
+    let at: usize = 32 + 4 + 2 * ROW
+    if reference.len() <= at {
+        return null
+    }
+    let name = String.over(reference[at..])
+    let dir: ?String = store::cache_path("programs", io)
+    if dir == null || compiler_of(name) == null || name.ends_with(NEW) {
+        return null
+    }
+    let path = "${dir}/${name}"
+    let st: ?fs::Stat!std::IoError = fs::lstat(path, io)
+    if st.error != null || st == null || st.kind != fs::Kind.File {
+        return null
+    }
+    let input: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if input.error != null {
+        return null
+    }
+    let snap: ?fs::FileSnapshot = observed(input, true, io)
+    if snap == null {
+        return null
+    }
+    let file: ?host::PinnedFile = host::PinnedFile.for_mapping(path, snap)
+    if file == null {
+        return null
+    }
+    var head = [40]u8.filled(0)
+    let n: usize!host::SystemError = file.read_at(0, mut head)
+    if (
+        n.error != null
+        || n != HEAD
+        || head[..<8] != FORMAT.bytes()
+        || head[8..] != reference[..<32]
+    ) {
+        return null
+    }
+    let rows: []u8 = reference[32..<at]
+    let start: usize = word_at(rows, 0)
+    let middle: usize = word_at(rows, 4)
+    let end: usize = word_at(rows, 4 + ROW)
+    if start < HEAD || start > middle || middle > end || u64(end) > snap.size {
+        return null
+    }
+    return Pair{
+        file: own file,
+        start: start,
+        middle: middle,
+        end: end,
+        first_crc: u32(word_at(rows, 8)),
+        second_crc: u32(word_at(rows, 8 + ROW)),
+    }
+}
+
 // Of the whole file that this one rests on, or of itself.
 pub fn (f: File).whole_digest() String {
     let whole: ?String = whole_of(f.slot.name)
