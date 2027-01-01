@@ -342,10 +342,30 @@ fn (s: Selector).literal_second(g: core::Graph, ty: Lane, cmp: IntComparison) In
     return IntComparison{ op: swapped(cmp.op), pair: [y, x] }
 }
 
+// For a zero test only, remainder by either sign of 2^k is a mask of the low k bits. Take the
+// magnitude in unsigned arithmetic so that even the most negative divisor fits.
+fn (s: Selector).zero_mask(g: core::Graph, ty: Lane, kind: core::Arithmetic, rhs: ValueId) ?i64 {
+    if kind == core::Arithmetic.BitAnd {
+        return s.canonical_value(g, rhs, ty)
+    }
+    if kind != core::Arithmetic.Rem {
+        return null
+    }
+    let d: i64 = s.canonical_value(g, rhs, ty) ?? 0
+    var magnitude: u64 = u64.wrap(d)
+    if d < 0 && int_of(ty).signed {
+        magnitude = 0 -% magnitude
+    }
+    if !is_pow2(magnitude) {
+        return null
+    }
+    return i64(magnitude - 1)
+}
+
 // `(x & mask) == 0` or `!= 0` as one test of `x`, where nothing else reads the masked value, which
 // is then not written: `mask` a value in a register, or a literal below 2^31, so that the flags are
 // those of comparing the masked value with zero.
-fn (s: Selector).masked_zero(g: core::Graph, ty: Lane, cmp: IntComparison) ?Selected {
+fn (s: Selector).masked_zero(m: mut Func, g: core::Graph, ty: Lane, cmp: IntComparison) ?Selected {
     if !s.rules.test_mask || !s.facts || lane_float(ty) {
         return null
     }
@@ -361,27 +381,32 @@ fn (s: Selector).masked_zero(g: core::Graph, ty: Lane, cmp: IntComparison) ?Sele
     let def: core::Op = s.def(g, cmp.pair[0]) ?? core::Op.Pnull
     match def {
         core::Op.Arithmetic => {
-            let mask: ?i32 = s.canonical_immediate(g, def.pair[1], ty)
-            if def.kind != core::Arithmetic.BitAnd {
+            let bits: ?i64 = s.zero_mask(g, ty, def.kind, def.pair[1])
+            if bits == null && def.kind != core::Arithmetic.BitAnd {
                 return null
             }
-            if mask == null {
-                if s.sunk(def.pair[0]) != Sink.None || s.sunk(def.pair[1]) != Sink.None {
+            if bits != null && fits_i32(bits) {
+                if bits < 0 {
                     return null
                 }
                 return Selected{
-                    op: Compare{ cond: cond, bits: true, .. },
-                    uses: [in_reg(def.pair[0]), in_reg(def.pair[1]), no_operand()],
-                    n: 2,
+                    op: Compare{ cond: cond, imm: i32(bits), bits: true, .. },
+                    uses: [in_reg(def.pair[0]), no_operand(), no_operand()],
+                    n: 1,
                 }
             }
-            if mask < 0 {
+            if s.sunk(def.pair[0]) != Sink.None || s.sunk(def.pair[1]) != Sink.None {
                 return null
             }
+            var rhs: Operand = in_reg(def.pair[1])
+            if bits != null && def.kind == core::Arithmetic.Rem {
+                rhs = Selector.word(mut m)
+                s.add0(mut m, Op.Imm{ bits: u64(bits) }, rhs)
+            }
             return Selected{
-                op: Compare{ cond: cond, imm: mask, bits: true, .. },
-                uses: [in_reg(def.pair[0]), no_operand(), no_operand()],
-                n: 1,
+                op: Compare{ cond: cond, bits: true, .. },
+                uses: [in_reg(def.pair[0]), rhs, no_operand()],
+                n: 2,
             }
         }
         _ => return null
@@ -448,7 +473,7 @@ fn (s: mut Selector)->int_compare(
     if difference != null {
         return difference
     }
-    let masked: ?Selected = s.masked_zero(g, ty, cmp)
+    let masked: ?Selected = s.masked_zero(mut m, g, ty, cmp)
     if masked != null {
         return masked
     }
@@ -1258,6 +1283,10 @@ fn (s: mut Selector)->select_arithmetic(
             if unbiased && power {
                 s->select_power_of_two(mut m, g, ty, pair[0], dst, divisor, remainder)
             } else if divisor != 0 && s.o.by_constant {
+                // A signed remainder can be tested as a field even when it isn't one.
+                if s.fields && remainder && int.signed {
+                    s.made[usize(result.index)] = s.block.index
+                }
                 s.constant_divide(mut m, int, pair, divisor, dst, remainder)
             } else {
                 s.add2(

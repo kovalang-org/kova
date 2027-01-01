@@ -188,6 +188,8 @@ A release build also divides an unsigned value by any other literal without the 
 
 Signed literal division in release truncates toward zero. For a power of two of magnitude `d` (even `MIN`), add `d-1` to negative dividends and shift arithmetically, negating for a negative divisor. For `%`, subtract the biased value with its low bits cleared from the dividend. For a positive power of two and a dividend whose computed range is nonnegative, the shift needs no bias and the remainder is just the low bits. For other magnitudes use the same scaled reciprocal, with a signed high product for `i64` (`imul` or `smulh`). The reciprocal rounds up strictly, so an arithmetic shift gives one too little for a negative dividend, even on an exact multiple. Subtract the dividend's sign word to correct it. The remainder has the sign of the dividend or is zero; `MIN % -1` is zero.
 
+For signed and unsigned division by a power of two of magnitude `d`, if the only use of the remainder in release is `== 0` or `!= 0`, test the dividend under the mask `d-1` instead. Divisibility depends on the low bits alone, regardless of either sign.
+
 | Core shape | MIR |
 |---|---|
 | Runtime check | Predicate as flags (`cmp`/`test`), then a side exit (`jcc` to its stub, below), the flags reader adjacent to its producer |
