@@ -215,6 +215,7 @@ class Edit:
     target: str | None = None  # and what it builds
     renew: bool = False  # a check must leave a new index for the next edit
     alone: bool = False  # a file outside of a package, for which only a check keeps anything
+    must_link: bool = False  # must succeed and, when making code, link a kept definition
 
 
 @dataclass
@@ -524,8 +525,11 @@ def index_faults(command, clean, reused, counts, edit, before=None):
         everything -= FULL.findall(reused.report).count('context')  # it reads no package that its program doesn't import
     # In a small program one file is more than what a slice is tried for.
     a_builds = edit.looks and command == 'test'  # the edit is measured for a build: the image of the tests reaches other code
-    if edit.sliced and not a_builds and everything and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
-        wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
+    if not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
+        if edit.sliced and not a_builds and everything:
+            wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
+        if edit.must_link and command != 'check' and (not counts['linked'] or THROWN in reused.report):
+            wrong.append('the edit must link kept code')
     # Each round has to have more than the one before. The check is right to end them, but what was wanted never came.
     if again := re.search(r'^reuse: full: (.* again)$', reused.report, re.M):
         wrong.append(f'a slice had what it wants: {again[1]}')
@@ -651,6 +655,8 @@ class Lanes:
                     self.fail(program, edit, command, [f'shows nothing: a clean run must say {", ".join(sorted(missing))}, '
                                                        f'and says {", ".join(sorted(codes(clean))) or "nothing"}'])
                 built = clean.parts['exit'] == 0
+                if edit.must_link and not built:
+                    self.fail(program, edit, command, ['the edit must build: ' + clean.parts['diagnostics'] + clean.parts['output']])
                 totals.update(runs=1, built=built, shown=built and bool(clean.parts[MADE[command]]))
                 for way in self.ways:
                     there = set(runner.stored(way))
@@ -1766,6 +1772,45 @@ def unformatted(kova):
     yield Program('formatted', good, [Edit('a formatted file is badly formatted', good | {one: bad[one]})], quiet=True)
 
 
+def changed_heads():
+    """Change the element without touching either container. A written operator displaces the derived one in another file."""
+    item, count = 'src/item.kova', 'src/count.kova'
+    fields = '    key: u32 = 3,\n    value: u32 = 5,\n'
+    tags = '    First,\n    Last,\n'
+    files = {
+        'kova.toml': index_programs.MANIFEST,
+        count: 'const COUNT: usize = 2\n',
+        'src/label.kova': 'fn label() String {\n    return "page"\n}\n',
+        item: 'import std\n\nenum Side implements std::Equality {\n' + tags + '}\n\nstruct Item implements std::Equality {\n'
+              + fields + '    side: Side = Side.First,\n}\n',
+        'src/page.kova': 'struct Page {\n    cells: [COUNT]Item,\n    tail: u32,\n}\n\n'
+                         'fn page() Page {\n    return Page{ cells: [COUNT]Item.filled(Item{ .. }), tail: 7 }\n}\n',
+        'src/read.kova': 'fn (p: Page).read() String {\n    let xs = List<Item>.from([p.cells[1], Item{ value: 9, .. }])\n'
+                         '    let x: Item = xs[1]\n    return "${label()} ${same(xs)} ${x.key} ${xs[0].value} ${x.side} ${p.cells.len()} ${p.tail}"\n}\n',
+        'src/same.kova': 'fn same(xs: List<Item>) bool {\n    return xs[0] == xs[1]\n}\n',
+        'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${page().read()}\\n", io)\n}\n',
+        'src/page.test.kova': 'test "page" {\n    if page().read().len() == 0 {\n        panic("empty")\n    }\n}\n'}
+    grown = replaced(files, (item, fields, '    extra: u64 = 8,\n' + fields))
+    longer = replaced(grown, (count, '= 2', '= 4'))
+    both = replaced(longer, (item, '= 5', '= 6'))
+    reordered = replaced(grown, (item, fields, '    value: u32 = 5,\n    key: u32 = 3,\n'))
+    moved = replaced(reordered, (item, tags, '    Last,\n    First,\n'))
+    changed = replaced(moved, (item, 'struct Item', '// A different default.\nstruct Item'), (item, '= 5', '= 6'))
+    manual = changed | {'src/equal.kova': 'fn (a: Item) == (b: Item) bool {\n    return a.key == b.key\n}\n'}
+    miss = replaced(changed, ('src/page.kova', 'tail: 7', 'tail: pages()'))
+    found = miss | {'src/more.kova': 'fn pages() u32 {\n    return 8\n}\n'}
+    shadow = found | {'src/extra.kova': 'pub fn xs() u32 {\n    return 1\n}\n'}
+    guarded = replaced(found, ('src/more.kova', 'fn pages', 'import std::cpu::x86_64\n\n#cpu(x86_64::ssse3)\nfn pages'))
+    edits = [Edit(name, after, must_link=True) for name, after in (
+        ('grow the plain element', grown), ('change length and default', both), ('undo only the default', longer),
+        ('restore the length', grown), ('swap fields', reordered), ('swap variants', moved),
+        ('move and change a default', changed), ('override derived equality', manual), ('restore derived equality', changed))]
+    edits += [Edit('call a missing function', miss, says=('unknown-function',)), Edit('supply the function', found, must_link=True),
+              Edit('a new function conflicts with a local', shadow, says=('shadowing',)),
+              Edit('require a CPU feature', guarded, says=('cpu-call',)), Edit('restore the element', files, must_link=True)]
+    return Program('changed heads', files, edits, chained=True, quiet=True, run_tests=True)
+
+
 def dispatch():
     """Keep the caller's file fixed, even when the slot moves. Both Writers have a write."""
     def files(*, first=False, owns=False, cleanup=False, printing=False, second=False, use='One', installed=False):
@@ -1853,6 +1898,7 @@ def directed(kova, **_):
 
 def written(kova, commands=('check',), **_):
     yield from kit(kova)
+    yield changed_heads()
     yield dispatch()
     yield elsewhere()
     yield dependency_import()
@@ -1970,7 +2016,23 @@ def methods(kova, seed, n, only, **_):
         change('add', (target, base, base + '\n' + method(spare, word)))
         change('add and reshape', (target, base, base + '\n' + method(spare, word)),
                ('src/default.kova', '= 1', f'= {spare}{{ n: 1 }}.{word}()'))
-        yield Program(str(i), files, edits, quiet=True)
+        if edits:
+            yield Program(str(i), files, edits, quiet=True)
+
+        # Change the implementer while the dispatch and the other methods of that name stay put.
+        path = f'src/{spare.lower()}.kova'
+        missing = replaced(files, (path, f'struct {spare} ', f'struct {spare} implements Sized '),
+                           ('src/main.kova', '!= 1', '!= 2'), (test, '== ', '== 1 + '),
+                           *((caller, f'through({impl}', f'through({spare}') for caller in ('src/main.kova', test)))
+        added = missing | {'src/new.kova': method(spare, word).replace('return x.n', 'return x.n + 1')}
+        generic = replaced(added, ('src/use.kova', 'through(x: Sized)', 'through<T: Sized>(x: T)'))
+        turns = [Edit(f'{i}: missing method', missing, says=('missing-function',)),
+                 Edit(f'{i}: new implementer', added, must_link=True),
+                 Edit(f'{i}: redundant bound', generic, says=('interface-parameter',)),
+                 Edit(f'{i}: original implementer', files, must_link=True)]
+        chain = Program(f'{i}: implementer', files, turns, chained=True, quiet=True, run_tests=True)
+        if only in (None, str(i)) or picked(chain, only):
+            yield chain
 
 
 def wire(kova, seed, n, only, **_):
@@ -3405,7 +3467,13 @@ def main(argv=None):
 
 
 def picked(program, only):
-    """Whether `only` names the program or one of its edits; then just that edit is left."""
+    """Keep the named edit and, in a chain, the steps that built the store it reads."""
+    if only != program.name and program.chained:
+        for i, edit in enumerate(program.edits):
+            if edit.name == only:
+                del program.edits[i + 1:]
+                return True
+        return False
     if only != program.name:
         program.edits = [edit for edit in program.edits if edit.name == only]
     return bool(program.edits)
