@@ -9,6 +9,7 @@ function. Reuse must also be real: a command that starts over, or a mode that re
 
 modes:
   receipts      Linux builds after an edit under cmd/ and with a dependency, at the usual reuse threshold
+  packages      small roots sharing a large path dependency and cache, at the usual reuse threshold
   directed      fixed build regressions for edits to dependencies and generated code
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
@@ -2191,6 +2192,132 @@ def cases(kova, only, work, blank=False, **_):
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
 
+def local_packages(lanes, command):
+    """Two small roots at the normal threshold. Share the library and cache, not the program."""
+    with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
+        root = Path(folder)
+        project = root / 'project'
+        env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'KOVA_TEST_FRESH'}
+        env.update(XDG_CACHE_HOME=str(root / 'cache'), KOVA_INTERNAL_REUSE_REPORT='1')
+        files = {}
+        for app, bias in [('one', 1), ('two', 2)]:
+            files[app + '/kova.toml'] = holes.TOML.format('app') + '\n[deps]\nlib = { path = "../lib" }\n'
+            files[app + '/src/main.kova'] = f'''import lib
+
+fn value() u8 {{
+    return lib::value() + {bias}
+}}
+
+fn main() u8 {{
+    return value()
+}}
+'''
+            files[app + '/src/value.test.kova'] = f'''import std::testing
+
+test "answer" {{
+    testing::expect(value() == {40 + bias})
+}}
+'''
+        files['lib/kova.toml'] = holes.TOML.format('lib')
+        files['lib/src/lib.kova'] = 'import lib::common\n\npub fn value() u8 {\n    return common::answer()\n}\n'
+        files['lib/src/bulk.kova'] = '// ' + 'a' * 70000 + '\n'
+        files['lib/src/ignored.test.kova'] = 'not a test file to parse here\n'
+        source = 'lib/src/common/value.kova'
+        base = '''import lib::kova_toml
+
+struct Row {
+    n: u8 = 40,
+}
+
+pub fn answer() u8 {
+    if kova_toml::VERSION == "0.1.0" {
+        let row = Row{ .. }
+        return row.n
+    }
+    return 42
+}
+'''
+        files[source] = base
+        pairs = 0
+
+        def compare(name, app='one', *, fail=False, error=False, slice_required=False, target='.'):
+            nonlocal pairs
+
+            def run(*flags):
+                cwd = project / app
+                code, out, err = bounded([lanes.kova, command, *flags, target], cwd=cwd, env=env)
+                output = re.sub(r', \d+ cached', '', out.replace('cached  ', 'pass  '))
+                return Result({'exit': code, 'output': output, 'diagnostics': REPORT.sub('', err),
+                               'sources': tree(project), 'products': tree(cwd / 'kova-out')}, ''.join(REPORT.findall(err))), out
+
+            put(project, files)
+            warm, out = run()
+            put(project, files)
+            clean, _ = run('--no-cache')
+            wrong = differences(clean, warm)
+            failed_test = command == 'test' and fail
+            messages = out + warm.parts['diagnostics']
+            if warm.parts['exit'] != int(error or failed_test) or (error and 'error[unknown-field]' not in messages):
+                wrong.append('unexpected result: ' + messages)
+            if name == 'private warning' and ('warning[' in messages or warm.parts['sources'][source] != files[source].encode()):
+                wrong.append('a library warning or rewrite reached its caller')
+            if failed_test and ('FAIL  ' not in out or '"answer"' not in out):
+                wrong.append('the unchanged test must fail: ' + out)
+            if command == 'test' and name == 'repeat' and 'cached  ' not in out:
+                wrong.append('no cached pass before changing the library')
+            counts = counted(warm.report)
+            if slice_required and (not counts['sliced'] or command == 'build' and not counts['linked']):
+                wrong.append('expected reuse: ' + warm.report)
+            if name == 'unselected' and (counts['sliced'] or 'index: written' in warm.report or 'written true' in warm.report):
+                wrong.append('counted an unselected module: ' + warm.report)
+            if wrong:
+                lanes.failed += 1
+                lanes.say(f'FAIL local packages: {command} {app} {name}', *wrong)
+            pairs += 1
+
+        compare('first')
+        compare('repeat', slice_required=True)
+        compare('second root', 'two')
+        files[source] = base.replace('40', '41')
+        for app in ('one', 'two'):
+            compare('library edit', app, fail=True, slice_required=True)
+        files[source] = base.replace('return row.n', 'let unused: u8 = 1\n        return   row.n')
+        compare('private warning')
+        files[source] = base.replace('row.n', 'row.missing')
+        compare('error', error=True)
+        files[source] = base
+        compare('repair')
+        files['lib/kova.toml'] = holes.TOML.format('lib').replace('0.1.0', '0.2.0')
+        compare('manifest only', fail=True)
+        for path in list(files):
+            if path.startswith('lib/'):
+                files['moved/' + path[4:]] = files.pop(path)
+        manifest = files['one/kova.toml'].replace('../lib', '../moved')
+        files['one/kova.toml'] = manifest
+        compare('move', fail=True)
+        files['moved/kova.toml'] = holes.TOML.format('lib')
+        compare('restore version')
+        files['extra/kova.toml'] = holes.TOML.format('extra')
+        files['extra/src/lib.kova'] = files['moved/src/lib.kova'].replace('lib::', 'extra::')
+        files['extra/src/common/value.kova'] = base.replace('lib::', 'extra::').replace('40', '10')
+        files['one/kova.toml'] += 'extra = { path = "../extra" }\n'
+        main = files['one/src/main.kova']
+        files['one/src/main.kova'] = 'import extra\n' + main.replace('lib::value()', 'lib::value() + extra::value()')
+        compare('add namesake', fail=True)
+        files['extra/src/common/value.kova'] = files['extra/src/common/value.kova'].replace('10', '0')
+        compare('edit namesake')
+        files['one/kova.toml'], files['one/src/main.kova'] = manifest, main
+        compare('remove namesake')
+        # A large unimported module must not qualify a small selection, even with an old index.
+        target = 'src/value.test.kova' if command == 'test' else 'cmd/show'
+        if command != 'test':
+            files['one/cmd/show/main.kova'] = main
+        compare('selected', target=target)
+        files['moved/src/spare/bulk.kova'] = files.pop('moved/src/bulk.kova')
+        compare('unselected', target=target)
+        lanes.say(f'local packages: {command}: {pairs} cached vs --no-cache')
+
+
 def receipts(lanes):
     """Keep the cache, executable and working directory across the edit. Only observe the build."""
     def compare(target):
@@ -2205,9 +2332,9 @@ def receipts(lanes):
             pad = '\n// ' + 'a' * 70000 + '\n'
             lib = holes.TOML.format('lib')
             if target == '.':
-                put(project / 'lib', {'kova.toml': lib, 'src/steps.kova': steps})
+                put(project / 'lib', {'kova.toml': lib, 'src/steps.kova': steps + pad})
                 put(app, {'kova.toml': holes.TOML.format('app') + '\n[deps]\nlib = { path = "../lib" }\n',
-                          'src/main.kova': main + pad})
+                          'src/main.kova': main})
             else:
                 put(app, {'kova.toml': lib, 'src/steps.kova': steps + pad, 'cmd/show/main.kova': main})
             source = app / ('src' if target == '.' else target) / 'value.kova'
@@ -2515,7 +2642,7 @@ MODES = {'methods': (methods, 4, 0), 'directed': (directed, None, 0), 'written':
          'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'names': (names, None, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
 
 # Standalone comparisons outside the matrix of commands and stores.
-PROOFS = ('questions', 'itself', 'receipts')
+PROOFS = ('questions', 'itself', 'receipts', 'packages')
 
 
 def main(argv=None):
@@ -2562,6 +2689,11 @@ def main(argv=None):
             lanes = Lanes(args.kova.resolve(), commands, work, args.jobs, chain=args.chain, names=args.names or (name == 'names') * 2, seed=seed, ways=ways, verbose=args.verbose, repeat=repeat)
             if name == 'alone':
                 alone(lanes, args.kova.resolve(), args.only, work)
+                failed += lanes.failed
+                continue
+            if name == 'packages':
+                for command in dict.fromkeys(FILLED_BY.get(c, c) for c in commands):
+                    local_packages(lanes, command)
                 failed += lanes.failed
                 continue
             if name == 'receipts':

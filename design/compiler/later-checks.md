@@ -6,6 +6,8 @@ A check of `cmd/` or `cmd/<name>/` has its own index, apart from the whole packa
 
 The indexes lie in `programs/`, beside the [other caches](build.md#machine-caches), and `KOVA_CACHE=0`, `KOVA_CACHE_MIB=0` and `--no-cache` turn all of this off. A check with `--release`, with `--fixes`, of a standalone file, of a selection under `src/`, or of less than 64 KiB of source never uses it, nor does one with a `KOVA_INTERNAL_` variable that isn't known to leave the result as it is (`HARMLESS` in `code_reuse.kova`).
 
+The 64 KiB threshold counts the source the command compiles from the root and all path dependencies together. A small root can have as much to rebuild as a large one. Below that size, a one-off command avoids [the cost of filling the cache](../build.md#costs-accepted). The file catalog gives an upper bound before lookup. For a selection by imports, the compiler checks the size again after discovery, using the package numbers of the selected files. Generated modules, Git dependencies and installed code do not count.
+
 ## The rule it rests on
 
 A body is checked from the heads of other declarations, never from their bodies, and it can learn of a declaration in four ways only:
@@ -39,6 +41,8 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 ## The index
 
 `src/index/` is the format: arrays of fixed-width numbers, read in place. `checker/index_rows.kova` makes the rows from the syntax, `checker/index_draft.kova` adds what only a check knows: what each body uses, the types it has values of, the natures. It holds digests, no text and no messages. What it says of a body with a message is only that there was one.
+
+The project chooses where to look, not what to trust. The index compares the ordered packages, including versions, dependencies, public modules and local paths. A file's identity includes its package number and displayed path. Declaration keys use the full module path, including the package name; matching an edited declaration also requires the same file. A dependency's bodies can be stale like any others, but its tests are not selected, its warnings stay private and its sources are never rewritten.
 
 `src/reuse/` is the file: one for each project, selection, worktree, target and compiler (for builds see [below](#builds)). It is written under another name and renamed, so a reader has a whole file or none. For each selection, target and compiler, a project keeps at most the 16 newest worktree files, subject to the [shared size and age limits](build.md#machine-caches); a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A project is a git repository's common directory and the package's path in it, so its worktrees share and a clone or a copy doesn't; without git it is the package's own path. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, as in a home that is read-only or another user's, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
 
