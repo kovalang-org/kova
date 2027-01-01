@@ -13,10 +13,11 @@ import kova_compiler::core
 // Eight covers a neighbourhood, the bytes of a word and a small matrix's rows.
 const FIXED_MAX_TRIPS: u32 = 8
 const FIXED_MAX_BLOCKS: usize = 48
-// What the copies of one loop, and of all of a body's, may leave once literals fold.
+// Retained operations per loop; twice that per body on the first pass.
 const FIXED_MAX_COST: u32 = 128
-const FIXED_BODY_COST: u32 = 256
-// Each copy must fold a check or an access for every so many operations it keeps.
+// Including the inner copies again when writing out the loop around them.
+const FIXED_NEST_COST: u32 = 448
+// Without another loop to expose, require a fold for every six operations kept.
 const FIXED_FOLD_SHARE: u32 = 6
 
 struct FixedLoop {
@@ -69,10 +70,12 @@ pub struct UnrollFixed {
     copies: List<UnrollCopy> = List<UnrollCopy>.new(),
     // Per value: its uses inside the loop looked at.
     uses: List<u32> = List<u32>.new(),
-    // Headers of loops of literal trips that hold another loop, or more blocks than may be copied.
-    around: List<BlockId> = List<BlockId>.new(),
-    // Whether one of them held a loop now written out, and may be next.
+    // Per inner header, the trips of the nearest literal loop around it, or zero.
+    around: List<u32> = List<u32>.new(),
+    // Whether folding the copies could expose another loop.
     pub again: bool = false,
+    // A small inner loop paid for another pass at the whole nest.
+    opened: bool = false,
     // What the body's unrolled loops have come to so far, over every pass.
     cost: u32 = 0,
 }
@@ -97,34 +100,27 @@ pub fn (u: mut UnrollFixed)->run(
     u.loops->clear()
     u.loop_blocks->clear()
     u.around->clear()
-    u.again = false
     u.across->clear()
     u.uses->clear()
     var most: u32 = 0
-    for b in ix.rpo() {
-        let term: Term = g.term_at(b)
-        match term {
-            Term.Jump => {
-                if ix.dominates(term.to, b) {
-                    let l: ?FixedLoop = u->find(g, p, ix, term.to, b)
-                    if l != null {
-                        u.loops->push(l)
-                        if l.trips > most {
-                            most = l.trips
-                        }
-                    }
-                }
+    let retry: bool = u.opened
+    u.opened = false
+    u.again = false
+    // Visit headers, not latches, so a literal outer loop is known before its children.
+    for header in ix.rpo() {
+        if !ix.header(header) {
+            continue
+        }
+        let l: ?FixedLoop = u->find(g, p, ix, header, retry)
+        if l != null {
+            u.loops->push(l)
+            if l.trips > most {
+                most = l.trips
             }
-            _ => {}
         }
     }
     if u.loops.len() == 0 {
         return 0
-    }
-    for header in u.around {
-        for l in u.loops {
-            u.again = u.again || ix.dominates(header, l.pre)
-        }
     }
     u.member_of = List<u32>.filled(g.block_rows().len(), 0)
     for k, l in u.loops {
@@ -218,26 +214,28 @@ fn (u: UnrollFixed).loop_after(b: BlockId) ?FixedLoop {
     return null
 }
 
-// The loop whose back edge is `latch` → `header`, if it is one to write out: innermost, entered by
-// one jump, with no call, few trips, little left of each and enough folded in it.
+// Write out only innermost loops entered by one jump, with no call and few trips.
 fn (u: mut UnrollFixed)->find(
     g: Graph,
     p: Payloads,
     ix: Index,
     header: BlockId,
-    latch: BlockId,
+    retry: bool,
 ) ?FixedLoop {
     let preds: []BlockId = ix.preds(header)
-    if preds.len() != 2 || latch == header {
+    if preds.len() != 2 {
         return null
     }
+    let latch: BlockId
     let pre: BlockId
-    if preds[0] == latch {
+    if ix.dominates(header, preds[0]) {
+        latch = preds[0]
         pre = preds[1]
     } else {
+        latch = preds[1]
         pre = preds[0]
     }
-    if ix.dominates(header, pre) {
+    if latch == header || !ix.dominates(header, latch) || ix.dominates(header, pre) {
         return null
     }
     let entry: core::Run<ValueId>
@@ -258,7 +256,8 @@ fn (u: mut UnrollFixed)->find(
         return null
     }
     if !loop_members(ix, header, latch, FIXED_MAX_BLOCKS, mut u.members, mut u.work) {
-        u.around->push(header)
+        // The loop may fit after folding its children. This alone earns no extra budget.
+        u.again = true
         return null
     }
     let inside: BlockId
@@ -277,10 +276,23 @@ fn (u: mut UnrollFixed)->find(
     if trips == null {
         return null
     }
+    var innermost = true
+    for b in u.members {
+        if b != header && ix.header(b) {
+            innermost = false
+            if u.around.len() == 0 {
+                u.around = List<u32>.filled(g.block_rows().len(), 0)
+            }
+            u.around[usize(b.index)] = trips
+        }
+    }
+    if !innermost {
+        return null
+    }
     by_rank(ix, mut u.members)
     let first = u32(u.loop_blocks.len())
     u.loop_blocks->append(u.members[0..])
-    let way: Leaving = u->close(g, p, ix, header, latch, exit)
+    let way: Leaving = u->close(g, p, ix, header, exit)
     let l = FixedLoop{
         header: header,
         pre: pre,
@@ -297,17 +309,21 @@ fn (u: mut UnrollFixed)->find(
     ) {
         let left: Remains = u->remains(g, p, ix, l, t.counter)
         let cost: u32 = left.once + left.each * trips
-        let pays: bool = left.folds * FIXED_FOLD_SHARE >= left.each
-        // Price the loop itself before looking outside it. Even after the body budget fills, a loop
-        // whose copies fold away can still fit.
+        let outer: u32 = u.around.get(usize(header.index)) ?? 0
+        // One fold can unlock the next loop. Allow for copying this one again in every outer trip,
+        // then charge the real cost after folding on the next pass.
+        let unlock: bool = outer != 0 && left.folds != 0 && cost <= FIXED_NEST_COST / (outer + 1)
+        let total: u32 = u.cost + cost
+        let fits: bool = cost <= FIXED_MAX_COST && total <= 2 * FIXED_MAX_COST
+        let pays: bool = fits && (unlock || left.folds * FIXED_FOLD_SHARE >= left.each)
         if (
-            pays
-            && cost <= FIXED_MAX_COST
-            && u.cost + cost <= FIXED_BODY_COST
+            (pays || (retry && total <= FIXED_NEST_COST))
             && u.receipts_together(g, ix, l)
             && (way == Leaving.Tested || u->kept_inside(g, p, ix, l))
         ) {
-            u.cost += cost
+            u.again = u.again || outer != 0
+            u.opened = u.opened || unlock
+            u.cost = total
             return l
         }
     }
@@ -442,14 +458,12 @@ enum Leaving implements std::Equality {
 }
 
 // Add the ends of the loop's blocks to `loop_blocks`, each entered from one of them: a check's
-// panic, a return, the few operations before a jump out. Unknown if the loop holds another loop or
-// makes a call.
+// panic, a return, the few operations before a jump out. Unknown if the loop makes a call.
 fn (u: mut UnrollFixed)->close(
     g: Graph,
     p: Payloads,
     ix: Index,
     header: BlockId,
-    latch: BlockId,
     exit: BlockId,
 ) Leaving {
     var ends: usize = 0
@@ -464,10 +478,6 @@ fn (u: mut UnrollFixed)->close(
         for let s = p.successor(term, e) {
             e += 1
             if among(u.members[0..], s) {
-                if ix.dominates(s, b) && !(s == header && b == latch) {
-                    u.around->push(header)
-                    return Leaving.Unknown
-                }
                 continue
             }
             if b == header && s == exit {
