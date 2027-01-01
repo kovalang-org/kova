@@ -9,9 +9,98 @@ fn copy_word(name: String) bool {
     return name == "copy" || name == "clone"
 }
 
-// A value of `from` converts to `to`: number to number, `bool` to integer.
+// A value of `from` converts to `to`: numbers, `bool` to integer, or wider integer lanes.
 fn converts(from: checked::Type, to: checked::Type) bool {
-    return (to.is_number() && from.is_number()) || (from == checked::BOOL && to.is_int())
+    return (
+        (to.is_number() && from.is_number())
+        || (from == checked::BOOL && to.is_int())
+        || from.widens_to(to)
+    )
+}
+
+// Why `name(x)` of a `from` is no conversion to the vector or mask `to`, and what to write.
+struct LaneConversion {
+    message: String,
+    fix: String,
+    // When present, `fix` introduces this replacement for the whole call.
+    replacement: ?String = null,
+}
+
+fn lane_conversion(
+    to: checked::Type,
+    from: checked::Type,
+    name: String,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+) LaneConversion {
+    let x: String = source_of(src, a, arg)
+    if from == to {
+        return LaneConversion{
+            message: "`${x}` is already ${diag::an(name)}",
+            fix: "use it directly: ",
+            replacement: test_receiver(a, arg, x),
+        }
+    }
+    if to.is_mask() {
+        return LaneConversion{
+            message: "there is no conversion to `${name}`",
+            fix: "a mask is what a comparison of two vectors gives, as `a < b`",
+            ..
+        }
+    }
+    var takes = ""
+    var source = ""
+    for type in to.widened_from() {
+        let input: String = checked::BUILTIN_NAMES[usize(type.word())]
+        if from.is_vector() && type.lane() == from.lane() {
+            source = input.clone()
+        }
+        if takes.len() != 0 {
+            takes->append(" or ")
+        }
+        takes->append("${diag::an(input)}")
+    }
+    let rule: String
+    if takes.len() == 0 {
+        rule = "only integer lanes convert, to integer lanes twice as wide"
+    } else {
+        rule = "it takes ${takes}, whose lanes always fit"
+    }
+    if from.is_number() || from == checked::ERR {
+        return LaneConversion{
+            message: "there is no conversion to `${name}` from one number: ${rule}, and a vector with every lane `x` is `${name}.filled(x)`",
+            fix: "for every lane `x`, write ",
+            replacement: "${name}.filled(${x})",
+        }
+    }
+    if !from.is_lanes() {
+        return LaneConversion{
+            message: "a conversion to `${name}` needs a vector, not a collection or other value",
+            fix: "read ${to.lane_count()} items from an array or slice with `${name}.load(xs)`",
+            ..
+        }
+    }
+    let given: String = checked::BUILTIN_NAMES[usize(from.word())]
+    if from.is_mask() {
+        return LaneConversion{
+            message: "there is no conversion from `${given}` to `${name}`: a mask's lanes aren't numbers",
+            fix: "choose lanes of two vectors by it: `mask.select(a, b)`",
+            ..
+        }
+    }
+    let fix: String
+    if source.len() == 0 {
+        fix = "store the lanes in an array, convert each one, and load the results"
+    } else {
+        let n: u8 = to.lane_count()
+        fix = "load ${n} lanes and convert them, as in `${name}(${source}.load(xs[i..<i + ${n}]))`"
+    }
+    return LaneConversion{
+        message: "there is no conversion from `${given}` to `${name}`: ${rule}",
+        fix: own fix,
+        ..
+    }
 }
 
 fn names_use(a: ast::Arena, src: diag::Source, x: ast::ExprRef, name: String) bool {

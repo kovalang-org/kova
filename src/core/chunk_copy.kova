@@ -4,17 +4,71 @@
 
 import kova_compiler::checked
 
-// Tiny fixed trips and records up to a pair of words. At width one there is no shorter, nonempty
-// last pass.
-fn small_chunk(b: checked::Bodies, width: ?checked::ExprId) bool {
+// The literal width of a loop whose full runs may get a body: tiny fixed trips, records up to a
+// pair of words and the lanes of any vector. At width one there is no shorter, nonempty last pass.
+fn small_chunk(b: checked::Bodies, width: ?checked::ExprId) ?u32 {
     if width == null {
-        return false
+        return null
     }
     let kind: checked::ExprKind = b.expr(width).kind
     match kind {
-        checked::ExprKind.Int => return kind.value.low >= 2 && kind.value.low <= 16
-        _ => return false
+        checked::ExprKind.Int => {
+            if kind.value.low >= 2 && kind.value.low <= 32 {
+                return u32(kind.value.low)
+            }
+            return null
+        }
+        _ => return null
     }
+}
+
+// Whether the body lowered since `chunk.join` is worth a copy for full runs. Where it loads or
+// stores the run as one whole vector, the length check can disappear on the full path. A matching
+// lane count is a hint, not proof: the call may use another slice or skip a short run entirely.
+fn (w: BodyLowering).copies_chunk(m: checked::Module, chunk: ChunkJoin) bool!LowerFault {
+    let first: u32 = w.graph.basic(chunk.join).insts.start
+    if (
+        w.graph.blocks.len() - usize(chunk.join.index) > 64
+        || w.graph.insts.len() - usize(first) > 256
+    ) {
+        return false
+    }
+    for i in usize(first)..<w.graph.insts.len() {
+        let op: Op = w.graph.insts[i].op
+        match op {
+            Op.Call => {
+                let callee: u32 = w.payloads.call(op.call).callee
+                // Generated helpers such as a slice's formatter follow the function entries.
+                if callee >= w.types.plan.entry_count() {
+                    continue
+                }
+                let slot: u32 = w.types.plan.entry(callee).function
+                let f: checked::Function!PlanFault = w.types.plan.function_row(m, slot)
+                if f.error != null {
+                    return LowerFault.BadPlan
+                }
+                let recipe: ?EntryRecipe = entry_recipe(m, f, w.graph.width)
+                if recipe != null && recipe.whole_lanes() == chunk.length {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return !chunk.nested && chunk.length <= 16 && w.graph.chunk_work(chunk.join)
+}
+
+// How many lanes a load or a store of a whole vector has.
+fn (r: EntryRecipe).whole_lanes() ?u32 {
+    match r {
+        EntryRecipe.Vector => {
+            if r.vector.op == VectorOp.Load || r.vector.op == VectorOp.Store {
+                return u32(r.vector.shape.lane_count())
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 struct FullChunk implements Remap {
@@ -49,16 +103,44 @@ fn (m: FullChunk).value(v: ValueId) ValueId {
     return v
 }
 
+// Lets a full run pass one test, not two. The counter starts at zero and only a full run steps it,
+// so it never passes the count: a remainder no shorter than the width says that items are left, and
+// only a shorter one has to ask.
+fn (g: mut Graph)->test_full_first(chunk: ChunkJoin, loop: CountedLoop) {
+    let head: ?Term = g.basic(loop.head).term
+    match head {
+        Term.Branch => {
+            let pass: ?Term = g.basic(head.yes).term
+            match pass {
+                Term.Branch => {
+                    let left: BlockId = g->block([])
+                    g.blocks[usize(loop.head.index)].term = Term.Jump{
+                        to: head.yes,
+                        args: Run<ValueId>{ .. },
+                    }
+                    g.blocks[usize(head.yes.index)].term = Term.Branch{
+                        cond: pass.cond,
+                        yes: left,
+                        no: pass.no,
+                    }
+                    g->begin(left)
+                    let some: ValueId = g->compare(Comparison.Ne, chunk.remaining, g->integer(0))
+                    g->end(Term.Branch{ cond: some, yes: pass.yes, no: head.no })
+                }
+                null, _ => {}
+            }
+        }
+        null, _ => {}
+    }
+}
+
 // At the open step, the join and everything allocated since it are the body. The join's one
 // parameter is the length. Copy all later IDs at constant offsets, so forward edges, loop carries
 // and check receipts need no lookup tables.
-fn (g: mut Graph)->split_chunk(p: mut Payloads, chunk: ChunkJoin, loop: CountedLoop) bool {
+fn (g: mut Graph)->split_chunk(p: mut Payloads, chunk: ChunkJoin, loop: CountedLoop) {
     let first: u32 = g.basic(chunk.join).insts.start
     let blocks: u32 = u32(g.blocks.len()) - chunk.join.index
     let insts: u32 = u32(g.insts.len()) - first
-    if blocks > 64 || insts > 256 || !g.chunk_work(chunk.join) {
-        return false
-    }
     g->end(Term.Jump{ to: loop.done, args: Run<ValueId>{ .. } })
     let full_step: BlockId = g->block([])
     let m = FullChunk{
@@ -111,8 +193,8 @@ fn (g: mut Graph)->split_chunk(p: mut Payloads, chunk: ChunkJoin, loop: CountedL
         to: m.block(chunk.join),
         args: Run<ValueId>{ .. },
     }
+    g->test_full_first(chunk, loop)
     g->begin(full_step)
-    return true
 }
 
 // Look for a possible inner loop or several checks. A single check alone rarely pays for

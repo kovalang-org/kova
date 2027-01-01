@@ -124,6 +124,13 @@ fn (s: Selector).vector_pair_step(m: mut Func, word: u32, x: ValueId, y: ValueId
     return out
 }
 
+// intel-64's instruction of `x` and a constant, `bits` in each half, which it reads from memory.
+fn (s: Selector).vector_with(m: mut Func, word: u32, x: ValueId, bits: u64) ValueId {
+    let out: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.add1(mut m, Op.VectorLiteral{ word: word, bits: bits }, in_reg(x), in_reg(out), 0)
+    return out
+}
+
 fn (s: Selector).vector_splat(m: mut Func, g: core::Graph, lane: Lane, x: ValueId, dst: Operand) {
     if s.is_zero(g, x) {
         s.vector_literal(mut m, s.rules.isa.zeros_word(), dst)
@@ -307,6 +314,143 @@ fn (s: Selector).x86_sequence(
     return true
 }
 
+// The first SSE2 addition widens: two 64-bit totals for bytes or doublewords, four 32-bit totals
+// for words.
+fn (s: Selector).x86_subtotals(m: mut Func, lane: Lane, x: ValueId) ValueId {
+    let signed: bool = lane.is_signed_int()
+    match lane.fixed_bytes() {
+        1 => {
+            // `psadbw` sums unsigned bytes against zero. Flip signed bytes' high bits, then
+            // subtract the biases after the reduction.
+            var values: ValueId = x
+            if signed {
+                values = s.vector_with(mut m, 0x66ef, x, 0x8080_8080_8080_8080)
+            }
+            return s.vector_with(mut m, 0x66f6, values, 0)
+        }
+        2 => {
+            if signed {
+                // `pmaddwd` with ones adds signed neighbours into doublewords.
+                return s.vector_with(mut m, 0x66f5, x, 0x0001_0001_0001_0001)
+            }
+            // The upper word of each doubleword, and the lower one.
+            let upper: ValueId = Selector.temp(mut m, Lane.Vec)
+            let shift = LaneShift{ kind: Shift.Right, bytes: 4 }
+            s.shift_known(mut m, shift, x, 16, in_reg(upper))
+            let lower: ValueId = s.vector_with(mut m, 0x66db, x, 0x0000_ffff_0000_ffff)
+            return s.vector_pair_step(mut m, 0x66fe, upper, lower)
+        }
+        _ => {
+            let low: ValueId = Selector.temp(mut m, Lane.Vec)
+            s.lanes_widen(mut m, lane, x, false, in_reg(low))
+            let high: ValueId = Selector.temp(mut m, Lane.Vec)
+            s.lanes_widen(mut m, lane, x, true, in_reg(high))
+            return s.vector_pair_step(mut m, 0x66d4, low, high)
+        }
+    }
+}
+
+fn (s: Selector).x86_sum_halves(m: mut Func, halves: ValueId) ValueId {
+    let high: ValueId = s.vector_step(mut m, X86_IMM | 0xee_6670, halves, Lane.Vec)
+    let sum: ValueId = Selector.temp(mut m, Lane.F64)
+    s.vector_pair(mut m, 0x66d4, halves, high, in_reg(sum))
+    return sum
+}
+
+// The sum of the lanes of `x`, and of `y` if there is one. Parts are added before the reduction,
+// which is done once.
+fn (s: Selector).lanes_sum(m: mut Func, lane: Lane, x: ValueId, y: ?ValueId, dst: Operand) {
+    let bytes: u32 = lane.fixed_bytes()
+    let signed: bool = lane.is_signed_int()
+    if s.rules.isa == Isa.Arm64 {
+        // `saddlv` and `uaddlv` leave a scalar twice as wide, zeros above it. Only a negative
+        // narrow sum needs `smov`.
+        let size: u32 = u32(ctz64(u64(bytes))) << 22
+        let add: u32 = 0x4e30_3800 | (u32(!signed) << 29) | size
+        var sum: ValueId = s.vector_step(mut m, add, x, Lane.F64)
+        if y != null {
+            let first: ValueId = sum
+            let second: ValueId = s.vector_step(mut m, add, y, Lane.F64)
+            sum = Selector.temp(mut m, Lane.F64)
+            s.vector_pair(mut m, 0x4e60_8400 + size, first, second, in_reg(sum))
+        }
+        if signed && bytes < 4 {
+            let mov: u32 = 0x4e00_2c00 | (bytes << 17)
+            s.add1(mut m, Op.Vector{ word: mov }, in_reg(sum), dst, 0)
+        } else {
+            s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(sum), dst, 0)
+        }
+        return
+    }
+    var add: u32 = 0x66d4
+    if bytes == 2 {
+        add = 0x66fe
+    }
+    var parts: ValueId = s.x86_subtotals(mut m, lane, x)
+    var bias: i64 = 2048
+    if y != null {
+        let others: ValueId = s.x86_subtotals(mut m, lane, y)
+        parts = s.vector_pair_step(mut m, add, parts, others)
+        bias = 4096
+    }
+    if bytes != 2 {
+        let sum: ValueId = s.x86_sum_halves(mut m, parts)
+        let extract = Op.Canonical{ lane: word_lane() }
+        if signed && bytes == 1 {
+            let biased: Operand = Selector.word(mut m)
+            s.add1(mut m, extract, in_reg(sum), biased, 0)
+            s.add1(mut m, Op.AluImm{ kind: Alu.Sub, value: bias }, biased, dst, 0)
+        } else {
+            s.add1(mut m, extract, in_reg(sum), dst, 0)
+        }
+        return
+    }
+    // Four doublewords: add across halves, then across neighbours.
+    let high: ValueId = s.vector_step(mut m, X86_IMM | 0xee_6670, parts, Lane.Vec)
+    let halves: ValueId = s.vector_pair_step(mut m, 0x66fe, high, parts)
+    let next: ValueId = s.vector_step(mut m, X86_IMM | 0xb1_6670, halves, Lane.Vec)
+    let sum: ValueId = Selector.temp(mut m, Lane.F32)
+    s.vector_pair(mut m, 0x66fe, next, halves, in_reg(sum))
+    if !signed {
+        // `movd` clears the upper half.
+        s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(sum), dst, 0)
+        return
+    }
+    let int = Lane.Int{ bits: 32, signed: true }
+    let total: Operand = in_reg(Selector.temp(mut m, int))
+    s.add1(mut m, Op.Canonical{ lane: int }, in_reg(sum), total, 0)
+    s.add1(mut m, Op.Canonical{ lane: word_lane() }, total, dst, 0)
+}
+
+// Half of `x`'s lanes, each twice as wide.
+fn (s: Selector).lanes_widen(m: mut Func, lane: Lane, x: ValueId, high: bool, dst: Operand) {
+    let bytes: u32 = lane.fixed_bytes()
+    let signed: bool = lane.is_signed_int()
+    if s.rules.isa == Isa.Arm64 {
+        // `sshll` or `ushll` by 0; the second form reads the high half.
+        let word: u32 = 0x0f00_a400 | (bytes << 19) | (u32(high) << 30) | (u32(!signed) << 29)
+        s.add1(mut m, Op.Vector{ word: word }, in_reg(x), dst, 0)
+        return
+    }
+    // `punpckl` and `punpckh` put the lanes beside what goes above them.
+    let unpack: u32 = 0x6660 + u32(high) * 8 + bytes / 2
+    if signed && bytes < 4 {
+        // Above themselves; the shift then brings each down with its sign.
+        let pairs: ValueId = s.vector_pair_step(mut m, unpack, x, x)
+        let shift = LaneShift{ kind: Shift.ArithmeticRight, bytes: bytes * 2 }
+        s.shift_known(mut m, shift, pairs, bytes * 8, dst)
+        return
+    }
+    if !signed {
+        s.add1(mut m, Op.VectorLiteral{ word: unpack, bits: 0 }, in_reg(x), dst, 0)
+        return
+    }
+    let signs: ValueId = Selector.temp(mut m, Lane.Vec)
+    let shift = LaneShift{ kind: Shift.ArithmeticRight, bytes: bytes }
+    s.shift_known(mut m, shift, x, 31, in_reg(signs))
+    s.vector_pair(mut m, unpack, x, signs, dst)
+}
+
 // How many bytes of a mask are set, each -1.
 fn (s: Selector).mask_count(m: mut Func, x: ValueId, dst: Operand) {
     let sum: ValueId
@@ -316,9 +460,7 @@ fn (s: Selector).mask_count(m: mut Func, x: ValueId, dst: Operand) {
         let ones: ValueId = s.vector_pair_step(mut m, 0x66f8, zero, x)
         // `psadbw` adds up each half.
         let halves: ValueId = s.vector_pair_step(mut m, 0x66f6, ones, zero)
-        let high: ValueId = s.vector_step(mut m, X86_IMM | 0xee_6670, halves, Lane.Vec)
-        sum = Selector.temp(mut m, Lane.F64)
-        s.vector_pair(mut m, 0x66d4, halves, high, in_reg(sum))
+        sum = s.x86_sum_halves(mut m, halves)
     } else {
         let ones: ValueId = s.vector_step(mut m, 0x6e20_b800, x, Lane.Vec)
         sum = s.vector_step(mut m, 0x4e31_b800, ones, Lane.F64)
@@ -411,6 +553,10 @@ fn (s: Selector).select_vector(
             // The final extraction leaves the unused bits clear on both targets.
             m.insts[m.insts.len() - 1].exact = true
         }
+        core::VectorKind.Sum => s.lanes_sum(mut m, lane, pair[0], null, dst)
+        core::VectorKind.SumBoth => s.lanes_sum(mut m, lane, pair[0], pair[1], dst)
+        core::VectorKind.WidenLow => s.lanes_widen(mut m, lane, pair[0], false, dst)
+        core::VectorKind.WidenHigh => s.lanes_widen(mut m, lane, pair[0], true, dst)
         core::VectorKind.Count => s.mask_count(mut m, pair[0], dst)
         core::VectorKind.Shl,
         core::VectorKind.Shr,

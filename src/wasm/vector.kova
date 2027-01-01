@@ -20,6 +20,13 @@ const I8X16_MUL: u32 = 0x75
 const I8X16_MIN: u32 = 0x76
 const I8X16_MAX: u32 = 0x78
 
+// Neighbours added in a lane twice as wide; signed, the unsigned one is next.
+const I16X8_ADD_PAIRS: u32 = 0x7c
+const I32X4_ADD_PAIRS: u32 = 0x7e
+
+// Of 8-bit lanes to 16-bit ones: the low half signed, the high one signed, then both unsigned.
+const I16X8_EXTEND_LOW: u32 = 0x87
+
 // Of `f32` lanes, and what leads from there to `f64`.
 const F32X4_SQRT: u32 = 0xe3
 const F32X4_ADD: u32 = 0xe4
@@ -134,8 +141,59 @@ pub fn (c: mut Code)->vector(kind: core::VectorKind, lane: core::Lane) {
                 c->integers(I8X16_SHR + sign, lane)
             }
         }
+        core::VectorKind.Sum => {
+            c->pair_sums(lane)
+            c->doubleword_sum(lane)
+        }
+        core::VectorKind.SumBoth => {
+            let y: u32 = c->local(wasm::ValueType.V128)
+            c->set(y)
+            c->pair_sums(lane)
+            if lane.fixed_bytes() == 4 {
+                c->doubleword_sum(lane)
+            }
+            c->get(y)
+            c->give_back(wasm::ValueType.V128, y)
+            c->pair_sums(lane)
+            if lane.fixed_bytes() == 4 {
+                c->doubleword_sum(lane)
+                c->op(I64_ADD)
+            } else {
+                c->wide_op(SIMD, I8X16_ADD + 2 * BLOCK_STEP)
+                c->doubleword_sum(lane)
+            }
+        }
+        core::VectorKind.WidenLow => c->integers(I16X8_EXTEND_LOW + sign * 2, lane)
+        core::VectorKind.WidenHigh => c->integers(I16X8_EXTEND_LOW + 1 + sign * 2, lane)
         core::VectorKind.Union => c->union_of(lane)
     }
+}
+
+// Adds neighbours into lanes twice as wide until they have 32 bits.
+fn (c: mut Code)->pair_sums(lane: core::Lane) {
+    let sign: u32 = u32(sign_step(lane))
+    if lane.fixed_bytes() == 1 {
+        c->wide_op(SIMD, I16X8_ADD_PAIRS + sign)
+    }
+    if lane.fixed_bytes() <= 2 {
+        c->wide_op(SIMD, I32X4_ADD_PAIRS + sign)
+    }
+}
+
+// The sum of four 32-bit lanes that have `lane`'s sign, as 64 bits.
+fn (c: mut Code)->doubleword_sum(lane: core::Lane) {
+    let x: u32 = c->local(wasm::ValueType.V128)
+    c->set(x)
+    for i in 0..<4 {
+        c->get(x)
+        c->wide_op(SIMD, EXTRACT[2])
+        c->number(u32(i))
+        c->op(I64_EXTEND_I32 + sign_step(lane))
+        if i != 0 {
+            c->op(I64_ADD)
+        }
+    }
+    c->give_back(wasm::ValueType.V128, x)
 }
 
 // No instruction has a count for each lane, so this goes lane by lane. The vector stays on the

@@ -16,7 +16,7 @@
 // The three streams, their blocks and `shift` follow Mark Adler's crc32c.c closely (LICENSE-ADLER),
 // and `ieee_fold` Chromium's crc32_simd.c (LICENSE-CHROMIUM).
 //
-// `-DKOVA_CHECKSUM_PORTABLE` tests the CRC tables and the scalar Adler-32 loop.
+// `-DKOVA_CHECKSUM_PORTABLE` tests the CRC tables.
 #include "c.h"
 #include "once.h"
 
@@ -302,62 +302,4 @@ size_t kova_checksum_crc32(uint32_t *crc, const uint8_t *p, size_t n) {
     (void)crc, (void)p, (void)n;
 #endif
     return 0;
-}
-
-// The baseline has 128-bit vectors on x86-64, arm64 and browser wasm.
-#if (HARDWARE || defined(__wasm_simd128__)) && !defined(KOVA_CHECKSUM_PORTABLE)
-#define ADLER_VECTORS 1
-
-// Sum adjacent columns in wider lanes. The order within a pair doesn't matter.
-typedef uint16_t columns __attribute__((vector_size(16)));
-typedef uint32_t pairs __attribute__((vector_size(16)));
-
-static inline pairs pair_sums(columns x) {
-    return ((pairs)x & 65535) + ((pairs)x >> 16);
-}
-
-static inline uint32_t total(pairs x) {
-    return x[0] + x[1] + x[2] + x[3];
-}
-#else
-#define ADLER_VECTORS 0
-#endif
-
-// The low half sums the bytes from 1. The high half sums each successive low half.
-// At 64 KiB even 255 in every byte keeps low below 2^24 and high below 2^40.
-uint32_t kova_checksum_adler32(uint32_t state, const uint8_t *p, size_t n) {
-    uint32_t low = state & 65535;
-    uint64_t high = state >> 16;
-#if ADLER_VECTORS
-    // On SSE2, summing the lanes costs more than the scalar loop for the first two rows.
-#if defined(__x86_64__)
-    const size_t minimum = 48;
-#else
-    const size_t minimum = 16;
-#endif
-    while (n >= minimum) {
-        size_t block = n >= 256 ? 256 : n & ~(size_t)15;
-        columns even = {0}, odd = {0}, prior = {0};
-        for (size_t i = 0; i < block; i += 16) {
-            columns row;
-            memcpy(&row, p + i, 16);
-            prior += even + odd;
-            even += row & 255;
-            odd += row >> 8;
-        }
-        // Each byte counts once per place left in its row, and 16 times per later row.
-        // With 16 rows, prior <= 2*255*(1+...+15) and each product <= 16*255*16.
-        columns a = even * (columns){16, 14, 12, 10, 8, 6, 4, 2};
-        columns b = odd * (columns){15, 13, 11, 9, 7, 5, 3, 1};
-        high += low * block + total(16 * pair_sums(prior) + pair_sums(a) + pair_sums(b));
-        low += total(pair_sums(even + odd));
-        p += block;
-        n -= block;
-    }
-#endif
-    while (n--) {
-        low += *p++;
-        high += low;
-    }
-    return (uint32_t)((high % 65521) << 16 | (low % 65521));
 }

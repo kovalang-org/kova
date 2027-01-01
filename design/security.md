@@ -75,6 +75,6 @@ Part of the [design brief](README.md). Related: [Effects and cleanup](effects.md
 
 - **TLS's server side**, a certificate and key held by the program under `http::serve`. It would come if programs must serve HTTPS without a proxy. It needs a key that lives as long as the process, signing in constant time, and a handshake parser exposed to any peer.
 - **ML-KEM-768 encapsulation.** It comes with the server side, or with a test's own peer that answers the hybrid share.
-- **TLS primitives written in Kova**, as Go's are. This needs wide multiplies, SIMD with shuffles and lane conversions ([SIMD vectors](expressions.md#simd-vectors)), and a timing test (dudect) run per compiler and target.
+- **TLS primitives written in Kova**, as Go's are. This needs wide multiplies, SIMD with shuffles ([SIMD vectors](expressions.md#simd-vectors)), and a timing test (dudect) run per compiler and target.
 - **TLS client certificates, then session resumption**, when a program needs them. Client certificates come first, since a server that asks for one can't be reached at all.
 - **AES-GCM through ARMv8's AES instructions**, where a measurement shows the portable C costs a program time it notices.

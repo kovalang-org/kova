@@ -206,20 +206,18 @@ fn (w: mut BodyLowering)->vector_reduce(v: VectorRecipe, base: ValueId, site: Va
         }
         return w.graph->emit(v.lane, Op.Convert{ value: wide })
     }
-    let total: Lane
     if integer {
-        total = Lane.Int{ bits: 64, signed: v.lane.is_signed_int() }
-    } else {
-        total = v.lane
+        // Even eight 32-bit lanes fit in the wide result, in any order.
+        let low: ValueId = w.graph->read_at(Lane.Vec, base, 0)
+        if vector_parts(v.shape, v.lane) == 1 {
+            return w->vector_op(VectorKind.Sum, v.lane, low, low)
+        }
+        let high: ValueId = w.graph->read_at(Lane.Vec, base, 16)
+        return w->vector_op(VectorKind.SumBoth, v.lane, low, high)
     }
     var lanes = [32]ValueId.filled(entry_input(0))
     for i in 0..<n {
-        let item: ValueId = w.graph->read_at(v.lane, base, i * v.lane.fixed_bytes())
-        if integer {
-            lanes[usize(i)] = w.graph->emit(total, Op.Convert{ value: item })
-        } else {
-            lanes[usize(i)] = item
-        }
+        lanes[usize(i)] = w.graph->read_at(v.lane, base, i * v.lane.fixed_bytes())
     }
     var half: u32 = n / 2
     for half != 0 {
@@ -227,7 +225,7 @@ fn (w: mut BodyLowering)->vector_reduce(v: VectorRecipe, base: ValueId, site: Va
             let x: Id<ValueKey> = lanes[usize(i)]
             let y: Id<ValueKey> = lanes[usize(i + half)]
             if sum {
-                lanes[usize(i)] = w->arithmetic(total, Arithmetic.Add, [x, y])
+                lanes[usize(i)] = w->arithmetic(v.lane, Arithmetic.Add, [x, y])
             } else {
                 lanes[usize(i)] = w->min_max(
                     Lanes{ lane: v.lane, whole: false },
@@ -717,11 +715,44 @@ fn (w: mut BodyLowering)->vector_shift(
     }
 }
 
-fn (w: mut BodyLowering)->vector_unary(
+// `x`, whose type has 16 bytes of lanes, with each lane in one twice as wide.
+fn (w: mut BodyLowering)->vector_widen(
     result: checked::ValueRow,
+    from: checked::Type,
+    x: ?ValueId,
+) Repr!LowerFault {
+    let lane: ?Lane = scalar_lane(from.lane(), w.graph.width)
+    if x == null || lane == null || !from.widens_to(result.source) {
+        return LowerFault.BadFacts
+    }
+    let home: ValueId = w.graph->cell(
+        32,
+        lane.fixed_bytes() * 2,
+        result.source,
+        mode_index(result.mode),
+    )
+    let lanes: ValueId = w.graph->read_at(Lane.Vec, x, 0)
+    w.graph->write_at(home, 0, w->vector_op(VectorKind.WidenLow, lane, lanes, lanes))
+    w.graph->write_at(home, 16, w->vector_op(VectorKind.WidenHigh, lane, lanes, lanes))
+    return held_object(home, checked::Mode.Value)
+}
+
+fn (w: mut BodyLowering)->vector_unary(
+    b: checked::Bodies,
+    body: Lowered,
+    site: checked::OccId,
     op: Unary,
     input: ?ValueId,
 ) Repr!LowerFault {
+    let result: checked::ValueRow = try value_of(b, body, site)
+    match op {
+        Unary.Convert => {
+            let operand = checked::OccId{ index: site.index + 1 }
+            let from: checked::ValueRow = try value_of(b, body, operand)
+            return try w->vector_widen(result, from.source, input)
+        }
+        _ => {}
+    }
     let lane: ?Lane = scalar_lane(result.source.lane(), w.graph.width)
     if input == null || lane == null {
         return LowerFault.BadFacts

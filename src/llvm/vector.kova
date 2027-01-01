@@ -9,6 +9,21 @@ fn (b: mut Body)->view(lanes: String, v: core::ValueId) usize {
     return id
 }
 
+// The exact sum of integer lanes, as 64 bits.
+fn (b: mut Body)->lanes_sum(lane: core::Lane, x: core::ValueId) usize {
+    let count: u32 = 16 / lane.fixed_bytes()
+    let lanes = "<${count} x ${ty(lane)}>"
+    let l: usize = b->view(lanes, x)
+    let wide = "<${count} x i64>"
+    let ext: String = scalar_cast(lane, core::WIDE)
+    let values: usize = b->temp()
+    b.out->append("  %t${values} = ${ext} ${lanes} %t${l} to ${wide}\n")
+    let sum: usize = b->temp()
+    let name = "llvm.vector.reduce.add.v${count}i64"
+    b.out->append("  %t${sum} = call i64 @${name}(${wide} %t${values})\n")
+    return sum
+}
+
 // The scalar in every lane.
 fn (b: mut Body)->splat(lane: core::Lane, x: core::ValueId) usize {
     let count: u32 = 16 / lane.fixed_bytes()
@@ -79,6 +94,37 @@ fn (b: mut Body)->vector(
         core::VectorKind.Shr => b->vector_arithmetic(core::Arithmetic.Shr, lane, pair, dst)
         core::VectorKind.ShlAll => b->vector_shift_all(core::Arithmetic.Shl, lane, pair, dst)
         core::VectorKind.ShrAll => b->vector_shift_all(core::Arithmetic.Shr, lane, pair, dst)
+        core::VectorKind.Sum => {
+            let sum: usize = b->lanes_sum(lane, pair[0])
+            b.out->append("  %v${dst} = add i64 %t${sum}, 0\n")
+        }
+        core::VectorKind.SumBoth => {
+            let first: usize = b->lanes_sum(lane, pair[0])
+            let second: usize = b->lanes_sum(lane, pair[1])
+            b.out->append("  %v${dst} = add i64 %t${first}, %t${second}\n")
+        }
+        core::VectorKind.WidenLow, core::VectorKind.WidenHigh => {
+            let l: usize = b->view(lanes, pair[0])
+            let half: u32 = count / 2
+            let first: u32 = half * u32(kind == core::VectorKind.WidenHigh)
+            var picks = ""
+            for i in 0..<half {
+                if i != 0 {
+                    picks->append(", ")
+                }
+                picks->append("i32 ${first + i}")
+            }
+            let part: usize = b->temp()
+            b.out->append(
+                "  %t${part} = shufflevector ${lanes} %t${l}, ${lanes} poison, <${half} x i32> <${picks}>\n",
+            )
+            let wide = core::Lane.Int{ bits: u8(lane.fixed_bytes() * 16), signed: false }
+            let ext: String = scalar_cast(lane, wide)
+            let out: usize = b->temp()
+            let to = "<${half} x ${ty(wide)}>"
+            b.out->append("  %t${out} = ${ext} <${half} x ${item}> %t${part} to ${to}\n")
+            b.out->append("  %v${dst} = bitcast ${to} %t${out} to <16 x i8>\n")
+        }
         core::VectorKind.Union => {
             let l: usize = b->view(lanes, pair[0])
             let name = "llvm.vector.reduce.or.v${count}${item}"

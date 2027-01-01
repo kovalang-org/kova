@@ -2,13 +2,14 @@
 id: simd-vectors
 title: SIMD Vectors
 section: language
-summary: Fixed-width SIMD lanes and masks, wrapping and saturating arithmetic, loads and stores, and reductions
-aliases: [simd, vector, lane, mask, load, store, saturating, reduction, packed arithmetic]
+summary: Fixed-width SIMD lanes and masks, wrapping and saturating arithmetic, widening, loads and stores, and reductions
+aliases: [simd, vector, lane, mask, load, store, saturating, widening, reduction, packed arithmetic]
 ---
 
 # SIMD Vectors
 
 - [Lanes and Arithmetic](#lanes-and-arithmetic): Compute on a fixed number of lanes with `std::simd`.
+- [Widening](#widening): Convert narrow integer lanes to lanes twice as wide.
 - [Masks](#masks): Use comparisons and masks to select lanes.
 - [Loads and Stores](#loads-and-stores): Load and store lanes through slices.
 - [Reductions](#reductions): Reduce lanes to a single value.
@@ -19,6 +20,27 @@ aliases: [simd, vector, lane, mask, load, store, saturating, reduction, packed a
 A type names the lane type and count, as in `u8x16` or `f32x8`. Vectors come in 128- and 256-bit widths. Use `T.filled(x)` to broadcast a scalar; for example, `v * f32x8.filled(2.0)`, not `v * 2.0`.
 
 Float arithmetic works lane by lane. Integer vectors reject plain `+`, `-` and `*`: use `+%`, `-%` or `*%` for wrapping, or `simd::saturating_add` and `simd::saturating_sub` for saturation. Import `std::simd` for lane-by-lane functions such as `sqrt`, `abs`, `min`, `max` and `fma`. Write a concrete vector type in your own functions. Constraints such as `std::Vector` in these signatures are reserved for `std` (`std-constraint`).
+
+## Widening
+
+`u16x16(x)` of a `u8x16` gives each lane its value in a lane twice as wide, so arithmetic that would wrap in bytes has room. A 128-bit vector of 8-, 16- or 32-bit integers converts to the 256-bit vector with as many lanes, if every value fits: `u8x16` to `u16x16` or `i16x16`, `i8x16` to `i16x16`, and the same from 16 to 32 and from 32 to 64 bits. There is no other conversion between vectors. Widening can’t fail, so vectors have no `.checked` or `.wrap` conversion. To narrow, or to go to or from floats, store the lanes in an array and convert each one.
+
+```kova
+import std::testing
+
+// Each byte of `a` and `b` mixed, `weight` parts of 256 from `b`.
+fn mixed(a: u8x16, b: u8x16, weight: u16) u16x16 {
+    let from_a = u16x16(a) *% u16x16.filled(256 - weight)
+    let from_b = u16x16(b) *% u16x16.filled(weight)
+    return (from_a +% from_b) >> u16x16.filled(8)
+}
+
+test "a quarter of the way from 100 to 200" {
+    let quarter: u16x16 = mixed(u8x16.filled(100), u8x16.filled(200), 64)
+    testing::expect(quarter.min() == 125)
+    testing::expect(quarter.max() == 125)
+}
+```
 
 ## Masks
 

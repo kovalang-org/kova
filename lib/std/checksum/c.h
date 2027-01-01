@@ -12,6 +12,3 @@ size_t kova_checksum_crc32c(uint32_t *crc, const uint8_t *p, size_t n);
 
 // CRC-32 (IEEE): x86-64's PCLMULQDQ, folding 64 bytes a step, then 16; ARMv8's CRC32 `crc32*`.
 size_t kova_checksum_crc32(uint32_t *crc, const uint8_t *p, size_t n);
-
-// Adler-32 (RFC 1950), at most 64 KiB per call.
-uint32_t kova_checksum_adler32(uint32_t state, const uint8_t *p, size_t n);

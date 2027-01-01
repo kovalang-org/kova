@@ -57,8 +57,9 @@ pub fn (h: Crc32c).digest() u32 {
     return ~h.state
 }
 
-// The most bytes one call of the C takes, so each call is quick and bounded, a few microseconds,
-// and runs in place (`#c(never_blocks)`) however long the input.
+// The most bytes one call of the CRCs' C takes, so each call is quick and bounded, a few
+// microseconds, and runs in place (`#c(never_blocks)`) however long the input. Adler-32 takes its
+// remainders this often, before a sum could overflow.
 const CHUNK: usize = 65536
 
 // The register after `bytes`, CRC-32C's or CRC-32's: the instructions take what they can of each
@@ -147,7 +148,41 @@ pub fn (h: Adler32).digest() u32 {
     return h.state
 }
 
-#c(never_blocks)
+// What a byte of a 16-byte row adds to the high sum: one for each byte from it to the row's end.
+const TO_ROW_END: [16]u16 = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+
+// `state` after at most `CHUNK` bytes, which neither sum can overflow before its remainder. The low
+// sum is of the bytes, the high one of the low sum after each byte.
 fn adler_chunk(state: u32, bytes: []u8) u32 {
-    return c::kova_checksum_adler32(state, bytes, bytes.len())
+    var low: u64 = u64(state & 0xffff)
+    var high: u64 = u64(state >> 16)
+    let whole: usize = bytes.len() & ~15
+    let to_row_end = u16x16.load(TO_ROW_END)
+    // With 16 rows a lane of `columns` reaches 16 * 255, of `above` 120 * 255 and of the product
+    // 16 * 16 * 255: each fits a `u16`.
+    for block in bytes[..<whole].chunks(256) {
+        // The sum of each column, and of what it was before each row.
+        var columns = u16x16.filled(0)
+        var above = u16x16.filled(0)
+        for row in block.chunks(16) {
+            above = above +% columns
+            columns = columns +% u16x16(u8x16.load(row))
+        }
+        // A byte counts 16 times for each later row, and once for each place left in its own.
+        high +%= low *% u64(block.len()) +% 16 *% above.sum() +% (columns *% to_row_end).sum()
+        low +%= columns.sum()
+    }
+    if whole == bytes.len() {
+        return joined(low, high)
+    }
+    for byte in bytes[whole..] {
+        low +%= u64(byte)
+        high +%= low
+    }
+    return joined(low, high)
+}
+
+// The two sums' remainders as one state; `low` is less than 2^32.
+fn joined(low: u64, high: u64) u32 {
+    return (u32(high % 65521) << 16) | (u32.wrap(low) % 65521)
 }
