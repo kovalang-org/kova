@@ -17,6 +17,64 @@ fn (s: mut Walk)->exchange_child(child: mut Walk) {
     mem::swap(mut s.builtins, mut child.builtins)
 }
 
+// An outer name can only be read where it is spelled. Include declarations (for shadowing), nested
+// bodies, and even words in comments and strings. Only actual reads become captures. Small scopes
+// cost less to copy. Keep all the names on a loop edge (even an unread proof can defer a report),
+// and during recovery, when the checker can refer to hidden or shadowed names.
+fn (s: Walk).callback_scope(src: diag::Source, e: ast::Expr, child: mut Walk) {
+    if (
+        s.locals.len() < 16
+        || s.edges.len() != 0
+        || s.reports.items.len() != 0
+        || s.hidden_places.len() != 0
+        || s.locked_places.len() != 0
+    ) {
+        child.slots->append(s.slots[0..])
+        child.outer = s.next_local
+        return
+    }
+    var slots = List<usize>.new()
+    child.slots = List<usize>.filled(s.slots.len(), 0)
+    var at = usize(e.start)
+    let end = usize(e.end)
+    for at < end {
+        if !lexer::is_ident_start(src.text[at]) {
+            at += 1
+            continue
+        }
+        let first: usize = at
+        at += 1
+        for at < end && lexer::is_ident_char(src.text[at]) {
+            at += 1
+        }
+        let id = usize(s.names.find(src.text[first..<at]).index)
+        if id < s.slots.len() && s.slots[id] != 0 && child.slots[id] == 0 {
+            child.slots[id] = 1
+            slots->push(s.slots[id] - 1)
+        }
+    }
+    slots->sort()
+    for i, slot in slots {
+        child.slots[usize(s.locals[slot].id)] = i + 1
+    }
+    child.outer = u32(slots.len())
+    child.enclosing = own slots
+}
+
+fn (child: Walk).candidates(live: usize) usize {
+    if child.enclosing != null {
+        return child.enclosing.len()
+    }
+    return live
+}
+
+fn (child: Walk).parent_slot(i: usize) usize {
+    if child.enclosing != null {
+        return child.enclosing[i]
+    }
+    return i
+}
+
 fn (s: mut Walk)->callback(
     b: mut BodyInput,
     src: diag::Source,
@@ -177,14 +235,12 @@ fn (s: mut Walk)->callback(
     } else {
         t = target
     }
-    let outer: u32 = s.next_local
     let ordinal = u32(s.anons.len())
     var child = Walk{
         width: s.width,
         fits: s.fits,
         child: true,
         in_loop: s.in_loop,
-        outer: outer,
         start: anon.body.start,
         end: anon.body.end,
         out: checked::Bodies.new(),
@@ -207,7 +263,8 @@ fn (s: mut Walk)->callback(
         }
     }
     child.events->reset(s.events.enabled && b.export_facts)
-    child.slots->append(s.slots[0..])
+    s.callback_scope(src, e, mut child)
+    let outer: u32 = child.outer
     child.locked_places->append(s.locked_places[0..])
     child.in_iterator = s.iterator_ || s.in_iterator
     let key: checked::FactKey = b.fact_key
@@ -226,10 +283,14 @@ fn (s: mut Walk)->callback(
     b.result = ret
     mem::swap(mut b.params, mut params)
     s->exchange_child(mut child)
-    // A closed block leaves a checked row but no name slot. Copy the full positional prefix for the
-    // child, and only live slots for lookup.
+    // A closed block leaves a checked row but no name slot. In a compact frame only the candidates
+    // have rows, in declaration order, before the child's own parameters.
     var hidden: usize = 0
-    for i in 0..<outer {
+    for inner in 0..<outer {
+        var i: u32 = inner
+        if child.enclosing != null {
+            i = s.locals[child.parent_slot(usize(inner))].index
+        }
         let row: checked::Local = child.out.local_row(checked::LocalId.of(s.local_base + i))
         // Only the declaring frame has the synthetic place binding. Its lexical copy keeps the
         // original call spelling instead.
@@ -408,8 +469,9 @@ fn (s: mut Walk)->callback(
     s.doubted = s.doubted || child.doubted
     if !child.running() {
         // What it stopped at may rest on a proof that a later pass loses.
-        for slot in 0..<s.locals.len() {
-            if child.locals[slot].read && child.locals[slot].state.present != 0 {
+        for i in 0..<child.candidates(s.locals.len()) {
+            if child.locals[i].read && child.locals[i].state.present != 0 {
+                let slot: usize = child.parent_slot(i)
                 s.locals[slot].read = true
                 s->proof_used(Place.local(slot + 1))
             }
@@ -465,8 +527,9 @@ fn (s: mut Walk)->callback(
     s.demands->note(mut demands, DemandEvent.Header{ id: body })
     s.demands->statements(mut demands, nested.stmts)
     var captures = List<checked::AnonCapture>.new()
-    for slot in 0..<s.locals.len() {
-        if !child.locals[slot].read {
+    for inner in 0..<child.candidates(s.locals.len()) {
+        let slot: usize = child.parent_slot(inner)
+        if !child.locals[inner].read {
             continue
         }
         let l: WalkLocal = s.locals[slot]
@@ -477,7 +540,7 @@ fn (s: mut Walk)->callback(
             let read: ?CapturedCapability = child.captured_cap
             if (
                 read == null
-                || read.local != i
+                || read.local != child.locals[inner].index
                 || callee == null
                 || child.reports.items.len() != 0
                 || !s.settles_captures(child, outer)
@@ -504,7 +567,15 @@ fn (s: mut Walk)->callback(
             return checked::ERR
         }
         if parent.once && l.state.once == Assignment.Unset && l.once_issue == 0 && !l.state.live {
-            s->unset_capture(b, src, a, child.captured_unset, slot, e.start)
+            s->unset_capture(
+                b,
+                src,
+                a,
+                child.captured_unset,
+                slot,
+                child.locals[inner].index,
+                e.start,
+            )
             if !s.running() {
                 return checked::ERR
             }
@@ -516,10 +587,10 @@ fn (s: mut Walk)->callback(
         }
         // Keeping a declared function copies its value; it counts as using the enclosing owner
         // without invalidating that slot.
-        if child.locals[slot].taken {
+        if child.locals[inner].taken {
             s.locals[slot].taken = true
         }
-        if child.locals[slot].wrote_inside {
+        if child.locals[inner].wrote_inside {
             s->wrote_locked(slot + 1)
         }
         let path = Place.local(slot + 1)
@@ -589,7 +660,9 @@ fn (s: mut Walk)->callback(
             s.events.lexical->push(
                 checked::Capture{
                     source: checked::CaptureSource.Binding{ binding: binding },
-                    role: checked::CaptureRole.Lexical{ binding: binding },
+                    role: checked::CaptureRole.Lexical{
+                        binding: checked::BindingId{ index: child.locals[inner].index },
+                    },
                     type: checked::ValueType{ source: l.type, mode: mode },
                     action: action,
                     uses: checked::Uses{ read: true, .. },
@@ -643,13 +716,6 @@ fn (s: mut Walk)->callback(
             own_lines: src.own_lines,
         },
     )
-    // Child slots interrupted the parent run. Preserve relative local numbers.
-    let base: u32 = s.out.next_local().index
-    for i in 0..<outer {
-        let row: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + i))
-        s.out->add_local(row)
-    }
-    s.local_base = base
     s.path = NO_PLACE
     s.view = false
     s->emit(t, checked::ExprKind.Anon{ anon: ordinal })
@@ -673,13 +739,13 @@ fn (s: Walk).settles_captures(child: Walk, outer: u32) bool {
         }
     }
     var reads = false
-    for i in 0..<s.locals.len() {
+    for i in 0..<child.candidates(s.locals.len()) {
         let l: WalkLocal = child.locals[i]
         if l.index >= outer || (!l.read && !l.taken && !l.changed) {
             continue
         }
         reads = true
-        let held: WalkLocal = s.locals[i]
+        let held: WalkLocal = s.locals[child.parent_slot(i)]
         if (
             (l.taken && !(l.callback && l.owned))
             || l.changed_itself()

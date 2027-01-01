@@ -1359,34 +1359,38 @@ fn (s: mut Walk)->prove_test(path: Place, operand: u32, success: bool) {
     s.refinements->push(WalkGuard{ path: path, success: success, by: operand, .. })
 }
 
-fn (s: mut Walk)->refine(src: diag::Source, a: ast::Arena, cond: ast::ExprRef, yes: bool) {
-    s->refine_test(src, a, cond, yes, false)
+fn (s: mut Walk)->refine(src: diag::Source, a: ast::Arena, cond: ast::ExprRef, yes: bool) bool {
+    if s.unguarded == cond {
+        return true
+    }
+    return s->refine_test(src, a, cond, yes, false)
 }
 
 // Only a complete branch test establishes absence on the arm. A short-circuit operand or loop probe
-// may not reach that arm at all.
+// may not reach that arm at all. Return true only for syntax that can never refine, not for a proof
+// that happens to be idle, invalidated or absent on this path.
 fn (s: mut Walk)->refine_test(
     src: diag::Source,
     a: ast::Arena,
     cond: ast::ExprRef,
     yes: bool,
     branch: bool,
-) {
+) bool {
     if !s.running() {
-        return
+        return false
     }
     let k: ast::ExprKind = a.expr(cond.strip_parens(a)).kind
     match k {
         ast::ExprKind.Unary => {
             if k.op == ast::UnaryOp.Not {
-                s->refine(src, a, k.operand, !yes)
+                return s->refine(src, a, k.operand, !yes)
             }
         }
         ast::ExprKind.Binary => {
             if (k.op == ast::BinOp.And && yes) || (k.op == ast::BinOp.Or && !yes) {
-                s->refine(src, a, k.lhs, yes)
-                s->refine(src, a, k.rhs, yes)
-                return
+                let left: bool = s->refine(src, a, k.lhs, yes)
+                let right: bool = s->refine(src, a, k.rhs, yes)
+                return left && right
             }
             if k.op == ast::BinOp.And || k.op == ast::BinOp.Or {
                 // Either operand can decide this outcome. Keep only the paths proved by both, in
@@ -1395,7 +1399,7 @@ fn (s: mut Walk)->refine_test(
                 s->refine(src, a, k.lhs, yes)
                 let middle: usize = s.refinements.len()
                 if middle == start {
-                    return
+                    return false
                 }
                 s->refine(src, a, k.rhs, yes)
                 // Each test proves one layer. Consume its counterpart so a single right test cannot
@@ -1418,10 +1422,10 @@ fn (s: mut Walk)->refine_test(
                     }
                 }
                 s->restore(kept)
-                return
+                return false
             }
             if k.op != ast::BinOp.Ne && k.op != ast::BinOp.Eq {
-                return
+                return true
             }
             let side: ast::ExprRef
             if means_null(a, k.rhs) {
@@ -1429,15 +1433,15 @@ fn (s: mut Walk)->refine_test(
             } else if means_null(a, k.lhs) {
                 side = k.rhs
             } else {
-                return
+                return true
             }
             if s.idle_tests.contains(side.index) {
-                return
+                return false
             }
             let nonnull: bool = (k.op == ast::BinOp.Ne) == yes
             let path: Place = s.path_of(src, a, side)
             if path == NO_PLACE {
-                return
+                return false
             }
             // A failed test of the whole result proves neither arm.
             if (
@@ -1445,7 +1449,7 @@ fn (s: mut Walk)->refine_test(
                 && !path.is_projection()
                 && s.narrow(path, s.locals[path.slot() - 1].type).is_union()
             ) {
-                return
+                return false
             }
             if nonnull {
                 s->prove_test(path, side.index, false)
@@ -1460,9 +1464,11 @@ fn (s: mut Walk)->refine_test(
                 }
                 s->success(src, a, side.strip_parens(a), path)
             }
+            return false
         }
         _ => {}
     }
+    return true
 }
 
 // A null error projection proves that the union holds its value.
@@ -2326,12 +2332,18 @@ fn (s: Walk).case_live(arm: WalkCase) bool {
 }
 
 // Capture the wrapper, not its payload. The child emits its own payload reads using the layers
-// proven where the callback is made. Only roots share slot numbers: loans and projected paths are
-// frame-local, so the proofs of fields are walked again from their root.
+// proven where the callback is made. Translate the root slot and rebuild field paths in the child;
+// loans and projected paths belong to one frame.
 fn (s: Walk).capture_proofs(child: mut Walk) {
-    for i, l in s.locals {
+    for j in 0..<child.candidates(s.locals.len()) {
+        let i: usize = child.parent_slot(j)
+        let l: WalkLocal = s.locals[i]
+        var index: u32 = l.index
+        if child.enclosing != null {
+            index = u32(j)
+        }
         var local = WalkLocal{
-            index: l.index,
+            index: index,
             start: l.start,
             // The captured slot is read-only, but a declared function stays keepable when read from
             // inside a callback.
@@ -2349,7 +2361,7 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
             local.start = s.local_declaration(i + 1)
         }
         if l.state.once == Assignment.Unset && !l.state.live {
-            child.captured_unset->push(CapturedCapability{ local: l.index, at: 0 })
+            child.captured_unset->push(CapturedCapability{ local: index, at: 0 })
         }
         let inner: checked::Type = s.narrow(Place.local(i + 1), l.type)
         if inner != checked::ERR && inner != l.type {
@@ -2381,8 +2393,8 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
             )
         }
     }
-    for i, l in s.locals {
-        var rest: FieldSet = l.state.present_field
+    for i in 0..<child.candidates(s.locals.len()) {
+        var rest: FieldSet = s.locals[child.parent_slot(i)].state.present_field
         for rest != NO_FIELDS {
             let link: WalkOmission = s.field_link(rest)
             let path: Place = s.path_in(mut child, link.field)
@@ -2438,6 +2450,13 @@ fn (s: Walk).path_in(child: mut Walk, path: Place) Place {
         }
         fields->push(step)
         at = step.parent
+    }
+    if child.enclosing != null {
+        let slot: usize = child.slots[usize(s.locals[at.slot() - 1].id)]
+        if slot == 0 {
+            return NO_PLACE
+        }
+        at = Place.local(slot)
     }
     for i in 0..<fields.len() {
         let step: WalkPath = fields[fields.len() - 1 - i]

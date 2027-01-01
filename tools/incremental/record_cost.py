@@ -13,7 +13,7 @@ the limits, and a line says to.
 The check with both off is what every other check costs, and CHECK is its limit. It is a number in this file, not what
 main costs today, so that small losses add up until they fail. Only a change that says why raises it.
 Also bound the cost of eight times as many loops, channel drains, tasks in one group, mutable arguments in one
-call, String locals, enum arms, fields or chained operators.
+call, String locals, enum arms, fields, chained operators, captures, wire keys or results across loops.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -123,12 +123,34 @@ def scaling_program(shape, n):
         values = ''.join(f'        a{i}: {i},\n' for i in range(n))
         code = f'struct S {{\n{fields}}}\n\nfn (s: S).f() u64 {{\n    var x: u64 = 0\n{uses}    return x\n}}'
         call, result = f'    let s = S{{\n{values}    }}', 's.f()'
+    elif shape == 'results across loops':
+        loops = '        for i in 0..<2 { x += spawn g(u64(i)) }\n' * n
+        return ('import std\n\nfn g(v: u64) u64 { return v ^ 17 }\n\n'
+                'test "t" (io: std::Io) {\n    var x: u64 = 0\n    taskgroup (io) {\n'
+                + loops + '    }\n    if x == 0 { panic("x") }\n}\n')
+    elif shape == 'wire keys':
+        fields = ''.join(f'    a{i}: u64 #key("key{i}"),\n' for i in range(n))
+        values = ''.join(f'        a{i}: {i},\n' for i in range(n))
+        code = f'import std::serde\n\nstruct S implements serde::Serialize {{\n{fields}}}'
+        call, result = f'    let s = S{{\n{values}    }}', 's.a0'
+    elif shape == 'captured locals':
+        locals_ = ''.join(f'    let v{i} = a ^ {i}\n' for i in range(n))
+        calls = ''.join(f'    x = apply(x, fn(b: u64) u64 {{ return b ^ v{i} }})\n' for i in range(n))
+        code = ('fn apply(a: u64, op: fn(u64) u64) u64 { return op(a) }\n\n'
+                f'fn f(a: u64) u64 {{\n{locals_}    var x = a\n{calls}    return x\n}}')
+    elif shape == 'logical tests':
+        chain = ' || '.join(f'a == {i}' for i in range(n))
+        code = f'fn f(a: u64) u64 {{\n    if {chain} {{ return 1 }}\n    return 0\n}}'
     elif shape == 'xor':
         chain = '\n        ^ '.join(f'(a % {i + 2})' for i in range(n))
         code = f'fn f(a: u64) u64 {{\n    return (\n        {chain}\n    )\n}}'
     else:
         if shape == 'strings':
             body = ''.join(f'    let s{i}: String = "text number {i}"\n    x = x ^ u64(s{i}.len())\n' for i in range(n))
+        elif shape == 'loops over locals':
+            body = (''.join(f'    let v{i} = a ^ {i}\n' for i in range(n))
+                    + '    for i in 0..<3 { x = x ^ u64(i) }\n' * n
+                    + ''.join(f'    x = x ^ v{i}\n' for i in range(n)))
         elif shape == 'loops in one function':
             body = '    for i in 0..<3 {\n        x = x ^ u64(i)\n    }\n' * n
         else:
@@ -145,6 +167,20 @@ def judge_growth(name, small, large, *, limit=9.5):
 
 def scaling(kova, work):
     source = work / 'scale.test.kova'
+    for shape, n in (('logical tests', 256), ('captured locals', 64), ('loops over locals', 512),
+                     ('wire keys', 256), ('results across loops', 1024)):
+        costs = []
+        for size in (n, 2 * n, 4 * n, 8 * n):
+            source.write_text(scaling_program(shape, size))
+            # Prepare as the scaling survey does: don't charge the checker for rewriting the input.
+            subprocess.run([kova, 'check', '--no-cache', source.name], cwd=work, check=True,
+                           stdout=subprocess.DEVNULL)
+            costs.append(check(kova, source))
+        a, b, c, d = costs
+        line, over = judge_growth(f'{shape}, check', a, d)
+        if b - a >= 5 and d - c > 8 * (b - a):
+            line += f'; inspect the last increment: {(d - c) / (b - a):.1f}x the first'
+        yield line, over
     for shape in ('strings', 'enum arms', 'xor', 'fields', 'loops in one function'):
         for mode in (('check',), ('test',), ('test', '--release')):
             # Stay below the promotion work limit: crossing it leaves a different graph to optimise and emit.
