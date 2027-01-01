@@ -1,0 +1,144 @@
+//! Give the full runs of a small chunk loop their own body, so the inner loop or checks see a
+//! literal length. Copy the lowered graph, not the source: bindings, calls and all cleanup actions
+//! have been decided once. The two paths use the same slots.
+
+import kova_compiler::checked
+
+// Tiny fixed trips and records up to a pair of words. At width one there is no shorter, nonempty
+// last pass.
+fn small_chunk(b: checked::Bodies, width: ?checked::ExprId) bool {
+    if width == null {
+        return false
+    }
+    let kind: checked::ExprKind = b.expr(width).kind
+    match kind {
+        checked::ExprKind.Int => return kind.value.low >= 2 && kind.value.low <= 16
+        _ => return false
+    }
+}
+
+struct FullChunk implements Remap {
+    chunk: ChunkJoin,
+    blocks: u32,
+    values: u32,
+    step: BlockId,
+    full_step: BlockId,
+}
+
+fn FullChunk.same() bool {
+    return false
+}
+
+fn (m: FullChunk).block(b: BlockId) BlockId {
+    if b == m.step {
+        return m.full_step
+    }
+    if b.index >= m.chunk.join.index {
+        return BlockId{ index: b.index + m.blocks }
+    }
+    return b
+}
+
+fn (m: FullChunk).value(v: ValueId) ValueId {
+    if v == m.chunk.amount {
+        return m.chunk.width
+    }
+    if v.index > m.chunk.amount.index {
+        return ValueId{ index: v.index + m.values }
+    }
+    return v
+}
+
+// At the open step, the join and everything allocated since it are the body. The join's one
+// parameter is the length. Copy all later IDs at constant offsets, so forward edges, loop carries
+// and check receipts need no lookup tables.
+fn (g: mut Graph)->split_chunk(p: mut Payloads, chunk: ChunkJoin, loop: CountedLoop) bool {
+    let first: u32 = g.basic(chunk.join).insts.start
+    let blocks: u32 = u32(g.blocks.len()) - chunk.join.index
+    let insts: u32 = u32(g.insts.len()) - first
+    if blocks > 64 || insts > 256 || !g.chunk_work(chunk.join) {
+        return false
+    }
+    g->end(Term.Jump{ to: loop.done, args: Run<ValueId>{ .. } })
+    let full_step: BlockId = g->block([])
+    let m = FullChunk{
+        chunk: chunk,
+        blocks: blocks + 1,
+        values: u32(g.lanes.len()) - chunk.amount.index - 1,
+        step: loop.step,
+        full_step: full_step,
+    }
+    for i in usize(chunk.amount.index + 1)..<g.lanes.len() {
+        let lane: Lane = g.lanes[i]
+        g.lanes->push(lane)
+    }
+    for i in usize(first)..<g.insts.len() {
+        let row: Inst = g.insts[i]
+        let op: Op = p->map_op(row.op, m)
+        let result: ?ValueId = row.result
+        var copy = Inst{ op: op, .. }
+        if result != null {
+            copy.result = m.value(result)
+        }
+        g.folded_pairs += op.pairs()
+        g.insts->push(copy)
+    }
+    for i in usize(chunk.join.index)..<usize(full_step.index) {
+        var copy: Basic = g.blocks[i]
+        if i == usize(chunk.join.index) {
+            copy.params = Run<ValueId>{ .. }
+        } else if copy.params.count != 0 {
+            copy.params.start += m.values
+        }
+        let term: ?Term = copy.term
+        if term != null {
+            copy.insts.start += insts
+            copy.term = p->map_term(term, m)
+        }
+        g.blocks->push(copy)
+    }
+    for i in chunk.items..<g.items.len() {
+        let item: ItemBounds = g.items[i].mapped(m)
+        g->add_item(item)
+    }
+    for i in chunk.projections..<g.projections.len() {
+        let row: ProjectionRow = g.projections[i]
+        g->add_projection(ProjectionRow{ value: m.value(row.value), part: row.part })
+    }
+    // Only the full path steps again. A break still leaves both paths. Fallthrough and continue on
+    // a short chunk both finish the loop.
+    g.blocks[usize(chunk.full.index)].term = Term.Jump{
+        to: m.block(chunk.join),
+        args: Run<ValueId>{ .. },
+    }
+    g->begin(full_step)
+    return true
+}
+
+// Look for a possible inner loop or several checks. A single check alone rarely pays for
+// duplicating the body and any calls the inliner would otherwise see once.
+fn (g: Graph).chunk_work(start: BlockId) bool {
+    var checks: u32 = 0
+    for i in usize(start.index)..<g.blocks.len() {
+        let term: ?Term = g.blocks[i].term
+        match term {
+            Term.Jump => {
+                // An empty arm jumps forward to its join at the same instruction offset.
+                if (
+                    term.to.index >= start.index
+                    && g.basic(term.to).insts.start < g.blocks[i].insts.start
+                ) {
+                    return true
+                }
+            }
+            Term.Check => {
+                checks += 1
+                if checks >= 2 {
+                    return true
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
