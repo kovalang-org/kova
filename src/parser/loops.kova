@@ -507,7 +507,7 @@ fn (p: mut Parser)->for_header_and_body() ast::For!Error {
         return try p->semicolon_loop(kw)
     }
     if t.tag == Tag.Lbrace || t.tag == Tag.Newline {
-        header = ast::ForHeader.Endless
+        header = ast::ForHeader.Endless{ body_exprs: ast::Run<ast::Expr>{ .. } }
         open_what = "`{` after `for`"
     } else if (t.tag == Tag.KwVar || t.tag == Tag.KwLet) && p.declared_item() {
         p->advance()
@@ -540,12 +540,17 @@ fn (p: mut Parser)->for_header_and_body() ast::For!Error {
     } else {
         let first: u32 = p.arena.expr_count()
         let cond: ast::ExprRef = try p->parse_value()
-        header = ast::ForHeader.Cond{ value: cond, exprs: p.arena.exprs_since(first) }
+        header = ast::ForHeader.Cond{
+            value: cond,
+            exprs: p.arena.exprs_since(first),
+            body_exprs: ast::Run<ast::Expr>{ .. },
+        }
         open_what = "`{` after the condition"
     }
     let outer: ?bool = p.loop_has_break
     p.loop_has_break = false
     let head_end: u32 = p.last_end()
+    let first: u32 = p.arena.expr_count()
     let body: ast::Block!Error = p->parse_body(kw, "`for`", open_what, kw.start, "a `for`")
     let has_break: bool = p.loop_has_break == true
     p.loop_has_break = outer
@@ -556,7 +561,12 @@ fn (p: mut Parser)->for_header_and_body() ast::For!Error {
         try p->stride_fix(kw, stride, head_end, body)
         return try p->ignored(kw, body)
     }
-    return ast::For{ start: kw.start, header: header, body: body, has_break: has_break }
+    var loop = ast::For{ start: kw.start, header: header, body: body, has_break: has_break }
+    match loop.header {
+        ast::ForHeader.Cond => loop.header.body_exprs = p.arena.exprs_since(first)
+        _ => {}
+    }
+    return loop
 }
 
 fn loop_open_what(header: ast::ForHeader) String {
@@ -632,11 +642,7 @@ fn (p: mut Parser)->parse_pull(kw: Token) ast::For!Error {
     let parsed: ast::ExprRef = try p->parse_value()
     let value: ast::ExprRef
     if with_mut {
-        value = p->new_expr(
-            mut_tok.start,
-            p.arena.expr(parsed).end,
-            ast::ExprKind.BorrowMut{ value: parsed },
-        )
+        value = p->borrow_mut(mut_tok.start, parsed)
     } else {
         value = parsed
     }
@@ -687,6 +693,7 @@ fn (p: mut Parser)->parse_pull(kw: Token) ast::For!Error {
         let none: ast::ExprRef = p->new_expr(end, end, ast::ExprKind.Null)
         let outer: ?bool = p.loop_has_break
         p.loop_has_break = false
+        let first: u32 = p.arena.expr_count()
         let body: ast::Block!Error = p->parse_body(
             kw,
             "`for`",
@@ -699,6 +706,7 @@ fn (p: mut Parser)->parse_pull(kw: Token) ast::For!Error {
         if body.error != null {
             return body.error
         }
+        let body_exprs: ast::Run<ast::Expr> = p.arena.exprs_since(first)
         let test_expr: ast::ExprRef = p->new_expr(
             start,
             end,
@@ -715,6 +723,7 @@ fn (p: mut Parser)->parse_pull(kw: Token) ast::For!Error {
             header: ast::ForHeader.Cond{
                 value: test_expr,
                 exprs: p.arena.exprs_since(test_expr.index),
+                body_exprs: body_exprs,
             },
             body: body,
             has_break: has_break,
@@ -741,6 +750,7 @@ fn (p: mut Parser)->pull_loop(
     let outer: ?bool = p.loop_has_break
     p.loop_has_break = false
     var stmts = List<ast::Stmt>.new()
+    let first: u32 = p.arena.expr_count()
     let written: ast::Block!Error = p->read_body(
         kw,
         "`for`",
@@ -754,6 +764,7 @@ fn (p: mut Parser)->pull_loop(
     if written.error != null {
         return written.error
     }
+    let body_exprs: ast::Run<ast::Expr> = p.arena.exprs_since(first)
     let at: u32 = item.start
     let name_end: u32 = at + u32(item.text(p.src).len())
     let tested: ast::ExprRef = p->new_expr(at, name_end, ast::ExprKind.Name{ text: item.spelling })
@@ -800,7 +811,7 @@ fn (p: mut Parser)->pull_loop(
     let run: ast::Stmts = p.arena->add_stmts(own stmts)
     return ast::For{
         start: kw.start,
-        header: ast::ForHeader.Endless,
+        header: ast::ForHeader.Endless{ body_exprs: body_exprs },
         body: ast::Block{ stmts: run, start: written.start, end: written.end, .. },
         has_break: has_break,
     }

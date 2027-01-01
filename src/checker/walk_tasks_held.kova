@@ -556,6 +556,7 @@ fn (s: mut Walk)->record_decided(
         return true
     }
     let original: Place = s->named_field(channel, "sender")
+    let uses: ?Map<String, WalkPassUse> = s.pass_uses(src, a, s.edges[s.edges.len() - 1].scopes)
     for h in ends {
         if (
             h.origin != original
@@ -568,7 +569,7 @@ fn (s: mut Walk)->record_decided(
         let text: ?String = s.place_text(h.at)
         if (
             h.collection
-            || !s.pass_keeps(src, a, slot)
+            || !s.pass_keeps(uses, slot)
             || s.limit_untold(b, src, a, args)
             || ch == null
             || text == null
@@ -579,7 +580,7 @@ fn (s: mut Walk)->record_decided(
         held_sender_report(mut s.reports, src, a.expr(e).start, ch, text, some)
         return true
     }
-    let holder: Place = s->certain_holder(b, src, a, original)
+    let holder: Place = s->certain_holder(b, uses, original)
     if holder != NO_PLACE {
         return (
             !s.limit_untold(b, src, a, args)
@@ -590,35 +591,28 @@ fn (s: mut Walk)->record_decided(
 }
 
 // Whether no line before the loop has changed the local, and no pass can.
-fn (s: Walk).pass_keeps(src: diag::Source, a: ast::Arena, slot: usize) bool {
+fn (s: Walk).pass_keeps(uses: ?Map<String, WalkPassUse>, slot: usize) bool {
     let l: WalkLocal = s.locals[slot - 1]
     if !l.writable {
         return true
     }
-    let body: ?ast::Block = s.pass_body(a, s.edges[s.edges.len() - 1].scopes)
     let name: ?String = s.place_text(Place.local(slot))
-    return (
-        !l.changed
-        && body != null
-        && name != null
-        && pass_use(src, a, body, name) == WalkPassUse.None
-    )
+    return !l.changed && uses != null && name != null && !uses.contains(name)
 }
 
 // The place that holds a sender made as `original`, on every path to here or on some, and that no
 // pass empties: the channel itself, one it was moved to, or another local.
 fn (s: mut Walk)->certain_holder(
     b: BodyInput,
-    src: diag::Source,
-    a: ast::Arena,
+    uses: ?Map<String, WalkPassUse>,
     original: Place,
 ) Place {
     let holder: Place = s->sender_holder(b, original)
-    if holder != NO_PLACE && s.pass_keeps(src, a, s.root(holder)) {
+    if holder != NO_PLACE && s.pass_keeps(uses, s.root(holder)) {
         return holder
     }
     for slot in 1..=s.locals.len() {
-        if !s.pass_keeps(src, a, slot) {
+        if !s.pass_keeps(uses, slot) {
             continue
         }
         let ends: List<HeldEnd> = s->local_ends(b, slot)
@@ -668,11 +662,11 @@ fn (s: Walk).limit_untold(
     )
 }
 
-// The body of the loop that opened `scopes`.
-fn (s: Walk).pass_body(a: ast::Arena, scopes: usize) ?ast::Block {
+// Index the loop once for all the locals that may hold a sender.
+fn (s: Walk).pass_uses(src: diag::Source, a: ast::Arena, scopes: usize) ?Map<String, WalkPassUse> {
     let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[scopes - 1].statement)]
     match stmt {
-        ast::Stmt.For => return stmt.value.body
+        ast::Stmt.For => return body_uses(src, a, stmt.value)
         _ => return null
     }
 }
@@ -1032,13 +1026,14 @@ fn (s: mut Walk)->finish_drain(
         s->stop(1752)
         return
     }
+    let uses: ?Map<String, WalkPassUse> = s.pass_uses(src, a, loop.scopes)
     let decided: bool = (
-        (!holder.drained || s.pass_gains(b, src, a, loop, holder, mut ends))
+        (!holder.drained || (uses != null && s.pass_gains(b, src, a, loop, holder, uses, mut ends)))
         && (
             ends.names.len() != 0
             || (
                 !holder.reheld
-                && !(holder.gained && s.may_escape(b, src, a, loop, holder))
+                && !(holder.gained && (uses == null || s.may_escape(b, loop, holder, uses)))
                 && (!holder.drained || s->none_held(b, loop, holder))
             )
         )
@@ -1121,15 +1116,10 @@ fn (s: Walk).pass_gains(
     a: ast::Arena,
     loop: WalkLoop,
     holder: WalkDrainHolder,
+    uses: Map<String, WalkPassUse>,
     ends: mut RulesHeldEnds,
 ) bool {
     let sender: checked::Type = s.end_type(b, holder.original)
-    let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[loop.scopes - 1].statement)]
-    let body: ast::Block
-    match stmt {
-        ast::Stmt.For => body = stmt.value.body
-        _ => return false
-    }
     for slot in 1..=loop.limit {
         let l: WalkLocal = s.locals[slot - 1]
         let name: String = s.place_text(Place.local(slot)) ?? ""
@@ -1155,8 +1145,8 @@ fn (s: Walk).pass_gains(
             }
             continue
         }
-        let use: WalkPassUse = pass_use(src, a, body, name)
-        if use == WalkPassUse.None {
+        let use: ?WalkPassUse = uses.get(name)
+        if use == null {
             if kept {
                 if l.state.sender.of(holder.channel) != true {
                     return false
@@ -1375,24 +1365,17 @@ fn (s: mut Walk)->part_without(
 // clone reaches what the pass names, nothing else.
 fn (s: Walk).may_escape(
     b: BodyInput,
-    src: diag::Source,
-    a: ast::Arena,
     loop: WalkLoop,
     holder: WalkDrainHolder,
+    uses: Map<String, WalkPassUse>,
 ) bool {
     let sender: checked::Type = s.end_type(b, holder.original)
-    let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[loop.scopes - 1].statement)]
-    let body: ast::Block
-    match stmt {
-        ast::Stmt.For => body = stmt.value.body
-        _ => return true
-    }
     if s.iterator_ || s.child {
         return true
     }
     for slot in 1..=loop.limit {
         let name: String = s.place_text(Place.local(slot)) ?? ""
-        if s.usable(slot) && pass_use(src, a, body, name) == WalkPassUse.None {
+        if s.usable(slot) && !uses.contains(name) {
             continue
         }
         if s.changed_before[holder.first + slot - 1].clean {
@@ -1440,35 +1423,40 @@ fn (s: Walk).usable(slot: usize) bool {
 }
 
 enum WalkPassUse implements std::Equality {
-    None,
     Read,
     Cleared,
 }
 
-fn pass_use(src: diag::Source, a: ast::Arena, body: ast::Block, name: String) WalkPassUse {
-    var found = WalkPassUse.None
-    for e in a.expressions(ast::Run<ast::Expr>{ start: 0, count: u32(a.expr_count()) }) {
-        if e.start < body.start || e.start >= body.end {
+// This is a spelling test, not a resolved read: a shadowing name counts too, even inside a nested
+// loop or function. A clear anywhere takes precedence over every read.
+fn body_uses(src: diag::Source, a: ast::Arena, loop: ast::For) Map<String, WalkPassUse> {
+    var uses = Map<String, WalkPassUse>.new()
+    let exprs: ast::Run<ast::Expr>
+    match loop.header {
+        ast::ForHeader.Cond => exprs = loop.header.body_exprs
+        ast::ForHeader.Endless => exprs = loop.header.body_exprs
+        _ => return uses
+    }
+    for e in a.expressions(exprs) {
+        if e.start < loop.body.start || e.start >= loop.body.end {
             continue
         }
         let k: ast::ExprKind = e.kind
         match k {
             ast::ExprKind.Name => {
-                if src.spelling(k.text) == name && found == WalkPassUse.None {
-                    found = WalkPassUse.Read
+                let name: String = src.spelling(k.text)
+                if !uses.contains(name) {
+                    uses->put(name.clone(), WalkPassUse.Read)
                 }
             }
             ast::ExprKind.MethodCall => {
-                if (
-                    k.arrow
-                    && k.name.text(src) == "clear"
-                    && source_of(src, a, k.object.strip_parens(a)) == name
-                ) {
-                    found = WalkPassUse.Cleared
+                if k.arrow && k.name.text(src) == "clear" {
+                    let name: String = source_of(src, a, k.object.strip_parens(a))
+                    uses->put(name.clone(), WalkPassUse.Cleared)
                 }
             }
             _ => {}
         }
     }
-    return found
+    return uses
 }

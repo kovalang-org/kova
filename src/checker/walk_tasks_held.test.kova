@@ -371,12 +371,12 @@ test "a list in a field is empty until something writes in it or around it" {
     testing::expect(s.locals[0].state.emptied == NO_FIELDS)
 }
 
-// `for x in y { … }` around `body`, with a writable channel `ch` before it.
+// `for let y = x { … }` around `body`, with a writable channel `ch` before it.
 fn kept_sender(body: String, state: WalkState) Place!parser::Error {
     var c: Rules = trial_rules()
     c.src = diag::Source.init(
         "held.kova",
-        "fn f() {\n    for y in x {\n        ${body}\n    }\n}\n",
+        "fn f() {\n    for let y = x {\n        ${body}\n    }\n}\n",
     )
     c.file = try parser::parse(mut c.src, mut c.diags)
     var s = Walk{ out: checked::Bodies.new(), .. }
@@ -401,7 +401,8 @@ fn kept_sender(body: String, state: WalkState) Place!parser::Error {
         },
     )
     s.edges->push(WalkLoop{ exits: s->fork(), limit: 0, scopes: 1, guards: 0, .. })
-    return s->certain_holder(c.input, c.src, c.file.arena, sender)
+    let uses: ?Map<String, WalkPassUse> = s.pass_uses(c.src, c.file.arena, 1)
+    return s->certain_holder(c.input, uses, sender)
 }
 
 test "a sender ended on some paths is still held at a receive loop, on all it is not" {
@@ -413,4 +414,37 @@ test "a sender ended on some paths is still held at a receive loop, on all it is
     testing::expect(try kept_sender("watch(y)", gone) == NO_PLACE)
     // The pass itself may end it.
     testing::expect(try kept_sender("close(own ch)", some) == NO_PLACE)
+}
+
+test "a drain counts spellings throughout its written body, not in its header or beside it" {
+    for head in ["let item = next(header)", "next(header) != null"] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init(
+            "held.kova",
+            "fn f() {\nbefore()\nfor ${head} {\nshow(\"\${text}\")\napply(fn(shadow: u32) u32 { return shadow })\nfor ok { (xs)->clear() }\nwatch(xs)\n}\nafter()\n}\n",
+        )
+        let file: ast::File = try parser::parse(mut c.src, mut c.diags)
+        testing::expect(c.diags.items.len() == 0)
+        var found = false
+        for stmt in file.arena.all_statements() {
+            match stmt {
+                ast::Stmt.For => {
+                    let uses: Map<String, WalkPassUse> = body_uses(c.src, file.arena, stmt.value)
+                    testing::expect(uses.get("xs") == WalkPassUse.Cleared)
+                    if uses.contains("ok") {
+                        found = true
+                        testing::expect(uses.get("text") == WalkPassUse.Read)
+                        testing::expect(uses.get("shadow") == WalkPassUse.Read)
+                        for name in ["before", "after", "header", "item"] {
+                            testing::expect(!uses.contains(name))
+                        }
+                    } else {
+                        testing::expect(!uses.contains("text"))
+                    }
+                }
+                _ => {}
+            }
+        }
+        testing::expect(found)
+    }
 }

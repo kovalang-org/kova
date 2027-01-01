@@ -12,7 +12,7 @@ the limits, and a line says to.
 
 The check with both off is what every other check costs, and CHECK is its limit. It is a number in this file, not what
 main costs today, so that small losses add up until they fail. Only a change that says why raises it.
-Also bound the cost of eight times as many loops, tasks in one group or mutable arguments in one call.
+Also bound the cost of eight times as many loops, channel drains, tasks in one group or mutable arguments in one call.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -87,6 +87,25 @@ def argument_program(n):
     return ('fn bump(\n' + params + ') {\n' + writes + '}\n\nfn main() {\n' + values +
             '    bump(\n' + args + '    )\n    var x: u64 = 0\n' + reads +
             '    if x == 1 {\n        panic("one")\n    }\n}\n')
+
+
+def drain_program(n):
+    """A receive loop per function, with no senders left to keep it open."""
+    functions = ''.join(f'''fn drain_{i}(cpu: std::Cpu) u64 {{
+    let ch = std::Channel<u64>.new(1)
+    (own ch.sender).close()
+    var x: u64 = 0
+    for let v = ch.receiver.receive(cpu) {{
+        x += v
+    }}
+    return x
+}}
+
+''' for i in range(n))
+    calls = ''.join(f'    x += drain_{i}(cpu)\n' for i in range(n))
+    main = 'fn main(io: std::Io) {\n    let cpu = io.cpu()\n    var x: u64 = 0\n'
+    end = '    if x != 0 {\n        panic("bad")\n    }\n}\n'
+    return 'import std\n\n' + functions + main + calls + end
 
 
 def countable():
@@ -167,7 +186,8 @@ def main(argv=None):
                 print(line)
                 failed += over
         for name, source, base, limit in [('loops', loop_program, 200, 9.5), ('tasks', task_program, 128, 24),
-                                          ('mutable arguments', argument_program, 64, 12)]:
+                                          ('mutable arguments', argument_program, 64, 12),
+                                          ('drains', drain_program, 128, 9.5)]:
             costs = []
             for n in (base, 8 * base):
                 package = Path(work) / f'{name}-{n}'
