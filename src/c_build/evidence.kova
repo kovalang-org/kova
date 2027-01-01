@@ -4,6 +4,7 @@ import std
 import std::crypto
 import std::fs
 import std::path
+import std::stderr
 import kova_compiler::c_table
 import kova_compiler::host
 import kova_compiler::store
@@ -88,7 +89,7 @@ fn (e: mut Evidence)->object(
     e->record(dir, names, rows, false)
 }
 
-pub fn (e: mut Evidence)->header(file: String, table: c_table::Table) {
+pub fn (e: mut Evidence)->header(file: String, table: c_table::Table, io: std::Io) {
     let receipt: ?c_table::Receipt = table.receipt()
     if (
         receipt == null
@@ -98,7 +99,9 @@ pub fn (e: mut Evidence)->header(file: String, table: c_table::Table) {
         e.enabled = false
         return
     }
-    e->record(path::dirname(file), table.wire_bytes(), receipt.trace.observations, true)
+    var rows: List<c_table::Observation> = receipt.trace.observations.clone()
+    trust_system_files(table.wire_bytes(), mut rows, io)
+    e->record(path::dirname(file), table.wire_bytes(), rows, true)
 }
 
 // The same of a header that an earlier build read, and which is as it was.
@@ -177,12 +180,13 @@ fn (e: mut Evidence)->observe(
     root: String,
     primary: ?String,
     scratch: []String,
+    io: std::Io,
 ) {
     if !e.enabled {
         return
     }
     var closure: ?ObjectClosure = object_closure(trace, root, primary, [], scratch)
-    if closure == null || closure.has_pch() || !closure->digest(root, mut e.digests) {
+    if closure == null || closure.has_pch() || !closure->digest(root, mut e.digests, io) {
         e.enabled = false
         return
     }
@@ -232,7 +236,11 @@ pub fn link_tools(
             }
         }
     }
-    return host::system_tools(exe, entries, words.contains("-fuse-ld=lld"), io)
+    let tools: ?List<String> = host::system_tools(exe, entries, words.contains("-fuse-ld=lld"), io)
+    if tools == null && host::env_value(entries, "KOVA_INTERNAL_REUSE_REPORT") != null {
+        stderr::print("reuse: receipt: cannot verify system tools for ${exe}\n", io)
+    }
+    return tools
 }
 
 fn (e: mut Evidence)->append_proof(bytes: []u8) {
@@ -311,7 +319,7 @@ fn (batch: mut Objects)->preprocess(
         run = own plain
     }
     var proof = Evidence{ enabled: true, .. }
-    proof->observe(run.trace, root, primary, [POISON_PATH])
+    proof->observe(run.trace, root, primary, [POISON_PATH], io)
     if !proof.enabled || run.result.term != host::Term.Exited{ code: 0 } {
         batch.evidence.enabled = false
         return run.result
@@ -413,6 +421,6 @@ fn (e: mut Evidence)->run_link(
         query_timeout_ms,
         io,
     )
-    e->observe(run.trace, scratch, null, [scratch.clone()])
+    e->observe(run.trace, scratch, null, [scratch.clone()], io)
     return run.result
 }

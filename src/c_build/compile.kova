@@ -736,6 +736,14 @@ fn compile_c(
     var argv = List<String>.new()
     target::append_c_flags(mut argv, words)
     var env: List<String> = settings.clone() ?? inherited.clone()
+    // Clang writes preprocessed assembly even with -pipe. Only std's .S jobs are observed, with a
+    // fresh output directory. Keep the intermediate there, never exempt a shared /tmp.
+    let assembly: bool = (
+        observe && words[words.len() - 1].ends_with(".S") && host::is_clang_driver(words[0])
+    )
+    if assembly {
+        env->push("TMPDIR=${path::dirname(out)}")
+    }
     let here: String
     if virtual_cwd_driver(words[0]) {
         here = host::TRACE_VIRTUAL_CWD
@@ -748,8 +756,6 @@ fn compile_c(
         if settings == null {
             env->push("PWD=${here}")
         } else {
-            // Keep assembler intermediates off disk without giving the driver a different TMPDIR on
-            // every miss. Writes outside scratch still veto reuse.
             argv->push("-pipe")
         }
     }
@@ -784,6 +790,8 @@ fn compile_c(
     if (
         run.result.term == host::Term.Exited{ code: 0 }
         && run.trace.count != 0
+        // A configuration adding debug or command-line recording could expose the temporary name.
+        && (!assembly || plain_configuration(run.trace, io))
         && preprocess(words, map_flag, own options, null, io) != null
     ) {
         return CompileRun{ result: own run.result, trace: own run.trace }
@@ -809,25 +817,24 @@ fn plain_configuration(trace: host::IncludeTrace, io: std::Io) bool {
             continue
         }
         let text: String!std::IoError = package::read_file(path, io)
-        if text.error != null || !names_only_gcc(text) {
+        if text.error != null || !only_target_options(text) {
             return false
         }
     }
     return trace.count != 0
 }
 
-fn names_only_gcc(configuration: String) bool {
-    for line in configuration.split("\n") {
-        let option: String = line.trim()
-        if (
-            option != ""
-            && (
-                !option.starts_with("--gcc-triple=")
-                || option.contains(" ")
-                || option.contains("\t")
-            )
-        ) {
+fn only_target_options(configuration: String) bool {
+    // Accept bare target names only. Quoting, escapes and response files would require parsing the
+    // driver's own configuration language.
+    for option in configuration.words() {
+        if !option.starts_with("--gcc-triple=") && !option.starts_with("-march=") {
             return false
+        }
+        for b in option.bytes() {
+            if !ascii::is_letter(b) && !ascii::is_digit(b) && !"-_.=".bytes().contains(b) {
+                return false
+            }
         }
     }
     return true
@@ -1212,7 +1219,7 @@ fn object_key(
     if stamp.error != null {
         return null
     }
-    var key = store::KeyBuilder.new(digest, "C object", "4")
+    var key = store::KeyBuilder.new(digest, "C object", "5")
     key->add([u8(generated)])
     key->add(real)
     stamp.add_to(mut key)

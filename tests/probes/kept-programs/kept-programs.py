@@ -1,5 +1,6 @@
 """Exercise executable receipts beside kept code, including plain builds without a reuse report."""
 from concurrent.futures import ThreadPoolExecutor
+import mmap
 import os
 import platform
 from pathlib import Path
@@ -729,7 +730,10 @@ int main(int argc, char **argv) {
     one = state(both)
     early.mkdir()
     assert state(both) == one
+    archive = late / 'libweight.a'
+    old = archive.stat()
     library(late, 2)
+    os.utime(archive, ns=(old.st_atime_ns, old.st_mtime_ns))
     two = state(both)
     assert two != one
     library(early, 3)
@@ -745,9 +749,19 @@ int main(int argc, char **argv) {
     member.unlink()
     member.symlink_to(early / 'weight.o')
     assert state(both) == three
+    for want in zip(mapped(script, b'member.o', b'weight.o'), (two, three)):
+        assert state(both) == want[1]
     script.unlink()
     assert state(f'gcc {words} -L{early}') == two
     assert state(f'gcc {words}') == two
+    # A library can be larger than any header the C reader digests.
+    large = work / 'large'
+    library(large, 2)
+    with (large / 'padding').open('wb') as file:
+        file.truncate(65 << 20)
+    subprocess.run(['ar', 'q', large / 'libweight.a', large / 'padding'], env=base, check=True, capture_output=True)
+    state(f'gcc -L{large}')
+    shutil.rmtree(large)
     state(f'gcc {words} -DOTHER', reuse=False)
     state(f'gcc -L{late}')
     state(f'gcc -L{late} -L{early}')
@@ -755,6 +769,15 @@ int main(int argc, char **argv) {
     write(wrapper, '#!/bin/sh\nexec gcc "$@"\n')
     wrapper.chmod(0o755)
     state(f'{wrapper} {words}', reuse=False)
+    # A bare cc can be the same wrapper. Changing PATH isn't necessary to shadow it.
+    drivers = work / 'drivers'
+    drivers.mkdir()
+    search = f'{drivers}:{base["PATH"]}'
+    state(f'cc -L{late}', path=search)
+    (drivers / 'cc').symlink_to(wrapper)
+    state(f'cc -L{late}', path=search, reuse=False)
+    _, report = run(app, 'build', env=ON | {'CC': f'cc -L{late}', 'PATH': search, 'KOVA_INTERNAL_REUSE_REPORT': '1'})
+    assert f'cannot verify system tools for {drivers}/cc' in report, report
 
     # Restrict GCC's PATH without replacing the driver. The first linker is a
     # link to the installed binary; copies at other paths aren't trusted tools.
@@ -801,6 +824,59 @@ int main(int argc, char **argv) {
               '    return c::weight() ^ checksum::crc32c("sample")\n}\n')
         run(app, 'check')
         state(f'clang {words}')
+        # Unlike the checksum helper, crypto includes preprocessed assembly. Clang writes an
+        # intermediate even with -pipe. The result must still match an unobserved compile.
+        write(app / 'src/limit/limit.kova', 'import c\nimport std::crypto\n\n#c(never_blocks)\npub fn limit() u32 {\n'
+              '    return c::weight() ^ u32(crypto::sha256("sample")[0])\n}\n')
+        run(app, 'check')
+        state('clang', more={'LIBRARY_PATH': str(late)})
+        state(f'clang {words}', release=True)
+
+
+def mapped(path, old, new):
+    """Changes bytes through a shared mapping. The second write to a dirty page can leave both timestamps as they were."""
+    with path.open('r+b') as file, mmap.mmap(file.fileno(), 0) as data:
+        at = data.find(old)
+        assert at >= 0 and len(old) == len(new), (path, old)
+        data[at:at + len(old)] = new
+        yield
+        data[at:at + len(old)] = old
+        yield
+
+
+def mapped_inputs():
+    """A file whose bytes change under an unchanged stamp, wherever the C compiler or the header reader found it."""
+    if sys.platform != 'linux':
+        return
+    app, outside = package(work / 'mapped', c=True), work / 'mapped-outside'
+    write(app / 'kova.toml', (app / 'kova.toml').read_text() + '\n[c]\nsources = ["part.c"]\n')
+    write(app / 'c.h', '#include <constant.h>\n#define LIMIT 7\nunsigned part(void);\n')
+    write(app / 'part.c', '#include <compiled.h>\nunsigned part(void) { return COMPILED; }\n')
+    write(outside / 'constant.h', '#define CONSTANT 11\n')
+    write(outside / 'compiled.h', '#define COMPILED 11\n')
+    write(app / 'src/limit/limit.kova', 'import c\n\n#c(never_blocks)\npub fn limit() u32 {\n    return c::LIMIT * 10_000 + c::CONSTANT * 100 + c::part()\n}\n')
+    write(app / 'src/limit/limit.test.kova', 'import std::testing\n\ntest "as at first" {\n    testing::expect(limit() == 71111)\n}\n')
+    run(app, 'check', env=ON | {'CPATH': str(outside)})
+    product = app / 'kova-out/dev/big'
+    for cc in filter(lambda cc: shutil.which(cc, path=base['PATH']), ('gcc', 'clang')):
+        env = ON | {'CC': cc, 'CPATH': str(outside)}
+
+        def state():
+            time.sleep(.15)  # a file as young as that isn't trusted to be unchanged
+            clean, kept_test = (tried(app, 'test', *flags, env=env) for flags in (('--no-cache',), ()))
+            assert (kept_test[0], told(kept_test[1:])) == (clean[0], told(clean[1:])), (cc, path, kept_test, clean)
+            run(app, 'build', '--no-cache', '--out-dir=clean', env=env)
+            run(app, 'build', env=env)
+            assert product.read_bytes() == (app / 'clean/big').read_bytes(), (cc, path, 'an old program')
+
+        for path, old, new in ((outside / 'compiled.h', b'11', b'22'), (outside / 'constant.h', b'11', b'22'), (app / 'c.h', b'7', b'8')):
+            state()
+            for _ in mapped(path, old, new):
+                state()
+        time.sleep(.15)
+        before = product.stat().st_ino
+        run(app, 'build', env=env)
+        assert product.stat().st_ino == before, (cc, 'an unchanged build is to be reused')
 
 
 def release_program():
@@ -1081,7 +1157,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (large_file, slice_work, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
-         'embed': (embeds,), 'linker': (linker,), 'c-side': (edited_side, changed_checks, c_side),
+         'embed': (embeds,), 'linker': (linker, mapped_inputs), 'c-side': (edited_side, changed_checks, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()

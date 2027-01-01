@@ -300,14 +300,20 @@ fn (input: ObjectInput).keep(
     try input.publish(dir, cwd, own traced, read, out, source, mut evidence, io)
 }
 
-fn (closure: mut ObjectClosure)->digest(cwd: String, seen: mut Digests) bool {
+// Every regular input but the system's own carries a digest: a second store through a shared
+// mapping need not update either timestamp.
+fn (closure: mut ObjectClosure)->digest(cwd: String, seen: mut Digests, io: std::Io) bool {
     for obs in mut closure.observations {
-        if !obs.path.local || obs.source == null || obs.source.kind != KIND_FILE {
+        if obs.source == null || obs.source.kind != KIND_FILE {
             continue
         }
-        let path: ?List<u8> = expand(cwd, true, path_name(closure.names, obs.path))
-        if path == null {
+        let expanded: ?List<u8> = expand(cwd, obs.path.local, path_name(closure.names, obs.path))
+        if expanded == null {
             return false
+        }
+        let path: List<u8> = own expanded
+        if !obs.path.local && is_system_file(String.over(path), io) {
+            continue
         }
         let digest: store::Key!DigestError = seen->read(
             path,
@@ -320,6 +326,45 @@ fn (closure: mut ObjectClosure)->digest(cwd: String, seen: mut Digests) bool {
         obs.source.digest = digest
     }
     return true
+}
+
+// The header reader gives every file a digest. Drop the system's, so that only its stamp is
+// compared.
+pub fn trust_system_files(names: []u8, rows: mut []c_table::Observation, io: std::Io) {
+    for row in mut rows {
+        if row.source != null && !row.path.local {
+            if is_system_file(String.over(path_name(names, row.path)), io) {
+                row.source.digest = null
+            }
+        }
+    }
+}
+
+// Whether the system's package manager installs the file, which replaces it rather than write into
+// it. A link out of a system directory is not a system file.
+fn is_system_file(path: String, io: std::Io) bool {
+    let real: ?String!std::IoError = fs::realpath(path, io)
+    if real.error != null || real == null {
+        return false
+    }
+    for dir in [
+        "/usr/bin/",
+        "/usr/include/",
+        "/usr/lib/",
+        "/usr/lib64/",
+        "/usr/libexec/",
+        "/lib/",
+        "/lib64/",
+        // macOS: the command line tools' SDKs, and Xcode's.
+        "/Library/Developer/",
+        "/Applications/",
+    ] {
+        if real.starts_with(dir) {
+            return true
+        }
+    }
+    // LLD sizes its worker pool here. This kernel report has no stable file length.
+    return real == "/sys/devices/system/cpu/online"
 }
 
 fn (closure: ObjectClosure).has_pch() bool {
@@ -381,7 +426,7 @@ fn (input: ObjectInput).publish(
             return
         }
     }
-    if !closure->digest(cwd, mut evidence.digests) {
+    if !closure->digest(cwd, mut evidence.digests, io) {
         return
     }
     let now: Stamp!StatError = stat_path(input.primary.path)
