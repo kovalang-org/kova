@@ -2621,6 +2621,41 @@ def shell_receipt(kova, root):
             if 'kept C shell' in edited:
                 assert 'reuse: C shell:' in changed and 'new C shell' in changed, changed
         if 'kept C shell' in edited:
+            # Replace the image without replacing the whole index. The next walk must
+            # restore a reverted body even though its name and size never changed.
+            env['XDG_CACHE_HOME'] = str(root / 'mixed')
+            side = root / 'side.c'
+            steady = root / 'src/steady.kova'
+            steady.write_text('fn step0() u8 {\n    return 0\n}\n' + ''.join(
+                f'\nfn step{i}() u8 {{\n    return step{i - 1}()\n}}\n' for i in range(1, 41)))
+            base = text.replace('+ 1', '+ step40() + more()') + '\nfn more() u8 {\n    return 1\n}\n'
+            base += '\n#c(never_blocks)\npub fn added() u8 {\n    return c::second()\n}\n'
+            assert 'new C shell' in pair(base, 10)
+            programs = root / 'mixed/kova/programs'
+            original = set(programs.iterdir())
+            side.write_text('int side = 1;\n')
+            assert 'new C shell' in pair(base.replace('return 1', 'return 3'), 12)
+            assert 'kept C shell' in pair(base, 10)
+            # Add and remove a packet while a new import forces a different C link.
+            added = base.replace('+ more()', '+ more() + added()')
+            for version, value in ((added, 21), (base, 10)):
+                linked = pair(version.replace('return 1', 'return 3'), value + 2)
+                assert 'new C shell' in linked and 'slice:' in linked, linked
+                # Lose any small index. The image must work with the whole alone.
+                for path in set(programs.iterdir()) - original:
+                    if path.is_file():
+                        path.unlink()
+                assert 'kept C shell' in pair(version, value)
+                assert 'kept C shell' in pair(version.replace('return 4', 'return 6'), value + 2)
+            # The final item before the index is the slot map. A bad checksum is
+            # not permission to read the image in the whole file's order.
+            anchor, = programs.glob('shell-*')
+            image = bytearray(anchor.read_bytes())
+            image[int.from_bytes(image[-12:-8], 'little') - 1] ^= 1
+            anchor.write_bytes(image)
+            assert 'kept C shell' not in pair(base.replace('return 4', 'return 7'), 13)
+            side.write_text('int side;\n')
+            steady.unlink()
             # Each header change forces a new whole. Even while old indexes survive there
             # is only one linked image. Removal is a miss, not loss of the saved code.
             cache = root / 'replace'

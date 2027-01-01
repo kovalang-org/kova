@@ -9,12 +9,77 @@ import kova_compiler::std_assets
 
 const SHELL_HEADER: usize = 112
 
+// A whole index and its own image have the same order. A later image has one word per run: the
+// inherited whole row, or MAX followed by a counted scope and spelling. Such a slot may have
+// different bytes even when a revert finds its name in the whole file again.
+fn (d: mut Direct)->shell_slots(
+    store: mut code_store::Store,
+    slots: ?[]u8,
+    runs: []u8,
+    count: usize,
+) ?List<u32> {
+    if slots == null && count > store.whole_count() {
+        return null
+    }
+    var order = List<u32>.new()
+    var at: usize = 0
+    for i in 0..<count {
+        var inherited = u32(i)
+        if slots != null {
+            if at + 4 > slots.len() {
+                return null
+            }
+            inherited = run_word(slots, at)
+            at += 4
+        }
+        let id: u32
+        if inherited == u32.MAX {
+            if slots == null || at + 8 > slots.len() {
+                return null
+            }
+            let from: usize = at + 8
+            let split: usize = from + usize(run_word(slots, at))
+            let end: usize = split + usize(run_word(slots, at + 4))
+            if end > slots.len() {
+                return null
+            }
+            let spelling: []u8 = slots[split..<end]
+            id = store->link_name(slots[from..<split], spelling, image::spelling_hash(spelling))
+            if usize(id) == d.bodies.len() {
+                d.bodies->push(DirectBody{ .. })
+            }
+            at = end
+        } else if usize(inherited) < store.whole_count() {
+            id = store.whole_name(usize(inherited))
+        } else {
+            return null
+        }
+        let body: mut DirectBody = mut d.bodies[usize(id)]
+        if body.ordinal != u32.MAX {
+            return null
+        }
+        body.ordinal = u32(i)
+        body.inherited = inherited
+        body.before = link::Runs.read(runs, i)
+        body.now = body.before
+        order->push(id)
+    }
+    if slots != null && at != slots.len() {
+        return null
+    }
+    return order
+}
+
 fn (s: mut StoredCode)->shell_image(
     code: mut image::Packet<image::Image>,
     pack: ?std_assets::Pack,
 ) ?std_assets::PackFlags!image::WireError {
-    let file: ?reuse::File = s.anchor()
-    if file == null || s.edit_head == null || file.count(LINK_BASE) < 5 {
+    let file: ?reuse::File = s.shell
+    if file == null || s.edit_head == null {
+        return null
+    }
+    let slots: ?[]u8 = file.item(LINK_BASE, 5)
+    if file.count(LINK_BASE) != 5 + usize(slots != null) {
         return null
     }
     let base: ?[]u8 = file.item(LINK_BASE, 0)
@@ -38,7 +103,6 @@ fn (s: mut StoredCode)->shell_image(
         run_word(rows, 16) == 0
         || run_word(rows, 76) < 140
         || count == 0
-        || count > s.code.store.whole_count()
         || names > rows.len()
         || file.item(LINK_BASE, 3) == null
     ) {
@@ -48,18 +112,15 @@ fn (s: mut StoredCode)->shell_image(
         bodies: List<DirectBody>.filled(s.code.store.name_count(), DirectBody{ .. }),
         ..
     }
-    for i in 0..<count {
-        let body: mut DirectBody = mut d.bodies[usize(s.code.store.whole_name(i))]
-        let r: link::Runs = link::Runs.read(rows[SHELL_HEADER..], i)
-        body.ordinal = u32(i)
-        body.before = r
-        body.now = r
+    let saved: ?List<u32> = d->shell_slots(mut s.code.store, slots, rows[SHELL_HEADER..], count)
+    if saved == null {
+        return null
     }
     var p: image::Packet<image::Image> = code.clone()
     if !try d->walk(mut s, mut p, pack, true) || d.needs.bits() != flags {
         return null
     }
-    let root: u32 = s.code.store.whole_name(0)
+    let root: u32 = saved[0]
     if d.bodies[usize(root)].fresh != 0 {
         return null
     }
@@ -108,8 +169,7 @@ fn (s: mut StoredCode)->shell_image(
         return null
     }
     let data: List<u32> = mem::replace(mut d.order, List<u32>.new())
-    for i in 0..<count {
-        let id: u32 = s.code.store.whole_name(i)
+    for id in saved {
         let b: DirectBody = d.bodies[usize(id)]
         if b.before.text != 0 {
             if !b.reached {
@@ -122,7 +182,7 @@ fn (s: mut StoredCode)->shell_image(
         return null
     }
     for row in data {
-        let prev: u32 = s.code.store.whole_name(d.order.len())
+        let prev: u32 = saved[d.order.len()]
         let old: link::Runs = d.bodies[usize(prev)].before
         let b: mut DirectBody = mut d.bodies[usize(row)]
         if prev != row {
@@ -328,7 +388,9 @@ fn (s: StoredCode).expand_shell(
         }
         let index: usize = full.rows.fragments().len()
         order->push(u32(index))
-        if !store.has_code(at) && !store.whole_pack(usize(b.ordinal)) {
+        if (
+            !store.has_code(at) && (b.inherited == u32.MAX || !store.whole_pack(usize(b.inherited)))
+        ) {
             return image::WireError.BadWire
         }
         try append_run(store, file, pack, mut loader, id, at, mut full)
@@ -343,4 +405,67 @@ fn (s: StoredCode).expand_shell(
         }
     }
     return full
+}
+
+fn save_slot(out: mut List<u8>, row: u32, scope: []u8, spelling: []u8) {
+    out->append(u32.to_little_endian(row))
+    if row == u32.MAX {
+        out->append(u32.to_little_endian(u32(scope.len())))
+        out->append(u32.to_little_endian(u32(spelling.len())))
+        out->append(scope)
+        out->append(spelling)
+    }
+}
+
+// Only a fresh link without a new whole needs a correspondence. In the compact case the expansion
+// used exactly this order. Otherwise recover provenance before the final permutation.
+fn (s: StoredCode).saved_slots(p: image::Packet<image::Image>) List<u8> {
+    let store: code_store::Store = s.code.store
+    var slots = List<u8>.new()
+    if s.direct != null {
+        for id in s.direct.order {
+            let b: DirectBody = s.direct.bodies[usize(id)]
+            var row = u32.MAX
+            if b.fresh == u32.MAX {
+                row = b.inherited
+            }
+            save_slot(mut slots, row, store.scope(id), store.spelling(id))
+        }
+        return slots
+    }
+    if s.shell_order.len() != p.rows.fragments().len() {
+        return slots
+    }
+    var rows = List<u32>.filled(store.name_count(), u32.MAX)
+    for i in 0..<store.whole_count() {
+        rows[usize(store.whole_name(i))] = u32(i)
+    }
+    for i, f in p.rows.fragments() {
+        let n: ?image::Name = edit_name(p, f)
+        if n == null {
+            return List<u8>.new()
+        }
+        let scope: []u8 = p.bytes(n.scope)
+        let spelling: []u8 = p.bytes(n.spelling)
+        let old: u32 = s.shell_order[i]
+        var row = u32.MAX
+        if old >= s.emitted {
+            let id: ?u32 = store.name_id(scope, spelling, n.hash)
+            if id != null {
+                let index: u32 = rows[usize(id)]
+                let at: ?u32 = s.linked.get(old)
+                if (
+                    index != u32.MAX
+                    && (
+                        (at != null && store.is_whole(at))
+                        || (at == null && store.whole_pack(usize(index)))
+                    )
+                ) {
+                    row = index
+                }
+            }
+        }
+        save_slot(mut slots, row, scope, spelling)
+    }
+    return slots
 }
