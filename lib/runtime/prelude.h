@@ -172,6 +172,7 @@
 #elif defined(__aarch64__)
 #include "arch/arm64/fiber.h"
 #endif
+#include "os/linux/disk_now.h"
 #include "os/posix/io_syscalls.h"
 #include "os/posix/files.h"
 #include "os/linux/entropy.h"

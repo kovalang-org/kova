@@ -149,6 +149,8 @@ int main(void) {
     kova_io_open(&g, true, site);
     assert(kova_io_native_active());
 #endif
+    // Exercise the ordinary open even on kernels with a cached open.
+    kova_now_support = KOVA_NOW_REFUSED;
     for (int lock = 0; lock < 2; lock++) {
         struct kova_stop stop = {.until = UINT64_MAX};
         attempt(lock, &stop, true);

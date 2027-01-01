@@ -36,7 +36,26 @@ static bool kova_disk_continue(struct kova_disk_owned *job) {
     return run;
 }
 
+// A helper costs its caller two thread switches, several times the work of opening a cached file.
+// So a caller that may not wait first tries the job where that is sure not to wait.
 static uint8_t kova_disk_until(struct kova_disk_owned *job, const struct kova_stop *stop, const char *at) {
+#ifdef KOVA_DISK_NOW
+    if (job->now != NULL && (stop != NULL || kova_io_native_active())) {
+        int stopped = kova_stop_reason(stop);
+        if (!stopped && job->now(job)) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+            if (kova_io_native_active()) kova_io_disk_turn(at);
+#endif
+            // As when a helper finished before we woke, a stop still wins the open.
+            stopped = kova_stop_reason(stop);
+            if (!stopped) return 0;
+        }
+        if (stopped) {
+            job->discard(job);
+            return (uint8_t)stopped;
+        }
+    }
+#endif
     if (stop == NULL) return kova_disk_job(job->run, job, NULL, at);
     static struct kova_word_lock threads;
     struct kova_word_lock *lock = &threads;

@@ -6,7 +6,7 @@
 enum kova_stream_wait {
     KOVA_STREAM_DIRECT, KOVA_STREAM_POLL, KOVA_STREAM_EPOLL,
     KOVA_STREAM_HELPER, KOVA_STREAM_HELPER_FILE, KOVA_STREAM_READY_ONLY,
-    KOVA_STREAM_TIMED_PIPE,
+    KOVA_STREAM_TIMED_PIPE, KOVA_STREAM_BULK_WRITE,
 };
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -84,6 +84,13 @@ struct kova_stream_transfer {
 static void kova_stream_run(void *data) {
     struct kova_stream_transfer *p = data;
     if (p->fd >= 0) switch (p->mode) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    case KOVA_STREAM_BULK_WRITE:
+        // Too much to copy on the worker. Still try the whole print without waiting: the
+        // caller must be able to park beside its stop if the pipe fills partway through.
+        if (kova_now_write(p->fd, p->buf.out, p->count, &p->n)) return;
+        break;
+#endif
     case KOVA_STREAM_READY_ONLY: {
         struct pollfd poll_fd = {p->fd, p->events, 0};
         int ready;
@@ -110,6 +117,43 @@ static void kova_stream_run(void *data) {
     do p->n = p->events == POLLIN ? read(p->fd, p->buf.in, p->count) : write(p->fd, p->buf.out, p->count);
     while (p->retry_intr && p->n < 0 && errno == EINTR);
 }
+
+#ifdef KOVA_INTERNAL_IO_EPOLL
+// Borrowed calls that can finish on the worker. Even a read-only close goes to a helper:
+// it can drop the last reference to an unlinked file and free its blocks.
+static bool kova_disk_now(void (*run)(void *), void *data) {
+    if (run == kova_stream_run) {
+        struct kova_stream_transfer *p = data;
+        if (p->mode != KOVA_STREAM_DIRECT && p->mode != KOVA_STREAM_HELPER_FILE &&
+            !(p->mode == KOVA_STREAM_EPOLL && p->events == POLLOUT)) return false;
+        if (p->events == POLLIN) return kova_now_read(p->fd, p->buf.in, p->count, -1, &p->n);
+        if (p->mode == KOVA_STREAM_HELPER_FILE) return false;
+        if (p->count <= KOVA_NOW_BYTES) return kova_now_write(p->fd, p->buf.out, p->count, &p->n);
+        p->mode = KOVA_STREAM_BULK_WRITE;
+        return false;
+    }
+    if (run == kova_disk_run_pread) {
+        struct kova_disk_args_pread *p = data;
+        return p->d >= 0 && kova_now_read(p->a, p->b, p->c, p->d, &p->result);
+    }
+    if (run == kova_disk_run_fstat) {
+        struct kova_disk_args_fstat *p = data;
+        if (!kova_now_holds(p->a)) return false;
+        run(data);
+        return true;
+    }
+    if (run == kova_stream_probe_job) {
+        if (!kova_now_holds(((struct kova_stream_probe *)data)->fd)) return false;
+        run(data);
+        return true;
+    }
+    if (run == kova_disk_run_stat) {
+        struct kova_disk_args_stat *p = data;
+        return kova_now_stat(p->a, p->b, &p->result);
+    }
+    return false;
+}
+#endif
 
 // Readiness doesn't commit a transfer: another user can win the bytes or
 // space. Never change inherited flags. A claimed transfer keeps its borrow
@@ -377,9 +421,17 @@ KOVA_RT uint8_t kova_os_read_all(void *stop, int32_t *fd, uint8_t read_kind, siz
         .small_regular = read_kind == KOVA_READ_SMALL_REGULAR, .at = at};
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_native_active()) {
-        const uint8_t stopped = kova_disk_job(kova_read_all_job, &r, stop, at);
-        if (stopped != 0) return stopped;
-        if (r.waits) kova_read_all_loop(&r, false);
+        // A small file's reads each try without a helper. A larger one keeps one helper for the
+        // whole operation: copying it would keep the worker's other tasks.
+        struct stat st;
+        if (r.fd >= 3 && kova_now_holds(r.fd) && fstat(r.fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size < KOVA_NOW_BYTES / 2) {
+            r.mode = KOVA_STREAM_HELPER_FILE;
+            kova_read_all_loop(&r, false);
+        } else {
+            const uint8_t stopped = kova_disk_job(kova_read_all_job, &r, stop, at);
+            if (stopped != 0) return stopped;
+            if (r.waits) kova_read_all_loop(&r, false);
+        }
     } else
 #endif
     kova_read_all_loop(&r, stop != NULL);

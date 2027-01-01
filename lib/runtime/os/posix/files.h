@@ -87,6 +87,19 @@ struct kova_open_job {
     bool close_parent;
 };
 
+// What opening to read gives for `fd`, whose `fstat` gave `st`.
+static struct kova_open_result kova_open_reader(int fd, const struct stat *st) {
+    if (S_ISDIR(st->st_mode)) {
+        kova_disk_close(fd);
+        return (struct kova_open_result){.fd = -8};
+    }
+    struct kova_open_result result = {.fd = fd};
+    // Room for the bytes, the NUL, and the read that checks for EOF.
+    if (S_ISREG(st->st_mode) && st->st_size > 0)
+        result.read_kind = st->st_size <= KOVA_READ_ALL_INITIAL_CAP - 2 ? KOVA_READ_SMALL_REGULAR : KOVA_READ_REGULAR;
+    return result;
+}
+
 static struct kova_open_result kova_open_path(const char *path, uint8_t how, mode_t permissions) {
     const int write_how = how == 1 ? O_TRUNC : how == 2 ? O_APPEND : O_EXCL;
     const bool random = how == KOVA_OPEN_RANDOM_FAIL || how == KOVA_OPEN_RANDOM_CREATE;
@@ -116,15 +129,7 @@ static struct kova_open_result kova_open_path(const char *path, uint8_t how, mod
         result.dev = (uint64_t)st.st_dev;
         result.ino = (uint64_t)st.st_ino;
     } else if (how == 0 && kova_disk_fstat(fd, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            kova_disk_close(fd);
-            return (struct kova_open_result){.fd = -8};
-        }
-        if (S_ISREG(st.st_mode) && st.st_size > 0) {
-            // Room for the bytes, the NUL, and the read that checks for EOF.
-            result.read_kind = st.st_size <= KOVA_READ_ALL_INITIAL_CAP - 2
-                ? KOVA_READ_SMALL_REGULAR : KOVA_READ_REGULAR;
-        }
+        return kova_open_reader(fd, &st);
     }
     return result;
 }
@@ -191,6 +196,43 @@ static void kova_open_run(void *data) {
                                            : kova_open_path(name, job->how, job->mode);
 }
 
+#ifdef KOVA_DISK_NOW
+// Only opens that read: one that may create or empty a file, or open it to write, can wait for the
+// file system's journal.
+static bool kova_open_now(void *data) {
+    struct kova_open_job *job = data;
+    const bool dir = job->how == KOVA_OPEN_DIR;
+    const bool entry = dir || job->how == KOVA_OPEN_ENTRY_READER;
+    if (job->how != 0 && !entry) return false;
+    const int flags = O_RDONLY | O_NOCTTY | (dir ? O_DIRECTORY : 0) | (entry && job->parent != AT_FDCWD ? O_NOFOLLOW : 0);
+    int fd = kova_disk_open_now(job->parent, (const char *)(job + 1), flags);
+    if (fd < 0 && errno == EAGAIN) return false;
+    fd = kova_fd_move_above_stdio(fd, false);
+    if (fd < 0) {
+        job->result = (struct kova_open_result){.fd = -(int32_t)kova_os_failure(errno)};
+        return true;
+    }
+    struct stat st;
+    if (dir) {
+        job->result = (struct kova_open_result){.fd = fd};
+        return true;
+    }
+    if (fstat(fd, &st) != 0 || (entry && !S_ISREG(st.st_mode))) {
+        close(fd);
+        return false;
+    }
+    job->result = kova_open_reader(fd, &st);
+    if (entry) {
+        job->result.read_kind = 0;
+        job->result.dev = (uint64_t)st.st_dev;
+        job->result.ino = (uint64_t)st.st_ino;
+    }
+    return true;
+}
+#else
+#define kova_open_now NULL
+#endif
+
 static void kova_open_discard(void *data) {
     struct kova_open_job *job = data;
     if (job->result.fd >= 0) kova_disk_close(job->result.fd);
@@ -201,7 +243,7 @@ static void kova_open_discard(void *data) {
 static struct kova_open_result kova_open_until(const struct kova_stop *stop, kova_string path, int parent, uint8_t how, mode_t mode, const char *at) {
     struct kova_open_job *job = kova_disk_path(sizeof *job, path, at);
     if (job == NULL) return (struct kova_open_result){.fd = -4};
-    *job = (struct kova_open_job){.work = {.run = kova_open_run, .discard = kova_open_discard},
+    *job = (struct kova_open_job){.work = {.run = kova_open_run, .now = kova_open_now, .discard = kova_open_discard},
                                  .how = how, .mode = mode, .result.fd = -1};
     job->parent = kova_open_parent(parent, stop, &job->close_parent);
     if (job->close_parent && job->parent < 0) {

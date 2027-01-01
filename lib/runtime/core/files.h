@@ -41,6 +41,8 @@ enum { KOVA_OPEN_DIR = 7, KOVA_OPEN_ENTRY_READER, KOVA_OPEN_ENTRY_WRITER, KOVA_O
 // neither its inputs nor its result may point into the caller's storage.
 struct kova_disk_owned {
     void (*run)(void *);
+    // Does the whole job without waiting, or nothing and gives false. NULL for one that can't.
+    bool (*now)(void *);
     void (*discard)(void *);
     struct kova_word_lock *lock;
     struct kova_waiter *waiter;

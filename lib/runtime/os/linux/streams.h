@@ -3,13 +3,6 @@
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 
-#ifndef KOVA_SYS_PRIVATE_PIPE
-// The libc headers expose these only under _GNU_SOURCE.
-ssize_t preadv2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
-#ifndef RWF_NOWAIT
-#define RWF_NOWAIT 8
-#endif
-#endif
 #ifndef O_PATH
 #define O_PATH 010000000
 #endif
@@ -98,8 +91,6 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
 }
 
 #ifndef KOVA_SYS_PRIVATE_PIPE
-ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
-
 #define KOVA_SYS_PIPE_NOWAIT(fd, vec, n) pwritev2(fd, vec, n, -1, RWF_NOWAIT)
 
 // Offset -1 preserves the position and O_APPEND.

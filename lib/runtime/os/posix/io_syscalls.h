@@ -94,6 +94,10 @@ static bool kova_disk_is_release(void (*run)(void *), void *data) {
     return run == kova_disk_run_close || run == kova_disk_run_closedir ||
            (run == kova_disk_run_flock && ((struct kova_disk_args_flock *)data)->b == LOCK_UN);
 }
+
+// Makes the borrowed call on the worker itself where it can't wait, its result and `errno` left as
+// the helper would; false, with nothing done, for a helper to make it (`os/posix/streams.h`).
+static bool kova_disk_now(void (*run)(void *), void *data);
 #endif
 
 KOVA_LIBC_1(control, int, close, int)

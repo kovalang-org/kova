@@ -7,6 +7,9 @@
 # c-check: open.c
 # c-check: open.c -DKOVA_INTERNAL_IO_EPOLL
 # c-check: open.c -DKOVA_LIBRARY
+# c-check: now.c
+# c-check: now.c -DKOVA_INTERNAL_IO_EPOLL
+# c-check: now.c -DKOVA_LIBRARY
 # variants: threads epoll library
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
@@ -21,3 +24,8 @@ python3 -B "$here/check.py" "$3/disk"
 clang -std=gnu11 -O2 -Wall -Wextra -Werror -I"$here/../../../lib" \
     "$here/open.c" ${flags[@]+"${flags[@]}"} -Wl,--wrap=openat,--wrap=flock,--wrap=close -pthread -lm -o "$3/open"
 "$3/open"
+clang -std=gnu11 -O2 -Wall -Wextra -Werror -I"$here/../../../lib" \
+    "$here/now.c" ${flags[@]+"${flags[@]}"} -Wl,--wrap=openat,--wrap=syscall,--wrap=preadv2 -pthread -lm -o "$3/now"
+mkdir "$3/files"
+cd "$3/files"
+timeout -k 2s 20s "$3/now"

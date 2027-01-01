@@ -846,8 +846,8 @@ static void kova_io_boot(struct kova_group *g, const char *at) {
 
 static void kova_io_suspend(struct kova_io_worker *w, struct kova_io_wait *wait, const char *at);
 
-// Give local work a turn even if accepts remain continuously ready. The
-// accept has already committed; it must not be turned into a stop error.
+// Give local work a turn even if accepts remain continuously ready, or a task's disk calls never
+// wait. An accept has already committed; it must not be turned into a stop error.
 KOVA_FN void kova_io_after_accept(const char *at) {
     struct kova_io_worker *w = kova_io_owner;
     if (w == NULL) return;

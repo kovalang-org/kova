@@ -158,10 +158,23 @@ static void kova_io_release(void *data) {
     } while (job != NULL);
 }
 
+// A disk call made on the worker doesn't park, as one that a helper makes does. So that a task
+// with only such calls doesn't keep the worker, every 16th gives the others a turn.
+static _Thread_local unsigned kova_io_disk_calls;
+static void kova_io_disk_turn(const char *at) {
+    if (++kova_io_disk_calls % 16 == 0) kova_io_after_accept(at);
+}
+
 // The mutex publishes both directions, including accesses to caller memory
 // (also under TSan). A stop can prevent dispatch, not undo a claimed syscall
 // or release its borrow. A claimed job waits for completion, not for stop.
 static uint8_t kova_io_borrow_until(void (*run)(void *), void *data, const struct kova_stop *stop, const char *at) {
+    const int initial_errno = errno;
+    if (kova_stop_reason(stop) == 0 && kova_disk_now(run, data)) {
+        kova_io_disk_turn(at);
+        return 0;
+    }
+    errno = initial_errno;
     struct kova_io_job job = {.run = run, .data = data, .stop = stop, .error = errno};
     kova_word_lock_take(&kova_native.lock);
     uint8_t stopped = 0;
