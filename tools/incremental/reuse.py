@@ -2512,6 +2512,179 @@ def final_text(kova, root):
     assert 'added  ' in lead and 'typed  ' in lead, lead
 
 
+def shell_receipt(kova, root):
+    """Exercise the C boundary, not just replay of a complete executable."""
+    if not sys.platform.startswith('linux') or os.uname().machine != 'x86_64' or not shutil.which('clang'):
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'CC'}
+    env.update(XDG_CACHE_HOME=str(root / 'cache'), KOVA_INTERNAL_REUSE_REPORT='1', LIBRARY_PATH=str(root))
+    main = root / 'src/main.kova'
+    exe = root / 'kova-out/dev/app'
+    put(root, {'kova.toml': holes.TOML.format('app') + '\n[c]\nlibs = ["members"]\nsources = ["side.c"]\n',
+               'side.c': 'int side;\n',
+               'c.h': 'unsigned char first(void);\nunsigned char second(void);\nunsigned char extra_alias(void);\n',
+               'src/pad.kova': '// ' + 'a' * 70000 + '\n',
+               'first.c': 'extern unsigned char entered(void);\nstatic _Thread_local unsigned char n = 2;\n'
+                          '__attribute__((constructor)) static void begin(void) { n += 3; }\n'
+                          'unsigned char first(void) { return n + entered(); }\n'
+                          'unsigned char extra_target(void) { return 2; }\n'
+                          'unsigned char extra_alias(void) __attribute__((alias("extra_target")));\n',
+               'second.c': 'unsigned char second(void) { return 11; }\n'})
+
+    def archive(*members):
+        for member in members:
+            subprocess.run(['clang', '-ffunction-sections', '-fPIC', '-c', member + '.c'], cwd=root, check=True)
+        subprocess.run(['ar', 'rcs', 'libmembers.a', 'first.o', 'second.o'], cwd=root, check=True)
+
+    archive('first', 'second')
+    text = ('import c\n\nexport c fn entered() u8 {\n    return 4\n}\n\n'
+            '#c(never_blocks)\nfn main() u8 {\n    return c::first() + 1\n}\n')
+
+    def build(clean=False):
+        code, out, err = bounded([kova, 'build', '.', *(['--no-cache'] if clean else [])], cwd=root, env=env)
+        assert not code, err
+        return (out, REPORT.sub('', err), exe.read_bytes(), bounded([exe], cwd=root, env=env)), err
+
+    def pair(source, result):
+        main.write_text(source)
+        if len(source) > 70000:
+            # Format the long expression before comparing diagnostics.
+            build(True)
+        expected, _ = build(True)
+        actual, report = build()
+        assert actual == expected, (report, actual[:2], expected[:2])
+        assert actual[-1] == (result, '', ''), actual[-1]
+        return report
+
+    for packs in (True, False):
+        if not packs:
+            env.update(KOVA_INTERNAL_NO_STD_PACK='1', XDG_CACHE_HOME=str(root / 'without'))
+        initial = pair(text, 10)
+        edited = pair(text.replace('return 4', 'return 6'), 12)
+        again = pair(text.replace('return 4', 'return 7'), 13)
+        pair(text, 10)
+        # A reference to an alias retains another section of an already linked member.
+        for source, value, live in ((text.replace('+ 1', '+ c::extra_alias()'), 11, True), (text, 10, False)):
+            pair(source, value)
+            symbols = subprocess.check_output(['nm', '-g', exe], text=True).split()
+            assert ('extra_target' in symbols) == live and ('extra_alias' in symbols) == live
+        # Another archive member, a retargeted import, and back to the original member.
+        pair(text.replace('+ 1', '+ c::second()'), 20)
+        pair(text.replace('c::first()', 'c::second()'), 12)
+        pair(text, 10)
+        extra = text.replace('+ 1', '+ more()') + '\nfn more() u8 {\n    return 8\n}\n'
+        moved = pair(extra, 17)
+        pair(text, 10)
+        anchors = list((root / 'cache/kova/programs').glob('shell-*'))
+        if packs and 'new C shell' in initial and anchors:
+            assert 'kept C shell' in edited, edited
+            assert 'kept C shell' in again, again
+            assert 'refilled C shell' in moved, moved
+            # A script found before the archive is a new link, not a reusable image.
+            # A prior image must not stand in for it, even on a second edit.
+            script = root / 'libmembers.so'
+            (root / 'replacement.c').write_text('unsigned char first(void) { return 20; }\n')
+            subprocess.run(['clang', '-fPIC', '-c', 'replacement.c'], cwd=root, check=True)
+            script.write_text('INPUT ( replacement.o )\n')
+            for n in (6, 7):
+                changed = pair(text.replace('return 4', f'return {n}'), 21)
+                assert 'kept C shell' not in changed and 'refilled C shell' not in changed, changed
+            cache = env['XDG_CACHE_HOME']
+            env['XDG_CACHE_HOME'] = str(root / 'script')
+            pair(text, 21)
+            assert not list((root / 'script/kova/programs').glob('shell-*'))
+            env['XDG_CACHE_HOME'] = cache
+            script.unlink()
+            pair(text, 10)
+            # Finding the usual Clang is not enough when it will run another linker.
+            path = env['PATH']
+            linker = root / 'ld'
+            shutil.copyfile(shutil.which('ld', path=path), linker)
+            linker.chmod(0o755)
+            env['PATH'] = f'{root}:{path}'
+            custom = pair(text.replace('return 4', 'return 8'), 14)
+            assert 'C shell' not in custom, custom
+            env['PATH'] = path
+            linker.unlink()
+        pair(text + '\nexport c fn other_entry() u8 {\n    return 2\n}\n', 10)
+        pair(text, 10)
+        # The compact walk succeeds, then the library's lookup evidence fails. Loading omitted
+        # packets must also restore block ends (without them the text and data holes shrink).
+        first = root / 'first.c'
+        before = first.read_text()
+        env['XDG_CACHE_HOME'] = str(root / ('archive' if packs else 'archive-no-pack'))
+        pair(text, 10)
+        for version, value in ((before.replace('n += 3', 'n += 5'), 14), (before, 12)):
+            first.write_text(version)
+            archive('first')
+            changed = pair(text.replace('return 4', 'return 6'), value)
+            if 'kept C shell' in edited:
+                assert 'reuse: C shell:' in changed and 'new C shell' in changed, changed
+        if 'kept C shell' in edited:
+            # Each header change forces a new whole. Even while old indexes survive there
+            # is only one linked image. Removal is a miss, not loss of the saved code.
+            cache = root / 'replace'
+            env['XDG_CACHE_HOME'] = str(cache)
+            programs = cache / 'kova/programs'
+            header = root / 'c.h'
+            original = header.read_text()
+            extra = root / 'src/extra.kova'
+            for i in range(10):
+                header.write_text(original + f'unsigned char unused{i}(void);\n')
+                extra.write_text(f'export c fn extra{i}() u8 {{\n    return 1\n}}\n')
+                assert 'new C shell' in pair(text, 10)
+                anchor, = programs.glob('shell-*')
+                assert anchor.stat().st_size >= exe.stat().st_size
+            anchor.unlink()
+            missing = pair(text.replace('return 4', 'return 6'), 12)
+            assert 'new C shell' in missing and 'slice:' in missing, missing
+            extra.unlink()
+            header.write_text(original)
+            main.write_text(text)
+            expected, _ = build(True)
+            with ThreadPoolExecutor(2) as pool:
+                for built, _ in pool.map(lambda _: build(), range(2)):
+                    assert built == expected
+            anchor, = programs.glob('shell-*')
+            # Re-establish the proof now that the archive stamp changed. Damage only the image.
+            cache = root / 'damage'
+            env['XDG_CACHE_HOME'] = str(cache)
+            literal = text.replace('return 4', 'let word = "alpha"\n    return word[0] - 93')
+            pair(literal, 10)
+            for word in ('bravo', 'cello'):
+                report = pair(literal.replace('alpha', word), 10 + ord(word[0]) - ord('a'))
+                assert 'kept C shell' in report, report
+            anchor, = (cache / 'kova/programs').glob('shell-*')
+            with anchor.open('r+b') as f:
+                image = f.read().find(b'\x7fELF\x02\x01\x01')
+                assert image >= 0
+                f.seek(image)
+                f.write(b'!')
+            damaged = pair(text.replace('return 4', 'return 8'), 14)
+            assert 'kept C shell' not in damaged and 'refilled C shell' not in damaged, damaged
+        # Cross a data size class, then shrink; old padding must not leak into the product.
+        pair(text.replace('return 4', 'return u8("' + 'a' * 70000 + '".len() % 17)'), 6 + 70000 % 17)
+        pair(text, 10)
+
+    # The compiler's ID belongs to C. A generated literal at a page boundary can spell the
+    # marker too. Adding or removing it must not change which slot a clean link stamps.
+    env.pop('KOVA_INTERNAL_NO_STD_PACK', None)
+    env['XDG_CACHE_HOME'] = str(root / 'identity')
+    exe = root / 'kova-out/dev/kova_compiler'
+    tag = 'Kova:compiler:v1Kova:content-id:'
+    put(root, {'kova.toml': holes.TOML.format('kova_compiler') + '\n[c]\nsources = ["id.c"]\n',
+               'src/pad.kova': '// ' + 'a' * 70000 + '\n',
+               'c.h': 'unsigned char first(void);\n',
+               'id.c': f'static const volatile char slot[96] __attribute__((aligned(4096))) = "{tag}";\n'
+                       'unsigned char first(void) { return slot[0]; }\n'})
+    source = ('import c\n\n#c(never_blocks)\nfn main() u8 {\n'
+              '    let s = "' + tag + '"\n    return c::first() + s[0]\n}\n')
+    other = source.replace(tag, 'X' + tag[1:])
+    pair(other, ord('K') + ord('X'))
+    pair(source, 2 * ord('K'))
+    pair(other, ord('K') + ord('X'))
+
+
 def package_sources(kova, root):
     """Enough bodies for workers, with both package sources and a generated C wrapper."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'CC'}
@@ -2987,7 +3160,7 @@ def main(argv=None):
                 failed += lanes.failed
                 continue
             if name == 'receipts':
-                for proof in (final_text, library_receipt, package_sources):
+                for proof in (final_text, library_receipt, shell_receipt, package_sources):
                     with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
                         proof(lanes.kova, Path(folder))
                 receipts(lanes)

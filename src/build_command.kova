@@ -1511,25 +1511,47 @@ fn (p: mut ProgramProduct)->build_image(
         settings.packet_order = PacketOrder.Auto
     }
     settings.keep_makers = p.code.parts != null && !p.library
-    settings.blocks = (
-        opts.spare_slots(machine)
-        && !system
+    let shell_build: bool = (
+        system
+        && !release
+        && !sanitized
+        && !p.library
+        && t == target::LINUX_X86_64
+        && t == opts.here
         && command == "build"
+        && !opts.llvm
+        && !opts.checked_heap
+        && env::get("CC", io) == null
         && env::get("KOVA_INTERNAL_FUNCTION_ORDER", io) == null
+    )
+    settings.blocks = (
+        shell_build
+        || (
+            opts.spare_slots(machine)
+            && !system
+            && command == "build"
+            && env::get("KOVA_INTERNAL_FUNCTION_ORDER", io) == null
+        )
     )
     let edit: bool = (
         settings.blocks
         && machine.target == opts.here
         && receipt.program != null
         && opts.keeps_code(dump)
-        && p.use_packs
+        && (shell_build || p.use_packs)
         && started.sealed != null
         && p.code.place != null
         && !started.force_threaded
-        && edit_eligible(m)
+        && (shell_build || edit_eligible(m))
     )
     if edit && p.code.place != null && p.code.stored != null {
         p.code.stored.edit_head = p.code.place.compiler
+        if shell_build {
+            let whole: ?reuse::File = p.code.stored.anchor()
+            if whole != null {
+                p.code.stored.shell = p.code.place.read_product(whole, io)
+            }
+        }
         settings.seed_hint = p.code.stored.seed_hint()
     }
     pipeline.stored = mem::replace(mut p.code.stored, null)
@@ -1632,6 +1654,9 @@ fn (p: mut ProgramProduct)->build_image(
     probe.report.write(settings.optimise, io)
     for hole in probe.holes {
         return hole.refuse(site, io)
+    }
+    if pipeline.stored != null && pipeline.stored.direct != null && system {
+        probe->thread_sites(m, pipeline.stored)
     }
     let eligibility: Eligibility = select(
         m,
@@ -1825,6 +1850,20 @@ fn (p: mut ProgramProduct)->build_image(
             if bin == null {
                 return print_refusal("driver/native_build:gnuRuntime", site, io)
             }
+            if (
+                p.code.stored != null
+                && p.code.stored.direct != null
+                && p.code.stored.add_imports(mut probe.emitted).error != null
+            ) {
+                kept->leaves(p.warnings)
+                kept.broken = true
+                return 1
+            }
+            var shell = ShellJob{
+                enabled: shell_build,
+                stored: mem::replace(mut p.code.stored, null),
+                ..
+            }
             let linked: ?SanitizedProduct!std::IoError = build_package_c(
                 own early,
                 mut scratch,
@@ -1839,6 +1878,8 @@ fn (p: mut ProgramProduct)->build_image(
                 index,
                 mut receipt.evidence,
                 mut sides,
+                mut shell,
+                packs.written,
                 io,
             )
             if outputs == null {
@@ -1852,6 +1893,87 @@ fn (p: mut ProgramProduct)->build_image(
             }
             if linked.error != null {
                 return linked.error
+            }
+            p.code.stored = mem::replace(mut shell.stored, null)
+            if shell.delta != null && outputs != null && p.code.stored != null {
+                p.code->settle(sides, io)
+                if p.code.stored == null {
+                    return 1
+                }
+                let file: ?reuse::File = p.code.stored.anchor()
+                if file != null {
+                    let status: ?u8 = outputs.publish_edit(
+                        index,
+                        file,
+                        shell.delta,
+                        warnings,
+                        mut receipt,
+                        io,
+                    )
+                    if status != null {
+                        return status
+                    }
+                }
+                kept->leaves(p.warnings)
+                kept.broken = true
+                return 1
+            }
+            if shell.product.len() != 0 && outputs != null {
+                // Every packet is in the image. Saving maps a second copy of that.
+                probe.emitted = image::Packet<image::Image>.new(image::Image.new())
+                if (
+                    shell.summary.len() != 0
+                    && p.code.pending != null
+                    && p.code.link_base.len() != 0
+                    && !sides.whole
+                    && !sides.refused
+                ) {
+                    p.code.pending->add(SIDES, "", io)
+                    for side in sides.now {
+                        p.code.pending->add(SIDES, side.bytes(), io)
+                    }
+                    var saved: ?reuse::File = null
+                    receipt.staged = p.code->save_link(
+                        shell.summary,
+                        shell.product,
+                        shell.leaves,
+                        true,
+                        mut saved,
+                        io,
+                    )
+                    if saved != null {
+                        let delta = link::Delta.of(shell.product.len(), List<link::Change>.new())
+                        let status: ?u8 = outputs.publish_edit(
+                            index,
+                            saved,
+                            delta,
+                            warnings,
+                            mut receipt,
+                            io,
+                        )
+                        if status != null {
+                            return status
+                        }
+                    }
+                } else {
+                    p.code->settle(sides, io)
+                    // The fill stamped the final leaves even when no new whole file is saved.
+                    if receipt.program != null && outputs.members.len() == 1 {
+                        receipt.staged = ProgramDigest.of_leaves(shell.leaves, shell.product.len())
+                    }
+                }
+                return try finish_executable(
+                    m,
+                    warnings,
+                    outputs,
+                    index,
+                    name,
+                    shell.product,
+                    started,
+                    opts,
+                    mut receipt,
+                    io,
+                )
             }
             if sides.refused {
                 kept->leaves(p.warnings)
@@ -2074,7 +2196,14 @@ fn (p: mut ProgramProduct)->link_written(
         return report_native_link(command, product.error, io)
     }
     if placement.save_summary {
-        receipt.staged = p.code->save_link(placement.summary, product, mut anchor, io)
+        receipt.staged = p.code->save_link(
+            placement.summary,
+            product,
+            product_leaves(product),
+            false,
+            mut anchor,
+            io,
+        )
         placement.delta.size = product.len()
     }
     if anchor != null && outputs != null && placement.delta.size != 0 {

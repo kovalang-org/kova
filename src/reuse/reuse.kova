@@ -145,6 +145,33 @@ fn (p: Place).slot() Slot {
     }
 }
 
+// One replaceable image per program and target, across worktrees, settings and compiler versions.
+// Its name is stable, but its checked key binds it to exactly one whole code file.
+fn (p: Place).product(whole: File) Slot {
+    var name = store::KeyBuilder.new(store::blake3(p.project), "shell", "1")
+    name->add(p.command)
+    name->add(p.target)
+    let key = store::KeyBuilder.new(whole.slot.key, "shell", whole.digest())
+    return Slot{
+        dir: p.dir.clone(),
+        name: "shell-${hex::encode(name.finish())}",
+        key: key.finish(),
+    }
+}
+
+pub fn (p: Place).read_product(whole: File, io: std::Io) ?File {
+    return p.product(whole).open(false, io)
+}
+
+pub fn (p: Place).fill_product(whole: File, io: std::Io) ?Filler {
+    let slot: Slot = p.product(whole)
+    let draft: ?Draft = claim(p.dir, slot.name, 0s, io)
+    if draft == null {
+        return null
+    }
+    return slot.fill(own draft, Named.Slot, io)
+}
+
 // `source` counts package source bytes up to the threshold.
 pub fn (p: Place).open(source: usize, io: std::Io) Found {
     if source < p.least {
@@ -556,9 +583,17 @@ fn (a: Used).later(b: Used) bool {
     return a.at > b.at
 }
 
-// The compiler's part of a file's name, or null if no build here made it.
+// Compiler prefix, empty for a shared image, or null if no build here made it.
 fn compiler_of(name: String) ?String {
     let base: String = name.trim_suffix(NEW)
+    if base.starts_with("shell-") && base.len() == 70 {
+        for b in base[6..].bytes() {
+            if !ascii::is_hex_digit(b) {
+                return null
+            }
+        }
+        return ""
+    }
     if base.len() != PLACE + 16 && base.len() != PLACE + 17 && base.len() != SMALL {
         return null
     }
@@ -615,7 +650,9 @@ fn sweep(path: String, now: std::Timestamp, budget: u64, io: std::Io) !std::IoEr
             continue
         }
         files->push(Used{ name: entry.name.clone(), at: at, since: st.mtime, size: st.size })
-        compilers->push(Used{ name: own compiler, at: at, since: st.mtime, size: 0 })
+        if compiler != "" {
+            compilers->push(Used{ name: own compiler, at: at, since: st.mtime, size: 0 })
+        }
     }
     compilers->sort_by(Used.later)
     var recent = List<String>.new()
@@ -699,7 +736,7 @@ fn sweep(path: String, now: std::Timestamp, budget: u64, io: std::Io) !std::IoEr
 // Whether it was used lately, for a file of one of the `recent` compilers or of an older one.
 fn (f: Used).is_recent(recent: []String, now: std::Timestamp) bool {
     let keep: std::Duration
-    if recent.contains(f.name[..<16]) {
+    if f.name.starts_with("shell-") || recent.contains(f.name[..<16]) {
         keep = WEEK
     } else {
         keep = HOUR

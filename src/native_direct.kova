@@ -11,6 +11,7 @@ import kova_compiler::std_assets
 
 struct DirectBody {
     ordinal: u32 = u32.MAX,
+    probe: u32 = 0,
     previous: u64 = 0,
     external: u64 = 0,
     before: link::Runs = link::Runs{ .. },
@@ -85,7 +86,8 @@ fn (d: mut Direct)->packet(s: mut code_store::Store, p: image::Packet<image::Ima
 fn (d: mut Direct)->walk(
     s: mut StoredCode,
     p: mut image::Packet<image::Image>,
-    pack: std_assets::Pack,
+    pack: ?std_assets::Pack,
+    shell: bool,
 ) bool!image::WireError {
     let file: ?reuse::File = s.index.file_read()
     if file == null {
@@ -93,6 +95,7 @@ fn (d: mut Direct)->walk(
     }
     var loader: ?code_store::Loader = null
     var todo = List<u32>.new()
+    var exports = List<Exported>.new()
     for i in 0..<u32(p.rows.fragments().len()) {
         let id: ?u32 = d->packet(mut s.code.store, p, i)
         if id == null {
@@ -100,14 +103,44 @@ fn (d: mut Direct)->walk(
         }
         if i == 0 {
             todo->push(id)
+        } else {
+            match p.rows.symbols(p.rows.fragments()[usize(i)])[0].linkage {
+                image::Linkage.Exported => {
+                    exports->push(
+                        Exported{
+                            name: String.over(s.code.store.spelling(id)).clone(),
+                            fragment: id,
+                        },
+                    )
+                }
+                _ => {}
+            }
         }
     }
+    // Like order_image, place all roots before descending into their imports. Visiting data in this
+    // order makes a content change independent of the hash of the new spelling.
+    exports->sort_by(fn(a: Exported, b: Exported) bool {
+        return a.name < b.name
+    })
+    for e in exports {
+        todo->push(e.fragment)
+        d.bodies[usize(e.fragment)].reached = true
+    }
+    todo[0..]->reverse()
+    var roots: usize = todo.len()
     for let id = todo->pop() {
+        if todo.len() < roots {
+            roots -= 1
+            d.bodies[usize(id)].reached = false
+        }
         let k = usize(id)
         if d.bodies[k].reached {
             continue
         }
         d.bodies[k].reached = true
+        if shell && d.bodies[k].now.text == 0 && d.bodies[k].now.data != 0 {
+            d.order->push(id)
+        }
         if d.bodies[k].ordinal != u32.MAX {
             d.retained += 1
         }
@@ -120,7 +153,7 @@ fn (d: mut Direct)->walk(
                 if usize(old.imports) > links.len() {
                     return false
                 }
-                todo->append(links[..<usize(old.imports)])
+                push_links(mut todo, links[..<usize(old.imports)], shell)
                 continue
             }
             let index = u32(p.rows.fragments().len())
@@ -133,12 +166,11 @@ fn (d: mut Direct)->walk(
             } else {
                 let scope: []u8 = s.code.store.scope(id)
                 let spelling: []u8 = s.code.store.spelling(id)
-                let record: ?std_assets::PackRecord = pack.find(
-                    scope,
-                    spelling,
-                    image::spelling_hash(spelling),
-                )
-                if record == null {
+                var record: ?std_assets::PackRecord = null
+                if pack != null {
+                    record = pack.find(scope, spelling, image::spelling_hash(spelling))
+                }
+                if record == null || pack == null {
                     if code_store::is_kova(scope) || d.bodies[k].ordinal != u32.MAX {
                         return false
                     }
@@ -158,7 +190,7 @@ fn (d: mut Direct)->walk(
                     if usize(old.imports) > links.len() {
                         return false
                     }
-                    todo->append(links[..<usize(old.imports)])
+                    push_links(mut todo, links[..<usize(old.imports)], shell)
                     continue
                 }
                 let from = usize(record.body)
@@ -184,9 +216,17 @@ fn (d: mut Direct)->walk(
             body.now.home = old.home
         }
         d.fresh->push(id)
-        todo->append(d.edges[body.first..<(body.first + usize(body.now.imports))])
+        push_links(mut todo, d.edges[body.first..<(body.first + usize(body.now.imports))], shell)
     }
     return true
+}
+
+fn push_links(todo: mut List<u32>, links: []u32, shell: bool) {
+    let from: usize = todo.len()
+    todo->append(links)
+    if shell {
+        todo[from..]->reverse()
+    }
 }
 
 fn (d: mut Direct)->arrange(s: code_store::Store, count: usize) {
@@ -346,7 +386,7 @@ fn (s: mut StoredCode)->direct_walk(
         body.before = r
         body.now = r
     }
-    if !try d->walk(mut s, mut p, pack) {
+    if !try d->walk(mut s, mut p, pack, false) {
         return null
     }
     let root: u32 = s.code.store.whole_name(0)
@@ -416,6 +456,36 @@ fn run_address(r: link::Runs, k: usize) u64 {
     return u64(r.home[k])
 }
 
+struct RunTarget {
+    address: u64,
+    probe: u32 = 0,
+}
+
+fn (d: Direct).target(
+    store: code_store::Store,
+    p: image::Packet<image::Image>,
+    r: link::Runs,
+    sym: image::Symbol,
+) ?RunTarget {
+    let local: ?image::Range = sym.range()
+    if local != null {
+        return RunTarget{ address: run_address(r, usize(local.section)) + local.offset, .. }
+    }
+    let n: ?image::Name = sym.name()
+    if n == null {
+        return null
+    }
+    let id: ?u32 = store.name_id(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
+    if id == null {
+        return null
+    }
+    let b: DirectBody = d.bodies[usize(id)]
+    if b.external != 0 {
+        return RunTarget{ address: b.external, probe: b.probe }
+    }
+    return RunTarget{ address: u64(b.now.address()), .. }
+}
+
 fn (d: Direct).write_run(
     store: code_store::Store,
     r: link::Runs,
@@ -443,25 +513,9 @@ fn (d: Direct).write_run(
                 continue
             }
             let sym: image::Symbol = syms[usize(x.symbol)]
-            let local: ?image::Range = sym.range()
-            let dest: u64
-            if local != null {
-                dest = run_address(r, usize(local.section)) + local.offset
-            } else {
-                let n: ?image::Name = sym.name()
-                if n == null {
-                    return false
-                }
-                let id: ?u32 = store.name_id(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
-                if id == null {
-                    return false
-                }
-                let target: DirectBody = d.bodies[usize(id)]
-                if target.external != 0 {
-                    dest = target.external
-                } else {
-                    dest = u64(target.now.address())
-                }
+            let dest: ?RunTarget = d.target(store, p, r, sym)
+            if dest == null {
+                return false
             }
             let kind: ?abi::X86Fixup = abi::X86Fixup.from_tag(x.kind)
             if (
@@ -470,7 +524,7 @@ fn (d: Direct).write_run(
                 || kind.apply_file(
                         mut buf[usize(x.offset)..],
                         home + x.offset,
-                        abi::FileBinding.Address{ address: dest },
+                        abi::FileBinding.Address{ address: dest.address },
                         x.addend,
                     ).error
                     != null
@@ -485,6 +539,42 @@ fn (d: Direct).write_run(
         }
     }
     return true
+}
+
+// Both edit paths can leave a packet in the whole index or the installed pack until a move or a
+// changed link input makes us read it.
+fn append_run(
+    store: code_store::Store,
+    file: reuse::File,
+    pack: ?std_assets::Pack,
+    loader: mut ?code_store::Loader,
+    id: u32,
+    index: u32,
+    out: mut image::Packet<image::Image>,
+) !image::WireError {
+    if store.has_code(index) {
+        if loader == null {
+            loader.* = try code_store::Loader.new(store, file, mut out)
+        }
+        try loader->append(store, file, index, mut out)
+        return
+    }
+    if pack == null {
+        return image::WireError.BadWire
+    }
+    let name: []u8 = store.spelling(id)
+    let record: ?std_assets::PackRecord = pack.find(
+        store.scope(id),
+        name,
+        image::spelling_hash(name),
+    )
+    if record == null {
+        return image::WireError.BadWire
+    }
+    let at: usize = out.rows.fragments().len()
+    let from = usize(record.body)
+    let end: usize = try out.rows->read_fragment(pack.bytes(), from, true)
+    try image::own_pack_fragment(mut out, at, pack.bytes(), [from, end])
 }
 
 fn (d: Direct).fill(
@@ -588,25 +678,7 @@ fn (d: Direct).fill(
             continue
         }
         let at = u32(prior.rows.fragments().len())
-        if store.has_code(index) {
-            if loader == null {
-                loader = try code_store::Loader.new(store, file, mut prior)
-            }
-            try loader->append(store, file, index, mut prior)
-        } else {
-            let spelling: []u8 = store.spelling(id)
-            let record: ?std_assets::PackRecord = pack.find(
-                store.scope(id),
-                spelling,
-                image::spelling_hash(spelling),
-            )
-            if record == null {
-                return null
-            }
-            let from = usize(record.body)
-            let end: usize = try prior.rows->read_fragment(pack.bytes(), from, true)
-            try image::own_pack_fragment(mut prior, usize(at), pack.bytes(), [from, end])
-        }
+        try append_run(store, file, pack, mut loader, id, index, mut prior)
         if !d.write_run(store, r, prior, at, bias, old, mut changes) {
             return null
         }

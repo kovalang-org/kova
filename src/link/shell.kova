@@ -1,0 +1,486 @@
+//! The linker owns the entire PIE, including the binding of each foreign reference. One
+//! representative field for each import records its decision; the generated calls need no stub.
+import std::crypto
+import kova_compiler::target
+
+pub struct ProbeField {
+    pub label: String,
+    pub kind: u32,
+    pub row: u32,
+}
+
+pub struct ShellBoundary {
+    pub sizes: [4]u32 = [0, 0, 0, 0],
+    pub imports: List<ProbeField> = List<ProbeField>.new(),
+    pub exports: List<String> = List<String>.new(),
+    pub pointers: u32 = 0,
+}
+
+const HOLES: [4]String = [".text.kova", ".rodata.kova", "kova_pc", ".data.rel.ro.kova"]
+const MARKS: [5]String = ["kova.text", "kova.ro", "kova.trace", "kova.relro", "kova.fields"]
+
+fn (w: mut ObjectWriter)->mark(
+    section: usize,
+    label: String,
+    offset: u64,
+    info: u8,
+) u32!ObjectError {
+    let name: u32 = try table_string(mut w.names, label)
+    let id = u32(w.symbols.len())
+    w.symbols->push(
+        ObjectSymbol{ name: name, info: info, section: u32(section), value: offset, .. },
+    )
+    return id
+}
+
+fn (s: mut ObjectSection)->probe(offset: u64, id: u32, kind: u32) {
+    push64(mut s.relas, offset)
+    push64(mut s.relas, (u64(id) << 32) | u64(kind))
+    push64(mut s.relas, 0)
+}
+
+pub fn (b: ShellBoundary).object() List<u8>!ObjectError {
+    var w = ObjectWriter{ .. }
+    w.sections->push(ObjectSection{ .. })
+    w.section_names->push(0)
+    w.names->push(0)
+    w.symbols->push(ObjectSymbol{ .. })
+    let flags: [4]u64 = [SHF_EXECINSTR, 0, 0, SHF_WRITE]
+    for i, size in b.sizes {
+        if size != 0 {
+            let section: usize = try w->add_section(
+                HOLES[i],
+                SHT_PROGBITS,
+                List<u8>.filled(usize(size), 0),
+                4096,
+            )
+            w.sections[section].flags = flags[i] | SHF_ALLOC
+            let local: u32 = try w->mark(section, MARKS[i], 0, 0)
+            if i == 3 {
+                for j in 0..<b.pointers {
+                    w.sections[section]->probe(u64(j) * 8, local, 1)
+                }
+            }
+        }
+    }
+    let holes: usize = w.symbols.len() - 1
+    let fields: usize = try w->add_section(
+        ".text.kova.abi",
+        SHT_PROGBITS,
+        List<u8>.filled(b.exports.len() * 9 + (b.imports.len() + holes) * 4, 0),
+        16,
+    )
+    w.sections[fields].flags = SHF_ALLOC | SHF_EXECINSTR
+    try w->mark(fields, MARKS[4], 0, 0)
+    let first = u32(w.symbols.len())
+    for i, label in b.exports {
+        try w->mark(fields, label, u64(i) * 9, 18)
+    }
+    for i, field in b.imports {
+        let id: u32 = try w->mark(0, field.label, 0, 16)
+        w.sections[fields]->probe(u64(b.exports.len() * 9 + i * 4), id, field.kind)
+    }
+    for i in 0..<holes {
+        w.sections[fields]->probe(
+            u64(b.exports.len() * 9 + (b.imports.len() + i) * 4),
+            u32(i + 1),
+            2,
+        )
+    }
+    let symbols: usize = try w->symbol_table(first)
+    return try w->object_bytes(target::Arch.X8664, symbols)
+}
+
+pub struct Hole {
+    pub address: u32 = 0,
+    pub offset: u32 = 0,
+    pub section: u16 = 0,
+}
+
+pub struct Shell {
+    pub holes: [5]Hole,
+    pub relocations: List<u32> = List<u32>.new(),
+    pub targets: List<u32> = List<u32>.new(),
+    pub build_id: usize = 0,
+    pub symbols: usize = 0,
+    pub strings: usize = 0,
+    pub undo: List<u8> = List<u8>.new(),
+}
+
+fn (h: Hole).mapped(file: []u8, size: u32, flags: u32) bool!LinkError {
+    let start = u64(h.address)
+    let end: u64 = start + u64(size)
+    let count = u64(le16(file, 56))
+    let at: usize = try block(file, le64(file, 32), count * 56)
+    var load = false
+    var protected: bool = flags != 6
+    for i in 0..<usize(count) {
+        let pos: usize = at + i * 56
+        let address: u64 = le64(file, pos + 16)
+        if start < address || end - address > le64(file, pos + 32) {
+            continue
+        }
+        let kind: u32 = le32(file, pos)
+        if (
+            kind == PT_LOAD
+            && le32(file, pos + 4) == flags
+            && start - address <= u64(h.offset)
+            && le64(file, pos + 8) == u64(h.offset) - (start - address)
+        ) {
+            load = true
+        }
+        if kind == 0x6474e552 {
+            protected = true
+        }
+    }
+    return load && protected
+}
+
+pub fn (b: ShellBoundary).inspect(file: []u8) Shell!LinkError {
+    let p: Parsed = try parse_elf(file, 3)
+    if (
+        p.machine != MACHINE_X86_64
+        || le16(file, 54) != 56
+        || p.symtab == null
+        || p.shstrndx >= p.headers.len()
+        || file.len() > (256 << 20)
+    ) {
+        return LinkError.InvalidObject
+    }
+    var shell = Shell{ holes: [5]Hole.filled(Hole{ .. }), .. }
+    let names: Shdr = p.headers[p.shstrndx]
+    let table: usize = try block(file, names.offset, names.size)
+    var relas: ?Shdr = null
+    var field_size = u32(b.exports.len() * 9 + b.imports.len() * 4)
+    for size in b.sizes {
+        if size != 0 {
+            field_size += 4
+        }
+    }
+    for h in p.headers {
+        let end: usize = try string_end(file, table, usize(names.size), h.name)
+        let label = String.over(file[(table + usize(h.name))..<end])
+        if h.kind == 19 || h.kind == SHT_SYMTAB_SHNDX {
+            return LinkError.UnsupportedObject
+        }
+        if label == ".rela.dyn" {
+            if relas != null {
+                return LinkError.UnsupportedObject
+            }
+            relas = h
+        }
+        if label == ".note.gnu.build-id" {
+            let at: usize = try block(file, h.offset, h.size)
+            if (
+                shell.build_id != 0
+                || h.size != 36
+                || file[(at + 12)..<(at + 16)] != "GNU\0".bytes()
+                || le32(file, at) != 4
+                || le32(file, at + 4) != 20
+                || le32(file, at + 8) != 3
+            ) {
+                return LinkError.UnsupportedObject
+            }
+            shell.build_id = at + 16
+        }
+    }
+    let shoff = usize(le64(file, 40))
+    let symtab: Shdr = p.headers[p.symtab]
+    if (symtab.flags & SHF_ALLOC) != 0 || (p.headers[usize(symtab.link)].flags & SHF_ALLOC) != 0 {
+        return LinkError.UnsupportedObject
+    }
+    var entries = List<u64>.filled(b.exports.len(), 0)
+    for j, sym in p.symbols {
+        let end: usize = try string_end(file, p.strings, p.strings_len, sym.name)
+        let label = String.over(file[(p.strings + usize(sym.name))..<end])
+        if sym.bind != 0 {
+            let slot: ?usize = b.exports.index_of(label)
+            if slot != null {
+                if (
+                    entries[slot] != 0
+                    || sym.bind != STB_GLOBAL
+                    || sym.kind != STT_FUNC
+                    || file[usize(symtab.offset) + j * 24 + 5] != 0
+                ) {
+                    return LinkError.UnsupportedObject
+                }
+                entries[slot] = sym.value
+            }
+            continue
+        }
+        for i, mark in MARKS {
+            if label != mark {
+                continue
+            }
+            if (
+                sym.section == 0
+                || usize(sym.section) >= p.headers.len()
+                || shell.holes[i].address != 0
+                || sym.value == 0
+                || sym.value >= (1 << 30)
+            ) {
+                return LinkError.UnsupportedObject
+            }
+            let h: Shdr = p.headers[usize(sym.section)]
+            let base: u64 = le64(file, shoff + usize(sym.section) * 64 + 16)
+            var size: u32 = field_size
+            if i < 4 {
+                size = b.sizes[i]
+            }
+            if (
+                size == 0
+                || h.kind != 1
+                || (h.flags & SHF_ALLOC) == 0
+                || sym.value < base
+                || sym.value - base + u64(size) > h.size
+                || (i < 4 && sym.value % 4096 != 0)
+            ) {
+                return LinkError.UnsupportedObject
+            }
+            try block(file, h.offset, h.size)
+            let hole = Hole{
+                address: u32(sym.value),
+                offset: u32(h.offset + sym.value - base),
+                section: sym.shndx,
+            }
+            let modes: [5]u32 = [5, 4, 4, 6, 5]
+            if !try hole.mapped(file, size, modes[i]) {
+                return LinkError.UnsupportedObject
+            }
+            if i == 2 && (base != sym.value || h.size != u64(size)) {
+                return LinkError.UnsupportedObject
+            }
+            shell.holes[i] = hole
+        }
+    }
+    for i, size in b.sizes {
+        if size != 0 && shell.holes[i].address == 0 {
+            return LinkError.UnsupportedObject
+        }
+    }
+    let fields: Hole = shell.holes[4]
+    if (
+        fields.address == 0
+        || shell.build_id == 0
+        || shell.holes[0].address + b.sizes[0] >= (1 << 30)
+    ) {
+        return LinkError.UnsupportedObject
+    }
+    for i, address in entries {
+        if address != u64(fields.address) + u64(i) * 9 {
+            return LinkError.UnsupportedObject
+        }
+    }
+    // The final probes keep all four input sections alive under section GC. Check the actual
+    // PC-relative fields as well as the marker symbols, including the reserved padding.
+    var root: u32 = fields.address + u32(b.exports.len() * 9 + b.imports.len() * 4)
+    for i, size in b.sizes {
+        if size == 0 {
+            continue
+        }
+        let h: Hole = shell.holes[i]
+        let pos: usize = usize(fields.offset) + usize(root - fields.address)
+        if root +% le32(file, pos) != h.address {
+            return LinkError.UnsupportedObject
+        }
+        root += 4
+        for k in (i + 1)..<5 {
+            let other: Hole = shell.holes[k]
+            var length: u32 = field_size
+            if k != 4 {
+                length = b.sizes[k]
+            }
+            if (
+                (h.offset < other.offset + length && other.offset < h.offset + size)
+                || (h.address < other.address + length && other.address < h.address + size)
+            ) {
+                return LinkError.UnsupportedObject
+            }
+        }
+    }
+    for i in 0..<b.imports.len() {
+        let pos: usize = b.exports.len() * 9 + i * 4
+        let target: u32 = (fields.address + u32(pos)) +% le32(file, usize(fields.offset) + pos)
+        if target == 0 || target >= (1 << 31) {
+            return LinkError.UnsupportedObject
+        }
+        shell.targets->push(target)
+    }
+    if relas != null {
+        if relas.kind != 4 || relas.entsize != 24 || relas.size % 24 != 0 {
+            return LinkError.UnsupportedObject
+        }
+        let start: usize = try block(file, relas.offset, relas.size)
+        for i in 0..<usize(relas.size / 24) {
+            let at: usize = start + i * 24
+            let addr: u64 = le64(file, at)
+            if addr >= u64(fields.address) && addr < u64(fields.address + field_size) {
+                return LinkError.UnsupportedObject
+            }
+            for k, size in b.sizes {
+                let lo = u64(shell.holes[k].address)
+                if addr >= lo && addr < lo + u64(size) {
+                    if (
+                        k != 3
+                        || addr != lo + u64(shell.relocations.len()) * 8
+                        || le64(file, at + 8) != 8
+                        || le64(file, at + 16) != lo
+                    ) {
+                        return LinkError.UnsupportedObject
+                    }
+                    shell.relocations->push(u32(at))
+                }
+            }
+        }
+    }
+    if shell.relocations.len() != usize(b.pointers) {
+        return LinkError.UnsupportedObject
+    }
+    return shell
+}
+
+// All the inputs of object(), except for the fixed template supplied by this compiler. A different
+// private spelling, archive root or relocation kind is a different link request.
+pub fn (b: ShellBoundary).key() [32]u8 {
+    var bytes = List<u8>.new()
+    for size in b.sizes {
+        push32(mut bytes, u64(size))
+    }
+    push32(mut bytes, u64(b.pointers))
+    push32(mut bytes, u64(b.exports.len()))
+    for label in b.exports {
+        push32(mut bytes, u64(label.len()))
+        bytes->append(label)
+    }
+    for field in b.imports {
+        push32(mut bytes, u64(field.kind))
+        push32(mut bytes, u64(field.label.len()))
+        bytes->append(field.label)
+    }
+    return crypto::sha256(bytes)
+}
+
+// Undo the few edits outside the holes and discard the appended debug tables. Each saved relocation
+// originally targeted one dummy word at the beginning of the RELRO hole. The original build id and
+// entry stubs are overwritten on every fill, not read back.
+pub fn (b: ShellBoundary).blank(
+    old: []u8,
+    undo: []u8,
+    offsets: [4]u32,
+    relro: u32,
+    slot: usize,
+) ?List<u8> {
+    if undo.len() != 140 + usize(b.pointers) * 4 {
+        return null
+    }
+    let end = usize(le32(undo, 0))
+    if end > old.len() || slot + 64 > end {
+        return null
+    }
+    var file = List<u8>.from(old[..<end])
+    for i in 0..<2 {
+        let pos: usize = 4 + 68 * i
+        let at = usize(le32(undo, pos))
+        if at + 64 > end {
+            return null
+        }
+        file[at..<(at + 64)] = undo[(pos + 4)..<(pos + 68)]
+    }
+    for i, size in b.sizes {
+        let at = usize(offsets[i])
+        if at + usize(size) > end {
+            return null
+        }
+        // The linker can also write its relative addends into the dummy words. Placement never
+        // touches them. Preserve those bytes even when the relocation itself moved.
+        var skip: usize = 0
+        if i == 3 {
+            skip = usize(b.pointers) * 8
+        }
+        if skip > usize(size) {
+            return null
+        }
+        file[(at + skip)..<(at + usize(size))] = List<u8>.filled(usize(size) - skip, 0)
+    }
+    if slot != 0 {
+        file[slot..<(slot + 64)] = [64]u8.filled(0)
+    }
+    for i in 0..<usize(b.pointers) {
+        let at = usize(le32(undo, 140 + 4 * i))
+        if at + 24 > end {
+            return null
+        }
+        file[at..<(at + 8)] = u64.to_little_endian(u64(relro) + u64(i) * 8)
+        file[(at + 16)..<(at + 24)] = u64.to_little_endian(u64(relro))
+    }
+    return file
+}
+
+// Leave the dynamic table and its symbol numbers alone. The nonloaded symbol table gains local
+// functions immediately before the first global; no loaded byte refers to it.
+pub fn (s: mut Shell)->debug(file: mut List<u8>, g: Generated) !LinkError {
+    let p: Parsed = try parse_elf(file, 3)
+    if p.symtab == null {
+        return LinkError.InvalidObject
+    }
+    let sym: Shdr = p.headers[p.symtab]
+    let strings: Shdr = p.headers[usize(sym.link)]
+    if sym.info == 0 || usize(sym.info) > p.symbols.len() {
+        return LinkError.InvalidObject
+    }
+    let shoff = usize(le64(file, 40))
+    let a: usize = shoff + 64 * p.symtab
+    let b: usize = shoff + 64 * usize(sym.link)
+    push32(mut s.undo, u64(file.len()))
+    for at in [a, b] {
+        push32(mut s.undo, u64(at))
+        s.undo->append(file[at..<(at + 64)])
+    }
+    for at in s.relocations {
+        push32(mut s.undo, u64(at))
+    }
+    let tab = usize(sym.offset)
+    let split: usize = tab + 24 * usize(sym.info)
+    let end: usize = tab + usize(sym.size)
+    let old = List<u8>.from(file[tab..<end])
+    let names = List<u8>.from(file[usize(strings.offset)..<usize(strings.offset + strings.size)])
+    pad_to(mut file, align_forward(u64(file.len()), 8))
+    let start: usize = file.len()
+    file->append(old[..<(split - tab)])
+    s.symbols = file.len()
+    for i, r in g.runs {
+        var k: usize = 0
+        if r.text == 0 {
+            k = 1
+            if (r.flags & RELRO) != 0 {
+                k = 3
+            }
+        }
+        var kind: u8 = STT_FUNC
+        if k != 0 {
+            kind = STT_OBJECT
+        }
+        put_symbol(
+            mut file,
+            ElfSymbol{
+                name: u32(strings.size) + g.offsets[i],
+                info: kind,
+                section: s.holes[k].section,
+                value: u64(r.address()),
+                size: u64(r.symbol_size),
+            },
+        )
+    }
+    file->append(old[(split - tab)..])
+    file[(a + 24)..<(a + 32)] = u64.to_little_endian(u64(start))
+    file[(a + 32)..<(a + 40)] = u64.to_little_endian(u64(file.len() - start))
+    file[(a + 44)..<(a + 48)] = u32.to_little_endian(sym.info + u32(g.runs.len()))
+    file[(b + 24)..<(b + 32)] = u64.to_little_endian(u64(file.len()))
+    file[(b + 32)..<(b + 40)] = u64.to_little_endian(strings.size + u64(g.names.len()))
+    s.strings = file.len()
+    file->append(own names)
+    let extra: []u8 = g.names
+    file->append(extra)
+}
+
+pub const RELRO: u32 = 32

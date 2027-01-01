@@ -170,6 +170,8 @@ fn build_package_c(
     index: usize,
     evidence: mut c_build::Evidence,
     sides: mut c_build::Sides,
+    shell: mut ShellJob,
+    pack: ?std_assets::Pack,
     io: std::Io,
 ) ?SanitizedProduct!std::IoError {
     let entries: List<String>
@@ -210,6 +212,8 @@ fn build_package_c(
         entries,
         mut evidence,
         mut sides,
+        mut shell,
+        pack,
         io,
     )
     if host::check_interrupted().error != null {
@@ -244,6 +248,9 @@ fn build_package_c(
             stderr::print(beside, io)
             return SanitizedProduct.Stopped{ status: 1 }
         }
+    }
+    if shell.product.len() != 0 || shell.delta != null {
+        return null
     }
     let root: ?package::Package = selected.packages.root
     return try linked_product(
@@ -432,6 +439,8 @@ fn compile_with(
     entries: []String,
     evidence: mut c_build::Evidence,
     sides: mut c_build::Sides,
+    shell: mut ShellJob,
+    pack: ?std_assets::Pack,
     io: std::Io,
 ) !c_build::SystemLinkError {
     let inputs: PackageInputs
@@ -468,13 +477,52 @@ fn compile_with(
         kova_object: "${dir}/kova-code.o",
         inputs: own inputs.objects,
     }
+    var expanded: ?image::Packet<image::Image> = null
+    if shell.enabled {
+        let root: ?package::Package = selected.packages.root
+        shell.compiler = root != null && root.name == "kova_compiler"
+        if shell->link(
+            program,
+            inputs.origins,
+            m,
+            tables,
+            fragments,
+            flags,
+            entries.clone(),
+            names,
+            mut evidence,
+            pack,
+            io,
+        ) {
+            return
+        }
+        if fs::remove(program.kova_object, io).error != null {}
+        if fs::remove(program.output, io).error != null {}
+        if shell.stored != null && shell.stored.direct != null {
+            // The normal linker needs all definitions, not the synthetic import summary.
+            let full: image::Packet<image::Image>!image::WireError = shell.stored.expand_shell(
+                fragments,
+                pack,
+            )
+            if full.error != null {
+                return c_build::SystemLinkError.Unsupported
+            }
+            expanded = own full
+        }
+    }
+    let all: image::Packet<image::Image>
+    if expanded != null {
+        all = expanded
+    } else {
+        all = fragments
+    }
     let ran: host::RunResult = try program.link_package(
         inputs.origins,
         m,
         tables,
         machine.target,
         flags,
-        fragments,
+        all,
         mut names,
         entries.clone(),
         mut evidence,

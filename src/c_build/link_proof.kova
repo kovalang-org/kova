@@ -1,0 +1,332 @@
+//! The C half of a native program link. The caller must separately bind the generated object in the
+//! Kova slot, including every reference which can affect archive extraction.
+import std
+import std::ascii
+import std::crypto
+import std::fs
+import std::path
+import kova_compiler::c_table
+import kova_compiler::core
+import kova_compiler::host
+import kova_compiler::store
+import kova_compiler::target
+
+pub struct LinkProof {
+    pub key: ?store::Key = null,
+    pub reason: String = "",
+}
+
+// Only pie_link can provide this: the recognized driver job followed by the observed linker.
+pub struct PieTrace {
+    start: usize,
+    linker: usize,
+    job: List<String>,
+}
+
+// The executable receipt ignores all private paths. For an independent link proof the only ignored
+// reads must be of named objects (hashed below or supplied separately) or the output.
+fn private_link_inputs(trace: host::IncludeTrace, command: []String, scratch: String) bool {
+    var buf = List<u8>.filled(host::TRACE_PATH_ROOM, 0)
+    for i in 0..<trace.count {
+        let event: host::LookupEvent = trace.event(i, mut buf)
+        let name = String.over(buf[..<event.path_len])
+        if !is_within(scratch, name) || name == command[10] {
+            continue
+        }
+        if !event.present || event.write_ || event.listing || !command.contains(name) {
+            return false
+        }
+        let current: Stamp!StatError = stat_path(name)
+        if (
+            current.error != null
+            || current.kind != KIND_FILE
+            || current != Stamp.native(event.stamp)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+// The generated slot is never read. The caller must match its whole link boundary separately,
+// including PC-relative references which can keep sections alive. After constructing system_words,
+// before pie_link. A hit contributes the saved link evidence to this build's program receipt. Only
+// use proof bytes stored with the corresponding product.
+pub fn (program: SystemProgram).link_proof(
+    argv: []String,
+    flags: Flags,
+    env: List<String>,
+    previous: []u8,
+    evidence: mut Evidence,
+    io: std::Io,
+) LinkProof {
+    if !evidence.enabled {
+        return LinkProof{ reason: "no program evidence", .. }
+    }
+    if previous.len() <= 64 || previous.len() > store::MAX_PAYLOAD {
+        return LinkProof{ reason: "no C link proof", .. }
+    }
+    let key: ?store::Key = program.link_inputs(argv, flags, env, io)
+    if key == null {
+        return LinkProof{ reason: "unsupported C link or unreadable object", .. }
+    }
+    if previous[..<32] != key {
+        return LinkProof{ reason: "C link command, environment, tool or object changed", .. }
+    }
+    let end: usize = previous.len() - 32
+    let digest: store::Key = crypto::sha256(previous[..<end])
+    if previous[end..] != digest {
+        return LinkProof{ reason: "damaged C link proof", .. }
+    }
+    let proof: []u8 = previous[32..<end]
+    if (
+        proof.len() > store::MAX_PAYLOAD - evidence.bytes.len()
+        || !evidence.digests->valid_evidence(proof, null, io)
+    ) {
+        return LinkProof{ reason: "driver or linker lookup changed", .. }
+    }
+    evidence->append_proof(proof)
+    return LinkProof{ key: digest, .. }
+}
+
+// After a successful silent link. Start is evidence.bytes.len() just before pie_link.
+pub fn (program: SystemProgram).record_link(
+    argv: []String,
+    flags: Flags,
+    env: List<String>,
+    start: usize,
+    evidence: Evidence,
+    io: std::Io,
+) ?List<u8> {
+    let pie: ?PieTrace = evidence.pie
+    if (
+        !evidence.enabled
+        || pie == null
+        || pie.start != start
+        || start >= pie.linker
+        || pie.linker >= evidence.bytes.len()
+    ) {
+        return null
+    }
+    let key: ?store::Key = program.link_inputs(argv, flags, env, io)
+    if key == null {
+        return null
+    }
+    // The driver's observations cover how it chose its job. A linker may try names under a search
+    // directory without probing the directory itself.
+    var dirs = ObjectClosure{ .. }
+    for word in pie.job {
+        if word.starts_with("-L/") {
+            let dir: String = word[2..]
+            let st: Stamp!StatError = stat_path(dir)
+            if st.error == StatError.Missing {
+                dirs->add(".", dir, null, false, true)
+            } else if st.error != null || st.kind != KIND_DIRECTORY {
+                return null
+            } else {
+                dirs->add(".", dir, st.observed(), false, true)
+            }
+        }
+    }
+    var saved = Evidence{ enabled: true, .. }
+    saved.bytes->append(key)
+    saved->record(".", dirs.names, dirs.observations, false)
+    if (
+        !saved->link_lookups(evidence.bytes[start..<pie.linker], false, io)
+        || !saved->link_lookups(evidence.bytes[pie.linker..], true, io)
+        || !saved.enabled
+        || saved.bytes.len() > store::MAX_PAYLOAD - 32
+    ) {
+        return null
+    }
+    let digest: store::Key = crypto::sha256(saved.bytes)
+    saved.bytes->append(digest)
+    return saved.bytes
+}
+
+// Keep the driver's evidence verbatim, including local names: an executable receipt may need to
+// check for package symlinks. Also pin the identity of local search directories, which an object
+// closure alone lets move. The linker has only external observations; drop its random root.
+fn (out: mut Evidence)->link_lookups(bytes: []u8, linker: bool, io: std::Io) bool {
+    var c = Cursor{ .. }
+    if c->flag(bytes) {
+        return false
+    }
+    let len = usize(c->dword(bytes))
+    let root: []u8 = c->take(bytes, len)
+    let rows: ?List<c_table::Observation> = c->observations(bytes)
+    if rows == null || rows.len() == 0 || c.bad || c.at != bytes.len() {
+        return false
+    }
+    if !linker {
+        out->append_proof(bytes)
+        var dirs = ObjectClosure{ .. }
+        for row in rows {
+            if row.path.local && row.source != null && row.source.kind == KIND_DIRECTORY {
+                let name: ?List<u8> = expand(root, true, path_name(bytes, row.path))
+                if name == null {
+                    return false
+                }
+                dirs->add(
+                    ".",
+                    String.over(name),
+                    Stamp.recorded(row.source),
+                    row.directory_listing,
+                    true,
+                )
+            }
+        }
+        if dirs.observations.len() != 0 {
+            out->record(".", dirs.names, dirs.observations, false)
+        }
+        return true
+    }
+    for row in rows {
+        let file = String.over(path_name(bytes, row.path))
+        if row.path.local || !file.starts_with("/") {
+            return false
+        }
+        // A user library must not be a linker script or thin archive. The system's own scripts
+        // (notably libc.so) and the loader's configuration are part of the observed closure.
+        if (
+            row.source != null
+            && row.source.kind == KIND_FILE
+            && row.source.digest != null
+            && path::basename(file).starts_with("lib")
+            && !plain_binary(file, io)
+        ) {
+            return false
+        }
+    }
+    out->record(".", bytes, rows, false)
+    return true
+}
+
+fn plain_binary(file: String, io: std::Io) bool {
+    let reader: fs::FileReader!std::IoError = fs::FileReader.open(file, io)
+    var magic = [8]u8.filled(0)
+    return (
+        reader.error == null
+        && reader.read_exact_at(0, mut magic, io).error == null
+        && (magic[..<4] == "\x7fELF".bytes() || magic == "!<arch>\n".bytes())
+    )
+}
+
+// Only the ordinary PIE, not arbitrary driver options which happen to give a recognized dry run.
+fn pie_options(words: []String, flags: Flags) bool {
+    let prefix: List<String> = flags.link_words()
+    if !words.starts_with(prefix) || !words.ends_with(ELF_LAYOUT) {
+        return false
+    }
+    var at: usize = prefix.len()
+    for at + 1 < words.len() && words[at].starts_with("-Wl,--undefined=") {
+        let name: String = words[at].trim_prefix("-Wl,--undefined=")
+        if !plain_export(name) || words[at + 1] != "-Wl,--export-dynamic-symbol=${name}" {
+            return false
+        }
+        at += 2
+    }
+    if at < words.len() && words[at] == "-Wl,--no-rosegment" {
+        at += 1
+    }
+    return at + ELF_LAYOUT.len() == words.len()
+}
+
+fn library_word(word: String) bool {
+    if !word.starts_with("-l") || word.len() == 2 {
+        return false
+    }
+    for b in word[2..].bytes() {
+        if !ascii::is_letter(b) && !ascii::is_digit(b) && !"._+-".bytes().contains(b) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (program: SystemProgram).link_inputs(
+    argv: []String,
+    flags: Flags,
+    env: List<String>,
+    io: std::Io,
+) ?store::Key {
+    let at: ?usize = argv.index_of("-o")
+    if (
+        host::running_target() != target::LINUX_X86_64
+        || flags.release
+        || flags.library
+        || flags.sanitizer != core::Sanitizer.None
+        || flags.cross != null
+        || flags.cc != ["clang"]
+        || flags.machine.len() != 0
+        || host::env_value(env, "CC") != null
+        || at == null
+        || at == 0
+        || argv[at - 1] != "-pie"
+        || !pie_options(argv[..<(at - 1)], flags)
+        || !argv.ends_with(PIE_TAIL)
+        || at + 4 + PIE_TAIL.len() > argv.len()
+        || argv[at + 1] != program.output
+        || argv[at + 2] != program.kova_object
+        || argv[at + 3] != program.inputs.runtime
+    ) {
+        return null
+    }
+    var key = store::KeyBuilder.new([32]u8.filled(0), "PIE inputs", "2")
+    let cwd: String!std::IoError = fs::cwd(io)
+    let tools: ?List<String> = link_tools(env, false, mut key, io)
+    if cwd.error != null || tools == null || tools.len() != 3 {
+        return null
+    }
+    key->add(cwd)
+    for tool in tools {
+        let stamp: Stamp!StatError = stat_path(tool)
+        let real: ?String!std::IoError = fs::realpath(tool, io)
+        if stamp.error != null || real.error != null || real == null {
+            return null
+        }
+        key->add(tool)
+        key->add(real)
+        stamp.add_to(mut key)
+    }
+    key->add(u64.to_little_endian(u64(env.len())))
+    for entry in env {
+        key->add(entry)
+    }
+    key->add(u64.to_little_endian(u64(at)))
+    for word in argv[..<at] {
+        key->add(word)
+    }
+    // -o, output and generated input are positional. Do not drop other paths in the same private
+    // directory: even side objects generated from a header are part of the C link.
+    let scratch: String = path::dirname(program.output)
+    var seen = Digests{ .. }
+    for word in argv[(at + 3)..<(argv.len() - PIE_TAIL.len())] {
+        if library_word(word) {
+            key->add(word)
+            continue
+        }
+        if (
+            !word.starts_with("/")
+            || !word.ends_with(".o")
+            || word == program.kova_object
+            || word == program.output
+            || !plain_binary(word, io)
+        ) {
+            return null
+        }
+        // A cold compile can put the very same object inside a private work directory. Bind each
+        // such input by its position and bytes, not by the temporary path.
+        if is_within(scratch, word) {
+            key->add("private object")
+        } else {
+            key->add(word)
+        }
+        let digest: store::Key!DigestError = seen->read(word, null, InputHash.Object)
+        if digest.error != null {
+            return null
+        }
+        key->add(digest)
+    }
+    return key.finish()
+}

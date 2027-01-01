@@ -1,0 +1,114 @@
+import std
+import std::fs
+import std::testing
+import kova_compiler::host
+import kova_compiler::target
+
+test "only a known PIE may replay a link" {
+    let flags = Flags{ cc: List<String>.from(["clang"]), release: false, .. }
+    var words: List<String> = flags.link_words()
+    words->append(["-Wl,--undefined=entry", "-Wl,--export-dynamic-symbol=entry"])
+    words->append(["-Wl,--no-rosegment"])
+    target::append_c_flags(mut words, ELF_LAYOUT)
+    testing::expect(pie_options(words, flags))
+    words[words.len() - ELF_LAYOUT.len() - 1] = "-Wl,-T,layout"
+    testing::expect(!pie_options(words, flags))
+    testing::expect(library_word("-lfoo-2"))
+    for word in ["-l", "-l:script", "-l@response", "-L/path", "-fplugin=x"] {
+        testing::expect(!library_word(word))
+    }
+}
+
+// Change just the addend of a PC-relative reference, not the names the linker sees.
+fn reference(root: String, name: String, offset: u8, io: std::Io) !std::IoError {
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try cache_write(dir, "${name}.s", ".text\n.long target + ${offset} - .\n", io)
+    let run: host::RunResult!host::RunError = host::run_tool(
+        ["/usr/bin/clang", "-c", "${name}.s", "-o", "${name}.o"],
+        host::RunOptions{ cwd: root.clone(), .. },
+        io,
+    )
+    testing::expect(run.error == null && run.term == host::Term.Exited{ code: 0 })
+    try fs::remove("${root}/${name}.s", io)
+}
+
+test "only the generated slot may change under a C link proof" (io: std::Io) {
+    let env = List<String>.from(["PATH=/usr/bin:/bin"])
+    if (
+        host::running_target() != target::LINUX_X86_64
+        || host::system_tools("/usr/bin/clang", env, false, io) == null
+    ) {
+        return
+    }
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try dir.create_dir("search", io)
+    try reference(root, "runtime", 0, io)
+    try reference(root, "side", 1, io)
+    let flags = Flags{ cc: List<String>.from(["clang"]), release: false, .. }
+    let program = SystemProgram{
+        output: "${root}/out",
+        kova_object: "${root}/code.o",
+        inputs: LinkObjects{
+            runtime: "${root}/runtime.o",
+            package_objects: List<String>.from(["${root}/side.o"]),
+            std_objects: List<StdObject>.new(),
+        },
+    }
+    var argv: List<String> = flags.link_words()
+    target::append_c_flags(mut argv, ELF_LAYOUT)
+    argv->append([
+        "-pie",
+        "-o",
+        program.output.clone(),
+        program.kova_object.clone(),
+        program.inputs.runtime.clone(),
+        "${root}/side.o",
+        "-lfoo",
+    ])
+    target::append_c_flags(mut argv, PIE_TAIL)
+    var recording = Evidence{ enabled: true, .. }
+    var trace = ObjectClosure{ .. }
+    trace->add(root, "${root}/missing.cfg", null, false, true)
+    recording->record(root, trace.names, trace.observations, false)
+    recording.pie = PieTrace{
+        start: 0,
+        linker: recording.bytes.len(),
+        job: List<String>.from(["-L${root}/search"]),
+    }
+    var linker = ObjectClosure{ .. }
+    linker->add(".", "${root}/search/libfoo.so", null, false, true)
+    recording->record(root, linker.names, linker.observations, false)
+    let saved: ?List<u8> = program.record_link(argv, flags, env, 0, recording, io)
+    if saved == null {
+        panic("missing proof")
+    }
+    var replay = Evidence{ enabled: true, .. }
+    try reference(root, "code", 3, io)
+    let answer: LinkProof = program.link_proof(argv, flags, env, saved, mut replay, io)
+    testing::expect(answer.key != null && replay.bytes.len() != 0)
+    testing::expect(
+        program.link_proof(argv, flags, env, saved[..<(saved.len() - 1)], mut replay, io).key
+        == null,
+    )
+    let renamed = "${root}/renamed.o"
+    let slot: usize = argv.len() - PIE_TAIL.len() - 2
+    try fs::rename(argv[slot], renamed, io)
+    var changed: List<String> = argv.clone()
+    changed[slot] = renamed.clone()
+    testing::expect(
+        program.link_proof(changed, flags, env, saved, mut replay, io).key == answer.key,
+    )
+    try fs::rename(renamed, argv[slot], io)
+    try reference(root, "side", 2, io)
+    testing::expect(program.link_proof(argv, flags, env, saved, mut replay, io).key == null)
+    try reference(root, "side", 1, io)
+    testing::expect(program.link_proof(argv, flags, env, saved, mut replay, io).key == answer.key)
+    try cache_write(dir, "missing.cfg", "", io)
+    testing::expect(program.link_proof(argv, flags, env, saved, mut replay, io).key == null)
+    try fs::remove("${root}/missing.cfg", io)
+    try fs::rename("${root}/search", "${root}/old", io)
+    try dir.create_dir("search", io)
+    testing::expect(program.link_proof(argv, flags, env, saved, mut replay, io).key == null)
+    try fs::remove_tree(root, io)
+}

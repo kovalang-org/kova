@@ -1,5 +1,5 @@
-//! A whole code file pins the link inputs, placement directory and output bytes together. Direct
-//! edits publish from that immutable file, not from the last edited executable.
+//! A direct link lives in its whole code file, a C shell beside it. Publish from the checked
+//! immutable image, not from the last edited executable.
 
 import std
 import std::mem
@@ -53,22 +53,32 @@ fn link_base(
     return base
 }
 
+fn product_leaves(product: []u8) List<u8> {
+    var leaves = List<u8>.new()
+    var pos: usize = 0
+    for pos < product.len() {
+        let end: usize = math::min(pos + PRODUCT_BLOCK, product.len())
+        leaves->append(crypto::sha256(product[pos..<end]))
+        pos = end
+    }
+    return leaves
+}
+
+fn ProgramDigest.of_leaves(leaves: []u8, size: usize) ProgramDigest {
+    return ProgramDigest{ digest: crypto::sha256(leaves), size: u32(size) }
+}
+
 fn (c: mut CodeReuse)->save_link(
     summary: []u8,
     product: []u8,
+    leaves: []u8,
+    shell: bool,
     saved: mut ?reuse::File,
     io: std::Io,
 ) ?ProgramDigest {
     var out: ?reuse::Filler = mem::replace(mut c.pending, null)
     if out != null {
-        var leaves = List<u8>.new()
-        var pos: usize = 0
-        for pos < product.len() {
-            let end: usize = math::min(pos + PRODUCT_BLOCK, product.len())
-            leaves->append(crypto::sha256(product[pos..<end]))
-            pos = end
-        }
-        let digest = ProgramDigest{ digest: crypto::sha256(leaves), size: u32(product.len()) }
+        let digest = ProgramDigest.of_leaves(leaves, product.len())
         if (
             !out.fits_link(
                 LINK_BASE,
@@ -77,6 +87,16 @@ fn (c: mut CodeReuse)->save_link(
         ) {
             if !(own out).publish(io) {}
             return digest
+        }
+        if shell {
+            let whole: ?reuse::File = (own out).publish_read(io)
+            if whole == null || c.place == null {
+                return digest
+            }
+            out = c.place.fill_product(whole, io)
+            if out == null {
+                return digest
+            }
         }
         out->add(LINK_BASE, c.link_base, io)
         out->add(LINK_BASE, summary, io)
@@ -138,7 +158,7 @@ fn edited_digest(file: reuse::File, changes: []link::Change, size: usize) ?Progr
         let at: usize = block.key * 32
         leaves[at..<(at + 32)] = crypto::sha256(block.value)
     }
-    return ProgramDigest{ digest: crypto::sha256(leaves), size: u32(size) }
+    return ProgramDigest.of_leaves(leaves, size)
 }
 
 // Seed the initial startup guess from the previous linked graph. The ordinary correct_start still
@@ -230,6 +250,9 @@ fn changed_bytes(at: usize, now: []u8, was: []u8, changes: mut List<link::Change
 }
 
 fn (s: StoredCode).anchor() ?reuse::File in s {
+    if s.shell != null {
+        return s.shell
+    }
     let base: ?reuse::File = s.code.store.whole()
     if base != null {
         return base

@@ -1,0 +1,685 @@
+//! Place only generated packets. The system linker still owns startup, dynamic binding, TLS,
+//! constructors and every byte of the C inputs.
+import std
+import std::crypto
+import std::fs
+import std::math
+import std::stderr
+import kova_compiler::abi
+import kova_compiler::c_build
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::reuse
+import kova_compiler::std_assets
+
+struct ShellPlan {
+    boundary: link::ShellBoundary = link::ShellBoundary{ .. },
+    names: link::Names,
+    generated: link::Generated = link::Generated{ .. },
+    exports: List<u32> = List<u32>.new(),
+    kinds: List<u32> = List<u32>.new(),
+    bindings: List<u32> = List<u32>.new(),
+    pointers: u32 = 0,
+}
+
+fn shell_class(n: u64, step: u64) u32 {
+    return u32((n + step - 1) & ~(step - 1))
+}
+
+fn shell_space(size: u32) u32 {
+    return (size + 15) & ~u32(15)
+}
+
+fn probe_kind(kind: u16) u32 {
+    if kind == abi::X86Fixup.Rel32.tag() {
+        return 2
+    }
+    if kind == abi::X86Fixup.Plt32.tag() {
+        return 4
+    }
+    if kind == abi::X86Fixup.GotPc32.tag() {
+        return 9
+    }
+    return 0
+}
+
+fn (plan: mut ShellPlan)->collect(p: image::Packet<image::Image>, labels: link::ObjectNames) bool {
+    let count = u32(p.rows.fragments().len())
+    for i, f in p.rows.fragments() {
+        let n: ?image::Name = edit_name(p, f)
+        if (
+            n == null
+            || plan.names->intern_hashed(p.bytes(n.scope), p.bytes(n.spelling), n.hash) != u32(i)
+        ) {
+            return false
+        }
+        let label: ?String = labels.external(p.bytes(n.scope), p.bytes(n.spelling))
+        if label != null {
+            if String.over(p.bytes(n.scope)) != "C" {
+                return false
+            }
+            plan.exports->push(u32(i))
+            plan.boundary.exports->push(label.clone())
+        }
+        plan.generated.offsets->push(u32(plan.generated.names.len()))
+        plan.generated.names->append(p.elf_name(n))
+        plan.generated.names->push(0)
+    }
+    if plan.exports.len() == 0 || plan.boundary.exports[0] != "main" {
+        return false
+    }
+    var ids = List<u32>.new()
+    var deps = List<u32>.new()
+    for f in p.rows.fragments() {
+        let syms: []image::Symbol = p.rows.symbols(f)
+        var r: ?link::Runs = link::Runs.of(p.rows.sections(f), syms)
+        if r == null {
+            return false
+        }
+        ids->clear()
+        deps->clear()
+        for sym in syms {
+            if sym.storage != image::Storage.Ordinary {
+                return false
+            }
+            var id: u32 = u32.MAX
+            match sym.linkage {
+                image::Linkage.Imported => {
+                    let n: image::Name = sym.linkage.name
+                    id = plan.names->intern_hashed(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
+                    if !deps.contains(id) {
+                        deps->push(id)
+                    }
+                    if id >= count && usize(id - count) == plan.boundary.imports.len() {
+                        let label: ?String = labels.external(p.bytes(n.scope), p.bytes(n.spelling))
+                        if label == null || label == "" || plan.boundary.exports.contains(label) {
+                            return false
+                        }
+                        plan.boundary.imports->push(
+                            link::ProbeField{ label: label.clone(), kind: 0, row: id },
+                        )
+                    }
+                }
+                _ => {}
+            }
+            ids->push(id)
+        }
+        r.imports = u32(deps.len())
+        r.flags |= u32(f.block_end) | (u32(f.module_end) << 1)
+        for x in p.rows.fixups(f) {
+            let id: u32 = ids[usize(x.symbol)]
+            if x.kind == abi::X86Fixup.Abs64.tag() {
+                if (r.text != 0 && x.section != 1) || (id >= count && id != u32.MAX) {
+                    return false
+                }
+                r.flags |= link::RELRO
+                plan.pointers += 1
+            } else if id != u32.MAX && id >= count {
+                let field: mut link::ProbeField = mut plan.boundary.imports[usize(id - count)]
+                let kind: u32 = probe_kind(x.kind)
+                if kind == 0 || (field.kind != 0 && kind != field.kind) {
+                    return false
+                }
+                field.kind = kind
+            }
+        }
+        plan.generated.runs->push(r)
+    }
+    for field in plan.boundary.imports {
+        if field.kind == 0 {
+            return false
+        }
+    }
+    plan.boundary.imports->sort_by(fn(a: link::ProbeField, b: link::ProbeField) bool {
+        if a.label != b.label {
+            return a.label < b.label
+        }
+        return a.kind < b.kind
+    })
+    plan.boundary.pointers = shell_class(u64(plan.pointers), 64)
+    return true
+}
+
+fn (plan: mut ShellPlan)->place() !link::LinkError {
+    var region = link::RunRegion.at([0, 0])
+    var pc: u64 = 0
+    var relro = u64(shell_class(u64(plan.boundary.pointers) * 8, 4096))
+    for r in mut plan.generated.runs {
+        let actual: u32 = r.data
+        r.data = shell_space(actual)
+        if (r.flags & link::RELRO) != 0 {
+            let size: u32 = r.data
+            r.data = 0
+            try r->position(mut region)
+            r.data = size
+            let mask: u64 = r.alignment(1) - 1
+            relro = (relro + mask) & ~mask
+            r.home[1] = u32(relro)
+            relro += u64(size)
+        } else {
+            try r->position(mut region)
+        }
+        r.data = actual
+        if (r.flags & link::HAS_PC) != 0 {
+            r.home[2] = u32(pc)
+            pc += 16
+        }
+    }
+    if region.next[0] + region.next[1] + pc + relro > (240 << 20) {
+        return link::LinkError.InvalidImage
+    }
+    plan.boundary.sizes = [
+        shell_class(region.next[0], 65536),
+        shell_class(region.next[1], 65536),
+        shell_class(pc, 4096),
+        shell_class(relro, 65536),
+    ]
+}
+
+fn shell_segment(r: link::Runs, k: usize) usize {
+    if k == 1 && (r.flags & link::RELRO) != 0 {
+        return 3
+    }
+    return k
+}
+
+fn (plan: mut ShellPlan)->bind(shell: link::Shell, file: mut List<u8>) {
+    var pc: usize = 0
+    for r in mut plan.generated.runs {
+        if r.text != 0 {
+            r.home[0] += shell.holes[0].address
+        }
+        if r.data != 0 {
+            r.home[1] += shell.holes[shell_segment(r, 1)].address
+        }
+        if (r.flags & link::HAS_PC) != 0 {
+            r.home[2] += shell.holes[2].address
+            pc += 16
+        }
+        plan.bindings->push(r.address())
+        plan.kinds->push(0)
+    }
+    // A zero-sized row cannot match. A positive 1 GiB displacement puts every sentinel above the
+    // checked text range even if the linker puts read-only data before code. The relative bases
+    // increase by 16, so the runtime can still binary-search the table.
+    for pc < usize(plan.boundary.sizes[2]) {
+        file[usize(shell.holes[2].offset) + pc + 3] = 0x40
+        pc += 16
+    }
+    for i, id in plan.exports {
+        let at: usize = usize(shell.holes[4].offset) + i * 9
+        let address: u32 = shell.holes[4].address + u32(i * 9)
+        file[at..<(at + 5)] = [0xf3, 0x0f, 0x1e, 0xfa, 0xe9]
+        file[(at + 5)..<(at + 9)] = u32.to_little_endian(plan.bindings[usize(id)] -% (address + 9))
+        plan.bindings[usize(id)] = address
+    }
+    for _ in plan.boundary.imports {
+        plan.kinds->push(0)
+        plan.bindings->push(0)
+    }
+    for i, field in plan.boundary.imports {
+        plan.kinds[usize(field.row)] = field.kind
+        plan.bindings[usize(field.row)] = shell.targets[i]
+    }
+}
+
+// Positions in this array are names in this build. The stable file has names, never these numbers.
+struct ShellFill {
+    holes: [4]link::Hole,
+    next: usize = 0,
+    changes: List<link::Change> = List<link::Change>.new(),
+}
+
+fn (fill: mut ShellFill)->packet(
+    p: image::Packet<image::Image>,
+    index: u32,
+    r: link::Runs,
+    plan: ShellPlan,
+    shell: ?link::Shell,
+    stored: ?StoredCode,
+    file: mut List<u8>,
+    old: []u8,
+) bool {
+    let f: image::Fragment = p.rows.fragments()[usize(index)]
+    let syms: []image::Symbol = p.rows.symbols(f)
+    for j, sec in p.rows.sections(f) {
+        if sec.bytes.len == 0 {
+            continue
+        }
+        var k: usize = j
+        if r.text == 0 {
+            k = 1
+        }
+        let h: link::Hole = fill.holes[shell_segment(r, k)]
+        let home: u32 = r.home[k]
+        if home < h.address {
+            return false
+        }
+        let at: usize = usize(home - h.address) + usize(h.offset)
+        var buf = List<u8>.from(p.bytes(sec.bytes))
+        for x in p.rows.fixups(f) {
+            if usize(x.section) != j {
+                continue
+            }
+            let sym: image::Symbol = syms[usize(x.symbol)]
+            let dest: u64
+            var kind: u32 = 0
+            let local: ?image::Range = sym.range()
+            if stored != null && stored.direct != null {
+                let target: ?RunTarget = stored.direct.target(stored.code.store, p, r, sym)
+                if target == null {
+                    return false
+                }
+                dest = target.address
+                kind = target.probe
+            } else if local != null {
+                dest = run_address(r, usize(local.section)) + local.offset
+            } else {
+                let n: ?image::Name = sym.name()
+                if n == null {
+                    return false
+                }
+                let id: ?u32 = plan.names.find_hashed(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
+                if id == null {
+                    return false
+                }
+                dest = u64(plan.bindings[usize(id)])
+                kind = plan.kinds[usize(id)]
+            }
+            let pos: u64 = u64(home) + x.offset
+            if x.kind == abi::X86Fixup.Abs64.tag() {
+                if (
+                    shell == null
+                    || fill.next >= shell.relocations.len()
+                    || (r.flags & link::RELRO) == 0
+                    || k != 1
+                    || kind != 0
+                    || x.offset + 8 > u64(buf.len())
+                ) {
+                    return false
+                }
+                let slot = usize(shell.relocations[fill.next])
+                let word: [8]u8 = u64.to_little_endian(dest +% u64.wrap(x.addend))
+                file[slot..<(slot + 8)] = u64.to_little_endian(pos)
+                file[(slot + 16)..<(slot + 24)] = word
+                buf[usize(x.offset)..<(usize(x.offset) + 8)] = word
+                fill.next += 1
+            } else {
+                let tag: u32 = probe_kind(x.kind)
+                if (
+                    tag == 0
+                    || (kind != 0 && tag != kind)
+                    || (kind == 0 && tag == 9)
+                    || dest == 0
+                    || abi::X86Fixup.Rel32.apply_file(
+                            mut buf[usize(x.offset)..],
+                            pos,
+                            abi::FileBinding.Address{ address: dest },
+                            x.addend,
+                        ).error
+                        != null
+                ) {
+                    return false
+                }
+            }
+        }
+        if shell != null {
+            if at + buf.len() > file.len() {
+                return false
+            }
+            file[at..<(at + buf.len())] = buf
+        } else {
+            if at + buf.len() > old.len() {
+                return false
+            }
+            changed_bytes(at, buf, old[at..<(at + buf.len())], mut fill.changes)
+        }
+    }
+    return true
+}
+
+struct ShellJob {
+    enabled: bool = false,
+    compiler: bool = false,
+    stored: ?StoredCode = null,
+    product: List<u8> = List<u8>.new(),
+    leaves: List<u8> = List<u8>.new(),
+    summary: List<u8> = List<u8>.new(),
+    delta: ?link::Delta = null,
+}
+
+// Identity is computed with the IDs blank. The executable receipt covers the filled bytes; the two
+// hashes differ in only the blocks containing these fields.
+fn (job: mut ShellJob)->stamp(bytes: mut List<u8>, at: usize, id: []u8) {
+    bytes[at..<(at + id.len())] = id
+    for i in (at / PRODUCT_BLOCK)..<((at + id.len() + PRODUCT_BLOCK - 1) / PRODUCT_BLOCK) {
+        let lo: usize = i * PRODUCT_BLOCK
+        let end: usize = math::min(bytes.len(), lo + PRODUCT_BLOCK)
+        job.leaves[(i * 32)..<(i * 32 + 32)] = crypto::sha256(bytes[lo..<end])
+    }
+}
+
+fn (job: mut ShellJob)->complete(
+    p: image::Packet<image::Image>,
+    plan: mut ShellPlan,
+    shell: mut link::Shell,
+    file: own List<u8>,
+    proof: []u8,
+    io: std::Io,
+) bool {
+    var bytes: List<u8> = own file
+    plan->bind(shell, mut bytes)
+    // Only C reserves the compiler ID. A page-aligned literal or debug name can spell the same
+    // marker, and the compact writer never sees all of today's generated bytes.
+    let build: usize = shell.build_id
+    bytes[build..<(build + 20)] = [20]u8.filled(0)
+    var slot: usize = 0
+    if job.compiler {
+        slot = compiler_id_offset(String.over(bytes)) ?? 0
+    }
+    if shell->debug(mut bytes, plan.generated).error != null {
+        return false
+    }
+    var fill = ShellFill{
+        holes: [shell.holes[0], shell.holes[1], shell.holes[2], shell.holes[3]],
+        ..
+    }
+    for i, r in plan.generated.runs {
+        if !fill->packet(p, u32(i), r, plan, shell, null, mut bytes, []) {
+            if tells(io) {
+                stderr::print("reuse: shell packet ${i} refused\n", io)
+            }
+            return false
+        }
+    }
+    if fill.next != usize(plan.pointers) {
+        return false
+    }
+    job.leaves = product_leaves(bytes)
+    let hash: [32]u8 = crypto::sha256(job.leaves)
+    job->stamp(mut bytes, build, hash[..<20])
+    if slot != 0 {
+        var pair = List<u8>.from(hash)
+        pair->append(hash)
+        job->stamp(mut bytes, slot, pair)
+    }
+    job.product = own bytes
+    // A fresh link can succeed without proving that another build could keep it.
+    if proof.len() == 0 {
+        return true
+    }
+    for word in [
+        plan.generated.runs.len(),
+        build,
+        slot,
+        shell.symbols,
+        proof.len(),
+        plan.exports.len(),
+        shell.strings,
+    ] {
+        job.summary->append(u32.to_little_endian(u32(word)))
+    }
+    for i, h in fill.holes {
+        job.summary->append(u32.to_little_endian(h.address))
+        job.summary->append(u32.to_little_endian(h.offset))
+        job.summary->append(u32.to_little_endian(plan.boundary.sizes[i]))
+    }
+    job.summary->append(u32.to_little_endian(u32(shell.undo.len())))
+    job.summary->append(plan.boundary.key())
+    for r in plan.generated.runs {
+        r.save(mut job.summary)
+    }
+    job.summary->append(proof)
+    job.summary->append(shell.undo[0..])
+    for id in plan.exports {
+        plan.save_binding(id, mut job.summary)
+    }
+    for field in plan.boundary.imports {
+        plan.save_binding(field.row, mut job.summary)
+    }
+    return true
+}
+
+fn (plan: ShellPlan).save_binding(id: u32, out: mut List<u8>) {
+    let scope: []u8 = plan.names.scope(id)
+    let name: []u8 = plan.names.spelling(id)
+    for word in [
+        u32(scope.len()),
+        u32(name.len()),
+        plan.bindings[usize(id)],
+        plan.kinds[usize(id)],
+    ] {
+        out->append(u32.to_little_endian(word))
+    }
+    out->append(scope)
+    out->append(name)
+}
+
+fn (job: mut ShellJob)->link(
+    program: c_build::SystemProgram,
+    origins: c_build::LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    p: image::Packet<image::Image>,
+    flags: c_build::Flags,
+    env: List<String>,
+    names: link::ObjectNames,
+    e: mut c_build::Evidence,
+    pack: ?std_assets::Pack,
+    io: std::Io,
+) bool {
+    var check = c_build::ShellCheck.new()
+    var labels: link::ObjectNames = names.clone()
+    if !check->prepare(program, origins, m, tables, flags, env, mut labels, io) {
+        if tells(io) {
+            stderr::print("reuse: shell driver refused\n", io)
+        }
+        return false
+    }
+    if job.stored != null && job.stored.direct != null {
+        let rows: []u8 = job.stored.direct.header
+        let at: usize = SHELL_HEADER + usize(run_word(rows, 0)) * link::RUN_BYTES
+        let argv: List<String> = program.shell_words(origins.c, flags, p, labels, env, mut e, io)
+        let proof: c_build::LinkProof = program.link_proof(
+            argv,
+            flags,
+            env,
+            rows[at..<(at + usize(run_word(rows, 16)))],
+            mut e,
+            io,
+        )
+        if proof.key != null {
+            job.delta = job.stored.shell_delta(p, labels)
+            if job.delta != null {
+                if tells(io) {
+                    stderr::print("reuse: kept C shell\n", io)
+                }
+                return true
+            }
+        } else if tells(io) {
+            stderr::print("reuse: C shell: ${proof.reason}\n", io)
+        }
+        let full: image::Packet<image::Image>!image::WireError = job.stored.expand_shell(p, pack)
+        if full.error != null {
+            return false
+        }
+        return job->place(
+            program,
+            origins,
+            m,
+            tables,
+            full,
+            flags,
+            env,
+            labels,
+            mut e,
+            mut check,
+            io,
+        )
+    }
+    return job->place(program, origins, m, tables, p, flags, env, labels, mut e, mut check, io)
+}
+
+fn (job: mut ShellJob)->place(
+    program: c_build::SystemProgram,
+    origins: c_build::LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    p: image::Packet<image::Image>,
+    flags: c_build::Flags,
+    env: List<String>,
+    labels: link::ObjectNames,
+    e: mut c_build::Evidence,
+    check: mut c_build::ShellCheck,
+    io: std::Io,
+) bool {
+    var plan = ShellPlan{ names: link::Names.new(), .. }
+    if !plan->collect(p, labels) || plan->place().error != null {
+        if tells(io) {
+            stderr::print(
+                "reuse: shell shape refused: ${plan.generated.runs.len()} runs, ${plan.exports.len()} entries\n",
+                io,
+            )
+        }
+        return false
+    }
+    if job.stored != null && job.stored.direct == null {
+        let file: ?reuse::File = job.stored.anchor()
+        if file != null {
+            var kept = ShellJob{ compiler: job.compiler, .. }
+            let result: ?bool = kept->refill(
+                file,
+                program,
+                origins,
+                p,
+                flags,
+                env,
+                labels,
+                mut e,
+                mut plan,
+                io,
+            )
+            if result != null {
+                job.product = own kept.product
+                job.summary = own kept.summary
+                job.leaves = own kept.leaves
+                return result
+            }
+        }
+    }
+    var object: List<u8>!link::ObjectError = plan.boundary.object()
+    var proof = List<u8>.new()
+    if (
+        object.error != null
+        || !check->link_shell(
+            program,
+            origins,
+            m,
+            tables,
+            p,
+            labels,
+            object,
+            flags,
+            env,
+            mut e,
+            mut proof,
+            io,
+        )
+    ) {
+        if tells(io) {
+            stderr::print("reuse: shell link refused\n", io)
+        }
+        return false
+    }
+    // The reservation is as large as the code. Don't hold it beside the image.
+    object = List<u8>.new()
+    let blank: List<u8>!std::IoError = read_image(program.output, io)
+    if blank.error != null {
+        return false
+    }
+    var shell: link::Shell!link::LinkError = plan.boundary.inspect(blank)
+    if shell.error != null {
+        if tells(io) {
+            stderr::print("reuse: shell shape ${shell.error}\n", io)
+        }
+        return false
+    }
+    if tells(io) {
+        stderr::print("reuse: new C shell\n", io)
+    }
+    return job->complete(p, mut plan, mut shell, own blank, proof, io)
+}
+
+// Into the list that the packets are placed in.
+fn read_image(path: String, io: std::Io) List<u8>!std::IoError {
+    let file = try fs::FileReader.open(path, io)
+    let size: u64 = (try file.stat(io)).size
+    if size > (256 << 20) {
+        return std::IoError.Other
+    }
+    var bytes = List<u8>.filled(usize(size), 0)
+    try file.read_exact_at(0, mut bytes, io)
+    return bytes
+}
+
+// An edit that moves code needs today's packets, not a new C link. Reconstruct the checked shell
+// from the one immutable executable instead of keeping a second image on disk.
+fn (job: mut ShellJob)->refill(
+    file: reuse::File,
+    program: c_build::SystemProgram,
+    origins: c_build::LinkOrigins,
+    p: image::Packet<image::Image>,
+    flags: c_build::Flags,
+    env: List<String>,
+    labels: link::ObjectNames,
+    e: mut c_build::Evidence,
+    plan: mut ShellPlan,
+    io: std::Io,
+) ?bool {
+    let rows: ?[]u8 = file.item(LINK_BASE, 1)
+    if rows == null || rows.len() < SHELL_HEADER || rows[80..<SHELL_HEADER] != plan.boundary.key() {
+        return null
+    }
+    let at: usize = SHELL_HEADER + usize(run_word(rows, 0)) * link::RUN_BYTES
+    let end: usize = at + usize(run_word(rows, 16))
+    let undo: usize = end + usize(run_word(rows, 76))
+    if end == at || undo > rows.len() {
+        return null
+    }
+    let proof: []u8 = rows[at..<end]
+    let argv: List<String> = program.shell_words(origins.c, flags, p, labels, env, mut e, io)
+    if program.link_proof(argv, flags, env, proof, mut e, io).key == null {
+        return null
+    }
+    let old: ?[]u8 = file.item(LINK_BASE, 3)
+    if old == null {
+        return null
+    }
+    var offsets = [4]u32.filled(0)
+    for i in 0..<4 {
+        offsets[i] = run_word(rows, 32 + i * 12)
+    }
+    let blank: ?List<u8> = plan.boundary.blank(
+        old,
+        rows[end..<undo],
+        offsets,
+        run_word(rows, 64),
+        usize(run_word(rows, 8)),
+    )
+    if blank == null {
+        return null
+    }
+    var shell: link::Shell!link::LinkError = plan.boundary.inspect(blank)
+    if shell.error != null {
+        return null
+    }
+    if !job->complete(p, mut plan, mut shell, own blank, proof, io) {
+        return false
+    }
+    if tells(io) {
+        stderr::print("reuse: refilled C shell\n", io)
+    }
+    return true
+}

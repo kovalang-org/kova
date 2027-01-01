@@ -5,6 +5,12 @@ import kova_compiler::core
 import kova_compiler::host
 import kova_compiler::target
 
+const ELF_LAYOUT: [4]String = [
+    "-Wl,--gc-sections",
+    "-Wl,-z,nostart-stop-gc",
+    "-Wl,-z,text",
+    "-Wl,-z,relro",
+]
 const PIE_TAIL: [3]String = ["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"]
 
 // Recognise one complete job, including the driver's startup files, hardening and library ordering.
@@ -115,6 +121,8 @@ fn (e: mut Evidence)->pie_link(
     scratch: String,
     io: std::Io,
 ) ?host::RunResult!host::RunError {
+    e.pie = null
+    let start: usize = e.bytes.len()
     let at: ?usize = argv.index_of("-o")
     if (
         flags.cross != null
@@ -148,7 +156,12 @@ fn (e: mut Evidence)->pie_link(
     command[10] = argv[at + 1].clone()
     target::append_c_flags(mut command, inputs)
     target::append_c_flags(mut command, job[(job.len() - 15)..])
-    return try e->direct_link(command, env, scratch, io)
+    e.pie = PieTrace{ start: start, linker: e.bytes.len(), job: own job }
+    let ran: ?host::RunResult = try e->direct_link(command, env, scratch, io)
+    if ran == null || !e.enabled || ran.stdout.len() != 0 || ran.stderr.len() != 0 {
+        e.pie = null
+    }
+    return ran
 }
 
 fn (e: mut Evidence)->direct_link(
@@ -171,6 +184,9 @@ fn (e: mut Evidence)->direct_link(
     // The driver's own diagnostic is part of a failed link's report.
     if run.error != null || run.result.term != host::Term.Exited{ code: 0 } {
         return null
+    }
+    if e.pie != null && !private_link_inputs(run.trace, command, scratch) {
+        e.pie = null
     }
     e->observe(run.trace, scratch, null, [scratch.clone()], io)
     return run.result

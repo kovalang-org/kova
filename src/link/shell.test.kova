@@ -1,0 +1,51 @@
+import std
+import std::fs
+import std::testing
+import kova_compiler::host
+import kova_compiler::target
+
+test "refilling a shell restores the linker's own RELRO addends" (io: std::Io) {
+    if host::running_target() != target::LINUX_X86_64 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    let face = ShellBoundary{
+        sizes: [4096, 4096, 4096, 8192],
+        exports: List<String>.from(["main"]),
+        pointers: 2,
+        ..
+    }
+    try write_elf_fixture("${dir}/holes.o", try face.object(), io)
+    for linker in ["bfd", "lld"] {
+        if try fs::stat("/usr/bin/ld.${linker}", io) == null {
+            continue
+        }
+        try run_elf_step(
+            dir,
+            [
+                "clang",
+                "-fuse-ld=${linker}",
+                "-pie",
+                "-Wl,--gc-sections,--build-id=sha1,-z,relro",
+                "holes.o",
+            ],
+            io,
+        )
+        var reader = try fs::FileReader.open("${dir}/a.out", io)
+        let original: String = try reader->read_all(1024 * 1024, io)
+        var shell: Shell = try face.inspect(original)
+        var file = List<u8>.from(original)
+        try shell->debug(mut file, Generated{ .. })
+        var offsets = [4]u32.filled(0)
+        for i in 0..<4 {
+            offsets[i] = shell.holes[i].offset
+        }
+        let moved = usize(shell.relocations[0])
+        file[moved..<(moved + 8)] = u64.to_little_endian(u64(shell.holes[3].address) + 4096)
+        file[(moved + 16)..<(moved + 24)] = u64.to_little_endian(u64(shell.holes[0].address))
+        file[usize(offsets[3]) + 4096] = 42
+        let restored: ?List<u8> = face.blank(file, shell.undo, offsets, shell.holes[3].address, 0)
+        testing::expect(restored != null && restored[0..] == original.bytes())
+    }
+    try fs::remove_tree(dir, io)
+}

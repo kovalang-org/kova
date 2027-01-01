@@ -324,7 +324,20 @@ fn (program: SystemProgram).link_system_object(
     }
     let scratch: String = path::dirname(program.output)
     let separate_ro: bool = evidence->no_rosegment(machine, flags, env, scratch, io)
-    var argv: List<String> = program.system_words(c, machine, flags, fragments, names, separate_ro)
+    let argv: List<String> = program.system_words(c, machine, flags, fragments, names, separate_ro)
+    return try run_system_link(machine, flags, own argv, env, scratch, mut evidence, io)
+}
+
+fn run_system_link(
+    machine: target::Target,
+    flags: Flags,
+    words: own List<String>,
+    env: List<String>,
+    scratch: String,
+    evidence: mut Evidence,
+    io: std::Io,
+) host::RunResult!SystemLinkError {
+    var argv: List<String> = own words
     let bound: bool = machine.is_browser() && flags.release
     if bound {
         // A game never re-enters main to use faster code. At 1600 expressions its frame stays
@@ -391,12 +404,7 @@ fn (program: SystemProgram).system_words(
             if separate_ro {
                 argv->push("-Wl,--no-rosegment")
             }
-            argv->append([
-                "-Wl,--gc-sections",
-                "-Wl,-z,nostart-stop-gc",
-                "-Wl,-z,text",
-                "-Wl,-z,relro",
-            ])
+            target::append_c_flags(mut argv, ELF_LAYOUT)
             if other != null {
                 target::append_c_flags(mut argv, other.link)
             } else {
@@ -564,4 +572,125 @@ pub fn append_links(argv: mut List<String>, c: package::Cbuild) {
     for framework in c.frameworks {
         argv->append(["-framework", framework.name.clone()])
     }
+}
+
+// A shell uses the same installed namespace and duplicate diagnostics as a full object.
+pub struct ShellCheck {
+    definitions: Map<String, Definitions> = Map<String, Definitions>.new(),
+}
+
+pub fn (check: mut ShellCheck)->prepare(
+    program: SystemProgram,
+    origins: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    flags: Flags,
+    env: []String,
+    names: mut link::ObjectNames,
+    io: std::Io,
+) bool {
+    let driver: ?String = host::find_program(env, "clang", io)
+    if (
+        flags.cc != ["clang"]
+        || flags.cross != null
+        || flags.library
+        || flags.release
+        || flags.machine.len() != 0
+        || !cacheable_environment(env)
+        || driver == null
+        || host::system_tools(driver, env, false, io) == null
+    ) {
+        return false
+    }
+    return (
+        program.inputs.check_runtime_names(
+                origins,
+                m,
+                tables,
+                target::LINUX_X86_64,
+                false,
+                mut names,
+                mut check.definitions,
+                io,
+            ).error
+            == null
+        && names.io_refusal == null
+    )
+}
+
+pub fn (program: SystemProgram).shell_words(
+    c: package::Cbuild,
+    flags: Flags,
+    p: image::Packet<image::Image>,
+    names: link::ObjectNames,
+    env: List<String>,
+    e: mut Evidence,
+    io: std::Io,
+) List<String> {
+    let separate: bool = e->no_rosegment(
+        target::LINUX_X86_64,
+        flags,
+        env,
+        path::dirname(program.output),
+        io,
+    )
+    return program.system_words(c, target::LINUX_X86_64, flags, p, names, separate)
+}
+
+pub fn (check: mut ShellCheck)->link_shell(
+    program: SystemProgram,
+    origins: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    p: image::Packet<image::Image>,
+    names: link::ObjectNames,
+    object: []u8,
+    flags: Flags,
+    env: List<String>,
+    e: mut Evidence,
+    proof: mut List<u8>,
+    io: std::Io,
+) bool {
+    if (
+        program.inputs.check_duplicates(
+            origins,
+            m,
+            tables,
+            p,
+            object,
+            mut check.definitions,
+            io,
+        ).error
+        != null
+    ) {
+        return false
+    }
+    let argv: List<String> = program.shell_words(origins.c, flags, p, names, env, mut e, io)
+    let start: usize = e.bytes.len()
+    if write_link_input(program.kova_object, object, io).error != null {
+        return false
+    }
+    let ran: host::RunResult!SystemLinkError = run_system_link(
+        target::LINUX_X86_64,
+        flags,
+        argv.clone(),
+        env,
+        path::dirname(program.output),
+        mut e,
+        io,
+    )
+    if (
+        ran.error != null
+        || ran.term != host::Term.Exited{ code: 0 }
+        || ran.stderr.len() != 0
+        || ran.stdout.len() != 0
+    ) {
+        return false
+    }
+    proof.* = program.record_link(argv, flags, env, start, e, io) ?? List<u8>.new()
+    return true
+}
+
+pub fn ShellCheck.new() ShellCheck {
+    return ShellCheck{ .. }
 }
