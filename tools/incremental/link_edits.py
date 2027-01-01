@@ -151,6 +151,7 @@ def growing():
     # same panic routine, grows the first body and moves all the following source locations.
     files = {
         'main.kova': 'import demo::part\n\nfn main() u8 {\n    return digit(part::step_0(delta(u8(1), u8(1))))\n}\n',
+        'later.kova': 'fn later<T>(a: T, b: T) u8 {\n    return delta(a, b)\n}\n',
         'generic.kova': 'fn delta<T>(_: T, _: T) u8 {\n    return 1\n}\n',
     }
     for part in range(8):
@@ -164,6 +165,10 @@ def growing():
         files['part/steps4.kova'] = original.replace('    v += 1\n', '    v += 1\n' * (lines + 1), 1)
         yield files.copy()
         if digit == 3:
+            # A new call asks for an omitted template and a different instance of its callee.
+            # Edit that callee with both instances live, then drop the call on the next step.
+            files['digit.kova'] = files['digit.kova'].replace('a + 3', 'a + later(u16(1), u16(2))')
+            yield files.copy()
             # Change definitions inherited by the new index, not just the ones it wrote.
             files['part/steps2.kova'] = files['part/steps2.kova'].replace('a + 1', 'a + 3', 1)
             yield files.copy()

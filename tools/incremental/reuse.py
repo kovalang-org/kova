@@ -1929,6 +1929,8 @@ def methods(kova, seed, n, only, **_):
         change('default', ('src/default.kova', '= 1', f'= {plain}{{ n: 1 }}.{word}()'))
         change('test', (test, f'.{word}()', f'.{other}()'))
         change('add', (target, base, base + '\n' + method(spare, word)))
+        change('add and reshape', (target, base, base + '\n' + method(spare, word)),
+               ('src/default.kova', '= 1', f'= {spare}{{ n: 1 }}.{word}()'))
         yield Program(str(i), files, edits, quiet=True)
 
 
