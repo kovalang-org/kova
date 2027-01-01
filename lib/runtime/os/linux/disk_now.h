@@ -4,7 +4,6 @@
 #ifndef KOVA_SYS_PRIVATE_PIPE
 #define KOVA_DISK_NOW 1
 #include <linux/magic.h>
-#include <linux/stat.h>
 #include <sys/sysmacros.h>
 
 ssize_t preadv2(int fd, const struct iovec *iov, int count, off_t offset, int flags);
@@ -14,6 +13,9 @@ ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t offset, int f
 #endif
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
+#endif
+#ifndef STATX_TYPE
+#define STATX_TYPE 1U
 #endif
 #ifndef SYS_openat2
 #define SYS_openat2 437
@@ -81,7 +83,17 @@ static int kova_now_find(int parent, const char *path, int flags) {
         if (fd < 0) {
             if (errno == ENOENT || errno == ENOTDIR) return -1;
         } else {
-            struct statx st;
+            // Use the kernel layout directly: linux/stat.h can redefine libc's struct statx.
+            struct kova_statx {
+                uint32_t mask, blksize;
+                uint64_t stx_attributes;
+                uint32_t nlink, uid, gid;
+                uint16_t stx_mode, spare;
+                uint64_t rest[28];
+            } st;
+            _Static_assert(sizeof st == 256, "statx size");
+            _Static_assert(offsetof(struct kova_statx, stx_attributes) == 8, "statx attributes");
+            _Static_assert(offsetof(struct kova_statx, stx_mode) == 28, "statx mode");
             if (kova_now_local(fd) && syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_TYPE, &st) == 0 &&
                 !(st.stx_attributes & (0x800 | 0x100000)) && // STATX_ATTR_ENCRYPTED | STATX_ATTR_VERITY
                 (S_ISREG(st.stx_mode) || S_ISDIR(st.stx_mode))) return fd;
