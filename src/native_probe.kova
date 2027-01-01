@@ -399,7 +399,16 @@ fn (w: mut NativePipeline)->write_image(
                 "image\tseed=${needs_hash_seed(w.plan, m)} own_file=${reads_own_file(w.plan, m)} io=${backend}",
             )
         }
-        try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut bodies, mut out)
+        try w.native->emit_cleanups(
+            w.plan,
+            m,
+            targets,
+            cleanup,
+            pack,
+            w.stored,
+            mut bodies,
+            mut out,
+        )
         try w->compile_called_operators(m, settings, targets, pack, mut out)
         if w.native.ir == null {
             out->order_bodies(mut bodies)
@@ -612,18 +621,14 @@ fn (w: mut NativePipeline)->probe_units(
                 let count = u32(w.plan.key_count())
                 for nth in 0..<count {
                     let k: u32 = cells::turn(nth, count)
-                    let name: core::BindingName = w.native.bindings.name(
-                        core::BindingSpace.Private,
-                        w.plan.key_base() + u32(k),
-                    )
+                    let row: u32 = w.plan.key_base() + k
                     if (
                         pack != null
-                        && out->request_probe_pack(
-                            pack,
-                            core::KEY_SCOPE,
-                            w.native.bindings.text_of(name.spelling),
-                        )
+                        && w.native.request_pack(pack, core::BindingSpace.Private, row, mut out)
                     ) {
+                        continue
+                    }
+                    if w.keeps_binding(core::BindingSpace.Private, row) {
                         continue
                     }
                     let compiled: !NativeFault = w->compile_key(
@@ -634,10 +639,7 @@ fn (w: mut NativePipeline)->probe_units(
                         mut out,
                     )
                     if compiled.error != null {
-                        let key: String = w.native.bindings.key_of(
-                            core::BindingSpace.Private,
-                            w.plan.key_base() + u32(k),
-                        )
+                        let key: String = w.native.bindings.key_of(core::BindingSpace.Private, row)
                         note_hole(mut holes, out, own key, compiled.error.clone())
                     }
                 }
@@ -653,21 +655,21 @@ fn (w: mut NativePipeline)->probe_units(
                 )
                 for nth in 0..<u32(count) {
                     let row: u32 = first + cells::turn(nth, u32(count))
-                    let name: core::BindingName = w.native.bindings.name(
-                        core::BindingSpace.Private,
-                        row,
-                    )
-                    // They are listed by row.
-                    let next: ?core::DisplayJob
+                    // Advance past a display even when its code is kept.
+                    var at: ?usize = null
                     if display < displays {
-                        next = units.displays[usize(cells::turn(display, displays))]
-                    } else {
-                        next = null
+                        let i = usize(cells::turn(display, displays))
+                        if units.displays[i].row == row {
+                            at = i
+                            display += 1
+                        }
+                    }
+                    if w.keeps_binding(core::BindingSpace.Private, row) {
+                        continue
                     }
                     let compiled: !NativeFault
-                    if next != null && next.row == row {
-                        let job: core::DisplayJob = next
-                        display += 1
+                    if at != null {
+                        let job: core::DisplayJob = units.displays[at]
                         if pack != null && out->request_probe_pack(pack, job.scope, job.name) {
                             continue
                         }
@@ -676,9 +678,8 @@ fn (w: mut NativePipeline)->probe_units(
                         compiled = w->compile_value_recipe(m, targets, pack, row, mut out)
                     }
                     if compiled.error != null {
-                        let scope: String = String.over(w.native.bindings.text_of(name.scope))
-                        let spelling: String = String.over(w.native.bindings.text_of(name.spelling))
-                        note_hole(mut holes, out, "${scope}\t${spelling}", compiled.error.clone())
+                        let key: String = w.native.bindings.key_of(core::BindingSpace.Private, row)
+                        note_hole(mut holes, out, own key, compiled.error.clone())
                     }
                 }
             }
@@ -686,6 +687,10 @@ fn (w: mut NativePipeline)->probe_units(
                 let count: u32 = w.plan.witness_count()
                 for nth in 0..<count {
                     let k: u32 = cells::turn(nth, count)
+                    // The table pulls in its adapters by relocation.
+                    if w.keeps_binding(core::BindingSpace.Witnesses, k) {
+                        continue
+                    }
                     let compiled: !NativeFault = w->compile_witness(m, settings, pack, k, mut out)
                     if compiled.error != null {
                         let key: String = w.native.bindings.key_of(core::BindingSpace.Witnesses, k)
@@ -695,6 +700,15 @@ fn (w: mut NativePipeline)->probe_units(
             }
         }
     }
+}
+
+fn (w: NativePipeline).keeps_binding(space: core::BindingSpace, row: u32) bool {
+    if w.stored == null {
+        return false
+    }
+    let b: core::Bindings = w.native.bindings
+    let name: core::BindingName = b.name(space, row)
+    return w.stored.keeps(b.text_of(name.scope), b.text_of(name.spelling))
 }
 
 fn (w: mut NativePipeline)->probe_c_entry(
@@ -760,6 +774,11 @@ fn (w: mut NativePipeline)->probe_entries(
             if out->request_probe_pack(pack, "kova", spelling) {
                 continue
             }
+        }
+        // Operators still supply bodies for callers to inline. Other entries can have good code
+        // even when the checker needed the body.
+        if !job.dev_operator && w.keeps_binding(core::BindingSpace.Private, row) {
+            continue
         }
         let gap: ?core::PlanGap = gaps.get(job.function)
         let admitted: !NativeFault = private_admission(
