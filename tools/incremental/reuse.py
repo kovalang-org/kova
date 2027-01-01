@@ -532,6 +532,9 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     read = most_read(reused.report)
     if os.environ.get('KOVA_LANE_BOUND') and read > (50 if command == 'check' else 100):
         wrong.append(f'the looks at one edit may read as much as the program has together: they read {read}%')
+    # The link count includes a slice discarded before a clean retry.
+    if edit.looks and command == 'build' and THROWN in reused.report:
+        wrong.append('the C checks discarded the slice and forced a clean build')
     looks = 1 + len(re.findall(r'^reuse: round ', reused.report, re.M))
     if edit.looks and command != 'check' and not a_builds and (looks > edit.looks or not counts['linked']):
         wrong.append(f'a slice must have all that is to be made by look {edit.looks} and link the rest: it took {looks}')
@@ -1596,6 +1599,23 @@ def callback():
     yield Program('thread-bound callback', bound, [Edit('beside the call', replaced(bound, ('src/result.kova', '+ 1', '+ 2')))], must_build=True)
 
 
+def changed_side():
+    # The reader sees enumerators, so removing A doesn't change the declarations. The C compiler
+    # expands each checked name twice. Without A's assertion it reads B as zero, not one: neither
+    # keeping the old checks nor checking just the edited file would report the disagreement.
+    call = 'src/call.kova'
+    files = {'kova.toml': 'name = "app"\nversion = "0.1.0"\n',
+             'c.h': 'enum { A = 0, B = 1 };\n#ifndef __ARO_EMULATE__\n#define A (__COUNTER__ / 2)\n#define B (__COUNTER__ / 2)\n#endif\n'
+                    'static inline int first(void) { return 1; }\nstatic inline int next(void) { return 2; }\n',
+             call: 'import c\n\n#c(never_blocks)\nfn value() i32 {\n    return c::first() + i32(c::A)\n}\n',
+             'src/other.kova': 'import c\n\nfn other() i32 {\n    return i32(c::B)\n}\n',
+             'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${value() + other()}\\n", io)\n}\n'}
+    return Program('changed C checks', files, [
+        Edit('add a wrapper', replaced(files, (call, 'c::first()', 'c::first() + c::next()')), sliced=True, looks=1),
+        Edit('an omitted check now fails', replaced(files, (call, ' + i32(c::A)', ''))),
+    ], must_build=True)
+
+
 def threaded_sites():
     """Only kept code calls the large marked function. The other site leaves the image on the second edit."""
     call, result = 'src/call.kova', 'src/result.kova'
@@ -1786,6 +1806,7 @@ def directed(kova, **_):
     edits = [Edit(key, wire_programs.sources({key})) for key in ('import4', 'read5', 'write0', 'alias', 'module', 'field', 'key2')]
     edits.append(Edit('a default', replaced(files, ('src/leaf/leaf.kova', 'a: u32 = 1', 'a: u32 = 9'))))
     yield Program('wire', files, edits, must_build=True)
+    yield changed_side()
     yield threaded_sites()
     yield marked_for_code()
     yield dropped_hash()
@@ -1808,6 +1829,7 @@ def written(kova, commands=('check',), **_):
     yield large_file()
     yield named_by_edited()
     yield from callback()
+    yield changed_side()
     yield threaded_sites()
     yield marked_for_code()
     yield passes()

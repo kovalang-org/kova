@@ -98,7 +98,7 @@ After an edit of a C header all code is made again. The same if headers are look
 
 A relative `#include` through `..` from a local header ties the read to its checkout even if it stays in the package. The reader reports only that the read cannot move, just as for a local `#include_next` whose search may have skipped every directory. The list of files cannot tell the two apart. The compiler keeps `kova_cread.h` beside `reader.h` so its own builds can share code.
 
-A body that calls C can be kept, even if it imports a wrapper from a header’s side file or takes its address. The side file must still match in full. The index records direct C calls even in a build, so a later check can prove a `#c` mark without the body. For the I/O note the slice reads the heads of `#c(thread_bound)` functions in declaration order. Their names and places are current even when only kept code calls them. Only sites in the finished image count. Generic instances still need their bodies: their order depends on discovery.
+A body that calls C can be kept, even if it imports a wrapper from a header’s side file or takes its address. The header declarations must still match. The package’s side file can change: the slice writes it in full and the object cache checks that new text. The index records direct C calls even in a build, so a later check can prove a `#c` mark without the body. For the I/O note the slice reads the heads of `#c(thread_bound)` functions in declaration order. Their names and places are current even when only kept code calls them. Only sites in the finished image count. Generic instances still need their bodies: their order depends on discovery.
 
 The adapter that lets a C function call back into the program takes its name from the header, the C prototype and the target, not from a slot in the image. Its code goes with the target's declaration and place: these give the private signature and the checks on entry. Only taking the address makes the adapter, so if it goes stale so does the code that takes the address. A new use reads the target whole: the entry checks need parameter names, which the calling convention alone leaves out.
 
@@ -109,7 +109,7 @@ The adapter that lets a C function call back into the program takes its name fro
 | What a header defines, a clash of two, names it takes from generated code | the headers' tables | no such program keeps code; if an edit brings one, a clean build tells |
 | Which header's object is linked | whether the image imports a wrapper of it, or it defines something | the first alone, from the finished image including imports in kept code |
 | The wrappers in that object | those that the image imports; others are `static inline`, so in no object | the same |
-| Whether the C compiler agrees with the reader: assertions, and wrappers that compile | the side file | for a package, the same bytes, checked against today’s inputs; otherwise a whole build |
+| Whether the C compiler agrees with the reader: assertions, and wrappers that compile | the side file | for the same packages, today’s complete side files checked against today’s inputs; otherwise a whole build |
 | `std`'s C and the runtime | what the image imports, and the package's C objects | the same |
 | Errors and their places | all of the above | a clean build: whatever the C compiler or the link refuses with kept code in the image is thrown away, unprinted |
 

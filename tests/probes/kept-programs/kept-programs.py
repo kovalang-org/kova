@@ -1132,12 +1132,74 @@ def record_checks():
         same.state('restore import and wrapper', on, flags)
 
 
+class SideChecks(Same):
+    """Compare even the checks that leave no bytes in the object, including a refused slice's."""
+
+    def __init__(self, app):
+        super().__init__(app, ('build',))
+        driver = app.parent / (app.name + '-cc')
+        write(driver, '''#!/bin/sh
+case " $* " in
+    *" -c c.h.check.c "*) cat c.h.check.c >> "$0.sides"; printf '\\0' >> "$0.sides";;
+esac
+exec cc "$@"
+''')
+        driver.chmod(0o755)
+        self.driver = str(driver)
+
+    def state(self, what, env, fails=False, keep=False):
+        sides = Path(self.driver + '.sides')
+        sides.unlink(missing_ok=True)
+        if keep:
+            # Capture the first build after the edit, not just the unchanged builds that follow.
+            report = run(self.app, 'build', env=env | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
+            assert re.search(r'reuse: linked [1-9]', report) and 'clean build' not in report, report
+        super().state(what, env, fails=fails)
+        if not fails and what != 'no C':
+            assert sides.exists(), what
+        if sides.exists():
+            texts = sides.read_bytes().split(b'\0')[:-1]
+            assert len(texts) >= 2 and all(text == texts[0] for text in texts), (what, texts)
+
+
+def changed_calls():
+    app = package(work / 'calls')
+    same = SideChecks(app)
+    on = {'XDG_CACHE_HOME': str(work / 'calls-cache'), 'CC': same.driver}
+    body = app / 'src/limit/limit.kova'
+    main = app / 'src/big.kova'
+    write(main, main.read_text().replace('import big::part0', 'import big::limit\nimport big::part0').replace('var sum: u32 = 0', 'var sum: u32 = limit::limit()'))
+    write(body, 'pub fn limit() u32 {\n    return 0\n}\n')
+    same.state('no C', on)
+    write(app / 'c.h', 'static inline int one(void) { return 1; }\nstatic inline int two(void) { return 2; }\n'
+          'static inline int visit(int (*f)(void *), void *ctx) { return f(ctx); }\n')
+    first = 'import c\n\n#c(never_blocks)\npub fn limit() u32 {\n    return u32(c::one())\n}\n'
+    write(body, first)
+    same.state('first import and call', on)
+    # A retry after a change of link kind needn't leave an index. Start from a known C build.
+    on['XDG_CACHE_HOME'] = str(work / 'wrappers-cache')
+    run(app, 'build', env=on)
+    write(body, first.replace('one()', 'one(1)'))
+    same.state('bad argument', on, fails=True)
+    write(body, first.replace('one()', 'absent()'))
+    same.state('no such name', on, fails=True)
+    write(body, first.replace('one()', 'one() + c::two()'))
+    same.state('another wrapper', on, keep=True)
+    write(body, first)
+    same.state('last use removed', on, keep=True)
+    write(body.with_name('other.kova'), first.replace('limit', 'other'))
+    same.state('already used in another file', on)
+    write(body, first.replace('#c(never_blocks)', 'struct Count {\n    n: i32 = 2,\n}\n\nc fn read(count: Count) i32 {\n    return count.n\n}\n\n#c(never_blocks)')
+          .replace('return u32(c::one())', 'let count = Count{ .. }\n    return u32(c::visit(read, count))'))
+    same.state('new callback beside an omitted wrapper', on)
+
+
 def changed_checks():
     """Removing an assertion can change a wrapper or make a later assertion fail."""
     app = package(work / 'checks', c=True)
-    on = {'XDG_CACHE_HOME': str(work / 'checks-cache')}
+    same = SideChecks(app)
+    on = {'XDG_CACHE_HOME': str(work / 'checks-cache'), 'CC': same.driver}
     header, body = app / 'c.h', app / 'src/limit/limit.kova'
-    same = Same(app, ('build',))
     write(header, header.read_text() + '#define other_b b\nstatic inline int extra(void) { return 1; }\n'
           '#ifndef __ARO_EMULATE__\n#define extra() __LINE__\n#endif\n')
     write(body, 'import c\n\nfn make() c::pair {\n    var p = c::pair.zero()\n    p.b = c::LIMIT\n    return p\n}\n\n'
@@ -1199,6 +1261,7 @@ def c_side():
     flag, edit = {'CC': 'cc -DFLAG'}, {body: module(3, 5)}
     # Of each program, its steps: the files that change, the environment, and whether a build fails.
     programs = {
+        'macro-from-flag': [({c: fine + '#ifdef FLAG\n#undef LIMIT\n#define LIMIT 9\n#endif\n'}, {}, False), (edit, flag, True), ({}, {}, False)],
         'a-flag': [({c: '#ifdef FLAG\n#define LIMIT 8\n#else\n#define LIMIT 7\n#endif\n'}, {}, False), ({}, flag, True), (edit, flag, True),
                    ({}, {}, False), ({body: module(3)}, {}, False)],
         'a-compiler-replaced': [({c: '#ifdef FLAG\n#define LIMIT 8\n#else\n#define LIMIT 7\n#endif\n', '../cc': '#!/bin/sh\nexec cc "$@"\n'}, {'CC': '../cc'}, False),
@@ -1264,7 +1327,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (large_file, slice_work, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
-         'embed': (embeds,), 'linker': (linker, mapped_inputs), 'shared': (shared_checks, record_checks), 'c-side': (edited_side, changed_checks, c_side),
+         'embed': (embeds,), 'linker': (linker, mapped_inputs), 'shared': (shared_checks, record_checks), 'c-side': (edited_side, changed_checks, changed_calls, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()
