@@ -201,12 +201,17 @@ fn reusable_panic(panicked: ?String) bool {
 }
 
 fn host_dependent(name: String) bool {
-    return (
-        name == "kova_native_debug_ref"
-        || name == "kova_native_fmt_pointer"
-        || name == "kova_native_has_popcnt"
-        || name == "kova_native_has_pclmul"
-    )
+    return name == "kova_native_debug_ref" || name == "kova_native_fmt_pointer"
+}
+
+fn processor_digest(fragment: store::Key, answer: bool) store::Key {
+    var b = store::KeyBuilder.new(fragment, "test cpu", "1")
+    if answer {
+        b->add("yes")
+    } else {
+        b->add("no")
+    }
+    return b.finish()
 }
 
 struct TestLibrary {
@@ -412,13 +417,36 @@ fn TestCache.pin(
     published: bool,
     io: std::Io,
 ) ?TestCache {
-    var libraries = List<TestLibrary>.new()
-    let links: ?reach::Links = links_of(code, graph, raw, bin, mut libraries)
-    if links == null {
-        return null
-    }
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(runtime)
     if file.error != null || !file.initial.regular() || file.descriptor() <= 2 {
+        return null
+    }
+    // A query already loads the runtime by path on macOS. Watch for swaps from here on.
+    var dirs = List<TestDirectory>.new()
+    if !host::runs_on_linux() {
+        let deepest: String
+        if graph.std_c.len() == 0 {
+            deepest = runtime
+        } else {
+            deepest = host::std_path(bin, graph.std_c[0].module, host::running_target().os)
+        }
+        let checked_dirs: ?List<TestDirectory> = test_directories(bin, deepest)
+        if checked_dirs == null {
+            return null
+        }
+        dirs = own checked_dirs
+    }
+    var libraries = List<TestLibrary>.new()
+    let links: ?reach::Links = links_of(
+        code,
+        graph,
+        raw,
+        bin,
+        file.descriptor(),
+        backend,
+        mut libraries,
+    )
+    if links == null {
         return null
     }
     var base = store::KeyBuilder.new(build, "test pass", "6")
@@ -446,20 +474,6 @@ fn TestCache.pin(
         return null
     }
     let passes = Passes.open(blobs, build, name, shard, io)
-    var dirs = List<TestDirectory>.new()
-    if !host::runs_on_linux() {
-        let deepest: String
-        if libraries.len() == 0 {
-            deepest = runtime
-        } else {
-            deepest = libraries[0].path
-        }
-        let checked_dirs: ?List<TestDirectory> = test_directories(bin, deepest)
-        if checked_dirs == null {
-            return null
-        }
-        dirs = own checked_dirs
-    }
     let cache = TestCache{
         blobs: own blobs,
         passes: own passes,
@@ -519,6 +533,11 @@ fn (cache: own TestCache).close(io: std::Io) {
     ) {}
 }
 
+// Remember an unavailable query too: a missing runtime must not cost a launch per caller.
+struct ProcessorAnswer {
+    value: ?bool,
+}
+
 // What a pass rests on, by fragment. A test that leads to foreign C, to a runtime function that
 // shows something of the host, or to a raw pointer keeps none.
 fn links_of(
@@ -526,9 +545,12 @@ fn links_of(
     graph: hosted::TestGraph,
     raw: []bool,
     bin: String,
+    runtime: i32,
+    backend: host::IoBackend,
     libraries: mut List<TestLibrary>,
 ) ?reach::Links {
     var links = reach::Links{ .. }
+    var answers = Map<String, ProcessorAnswer>.new()
     for i, foreign in graph.foreign {
         let digest: ?[32]u8 = code.rows.saved_digest(i)
         if digest != null {
@@ -542,7 +564,22 @@ fn links_of(
         }
         var refused: bool = foreign || raw[i]
         for symbol in graph.runtime_of(i) {
-            refused = refused || host_dependent(String.over(code.bytes(symbol)))
+            let name: String = String.over(code.bytes(symbol))
+            refused = refused || host_dependent(name)
+            // The fragment already names the query. Only its answer can vary across hosts.
+            if !refused && name.starts_with("kova_native_has_") {
+                var answer: ?ProcessorAnswer = answers.get(name)
+                if answer == null {
+                    let value: ?bool = hosted::processor_answer(runtime, backend, name)
+                    answer = ProcessorAnswer{ value: value }
+                    answers->put(name.clone(), answer)
+                }
+                if answer.value == null {
+                    refused = true
+                } else {
+                    links.digests[i] = processor_digest(links.digests[i], answer.value)
+                }
+            }
         }
         links.refused->push(refused)
         for callee in graph.callees_of(i) {

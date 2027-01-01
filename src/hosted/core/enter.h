@@ -2,6 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+bool kovac_hosted_cpu(uint64_t address) {
+    return ((bool (KOVA_ABI *)(void))(uintptr_t)address)();
+}
+
 void kovac_hosted_register_table(uint64_t handle, uint64_t at, uint64_t size) {
     void (KOVA_ABI *reg)(const unsigned char *, size_t) = (void (KOVA_ABI *)(const unsigned char *, size_t))kovac_hosted_find(handle, "kova_pc_register");
     if (reg != NULL && size != 0) reg((const unsigned char *)(uintptr_t)at, size);

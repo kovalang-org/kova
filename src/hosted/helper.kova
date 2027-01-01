@@ -93,6 +93,65 @@ pub fn native_helper(args: []String) u8 {
     return frame[0]
 }
 
+// Distinct from normal success, startup failure and the helper's refusal (125).
+const CPU_NO: u8 = 80
+const CPU_YES: u8 = 81
+
+// Ask once per distinct query, before deciding which tests to launch. The helper sees the CPU after
+// exec (including under emulation) and keeps the shared runtime's heap out of the compiler.
+pub fn processor_answer(fd: i32, backend: host::IoBackend, name: String) ?bool {
+    var how = host::Spawn{ .. }
+    if host::runs_on_linux() {
+        how.keep->push(fd)
+    }
+    let mode: String = host::Runtime.Dev.name(backend)
+    let started: host::Child!host::SystemError = host::Child.start_self(
+        [HELPER_ARGV0, HELPER_FLAG, name, "${fd}", mode],
+        how,
+    )
+    if started.error != null {
+        return null
+    }
+    var child: host::Child = own started
+    let term: host::Term!host::SystemError = child->wait()
+    if term.error != null {
+        return null
+    }
+    if term == host::Term.Exited{ code: u32(CPU_NO) } {
+        return false
+    }
+    if term == host::Term.Exited{ code: u32(CPU_YES) } {
+        return true
+    }
+    return null
+}
+
+#c(thread_bound)
+fn answer_query(name: String, fd: i32, mode: String) u8 {
+    var pinned: ?i32 = null
+    if host::runs_on_linux() {
+        pinned = fd
+    }
+    var backend = host::IoBackend.Auto
+    if mode == host::Runtime.Dev.name(host::IoBackend.Threads) {
+        backend = host::IoBackend.Threads
+    } else if mode != host::Runtime.Dev.name(backend) {
+        return 125
+    }
+    let rt: ?Runtime = open_runtime(image::RuntimeMode.Dev, backend, false, pinned)
+    if rt == null {
+        return 125
+    }
+    let at: u64 = symbol(rt.library(), name)
+    if at == 0 || !in_code(at) {
+        return 125
+    }
+    if c::kovac_hosted_cpu(at) {
+        return CPU_YES
+    }
+    return CPU_NO
+}
+
 // The helper's whole life. A command line that isn't one exits with status 125 and touches no
 // descriptor of the caller's: the flag alone on an ordinary command line must not write to one. No
 // environment variable dispatches here.
@@ -101,6 +160,9 @@ pub fn helper_main(args: []String) u8 {
         return 125
     }
     let fd: ?i32 = helper_fd(args[3])
+    if fd != null && args.len() == 5 && args[2].starts_with("kova_native_has_") {
+        return answer_query(args[2], fd, args[4])
+    }
     let report: ?i32 = helper_fd(args[4])
     if fd == null || report == null || fd == report {
         return 125

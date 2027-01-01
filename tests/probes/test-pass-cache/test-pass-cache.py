@@ -442,6 +442,32 @@ done
 exit 0
 ''')
     pins = dict(cwd='pins', exe=install, **live)
+    if os.uname().machine == 'x86_64':
+        env.pop('TEST_POPCNT', None)
+        # Model a CPU that changes after exec. The compiler always sees false. The helper
+        # sees either answer, with the same runtime bytes and a query through a function value.
+        shim = put('cpu.c', '''#include <stdlib.h>
+#include <string.h>
+extern char *program_invocation_name;
+_Bool kova_native_has_popcnt(void) {
+    return strcmp(program_invocation_name, "kova:exec-helper") == 0 && getenv("TEST_POPCNT") != NULL;
+}
+''')
+        put('pins/cpu.test.kova', '''import std::cpu::x86_64
+import std::testing
+
+test "query" {
+    let ask: fn() bool = x86_64::has_popcnt
+    testing::expect(!ask())
+}
+
+test "unrelated" {}
+''')
+        subprocess.run(['cc', '-shared', '-fPIC', shim, '-Wl,--no-as-needed', bin_dir / rel_runtime, '-o', runtime], check=True)
+        verdicts(run('cpu.test.kova', **pins), query='pass', unrelated='pass')
+        verdicts(run('cpu.test.kova', **pins), query='cached', unrelated='cached')
+        verdicts(run('cpu.test.kova', status=1, TEST_POPCNT='1', **pins), query='FAIL', unrelated='cached')
+        shutil.copyfile(bin_dir / rel_runtime, runtime)
     for flags in ((), ('--no-cache',)):
         missing = run('pins.test.kova', '--name=pinned', *flags, status=1, **pins)
         assert 'kova-runtime/std/math.so' in missing and 'reinstall Kova' in missing, missing

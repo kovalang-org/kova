@@ -27,6 +27,8 @@ void kovac_hosted_unmap(uint64_t base, uint64_t size);
 // The resolved executable path, into `out`; its length, 0 where it has
 // none, `out_len` or more where it didn't fit.
 size_t kovac_hosted_exe(uint8_t *out, size_t out_len);
+// Call a runtime CPU query at its resolved address.
+bool kovac_hosted_cpu(uint64_t address);
 // `dlopen` of `path` with every symbol bound now: its handle, 0 where it didn't open.
 uint64_t kovac_hosted_open(const uint8_t *path, size_t path_len);
 // `dlsym` of `name` in `handle`: its address, 0 where it has none.
