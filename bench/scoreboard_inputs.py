@@ -12,7 +12,7 @@ from statistics import geometric_mean, median
 import subprocess as sp
 
 from build_job import logged_failure
-from common import ROOT, capture, values
+from common import ROOT, capture, chosen, values
 import frontend_row
 from loc.generate import generate
 from lox.oracle import lox_signature
@@ -195,6 +195,123 @@ def packages():
     yield BENCH / 'lox/kova', 'lox', LOX_ROWS
     yield BENCH / 'loc/kova', 'loc', [f'loc/{case}' for case in LOC]
     yield BENCH / 'text_walks/kova', 'text_walks', [f'text_walks/{mode}' for mode in TEXT_WORK]
+
+
+# Compare sources, not times. Each entry describes a port relative to Kova (README: How ports are written).
+CGR = 'c-handwritten go rust'
+HEADLINE_PORTS = CGR + ' cpp zig-port blood'
+PORTS = {}
+
+
+def mark(keys, lanes, work, why):
+    for key in keys.split():
+        for lane in lanes.split():
+            PORTS.setdefault(key, {})[lane] = dict(work=work, why=why)
+
+
+mark('sort-main', CGR + ' blood', 'same', 'grow records, library sort by score then id')
+mark('sort-main', 'cpp zig-port', 'different', 'allocate for all records up front')
+mark('map-main', HEADLINE_PORTS, 'same', 'grow u64 map, probe, delete and revisit')
+mark('lru-main', CGR + ' cpp zig-port', 'different', 'indices instead of generational handles')
+mark('lru-main', 'blood', 'same', 'reserved cache with slot keys')
+mark('trees-main', 'rust blood', 'same', 'box each child')
+mark('trees-main', 'c-handwritten cpp go zig-port', 'different', 'allocate the root too, nullable links')
+mark('sieve-main', CGR + ' blood', 'same', 'boolean array, start at p squared')
+mark('sieve-main', 'cpp zig-port', 'different', 'packed bits instead of bytes')
+mark('raytrace-main', HEADLINE_PORTS, 'same', 'linear nearest sphere search and scatter')
+mark('nbody-main', HEADLINE_PORTS, 'same', 'five bodies, pair kicks then drift')
+mark('spectralnorm-main', 'cpp go rust zig-port blood', 'same', 'power iteration with word-sized indices')
+mark('spectralnorm-main', 'c-handwritten', 'different', '32-bit denominator arithmetic')
+mark('mandelbrot-main', HEADLINE_PORTS, 'same', 'pack and write one bitmap row at a time')
+mark('json-main', 'go rust', 'different', 'object maps instead of member lists')
+mark('regex_logs-main', 'go rust', 'different', 'borrow captured paths instead of cloning')
+mark(' '.join(LOX_ROWS), 'go', 'different', 'pointer environments and runtime GC')
+mark(' '.join(LOX_ROWS), 'rust', 'different', 'reference-counted declarations')
+mark(' '.join(f'loc/{case}' for case in LOC), 'go rust', 'same', 'queued walker and whole-file workers')
+mark(frontend_row.ROW, 'zig', 'different', 'arena and no token clone')
+mark('byte_hash/order byte_hash/shifts', CGR, 'same', 'four u64 accumulators, matching load method')
+mark('int_loops/sum int_loops/dot int_loops/prefix', CGR, 'same', 'i64 accumulation over slices')
+mark('int_loops/histogram', CGR, 'same', '256 u32 counters')
+mark('int_loops/adler', CGR, 'same', 'u32 sums reduced every 5552 bytes')
+mark('index_loops/edit', CGR, 'same', 'two word-sized rows')
+mark('index_loops/life', CGR, 'same', 'two byte grids')
+mark('index_loops/bfs', CGR, 'same', 'u32 adjacency arrays and FIFO')
+mark('ownership_churn/nested', CGR, 'same', 'copy key and four strings per entry')
+mark('ownership_churn/records', CGR, 'same', 'five layers returning records by value')
+mark('math_fns/blackscholes math_fns/softmax math_fns/trig', CGR, 'same', 'matching f64 formulas and math calls')
+mark('wide_ints/mulhash', CGR, 'same', 'xor both halves of wide product')
+mark('wide_ints/pidigits', CGR, 'different', '64-bit instead of 32-bit limbs')
+mark('num_text/prices num_text/roundtrip', 'go rust', 'same', 'short decimal and bit check')
+mark('num_text/prices num_text/roundtrip', 'c-handwritten', 'different', 'parallel arrays and 17-digit precision')
+mark('string_keys/count', 'c-handwritten rust', 'same', 'copy missed keys into map')
+mark('string_keys/count', 'go', 'different', 'index into separate counts')
+mark('string_keys/sort', CGR, 'same', 'library sort of word and count entries')
+mark('output_volume/fasta output_volume/lines', CGR, 'same', 'buffered line writes')
+mark('output_volume/print', 'go rust', 'same', 'print each line directly')
+mark('output_volume/print', 'c-handwritten', 'different', 'stdout block buffering')
+mark('unicode_text/fold', 'go', 'same', 'case fold each line')
+mark('unicode_text/fold', 'rust', 'different', 'lowercase instead of fold, separate checksum')
+mark('unicode_text/graphemes', 'go rust', 'same', 'count clusters per line')
+mark('unicode_text/width', 'rust', 'same', 'measure then truncate')
+mark('unicode_text/width', 'go', 'different', 'combined width and truncation pass')
+mark('concurrency/pingpong', 'go rust', 'same', 'two unbuffered channels')
+mark('concurrency/mapreduce concurrency/lock', 'go rust', 'same', 'one worker per CPU')
+mark('concurrency/spawn', 'go', 'same', 'join groups of lightweight tasks')
+mark('concurrency/spawn', 'rust', 'excluded', 'OS threads, no lightweight task port')
+mark('startup/hello', CGR, 'same', 'print one greeting')
+mark('startup/cli', 'go rust', 'same', 'read whole file and count twice')
+mark('startup/cli', 'c-handwritten', 'different', 'stream lines and count once')
+
+KERNELS = {key for name in ('byte_hash', 'int_loops', 'index_loops') for key in STANDALONE_PACKAGES[name]}
+KERNELS.update(('wide_ints/mulhash', 'ownership_churn/records'))
+
+
+def port_summary(data):
+    """Use the marks saved with the samples; old receipts still render as published."""
+    conf, prep = data['config'], data['prepare']
+    if conf.get('smoke') or conf.get('pair'):
+        return []
+    headline = conf.get('headline')
+    metric = 'wall_ns' if headline else 'cpu_us'
+    groups = {'Ordinary': {}, 'Same work': {}}
+    for key, result in data['results'].items():
+        row = prep['rows'][key]
+        if not row.get('ports'):
+            continue
+        program = row['package']
+        cached = prep['packages'][program].get('cached', {})
+        native = chosen(result, 'native', conf['reps'])
+        if not native or (base := median(values(native, metric))) <= 0:
+            continue
+        for lane, mark in row['ports'].items():
+            if mark['work'] == 'excluded':
+                continue
+            samples = cached[lane][key]['samples'] if lane in cached else chosen(result, lane, conf['reps'])
+            if not samples or (other := median(values(samples, metric))) <= 0:
+                continue
+            if not headline and not row['kernel']:
+                groups['Ordinary'].setdefault(lane, {}).setdefault(program, []).append(other / base)
+            same = groups['Same work'].setdefault(lane, {})
+            if mark['work'] == 'same':
+                same.setdefault(program, []).append(other / base)
+    lines = []
+    for label, lanes in groups.items():
+        scores = []
+        for lane, programs in lanes.items():
+            name = {'c-handwritten': 'C', 'go': 'Go', 'rust': 'Rust'}.get(lane, lane_name(lane))
+            if not programs:
+                scores.append(f'{name} — (0)')
+                continue
+            rows = [r for ratios in programs.values() for r in ratios]
+            by_program = geometric_mean(geometric_mean(ratios) for ratios in programs.values())
+            if headline:  # One row per program. The ordinary figures already lead the headline.
+                scores.append(f'{name} {by_program:.2f}× ({len(rows)})')
+            else:
+                scores.append(f'{name} {by_program:.3f}× ({len(programs)}) / {geometric_mean(rows):.3f}× ({len(rows)})')
+        if scores:
+            unit = 'wall time, rows' if headline else 'CPU time, per program / per row'
+            lines.append(f'{label} relative to Kova ({unit}, counts in parentheses): ' + '; '.join(scores) + '.')
+    return lines
 
 
 def release_cpu_summary(pairs):

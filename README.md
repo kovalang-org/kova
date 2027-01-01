@@ -180,7 +180,7 @@ For methodology and reproduction steps, see [SWARM-HEADLINE.md](bench/results/SW
 
 ### Runtime Performance
 
-This benchmark takes the geometric mean across 9 workloads run on one CPU (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), all written as idiomatic code using only the standard library *without* any fine tuning.
+This benchmark takes the geometric mean across 9 workloads run on one CPU (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), all written as idiomatic code using only the standard library. Where a language has two ordinary ways to write something, its program may use the faster one.
 
 | | Kova | C | C++ | Rust | Zig | Go | Blood |
 | --- | --- | --- | --- | --- | --- | --- | --- |

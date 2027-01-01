@@ -136,18 +136,21 @@ To add a workload, put its package and any measured ports in one directory. For 
 
 ## How ports are written
 
-A port answers one question: how fast is this program when a competent programmer writes it the ordinary way in that language? Every lane, Kova's included, follows these rules:
+How fast is this program when a competent programmer writes it the ordinary way in that language? Give every language, including Kova, the same specification and examples. Before anyone sees times across languages, someone fluent in each language checks its port once. Record the algorithm, integer widths, copies, buffer sizes and writes, library calls, threads and safety checks. That is the whole tuning budget.
 
 1. The workload fixes the task, not the implementation: the input, what is computed and the output, which every lane must print exactly. If a port cannot perform the same operation (for example, Rust lowercases rather than folding in the Unicode row), document the difference and check its own output. Where a workload names an algorithm (the Benchmarks Game rows, the ray tracer's book), that algorithm is part of the task.
 2. Use the standard library, built by the toolchain's ordinary release build. The documented exceptions for JSON, regular expressions and Unicode pin widely used libraries for operations the standard library lacks. No tuning flags, garbage-collector or allocator settings. The only settings every lane shares are the ones the task needs: baseline x86-64, and no fused multiply-add where the output must match bit for bit.
 3. The standard library's obvious tool for the job: its sort, its hash map, its growable array. Where it has none (C), the textbook version: `qsort`, a plain open-addressing table.
-4. A line is written as a fluent reviewer would ask for it in an ordinary code review. Speed alone is no reason: no `unsafe`, intrinsics, SIMD, manual unrolling, custom allocators or branch hints, unless they are the language's ordinary way to do the job.
-5. Where two forms are equally ordinary (Rust's `sort_by_key` and `sort_unstable_by_key` on a total order), the port takes the one that is faster in its own language, never the one that flatters Kova.
-6. Kova's programs follow its own guides ([docs/overview.md](../docs/overview.md)) the same way: the types and recipes they name, nothing tuned.
+4. Where two forms are equally ordinary, take the faster one in that language, never the one that flatters Kova. No `unsafe`, intrinsics, SIMD, manual unrolling, custom allocators or branch hints unless that is the ordinary way to do the job. Use default buffers or agree on a size before timing.
+5. Freeze the port after that check. Fix rule violations, but never rewrite ordinary code for speed. Slow ordinary Kova is a compiler or library bug. Report programs supplied by others separately; they never enter our averages.
 
 In C++ and Zig, rule 2 reads as follows. C++ ports are C++20 with libstdc++, built with the C ports' Clang flags; libstdc++'s assertions (`_GLIBCXX_ASSERTIONS`) stay off, as in an ordinary release build, so C++, like C, checks nothing at run time. Zig ports build with `zig build -Doptimize=ReleaseSafe -Dcpu=baseline`: the release mode that keeps Zig's runtime checks, as Kova's release builds keep Kova's. A Zig program chooses its allocator; the ports name `std.heap.smp_allocator`, the one Zig hands `main` in an optimised build without the C library, because in a safe build it hands `main` a leak-checking debug allocator instead. Zig doesn't fuse multiply and add unless asked, so it needs no flag for that.
 
-Someone fluent in the language reviews a port once against these rules; then it is frozen. It changes when a line breaks a rule, not when a faster version exists: the fastest possible program is a different benchmark (the Benchmarks Game's), and the headline measures ordinary code. The headline is a geometric mean over nine rows, so one row far from the others moves it: such a row is a real property of the ordinary code in that language, and each figure's count of rows won and lost shows how the rows are spread.
+Mark each pair from the sources in [`scoreboard_inputs.py`](scoreboard_inputs.py), never from the times. **Same work** means the same main algorithm, data layout and operations at the library boundary. Library internals and built-in checks may differ. **Different** means ordinary code that does different work. **Excluded** means no comparable port. Only the first two count as ordinary.
+
+Loops written to isolate loads, indexing, arithmetic or value returns are compiler tests: `byte_hash`, `int_loops`, `index_loops`, `wide_ints/mulhash` and `ownership_churn/records`. Show them and count them for same work, not for ordinary programs. Neither filter changes which rows run.
+
+Divide each language’s median time by Kova’s. Give each row one vote (geometric mean of the ratios) and each program one vote (geometric mean within programs, then across them). The nine headline programs have one row each, so the votes agree. The geometric mean lets 2× and 0.5× cancel, but one extreme row still moves the headline.
 
 ## Frozen C reference
 

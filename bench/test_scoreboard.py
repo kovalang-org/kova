@@ -88,6 +88,29 @@ class CoreLLVMTest(unittest.TestCase):
 
 
 class ScoreboardTest(unittest.TestCase):
+    def test_every_port_has_a_work_mark(self):
+        for _, name, keys in inputs.packages():
+            lanes = {lane for lane in (*board.headline_summary.LANES[1:], 'zig') if inputs.reference_source(name, lane)}
+            for key in keys:
+                self.assertEqual(set(inputs.PORTS.get(key, {})), lanes, key)
+
+    def test_port_scores_filter_work_not_winners(self):
+        # One program with two inputs, one different port, one loop and one excluded port.
+        times = {'loc/5000': 1, 'loc/200000': 4, 'lru-main': 8, 'int_loops/sum': 16, 'concurrency/spawn': 32}
+        rows, results = {}, {}
+        for _, name, keys in inputs.packages():
+            for key in keys:
+                if key not in times:
+                    continue
+                rows[key] = dict(package=name, ports=inputs.PORTS[key], kernel=key in inputs.KERNELS)
+                results[key] = dict(errors={}, spread=[{}], samples=[
+                    dict(lane=lane, series=0, round=0, cpu_us=t) for lane, t in [('native', 2), ('rust', times[key])]])
+        data = dict(config=dict(reps=1), results=results,
+                    prepare=dict(rows=rows, packages={row['package']: {} for row in rows.values()}))
+        ordinary, same = inputs.port_summary(data)
+        self.assertIn('Rust 2.000× (2) / 1.587× (3)', ordinary)
+        self.assertIn('Rust 2.828× (2) / 2.000× (3)', same)
+
     def test_hold_tests_wraps_only_timing(self):
         for opts in ([], ['--hold-tests']):
             with self.subTest(opts=opts), TemporaryDirectory() as d:

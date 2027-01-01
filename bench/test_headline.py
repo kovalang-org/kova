@@ -171,6 +171,22 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('2.55×', wall)
         self.assertIn('1.27×', cpu)
 
+    def test_same_work_counts_only_complete_pairs_in_a_partial_run(self):
+        data = receipt()
+        for key, row in data['prepare']['rows'].items():
+            row['ports'] = headline.inputs.PORTS[key]
+        del data['results']['nbody-main']
+        result = data['results']['sort-main']
+        result['errors']['go'] = 'failed'
+        for sample in result['samples']:
+            if sample['lane'] == 'rust':
+                sample['lane'] = 'cpp'
+            if sample['lane'] == 'c-handwritten':
+                sample['wall_ns'] *= 2
+        # Rust is missing, Go failed and C++ reserves its records up front.
+        self.assertEqual(headline.inputs.port_summary(data), [
+            'Same work relative to Kova (wall time, rows, counts in parentheses): C 2.00× (1); C++ — (0).'])
+
     def test_six_lanes_render_from_the_receipts_own_list(self):
         # A receipt without `lanes` is one of the first four-lane runs (the published one renders unchanged); a newer
         # one lists its lanes, and every table, figure and paragraph follows them.

@@ -202,7 +202,8 @@ def prepare(out, conf):
             packages[name] = dict(lanes=lanes, errors=errors, excluded=excluded, source=source,
                                   source_changed=changed, **refs)
             for key in keys:
-                rows[key] = dict(inputs.action(out, manifest, key), package=name)
+                rows[key] = dict(inputs.action(out, manifest, key), package=name,
+                                 ports=inputs.PORTS.get(key, {}), kernel=key in inputs.KERNELS)
             print(f'{name}: {len(keys)} runtime action(s), lanes {", ".join(lanes)}'
                   + (f'; cached {", ".join(refs["cached"])}' if refs['cached'] else ''), flush=True)
     for name in extra:
@@ -541,6 +542,7 @@ def report(data, previous):
         f"Checkout `{prep['git']}` · mode `{data['mode']}` · {len(results)} runtime actions"
         + ''.join(f' · {x}' for x in (rounds, builds) if x) + f" · timing {data.get('timing_s', '—')} s."
         + (' Test jobs held during timing.' if conf.get('hold_tests') else ''),
+        *inputs.port_summary(data),
         *(inputs.release_cpu_summary(cpu_pairs) if cpu_pairs and cpu_pairs.keys() == prep['rows'].keys() else []),
         *([f"Lanes marked cached are read from `bench/results/latest.json.gz` (measured {', '.join(sorted(dates))}); "
            'ratios set this run\'s native medians against them.'] if dates else []),

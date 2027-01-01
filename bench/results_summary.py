@@ -10,7 +10,7 @@ import build_cost
 from common import ROOT, chosen, ratio, table, values
 import frontend_row
 from references import cpu_model
-from scoreboard_inputs import REPEAT_OVER, STANDALONE_OUTPUTS, UNCHECKED_LANE, rounds_note
+from scoreboard_inputs import REPEAT_OVER, STANDALONE_OUTPUTS, UNCHECKED_LANE, port_summary, rounds_note
 
 BENCH = ROOT / 'bench'
 LATEST = BENCH / 'results/latest.json.gz'
@@ -242,6 +242,7 @@ def render(data, targets=None):
            'come from the earlier source, and both pass the same output check. The edits are listed under '
            '[Edits since the C capture](#edits-since-the-c-capture).'] if edits else []),
         '## Runtime CPU time',
+        *port_summary(data),
         'CPU time is user plus system time. Lox zoo batch CPU is per operation; other times are per input.',
         table('Workload / input,Kova CPU' + (',Kova checks off' if show_unchecked else '') + ',Kova via C,Go,Rust'
               + (',Hand-written C (Clang -O2)' if show_c else '')

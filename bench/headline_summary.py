@@ -474,7 +474,7 @@ def render(data):
         parts += ['**Untimed check (`--smoke`): no figures.** Output checks per lane:', '\n'.join(lines)]
     else:
         memory, small = memory_table(data)
-        parts += [*([] if data.get('peers') else ratios(data)), '## Wall time',
+        parts += [*([] if data.get('peers') else ratios(data) + inputs.port_summary(data)), '## Wall time',
                   f'Each program\'s elapsed time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
                   'to Kova\'s. Lower is better; the lowest in each row is bold. The last row is the geometric mean of '
                   'each language\'s ratios over the workloads.', time_table(data, 'wall_ns', 1_000_000),
