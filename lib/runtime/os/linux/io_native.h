@@ -75,6 +75,7 @@ static void *kova_io_native_worker(void *unused) {
                 const uint32_t seen = __atomic_load_n(&kova_native.work, __ATOMIC_RELAXED);
                 const struct timespec left = {(time_t)((idle - now) / 1000000000u), (long)((idle - now) % 1000000000u)};
                 kova_word_lock_drop(&kova_native.lock);
+                kova_park_check();
                 syscall(SYS_futex, &kova_native.work, FUTEX_WAIT_PRIVATE, seen, &left, NULL, 0);
                 kova_word_lock_take(&kova_native.lock);
             }
@@ -109,7 +110,14 @@ static void *kova_io_native_worker(void *unused) {
     return NULL;
 }
 
-// Enqueue under the lock, growing by one if no helper is free for this job.
+static void kova_io_start_helper(void *unused) {
+    (void)unused;
+    if (kova_sys_thread_start(NULL, KOVA_STACK_SIZE, kova_io_native_worker, NULL) != 0)
+        kova_panic("the system can't start a native I/O helper thread", "native I/O");
+}
+
+// Reserve the thread here, but start it only once the caller has finished
+// filling in the job and released the queue lock.
 static uint8_t kova_io_submit(struct kova_io_job *job, const char *at) {
     struct kova_io_submitters *line = &kova_native.submitters;
     int stopped = kova_stop_reason(job->stop);
@@ -129,13 +137,12 @@ static uint8_t kova_io_submit(struct kova_io_job *job, const char *at) {
     }
     if (stopped != 0) return (uint8_t)stopped;
     if (kova_native.threads < kova_native_threads && kova_native.running + kova_native.count >= kova_native.threads) {
-        if (kova_sys_thread_start(NULL, KOVA_STACK_SIZE, kova_io_native_worker, NULL) != 0)
-            kova_panic("the system can't start a native I/O helper thread", at);
         kova_native.threads++;
+        kova_after_drop(kova_io_start_helper, NULL);
     }
     kova_native.jobs[kova_native.count++] = job;
     __atomic_add_fetch(&kova_native.work, 1, __ATOMIC_RELAXED);
-    kova_sys_address_wake(&kova_native.work, 1);
+    kova_after_drop(kova_wake_word, &kova_native.work);
     kova_io_submit_space();
     return 0;
 }

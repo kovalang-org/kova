@@ -103,8 +103,8 @@ static void kova_wake_retire(struct kova_waiter *w) {
 // A source notification is sticky; a stop wake asks the owner to recompute
 // this wait's reason and deadline. The publisher holds the lock (a source's or
 // the stop registry's) that the wait must take before it ends, so the waiter,
-// its worker and its wakeup outlive the call. What the publisher changed, it
-// changed before, for the waiter to find.
+// its worker and its wakeup outlive the link. A queued post pins only the
+// wakeup. Publish every change before linking, for the waiter to find.
 //
 // Link, then post. A worker takes its wakeup's posts, empties its inbox, and
 // sleeps only when it finds nothing. Whatever the publisher does between two
@@ -119,7 +119,7 @@ static void kova_wake_retire(struct kova_waiter *w) {
 // worker is another thread, not where a post reaches the worker's own loop.
 //
 // Only the link that finds the inbox empty posts. Of two publishers, the second
-// finds the first's link, whose post is made or, under this lock, about to be; or
+// finds the first's link, whose post is made or queued; or
 // a local publisher's link, made on the worker itself, which empties the inbox
 // again before it sleeps. A stop and a source at once make one link: `notified`
 // stays, and a stop after it adds nothing. A deadline that comes first retires the
@@ -139,7 +139,7 @@ static void kova_wake(struct kova_waiter *w, bool source) {
                 if (!first) owner->pending->pending_link = &w->pending_next;
                 owner->pending = w;
                 // A local publisher is already on the worker that drains this inbox.
-                if (first && !kova_wake_is_local(owner)) kova_sys_wakeup_post(&owner->wakeup);
+                if (first && !kova_wake_is_local(owner)) kova_post_after_drop(&owner->wakeup);
             }
         }
         kova_word_lock_drop(&owner->lock);
@@ -155,13 +155,13 @@ static void kova_wake(struct kova_waiter *w, bool source) {
         // A second notification needs no second syscall. The waiter is
         // asleep in the kernel, so the wake can wait for the lock's release.
         if (__atomic_exchange_n(&w->note, KOVA_NOTE_READY, __ATOMIC_RELAXED) == KOVA_NOTE_PARKED)
-            kova_wake_after_drop(&w->note);
+            kova_after_drop(kova_wake_word, &w->note);
         return;
     }
     // A thread's own wait. It takes the posts that ended its sleep, then reads its stop,
     // which the publisher changed before the post: a post it took has its change to show,
     // and one made since ends the next sleep, in this wait or, stale by then, a later one.
-    kova_sys_wakeup_post(&w->wakeup);
+    kova_post_after_drop(&w->wakeup);
 }
 
 __attribute__((unused)) static void kova_notify(struct kova_waiter *w) {
@@ -173,6 +173,7 @@ __attribute__((unused)) static void kova_notify(struct kova_waiter *w) {
 // the time that takes counts. A wake may be stale, so the caller checks again what it waits for.
 // `me` NULL: a wait that only the time ends, `n` 0.
 __attribute__((unused)) static void kova_park_on(struct kova_waiter *me, const struct kova_sys_ready *on, size_t n, uint64_t until) {
+    kova_park_check();
     struct kova_cpu_slots *cpu = kova_cpu_pause();
     kova_sys_wait(me == NULL ? NULL : &me->wakeup, on, n, until);
     kova_cpu_resume(cpu);
@@ -254,6 +255,7 @@ static void kova_wait_retire(struct kova_waiter *me) {
 }
 
 static void kova_park_note(struct kova_waiter *me, uint64_t until) {
+    kova_park_check();
     if (until != UINT64_MAX && until <= kova_sys_monotonic()) return;
     // Hand off the CPU slot even if a notification beat us here, just as
     // when the wakeup was already posted. Only the syscall can be skipped.

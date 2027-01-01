@@ -87,6 +87,42 @@ static void dropped(struct kova_word_lock *lock) {
     }
 }
 
+// A deadline can retire the wait, and the worker can finish, while the
+// publisher still holds its outer lock. Keep only the transport alive.
+static void *retire_worker(void *arg) {
+    struct kova_waiter *w = arg;
+    struct kova_wait_wake *owner = w->owner;
+    kova_wait_retire(w);
+    assert(owner->pending == NULL);
+    free(w);
+    kova_sys_wakeup_close(&owner->wakeup);
+    assert(kova_sys_wakeup_open(&owner->wakeup) == 0);
+    return NULL;
+}
+
+static void late_post(void) {
+    for (int i = 0; i < 64; i++) {
+        struct kova_wait_wake owner = {0};
+        assert(kova_sys_wakeup_open(&owner.wakeup) == 0);
+        struct kova_stop stop = {.until = UINT64_MAX};
+        struct kova_waiter *w = malloc(sizeof *w);
+        *w = (struct kova_waiter){.owner = &owner, .active = true};
+        assert(kova_wait_begin(w, &stop) == 0);
+        struct kova_word_lock outer = KOVA_WORD_LOCK_INIT;
+        kova_word_lock_take(&outer);
+        kova_stop_cancel(&stop, KOVA_CANCELLED, NULL);
+        assert(owner.pending == w);
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, retire_worker, w) == 0);
+        while (!(__atomic_load_n(&owner.wakeup.posts, __ATOMIC_RELAXED) & KOVA_CLOSING)) kova_spin();
+        kova_word_lock_drop(&outer);
+        assert(pthread_join(thread, NULL) == 0);
+        uint64_t posts;
+        assert(read(owner.wakeup.os[0], &posts, sizeof posts) == -1 && errno == EAGAIN);
+        kova_sys_wakeup_close(&owner.wakeup);
+    }
+}
+
 static void notified(void) {
     for (int early = 0; early < 2; early++) {
         struct source s = {.lock = KOVA_WORD_LOCK_INIT};
@@ -398,8 +434,6 @@ static void close_rendezvous(void) {
 static bool native_subscribed(struct kova_chan *c) {
     bool found = false;
     kova_word_lock_take(&c->lock);
-    for (struct kova_subscription *p = c->parked; p != NULL; p = p->next)
-        if (p->waiter->owner == NULL) found = true;
     for (struct kova_chan_waiter *p = c->ready.first; p != NULL; p = p->next)
         if (p->parked->owner == NULL) found = true;
     kova_word_lock_drop(&c->lock);
@@ -409,7 +443,6 @@ static bool native_subscribed(struct kova_chan *c) {
 // All three waits are on this worker, so none can retry until we yield.
 static void buffered_handoff(void) {
     struct channel c = {.state = kova_os_chan_new(1, site)};
-    c.state->queued = true; // Exercise single-CPU handoff on any host.
     struct kova_stop cancel = {.until = UINT64_MAX};
     struct channel_call a = {.ch = &c, .stop = &cancel}, b = {.ch = &c}, d = {.ch = &c};
     struct channel_call data = {.ch = &c, .value = 7};
@@ -448,7 +481,7 @@ static void mixed_channel(void) {
     root_open(&g);
     spawn(&g, receive_value, &stopped);
     kova_io_after_accept(site);
-    assert((c.state->parked || c.state->ready.first) && stopped.outcome == 0);
+    assert(c.state->ready.first && stopped.outcome == 0);
     pthread_t thread;
     assert(pthread_create(&thread, NULL, native_receive, &got) == 0);
     while (!native_subscribed(c.state)) sched_yield();
@@ -465,7 +498,7 @@ static void mixed_channel(void) {
     stopped.outcome = 0;
     spawn(&g, receive_value, &stopped);
     kova_io_after_accept(site);
-    assert((c.state->parked || c.state->ready.first) && stopped.outcome == 0);
+    assert(c.state->ready.first && stopped.outcome == 0);
     kova_stop_cancel(&cancel, KOVA_CANCELLED, NULL);
     spawn(&g, send_value, &data);
     kova_io_after_accept(site);
@@ -475,10 +508,10 @@ static void mixed_channel(void) {
     assert(got.outcome == 7 && c.slot == 0);
     spawn(&g, receive_value, &closed);
     kova_io_after_accept(site);
-    assert((c.state->parked || c.state->ready.first) && closed.outcome == 0);
+    assert(c.state->ready.first && closed.outcome == 0);
     assert(!kova_os_chan_drop(c.state, true, site));
     kova_group_end(&g);
-    assert(closed.outcome == -1 && !c.state->parked && !c.state->ready.first);
+    assert(closed.outcome == -1 && !c.state->ready.first);
     assert(kova_os_chan_drop(c.state, false, site));
     kova_os_chan_free(c.state, site);
 }
@@ -884,6 +917,7 @@ static void entropy(void) {
 }
 
 int main(void) {
+    late_post();
     entropy();
     notified();
     simulated_stop_set();

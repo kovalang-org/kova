@@ -8,6 +8,7 @@ static const char site[] = "regular open";
 static int gate[2];
 static struct kova_stop *stall;
 static bool stall_at_table;
+static enum { TABLE_FREE, TABLE_HELD, TABLE_LET_GO } table;
 static _Thread_local int late = -1;
 
 int __real_openat(int, const char *, int, ...);
@@ -73,7 +74,7 @@ static void attempt(bool lock, struct kova_stop *stop, bool block) {
     }
     if (block) {
         name[0] = 'X';
-        if (stall_at_table) kova_word_lock_drop(&kova_fslocks.lock);
+        if (stall_at_table) __atomic_store_n(&table, TABLE_LET_GO, __ATOMIC_RELEASE);
         else assert(write(gate[0], "x", 1) == 1);
         char byte;
         assert(read(gate[0], &byte, 1) == 1); // Late close, not just a return on stop.
@@ -82,6 +83,17 @@ static void attempt(bool lock, struct kova_stop *stop, bool block) {
 #ifdef KOVA_LIBRARY
     kova_library_leave();
 #endif
+}
+
+// A thread that holds a runtime lock sends no wake until it unlocks. So neither the caller,
+// which wakes the helper, nor the thread that wakes the caller can hold the table's lock.
+static void *hold_table(void *unused) {
+    (void)unused;
+    kova_word_lock_take(&kova_fslocks.lock);
+    __atomic_store_n(&table, TABLE_HELD, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&table, __ATOMIC_ACQUIRE) != TABLE_LET_GO) usleep(1000);
+    kova_word_lock_drop(&kova_fslocks.lock);
+    return NULL;
 }
 
 // Stop after open and fstat, while the helper is waiting for the inode
@@ -94,12 +106,14 @@ static void *cancel_at_table(void *arg) {
 
 static void stop_before_reservation(void) {
     struct kova_stop stop = {.until = UINT64_MAX};
-    pthread_t thread;
+    pthread_t holder, thread;
     stall_at_table = true;
-    kova_word_lock_take(&kova_fslocks.lock);
+    assert(pthread_create(&holder, NULL, hold_table, NULL) == 0);
+    while (__atomic_load_n(&table, __ATOMIC_ACQUIRE) != TABLE_HELD) usleep(1000);
     assert(pthread_create(&thread, NULL, cancel_at_table, &stop) == 0);
     attempt(true, &stop, true);
     assert(pthread_join(thread, NULL) == 0);
+    assert(pthread_join(holder, NULL) == 0);
     stall_at_table = false;
 }
 

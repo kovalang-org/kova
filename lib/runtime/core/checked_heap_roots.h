@@ -9,7 +9,7 @@
 // - A signal's handler that allocates while its own thread holds the lock waits for ever, as in a
 //   C library's `malloc`, and so does one that forks then. The fault's handler never takes it
 //   (`kova_heap_fault`).
-// `release`, not `drop`: a block may be freed under another runtime lock, whose wakes stay due.
+// The allocator never queues wakes and can run inside a flush, so unlock without flushing.
 static struct kova_word_lock kova_heap_lock = KOVA_WORD_LOCK_INIT;
 
 static void kova_heap_lock_take(void) {
@@ -17,7 +17,7 @@ static void kova_heap_lock_take(void) {
 }
 
 static void kova_heap_lock_release(void) {
-    kova_word_lock_release(&kova_heap_lock);
+    kova_word_unlock(&kova_heap_lock);
 }
 
 // The work that goes on once a job's owner may know it ended, under the heap's lock, and what the
@@ -35,8 +35,9 @@ static void kova_heap_finish_begin(void) {
 static void kova_heap_finish_end(void) {
     if (!kova_heap_on) return;
     kova_heap_lock_take();
-    if (--kova_heap_finishing == 0) kova_baton_give(&kova_heap_finished);
+    const bool last = --kova_heap_finishing == 0;
     kova_heap_lock_release();
+    if (last) kova_baton_give(&kova_heap_finished);
 }
 
 // With the lock held, as it is again on return.

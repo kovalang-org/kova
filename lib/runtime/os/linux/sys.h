@@ -15,7 +15,7 @@ KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uin
 }
 
 // Linux keys a private futex by address in this process, and FUTEX_WAKE reads no memory.
-KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+KOVA_SYS void kova_sys_address_release(uint32_t *word, int n) {
     syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
 }
 
@@ -24,6 +24,7 @@ KOVA_SYS int kova_sys_wakeup_new(void) {
 }
 
 KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
+    kova_wake_check();
     const uint64_t one = 1;
     // A write that adds to the count leaves `errno` alone. EAGAIN, a full count, is 2^64 - 2 posts, the
     // next wait's already.

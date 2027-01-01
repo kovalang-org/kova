@@ -1,7 +1,7 @@
 // Threads (`os/sys.h`) as the POSIX systems share them. Whether one has ended wholly, and a thread's
 // affinity, are each OS's own.
 
-KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
+KOVA_SYS kova_sys_error kova_sys_thread_launch(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
     pthread_attr_t attr;
     pthread_t made;
     int e = pthread_attr_init(&attr);
@@ -47,11 +47,16 @@ KOVA_SYS void kova_sys_at_fork(void (*before)(void), void (*after)(void)) {
 // Starts a thread that serves the program for the rest of its life, on the system's usual stack.
 // A library has none, as a thread would outlive the call that started it: each service there needs
 // a way without, or the call's own threads (`kova_thread_go`).
-KOVA_FN kova_sys_error kova_service_start(void *(*run)(void *), void *arg) {
+KOVA_FN kova_sys_error kova_service_launch(void *(*run)(void *), void *arg) {
 #ifdef KOVA_LIBRARY
     (void)run, (void)arg;
     return ENOTSUP;
 #else
-    return kova_sys_thread_start(NULL, 0, run, arg);
+    return kova_sys_thread_launch(NULL, 0, run, arg);
 #endif
+}
+
+KOVA_FN kova_sys_error kova_service_start(void *(*run)(void *), void *arg) {
+    kova_wake_check();
+    return kova_service_launch(run, arg);
 }

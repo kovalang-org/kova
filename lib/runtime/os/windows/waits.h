@@ -47,7 +47,7 @@ KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected) {
 
 // Neither reads the memory at the address. For more than one, all: any of the rest finds its word
 // unchanged and waits again.
-KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+KOVA_SYS void kova_sys_address_release(uint32_t *word, int n) {
     if (n == 1) WakeByAddressSingle(word);
     else WakeByAddressAll(word);
 }
@@ -122,16 +122,18 @@ KOVA_SYS kova_sys_error kova_sys_wakeup_open(struct kova_sys_wakeup *w) {
 }
 
 KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
+    kova_wake_check();
     if (!SetEvent(kova_handle(w->os[0]))) kova_wakeup_gone();
 }
 
 KOVA_SYS void kova_sys_wakeup_close(struct kova_sys_wakeup *w) {
+    kova_posts_end(w);
     if (kova_wait_done != NULL) CloseHandle(kova_wait_done);
     kova_wait_done = NULL;
     if (w->os[0] == 0) return;
     const DWORD saved = GetLastError();
     CloseHandle(kova_handle(w->os[0]));
     if (w->os[1] != 0) CloseHandle(kova_handle(w->os[1]));
-    *w = (struct kova_sys_wakeup){{0, 0}};
+    *w = (struct kova_sys_wakeup){0};
     SetLastError(saved);
 }

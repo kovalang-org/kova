@@ -45,6 +45,7 @@ KOVA_SYS kova_sys_error kova_sys_wakeup_open(struct kova_sys_wakeup *w) {
 }
 
 KOVA_SYS void kova_sys_wakeup_close(struct kova_sys_wakeup *w) {
+    kova_posts_end(w);
     if (w->os[0] == 0) return;
     const int saved = errno;
     close(w->os[0]);

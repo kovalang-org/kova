@@ -452,7 +452,7 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     kova_thread_reap(scope);
     scope->running++;
     // Keep completion from publishing t before the start sets its id.
-    const kova_sys_error e = kova_sys_thread_start(&t->id, KOVA_STACK_SIZE, kova_thread_main, t);
+    const kova_sys_error e = kova_sys_thread_launch(&t->id, KOVA_STACK_SIZE, kova_thread_main, t);
     kova_word_lock_drop(&scope->lock);
     if (e != 0) kova_panic("the system can't start another thread", at);
 }
@@ -547,7 +547,8 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     t = kova_alloc(sizeof *t, at);
 #endif
     *t = (struct kova_thread){.run = run, .job = job};
-    if (kova_sys_thread_start(NULL, KOVA_STACK_SIZE, kova_thread_main, t) != 0)
+    // Bounded admission serializes starts. The job runs before taking the group lock.
+    if (kova_sys_thread_launch(NULL, KOVA_STACK_SIZE, kova_thread_main, t) != 0)
         kova_panic("the system can't start another thread", at);
 }
 

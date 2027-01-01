@@ -57,7 +57,7 @@ static size_t kova_stack_kept(ULONG room) {
 
 // Reserved, not committed: a page counts against the system's limit from its first touch. The job is in a block of
 // Windows' own heap, as the checking heap would count one of the runtime's.
-KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
+KOVA_SYS kova_sys_error kova_sys_thread_launch(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
     struct kova_thread_job *job = HeapAlloc(GetProcessHeap(), 0, sizeof *job);
     if (job == NULL) return ERROR_NOT_ENOUGH_MEMORY;
     *job = (struct kova_thread_job){run, arg};

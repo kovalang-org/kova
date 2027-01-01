@@ -158,7 +158,7 @@ static void kova_io_enqueue(struct kova_task *t, const char *at) {
     w->last = t;
     w->queued++;
     w->load++;
-    if (wake) kova_sys_wakeup_post(&w->wake.wakeup);
+    if (wake) kova_post_after_drop(&w->wake.wakeup);
     kova_word_lock_drop(&pool->lock);
 }
 
@@ -416,6 +416,7 @@ static void kova_io_unblock_signals(void) {}
 
 // A fresh fiber unblocks signals in `kova_io_entry`.
 static void kova_io_swap(struct kova_fiber_context *from, const struct kova_fiber_context *to, bool last) {
+    kova_park_check();
     kova_io_block_signals();
     kova_fiber_swap(from, to, last);
     kova_io_unblock_signals();
@@ -776,6 +777,7 @@ static bool kova_io_deliver(struct kova_io_worker *w, struct epoll_event event) 
 // One start, one non-fd wake and one fd operation per turn, even with a
 // full kernel batch. Rearming survivors asks epoll for the current level.
 static bool kova_io_step(struct kova_io_worker *w, bool block) {
+    kova_park_check();
     struct kova_task *t = kova_io_take(w);
     if (t != NULL) kova_io_start(w, t);
     const bool woke = kova_io_dispatch_wait(w);
@@ -832,6 +834,7 @@ static void kova_io_boot(struct kova_group *g, const char *at) {
     for (size_t i = 0; i < pool->count; i++)
         kova_io_init_worker(&pool->workers[i], pool, (size_t)page, at);
     kova_io_enter_worker(&pool->workers[0], at);
+    kova_wake_check();
     for (size_t i = 1; i < pool->count; i++) {
         struct kova_io_worker *w = &pool->workers[i];
         if (pthread_create(&w->thread, NULL, kova_io_worker_main, w) != 0)
@@ -949,8 +952,8 @@ static void kova_io_end(struct kova_group *g) {
     struct kova_io_pool *pool = g->io_worker->pool;
     kova_word_lock_take(&pool->lock);
     pool->quit = true;
-    for (size_t i = 1; i < pool->count; i++) kova_sys_wakeup_post(&pool->workers[i].wake.wakeup);
     kova_word_lock_drop(&pool->lock);
+    for (size_t i = 1; i < pool->count; i++) kova_sys_wakeup_post(&pool->workers[i].wake.wakeup);
 #ifdef KOVA_TRACE
     // Deferred cancellation also wakes a reporter blocked on redirected stderr.
     if (pthread_cancel(pool->hold_watch) != 0 || pthread_join(pool->hold_watch, NULL) != 0)

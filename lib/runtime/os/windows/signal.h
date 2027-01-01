@@ -99,16 +99,22 @@ static void *kova_signal_main(void *unused) {
     return NULL;
 }
 
+static void kova_window_watch(void *event) {
+    kova_wake_check();
+    SetEvent(event);
+}
+
 // A program may be started with Ctrl-C off, as the first of a new group is and what `start /b` runs: whoever started it so
 // keeps the console's keys to others, and it stays off here, though a stop lists it.
 KOVA_SYS int kova_real_signals_hold(uint64_t held, const char *at) {
     if (kova_signal_holds.arrived == NULL) {
         kova_signal_holds.arrived = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (kova_signal_holds.arrived == NULL) kova_panic("the system can't make the event signals arrive by", at);
-        if (kova_sys_thread_start(NULL, 0, kova_signal_main, NULL) != 0) kova_panic("the system can't start the thread signals arrive on", at);
+        // Registration is locked; the thread reads atomic counts and waits on its event.
+        if (kova_sys_thread_launch(NULL, 0, kova_signal_main, NULL) != 0) kova_panic("the system can't start the thread signals arrive on", at);
     }
     for (uint64_t left = held; left != 0; left &= left - 1) (void)__atomic_fetch_add(&kova_signal_holds.count[__builtin_ctzll(left)], 1, __ATOMIC_ACQ_REL);
-    if (held >> (KOVA_WINDOW_CHANGE - 1) & 1) SetEvent(kova_signal_holds.arrived); // for the thread to ask for the size now
+    if (held >> (KOVA_WINDOW_CHANGE - 1) & 1) kova_after_drop(kova_window_watch, kova_signal_holds.arrived);
     return 0;
 }
 

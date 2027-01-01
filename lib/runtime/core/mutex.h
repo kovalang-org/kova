@@ -4,6 +4,7 @@
 
 // Give up the CPU slot while sleeping on the native slow path so another task can run.
 static void kova_futex_sleep(uint32_t *word, uint32_t expected) {
+    kova_park_check();
     struct kova_cpu_slots *cpu = kova_cpu_pause();
     kova_sys_address_wait(word, expected);
     kova_cpu_resume(cpu);

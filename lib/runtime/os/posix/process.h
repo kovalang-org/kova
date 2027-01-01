@@ -312,9 +312,9 @@ static void *kova_reaper_main(void *arg) {
 // which the reaper closes.
 static void kova_reaper_take(pid_t pid, int pidfd, const char *at) {
     pthread_mutex_lock(&kova_reaper.lock);
-    if (!kova_reaper.started) {
+    const bool start = !kova_reaper.started;
+    if (start) {
         if (kova_sys_wakeup_open(&kova_reaper.wakeup) != 0) kova_panic("the system can't make a file descriptor for the reaper of std::process", at);
-        if (kova_service_start(kova_reaper_main, NULL) != 0) kova_panic("the system can't start the thread of the reaper of std::process", at);
         kova_reaper.started = true;
     }
     if (kova_reaper.count == kova_reaper.capacity) {
@@ -327,7 +327,9 @@ static void kova_reaper_take(pid_t pid, int pidfd, const char *at) {
     }
     kova_reaper.items[kova_reaper.count++] = (struct kova_reaped){pid, pidfd};
     pthread_mutex_unlock(&kova_reaper.lock);
-    kova_sys_wakeup_post(&kova_reaper.wakeup);
+    if (start) {
+        if (kova_service_start(kova_reaper_main, NULL) != 0) kova_panic("the system can't start the thread of the reaper of std::process", at);
+    } else kova_sys_wakeup_post(&kova_reaper.wakeup);
 }
 
 // A child `std::process` started: a `process::Child`'s, and `run`'s while it runs.

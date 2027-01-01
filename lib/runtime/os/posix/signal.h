@@ -214,7 +214,8 @@ KOVA_SYS int kova_real_signals_hold(uint64_t held, const char *at) {
         sigset_t all, mine;
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &mine);
-        const kova_sys_error e = kova_service_start(kova_signal_main, NULL);
+        // Registration is locked, but the new thread waits first on the empty pipe.
+        const kova_sys_error e = kova_service_launch(kova_signal_main, NULL);
         pthread_sigmask(SIG_SETMASK, &mine, NULL);
         if (e != 0) kova_panic("the system can't start the thread signals arrive on", at);
         kova_signal_holds.started = true;

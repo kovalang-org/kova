@@ -23,7 +23,7 @@ KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uin
 
 // A wake by address reads no memory there. Past one waiter, all: a wait may end with nothing
 // changed. With none asleep it fails with `ENOENT`, which is no caller's.
-KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+KOVA_SYS void kova_sys_address_release(uint32_t *word, int n) {
     const struct kova_sys_c_error saved = kova_sys_c_error();
     if (n == 1) os_sync_wake_by_address_any(word, sizeof *word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
     else if (n > 1) os_sync_wake_by_address_all(word, sizeof *word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
@@ -53,6 +53,7 @@ KOVA_SYS int kova_sys_wakeup_new(void) {
 
 // A trigger already pending stays one.
 KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
+    kova_wake_check();
     const int saved = errno;
     struct kevent ev;
     EV_SET(&ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);

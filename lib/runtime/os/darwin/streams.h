@@ -122,8 +122,9 @@ static ssize_t kova_pipe_transfer(int fd, void *into, const uint8_t *out, size_t
     r.link = &kova_pipe_reads.first;
     if (r.next != NULL) r.next->link = &r.next;
     kova_pipe_reads.first = &r;
-    if (kova_stop_until(stop) < kova_pipe_reads.next) kova_sys_wakeup_post(&kova_pipe_reads.wakeup);
+    const bool earlier = kova_stop_until(stop) < kova_pipe_reads.next;
     pthread_mutex_unlock(&kova_pipe_reads.lock);
+    if (earlier) kova_sys_wakeup_post(&kova_pipe_reads.wakeup);
     *stopped = (uint8_t)kova_wait_begin(&r.waiter, stop);
     ssize_t n = -1;
     if (*stopped == 0) n = out == NULL ? read(fd, into, count) : write(fd, out, count);
@@ -133,6 +134,7 @@ static ssize_t kova_pipe_transfer(int fd, void *into, const uint8_t *out, size_t
     if (r.next != NULL) r.next->link = r.link;
     pthread_mutex_unlock(&kova_pipe_reads.lock);
     kova_wait_end(&r.waiter);
+    kova_posts_end(&r.waiter.wakeup);
     errno = e;
     return n;
 }

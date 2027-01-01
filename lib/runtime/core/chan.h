@@ -16,7 +16,6 @@ struct kova_chan_queue {
 
 struct kova_chan {
     struct kova_word_lock lock;
-    bool queued; // separate FIFO queues instead of a shared subscription list
     size_t cap;
     size_t room;
     size_t head;
@@ -29,7 +28,6 @@ struct kova_chan {
     struct kova_turn **waiting;
     size_t waiting_count;
     size_t waiting_capacity;
-    struct kova_subscription *parked; // parallel buffered channels
     struct kova_chan_queue space, ready; // free slots, posted values
     struct kova_waiter **receipt; // the current post's private subscription, until taken or retracted
 };
@@ -38,9 +36,6 @@ struct kova_chan {
 KOVA_RT void *kova_os_chan_new(size_t cap, const char *at) {
     struct kova_chan *c = kova_alloc(sizeof *c, at);
     *c = (struct kova_chan){0};
-    // A rendezvous enables only one peer. On one CPU even buffered peers
-    // cannot run in parallel. Keep the choice fixed for the channel's life.
-    c->queued = cap == 0 || kova_usable_cpus() == 1;
     c->cap = cap;
     c->room = cap == 0 ? 1 : cap;
     c->senders = 1;
@@ -50,11 +45,6 @@ KOVA_RT void *kova_os_chan_new(size_t cap, const char *at) {
 
 // All channel notifications hold `c->lock`. Keep the simulated wake order
 // independent of the real queues; each simulated turn still sees every change.
-static void kova_chan_wake_buffered(struct kova_chan *c) {
-    kova_notify_subscribed(c->parked, NULL);
-    kova_sim_wake_all(c->waiting, &c->waiting_count);
-}
-
 static void kova_chan_wake_one(struct kova_chan_queue *q) {
     if (q->first == NULL || q->notified) return;
     q->notified = true;
@@ -96,16 +86,12 @@ static void kova_chan_keep(void ***list, size_t *count, size_t *capacity, void *
     (*list)[(*count)++] = x;
 }
 
-// Waits, under `c->lock`, for a change or for `stop` to stop, in world `w` (NULL for a real
-// `io` or `cpu`); `why` and `fix` phrase a deadlock
+// Waits, under `c->lock`, for a change or for `stop` to stop, in simulated
+// world `w`; `why` and `fix` phrase a deadlock
 // under a simulated world. A world whose turns haven't begun has no other task to end the
 // wait: only a deadline does, as its clock moves to it at once, or a request outside the
 // world (`kova_sim_await_request`).
-static void kova_chan_wait(struct kova_chan *c, struct kova_world *w, const struct kova_stop *stop, const char *why, const char *fix, const char *at) {
-    if (w == NULL) {
-        kova_park_subscribed(&c->lock, &c->parked, NULL, stop, at);
-        return;
-    }
+static void kova_chan_wait_sim(struct kova_chan *c, struct kova_world *w, const struct kova_stop *stop, const char *why, const char *fix, const char *at) {
     if (w->turns == NULL) {
         const uint64_t deadline = kova_stop_until(stop);
         if (deadline != UINT64_MAX) {
@@ -148,12 +134,12 @@ KOVA_RT size_t kova_os_chan_send(void *state, void *world, void *stop, const cha
     struct kova_world *w = kova_chan_world(world, at);
     kova_word_lock_take(&c->lock);
     while (c->receivers > 0 && c->count == c->room && kova_stop_reason(stop) == 0) {
-        if (c->queued && w == NULL) kova_chan_wait_queued(c, &c->space, stop, at);
-        else kova_chan_wait(c, w, stop, kova_chan_send_why, kova_chan_send_fix, at);
+        if (w == NULL) kova_chan_wait_queued(c, &c->space, stop, at);
+        else kova_chan_wait_sim(c, w, stop, kova_chan_send_why, kova_chan_send_fix, at);
     }
     if (c->receivers == 0 || kova_stop_reason(stop) != 0) {
         // A stopped sender may have taken the notification but not the slot.
-        if (c->queued && w == NULL && c->receivers > 0 && c->count < c->room) kova_chan_wake_one(&c->space);
+        if (w == NULL && c->receivers > 0 && c->count < c->room) kova_chan_wake_one(&c->space);
         kova_word_lock_drop(&c->lock);
         return 0;
     }
@@ -168,28 +154,23 @@ KOVA_RT bool kova_os_chan_sent(void *state, void *world, void *stop, const char 
     // chan_send already took the simulated turn, before locking the channel.
     struct kova_world *w = world;
     c->count++;
-    if (c->queued) {
-        kova_chan_wake_one(&c->ready);
-        if (c->count < c->room) kova_chan_wake_one(&c->space);
-        kova_sim_wake_all(c->waiting, &c->waiting_count);
-        if (c->cap == 0) {
-            const uint64_t mine = c->taken;
-            struct kova_waiter *receipt = NULL;
-            if (w == NULL) c->receipt = &receipt;
-            while (c->receivers > 0 && c->taken == mine && kova_stop_reason(stop) == 0) {
-                if (w == NULL) kova_park_notified(&c->lock, &receipt, stop, at);
-                else kova_chan_wait(c, w, stop, kova_chan_send_why, kova_chan_send_fix, at);
-            }
-            if (c->taken == mine) {
-                c->receipt = NULL;
-                return false;
-            }
-            // The receive cleared our subscription. A later sender may already
-            // have installed its own, so a successful sender must not clear it.
+    kova_chan_wake_one(&c->ready);
+    if (c->count < c->room) kova_chan_wake_one(&c->space);
+    kova_sim_wake_all(c->waiting, &c->waiting_count);
+    if (c->cap == 0) {
+        const uint64_t mine = c->taken;
+        struct kova_waiter *receipt = NULL;
+        if (w == NULL) c->receipt = &receipt;
+        while (c->receivers > 0 && c->taken == mine && kova_stop_reason(stop) == 0) {
+            if (w == NULL) kova_park_notified(&c->lock, &receipt, stop, at);
+            else kova_chan_wait_sim(c, w, stop, kova_chan_send_why, kova_chan_send_fix, at);
         }
-    } else if (c->count == 1 || c->waiting_count != 0) {
-        // A buffered send only enables progress on empty -> nonempty.
-        kova_chan_wake_buffered(c);
+        if (c->taken == mine) {
+            c->receipt = NULL;
+            return false;
+        }
+        // The receive cleared our subscription. A later sender may already
+        // have installed its own, so a successful sender must not clear it.
     }
     kova_word_lock_drop(&c->lock);
     return true;
@@ -203,12 +184,12 @@ KOVA_RT size_t kova_os_chan_receive(void *state, void *world, void *stop, const 
     struct kova_world *w = kova_chan_world(world, at);
     kova_word_lock_take(&c->lock);
     while (c->senders > 0 && c->count == 0 && kova_stop_reason(stop) == 0) {
-        if (c->queued && w == NULL) kova_chan_wait_queued(c, &c->ready, stop, at);
-        else kova_chan_wait(c, w, stop, kova_chan_receive_why, kova_chan_receive_fix, at);
+        if (w == NULL) kova_chan_wait_queued(c, &c->ready, stop, at);
+        else kova_chan_wait_sim(c, w, stop, kova_chan_receive_why, kova_chan_receive_fix, at);
     }
     if (c->count == 0 || kova_stop_reason(stop) != 0) {
         // A stopped receiver may have taken the notification but not the value.
-        if (c->queued && w == NULL && c->count != 0) kova_chan_wake_one(&c->ready);
+        if (w == NULL && c->count != 0) kova_chan_wake_one(&c->ready);
         kova_word_lock_drop(&c->lock);
         return 0;
     }
@@ -224,20 +205,14 @@ KOVA_RT void kova_os_chan_received(void *state, bool taken, const char *at) {
         c->head = (c->head + 1) % c->room;
         c->taken++;
     }
-    const bool full = c->count == c->room;
     c->count--;
-    if (c->queued) {
-        if (c->cap == 0 && taken) {
-            kova_chan_wake_receipt(c);
-            c->receipt = NULL;
-        }
-        if (c->count != 0) kova_chan_wake_one(&c->ready);
-        if (c->receivers > 0) kova_chan_wake_one(&c->space);
-        kova_sim_wake_all(c->waiting, &c->waiting_count);
-    } else if (full || c->waiting_count != 0) {
-        // Buffered senders only wait while full.
-        kova_chan_wake_buffered(c);
+    if (c->cap == 0 && taken) {
+        kova_chan_wake_receipt(c);
+        c->receipt = NULL;
     }
+    if (c->count != 0) kova_chan_wake_one(&c->ready);
+    if (c->receivers > 0) kova_chan_wake_one(&c->space);
+    kova_sim_wake_all(c->waiting, &c->waiting_count);
     kova_word_lock_drop(&c->lock);
 }
 
@@ -258,14 +233,12 @@ KOVA_RT bool kova_os_chan_drop(void *state, bool sender, const char *at) {
     kova_word_lock_take(&c->lock);
     if (sender) c->senders--;
     else c->receivers--;
-    if (c->queued) {
-        if (sender && c->senders == 0) kova_chan_wake_queue(&c->ready);
-        if (!sender && c->receivers == 0) {
-            kova_chan_wake_queue(&c->space);
-            kova_chan_wake_receipt(c);
-        }
-        kova_sim_wake_all(c->waiting, &c->waiting_count);
-    } else kova_chan_wake_buffered(c);
+    if (sender && c->senders == 0) kova_chan_wake_queue(&c->ready);
+    if (!sender && c->receivers == 0) {
+        kova_chan_wake_queue(&c->space);
+        kova_chan_wake_receipt(c);
+    }
+    kova_sim_wake_all(c->waiting, &c->waiting_count);
     const bool last = c->senders == 0 && c->receivers == 0;
     kova_word_lock_drop(&c->lock);
     return last;

@@ -82,14 +82,19 @@ KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected);
 // 16 ms on Windows) or, on macOS and Windows, by the time the system slept meanwhile.
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until);
 // Wakes up to `n` of the threads asleep on `word`. `errno` stays as it was, asleep or none.
-KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n);
+static inline void kova_wake_check(void);
+KOVA_SYS void kova_sys_address_release(uint32_t *word, int n);
+KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+    kova_wake_check();
+    kova_sys_address_release(word, n);
+}
 
 // ── A thread's wakeup, and the wait beside it ───────────────────────────────────────────────
 // A thread that waits for the OS (bytes, a child's end, a time) sleeps in `kova_sys_wait`, which
 // another thread ends through the sleeper's wakeup. Under a task's park, that and the address wait
 // are the only calls in which `core/` blocks a thread.
 //
-// A wakeup, of which only the OS's files read a word. Zeroed, it is none. No handle wider than
+// A wakeup, of which only the OS reads the handles. Zeroed, it is none. No handle wider than
 // 32 bits: Windows' have no more that count.
 // Linux: an `eventfd`. macOS: a `kqueue` with an `EVFILT_USER` event. Both are descriptors above
 // the standard streams' numbers, close-on-exec and nonblocking. Windows: an auto-reset event, and
@@ -97,14 +102,15 @@ KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n);
 // event loop's scheduler; it stays zeroed.
 struct kova_sys_wakeup {
     int32_t os[2];
+    uint32_t posts; // Deferred posts, drained before close (core/futex.h).
 };
 // Makes the wakeup `w`, unless it is made already. A failure leaves none. The C error stays as it
 // was, here and in the calls below.
 KOVA_SYS kova_sys_error kova_sys_wakeup_open(struct kova_sys_wakeup *w);
 // Ends the wait under way on `w`, or else the next one, however many posts came before it; what
 // the poster wrote before is visible after that wait. From any thread, while the caller keeps `w`
-// from being closed. It only makes the sleeper ready to run and never runs a task itself, so a
-// caller may hold a lock the sleeper wants. Linux: a `write`. macOS: a `kevent` that triggers
+// from being closed. Drop runtime locks before making the sleeper ready
+// to run. Linux: a `write`. macOS: a `kevent` that triggers
 // the event. Windows: `SetEvent`. A browser: asks the event loop to run the scheduler later, unless
 // it has been asked; the waiter is on a queue by then (`kova_wake`, `core/wait.h`), and the
 // scheduler resumes it from there.
@@ -112,6 +118,7 @@ KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w);
 // Gives the wakeup back, if there is one, and leaves none; nothing may post to it or wait on it
 // any more. Where the program's C has closed its handle behind the runtime, a post, or a wait that
 // finds out, panics: the wait would never sleep, or never end.
+static void kova_posts_end(struct kova_sys_wakeup *w);
 KOVA_SYS void kova_sys_wakeup_close(struct kova_sys_wakeup *w);
 // One thing a wait waits for beside the wakeup, in the OS's own terms. A file of `os/` fills it in;
 // `core/` hands on a pointer to it. Linux and macOS: a descriptor and what is wanted of it.
@@ -186,7 +193,13 @@ struct kova_sys_thread {
 // returns, which may be after `run` has; nobody joins the thread where `id` is NULL, and it goes as
 // it ends. On a failure nothing is left of it. (POSIX's own form of `run`: Windows wraps it, in a
 // record its wrapper frees, or this does if the start fails.)
-KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg);
+// A start serialized with admission or registration is allowed only when the
+// new thread does not take the serializing lock on entry.
+KOVA_SYS kova_sys_error kova_sys_thread_launch(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg);
+KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
+    kova_wake_check();
+    return kova_sys_thread_launch(id, stack, run, arg);
+}
 // Waits until the thread has ended wholly, C's thread-local destructors too, and gives it back: what
 // it wrote, the caller then reads. Once a thread, and never the calling one. Windows: nor from a
 // `DllMain`, which holds the loader's lock that the ending thread needs.

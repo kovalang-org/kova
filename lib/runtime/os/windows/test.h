@@ -135,6 +135,10 @@ static void descriptor_close(int h) {
     CloseHandle(as_handle(h));
 }
 
+static bool wakeup_empty(int h) {
+    return WaitForSingleObject(as_handle(h), 0) == WAIT_TIMEOUT;
+}
+
 static bool wakeup_kept(int h) {
     DWORD flags;
     return GetHandleInformation(as_handle(h), &flags) && !(flags & HANDLE_FLAG_INHERIT);

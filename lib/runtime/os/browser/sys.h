@@ -29,7 +29,7 @@ KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected) {
     kova_sys_address_wait_until(word, expected, UINT64_MAX);
 }
 
-KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+KOVA_SYS void kova_sys_address_release(uint32_t *word, int n) {
     (void)word;
     (void)n;
 }
@@ -62,7 +62,7 @@ KOVA_SYS uint32_t kova_sys_wall(int64_t *seconds) {
 }
 
 // ── The one thread ──────────────────────────────────────────────────────────────────────────
-KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
+KOVA_SYS kova_sys_error kova_sys_thread_launch(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
     (void)id;
     (void)stack;
     (void)run;

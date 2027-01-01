@@ -1,7 +1,12 @@
 // Rename local definitions so calls under test resolve to the installed runtime.
 #define kova_os_sim_process_arg fixture_sim_process_arg
 #define kova_os_chan_new fixture_chan_new
+// A receive or a send returns with the channel's lock held, and the second call unlocks it.
+// The thread's count of held locks is its runtime's own, so one runtime makes both calls.
+#define kova_os_chan_receive fixture_chan_receive
 #define kova_os_chan_received fixture_chan_received
+#define kova_os_chan_send fixture_chan_send
+#define kova_os_chan_sent fixture_chan_sent
 #define kova_os_limited fixture_limited
 #define kova_os_until fixture_until
 #define kova_os_tty_open fixture_tty_open
@@ -19,7 +24,10 @@
 #define HOSTED_ENTRY(fn) extern __typeof__(fixture_##fn) rt_##fn __asm__("kova_os_" #fn)
 HOSTED_ENTRY(sim_process_arg);
 HOSTED_ENTRY(chan_new);
+HOSTED_ENTRY(chan_receive);
 HOSTED_ENTRY(chan_received);
+HOSTED_ENTRY(chan_send);
+HOSTED_ENTRY(chan_sent);
 HOSTED_ENTRY(limited);
 HOSTED_ENTRY(until);
 HOSTED_ENTRY(tty_open);
@@ -58,20 +66,20 @@ static void channel_slot(size_t capacity) {
     // Empty with a stopped receiver: no slot or lock to hand to chan_received.
     void *stopped = kova_os_stop_new(SITE);
     kova_os_stop_request(stopped, SITE);
-    assert(kova_os_chan_receive(channel, NULL, stopped, SITE) == 0);
+    assert(OS(chan_receive)(channel, NULL, stopped, SITE) == 0);
     assert(unlocked(&channel->lock));
 
-    assert(kova_os_chan_send(channel, NULL, NULL, SITE) == 1);
+    assert(OS(chan_send)(channel, NULL, NULL, SITE) == 1);
     if (capacity == 0) {
         // Cancellation retracts a posted rendezvous without counting a transfer.
-        assert(!kova_os_chan_sent(channel, NULL, stopped, SITE));
+        assert(!OS(chan_sent)(channel, NULL, stopped, SITE));
         OS(chan_received)(channel, false, SITE);
         assert(!kova_os_chan_drop(channel, true, SITE));
     } else {
-        assert(kova_os_chan_sent(channel, NULL, NULL, SITE));
+        assert(OS(chan_sent)(channel, NULL, NULL, SITE));
         assert(!kova_os_chan_drop(channel, true, SITE));
         // A queued slot still transfers after the last sender closes.
-        assert(kova_os_chan_receive(channel, NULL, NULL, SITE) == 1);
+        assert(OS(chan_receive)(channel, NULL, NULL, SITE) == 1);
         OS(chan_received)(channel, true, SITE);
     }
     assert(unlocked(&channel->lock));
@@ -79,7 +87,7 @@ static void channel_slot(size_t capacity) {
     assert(channel->count == 0 && channel->head == transferred % room);
     assert(channel->taken == transferred);
     // Closed and drained also returns without a completion call.
-    assert(kova_os_chan_receive(channel, NULL, NULL, SITE) == 0);
+    assert(OS(chan_receive)(channel, NULL, NULL, SITE) == 0);
     assert(unlocked(&channel->lock));
     assert(kova_os_chan_drop(channel, false, SITE));
     kova_os_chan_free(channel, SITE);

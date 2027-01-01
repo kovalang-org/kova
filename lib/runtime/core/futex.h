@@ -43,32 +43,105 @@ struct kova_word_lock {
 
 #define KOVA_WORD_LOCK_INIT {0}
 
-// A wake that a publisher decides under a runtime lock but makes after releasing it
-// (`kova_wake_after_drop`), with one usable CPU. There, a wake made under the lock runs
-// the woken thread at once on the publisher's CPU, which then finds the lock still held
-// and sleeps again: two more context switches for one notification. With more CPUs
-// the woken thread spins for the lock instead (`kova_spins`), and the publisher's
-// changes meanwhile are ones it then finds: in a file-counting pipeline with four
-// workers, deferring the wake made its producer park on a full channel almost four
-// times as often. A few per thread; past that, wake at once.
-KOVA_STATE _Thread_local uint32_t *kova_wakes_due[4];
-KOVA_STATE _Thread_local unsigned kova_wakes_due_count;
+// Publish under the lock, wake after the outermost unlock. In particular, dropping
+// an inbox lock inside a channel or stop notification is too early. One thread
+// owns the list throughout: no task can switch stacks or park inside these locks.
+struct kova_due {
+    void (*send)(void *);
+    void *arg;
+};
 
-// A wake reads no memory at its address (`os/sys.h`), so the word may be gone by now: at worst
-// a later wait at its address wakes spuriously, which every sleeper on a word, ours and the C
-// library's, already rechecks.
-static void kova_wakes_flush(void) {
-    for (unsigned i = 0; i < kova_wakes_due_count; i++) kova_sys_address_wake(kova_wakes_due[i], 1);
-    kova_wakes_due_count = 0;
+KOVA_STATE _Thread_local unsigned kova_locks_held;
+KOVA_STATE _Thread_local struct {
+    struct kova_due first[4], *more;
+    size_t count, capacity;
+} kova_wakes;
+
+static inline void kova_wake_check(void) {
+#ifdef KOVA_TRACE
+    if (kova_locks_held != 0) kova_panic("a thread woken under a runtime lock", kova_caller);
+#endif
 }
 
-// Only under a `kova_word_lock` that this thread releases next with `kova_word_lock_drop`.
-static void kova_wake_after_drop(uint32_t *word) {
-    if (kova_spins() != 0 || kova_wakes_due_count == sizeof kova_wakes_due / sizeof kova_wakes_due[0]) {
-        kova_sys_address_wake(word, 1);
+// A task must not carry another task's wake into a sleep or a stack switch.
+// Contention on an inner lock is different: its owner needs no notification.
+static inline void kova_park_check(void) {
+#ifdef KOVA_TRACE
+    if (kova_locks_held != 0 || kova_wakes.count != 0) kova_panic("a task parked before unlock", kova_caller);
+#endif
+}
+
+static void kova_after_drop(void (*send)(void *), void *arg) {
+    if (kova_locks_held == 0) {
+        send(arg);
         return;
     }
-    kova_wakes_due[kova_wakes_due_count++] = word;
+    struct kova_due due = {send, arg};
+    size_t i = kova_wakes.count++;
+    const size_t n = sizeof kova_wakes.first / sizeof *kova_wakes.first;
+    if (i < n) kova_wakes.first[i] = due;
+    else {
+        i -= n;
+        if (i == kova_wakes.capacity) {
+#ifdef KOVA_CHECKED_HEAP
+            // A service thread can wake the last task before freeing this list.
+            if (i == 0) kova_heap_finish_begin();
+#endif
+            kova_wakes.capacity = i == 0 ? 8 : 2 * i;
+            kova_wakes.more = kova_resize(kova_wakes.more, kova_wakes.capacity, sizeof due, "pending wakes");
+        }
+        kova_wakes.more[i] = due;
+    }
+}
+
+__attribute__((noinline)) static void kova_wakes_flush(void) {
+    const size_t n = sizeof kova_wakes.first / sizeof *kova_wakes.first;
+    for (size_t i = 0; i < kova_wakes.count; i++) {
+        struct kova_due due = i < n ? kova_wakes.first[i] : kova_wakes.more[i - n];
+        due.send(due.arg);
+    }
+    kova_wakes.count = 0;
+    if (kova_wakes.more != NULL) {
+        free(kova_wakes.more);
+        kova_wakes.more = NULL;
+        kova_wakes.capacity = 0;
+#ifdef KOVA_CHECKED_HEAP
+        kova_heap_finish_end();
+#endif
+    }
+}
+
+// An address wake reads no memory there: after reuse it is at worst a spurious wake.
+static void kova_wake_word(void *word) {
+    kova_sys_address_wake(word, 1);
+}
+
+// A descriptor, unlike an address, must not be reused until the post completes.
+// Pin it under the lock that excludes retirement. Only after all subscriptions
+// retire can close set the high bit; then only the final poster need wake it.
+#define KOVA_CLOSING (UINT32_C(1) << 31)
+static void kova_post(void *arg) {
+    struct kova_sys_wakeup *w = arg;
+    kova_sys_wakeup_post(w);
+    if (__atomic_sub_fetch(&w->posts, 1, __ATOMIC_RELEASE) == KOVA_CLOSING)
+        kova_sys_address_wake(&w->posts, 1);
+}
+
+static void kova_post_after_drop(struct kova_sys_wakeup *w) {
+    __atomic_add_fetch(&w->posts, 1, __ATOMIC_RELAXED);
+    kova_after_drop(kova_post, w);
+}
+
+KOVA_FN void kova_posts_end(struct kova_sys_wakeup *w) {
+    kova_park_check(); // A queued post may even be this thread's own.
+    if (__atomic_load_n(&w->posts, __ATOMIC_ACQUIRE) == 0) return;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
+    uint32_t seen = __atomic_or_fetch(&w->posts, KOVA_CLOSING, __ATOMIC_ACQUIRE);
+    while (seen != KOVA_CLOSING) {
+        kova_sys_address_wait(&w->posts, seen);
+        seen = __atomic_load_n(&w->posts, __ATOMIC_ACQUIRE);
+    }
+    kova_sys_c_error_restore(saved);
 }
 
 // A thread that sleeps has made the word 2 first, and one woken takes the lock as 2, since
@@ -78,8 +151,6 @@ __attribute__((noinline)) static void kova_word_lock_wait(struct kova_word_lock 
     uint32_t s = kova_word_spin(&l->state);
     if (s == 0 && __atomic_compare_exchange_n(&l->state, &s, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     const struct kova_sys_c_error saved = kova_sys_c_error();
-    // Don't hold back a wake decided under another lock while this thread sleeps.
-    if (kova_wakes_due_count != 0) kova_wakes_flush();
     for (;;) {
         if (s != 2 && __atomic_exchange_n(&l->state, 2, __ATOMIC_ACQUIRE) == 0) break;
 #if defined(KOVA_TASKS_SUSPEND) && defined(KOVA_TRACE)
@@ -97,10 +168,19 @@ __attribute__((noinline)) static void kova_word_lock_wait(struct kova_word_lock 
 static inline void kova_word_lock_take(struct kova_word_lock *l) {
     uint32_t s = 0;
     if (!__atomic_compare_exchange_n(&l->state, &s, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) kova_word_lock_wait(l);
+    kova_locks_held++;
+}
+
+static inline void kova_word_unlock(struct kova_word_lock *l) {
+    kova_locks_held--;
+    // A lock sleeper takes this word first, not an outer lock. Let it contend
+    // immediately, even on a nested unlock (including the checking allocator).
+    if (__atomic_exchange_n(&l->state, 0, __ATOMIC_RELEASE) == 2) kova_sys_address_release(&l->state, 1);
 }
 
 static inline void kova_word_lock_release(struct kova_word_lock *l) {
-    if (__atomic_exchange_n(&l->state, 0, __ATOMIC_RELEASE) == 2) kova_sys_address_wake(&l->state, 1);
+    kova_word_unlock(l);
+    if (kova_wakes.count != 0 && kova_locks_held == 0) kova_wakes_flush();
 }
 
 // A test that includes the runtime source can define `KOVA_WORD_LOCK_DROP(l)` first to
@@ -112,7 +192,6 @@ static inline void kova_word_lock_release(struct kova_word_lock *l) {
 
 static inline void kova_word_lock_drop(struct kova_word_lock *l) {
     KOVA_WORD_LOCK_DROP(l);
-    if (kova_wakes_due_count != 0) kova_wakes_flush();
 }
 
 // What one thread at a time sleeps on until another hands it something: an idle thread its next
@@ -134,13 +213,14 @@ struct kova_baton {
 // The exchange is the giver's last access: once it is made the taker may free the baton, which
 // the wake allows, reading no memory there.
 static inline void kova_baton_give(struct kova_baton *b) {
-    if (__atomic_exchange_n(&b->state, 1, __ATOMIC_RELEASE) == 2) kova_sys_address_wake(&b->state, 1);
+    if (__atomic_exchange_n(&b->state, 1, __ATOMIC_RELEASE) == 2) kova_after_drop(kova_wake_word, &b->state);
 }
 
 // A give before the 2 makes the compare-exchange fail; one after it changes the word, so the
 // wait returns at once, or wakes it. The 2 orders nothing: relaxed. The last exchange reads the
 // latest give, and with it all that every give before it published, as each is an exchange too.
 static void kova_baton_take(struct kova_baton *b) {
+    kova_park_check();
     uint32_t s = 0;
     if (__atomic_compare_exchange_n(&b->state, &s, 2, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         const struct kova_sys_c_error saved = kova_sys_c_error();

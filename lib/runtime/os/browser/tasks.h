@@ -265,6 +265,7 @@ KOVA_STATE void (*volatile kova_page_calls_next)(bool own);
 // What runs next, NULL if nothing can or the page's turn has come. `own`: the caller's stack, whose task has ended,
 // and which takes the next task to start; else NULL.
 static struct kova_page_stack *kova_page_next(struct kova_page_stack *own) {
+    kova_park_check();
     kova_page_take_woken();
     if (kova_page_calls_next != NULL && kova_page.first == NULL) kova_page_calls_next(own != NULL);
     if (kova_page_none()) {
@@ -524,6 +525,7 @@ KOVA_SYS bool kova_wake_is_local(const struct kova_wait_wake *wake) {
 
 // From outside a chain, as in a call by the page.
 KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
+    kova_wake_check();
     (void)w;
     kova_page_ask();
 }

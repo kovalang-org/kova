@@ -161,6 +161,10 @@ static bool wakeup_kept(int fd) {
     return fd > 2 && cloexec(fd) && nonblocking(fd);
 }
 
+static bool wakeup_empty(int fd) {
+    return !readable(fd, 0);
+}
+
 // Something a wait can wait for, which is ready while `source_set` says.
 struct source {
     int ends[2];
@@ -801,6 +805,58 @@ static void test_sleep_no_descriptors(void) {
 }
 #endif
 
+#ifdef KOVA_TRACE
+// Close can wait for another publisher, or even for this thread's own pending post.
+// Catch the lock even when this run happens to have no posts to drain.
+static void close_locked_main(const char *arg) {
+    (void)arg;
+    struct kova_word_lock lock = KOVA_WORD_LOCK_INIT;
+    struct kova_sys_wakeup w = {0};
+    CHECK(kova_sys_wakeup_open(&w) == 0);
+    kova_word_lock_take(&lock);
+    kova_sys_wakeup_close(&w);
+    kova_word_lock_drop(&lock);
+}
+#endif
+
+static void *close_while_queued(void *arg) {
+    struct kova_sys_wakeup *w = arg;
+    kova_sys_wakeup_close(w);
+    CHECK(kova_sys_wakeup_open(w) == 0);
+    return NULL;
+}
+
+// Force retirement and close between deciding to post and sending it. With no
+// intervening opens, the next wakeup can get the same handle (and storage).
+static void test_post_close(void) {
+#ifdef KOVA_TRACE
+    char got[4096];
+    CHECK(in_child(close_locked_main, "close", got, sizeof got) == CHILD_ABORTED);
+    CHECK(strstr(got, "a task parked before unlock") != NULL);
+#endif
+    for (int i = 0; i < 64; i++) {
+        struct kova_word_lock lock = KOVA_WORD_LOCK_INIT;
+        struct kova_waiter w = {0};
+        CHECK(kova_sys_wakeup_open(&w.wakeup) == 0);
+        kova_word_lock_take(&lock);
+        // The thread can reuse its wakeup across waits before any post goes out.
+        for (int j = 0; j <= i % 8; j++) {
+            struct kova_stop stop = {.until = UINT64_MAX};
+            CHECK(kova_wait_begin(&w, &stop) == 0);
+            kova_stop_cancel(&stop, KOVA_CANCELLED, NULL);
+            kova_wait_end(&w);
+        }
+        CHECK(wakeup_empty(w.wakeup.os[0]));
+        pthread_t closer;
+        CHECK(pthread_create(&closer, NULL, close_while_queued, &w.wakeup) == 0);
+        while (!(__atomic_load_n(&w.wakeup.posts, __ATOMIC_RELAXED) & KOVA_CLOSING)) kova_spin();
+        kova_word_lock_drop(&lock);
+        CHECK(pthread_join(closer, NULL) == 0);
+        CHECK(wakeup_empty(w.wakeup.os[0]));
+        kova_sys_wakeup_close(&w.wakeup);
+    }
+}
+
 #ifdef KOVA_INTERNAL_IO_EPOLL
 // ── A wake links its waiter, then posts ─────────────────────────────────────────────────────
 // A post that can't end until the test lets it: into an `eventfd` that blocks, one short of full.
@@ -823,9 +879,41 @@ static void *held_stop_main(void *p) {
     return NULL;
 }
 
-// Reads what the held poster wrote under a lock it still holds: on purpose no order.
-__attribute__((no_sanitize("thread"))) static bool held_linked(const struct held_wake *h) {
-    return *(struct kova_waiter *const volatile *)&h->owner.pending == &h->waiter;
+// Even a blocked post leaves the inbox available to the dispatcher.
+static bool held_linked(struct held_wake *h) {
+    kova_word_lock_take(&h->owner.lock);
+    const bool linked = h->owner.pending == &h->waiter;
+    kova_word_lock_drop(&h->owner.lock);
+    return linked;
+}
+
+// Close a channel and request a stop in both orders while the first post is
+// still pending. Either way the inbox has one sticky entry, even if the timer
+// then retires the wait before the publisher drops its outer lock.
+static void test_wake_coalesce(void) {
+    for (int i = 0; i < 64; i++) {
+        struct held_wake h = {.stop = {.until = UINT64_MAX}};
+        CHECK(kova_sys_wakeup_open(&h.owner.wakeup) == 0);
+        h.waiter = (struct kova_waiter){.owner = &h.owner, .active = true};
+        CHECK(kova_wait_begin(&h.waiter, &h.stop) == 0);
+        struct kova_chan_waiter n = {.parked = &h.waiter};
+        struct kova_chan c = {.senders = 1, .receivers = 1, .ready = {.first = &n, .last = &n}};
+        struct kova_word_lock outer = KOVA_WORD_LOCK_INIT;
+        kova_word_lock_take(&outer);
+        if (i & 1) held_stop_main(&h);
+        CHECK(!kova_os_chan_drop(&c, true, here));
+        if (!(i & 1)) held_stop_main(&h);
+        CHECK(kova_stop_reason(&h.stop) == KOVA_CANCELLED && c.senders == 0);
+        CHECK(h.owner.pending == &h.waiter && h.waiter.notified && h.waiter.pending_next == NULL);
+        CHECK(!readable(h.owner.wakeup.os[0], 0));
+        if (i & 2) kova_wait_retire(&h.waiter);
+        kova_word_lock_drop(&outer);
+        uint64_t posts;
+        CHECK(read(h.owner.wakeup.os[0], &posts, sizeof posts) == sizeof posts && posts == 1);
+        kova_wait_retire(&h.waiter);
+        CHECK(h.owner.pending == NULL && h.stop.waits == NULL);
+        kova_sys_wakeup_close(&h.owner.wakeup);
+    }
 }
 
 static void test_wake_order(void) {
@@ -833,7 +921,7 @@ static void test_wake_order(void) {
     const uint64_t full = UINT64_MAX - 1;
     CHECK(fd >= 0 && write(fd, &full, sizeof full) == sizeof full);
     // An epoll worker's wait: in the worker's inbox by the post.
-    struct held_wake h = {.owner = {.wakeup = {{fd, 0}}}, .stop = {.until = UINT64_MAX}};
+    struct held_wake h = {.owner = {.wakeup = {.os = {fd, 0}}}, .stop = {.until = UINT64_MAX}};
     h.waiter = (struct kova_waiter){.owner = &h.owner, .active = true};
     pthread_t id;
     CHECK(pthread_create(&id, NULL, held_wake_main, &h) == 0);
@@ -856,7 +944,7 @@ static void test_wake_order(void) {
     CHECK(!readable(fd, 0));
     // A thread's own wait: the stop reads stopped by the post.
     CHECK(write(fd, &full, sizeof full) == sizeof full);
-    h.waiter = (struct kova_waiter){.wakeup = {{fd, 0}}};
+    h.waiter = (struct kova_waiter){.wakeup = {.os = {fd, 0}}};
     CHECK(kova_wait_begin(&h.waiter, &h.stop) == 0);
     CHECK(pthread_create(&id, NULL, held_stop_main, &h) == 0);
     for (int ms = 0; ms < 5000 && kova_stop_reason(&h.stop) == 0; ms++) pause_ms(1);
@@ -1205,6 +1293,22 @@ static void *heap_finish_main(void *started) {
     return NULL;
 }
 
+// A signal thread may still be sending a group of wakes when the last task ends.
+static void slow_post(void *started) {
+    kova_baton_give(started);
+    pause_ms(50);
+}
+
+static void *heap_posts_main(void *started) {
+    struct kova_word_lock lock = KOVA_WORD_LOCK_INIT;
+    uint32_t word = 0;
+    kova_word_lock_take(&lock);
+    kova_after_drop(slow_post, started);
+    for (int i = 0; i < 16; i++) kova_after_drop(kova_wake_word, &word);
+    kova_word_lock_drop(&lock);
+    return NULL;
+}
+
 static void test_checking_heap(void) {
     CHECK(kova_heap_check_start());
     CHECK(pthread_key_create(&heap_key, heap_last) == 0);
@@ -1218,6 +1322,11 @@ static void test_checking_heap(void) {
     // The end's check waits for what goes on past a job's end.
     struct kova_baton started = {0};
     CHECK(kova_sys_thread_start(&id[0], KOVA_STACK_SIZE, heap_finish_main, &started) == 0);
+    kova_baton_take(&started);
+    CHECK(kova_heap_check_end());
+    CHECK(kova_sys_thread_join(&id[0]) == 0);
+
+    CHECK(kova_sys_thread_start(&id[0], KOVA_STACK_SIZE, heap_posts_main, &started) == 0);
     kova_baton_take(&started);
     CHECK(kova_heap_check_end());
     CHECK(kova_sys_thread_join(&id[0]) == 0);
@@ -2743,10 +2852,11 @@ static const struct {
     TEST(faults), TEST(fixed), TEST(append), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
     TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
     POSIX_TEST(wakeup_descriptors, "no standard stream's number to take, and no fork"),
+    TEST(post_close),
     POSIX_TEST(sleep_signals, "no signal interrupts a call"),
     POSIX_TEST(sleep_no_descriptors, "no limit on handles"),
 #ifdef KOVA_INTERNAL_IO_EPOLL
-    TEST(wake_order),
+    TEST(wake_order), TEST(wake_coalesce),
 #endif
     TEST(threads), TEST(thread_joins), TEST(thread_held), TEST(thread_leaves), TEST(thread_refused),
     POSIX_TEST(thread_limit, "no limit on threads: threads_refused is by memory"),
