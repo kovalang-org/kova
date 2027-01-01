@@ -157,7 +157,8 @@ struct Condition {
 }
 
 // A jump written in its long form, which `shorten` may shorten: to a block (`block`), or to an
-// offset in the body's code (`block` is `NONE`, a jump inside one instruction's sequence).
+// offset in the body's code (`block` is `NONE`, a jump inside one instruction's sequence). After
+// shortening, `target` is the resolved offset for either kind.
 struct Jump {
     // The displacement's offset: a rel32 field, or a rel8 one once short.
     at: usize,
@@ -647,7 +648,7 @@ pub fn (w: mut Emitter)->x86_fragment(
         if j.form == JUMP_GONE {
             continue
         }
-        let dest: usize = w.jump_target(m, j)
+        let dest: usize = j.target
         if split && (j.at < cold) != (dest < cold) {
             // A rel32 counts from the byte after it.
             w.s->join(j.at, dest, cold, abi::X86Fixup.Rel32.tag(), -4)
@@ -3026,8 +3027,6 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
             }
             target = o.target
             w.rels[k].target = target
-            w.jumps[k].block = w.jumps[found].block
-            w.jumps[k].target = w.jumps[found].target
             found = ends_before(w.rels, target)
             hops += 1
         }
@@ -3070,8 +3069,6 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
             w.e.code[opcode] ^= 1
             w.rels[k - 1].target = r.target
             w.ends_before[k - 1] = w.ends_before[k]
-            w.jumps[k - 1].block = w.jumps[k].block
-            w.jumps[k - 1].target = w.jumps[k].target
             w.jumps[k - 1].form = w.jumps[k].form
             w.jumps[k].form = JUMP_GONE
         }
@@ -3148,14 +3145,13 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
             break
         }
     }
-    if w.saved[n] == 0 {
-        return
-    }
     // In place: every byte moves down, never past one not yet moved.
     var to: usize = 0
     var from: usize = 0
     for k in 0..<n {
         let r: Rel = w.rels[k]
+        // Even when no jump shrank, threading may have changed the destination.
+        w.jumps[k].target = r.target - w.saved[w.ends_before[k]]
         if w.jumps[k].form == JUMP_LONG {
             w.jumps[k].at -= w.saved[k]
             continue
@@ -3177,21 +3173,27 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         w.jumps[k].at = to + 1
         to += 2
     }
+    if w.saved[n] == 0 {
+        return
+    }
     let len: usize = w.e.code.len() - w.saved[n]
     w.e.code[to..<len] = w.e.code[from..]
     w.e.code->keep_first(len)
     // Offsets in code order move by a cursor over the jumps; the rest by a search.
-    for k in 0..<n {
-        if w.jumps[k].block == NONE {
-            let off: usize = w.jumps[k].target
-            w.jumps[k].target = off - w.saved[w.ends_before[k]]
-        }
-    }
     var cursor: usize = 0
-    for k in 0..<m.insts.len() {
-        w.addresses[k] = moved_by(w.rels, w.saved, mut cursor, w.addresses[k])
+    // Only layout, tables and frameless panic ranges still read instruction addresses.
+    if (
+        loops.len() != 0
+        || w.branch_seed != 0
+        || w.cold != NO_START
+        || w.s.tables.len() != 0
+        || w.prologue.panics.len() != 0
+    ) {
+        for k in 0..<m.insts.len() {
+            w.addresses[k] = moved_by(w.rels, w.saved, mut cursor, w.addresses[k])
+        }
+        cursor = 0
     }
-    cursor = 0
     for k in 0..<w.s.tables.len() {
         w.s.tables[k].anchor = moved_by(w.rels, w.saved, mut cursor, w.s.tables[k].anchor)
     }
@@ -3421,9 +3423,7 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
     }
     for j in 0..<w.jumps.len() {
         w.jumps[j].at = padded(w.pads, w.jumps[j].at, true)
-        if w.jumps[j].block == NONE {
-            w.jumps[j].target = padded(w.pads, w.jumps[j].target, true)
-        }
+        w.jumps[j].target = padded(w.pads, w.jumps[j].target, true)
     }
     for t in 0..<w.s.tables.len() {
         w.s.tables[t].anchor = padded(w.pads, w.s.tables[t].anchor, true)
