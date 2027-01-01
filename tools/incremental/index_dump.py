@@ -16,6 +16,7 @@ KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test',
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
          11: 'main', 12: 'fixed', 13: 'live'}
 NONE = 0xffffffff
+USE_FLAGS = 'cvrd'  # called, value taken, reached, read-only half
 FILE = 'QIIIIII32s'
 DECLARATION = 'QQQIIIIIIII'
 
@@ -49,6 +50,10 @@ def bits(value, names):
     return ' '.join(name for bit, name in named if value >> bit & 1)
 
 
+def used_row(use):
+    return use >> len(USE_FLAGS)
+
+
 def dump(p):
     a, b, biggest, flags, c, d = struct.unpack('<QQIIQQ', p['program'])
     yield f'program {a:016x}{b:016x} selected {c:016x}{d:016x} biggest {biggest} flags {flags}'
@@ -67,7 +72,7 @@ def dump(p):
                f'{flat["file_uses"][use:after[4]]} imports {[f"{x[0]:016x}" for x in imports[imported:after[6]]]}')
         for k in range(first_row, after[3]):
             name, head, body, start, brace, end, owner, said, first, held_at, _ = decls[k]
-            uses = ' '.join(f'{u >> 3}:' + ''.join(c for n, c in enumerate('cvr') if u >> n & 1)
+            uses = ' '.join(f'{used_row(u)}:' + ''.join(c for n, c in enumerate(USE_FLAGS) if u >> n & 1)
                             for u in flat['uses'][first:decls[k + 1][8]])
             yield (f'  {k} {KINDS[said & 7]} [{bits(said, FLAGS)}] {start}-{brace}-{end} name {name:016x} '
                    f'head {head:016x} body {body:016x} owner {"-" if owner == NONE else owner} uses {uses}').rstrip()

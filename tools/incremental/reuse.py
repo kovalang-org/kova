@@ -1560,6 +1560,35 @@ def large_file():
     return Program('large file', files, edits, limits=True, keep_cache=True)
 
 
+def unused_twin():
+    main, user = 'src/main.kova', 'src/use.kova'
+    files = {'kova.toml': 'name = "cells"\nversion = "0.1.0"\n',
+             'src/cell.kova': ('struct Cell<T> {\n    value: T,\n}\n\n'
+                               '#also_mut\nfn (c: Cell<T>).get() T in c {\n    return c.read()\n}\n\n'
+                               '#also_mut\nfn (c: Cell<T>).read() T in c {\n    return c.value\n}\n'),
+             user: 'fn go() u8 {\n    return Cell<u8>{ value: 2 }.get()\n}\n',
+             main: 'fn main() {\n    debug_print(go())\n}\n'}
+    other = replaced(files, (main, 'go()', 'go() +% 1'))
+    both = replaced(other, (user, 'return Cell<u8>{ value: 2 }.get()',
+                            'var c = Cell<u8>{ value: 2 }\n    c->get().* = 3\n    return c.get()'))
+    yield Program('unused twin', files, [
+        Edit('only the reader is called', other, says=('unused-function',), sliced=True),
+        Edit('call the writable twin too', both, sliced=True),
+        Edit('remove the writable call', other, says=('unused-function',), sliced=True),
+    ], chained=True, must_build=True)
+
+    # One writable method calls only itself. An interface uses only the reader of another.
+    extra = {'src/views.kova': ('interface View {\n    fn (v: Self).peek() u8 in v\n}\n\n'
+                                'struct Crate implements View {\n    n: u8,\n}\n\n'
+                                '#also_mut\nfn (b: Crate).peek() u8 in b {\n    return b.n\n}\n\n'
+                                '#also_mut\nfn (b: Crate).item() u8 in b {\n    if b.n == 0 {\n'
+                                '        return b.item()\n    }\n    return b.n\n}\n\n'
+                                'pub fn item() u8 {\n    return Crate{ n: 1 }.item()\n}\n')}
+    yield Program('other twin uses', both | extra, [
+        Edit('remove a call beside recursive and interface uses', other | extra, says=('unused-function',), sliced=True),
+    ], must_build=True)
+
+
 def named_by_edited():
     """What an edited file uses of its module, where nobody else does: a variant can have the name of the type that it holds.
     Then one body after another in files of their own, each check from the index that the one before left."""
@@ -1829,6 +1858,7 @@ def written(kova, commands=('check',), **_):
     yield repaired_index()
     yield large_file()
     yield named_by_edited()
+    yield from unused_twin()
     yield from callback()
     yield changed_side()
     yield threaded_sites()

@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools/incremental'))
-from index_dump import DECLARATION, FILE, NONE, dump, parts, rows  # noqa: E402
+from index_dump import DECLARATION, FILE, NONE, dump, parts, rows, used_row  # noqa: E402
 
 LOW = """import std
 
@@ -180,7 +180,7 @@ def main(kova, top):
 
     def used(begins):
         k = row(begins)
-        return {u >> 3 for u in uses[decls[k][8]:decls[k + 1][8]]}
+        return {used_row(u) for u in uses[decls[k][8]:decls[k + 1][8]]}
 
     assert used('#c(') == {row('pub fn Square.new'), row('pub fn pair'), row('pub fn area_of'),
                                   row('pub fn (s: Square).area')}, lines
