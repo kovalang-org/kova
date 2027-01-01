@@ -1487,6 +1487,7 @@ fn (p: mut ProgramProduct)->build_image(
         settings.seed_hint = p.code.stored.seed_hint()
     }
     pipeline.stored = mem::replace(mut p.code.stored, null)
+    let cpu = io.cpu()
     var probe: NativeProbe!NativeFault = pipeline->probe_command(
         m,
         settings,
@@ -1494,7 +1495,7 @@ fn (p: mut ProgramProduct)->build_image(
         command == "run" && !system && hosted_machine(t, here) != null,
         p.tables,
         is_test_image(m),
-        io,
+        cpu,
     )
     let site: String = "${name}.kova"
     if pipeline.stored != null {
@@ -1568,18 +1569,10 @@ fn (p: mut ProgramProduct)->build_image(
     ) {
         p.code.filler = p.code.place.fill(io)
     }
-    if (
-        edit
-        && p.code.place != null
-        && p.code.filler != null
-        && probe.needs != null
-        && probe.names_checked
-    ) {
-        p.code.link_base = link_base(p.code.place.compiler, probe.emitted, probe.needs)
+    if edit && p.code.place != null && probe.needs != null && probe.names_checked {
+        p.code.link_needs = probe.needs
     }
-    if settings.needs_image(p.code.stored) {
-        p.code->leave(pipeline, m, probe.emitted, code_kind(system, p.use_packs), io)
-    }
+    p.code->leave(pipeline, m, probe.emitted, code_kind(system, p.use_packs), io)
     if settings.llvm {
         if !try pipeline.native->llvm_object(machine, system, started, mut probe.emitted, io) {
             return 1
@@ -1811,6 +1804,7 @@ fn (p: mut ProgramProduct)->build_image(
     }
     let status: ?u8 = try p->link_written(
         mut indexes,
+        packs.written,
         warnings,
         command,
         own probe,
@@ -1857,6 +1851,7 @@ fn write_spill_report(path: String, spills: mut List<String>, io: std::Io) bool!
 
 fn (p: mut ProgramProduct)->link_written(
     indexes: mut link::RuntimeIndexes,
+    pack: ?std_assets::Pack,
     warnings: String,
     command: String,
     probe: own NativeProbe,
@@ -1882,41 +1877,57 @@ fn (p: mut ProgramProduct)->link_written(
             io,
         )
     }
-    if p.code.stored != null && p.code.stored.patched != null && outputs != null {
-        let file: ?reuse::File = p.code.stored.anchor()
-        if file == null {
-            panic("a linked edit lost its code file")
-        }
-        let delta: link::Delta = p.code.stored.patched
-        return outputs.publish_edit(index, file, delta, warnings, mut receipt, io)
-    }
     var placement = link::Placement.off()
     placement.slots = opts.spare_slots(machine)
-    placement.save_offsets = p.code.link_base.len() != 0
-    // A changed live set needs ordinary binding and placement. Even a slice from an overlay can
-    // compare against its immutable whole: the writer accounts for every byte including padding and
-    // tables.
+    placement.save_summary = p.code.link_base.len() != 0
     var anchor: ?reuse::File = null
-    if (
-        outputs != null
-        && p.code.stored != null
-        && p.code.stored.edit_head != null
-        && p.code.place != null
-        && p.code.near != null
-        && !placement.save_offsets
-    ) {
-        anchor = p.code.place.whole(p.code.near, io)
-        if p.code.stored.replay != null && probe.names_checked {
-            placement.remade = p.code.stored.replay.rows.clone()
+    if p.code.stored != null && p.code.stored.direct != null && pack != null && outputs != null {
+        var d: ?Direct = mem::replace(mut p.code.stored.direct, null)
+        let file: ?reuse::File = p.code.stored.anchor()
+        if d == null || file == null {
+            return null
         }
+        let old: []u8 = file.checked_item(LINK_BASE, 3)
+        var shell: NativeProbe = own probe
+        let emitted: image::Packet<image::Image>
+        if d.proxy != null {
+            placement.generated = mem::replace(mut d.generated, null)
+            emitted = mem::replace(mut shell.emitted, d.proxy.clone())
+            let product: List<u8>!NativeLinkFault = (own shell).link_native(
+                machine,
+                name,
+                backend,
+                binding,
+                started.sealed,
+                mut indexes,
+                true,
+                opts.maximum_pages,
+                old,
+                mut placement,
+                io,
+            )
+            if product.error != null {
+                // Retry with a complete image before reporting a link failure.
+                return null
+            }
+            if placement.generated == null {
+                return null
+            }
+            d->placed(placement.generated)
+        } else {
+            emitted = own shell.emitted
+        }
+        var delta: ?link::Delta!image::WireError = d.fill(p.code.stored, emitted, pack, old)
+        if delta.error != null || delta == null {
+            return null
+        }
+        if d.proxy != null {
+            delta.size = placement.delta.size
+            delta.changes->append(own placement.delta.changes)
+        }
+        return outputs.publish_edit(index, file, delta, warnings, mut receipt, io)
     }
-    let old: []u8
-    let empty = List<u8>.new()
-    if anchor != null {
-        old = anchor.item(LINK_BASE, 3) ?? empty
-    } else {
-        old = empty
-    }
+    let old = List<u8>.new()
     let product: List<u8>!NativeLinkFault = (own probe).link_native(
         machine,
         name,
@@ -1941,17 +1952,13 @@ fn (p: mut ProgramProduct)->link_written(
         }
         return report_native_link(command, product.error, io)
     }
-    if placement.save_offsets {
-        receipt.staged = p.code->save_link(placement.offsets, product, mut anchor, io)
+    if placement.save_summary {
+        receipt.staged = p.code->save_link(placement.summary, product, mut anchor, io)
         placement.delta.size = product.len()
     }
     if anchor != null && outputs != null && placement.delta.size != 0 {
         let delta: link::Delta = own placement.delta
-        let status: ?u8 = outputs.publish_edit(index, anchor, delta, warnings, mut receipt, io)
-        if status == 0 && p.code.stored != null && p.code.stored.replay != null {
-            p.code.stored.replay.save(placement.remade, delta, io)
-        }
-        return status
+        return outputs.publish_edit(index, anchor, delta, warnings, mut receipt, io)
     }
     return try finish_executable(
         p.module,

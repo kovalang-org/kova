@@ -18,10 +18,12 @@ import kova_compiler::index
 import kova_compiler::link
 import kova_compiler::reuse
 import kova_compiler::seam
+import kova_compiler::std_assets
 
 // What a build has for its program's file.
 struct CodeReuse {
     tests: bool = false,
+    link_needs: ?std_assets::PackFlags = null,
     link_base: List<u8> = List<u8>.new(),
     place: ?reuse::Place = null,
     // The place of the file that this build writes, once that is settled.
@@ -363,11 +365,19 @@ fn (c: mut CodeReuse)->leave(
     io: std::Io,
 ) {
     if c.place != null && tells(io) {
-        let linked: usize
+        var linked: usize = 0
+        var total: usize = code.rows.fragments().len()
         if c.stored != null {
             linked = c.stored.linked.len()
-        } else {
-            linked = 0
+            if c.stored.direct != null {
+                total = c.stored.direct.fresh.len()
+                for b in c.stored.direct.bodies {
+                    if b.reached && b.fresh == u32.MAX && b.ordinal != u32.MAX {
+                        total += 1
+                        linked += 1
+                    }
+                }
+            }
         }
         let beside: String
         if is_system(kind) {
@@ -375,10 +385,7 @@ fn (c: mut CodeReuse)->leave(
         } else {
             beside = ""
         }
-        stderr::print(
-            "reuse: linked ${linked} of ${code.rows.fragments().len()} definitions${beside}\n",
-            io,
-        )
+        stderr::print("reuse: linked ${linked} of ${total} definitions${beside}\n", io)
     }
     let parts: ?List<List<u8>> = mem::replace(mut c.parts, null)
     let place: ?reuse::Place = c.place.clone()
@@ -409,9 +416,9 @@ fn (c: mut CodeReuse)->leave(
             what = " as a small file"
         }
     }
-    // A patch can omit definitions only the whole file supplies. On eviction or a refused overlay
-    // keep the old index, never publish this subset as a whole.
-    if !kept && (c.stored == null || !c.stored.inherit) {
+    // A direct link can omit definitions only the whole file supplies. On eviction or a refused
+    // overlay keep the old index, never publish this subset as a whole.
+    if !kept && (c.stored == null || c.stored.direct == null) {
         let filler: ?reuse::Filler
         if whole != null {
             filler = own whole
@@ -442,12 +449,18 @@ fn (c: mut CodeReuse)->write(
     if c.headers == null {
         return false
     }
+    let whole: bool = base == null
     var out: reuse::Filler = own filler
     index::write_parts(parts, c.headers, mut out, io)
     let written: bool!image::WireError = c.write_code(w, m, code, kind, own base, mut out, io)
     // Without the file the next build makes all of it.
     if written.error != null || !written {
         return false
+    }
+    // A slice may outgrow the overlay budget. Save the layout exactly when we publish a whole
+    // index, never on an overlay and never for an incomplete image.
+    if whole && c.place != null && c.link_needs != null {
+        c.link_base = link_base(c.place.compiler, code, c.link_needs)
     }
     if is_system(kind) || c.link_base.len() != 0 {
         c.pending = own out
@@ -489,7 +502,6 @@ fn (c: CodeReuse).write_code(
     }
     var draft = code_store::Draft.new(index::PARTS, kind, own type_rows)
     draft.keys = c.tests
-    draft.compare_roots = c.link_base.len() != 0
     let raw: ?Set<String>!core::PlanFault = w.plan.raw_pointer_names(m)
     if raw.error != null {
         return image::WireError.BadWire
@@ -561,12 +573,27 @@ fn (c: CodeReuse).write_code(
         }
         try draft->add(code, u32(i), c.numbered(made), types, parts, same, mut out, io)
     }
-    if c.stored != null && c.stored.inherit {
+    if c.stored != null && c.stored.direct != null {
         let kept: checker::KeptCode = c.stored.code
         for i in 0..<u32(kept.store.count()) {
             let name: u32 = kept.store.name_of(i)
-            if draft.has(name) {
+            if !c.stored.direct.bodies[usize(name)].reached || draft.has(name) {
                 continue
+            }
+            // Edges after the import prefix are inlined bodies. They are not link roots, but the
+            // next check still needs to know whose code each caller contains.
+            let imports = usize(c.stored.direct.bodies[usize(name)].before.imports)
+            for part in kept.store.links_of(i)[imports..] {
+                let at: ?u32 = kept.store.definition(part)
+                if at != null {
+                    mentioned->put(
+                        part,
+                        Mentioned{
+                            made: kept.made_today(at),
+                            types: c.numbered_all(kept.types_today(at)),
+                        },
+                    )
+                }
             }
             if (
                 !kept.good[usize(i)]

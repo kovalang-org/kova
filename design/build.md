@@ -100,6 +100,5 @@ checks   = false      # default true
 
 - Other targets: each needs a port of the native backend.
 - One shared copy of generic code in development builds: a second compile strategy; bodies stay parametric so it remains possible.
-- Patching the binary in place instead of relinking: when link time is measured and matters.
 - One binary that detects CPU features at startup and picks a fast path: needs per-function feature markers.
 - A self-hosted compiler: it would test the language at compiler scale; nothing depends on it.

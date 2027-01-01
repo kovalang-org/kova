@@ -23,7 +23,7 @@ checker/silent_questions checker/slice_recording checker/slice_units checker/unt
 code_store/disk index/write parser/native_stack reuse/project reuse/reuse reuse/writer
 store/memo tables/native_row_checks tables/native_stack'''.split()
 POLICY = '''cells/plain checker/bounded_stack checker/recording host/bounded_stack host/machine host/load
-native_replay parser/bounded_stack tables/bounded_stack tables/row_checks'''.split()
+native_direct parser/bounded_stack tables/bounded_stack tables/row_checks'''.split()
 
 
 def shared(path):

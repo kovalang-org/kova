@@ -1,6 +1,5 @@
-//! A whole code file already holds the live definitions in link order. If their names, sections,
-//! edges and fixups stay the same, that order, the reachable runtime and all the binding decisions
-//! stay the same too.
+//! A whole code file pins the link inputs, placement directory and output bytes together. Direct
+//! edits publish from that immutable file, not from the last edited executable.
 
 import std
 import std::mem
@@ -8,7 +7,6 @@ import std::stderr
 import std::math
 import std::crypto
 import kova_compiler::checked
-import kova_compiler::code_store
 import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::link
@@ -56,7 +54,7 @@ fn link_base(
 }
 
 fn (c: mut CodeReuse)->save_link(
-    offsets: []u8,
+    summary: []u8,
     product: []u8,
     saved: mut ?reuse::File,
     io: std::Io,
@@ -74,14 +72,14 @@ fn (c: mut CodeReuse)->save_link(
         if (
             !out.fits_link(
                 LINK_BASE,
-                c.link_base.len() + offsets.len() + product.len() + leaves.len(),
+                c.link_base.len() + summary.len() + product.len() + leaves.len(),
             )
         ) {
             if !(own out).publish(io) {}
             return digest
         }
         out->add(LINK_BASE, c.link_base, io)
-        out->add(LINK_BASE, offsets, io)
+        out->add(LINK_BASE, summary, io)
         out->align_page(LINK_BASE, io)
         out->add(LINK_BASE, product, io)
         out->add(LINK_BASE, leaves, io)
@@ -157,208 +155,6 @@ fn (s: StoredCode).seed_hint() bool {
     return false
 }
 
-// A declined comparison resumes the usual walk with the same roots, even on a damaged last item.
-// Only a successful patch may add the overlay bodies to be stored.
-fn (s: mut StoredCode)->patch_image(
-    code: mut image::Packet<image::Image>,
-    keep: bool,
-) ?std_assets::PackFlags!image::WireError {
-    let file: ?reuse::File = s.index.file_read()
-    if file == null || s.edit_head == null {
-        return null
-    }
-    let current: code_store::Store = s.code.store
-    if !file.rests() {
-        return try patch_from(
-            file,
-            current,
-            code,
-            s.code.good,
-            s.edit_head,
-            mut s.patched,
-            mut s.inherit,
-        )
-    }
-    let whole: ?reuse::File = current.whole()
-    if whole == null || whole.count(LINK_BASE) == 0 {
-        return null
-    }
-    let store: ?code_store::Store = current.link_store()
-    if store == null {
-        return null
-    }
-    // Treat the overlay's changed bodies exactly like fresh ones. Only today's good bits authorize
-    // them, and a fresh definition always wins.
-    var fresh = List<bool>.filled(store.count(), false)
-    for f in code.rows.fragments() {
-        let name: ?image::Name = edit_name(code, f)
-        if name == null {
-            return null
-        }
-        let at: ?u32 = store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
-        if at == null {
-            return null
-        }
-        fresh[usize(at)] = true
-    }
-    var combined: image::Packet<image::Image> = code.clone()
-    var loader: ?code_store::Loader = null
-    var linked = Map<u32, u32>.new()
-    var good = List<bool>.filled(store.count(), false)
-    for i in 0..<u32(store.count()) {
-        let at: ?u32 = current.definition(store.name_of(i))
-        if at == null {
-            return null
-        }
-        if fresh[usize(i)] || !s.code.good[usize(at)] {
-            continue
-        }
-        if current.has_code(at) && !current.is_whole(at) {
-            if loader == null {
-                loader = try code_store::Loader.new(current, file, mut combined)
-            }
-            linked->put(u32(combined.rows.fragments().len()), at)
-            try loader->append(current, file, at, mut combined)
-        } else {
-            good[usize(i)] = (
-                current.has_code(at)
-                || (
-                    current.made(at).source == code_store::Source.Pack
-                    && store.made(i).source == code_store::Source.Pack
-                )
-            )
-        }
-    }
-    let hit: ?std_assets::PackFlags = try patch_from(
-        whole,
-        store,
-        combined,
-        good,
-        s.edit_head,
-        mut s.patched,
-        mut s.inherit,
-    )
-    if keep && s.inherit {
-        code.* = own combined
-        s.linked = own linked
-    }
-    return hit
-}
-
-fn patch_from(
-    file: reuse::File,
-    store: code_store::Store,
-    code: image::Packet<image::Image>,
-    good: []bool,
-    head: [32]u8,
-    patched: mut ?link::Delta,
-    inherit: mut bool,
-) ?std_assets::PackFlags!image::WireError {
-    let base: ?[]u8 = file.item(LINK_BASE, 0)
-    let offsets: ?[]u8 = file.item(LINK_BASE, 1)
-    if (
-        base == null
-        || base.len() < 36
-        || base[..<32] != head
-        || offsets == null
-        || offsets.len() % link::SLOT_ROW != 0
-    ) {
-        return null
-    }
-    let count: usize = offsets.len() / link::SLOT_ROW
-    if count == 0 || count > store.count() || try image::encode_fragment(code, 0) != base[36..] {
-        return null
-    }
-    var made = List<bool>.filled(count, false)
-    made[0] = true
-    var changes = List<link::Change>.new()
-    var verified = Set<u32>.new()
-    var remade = Map<u32, u32>.new()
-    var redraw = false
-    for i in 1..<code.rows.fragments().len() {
-        let f: image::Fragment = code.rows.fragments()[i]
-        let name: ?image::Name = edit_name(code, f)
-        if name == null {
-            return null
-        }
-        let at: ?u32 = store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
-        if at == null || usize(at) >= count || made[usize(at)] {
-            return null
-        }
-        made[usize(at)] = true
-        var text = image::Span{ .. }
-        var which: u32 = u32.MAX
-        for j, section in code.rows.sections(f) {
-            if section.permissions == image::Permissions.Code {
-                if which != u32.MAX || section.cold {
-                    return null
-                }
-                text = section.bytes
-                which = u32(j)
-            }
-        }
-        let now: []u8 = code.bytes(text)
-        let was: ?[]u8 = store.compare_at(file, at, code, u32(i), now.len(), mut verified)
-        if was != null && was == now {
-            continue
-        }
-        remade->put(at, u32(i))
-        let slot: BodySlot = body_slot(offsets, at)
-        if was == null || slot.size[0] != now.len() {
-            redraw = true
-            continue
-        }
-        if slot.offset[0] == 0 {
-            return null
-        }
-        for fix in code.rows.fixups(f) {
-            if fix.section == which {
-                let width: ?u64 = link::X86_64_LINUX_MUSL.field_width(fix.kind)
-                if width == null || fix.offset + width > u64(now.len()) {
-                    return null
-                }
-                let a = usize(fix.offset)
-                let b = usize(fix.offset + width)
-                if b > was.len() || now[a..<b] != was[a..<b] {
-                    return null
-                }
-            }
-        }
-        changed_instructions(slot.offset[0], now, was, mut changes)
-    }
-    for i in 1..<count {
-        if (
-            !made[i]
-            && (
-                !good[i]
-                || (!store.has_code(u32(i)) && store.made(u32(i)).source != code_store::Source.Pack)
-            )
-        ) {
-            return null
-        }
-    }
-    let old: ?[]u8 = file.item(LINK_BASE, 3)
-    if old == null {
-        return null
-    }
-    if redraw {
-        changes->clear()
-        if !try redraw_blocks(store, file, offsets, old, code, remade, mut changes) {
-            return null
-        }
-    }
-    for change in changes {
-        if change.offset + change.bytes.len() > old.len() {
-            return null
-        }
-    }
-    // Extra rows are mentions of inlined definitions, not live fragments. Let finish reconstruct
-    // their dependencies from the ordered image.
-    inherit.* = count == store.count()
-    patched.* = link::Delta.of(old.len(), own changes)
-    return std_assets::PackFlags.of_bits(u32.from_little_endian(base[32..<36]))
-}
-
 fn (outputs: BuildOutputs).publish_edit(
     index: usize,
     file: reuse::File,
@@ -367,6 +163,11 @@ fn (outputs: BuildOutputs).publish_edit(
     receipt: mut BackendReceipt,
     io: std::Io,
 ) ?u8 {
+    for change in delta.changes {
+        if change.offset > delta.size || change.bytes.len() > delta.size - change.offset {
+            return null
+        }
+    }
     if receipt.staged == null {
         receipt.staged = edited_digest(file, delta.changes, delta.size)
     }
@@ -428,19 +229,10 @@ fn changed_bytes(at: usize, now: []u8, was: []u8, changes: mut List<link::Change
     }
 }
 
-// These are unbound instructions. Never bridge an equal run: between two edited immediates there
-// can be a relocation whose input bytes are identical placeholders but whose linked bytes are not.
-fn changed_instructions(at: usize, now: []u8, was: []u8, changes: mut List<link::Change>) {
-    var pos: usize = 0
-    for pos < now.len() {
-        if now[pos] == was[pos] {
-            pos += 1
-            continue
-        }
-        let lo: usize = pos
-        for pos < now.len() && now[pos] != was[pos] {
-            pos += 1
-        }
-        changes->push(link::Change{ offset: at + lo, bytes: List<u8>.from(now[lo..<pos]) })
+fn (s: StoredCode).anchor() ?reuse::File in s {
+    let base: ?reuse::File = s.code.store.whole()
+    if base != null {
+        return base
     }
+    return s.index.file_read()
 }

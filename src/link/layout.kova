@@ -167,7 +167,8 @@ pub struct Tls {
 }
 
 pub struct Layout {
-    block_begins: Map<u32, [2]u64> = Map<u32, [2]u64>.new(),
+    generated_end: [2]u64 = [0, 0],
+    generated_pc: u64 = 0,
     pub arch: target::Arch,
     pub format: Format,
     // The largest page a kernel of the target runs with.
@@ -847,14 +848,69 @@ fn (lay: mut Layout)->place_tls(l: Link, b: Bound, k: usize) !LinkError {
     lay.tls = tls
 }
 
+// Both cursors are relative to their segment. A caller can give the generated code any starting
+// offsets; the space left at each boundary depends only on what the region used.
+fn (lay: mut Layout)->regions(l: Link, b: Bound, cold: mut [2]List<usize>) !LinkError {
+    if lay.generated_end[0] != 0 {
+        for k in 0..<2 {
+            lay.segments[k].size = lay.generated_end[1 - k]
+            lay.segments[k].backed = lay.segments[k].size
+        }
+        return
+    }
+    var region = RunRegion.at([lay.segments[1].size, lay.segments[0].size])
+    for fi in 0..<b.generated {
+        let o: ObjectRef = b.objects[usize(fi)].object
+        let f: image::Fragment = l.fragment(o)
+        for si, s in l.sections(o) {
+            let pi: usize = lay.placed_index(fi, u32(si))
+            let p: Placed = lay.sections_placed[pi]
+            if (
+                !p.live
+                || s.pc_table
+                || p.backed == 0
+                || s.storage != image::Storage.Ordinary
+                || (p.class != Class.ReadOnly && p.class != Class.Code)
+                || l.section_meta(o, u32(si)).array != null
+            ) {
+                continue
+            }
+            if s.cold {
+                cold[p.class.index()]->push(pi)
+            } else {
+                try lay->place(p.class.index(), pi, u64(1) << u64(p.alignment_log))
+            }
+        }
+        if f.block_end {
+            region.next = [lay.segments[1].size, lay.segments[0].size]
+            try region->close_leaf(f.module_end)
+            for k in 0..<2 {
+                let seg: mut Segment = mut lay.segments[k]
+                if region.next[1 - k] != seg.size {
+                    seg.size = region.next[1 - k]
+                    seg.backed = seg.size
+                }
+            }
+        }
+    }
+}
+
 // Places every live section, segment by segment from the format's base, after `headers` bytes at
 // the start of the first, and each class's reserve after it.
 pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
+    var other = false
     for fi in 0..<b.objects.len() {
-        let sections: []image::Section = l.sections(b.objects[fi].object)
-        for si, s in sections {
+        let o: ObjectRef = b.objects[fi].object
+        for si, s in l.sections(o) {
             if s.pc_table && lay.placed(u32(fi), u32(si)).live {
                 lay.pc_rows = true
+            }
+            if (
+                l.slots
+                && fi < usize(b.generated)
+                && (s.permissions == image::Permissions.Writable || s.bytes.len == 0)
+            ) {
+                other = true
             }
         }
     }
@@ -875,6 +931,7 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
         addr = try add(addr, headers)
     }
     var first: bool = apart == 0
+    var late: [2]List<usize> = [List<usize>.new(), List<usize>.new()]
     for k in 0..<lay.segments.len() {
         if !lay.segments[k].present {
             continue
@@ -890,6 +947,9 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
             lay.segments[k].backed = headers
             first = false
         }
+        if l.slots && k == 0 {
+            try lay->regions(l, b, mut late)
+        }
         let writable: bool = has_class(classes, Class.Writable)
         // Ordinary initialized data, arrays, the TLS template, then ordinary BSS. A zero-fill tail
         // stays out of the file.
@@ -901,10 +961,15 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
             }
             for c in classes {
                 let start: u64 = lay.segments[k].size
-                var leaf_start: u64 = start
-                var module_start: u64 = start
                 var cold = List<usize>.new()
-                for fi in 0..<b.objects.len() {
+                var skip: usize = 0
+                if l.slots && backed && (c == Class.Code || c == Class.ReadOnly) {
+                    cold = mem::replace(mut late[k], List<usize>.new())
+                    skip = usize(b.generated)
+                } else if l.slots && !other {
+                    skip = usize(b.generated)
+                }
+                for fi in skip..<b.objects.len() {
                     let o: ObjectRef = b.objects[fi].object
                     let sections: []image::Section = l.sections(o)
                     for si, s in sections {
@@ -926,26 +991,6 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
                         }
                         try lay->place(k, pi, u64(1) << u64(p.alignment_log))
                     }
-                    if (
-                        l.slots
-                        && backed
-                        && (c == Class.Code || c == Class.ReadOnly)
-                        && fi < usize(b.generated)
-                    ) {
-                        let f: image::Fragment = l.fragment(o)
-                        if f.block_end {
-                            var began: [2]u64 = lay.block_begins.get(u32(fi)) ?? [0, 0]
-                            began[k] = leaf_start
-                            lay.block_begins->put(u32(fi), began)
-                            try lay->close_block(k, leaf_start)
-                            leaf_start = lay.segments[k].size
-                            if f.module_end {
-                                try lay->close_block(k, module_start)
-                                leaf_start = lay.segments[k].size
-                                module_start = leaf_start
-                            }
-                        }
-                    }
                 }
                 for pi in cold {
                     let p: Placed = lay.sections_placed[pi]
@@ -958,6 +1003,10 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
                 if c == Class.ReadOnly && lay.pc_rows {
                     lay.segments[k].size = try align_up(lay.segments[k].size, 4)
                     lay->set_boundary(Boundary.PcStart, lay.segments[k].size)
+                    if lay.generated_pc != 0 {
+                        lay.segments[k].size = try add(lay.segments[k].size, lay.generated_pc)
+                        lay.segments[k].backed = lay.segments[k].size
+                    }
                     for fi in 0..<b.objects.len() {
                         let sections: []image::Section = l.sections(b.objects[fi].object)
                         for si, s in sections {
@@ -1216,7 +1265,7 @@ fn (lay: mut Layout)->fill_to(
     old: []u8,
     delta: mut Delta,
 ) !LinkError {
-    for fi in 0..<b.objects.len() {
+    for fi in usize(lay.generated_end[0] != 0)..<b.objects.len() {
         let o: ObjectRef = b.objects[fi].object
         let sections: []image::Section = l.sections(o)
         let fixups: []image::Fixup = l.fixups(o)
@@ -1398,7 +1447,13 @@ fn (l: mut Link)->place_from(rows: mut Placement, old: []u8) Linked!LinkError {
         phnum += 1
     }
     let headers: u64 = 64 + 56 * phnum
+    if rows.generated != null {
+        try rows.generated->reserve(mut linked.layout, headers)
+    }
     try linked.layout->arrange(l, linked.bound, headers)
+    if rows.generated != null {
+        try rows.generated->bind(l, linked, mut rows.delta)
+    }
     let code: u64 = linked.layout.segments[1].size
     if linked.layout.arch == target::Arch.Arm64 && code > BRANCH_SPAN {
         return LinkError.BranchRange{ size: code }
@@ -1410,16 +1465,6 @@ fn (l: mut Link)->place_from(rows: mut Placement, old: []u8) Linked!LinkError {
     try linked.layout->fill_to(l, linked.bound, mut arch, old, mut rows.delta)
     rows->placed(l, linked.bound, linked.layout)
     return linked
-}
-
-fn (lay: mut Layout)->close_block(k: usize, start: u64) !LinkError {
-    let n: u64 = lay.segments[k].size - start
-    if n == 0 {
-        return
-    }
-    let end: u64 = try add(start, try block_size(n))
-    lay.segments[k].size = end
-    lay.segments[k].backed = end
 }
 
 pub fn block_size(n: u64) u64!LinkError {

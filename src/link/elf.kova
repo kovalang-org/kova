@@ -10,8 +10,6 @@
 //! there are some), the symbols, their names and the sections'. These describe the layout; they
 //! take no part in placement, reachability or fixups.
 
-import kova_compiler::image
-
 const PROGRAM_HEADER_SIZE: u64 = 56
 const PT_LOAD: u32 = 1
 const PT_TLS: u32 = 7
@@ -179,35 +177,46 @@ fn (lay: Layout).debug_table(
         }
         d.bss = try d->load_section(".bss", rw, bss_start, rw.size, SHT_NOBITS, rw_flags)
     }
-    for sym in try lay.table_symbols(l, b) {
-        try d->add_symbol(l, sym)
-        if rows.offsets.len() != 0 && !sym.local && sym.kind == DebugKind.Function {
-            match sym.name {
-                TableName.Named => {
-                    let o: ObjectRef = sym.name.object
-                    if o.fragment < b.generated && b.objects[usize(o.fragment)].object == o {
-                        let at: usize = usize(o.fragment) * SLOT_ROW + 8
-                        rows.offsets[at..<(at + 4)] = u32.to_little_endian(u32(d.globals.len()))
-                    }
-                }
-                _ => {}
+    if rows.generated != null {
+        let g: Generated = rows.generated
+        let names: []u8 = g.names
+        d.names->append(names)
+        for i, r in g.runs {
+            var info: u8 = 17
+            var section: u16 = d.rodata
+            if r.text != 0 {
+                info = 18
+                section = d.text
             }
+            d.globals->push(
+                ElfSymbol{
+                    name: g.offsets[i] + 1,
+                    info: info,
+                    section: section,
+                    value: u64(r.address()),
+                    size: u64(r.symbol_size),
+                },
+            )
         }
     }
-    // The ELF size field is 16 bytes into its symbol. Locals precede globals.
-    for i in 0..<(rows.offsets.len() / SLOT_ROW) {
-        let at: usize = i * SLOT_ROW + 8
-        let global: u32 = u32.from_little_endian(rows.offsets[at..<(at + 4)])
-        if global != 0 {
-            let where: u64 = d.offset + (u64(d.locals.len()) + u64(global) - 1) * SYMBOL_SIZE + 16
-            rows.offsets[at..<(at + 4)] = u32.to_little_endian(u32.checked(where) ?? 0)
+    for i, sym in try lay.table_symbols(l, b) {
+        if i == 0 && rows.generated != null {
+            continue
         }
+        try d->add_symbol(l, sym)
+    }
+    if rows.summary.len() != 0 {
+        let first: u64 = d.offset + u64(d.locals.len()) * SYMBOL_SIZE
+        rows.summary[4..<8] = u32.to_little_endian(u32.checked(first) ?? 0)
     }
     let count = u64(d.locals.len() + d.globals.len())
     let section_end: u64 = d.offset + count * SYMBOL_SIZE
     d.strings = section_end
     if l.slots {
         d.strings = try align_up(section_end, table_step(count * SYMBOL_SIZE))
+    }
+    if rows.summary.len() != 0 {
+        rows.summary[36..<40] = u32.to_little_endian(u32.checked(d.strings) ?? 0)
     }
     let strings_end: u64 = d.strings + u64(d.names.len())
     let locals: ?u32 = u32.checked(d.locals.len())
@@ -366,92 +375,6 @@ fn program_header(
     push64(mut out, alignment)
 }
 
-// Text offset and length, ELF symbol size field, trace size field, data offset and length, shape,
-// and the two block origins on the last row.
-pub const SLOT_ROW: usize = 40
-
-fn (lay: Layout).text_offset(i: u32, section: u32) u32 {
-    let p: Placed = lay.placed(i, section)
-    if p.live && p.class == Class.Code && p.strings == null && p.size == p.backed {
-        return u32.checked(lay.segments[1].file + p.offset) ?? 0
-    }
-    return 0
-}
-
-fn (rows: mut Placement)->text_offsets(l: Link, linked: Linked) {
-    for i in 0..<linked.bound.generated {
-        let o: ObjectRef = linked.bound.objects[usize(i)].object
-        var offset: u32 = 0
-        var length: u32 = 0
-        var trace: u32 = 0
-        var data: u32 = 0
-        var bytes: u32 = 0
-        let f: image::Fragment = l.fragment(o)
-        var flags: u32 = u32(f.block_end) | (u32(f.module_end) << 1)
-        let sections: []image::Section = l.sections(o)
-        if (
-            sections.len() == 3
-            && sections[0].permissions == image::Permissions.Code
-            && sections[1].permissions == image::Permissions.ReadOnly
-            && sections[2].pc_table
-        ) {
-            let p: Placed = linked.layout.placed(i, 1)
-            if (
-                p.live
-                && p.class == Class.ReadOnly
-                && p.strings == null
-                && p.size == p.backed
-                && p.size == u64(sections[1].bytes.len)
-            ) {
-                data = u32.checked(linked.layout.segments[0].file + p.offset) ?? 0
-                bytes = sections[1].bytes.len
-                flags |= (
-                    (u32(sections[0].alignment_log) << 8) | (u32(sections[1].alignment_log) << 16)
-                )
-            }
-        }
-        for j, s in l.sections(o) {
-            if s.pc_table {
-                let row: Placed = linked.layout.placed(i, u32(j))
-                if row.live && row.class == Class.ReadOnly && row.backed == 16 {
-                    trace = u32.checked(linked.layout.segments[0].file + row.offset + 4) ?? 0
-                }
-            }
-            if s.permissions != image::Permissions.Code || s.cold {
-                continue
-            }
-            offset = linked.layout.text_offset(i, u32(j))
-            length = s.bytes.len
-        }
-        rows.offsets->append(u32.to_little_endian(offset))
-        rows.offsets->append(u32.to_little_endian(length))
-        rows.offsets->append(u32.to_little_endian(0))
-        rows.offsets->append(u32.to_little_endian(trace))
-        rows.offsets->append(u32.to_little_endian(data))
-        rows.offsets->append(u32.to_little_endian(bytes))
-        rows.offsets->append(u32.to_little_endian(flags))
-        let begins: [2]u64 = linked.layout.block_begins.get(i) ?? [0, 0]
-        for j in [usize(1), usize(0)] {
-            rows.offsets->append(
-                u32.to_little_endian(u32.checked(linked.layout.segments[j].file + begins[j]) ?? 0),
-            )
-        }
-        var imports = List<u32>.new()
-        for j, sym in l.symbols(o) {
-            match sym.linkage {
-                image::Linkage.Imported => {
-                    let id: u32 = linked.bound.symbol_name(i, u32(j))
-                    if !imports.contains(id) {
-                        imports->push(id)
-                    }
-                }
-                _ => {}
-            }
-        }
-        rows.offsets->append(u32.to_little_endian(u32(imports.len())))
-    }
-}
-
 // The static executable of `l`'s program, laid out, bound and filled as every writer's link is
 // (`place_elf`), with a table of its symbols where `symbols` asks for one; or the issue that
 // declines it, or the fault in its inputs.
@@ -462,16 +385,8 @@ pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!Lin
 pub fn (l: mut Link)->write_from(rows: mut Placement, symbols: bool, old: []u8) List<u8>!LinkError {
     l.slots = rows.slots
     let linked: Linked = try l->place_from(mut rows, old)
-    if rows.save_offsets && rows.slots {
-        rows->text_offsets(l, linked)
-    }
-    // On a relink only the remade bodies need text addresses.
-    for row in mut rows.remade {
-        if row == u32.MAX {
-            row.* = 0
-        } else {
-            row.* = linked.layout.text_offset(row, 0)
-        }
+    if rows.save_summary && rows.slots {
+        rows->summarize(l, linked)
     }
     let segments: []Segment = linked.layout.segments
     // The segment of writable data is optional; the others are always there.

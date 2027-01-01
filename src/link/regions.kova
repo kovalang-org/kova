@@ -1,0 +1,387 @@
+//! Development definitions have one public address and up to three runs. Local symbol offsets,
+//! fixup sites and kinds stay in the packet; only movement requires reading them again.
+
+import kova_compiler::image
+import kova_compiler::abi
+
+pub const RUN_BYTES: usize = 32
+pub const LEAF_END: u32 = 1
+pub const MODULE_END: u32 = 2
+pub const HAS_PC: u32 = 4
+pub const PC_DETAIL: u32 = 8
+pub const PC_PAIR: u32 = 16
+
+// Prove the two field-relative addresses the emitter puts in a trace row. No other section may name
+// that row. A different encoding is fine; it requires the packet when the row moves.
+fn (l: Link).pc_fields(lay: Layout, o: ObjectRef, i: u32) u32 {
+    let syms: []image::Symbol = l.symbols(o)
+    for sym in syms {
+        let range: ?image::Range = sym.range()
+        if range != null && range.section == 2 {
+            return 0
+        }
+    }
+    let fixups: []image::Fixup = l.fixups(o)
+    var ri: u32 = lay.placed(i, 2).first_fixup
+    var fields: u32 = 0
+    for ri != NO_FIXUP {
+        let f: image::Fixup = fixups[usize(ri)]
+        let r: ?image::Range = syms[usize(f.symbol)].range()
+        if r == null || f.kind != abi::X86Fixup.Rel32.tag() || f.addend != 0 {
+            return 0
+        }
+        if f.offset == 0 && r.section == 0 && fields == 0 {
+            fields = PC_PAIR
+        } else if f.offset == 8 && r.section == 1 && fields == PC_PAIR {
+            fields |= PC_DETAIL
+        } else {
+            return 0
+        }
+        ri = lay.next_fixup(i, ri)
+    }
+    return fields
+}
+
+pub struct Runs {
+    pub text: u32 = 0,
+    pub data: u32 = 0,
+    pub symbol_size: u32 = 0,
+    pub flags: u32 = 0,
+    pub home: [3]u32 = [0, 0, 0],
+    pub imports: u32 = 0,
+}
+
+pub fn (r: Runs).address() u32 {
+    if r.text != 0 {
+        return r.home[0]
+    }
+    return r.home[1]
+}
+
+pub fn (r: Runs).alignment(k: usize) u64 {
+    return u64(1) << u64((r.flags >> u32(8 + k * 8)) & 63)
+}
+
+fn (r: Runs).save(out: mut List<u8>) {
+    for field in [
+        r.text,
+        r.data,
+        r.symbol_size,
+        r.flags,
+        r.home[0],
+        r.home[1],
+        r.home[2],
+        r.imports,
+    ] {
+        out->append(u32.to_little_endian(field))
+    }
+}
+
+pub fn Runs.read(bytes: []u8, at: usize) Runs {
+    let b: []u8 = bytes[(at * RUN_BYTES)..<((at + 1) * RUN_BYTES)]
+    return Runs{
+        text: u32.from_little_endian(b[..<4]),
+        data: u32.from_little_endian(b[4..<8]),
+        symbol_size: u32.from_little_endian(b[8..<12]),
+        flags: u32.from_little_endian(b[12..<16]),
+        home: [
+            u32.from_little_endian(b[16..<20]),
+            u32.from_little_endian(b[20..<24]),
+            u32.from_little_endian(b[24..<28]),
+        ],
+        imports: u32.from_little_endian(b[28..]),
+    }
+}
+
+pub fn Runs.of(sections: []image::Section, symbols: []image::Symbol) ?Runs {
+    if sections.len() == 0 || sections.len() > 3 || symbols.len() == 0 {
+        return null
+    }
+    match symbols[0].linkage {
+        image::Linkage.Global => {}
+        _ => return null
+    }
+    let entry: ?image::Range = symbols[0].range()
+    if (
+        entry == null
+        || sections[0].bytes.len == 0
+        || entry.section != 0
+        || entry.offset != 0
+        || entry.size > u64(sections[0].bytes.len)
+    ) {
+        return null
+    }
+    var r = Runs{ symbol_size: u32(entry.size), .. }
+    for i, s in sections {
+        if (
+            s.zero_fill != 0
+            || s.storage != image::Storage.Ordinary
+            || s.cold
+            || s.alignment_log > 12
+        ) {
+            return null
+        }
+        if s.pc_table {
+            if (
+                i != 2
+                || s.bytes.len != 16
+                || s.alignment_log != 2
+                || s.permissions != image::Permissions.ReadOnly
+            ) {
+                return null
+            }
+            r.flags |= HAS_PC
+        } else if i == 0 && s.permissions == image::Permissions.Code {
+            r.text = s.bytes.len
+            r.flags |= u32(s.alignment_log) << 8
+        } else if (
+            i < 2 && s.permissions == image::Permissions.ReadOnly && (i == 1 || sections.len() == 1)
+        ) {
+            r.data = s.bytes.len
+            r.flags |= u32(s.alignment_log) << 16
+        } else {
+            return null
+        }
+    }
+    return r
+}
+
+// The generated prefix ends where ordinary runtime placement starts. Both a whole link and a
+// runtime-only link use these same two cursors. The ELF writer fills the table offsets later.
+fn (lay: Layout).run_header(count: u32, out: mut List<u8>) bool {
+    out->append(u32.to_little_endian(count))
+    out->append(u32.to_little_endian(0))
+    for k in [usize(1), usize(0)] {
+        let seg: Segment = lay.segments[k]
+        if seg.addr + seg.size > u64(u32.MAX) || seg.file + seg.backed > u64(u32.MAX) {
+            return false
+        }
+        out->append(u32.to_little_endian(u32(seg.addr)))
+        out->append(u32.to_little_endian(u32(seg.file)))
+        out->append(u32.to_little_endian(u32(lay.ranges[k].start)))
+    }
+    out->append(u32.to_little_endian(u32(lay.headers)))
+    out->append(u32.to_little_endian(0))
+    return true
+}
+
+// The order here is the order of the whole file's own names. An overlay's ordinals are unrelated.
+pub fn (rows: mut Placement)->summarize(l: Link, linked: Linked) {
+    var out = List<u8>.new()
+    out->reserve(usize(linked.bound.generated) * RUN_BYTES)
+    var imports = List<u32>.new()
+    var seen = Set<u32>.new()
+    var aliases = Names.new()
+    var bindings = List<u8>.new()
+    if !linked.layout.run_header(linked.bound.generated, mut out) {
+        return
+    }
+    for i in 0..<linked.bound.generated {
+        let o: ObjectRef = linked.bound.objects[usize(i)].object
+        let f: image::Fragment = l.fragment(o)
+        let sections: []image::Section = l.sections(o)
+        var r: ?Runs = Runs.of(sections, l.symbols(o))
+        if r == null {
+            return
+        }
+        r.flags |= u32(f.block_end) | (u32(f.module_end) << 1)
+        for j, s in sections {
+            let p: Placed = linked.layout.placed(i, u32(j))
+            if !p.live && s.bytes.len == 0 {
+                continue
+            }
+            if !p.live || p.size != u64(s.bytes.len) || p.strings != null {
+                return
+            }
+            let k: usize
+            if s.permissions == image::Permissions.Code {
+                k = 0
+            } else if s.pc_table {
+                r.flags |= l.pc_fields(linked.layout, o, i)
+                k = 2
+            } else {
+                k = 1
+            }
+            let address: ?u32 = u32.checked(linked.layout.section_address(p, 0))
+            if address == null {
+                return
+            }
+            r.home[k] = address
+        }
+        imports->clear()
+        for j, sym in l.symbols(o) {
+            match sym.linkage {
+                image::Linkage.Imported => {
+                    let id: u32 = linked.bound.symbol_name(i, u32(j))
+                    // Binding can merge runtime and std-c scopes into C. The store's import prefix
+                    // and the saved answers use the original, unmerged names.
+                    let n: image::Name = sym.linkage.name
+                    var key: u32 = id
+                    if String.over(linked.bound.names.scope(id)) == "C" {
+                        key = (
+                            u32(linked.bound.names.len())
+                            + aliases->intern_hashed(
+                                l.bytes(o, n.scope),
+                                l.bytes(o, n.spelling),
+                                n.hash,
+                            )
+                        )
+                    }
+                    if !seen.contains(key) {
+                        let target: ?Value = linked.bound.definition(id)
+                        if target == null {
+                            return
+                        }
+                        var external = true
+                        match target {
+                            Value.Section => external = target.at.object >= linked.bound.generated
+                            _ => {}
+                        }
+                        if external {
+                            let dest: abi::FileBinding = linked.layout.address(
+                                l,
+                                linked.bound,
+                                target,
+                            )
+                            match dest {
+                                abi::FileBinding.Address => {
+                                    let scope: []u8 = l.bytes(o, n.scope)
+                                    let spelling: []u8 = l.bytes(o, n.spelling)
+                                    bindings->append(u32.to_little_endian(u32(scope.len())))
+                                    bindings->append(u32.to_little_endian(u32(spelling.len())))
+                                    bindings->append(u64.to_little_endian(dest.address))
+                                    bindings->append(scope)
+                                    bindings->append(spelling)
+                                    seen->add(key)
+                                }
+                                _ => return
+                            }
+                        }
+                    }
+                    if !imports.contains(key) {
+                        imports->push(key)
+                    }
+                }
+                _ => {}
+            }
+        }
+        r.imports = u32(imports.len())
+        r.save(mut out)
+    }
+    out->append(own bindings)
+    rows.summary = own out
+}
+
+pub struct RunRegion {
+    pub next: [2]u64,
+    leaf: [2]u64,
+    group: [2]u64,
+}
+
+pub fn RunRegion.at(offsets: [2]u64) RunRegion {
+    return RunRegion{ next: offsets, leaf: offsets, group: offsets }
+}
+
+pub fn (r: mut RunRegion)->add_run(k: usize, size: u64, alignment: u64) u64!LinkError {
+    let pos: u64 = try align_up(r.next[k], alignment)
+    r.next[k] = try add(pos, size)
+    if r.next[k] > u64(u32.MAX) {
+        return LinkError.InvalidImage
+    }
+    return pos
+}
+
+pub fn (r: mut RunRegion)->close_leaf(last: bool) !LinkError {
+    for k in 0..<2 {
+        r.next[k] = try add(r.leaf[k], try block_size(r.next[k] - r.leaf[k]))
+        if last {
+            r.next[k] = try add(r.group[k], try block_size(r.next[k] - r.group[k]))
+            r.group[k] = r.next[k]
+        }
+        r.leaf[k] = r.next[k]
+    }
+}
+
+// The generated prefix of each load, for a link of just the runtime. The stub supplies main and the
+// exact imports. Its bytes and debug symbol are replaced by these runs, not linked twice.
+pub struct Generated {
+    pub runs: List<Runs> = List<Runs>.new(),
+    pub names: List<u8> = List<u8>.new(),
+    pub offsets: List<u32> = List<u32>.new(),
+    pub bindings: List<u64> = List<u64>.new(),
+    pub header: List<u8> = List<u8>.new(),
+}
+
+pub fn (face: Interface).proxy() image::Packet<image::Image>!LinkError {
+    let stub: Source = try X86_64_LINUX_MUSL.stub_source(face)
+    return stub.packet
+}
+
+pub fn (r: mut Runs)->position(region: mut RunRegion) !LinkError {
+    if r.text != 0 {
+        r.home[0] = u32(try region->add_run(0, u64(r.text), r.alignment(0)))
+    }
+    if r.data != 0 {
+        r.home[1] = u32(try region->add_run(1, u64(r.data), r.alignment(1)))
+    }
+    if (r.flags & LEAF_END) != 0 {
+        try region->close_leaf((r.flags & MODULE_END) != 0)
+    }
+}
+
+fn (g: mut Generated)->reserve(lay: mut Layout, headers: u64) !LinkError {
+    var region = RunRegion.at([0, headers])
+    for r in mut g.runs {
+        try r->position(mut region)
+        for k in 0..<2 {
+            lay.segments[1 - k].alignment = max(lay.segments[1 - k].alignment, r.alignment(k))
+        }
+        if (r.flags & HAS_PC) != 0 {
+            lay.pc_rows = true
+            lay.generated_pc += 16
+        }
+    }
+    lay.generated_end = region.next
+}
+
+fn (g: mut Generated)->bind(l: Link, linked: Linked, delta: mut Delta) !LinkError {
+    let lay: Layout = linked.layout
+    let b: Bound = linked.bound
+    if !lay.run_header(u32(g.runs.len()), mut g.header) {
+        return LinkError.InvalidImage
+    }
+    for k in [usize(1), usize(0)] {
+        let seg: Segment = lay.segments[k]
+        var start: u64 = seg.file
+        if k == 0 {
+            start += lay.headers
+        }
+        delta.covered->push([usize(start), usize(seg.file + lay.generated_end[1 - k])])
+    }
+    var pc: u64 = lay.boundary(Boundary.PcStart) ?? 0
+    if lay.generated_pc != 0 {
+        let lo: u64 = lay.segments[0].file + pc
+        delta.covered->push([usize(lo), usize(lo + lay.generated_pc)])
+    }
+    pc += lay.segments[0].addr
+    for r in mut g.runs {
+        if r.text != 0 {
+            r.home[0] += u32(lay.segments[1].addr)
+        }
+        if r.data != 0 {
+            r.home[1] += u32(lay.segments[0].addr)
+        }
+        if (r.flags & HAS_PC) != 0 {
+            r.home[2] = u32(pc)
+            pc += 16
+        }
+    }
+    for j in 1..<l.symbols(b.objects[0].object).len() {
+        let value: Value = b.resolve(l, SymbolRef{ object: 0, symbol: u32(j) })
+        let dest: abi::FileBinding = lay.address(l, b, value)
+        match dest {
+            abi::FileBinding.Address => g.bindings->push(dest.address)
+            _ => return LinkError.InvalidImage
+        }
+    }
+}

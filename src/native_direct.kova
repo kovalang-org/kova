@@ -1,0 +1,787 @@
+//! The small part of a development packet that other packets can see. The old layout and a
+//! replacement are joined by the file's interned scope and spelling, not by definition numbers.
+
+import std::mem
+import kova_compiler::abi
+import kova_compiler::code_store
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::reuse
+import kova_compiler::std_assets
+
+struct DirectBody {
+    ordinal: u32 = u32.MAX,
+    previous: u64 = 0,
+    external: u64 = 0,
+    before: link::Runs = link::Runs{ .. },
+    now: link::Runs = link::Runs{ .. },
+    fresh: u32 = u32.MAX,
+    reached: bool = false,
+    first: usize = 0,
+}
+
+struct Direct {
+    // A proof that the entire generated layout is unchanged. Still visit every import and resolve
+    // every site in fresh packets. If it fails, re-place today's reached definitions.
+    fixed: bool = true,
+    retained: usize = 0,
+    fresh: List<u32> = List<u32>.new(),
+    linked: Map<u32, u32> = Map<u32, u32>.new(),
+    proxy: ?image::Packet<image::Image> = null,
+    generated: ?link::Generated = null,
+    header: List<u8> = List<u8>.new(),
+    bodies: List<DirectBody>,
+    edges: List<u32> = List<u32>.new(),
+    order: List<u32> = List<u32>.new(),
+    outside: List<u32> = List<u32>.new(),
+    needs: std_assets::PackFlags = std_assets::PackFlags{ .. },
+}
+
+fn (d: mut Direct)->intern(
+    s: mut code_store::Store,
+    p: image::Packet<image::Image>,
+    n: image::Name,
+) u32 {
+    let id: u32 = s->link_name(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
+    if usize(id) == d.bodies.len() {
+        d.bodies->push(DirectBody{ .. })
+    }
+    return id
+}
+
+fn (d: mut Direct)->packet(s: mut code_store::Store, p: image::Packet<image::Image>, i: u32) ?u32 {
+    let f: image::Fragment = p.rows.fragments()[usize(i)]
+    let n: ?image::Name = edit_name(p, f)
+    if n == null {
+        return null
+    }
+    let id: u32 = d->intern(mut s, p, n)
+    if d.bodies[usize(id)].fresh != u32.MAX {
+        return null
+    }
+    let syms: []image::Symbol = p.rows.symbols(f)
+    var r: ?link::Runs = link::Runs.of(p.rows.sections(f), syms)
+    if r == null {
+        return null
+    }
+    let first: usize = d.edges.len()
+    for sym in syms {
+        match sym.linkage {
+            image::Linkage.Imported => {
+                let name: u32 = d->intern(mut s, p, sym.linkage.name)
+                d.edges->push(name)
+            }
+            _ => {}
+        }
+    }
+    r.imports = u32(d.edges.len() - first)
+    let body: mut DirectBody = mut d.bodies[usize(id)]
+    body.fresh = i
+    body.first = first
+    body.now = r
+    return id
+}
+
+fn (d: mut Direct)->walk(
+    s: mut StoredCode,
+    p: mut image::Packet<image::Image>,
+    pack: std_assets::Pack,
+) bool!image::WireError {
+    let file: ?reuse::File = s.index.file_read()
+    if file == null {
+        return false
+    }
+    var loader: ?code_store::Loader = null
+    var todo = List<u32>.new()
+    for i in 0..<u32(p.rows.fragments().len()) {
+        let id: ?u32 = d->packet(mut s.code.store, p, i)
+        if id == null {
+            return false
+        }
+        if i == 0 {
+            todo->push(id)
+        }
+    }
+    for let id = todo->pop() {
+        let k = usize(id)
+        if d.bodies[k].reached {
+            continue
+        }
+        d.bodies[k].reached = true
+        if d.bodies[k].ordinal != u32.MAX {
+            d.retained += 1
+        }
+        if d.bodies[k].fresh == u32.MAX {
+            let at: ?u32 = s.code.store.definition(id)
+            let has: bool = at != null && s.code.good[usize(at)] && s.code.store.has_code(at)
+            let old: link::Runs = d.bodies[k].before
+            if at != null && has && s.code.store.is_whole(at) && d.bodies[k].ordinal != u32.MAX {
+                let links: []u32 = s.code.store.links_of(at)
+                if usize(old.imports) > links.len() {
+                    return false
+                }
+                todo->append(links[..<usize(old.imports)])
+                continue
+            }
+            let index = u32(p.rows.fragments().len())
+            if at != null && has {
+                if loader == null {
+                    loader = try code_store::Loader.new(s.code.store, file, mut p)
+                }
+                d.linked->put(index, at)
+                try loader->append(s.code.store, file, at, mut p)
+            } else {
+                let scope: []u8 = s.code.store.scope(id)
+                let spelling: []u8 = s.code.store.spelling(id)
+                let record: ?std_assets::PackRecord = pack.find(
+                    scope,
+                    spelling,
+                    image::spelling_hash(spelling),
+                )
+                if record == null {
+                    if code_store::is_kova(scope) || d.bodies[k].ordinal != u32.MAX {
+                        return false
+                    }
+                    d.outside->push(id)
+                    let flags: std_assets::PackFlags = std_assets::name_needs(scope, spelling, null)
+                    d.needs = std_assets::PackFlags.of_bits(d.needs.bits() | flags.bits())
+                    continue
+                }
+                d.needs.threaded = d.needs.threaded || record.flags.threaded
+                if (
+                    at != null
+                    && s.code.store.made(at).source == code_store::Source.Pack
+                    && d.bodies[k].ordinal != u32.MAX
+                    && s.code.store.whole_pack(usize(d.bodies[k].ordinal))
+                ) {
+                    let links: []u32 = s.code.store.links_of(at)
+                    if usize(old.imports) > links.len() {
+                        return false
+                    }
+                    todo->append(links[..<usize(old.imports)])
+                    continue
+                }
+                let from = usize(record.body)
+                let end: usize = try p.rows->read_fragment(pack.bytes(), from, true)
+                try image::own_pack_fragment(mut p, usize(index), pack.bytes(), [from, end])
+            }
+            if d->packet(mut s.code.store, p, index) != id {
+                return false
+            }
+        }
+        let body: mut DirectBody = mut d.bodies[k]
+        let old: link::Runs = body.before
+        if (
+            body.ordinal == u32.MAX
+            || old.text != body.now.text
+            || old.data != body.now.data
+            || old.symbol_size != body.now.symbol_size
+            || (old.flags & ~(link::LEAF_END | link::MODULE_END | link::PC_PAIR | link::PC_DETAIL))
+                != body.now.flags
+        ) {
+            d.fixed = false
+        } else {
+            body.now.home = old.home
+        }
+        d.fresh->push(id)
+        todo->append(d.edges[body.first..<(body.first + usize(body.now.imports))])
+    }
+    return true
+}
+
+fn (d: mut Direct)->arrange(s: code_store::Store, count: usize) {
+    let root: u32 = s.whole_name(0)
+    d.order->push(root)
+    var dirty = Set<String>.new()
+    for i, body in d.bodies {
+        if u32(i) == root {
+            continue
+        }
+        let was: bool = body.before.address() != 0
+        let have: bool = body.reached && (was || body.fresh != u32.MAX)
+        if was != have || (have && body.before.text != body.now.text) {
+            dirty->add(origin(String.over(s.spelling(u32(i)))).clone())
+        }
+    }
+    var members = List<BlockMember>.new()
+    if dirty.len() != 0 {
+        for i, body in d.bodies {
+            let id = u32(i)
+            if (
+                !body.reached || id == root || (body.before.address() == 0 && body.fresh == u32.MAX)
+            ) {
+                continue
+            }
+            let name = String.over(s.spelling(id))
+            let group: String = origin(name)
+            if dirty.contains(group) {
+                members->push(
+                    BlockMember{
+                        scope: String.over(s.scope(id)).clone(),
+                        module: group.clone(),
+                        name: name.clone(),
+                        size: (u64(body.now.text) + 15) & ~u64(15),
+                        row: id,
+                        digest: [32]u8.filled(0),
+                    },
+                )
+            }
+        }
+        sort_members(mut members)
+    }
+    var ends = List<usize>.new()
+    var from: usize = 0
+    var i: usize = 1
+    for i < count || from < members.len() {
+        let lo: usize = i
+        if i < count {
+            for i < count {
+                i += 1
+                if (d.bodies[usize(s.whole_name(i - 1))].before.flags & link::MODULE_END) != 0 {
+                    break
+                }
+            }
+        }
+        let group: String
+        if lo < count {
+            group = origin(String.over(s.spelling(s.whole_name(lo))))
+        } else {
+            group = ""
+        }
+        for from < members.len() {
+            if lo < count && group < members[from].module {
+                break
+            }
+            var end: usize = from + 1
+            for end < members.len() && members[end].module == members[from].module {
+                end += 1
+            }
+            ends->clear()
+            split_blocks(mut members[from..<end], 0, mut ends, from)
+            for x in members[from..<end] {
+                d.order->push(x.row)
+                d.bodies[usize(x.row)].now.flags &= ~(link::LEAF_END | link::MODULE_END)
+            }
+            for stop in ends {
+                d.bodies[usize(members[stop - 1].row)].now.flags |= (
+                    link::LEAF_END | (u32(stop == end) << 1)
+                )
+            }
+            from = end
+        }
+        if lo < count && !dirty.contains(group) {
+            for row in lo..<i {
+                let id: u32 = s.whole_name(row)
+                let body: mut DirectBody = mut d.bodies[usize(id)]
+                body.now.flags |= body.before.flags & (link::LEAF_END | link::MODULE_END)
+                d.order->push(id)
+            }
+        }
+    }
+}
+
+fn (s: mut StoredCode)->direct_walk(
+    p: mut image::Packet<image::Image>,
+    pack: std_assets::Pack,
+    rows: []u8,
+    size: usize,
+) ?Direct!image::WireError {
+    let count = usize(run_word(rows, 0))
+    let symbols = usize(run_word(rows, 4))
+    let text = u64(run_word(rows, 8))
+    let code_at = u64(run_word(rows, 12))
+    let code_size = u64(run_word(rows, 16))
+    let data = u64(run_word(rows, 20))
+    let data_at = u64(run_word(rows, 24))
+    let data_size = u64(run_word(rows, 28))
+    let strings = usize(run_word(rows, 36))
+    if (
+        count == 0
+        || count > s.code.store.whole_count()
+        || symbols == 0
+        || symbols + count * 24 > strings
+        || strings >= size
+        || text < code_at
+        || data < data_at
+        || code_at + code_size > u64(symbols)
+        || data_at + data_size > code_at
+        || u64(run_word(rows, 32)) > data_size
+        || text + code_size > u64(u32.MAX)
+        || data + data_size > u64(u32.MAX)
+    ) {
+        return null
+    }
+    var d = Direct{
+        bodies: List<DirectBody>.filled(s.code.store.name_count(), DirectBody{ .. }),
+        ..
+    }
+    for i in 0..<count {
+        let name: u32 = s.code.store.whole_name(i)
+        let body: mut DirectBody = mut d.bodies[usize(name)]
+        body.ordinal = u32(i)
+        let r: link::Runs = link::Runs.read(rows[40..], i)
+        if (
+            (
+                r.text != 0
+                && (u64(r.home[0]) < text || u64(r.home[0]) + u64(r.text) > text + code_size)
+            )
+            || (
+                r.data != 0
+                && (u64(r.home[1]) < data || u64(r.home[1]) + u64(r.data) > data + data_size)
+            )
+            || (
+                (r.flags & link::HAS_PC) != 0
+                && (
+                    u64(r.home[2]) < data + data_size
+                    || u64(r.home[2]) + 16 > data - data_at + code_at
+                )
+            )
+            || ((r.flags & link::HAS_PC) == 0 && r.home[2] != 0)
+            || (r.text == 0 && r.data == 0)
+            || ((r.flags >> 8) & 255) > 12
+            || (r.flags >> 16) > 12
+        ) {
+            return null
+        }
+        body.before = r
+        body.now = r
+    }
+    if !try d->walk(mut s, mut p, pack) {
+        return null
+    }
+    let root: u32 = s.code.store.whole_name(0)
+    if d.bodies[usize(root)].fresh != 0 {
+        return null
+    }
+    d.fixed = d.fixed && d.retained == count
+    return d
+}
+
+fn (d: mut Direct)->place(base: [2]u64) [2]u64!link::LinkError {
+    var region = link::RunRegion.at(base)
+    for id in d.order {
+        let r: mut link::Runs = mut d.bodies[usize(id)].now
+        try r->position(mut region)
+    }
+    return region.next
+}
+
+fn run_word(b: []u8, at: usize) u32 {
+    return u32.from_little_endian(b[at..<(at + 4)])
+}
+
+// A changed interface needs new runtime placement. A malformed one cannot prove any old binding.
+fn (d: mut Direct)->runtime(store: code_store::Store, raw: []u8) ?bool {
+    var i: usize = 0
+    var count: usize = 0
+    for i < raw.len() {
+        if raw.len() - i < 16 {
+            return null
+        }
+        let a: usize = i + 16
+        let b: usize = a + usize(run_word(raw, i))
+        let end: usize = b + usize(run_word(raw, i + 4))
+        if end > raw.len() {
+            return null
+        }
+        let spelling: []u8 = raw[b..<end]
+        let id: ?u32 = store.name_id(raw[a..<b], spelling, image::spelling_hash(spelling))
+        if (
+            id == null
+            || d.bodies[usize(id)].ordinal != u32.MAX
+            || d.bodies[usize(id)].fresh != u32.MAX
+        ) {
+            return null
+        }
+        d.bodies[usize(id)].external = u64.from_little_endian(raw[(i + 8)..<a])
+        d.bodies[usize(id)].previous = d.bodies[usize(id)].external
+        count += 1
+        i = end
+    }
+    if count != d.outside.len() {
+        return false
+    }
+    for id in d.outside {
+        if d.bodies[usize(id)].external == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn run_address(r: link::Runs, k: usize) u64 {
+    if r.text == 0 {
+        return u64(r.home[1])
+    }
+    return u64(r.home[k])
+}
+
+fn (d: Direct).write_run(
+    store: code_store::Store,
+    r: link::Runs,
+    p: image::Packet<image::Image>,
+    index: u32,
+    bias: [3]u64,
+    old: []u8,
+    changes: mut List<link::Change>,
+) bool {
+    let f: image::Fragment = p.rows.fragments()[usize(index)]
+    let syms: []image::Symbol = p.rows.symbols(f)
+    for k, sec in p.rows.sections(f) {
+        if sec.bytes.len == 0 {
+            continue
+        }
+        let home: u64 = run_address(r, k)
+        var segment: usize = k
+        if r.text == 0 {
+            segment = 1
+        }
+        let at = usize(home - bias[segment])
+        var buf = List<u8>.from(p.bytes(sec.bytes))
+        for x in p.rows.fixups(f) {
+            if usize(x.section) != k {
+                continue
+            }
+            let sym: image::Symbol = syms[usize(x.symbol)]
+            let local: ?image::Range = sym.range()
+            let dest: u64
+            if local != null {
+                dest = run_address(r, usize(local.section)) + local.offset
+            } else {
+                let n: ?image::Name = sym.name()
+                if n == null {
+                    return false
+                }
+                let id: ?u32 = store.name_id(p.bytes(n.scope), p.bytes(n.spelling), n.hash)
+                if id == null {
+                    return false
+                }
+                let target: DirectBody = d.bodies[usize(id)]
+                if target.external != 0 {
+                    dest = target.external
+                } else {
+                    dest = u64(target.now.address())
+                }
+            }
+            let kind: ?abi::X86Fixup = abi::X86Fixup.from_tag(x.kind)
+            if (
+                kind == null
+                || kind == abi::X86Fixup.ImageRel32
+                || kind.apply_file(
+                        mut buf[usize(x.offset)..],
+                        home + x.offset,
+                        abi::FileBinding.Address{ address: dest },
+                        x.addend,
+                    ).error
+                    != null
+            ) {
+                return false
+            }
+        }
+        if at + buf.len() > old.len() {
+            changes->push(link::Change{ offset: at, bytes: own buf })
+        } else {
+            changed_bytes(at, buf, old[at..<(at + buf.len())], mut changes)
+        }
+    }
+    return true
+}
+
+fn (d: Direct).fill(
+    s: StoredCode,
+    p: image::Packet<image::Image>,
+    pack: std_assets::Pack,
+    old: []u8,
+) ?link::Delta!image::WireError {
+    let head: []u8 = d.header
+    let store: code_store::Store = s.code.store
+    let file: ?reuse::File = s.index.file_read()
+    if file == null {
+        return null
+    }
+    var changes = List<link::Change>.new()
+    let text = u64(run_word(head, 8) - run_word(head, 12))
+    let data = u64(run_word(head, 20) - run_word(head, 24))
+    let bias: [3]u64 = [text, data, data]
+    if d.fixed {
+        for id in d.fresh {
+            let b: DirectBody = d.bodies[usize(id)]
+            if !d.write_run(store, b.now, p, b.fresh, bias, old, mut changes) {
+                return null
+            }
+        }
+        return link::Delta.of(old.len(), own changes)
+    }
+    var prior = image::Packet<image::Image>.new(image::Image.new())
+    var loader: ?code_store::Loader = null
+    var ends: [2]u64 = [u64(run_word(head, 8)), data + u64(run_word(head, 32))]
+    for i, id in d.order {
+        let b: DirectBody = d.bodies[usize(id)]
+        let r: link::Runs = b.now
+
+        for k in 0..<2 {
+            let n: u32
+            if k == 0 {
+                n = r.text
+            } else {
+                n = r.data
+            }
+            if n == 0 {
+                continue
+            }
+            let pos = u64(r.home[k])
+            if pos > ends[k] {
+                let lo = usize(ends[k] - bias[k])
+                let hi = usize(pos - bias[k])
+                clear_gap(lo, hi, old, mut changes)
+            }
+            ends[k] = pos + u64(n)
+        }
+        if (
+            d.proxy == null
+            && (b.before.address() != r.address() || b.before.symbol_size != r.symbol_size)
+        ) {
+            let at: usize = usize(run_word(head, 4)) + i * 24 + 8
+            var sym = List<u8>.from(u64.to_little_endian(u64(r.address())))
+            sym->append(u64.to_little_endian(u64(r.symbol_size)))
+            changed_bytes(at, sym, old[at..<(at + 16)], mut changes)
+        }
+        if b.fresh != u32.MAX {
+            if !d.write_run(store, r, p, b.fresh, bias, old, mut changes) {
+                return null
+            }
+            continue
+        }
+        let index: ?u32 = store.definition(id)
+        if index == null {
+            return null
+        }
+        var moved: bool = b.before.home[0] != r.home[0] || b.before.home[1] != r.home[1]
+        if !moved {
+            for to in store.links_of(index)[..<usize(r.imports)] {
+                let target: DirectBody = d.bodies[usize(to)]
+                if (
+                    (target.previous != target.external)
+                    || target.before.address() != target.now.address()
+                ) {
+                    moved = true
+                    break
+                }
+            }
+        }
+        if !moved && b.before.home[2] != r.home[2] {
+            if (r.flags & link::PC_PAIR) == 0 {
+                moved = true
+            } else {
+                let was: usize = usize(u64(b.before.home[2]) - data)
+                let now: usize = usize(u64(r.home[2]) - data)
+                let adjust: u32 = b.before.home[2] -% r.home[2]
+                var row = List<u8>.from(old[was..<(was + 16)])
+                row[..<4] = u32.to_little_endian(run_word(old, was) +% adjust)
+                if (r.flags & link::PC_DETAIL) != 0 {
+                    row[8..<12] = u32.to_little_endian(run_word(old, was + 8) +% adjust)
+                }
+                changes->push(link::Change{ offset: now, bytes: own row })
+            }
+        }
+        if !moved {
+            continue
+        }
+        let at = u32(prior.rows.fragments().len())
+        if store.has_code(index) {
+            if loader == null {
+                loader = try code_store::Loader.new(store, file, mut prior)
+            }
+            try loader->append(store, file, index, mut prior)
+        } else {
+            let spelling: []u8 = store.spelling(id)
+            let record: ?std_assets::PackRecord = pack.find(
+                store.scope(id),
+                spelling,
+                image::spelling_hash(spelling),
+            )
+            if record == null {
+                return null
+            }
+            let from = usize(record.body)
+            let end: usize = try prior.rows->read_fragment(pack.bytes(), from, true)
+            try image::own_pack_fragment(mut prior, usize(at), pack.bytes(), [from, end])
+        }
+        if !d.write_run(store, r, prior, at, bias, old, mut changes) {
+            return null
+        }
+    }
+    for k in 0..<2 {
+        let lo = usize(ends[k] - bias[k])
+        let hi = usize(run_word(head, 12 + k * 12) + run_word(head, 16 + k * 12))
+        if hi > lo {
+            clear_gap(lo, hi, old, mut changes)
+        }
+    }
+    return link::Delta.of(old.len(), own changes)
+}
+
+fn (s: mut StoredCode)->direct_image(
+    code: mut image::Packet<image::Image>,
+    pack: std_assets::Pack,
+) ?std_assets::PackFlags!image::WireError {
+    var p: image::Packet<image::Image> = code.clone()
+    let anchor: ?reuse::File = s.anchor()
+    if anchor == null || s.edit_head == null {
+        return null
+    }
+    let base: ?[]u8 = anchor.item(LINK_BASE, 0)
+    let raw: ?[]u8 = anchor.item(LINK_BASE, 1)
+    if (
+        base == null
+        || base.len() < 36
+        || base[..<32] != s.edit_head
+        || raw == null
+        || raw.len() < 40
+        || try image::encode_fragment(code, 0) != base[36..]
+    ) {
+        return null
+    }
+    let flags: u32 = run_word(base, 32)
+    let rows = List<u8>.from(raw)
+    let count = usize(run_word(rows, 0))
+    let end: usize = 40 + count * link::RUN_BYTES
+    if end > rows.len() || anchor.count(LINK_BASE) <= 3 {
+        return null
+    }
+    let span: [2]usize = anchor.item_span(LINK_BASE, 3)
+    var d: ?Direct = try s->direct_walk(mut p, pack, rows, span[1] - span[0])
+    if d == null || d.needs.seed != std_assets::PackFlags.of_bits(flags).seed {
+        return null
+    }
+    let file: ?reuse::File = s.anchor()
+    if file == null {
+        return null
+    }
+    let old: ?[]u8 = file.item(LINK_BASE, 3)
+    if old == null {
+        return null
+    }
+    let matched: ?bool = d->runtime(s.code.store, rows[end..])
+    if matched == null {
+        return null
+    }
+    var same: bool = matched && d.needs.bits() == flags
+    d.fixed = d.fixed && same
+    if !d.fixed {
+        d->arrange(s.code.store, count)
+        if same && d.order.len() == count {
+            let size: [2]u64!link::LinkError = d->place([0, u64(run_word(rows, 32))])
+            if size.error != null {
+                return null
+            }
+            same = size[0] == u64(run_word(rows, 16)) && size[1] == u64(run_word(rows, 28))
+        } else {
+            same = false
+        }
+    }
+    if same && !d.fixed {
+        for i, id in d.order {
+            let b: mut DirectBody = mut d.bodies[usize(id)]
+            if (
+                b.ordinal != u32(i)
+                || (b.before.text == 0) != (b.now.text == 0)
+                || (b.before.flags & link::HAS_PC) != (b.now.flags & link::HAS_PC)
+            ) {
+                same = false
+                break
+            }
+            if b.now.text != 0 {
+                b.now.home[0] += run_word(rows, 8)
+            }
+            if b.now.data != 0 {
+                b.now.home[1] += run_word(rows, 20)
+            }
+            b.now.home[2] = b.before.home[2]
+        }
+    }
+    if same {
+        d.header->append(rows[..<40])
+    } else if !d->prepare(s.code.store, rows, old) {
+        return null
+    }
+    let needs: std_assets::PackFlags = d.needs
+    code.* = own p
+    s.linked = mem::replace(mut d.linked, Map<u32, u32>.new())
+    s.direct = own d
+    return needs
+}
+
+fn (d: mut Direct)->prepare(store: code_store::Store, rows: []u8, old: []u8) bool {
+    var face = link::Interface{
+        names: link::Names.new(),
+        imports: List<u32>.new(),
+        defines: List<u32>.from([0]),
+    }
+    let root: u32 = d.order[0]
+    if face.names->intern(store.scope(root), store.spelling(root)) != 0 {
+        return false
+    }
+    for id in d.outside {
+        let name: u32 = face.names->intern(store.scope(id), store.spelling(id))
+        face.imports->push(name)
+    }
+    let proxy: image::Packet<image::Image>!link::LinkError = face.proxy()
+    if proxy.error != null {
+        return false
+    }
+    d.proxy = own proxy
+    var g = link::Generated{ .. }
+    let symbols = usize(run_word(rows, 4))
+    let strings = usize(run_word(rows, 36))
+    for id in d.order {
+        let b: DirectBody = d.bodies[usize(id)]
+        g.runs->push(b.now)
+        g.offsets->push(u32(g.names.len()))
+        if b.ordinal != u32.MAX {
+            let from: usize = strings + usize(run_word(old, symbols + 24 * usize(b.ordinal)))
+            var end: usize = from
+            if b.ordinal + 1 < run_word(rows, 0) {
+                end = strings + usize(run_word(old, symbols + 24 * usize(b.ordinal + 1)))
+            } else {
+                for end < old.len() && old[end] != 0 {
+                    end += 1
+                }
+                end += 1
+            }
+            if from >= end || end > old.len() || old[end - 1] != 0 {
+                return false
+            }
+            g.names->append(old[from..<end])
+        } else {
+            let spelling: []u8 = store.spelling(id)
+            g.names->append(
+                image::display_name(store.scope(id), spelling, image::spelling_hash(spelling)),
+            )
+            g.names->push(0)
+        }
+    }
+    d.generated = own g
+    return true
+}
+
+fn (d: mut Direct)->placed(g: link::Generated) {
+    for i, id in d.outside {
+        d.bodies[usize(id)].external = g.bindings[i]
+    }
+    for i, id in d.order {
+        d.bodies[usize(id)].now = g.runs[i]
+    }
+    d.header = g.header.clone()
+}
+
+fn clear_gap(lo: usize, hi: usize, old: []u8, changes: mut List<link::Change>) {
+    var at: usize = lo
+    for at < hi && at < old.len() {
+        if old[at] != 0 {
+            changes->push(link::Change{ offset: at, bytes: List<u8>.filled(hi - at, 0) })
+            return
+        }
+        at += 1
+    }
+}
