@@ -175,6 +175,51 @@ def large_file():
     fresh()
 
 
+def slice_work():
+    # One caller and all its callee signatures exceed a fifth of the text, but the bodies stay put.
+    at = work / 'slice'
+    write(at / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n')
+    start, main = at / 'src/start.kova', at / 'src/main.kova'
+    write(start, 'fn start(n: u32) u32 {\n    return n\n}\n')
+    steps = range(450)
+    body = '    var x: u32 = n\n' + '    x += 1\n' * 10 + '    return x\n'
+    code = ''.join(f'fn step{i}(n: u32) u32 {{\n{body}}}\n\n' for i in steps)
+    calls = ''.join(f'    x = step{i}(x)\n' for i in steps)
+    code += f'fn total() u32 {{\n    var x: u32 = start(1)\n{calls}    return x\n}}\n\nfn main() u8 {{\n    return u8(total() % 10)\n}}\n'
+    write(main, code)
+    write(at / 'src/main.test.kova', 'import std::testing\n\ntest "sum" {\n    testing::expect(total() == 4501)\n}\n')
+
+    def compare(route, code_route=None):
+        for command in ('check', 'build', 'test'):
+            out, err = run(at, command, env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'})
+            expected = route if command == 'check' or not code_route else code_route
+            assert 'reuse: ' + expected in err, (command, err)
+            product = at / 'kova-out/dev/big'
+            made = product.read_bytes() if command == 'build' else None
+            assert told(run(at, command, '--no-cache')) == told((out, re.sub('^reuse: .*\n', '', err, flags=re.M)))
+            if made is not None:
+                assert made == product.read_bytes()
+
+    compare('full: none')
+    write(main, code + '// End.\n')
+    compare('slice:')
+    write(start, 'fn start(n: u64) u32 {\n    return u32(n)\n}\n')
+    compare('slice:')
+    moved = '// Moved.\n' + code
+    write(main, moved)
+    compare('slice:', 'full: other: size before slicing')
+    # Half the code fits by itself, but not with a second read of the edited file.
+    moved = moved.replace('fn step225(', '// Middle.\nfn step225(')
+    write(main, moved)
+    compare('slice:', 'full: other: size before slicing')
+    # A new binding makes the whole file a root even for a check, which has no code positions.
+    write(main, 'import std::math\n\n' + moved.replace('start(1)', 'start(math::max(0, 1))'))
+    compare('full: other: size before slicing')
+    main.rename(main.with_name('all.kova'))
+    compare('full: other: size before slicing')
+    fresh()
+
+
 def edit_beside_a_command():
     # The receipt of the first build is asked first, and has read the sources by then: they are still the user's.
     at = package(work / 'command', files=2)
@@ -1035,7 +1080,7 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (large_file, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
+parts = {'places': (places, projects, budget), 'edits': (large_file, slice_work, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
          'embed': (embeds,), 'linker': (linker,), 'c-side': (edited_side, changed_checks, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:

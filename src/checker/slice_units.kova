@@ -15,7 +15,7 @@ import kova_compiler::parser
 import kova_compiler::slice
 import kova_compiler::tables
 
-// A first slice with more than one part in so many of the program's text isn't tried. Measured, a
+// On the first look count signatures without bodies at half weight (`Slice.cost`). Measured, a
 // check or a build of one part in five costs about half of a whole one, and one with an error often
 // needs a second look, which costs as much again.
 const LEAST_PARTS: usize = 5
@@ -32,45 +32,80 @@ const LEAST_PARTS_TOGETHER: usize = 2
 // hundred. Measured, a build costs a tenth of a whole one and about what its share is.
 const MOST_CODE: usize = 60
 
-// Only look for a lower bound when the edited files comfortably exceed the first slice's budget.
-// Near the limit the ordinary slice will usually fit.
-pub fn large_edit(edited: usize, total: usize) ?usize {
-    if edited <= total / 4 {
-        return null
-    }
-    return total / LEAST_PARTS
+// First count the work a large edit implies before chasing any names. Keep the declaration digests
+// and code locations for the slice so an edit that fits doesn't pay for them twice.
+pub struct EditWork {
+    files: List<FileRows> = List<FileRows>.new(),
+    places: Map<u32, u64> = Map<u32, u64>.new(),
 }
 
-// File sizes alone cannot rule out a slice: only a line might have changed. Count declarations
-// whose head and body cannot match any old row in the file. Each is a root even if the slice leaves
-// no index or omits code-only bodies.
-pub fn roots_too_large(
+// A changed import or an earlier file diagnostic can make every declaration a root
+// (`Program.names_of_last`). Compare imports in written order for this estimate only.
+fn can_match(from: index::Index, old: usize, u: tables::Unit) bool {
+    if (from.file(old).flags & index::FILE_SAID) != 0 {
+        return false
+    }
+    let before: List<[2]u64> = from.file_imports(old)
+    if before.len() != u.file.imports.len() {
+        return false
+    }
+    for i, imp in u.file.imports {
+        if before[i][0] != index::import_word(imp.binds(u.src), imp.path) {
+            return false
+        }
+    }
+    return true
+}
+
+// Null if the changed declarations alone exceed the first allowance or, with moved code and a
+// second read of the edited files, the code allowance. This estimate can only refuse reuse. A hit
+// still needs the usual declaration matching, staleness and reach checks.
+pub fn EditWork.of(
     from: index::Index,
     was: []?usize,
     edited: []tables::Unit,
-    most: usize,
-) bool {
+    size: usize,
+    code: ?code_store::Store,
+) ?EditWork {
+    var work = EditWork{ .. }
+    if code != null {
+        work.places = code.places()
+    }
     var roots: usize = 0
+    var code_extra: usize = 0
     for u in edited {
-        var prior = Set<u64>.new()
+        // A second read of one large file alone costs about a quarter of a full build.
+        if code != null {
+            code_extra += u.src.text.len() / 4
+        }
+        var prior = Map<u64, u32>.new()
         let old: ?usize = was[u.src.source_index]
-        if old != null {
+        if old != null && can_match(from, old, u) {
             let file: index::File = from.file(old)
+            prior->reserve(usize(file.end - file.first))
             for row in file.first..<file.end {
                 let d: index::Declaration = from.declaration(row)
-                prior->add(d.head ^ d.body)
+                prior->put(d.head ^ d.body, row)
             }
         }
-        for d in declarations_of(u).declarations {
-            if !prior.contains(d.head ^ d.body) {
+        let rows: FileRows = declarations_of(u)
+        for d in rows.declarations {
+            let row: ?u32 = prior.get(d.head ^ d.body)
+            if row == null {
                 roots += usize(d.end - d.start)
-                if roots > most {
-                    return true
+            } else if code != null {
+                let place: ?u64 = work.places.get(row)
+                if place != null && slice::place_of(u.src, d.start) != place {
+                    code_extra += usize(d.end - d.start)
                 }
             }
+            if roots > size / LEAST_PARTS || roots + code_extra > size / 100 * MOST_CODE {
+                return null
+            }
         }
+        work.files->push(own rows)
     }
-    return false
+    return work
 }
 
 // A cut parse skips the file's name scan too. Reading just its pending statements would leave out
@@ -150,8 +185,10 @@ pub fn slice_units(
     tests: bool,
     names_of: NamesOf,
     code: own ?code_store::Store,
+    prepared: own ?EditWork,
     io: std::Io,
 ) ?SliceUnits {
+    var work: ?EditWork = own prepared
     var texts: List<diag::Source> = own sources
     var whole: List<?tables::Unit> = own edited
     var program: slice::Program = slice::Program.new(own from)
@@ -163,7 +200,16 @@ pub fn slice_units(
         let unit: ?tables::Unit = whole[i]
         if unit != null {
             texts[i] = unit.src.clone()
-            let rows: FileRows = declarations_of(unit)
+            let rows: FileRows
+            if work != null {
+                let next: ?FileRows = work.files->pop_first()
+                if next == null {
+                    panic("missing declarations of an edited file")
+                }
+                rows = own next
+            } else {
+                rows = declarations_of(unit)
+            }
             program->add_edited(
                 file_who(unit.src),
                 module_scope(unit.src),
@@ -285,20 +331,26 @@ pub fn slice_units(
             }
         }
     }
+    let starts: List<u32> = starts_of(program, texts, tests)
     var kept_code: ?KeptCode = null
     var plan: ?slice::CodePlan = null
     if code != null {
-        plan = slice::CodePlan{ places: code.places(), asked: for_code.clone() }
+        let places: Map<u32, u64>
+        if work != null {
+            places = own work.places
+        } else {
+            places = code.places()
+        }
+        plan = slice::CodePlan{ places: own places, asked: for_code.clone() }
         let old: slice::StaleCode = program.stale_code(stale, texts, plan.places)
         let one: KeptCode = KeptCode.of(own code, own old, program)
-        let from_here: List<u32> = starts_of(program, texts, tests)
-        for_code->append(one.to_make(program, from_here))
+        for_code->append(one.to_make(program, starts))
         // Every test is in the image, those that are as they were without their bodies.
         var has: Set<u32> = Set<u32>.from(roots.clone())
         for row in for_code {
             has->add(row)
         }
-        for row in from_here {
+        for row in starts {
             if program.row(row).kind() != index::Kind.Test.tag() || has.contains(row) {
                 continue
             }
@@ -349,6 +401,7 @@ pub fn slice_units(
     } else {
         largest = math::max(most, most_code)
     }
+    let first: bool = spent == 0 && !passed
     var fitting: ?slice::Slice = slice::Slice.of(
         program,
         texts,
@@ -357,10 +410,11 @@ pub fn slice_units(
         builds,
         plan,
         largest,
+        first && for_code.len() == 0,
     )
     var leaves = false
-    if fitting != null && fitting.size > most {
-        fitting = slice::Slice.of(program, texts, roots, heads, builds, null, most)
+    if fitting != null && fitting.cost(first) > most {
+        fitting = slice::Slice.of(program, texts, roots, heads, builds, null, most, first)
         if kept_code != null {
             kept_code.left = own for_code
         }
@@ -385,6 +439,7 @@ pub fn slice_units(
                 builds,
                 plan,
                 most,
+                first,
             )
             leaves = larger != null
             if larger != null {
@@ -502,7 +557,6 @@ pub fn slice_units(
             )
         }
     }
-    let starts: List<u32> = starts_of(program, texts, tests)
     out.answers = Answers.of(program.count(), own texts, in_slice, part.bare)
     out.known = slice::Known.of(own program, out.roots, own stale, own files, own starts)
     return out

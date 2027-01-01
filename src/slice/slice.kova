@@ -64,6 +64,8 @@ pub struct Slice {
     pub taken: List<Taken> = List<Taken>.new(),
     // How many bytes of the program are in it.
     pub size: usize = 0,
+    // Of that, function heads whose bodies are omitted.
+    heads_only: usize = 0,
     // Rows of structs whose fields are without their values.
     pub bare: List<u32> = List<u32>.new(),
     pub imports: Imports,
@@ -93,8 +95,16 @@ pub struct CodePlan {
     pub asked: List<u32>,
 }
 
-// `whole` are the rows to be checked with their bodies, `heads` those without. Null if it comes to
-// more than `most` bytes, which is told as soon as can be.
+// A signature needs parsing and binding, but no body check or code. Charge it half on the first
+// look. Retries and the separate allowance for code count every byte.
+pub fn (s: Slice).cost(first: bool) usize {
+    if first {
+        return s.size - s.heads_only / 2
+    }
+    return s.size
+}
+
+// Stop at `most`. Only the first check discounts signatures, never the code limit.
 pub fn Slice.of(
     p: Program,
     texts: []diag::Source,
@@ -103,6 +113,7 @@ pub fn Slice.of(
     builds: bool,
     plan: ?CodePlan,
     most: usize,
+    first: bool,
 ) ?Slice {
     if p.text_of(whole) > most {
         return null
@@ -140,7 +151,7 @@ pub fn Slice.of(
                 s->follow_calls(p, plan, next.row, mut followed)
             }
             s->take(p, texts, next)
-            if s.size > most {
+            if s.cost(first) > most {
                 return null
             }
         }
@@ -239,6 +250,13 @@ fn (s: mut Slice)->take(p: Program, texts: []diag::Source, w: Wanted) {
     }
     let d: index::Declaration = p.row(w.row)
     let text: String = texts[usize(file)].text
+    if is_function(d) && d.open != d.end {
+        if w.state != WHOLE && had == 0 {
+            s.heads_only += usize(d.open - d.start)
+        } else if w.state == WHOLE && had != 0 {
+            s.heads_only -= usize(d.open - d.start)
+        }
+    }
     if had == 0 {
         s.size += usize(d.open - d.start)
         s.places->put(w.row, s.taken.len())

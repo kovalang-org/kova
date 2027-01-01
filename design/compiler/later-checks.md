@@ -25,7 +25,7 @@ That a value is compared, hashed, cloned, cleaned up, shown or read from text ha
 
 ## What happens
 
-1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. On a tie it prefers more bytes of matching text, hashing only files the indexes disagree on. This choice never replaces checking the text against the chosen index. If more than half of the text is in files that differ in size, the whole program is checked, and this worktree leaves an index of its own.
+1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. On a tie it prefers more bytes of matching text, hashing only files the indexes disagree on. File sizes rank indexes but never rule one out: a single new line can change the length of the program's largest file. The compiler still compares the text with the chosen index.
 2. `slice/program.kova` makes one list of declarations: the index's *rows* for files whose text is the same, then new rows for edited files.
 3. `slice/changes.kova` compares the edited files' declarations with their old rows; `slice/stale.kova` follows the changes to the stale bodies and heads.
 4. `slice/slice.kova` adds what those rest on, name by name. `slice/cut.kova` parses only the declarations taken, at their places in the file, so messages keep their positions.
@@ -36,7 +36,17 @@ That a value is compared, hashed, cloned, cleaned up, shown or read from text ha
 
 So step 4 is a guess that costs a round when it is wrong. Steps 3 and 6 are rules: if one is wrong, the output is wrong.
 
-A whole check is asked for by an edit of an export or of `main`, by an import that may close a ring or whose module is gone, by other packages or settings (a new `version` in `kova.toml` is one), by a first slice of more than 1/5 of the text, by later ones that would read more than half of it with those before, and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
+A whole check is asked for by an import that may close a ring or whose module is gone, by other packages or settings (a new `version` in `kova.toml` is one), and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
+
+### When a slice costs too much
+
+The first slice may cost up to 1/5 of the program's text. A declaration taken whole counts in full. A function signature taken without its body counts half: it still needs parsing and binding, but not a body check or code. If the slice later takes the body too, the whole declaration counts in full. A second look can cost as much as the first, especially on an error. So for retries the compiler counts the actual text of every look, signatures included, at least 1/10 of the program each. It stops before their sum would exceed half the program. Builds have a separate allowance for code below.
+
+When the edited files cover more than a quarter of the text, the compiler estimates the work before following any uses. It counts declarations whose head and body have no matching digest in their file against the first allowance. It counts every declaration in a renamed file, one whose imports changed (even in order), or one with a file diagnostic in the index.
+
+For a build or test it also estimates the cost of a second look for code. It counts those same declarations, matching bodies whose stored code position changed, and a quarter of the edited text against the 3/5 code allowance. The last term prices parsing the edited files again: in a 50,000-line program in one file, an edit with no bodies to check costs about a quarter of a full build. Moving half the bodies fits the code allowance alone but loses to a whole build with that second read.
+
+These estimates can only rule a slice out: the ordinary matching and staleness checks still decide what can be kept. On an early refusal `SlicePlan.complete` keeps the parsed edits and reads just the remaining files. The compiler skips this shortcut when, for example, a test selection, rewrite, diagnostic or change in how names parse gets in the way.
 
 ## The index
 
@@ -52,7 +62,7 @@ The project chooses where to look, not what to trust. The index compares the ord
 
 1. `slice/code.kova` turns what is stale for a check into what is stale for code. Code has more in it than messages can tell: how the types it holds are laid out, copied and cleaned up, all the way down, and the line that it panics at. So it adds what holds a changed type at any depth, and bodies of edited files that begin at another line.
 2. `code_store::Store.good` follows that over the names in the code: a definition that nobody can ask for by a row of the index, as an instance or a cleanup, is as good as what it names.
-3. `checker/kept_code.kova` gives the passes over the package the kept definitions in place of bodies, from `main` on. A body that has to be made and isn't in the slice makes the slice grow by it. If a type changed that much of the program has, the bodies to be made again are many, though few of them can say anything new. Where they make the slice more than 1/5 of the text, the first one leaves them out and tells the messages alone; an error ends the build there. It can't prove each mark for C, as the index doesn't tell what a body left out holds. If there is no error, the next has them and proves the marks, up to 3/5 of the text. Over that the whole program is built.
+3. `checker/kept_code.kova` gives the passes over the package the kept definitions in place of bodies, from `main` on. A body that has to be made and isn't in the slice makes the slice grow by it. If a type changed that much of the program has, the bodies to be made again are many, though few of them can say anything new. If they push the slice past the first look's budget, but it still fits in 3/5 of the actual text, the first look leaves them out and tells the messages alone; an error ends the build there. It can't prove each mark for C, as the index doesn't tell what a body left out holds. If there is no error, the next has them and proves the marks, up to 3/5 of the text. Over that the whole program is built.
 4. `code_reuse.kova` links the kept code and writes the next file.
 
 A callback in the slice starts a check even if the last executable never took its address. Then no code tells what it calls. When sizing the slice, `slice/slice.kova` follows the index's calls from that callback and from bodies a previous look asked for, stopping where the last build made code. This is a guess about what to read, not what code is good. A callback outside the slice brings nothing in.

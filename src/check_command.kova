@@ -1225,27 +1225,20 @@ fn (input: CheckInput).attempt(
     let stored: List<reuse::File> = mem::replace(mut assets.later.stored, List<reuse::File>.new())
     if stored.len() != 0 {
         let asked: tables::Request = input.request(read.packages.clone(), io)
-        let nearest: ?Nearest = nearest_index(own stored, checker::index_context(asked), sources)
-        if assets.later.builds && nearest != null {
-            let near: ?reuse::File = nearest.index.file_read()
-            if near != null {
-                assets.later.near = near.whole_digest()
-            }
-        }
-        if nearest == null || nearest.is_far(io) {
-            let why: String
-            if nearest == null {
-                why = "damaged"
-            } else {
-                why = "far"
-            }
-            assets.later.run = SliceRun{ full: own why, .. }
+        let nearest: ?index::Index = nearest_index(
+            own stored,
+            checker::index_context(asked),
+            sources,
+        )
+        if nearest == null {
+            assets.later.run = SliceRun{ full: "damaged", .. }
             assets.prefix = own installed
-            return check_refusal(input.dir, "no index is near")
+            return check_refusal(input.dir, "no readable index")
         }
-        earlier = own nearest.index
+        earlier = own nearest
         let file: ?reuse::File = earlier.file_read()
         if assets.later.builds && file != null {
+            assets.later.near = file.whole_digest()
             code = code_store::Store.open(file, index::PARTS, file.count(LINK_BASE) != 0, io)
         }
     }
@@ -1402,7 +1395,7 @@ fn (input: CheckInput).attempt(
     }
     // A slice may still fit such an edit, and then a check or test reads the edited files on one
     // thread. A build reads them on workers only if enough of their text has no kept bodies.
-    if plan != null && plan.limit != null && input.written_only {
+    if plan != null && plan.large != null && input.written_only {
         budget = file_budget(sources, edits)
         if budget != null {
             // This build reads every body, and its index will have them. Don't keep them twice.
@@ -1518,18 +1511,22 @@ fn (input: CheckInput).attempt(
             }
         }
     }
-    let whole: bool = (
+    let selection: ?CheckedTestSelection = input.selected_tests()
+    var whole = false
+    if (
         plan != null
-        && plan.limit != null
-        && !input.tests
+        && plan.large != null
+        && selection == null
         && !assets.keeps_shapes
         && assets.earlier == null
         && shapes.len() == 0
         && declared.is_empty()
         && reports.items.len() == 0
         && rewrites.len() == 0
-        && checker::roots_too_large(plan.index, plan.was, units, plan.limit)
-    )
+    ) {
+        plan.prepared = checker::EditWork.of(plan.index, plan.was, units, plan.large, plan.code)
+        whole = plan.prepared == null
+    }
     if !whole && blobs != null && declared.is_empty() {
         // Opening a full shard's thousand files can cost more than reading the bodies.
         blobs.scan_limit = 32
@@ -1544,7 +1541,6 @@ fn (input: CheckInput).attempt(
     }
     // A rewrite uses the full tree. Only the projected parse supplies diagnostics, imports and
     // declarations to a focused test build.
-    let selection: ?CheckedTestSelection = input.selected_tests()
     if selection != null {
         for i, u in mut units {
             if !target::is_test(u.src.name) {
