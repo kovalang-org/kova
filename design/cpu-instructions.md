@@ -25,7 +25,7 @@ Why A: Go separates hardware operations too. Keep one portable name where Kova a
 
 ## What a program writes
 
-Available now: `x86_64::popcnt` and [`math::count_ones`](../docs/simd-vectors.md#cpu-instructions). The other operations and their examples below describe the extensions.
+Available now: `x86_64::pclmul` with four carryless products and `x86_64::popcnt` with [`math::count_ones`](../docs/simd-vectors.md#cpu-instructions). The other operations and their examples below describe the extensions.
 
 Reverse each 16-byte record. This example shows the choice, not a speed claim for one record.
 
@@ -94,7 +94,7 @@ Platform assumption: CPU features visible to a process are the same on every CPU
 
 ## Operations and their limits
 
-Only `x86_64::popcnt` with `math::count_ones` is built. The rest are planned families, not a promise to expose an entire instruction set. Use existing scalar and 128-bit vector types. First build the rows used by CRC. Later add one family at a time with examples and reference answers.
+The x86-64 POPCNT and PCLMUL families are built. The rest are planned families, not a promise to expose an entire instruction set. Use existing scalar and 128-bit vector types. First build the rows used by CRC. Later add one family at a time with examples and reference answers.
 
 | Processor and feature | Names and meaning |
 |---|---|

@@ -139,4 +139,8 @@ fn fast(words: []u64) usize {
 
 Only the positive arm of that direct test, or a function with the same mark, may call `fast`. A saved boolean, a combined condition and a test in the caller of `count` don't count. Pass, export or spawn `count`, not `fast`. An anonymous function needs its own test.
 
-`has_popcnt()` returns false on other processors and on the web. Run `KOVA_CPU_BASELINE=1 kova test` to exercise the fallback even on a capable machine. The same setting works when starting a built program, or a program that loads a Kova library. Only the value `1` counts. It is read at the first test and can only turn features off.
+For carryless multiplication, use `if x86_64::has_pclmul()` and mark the helper `#cpu(x86_64::pclmul)`. Only a marked function may use the instructions themselves, even inside the test. To require both features, nest the two tests and list both names in one mark.
+
+`x86_64::clmul_lh(a, b)` multiplies the low lane of `a` by the high lane of `b`, both `u64x2`. The other choices are `clmul_ll`, `clmul_hl` and `clmul_hh`. Each set bit of the first lane contributes a shifted copy of the second, combined by XOR instead of addition: 3 times 3 gives 5. The result is a `u64x2`, low half first.
+
+Each query returns false on other processors and on the web. Run `KOVA_CPU_BASELINE=1 kova test` to exercise the fallback even on a capable machine. The same setting works when starting a built program, or a program that loads a Kova library. Only the value `1` counts. It is read at the first test and can only turn features off.

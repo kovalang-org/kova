@@ -9,12 +9,8 @@
 // a CRC is linear, so the register after `a ‖ b` is the register after `a`, shifted over `len(b)`
 // zero bytes, XOR the register after `b` from zero. A shift by a fixed length is a table lookup
 // per byte of the register, the tables made once (Mark Adler's crc32c.c, which Zig's std follows).
-// ARMv8's CRC-32 is the same with the other polynomial. x86-64 has no instruction for CRC-32;
-// there PCLMULQDQ folds 64 bytes a step, then 16, and reduces by Barrett's method (Intel, "Fast CRC
-// Computation for Generic Polynomials Using PCLMULQDQ Instruction", 2009, as Chromium's zlib).
-//
-// The three streams, their blocks and `shift` follow Mark Adler's crc32c.c closely (LICENSE-ADLER),
-// and `ieee_fold` Chromium's crc32_simd.c (LICENSE-CHROMIUM).
+// ARMv8's CRC-32 is the same with the other polynomial.
+// The three streams, their blocks and `shift` follow Mark Adler's crc32c.c closely (LICENSE-ADLER).
 //
 // `-DKOVA_CHECKSUM_PORTABLE` tests the CRC tables.
 #include "c.h"
@@ -32,7 +28,6 @@
 #if HARDWARE && defined(__x86_64__)
 #include <cpuid.h>
 #include <nmmintrin.h>
-#include <wmmintrin.h>
 #define CRC_TARGET __attribute__((target("sse4.2,crc32")))
 #elif HARDWARE && defined(__aarch64__)
 #include <arm_acle.h>
@@ -104,7 +99,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 // Set, with release, as `init` ends: a call that sees it skips `pthread_once`'s call, which costs
 // a short input as much as its CRC.
 static bool ready;
-static bool has_crc32c, has_crc32;
+static bool has_crc32c;
 static shift_table castagnoli_long, castagnoli_short;
 #if defined(__aarch64__)
 static shift_table ieee_long, ieee_short;
@@ -115,27 +110,24 @@ static void init(void) {
     unsigned a, b, c, d;
     if (__get_cpuid(1, &a, &b, &c, &d)) {
         has_crc32c = (c & bit_SSE4_2) != 0;
-        has_crc32 = (c & bit_PCLMUL) != 0;
     }
 #elif defined(__APPLE__)
     // Every Apple-silicon Mac has ARMv8's CRC32, and every device iOS 17 runs on.
-    has_crc32c = has_crc32 = true;
+    has_crc32c = true;
 #elif defined(__linux__)
-    has_crc32c = has_crc32 = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+    has_crc32c = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
 #endif
 #ifdef KOVA_CHECKSUM_PORTABLE
-    has_crc32c = has_crc32 = false;
+    has_crc32c = false;
 #endif
     if (has_crc32c) {
         make_shift(castagnoli_long, CASTAGNOLI, LONG);
         make_shift(castagnoli_short, CASTAGNOLI, SHORT);
-    }
 #if defined(__aarch64__)
-    if (has_crc32) {
         make_shift(ieee_long, IEEE, LONG);
         make_shift(ieee_short, IEEE, SHORT);
-    }
 #endif
+    }
     __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
 }
 
@@ -203,66 +195,6 @@ CRC_TARGET static uint32_t castagnoli_streams(uint32_t crc, const uint8_t *p, si
 CRC_TARGET static uint32_t ieee_streams(uint32_t crc, const uint8_t *p, size_t n) {
     return streams(crc, p, n, ieee_long, ieee_short, false);
 }
-#else
-// The register after the `n` bytes at `p`, `n` a multiple of 16 and at least 16: from 64 bytes,
-// four 16-byte lanes are each multiplied (carry-less) by x to the power of 512 bits, modulo the
-// polynomial, and the next 64 bytes added, then folded into one lane; the lane takes the 16-byte
-// blocks left the same way, by x to the power of 128, and is reduced to 32 bits. The constants are
-// Intel's for the reflected IEEE polynomial: k1, k2 fold 64 bytes, k3, k4 16, k5 64 bits to 32,
-// then the polynomial and Barrett's μ.
-__attribute__((target("pclmul,sse2"))) static uint32_t ieee_fold(uint32_t crc, const uint8_t *p, size_t n) {
-    const __m128i k1k2 = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4);
-    const __m128i k3k4 = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0);
-    const __m128i k5k0 = _mm_set_epi64x(0, 0x0163cd6124);
-    const __m128i poly = _mm_set_epi64x(0x01f7011641, 0x01db710641);
-    const __m128i low32 = _mm_setr_epi32(~0, 0, ~0, 0);
-
-    __m128i x1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)p), _mm_cvtsi32_si128((int)crc));
-    __m128i y;
-    if (n < 64) {
-        p += 16;
-        n -= 16;
-    } else {
-        __m128i x2 = _mm_loadu_si128((const __m128i *)(p + 0x10));
-        __m128i x3 = _mm_loadu_si128((const __m128i *)(p + 0x20));
-        __m128i x4 = _mm_loadu_si128((const __m128i *)(p + 0x30));
-        p += 64;
-        n -= 64;
-        for (; n >= 64; p += 64, n -= 64) {
-            __m128i y1 = _mm_clmulepi64_si128(x1, k1k2, 0x00), y2 = _mm_clmulepi64_si128(x2, k1k2, 0x00);
-            __m128i y3 = _mm_clmulepi64_si128(x3, k1k2, 0x00), y4 = _mm_clmulepi64_si128(x4, k1k2, 0x00);
-            x1 = _mm_clmulepi64_si128(x1, k1k2, 0x11);
-            x2 = _mm_clmulepi64_si128(x2, k1k2, 0x11);
-            x3 = _mm_clmulepi64_si128(x3, k1k2, 0x11);
-            x4 = _mm_clmulepi64_si128(x4, k1k2, 0x11);
-            x1 = _mm_xor_si128(_mm_xor_si128(x1, y1), _mm_loadu_si128((const __m128i *)(p + 0x00)));
-            x2 = _mm_xor_si128(_mm_xor_si128(x2, y2), _mm_loadu_si128((const __m128i *)(p + 0x10)));
-            x3 = _mm_xor_si128(_mm_xor_si128(x3, y3), _mm_loadu_si128((const __m128i *)(p + 0x20)));
-            x4 = _mm_xor_si128(_mm_xor_si128(x4, y4), _mm_loadu_si128((const __m128i *)(p + 0x30)));
-        }
-        // Four lanes into one.
-        y = _mm_clmulepi64_si128(x1, k3k4, 0x00);
-        x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k3k4, 0x11), x2), y);
-        y = _mm_clmulepi64_si128(x1, k3k4, 0x00);
-        x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k3k4, 0x11), x3), y);
-        y = _mm_clmulepi64_si128(x1, k3k4, 0x00);
-        x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k3k4, 0x11), x4), y);
-    }
-    for (; n >= 16; p += 16, n -= 16) {
-        y = _mm_clmulepi64_si128(x1, k3k4, 0x00);
-        x1 = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x1, k3k4, 0x11), _mm_loadu_si128((const __m128i *)p)), y);
-    }
-    // 128 bits to 64, then to 32.
-    y = _mm_clmulepi64_si128(x1, k3k4, 0x10);
-    x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), y);
-    y = _mm_srli_si128(x1, 4);
-    x1 = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x1, low32), k5k0, 0x00), y);
-    // Barrett's reduction.
-    y = _mm_clmulepi64_si128(_mm_and_si128(x1, low32), poly, 0x10);
-    y = _mm_clmulepi64_si128(_mm_and_si128(y, low32), poly, 0x00);
-    x1 = _mm_xor_si128(x1, y);
-    return (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(x1, 4));
-}
 #endif
 
 #endif // HARDWARE
@@ -282,22 +214,12 @@ size_t kova_checksum_crc32c(uint32_t *crc, const uint8_t *p, size_t n) {
 }
 
 size_t kova_checksum_crc32(uint32_t *crc, const uint8_t *p, size_t n) {
-#if HARDWARE
-#if defined(__aarch64__)
+#if HARDWARE && defined(__aarch64__)
     found();
-    if (has_crc32) {
+    if (has_crc32c) {
         *crc = ieee_streams(*crc, p, n);
         return n;
     }
-#else
-    if (n < 16) return 0;
-    found();
-    if (has_crc32) {
-        size_t whole = n & ~(size_t)15;
-        *crc = ieee_fold(*crc, p, whole);
-        return whole;
-    }
-#endif
 #else
     (void)crc, (void)p, (void)n;
 #endif

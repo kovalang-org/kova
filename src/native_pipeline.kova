@@ -887,8 +887,8 @@ fn (b: mut NativeBackend)->bind_private_targets(
             continue
         }
         b->bind_private(p, m.text(name), shape, row)
-        if (f.features & target::POPCNT) != 0 {
-            b.bindings.popcnt->add(row)
+        if f.features != 0 {
+            b.bindings.features->put(row, f.features)
         }
         // By its name alone, as `request_probe_pack` finds its code: `f.pack_flags` also tells
         // whether the checker had to read the body, which differs after an edit.
@@ -1141,6 +1141,13 @@ fn (b: mut NativeBackend)->compile_verified(
         } else {
             body = null
         }
+        // Direct instructions have already been substituted during lowering. Their vector argument
+        // and result homes need the same cleanup as inlined operators.
+        let direct: bool = (
+            space == core::BindingSpace.Private
+            && ((b.bindings.features.get(row) ?? 0) & target::PCLMUL) != 0
+            && g.sanitizer == core::Sanitizer.None
+        )
         if out.collecting_operators {
             let kept: ?opt::VariantId = out.operator_store->keep_operator(
                 g,
@@ -1171,7 +1178,7 @@ fn (b: mut NativeBackend)->compile_verified(
                 return
             }
         } else if (
-            opt::has_operator_candidate(g, payloads, shape.foreign, out.operators)
+            (direct || opt::has_operator_candidate(g, payloads, shape.foreign, out.operators))
             && opt::pipeline_frame_limit(g) == null
         ) {
             var work: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
@@ -1180,8 +1187,21 @@ fn (b: mut NativeBackend)->compile_verified(
                 work.observation = own body
             }
             out->note_inlined(g, payloads)
-            let edited: bool = try b->inline_operators(mut work, shape, sig, mut out)
+            let edited: bool = try b->inline_operators(mut work, shape, sig, direct, mut out)
             if edited {
+                // The fast development allocator puts loop parameters in the frame. A marked vector
+                // loop wants its accumulators in registers across the back edge.
+                if direct && out.pack_passes == null {
+                    return try b->emit_selected(
+                        work.graph,
+                        work.payloads,
+                        id,
+                        space,
+                        row,
+                        Effort.Full,
+                        mut out,
+                    )
+                }
                 try b->emit_verified_core(work.graph, work.payloads, id, space, row, mut out)
                 return
             }
@@ -1202,20 +1222,24 @@ fn (b: mut NativeBackend)->compile_verified(
     }
 }
 
-// The development pass set is fixed. Only a splice enables the two cleanup passes, and only an edit
-// invalidates the current index.
+// The development pass set is fixed. A splice or direct instruction enables the cleanup passes.
 fn (b: mut NativeBackend)->inline_operators(
     job: mut ReleaseJob,
     shape: core::Shape,
     sig: core::Signature,
+    direct: bool,
     out: mut ImageBuild,
 ) bool!NativeFault {
     let caller = opt::Caller{ inputs: sig.inputs, formals: shape.params.count, .. }
     var next = core::Graph.new(b.inputs.width)
     var splice = opt::Inline.new()
     var graft = opt::InlineCounts{ .. }
-    if (
-        !splice->operators(
+    let spliced: bool = (
+        (
+            !direct
+            || opt::has_operator_candidate(job.graph, job.payloads, shape.foreign, out.operators)
+        )
+        && splice->operators(
             job.graph,
             mut job.payloads,
             b.index,
@@ -1227,24 +1251,26 @@ fn (b: mut NativeBackend)->inline_operators(
             mut next,
             mut graft,
         )
-    ) {
+    )
+    if spliced {
+        mem::swap(mut job.graph, mut next)
+    }
+    if out.demand.recorder != null {
+        out.demand.recorder->stage(mut job, "inline", spliced)
+    }
+    if !spliced && !direct {
         if out.demand.recorder != null && job.observation != null {
-            out.demand.recorder->stage(mut job, "inline", false)
-            if job.observation != null {
-                out.demand.recorder->skip(job.observation, core::Pass.PromoteAfterInline)
-                out.demand.recorder->skip(job.observation, core::Pass.SimplifyAfterPromote)
-            }
+            out.demand.recorder->skip(job.observation, core::Pass.PromoteAfterInline)
+            out.demand.recorder->skip(job.observation, core::Pass.SimplifyAfterPromote)
         }
         return false
     }
-    mem::swap(mut job.graph, mut next)
-    if out.demand.recorder != null {
-        out.demand.recorder->stage(mut job, "inline", true)
+    if spliced {
+        if b.verify_lowered {
+            try job.verify_edit(mut b.inputs, out.demand.layouts)
+        }
+        try job.index(sig.inputs, mut b.index)
     }
-    if b.verify_lowered {
-        try job.verify_edit(mut b.inputs, out.demand.layouts)
-    }
-    try job.index(sig.inputs, mut b.index)
     var promote = opt::Promotion.new()
     var promoted = opt::PromoteCounts{ .. }
     let promote_edit: bool = promote->run(
@@ -1400,7 +1426,9 @@ fn (b: mut NativeBackend)->emit_selected(
         optimised && !out.system_link,
         !out.library,
     )
-    options.popcnt = space == core::BindingSpace.Private && b.bindings.popcnt.contains(row)
+    if space == core::BindingSpace.Private {
+        options.features = b.bindings.features.get(row) ?? 0
+    }
     let hot: []mir::BlockRange
     b.emitter.counter_base = 0
     if out.release && effort == Effort.Full && (b.block_map != null || !b.layout.is_empty()) {
