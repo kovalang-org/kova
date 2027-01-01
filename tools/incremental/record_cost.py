@@ -12,6 +12,7 @@ the limits, and a line says to.
 
 The check with both off is what every other check costs, and CHECK is its limit. It is a number in this file, not what
 main costs today, so that small losses add up until they fail. Only a change that says why raises it.
+A file with eight times as many independent loops may take at most 9.5 times as many instructions.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -50,6 +51,23 @@ def program(name, where):
         write_package(where, 100_000, 964)
     else:
         shutil.copytree(ROOT / name / 'kova', where)
+
+
+def loop_program(where, n):
+    """One file, so searching all its expressions for each loop would cost quadratic work."""
+    (where / 'src').mkdir(parents=True)
+    (where / 'kova.toml').write_text('name = "loops"\nversion = "0.1.0"\n')
+    functions = ''.join(f'''fn step_{i}(n: u8) u8 {{
+    var j: u8 = 0
+    for j < n {{
+        j += 1
+    }}
+    return j
+}}
+
+''' for i in range(n))
+    calls = ''.join(f'    x = step_{i}(x)\n' for i in range(n))
+    (where / 'src/main.kova').write_text(functions + 'fn main() u8 {\n    var x: u8 = 1\n' + calls + '    return x\n}\n')
 
 
 def countable():
@@ -129,6 +147,16 @@ def main(argv=None):
                     line, over = judge(f'{name}, {what}', off, on, limits[name])
                 print(line)
                 failed += over
+        costs = []
+        for n in (200, 1600):
+            package = Path(work) / f'loops-{n}'
+            loop_program(package, n)
+            costs.append(check(args.kova.resolve(), package))
+        small, large = costs
+        over = large > 9.5 * small
+        print(f'record-cost: 8x loops: {small:.1f} -> {large:.1f} million instructions, {large / small:.2f}x; '
+              'limit 9.5x' + (': FAILED' if over else ''))
+        failed += over
     print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
     return failed != 0
 
