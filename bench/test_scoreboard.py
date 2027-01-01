@@ -170,16 +170,18 @@ class ScoreboardTest(unittest.TestCase):
                 self.assertEqual(board.kova_commit(kova), want)
 
     def test_inventory(self):
+        self.assertEqual(len({name for _, name, _ in inputs.packages()}), 30)
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 75)
+        self.assertEqual(len(rows), 77)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 61)
+        self.assertEqual(len(quick), 63)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
                       'byte_hash/order', 'byte_hash/shifts', 'num_text/prices', 'num_text/roundtrip',
                       *(f'int_loops/{k}' for k in ('sum', 'dot', 'histogram', 'prefix', 'adler')),
                       *(f'index_loops/{k}' for k in ('edit', 'life', 'bfs')),
+                      'shortest_paths/hand', 'shortest_paths/std',
                       'string_keys/count', 'string_keys/sort',
                       'output_volume/lines', 'output_volume/fasta', 'output_volume/print',
                       'ownership_churn/nested', 'ownership_churn/records',
@@ -519,6 +521,18 @@ class ScoreboardTest(unittest.TestCase):
             inputs.oracle(action, 'native', checked)
         with self.assertRaisesRegex(ValueError, 'phases exceed'):
             inputs.oracle(action, 'native', checked + b'wall_ns lex=1 parse=2 format=3 whole=5\n')
+
+    def test_shortest_paths_share_an_oracle_and_only_hand_has_c(self):
+        keys = ['shortest_paths/hand', 'shortest_paths/std']
+        self.assertEqual(inputs.select(['shortest_paths'], False), keys)
+        for key in keys:
+            action = inputs.action(None, None, key)
+            self.assertEqual(action['argv'], [key.split('/')[1]])
+            self.assertEqual(set(action['excluded']), {'c-handwritten'} if key.endswith('/std') else set())
+            self.assertEqual(inputs.oracle(action, 'native', b'16582095645835774060 1048288\n'), 1_048_288)
+            for bad in (b'0 1048288\n', b'16582095645835774060 0\n'):
+                with self.assertRaises(ValueError):
+                    inputs.oracle(action, 'native', bad)
 
     def test_byte_hash_modes_share_a_package_and_check_only_the_checksum(self):
         keys = ['byte_hash/order', 'byte_hash/shifts']

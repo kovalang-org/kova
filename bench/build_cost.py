@@ -56,6 +56,7 @@ KOVA_EDITS = {
     'num_text': ('src/main.kova', 'const PRICE_LINES: usize = 4_000_000', 'const PRICE_LINES: usize = 4_000_001'),
     'int_loops': ('src/main.kova', 'const SUM_PASSES: usize = 20_000', 'const SUM_PASSES: usize = 20_001'),
     'index_loops': ('src/main.kova', 'const PAIRS: usize = 10', 'const PAIRS: usize = 11'),
+    'shortest_paths': ('src/main.kova', 'const SOURCES: usize = 16', 'const SOURCES: usize = 17'),
     'string_keys': ('src/main.kova', 'const SORT_PASSES: usize = 8', 'const SORT_PASSES: usize = 10'),
     'output_volume': ('src/main.kova', 'const PRINT_LINES: usize = 1_000_000', 'const PRINT_LINES: usize = 1_000_001'),
     'ownership_churn': ('src/main.kova', 'const PASSES: usize = 100', 'const PASSES: usize = 101'),

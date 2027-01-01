@@ -37,6 +37,7 @@ PROGRAMS = {
     'kvt': ('kvt/cursor_motion', 'kvt/dense_cells', 'kvt/scrolling'),
     'kjq': ('kjq/group', 'kjq/select', 'kjq/regex'),
     'sort': ('sort-main',), 'raytrace': ('raytrace-main',),
+    'shortest_paths': tuple(inputs.STANDALONE_PACKAGES['shortest_paths']),
     'index_loops': ('index_loops/bfs', 'index_loops/edit'), 'compression': ('compression/dickens',),
 }
 APPS = {  # v0.2.0
@@ -121,7 +122,7 @@ def prepare(args):
         apps[name].mkdir()
         archive = sp.check_output(['git', 'archive', rev, 'src', 'cmd', 'kova.toml'], cwd=args.inputs / 'apps' / name)
         sp.run(['tar', '-xf', '-'], cwd=apps[name], input=archive, check=True)
-    scores = [*PROGRAMS['sort'], *PROGRAMS['raytrace'], *PROGRAMS['index_loops']]
+    scores = [key for _, name, _ in inputs.packages() for key in PROGRAMS.get(name, ())]
     actions, launcher = paired_runs.plan_actions(out, scores)
     rows = {key: dict(package=name, **actions.get(key, {}).get('action', {}))
             for name, keys in PROGRAMS.items() for key in keys}

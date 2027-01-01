@@ -217,7 +217,11 @@ def build_lanes(kova, name, wanted, work):
 def row_action(key, work):
     """A runtime row's action, its inputs made under `work` from the in-tree copy of the frozen reference."""
     if key in inputs.STANDALONE_OUTPUTS:
-        return inputs.action(work, None, key)
+        action = inputs.action(work, None, key)
+        if excluded := action.get('excluded'):
+            action['excluded'] = {lane: excluded[name] for lane, name in results_summary.TARGET_LANES.items()
+                                  if name in excluded}
+        return action
     dest = work / 'inputs' / key.replace('/', '-')
     dest.mkdir(parents=True)
     return inputs.action(dest, inputs.open_frozen(dest, [key], False), key)

@@ -185,9 +185,11 @@ def render(data, targets=None):
         package = prep['packages'][workload]
         changed = package.get('source_changed')
         samples = {lane: chosen(result, lane, conf['reps']) for lane in runtime_lanes}
-        # A dash must mean the lane has no program for the row, never a failed, excluded, cached or missing run.
-        if (any(lane in package['lanes'] and not s for lane, s in samples.items()) or result['errors']
-                or result['excluded'] or package['errors'] or package['excluded'] or package['cached']):
+        # A package can have a port for only some inputs. Only planned exclusions may render as a dash.
+        excluded = prep['rows'][key].get('excluded', {})
+        required = package['lanes'].keys() - excluded.keys()
+        if (result['excluded'] != excluded or any(not samples[lane] for lane in required & samples.keys())
+                or result['errors'] or package['errors'] or package['excluded'] or package['cached']):
             raise ValueError(f'{key}: incomplete runtime measurement')
         cpu, rss = ({lane: median(values(s, metric)) if s else None for lane, s in samples.items()}
                     for metric in ('cpu_us', 'max_rss_kib'))

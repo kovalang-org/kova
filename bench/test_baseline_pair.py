@@ -159,7 +159,7 @@ class BaselinePairTest(unittest.TestCase):
 
     def test_standalone_workloads_unpaired_when_base_predates_required_features(self):
         for name, modes in (('string_keys', ('count', 'sort')), ('output_volume', ('lines', 'fasta', 'print')),
-                            ('ownership_churn', ('nested', 'records')),
+                            ('shortest_paths', ('hand', 'std')), ('ownership_churn', ('nested', 'records')),
                             ('concurrency', ('pingpong', 'spawn', 'mapreduce', 'lock')),
                             ('wide_ints', ('pidigits', 'mulhash')),
                             ('unicode_text', ('fold', 'graphemes', 'width')),

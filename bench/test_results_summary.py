@@ -38,6 +38,25 @@ class ResultsSummaryTest(unittest.TestCase):
         data['results'] = {'nbody-main': dict(samples=samples, errors={}, excluded={}, spread=[{}])}
         self.assertIn('| `nbody-main` | 2.00 ms | — | — | — | 2.000× |', render(data))
 
+    def test_only_a_declared_missing_port_can_render_as_a_dash(self):
+        data = read_receipt(LATEST)
+        key = 'shortest_paths/std'
+        excluded = {'c-handwritten': 'C has no standard priority queue'}
+        data['config']['reps'] = 1
+        data['prepare']['rows'] = {key: dict(package='shortest_paths', excluded=excluded)}
+        lanes = {'native': {}, 'c-handwritten': {}}
+        data['prepare']['packages'] = {'shortest_paths': dict(lanes=lanes, errors={}, excluded={}, cached={})}
+        sample = dict(lane='native', cpu_us=2000, max_rss_kib=1024, series=0, round=0)
+        data['results'] = {key: dict(samples=[sample], errors={}, excluded=excluded, spread=[{}])}
+        self.assertIn('| `shortest_paths/std` | 2.00 ms | — | — | — | — |', render(data))
+        lanes['go'] = {}
+        with self.assertRaisesRegex(ValueError, 'incomplete runtime'):
+            render(data)
+        del lanes['go']
+        del data['prepare']['rows'][key]['excluded']
+        with self.assertRaisesRegex(ValueError, 'incomplete runtime'):
+            render(data)
+
     def test_checks_off_lane_shows_beside_kova(self):
         data = read_receipt(LATEST)
         data['config']['reps'] = 1
