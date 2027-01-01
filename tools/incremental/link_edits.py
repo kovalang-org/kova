@@ -5,6 +5,46 @@ import re
 import subprocess
 
 
+def pointer_tables(text):
+    # The interface keeps a function pointer live even when the string table disappears.
+    witness = '''const BASE: [2]String = ["alpha", "bravo"]
+
+interface Value {
+    fn (x: Self).get() u8
+}
+
+struct Number implements Value {
+    n: u8,
+}
+
+fn (x: Number).get() u8 {
+    return x.n
+}
+
+fn read(x: Value) u8 {
+    return x.get()
+}
+'''
+    # Three witness pointers and two base strings make 59 and 60 words hit 64 and 65 slots.
+    for count, route in ((2, 'new'), (3, 'kept'), (1, 'kept'), (0, 'kept'), (4, 'kept'),
+                         (59, 'kept'), (60, 'new'), (59, 'new'), (2, 'kept')):
+        table = ''
+        lookup = 'return BASE[usize(n % 2)][0]'
+        if count:
+            words = ', '.join(['"alpha"'] * count)
+            if count > 4:
+                words = '\n' + '    "alpha",\n' * count
+            table = f'\nconst WORDS: [{count}]String = [{words}]\n'
+            lookup = f'return WORDS[usize(n % {count})][0] + BASE[usize(n % 2)][0]'
+        source = text.replace('import c', 'import c\n\n' + (witness + table).rstrip()).replace(
+            'return c::first() + 1', 'let n: u8 = read(Number{ n: c::first() })\n    ' + lookup)
+        yield source, 195 if count else 98, route + ' C shell'
+        if not count:
+            # Growing the generated display code moves the method adapter, not its table.
+            yield source.replace('n: u8,', 'n: u8,\n    extra: u8 = 0,').replace(
+                'first() }', 'first(), .. }'), 98, 'kept C shell'
+
+
 def sources(rng, count):
     # Keep both imports reachable from main even when a caller drops its last use of one.
     main = 'import demo::calls\nimport demo::left\nimport demo::right\n\nfn main() u8 {\n    return calls::run(left::step_0(right::step_0(7)))\n}\n'

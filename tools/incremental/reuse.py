@@ -85,6 +85,7 @@ import holes  # noqa: E402
 import index_dump  # noqa: E402
 import index_programs  # noqa: E402
 import led_to  # noqa: E402
+import link_edits  # noqa: E402
 import moved_programs  # noqa: E402
 import mutate  # noqa: E402
 import names_programs  # noqa: E402
@@ -2807,13 +2808,20 @@ def shell_receipt(kova, root):
             'return c::first() + 1', 'let i = usize(c::first() % 2)\n    return NAMES[i][0] + 1')
         pair(lookup, 99)
         pair(lookup.replace('+ 1', '+ 2'), 100, 'kept C shell')
-        changed = pair(lookup.replace('bravo', 'cello'), 100)
-        swapped = pair(lookup.replace('"alpha", "bravo"', '"bravo", "alpha"'), 98)
-        grown = pair(lookup.replace('[2]String', '[3]String').replace('"bravo"]', '"bravo", "cello"]'), 99)
-        removed = pair(text, 10)
+        pair(lookup.replace('bravo', 'cello'), 100, 'kept C shell')
+        pair(lookup.replace('"alpha", "bravo"', '"bravo", "alpha"'), 98, 'kept C shell')
+        pair(lookup.replace('[2]String', '[3]String').replace('"bravo"]', '"bravo", "cello"]'), 99, 'kept C shell')
+        pair(text, 10, 'new C shell')
         if packs:
-            for report in (changed, swapped, grown, removed):
-                assert 'kept C shell' not in report, report
+            # Leave enough unchanged definitions for edits to use the saved code index.
+            pad = root / 'src/pad.kova'
+            original = pad.read_text()
+            steps = ''.join(f'\nfn step{i}() u8 {{\n    return step{i + 1}()\n}}\n' for i in range(16))
+            pad.write_text(original.replace('return tail()', 'return step0()') + steps.replace('step16()', 'tail()'))
+            env['XDG_CACHE_HOME'] = str(root / 'tables')
+            for edit in link_edits.pointer_tables(text):
+                pair(*edit)
+            pad.write_text(original)
         # Cross a data size class, then shrink; old padding must not leak into the product.
         pair(text.replace('return 4', 'return u8("' + 'a' * 70000 + '".len() % 17)'), 6 + 70000 % 17)
         pair(text, 10)

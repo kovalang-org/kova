@@ -178,22 +178,16 @@ fn (s: mut StoredCode)->shell_image(
             text += 1
             fixed = fixed && b.reached
         }
-        if (b.before.flags & link::RELRO) != 0 && !b.reached {
-            return null
-        }
     }
-    var pointers = false
+    // A fresh pointer can shift the relocation rows of later packets even at fixed homes.
     for id in d.fresh {
         let body: mut DirectBody = mut d.bodies[usize(id)]
         for x in p.rows.fixups(p.rows.fragments()[usize(body.fresh)]) {
             if x.kind == abi::X86Fixup.Abs64.tag() {
                 body.now.flags |= link::RELRO
-                pointers = true
+                fixed = false
                 break
             }
-        }
-        if ((body.before.flags ^ body.now.flags) & link::RELRO) != 0 {
-            return null
         }
         if body.ordinal != u32.MAX && (body.before.text == 0) != (body.now.text == 0) {
             return null
@@ -219,14 +213,7 @@ fn (s: mut StoredCode)->shell_image(
             let prev: u32 = saved[text + i]
             let old: link::Runs = d.bodies[usize(prev)].before
             let body: DirectBody = d.bodies[usize(row)]
-            if (
-                prev != row
-                && (
-                    body.ordinal != u32.MAX
-                    || body.fresh == u32.MAX
-                    || (old.flags & link::RELRO) != 0
-                )
-            ) {
+            if prev != row && (body.ordinal != u32.MAX || body.fresh == u32.MAX) {
                 fixed = false
                 break
             }
@@ -237,9 +224,6 @@ fn (s: mut StoredCode)->shell_image(
         }
     } else {
         fixed = false
-    }
-    if pointers && !fixed {
-        return null
     }
     d.fixed = fixed
     if fixed {
@@ -261,14 +245,8 @@ fn (s: mut StoredCode)->shell_image(
         d->arrange(s.code.store, text, saved)
     }
     d.order->append(own data)
-    if !fixed && !d->position_shell(rows) {
+    if !d->position_shell(rows) {
         return null
-    }
-    d.fresh->clear()
-    for id in d.order {
-        if d.bodies[usize(id)].fresh != u32.MAX {
-            d.fresh->push(id)
-        }
     }
     d.header = own rows
     code.* = own p
@@ -377,46 +355,19 @@ fn (s: StoredCode).shell_delta(
     return link::Delta.of(size, own fill.changes)
 }
 
-// The inspector recorded relocation offsets in linker order. Full placement consumes them in run
-// order, not address order within a run. Only skip earlier runs: take the entire saved interval of
-// this run, even if today's packet has fewer pointers. Dummy rows follow the last live run.
-fn (fill: mut ShellFill)->expected_rows(
-    offsets: []u8,
-    cursor: mut usize,
-    old: []u8,
-    r: link::Runs,
-) bool {
-    let lo = u64(r.home[1])
-    let end: u64 = lo + u64(r.data)
-    fill.next = 0
-    fill.expected->clear()
-    for cursor < offsets.len() {
-        let at = usize(run_word(offsets, cursor))
-        if at + 24 > old.len() {
-            return false
-        }
-        let address = u64.from_little_endian(old[at..<(at + 8)])
-        if address >= end {
-            break
-        }
-        if address >= lo {
-            fill.expected->push(at)
-        }
-        cursor.* += 4
-    }
-    return true
-}
-
-fn (fill: ShellFill).same_pointer(old: []u8, pos: u64, word: [8]u8) bool {
-    if fill.next >= fill.expected.len() {
+// Consume the inspector's offsets in packet order, just like a full placement. A table can change
+// relocation indices even when neither its home nor its targets move.
+fn (fill: mut ShellFill)->relocate(old: []u8, pos: u64, word: [8]u8) bool {
+    if fill.next >= fill.relocations.len() {
         return false
     }
-    let slot: usize = fill.expected[fill.next]
-    return (
-        old[slot..<(slot + 8)] == u64.to_little_endian(pos)
-        && old[(slot + 8)..<(slot + 16)] == u64.to_little_endian(8)
-        && old[(slot + 16)..<(slot + 24)] == word
-    )
+    let at: usize = fill.relocations[fill.next]
+    if at + 24 > old.len() || old[(at + 8)..<(at + 16)] != u64.to_little_endian(8) {
+        return false
+    }
+    changed_bytes(at, u64.to_little_endian(pos), old[at..<(at + 8)], mut fill.changes)
+    changed_bytes(at + 16, word, old[(at + 16)..<(at + 24)], mut fill.changes)
+    return true
 }
 
 // With all homes fixed, no other packets or references need visiting.
@@ -431,11 +382,6 @@ fn (s: StoredCode).patch_fixed(
     let rows: []u8 = s.direct.header
     let empty = ShellPlan{ names: link::Names.new(), .. }
     var none = List<u8>.new()
-    let undo: usize = (
-        SHELL_HEADER + usize(run_word(rows, 0)) * link::RUN_BYTES + usize(run_word(rows, 16))
-    )
-    let offsets: []u8 = rows[(undo + 140)..<(undo + usize(run_word(rows, 76)))]
-    var cursor: usize = 0
     for id in s.direct.fresh {
         let b: DirectBody = s.direct.bodies[usize(id)]
         if b.now.text == 0 {
@@ -476,16 +422,7 @@ fn (s: StoredCode).patch_fixed(
                 },
             )
         }
-        if (
-            (b.now.flags & link::RELRO) != 0
-            && !fill->expected_rows(offsets, mut cursor, old, b.before)
-        ) {
-            return false
-        }
-        if (
-            !fill->packet(p, b.fresh, b.now, empty, null, s, mut none, old)
-            || fill.next != fill.expected.len()
-        ) {
+        if !fill->packet(p, b.fresh, b.now, empty, null, s, mut none, old) {
             return false
         }
     }
@@ -595,13 +532,26 @@ fn (s: StoredCode).saved_slots(p: image::Packet<image::Image>) List<u8> {
     return slots
 }
 
-// The addresses are a function only of today's runs. An exported jump or a relative relocation that
-// needs rewriting still takes complete placement.
+// Both paths need the fresh packets in placement order for the export proof. Only a redraw needs to
+// assign homes. A moved exported jump still takes complete placement.
 fn (d: mut Direct)->position_shell(rows: []u8) bool {
     var plan = ShellPlan{ names: link::Names.new(), .. }
     plan.boundary.pointers = (run_word(rows, 76) - 140) / 4
+    if !d.fixed {
+        plan.generated.runs->reserve(d.order.len())
+    }
+    d.fresh->clear()
     for id in d.order {
-        plan.generated.runs->push(d.bodies[usize(id)].now)
+        let b: DirectBody = d.bodies[usize(id)]
+        if b.fresh != u32.MAX {
+            d.fresh->push(id)
+        }
+        if !d.fixed {
+            plan.generated.runs->push(b.now)
+        }
+    }
+    if d.fixed {
+        return true
     }
     if plan->place().error != null {
         return false
@@ -617,10 +567,7 @@ fn (d: mut Direct)->position_shell(rows: []u8) bool {
         let b: mut DirectBody = mut d.bodies[usize(id)]
         b.now = plan.generated.runs[i]
         bind_home(mut b.now, holes)
-        if (
-            (b.external != 0 && b.before.address() != b.now.address())
-            || ((b.now.flags & link::RELRO) != 0 && b.before.home != b.now.home)
-        ) {
+        if b.external != 0 && b.before.address() != b.now.address() {
             return false
         }
     }
@@ -648,7 +595,14 @@ fn (s: StoredCode).redraw_shell(
             return null
         }
     }
-    ends[3] += usize((run_word(rows, 76) - 140) / 4) * 8
+    let undo: usize = (
+        SHELL_HEADER + usize(run_word(rows, 0)) * link::RUN_BYTES + usize(run_word(rows, 16))
+    )
+    let capacity = usize((run_word(rows, 76) - 140) / 4)
+    for i in 0..<capacity {
+        fill.relocations->push(usize(run_word(rows, undo + 140 + i * 4)))
+    }
+    ends[3] += capacity * 8
     let pc: link::Hole = fill.holes[2]
     if pc.address < pc.offset {
         return null
@@ -659,9 +613,13 @@ fn (s: StoredCode).redraw_shell(
     var prior = image::Packet<image::Image>.new(image::Image.new())
     let empty = ShellPlan{ names: link::Names.new(), .. }
     var none = List<u8>.new()
-    for id in d.order {
+    var same: bool = d.order.len() == usize(run_word(rows, 0))
+    for i, id in d.order {
         let b: DirectBody = d.bodies[usize(id)]
         let r: link::Runs = b.now
+        if usize(b.ordinal) != i || ((b.before.flags ^ r.flags) & link::RELRO) != 0 {
+            same = false
+        }
         for j, size in [r.text, r.data] {
             if size == 0 {
                 continue
@@ -690,17 +648,28 @@ fn (s: StoredCode).redraw_shell(
         if index == null {
             return null
         }
-        if !d.moved(store, b, index, true, bias, old, mut fill.changes) {
+        if (
+            (r.flags & link::RELRO) == 0
+            && !d.moved(store, b, index, true, bias, old, mut fill.changes)
+        ) {
             continue
-        }
-        if (r.flags & link::RELRO) != 0 {
-            return null
         }
         let at = u32(prior.rows.fragments().len())
         try append_run(store, file, pack, mut loader, id, index, mut prior)
         if !fill->packet(prior, at, r, empty, null, s, mut none, old) {
             return null
         }
+    }
+    if usize(shell_class(u64(fill.next), 64)) != capacity {
+        return null
+    }
+    // The linker-written dummy words were never overwritten. Restore their relative rows.
+    let base = u64(fill.holes[3].address)
+    for fill.next < capacity {
+        if !fill->relocate(old, base + u64(fill.next) * 8, u64.to_little_endian(base)) {
+            return null
+        }
+        fill.next += 1
     }
     for i, end in ends {
         if end > limits[i] {
@@ -716,7 +685,7 @@ fn (s: StoredCode).redraw_shell(
             clear_gap(end, limits[i], old, mut fill.changes)
         }
     }
-    return d.shell_symbols(p, old, mut fill.changes)
+    return d.shell_symbols(p, old, same, mut fill.changes)
 }
 
 // Generated symbols form a contiguous range of locals. Their names end the file. When definitions
@@ -724,6 +693,7 @@ fn (s: StoredCode).redraw_shell(
 fn (d: Direct).shell_symbols(
     p: image::Packet<image::Image>,
     old: []u8,
+    same: bool,
     changes: mut List<link::Change>,
 ) ?usize {
     let rows: []u8 = d.header
@@ -732,13 +702,6 @@ fn (d: Direct).shell_symbols(
     let strings = usize(run_word(rows, 24))
     if table_pos + count * 24 > strings || strings >= old.len() {
         return null
-    }
-    var same: bool = count == d.order.len()
-    for i, id in d.order {
-        if usize(d.bodies[usize(id)].ordinal) != i {
-            same = false
-            break
-        }
     }
     if same {
         for i, id in d.order {
@@ -756,15 +719,26 @@ fn (d: Direct).shell_symbols(
     if strings + prefix > old.len() {
         return null
     }
+    // Reuse a local symbol's type and section only for definitions in the same hole.
+    var templates = [4]usize.filled(0)
+    templates[0] = table_pos
+    var remaining: usize = count
+    for remaining != 0 {
+        remaining -= 1
+        let r: link::Runs = link::Runs.read(rows[SHELL_HEADER..], remaining)
+        if r.text != 0 {
+            break
+        }
+        templates[shell_segment(r, 1)] = table_pos + remaining * 24
+    }
     var syms = List<u8>.new()
     var labels = List<u8>.new()
     for id in d.order {
         let body: DirectBody = d.bodies[usize(id)]
         let r: link::Runs = body.now
         let name = u32(prefix + labels.len())
-        let at: usize
         if body.ordinal != u32.MAX {
-            at = table_pos + usize(body.ordinal) * 24
+            let at: usize = table_pos + usize(body.ordinal) * 24
             let lo: usize = strings + usize(run_word(old, at))
             var hi: usize = old.len()
             if usize(body.ordinal) + 1 < count {
@@ -775,7 +749,7 @@ fn (d: Direct).shell_symbols(
             }
             labels->append(old[lo..<hi])
         } else {
-            if body.fresh == u32.MAX || r.text == 0 {
+            if body.fresh == u32.MAX {
                 return null
             }
             let n: ?image::Name = edit_name(p, p.rows.fragments()[usize(body.fresh)])
@@ -784,8 +758,13 @@ fn (d: Direct).shell_symbols(
             }
             labels->append(p.elf_name(n))
             labels->push(0)
-            // All text definitions have the same type and section as the entry point.
-            at = table_pos
+        }
+        var at: usize = templates[0]
+        if r.text == 0 {
+            at = templates[shell_segment(r, 1)]
+            if at == 0 {
+                return null
+            }
         }
         syms->append(u32.to_little_endian(name))
         syms->append(old[(at + 4)..<(at + 8)])
