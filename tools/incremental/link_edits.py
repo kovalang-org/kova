@@ -134,18 +134,38 @@ def operators():
         yield files.copy()
 
 
+def outgrowing():
+    # A direct link writes a small index even if most of the code isn't the whole file's. The next one that leaves an
+    # index writes a whole file again. Neither may show in the product, nor in the edits after it.
+    def part(i, added):
+        return '// ' + 'a' * 8500 + '\n\n' + '\n'.join(
+            f'{"pub " if k % 12 == 0 else ""}fn step_{k}(a: u8) u8 {{\n    var v: u8 = a\n'
+            + f'    for i in 0..<u8({added}) {{\n        v = v *% 3 +% i\n    }}\n'
+            + ('    return v\n' if k == 95 else f'    return step_{k + 1}(v)\n') + '}\n'
+            for k in range(12 * i, 12 * i + 12))
+    files = {'main.kova': 'import demo::part\n\nfn main() u8 {\n    return part::step_0(1)\n}\n'}
+    files |= {f'part/steps{i}.kova': part(i, 9) for i in range(8)}
+    yield files.copy()
+    for n in range(8):
+        # Another two files each time, with another size of code.
+        for i in (n % 8, (n + 1) % 8):
+            files[f'part/steps{i}.kova'] = part(i, 9).replace('return step_', f'return {n + 1} +% step_')
+        yield files.copy()
+
+
 def chain(root, compiler, seed, count):
     compare(root, compiler, seed, sources(random.Random(seed), count))
 
 
-def compare(root, compiler, seed, edits, writes=False):
-    """`writes`: each step that builds must leave a new index, or the next one does the same work again."""
+def compare(root, compiler, seed, edits, writes=False, outgrows=False):
+    """`writes`: each step that builds must leave a new index, or the next one does the same work again.
+    `outgrows`: a later step must write a whole one."""
     cache = root / 'cache'
     env = dict(HOME=str(root), PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(cache))
     (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
     product = root / 'kova-out/dev/demo'
     previous = {}
-    kept = None
+    kept, whole = None, set()
     for j, files in enumerate(edits):
         for name, text in files.items():
             if text != previous.get(name):
@@ -164,12 +184,15 @@ def compare(root, compiler, seed, edits, writes=False):
                 images.append(product.read_bytes())
             if writes and not flags and not wrong:
                 before, kept = kept, {(p.name, p.stat().st_ino, p.stat().st_mtime_ns) for p in cache.glob('**/programs/**/*') if p.is_file()}
+                # A small one's name has the whole one's digest in it.
+                whole |= {name for name, *_ in kept if re.fullmatch(r'(?:[0-9a-f]{16}-){2}[0-9a-f]{16}', name)}
                 assert kept and not (before and kept <= before), (seed, j, 'no new index')
             if not j and not flags:
                 # A disabled cache or development-only install would compare two ordinary links.
                 assert any(images[0] in p.read_bytes() for p in cache.rglob('*') if p.is_file()), 'no saved executable'
         assert wrong or images[0] == images[1], (seed, j, files.get('calls/run.kova'))
         assert said[0] == said[1], (seed, j, said)
+    assert not outgrows or len(whole) > 1, (seed, 'no second whole index')
 
 
 def switch_and_merge(root, compiler):
@@ -217,4 +240,6 @@ def smoke(root, compiler):
     compare(root / 'moving', compiler, 'moving', moving(), writes=True)
     (root / 'operators').mkdir()
     compare(root / 'operators', compiler, 'operators', operators(), writes=True)
+    (root / 'outgrowing').mkdir()
+    compare(root / 'outgrowing', compiler, 'outgrowing', outgrowing(), writes=True, outgrows=True)
     switch_and_merge(root / 'branches', compiler)
