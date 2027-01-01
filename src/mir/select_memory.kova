@@ -918,103 +918,106 @@ fn (s: Selector).address_of(
     ptr: ValueId,
     offset: i32,
 ) Addressed {
-    var addr = Memory{ ty: ty, offset: offset, .. }
-    var base: ValueId = ptr
-    // Peel field offsets once. Keep the first dynamic pair for indexing, or the terminal slot for a
-    // direct frame access.
-    var dynamic: ?[2]ValueId = null
+    var where = Addressed{ mem: Memory{ ty: ty, offset: offset, .. }, base: ptr, index: null, .. }
+    s.resolve_address(m, g, mut where)
+    return where
+}
+
+// Fill the memory operand in place. A plain base or frame slot needs no index analysis.
+fn (s: Selector).resolve_address(m: Func, g: core::Graph, where: mut Addressed) {
+    let ty: Lane = where.mem.ty
     for {
-        let k: u32 = s.def_index(base)
+        let k: u32 = s.def_index(where.base)
         if k == NO_DEF {
-            break
+            return
         }
-        let op: core::Op = g.inst_rows()[usize(k)].op
-        match op {
+        let i: core::Inst = g.inst_rows()[usize(k)]
+        match i.op {
             core::Op.PtrAdd => {
-                let d: ?i32 = s.displacement(g, op.pair[1])
+                let d: ?i32 = s.displacement(g, i.op.pair[1])
                 if d == null {
-                    dynamic = op.pair
-                    break
+                    if g.sanitizer == core::Sanitizer.None {
+                        s.indexed_address(m, g, i.op.pair, mut where)
+                    }
+                    return
                 }
-                let off: ?i32 = i32.checked(i64(addr.offset) + i64(d))
+                let off: ?i32 = i32.checked(i64(where.mem.offset) + i64(d))
                 if off == null || !s.rules.address.fits_disp(off, ty) {
-                    break
+                    return
                 }
-                addr.offset = off
-                base = op.pair[0]
+                where.mem.offset = off
+                where.base = i.op.pair[0]
             }
             core::Op.SlotAddr => {
                 if g.sanitizer == core::Sanitizer.None {
-                    let size: u32 = g.slot_rows()[usize(op.slot.index)].size
-                    if addr.offset >= 0 && u64(addr.offset) + u64(lane_bytes(ty)) <= u64(size) {
-                        addr.slot = op.slot
+                    let size: u32 = g.slot_rows()[usize(i.op.slot.index)].size
+                    if (
+                        where.mem.offset >= 0
+                        && u64(where.mem.offset) + u64(lane_bytes(ty)) <= u64(size)
+                    ) {
+                        where.mem.slot = i.op.slot
                     }
                 }
+                return
+            }
+            _ => return
+        }
+    }
+}
+
+fn (s: Selector).indexed_address(m: Func, g: core::Graph, pa: [2]ValueId, where: mut Addressed) {
+    let ty: Lane = where.mem.ty
+    var idx: Index = s.address_index(m, g, pa[1])
+    var stride: ?Stride = null
+    if idx.shift == 0 && s.sinks.len() != 0 && !s.rules.address.lea_stride {
+        let st: ?Stride = s.strided(g, idx.value)
+        if st != null && s.rules.address.fits_index(st.shift, where.mem.offset, ty) {
+            stride = st
+        }
+    }
+    if stride != null {
+        idx.shift = stride.shift
+    }
+    let indexed_disp: bool = s.rules.address.index == IndexRule.Any
+    // The index's constants go to the displacement. An address is taken modulo 2^64, as a sum of
+    // words is: `(x + k) << s` and `(x << s) + (k << s)` are the same word even where `x + k`
+    // wraps, so the split needs no range, only a total that a displacement holds. It ends at a
+    // conversion: a narrower sum wraps before it is widened. A bounds check reads the whole index,
+    // and so keeps the sum.
+    //
+    // A sum goes only if the address alone reads it, and it has no overflow check. Else it is made
+    // anyway, and its operand would live on beside it. The one sum of an unscaled index, as in
+    // `bytes[i + 1]`, goes even where something else reads it.
+    if stride == null {
+        let through: bool = indexed_disp && s.index_uses && s.uses[usize(pa[1].index)] == 1
+        for depth in 0..<4 {
+            let term: ?ConstantTerm = s.constant_term(g, idx.value)
+            if term == null {
                 break
             }
-            _ => break
-        }
-    }
-    var index: ?ValueId = null
-    if g.sanitizer == core::Sanitizer.None {
-        let pa: ?[2]ValueId = dynamic
-        if pa != null {
-            var idx: Index = s.address_index(m, g, pa[1])
-            var stride: ?Stride = null
-            if idx.shift == 0 && s.sinks.len() != 0 && !s.rules.address.lea_stride {
-                let st: ?Stride = s.strided(g, idx.value)
-                if st != null && s.rules.address.fits_index(st.shift, addr.offset, ty) {
-                    stride = st
-                }
+            let alone: bool = through && s.uses[usize(idx.value.index)] == 1
+            let byte_sum: bool = depth == 0 && idx.shift == 0 && term.added
+            if !alone && !byte_sum {
+                break
             }
-            if stride != null {
-                idx.shift = stride.shift
+            let by = i64.wrap(u64.wrap(term.by) << u64(idx.shift))
+            let off: ?i32 = i32.checked(i64(where.mem.offset) +% by)
+            if off == null || (!indexed_disp && off != 0) {
+                break
             }
-            let indexed_disp: bool = s.rules.address.index == IndexRule.Any
-            // The index's constants go to the displacement. An address is taken modulo 2^64, as a
-            // sum of words is: `(x + k) << s` and `(x << s) + (k << s)` are the same word even
-            // where `x + k` wraps, so the split needs no range, only a total that a displacement
-            // holds. It ends at a conversion: a narrower sum wraps before it is widened. A bounds
-            // check reads the whole index, and so keeps the sum.
-            //
-            // A sum goes only if the address alone reads it, and it has no overflow check. Else it
-            // is made anyway, and its operand would live on beside it. The one sum of an unscaled
-            // index, as in `bytes[i + 1]`, goes even where something else reads it.
-            if stride == null {
-                let through: bool = indexed_disp && s.index_uses && s.uses[usize(pa[1].index)] == 1
-                for depth in 0..<4 {
-                    let term: ?ConstantTerm = s.constant_term(g, idx.value)
-                    if term == null {
-                        break
-                    }
-                    let alone: bool = through && s.uses[usize(idx.value.index)] == 1
-                    let byte_sum: bool = depth == 0 && idx.shift == 0 && term.added
-                    if !alone && !byte_sum {
-                        break
-                    }
-                    let by = i64.wrap(u64.wrap(term.by) << u64(idx.shift))
-                    let off: ?i32 = i32.checked(i64(addr.offset) +% by)
-                    if off == null || (!indexed_disp && off != 0) {
-                        break
-                    }
-                    addr.offset = off
-                    idx.value = term.value
-                    if !alone {
-                        break
-                    }
-                }
-            }
-            if s.rules.address.fits_index(idx.shift, addr.offset, ty) {
-                index = idx.value
-                addr.index_shift = idx.shift
-                base = pa[0]
-                if stride != null {
-                    return Addressed{ mem: addr, base: base, index: index, stride: stride }
-                }
+            where.mem.offset = off
+            idx.value = term.value
+            if !alone {
+                break
             }
         }
     }
-    return Addressed{ mem: addr, base: base, index: index, .. }
+    if s.rules.address.fits_index(idx.shift, where.mem.offset, ty) {
+        where.index = idx.value
+        where.mem.index_shift = idx.shift
+        where.base = pa[0]
+        where.stride = stride
+    }
 }
 
 // The index register of an address with a stride: one `lea` of its source, shared by the accesses
@@ -1104,7 +1107,8 @@ fn (s: mut Selector)->select_memory(
     if g.sanitizer != core::Sanitizer.None {
         s.access(mut m, g, store, ptr, lane_bytes(ty), null)
     }
-    var where: Addressed = s.address_of(m, g, ty, ptr, offset)
+    var where = Addressed{ mem: Memory{ ty: ty, offset: offset, .. }, base: ptr, index: null, .. }
+    s.resolve_address(m, g, mut where)
     // A place can start outside the scaled or unscaled immediate range. Only peeled offsets have
     // already passed fits_disp. Frame references wait for the final stack layout; indexed arm64
     // accesses have no offset.

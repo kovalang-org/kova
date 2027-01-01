@@ -1931,6 +1931,14 @@ fn (m: Func).turns(
     return false
 }
 
+// Nothing falls into the cold part.
+fn (w: Emitter).fallthrough(spot: usize) u32 {
+    if spot + 1 == usize(w.cold) {
+        return NO_START - 1
+    }
+    return u32(spot + 1)
+}
+
 // Walk the plan and encode each instruction in place. Keep the body inputs here rather than passing
 // them and a copy of each MIR row through a call.
 fn (w: mut Emitter)->insts(
@@ -2009,7 +2017,6 @@ fn (w: mut Emitter)->insts(
             w->edits(m, x, point.after)
             continue
         }
-        let op: Op = inst.op
         let src: []u8 = x.scan.uses[usize(inst.src.start)..<inst.src.end()]
         // Only full mode rematerializes for just this use. Its final edit has no intervening
         // reader. A global home needs no such edit; fast mode may also depend on the new register
@@ -2018,10 +2025,10 @@ fn (w: mut Emitter)->insts(
         var before: Span = point.before
         var literal: ?u64 = null
         if before.size != 0 && src.len() == 2 && src[0] != src[1] && x.outcome == Outcome.Full {
-            match op {
+            match inst.op {
                 Op.VectorReuse => {
                     let e: Edit = x.scan.edits[usize(before.end()) - 1]
-                    if e.kind == EditKind.Remat && e.a == src[1] && op.word < X86_IMM {
+                    if e.kind == EditKind.Remat && e.a == src[1] && inst.op.word < X86_IMM {
                         let source: Op = m.insts[usize(e.data)].op
                         match source {
                             Op.Imm => {
@@ -2050,15 +2057,7 @@ fn (w: mut Emitter)->insts(
             dst = X86_RAX
         }
         w.e.write_mask = mask
-        // Nothing falls into the cold part.
-        let next: u32
-        let spot: usize = turn ?? n
-        if spot + 1 == usize(w.cold) {
-            next = NO_START - 1
-        } else {
-            next = u32(spot + 1)
-        }
-        match op {
+        match inst.op {
             // A stack parameter is read into a GPR, a float's bits too (selection moves them
             // across), at its own size and widened by its sign: the rest of its slot is the
             // caller's to leave undefined.
@@ -2072,7 +2071,7 @@ fn (w: mut Emitter)->insts(
                 } else {
                     base = X86_RBP
                 }
-                let disp: i32 = 16 + i32(op.offset)
+                let disp: i32 = 16 + i32(inst.op.offset)
                 if lane_bytes(ty) == 8 {
                     w.e->memory(true, x86_reg(dst), x86_reg(base), disp)
                 } else {
@@ -2090,9 +2089,9 @@ fn (w: mut Emitter)->insts(
                 let caller_frame: ?i32 = w.prologue.caller_frame
                 if caller_frame != null {
                     w.e->frame(true, x86_reg(dst), caller_frame)
-                    w.e->lea(x86_reg(dst), x86_reg(dst), 16 + i32(op.offset))
+                    w.e->lea(x86_reg(dst), x86_reg(dst), 16 + i32(inst.op.offset))
                 } else {
-                    w.e->lea(x86_reg(dst), x86_reg(X86_RBP), 16 + i32(op.offset))
+                    w.e->lea(x86_reg(dst), x86_reg(X86_RBP), 16 + i32(inst.op.offset))
                 }
             }
             Op.StackArg => {
@@ -2102,17 +2101,17 @@ fn (w: mut Emitter)->insts(
                         abi::X86Float.Double,
                         xmm_of(src[0]),
                         x86_reg(X86_RSP),
-                        i32(op.offset),
+                        i32(inst.op.offset),
                     )
                 } else {
-                    w.e->memory(false, x86_reg(src[0]), x86_reg(X86_RSP), i32(op.offset))
+                    w.e->memory(false, x86_reg(src[0]), x86_reg(X86_RSP), i32(inst.op.offset))
                 }
             }
             Op.StackCopy => {
                 // Exactly the record's bytes are read; the eightbyte's rest is padding.
                 var off: u32 = 0
-                for off < op.bytes {
-                    let left: u32 = op.bytes - off
+                for off < inst.op.bytes {
+                    let left: u32 = inst.op.bytes - off
                     let width: u32
                     if left >= 8 {
                         width = 8
@@ -2135,7 +2134,7 @@ fn (w: mut Emitter)->insts(
                         false,
                         x86_reg(X86_RAX),
                         x86_reg(X86_RSP),
-                        i32(op.offset + off),
+                        i32(inst.op.offset + off),
                         width_of(width * 8),
                         false,
                     )
@@ -2143,11 +2142,11 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.Copy => {
-                if op.bytes % 16 != 0 {
+                if inst.op.bytes % 16 != 0 {
                     panic("an inline copy of whole vectors")
                 }
                 for pass in 0..<2 {
-                    for k in 0..<usize(op.bytes / 16) {
+                    for k in 0..<usize(inst.op.bytes / 16) {
                         var base: u8 = src[0]
                         if pass == 0 {
                             base = src[1]
@@ -2167,16 +2166,16 @@ fn (w: mut Emitter)->insts(
                 let x0: abi::Xmm = xmm_of(X86_XMM0)
                 w.e->float_xor(x0, x0)
                 let width: u32
-                if op.bytes >= 16 {
+                if inst.op.bytes >= 16 {
                     width = 16
                 } else {
                     width = 8
                 }
                 var off: u32 = 0
-                for off < op.bytes {
+                for off < inst.op.bytes {
                     var at: u32 = off
-                    if op.bytes - width < at {
-                        at = op.bytes - width
+                    if inst.op.bytes - width < at {
+                        at = inst.op.bytes - width
                     }
                     if width == 16 {
                         w.e->vector_memory(false, x0, x86_reg(src[0]), i32(at))
@@ -2186,28 +2185,28 @@ fn (w: mut Emitter)->insts(
                     off += width
                 }
             }
-            Op.Div, Op.MulHigh => w->divide(op, src[src.len() - 1])
+            Op.Div, Op.MulHigh => w->divide(inst.op, src[src.len() - 1])
             // A rotate is of its type's width: the bits above it would rotate in.
             Op.Shift => {
-                let bits: u32 = op.kind.shift_bits(int_of(m.dst_lane(inst)))
+                let bits: u32 = inst.op.kind.shift_bits(int_of(m.dst_lane(inst)))
                 if src[1] != X86_RCX || (dst == X86_RCX && src[0] != X86_RCX) {
                     panic("core: a shift's amount is in rcx until it has run")
                 }
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                w.e->shift(op.kind.x86_shift(), x86_reg(dst), width_of(bits), null)
+                w.e->shift(inst.op.kind.x86_shift(), x86_reg(dst), width_of(bits), null)
             }
             Op.ShiftImm => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                let width: abi::X86Width = m.shift_imm_width(inst, op.kind, op.count)
-                w.e->shift(op.kind.x86_shift(), x86_reg(dst), width, op.count)
+                let width: abi::X86Width = m.shift_imm_width(inst, inst.op.kind, inst.op.count)
+                w.e->shift(inst.op.kind.x86_shift(), x86_reg(dst), width, inst.op.count)
             }
             Op.ExitNonzero => {
                 w.e->alu(abi::X86Alu.Test, x86_reg(src[0]), x86_reg(src[0]), abi::X86Width.Qword)
-                w->jump(op.failure, abi::X86Condition.Equal)
+                w->jump(inst.op.failure, abi::X86Condition.Equal)
             }
-            Op.ExitConversion => w->conversion_exit(op.from, op.to, op.failure, src)
+            Op.ExitConversion => w->conversion_exit(inst.op.from, inst.op.to, inst.op.failure, src)
             Op.ExitLimit => {
-                let bound: ?i32 = i32.checked(op.bound)
+                let bound: ?i32 = i32.checked(inst.op.bound)
                 if bound != null {
                     w.e->alu_imm(abi::X86Alu.Compare, x86_reg(src[0]), bound, abi::X86Width.Qword)
                 } else {
@@ -2218,32 +2217,32 @@ fn (w: mut Emitter)->insts(
                         abi::X86Width.Qword,
                     )
                 }
-                w->jump(op.failure, abi::X86Condition.Above)
+                w->jump(inst.op.failure, abi::X86Condition.Above)
             }
-            Op.Count => w->count_block(op.success)
+            Op.Count => w->count_block(inst.op.success)
             Op.Parameter, Op.CallPart => {}
-            Op.Imm, Op.Address => w->materialize(op, dst, m.dst_lane(inst))
+            Op.Imm, Op.Address => w->materialize(inst.op, dst, m.dst_lane(inst))
             Op.Lifetime => {
-                let k = usize(op.slot.index)
+                let k = usize(inst.op.slot.index)
                 let shape: SlotShape = w.frame.shapes[k]
                 if !shape.bounded {
                     w.e->lea(x86_reg(X86_RDI), x86_reg(X86_R15), w.slot_offsets[k])
                     w.e->imm(x86_reg(X86_RSI), align_up(u64(at_least_one(shape.size)), 8))
-                    w.e->imm(x86_reg(X86_RDX), u64(op.live))
+                    w.e->imm(x86_reg(X86_RDX), u64(inst.op.live))
                     w->call_runtime(mut out, "kova_asan_lifetime")
                 }
             }
             Op.SanitizerAccess => {
-                let size: ?u8 = op.size
+                let size: ?u8 = inst.op.size
                 if size != null {
                     w.e->imm(x86_reg(X86_RSI), u64(size))
                 }
                 let hook: String
-                if m.sanitize == core::Sanitizer.Address && op.write {
+                if m.sanitize == core::Sanitizer.Address && inst.op.write {
                     hook = "kova_asan_write"
                 } else if m.sanitize == core::Sanitizer.Address {
                     hook = "kova_asan_read"
-                } else if op.write {
+                } else if inst.op.write {
                     hook = "kova_tsan_write"
                 } else {
                     hook = "kova_tsan_read"
@@ -2256,22 +2255,22 @@ fn (w: mut Emitter)->insts(
                     abi::X86Address{
                         base: x86_reg(src[0]),
                         index: x86_reg(src[1]),
-                        shift: op.shift,
+                        shift: inst.op.shift,
                         displacement: 0,
                     },
                 )
             }
             Op.LeaDisp => {
-                if op.disp == 0 {
+                if inst.op.disp == 0 {
                     w.e->mov(x86_reg(dst), x86_reg(src[0]))
                 } else {
-                    w.e->lea(x86_reg(dst), x86_reg(src[0]), op.disp)
+                    w.e->lea(x86_reg(dst), x86_reg(src[0]), inst.op.disp)
                 }
             }
             Op.AluShifted => panic("shifted operands are arm64's")
             Op.Field => panic("a field of a word is arm64's")
             Op.Load => {
-                let mem: Memory = op.mem
+                let mem: Memory = inst.op.mem
                 let address: abi::X86Address = w.operand_address(mem, mem.address_regs(src))
                 if mem.ty == Lane.Vec {
                     w.e->vector_at(true, xmm_of(dst), address)
@@ -2288,7 +2287,7 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.Store => {
-                let mem: Memory = op.mem
+                let mem: Memory = inst.op.mem
                 let regs: []u8 = mem.address_regs(src)
                 let address: abi::X86Address = w.operand_address(mem, regs)
                 if regs.len() == src.len() {
@@ -2314,7 +2313,7 @@ fn (w: mut Emitter)->insts(
                     w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
                 } else if is_xmm(dst) {
                     w.e->float_move(
-                        lane_float_width(op.lane),
+                        lane_float_width(inst.op.lane),
                         xmm_of(dst),
                         x86_reg(src[0]),
                         abi::XmmDirection.IntoXmm,
@@ -2333,31 +2332,31 @@ fn (w: mut Emitter)->insts(
             }
             Op.Alu => {
                 let other: u8 = w->tie(dst, src)
-                w.e->alu(op.kind.x86_alu(), x86_reg(dst), x86_reg(other), m.lane_bits(inst))
+                w.e->alu(inst.op.kind.x86_alu(), x86_reg(dst), x86_reg(other), m.lane_bits(inst))
             }
             Op.AluMem => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                let mem: Memory = m.memories[usize(op.mem)]
+                let mem: Memory = m.memories[usize(inst.op.mem)]
                 w.e->alu_from_memory(
-                    op.kind.x86_alu(),
+                    inst.op.kind.x86_alu(),
                     x86_reg(dst),
                     w.operand_address(mem, src[1..]),
                     mem.mem_width(),
                 )
             }
             Op.AluRmw => {
-                let mem: Memory = m.memories[usize(op.mem)]
-                let imm: ?i32 = op.imm
+                let mem: Memory = m.memories[usize(inst.op.mem)]
+                let imm: ?i32 = inst.op.imm
                 if imm != null {
                     w.e->alu_memory_imm(
-                        op.kind.x86_alu(),
+                        inst.op.kind.x86_alu(),
                         w.operand_address(mem, src),
                         mem.mem_width(),
                         imm,
                     )
                 } else {
                     w.e->alu_to_memory(
-                        op.kind.x86_alu(),
+                        inst.op.kind.x86_alu(),
                         x86_reg(src[0]),
                         w.operand_address(mem, src[1..]),
                         mem.mem_width(),
@@ -2367,7 +2366,12 @@ fn (w: mut Emitter)->insts(
             Op.AluImm => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
                 // x86-64's rules give only a sign-extended imm32.
-                w.e->alu_imm(op.kind.x86_alu(), x86_reg(dst), i32(op.value), m.lane_bits(inst))
+                w.e->alu_imm(
+                    inst.op.kind.x86_alu(),
+                    x86_reg(dst),
+                    i32(inst.op.value),
+                    m.lane_bits(inst),
+                )
             }
             Op.Mul => {
                 let other: u8 = w->tie(dst, src)
@@ -2376,28 +2380,33 @@ fn (w: mut Emitter)->insts(
             // By a power of two it is a shift, of a copy where the operand lives on: a cycle, not
             // three.
             Op.MulImm => {
-                if op.value > 0 && is_pow2(u64(op.value)) {
+                if inst.op.value > 0 && is_pow2(u64(inst.op.value)) {
                     w.e->mov(x86_reg(dst), x86_reg(src[0]))
                     w.e->shift(
                         abi::X86Shift.Left,
                         x86_reg(dst),
                         abi::X86Width.Qword,
-                        low_bit(u64(op.value)),
+                        low_bit(u64(inst.op.value)),
                     )
                 } else {
-                    w.e->mul_imm(x86_reg(dst), x86_reg(src[0]), op.value)
+                    w.e->mul_imm(x86_reg(dst), x86_reg(src[0]), inst.op.value)
                 }
             }
             Op.FloatConst => {
-                if op.bits == 0 {
+                if inst.op.bits == 0 {
                     w.e->float_xor(xmm_of(dst), xmm_of(dst))
                 } else {
-                    w->float_literal(lane_float_width(m.dst_lane(inst)), op.bits, xmm_of(dst), true)
+                    w->float_literal(
+                        lane_float_width(m.dst_lane(inst)),
+                        inst.op.bits,
+                        xmm_of(dst),
+                        true,
+                    )
                 }
             }
             Op.FloatSqrt => {
                 w.e->float_alu(
-                    op.width.float_of(),
+                    inst.op.width.float_of(),
                     abi::X86FloatAlu.Sqrt,
                     xmm_of(dst),
                     xmm_of(src[0]),
@@ -2411,7 +2420,7 @@ fn (w: mut Emitter)->insts(
                 } else {
                     from = dst
                 }
-                w.e->vector_op(op.word, dst & 15, from & 15, 1 << u64(dst))
+                w.e->vector_op(inst.op.word, dst & 15, from & 15, 1 << u64(dst))
             }
             Op.VectorReuse => {
                 w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
@@ -2422,43 +2431,50 @@ fn (w: mut Emitter)->insts(
                     from = dst
                 }
                 if literal != null {
-                    w->vector_literal(op.word, dst, literal)
+                    w->vector_literal(inst.op.word, dst, literal)
                 } else {
-                    w.e->vector_op(op.word, dst & 15, from & 15, 1 << u64(dst))
+                    w.e->vector_op(inst.op.word, dst & 15, from & 15, 1 << u64(dst))
                 }
             }
             Op.BitScan => {
                 let target_reg: abi::X86Reg = x86_reg(dst)
-                w.e->bit_scan(target_reg, x86_reg(src[0]), op.leading, op.bits == 64)
+                w.e->bit_scan(target_reg, x86_reg(src[0]), inst.op.leading, inst.op.bits == 64)
                 // Only bsr takes a fallback here: it sets ZF on zero.
                 if src.len() == 2 {
                     w.e->cmov(abi::X86Condition.Equal, target_reg, x86_reg(src[1]))
                 }
-                if op.leading {
-                    w.e->alu_imm(abi::X86Alu.Xor, target_reg, i32(op.bits - 1), abi::X86Width.Dword)
+                if inst.op.leading {
+                    w.e->alu_imm(
+                        abi::X86Alu.Xor,
+                        target_reg,
+                        i32(inst.op.bits - 1),
+                        abi::X86Width.Dword,
+                    )
                 }
             }
             Op.ByteSwap => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                w.e->byte_swap(x86_reg(dst), op.bits == 64)
-                if op.bits == 16 {
+                w.e->byte_swap(x86_reg(dst), inst.op.bits == 64)
+                if inst.op.bits == 16 {
                     w.e->shift(abi::X86Shift.Right, x86_reg(dst), abi::X86Width.Qword, 16)
                 }
             }
             Op.FloatAlu => {
                 let other: u8 = w->tie(dst, src)
                 w.e->float_alu(
-                    op.width.float_of(),
-                    op.kind.x86_float_op(),
+                    inst.op.width.float_of(),
+                    inst.op.kind.x86_float_op(),
                     xmm_of(dst),
                     xmm_of(other),
                 )
             }
-            Op.FloatCompare => w->float_compare(m, op.cmp, src)
+            Op.FloatCompare => w->float_compare(m, inst.op.cmp, src)
             Op.FloatSelect => panic("a float select on x86-64")
-            Op.FloatConvert => w.e->float_convert(op.from.float_of(), xmm_of(dst), xmm_of(src[0]))
-            Op.IntToFloat => w->int_to_float(op.width.float_of(), op.wide, xmm_of(dst))
-            Op.FloatToInt => w->float_to_int(op.width.float_of(), op.wide)
+            Op.FloatConvert => {
+                w.e->float_convert(inst.op.from.float_of(), xmm_of(dst), xmm_of(src[0]))
+            }
+            Op.IntToFloat => w->int_to_float(inst.op.width.float_of(), inst.op.wide, xmm_of(dst))
+            Op.FloatToInt => w->float_to_int(inst.op.width.float_of(), inst.op.wide)
             Op.Compare => {
                 w.compare_flags = true
                 // Allocation keeps live-through values out of dst, but may reuse a dying input,
@@ -2467,47 +2483,47 @@ fn (w: mut Emitter)->insts(
                 // slowed the edit distance loop across code layouts.
                 let clear: bool = (
                     inst.dst != null
-                    && !op.cmp.again
-                    && op.cmp.cond != Cond.Equal
-                    && op.cmp.cond != Cond.NotEqual
+                    && !inst.op.cmp.again
+                    && inst.op.cmp.cond != Cond.Equal
+                    && inst.op.cmp.cond != Cond.NotEqual
                     && !src.contains(dst)
                 )
                 if clear {
                     w.e->zero_reg(x86_reg(dst))
                 }
-                if !op.cmp.again {
-                    w->compare(m, op.cmp, src)
+                if !inst.op.cmp.again {
+                    w->compare(m, inst.op.cmp, src)
                 }
                 if clear {
-                    w.e->set_byte(op.cmp.cond.x86_cond(), x86_reg(dst))
+                    w.e->set_byte(inst.op.cmp.cond.x86_cond(), x86_reg(dst))
                 } else if inst.dst != null {
-                    w.e->set(op.cmp.cond.x86_cond(), x86_reg(dst))
+                    w.e->set(inst.op.cmp.cond.x86_cond(), x86_reg(dst))
                 }
             }
             Op.SetSite => {
-                let at: u32 = w->location(p, dst, op.site)
-                w.s.calls->note(p.site(op.site), at)
+                let at: u32 = w->location(p, dst, inst.op.site)
+                w.s.calls->note(p.site(inst.op.site), at)
             }
             Op.NoteSite => {
-                let at: u32 = w.s->site_text(p, op.site)
-                w.s.calls->note(p.site(op.site), at)
+                let at: u32 = w.s->site_text(p, inst.op.site)
+                w.s.calls->note(p.site(inst.op.site), at)
             }
             Op.NoteAccess => {
-                let at: u32 = w.s->site_text(p, op.site)
+                let at: u32 = w.s->site_text(p, inst.op.site)
                 w.s.calls->access(w.e.code.len(), at)
             }
             Op.Call => {
                 let name: image::Name
                 let splice: []u8
-                match op.code {
+                match inst.op.code {
                     Code.Entry => {
-                        splice = b.splice(op.code.ordinal)
+                        splice = b.splice(inst.op.code.ordinal)
                         name = binding_name(
                             mut out,
                             b,
                             mut pool,
                             core::BindingSpace.Private,
-                            op.code.ordinal,
+                            inst.op.code.ordinal,
                         )
                     }
                     Code.Closure => {
@@ -2517,7 +2533,7 @@ fn (w: mut Emitter)->insts(
                             b,
                             mut pool,
                             core::BindingSpace.Closures,
-                            op.code.ordinal,
+                            inst.op.code.ordinal,
                         )
                     }
                     Code.Outline => {
@@ -2527,7 +2543,7 @@ fn (w: mut Emitter)->insts(
                             b,
                             mut pool,
                             core::BindingSpace.Outlines,
-                            op.code.ordinal,
+                            inst.op.code.ordinal,
                         )
                     }
                 }
@@ -2538,18 +2554,18 @@ fn (w: mut Emitter)->insts(
                     w->called()
                 }
             }
-            Op.DataAddr => w->text(dst, p.data(op.bytes))
+            Op.DataAddr => w->text(dst, p.data(inst.op.bytes))
             // A constant's storage is the image's, laid out once whatever reads it.
-            Op.StaticAddr => w->code_address(dst, pool->name(p, op.data, mut out))
+            Op.StaticAddr => w->code_address(dst, pool->name(p, inst.op.data, mut out))
             Op.RuntimeCall => {
-                let entry: core::RuntimeEntry = core::runtime_entry(op.callee, b.hosted)
+                let entry: core::RuntimeEntry = core::runtime_entry(inst.op.callee, b.hosted)
                 let scope: String
                 if entry.c {
                     scope = "C"
                 } else {
                     scope = "runtime"
                 }
-                w->call_name(named(mut out, scope, entry.spelling), w.pic, op.convention)
+                w->call_name(named(mut out, scope, entry.spelling), w.pic, inst.op.convention)
             }
             Op.HashSeed => w->hash_seed(mut out, dst)
             Op.ForeignCall => {
@@ -2558,18 +2574,18 @@ fn (w: mut Emitter)->insts(
                     b,
                     mut pool,
                     core::BindingSpace.Imports,
-                    op.callee,
+                    inst.op.callee,
                 )
                 if w.pic {
-                    w->call_name(callee, true, op.convention)
+                    w->call_name(callee, true, inst.op.convention)
                 } else {
                     // Shipped std C also runs in hosted images, where the DSO need not be within
                     // rel32 range and there is no system PLT.
                     w->code_address(X86_R11, callee)
-                    w.e->call_register(x86_reg(X86_R11), op.convention)
+                    w.e->call_register(x86_reg(X86_R11), inst.op.convention)
                     w->called()
                 }
-                let record: ?Run<abi::Part> = op.record
+                let record: ?Run<abi::Part> = inst.op.record
                 if record != null {
                     w->record(
                         m,
@@ -2582,43 +2598,67 @@ fn (w: mut Emitter)->insts(
             Op.SymAddr => {
                 w->code_address(
                     dst,
-                    binding_name(mut out, b, mut pool, core::BindingSpace.Callbacks, op.ordinal),
+                    binding_name(
+                        mut out,
+                        b,
+                        mut pool,
+                        core::BindingSpace.Callbacks,
+                        inst.op.ordinal,
+                    ),
                 )
             }
             Op.ImportAddr => {
                 w->foreign_address(
                     dst,
-                    binding_name(mut out, b, mut pool, core::BindingSpace.Imports, op.ordinal),
+                    binding_name(mut out, b, mut pool, core::BindingSpace.Imports, inst.op.ordinal),
                 )
             }
             Op.WitnessAddr => {
                 w->code_address(
                     dst,
-                    binding_name(mut out, b, mut pool, core::BindingSpace.Witnesses, op.ordinal),
+                    binding_name(
+                        mut out,
+                        b,
+                        mut pool,
+                        core::BindingSpace.Witnesses,
+                        inst.op.ordinal,
+                    ),
                 )
             }
             Op.ClosureAddr => {
                 w->code_address(
                     dst,
-                    binding_name(mut out, b, mut pool, core::BindingSpace.Closures, op.ordinal),
+                    binding_name(
+                        mut out,
+                        b,
+                        mut pool,
+                        core::BindingSpace.Closures,
+                        inst.op.ordinal,
+                    ),
                 )
             }
             Op.EntryAddr => {
                 w->code_address(
                     dst,
-                    binding_name(mut out, b, mut pool, core::BindingSpace.Private, op.ordinal),
+                    binding_name(mut out, b, mut pool, core::BindingSpace.Private, inst.op.ordinal),
                 )
             }
             Op.OutlineAddr => {
                 w->code_address(
                     dst,
-                    binding_name(mut out, b, mut pool, core::BindingSpace.Outlines, op.ordinal),
+                    binding_name(
+                        mut out,
+                        b,
+                        mut pool,
+                        core::BindingSpace.Outlines,
+                        inst.op.ordinal,
+                    ),
                 )
             }
             Op.CallIndirect => {
-                w.e->call_register(x86_reg(X86_R11), op.convention)
+                w.e->call_register(x86_reg(X86_R11), inst.op.convention)
                 w->called()
-                let record: ?Run<abi::Part> = op.record
+                let record: ?Run<abi::Part> = inst.op.record
                 if record != null {
                     w->record(
                         m,
@@ -2631,7 +2671,7 @@ fn (w: mut Emitter)->insts(
             // No zero register: both arms are operands.
             Op.ScalarSelect => {
                 w.compare_flags = false
-                let cond: ?Cond = op.select.cond
+                let cond: ?Cond = inst.op.select.cond
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
                 if cond == null {
                     w.e->alu(
@@ -2648,9 +2688,9 @@ fn (w: mut Emitter)->insts(
             Op.Jump => {
                 if turn != null {
                     // On into the header, laid out next.
-                } else if m.blocks[usize(op.to.index)] != next {
+                } else if m.blocks[usize(inst.op.to.index)] != w.fallthrough(n) {
                     if m.turns(
-                        op.to,
+                        inst.op.to,
                         n,
                         x.outcome,
                         w.cold,
@@ -2658,14 +2698,14 @@ fn (w: mut Emitter)->insts(
                         w.bare && frameless,
                     ) {
                         turn = n
-                        step = usize(m.blocks[usize(op.to.index)])
+                        step = usize(m.blocks[usize(inst.op.to.index)])
                     } else {
-                        w->jump(op.to, null)
+                        w->jump(inst.op.to, null)
                     }
                 }
             }
             Op.Branch => {
-                let cmp: ?BranchCompare = op.cmp
+                let cmp: ?BranchCompare = inst.op.cmp
                 var flags = Condition{ cond: abi::X86Condition.NotEqual, unordered: null }
                 if cmp != null {
                     match cmp {
@@ -2683,14 +2723,16 @@ fn (w: mut Emitter)->insts(
                         abi::X86Width.Qword,
                     )
                 }
-                let inverted: bool = m.branch_inverted(op.yes, op.no, spot, next)
+                let spot: usize = turn ?? n
+                let next: u32 = w.fallthrough(spot)
+                let inverted: bool = m.branch_inverted(inst.op.yes, inst.op.no, spot, next)
                 let other: BlockId
                 if inverted {
-                    w->jump_on(op.no, flags, true)
-                    other = op.yes
+                    w->jump_on(inst.op.no, flags, true)
+                    other = inst.op.yes
                 } else {
-                    w->jump_on(op.yes, flags, false)
-                    other = op.no
+                    w->jump_on(inst.op.yes, flags, false)
+                    other = inst.op.no
                 }
                 if m.blocks[usize(other.index)] != next {
                     w->jump(other, null)
@@ -2700,9 +2742,11 @@ fn (w: mut Emitter)->insts(
                     turn = null
                 }
             }
-            Op.Switch => w->dispatch(m, m.switches[usize(op.id)], src, next)
+            Op.Switch => {
+                w->dispatch(m, m.switches[usize(inst.op.id)], src, w.fallthrough(turn ?? n))
+            }
             Op.ExitBounds => {
-                let k: ?u32 = op.mem
+                let k: ?u32 = inst.op.mem
                 if k != null {
                     let mem: Memory = m.memories[usize(k)]
                     w.e->alu_from_memory(
@@ -2719,25 +2763,25 @@ fn (w: mut Emitter)->insts(
                         abi::X86Width.Qword,
                     )
                 }
-                w->jump(op.failure, abi::X86Condition.AboveEqual)
+                w->jump(inst.op.failure, abi::X86Condition.AboveEqual)
             }
             Op.ExitByteOrder => {
                 w.e->alu_imm(
                     abi::X86Alu.Compare,
                     x86_reg(src[0]),
-                    i32(op.width),
+                    i32(inst.op.width),
                     abi::X86Width.Qword,
                 )
-                w->jump(op.failure, abi::X86Condition.NotEqual)
+                w->jump(inst.op.failure, abi::X86Condition.NotEqual)
             }
             Op.ExitSlice => {
-                let limit: ?i32 = op.limit
+                let limit: ?i32 = inst.op.limit
                 var next_use: usize = 1
                 if limit != null {
                     next_use = 0
                     let end: abi::X86Reg = x86_reg(src[0])
                     w.e->alu_imm(abi::X86Alu.Compare, end, limit, abi::X86Width.Qword)
-                } else if op.end {
+                } else if inst.op.end {
                     w.e->alu(
                         abi::X86Alu.Compare,
                         x86_reg(src[next_use]),
@@ -2745,37 +2789,37 @@ fn (w: mut Emitter)->insts(
                         abi::X86Width.Qword,
                     )
                 }
-                if op.end {
-                    if op.inclusive {
-                        w->jump(op.failure, abi::X86Condition.AboveEqual)
+                if inst.op.end {
+                    if inst.op.inclusive {
+                        w->jump(inst.op.failure, abi::X86Condition.AboveEqual)
                     } else {
-                        w->jump(op.failure, abi::X86Condition.Above)
+                        w->jump(inst.op.failure, abi::X86Condition.Above)
                     }
                     next_use += 1
                 }
-                if op.start {
+                if inst.op.start {
                     w.e->alu(
                         abi::X86Alu.Compare,
                         x86_reg(src[next_use]),
                         x86_reg(src[next_use + 1]),
                         abi::X86Width.Qword,
                     )
-                    w->jump(op.failure, abi::X86Condition.Above)
+                    w->jump(inst.op.failure, abi::X86Condition.Above)
                 }
             }
             Op.ExitAlu => {
                 let other: u8 = w->tie(dst, src)
-                let int: IntLane = op.int
-                if op.kind == core::Arithmetic.Mul {
+                let int: IntLane = inst.op.int
+                if inst.op.kind == core::Arithmetic.Mul {
                     w.e->mul(x86_reg(dst), x86_reg(other), width_of(u32(int.bits)))
                 } else {
                     let alu: abi::X86Alu
-                    if op.kind == core::Arithmetic.Add {
+                    if inst.op.kind == core::Arithmetic.Add {
                         alu = abi::X86Alu.Add
                     } else {
                         alu = abi::X86Alu.Sub
                     }
-                    let imm: ?i32 = op.imm
+                    let imm: ?i32 = inst.op.imm
                     if imm != null {
                         w.e->alu_imm(alu, x86_reg(dst), imm, width_of(u32(int.bits)))
                     } else {
@@ -2783,9 +2827,9 @@ fn (w: mut Emitter)->insts(
                     }
                 }
                 if int.signed {
-                    w->jump(op.failure, abi::X86Condition.Overflow)
+                    w->jump(inst.op.failure, abi::X86Condition.Overflow)
                 } else {
-                    w->jump(op.failure, abi::X86Condition.Below)
+                    w->jump(inst.op.failure, abi::X86Condition.Below)
                 }
                 // ADD and SUB start with a canonical operand, even when copied. A byte or word
                 // write preserves its zero high bits; a dword write clears them. Neither preserves
@@ -2794,7 +2838,7 @@ fn (w: mut Emitter)->insts(
                     w.e->canonical(x86_reg(dst), width_of(u32(int.bits)), int.signed)
                 }
             }
-            Op.ExitOverflow => w->overflow(op.kind, op.int, src, op.failure)
+            Op.ExitOverflow => w->overflow(inst.op.kind, inst.op.int, src, inst.op.failure)
             Op.Panic => {
                 if frameless {
                     w.e.write_mask = abi::X86_UNRESTRICTED
@@ -2804,7 +2848,7 @@ fn (w: mut Emitter)->insts(
                     }
                     w->enter(0)
                 }
-                let row: core::PanicRow = p.panic_payload(op.payload)
+                let row: core::PanicRow = p.panic_payload(inst.op.payload)
                 let site: core::Site = p.site(row.site)
                 let reason: core::PanicReason = row.reason
                 match reason {
@@ -2891,7 +2935,7 @@ fn (w: mut Emitter)->insts(
                 if m.sanitize == core::Sanitizer.Thread {
                     w->thread_hook(mut out, "kova_tsan_exit", false)
                 }
-                let record: ?Run<abi::Part> = op.record
+                let record: ?Run<abi::Part> = inst.op.record
                 if record != null {
                     w->record(
                         m,
