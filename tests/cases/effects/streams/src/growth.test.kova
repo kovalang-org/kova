@@ -1,0 +1,73 @@
+import std
+import std::testing
+
+// A full first read leaves the start of the next line in the buffer. Stop once after it moves.
+struct Pauses implements std::Reader {
+    step: usize,
+    reason: std::IoError,
+}
+
+fn (p: mut Pauses)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    p.step += 1
+    if p.step == 1 {
+        testing::expect(buf.len() == 4096)
+        buf[..<4093] = "a".repeat(4093)
+        buf[4093..] = "\nxy"
+        return buf
+    }
+    testing::expect(buf.len() == 8190)
+    if p.step == 2 {
+        return p.reason
+    }
+    buf[..<4] = "z\r\n!"
+    return buf[..<4]
+}
+
+test "growth keeps a partial line across a stopped read" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for reason in [std::IoError.Cancelled, std::IoError.TimedOut, std::IoError.Device] {
+        var input = std::BufferedReader<Pauses>.new(Pauses{ step: 0, reason: reason })
+        let first: ?String = try input->read_line(usize.MAX, io)
+        testing::expect(first != null && first.len() == 4093)
+        testing::expect(input->read_line(usize.MAX, io).error == reason)
+        if reason == std::IoError.Device {
+            testing::expect(input->read_line(4, io).error == reason)
+        } else {
+            let line: ?String = try input->read_line(4, io)
+            testing::expect(line == "xyz")
+            var buf = [1]u8.filled(0)
+            let rest: ?[]u8 = try input->read(mut buf, io)
+            testing::expect(rest != null && rest == "!".bytes())
+        }
+    }
+}
+
+struct Bursts implements std::Reader {
+    step: usize,
+}
+
+fn (b: mut Bursts)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    let rooms: [_]usize = [4096, 4096, 4096, 8192, 16384, 32768, 65536, 65536]
+    testing::expect(buf.len() == rooms[b.step])
+    b.step += 1
+    if b.step == rooms.len() {
+        return null
+    }
+    var n: usize = buf.len()
+    if b.step <= 2 {
+        n = 2048
+    }
+    buf[..<n] = "a".repeat(n)
+    buf[n - 1] = '\n'
+    return buf[..<n]
+}
+
+test "only full reads grow read-ahead, up to 64 KiB" (sim: testing::World) {
+    var input = std::BufferedReader<Bursts>.new(Bursts{ step: 0 })
+    var count: usize = 0
+    for let line = try input->read_line(usize.MAX, sim.io()) {
+        testing::expect(line.len() > 0)
+        count += 1
+    }
+    testing::expect(count == 7)
+}

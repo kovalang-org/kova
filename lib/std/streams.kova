@@ -20,11 +20,11 @@ pub interface Writer {
 
 // Lines and bytes read from the stream it owns, `R`, through a buffer: a line with
 // `input->read_line(longest, io)`, bytes with `input->read(mut buf, io)`, which gives those the
-// buffer holds first. The buffer starts at 4096 bytes and grows as a line needs or to keep the
-// bytes of an interrupted `read_all`. A failure sticks, a line too long or a whole read too large
-// included: every later read returns it. `std::IoError.Cancelled` and `TimedOut` don't: they say
-// the `io` the call went through stopped, not that the stream failed, so bytes not yet given to the
-// caller stay in the reader.
+// buffer holds first. The buffer starts at 4096 bytes. Full reads can grow it to 64 KiB. A long
+// line or an interrupted `read_all` can grow it further. A failure sticks, a line too long or a
+// whole read too large included: every later read returns it. `std::IoError.Cancelled` and
+// `TimedOut` don't: they say the `io` the call went through stopped, not that the stream failed, so
+// bytes not yet given to the caller stay in the reader.
 pub struct BufferedReader<R: Reader> implements Reader {
     from: R,
     // The bytes read from the stream: those from `start` to `end`, `end` left out, are part of no
@@ -68,10 +68,12 @@ fn (input: BufferedReader<R>).has_buffered() bool {
 }
 
 // Waits for a byte without consuming it (`std`'s own), so HTTP can measure an exchange without
-// including the time a keep-alive connection waits for the next one.
-fn (input: mut BufferedReader<R>)->has_input(longest: usize, io: std::Io) bool {
-    if !input.has_buffered() && !input.ended && input.failed == null {
-        if input->fill(longest, io).error != null {
+// including the time a keep-alive connection waits for the next one. Use the room already here: a
+// full read of the last upload says nothing about the size of the next request.
+fn (input: mut BufferedReader<R>)->has_input(io: std::Io) bool {
+    if input.drained() {
+        let room: usize = input.data.len()
+        if input->fill(room, io).error != null {
             return false
         }
     }
@@ -96,8 +98,20 @@ pub fn (input: mut BufferedReader<R>)->read_line(
     if longest == 0 {
         panic("input->read_line(0, io), whose longest line is 0 bytes, reads no line: give the longest line a peer may send, as 4096")
     }
-    var seen: usize = 0
-    return try input->scan_line(longest, mut seen, true, io)
+    // Most lines are already here. Keep that path out of the refill loop, with no search position
+    // to save and resume.
+    try input.ready("input->read_line", io)
+    let from: usize = input.start
+    let n: usize = os::find_byte(input.data[from..<input.end], '\n')
+    if n > longest {
+        return input->fail(std::IoError.LineTooLong)
+    }
+    let i: usize = from + n
+    if i < input.end {
+        return input->take(i, i + 1)
+    }
+    var seen: usize = n
+    return try input->more_line(longest, mut seen, true, io)
 }
 
 // With no wait, null also means the buffered line needs more bytes. Resume with the same count of
@@ -109,6 +123,15 @@ fn (input: mut BufferedReader<R>)->scan_line(
     io: std::Io,
 ) ?String!std::IoError in input {
     try input.ready("input->read_line", io)
+    return try input->more_line(longest, mut seen, wait, io)
+}
+
+fn (input: mut BufferedReader<R>)->more_line(
+    longest: usize,
+    seen: mut usize,
+    wait: bool,
+    io: std::Io,
+) ?String!std::IoError in input {
     for {
         let at: usize = input.start + seen
         let i: usize = at + os::find_byte(input.data[at..<input.end], '\n')
@@ -238,7 +261,10 @@ fn (input: BufferedReader<R>).ready(call: String, io: std::Io) !std::IoError {
     if failed != null {
         return failed
     }
-    try std::IoError.of(os::stopped(io.stop()))
+    let reason: u8 = os::stopped(io.stop())
+    if reason != 0 {
+        try std::IoError.of(reason)
+    }
 }
 
 // The failure `e`, kept for every later call unless it says only that the `io` stopped.
@@ -249,27 +275,29 @@ fn (input: mut BufferedReader<R>)->fail(e: std::IoError) std::IoError {
     return e
 }
 
-// Reads more of the stream, after the bytes the buffer holds, at most `longest` of them: room is
-// made first by moving them to the front, or with none to gain there, by growing the buffer, to at
-// most one byte past `longest`.
+// Move the unfinished line to the front on every refill. Then a full buffer means the last read
+// filled its space, not that short reads added up across lines. Only a single line can force growth
+// past 64 KiB. Leave room for its newline without adding one to usize.MAX.
 fn (input: mut BufferedReader<R>)->fill(longest: usize, io: std::Io) !std::IoError {
-    if input.end == input.data.len() {
-        let held: usize = input.end - input.start
-        if input.start > 0 {
-            input.data[0..<held] = input.data[input.start..<input.end]
-            input.start = 0
-            input.end = held
-        } else {
-            var size: usize = held * 2
-            if size > longest {
-                size = longest + 1
-            }
-            // A list made at its size, not grown to it, holds no more than that.
-            var grown = List<u8>.filled(size, 0)
-            grown[0..<held] = input.data[0..<held]
-            input.data = own grown
+    let held: usize = input.end - input.start
+    let size: usize = input.data.len()
+    let full: bool = input.end == size
+    if held == size || (full && size < 65536 && size < longest) {
+        var next: usize = size * 2
+        if held < size && next > 65536 {
+            next = 65536
         }
+        if next > longest {
+            next = longest + 1
+        }
+        var grown = List<u8>.filled(next, 0)
+        grown[..<held] = input.data[input.start..<input.end]
+        input.data = own grown
+    } else if input.start > 0 && held > 0 {
+        input.data[..<held] = input.data[input.start..<input.end]
     }
+    input.start = 0
+    input.end = held
     let got: ?[]u8!IoError = input.from->read(mut input.data[input.end..], io)
     if got.error != null {
         return input->fail(got.error)
