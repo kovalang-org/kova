@@ -31,7 +31,8 @@ ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t offset, int f
 
 static int kova_now_openat2(int parent, const char *path, int flags, uint64_t resolve) {
     const struct { uint64_t flags, mode, resolve; } how = {(uint64_t)(unsigned)flags, 0, resolve};
-    return (int)syscall(SYS_openat2, parent, path, &how, sizeof how);
+    // A host or C code can leave a standard stream closed even after program start.
+    return kova_fd_above_stdio((int)syscall(SYS_openat2, parent, path, &how, sizeof how));
 }
 
 // STATMOUNT_BY_FD reads the mount's own superblock type. Neither fstatfs nor statx with
@@ -50,6 +51,10 @@ KOVA_STATE int kova_now_support;
 static bool kova_now_supported(void) {
     int support = __atomic_load_n(&kova_now_support, __ATOMIC_RELAXED);
     if (support == KOVA_NOW_UNTRIED) {
+        // A print can be the first caller. If C left a gap, another print could
+        // inspect our probe between openat2 and moving it. Defer until all three
+        // streams are back rather than caching a refusal by the kernel.
+        for (int fd = 0; fd < 3; fd++) if (fcntl(fd, F_GETFD) < 0) return false;
         const int flags = O_PATH | O_CLOEXEC;
         const int root = kova_now_openat2(AT_FDCWD, "/", flags, KOVA_NOW_CACHED);
         if (root < 0 && (errno == EAGAIN || errno == EINTR)) return false;

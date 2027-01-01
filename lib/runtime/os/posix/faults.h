@@ -20,6 +20,37 @@ static void kova_on_pipe(int sig) {
     (void)sig;
 }
 
+// Moving a file above stderr after open still lets a concurrent print reach it.
+// Reserve gaps before starting threads. Reverse access preserves EBADF, and
+// close-on-exec leaves the same gaps in a child. A library never calls kova_start.
+KOVA_STATE bool kova_stdio_reserved[3];
+
+static void kova_reserve_stdio(void) {
+    for (int fd = 0; fd < 3; fd++) {
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF) continue;
+        const int access = fd == STDIN_FILENO ? O_WRONLY : O_RDONLY;
+        int held;
+        do held = open("/dev/null", O_CLOEXEC | O_NOCTTY | O_NONBLOCK | access);
+        while (held < 0 && errno == EINTR);
+        if (held < 0) {
+            // A chroot can lack /dev/null. Keep the wrong end of a pipe instead.
+            int ends[2];
+            if (kova_sys_pipe(ends) != 0) return;
+            held = ends[0];
+            if (fd == STDIN_FILENO) {
+                close(held);
+                held = fcntl(ends[1], F_DUPFD_CLOEXEC, 0);
+            }
+            close(ends[1]);
+        }
+        if (held != fd) {
+            if (held >= 0) close(held);
+            return;
+        }
+        kova_stdio_reserved[fd] = true;
+    }
+}
+
 // A write to a pipe its reader closed gives `EPIPE` instead (`kova_on_pipe`), unless whoever
 // started the program ignored `SIGPIPE`, as `nohup`'s kin do: then it stays ignored, for the
 // children too. `SIGCHLD` ignored by whoever started it, which would have the system take every
@@ -27,6 +58,7 @@ static void kova_on_pipe(int sig) {
 // runtime catches it alike).
 KOVA_SYS size_t kova_sys_start(bool testing) {
     const size_t stack = kova_sys_start_os(testing);
+    kova_reserve_stdio(); // After macOS raises the open-file limit.
     struct sigaction pipe_action;
     if (sigaction(SIGPIPE, NULL, &pipe_action) == 0 && pipe_action.sa_handler != SIG_IGN) {
         memset(&pipe_action, 0, sizeof pipe_action);

@@ -205,9 +205,8 @@ static bool kova_open_now(void *data) {
     const bool entry = dir || job->how == KOVA_OPEN_ENTRY_READER;
     if (job->how != 0 && !entry) return false;
     const int flags = O_RDONLY | O_NOCTTY | (dir ? O_DIRECTORY : 0) | (entry && job->parent != AT_FDCWD ? O_NOFOLLOW : 0);
-    int fd = kova_disk_open_now(job->parent, (const char *)(job + 1), flags);
+    const int fd = kova_disk_open_now(job->parent, (const char *)(job + 1), flags);
     if (fd < 0 && errno == EAGAIN) return false;
-    fd = kova_fd_move_above_stdio(fd, false);
     if (fd < 0) {
         job->result = (struct kova_open_result){.fd = -(int32_t)kova_os_failure(errno)};
         return true;

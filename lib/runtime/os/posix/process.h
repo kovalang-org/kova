@@ -352,6 +352,14 @@ struct kova_child {
 // for its standard error -2, the place its standard output goes, in order (`2>&1`). Its pid
 // into `*pid`, and 0, or the failure as `kova_os_failure` numbers it.
 static uint8_t kova_process_spawn(pid_t *pid, const char *path, char **argv, struct kova_env e, const char *cwd, bool own_group, const int from[3]) {
+    // dup2 would clear close-on-exec and give the child a placeholder instead
+    // of failing a redirect from a closed stream. This includes 2>&1 when
+    // stdout itself is inherited, not when it goes to a file or a pipe.
+    for (int i = 0; i < 3; i++) {
+        const int fd = from[i] == -2 ? from[1] : from[i];
+        if (fd >= 0 && fd < 3 && fd != i && kova_stdio_reserved[fd] && fcntl(fd, F_GETFD) == FD_CLOEXEC)
+            return kova_os_failure(EBADF);
+    }
 #ifdef KOVA_SYS_FORK_EXEC
     const int error = kova_sys_spawn(pid, path, argv, e.vars, cwd, own_group, from);
     return error == 0 ? 0 : kova_os_failure(error);
@@ -374,10 +382,13 @@ static uint8_t kova_process_spawn(pid_t *pid, const char *path, char **argv, str
         else if (fd == -2) posix_spawn_file_actions_adddup2(&actions, 1, 2);
         else if (fd != i) posix_spawn_file_actions_adddup2(&actions, fd, i);
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
-        // Where the child gets only the descriptors it is given: this one, as it is. One this
-        // program has closed stays closed in the child, as without the flag: inheriting it
-        // would fail the start (`EBADF`).
-        else if (fcntl(i, F_GETFD) >= 0) posix_spawn_file_actions_addinherit_np(&actions, i);
+        // Explicit inheritance would also keep the close-on-exec placeholders.
+        // A later dup2 clears that flag, so a redirected stream is inherited.
+        else {
+            const int flags = fcntl(i, F_GETFD);
+            if (flags >= 0 && !(kova_stdio_reserved[i] && (flags & FD_CLOEXEC)))
+                posix_spawn_file_actions_addinherit_np(&actions, i);
+        }
 #endif
     }
     if (cwd != NULL) kova_sys_spawn_chdir(&actions, cwd);
