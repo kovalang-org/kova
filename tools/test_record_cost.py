@@ -8,6 +8,11 @@ import record_cost  # noqa: E402
 
 
 class RecordCost(unittest.TestCase):
+    def test_linear_and_quadratic_growth(self):
+        for exponent, fails in ((1, False), (2, True)):
+            line, over = record_cost.judge_growth('control', 1000 ** exponent, 8000 ** exponent)
+            self.assertEqual((over, 'FAILED' in line), (fails, fails), line)
+
     def test_only_a_higher_cost_fails(self):
         for on, fails, lower in ((1100, False, False), (1102, False, False), (1105, True, False), (1097, False, False), (1090, False, True)):
             line, over = record_cost.judge('p', 1000, on, 100)

@@ -12,7 +12,8 @@ the limits, and a line says to.
 
 The check with both off is what every other check costs, and CHECK is its limit. It is a number in this file, not what
 main costs today, so that small losses add up until they fail. Only a change that says why raises it.
-Also bound the cost of eight times as many loops, channel drains, tasks in one group or mutable arguments in one call.
+Also bound the cost of eight times as many loops, channel drains, tasks in one group, mutable arguments in one
+call, String locals, enum arms, fields or chained operators.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -108,12 +109,59 @@ def drain_program(n):
     return 'import std\n\n' + functions + main + calls + end
 
 
+def scaling_program(shape, n):
+    """Grow one dimension of a function or type. Keep the function reachable in both test builds."""
+    call, result = '    let r: u64 = f(3)', 'r'
+    if shape == 'enum arms':
+        variants = ''.join(f'    V{i},\n' for i in range(n))
+        arms = ''.join(f'        E.V{i} => return {i * 3}\n' for i in range(n))
+        code = f'enum E {{\n{variants}}}\n\nfn (e: E).f() u64 {{\n    match e {{\n{arms}    }}\n}}'
+        call = '    let r: u64 = E.V1.f()'
+    elif shape == 'fields':
+        fields = ''.join(f'    a{i}: u64,\n' for i in range(n))
+        uses = ''.join(f'    x = x ^ s.a{i}\n' for i in range(n))
+        values = ''.join(f'        a{i}: {i},\n' for i in range(n))
+        code = f'struct S {{\n{fields}}}\n\nfn (s: S).f() u64 {{\n    var x: u64 = 0\n{uses}    return x\n}}'
+        call, result = f'    let s = S{{\n{values}    }}', 's.f()'
+    elif shape == 'xor':
+        chain = '\n        ^ '.join(f'(a % {i + 2})' for i in range(n))
+        code = f'fn f(a: u64) u64 {{\n    return (\n        {chain}\n    )\n}}'
+    else:
+        if shape == 'strings':
+            body = ''.join(f'    let s{i}: String = "text number {i}"\n    x = x ^ u64(s{i}.len())\n' for i in range(n))
+        elif shape == 'loops in one function':
+            body = '    for i in 0..<3 {\n        x = x ^ u64(i)\n    }\n' * n
+        else:
+            raise ValueError(shape)
+        code = f'fn f(a: u64) u64 {{\n    var x: u64 = a\n{body}    return x\n}}'
+    return f'{code}\n\ntest "t" {{\n{call}\n    if {result} == 5 {{\n        panic("x")\n    }}\n}}\n'
+
+
+def judge_growth(name, small, large, *, limit=9.5):
+    over = large > limit * small
+    return (f'record-cost: 8x {name}: {small:.1f} -> {large:.1f} million instructions, {large / small:.2f}x; '
+            f'limit {limit}x' + (': FAILED' if over else ''), over)
+
+
+def scaling(kova, work):
+    source = work / 'scale.test.kova'
+    for shape in ('strings', 'enum arms', 'xor', 'fields', 'loops in one function'):
+        for mode in (('check',), ('test',), ('test', '--release')):
+            # Stay below the promotion work limit: crossing it leaves a different graph to optimise and emit.
+            n = 250 if shape == 'strings' and '--release' in mode else 1000
+            costs = []
+            for size in (n, 8 * n):
+                source.write_text(scaling_program(shape, size))
+                costs.append(check(kova, source, mode=mode))
+            yield judge_growth(f'{shape}, {" ".join(mode)}', *costs)
+
+
 def countable():
     ran = subprocess.run(['perf', 'stat', '-e', EVENT, 'true'], capture_output=True, text=True) if shutil.which('perf') else None
     return bool(ran) and ran.returncode == 0 and 'not supported' not in ran.stderr and 'not counted' not in ran.stderr
 
 
-def check(kova, package, what=None):
+def check(kova, package, what=None, *, mode=('check',)):
     """Millions of instructions."""
     with tempfile.TemporaryDirectory(dir=package.parent) as work:
         env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {'XDG_CACHE_HOME': work}
@@ -124,10 +172,11 @@ def check(kova, package, what=None):
         else:
             env['KOVA_INTERNAL_REUSE'] = 'off'
         found = Path(work) / 'counts'
-        ran = subprocess.run(perf(found, (EVENT,), [str(kova), 'check', '.']), cwd=package, env=env,
+        cwd, target = (package, '.') if package.is_dir() else (package.parent, package.name)
+        ran = subprocess.run(perf(found, (EVENT,), [str(kova), *mode, target]), cwd=cwd, env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if ran.returncode != 0:
-            raise SystemExit(f'record-cost: the check failed\n{ran.stdout}')
+            raise SystemExit(f'record-cost: {package}: {" ".join(mode)} failed\n{ran.stdout}')
         if what and not any(p.is_file() for p in store.rglob('*')):
             raise SystemExit(f'record-cost: {package}: the check stored nothing with {STORES[what]}')
         return counts(found, (EVENT,))[EVENT] / 1e6
@@ -195,10 +244,11 @@ def main(argv=None):
                 (package / 'kova.toml').write_text('name = "scale"\nversion = "0.1.0"\n')
                 (package / 'src/main.kova').write_text(source(n))
                 costs.append(check(args.kova.resolve(), package))
-            small, large = costs
-            over = large > limit * small
-            print(f'record-cost: 8x {name}: {small:.1f} -> {large:.1f} million instructions, {large / small:.2f}x; '
-                  f'limit {limit}x' + (': FAILED' if over else ''))
+            line, over = judge_growth(name, *costs, limit=limit)
+            print(line)
+            failed += over
+        for line, over in scaling(args.kova.resolve(), Path(work)):
+            print(line)
             failed += over
     print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
     return failed != 0

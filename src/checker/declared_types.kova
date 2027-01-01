@@ -169,11 +169,11 @@ fn (d: mut Declared)->collect_declarations(
                 duplicate_fix(file, src.name, "rename one of them, or remove one"),
             )
         }
-        var variants: ?List<tables::Variant> = null
+        var parts = tables::RowParts.none()
         var iface: ?tables::ObjectRef = null
         var alias: ?tables::ObjectRef = null
         match decl {
-            ast::Decl.Enum => variants = check_variants(mut diags, src, decl.value)
+            ast::Decl.Enum => parts = check_variants(mut diags, src, decl.value)
             ast::Decl.Interface => iface = tables::ObjectRef{ id: u32(at[j].index) }
             ast::Decl.Alias => {
                 alias = tables::ObjectRef{ id: u32(at[j].index) }
@@ -211,7 +211,7 @@ fn (d: mut Declared)->collect_declarations(
                 line: cells::Place.of(h.line),
                 in_test_file: h.in_test_file,
                 target_file: !src.in_std && target::file_words(src.name) != "",
-                parts: tables::RowParts.of(List<tables::Field>.new(), own variants),
+                parts: own parts,
                 // An alias's row is a placeholder with no representation of its own, as a type
                 // parameter's is.
                 open: h.alias,
@@ -454,7 +454,9 @@ fn (d: mut Declared)->collect_declarations(
             } else {
                 owner = name
             }
+            var names = tables::MemberIndex.for_count(fields.len())
             let out: List<tables::Field> = try d->resolve_fields(
+                mut names,
                 declaring,
                 units,
                 u32(a.unit),
@@ -472,6 +474,9 @@ fn (d: mut Declared)->collect_declarations(
                 return
             }
             row->give_fields(k, own out)
+            if k == 0 && row.parts != null {
+                row.parts->index_members(own names)
+            }
         }
         // A recursive field may have marked the first spelling of this type in the store after we
         // cloned its row.
@@ -495,7 +500,7 @@ fn check_variants(
     diags: mut diag::DiagnosticList,
     src: diag::Source,
     e: ast::Enum,
-) List<tables::Variant> {
+) tables::RowParts {
     if e.variants.len() == 0 {
         tables::report(
             mut diags,
@@ -507,21 +512,23 @@ fn check_variants(
         )
     }
     var out = List<tables::Variant>.new()
+    var names = tables::MemberIndex.for_count(e.variants.len())
     for k, v in e.variants {
         check_type_name(mut diags, src, v.name, "variant")
         let text: String = v.name.text(src)
-        for prev in e.variants[..<k] {
-            if prev.name.text(src) == text {
-                tables::report(
-                    mut diags,
-                    src,
-                    v.name.start,
-                    "duplicate-variant",
-                    "`${e.name.text(src)}` already has a variant `${text}`, on line ${src.line_col(prev.name.start).line}",
-                    "rename one of them, or remove one",
-                )
-                break
-            }
+        let previous: ?u32 = names.variant(out, text)
+        if previous != null {
+            let prev: ast::Variant = e.variants[usize(previous)]
+            tables::report(
+                mut diags,
+                src,
+                v.name.start,
+                "duplicate-variant",
+                "`${e.name.text(src)}` already has a variant `${text}`, on line ${src.line_col(prev.name.start).line}",
+                "rename one of them, or remove one",
+            )
+        } else {
+            names->add(text, k)
         }
         out->push(
             tables::Variant{
@@ -531,7 +538,9 @@ fn check_variants(
             },
         )
     }
-    return out
+    var parts = tables::RowParts.of(List<tables::Field>.new(), own out)
+    parts->index_members(own names)
+    return parts
 }
 
 fn check_field_name(src: diag::Source, field: ast::Name, diags: mut diag::DiagnosticList) {
@@ -580,6 +589,7 @@ fn names_c(text: String) bool {
 }
 
 fn (d: mut Declared)->resolve_fields(
+    names: mut tables::MemberIndex,
     declaring: cells::Declarations,
     units: []tables::Unit,
     file: u32,
@@ -600,17 +610,18 @@ fn (d: mut Declared)->resolve_fields(
         let name: String = f.name.text(src)
         let text: String = f.type_name.text(src)
         check_field_name(src, f.name, mut diags)
-        for prev in fields[0..<k] {
-            if prev.name.text(src) == name {
-                diags->add(
-                    src,
-                    f.name.start,
-                    "duplicate-field",
-                    "`${owner}` already has a field `${name}`, on line ${src.line_col(prev.name.start).line}",
-                    "rename one of them, or remove one",
-                )
-                break
-            }
+        let previous: ?u32 = names.field(out, name)
+        if previous != null {
+            let prev: ast::Field = fields[usize(previous)]
+            diags->add(
+                src,
+                f.name.start,
+                "duplicate-field",
+                "`${owner}` already has a field `${name}`, on line ${src.line_col(prev.name.start).line}",
+                "rename one of them, or remove one",
+            )
+        } else {
+            names->add(name, k)
         }
         let variant: bool = row.is_enum()
         let c_name: bool = text.starts_with("c::")

@@ -250,9 +250,73 @@ pub struct Variant implements std::Equality {
 // The interfaces of `std` the compiler knows, in tag order.
 pub const STD_IFACES: usize = 6
 
+// One-based positions, in declaration order. Small records search their own names directly. A large
+// one keeps just the positions, not another copy of the names.
+pub struct MemberIndex {
+    slots: List<u32> = List<u32>.new(),
+}
+
+pub fn MemberIndex.for_count(count: usize) MemberIndex {
+    if count <= 16 {
+        return MemberIndex{ .. }
+    }
+    return MemberIndex{ slots: List<u32>.filled(count * 2, 0) }
+}
+
+fn (m: MemberIndex).bucket(name: String) usize {
+    return usize.wrap(name.hash()) % m.slots.len()
+}
+
+pub fn (m: mut MemberIndex)->add(name: String, at: usize) {
+    if m.slots.len() == 0 {
+        return
+    }
+    var i: usize = m.bucket(name)
+    for m.slots[i] != 0 {
+        i = (i + 1) % m.slots.len()
+    }
+    m.slots[i] = u32(at + 1)
+}
+
+pub fn (m: MemberIndex).field(fields: []Field, name: String) ?u32 {
+    if m.slots.len() == 0 {
+        return record_field(fields, name)
+    }
+    var i: usize = m.bucket(name)
+    for m.slots[i] != 0 {
+        let at: u32 = m.slots[i] - 1
+        if fields[usize(at)].name == name {
+            return at
+        }
+        i = (i + 1) % m.slots.len()
+    }
+    return null
+}
+
+pub fn (m: MemberIndex).variant(variants: []Variant, name: String) ?u32 {
+    if m.slots.len() == 0 {
+        for k, v in variants {
+            if v.name.text == name {
+                return u32(k)
+            }
+        }
+        return null
+    }
+    var i: usize = m.bucket(name)
+    for m.slots[i] != 0 {
+        let at: u32 = m.slots[i] - 1
+        if variants[usize(at)].name.text == name {
+            return at
+        }
+        i = (i + 1) % m.slots.len()
+    }
+    return null
+}
+
 // What a row says of its type beside its name, marks and shape. `TypeStore` alone reads it, and
 // answers for a type by the member asked about.
 pub struct RowParts {
+    names: MemberIndex = MemberIndex{ .. },
     fields: List<Field>,
     variants: ?List<Variant>,
     held: HeldState,
@@ -273,7 +337,12 @@ pub fn RowParts.of(fields: own List<Field>, variants: own ?List<Variant>) RowPar
         held: HeldState.Unknown,
         thread: ThreadState.Unknown,
         seen: cells::Mark<Seen>.of(null),
+        ..
     }
+}
+
+pub fn (p: mut RowParts)->index_members(names: own MemberIndex) {
+    p.names = own names
 }
 
 pub fn RowParts.none() RowParts {
@@ -398,7 +467,11 @@ pub fn (r: mut TypeRow)->keep_seen(from: TypeRow) {
 // Gives a row its list `k` of fields: its own, then one a variant.
 pub fn (r: mut TypeRow)->give_fields(k: usize, fields: own List<Field>) {
     if k == 0 {
-        r->made_parts().fields = own fields
+        let parts: mut RowParts = mut r->made_parts()
+        if parts.variants == null {
+            parts.names = MemberIndex{ .. }
+        }
+        parts.fields = own fields
         return
     }
     if r.parts == null || r.parts.variants == null {
@@ -753,7 +826,11 @@ pub fn (decl: TypeRow).formats_itself() bool {
 }
 
 pub fn (r: mut TypeRow)->add_field(field: own Field) {
-    r->made_parts().fields->push(own field)
+    let parts: mut RowParts = mut r->made_parts()
+    if parts.variants == null {
+        parts.names = MemberIndex{ .. }
+    }
+    parts.fields->push(own field)
 }
 
 pub fn std_iface_grants(tag: u8) String {

@@ -150,36 +150,77 @@ fn (w: mut BodyLowering)->actions_in(
 // A live flag is separate from the value being moved. Only flag stores change it locally; a call
 // can change a captured flag. Don't emit a dead cleanup that would make the moved value's address
 // appear to escape.
-fn (w: BodyLowering).cleared_here(flag: ValueId) bool {
+struct FlagClears {
+    // Instruction of the last clear by pointer, zero for a live store. A block's first instruction
+    // cannot clear a flag: the zero must be in the block too.
+    at: List<u32> = List<u32>.new(),
+    next: usize = 0,
+    barrier: usize = 0,
+}
+
+fn (w: mut BodyLowering)->cleared_here(flag: ValueId) bool {
     let block: ?BlockId = w.graph.current
     if block == null {
         return false
     }
     let start: usize = usize(w.graph.basic(block).insts.start)
-    var i: usize = w.graph.insts.len()
-    for i > start + 1 {
-        i -= 1
-        let op: Op = w.graph.insts[i].op
+    let end: usize = w.graph.insts.len()
+    // Short blocks usually need just one lookup. In a long block, consume each instruction once
+    // across all cleanup tails, even when a dead drop emits no instructions of its own.
+    let index: bool = end > start + 64
+    var i: usize = start + 1
+    if index && w.clears.next > i {
+        i = w.clears.next
+    }
+    for i < end {
+        let pos: usize
+        if index {
+            pos = i
+        } else {
+            pos = end - (i - start)
+        }
+        i += 1
+        let op: Op = w.graph.insts[pos].op
         match op {
             Op.Store => {
-                if op.pointer != flag || op.disp != 0 {
+                if op.disp != 0 || (!index && op.pointer != flag) {
                     continue
                 }
-                let value: Inst = w.graph.insts[i - 1]
+                let value: Inst = w.graph.insts[pos - 1]
+                let zero: bool
                 match value.op {
-                    Op.Iconst => return value.result == op.value && value.op.bits == 0
-                    _ => return false
+                    Op.Iconst => zero = value.result == op.value && value.op.bits == 0
+                    _ => zero = false
                 }
+                if !index {
+                    return zero
+                }
+                let pointer: usize = usize(op.pointer.index)
+                for w.clears.at.len() <= pointer {
+                    w.clears.at->push(0)
+                }
+                w.clears.at[pointer] = u32(pos) * u32(zero)
             }
             Op.MemCopy, Op.MemFill => {}
             _ => {
                 if w.payloads.effect_of(op).may_write() {
-                    return false
+                    if !index {
+                        return false
+                    }
+                    w.clears.barrier = pos
                 }
             }
         }
     }
-    return false
+    if !index {
+        return false
+    }
+    w.clears.next = end
+    if usize(flag.index) >= w.clears.at.len() {
+        return false
+    }
+    let at: usize = usize(w.clears.at[usize(flag.index)])
+    return at > start && at > w.clears.barrier
 }
 
 fn (w: mut BodyLowering)->run_actions(
@@ -200,7 +241,7 @@ fn (w: mut BodyLowering)->run_actions(
                 && action.guard == checked::Guard.Live
             ) {
                 let flag: ?ValueId = try w.flag_cell(action.target)
-                if flag != null && w.cleared_here(flag) {
+                if flag != null && w->cleared_here(flag) {
                     if w.audit != null {
                         w.audit.consumed = true
                     }

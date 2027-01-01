@@ -138,9 +138,23 @@ fn (p: WalkProjection).publish(
     rows->add_place(mark, layout.prefix, checked::Place.Projected{ projection: projection })
 }
 
+struct DestinationCut {
+    rows: WalkCut,
+    temps: usize,
+}
+
+fn (f: WalkEvents).destination_cut() DestinationCut {
+    return DestinationCut{ rows: f.cut(), temps: f.borrowed_temps.len() }
+}
+
 // A field write has no object reads on the wire. Replace the field chain with a single destination,
 // which holds the indices.
-fn (s: mut Walk)->assignment_target_fact(b: BodyInput, t: checked::Type, replaces: bool) {
+fn (s: mut Walk)->assignment_target_fact(
+    b: BodyInput,
+    t: checked::Type,
+    replaces: bool,
+    before: DestinationCut,
+) {
     if !s.events.enabled || !s.no_gaps() {
         return
     }
@@ -151,7 +165,7 @@ fn (s: mut Walk)->assignment_target_fact(b: BodyInput, t: checked::Type, replace
     }
     let local: u32 = s.locals[s.root(s.path) - 1].index
     let f: mut WalkEvents = mut s.events
-    if !f->discard_place(usize(f.current), s.value, t, local, s.steps) {
+    if !f->discard_place(usize(f.current), s.value, t, local, s.steps, before) {
         s->missing(Stop.AssignmentFact)
         return
     }
@@ -166,6 +180,7 @@ fn (f: mut WalkEvents)->discard_place(
     t: checked::Type,
     local: u32,
     path: []checked::PathStep,
+    before: ?DestinationCut,
 ) bool {
     // Payload projections share the operand reservation. All other projections have a distinct read
     // between the destination and root.
@@ -203,29 +218,34 @@ fn (f: mut WalkEvents)->discard_place(
         f.projections->keep_first(f.projections.len() - path.len())
     }
     f.uses->keep_first(first)
-    return !f.names_after(u32(first))
+    return !f.names_after(u32(first), before)
 }
 
 // Whether a table still names a site after `last`. The sites from there on are numbered anew, so
 // what is left would be taken for another expression's. Calls, conversions, members and runs are
 // moved by the row that links to them.
-fn (f: WalkEvents).names_after(last: u32) bool {
-    for site in f.borrowed_temps {
+fn (f: WalkEvents).names_after(last: u32, before: ?DestinationCut) bool {
+    // No row made before resolving the destination can name one of its sites.
+    var cut = DestinationCut{ rows: WalkCut{ uses: 0, places: 0, points: 0, fields: 0 }, temps: 0 }
+    if before != null && before.rows.uses <= usize(last) {
+        cut = before
+    }
+    for site in f.borrowed_temps[cut.temps..] {
         if site > last {
             return true
         }
     }
-    for debt in f.cleanup {
+    for debt in f.cleanup[cut.rows.points..] {
         if debt.site > last {
             return true
         }
     }
-    for part in f.components {
+    for part in f.components[cut.rows.fields..] {
         if part.object.index > last || part.input.index > last {
             return true
         }
     }
-    for p in f.projections {
+    for p in f.projections[cut.rows.places..] {
         if p.site > last {
             return true
         }
