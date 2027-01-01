@@ -1,10 +1,11 @@
 //! unroll: a small counted loop that checks runs `UNROLL_FACTOR` iterations a pass behind one test
 //! of the trip count and any other lengths the counter must fit, then the loop as written for the
 //! rest. Only tests proved by that bound go (`loop_reach.kova`). Independent float stores can run
-//! in vectors (`float_map.kova`). Other float loops and larger loops get at most one scalar copy,
-//! for the sake of those tests alone. Each copy keeps the iteration's effects and order, so the
-//! first panic and what runs before it are the loop's own. Runs as a body is emitted, after its
-//! variant is kept: a caller splices the loop as written and unrolls it once, in its own body.
+//! in vectors and ordered sums in scalar groups (`float_map.kova`). Other loops with floats or
+//! larger bodies get at most one scalar copy, for the sake of those tests alone. Each copy keeps
+//! the iteration's effects and order, so the first panic and what runs before it are the loop's
+//! own. Runs as a body is emitted, after its variant is kept: a caller splices the loop as written
+//! and unrolls it once, in its own body.
 //!
 //! An `Unroll` is a pass owner: its columns are reset for each body and keep their capacity.
 
@@ -715,17 +716,7 @@ pub fn (u: mut Unroll)->run(
                 }
                 let map: ?usize = l.float_map
                 if map != null {
-                    let next: ValueId = u.maps[map].write(
-                        g,
-                        ix,
-                        u.reach,
-                        mut w,
-                        mut p,
-                        l,
-                        mapped[0],
-                        bound,
-                    )
-                    w.g->end(Term.Jump{ to: w.m.block(l.header), args: p->add_values([next]) })
+                    u.maps[map].write(g, ix, u.reach, mut w, mut p, l, mapped[0..], bound)
                 } else {
                     w.g->end(Term.Jump{ to: to, args: p->add_values(mapped[0..<mapped.len()]) })
                 }
@@ -979,7 +970,8 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     ) {
         u.stride = u.walk(g, p, ix, header, pre, cond, trip, next, entry, back_args)
     }
-    if sums_floats(g, head) {
+    let sum: bool = sums_floats(g, head)
+    if sum && (head.params.count != 2 || g.readable.len() == 0) {
         return
     }
     by_rank(ix, mut u.members)
@@ -992,7 +984,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     var checks = false
     // Four copies suit neither floats nor a checked sum of a value a condition selects, which can
     // cost more than the test we remove, even after if-conversion.
-    var single = false
+    var single: bool = sum
     let place = ReachLoop{ pre: pre, latch: latch }
     u.reach->start(u.members[0..<u.members.len()], counter, p.values(entry)[usize(trip.counter)])
     for k in 0..<u.members.len() {
@@ -1142,7 +1134,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         }
     }
     if single && g.readable.len() != 0 {
-        let a: ?FloatMap = u.float_map(g, ix, l)
+        let a: ?FloatMap = u.float_map(g, ix, l, p.values(back_args), sum)
         if a != null && a.covered(mut u.reach, l.bound) {
             plan.reach = u.reach.done()
             plan.float_map = u.maps.len()
@@ -1152,7 +1144,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     if (
         plan.float_map == null
         && plan.pack == null
-        && (!checks || u.only_packed || (single && proved == 0))
+        && (sum || !checks || u.only_packed || (single && proved == 0))
     ) {
         u->refuse(first)
         return
@@ -1168,8 +1160,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     u.loops->push(plan)
 }
 
-// A float handed from trip to trip, as a sum is, takes each trip as long as its addition does. The
-// checks run meanwhile, for nothing.
+// Only group iterations carrying a float when the row plan can also simplify their addresses.
 fn sums_floats(g: Graph, head: Basic) bool {
     for k in 0..<head.params.count {
         if g.lane(ValueId{ index: head.params.start + k }).is_float() {

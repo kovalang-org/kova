@@ -103,6 +103,8 @@ fn (op: Shift).x86_shift() abi::X86Shift {
 
 fn (op: FloatOp).x86_float_op() abi::X86FloatAlu {
     match op {
+        FloatOp.Min => return abi::X86FloatAlu.Min
+        FloatOp.Max => return abi::X86FloatAlu.Max
         FloatOp.Add => return abi::X86FloatAlu.Add
         FloatOp.Sub => return abi::X86FloatAlu.Sub
         FloatOp.Mul => return abi::X86FloatAlu.Mul
@@ -250,8 +252,8 @@ pub struct Emitter {
     // positions count down.
     home_base: u8,
     home_top: i32,
-    // A select can still read the flags from a compare in this block.
-    compare_flags: bool = false,
+    // Readers still to come. Rematerializing zero with xor would destroy their flags.
+    compare_flags: u8 = 0,
     // This body's first cold instruction, `NO_START` if it stays whole.
     cold: u32,
     retain: Retain,
@@ -290,7 +292,7 @@ pub fn Emitter.new() Emitter {
         hosted: false,
         home_base: X86_RBP,
         home_top: 0,
-        compare_flags: false,
+        compare_flags: 0,
         cold: NO_START,
         retain: Retain{ .. },
     }
@@ -1043,7 +1045,7 @@ fn (w: mut Emitter)->materialize(op: Op, to: u8, ty: Lane) {
         Op.Imm => {
             if ty == Lane.Vec {
                 w->vector_literal(0x666f, to, op.bits)
-            } else if op.bits == 0 && !w.compare_flags {
+            } else if op.bits == 0 && w.compare_flags == 0 {
                 w.e->zero_reg(x86_reg(to))
             } else {
                 w.e->imm(x86_reg(to), lane_extend(ty, op.bits))
@@ -2012,7 +2014,7 @@ fn (w: mut Emitter)->insts(
             }
         }
         if m.blocks[usize(inst.block.index)] == u32(n) {
-            w.compare_flags = false
+            w.compare_flags = 0
             if w.counter_base != 0 {
                 w->count_block(inst.block)
             }
@@ -2483,15 +2485,32 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.FloatAlu => {
-                let other: u8 = w->tie(dst, src)
-                w.e->float_alu(
-                    inst.op.width.float_of(),
-                    inst.op.kind.x86_float_op(),
-                    xmm_of(dst),
-                    xmm_of(other),
-                )
+                let mem: ?u32 = inst.op.mem
+                let width: abi::X86Float = inst.op.width.float_of()
+                let code: abi::X86FloatAlu = inst.op.kind.x86_float_op()
+                if mem != null {
+                    w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
+                    w.e->float_alu_memory(
+                        width,
+                        code,
+                        xmm_of(dst),
+                        w.operand_address(m.memories[usize(mem)], src[1..]),
+                    )
+                } else {
+                    let other: u8 = w->tie(dst, src)
+                    w.e->float_alu(width, code, xmm_of(dst), xmm_of(other))
+                }
             }
-            Op.FloatCompare => w->float_compare(m, inst.op.cmp, src)
+            Op.FloatCompare => {
+                if inst.dst == null {
+                    w.compare_flags = 2
+                    if w->float_flags(m, inst.op.cmp, src).unordered != null {
+                        panic("two flags for a select")
+                    }
+                } else {
+                    w->float_compare(m, inst.op.cmp, src)
+                }
+            }
             Op.FloatSelect => panic("a float select on x86-64")
             Op.FloatConvert => {
                 w.e->float_convert(inst.op.from.float_of(), xmm_of(dst), xmm_of(src[0]))
@@ -2499,7 +2518,7 @@ fn (w: mut Emitter)->insts(
             Op.IntToFloat => w->int_to_float(inst.op.width.float_of(), inst.op.wide, xmm_of(dst))
             Op.FloatToInt => w->float_to_int(inst.op.width.float_of(), inst.op.wide)
             Op.Compare => {
-                w.compare_flags = true
+                w.compare_flags = 1
                 // Allocation keeps live-through values out of dst, but may reuse a dying input,
                 // including an address register. XOR also needs fresh flags from the comparison
                 // that follows. Limit this to order comparisons: on Zen 4, extending it to equality
@@ -2696,8 +2715,8 @@ fn (w: mut Emitter)->insts(
             }
             // No zero register: both arms are operands.
             Op.ScalarSelect => {
-                w.compare_flags = false
                 let cond: ?Cond = inst.op.select.cond
+                w.compare_flags >>= 1
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
                 if cond == null {
                     w.e->alu(

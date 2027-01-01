@@ -951,7 +951,7 @@ fn (s: mut Selector)->select_inst(
         core::Op.ClosureAddr => s.add0(mut m, Op.ClosureAddr{ ordinal: i.op.ordinal }, dst)
         core::Op.EntryAddr => s.add0(mut m, Op.EntryAddr{ ordinal: i.op.ordinal }, dst)
         core::Op.OutlineAddr => s.add0(mut m, Op.OutlineAddr{ ordinal: i.op.ordinal }, dst)
-        core::Op.Select => s->select_select(mut m, g, i, dst)
+        core::Op.Select => s->select_select(mut m, g, i, dst, null)
         core::Op.DataAddr => s.add0(mut m, Op.DataAddr{ bytes: i.op.bytes }, dst)
         core::Op.StaticAddr => s.add0(mut m, Op.StaticAddr{ data: i.op.data }, dst)
         core::Op.RuntimeCall => {
@@ -1233,6 +1233,21 @@ fn (s: mut Selector)->select_arithmetic(
             _ => panic("a float operation adds, subtracts, multiplies or divides")
         }
         let width: FloatWidth = float_width(ty)
+        if s.sunk(pair[1]) == Sink.Memory {
+            let o: Operands = s->memory_operand(mut m, g, pair[1])
+            var uses: [3]Operand = [in_reg(pair[0]), no_operand(), no_operand()]
+            for j in 0..<o.n {
+                uses[1 + j] = o.uses[j]
+            }
+            s.add(
+                mut m,
+                Op.FloatAlu{ width: width, kind: code, mem: o.mem },
+                uses[0..<(1 + o.n)],
+                dst,
+                0,
+            )
+            return
+        }
         if s.o.scalar_float && code == FloatOp.Div && s.rules.multiply_reciprocal {
             let reciprocal: ?u64 = width.exact_reciprocal(s.fconst(g, pair[1]) ?? 0)
             if reciprocal != null {
@@ -1240,7 +1255,7 @@ fn (s: mut Selector)->select_arithmetic(
                 s.add0(mut m, Op.FloatConst{ bits: reciprocal }, by)
                 s.add2(
                     mut m,
-                    Op.FloatAlu{ width: width, kind: FloatOp.Mul },
+                    Op.FloatAlu{ width: width, kind: FloatOp.Mul, mem: null },
                     in_reg(pair[0]),
                     by,
                     dst,
@@ -1261,7 +1276,7 @@ fn (s: mut Selector)->select_arithmetic(
                     // x+x and 2*x round the same exact value once.
                     s.add1(
                         mut m,
-                        Op.FloatAlu{ width: width, kind: FloatOp.Add },
+                        Op.FloatAlu{ width: width, kind: FloatOp.Add, mem: null },
                         in_reg(pair[1 - k]),
                         dst,
                         0,
@@ -1272,7 +1287,7 @@ fn (s: mut Selector)->select_arithmetic(
         }
         s.add2(
             mut m,
-            Op.FloatAlu{ width: width, kind: code },
+            Op.FloatAlu{ width: width, kind: code, mem: null },
             in_reg(pair[0]),
             in_reg(pair[1]),
             dst,
@@ -1447,7 +1462,109 @@ fn (s: mut Selector)->select_arithmetic(
     }
 }
 
-fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, dst: ?Operand) {
+// Two adjacent choices on the same float order can read one set of flags. No intervening
+// instruction may set flags or need the comparison as a value.
+fn (s: mut Selector)->select_pair(m: mut Func, g: core::Graph, k: usize) bool {
+    let row: core::Inst = g.inst_rows()[k]
+    let cond: ValueId = row.result ?? NO_RESULT
+    if !s.facts || s.uses[usize(cond.index)] != 2 {
+        return false
+    }
+    let pair: []core::Inst = g.inst_rows()[(k + 1)..<(k + 3)]
+    for i in pair {
+        match i.op {
+            core::Op.Select => {
+                if (
+                    i.op.cond != cond
+                    || s.sunk(i.op.yes) != Sink.None
+                    || s.sunk(i.op.no) != Sink.None
+                ) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    let cmp: ?IntComparison = s.compare_of(g, cond)
+    if cmp == null {
+        return false
+    }
+    // Arm sets C on unordered, so LO and LS exclude it; signed GT and GE do too. x86 reverses < and
+    // <= so the unsigned above tests exclude unordered.
+    let on: Cond
+    if s.rules.isa == Isa.Arm64 {
+        match cmp.op {
+            core::Comparison.Lt => on = Cond.Below
+            core::Comparison.Le => on = Cond.BelowEqual
+            core::Comparison.Gt => on = Cond.Greater
+            core::Comparison.Ge => on = Cond.GreaterEqual
+            _ => return false
+        }
+    } else {
+        match cmp.op {
+            core::Comparison.Lt, core::Comparison.Gt => on = Cond.Above
+            core::Comparison.Le, core::Comparison.Ge => on = Cond.AboveEqual
+            _ => return false
+        }
+    }
+    let fc: FloatComparison = s.float_comparison(mut m, g, g.lane(cmp.pair[0]), cmp)
+    s.add(mut m, Op.FloatCompare{ cmp: fc.cmp }, fc.uses[0..<fc.n], null, 0)
+    for i in pair {
+        let out: Operand = in_reg(i.result ?? NO_RESULT)
+        if s.rules.isa == Isa.X8664 && s.float_extreme(mut m, g, i.op, cmp, out) {
+            continue
+        }
+        s->select_select(mut m, g, i, out, on)
+    }
+    return true
+}
+
+// MIN and MAX take the second operand on equal or unordered inputs. That is exactly the false arm
+// of a strict comparison, even for signed zero and NaN.
+fn (s: Selector).float_extreme(
+    m: mut Func,
+    g: core::Graph,
+    op: core::Op,
+    cmp: IntComparison,
+    out: Operand,
+) bool {
+    match op {
+        core::Op.Select => {
+            let order: core::Comparison
+            if op.yes == cmp.pair[0] && op.no == cmp.pair[1] {
+                order = cmp.op
+            } else if op.yes == cmp.pair[1] && op.no == cmp.pair[0] {
+                order = swapped(cmp.op)
+            } else {
+                return false
+            }
+            let kind: FloatOp
+            match order {
+                core::Comparison.Lt => kind = FloatOp.Min
+                core::Comparison.Gt => kind = FloatOp.Max
+                _ => return false
+            }
+            s.add2(
+                mut m,
+                Op.FloatAlu{ width: float_width(g.lane(op.yes)), kind: kind, mem: null },
+                in_reg(op.yes),
+                in_reg(op.no),
+                out,
+                0,
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn (s: mut Selector)->select_select(
+    m: mut Func,
+    g: core::Graph,
+    i: core::Inst,
+    dst: ?Operand,
+    paired: ?Cond,
+) {
     let result: ValueId = i.result ?? NO_RESULT
     let cond: ValueId
     let vyes: ValueId
@@ -1465,7 +1582,18 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
     var yes: ValueId = vyes
     var out: Operand = dst ?? in_reg(result)
     if lane_float(ty) && s.rules.isa == Isa.Arm64 && s.o.scalar_float {
-        s->float_select(mut m, g, ty, cond, [no, yes], out)
+        if paired != null {
+            s.add2(
+                mut m,
+                Op.ScalarSelect{ select: Select{ cond: paired, .. } },
+                in_reg(no),
+                in_reg(yes),
+                out,
+                0,
+            )
+        } else {
+            s->float_select(mut m, g, ty, cond, [no, yes], out)
+        }
         return
     }
     if lane_float(ty) {
@@ -1525,7 +1653,10 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
         s->select_int_compare(mut m, g, operand, cmp, in_reg(arm))
     }
     let arms: [2]ValueId = [no, yes]
-    let flags: ?Cond = s->flags_for(mut m, g, cond, arms, again[0] != null || again[1] != null)
+    var flags: ?Cond = paired
+    if flags == null {
+        flags = s->flags_for(mut m, g, cond, arms, again[0] != null || again[1] != null)
+    }
     for k in 0..<2 {
         let set: ?Selected = again[k]
         if set == null {

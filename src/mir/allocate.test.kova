@@ -208,9 +208,9 @@ test "a two-address result takes the register of whichever input ends, where the
     let ops: [_]Op = [
         Op.Alu{ kind: Alu.Add },
         Op.Mul,
-        Op.FloatAlu{ width: double, kind: FloatOp.Mul },
+        Op.FloatAlu{ width: double, kind: FloatOp.Mul, mem: null },
         Op.Alu{ kind: Alu.Sub },
-        Op.FloatAlu{ width: double, kind: FloatOp.Div },
+        Op.FloatAlu{ width: double, kind: FloatOp.Div, mem: null },
     ]
     for isa in TEST_ISAS {
         for mode in [Mode.Fast, Mode.Full] {
@@ -1938,3 +1938,52 @@ test "full mode keeps values round the loops of random bodies" {
 }
 
 const ROUND_SEEDS: usize = 4000
+
+test "adjacent choices read one float order's flags unless the bool is also needed" {
+    for isa in TEST_ISAS {
+        for shared in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            let p = core::Payloads.new()
+            let inputs: [5]Lane = [Lane.F64, Lane.F64, WORD, WORD, Lane.Ptr]
+            g->start(inputs)
+            let x: ValueId = value_at(0)
+            let y: ValueId = value_at(1)
+            let below: ValueId = compared(mut g, core::Comparison.Lt, x, y)
+            let score: ValueId = g->emit(Lane.F64, core::Op.Select{ cond: below, yes: x, no: y })
+            let at: ValueId = g->emit(
+                WORD,
+                core::Op.Select{ cond: below, yes: value_at(2), no: value_at(3) },
+            )
+            g->effect(core::Op.Store{ disp: 0, pointer: value_at(4), value: at })
+            if shared {
+                g->effect(core::Op.Store{ disp: 8, pointer: value_at(4), value: below })
+            }
+            g->end(core::Term.Ret{ value: score })
+            let options = Options{ matcher: true, scalar_float: true, .. }
+            let m: Func = select_graph(g, p, inputs, Lane.F64, isa, options)
+            var compares: usize = 0
+            var readers: usize = 0
+            for row in m.insts {
+                match row.op {
+                    Op.FloatCompare => {
+                        testing::expect((row.dst != null) == shared)
+                        compares += 1
+                    }
+                    Op.FloatAlu => {
+                        if row.op.kind == FloatOp.Min {
+                            readers += 1
+                        }
+                    }
+                    Op.ScalarSelect => {
+                        if row.op.select.cond != null {
+                            readers += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            testing::expect(compares == 1)
+            testing::expect(readers == 2 * usize(!shared))
+        }
+    }
+}

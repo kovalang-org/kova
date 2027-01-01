@@ -1,4 +1,4 @@
-//! One store per trip, independent of every earlier store in the same block. Keep the expression's
+//! One independent store per trip, or one ordered addition to a running sum. Keep the expression's
 //! operand order, even for addition and multiplication: either input may be a NaN.
 
 import kova_compiler::core
@@ -33,7 +33,8 @@ struct MapNode {
 
 struct FloatMap {
     lane: Lane,
-    destination: MapAddress,
+    // Absent for a running sum: the expression feeds an addition, not a store.
+    destination: ?MapAddress,
     nodes: List<MapNode> = List<MapNode>.new(),
 }
 
@@ -128,6 +129,9 @@ fn (a: mut FloatMap)->expression(g: Graph, ix: Index, r: Reach, l: UnrollLoop, v
                 return a->expression(g, ix, r, l, op.value)
             }
             Op.FloatSqrt => {
+                if a.destination == null {
+                    return null
+                }
                 let x: ?usize = a->expression(g, ix, r, l, op.value)
                 if x == null {
                     return null
@@ -144,6 +148,14 @@ fn (a: mut FloatMap)->expression(g: Graph, ix: Index, r: Reach, l: UnrollLoop, v
                     Arithmetic.Mul => kind = PackOp.Mul
                     Arithmetic.Div => kind = PackOp.Div
                     _ => return null
+                }
+                if (
+                    a.destination == null
+                    && kind != PackOp.Add
+                    && kind != PackOp.Sub
+                    && kind != PackOp.Mul
+                ) {
+                    return null
                 }
                 if g.lane(v) != a.lane && kind != PackOp.BitXor && kind != PackOp.BitAnd {
                     return null
@@ -166,8 +178,9 @@ fn (a: mut FloatMap)->expression(g: Graph, ix: Index, r: Reach, l: UnrollLoop, v
     return a.nodes.len() - 1
 }
 
-fn (u: Unroll).float_map(g: Graph, ix: Index, l: UnrollLoop) ?FloatMap {
-    if g.basic(l.header).params.count != 1 || !g.is_word(g.lane(l.bound)) {
+fn (u: Unroll).float_map(g: Graph, ix: Index, l: UnrollLoop, back: []ValueId, sum: bool) ?FloatMap {
+    let head: Basic = g.basic(l.header)
+    if (!sum && head.params.count != 1) || !g.is_word(g.lane(l.bound)) {
         return null
     }
     var pointer: ?ValueId = null
@@ -183,6 +196,7 @@ fn (u: Unroll).float_map(g: Graph, ix: Index, l: UnrollLoop) ?FloatMap {
                 Op.Store => {
                     if (
                         b == l.header
+                        || sum
                         || pointer != null
                         || op.disp != 0
                         || !g.lane(op.value).is_float()
@@ -244,15 +258,31 @@ fn (u: Unroll).float_map(g: Graph, ix: Index, l: UnrollLoop) ?FloatMap {
             _ => return null
         }
     }
-    if pointer == null || value == null {
-        return null
+    var dest: ?MapAddress = null
+    if sum {
+        let pos: u32 = 1 - l.counter
+        let carry = ValueId{ index: head.params.start + pos }
+        let add: ?Op = ix.op(g, back[usize(pos)])
+        match add {
+            Op.Arithmetic => {
+                if add.kind != Arithmetic.Add || add.pair[0] != carry {
+                    return null
+                }
+                value = add.pair[1]
+            }
+            null, _ => return null
+        }
+    } else {
+        if pointer == null || value == null {
+            return null
+        }
+        dest = u.reach.map_address(g, ix, l, pointer, g.lane(value))
+        if dest == null {
+            return null
+        }
     }
     let lane: Lane = g.lane(value)
     if (ix.constant(g, l.bound) ?? u64.MAX) < u64(MAP_BYTES / lane.fixed_bytes()) {
-        return null
-    }
-    let dest: ?MapAddress = u.reach.map_address(g, ix, l, pointer, lane)
-    if dest == null {
         return null
     }
     var a = FloatMap{ lane: lane, destination: dest, .. }
@@ -292,7 +322,7 @@ fn (a: FloatMap).covered(r: mut Reach, bound: ValueId) bool {
             _ => {}
         }
     }
-    return r->cover_row(a.destination, bound)
+    return a.destination == null || r->cover_row(a.destination, bound)
 }
 
 // A row's address at counter zero, in wrapping word arithmetic. It need not itself be
@@ -328,9 +358,10 @@ fn (a: FloatMap).write(
     w: mut core::Rewriter,
     p: mut Payloads,
     l: UnrollLoop,
-    first: ValueId,
+    entry: []ValueId,
     limit: ValueId,
-) ValueId {
+) {
+    let first: ValueId = entry[usize(l.counter)]
     let word: Lane = g.word()
     let items: u32 = MAP_BYTES / a.lane.fixed_bytes()
     let stop: ValueId
@@ -340,8 +371,9 @@ fn (a: FloatMap).write(
         stop = unroll_limit(mut w.g, limit, word, items)
     }
     let start: BlockId = w.g->block([])
-    let head: BlockId = w.g->block_with([word])
-    let tail: BlockId = w.g->block_with([word])
+    let params: core::Run<ValueId> = g.basic(l.header).params
+    let head: BlockId = w.g->block_with(g.lane_rows()[usize(params.start)..<params.end()])
+    let tail: BlockId = w.m.block(l.header)
     let skip: BlockId = w.g->block([])
     let enough: ValueId = w.g->emit(
         Lane.Bool,
@@ -350,13 +382,21 @@ fn (a: FloatMap).write(
     w.g->end(Term.Branch{ cond: enough, yes: start, no: skip })
     w.g->begin(start)
     let width: ValueId = w.g->emit(word, Op.Iconst{ bits: u64(a.lane.fixed_bytes()) })
-    let dst: ValueId = r.row_start(g, ix, mut w, l.reach, a.destination, width)
+    let dest: ?MapAddress = a.destination
+    var dst: ValueId = first
+    if dest != null {
+        dst = r.row_start(g, ix, mut w, l.reach, dest, width)
+    }
     var values = List<ValueId>.filled(a.nodes.len(), first)
     for k, node in a.nodes {
         let op: MapInput = node.input
         match op {
             MapInput.Read => {
-                if op.address.base == a.destination.base && op.address.step == a.destination.step {
+                if dest == null {
+                    values[k] = r.row_start(g, ix, mut w, l.reach, op.address, width)
+                    continue
+                }
+                if op.address.base == dest.base && op.address.step == dest.step {
                     values[k] = dst
                     continue
                 }
@@ -382,18 +422,25 @@ fn (a: FloatMap).write(
                     MapInput.Bits => v = w.g->emit(a.lane, Op.Fconst{ bits: op.bits })
                     _ => v = w.m.value(node.value)
                 }
-                values[k] = packed_op(mut w.g, a.lane, PackOp.Splat, v, v)
+                if dest == null {
+                    values[k] = v
+                } else {
+                    values[k] = packed_op(mut w.g, a.lane, PackOp.Splat, v, v)
+                }
             }
             MapInput.Apply => {}
         }
     }
-    w.g->end(Term.Jump{ to: head, args: p->add_values([first]) })
+    w.g->end(Term.Jump{ to: head, args: p->add_values(entry) })
     w.g->begin(skip)
-    w.g->end(Term.Jump{ to: tail, args: p->add_values([first]) })
+    w.g->end(Term.Jump{ to: tail, args: p->add_values(entry) })
     w.g->begin(head)
-    let i = ValueId{ index: w.g.basic(head).params.start }
+    let i = ValueId{ index: w.g.basic(head).params.start + l.counter }
     let offset: ValueId = lane_binary(mut w.g, word, Arithmetic.Mul, i, width)
-    let out: ValueId = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [dst, offset] })
+    var out: ValueId = first
+    if dest != null {
+        out = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [dst, offset] })
+    }
     for k, node in a.nodes {
         let op: MapInput = node.input
         match op {
@@ -407,19 +454,13 @@ fn (a: FloatMap).write(
             _ => {}
         }
     }
-    var part = List<ValueId>.filled(a.nodes.len(), first)
-    for j in 0..<(MAP_BYTES / 16) {
-        for k, node in a.nodes {
-            let op: MapInput = node.input
-            match op {
-                MapInput.Read => part[k] = w.g->read_at(Lane.Vec, values[k], j * 16)
-                MapInput.Apply => {
-                    part[k] = packed_op(mut w.g, a.lane, op.kind, part[op.x], part[op.y])
-                }
-                _ => part[k] = values[k]
-            }
-        }
-        w.g->write_at(out, j * 16, part[part.len() - 1])
+    var args: [2]ValueId = [first, first]
+    if dest == null {
+        let pos: u32 = 1 - l.counter
+        let carry = ValueId{ index: w.g.basic(head).params.start + pos }
+        args[usize(pos)] = a.sum_block(mut w.g, values[0..], carry, items)
+    } else {
+        a.store_block(mut w.g, values[0..], out)
     }
     let by: ValueId = w.g->emit(word, Op.Iconst{ bits: u64(items) })
     let next: ValueId = lane_binary(mut w.g, word, Arithmetic.Add, i, by)
@@ -427,10 +468,55 @@ fn (a: FloatMap).write(
     let again: BlockId = w.g->block([])
     let done: BlockId = w.g->block([])
     w.g->end(Term.Branch{ cond: more, yes: again, no: done })
+    args[usize(l.counter)] = next
+    let back: core::Run<ValueId> = p->add_values(args[0..<entry.len()])
     w.g->begin(again)
-    w.g->end(Term.Jump{ to: head, args: p->add_values([next]) })
+    w.g->end(Term.Jump{ to: head, args: back })
     w.g->begin(done)
-    w.g->end(Term.Jump{ to: tail, args: p->add_values([next]) })
-    w.g->begin(tail)
-    return ValueId{ index: w.g.basic(tail).params.start }
+    w.g->end(Term.Jump{ to: tail, args: back })
+}
+
+fn (a: FloatMap).store_block(g: mut Graph, values: []ValueId, out: ValueId) {
+    var part = List<ValueId>.filled(a.nodes.len(), out)
+    for j in 0..<(MAP_BYTES / 16) {
+        for k, node in a.nodes {
+            let op: MapInput = node.input
+            match op {
+                MapInput.Read => part[k] = g->read_at(Lane.Vec, values[k], j * 16)
+                MapInput.Apply => {
+                    part[k] = packed_op(mut g, a.lane, op.kind, part[op.x], part[op.y])
+                }
+                _ => part[k] = values[k]
+            }
+        }
+        g->write_at(out, j * 16, part[part.len() - 1])
+    }
+}
+
+// Constant displacements from the same row pointers, but exactly one running value: every addition
+// consumes the rounded result of the previous addition.
+fn (a: FloatMap).sum_block(g: mut Graph, values: []ValueId, carry: ValueId, items: u32) ValueId {
+    var sum: ValueId = carry
+    var part = List<ValueId>.filled(a.nodes.len(), carry)
+    for j in 0..<items {
+        for k, node in a.nodes {
+            let op: MapInput = node.input
+            match op {
+                MapInput.Read => part[k] = g->read_at(a.lane, values[k], j * a.lane.fixed_bytes())
+                MapInput.Apply => {
+                    let kind: Arithmetic
+                    match op.kind {
+                        PackOp.Add => kind = Arithmetic.Add
+                        PackOp.Sub => kind = Arithmetic.Sub
+                        PackOp.Mul => kind = Arithmetic.Mul
+                        _ => panic("invalid sum")
+                    }
+                    part[k] = lane_binary(mut g, a.lane, kind, part[op.x], part[op.y])
+                }
+                _ => part[k] = values[k]
+            }
+        }
+        sum = lane_binary(mut g, a.lane, Arithmetic.Add, sum, part[part.len() - 1])
+    }
+    return sum
 }

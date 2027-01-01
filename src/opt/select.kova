@@ -229,7 +229,7 @@ pub fn (s: mut Select)->run(
     if !any {
         return false
     }
-    s->write(g, mut p, ix, inputs, floats, mut out)
+    s->write(g, mut p, ix, inputs, mut out)
     return true
 }
 
@@ -1008,14 +1008,7 @@ fn loop_param(ix: Index, head: BlockId, acc: ValueId) bool {
 
 // Write the output: shortcutting private arms leaves the input's reverse postorder valid, minus
 // those arms.
-fn (s: mut Select)->write(
-    g: Graph,
-    p: mut Payloads,
-    ix: Index,
-    inputs: u32,
-    floats: bool,
-    out: mut Graph,
-) {
+fn (s: mut Select)->write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out: mut Graph) {
     let target: Graph = mem::replace(mut out, Graph.new(g.width))
     var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
     for b in ix.rpo() {
@@ -1033,7 +1026,7 @@ fn (s: mut Select)->write(
         s.write_insts(g, mut p, mut w, b)
         let action: SelectAction = s.edits[usize(b.index)].action
         match action {
-            SelectAction.Pair => write_pair(g, mut p, ix, mut w, b, action.to, floats)
+            SelectAction.Pair => write_pair(g, mut p, mut w, b, action.to)
             SelectAction.Keep => w->end(mut p, g.term_at(b), [])
             SelectAction.Choice => {
                 let v: ValueId = s.write_select(g, mut p, ix, mut w, b, action.choice.lane)
@@ -1061,18 +1054,8 @@ fn pair_values(g: Graph, p: Payloads, b: BlockId) [2]ValueId {
     }
 }
 
-// With `floats`, a target chooses a float by a comparison of floats in one step if nothing else
-// reads the comparison. The score then gets one of its own: the next turn waits for the score, not
-// for the index, and a shared bool would go through a register first.
-fn write_pair(
-    g: Graph,
-    p: mut Payloads,
-    ix: Index,
-    w: mut core::Rewriter,
-    b: BlockId,
-    to: BlockId,
-    floats: bool,
-) {
+// Keep one comparison: adjacent selects can both read its flags.
+fn write_pair(g: Graph, p: mut Payloads, w: mut core::Rewriter, b: BlockId, to: BlockId) {
     let branch: Term = g.term_at(b)
     match branch {
         Term.Branch => {
@@ -1080,23 +1063,10 @@ fn write_pair(
             let no: [2]ValueId = pair_values(g, p, branch.no)
             let cond: ValueId = w.m.value(branch.cond)
             var args: [2]ValueId = [cond, cond]
-            let made: ?Op = ix.op(g, branch.cond)
             for i in 0..<2 {
-                let lane: Lane = g.lane(yes[i])
-                var by: ValueId = cond
-                if floats && lane.is_float() {
-                    match made {
-                        Op.Compare => {
-                            if g.lane(made.pair[0]).is_float() {
-                                by = w.g->emit(Lane.Bool, p->map_op(made, w.m))
-                            }
-                        }
-                        null, _ => {}
-                    }
-                }
                 args[i] = w.g->emit(
-                    lane,
-                    Op.Select{ cond: by, yes: w.m.value(yes[i]), no: w.m.value(no[i]) },
+                    g.lane(yes[i]),
+                    Op.Select{ cond: cond, yes: w.m.value(yes[i]), no: w.m.value(no[i]) },
                 )
             }
             w.g->end(Term.Jump{ to: w.m.block(to), args: p->add_values(args) })
