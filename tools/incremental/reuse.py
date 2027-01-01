@@ -1117,6 +1117,18 @@ def elsewhere():
                    least_built=False)  # what a dependency's path tells is part of what each body of its user rests on
 
 
+def dependency_import():
+    """A dependency's unreached errors are hidden, but a missing import is a file error."""
+    source = 'lib/src/lib.kova'
+    files = {'kova.toml': holes.TOML.format('app') + '\n[deps]\nlib = { path = "lib" }\n', 'src/main.kova': 'fn main() {}\n',
+             'lib/kova.toml': holes.TOML.format('lib'), 'lib/js.js': '/** @returns {number} */\nexport function count() { return 3; }\n',
+             source: 'import js\n\npub fn made() f64 {\n    return js::count()\n}\n'}
+    missing = replaced(files, (source, 'import js\n\n', ''), (source, 'made', 'another'))
+    return Program('dependency import', files, [Edit('an uncalled function loses its import', missing, says=('missing-import',)),
+                                                 Edit('an invalid file name', files | {'src/Bad.kova': 'fn bad() {}\n'}, says=('file-name',))],
+                   targets=dict.fromkeys(COMMANDS, '.'))
+
+
 def elsewhere_with_c():
     """One package with C in two worktrees: C spells a type with no name by the path of its header."""
     files = {
@@ -1766,6 +1778,7 @@ def written(kova, commands=('check',), **_):
     yield from kit(kova)
     yield dispatch()
     yield elsewhere()
+    yield dependency_import()
     yield from elsewhere_with_c()
     yield from ways_to_headers()
     yield keyed()
@@ -2605,7 +2618,11 @@ def itself(kova, work):
 def arriving(kova, only, work, **_):
     """Each case, after the same without what one of its files has: that all of a message's file is new, whatever it is, is no
     reason to check everything."""
-    return cases(kova, None, work, blank=True)
+    # A failure while filling names the program (case path), an edit names the arrival (case: path arrives).
+    case = only.partition(' ')[0].removesuffix(':') if only else None
+    for program in cases(kova, case, work, blank=True):
+        if only == case or picked(program, only):
+            yield program
 
 
 def some(named, seed, n):
