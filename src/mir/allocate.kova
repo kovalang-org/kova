@@ -311,6 +311,8 @@ struct Scan {
     crossings: List<u32>,
     // By value: its reads outside its block (fast mode).
     far: List<u32>,
+    // Only these counts are live. Visit the set in value order for ties and slot numbering.
+    counted: List<u64>,
     save_slot: List<u32>,
     // By slot: whether an edit loads it.
     loaded: List<bool>,
@@ -897,14 +899,23 @@ const WORTH_SAVING: u32 = 3
 // else a slot. The registers taken.
 fn (s: mut Scan)->keep_across(m: Input, b: Body) u64 {
     fit(mut s.far, b.nv, 0)
-    paint(mut s.far[0..<b.nv], 0)
+    let words: usize = (b.nv + 63) >> 6
+    fit(mut s.counted, words, 0)
+    paint(mut s.counted[0..<words], 0)
     // A C call that returns a record pins a preserved register to its address.
     var fixed: u64 = 0
     for i in m.rows[0..<b.ni] {
         fixed |= i.clobbers | i.fixed_def()
         for u in m.uses(i.src) {
-            if s.info[usize(u.value)].block != i.block {
-                s.far[usize(u.value)] += 1
+            let v = usize(u.value)
+            if s.info[v].block != i.block && !s.info[v].remat {
+                let bit: u64 = 1 << u64(v & 63)
+                if (s.counted[v >> 6] & bit) == 0 {
+                    s.counted[v >> 6] |= bit
+                    s.far[v] = 1
+                } else {
+                    s.far[v] += 1
+                }
             }
             if u.fixed != NO_PREG {
                 fixed |= reg_bit(u.fixed)
@@ -914,21 +925,24 @@ fn (s: mut Scan)->keep_across(m: Input, b: Body) u64 {
     let open: u64 = b.pool & ~b.clobbers & ~fixed
     var best = [KEPT_ACROSS]u32.filled(NONE)
     var most = [KEPT_ACROSS]u32.filled(WORTH_SAVING)
-    for v in 0..<b.nv {
-        let n: u32 = s.far[v]
-        if (
-            n <= most[KEPT_ACROSS - 1] || s.info[v].remat || (b.banks[usize(m.bank[v])] & open) == 0
-        ) {
-            continue
+    for word in 0..<words {
+        var bits: u64 = s.counted[word]
+        for bits != 0 {
+            let v: usize = (word << 6) + usize(low_bit(bits))
+            bits &= bits - 1
+            let n: u32 = s.far[v]
+            if n <= most[KEPT_ACROSS - 1] || (b.banks[usize(m.bank[v])] & open) == 0 {
+                continue
+            }
+            var at: usize = KEPT_ACROSS - 1
+            for at != 0 && most[at - 1] < n {
+                most[at] = most[at - 1]
+                best[at] = best[at - 1]
+                at -= 1
+            }
+            most[at] = n
+            best[at] = u32(v)
         }
-        var at: usize = KEPT_ACROSS - 1
-        for at != 0 && most[at - 1] < n {
-            most[at] = most[at - 1]
-            best[at] = best[at - 1]
-            at -= 1
-        }
-        most[at] = n
-        best[at] = u32(v)
     }
     var taken: u64 = 0
     for v in best {
@@ -943,9 +957,14 @@ fn (s: mut Scan)->keep_across(m: Input, b: Body) u64 {
         taken |= reg_bit(r)
         s.info[usize(v)].reg = r
     }
-    for v in 0..<b.nv {
-        if s.far[v] != 0 && s.info[v].reg == NO_PREG && !s.info[v].remat {
-            s->spill(u32(v))
+    for word in 0..<words {
+        var bits: u64 = s.counted[word]
+        for bits != 0 {
+            let v: usize = (word << 6) + usize(low_bit(bits))
+            bits &= bits - 1
+            if s.info[v].reg == NO_PREG {
+                s->spill(u32(v))
+            }
         }
     }
     for ps in m.params[0..<b.nb] {
@@ -1119,6 +1138,90 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             }
         }
         let operands: []Use = m.uses(i.src)
+        // Away from block entry a plain read can always wait for a register to be reclaimed. With
+        // no pins or clobbers and an assigned result, there is nothing to move out of the way and
+        // no need to plan the inputs twice.
+        if (
+            !full
+            && !first
+            && i.clobbers == 0
+            && i.fixed == NO_PREG
+            && i.kind != JUMP
+            && !(b.two_address && i.reuses_first())
+        ) {
+            var pins = false
+            for u in operands {
+                if u.fixed != NO_PREG {
+                    pins = true
+                    break
+                }
+            }
+            if !pins && (i.dst == NONE || s.info[usize(i.dst)].reg != NO_PREG) {
+                let start: usize = s.edits.len()
+                var result: u8 = NO_PREG
+                var reserved: u64 = 0
+                if i.dst != NONE {
+                    result = s.info[usize(i.dst)].reg
+                    reserved = reg_bit(result)
+                    s.written |= reserved
+                    if (z.active & reserved) != 0 {
+                        s.info[usize(i.dst)].reg = NO_PREG
+                        z.active &= ~reserved
+                    }
+                }
+                z.nr = 0
+                for u in operands {
+                    let h: u8 = s.info[usize(u.value)].reg
+                    if h != NO_PREG {
+                        reserved |= reg_bit(h)
+                    }
+                }
+                for j in 0..<operands.len() {
+                    let v: u32 = operands[j].value
+                    let key = usize(v)
+                    let info: Info = s.info[key]
+                    var reg: u8 = info.reg
+                    if reg == NO_PREG {
+                        let bank: u64 = b.banks[usize(m.bank[key])]
+                        if info.block == i.block {
+                            if (
+                                cross_calls
+                                && info.spill == NONE
+                                && s.crossings[n] > s.crossings[usize(info.at) + 1]
+                            ) {
+                                reg = z.preserved(s, bank, reserved)
+                            }
+                            if (
+                                reg == NO_PREG
+                                && info.made != NO_PREG
+                                && (z.pool & bank & ~reserved & ~z.active & reg_bit(info.made)) != 0
+                            ) {
+                                reg = info.made
+                            }
+                        }
+                        if reg == NO_PREG {
+                            reg = z->choose(mut s, bank, reserved)
+                            if reg == NO_PREG {
+                                return false
+                            }
+                        }
+                        z->bind(mut s, v, reg)
+                        reserved |= reg_bit(reg)
+                    }
+                    s.uses[usize(i.src.start) + j] = reg
+                }
+                if i.dst != NONE && s.info[usize(i.dst)].spill != NONE {
+                    s->add(EditKind.Spill, result, s.info[usize(i.dst)].spill)
+                }
+                z.restore(mut s)
+                s.points[n] = Point{
+                    before: Span{ start: u32(start), size: 0 },
+                    after: Span{ start: u32(start), size: u32(s.edits.len() - start) },
+                    def: result,
+                }
+                continue
+            }
+        }
         if i.kind != OTHER || i.fixed == NO_PREG || operands.len() != 0 || i.clobbers != 0 {
             z.arriving = 0
         }
@@ -1456,6 +1559,7 @@ fn Scan.new() Scan {
         edits: List<Edit>.new(),
         crossings: List<u32>.new(),
         far: List<u32>.new(),
+        counted: List<u64>.new(),
         save_slot: List<u32>.new(),
         loaded: List<bool>.new(),
         depth: List<u8>.new(),
@@ -1472,6 +1576,7 @@ fn (x: mut Scan)->retain(r: mut Retain) {
     keep_pushed(mut x.edits, 12, 0, mut r)
     keep(mut x.crossings, 4, mut r)
     keep(mut x.far, 4, mut r)
+    keep(mut x.counted, 8, mut r)
     keep(mut x.save_slot, 4, mut r)
     keep(mut x.loaded, 1, mut r)
     keep(mut x.depth, 1, mut r)
