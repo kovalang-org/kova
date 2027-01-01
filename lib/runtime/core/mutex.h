@@ -1,6 +1,7 @@
 // The sleep of a lock of `std` (`std::Mutex`, `std::ReadWriteMutex`): wait for
 // a change to one of the lock's 32-bit words (`futex.h`).
 
+#ifndef KOVA_CPU_FIBERS
 // Give up the CPU slot while sleeping on the native slow path so another task can run.
 static void kova_futex_sleep(uint32_t *word, uint32_t expected) {
     kova_park_check();
@@ -8,6 +9,7 @@ static void kova_futex_sleep(uint32_t *word, uint32_t expected) {
     kova_sys_address_wait(word, expected);
     kova_cpu_resume(cpu);
 }
+#endif
 
 #ifdef KOVA_TASKS_SUSPEND
 // New arrivals must not hide older sleepers. The word still decides who gets the lock;
@@ -43,10 +45,12 @@ static void kova_word_unlink(struct kova_word_waits *b, struct kova_word_wait *s
 }
 
 static void kova_futex_wait(uint32_t *word, uint32_t expected, const char *at) {
+#ifndef KOVA_CPU_FIBERS
     if (kova_io_group == NULL) {
         kova_futex_sleep(word, expected);
         return;
     }
+#endif
     struct kova_word_waits *b = kova_word_bucket(word);
     kova_word_lock_take(&b->lock);
     if (__atomic_load_n(word, __ATOMIC_RELAXED) == expected) {
@@ -65,7 +69,7 @@ static void kova_futex_wake(uint32_t *word, int n) {
     struct kova_word_waits *b = kova_word_bucket(word);
     struct kova_thread_state *state = kova_word_lock_take(&b->lock);
     struct kova_word_wait *s = b->first;
-#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
+#if !defined(KOVA_SYS_THREAD_NEVER_SLEEPS) && !defined(KOVA_CPU_FIBERS)
     // Give a kernel sleeper one chance before each suspended contender.
     // Neither kind can then keep the other asleep. Drop the bucket for
     // the syscall: even the head may be gone when we get it back.
@@ -85,7 +89,9 @@ static void kova_futex_wake(uint32_t *word, int n) {
         n--;
     }
     kova_word_lock_drop_on(&b->lock, state);
+#ifndef KOVA_CPU_FIBERS
     if (n != 0) kova_sys_address_wake(word, n);
+#endif
 }
 #else
 #define kova_futex_wait(word, expected, at) kova_futex_sleep((word), (expected))
@@ -127,6 +133,9 @@ static void kova_lock_check_world(const struct kova_world *held, uintptr_t owner
 // stacks instead of spinning on a word that cannot change in the meantime.
 static inline uint32_t kova_lock_spin(uint32_t *word) {
 #ifdef KOVA_TASKS_SUSPEND
+#ifdef KOVA_CPU_FIBERS
+    if (kova_cpu_can_park()) return __atomic_load_n(word, __ATOMIC_RELAXED);
+#endif
     if (kova_io_group != NULL) return __atomic_load_n(word, __ATOMIC_RELAXED);
 #endif
     return kova_word_spin(word);

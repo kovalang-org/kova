@@ -15,7 +15,7 @@
 
 // SysV's callee-saved registers and floating-point control state survive the
 // call. Each suspended invocation eventually returns once on its own stack;
-// no suspended stack migrates.
+// only CPU stacks can return on a different thread.
 struct kova_fiber_context {
     uintptr_t sp;
     uintptr_t regs[6];
@@ -87,7 +87,7 @@ static void kova_fiber_swap(struct kova_fiber_context *from, const struct kova_f
 KOVA_FN struct kova_fiber_context kova_fiber_enter(char *bottom, size_t size, void (*entry)(void)) {
     // `ret` enters with %rsp == 8 (mod 16), as if entered by `call`. The entry
     // must switch out on completion, never return or unwind off this stack.
-    void *top = bottom + size; // The mapping and both lengths are page-aligned.
+    void *top = bottom + size; // The entry frame leaves the top 16-byte aligned.
     uintptr_t *sp = (uintptr_t *)top - 2;
     sp[0] = (uintptr_t)entry;
     sp[1] = 0;

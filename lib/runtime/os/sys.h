@@ -512,10 +512,12 @@ KOVA_SYS void kova_io_switch(void);
 // under `wake`'s lock and the waker's.
 KOVA_SYS bool kova_wake_is_local(const struct kova_wait_wake *wake);
 
+#ifndef KOVA_CPU_FIBERS
 // Takes over `kova_thread_go(kova_cpu_worker, t, t->at)`, the start of a thread for the `cpu` task
 // `t`, to make it soon and off the running task's stack; false to have it made at once. On any
 // thread, which may hold the group's lock.
 KOVA_SYS bool kova_io_defer_cpu_start(struct kova_task *t);
+#endif
 // Runs `run(args)`, C that may block, to its end on another thread, the running task suspended
 // meanwhile and `kova_io_c_current` (`core/mutex.h`) naming the locks it holds. False, with nothing
 // run, where the caller is to run it itself, as on a thread whose waits don't suspend. No lock of the

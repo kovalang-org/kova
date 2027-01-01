@@ -1197,6 +1197,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(planned['py-gate'].argv, [*t.batch.UNITTESTS, 'test_test_cli.py'])
         self.assertEqual(planned['py-tools'].argv, [*t.batch.UNITTESTS, 'test_doc_links.py', 'test_private_refs.py'])
         self.assertEqual(steps(diff, only='py-tools')[0]['py-tools'].argv, t.batch.UNITTESTS)
+        self.assertEqual(steps(Diff(('tools/build_runtime.py',)))[0]['py-gate'].argv, t.batch.UNITTESTS)
         unknown = Diff((*diff.paths, 'tools/new.py', 'tools/gate/test_removed.py'))
         for name in ('py-gate', 'py-tools'):
             self.assertEqual(steps(unknown)[0][name].argv, t.batch.UNITTESTS)

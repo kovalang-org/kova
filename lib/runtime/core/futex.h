@@ -104,6 +104,12 @@ static void kova_after_drop(void (*send)(void *), void *arg) {
 }
 
 __attribute__((noinline)) static void kova_wakes_flush(struct kova_pending_wakes *w) {
+#ifdef KOVA_CPU_FIBERS
+    // A stack wake takes the scheduler lock. Its unlock must not send this list again.
+    struct kova_pending_wakes pending = *w;
+    *w = (struct kova_pending_wakes){0};
+    w = &pending;
+#endif
     const size_t n = sizeof w->first / sizeof *w->first;
     for (size_t i = 0; i < w->count; i++) {
         struct kova_due due = i < n ? w->first[i] : w->more[i - n];

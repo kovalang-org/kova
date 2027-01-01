@@ -650,6 +650,8 @@ class Receipts(unittest.TestCase):
                   for suite in ('conformance', 'library', 'stress') for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
         if sys.platform == 'linux':
             passed += [f'runtime passed: {target} suspend_test.c dev' for target in ('host', f'{platform.machine()}-linux-musl')]
+            if platform.machine() == 'x86_64':
+                passed += [f'runtime passed: {target} stress_test.c cpu-stacks' for target in ('host', 'x86_64-linux-musl')]
         passed += [f'runtime passed: {target} absent_test.c dev-threads' for target in conformance.args[1][3:]]
         summary = f'runtime conformance: {len(passed)} passed, 0 built only, 0 failed, 0 not run'
         self.assertEqual(judge(passed + [summary]), [None])

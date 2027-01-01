@@ -28,7 +28,8 @@ last two.
 Each build also runs `lib/runtime/os/library_test.c`, what a library's runtime does otherwise than a
 program's, and one round of the stress suite, `lib/runtime/os/stress_test.c`: tasks that hand
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
-the data visible and wakes its waiter.
+the data visible and wakes its waiter. On Linux x86-64 the stress suite also runs on movable CPU
+stacks, built with Clang as in the static release archive.
 
 On Linux without a sanitizer `lib/runtime/os/linux/suspend_test.c` runs too, once: the stress suite's patterns
 where tasks suspend over a transport of its own, with none of the epoll backend built.
@@ -249,6 +250,10 @@ def remote(args):
     return code
 
 
+def cpu_stacks(target):
+    return target == build_runtime.TARGET or (target == 'host' and sys.platform == 'linux' and platform.machine() == 'x86_64')
+
+
 def suspends(target):
     """Whether `SUSPEND` runs for TARGET."""
     return target in build_runtime.PINS or target == 'host' and sys.platform == 'linux'
@@ -315,7 +320,7 @@ def main(args):
                     not_run += len(BUILDS)
                 continue
             how = runner(target, Path(scratch))
-            each = len(suites) * len(BUILDS) + (seconds is None and 1 + suspends(target))
+            each = len(suites) * len(BUILDS) + cpu_stacks(target) + (seconds is None and 1 + suspends(target))
             label = '' if target == 'host' else target + ' '
             if isinstance(how, str):
                 print(f'{label}not run ({how})')
@@ -334,11 +339,16 @@ def main(args):
                     failed += each
                     continue
             for suite, argv in suites:
-                for name, flags in BUILDS.items():
+                modes = BUILDS
+                if suite == STRESS and cpu_stacks(target):
+                    modes = {**modes, 'cpu-stacks': [*BUILDS['release'], '-DKOVA_CPU_FIBERS=1']}
+                for name, flags in modes.items():
                     exe = str(Path(scratch) / f'{target}-{suite.stem}-{name}')
                     if suite == SUITE and how.prefix and target == 'aarch64-linux-musl':
                         flags = [*flags, '-DKOVA_TEST_QEMU=1']
-                    built = pool.submit(how.compile, *common, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
+                    # The host CC may not support switching stacks (e.g. GCC 12).
+                    compiler = Toolchain(['clang'], [], how.inputs) if name == 'cpu-stacks' and target == 'host' else how
+                    built = pool.submit(compiler.compile, *common, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
                     jobs.append((target, name, how.prefix, exe, suite, argv, built))
             if seconds is None and suspends(target):
                 exe = str(Path(scratch) / f'{target}-{SUSPEND.stem}')

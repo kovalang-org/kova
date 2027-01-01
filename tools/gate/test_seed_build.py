@@ -521,7 +521,10 @@ class NativeBuild(unittest.TestCase):
                   patch.object(runtime.shutil, 'copyfile'), patch.object(runtime, 'check_fiber_tls') as checked):
                 runtime.build_c(dest, self.root / 'obj', self.root, host_linker='ld')
                 commands = [call.args[0] for call in run.call_args_list]
-                checked.assert_any_call(self.root / 'obj/x86_64-linux-musl/runtime-release/object.o')
+                # Only the static x86-64 release for the built-in linker may move CPU stacks.
+                movable = self.root / 'obj/x86_64-linux-musl/runtime-release/object.o'
+                self.assertEqual([cmd[-1] for cmd in commands if '-DKOVA_CPU_FIBERS=1' in cmd], [movable])
+                checked.assert_any_call(movable)
                 for command in commands:
                     if '-fPIC' in command or f'--target={arch}-linux-musl' in command:
                         self.assertLessEqual(flags, set(command))

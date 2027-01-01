@@ -294,8 +294,13 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
     objects = [('heap', 'vendor/mimalloc/src/static.c', 'kova-heap.o', [
         '-O2', '-Ivendor/mimalloc/include', '-DMI_KOVA_LAZY_INIT=1', '-ftls-model=local-exec',
         '-DMI_MALLOC_OVERRIDE', '-DMI_SKIP_COLLECT_ON_EXIT=1', '-DNDEBUG'])]
-    objects += [(name, 'lib/runtime/object.c', f'{name}/object.o', [*base, *variant, '-DKOVA_BUNDLED_HEAP=1'])
-                for name, variant in variants(full)]
+    for name, variant in variants(full):
+        # Only the built-in linker uses this archive. A program with its own C
+        # uses the host object or, when cross-compiling, builds from source.
+        options = [*base, *variant, '-DKOVA_BUNDLED_HEAP=1']
+        if triple == TARGET and name == 'runtime-release':
+            options.append('-DKOVA_CPU_FIBERS=1')
+        objects.append((name, 'lib/runtime/object.c', f'{name}/object.o', options))
     objects += [('std', std / s, Path('std') / s.with_suffix('.o'),
                  [*flags, std / s.parts[0] / f'{s.parts[0]}_names.h']) for s in sources]
     archives = {}

@@ -203,6 +203,9 @@
 #include "os/posix/files.h"
 #include "os/linux/entropy.h"
 #include "os/linux/io_epoll.h"
+#ifdef KOVA_CPU_FIBERS
+#include "os/linux/cpu_fibers.h"
+#endif
 #include "os/linux/io_native.h"
 #include "os/disk.h"
 #include "os/posix/signal.h"

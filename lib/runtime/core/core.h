@@ -43,6 +43,9 @@ struct kova_pending_wakes {
 // such a call: look it up again on the thread that resumes the stack. The
 // native waiter, panic records and the ABI's caller slot have their own storage.
 struct kova_thread_state {
+#ifdef KOVA_CPU_FIBERS
+    struct kova_cpu_stack *cpu_on;
+#endif
     void *task;
     uint64_t root_id;
     struct kova_rw_hold *rw_holds;
@@ -735,6 +738,12 @@ struct kova_stack_room {
 KOVA_LOCAL(struct kova_stack_room, kova_stack_asked)
 #define kova_stack_asked (*kova_stack_asked_here())
 
+#ifdef KOVA_CPU_FIBERS
+// Main can change threads and can run epoll, which evicts the cached room.
+// Only main uses these bounds, saved before it first leaves its thread.
+static struct kova_stack kova_main_bounds;
+#endif
+
 // Notes the stack that holds `at`; false where that is one C switched to itself, or none the
 // system knows.
 __attribute__((noinline, unused)) static bool kova_stack_find(uintptr_t at) {
@@ -746,6 +755,10 @@ __attribute__((noinline, unused)) static bool kova_stack_find(uintptr_t at) {
 #endif
     {
         const struct kova_sys_c_error saved = kova_sys_c_error();
+#ifdef KOVA_CPU_FIBERS
+        if (kova_state_here()->cpu_on != NULL && kova_main_bounds.size != 0) s = kova_main_bounds;
+        else
+#endif
         s = kova_sys_stack();
         kova_sys_c_error_restore(saved);
     }

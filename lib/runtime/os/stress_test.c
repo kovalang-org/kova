@@ -353,18 +353,22 @@ static bool halt_wait(struct job *j) {
     return false;
 }
 
-static void test_halt_parked(bool io) {
+static void halt_parked(bool io, size_t count) {
     halt.seed = round_seed++;
     halt.stop = kova_os_stop_new(here);
     halt.chan = kova_os_chan_new(0, here);
-    for (size_t i = 1; i < STOPPED; i++) kova_os_chan_clone(halt.chan, false, here);
+    for (size_t i = 1; i < count; i++) kova_os_chan_clone(halt.chan, false, here);
     struct kova_group *g = open_group(io);
-    for (size_t i = 0; i < STOPPED; i++) spawn(g, halt_wait, NULL, i);
+    for (size_t i = 0; i < count; i++) spawn(g, halt_wait, NULL, i);
     spawn(g, halt_request, NULL, 0);
     CHECK(!end_group(g));
-    for (size_t i = 0; i < STOPPED; i++) drop_end(halt.chan, false);
+    for (size_t i = 0; i < count; i++) drop_end(halt.chan, false);
     drop_end(halt.chan, true);
     kova_os_stop_drop(halt.stop, here);
+}
+
+static void test_halt_parked(bool io) {
+    halt_parked(io, STOPPED);
 }
 
 // Polled: a task requests stops in turn, each once it has written its record, and pollers
@@ -608,6 +612,96 @@ static void test_rwmutex(bool io) {
     kova_os_rwmutex_free(guarded.mutex, here);
 }
 
+#ifdef KOVA_CPU_FIBERS
+// One slot. The first task parks and its thread runs the second, which
+// wakes the first under the scheduler lock and cannot leave its system
+// wait until the first runs on a different thread. Main cannot help.
+struct migration {
+    struct kova_baton submitted, moved, finished;
+    struct kova_word_lock source;
+    struct kova_waiter *waiting;
+    struct kova_thread_state *thread;
+};
+
+static bool migrate(struct job *j) {
+    struct migration *m = j->test;
+    kova_baton_take(&m->submitted);
+    m->thread = kova_state_here();
+    void *task = kova_task_now;
+    const struct kova_fiber_guard *guard = kova_io_guard;
+    kova_word_lock_take(&m->source);
+    kova_park_notified(&m->source, &m->waiting, NULL, here);
+    kova_word_lock_drop(&m->source);
+    CHECK(kova_state_here() != m->thread);
+    CHECK(task != NULL && task == kova_task_now);
+    CHECK(guard != NULL && guard == kova_io_guard);
+    sigset_t mask;
+    CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    CHECK(!sigismember(&mask, SIGSEGV));
+    CHECK(kova_stack_left((uintptr_t)&task) > KOVA_STACK_SIZE / 2);
+    stack_t alt;
+    CHECK(sigaltstack(NULL, &alt) == 0 && !(alt.ss_flags & SS_DISABLE));
+    kova_baton_give(&m->moved);
+    return false;
+}
+
+static bool block_carrier(struct job *j) {
+    struct migration *m = j->test;
+    struct kova_cpu_slots *cpu = kova_cpu_slot;
+    kova_word_lock_take(&m->source);
+    CHECK(kova_state_here() == m->thread);
+    kova_word_lock_take(&cpu->lock);
+    kova_notify(m->waiting);
+    kova_word_lock_drop(&cpu->lock);
+    kova_word_lock_drop(&m->source);
+    // As on the signal service thread, a new carrier inherits a blocked
+    // fault signal unless it restores the program's mask before running.
+    sigset_t all, prior;
+    sigfillset(&all);
+    CHECK(pthread_sigmask(SIG_SETMASK, &all, &prior) == 0);
+    kova_cpu_pause();
+    CHECK(pthread_sigmask(SIG_SETMASK, &prior, NULL) == 0);
+    kova_baton_take(&m->moved);
+    kova_cpu_resume(cpu);
+    kova_baton_give(&m->finished);
+    return false;
+}
+
+// A delayed stop can gain a deadline after the stack wait is chosen
+// but before it subscribes. No request remains to wake this stack.
+static void test_grace_before_subscription(void) {
+    struct kova_stop base = {.until = UINT64_MAX};
+    struct kova_stop delayed = {.after = &base, .grace = UINT64_C(60000000000), .due = KOVA_CANCELLED};
+    CHECK(kova_stop_until(&delayed) == UINT64_MAX);
+    struct kova_waiter me = {.stack = kova_cpu_on, .note = KOVA_NOTE_IDLE};
+    kova_stop_cancel(&base, KOVA_CANCELLED, NULL);
+    struct kova_word_lock lock = KOVA_WORD_LOCK_INIT;
+    struct kova_waiter *waiting = NULL;
+    kova_word_lock_take(&lock);
+    kova_park_source(&lock, &waiting, &me, &delayed, kova_cpu_park_source, here);
+    kova_word_lock_drop(&lock);
+    CHECK(waiting == NULL && delayed.waits == NULL && kova_stop_until(&delayed) != UINT64_MAX);
+}
+
+static void test_migration(void) {
+    struct migration m = {0};
+    struct kova_cpu_slots *cpu = kova_cpu_current();
+    cpu->limit = 1; // Before the first worker starts.
+    struct kova_group *g = open_group(false);
+    spawn(g, migrate, &m, 0);
+    spawn(g, block_carrier, &m, 0);
+    kova_baton_give(&m.submitted);
+    kova_baton_take(&m.finished);
+    CHECK(!end_group(g));
+    // Still one slot. Every receiver must park before the last task can
+    // request the stop. The whole wake list is sent after the lock drops.
+    halt_parked(false, 2048);
+    kova_word_lock_take(&cpu->lock);
+    cpu->limit = kova_usable_cpus();
+    kova_word_lock_drop(&cpu->lock);
+}
+#endif
+
 // ── The run ──────────────────────────────────────────────────────────────────────────────────
 static const struct {
     const char *name;
@@ -631,6 +725,10 @@ static const struct {
 
 int main(int argc, char **argv) {
     kova_start();
+#ifdef KOVA_CPU_FIBERS
+    test_migration();
+    test_grace_before_subscription();
+#endif
     const double seconds = argc > 1 ? atof(argv[1]) : 2;
     const uint64_t start = kova_sys_monotonic();
     const uint64_t until = start + (uint64_t)(seconds * 1e9);

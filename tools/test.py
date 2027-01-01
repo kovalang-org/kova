@@ -275,7 +275,7 @@ ROUTES = (
           gate=frozenset({'runtime-conformance'})),
     # The tables two of the tools' tests check: the arm64 encoder's and the C ABI's, whose test also reads Clang's.
     Route('arm64 instruction vectors and C ABI tables', r'src/abi/(?:arm_encode\.test\.kova$|testdata/)', python=('tools',)),
-    Route('gate tools', r'tools/(?:gate/.*|test)\.py$', python=('tools/gate',)),
+    Route('gate tools', r'tools/(?:gate/.*|test|build_runtime)\.py$', python=('tools/gate',)),
     Route('tools', r'tools/(?!gate/|selfhost/|soundness/|test\.py$).*\.py$', python=('tools',)),
     # Git hooks are Python scripts without the suffix; tools/test_private_refs.py runs them.
     Route('git hooks', r'tools/hooks/', python=('tools',)),

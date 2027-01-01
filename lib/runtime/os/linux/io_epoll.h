@@ -25,8 +25,10 @@ struct kova_io_worker {
     struct kova_task *first, *last;
     size_t load, queued;
 
+#ifndef KOVA_CPU_FIBERS
     // Reserved CPU starts from this worker's current fiber; only it sees them.
     struct kova_task *cpu_first, *cpu_last;
+#endif
     struct kova_fiber_context native;
     struct kova_io_wait *parked;
     struct kova_io_heap timers, ready;
@@ -163,7 +165,7 @@ static void kova_io_enqueue(struct kova_task *t, const char *at) {
     kova_word_lock_drop(&pool->lock);
 }
 
-// A `cpu` block's tasks run on threads, where its join helps (`kova_cpu_help`); an `io` task has a fiber.
+// An epoll worker never helps a CPU join: a computation could stall its I/O tasks.
 static inline struct kova_task *kova_io_help(struct kova_group *g) {
     (void)g;
     return NULL;
@@ -188,15 +190,18 @@ static void kova_io_cache_stack(struct kova_io_worker *w, void *mapping) {
     }
 }
 
-// A fiber's stack is a thread's (`KOVA_STACK_SIZE`), as a #c(never_blocks) body calls C on
-// it directly, above a guard page; the anonymous mapping is backed only as touched.
-static char *kova_io_stack(struct kova_io_worker *w, const char *at) {
-    if (w->stack_count != 0) return w->stacks[--w->stack_count];
-    const size_t len = w->page + KOVA_STACK_SIZE;
+// Both CPU and I/O stacks grow down towards a guard page.
+static char *kova_fiber_map(size_t page, const char *at) {
+    const size_t len = page + KOVA_STACK_SIZE;
     char *stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-    if (stack == MAP_FAILED || mprotect(stack, w->page, PROT_NONE) != 0)
+    if (stack == MAP_FAILED || mprotect(stack, page, PROT_NONE) != 0)
         kova_panic("can't make a guarded internal fiber stack", at);
     return stack;
+}
+
+static char *kova_io_stack(struct kova_io_worker *w, const char *at) {
+    if (w->stack_count != 0) return w->stacks[--w->stack_count];
+    return kova_fiber_map(w->page, at);
 }
 
 #ifdef KOVA_TRACE
@@ -378,6 +383,7 @@ static void *kova_io_hold_watch(void *arg) {
 }
 #endif
 
+#ifndef KOVA_CPU_FIBERS
 // Retain the reserved slot, but leave thread supply (which may have to create
 // a pthread) to the dispatcher. Spawn and any group locks stay on the fiber.
 static bool kova_io_defer_cpu_start(struct kova_task *t) {
@@ -389,6 +395,7 @@ static bool kova_io_defer_cpu_start(struct kova_task *t) {
     w->cpu_last = t;
     return true;
 }
+#endif
 
 #if __has_feature(thread_sanitizer)
 // ThreadSanitizer runs a signal handler at once only on a thread blocked in a call it
@@ -440,6 +447,7 @@ static void kova_io_run(struct kova_io_fiber *f) {
     state->io_current = NULL;
     kova_io_restore_state(state, root);
     struct kova_io_worker *w = f->owner;
+#ifndef KOVA_CPU_FIBERS
     if (w->cpu_first != NULL) {
         // The fiber closed its watchdog turn before swapping back here.
         struct kova_task *t = w->cpu_first;
@@ -451,6 +459,7 @@ static void kova_io_run(struct kova_io_fiber *f) {
             t = next;
         } while (t != NULL);
     }
+#endif
     if (!f->done) return; // Parked; its stack and stop chain are still live.
 
 #if __has_feature(thread_sanitizer)

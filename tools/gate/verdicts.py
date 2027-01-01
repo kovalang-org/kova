@@ -189,13 +189,14 @@ def source_fuzz(lines, start, count):
 
 
 def runtime_conformance(targets, lines):
-    from runtime_conformance import suspends
+    from runtime_conformance import cpu_stacks, suspends
 
     builds = [(suite, mode) for suite in ('conformance_test.c', 'library_test.c', 'stress_test.c')
               for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
     builds.append(('absent_test.c', 'dev-threads'))
     expected = [f'runtime passed: {target} {suite} {mode}' for target in targets for suite, mode in builds]
     expected += [f'runtime passed: {target} suspend_test.c dev' for target in targets if suspends(target)]
+    expected += [f'runtime passed: {target} stress_test.c cpu-stacks' for target in targets if cpu_stacks(target)]
     passed = [line.strip() for line in lines if line.strip().startswith('runtime passed:')]
     summary = f'runtime conformance: {len(expected)} passed, 0 built only, 0 failed, 0 not run'
     return completed('runtime builds', expected, passed) + [require(lines, summary, candidates='runtime conformance:')]

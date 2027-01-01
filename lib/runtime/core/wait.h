@@ -30,13 +30,17 @@ enum { KOVA_NOTE_WAKEUP, KOVA_NOTE_IDLE, KOVA_NOTE_PARKED, KOVA_NOTE_READY };
 struct kova_waiter {
     // Made at the first wait that needs it.
     struct kova_sys_wakeup wakeup;
-    // KOVA_NOTE_WAKEUP outside a native source-only subscription. Relaxed throughout: it carries no
+    // KOVA_NOTE_WAKEUP outside a native source-only subscription. Relaxed for a native thread: it carries no
     // data, which the source's lock publishes; a publisher reads it under the lock the waiter
     // subscribed under, after the waiter set it IDLE, and the exchange and compare-exchange,
     // in one order on the word, decide whether the waiter sleeps and is woken.
     _Alignas(4) uint32_t note;
     const struct kova_stop *stop;
     struct kova_wait_links links;
+#ifdef KOVA_CPU_FIBERS
+    // A movable stack also publishes its saved frames through note.
+    struct kova_cpu_stack *stack;
+#endif
 #ifdef KOVA_TASKS_SUSPEND
     struct kova_wait_wake *owner; // NULL for the native thread waiter.
     // Under owner->lock. The source may still hold a subscription after
@@ -126,7 +130,21 @@ static void kova_wake_retire(struct kova_waiter *w) {
 // stays, and a stop after it adds nothing. A deadline that comes first retires the
 // wait, which unlinks it under this lock: a wake then does nothing, and a post
 // already made costs the worker one pass that finds nothing.
+#ifdef KOVA_CPU_FIBERS
+#define kova_cpu_on (kova_state_here()->cpu_on)
+static bool kova_cpu_can_park(void);
+static void kova_cpu_wake_stack(void *stack);
+static bool kova_cpu_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at);
+#endif
 static void kova_wake(struct kova_waiter *w, bool source) {
+#ifdef KOVA_CPU_FIBERS
+    if (w->stack != NULL) {
+        // Acquire the saved frames before publishing them to another thread.
+        if (__atomic_exchange_n(&w->note, KOVA_NOTE_READY, __ATOMIC_ACQ_REL) == KOVA_NOTE_PARKED)
+            kova_after_drop(kova_cpu_wake_stack, w->stack);
+        return;
+    }
+#endif
 #ifdef KOVA_TASKS_SUSPEND
     struct kova_wait_wake *owner = w->owner;
     if (owner != NULL) {
@@ -306,6 +324,15 @@ static bool kova_park_note_source(struct kova_waiter *me, const struct kova_stop
 
 // `kova_park_source` on this thread's transport. For sources and stops only;
 // waits for the OS go through `kova_wait_on`.
+__attribute__((unused)) static void kova_park_thread(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
+    struct kova_waiter *me = &kova_me;
+    // A notification from here on sets the word, not the wakeup.
+    __atomic_store_n(&me->note, KOVA_NOTE_IDLE, __ATOMIC_RELAXED);
+    kova_park_source(lock, subscription, me, stop, kova_park_note_source, at);
+    // Neither the source nor a stop publisher can still be using the word.
+    __atomic_store_n(&me->note, KOVA_NOTE_WAKEUP, __ATOMIC_RELAXED);
+}
+
 __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
 #ifdef KOVA_TASKS_SUSPEND
     if (kova_io_group != NULL) {
@@ -313,12 +340,10 @@ __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lo
         return;
     }
 #endif
-    struct kova_waiter *me = &kova_me;
-    // A notification from here on sets the word, not the wakeup.
-    __atomic_store_n(&me->note, KOVA_NOTE_IDLE, __ATOMIC_RELAXED);
-    kova_park_source(lock, subscription, me, stop, kova_park_note_source, at);
-    // Neither the source nor a stop publisher can still be using the word.
-    __atomic_store_n(&me->note, KOVA_NOTE_WAKEUP, __ATOMIC_RELAXED);
+#ifdef KOVA_CPU_FIBERS
+    if (kova_cpu_park_notified(lock, subscription, stop, at)) return;
+#endif
+    kova_park_thread(lock, subscription, stop, at);
 }
 
 // A source with several concurrent waiters. A key distinguishes predicates
