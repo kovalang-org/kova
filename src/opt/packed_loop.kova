@@ -1,0 +1,497 @@
+//! Integer reductions and in-place addition. Commit a block only when every scalar operation would
+//! succeed, otherwise leave it and the tail to the original loop.
+
+import kova_compiler::core
+
+// The ordinary screen needs an overflow check in block order. A splice can put the latch before it,
+// and a wrapping reduction needs no check at all.
+pub fn packed_candidate(g: core::Graph) bool {
+    if g.readable.len() == 0 {
+        return false
+    }
+    for b in g.block_rows() {
+        if b.params.count == 0 || b.params.count > 2 {
+            continue
+        }
+        let term: ?Term = b.term
+        match term {
+            Term.Branch => {
+                if trip_test(g, b, term.cond) != null {
+                    return true
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
+
+struct PackedLoop {
+    base: ValueId,
+    item: Lane,
+    total: Lane,
+    kind: PackOp,
+    checked: bool,
+    // A map adds this scalar in place. A reduction adds to the other header parameter.
+    scalar: ?ValueId,
+    literal: ?u64,
+}
+
+fn (a: PackedLoop).vectors() u32 {
+    if a.scalar != null || a.item != a.total {
+        return 2
+    }
+    if a.kind != PackOp.Add {
+        return 8
+    }
+    if a.item.fixed_bytes() < 4 {
+        return 1
+    }
+    return 16
+}
+
+fn PackedLoop.minimum() u64 {
+    return 128
+}
+
+fn (a: PackedLoop).factor() u32 {
+    return a.vectors() * 16 / a.item.fixed_bytes()
+}
+
+fn available_before(ix: Index, v: ValueId, pre: BlockId) bool {
+    let d: ?Def = ix.definition(v)
+    return d == null || ix.dominates(d.block, pre)
+}
+
+fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?PackedLoop {
+    let head: core::Run<ValueId> = g.basic(l.header).params
+    let counter = ValueId{ index: head.start + l.counter }
+    if g.readable.len() == 0 || head.count > 2 || !g.is_word(g.lane(counter)) {
+        return null
+    }
+    if (ix.constant(g, l.bound) ?? u64.MAX) < PackedLoop.minimum() {
+        return null
+    }
+    var load: ?ValueId = null
+    var address: ?ValueId = null
+    var sum: ?ValueId = null
+    var check: ?Predicate = null
+    for pos, b in u.members {
+        let block: Basic = g.basic(b)
+        if b != l.header && block.params.count != 0 {
+            return null
+        }
+        for row in g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+            let op: Op = row.op
+            match op {
+                Op.Load => {
+                    if b == l.header || load != null || op.disp != 0 {
+                        return null
+                    }
+                    load = row.result
+                    address = op.pointer
+                }
+                Op.Store => {
+                    if (
+                        check == null
+                        || head.count != 1
+                        || address != op.pointer
+                        || op.disp != 0
+                        || sum != null
+                    ) {
+                        return null
+                    }
+                    sum = op.value
+                }
+                Op.Iconst,
+                Op.Compare,
+                Op.Select,
+                Op.PtrAdd,
+                Op.Arithmetic,
+                Op.Convert,
+                Op.NumericConvert => {}
+                _ => return null
+            }
+        }
+        if b == l.header {
+            if u.members[pos + 1] != l.inside {
+                return null
+            }
+            continue
+        }
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Jump => {
+                if b == l.latch {
+                    if head.count == 2 {
+                        sum = p.values(term.args)[usize(1 - l.counter)]
+                    }
+                } else if term.to != u.members[pos + 1] {
+                    return null
+                }
+            }
+            Term.Check => {
+                if !term.fatal || u.member(term.failure) || term.success != u.members[pos + 1] {
+                    return null
+                }
+                if proved_index(l.proved, pos) {
+                    if index_pair(g, p, b)[1] != l.bound {
+                        return null
+                    }
+                } else {
+                    if check != null {
+                        return null
+                    }
+                    check = p.check(term.pred)
+                }
+            }
+            _ => return null
+        }
+    }
+    if load == null || sum == null || address == null {
+        return null
+    }
+    let item: Lane = g.lane(load)
+    let total: Lane = g.lane(sum)
+    if !(item.unsigned() || item.is_signed_int()) || !(total.unsigned() || total.is_signed_int()) {
+        return null
+    }
+    // The address must be the counter's own item. Its arithmetic is not enough: a raw pointer's is
+    // the same, and a check may end the scalar loop before it reaches the next address. Below, a
+    // readable run as long as the loop says that every item can be read.
+    let at: ?Op = ix.op(g, address)
+    let base: ValueId
+    match at {
+        Op.PtrAdd => {
+            base = at.pair[0]
+            let bytes: u64
+            if at.pair[1] == counter {
+                bytes = 1
+            } else {
+                bytes = stride_product(g, ix, at.pair[1], counter) ?? 0
+            }
+            if bytes != u64(item.fixed_bytes()) {
+                return null
+            }
+        }
+        null, _ => return null
+    }
+    let pair: [2]ValueId
+    let kind: PackOp
+    let op: ?Op = ix.op(g, sum)
+    match op {
+        Op.Arithmetic => {
+            pair = op.pair
+            match op.kind {
+                Arithmetic.Add => kind = PackOp.Add
+                Arithmetic.BitAnd => kind = PackOp.BitAnd
+                Arithmetic.BitOr => kind = PackOp.BitOr
+                Arithmetic.BitXor => kind = PackOp.BitXor
+                _ => return null
+            }
+        }
+        Op.Select => {
+            pair = [op.yes, op.no]
+            let cmp: ?Op = ix.op(g, op.cond)
+            match cmp {
+                Op.Compare => {
+                    if cmp.pair != pair && cmp.pair != [op.no, op.yes] {
+                        return null
+                    }
+                    let smaller: bool
+                    match cmp.kind {
+                        Comparison.Lt, Comparison.Le => smaller = true
+                        Comparison.Gt, Comparison.Ge => smaller = false
+                        _ => return null
+                    }
+                    if smaller == (cmp.pair == pair) {
+                        kind = PackOp.Min
+                    } else {
+                        kind = PackOp.Max
+                    }
+                    if !PackOp.Lt.supports(item) {
+                        return null
+                    }
+                }
+                null, _ => return null
+            }
+        }
+        null, _ => return null
+    }
+    match check {
+        Predicate.Fits => {
+            if kind != PackOp.Add || check.kind != Arithmetic.Add || check.pair != pair {
+                return null
+            }
+        }
+        null => {}
+        _ => return null
+    }
+    var scalar: ?ValueId = null
+    var literal: ?u64 = null
+    if head.count == 1 {
+        if item != total || (pair[0] != load && pair[1] != load) {
+            return null
+        }
+        let other: ValueId = pair[usize(pair[0] == load)]
+        literal = ix.constant(g, other)
+        if literal == null && !available_before(ix, other, l.pre) {
+            return null
+        }
+        scalar = other
+    } else {
+        let acc = ValueId{ index: head.start + (1 - l.counter) }
+        if pair[0] != acc && pair[1] != acc {
+            return null
+        }
+        let x: ValueId = pair[usize(pair[0] == acc)]
+        if x != load {
+            if (
+                kind != PackOp.Add
+                || item.fixed_bytes() >= total.fixed_bytes()
+                || (item.is_signed_int() && total.unsigned())
+            ) {
+                return null
+            }
+            let maybe: ?Op = ix.op(g, x)
+            if maybe == null {
+                return null
+            }
+            let extend: Op = maybe
+            match extend {
+                Op.Convert => {
+                    if extend.value != load {
+                        return null
+                    }
+                }
+                Op.NumericConvert => {
+                    if extend.value != load {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+        }
+    }
+    // Last, as it reads the whole body's runs.
+    var known = false
+    for e in g.readable {
+        known = known || (e.base == base && e.count == l.bound && e.stride == item.fixed_bytes())
+    }
+    if !known || !available_before(ix, base, l.pre) {
+        return null
+    }
+    return PackedLoop{
+        base: base,
+        item: item,
+        total: total,
+        kind: kind,
+        checked: check != null,
+        scalar: scalar,
+        literal: literal,
+    }
+}
+
+type PackOp = core::VectorKind
+
+fn packed_op(g: mut Graph, lane: Lane, kind: PackOp, x: ValueId, y: ValueId) ValueId {
+    let result: Lane = kind.result(lane, g.word())
+    return g->emit(result, Op.Vector{ kind: kind, lane: lane, pair: [x, y] })
+}
+
+fn packed_constant(g: mut Graph, lane: Lane, bits: u64) ValueId {
+    let v: ValueId = g->emit(lane, Op.Iconst{ bits: bits })
+    return packed_op(mut g, lane, PackOp.Splat, v, v)
+}
+
+fn below_bits(g: mut Graph, lane: Lane, x: ValueId, limit: u64) ValueId {
+    let bits: ValueId = lane_to_bits(mut g, x, lane)
+    let bound: ValueId = g->emit(unsigned_bytes(lane.fixed_bytes()), Op.Iconst{ bits: limit })
+    return g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [bits, bound] })
+}
+
+// Signed overflow: both signs differ from the result. Unsigned overflow: carry from the top bit.
+// Only that bit of each lane is significant.
+fn map_flags(g: mut Graph, lane: Lane, x: ValueId, y: ValueId, sum: ValueId) ValueId {
+    let flags: ValueId
+    if lane.is_signed_int() {
+        let a: ValueId = packed_op(mut g, lane, PackOp.BitXor, x, sum)
+        let b: ValueId = packed_op(mut g, lane, PackOp.BitXor, y, sum)
+        flags = packed_op(mut g, lane, PackOp.BitAnd, a, b)
+    } else {
+        let both: ValueId = packed_op(mut g, lane, PackOp.BitAnd, x, y)
+        let either: ValueId = packed_op(mut g, lane, PackOp.BitOr, x, y)
+        let carry: ValueId = packed_op(mut g, lane, PackOp.Except, either, sum)
+        flags = packed_op(mut g, lane, PackOp.BitOr, both, carry)
+    }
+    return flags
+}
+
+// The total starts in [-half,half), each signed input in [-half/N,half/N). Unsigned values instead
+// use [0,half) and [0,half/N). Every prefix therefore fits. Biasing makes these unsigned
+// power-of-two tests, so one OR suffices.
+fn (a: PackedLoop).reduce(
+    g: mut Graph,
+    ptr: ValueId,
+    acc: ValueId,
+    count: u32,
+    commit: BlockId,
+    rest: BlockId,
+) ValueId {
+    let lane: Lane = a.total
+    let high: u64 = lane.mask() / 2 + 1
+    let limit: u64 = high / u64(count)
+    var part: core::ValueId = g->read_at(Lane.Vec, ptr, 0)
+    var flags: ?ValueId = null
+    let test_items: bool = a.checked && a.item == lane
+    if a.item == lane {
+        var bias: ?ValueId = null
+        if test_items && lane.is_signed_int() {
+            bias = packed_constant(mut g, lane, limit / 2)
+        }
+        for k in 0..<a.vectors() {
+            var x: ValueId = part
+            if k != 0 {
+                x = g->read_at(Lane.Vec, ptr, k * 16)
+                if a.kind.supports(lane) {
+                    part = packed_op(mut g, lane, a.kind, part, x)
+                } else {
+                    // The baseline has direct min/max only for unsigned bytes and signed halfwords.
+                    // On other comparable lanes select by the comparison mask.
+                    let lt: ValueId = packed_op(mut g, lane, PackOp.Lt, x, part)
+                    let diff: ValueId = packed_op(mut g, lane, PackOp.BitXor, x, part)
+                    let change: ValueId = packed_op(mut g, lane, PackOp.BitAnd, lt, diff)
+                    if a.kind == PackOp.Max {
+                        part = x
+                    }
+                    part = packed_op(mut g, lane, PackOp.BitXor, part, change)
+                }
+            }
+            if test_items {
+                if bias != null {
+                    x = packed_op(mut g, lane, PackOp.Add, x, bias)
+                }
+                if flags == null {
+                    flags = x
+                } else {
+                    flags = packed_op(mut g, lane, PackOp.BitOr, flags, x)
+                }
+            }
+        }
+    }
+    if a.checked {
+        var start: ValueId = acc
+        if lane.is_signed_int() {
+            let bias: core::ValueId = g->emit(lane, Op.Iconst{ bits: high / 2 })
+            start = lane_binary(mut g, lane, Arithmetic.Add, acc, bias)
+        }
+        var fits: ValueId = below_bits(mut g, lane, start, high)
+        if flags != null {
+            let any: ValueId = packed_op(mut g, lane, PackOp.Union, flags, flags)
+            let small: ValueId = below_bits(mut g, lane, any, limit)
+            let no: core::ValueId = g->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+            fits = g->emit(Lane.Bool, Op.Select{ cond: fits, yes: small, no: no })
+        }
+        g->end(Term.Branch{ cond: fits, yes: commit, no: rest })
+    } else {
+        g->end(Term.Jump{ to: commit, args: core::Run<ValueId>{ .. } })
+    }
+    g->begin(commit)
+    if a.kind == PackOp.Add && a.item.fixed_bytes() < 8 {
+        var delta: ValueId = part
+        if a.item != lane {
+            // Even two full vectors of the narrower type fit in half the wider range.
+            let second: core::ValueId = g->read_at(Lane.Vec, ptr, 16)
+            delta = packed_op(mut g, a.item, PackOp.SumBoth, part, second)
+        } else {
+            delta = packed_op(mut g, lane, PackOp.Sum, part, part)
+        }
+        if g.lane(delta) != lane {
+            delta = g->emit(lane, Op.Convert{ value: delta })
+        }
+        return lane_binary(mut g, lane, Arithmetic.Add, acc, delta)
+    }
+    // Fold the remaining partials. Integer sums at 64 bits have no wider vector sum.
+    let slot: core::SlotId = g->add_slot(core::SlotRow{ size: 16, alignment: 16, stored: 0, .. })
+    let tmp: core::ValueId = g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+    g->write_at(tmp, 0, part)
+    var result: ValueId = acc
+    for i in 0..<(16 / lane.fixed_bytes()) {
+        let x: core::ValueId = g->read_at(lane, tmp, i * lane.fixed_bytes())
+        let op: Arithmetic
+        match a.kind {
+            PackOp.Add => op = Arithmetic.Add
+            PackOp.BitAnd => op = Arithmetic.BitAnd
+            PackOp.BitOr => op = Arithmetic.BitOr
+            PackOp.BitXor => op = Arithmetic.BitXor
+            PackOp.Min, PackOp.Max => {
+                var cmp = Comparison.Lt
+                if a.kind == PackOp.Max {
+                    cmp = Comparison.Gt
+                }
+                let take: core::ValueId = g->emit(
+                    Lane.Bool,
+                    Op.Compare{ kind: cmp, pair: [x, result] },
+                )
+                result = g->emit(lane, Op.Select{ cond: take, yes: x, no: result })
+                continue
+            }
+            _ => panic("not an integer reduction")
+        }
+        result = lane_binary(mut g, lane, op, result, x)
+    }
+    return result
+}
+
+fn (a: PackedLoop).write(w: mut core::Rewriter, p: mut Payloads, l: UnrollLoop) {
+    let rest: core::BlockId = w.g->block([])
+    let body: BlockId = w.g->block([])
+    let commit: BlockId = w.g->block([])
+    let first: u32 = w.g.basic(l.blocks_head).params.start
+    let counter = ValueId{ index: first + l.counter }
+    let word: Lane = w.g.word()
+    w.g->begin(l.blocks_head)
+    // The counter starts at zero and advances only by a complete block.
+    let left: ValueId = lane_binary(mut w.g, word, Arithmetic.Sub, w.m.value(l.bound), counter)
+    let by: ValueId = w.g->emit(word, Op.Iconst{ bits: u64(a.factor()) })
+    let more: ValueId = w.g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ge, pair: [left, by] })
+    w.g->end(Term.Branch{ cond: more, yes: body, no: rest })
+    w.g->begin(body)
+    let width: ValueId = w.g->emit(word, Op.Iconst{ bits: u64(a.item.fixed_bytes()) })
+    let offset: ValueId = lane_binary(mut w.g, word, Arithmetic.Mul, counter, width)
+    let ptr: ValueId = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [w.m.value(a.base), offset] })
+    var args: [_]core::Id<core::ValueKey> = [ValueId{ index: first }, ValueId{ index: first + 1 }]
+    let scalar: ?ValueId = a.scalar
+    let n: usize = 1 + usize(scalar == null)
+    if scalar != null {
+        let literal: ?u64 = a.literal
+        let y: ValueId
+        if literal != null {
+            y = w.g->emit(a.item, Op.Iconst{ bits: literal })
+        } else {
+            y = w.m.value(scalar)
+        }
+        let v: ValueId = packed_op(mut w.g, a.item, PackOp.Splat, y, y)
+        let x: core::ValueId = w.g->read_at(Lane.Vec, ptr, 0)
+        let z: core::ValueId = w.g->read_at(Lane.Vec, ptr, 16)
+        let sum: ValueId = packed_op(mut w.g, a.item, PackOp.Add, x, v)
+        let other: ValueId = packed_op(mut w.g, a.item, PackOp.Add, z, v)
+        let low: ValueId = map_flags(mut w.g, a.item, x, v, sum)
+        let high: ValueId = map_flags(mut w.g, a.item, z, v, other)
+        let flags: ValueId = packed_op(mut w.g, a.item, PackOp.BitOr, low, high)
+        let any: ValueId = packed_op(mut w.g, a.item, PackOp.Union, flags, flags)
+        let ok: ValueId = below_bits(mut w.g, a.item, any, a.item.mask() / 2 + 1)
+        w.g->end(Term.Branch{ cond: ok, yes: commit, no: rest })
+        w.g->begin(commit)
+        w.g->write_at(ptr, 0, sum)
+        w.g->write_at(ptr, 16, other)
+    } else {
+        let pos = usize(1 - l.counter)
+        args[pos] = a.reduce(mut w.g, ptr, args[pos], a.factor(), commit, rest)
+    }
+    args[usize(l.counter)] = lane_binary(mut w.g, word, Arithmetic.Add, counter, by)
+    w.g->end(Term.Jump{ to: l.blocks_head, args: p->add_values(args[..<n]) })
+    w.g->begin(rest)
+    let before: [_]core::Id<core::ValueKey> = [ValueId{ index: first }, ValueId{ index: first + 1 }]
+    w.g->end(Term.Jump{ to: l.main, args: p->add_values(before[..<n]) })
+}

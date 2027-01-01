@@ -461,6 +461,13 @@ fn (w: mut BodyLowering)->offset_item(base: ValueId, index: ValueId, stride: u32
     return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
 }
 
+// Wider items never run in lanes.
+fn (w: mut BodyLowering)->note_run(items: ValueId, limit: ValueId, stride: u32) {
+    if stride <= 8 {
+        w.graph.readable->push(ReadableRun{ base: items, count: limit, stride: stride })
+    }
+}
+
 // The address of one checked item, for both reads and assignment destinations. A receipt lets later
 // passes read the item again instead of a copy, so an item in `raw` memory gets none.
 fn (w: mut BodyLowering)->checked_item(
@@ -470,6 +477,7 @@ fn (w: mut BodyLowering)->checked_item(
     index: ValueId,
     loc: checked::Loc,
     raw: bool,
+    readable: bool,
 ) ValueId!LowerFault {
     let count: ?u64 = run.inline_count
     let stride: ?u32 = run.stride
@@ -480,6 +488,9 @@ fn (w: mut BodyLowering)->checked_item(
     let guard: ?BlockId = w->check(b, Predicate.Index{ pair: [index, limit] }, loc)
     let items: ValueId = w->run_items(run, base)
     let pointer: ValueId = w->offset_item(items, index, stride)
+    if readable && !raw {
+        w->note_run(items, limit, stride)
+    }
     if guard != null && !raw {
         let backing: Backing
         if count != null {
@@ -535,6 +546,7 @@ fn (w: mut BodyLowering)->array_item(
                 index,
                 frame.index.loc,
                 raw,
+                plan.note_readable,
             )
             w->remember_pointee(frame.occurrence, pointer)
             let v: Repr
@@ -629,6 +641,7 @@ fn (w: mut BodyLowering)->each_body(
     scope: checked::OccId,
     zero: ValueId,
     width: ?ValueId,
+    readable: bool,
 ) !LowerFault {
     let run: RunLayout = source.layout
     let stride: ?u32 = run.stride
@@ -688,6 +701,9 @@ fn (w: mut BodyLowering)->each_body(
             return LowerFault.BadFacts
         }
         pointer = w->offset_item(items, index, stride)
+        if readable {
+            w->note_run(items, limit, stride)
+        }
         let cell: Cell = w.cells[usize(item)]
         let decl: ?checked::TypeDecl = m.declaration(cell.stored.source)
         in_place = (

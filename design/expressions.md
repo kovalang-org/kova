@@ -176,7 +176,7 @@ Declaring arithmetic grants [no generic constraint](generics.md#interfaces-and-g
 
 ## SIMD vectors
 
-Why they matter more here than in C: the release back end doesn't vectorise or split a loop, and a checked one couldn't be reordered anyway, as a different order panics on different inputs ([Builds](build.md#costs-accepted)); so a checked `i64` sum runs at 3.5× C's time, with `+%` too, and a vector pays one bounds check per load, not one per item. Vectors are how a program, and `std` inside its own functions (`s.index_of`, the `Map`'s groups, UTF-8, hex), opts in to speed.
+A release build can [run some integer loops in lanes](compiler/optimiser.md#unrolled-checked-loops) without changing which item panics. Explicit vectors let a program choose the operations and lane count itself. A vector load pays one bounds check, not one per item. `std` uses vectors for `s.index_of`, the `Map`'s groups, UTF-8 and hex.
 
 - **A fixed list of built-in types, named lane type × count:** `f32x4`, `f32x8`, `f64x2`, `f64x4`, `i8x16`, `i8x32`, `u8x16`, `u8x32`, `i16x8`, `i16x16`, `u16x8`, `u16x16`, `i32x4`, `i32x8`, `u32x4`, `u32x8`, `i64x2`, `i64x4`, `u64x2`, `u64x4`: 128 and 256 bits, the spelling of Rust's portable SIMD and Go's `simd/archsimd`.
 - **The lane count is written, never chosen per target.** A type means the same in every build; `min_cpu` ([Builds](build.md#build-modes-and-checks)) only changes how many registers an `f32x8` takes.

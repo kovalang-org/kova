@@ -241,6 +241,8 @@ struct UnrollLoop {
     blocks: core::Run<BlockId>,
     // Bit k: the fast bound proves the index check in blocks[k]. At most UNROLL_MAX_BLOCKS bits.
     proved: u32,
+    pack: ?PackedLoop = null,
+    blocks_head: BlockId = core::ENTRY,
     // Output IDs.
     main: BlockId = core::ENTRY,
     rest: BlockId = core::ENTRY,
@@ -412,6 +414,7 @@ fn (c: mut UnrollCopy)->write(
 }
 
 pub struct Unroll {
+    pub only_packed: bool = false,
     stride: ?Stride = null,
     loops: List<UnrollLoop> = List<UnrollLoop>.new(),
     loop_blocks: List<BlockId> = List<BlockId>.new(),
@@ -493,6 +496,11 @@ pub fn (u: mut Unroll)->run(
             let l: UnrollLoop = u.loops[at]
             let head: core::Run<ValueId> = g.basic(b).params
             u.loops[at].main = w.g->block_with(g.lane_rows()[usize(head.start)..<head.end()])
+            if l.pack != null {
+                u.loops[at].blocks_head = w.g->block_with(
+                    g.lane_rows()[usize(head.start)..<head.end()],
+                )
+            }
             for k in 0..<u.copies.len() {
                 for i in usize(l.blocks.start)..<l.blocks.end() {
                     let lb: BlockId = u.loop_blocks[i]
@@ -532,7 +540,15 @@ pub fn (u: mut Unroll)->run(
         var bound: ValueId = w.m.value(l.bound)
         let lane: Lane = g.lane(l.bound)
         let known: ?u64 = ix.constant(g, l.bound)
-        if known != null && l.proved == 0 {
+        if l.pack != null {
+            // All lengths agree and a block, like a scalar group, is a multiple of four. Round down
+            // once; no clamping or subtraction in the short loop.
+            let mask: core::ValueId = w.g->emit(
+                lane,
+                Op.Iconst{ bits: lane.mask() - u64(UNROLL_FACTOR - 1) },
+            )
+            u.loops[pre].limit = lane_binary(mut w.g, lane, Arithmetic.BitAnd, bound, mask)
+        } else if known != null && l.proved == 0 {
             let masked: u64 = known & lane.mask()
             let left: u64
             if masked > u64(UNROLL_FACTOR - 1) {
@@ -562,7 +578,26 @@ pub fn (u: mut Unroll)->run(
                 for v in p.values(term.args) {
                     mapped->push(w.m.value(v))
                 }
-                w.g->end(Term.Jump{ to: l.main, args: p->add_values(mapped[0..<mapped.len()]) })
+                var to: BlockId = l.main
+                let pack: ?PackedLoop = l.pack
+                if pack != null {
+                    let large: core::BlockId = w.g->block([])
+                    let small: core::BlockId = w.g->block([])
+                    let minimum: core::ValueId = w.g->emit(
+                        lane,
+                        Op.Iconst{ bits: PackedLoop.minimum() },
+                    )
+                    let enough: core::ValueId = w.g->emit(
+                        Lane.Bool,
+                        Op.Compare{ kind: Comparison.Ge, pair: [bound, minimum] },
+                    )
+                    w.g->end(Term.Branch{ cond: enough, yes: large, no: small })
+                    w.g->begin(small)
+                    w.g->end(Term.Jump{ to: l.main, args: p->add_values(mapped[0..]) })
+                    w.g->begin(large)
+                    to = l.blocks_head
+                }
+                w.g->end(Term.Jump{ to: to, args: p->add_values(mapped[0..<mapped.len()]) })
             }
             _ => panic("a preheader without a jump")
         }
@@ -801,7 +836,8 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         return
     }
     if (
-        u.stride == null
+        !u.only_packed
+        && u.stride == null
         && head.params.count > 1
         && g.is_word(g.lane(counter))
         && ix.constant(g, p.values(entry)[usize(trip.counter)]) == 0
@@ -896,7 +932,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         }
     }
     let total: usize = u.loop_blocks.len() - usize(first)
-    if !checks || total > UNROLL_MAX_BLOCKS || insts > UNROLL_MAX_INSTS {
+    if (!checks && g.readable.len() == 0) || total > UNROLL_MAX_BLOCKS || insts > UNROLL_MAX_INSTS {
         u.loop_blocks->keep_first(usize(first))
         return
     }
@@ -914,6 +950,22 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         proved: proved,
         ..
     }
+    // First what the loop's own blocks say. The receipts are the whole body's: reading them for
+    // each loop that can't qualify would make a function of many loops quadratic to build.
+    var plan: UnrollLoop = l
+    if g.readable.len() != 0 && ix.constant(g, p.values(entry)[usize(trip.counter)]) == 0 {
+        let pack: ?PackedLoop = u.packed_loop(g, p, ix, l)
+        if pack != null {
+            let size: ?core::Range = core::Facts.at(g, p, ix, pre).range(g, p, ix, l.bound)
+            if size == null || !(size.hi < core::Num.of(PackedLoop.minimum())) {
+                plan.pack = pack
+            }
+        }
+    }
+    if plan.pack == null && (!checks || u.only_packed) {
+        u.loop_blocks->keep_first(usize(first))
+        return
+    }
     // A receipt is copied with its check and address, so both are inside or neither is.
     for item in g.item_rows() {
         let at: ?Def = ix.definition(item.pointer)
@@ -922,7 +974,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
             return
         }
     }
-    u.loops->push(l)
+    u.loops->push(plan)
 }
 
 // A scaled row plus the counter advances by one too. Bind later copies to the first sum so their
@@ -991,6 +1043,10 @@ fn (u: mut Unroll)->write_unrolled(
     at: usize,
 ) {
     let l: UnrollLoop = u.loops[at]
+    let pack: ?PackedLoop = l.pack
+    if pack != null {
+        pack.write(mut w, mut p, l)
+    }
     // Each copy reads the main map as it is now: the loop's own values are not bound there yet, and
     // everything else it reads dominates it.
     for k in 0..<u.copies.len() {
