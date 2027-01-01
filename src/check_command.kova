@@ -755,9 +755,7 @@ struct CommandStd {
     // The start of check publication, to measure load before scheduling package C sources.
     package_load: ?host::Budget = null,
     ios: ?IosSlice = null,
-    // Only the attempt which consumes the bytes may use their digests.
-    captured: SeenSources = SeenSources{ .. },
-    digests: Map<usize, store::Key> = Map<usize, store::Key>.new(),
+    captured: Map<usize, diag::SourceText> = Map<usize, diag::SourceText>.new(),
     loaded: bool = false,
     prefix: ?tables::Prefix = null,
     packs: std_assets::InstalledPacks = std_assets::InstalledPacks{ .. },
@@ -1138,8 +1136,10 @@ fn (input: CheckInput).attempt(
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt!tables::RowError {
-    let captured: SeenSources = mem::replace(mut assets.captured, SeenSources{ .. })
-    assets.digests->clear()
+    let captured: Map<usize, diag::SourceText> = mem::replace(
+        mut assets.captured,
+        Map<usize, diag::SourceText>.new(),
+    )
     var inputs: SourceInputs = input.inputs.clone()
     let after_edit: bool = (
         assets.later.known != null || assets.later.plan != null || assets.later.stored.len() != 0
@@ -1173,12 +1173,8 @@ fn (input: CheckInput).attempt(
             io,
         )
     } else {
-        // Only this path takes the receipt's texts in file order. An overlay wins even here.
-        if inputs.opened == null && inputs.replaced.len() == 0 && inputs.rewrites.len() == 0 {
-            assets.digests = own captured.keys
-        }
         read = read_captured(
-            own captured.texts,
+            own captured,
             input.dir,
             input.local.files,
             input.local,
@@ -1202,6 +1198,9 @@ fn (input: CheckInput).attempt(
     var unparsed = List<String>.new()
     for i in 0..<sources.len() {
         sources[i].source_index = i
+        if after_edit || assets.indexes || input.observe_headers {
+            sources[i]->remember_digest()
+        }
         let encoding: ?String = diag::encoding_problem(sources[i].text)
         if encoding != null {
             sources[i]->find_lines()
@@ -1240,13 +1239,6 @@ fn (input: CheckInput).attempt(
             budget = file_budget(sources, [])
         }
     }
-    // Selected positions can have gaps in the catalog. Keep their digests local to this check.
-    let digests: Map<usize, store::Key>
-    if input.roots != null {
-        digests = read.digests
-    } else {
-        digests = assets.digests
-    }
     var plan: ?SlicePlan = mem::replace(mut assets.later.plan, null)
     var code: ?code_store::Store = mem::replace(mut assets.later.code, null)
     var earlier: ?index::Index = mem::replace(mut assets.later.known, null)
@@ -1257,7 +1249,6 @@ fn (input: CheckInput).attempt(
             own stored,
             checker::index_context(asked, sources, []),
             sources,
-            digests,
         )
         if nearest == null {
             assets.later.run = SliceRun{ full: "damaged", .. }
@@ -1281,7 +1272,7 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "the code is damaged")
     }
     if plan == null && earlier != null {
-        plan = SlicePlan.of(own earlier, sources, digests, assets.later.spent, io)
+        plan = SlicePlan.of(own earlier, sources, assets.later.spent, io)
         plan.before = mem::replace(mut assets.later.found, null)
         plan.more = assets.later.more.clone()
         plan.types = !input.skip_format && input.inputs.replaced.len() == 0
@@ -1523,9 +1514,6 @@ fn (input: CheckInput).attempt(
                             ..
                         },
                     )
-                    // Only a full catalog read carries digests from a receipt miss. A slice keeps
-                    // those source indices, but the digest no longer describes this file.
-                    if assets.digests->remove(u.src.source_index) != null {}
                     lexed[i] = own formatted.lexed
                     u.src->take_text(own formatted.src)
                     u.file = own formatted.file
@@ -2154,15 +2142,6 @@ fn (input: CheckInput).attempt(
         cast_checked = cast_checked || units[i].src.cast_checked
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
     }
-    // A whole index has one digest per unit, in the order just moved to `sources`. Receipt
-    // positions are in the catalog instead: selected commands can have gaps in that order.
-    if input.program && !input.tests && !image.slice && assets.index != null {
-        for i, src in sources {
-            if i < input.local.files.len() && input.local.files[i].path == src.name {
-                assets.digests->put(i, index::drafted_digest(assets.index, i))
-            }
-        }
-    }
     if input.collect_types {
         if compare_types && gap == null && can_type(reports.items, before) {
             typed.diagnostics(sources, mut reports)
@@ -2203,7 +2182,6 @@ fn (input: CheckInput).attempt(
                 }
                 // It is of the text with the types, which isn't written.
                 assets.index = null
-                assets.digests->clear()
             } else {
                 typed.diagnostics(sources, mut reports)
             }

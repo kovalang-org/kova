@@ -2429,6 +2429,8 @@ def final_text(kova, root):
 
     def build(text, clean=False):
         main.write_text(text)
+        # Even equal-size edits with the same modification time must miss the receipt.
+        os.utime(main, ns=(1, 1))
         code, out, err = bounded(cmd + (['--no-cache'] if clean else []), cwd=root, env=env)
         assert not code, err
         return out, REPORT.sub('', err), main.read_text(), product.read_bytes()
@@ -2503,7 +2505,8 @@ def final_text(kova, root):
         out, err = proc.communicate(timeout=10)
         assert not proc.returncode, err
     assert main.read_text() == base
-    pair(base)
+    # Check the receipt before a clean build can replace the product.
+    assert build(base) == build(base, True)
 
     # Inferred types can change the file's imports as well as the function body.
     put(src / 'kinds', {'kind.kova': 'pub struct Kind {\n    pub n: u8,\n}\n'})
