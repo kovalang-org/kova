@@ -145,16 +145,19 @@ static void found(void) {
 
 // One step of the instruction: eight bytes, or one.
 #if defined(__x86_64__)
-CRC_TARGET static inline uint32_t step64(uint32_t crc, uint64_t w, bool castagnoli) {
+// crc32q clears the upper half itself. Narrowing and widening between words adds moves.
+typedef uint64_t crc_word;
+CRC_TARGET static inline crc_word step64(crc_word crc, uint64_t w, bool castagnoli) {
     (void)castagnoli;
-    return (uint32_t)_mm_crc32_u64(crc, w);
+    return _mm_crc32_u64(crc, w);
 }
 CRC_TARGET static inline uint32_t step8(uint32_t crc, uint8_t b, bool castagnoli) {
     (void)castagnoli;
     return _mm_crc32_u8(crc, b);
 }
 #else
-CRC_TARGET static inline uint32_t step64(uint32_t crc, uint64_t w, bool castagnoli) {
+typedef uint32_t crc_word;
+CRC_TARGET static inline crc_word step64(crc_word crc, uint64_t w, bool castagnoli) {
     return castagnoli ? __crc32cd(crc, w) : __crc32d(crc, w);
 }
 CRC_TARGET static inline uint32_t step8(uint32_t crc, uint8_t b, bool castagnoli) {
@@ -163,22 +166,23 @@ CRC_TARGET static inline uint32_t step8(uint32_t crc, uint8_t b, bool castagnoli
 #endif
 
 // Blocks of three streams of `len` bytes, while `*n` holds one.
-CRC_TARGET static inline __attribute__((always_inline)) uint32_t blocks(uint32_t crc0, const uint8_t **p, size_t *n, size_t len, const shift_table t, bool castagnoli) {
+CRC_TARGET static inline __attribute__((always_inline)) uint32_t blocks(crc_word crc0, const uint8_t **p, size_t *n, size_t len, const shift_table t, bool castagnoli) {
     while (*n >= 3 * len) {
         const uint8_t *q = *p, *end = *p + len;
-        uint32_t crc1 = 0, crc2 = 0;
+        crc_word crc1 = 0, crc2 = 0;
+#pragma GCC unroll 8
         do {
             crc0 = step64(crc0, load64(q), castagnoli);
             crc1 = step64(crc1, load64(q + len), castagnoli);
             crc2 = step64(crc2, load64(q + 2 * len), castagnoli);
             q += 8;
         } while (q < end);
-        crc0 = shift(t, crc0) ^ crc1;
-        crc0 = shift(t, crc0) ^ crc2;
+        crc0 = shift(t, (uint32_t)crc0) ^ crc1;
+        crc0 = shift(t, (uint32_t)crc0) ^ crc2;
         *p += 3 * len;
         *n -= 3 * len;
     }
-    return crc0;
+    return (uint32_t)crc0;
 }
 
 // The register after the `n` bytes at `p`, all of them by the instruction.
@@ -186,7 +190,7 @@ CRC_TARGET static inline __attribute__((always_inline)) uint32_t streams(uint32_
     for (; n > 0 && ((uintptr_t)p & 7) != 0; p++, n--) crc = step8(crc, *p, castagnoli);
     crc = blocks(crc, &p, &n, LONG, long_t, castagnoli);
     crc = blocks(crc, &p, &n, SHORT, short_t, castagnoli);
-    for (; n >= 8; p += 8, n -= 8) crc = step64(crc, load64(p), castagnoli);
+    for (; n >= 8; p += 8, n -= 8) crc = (uint32_t)step64(crc, load64(p), castagnoli);
     for (; n > 0; p++, n--) crc = step8(crc, *p, castagnoli);
     return crc;
 }
