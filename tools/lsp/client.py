@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import select
 import subprocess
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import unquote, urlsplit
 
 
@@ -197,10 +197,22 @@ def editor(kova, root, watch, **text_capabilities):
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
-        # Workers have their own process groups, but inherit the session.
-        for pid in subprocess.check_output(['ps', '-e', '-o', 'pid=']).split():
-            try:
-                if os.getsid(int(pid)) == process.pid:
-                    raise RuntimeError(f'server left process {int(pid)} behind')
-            except (ProcessLookupError, PermissionError):
-                pass
+        check_session_ended(process.pid)
+
+
+def check_session_ended(session):
+    # Workers have their own groups but inherit the session. Cancellation sends
+    # SIGKILL before the server exits; reaping can finish just afterwards.
+    deadline = monotonic() + 1
+    for pid in map(int, subprocess.check_output(['ps', '-e', '-o', 'pid=']).split()):
+        try:
+            while os.getsid(pid) == session:
+                if monotonic() < deadline:
+                    sleep(.01)
+                    continue
+                info = subprocess.run(['ps', '-p', str(pid), '-o', 'ppid=,stat=,command='],
+                                      stdout=subprocess.PIPE, errors='replace')
+                if os.getsid(pid) == session:
+                    raise RuntimeError(f'server left process {pid} behind (PPID STAT COMMAND): {info.stdout.strip()}')
+        except (ProcessLookupError, PermissionError):
+            pass
