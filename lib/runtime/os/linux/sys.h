@@ -4,9 +4,8 @@
 #define KOVA_LINUX_SYS_H
 
 #if defined(__aarch64__)
-KOVA_SYS bool kova_sys_arm_crc32(void) {
-    // Linux and Android publish HWCAP_CRC32 in bit 7, even with older headers.
-    return (getauxval(AT_HWCAP) & (1u << 7)) != 0;
+KOVA_SYS unsigned kova_sys_arm_features(void) {
+    return (unsigned)getauxval(AT_HWCAP);
 }
 #endif
 

@@ -689,7 +689,7 @@ KOVA_RT void kova_native_group_close(struct kova_group *g) {
 
 // The mask is the entire shared state. Concurrent first calls may race to compute it;
 // publish just one answer, including for a library entered before any Kova startup.
-#if defined(__x86_64__) || (defined(__aarch64__) && !defined(KOVA_SYS_ARM_CRC32_ALWAYS))
+#if defined(__x86_64__) || (defined(__aarch64__) && !defined(KOVA_SYS_ARM_EXTENSIONS_ALWAYS))
 static unsigned cpu_features(void) {
     static unsigned mask;
     unsigned seen = __atomic_load_n(&mask, __ATOMIC_RELAXED);
@@ -698,9 +698,16 @@ static unsigned cpu_features(void) {
 #if defined(__x86_64__)
         unsigned regs[4];
         kova_find_cpuid(1, regs);
-        found = regs[2];
+        // Preserve only the leaf 1 ECX bits we use. Bit 29 here represents SHA
+        // from leaf 7 EBX, not the unrelated F16C bit of leaf 1.
+        found = regs[2] & ~(1u << 29);
+        kova_find_cpuid(0, regs);
+        if (regs[0] >= 7) {
+            kova_find_cpuid(7, regs);
+            found |= regs[1] & (1u << 29);
+        }
 #else
-        if (kova_sys_arm_crc32()) found = 1u << 7;
+        found = kova_sys_arm_features();
 #endif
         const char *baseline = getenv("KOVA_CPU_BASELINE");
         if (baseline && baseline[0] == '1' && !baseline[1]) found = 0;
@@ -736,8 +743,62 @@ KOVA_RT bool kova_native_has_sse42(void) {
 #endif
 }
 
+KOVA_RT bool kova_native_has_ssse3(void) {
+#if defined(__x86_64__)
+    return (cpu_features() & (1u << 9)) != 0;
+#else
+    return false;
+#endif
+}
+
+KOVA_RT bool kova_native_has_sha(void) {
+#if defined(__x86_64__)
+    return (cpu_features() & (1u << 29)) != 0;
+#else
+    return false;
+#endif
+}
+
+KOVA_RT bool kova_native_has_sha2(void) {
+#if defined(__aarch64__) && defined(KOVA_SYS_ARM_EXTENSIONS_ALWAYS)
+    return true;
+#elif defined(__aarch64__)
+    return (cpu_features() & (1u << 6)) != 0;
+#else
+    return false;
+#endif
+}
+
+KOVA_RT bool kova_native_has_aes(void) {
+#if defined(__x86_64__)
+    return (cpu_features() & (1u << 25)) != 0;
+#else
+    return false;
+#endif
+}
+
+KOVA_RT bool kova_native_has_arm_aes(void) {
+#if defined(__aarch64__) && defined(KOVA_SYS_ARM_EXTENSIONS_ALWAYS)
+    return true;
+#elif defined(__aarch64__)
+    return (cpu_features() & (1u << 3)) != 0;
+#else
+    return false;
+#endif
+}
+
+KOVA_RT bool kova_native_has_pmull(void) {
+#if defined(__aarch64__) && defined(KOVA_SYS_ARM_EXTENSIONS_ALWAYS)
+    return true;
+#elif defined(__aarch64__)
+    return (cpu_features() & (1u << 4)) != 0;
+#else
+    return false;
+#endif
+}
+
 KOVA_RT bool kova_native_has_crc32(void) {
-#if defined(__aarch64__) && defined(KOVA_SYS_ARM_CRC32_ALWAYS)
+#if defined(__aarch64__) && defined(KOVA_SYS_ARM_EXTENSIONS_ALWAYS)
     return true;
 #elif defined(__aarch64__)
     return (cpu_features() & (1u << 7)) != 0;

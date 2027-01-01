@@ -3,7 +3,7 @@
 
 import kova_compiler::core
 import kova_compiler::target
-import kova_compiler::abi
+import kova_compiler::checked
 
 // An operation's instruction word for a lane type, as `X86Encoder.vector_op` or
 // `ArmEncoder.vector_op` takes it. `Lt` and `Le` are arm64's `>` and `>=`, whose operands are
@@ -538,6 +538,33 @@ fn (s: Selector).mask_bits(m: mut Func, lane: Lane, x: ValueId, dst: Operand) {
     }
 }
 
+fn (s: Selector).select_instruction(m: mut Func, selector: u8, args: [3]ValueId, dst: Operand) {
+    let row: checked::CpuVector = checked::CPU_VECTORS[usize(selector)]
+    let intel: bool = s.rules.isa == Isa.X8664
+    if (
+        (m.features & row.feature) == 0
+        || intel != (target::feature(row.feature).arch == target::Arch.X8664)
+    ) {
+        panic("CPU instruction outside a marked function")
+    }
+    let op: Op
+    if row.tied {
+        op = Op.VectorReuse{ word: row.word }
+    } else {
+        op = Op.Vector{ word: row.word }
+    }
+    let start = u32(m.operands.len())
+    for i, v in core::instruction_inputs(selector, args) {
+        // SHA256RNDS2 reads its message words from XMM0.
+        if row.xmm0 && i == 2 {
+            m.operands->push(pinned(xmm(0), v))
+        } else {
+            m.operands->push(in_reg(v))
+        }
+    }
+    s.finish(mut m, op, start, dst, 0)
+}
+
 fn (s: Selector).select_vector(
     m: mut Func,
     g: core::Graph,
@@ -548,13 +575,6 @@ fn (s: Selector).select_vector(
 ) {
     let intel: bool = s.rules.isa == Isa.X8664
     match kind {
-        core::VectorKind.Clmul => {
-            if !intel || (m.features & target::PCLMUL) == 0 {
-                panic("PCLMULQDQ outside a marked x86-64 function")
-            }
-            let word: u32 = abi::X86_MAP_3A | X86_IMM | (u32(kind.selector) << 16) | 0x6644
-            s.vector_pair(mut m, word, pair[0], pair[1], dst)
-        }
         core::VectorKind.Splat => s.vector_splat(mut m, g, lane, pair[0], dst)
         core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
         core::VectorKind.First => {

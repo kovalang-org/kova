@@ -1,0 +1,133 @@
+import std::cpu::arm64
+import std::cpu::x86_64
+import std::math
+import std::testing
+
+// FIPS 180-4, section 6.2.2. The caller has already added the constants to the words.
+fn rounds(initial: []u32, wk: []u32) [8]u32 {
+    var s = [8]u32.filled(0)
+    for i in 0..<8 {
+        s[i] = initial[i]
+    }
+    for word in wk {
+        let a: u32 = s[0]
+        let e: u32 = s[4]
+        let big0: u32 = (
+            math::rotate_right(a, 2) ^ math::rotate_right(a, 13) ^ math::rotate_right(a, 22)
+        )
+        let big1: u32 = (
+            math::rotate_right(e, 6) ^ math::rotate_right(e, 11) ^ math::rotate_right(e, 25)
+        )
+        let choose: u32 = (e & s[5]) ^ (~e & s[6])
+        let majority: u32 = (a & s[1]) ^ (a & s[2]) ^ (s[1] & s[2])
+        let t: u32 = s[7] +% big1 +% choose +% word
+        s = [t +% big0 +% majority, a, s[1], s[2], s[3] +% t, e, s[5], s[6]]
+    }
+    return s
+}
+
+fn small0(x: u32) u32 {
+    return math::rotate_right(x, 7) ^ math::rotate_right(x, 18) ^ (x >> 3)
+}
+
+fn small1(x: u32) u32 {
+    return math::rotate_right(x, 17) ^ math::rotate_right(x, 19) ^ (x >> 10)
+}
+
+fn verify(actual: u32x4, expected: []u32) {
+    var got = [4]u32.filled(0)
+    actual.store(mut got)
+    for i in 0..<4 {
+        testing::expect(got[i] == expected[i])
+    }
+}
+
+#cpu(x86_64::sha)
+fn intel(s: []u32, w: []u32, partial: []u32) {
+    let hgdc = u32x4.load([s[7], s[6], s[3], s[2]])
+    let feba = u32x4.load([s[5], s[4], s[1], s[0]])
+    let result: u32x4 = x86_64::sha256rnds2(hgdc, feba, u32x4.load(w[..<4]))
+    let step: u32x4 = x86_64::sha256msg1(u32x4.load(w[..<4]), u32x4.load(w[4..<8]))
+    let sum: u32x4 = u32x4.load([
+        partial[0] +% w[9],
+        partial[1] +% w[10],
+        partial[2] +% w[11],
+        partial[3] +% w[12],
+    ])
+    verify(x86_64::sha256msg2(sum, u32x4.load(w[12..<16])), w[16..])
+    verify(step, partial)
+    let r: [8]u32 = rounds(s, w[..<2])
+    verify(result, [r[5], r[4], r[1], r[0]])
+    let same: [8]u32 = rounds([s[0], s[1], s[0], s[1], s[4], s[5], s[4], s[5]], [s[5], s[4]])
+    verify(x86_64::sha256rnds2(feba, feba, feba), [same[5], same[4], same[1], same[0]])
+}
+
+#cpu(arm64::sha2)
+fn arm(s: []u32, w: []u32, partial: []u32) {
+    let abcd = u32x4.load(s[..<4])
+    let efgh = u32x4.load(s[4..])
+    let wk = u32x4.load(w[..<4])
+    let first: u32x4 = arm64::sha256h(abcd, efgh, wk)
+    let second: u32x4 = arm64::sha256h2(efgh, abcd, wk)
+    let step: u32x4 = arm64::sha256su0(wk, u32x4.load(w[4..<8]))
+    verify(arm64::sha256su1(step, u32x4.load(w[8..<12]), u32x4.load(w[12..<16])), w[16..])
+    verify(step, partial)
+    let r: [8]u32 = rounds(s, w[..<4])
+    verify(first, r[..<4])
+    verify(second, r[4..])
+    let same: [8]u32 = rounds([s[0], s[1], s[2], s[3], s[0], s[1], s[2], s[3]], s[..<4])
+    verify(arm64::sha256h(abcd, abcd, abcd), same[..<4])
+}
+
+// NIST SHA-256 example for "abc": the first four rounds, before feed-forward.
+#cpu(x86_64::sha)
+fn intel_example() {
+    let hgdc = u32x4.load([0x5be0cd19, 0x1f83d9ab, 0xa54ff53a, 0x3c6ef372])
+    let feba = u32x4.load([0x9b05688c, 0x510e527f, 0xbb67ae85, 0x6a09e667])
+    let first = u32x4.load([0xa3ec9318, 0x71374491, 0, 0])
+    let second = u32x4.load([0xb5c0fbcf, 0xe9b5dba5, 0, 0])
+    let mid: u32x4 = x86_64::sha256rnds2(hgdc, feba, first)
+    verify(mid, [0xfa2a4622, 0x78ce7989, 0x5d6aebcd, 0x5a6ad9ad])
+    verify(x86_64::sha256rnds2(feba, mid, second), [0xf92939eb, 0x24e00850, 0xc8c347a7, 0xd550f666])
+}
+
+#cpu(arm64::sha2)
+fn arm_example() {
+    let abcd = u32x4.load([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a])
+    let efgh = u32x4.load([0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+    let wk = u32x4.load([0xa3ec9318, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5])
+    verify(arm64::sha256h(abcd, efgh, wk), [0xd550f666, 0xc8c347a7, 0x5a6ad9ad, 0x5d6aebcd])
+    verify(arm64::sha256h2(efgh, abcd, wk), [0x24e00850, 0xf92939eb, 0x78ce7989, 0xfa2a4622])
+}
+
+test "SHA-256 rounds and message schedule use low words first" {
+    if x86_64::has_sha() {
+        intel_example()
+    }
+    if arm64::has_sha2() {
+        arm_example()
+    }
+    var seed: u64 = 42
+    var s = [8]u32.filled(0)
+    var w = [20]u32.filled(0)
+    var partial = [4]u32.filled(0)
+    for _ in 0..<128 {
+        for i in 0..<16 {
+            seed = seed *% 6364136223846793005 +% 1
+            w[i] = u32(seed >> 32)
+            if i < 8 {
+                s[i] = u32.wrap(seed)
+            }
+        }
+        for i in 0..<4 {
+            partial[i] = w[i] +% small0(w[i + 1])
+            w[16 + i] = partial[i] +% w[9 + i] +% small1(w[14 + i])
+        }
+        if x86_64::has_sha() {
+            intel(s, w, partial)
+        }
+        if arm64::has_sha2() {
+            arm(s, w, partial)
+        }
+    }
+}

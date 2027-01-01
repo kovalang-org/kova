@@ -1,8 +1,11 @@
 // Windows' small subjects of `os/sys.h`: the wakeup's panic, random bytes, the locale, start-up.
 
 #if defined(__aarch64__)
-KOVA_SYS bool kova_sys_arm_crc32(void) {
-    return IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) != 0;
+KOVA_SYS unsigned kova_sys_arm_features(void) {
+    unsigned mask = 0;
+    if (IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE)) mask |= 1u << 7;
+    if (IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)) mask |= (1u << 3) | (1u << 4) | (1u << 6);
+    return mask;
 }
 #endif
 
