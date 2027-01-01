@@ -57,11 +57,6 @@ struct kova_turns {
     struct kova_rw_hold *const *root_holds;
 };
 
-// The simulated world whose turns the thread runs in: that of a task's own thread, and the
-// root's while the turns last; NULL elsewhere. A wait that names no `io`, such as a
-// mutex wait, finds its world here.
-KOVA_STATE _Thread_local struct kova_world *kova_sim_now;
-
 // Every task of the world waits, and none is left to wake another: on a real `io` they
 // would hang. The task that waited last panics, at the line of its wait, or the first to
 // wait in the order they joined when the last task to run ended instead. A block's wait

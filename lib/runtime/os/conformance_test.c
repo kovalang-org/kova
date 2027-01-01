@@ -498,6 +498,83 @@ static void test_idle_threads(void) {
     CHECK(descriptors() == before);
 }
 
+// A job taken back from an idle thread never runs, and the thread gets the next one: no job is
+// lost or run twice, and none makes a thread while one only has to wake.
+enum { BACKS = 20000 };
+
+static uint32_t backs_ran;
+
+static void back_job(void *in) {
+    ++*(uint32_t *)in;
+    __atomic_add_fetch(&backs_ran, 1, __ATOMIC_RELEASE);
+}
+
+static void test_take_back(void) {
+    static uint32_t runs[BACKS];
+    uint32_t back = 0, made = 0;
+    for (size_t i = 0; i < BACKS; i++) {
+        struct kova_thread *t = kova_thread_go(back_job, &runs[i], here);
+        if (t == NULL) made++;
+        // Some at once, some as the thread wakes, some once it has run the job. Only one that hasn't
+        // ended may be asked for, and an idle thread can't have another before the next `go`.
+        for (size_t k = 0; k < i % 64; k++) kova_spin();
+        if (t != NULL && kova_thread_take_back(t)) {
+            back++;
+            CHECK(runs[i] == 0);
+            runs[i] = 1;
+        }
+        // Each job ends before the next starts, so one thread is enough, but for one still on its
+        // way back to the list.
+        while (__atomic_load_n(&backs_ran, __ATOMIC_ACQUIRE) + back != i + 1) kova_sys_yield();
+    }
+    for (size_t i = 0; i < BACKS; i++) CHECK(runs[i] == 1);
+    CHECK(back + backs_ran == BACKS);
+    CHECK(made < BACKS / 2);
+    kova_word_lock_take(&kova_threads.lock);
+    CHECK(kova_threads.idle_count <= KOVA_THREADS_IDLE);
+    kova_word_lock_drop(&kova_threads.lock);
+}
+
+// Stand in for an idle worker that has not woken yet, so cancellation falls exactly between
+// the claim and entry. The task still has its own identity during argument cleanup.
+static unsigned discarded;
+
+static void claimed_discard(struct kova_task *t) {
+    CHECK(kova_task_now == t);
+    discarded++;
+}
+
+static void claimed_run(struct kova_task *t) {
+    (void)t;
+    CHECK(false);
+}
+
+static void test_claim_cancel(void) {
+    struct kova_thread worker = {0};
+    struct kova_group g;
+    kova_group_open(&g, NULL, NULL, NULL, false);
+    struct kova_task task = {.group = &g, .run = claimed_run, .discard = claimed_discard, .kept = true};
+    g.unfinished = 1;
+    g.given = &task;
+    g.given_to = &worker;
+    kova_baton_give(&worker.wake);
+    kova_threads.idle_count = KOVA_THREADS_IDLE;
+    CHECK(!kova_thread_take_back(&worker));
+    kova_threads.idle_count = 0;
+    if (!kova_cpu_has_room()) return;
+    struct kova_cpu_slots cpu = {.limit = 1, .running = 1};
+    kova_word_lock_take(&g.lock);
+    CHECK(kova_cpu_take_back(&cpu, &g) == &task);
+    kova_word_lock_drop(&g.lock);
+    CHECK(kova_threads.idle == &worker && kova_threads.idle_count == 1);
+    kova_threads.idle = NULL;
+    kova_threads.idle_count = 0;
+    kova_group_cancel(&g);
+    kova_task_run(&task);
+    CHECK(discarded == 1 && g.unfinished == 0 && kova_task_now == NULL);
+    CHECK(kova_cpu_pause() == &cpu && cpu.running == 0);
+}
+
 // Threads that ask for the CPU count first, at once.
 static uint32_t count_go;
 
@@ -2850,7 +2927,7 @@ static const struct {
     const char *left_out;
 } tests[] = {
     TEST(faults), TEST(fixed), TEST(append), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
-    TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
+    TEST(idle_threads), TEST(take_back), TEST(claim_cancel), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
     POSIX_TEST(wakeup_descriptors, "no standard stream's number to take, and no fork"),
     TEST(post_close),
     POSIX_TEST(sleep_signals, "no signal interrupts a call"),

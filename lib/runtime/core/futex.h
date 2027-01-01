@@ -230,3 +230,25 @@ static void kova_baton_take(struct kova_baton *b) {
     }
     __atomic_exchange_n(&b->state, 0, __ATOMIC_ACQUIRE);
 }
+
+// Takes back a give that its taker hasn't taken: false once it has. Only for a baton with one giver
+// at a time and a taker in `kova_baton_take_kept`, which then sleeps on, or goes to sleep.
+// Relaxed: the giver's release stays at the head of whatever the next give publishes.
+__attribute__((unused)) static bool kova_baton_take_back(struct kova_baton *b) {
+    uint32_t s = 1;
+    return __atomic_compare_exchange_n(&b->state, &s, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+// `kova_baton_take` where a give may be taken back: only the exchange from 1 to 0 takes it.
+__attribute__((unused)) static void kova_baton_take_kept(struct kova_baton *b) {
+    kova_park_check();
+    const struct kova_sys_c_error saved = kova_sys_c_error();
+    for (;;) {
+        uint32_t s = 1;
+        if (__atomic_compare_exchange_n(&b->state, &s, 0, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        // Empty: say that it sleeps, unless a give comes first.
+        if (s == 0 && !__atomic_compare_exchange_n(&b->state, &s, 2, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        kova_sys_address_wait(&b->state, 2);
+    }
+    kova_sys_c_error_restore(saved);
+}

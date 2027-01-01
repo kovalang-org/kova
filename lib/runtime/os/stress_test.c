@@ -9,7 +9,7 @@
 // as the build's I/O backend is, and on a `cpu` group, whose tasks run on the CPU pool:
 // - a channel passes records between producers and consumers, buffered and unbuffered;
 // - two tasks pass a record back and forth through unbuffered channels, each parking each time;
-// - a group's `}` reads what its tasks wrote;
+// - a group's `}` reads what its tasks wrote, and runs each once, also where it runs some itself;
 // - a task writes, then requests a `std::Stop` or fails its group, and the tasks it stops,
 //   parked in a receive or polling, read what it wrote: polling, with no lock between them;
 // - tasks that wait for a pipe's bytes are ended by them, by a stop, or by those and a time at once;
@@ -257,6 +257,59 @@ static void test_join(bool io) {
         for (size_t i = 0; i < JOINERS; i++) spawn(g, join_write, NULL, i);
         CHECK(!end_group(g));
         for (size_t i = 0; i < JOINERS; i++) CHECK(whole(&joined[i], join_seed + i));
+    }
+}
+
+// ── Short groups in a loop, whose join runs the last task itself if its thread is still waking ──
+enum { SHORT_TASKS = 3, SHORT_ROUNDS = 60 };
+
+struct short_group {
+    struct rec rec[SHORT_TASKS];
+    uint32_t runs[SHORT_TASKS];
+    uint64_t seed;
+    void *chan;
+    struct rec *ring[1];
+    // How deep its tasks nest, and the one that fails.
+    size_t depth, fails;
+};
+
+static void short_round(bool io, size_t depth, uint64_t seed);
+
+static bool short_task(struct job *j) {
+    struct short_group *s = j->test;
+    if (s->depth > 0) short_round(false, s->depth - 1, s->seed + j->index);
+    __atomic_add_fetch(&s->runs[j->index], 1, __ATOMIC_RELAXED);
+    fill(&s->rec[j->index], s->seed + j->index);
+    if (s->chan != NULL && j->index == SHORT_TASKS - 1) CHECK(send_rec(s->chan, s->ring, &s->rec[j->index], stop_of(j)));
+    return j->index == s->fails;
+}
+
+static void short_round(bool io, size_t depth, uint64_t seed) {
+    // Uncapped, capped, one at a time, one that fails, and one whose opener waits for the last task
+    // before it joins.
+    for (size_t kind = 0; kind < 5; kind++) {
+        if (kind == 4 && io) continue;
+        struct short_group s = {.seed = seed, .depth = depth, .fails = kind == 3 ? 0 : SHORT_TASKS};
+        if (kind == 4) s.chan = kova_os_chan_new(1, here);
+        struct kova_group *g = kova_core_group_open(root_cap, kind == 1 ? SHORT_TASKS - 1 : kind == 2 ? 1 : SIZE_MAX, io, here);
+        for (size_t i = 0; i < SHORT_TASKS; i++) spawn(g, short_task, &s, i);
+        if (kind == 4) CHECK(receive_rec(s.chan, s.ring, NULL) == &s.rec[SHORT_TASKS - 1]);
+        CHECK(end_group(g) == (kind == 3));
+        for (size_t i = 0; i < SHORT_TASKS; i++) {
+            CHECK(s.runs[i] == 1 || (kind == 3 && i > 0 && s.runs[i] == 0));
+            if (s.runs[i] != 0) CHECK(whole(&s.rec[i], seed + i));
+        }
+        if (kind == 4) {
+            drop_end(s.chan, false);
+            drop_end(s.chan, true);
+        }
+    }
+}
+
+static void test_short(bool io) {
+    for (int n = 0; n < SHORT_ROUNDS; n++) {
+        short_round(io, n % 20 == 0 ? 2 : 0, round_seed);
+        round_seed += 2 * SHORT_TASKS;
     }
 }
 
@@ -518,6 +571,7 @@ static const struct {
     {"unbuffered channel", test_pass_unbuffered},
     {"rally", test_rally},
     {"join", test_join},
+    {"short groups", test_short},
     {"stop parked", test_halt_parked},
     {"stop polled", test_halt_polled},
     {"cancel", test_cancel},

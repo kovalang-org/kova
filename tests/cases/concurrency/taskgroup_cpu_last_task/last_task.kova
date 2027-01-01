@@ -1,0 +1,126 @@
+// The waiting thread may run the last task. Results and cancellation obey the same rules whichever
+// thread runs it.
+import std
+import std::testing
+
+fn main(io: std::Io) {
+    let cpu = io.cpu()
+    for _ in 0..<300 {
+        run(cpu)
+    }
+    // Native stacks have 8 MiB. On wasm32 a task has only 256 KiB.
+    var depth: usize = 2000
+    if usize.MAX == 4_294_967_295 {
+        depth = 16
+    }
+    testing::expect(deep(depth, depth * 3, cpu) == depth)
+}
+
+fn run(cpu: std::Cpu) {
+    testing::expect(in_order(cpu) == [1, 2, 3])
+    testing::expect(wait_for_last(cpu) == 7)
+    testing::expect(tree(4, cpu) == 16)
+    testing::expect(capped(cpu) == 10)
+    let stopped: !Fail = stop_last(cpu)
+    testing::expect(stopped.error == Fail.Bad)
+}
+
+fn in_order(cpu: std::Cpu) List<usize> {
+    var out = List<usize>.new()
+    taskgroup (cpu) {
+        for i in 1..=3 {
+            out->push(spawn same(i))
+        }
+    }
+    return out
+}
+
+fn same(n: usize) usize {
+    return n
+}
+
+// The block's body waits for its last task before the `}`, so that task must start without it.
+fn wait_for_last(cpu: std::Cpu) u8 {
+    let ready = std::Channel<u8>.new(0)
+    var got: u8 = 0
+    taskgroup (cpu) {
+        spawn send(own ready.sender, cpu)
+        got = ready.receiver.receive(cpu) ?? 0
+    }
+    return got
+}
+
+fn send(out: std::Sender<u8>, cpu: std::Cpu) {
+    testing::expect(out.send(7, cpu).error == null)
+}
+
+fn tree(depth: usize, cpu: std::Cpu) usize {
+    if depth == 0 {
+        return 1
+    }
+    let left: usize
+    let right: usize
+    taskgroup (cpu) {
+        left = spawn tree(depth - 1, cpu)
+        right = spawn tree(depth - 1, cpu)
+    }
+    return left + right
+}
+
+fn capped(cpu: std::Cpu) usize {
+    var total: usize = 0
+    taskgroup (cpu, limit: 2) {
+        for i in 1..=4 {
+            total += spawn same(i)
+        }
+    }
+    return total
+}
+
+// The first task may fail before the last one starts, which then never does, or after.
+fn stop_last(cpu: std::Cpu) !Fail {
+    taskgroup (cpu) {
+        try spawn fail()
+        spawn until_stopped(cpu)
+    }
+}
+
+fn fail() !Fail {
+    return Fail.Bad
+}
+
+fn until_stopped(cpu: std::Cpu) {
+    for !cpu.cancelled() {}
+}
+
+// On native targets the join uses 2 MB of its stack and the last task needs over 6 MB of its own.
+fn deep(n: usize, child: usize, cpu: std::Cpu) usize {
+    if n == 0 {
+        let rest: usize
+        taskgroup (cpu) {
+            rest = spawn down(child)
+        }
+        testing::expect(rest == child)
+        return 0
+    }
+    var pad = [1024]u8.filled(0)
+    pad[n % 1024] = 1
+    return deep(n - 1, child, cpu) + usize(pad[n % 1024])
+}
+
+fn down(n: usize) usize {
+    if n == 0 {
+        return 0
+    }
+    var pad = [1024]u8.filled(0)
+    pad[n % 1024] = 1
+    return down(n - 1) + usize(pad[n % 1024])
+}
+
+enum Fail implements std::Error, std::Equality, std::Format {
+    Bad,
+}
+
+fn (_: Fail).format(out: mut String) {
+    out->append("failed on purpose")
+}

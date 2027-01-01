@@ -341,6 +341,11 @@ static int64_t kova_sim_desc_get(struct kova_world *w, const void *stop, int32_t
 static void kova_sim_desc_drop(struct kova_world *w, int32_t d);
 static void kova_sim_proc_free(struct kova_sim_proc *p);
 
+// The simulated world whose turns the thread runs in: that of a task's own thread, and the
+// root's while the turns last; NULL elsewhere. A wait that names no `io`, such as a
+// mutex wait, finds its world here.
+KOVA_STATE _Thread_local struct kova_world *kova_sim_now;
+
 // The world the thread's task made last, which it holds until a group on it starts a task:
 // a `std::Stop` requested by a test's body counts on its clock (`turns.h`,
 // `kova_stop_requester`). NULL once that world is dropped.
